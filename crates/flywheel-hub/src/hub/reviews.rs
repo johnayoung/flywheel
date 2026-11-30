@@ -9,6 +9,7 @@ use crate::git;
 use crate::reviews::{Coverage, Findings, NewReview, Review, ReviewQuery, Verdict};
 use crate::state::{SessionRecord, StateError, new_id};
 use crate::telemetry::now_ms;
+use crate::util::Canonical;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -75,13 +76,13 @@ impl Hub {
             (_, r) => PathBuf::from(r),
         };
         let dir = given
-            .canonicalize()
+            .canonical()
             .map_err(|e| StateError::Invalid(format!("repo {}: {e}", given.display())))?;
         if let Some(caller) = caller {
             let inside = self
                 .work_roots(caller)
                 .iter()
-                .filter_map(|r| r.canonicalize().ok())
+                .filter_map(|r| r.canonical().ok())
                 .any(|root| dir.starts_with(root));
             if !inside {
                 return Err(StateError::Invalid(format!(
@@ -110,7 +111,7 @@ impl Hub {
             let worktree = session.worktree.as_ref()?;
             // Same repo: its folder's .git is the common dir (no git run per
             // session).
-            if worktree.repo.join(".git").canonicalize().ok().as_deref() != Some(common) {
+            if worktree.repo.join(".git").canonical().ok().as_deref() != Some(common) {
                 continue;
             }
             let branch = format!("refs/heads/{}", worktree.branch);

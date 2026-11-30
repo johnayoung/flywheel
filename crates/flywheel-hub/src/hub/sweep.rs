@@ -8,6 +8,7 @@ use super::Hub;
 use crate::activity::Draft;
 use crate::state::SessionState;
 use crate::sweep::{self, LastSweep, Look, Report, SHORT_EVENT, SWEPT_EVENT, disk::DiskUse};
+use crate::util::Canonical;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,7 +102,7 @@ impl Hub {
             .iter()
             .filter(|s| !matches!(s.state, SessionState::Exited { .. }))
             .find(|s| {
-                let cwd = s.cwd.canonicalize().unwrap_or_else(|_| s.cwd.clone());
+                let cwd = s.cwd.canonical().unwrap_or_else(|_| s.cwd.clone());
                 cwd.starts_with(dir) || s.worktree.as_ref().is_some_and(|w| w.path.starts_with(dir))
             })
             .map(|s| format!("session {} ({})", s.name, s.id))

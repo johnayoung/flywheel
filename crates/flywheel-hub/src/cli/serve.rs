@@ -101,10 +101,20 @@ pub(super) fn serve_cmd(
     // its whole life (a second would overwrite the first's runtime file and
     // report socket, leaving `url` / `token --rotate` and agent hooks unable
     // to reach the first).
+    #[cfg(unix)]
     let serve_args = hub_args.to_argv(
         &std::path::absolute(&options.state_dir).unwrap_or_else(|_| options.state_dir.clone()),
     );
+    #[cfg(unix)]
     let mut taken_over = None;
+    #[cfg(not(unix))]
+    if args.handoff {
+        let _ = writeln!(err, "fw hub: a live handoff (--handoff) is unix-only");
+        return 2;
+    }
+    #[cfg(not(unix))]
+    let opened = Hub::open(options);
+    #[cfg(unix)]
     let opened = if args.handoff {
         let step = args.handoff_timeout.map(Duration::from_secs);
         match crate::upgrade::take_over(options, step, err) {
@@ -156,10 +166,13 @@ pub(super) fn serve_cmd(
         }
     };
     let bind = SocketAddr::new(effective.bind, effective.port);
+    #[cfg(unix)]
     let listening = match taken_over.as_mut() {
         Some(taken) => taken.listener(&runtime),
         None => runtime.block_on(tokio::net::TcpListener::bind(bind)),
     };
+    #[cfg(not(unix))]
+    let listening = runtime.block_on(tokio::net::TcpListener::bind(bind));
     let listener = match listening {
         Ok(listener) => listener,
         Err(e) => {
@@ -198,6 +211,9 @@ pub(super) fn serve_cmd(
         }
     };
     // A handoff completes first: the old hub is frozen until then.
+    #[cfg(not(unix))]
+    let handed_over: Option<String> = None;
+    #[cfg(unix)]
     let handed_over = match taken_over.take() {
         Some(taken) => match taken.finish(&hub) {
             Ok(said) => Some(said),
@@ -302,7 +318,8 @@ pub(super) fn serve_cmd(
     }
     let _ = out.flush();
 
-    let gate = crate::handoff::Gate::new();
+    let gate = crate::gate::Gate::new();
+    #[cfg(unix)]
     let handoff_server = {
         use std::os::fd::AsRawFd;
         crate::handoff::HandoffServer::start(crate::handoff::Source {
@@ -314,6 +331,7 @@ pub(super) fn serve_cmd(
             log_file: args.log_file.clone(),
         })
     };
+    #[cfg(unix)]
     let handoff_server = match handoff_server {
         Ok(server) => Some(server),
         Err(e) => {
@@ -470,11 +488,12 @@ pub(super) fn serve_cmd(
     }
     let state_dir = hub.state_dir().to_path_buf();
     let result = runtime.block_on(serve_gated(
-        crate::handoff::GatedListener::new(listener, gate),
+        crate::gate::GatedListener::new(listener, gate),
         Arc::clone(&hub),
         server_options,
         shutdown.wait(),
     ));
+    #[cfg(unix)]
     if let Some(server) = &handoff_server {
         server.remove();
     }

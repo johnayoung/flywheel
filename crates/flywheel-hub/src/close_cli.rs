@@ -5,6 +5,7 @@
 
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::{find_session, query_escape};
+use crate::util::Canonical;
 use crate::util::{fail, print_json, str_field};
 use serde_json::json;
 use std::io::Write;
@@ -52,7 +53,7 @@ fn run(args: &CloseArgs) -> Result<serde_json::Value, String> {
     let (id, _) = find_session(&conn, &args.session)?;
     let report = args.report.as_deref().map(|p| {
         std::path::Path::new(p)
-            .canonicalize()
+            .canonical()
             .map_or_else(|_| p.to_owned(), |c| c.to_string_lossy().into_owned())
     });
     conn.blocking_call(

@@ -8,6 +8,7 @@ use crate::cli::{
 use crate::daemon::{self, LOG_FILE};
 use crate::endpoint::Endpoint;
 use crate::remote::{RuntimeInfo, ServeLock};
+use crate::util::Canonical;
 use crate::util::fail;
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -78,6 +79,11 @@ pub(crate) fn start(args: &StartArgs, out: &mut dyn Write, err: &mut dyn Write) 
 }
 
 fn start_daemon(args: &StartArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32, String> {
+    #[cfg(not(unix))]
+    if args.handoff {
+        return Err("a live handoff (--handoff) is unix-only".to_owned());
+    }
+    #[cfg(unix)]
     if args.handoff {
         return Ok(crate::upgrade::start_handoff(
             &args.hub,
@@ -402,9 +408,12 @@ pub(crate) fn status(args: &StatusArgs, out: &mut dyn Write, err: &mut dyn Write
     };
     let counts = session_counts(&sessions);
     // Which build serves (it changes under `fw hub upgrade`).
-    let build = crate::handoff::describe_within(&dir, PROBE_TIMEOUT).ok();
-    let version = build.as_ref().map(|d| d.version.clone());
-    let binary = build.and_then(|d| d.binary);
+    // (Asked over the handoff socket: unix only.)
+    #[cfg(unix)]
+    let (version, binary) = crate::handoff::describe_within(&dir, PROBE_TIMEOUT)
+        .map_or((None, None), |d| (Some(d.version), d.binary));
+    #[cfg(not(unix))]
+    let (version, binary): (Option<String>, Option<std::path::PathBuf>) = (None, None);
     if args.json {
         let by_state: serde_json::Map<String, Value> =
             counts.iter().map(|(k, n)| (k.clone(), json!(n))).collect();
@@ -559,7 +568,7 @@ fn write_service(args: &InstallServiceArgs, out: &mut dyn Write) -> Result<(), S
     }
     let dir = prepare_state_dir(&args.hub.state)?;
     let exe = std::env::current_exe()
-        .and_then(|p| p.canonicalize())
+        .and_then(|p| p.canonical())
         .map_err(|e| format!("cannot locate this program: {e}"))?;
     let mut argv = vec![
         exe.to_string_lossy().into_owned(),

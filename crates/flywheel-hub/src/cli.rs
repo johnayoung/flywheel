@@ -60,6 +60,7 @@ enum HubCommand {
     /// --allow-restart), 1 failed (the hub carries on or was rolled back),
     /// 3 no hub running, 4 refused as incompatible (nothing changed), 5
     /// busy (nothing changed; retry).
+    #[cfg(unix)]
     Upgrade(crate::upgrade::UpgradeArgs),
     /// Is the hub running: pid, uptime, URL, workspace and session counts.
     /// Exit code 0 running, 3 not running, 1 running but unreachable.
@@ -847,6 +848,7 @@ fn dispatch_verb(
         HubCommand::Report(_) => 0,
         HubCommand::Start(args) => lifecycle::start(&args, out, err),
         HubCommand::Stop(args) => lifecycle::stop(&args, out, err),
+        #[cfg(unix)]
         HubCommand::Upgrade(args) => crate::upgrade::upgrade(&args, out, err),
         HubCommand::Status(args) => lifecycle::status(&args, out, err),
         HubCommand::Logs(args) => lifecycle::logs(&args, out, err),
@@ -1085,6 +1087,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     /// Every verb that needs the running hub and finds none exits 3 with
     /// the one wording, client verbs included; a verb failing otherwise
     /// keeps exit 1.

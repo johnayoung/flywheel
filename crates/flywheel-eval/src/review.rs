@@ -263,5 +263,6 @@ pub fn summary_path(run_dir: &Path) -> PathBuf {
     run_dir.join("review.md")
 }
 
-#[cfg(test)]
+// Unix-only: the tests drive scripts, modes, and signals.
+#[cfg(all(test, unix))]
 mod tests;

@@ -8,6 +8,7 @@
 //! reads it with the operator's rights, and a report path must not be a
 //! way to copy `~/.ssh` somewhere others can read it.
 
+use crate::util::Canonical;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -44,13 +45,12 @@ pub fn keep(
     roots: Option<&[PathBuf]>,
 ) -> Result<ReportRef, String> {
     let real = path
-        .canonicalize()
+        .canonical()
         .map_err(|e| format!("report {}: {e}", path.display()))?;
     if let Some(roots) = roots {
-        let inside = roots.iter().any(|root| {
-            root.canonicalize()
-                .is_ok_and(|root| real.starts_with(&root))
-        });
+        let inside = roots
+            .iter()
+            .any(|root| root.canonical().is_ok_and(|root| real.starts_with(&root)));
         if !inside {
             return Err(format!(
                 "report {} is outside the directories this session works in",

@@ -157,14 +157,28 @@ pub fn new_container_name(task_id: &str) -> String {
     format!("flywheel-{id}-{}", &suffix[..8])
 }
 
+#[cfg(unix)]
 fn host_uid() -> u32 {
     // SAFETY: getuid never fails and touches no memory.
     unsafe { libc::getuid() }
 }
 
+#[cfg(unix)]
 fn host_gid() -> u32 {
     // SAFETY: getgid never fails and touches no memory.
     unsafe { libc::getgid() }
+}
+
+/// Windows: no host uid to match. Docker Desktop shows a bind mount to
+/// any container user, so the image's default, root, writes it.
+#[cfg(not(unix))]
+fn host_uid() -> u32 {
+    0
+}
+
+#[cfg(not(unix))]
+fn host_gid() -> u32 {
+    0
 }
 
 /// Run the task agent inside a Docker container (a [`SubmitStrategy`]).
@@ -496,7 +510,8 @@ impl SubmitStrategy for ContainerSubmitStrategy {
     }
 }
 
-#[cfg(test)]
+// Unix-only: the tests drive scripts, modes, and signals.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::auth::{API_KEY_ENV, OAUTH_TOKEN_ENV};

@@ -375,7 +375,7 @@ pub(super) async fn viewer_ws(
     Path(credential): Path<String>,
     client: Client,
     headers: HeaderMap,
-    gate: Option<axum::Extension<crate::handoff::Gate>>,
+    gate: Option<axum::Extension<crate::gate::Gate>>,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
     // Subscribed before the check: a revocation racing it still closes
@@ -458,7 +458,7 @@ async fn read_only_pump(
     session: &Arc<PtySession>,
     share: &ShareInfo,
     mut changes: watch::Receiver<u64>,
-    (mut shutdown, gate): (watch::Receiver<bool>, Option<crate::handoff::Gate>),
+    (mut shutdown, gate): (watch::Receiver<bool>, Option<crate::gate::Gate>),
     hub: &Hub,
     send_timeout: Duration,
 ) {

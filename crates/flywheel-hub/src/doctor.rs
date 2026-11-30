@@ -6,6 +6,7 @@
 
 use crate::agent::{self, SessionKind};
 use crate::cli::{DEFAULT_PORT, StateDirArg, resolve_state_dir};
+use crate::util::Canonical;
 use serde::Serialize;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
@@ -26,12 +27,12 @@ use agents::{agent_check, hooks_check};
 pub use files::{config_checks, state_dir_checks};
 use machine::{browser_check, clock_check, systemd_checks};
 pub use machine::{disk_check, ntp_synchronized, recordings_check, systemd_state};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use path::on_path_check_with;
 pub use path::{
     Found, classify, executables_named, installed_together, on_path_check, parse_version,
 };
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use running::hub_holds_lock;
 pub use running::{Running, fdinfo_has_flock};
 use running::{hub_check, running_hub};
@@ -127,7 +128,7 @@ pub(crate) fn doctor(args: &DoctorArgs, out: &mut dyn Write, err: &mut dyn Write
     };
     let exe = std::env::current_exe()
         .ok()
-        .map(|p| p.canonicalize().unwrap_or(p));
+        .map(|p| p.canonical().unwrap_or(p));
     let path = std::env::var_os("PATH");
     let checks = run_checks(&dir, exe.as_deref(), path.as_deref(), args.port);
     let count = |level| checks.iter().filter(|c| c.level == level).count();
@@ -481,9 +482,9 @@ fn tls_check(
             Err(e) => Check::new(id, Level::Fail, format!("auto: the local CA: {e}"))
                 .fix("`fw hub tls rotate` makes a new one (devices re-install it)"),
             Ok(Some(ca)) => {
-                let key = dir.join(crate::tls::TLS_DIR).join(crate::tls::CA_KEY_FILE);
                 #[cfg(unix)]
                 {
+                    let key = dir.join(crate::tls::TLS_DIR).join(crate::tls::CA_KEY_FILE);
                     use std::os::unix::fs::PermissionsExt;
                     let mode = std::fs::metadata(&key)
                         .map(|m| m.permissions().mode() & 0o777)
@@ -581,10 +582,14 @@ fn tls_check(
 
 #[cfg(test)]
 mod tests {
+    // Windows: most of these tests are unix-only (paths, `sh`).
+    #![cfg_attr(not(unix), allow(unused_imports))]
     use super::*;
     use crate::test_support::write_script;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     #[test]
     fn a_script_first_on_path_shadowing_this_binary_fails_with_a_fix() {
         let dir = tempfile::tempdir().unwrap();
@@ -595,7 +600,7 @@ mod tests {
         write_script(&venv.join("fw"), "#!/usr/bin/python3\nprint('hi')\n");
         // "This binary": an executable copy in cargo/bin.
         write_script(&cargo.join("fw"), "#!/bin/sh\nexit 0\n");
-        let exe = cargo.join("fw").canonicalize().unwrap();
+        let exe = cargo.join("fw").canonical().unwrap();
         let path = std::env::join_paths([&venv, &cargo]).unwrap();
         let found = executables_named("fw", Some(&path));
         assert_eq!(found, vec![venv.join("fw"), cargo.join("fw")]);
@@ -691,12 +696,13 @@ mod tests {
         assert_eq!(check.level, Level::Ok, "{}", check.summary);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_byte_identical_copy_is_this_binary_and_another_flywheel_warns() {
         let dir = tempfile::tempdir().unwrap();
         write_script(&dir.path().join("flywheel"), "#!/bin/sh\necho same\n");
         write_script(&dir.path().join("fw"), "#!/bin/sh\necho same\n");
-        let exe = dir.path().join("flywheel").canonicalize().unwrap();
+        let exe = dir.path().join("flywheel").canonical().unwrap();
         assert_eq!(classify(&dir.path().join("fw"), Some(&exe)), Found::This);
         let other = |_: &Path| Found::OtherFlywheel(None);
         let check = on_path_check_with("fw", &[dir.path().join("fw")], Some(&exe), &other);
@@ -857,6 +863,7 @@ mod tests {
         (start - 2000)..start
     }
 
+    #[cfg(unix)]
     #[test]
     fn state_dir_modes_and_secrets_are_checked() {
         let dir = tempfile::tempdir().unwrap();
@@ -916,6 +923,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn bad_config_files_fail_and_absent_ones_pass() {
         let dir = tempfile::tempdir().unwrap();
@@ -973,6 +981,7 @@ mod tests {
         assert_eq!(parse_version("claude 0.6.1"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn another_flywheel_names_its_version_against_this_one() {
         let dir = tempfile::tempdir().unwrap();

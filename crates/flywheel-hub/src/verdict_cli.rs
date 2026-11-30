@@ -4,6 +4,7 @@
 
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::query_escape;
+use crate::util::Canonical;
 use crate::util::{fail, print_json, str_field};
 use serde_json::{Value, json};
 use std::io::Write;
@@ -121,7 +122,7 @@ pub(crate) fn main(args: &VerdictArgs, out: &mut dyn Write, err: &mut dyn Write)
 /// tree than this CLI).
 fn absolute(path: &str) -> String {
     std::path::Path::new(path)
-        .canonicalize()
+        .canonical()
         .map_or_else(|_| path.to_owned(), |p| p.to_string_lossy().into_owned())
 }
 

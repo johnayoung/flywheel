@@ -5,6 +5,7 @@ use super::agents::{bounded, first_line};
 use super::{Check, Level};
 use crate::agent::{self};
 use crate::review::runner::{self};
+use crate::util::Canonical;
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::io::Read;
@@ -49,7 +50,7 @@ pub enum Found {
 /// run; a binary that differs is asked for `hub --help`.
 pub fn classify(candidate: &Path, exe: Option<&Path>) -> Found {
     let real = candidate
-        .canonicalize()
+        .canonical()
         .unwrap_or_else(|_| candidate.to_path_buf());
     if let Some(exe) = exe {
         if real == exe {

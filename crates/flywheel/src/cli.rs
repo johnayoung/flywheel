@@ -444,9 +444,18 @@ pub fn route(
         // Migrate the store in place to this build's schema.
         return crate::db_verbs::run_db(rest, out, err);
     }
+    #[cfg(unix)]
     if verb == crate::self_update::SELF_UPDATE_VERB {
         // Build a clean, landed checkout and install the new pair in place.
         return crate::self_update::run_with(rest, out, err);
+    }
+    #[cfg(not(unix))]
+    if verb == "self-update" {
+        let _ = writeln!(
+            err,
+            "fw self-update is unix-only; on Windows reinstall with `cargo install --path crates/flywheel --locked`"
+        );
+        return 2;
     }
     if verb == exec::EXEC_VERB {
         // One agent call: no config, no store, no worktree.
@@ -1397,6 +1406,7 @@ mod tests {
 
     // --- top-level surface ---------------------------------------------------
 
+    #[cfg(unix)]
     #[test]
     fn help_prints_the_verb_list_and_exits_zero() {
         let (code, out, err) = run(&["--help"], &unbound());
@@ -1431,6 +1441,7 @@ mod tests {
         assert_eq!(run(&["-h"], &unbound()).0, 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn self_update_routes_help_and_refuses_unknown_flags() {
         let (code, out, err) = run(&["self-update", "--help"], &unbound());

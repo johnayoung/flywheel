@@ -52,7 +52,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -254,12 +253,8 @@ impl MergeLock {
 
 impl Drop for MergeLock {
     fn drop(&mut self) {
-        // SAFETY: `flock` on an owned, open descriptor; releasing a lock the
-        // process holds has no memory-safety implications and its failure
-        // (the fd is closed right after) is not actionable.
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
+        // Its failure (the file is closed right after) is not actionable.
+        let _ = self.file.unlock();
     }
 }
 
@@ -300,14 +295,11 @@ pub fn merge_lock_within(lock_path: &Path, wait: Duration) -> std::io::Result<Me
         .open(lock_path)?;
     let deadline = Instant::now() + wait;
     loop {
-        // SAFETY: `flock` on a descriptor this function owns; it touches
-        // no memory.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            break;
-        }
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::EWOULDBLOCK) {
-            return Err(e);
+        // flock(2) on unix, LockFileEx on Windows.
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(e)) => return Err(e),
         }
         let holders = lock_holders(lock_path);
         let me = std::process::id();
@@ -344,7 +336,14 @@ pub fn merge_lock_within(lock_path: &Path, wait: Duration) -> std::io::Result<Me
     })
 }
 
+/// Who holds the lock: unknown off unix (no `/proc/locks`).
+#[cfg(not(unix))]
+fn lock_holders(_path: &Path) -> Vec<u32> {
+    Vec::new()
+}
+
 /// Live pids `/proc/locks` lists as holding a `flock` on `path` (Linux).
+#[cfg(unix)]
 fn lock_holders(path: &Path) -> Vec<u32> {
     use std::os::unix::fs::MetadataExt;
     let Ok(meta) = fs::metadata(path) else {
@@ -2989,7 +2988,8 @@ pub(crate) mod test_support {
 
 mod batch;
 
-#[cfg(test)]
+// Unix-only: the tests drive scripts, modes, and signals.
+#[cfg(all(test, unix))]
 mod tests {
     use super::test_support::*;
     use super::*;

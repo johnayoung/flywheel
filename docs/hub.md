@@ -21,6 +21,8 @@ fw hub commands "$id" --last --copy  # newest suggested shell block, exact, to c
 
 Phone or another machine: `tailscale serve --bg http://127.0.0.1:7420`, then `fw hub url --qr` and scan; without Tailscale see [hub-security](hub/security.md#https-without-tailscale). After a rebuild: `fw hub upgrade` (live handoff, sessions kept), not stop/start.
 
+Windows: `fw hub serve` runs natively (ConPTY sessions, agent reports on a loopback port); unix-only: `upgrade`/`start --handoff` (restart instead), `stop`, `attach` (use the web UI), and `fw self-update`.
+
 ## Feature map
 
 `fw docs <topic>` prints a page.

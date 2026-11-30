@@ -130,6 +130,7 @@ mod tests {
         assert_eq!(default_state_dir_from(None, Some(""), cwd), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn legacy_dir_follows_the_old_xdg_rule() {
         assert_eq!(
@@ -146,6 +147,7 @@ mod tests {
         assert_eq!(legacy_state_dir_from(None, None), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn legacy_notice_names_the_move_only_before_the_new_dir_exists() {
         let root = tempfile::tempdir().unwrap();

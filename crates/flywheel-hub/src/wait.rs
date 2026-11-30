@@ -331,8 +331,8 @@ fn status_of(view: &Value) -> Option<(String, String)> {
 }
 
 /// When the wait process started: from the kernel's record of it on Linux
-/// (so a status set by anything run after this process was spawned is
-/// later), else now.
+/// and Windows (so a status set by anything run after this process was
+/// spawned is later), else now.
 fn process_started() -> DateTime<Utc> {
     process_age().map_or_else(Utc::now, |age| {
         Utc::now() - chrono::Duration::from_std(age).unwrap_or_default()
@@ -375,7 +375,12 @@ fn process_age() -> Option<Duration> {
     up.checked_sub(began)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn process_age() -> Option<Duration> {
+    crate::sys::process_age()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 fn process_age() -> Option<Duration> {
     None
 }
@@ -489,7 +494,7 @@ async fn run(
 /// [`Ended::Restart`].
 async fn start(endpoint: &Endpoint) -> Result<(Socket, Vec<Value>, Value), Ended> {
     let failed = |message: String| {
-        if crate::handoff::handing_over(&message) {
+        if crate::gate::handing_over(&message) {
             Ended::Restart
         } else {
             Ended::Failed(message)
@@ -556,7 +561,7 @@ async fn watch(
                 // Frozen for a handoff since the event: this socket is
                 // about to close for the restart; carry on in the next
                 // process now.
-                Err(message) if crate::handoff::handing_over(&message) => {
+                Err(message) if crate::gate::handing_over(&message) => {
                     if let Some(outcome) = resume(endpoint, socket, id, tracker, record).await {
                         return outcome;
                     }
@@ -735,7 +740,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let gate = crate::handoff::Gate::new();
+        let gate = crate::gate::Gate::new();
         gate.set_open(false);
         let refused = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&refused);
@@ -765,7 +770,7 @@ mod tests {
             )
             .layer(axum::middleware::from_fn_with_state(
                 gate.clone(),
-                crate::handoff::gate_requests,
+                crate::gate::gate_requests,
             ))
             .layer(axum::middleware::from_fn(
                 move |request: axum::extract::Request, next: axum::middleware::Next| {
@@ -827,14 +832,14 @@ mod tests {
 
     #[test]
     fn only_a_frozen_hubs_reply_is_a_handoff() {
-        assert!(crate::handoff::handing_over(&format!(
+        assert!(crate::gate::handing_over(&format!(
             "{} (HTTP 503)",
-            crate::handoff::FROZEN_REPLY
+            crate::gate::FROZEN_REPLY
         )));
-        assert!(!crate::handoff::handing_over(
+        assert!(!crate::gate::handing_over(
             "the hub is at its connection limit (HTTP 503)"
         ));
-        assert!(!crate::handoff::handing_over(crate::handoff::FROZEN_REPLY));
+        assert!(!crate::gate::handing_over(crate::gate::FROZEN_REPLY));
     }
 
     fn tracker(until: Until, changed: bool) -> Tracker {

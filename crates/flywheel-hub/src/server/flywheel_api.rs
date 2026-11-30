@@ -43,6 +43,7 @@ use crate::flywheel::{
 };
 use crate::hub::{CreateSession, Hub};
 use crate::state::Workspace;
+use crate::util::Canonical;
 use axum::Json;
 use axum::extract::State;
 use axum::extract::ws::Message;
@@ -116,7 +117,7 @@ fn workspace_folder(hub: &Hub, folder: &str) -> Result<(PathBuf, Vec<Workspace>)
     let mut found = holding(&raw);
     let mut path = raw.clone();
     if found.is_empty()
-        && let Ok(canonical) = raw.canonicalize()
+        && let Ok(canonical) = raw.canonical()
     {
         found = holding(&canonical);
         path = canonical;
@@ -355,7 +356,7 @@ fn account_refusal(state_dir: &std::path::Path, account: &str) -> Option<String>
         return Some(e.to_string());
     }
     let same = |a: &std::path::Path, b: &std::path::Path| {
-        a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+        a == b || matches!((a.canonical(), b.canonical()), (Ok(x), Ok(y)) if x == y)
     };
     match crate::paths::default_state_dir() {
         Some(home) if same(state_dir, &home) => {}

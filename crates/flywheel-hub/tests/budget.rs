@@ -7,6 +7,8 @@
 //! One test, alone in its binary: it sets this process's environment
 //! (the hub's), which nothing else may read meanwhile.
 
+#![cfg(unix)]
+
 mod support;
 
 use flywheel_hub::budget::{BudgetConfig, FIFO_FILE, VARS};

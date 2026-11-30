@@ -10,6 +10,10 @@
 //! `fw hub <verb>` to [`cli::main`]; nothing below depends on this crate.
 //! Operator docs: `docs/hub.md` (front door) and `docs/hub/*.md`.
 
+// Windows: the live handoff (unix-only) is the only caller of the pause,
+// export, and adopt halves of several types.
+#![cfg_attr(not(unix), allow(dead_code))]
+
 pub mod account_cli;
 pub mod accounts;
 pub mod activity;
@@ -54,7 +58,9 @@ mod fleet_cli;
 pub mod flock;
 pub mod flywheel;
 pub mod fsbrowse;
+pub mod gate;
 pub mod git;
+#[cfg(unix)]
 pub mod handoff;
 pub mod holds;
 mod holds_cli;
@@ -108,12 +114,15 @@ pub mod state;
 pub mod status;
 pub mod sweep;
 mod sweep_cli;
+#[cfg(windows)]
+pub mod sys;
 mod tail_cli;
 pub mod telemetry;
 pub mod template_cli;
 pub mod tls;
 pub mod tls_cli;
 pub mod transcript;
+#[cfg(unix)]
 pub mod upgrade;
 pub mod usage;
 pub mod util;
@@ -122,6 +131,7 @@ pub mod vscode;
 pub mod vt;
 pub mod wait;
 /// Waking a thread blocked in `poll` (no timeout fallback).
+#[cfg(unix)]
 mod wake;
 pub mod watch;
 mod watch_cli;

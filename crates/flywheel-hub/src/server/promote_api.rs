@@ -26,6 +26,7 @@ use crate::fanout::{CreateFanout, Promotion};
 use crate::flywheel::FlywheelProvider;
 use crate::hub::HubError;
 use crate::state::StateError;
+use crate::util::Canonical;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -226,7 +227,7 @@ pub(super) struct TaskQuery {
 /// A workspace folder (canonical) that holds `folder`.
 fn workspace_folder(app: &AppState, folder: &std::path::Path) -> Result<PathBuf, HubError> {
     let canonical = folder
-        .canonicalize()
+        .canonical()
         .map_err(|e| invalid(format!("folder {}: {e}", folder.display())))?;
     if app
         .hub

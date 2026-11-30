@@ -9,6 +9,7 @@
 //! listing sessions never runs git.
 
 use crate::review::runner;
+use crate::util::Canonical;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -338,7 +339,7 @@ pub fn main_worktree(dir: &Path) -> Result<(PathBuf, bool), String> {
     .map_err(not_git)?;
     let mut lines = out.lines().map(|l| {
         let path = PathBuf::from(l.trim());
-        path.canonicalize().unwrap_or(path)
+        path.canonical().unwrap_or(path)
     });
     let (Some(git_dir), Some(common)) = (lines.next(), lines.next()) else {
         return Err(not_git("git named no git dir".into()));
@@ -364,7 +365,7 @@ pub fn main_worktree(dir: &Path) -> Result<(PathBuf, bool), String> {
         }
         let top = git(dir, &["rev-parse", "--show-toplevel"]).map_err(not_git)?;
         let top = PathBuf::from(top);
-        return Ok((top.canonicalize().unwrap_or(top), false));
+        return Ok((top.canonical().unwrap_or(top), false));
     }
     if common.file_name().is_some_and(|n| n == ".git") {
         let main = common
@@ -386,7 +387,7 @@ pub fn main_worktree(dir: &Path) -> Result<(PathBuf, bool), String> {
         ],
     ) {
         let worktree = common.join(worktree);
-        return Ok((worktree.canonicalize().unwrap_or(worktree), false));
+        return Ok((worktree.canonical().unwrap_or(worktree), false));
     }
     Err(format!(
         "cannot find the main checkout of {}: its git dir {} is kept apart from the checkout (--separate-git-dir), and git records no way back to it",
@@ -438,7 +439,7 @@ pub fn linked_worktree_main(dir: &Path) -> Option<PathBuf> {
     .ok()?;
     let mut lines = out.lines().map(|l| {
         let path = PathBuf::from(l.trim());
-        path.canonicalize().unwrap_or(path)
+        path.canonical().unwrap_or(path)
     });
     let (git_dir, common) = (lines.next()?, lines.next()?);
     if git_dir == common {
@@ -460,7 +461,7 @@ pub fn plan(
     let task = validate_task(task)?;
     let dir = worktrees_dir(repo)?;
     let path = dir.join(&task);
-    let repo_root = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let repo_root = repo.canonical().unwrap_or_else(|_| repo.to_path_buf());
     let (main_parent, main_name) = main_checkout(repo)?;
     let main_root = main_parent.join(&main_name);
     // By construction a sibling; checked anyway, since a worktree inside
@@ -566,10 +567,7 @@ pub fn create(repo: &Path, plan: &WorktreePlan) -> Result<WorktreeRef, String> {
         ],
     )
     .map_err(|e| format!("git worktree add failed: {e}"))?;
-    let path = plan
-        .path
-        .canonicalize()
-        .unwrap_or_else(|_| plan.path.clone());
+    let path = plan.path.canonical().unwrap_or_else(|_| plan.path.clone());
     Ok(WorktreeRef {
         repo: repo.to_path_buf(),
         path,
@@ -1042,7 +1040,7 @@ pub fn common_dir(dir: &Path) -> Result<PathBuf, String> {
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
     PathBuf::from(out.trim())
-        .canonicalize()
+        .canonical()
         .map_err(|e| format!("{}: {e}", out.trim()))
 }
 
@@ -1250,7 +1248,7 @@ pub fn linked_worktree_of(dir: &Path) -> Result<(PathBuf, String), String> {
         .map_err(|_| format!("{} is not in a git repo", dir.display()))?;
     let common = common_dir(dir)?;
     let git_dir = PathBuf::from(git_dir.trim())
-        .canonicalize()
+        .canonical()
         .map_err(|e| e.to_string())?;
     if git_dir == common {
         return Err(format!(
@@ -1259,9 +1257,7 @@ pub fn linked_worktree_of(dir: &Path) -> Result<(PathBuf, String), String> {
         ));
     }
     let top = git(dir, &["rev-parse", "--show-toplevel"])?;
-    if PathBuf::from(top.trim()).canonicalize().ok().as_deref()
-        != dir.canonicalize().ok().as_deref()
-    {
+    if PathBuf::from(top.trim()).canonical().ok().as_deref() != dir.canonical().ok().as_deref() {
         return Err(format!(
             "{} is inside a worktree, not its top",
             dir.display()
@@ -1368,7 +1364,7 @@ mod tests {
         std::fs::write(repo.join("README"), "hi\n").unwrap();
         run(&repo, &["add", "README"]);
         run(&repo, &["commit", "-q", "-m", "init"]);
-        repo.canonicalize().unwrap()
+        repo.canonical().unwrap()
     }
 
     #[test]
@@ -1410,7 +1406,7 @@ mod tests {
         std::fs::write(folder.join("README"), "hi\n").unwrap();
         run(&folder, &["add", "README"]);
         run(&folder, &["commit", "-q", "-m", "init"]);
-        let folder = folder.canonicalize().unwrap();
+        let folder = folder.canonical().unwrap();
         let sep = folder.parent().unwrap().to_path_buf();
         assert_eq!(worktrees_dir(&folder).unwrap(), sep.join("proj.worktrees"));
         let plan = plan(&folder, "t1", "", None).unwrap();
@@ -1441,7 +1437,7 @@ mod tests {
                 bare.to_str().unwrap(),
             ],
         );
-        let bare = bare.canonicalize().unwrap();
+        let bare = bare.canonical().unwrap();
         assert_eq!(main_worktree(&bare).unwrap(), (bare.clone(), true));
         assert_eq!(
             worktrees_dir(&bare).unwrap(),

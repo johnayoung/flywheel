@@ -7,6 +7,7 @@ use crate::changes::{BaseFrom, Change, ChangeView, MAX_CHANGES};
 use crate::close::CloseChoices;
 use crate::git::{self, WorktreeEntry, WorktreeRef};
 use crate::state::{SessionRecord, StateError, new_id};
+use crate::util::Canonical;
 use chrono::Utc;
 use std::path::{Path, PathBuf};
 
@@ -86,7 +87,7 @@ impl Hub {
             .iter()
             .filter(|w| caller.is_none_or(|c| c.workspace_id == w.id))
             .flat_map(|w| w.folders.iter().map(|f| f.path.clone()))
-            .filter_map(|p| p.canonicalize().ok())
+            .filter_map(|p| p.canonical().ok())
             .collect()
     }
 
@@ -110,10 +111,10 @@ impl Hub {
             _ => PathBuf::from(raw),
         };
         let path = given
-            .canonicalize()
+            .canonical()
             .map_err(|e| StateError::Invalid(format!("{}: {e}", given.display())))?;
         let (repo, branch) = git::linked_worktree_of(&path).map_err(StateError::Invalid)?;
-        let repo = repo.canonicalize().unwrap_or(repo);
+        let repo = repo.canonical().unwrap_or(repo);
         if !self.adoptable_repos(record.as_ref()).contains(&repo) {
             return Err(StateError::Invalid(format!(
                 "{} is a worktree of {}, which is not one of {} folders",
@@ -217,7 +218,7 @@ impl Hub {
         // A session working inside it takes it as its own worktree.
         if let Some(s) = &session
             && s.worktree.is_none()
-            && s.cwd.canonicalize().is_ok_and(|cwd| cwd.starts_with(&path))
+            && s.cwd.canonical().is_ok_and(|cwd| cwd.starts_with(&path))
         {
             let given = worktree.clone();
             self.store()
@@ -257,7 +258,7 @@ impl Hub {
             for entry in git::linked_worktrees(&repo).unwrap_or_default() {
                 let path = entry
                     .path
-                    .canonicalize()
+                    .canonical()
                     .unwrap_or_else(|_| entry.path.clone());
                 if !tracked.contains(&path)
                     && !found

@@ -1106,7 +1106,8 @@ where
     }
 }
 
-#[cfg(test)]
+// Unix-only: the tests drive scripts, modes, and signals.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use flywheel_core::events::{DomainEventKind, LifecycleInitialized};

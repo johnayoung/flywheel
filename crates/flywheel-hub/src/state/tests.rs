@@ -1,5 +1,6 @@
 use super::*;
 use crate::layout::Tab;
+use crate::util::Canonical;
 use std::collections::HashMap;
 use std::fs;
 
@@ -198,7 +199,7 @@ fn workspace_crud_round_trips_through_disk() {
     assert_eq!(ws.name, "proj");
     assert_eq!(
         paths(&ws),
-        vec![a.canonicalize().unwrap(), b.canonicalize().unwrap()]
+        vec![a.canonical().unwrap(), b.canonical().unwrap()]
     );
     let renamed = store
         .update_workspace(
@@ -313,8 +314,8 @@ fn running_sessions_block_workspace_delete_and_load_as_stopped() {
 #[test]
 fn repo_changes_may_not_strand_a_running_session() {
     let dir = tempfile::tempdir().unwrap();
-    let a = git_repo(dir.path(), "a").canonicalize().unwrap();
-    let b = git_repo(dir.path(), "b").canonicalize().unwrap();
+    let a = git_repo(dir.path(), "a").canonical().unwrap();
+    let b = git_repo(dir.path(), "b").canonical().unwrap();
     let mut store = HubStore::open(dir.path()).unwrap();
     let ws = store
         .create_workspace(input("w", vec![a.clone(), b.clone()]))
@@ -339,10 +340,10 @@ fn repo_changes_may_not_strand_a_running_session() {
 #[test]
 fn plain_directories_are_folders_flagged_not_git_and_rechecked_on_load() {
     let dir = tempfile::tempdir().unwrap();
-    let repo = git_repo(dir.path(), "repo").canonicalize().unwrap();
+    let repo = git_repo(dir.path(), "repo").canonical().unwrap();
     let plain = dir.path().join("notes");
     fs::create_dir(&plain).unwrap();
-    let plain = plain.canonicalize().unwrap();
+    let plain = plain.canonical().unwrap();
     let mut store = HubStore::open(dir.path()).unwrap();
     let ws = store
         .create_workspace(WorkspaceInput {
@@ -416,10 +417,10 @@ fn plain_directories_are_folders_flagged_not_git_and_rechecked_on_load() {
 #[test]
 fn a_folder_gone_from_disk_is_flagged_missing_and_may_stay_in_an_edit() {
     let dir = tempfile::tempdir().unwrap();
-    let a = git_repo(dir.path(), "a").canonicalize().unwrap();
+    let a = git_repo(dir.path(), "a").canonical().unwrap();
     let plain = dir.path().join("b");
     fs::create_dir(&plain).unwrap();
-    let b = plain.canonicalize().unwrap();
+    let b = plain.canonical().unwrap();
     let mut store = HubStore::open(dir.path()).unwrap();
     let ws = store
         .create_workspace(input("w", vec![a.clone(), b.clone()]))
@@ -449,7 +450,7 @@ fn a_folder_gone_from_disk_is_flagged_missing_and_may_stay_in_an_edit() {
 #[test]
 fn a_legacy_repos_state_file_loads_as_folders() {
     let dir = tempfile::tempdir().unwrap();
-    let repo = git_repo(dir.path(), "r").canonicalize().unwrap();
+    let repo = git_repo(dir.path(), "r").canonical().unwrap();
     let legacy = serde_json::json!({
         "version": 1,
         "workspaces": [{
@@ -476,8 +477,8 @@ fn a_legacy_repos_state_file_loads_as_folders() {
 #[test]
 fn import_creates_or_with_update_replaces_folders() {
     let dir = tempfile::tempdir().unwrap();
-    let a = git_repo(dir.path(), "a").canonicalize().unwrap();
-    let b = git_repo(dir.path(), "b").canonicalize().unwrap();
+    let a = git_repo(dir.path(), "a").canonical().unwrap();
+    let b = git_repo(dir.path(), "b").canonical().unwrap();
     let mut store = HubStore::open(dir.path()).unwrap();
     let (ws, created) = store
         .import_workspace("proj", vec![FolderSpec::Path(a.clone())], false)
@@ -848,15 +849,9 @@ fn validate_folder_explains_each_failure() {
     fs::write(&file, "").unwrap();
     let plain = dir.path().join("plain");
     fs::create_dir(&plain).unwrap();
-    assert_eq!(
-        validate_folder(&repo).unwrap(),
-        repo.canonicalize().unwrap()
-    );
+    assert_eq!(validate_folder(&repo).unwrap(), repo.canonical().unwrap());
     // Plain directories are folders too.
-    assert_eq!(
-        validate_folder(&plain).unwrap(),
-        plain.canonicalize().unwrap()
-    );
+    assert_eq!(validate_folder(&plain).unwrap(), plain.canonical().unwrap());
     assert!(!is_git_root(&plain));
     let message = |p: &Path| validate_folder(p).unwrap_err().to_string();
     assert!(message(Path::new("rel/x")).contains("must be absolute"));
@@ -967,7 +962,7 @@ fn layouts_persist_per_workspace_with_revisions() {
 #[test]
 fn board_tabs_an_older_hub_saved_are_dropped_on_load_and_refused_anew() {
     let dir = tempfile::tempdir().unwrap();
-    let repo = git_repo(dir.path(), "r").canonicalize().unwrap();
+    let repo = git_repo(dir.path(), "r").canonical().unwrap();
     let mut store = HubStore::open(dir.path()).unwrap();
     let ws = store
         .create_workspace(input("w", vec![repo.clone()]))
@@ -1021,7 +1016,7 @@ fn board_tabs_an_older_hub_saved_are_dropped_on_load_and_refused_anew() {
 #[test]
 fn version_1_files_migrate_and_stale_layout_entries_are_pruned_on_load() {
     let dir = tempfile::tempdir().unwrap();
-    let repo = git_repo(dir.path(), "r").canonicalize().unwrap();
+    let repo = git_repo(dir.path(), "r").canonical().unwrap();
     let path = dir.path().join(STATE_FILE);
     fs::write(
         &path,
@@ -1063,7 +1058,7 @@ fn a_version_4_file_with_promoted_fanouts_migrates_to_queues_losing_neither() {
     use crate::fanout::{Fanout, GraderSpec, Promotion, TaskOrigin};
     use crate::queue::{ItemState, QueueItem, When};
     let dir = tempfile::tempdir().unwrap();
-    let repo = git_repo(dir.path(), "r").canonicalize().unwrap();
+    let repo = git_repo(dir.path(), "r").canonical().unwrap();
     let mut store = HubStore::open(dir.path()).unwrap();
     let ws = store
         .create_workspace(input("w", vec![repo.clone()]))
@@ -1166,6 +1161,7 @@ fn a_version_4_file_with_promoted_fanouts_migrates_to_queues_losing_neither() {
     assert_eq!(queue.items[0].text, "then write the changelog");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_queue_edit_that_records_what_happened_survives_a_failed_save() {
     use crate::queue::{ItemState, QueueItem, When};

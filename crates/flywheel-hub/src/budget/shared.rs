@@ -13,6 +13,7 @@
 //! process uses ([`crate::sweep`]). A main checkout keeps its own
 //! `target/`.
 
+use crate::util::Canonical;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -26,7 +27,7 @@ pub const DIR: &str = "builds";
 pub fn for_cwd(state_dir: &Path, cwd: &Path) -> Option<PathBuf> {
     let answer = |args: &[&str]| -> Option<PathBuf> {
         match crate::git::git_answer(cwd, args) {
-            Ok((true, out)) => PathBuf::from(out.trim()).canonicalize().ok(),
+            Ok((true, out)) => PathBuf::from(out.trim()).canonical().ok(),
             _ => None,
         }
     };

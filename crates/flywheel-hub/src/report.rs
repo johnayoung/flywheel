@@ -1,6 +1,9 @@
 //! The status-report channel between agent sessions and the hub: a unix
 //! socket in the (0700) state dir, mode 0600, so it is reachable only by
 //! the hub's own user and never from the network, whatever `--bind` says.
+//! On Windows (no unix sockets in Rust's std) it is a loopback TCP port,
+//! written to `report.addr` in the state dir: local users can connect, so
+//! the per-spawn secret below is all that authorizes a report there.
 //!
 //! Agent sessions are not handed the hub's access token. Each spawn of an
 //! agent session gets its own random secret (in its environment, never on
@@ -14,17 +17,25 @@
 
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(windows)]
+use std::net::{TcpListener as Listener, TcpStream as Stream};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+#[cfg(unix)]
 use crate::wake::Waker;
 
 /// Socket file name inside the state dir.
+#[cfg(unix)]
 pub const SOCKET_FILE: &str = "report.sock";
+/// Windows: the file holding the loopback address reports go to.
+#[cfg(windows)]
+pub const SOCKET_FILE: &str = "report.addr";
 /// Environment of an agent session: the socket path and its secret
 /// (`FLYWHEEL_HUB_SESSION` names the session).
 pub const SOCKET_ENV: &str = "FLYWHEEL_HUB_REPORT_SOCKET";
@@ -39,6 +50,7 @@ pub const MAX_REPORT_BYTES: usize = 256 * 1024;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// Longest socket path used as is (`sun_path` holds 108 bytes on Linux,
 /// 104 on macOS, both including the NUL).
+#[cfg(unix)]
 const MAX_SOCKET_PATH: usize = 100;
 /// Per-connection read/write deadline on both ends.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -105,7 +117,7 @@ pub struct ReportServer {
     path: PathBuf,
     stopping: Arc<AtomicBool>,
     accept: Option<JoinHandle<()>>,
-    listener: Arc<UnixListener>,
+    listener: Arc<Listener>,
     control: Arc<Control>,
 }
 
@@ -124,6 +136,7 @@ struct Control {
     /// Wakes the accept loop out of `poll` on a stop, a pause or a
     /// resume (it waits for nothing else, so an idle hub costs no
     /// wakeups).
+    #[cfg(unix)]
     wake: Waker,
 }
 
@@ -154,20 +167,32 @@ impl ReportServer {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(io(e)),
         }
-        let listener = UnixListener::bind(&path).map_err(io)?;
-        {
+        #[cfg(unix)]
+        let listener = {
             use std::os::unix::fs::PermissionsExt;
+            let listener = Listener::bind(&path).map_err(io)?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(io)?;
-        }
+            listener
+        };
+        #[cfg(windows)]
+        let listener = {
+            let listener = Listener::bind(("127.0.0.1", 0)).map_err(io)?;
+            let addr = listener.local_addr().map_err(io)?;
+            let staged = path.with_extension("addr.tmp");
+            std::fs::write(&staged, addr.to_string()).map_err(io)?;
+            std::fs::rename(&staged, &path).map_err(io)?;
+            listener
+        };
         Self::serve(path, listener, handler, false, true)
     }
 
     /// Serve an already listening socket at `path` (one a live handoff
     /// passed over), paused or not; stopping it never removes the file
     /// until [`ReportServer::set_unlink`] says so.
+    #[cfg(unix)]
     pub(crate) fn adopt(
         path: PathBuf,
-        listener: UnixListener,
+        listener: Listener,
         handler: Arc<Handler>,
         paused: bool,
     ) -> Result<Self, ReportError> {
@@ -176,7 +201,7 @@ impl ReportServer {
 
     fn serve(
         path: PathBuf,
-        listener: UnixListener,
+        listener: Listener,
         handler: Arc<Handler>,
         paused: bool,
         unlink: bool,
@@ -191,6 +216,7 @@ impl ReportServer {
             in_flight: Mutex::new(0),
             idle: Condvar::new(),
             unlink: AtomicBool::new(unlink),
+            #[cfg(unix)]
             wake: Waker::new().map_err(io)?,
         });
         let stopping = Arc::new(AtomicBool::new(false));
@@ -215,6 +241,7 @@ impl ReportServer {
     }
 
     /// The listening socket's descriptor (valid while the server lives).
+    #[cfg(unix)]
     pub(crate) fn listener_fd(&self) -> std::os::fd::RawFd {
         use std::os::fd::AsRawFd;
         self.listener.as_raw_fd()
@@ -223,6 +250,7 @@ impl ReportServer {
     /// Stop accepting reports (connections wait in the backlog) and wait
     /// up to `timeout` for the ones being handled; returns whether they
     /// all finished. Undone by [`ReportServer::resume`].
+    #[cfg(unix)]
     pub(crate) fn pause(&self, timeout: Duration) -> bool {
         *self
             .control
@@ -243,6 +271,7 @@ impl ReportServer {
         *in_flight == 0
     }
 
+    #[cfg(unix)]
     pub(crate) fn resume(&self) {
         *self
             .control
@@ -266,7 +295,14 @@ impl ReportServer {
         if self.stopping.swap(true, Ordering::SeqCst) {
             return;
         }
+        #[cfg(unix)]
         self.control.wake.signal();
+        // Windows: the accept loop blocks in `accept`; one connection
+        // wakes it to see the flag.
+        #[cfg(windows)]
+        if let Ok(addr) = self.listener.local_addr() {
+            let _ = Stream::connect_timeout(&addr, IO_TIMEOUT);
+        }
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
         }
@@ -286,12 +322,20 @@ impl Drop for ReportServer {
 /// `<state_dir>/report.sock`, or -- when that path is too long for a unix
 /// socket -- `<tmp>/flywheel-hub-<uid>/<digest of state_dir>.sock`, in a
 /// directory this user owns and nobody else can enter (created 0700).
+#[cfg(unix)]
 pub fn socket_path(state_dir: &Path) -> std::io::Result<PathBuf> {
     private_socket_path(state_dir, SOCKET_FILE, "")
 }
 
+/// Windows: the state dir's [`SOCKET_FILE`], which holds the address.
+#[cfg(windows)]
+pub fn socket_path(state_dir: &Path) -> std::io::Result<PathBuf> {
+    Ok(state_dir.join(SOCKET_FILE))
+}
+
 /// [`socket_path`] for another of the state dir's sockets: `file` in it,
 /// or `<digest><suffix>.sock` in the private temp dir.
+#[cfg(unix)]
 pub(crate) fn private_socket_path(
     state_dir: &Path,
     file: &str,
@@ -329,6 +373,7 @@ pub(crate) fn private_socket_path(
 
 /// Create `dir` (0700) or check that the existing one is a real directory
 /// owned by `uid` that no one else can use.
+#[cfg(unix)]
 fn private_socket_dir(dir: &Path, uid: u32) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
@@ -353,7 +398,8 @@ fn private_socket_dir(dir: &Path, uid: u32) -> std::io::Result<()> {
 /// signalled (false, the signal consumed: re-check stop and pause).
 /// Without a listener (paused: connections wait in the backlog), only
 /// `wake` ends the wait.
-fn wait_ready(listener: Option<&UnixListener>, wake: &Waker) -> bool {
+#[cfg(unix)]
+fn wait_ready(listener: Option<&Listener>, wake: &Waker) -> bool {
     use std::os::fd::AsRawFd;
     let mut fds = [
         libc::pollfd {
@@ -382,8 +428,9 @@ fn wait_ready(listener: Option<&UnixListener>, wake: &Waker) -> bool {
     fds[1].revents & libc::POLLIN != 0
 }
 
+#[cfg(unix)]
 fn accept_loop(
-    listener: &UnixListener,
+    listener: &Listener,
     handler: Arc<Handler>,
     stopping: &AtomicBool,
     control: &Arc<Control>,
@@ -418,21 +465,52 @@ fn accept_loop(
             .lock()
             .unwrap_or_else(PoisonError::into_inner) += 1;
         drop(paused);
-        // Accepted sockets must block (the listener's mode is not inherited
-        // on every platform, but be explicit).
-        let _ = stream.set_nonblocking(false);
-        let handler = Arc::clone(&handler);
-        let finished = Arc::clone(control);
-        let spawned = std::thread::Builder::new()
-            .name("hub-report-conn".into())
-            .spawn(move || {
-                serve_connection(stream, &*handler);
-                finished.finish();
-            });
-        if spawned.is_err() {
-            // Out of threads: the report is lost, the hub carries on.
-            control.finish();
+        handle(stream, &handler, control);
+    }
+}
+
+/// Windows: block in `accept` (nothing pauses the server there: a live
+/// handoff is unix-only); [`ReportServer::stop`] connects once to wake it.
+#[cfg(windows)]
+fn accept_loop(
+    listener: &Listener,
+    handler: Arc<Handler>,
+    stopping: &AtomicBool,
+    control: &Arc<Control>,
+) {
+    while !stopping.load(Ordering::SeqCst) {
+        let accepted = listener.accept();
+        if stopping.load(Ordering::SeqCst) {
+            return;
         }
+        let Ok((stream, _)) = accepted else {
+            std::thread::sleep(ACCEPT_BACKOFF);
+            continue;
+        };
+        *control
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) += 1;
+        handle(stream, &handler, control);
+    }
+}
+
+/// Serve one accepted (and counted) connection on its own thread.
+fn handle(stream: Stream, handler: &Arc<Handler>, control: &Arc<Control>) {
+    // Accepted sockets must block (the listener's mode is not inherited
+    // on every platform, but be explicit).
+    let _ = stream.set_nonblocking(false);
+    let handler = Arc::clone(handler);
+    let finished = Arc::clone(control);
+    let spawned = std::thread::Builder::new()
+        .name("hub-report-conn".into())
+        .spawn(move || {
+            serve_connection(stream, &*handler);
+            finished.finish();
+        });
+    if spawned.is_err() {
+        // Out of threads: the report is lost, the hub carries on.
+        control.finish();
     }
 }
 
@@ -449,7 +527,7 @@ impl Control {
     }
 }
 
-fn serve_connection(stream: UnixStream, handler: &Handler) {
+fn serve_connection(stream: Stream, handler: &Handler) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let reply = match read_line(&stream) {
@@ -479,7 +557,7 @@ fn serve_connection(stream: UnixStream, handler: &Handler) {
 }
 
 /// One newline-terminated line of at most [`MAX_REPORT_BYTES`].
-fn read_line(stream: &UnixStream) -> Result<Vec<u8>, String> {
+fn read_line(stream: &Stream) -> Result<Vec<u8>, String> {
     let mut reader = BufReader::new(stream.take(MAX_REPORT_BYTES as u64 + 1));
     let mut line = Vec::new();
     reader
@@ -503,7 +581,17 @@ pub fn send(socket: &Path, report: &Report) -> Result<Option<String>, ReportErro
         path: socket.to_path_buf(),
         source,
     };
-    let mut stream = UnixStream::connect(socket).map_err(io)?;
+    #[cfg(unix)]
+    let mut stream = Stream::connect(socket).map_err(io)?;
+    #[cfg(windows)]
+    let mut stream = {
+        let addr: std::net::SocketAddr = std::fs::read_to_string(socket)
+            .map_err(io)?
+            .trim()
+            .parse()
+            .map_err(|e| io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+        Stream::connect_timeout(&addr, IO_TIMEOUT).map_err(io)?
+    };
     stream.set_read_timeout(Some(IO_TIMEOUT)).map_err(io)?;
     stream.set_write_timeout(Some(IO_TIMEOUT)).map_err(io)?;
     let mut line = serde_json::to_vec(report).map_err(|e| ReportError::BadReply(e.to_string()))?;
@@ -561,7 +649,17 @@ fn truncate_strings(value: &mut serde_json::Value, limit: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::Mutex;
+
+    /// A raw connection to the server whose [`ReportServer::path`] is `path`.
+    fn connect_raw(path: &Path) -> Stream {
+        #[cfg(unix)]
+        return Stream::connect(path).unwrap();
+        #[cfg(windows)]
+        return Stream::connect(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+    }
 
     fn report(event: &str) -> Report {
         Report {
@@ -590,12 +688,15 @@ mod tests {
             }),
         )
         .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(server.path())
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(server.path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         send(server.path(), &report("Stop")).unwrap();
         assert_eq!(seen.lock().unwrap().as_slice(), &[report("Stop")]);
@@ -605,12 +706,12 @@ mod tests {
         }
 
         // Garbage and oversized lines get an error reply, not a hang.
-        let mut raw = UnixStream::connect(server.path()).unwrap();
+        let mut raw = connect_raw(server.path());
         raw.write_all(b"not json\n").unwrap();
         let mut answer = String::new();
         BufReader::new(&raw).read_line(&mut answer).unwrap();
         assert!(answer.contains("malformed report"), "{answer}");
-        let mut raw = UnixStream::connect(server.path()).unwrap();
+        let mut raw = connect_raw(server.path());
         let _ = raw.write_all(&vec![b'x'; MAX_REPORT_BYTES + 10]);
         let mut answer = String::new();
         BufReader::new(&raw).read_line(&mut answer).unwrap();
@@ -622,6 +723,7 @@ mod tests {
         assert!(send(&path, &report("Stop")).is_err());
     }
 
+    #[cfg(unix)]
     /// The accept loop blocks with no timeout: a pause, a resume and a
     /// stop each wake it. A report sent while paused waits in the backlog
     /// and is handled once resumed.
@@ -658,6 +760,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn long_state_dirs_get_a_short_private_socket() {
         let dir = tempfile::tempdir().unwrap();
@@ -687,6 +790,7 @@ mod tests {
     /// Set in the child process of `accept_errors_back_off_not_spin`.
     const EMFILE_CHILD: &str = "FLYWHEEL_HUB_TEST_EMFILE_CHILD";
 
+    #[cfg(unix)]
     fn cpu_time() -> Duration {
         // SAFETY: a zeroed rusage is a valid out-parameter.
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -698,6 +802,7 @@ mod tests {
         tv(usage.ru_utime) + tv(usage.ru_stime)
     }
 
+    #[cfg(unix)]
     /// With every file descriptor in use, a pending report cannot be
     /// accepted: the accept loop must wait, not spin, and serve it once a
     /// descriptor frees up. Runs in its own process (it lowers the fd
@@ -723,6 +828,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     #[ignore = "run by accept_errors_back_off_not_spin in a child process"]
     fn emfile_child() {
@@ -808,6 +914,7 @@ mod tests {
         assert!(served.load(Ordering::SeqCst));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_stale_socket_is_replaced() {
         let dir = tempfile::tempdir().unwrap();

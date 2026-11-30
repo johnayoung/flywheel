@@ -737,15 +737,15 @@ pub async fn serve(
     options: ServerOptions,
     shutdown_signal: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let listener = crate::handoff::GatedListener::new(listener, crate::handoff::Gate::new());
+    let listener = crate::gate::GatedListener::new(listener, crate::gate::Gate::new());
     serve_gated(listener, hub, options, shutdown_signal).await
 }
 
-/// [`serve`] behind a live-handoff [`crate::handoff::Gate`]: while a
+/// [`serve`] behind a live-handoff [`crate::gate::Gate`]: while a
 /// handoff has the hub frozen, connections wait in the backlog and
 /// requests get 503; a shutdown signal waits for a handoff under way.
 pub async fn serve_gated(
-    listener: crate::handoff::GatedListener,
+    listener: crate::gate::GatedListener,
     hub: Arc<Hub>,
     options: ServerOptions,
     shutdown_signal: impl Future<Output = ()> + Send + 'static,
@@ -759,8 +759,9 @@ pub async fn serve_gated(
         .map(|t| tls_listen::TlsAccept::new(t.acceptor(), t.ca_epoch()));
     let app = router(Arc::clone(&hub), options, rx).layer(middleware::from_fn_with_state(
         gate.clone(),
-        crate::handoff::gate_requests,
+        crate::gate::gate_requests,
     ));
+    #[cfg(unix)]
     listen::raise_fd_limit();
     let shutdown_signal = async move {
         shutdown_signal.await;
@@ -1151,7 +1152,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         // The hub's own accept loop (its hyper settings decide the close).
-        let listener = crate::handoff::GatedListener::new(listener, crate::handoff::Gate::new());
+        let listener = crate::gate::GatedListener::new(listener, crate::gate::Gate::new());
         let (closing, _) = watch::channel(false);
         tokio::spawn(listen::run(
             listener,
@@ -1218,7 +1219,7 @@ mod tests {
 
     #[test]
     fn the_public_body_deadline_is_inside_the_settle_waits() {
-        assert!(BodyBound::PUBLIC.timeout < crate::handoff::FREEZE_TIMEOUT);
+        assert!(BodyBound::PUBLIC.timeout < crate::gate::FREEZE_TIMEOUT);
         assert!(BodyBound::PUBLIC.timeout < listen::CLOSE_GRACE);
     }
 
@@ -1239,7 +1240,7 @@ mod tests {
         let app = router(Arc::clone(&hub), ServerOptions::default(), rx);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let listener = crate::handoff::GatedListener::new(listener, crate::handoff::Gate::new());
+        let listener = crate::gate::GatedListener::new(listener, crate::gate::Gate::new());
         let cap = 4;
         tokio::spawn(listen::run(
             listener,

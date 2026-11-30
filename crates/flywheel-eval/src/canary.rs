@@ -187,7 +187,8 @@ pub fn check(
     Ok(())
 }
 
-#[cfg(test)]
+// Unix-only: the tests drive scripts, modes, and signals.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

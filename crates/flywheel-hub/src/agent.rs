@@ -473,7 +473,7 @@ pub fn claude_user_settings(config_dir: Option<&Path>, cwd: &Path) -> ClaudeUser
 /// `.../versions/<version>`, an npm install's script sits beside the
 /// `@anthropic-ai/claude-code` package.json. `None` for anything else.
 pub fn installed_claude_version(program: &Path) -> Option<(u32, u32, u32)> {
-    let real = std::fs::canonicalize(program).ok()?;
+    let real = crate::util::canonical(program).ok()?;
     if real.parent().and_then(Path::file_name) == Some(OsStr::new("versions")) {
         return parse_claude_version(real.file_name()?.to_str()?);
     }
@@ -985,6 +985,7 @@ pub fn is_conversation_id(id: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn script(dir: &Path, name: &str, mode: u32) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
@@ -993,6 +994,7 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolves_bare_names_on_path_in_order_and_skips_non_executables() {
         let dir = tempfile::tempdir().unwrap();
@@ -1016,6 +1018,7 @@ mod tests {
         assert_eq!(resolve_program("", Some(&path)), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn paths_with_a_slash_are_used_as_is() {
         let dir = tempfile::tempdir().unwrap();

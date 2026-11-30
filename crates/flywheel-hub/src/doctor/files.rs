@@ -5,6 +5,7 @@ use crate::util::shell_path;
 use std::path::Path;
 
 /// The state dir and its secrets: owned by this user, private.
+#[cfg(unix)]
 pub fn state_dir_checks(dir: &Path) -> Vec<Check> {
     use std::os::unix::fs::MetadataExt;
     let id = "state dir";
@@ -157,8 +158,62 @@ pub fn state_dir_checks(dir: &Path) -> Vec<Check> {
     checks
 }
 
+/// Windows: the state dir exists and is writable. There are no mode bits
+/// to check: under the user profile its ACL admits this user (and
+/// administrators) only.
+#[cfg(windows)]
+pub fn state_dir_checks(dir: &Path) -> Vec<Check> {
+    let id = "state dir";
+    match std::fs::metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![Check::new(
+            id,
+            Level::Info,
+            format!(
+                "{} does not exist yet (the first serve creates it)",
+                dir.display()
+            ),
+        )],
+        Err(e) => vec![
+            Check::new(id, Level::Fail, format!("{}: {e}", dir.display()))
+                .fix("fix its permissions, or pass another --state-dir"),
+        ],
+        Ok(meta) if !meta.is_dir() => vec![
+            Check::new(
+                id,
+                Level::Fail,
+                format!("{} is not a directory", dir.display()),
+            )
+            .fix("move it away, or pass another --state-dir"),
+        ],
+        Ok(_) => match tempfile_in(dir) {
+            Ok(()) => vec![Check::new(
+                id,
+                Level::Ok,
+                format!("{} (writable)", dir.display()),
+            )],
+            Err(e) => vec![
+                Check::new(
+                    id,
+                    Level::Fail,
+                    format!("{} is not writable: {e}", dir.display()),
+                )
+                .fix("fix its permissions, or pass another --state-dir"),
+            ],
+        },
+    }
+}
+
+/// Create and remove a scratch file in `dir`.
+#[cfg(windows)]
+fn tempfile_in(dir: &Path) -> std::io::Result<()> {
+    let path = dir.join(format!(".doctor-{}", std::process::id()));
+    std::fs::write(&path, b"")?;
+    std::fs::remove_file(&path)
+}
+
 /// State files holding credentials or their digests: never readable by
 /// other users.
+#[cfg(unix)]
 const SECRET_FILES: &[&str] = &[
     crate::auth::TOKEN_FILE,
     crate::auth::LOGINS_FILE,
@@ -169,16 +224,19 @@ const SECRET_FILES: &[&str] = &[
 ];
 
 /// State directories whose files are private: (directory, what a file is).
+#[cfg(unix)]
 const PRIVATE_DIRS: &[(&str, &str)] = &[
     (crate::record::RECORDINGS_DIR, "recording file"),
     (crate::plugins::LOG_DIR, "plugin log"),
 ];
 
+#[cfg(unix)]
 fn unsafe_getuid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
     unsafe { libc::getuid() }
 }
 
+#[cfg(unix)]
 fn writable(dir: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {

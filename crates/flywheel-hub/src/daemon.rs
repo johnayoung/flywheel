@@ -220,6 +220,12 @@ pub fn process_alive(pid: u32) -> bool {
     !is_zombie(pid)
 }
 
+/// Whether `pid` names a running process (see the unix variant).
+#[cfg(windows)]
+pub fn process_alive(pid: u32) -> bool {
+    crate::sys::process_alive(pid)
+}
+
 /// Whether `/proc/<pid>/stat` says the process is a zombie (`Z`) or dead
 /// (`X`). Unreadable (gone meanwhile, or `/proc` hidden): not known to be
 /// one, so `kill(pid, 0)`'s answer stands.
@@ -320,7 +326,8 @@ pub fn follow(path: &Path, offset: u64, out: &mut dyn Write) -> std::io::Result<
                     // path names by now (a rotation may land in between).
                     let meta = file.metadata()?;
                     file.seek(SeekFrom::Start(start.min(meta.len())))?;
-                    current = Some((file, Some(crate::util::file_identity(&meta))));
+                    let identity = crate::util::open_identity(&file)?;
+                    current = Some((file, Some(identity)));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
@@ -530,6 +537,7 @@ mod tests {
         assert!(unit.contains("KillMode=mixed\n") && unit.contains("WantedBy=default.target"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn systemd_user_dir_prefers_absolute_xdg_config_home() {
         assert_eq!(

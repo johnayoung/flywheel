@@ -9,6 +9,7 @@
 //! not the hub's when the hub is remote), so the hub lists its own.
 
 use crate::state::{expand_home, is_git_root};
+use crate::util::Canonical;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -109,7 +110,7 @@ pub fn resolve_dir(raw: &str, home: Option<&Path>) -> Result<PathBuf, BrowseErro
         )));
     }
     let shown = path.display().to_string();
-    let canonical = path.canonicalize().map_err(|e| io_error(&shown, &e))?;
+    let canonical = path.canonical().map_err(|e| io_error(&shown, &e))?;
     if !canonical.is_dir() {
         return Err(BrowseError::Invalid(format!("{shown} is not a directory")));
     }
@@ -261,7 +262,7 @@ pub fn discover_repos(roots: &[(PathBuf, usize)], bounds: ScanBounds) -> Scan {
     let mut queue: VecDeque<(PathBuf, usize, usize)> = VecDeque::new();
     for (root, depth) in roots {
         // A root may be a symlink (`~/code` -> another disk): resolved once.
-        let Ok(root) = root.canonicalize() else {
+        let Ok(root) = root.canonical() else {
             continue;
         };
         if !root.is_dir() || scan.roots.contains(&root) {
@@ -483,10 +484,10 @@ mod tests {
         fs::write(root.join("file.txt"), "x").unwrap();
         let listing = list_dirs(root.to_str().unwrap(), None, None, MAX_ENTRIES).unwrap();
         assert_eq!(names(&listing), ["Alpha", "beta", "gamma", ".hidden"]);
-        assert_eq!(listing.path, root.canonicalize().unwrap());
+        assert_eq!(listing.path, root.canonical().unwrap());
         assert_eq!(
             listing.parent,
-            root.canonicalize().unwrap().parent().map(Path::to_path_buf)
+            root.canonical().unwrap().parent().map(Path::to_path_buf)
         );
         assert!(!listing.truncated);
         let flags: Vec<(bool, bool)> = listing.entries.iter().map(|e| (e.git, e.hidden)).collect();
@@ -519,11 +520,12 @@ mod tests {
         assert!(capped.truncated);
     }
 
+    #[cfg(unix)]
     #[test]
     fn tilde_and_blank_resolve_to_home() {
         let dir = tempfile::tempdir().unwrap();
         mkdirs(dir.path(), &["code/app"]);
-        let home = dir.path().canonicalize().unwrap();
+        let home = dir.path().canonical().unwrap();
         let listing = list_dirs("~/code", None, Some(&home), 10).unwrap();
         assert_eq!(listing.path, home.join("code"));
         assert_eq!(names(&listing), ["app"]);
@@ -600,10 +602,11 @@ mod tests {
         out
     }
 
+    #[cfg(unix)]
     #[test]
     fn discovery_finds_repos_within_depth_and_skips_noise() {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().canonicalize().unwrap();
+        let home = dir.path().canonical().unwrap();
         mkdirs(
             &home,
             &[
@@ -648,7 +651,7 @@ mod tests {
     fn discovery_never_follows_symlinks_so_loops_end() {
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().canonicalize().unwrap();
+        let home = dir.path().canonical().unwrap();
         mkdirs(&home, &["code/a/.git", "code/loop"]);
         symlink(home.join("code"), home.join("code/loop/back")).unwrap();
         symlink(home.join("code/a"), home.join("code/alias")).unwrap();
@@ -659,7 +662,7 @@ mod tests {
     #[test]
     fn discovery_stops_at_its_bounds() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().canonical().unwrap();
         for i in 0..20 {
             fs::create_dir_all(root.join(format!("r{i:02}/.git"))).unwrap();
         }
@@ -685,10 +688,11 @@ mod tests {
         assert!(discover_repos(&[(root, 2)], no_time).truncated);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_cache_reuses_a_fresh_scan_per_home() {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().canonicalize().unwrap();
+        let home = dir.path().canonical().unwrap();
         mkdirs(&home, &["code/one/.git"]);
         let cache = RepoScanCache::default();
         let first = cache.get(&home, ScanBounds::DEFAULT);
@@ -697,17 +701,14 @@ mod tests {
         let again = cache.get(&home, ScanBounds::DEFAULT);
         assert!(Arc::ptr_eq(&first, &again));
         let elsewhere = tempfile::tempdir().unwrap();
-        let other = cache.get(
-            &elsewhere.path().canonicalize().unwrap(),
-            ScanBounds::DEFAULT,
-        );
+        let other = cache.get(&elsewhere.path().canonical().unwrap(), ScanBounds::DEFAULT);
         assert!(other.repos.is_empty());
     }
 
     #[test]
     fn suggestions_rank_used_folders_then_fresh_repos_worktrees_last() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().canonical().unwrap();
         mkdirs(
             &root,
             &[

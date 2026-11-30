@@ -30,8 +30,10 @@ use flywheel_core::store::{
     DegradedSpaceRecord, JsonObject, StoreError, TelemetryRecord, TelemetrySink,
 };
 use serde_json::Value;
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fmt;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -93,6 +95,7 @@ impl Default for DiskThreshold {
 /// no inode total (`f_files == 0`) yields [`UNLIMITED_INODES`], disabling the
 /// inode dimension rather than tripping it. An unstattable path is an
 /// `Err`; callers that must fail open catch it.
+#[cfg(unix)]
 pub fn probe_path(path: &Path) -> std::io::Result<SpaceProbe> {
     let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
         std::io::Error::new(
@@ -124,9 +127,20 @@ pub fn probe_path(path: &Path) -> std::io::Result<SpaceProbe> {
     })
 }
 
+/// Windows: no `statvfs`; an `Unsupported` error, which callers that must
+/// fail open already treat as "unknown, proceed".
+#[cfg(not(unix))]
+pub fn probe_path(path: &Path) -> std::io::Result<SpaceProbe> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("free-space probe of {} is unix-only", path.display()),
+    ))
+}
+
 /// A `statvfs` field as `u64`. The field types vary by libc target
 /// (`u64`, `u32`, or a signed word), so the widening goes through `TryFrom`
 /// and a negative or oversized value reads as zero free capacity.
+#[cfg(unix)]
 fn widen<T: TryInto<u64>>(value: T) -> u64 {
     value.try_into().unwrap_or(0)
 }

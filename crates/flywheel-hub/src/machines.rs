@@ -181,6 +181,13 @@ pub fn display_fingerprint(hex: &str) -> String {
 }
 
 /// This machine's host name (`whoami`, a default peer name).
+#[cfg(windows)]
+pub fn host_name() -> String {
+    crate::sys::hostname().unwrap_or_default()
+}
+
+/// This machine's host name (`whoami`, a default peer name).
+#[cfg(unix)]
 pub fn host_name() -> String {
     let mut name = [0u8; 256];
     // SAFETY: writes at most `name.len()` bytes into an owned buffer.

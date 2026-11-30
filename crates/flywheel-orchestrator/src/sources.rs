@@ -928,6 +928,7 @@ mod tests {
         assert_eq!(ids(&items), ["keep"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn walk_classifies_symlinks_by_their_target_like_path_is_file() {
         use std::os::unix::fs::symlink;

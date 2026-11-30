@@ -109,7 +109,7 @@ mod pool {
         assert_eq!(pool.free().unwrap(), 5, "reading takes nothing");
         let flags = format!(
             "-j6 --jobserver-auth=fifo:{}",
-            std::fs::canonicalize(dir.path().join(FIFO_FILE))
+            crate::util::canonical(dir.path().join(FIFO_FILE))
                 .unwrap()
                 .display()
         );

@@ -78,6 +78,19 @@ crossterm = "0.28"
 chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
 iana-time-zone = "0.1"
 
+# The native Windows hub: process liveness and tree kill, free disk space,
+# the host name, console echo, and a socket peek (what `libc` covers on unix).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Networking_WinSock",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 tempfile.workspace = true
 # Decodes the rendered terminal QR code back to its text in tests.

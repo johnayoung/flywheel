@@ -22,6 +22,7 @@ use crate::state::{
     validate_name,
 };
 use crate::telemetry::ItemStatus;
+use crate::util::Canonical;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -430,12 +431,10 @@ impl Hub {
         if workspace.has_folder(folder) {
             return None;
         }
-        let path = folder.canonicalize().ok()?;
+        let path = folder.canonical().ok()?;
         let in_workspace = |w: &WorktreeRef| {
             workspace.has_folder(&w.repo)
-                || w.repo
-                    .canonicalize()
-                    .is_ok_and(|r| workspace.has_folder(&r))
+                || w.repo.canonical().is_ok_and(|r| workspace.has_folder(&r))
         };
         let store = self.store();
         let adopted = store

@@ -487,6 +487,7 @@ mod tests {
         assert_eq!(strip_jsonc("/*a\nb*/x").lines().count(), 2);
     }
 
+    #[cfg(unix)]
     #[test]
     fn folders_resolve_relative_to_the_file_with_labels_and_home() {
         let text = r#"{
@@ -524,6 +525,7 @@ mod tests {
         assert!(parsed.skipped.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn unusable_entries_are_reported_as_skipped() {
         let text = r#"{"folders": [
@@ -557,6 +559,7 @@ mod tests {
         assert_eq!(reasons[4].1, "empty path");
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_files_that_are_not_workspaces() {
         let file = Path::new("/w/x.code-workspace");
@@ -620,6 +623,7 @@ mod tests {
         assert!(result.unwrap_err().contains("is not a file"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn discovery_honours_depth_and_skips_hidden_and_build_trees() {
         let dir = tempfile::tempdir().unwrap();

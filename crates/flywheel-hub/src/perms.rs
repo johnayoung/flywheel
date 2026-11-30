@@ -38,6 +38,7 @@ mod tests;
 pub use hub_side::{AllowBody, Where};
 
 use crate::agent::SessionKind;
+use crate::util::Canonical;
 use rule::{Anchors, Rule, Target};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -125,7 +126,7 @@ pub struct Folder {
 impl Folder {
     pub fn resolve(dir: &Path) -> Result<Self, String> {
         let dir = dir
-            .canonicalize()
+            .canonical()
             .map_err(|e| format!("{}: {e}", dir.display()))?;
         if !dir.is_dir() {
             return Err(format!("{} is not a directory", dir.display()));
@@ -142,7 +143,7 @@ impl Folder {
         .filter(|o| o.success())
         .map(|o| PathBuf::from(o.stdout_text().trim()))
         .filter(|p| p.is_absolute())
-        .map(|p| p.canonicalize().unwrap_or(p));
+        .map(|p| p.canonical().unwrap_or(p));
         let main = top
             .as_ref()
             .and_then(|_| crate::git::main_worktree(&dir).ok())

@@ -348,6 +348,7 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(unix)]
     #[test]
     fn output_is_capped_and_the_rest_drained() {
         // 1 MiB written, 1000 bytes kept; the writer never blocks.
@@ -363,6 +364,7 @@ mod tests {
         assert_eq!(out.stderr.trim(), "done");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_deadline_kills_the_whole_group() {
         let started = Instant::now();
@@ -373,6 +375,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
+    #[cfg(unix)]
     #[test]
     fn stdin_is_given_and_there_is_no_terminal() {
         let out = sh(

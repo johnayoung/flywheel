@@ -59,6 +59,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 /// Handing the hub's live state to another hub process (a live handoff).
+#[cfg(unix)]
 #[path = "handoff/hub_side.rs"]
 pub(crate) mod handoff;
 

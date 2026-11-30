@@ -5,6 +5,7 @@
 //! terminal, where they need `--yes`).
 
 use crate::endpoint::{Endpoint, EndpointArgs};
+use crate::util::Canonical;
 use crate::util::{approved, fail, list, print_json, str_field};
 use serde_json::{Value, json};
 use std::io::Write;
@@ -127,7 +128,7 @@ fn folder_for(raw: &str, endpoint: &EndpointArgs) -> String {
             .unwrap_or_else(|_| path.to_path_buf())
     };
     absolute
-        .canonicalize()
+        .canonical()
         .unwrap_or(absolute)
         .to_string_lossy()
         .into_owned()

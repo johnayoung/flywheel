@@ -11,7 +11,7 @@
 
 use std::fs::File;
 use std::io::Write as _;
-use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -48,10 +48,7 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        // SAFETY: flock on a descriptor this value owns.
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = self.file.unlock();
     }
 }
 
@@ -103,13 +100,13 @@ pub fn wait_for(
     let deadline = Instant::now() + wait;
     let mut told = false;
     loop {
-        // SAFETY: flock on a descriptor the caller owns.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(());
-        }
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::EWOULDBLOCK) {
-            return Err(format!("flock {}: {e}", path.display()));
+        // std's lock is `flock(2)` on Unix, `LockFileEx` on Windows.
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("lock {}: {e}", path.display()));
+            }
         }
         if Instant::now() >= deadline {
             return Err(format!(
@@ -200,7 +197,9 @@ pub fn held_by_ancestor(path: &Path) -> Option<u32> {
     })
 }
 
-/// Whether `a` and `b` are one file (device and inode).
+/// Whether `a` and `b` are one file (device and inode; elsewhere, one
+/// canonical path).
+#[cfg(unix)]
 fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::metadata(a), std::fs::metadata(b)) {
         (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
@@ -208,7 +207,23 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+#[cfg(not(unix))]
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (crate::util::canonical(a), crate::util::canonical(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The pids `/proc/locks` lists as holding a `flock` on `path` (Linux;
+/// none elsewhere).
+#[cfg(not(unix))]
+pub fn lock_pids(_path: &Path) -> Vec<u32> {
+    Vec::new()
+}
+
 /// The pids `/proc/locks` lists as holding a `flock` on `path` (Linux).
+#[cfg(unix)]
 pub fn lock_pids(path: &Path) -> Vec<u32> {
     let Ok(meta) = std::fs::metadata(path) else {
         return Vec::new();
@@ -227,6 +242,7 @@ pub fn lock_pids(path: &Path) -> Vec<u32> {
 /// The holders in `/proc/locks` text `table` of a `flock` on the file
 /// `want` (`MAJOR:MINOR:INODE`, as the table writes it); waiters (`->`)
 /// are not holders.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn locks_on(table: &str, want: &str) -> Vec<u32> {
     table
         .lines()

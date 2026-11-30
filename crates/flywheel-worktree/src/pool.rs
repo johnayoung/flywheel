@@ -1214,7 +1214,8 @@ pub fn run_pool(
     pool.run_supervised()
 }
 
-#[cfg(test)]
+// Unix-only: the tests drive scripts, modes, and signals.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;

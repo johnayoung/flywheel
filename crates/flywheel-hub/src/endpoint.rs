@@ -621,16 +621,13 @@ pub fn client_id(prefix: &str) -> String {
 /// browser keeps one): a turn seen in one `fw hub attach` stays seen in
 /// the next.
 pub fn stable_client_id(prefix: &str) -> String {
-    let mut name = [0u8; 256];
-    // SAFETY: writes at most `name.len()` bytes into an owned buffer.
-    let host = if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } == 0 {
-        let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
-        String::from_utf8_lossy(&name[..end]).into_owned()
-    } else {
-        String::new()
-    };
+    let host = crate::machines::host_name();
     // SAFETY: getuid cannot fail.
+    #[cfg(unix)]
     let uid = unsafe { libc::getuid() };
+    // Windows: the account name stands in for the uid.
+    #[cfg(windows)]
+    let uid = sanitize_id(&std::env::var("USERNAME").unwrap_or_default());
     let host: String = sanitize_id(&host).chars().take(40).collect();
     format!("{prefix}-{uid}-{host}").chars().take(64).collect()
 }

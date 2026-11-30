@@ -20,7 +20,7 @@
 //! `config show` is the one place to look.
 
 use crate::agent::{AgentLaunch, SessionKind};
-use crate::util::file_identity;
+use crate::util::path_identity;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv4Addr};
@@ -1565,7 +1565,7 @@ type Fingerprint = Option<((u64, u64), u64, Option<SystemTime>)>;
 
 fn fingerprint(path: &Path) -> Fingerprint {
     let meta = std::fs::metadata(path).ok()?;
-    Some((file_identity(&meta), meta.len(), meta.modified().ok()))
+    Some((path_identity(path)?, meta.len(), meta.modified().ok()))
 }
 
 #[derive(Debug)]
@@ -1988,6 +1988,7 @@ mod tests {
         Some(Path::new("/home/u"))
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_example_parses_and_resolves() {
         let file = parse(EXAMPLE).unwrap();

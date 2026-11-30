@@ -470,6 +470,7 @@ fn a_promotion_view_follows_the_file_into_the_archive() {
     assert_eq!(promotion.view().state, PromotedState::Gone);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_broken_held_out_pin_never_names_the_oracle_to_the_agent() {
     let dir = tempfile::tempdir().unwrap();

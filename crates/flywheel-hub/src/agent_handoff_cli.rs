@@ -133,29 +133,39 @@ fn edit(prompt: &str) -> Result<Option<String>, String> {
         .ok()
         .or_else(|| std::env::var("EDITOR").ok())
         .filter(|e| !e.trim().is_empty())
-        .unwrap_or_else(|| "vi".to_owned());
+        .unwrap_or_else(|| if cfg!(windows) { "notepad" } else { "vi" }.to_owned());
     let path = std::env::temp_dir().join(format!(
         "fw-hub-handoff-{}-{}.md",
         std::process::id(),
         crate::state::new_id()
     ));
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
             .open(&path)
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         file.write_all(prompt.as_bytes())
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
-    // $EDITOR may carry arguments (`code --wait`): run it through sh.
+    // $EDITOR may carry arguments (`code --wait`): run it through sh
+    // (cmd on Windows).
+    #[cfg(unix)]
     let status = std::process::Command::new("/bin/sh")
         .arg("-c")
         .arg(format!("{editor} \"$1\""))
         .arg("sh")
         .arg(&path)
+        .status();
+    #[cfg(windows)]
+    let status = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg(format!("{editor} \"{}\"", path.display()))
         .status();
     let edited = std::fs::read_to_string(&path);
     let _ = std::fs::remove_file(&path);

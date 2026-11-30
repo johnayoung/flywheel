@@ -1,4 +1,5 @@
 use super::*;
+use crate::util::Canonical;
 use std::process::Command;
 
 pub(crate) fn git(dir: &Path, args: &[&str]) {
@@ -30,7 +31,7 @@ pub(crate) fn repo(root: &Path) -> PathBuf {
     std::fs::write(repo.join(".gitignore"), "target/\n.cache/\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "init"]);
-    repo.canonicalize().unwrap()
+    repo.canonical().unwrap()
 }
 
 /// A worktree `name` of `repo` with a `target/` of `bytes` and an ignored
@@ -50,7 +51,7 @@ pub(crate) fn worktree(repo: &Path, name: &str, unmerged: bool, bytes: usize) ->
     std::fs::write(path.join("target/debug/deps/out"), vec![7u8; bytes]).unwrap();
     std::fs::create_dir_all(path.join(".cache")).unwrap();
     std::fs::write(path.join(".cache/analysis.json"), b"{\"keep\": true}").unwrap();
-    path.canonicalize().unwrap()
+    path.canonical().unwrap()
 }
 
 /// Set the modification time of everything under `dir` to `secs` ago.
@@ -107,10 +108,11 @@ fn keep_markers_read_forever_until_expired_and_bad() {
     assert!(matches!(bad, Marker::Bad(_)) && bad.keeps());
 }
 
+#[cfg(unix)]
 #[test]
 fn the_control_checkout_and_unignored_or_symlinked_builds_are_never_candidates() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     let repo = repo(&root);
     std::fs::create_dir_all(repo.join("target/release")).unwrap();
     std::fs::write(repo.join("target/release/fw"), b"bin").unwrap();
@@ -131,10 +133,11 @@ fn the_control_checkout_and_unignored_or_symlinked_builds_are_never_candidates()
     assert!(shared.exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_process_that_starts_in_a_candidate_before_deletion_keeps_it() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     let repo = repo(&root);
     let a = worktree(&repo, "a", false, 4096);
     let b = worktree(&repo, "b", true, 4096);
@@ -172,10 +175,11 @@ fn a_process_that_starts_in_a_candidate_before_deletion_keeps_it() {
     assert!(a.join("target").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_shared_build_dir_no_process_uses_may_go_and_one_in_use_stays() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     let busy = root.join("builds/busy-0123456789ab");
     let idle = root.join("builds/idle-0123456789ab");
     let fresh = root.join("builds/fresh-0123456789ab");
@@ -216,10 +220,11 @@ fn a_shared_build_dir_no_process_uses_may_go_and_one_in_use_stays() {
     assert!(fresh.join("debug/deps/out").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn cache_dirs_under_the_roots_are_tagged_ones_not_a_projects_own_target() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     let tag = |d: &Path, text: &str| {
         std::fs::create_dir_all(d).unwrap();
         std::fs::write(d.join("CACHEDIR.TAG"), text).unwrap();
@@ -244,10 +249,11 @@ fn cache_dirs_under_the_roots_are_tagged_ones_not_a_projects_own_target() {
     assert!(caches(&[root.join("missing")]).is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_keep_until_keeps_the_worktree_until_then_and_not_after() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     let repo = repo(&root);
     let w = worktree(&repo, "kept", false, 64);
     age(&w.join("target"), 5 * DAY);
@@ -315,7 +321,7 @@ fn watermark_on_a_small_tmpfs() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     let status = Command::new("mount")
         .args(["-t", "tmpfs", "-o", "size=4m", "tmpfs"])
         .arg(&root)

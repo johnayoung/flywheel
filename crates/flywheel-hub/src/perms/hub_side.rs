@@ -11,6 +11,7 @@ use crate::hub::{Hub, HubError};
 use crate::pty::WriteOutcome;
 use crate::state::{SessionRecord, StateError};
 use crate::status::{AgentStatus, Signal};
+use crate::util::Canonical;
 use crate::vt::TextSource;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -122,7 +123,7 @@ impl Hub {
                     .flat_map(|w| w.folders.iter().map(|f| f.path.clone()))
                     .chain(self.sessions(None).into_iter().map(|s| s.record.cwd))
                     .any(|root| {
-                        let root = root.canonicalize().unwrap_or(root);
+                        let root = root.canonical().unwrap_or(root);
                         folder.dir.starts_with(&root)
                     });
                 if !known {
@@ -178,7 +179,7 @@ impl Hub {
             };
             // Cheap here (the hook waits on this report); the journal
             // needs the repo (git) and is written off this thread.
-            let cwd = record.cwd.canonicalize().unwrap_or(record.cwd);
+            let cwd = record.cwd.canonical().unwrap_or(record.cwd);
             match synth::from_hook(payload, &cwd) {
                 Some(request) => {
                     self.perms().set_pending(session, request.clone());

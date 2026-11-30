@@ -1893,6 +1893,7 @@ mod tests {
             .expect("the recording ends with the process");
     }
 
+    #[cfg(unix)]
     /// Every part holds its cap, even when one PTY read escapes to more
     /// than a whole part (control bytes take six bytes each in JSON), and
     /// every byte of output is an event of some part, in order: a chunk
@@ -1951,6 +1952,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     /// Output that queues up behind the recorder while it rotates is not
     /// lost: the backlog goes on in the next part, which opens on the
     /// screen the last one ended on (once, the backlog was thrown away and

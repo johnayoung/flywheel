@@ -132,8 +132,14 @@ fn unescape(field: &str) -> PathBuf {
             i += 1;
         }
     }
-    use std::os::unix::ffi::OsStringExt;
-    PathBuf::from(std::ffi::OsString::from_vec(out))
+    #[cfg(unix)]
+    return {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(out))
+    };
+    // No `/proc` to read off unix: only tests reach this.
+    #[cfg(not(unix))]
+    PathBuf::from(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// One mount: its device, the path inside that device's filesystem it
@@ -433,7 +439,10 @@ fn scan_pid(
 
 #[cfg(test)]
 mod tests {
+    // Windows: most of these tests are unix-only (paths, `sh`).
+    #![cfg_attr(not(unix), allow(unused_imports))]
     use super::*;
+    use crate::util::Canonical;
 
     #[test]
     fn mountinfo_fields_and_escapes_parse() {
@@ -481,6 +490,7 @@ mod tests {
         assert_eq!(source_here(&elsewhere, &own), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_zombie_leaves_the_scan_certain() {
         let child = std::process::Command::new("true").spawn().unwrap();
@@ -497,10 +507,11 @@ mod tests {
         child.wait().unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_process_that_cannot_be_inspected_is_seen_by_its_command_line() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().canonical().unwrap();
         let inside = root.join("w");
         std::fs::create_dir_all(&inside).unwrap();
         // Non-dumpable: its cwd and fds are closed to this user.
@@ -533,10 +544,11 @@ mod tests {
         assert_eq!((found.pid, found.how), (child.id(), How::Arg));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_process_working_in_a_directory_is_found() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().canonical().unwrap();
         let inside = root.join("w");
         std::fs::create_dir_all(&inside).unwrap();
         let mut child = std::process::Command::new("sleep")

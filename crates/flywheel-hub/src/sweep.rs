@@ -22,6 +22,7 @@
 pub mod disk;
 pub mod procs;
 
+use crate::util::Canonical;
 use chrono::{DateTime, Utc};
 use disk::DiskUse;
 use serde::Serialize;
@@ -248,14 +249,14 @@ pub fn marker(dir: &Path, now: DateTime<Utc>) -> Marker {
 /// the top of a git work tree.
 pub fn write_keep(dir: &Path, until: Option<DateTime<Utc>>) -> Result<PathBuf, String> {
     let dir = dir
-        .canonicalize()
+        .canonical()
         .map_err(|e| format!("{}: {e}", dir.display()))?;
     let top = crate::git::git_answer(&dir, &["rev-parse", "--show-toplevel"])?;
     let top = match top {
         (true, top) => PathBuf::from(top.trim()),
         (false, _) => return Err(format!("{} is not in a git work tree", dir.display())),
     };
-    if top.canonicalize().ok().as_deref() != Some(dir.as_path()) {
+    if top.canonical().ok().as_deref() != Some(dir.as_path()) {
         return Err(format!(
             "{} is not the top of a git work tree (that is {})",
             dir.display(),
@@ -344,7 +345,7 @@ fn trees(repos: &[PathBuf]) -> (Vec<Tree>, Vec<PathBuf>, Vec<String>) {
         };
         let default = default_branch(main);
         for entry in listed {
-            let Ok(path) = entry.path.canonicalize() else {
+            let Ok(path) = entry.path.canonical() else {
                 // Gone from disk (prunable): nothing to delete.
                 continue;
             };

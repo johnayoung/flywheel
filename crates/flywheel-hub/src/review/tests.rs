@@ -1,9 +1,12 @@
 //! Review against real git repositories in temp dirs (a bare repository
 //! as the push remote; scripted stand-ins for `gh`).
+// Windows: most of these tests are unix-only (paths, `sh`).
+#![cfg_attr(not(unix), allow(unused_imports))]
 
 use super::*;
 use super::{actions::*, integrate::*, model::*, plan::*, suspects::LARGE_FILE_BYTES};
 use crate::git;
+use crate::util::Canonical;
 use std::collections::HashMap;
 use std::process::Command;
 
@@ -52,7 +55,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        let root = tmp.path().canonical().unwrap();
         let repo = root.join("code/app");
         std::fs::create_dir_all(&repo).unwrap();
         run_git(&repo, &["init", "-q", "-b", "main"]);
@@ -283,6 +286,7 @@ fn a_renamed_file_is_diffed_as_the_rename_by_either_name() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn commit_all_runs_what_was_confirmed_and_refuses_a_moved_tree() {
     let f = Fixture::new();
@@ -381,6 +385,7 @@ fn commit_all_runs_what_was_confirmed_and_refuses_a_moved_tree() {
     assert_eq!(r.ahead, 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn push_goes_to_the_bare_remote_with_upstream_and_is_never_forced() {
     let f = Fixture::new();
@@ -500,6 +505,7 @@ fn fake_gh(dir: &Path, auth: u8) -> String {
     path.to_string_lossy().into_owned()
 }
 
+#[cfg(unix)]
 #[test]
 fn a_pull_request_needs_gh_signed_in_and_the_branch_pushed() {
     let f = Fixture::new();
@@ -650,6 +656,7 @@ fn a_pull_request_needs_gh_signed_in_and_the_branch_pushed() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn merge_fast_forwards_the_base_in_the_main_checkout() {
     let f = Fixture::new();
@@ -886,6 +893,7 @@ fn a_partly_staged_file_counts_once() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_branch_tracking_another_name_is_pushed_to_its_own_name() {
     let f = Fixture::new();
@@ -976,6 +984,7 @@ fn a_branch_tracking_another_name_is_pushed_to_its_own_name() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_pull_request_opens_from_the_same_named_branch_as_confirmed() {
     let f = Fixture::new();
@@ -1263,7 +1272,7 @@ fn commit_all_leaves_out_build_output_and_secrets_unless_told() {
 #[test]
 fn commit_all_leaves_a_staged_secret_out_of_a_first_commit() {
     let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().canonicalize().unwrap();
+    let repo = tmp.path().canonical().unwrap();
     run_git(&repo, &["init", "-q", "-b", "main"]);
     run_git(&repo, &["config", "user.name", "Hub Test"]);
     run_git(&repo, &["config", "user.email", "hub@example.com"]);

@@ -578,7 +578,7 @@ async fn forward_socket(
     }
     let (mut parts, _) = request.into_parts();
     let credential = parts.extensions.get::<CredentialWatch>().cloned();
-    let gate = parts.extensions.get::<crate::handoff::Gate>().cloned();
+    let gate = parts.extensions.get::<crate::gate::Gate>().cloned();
     let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &app).await {
         Ok(ws) => ws,
         Err(rejection) => return upgrade_refused(&rejection),
@@ -629,7 +629,7 @@ struct Relay {
     hub: Arc<crate::Hub>,
     shutdown: tokio::sync::watch::Receiver<bool>,
     credential: CredentialWatch,
-    gate: Option<crate::handoff::Gate>,
+    gate: Option<crate::gate::Gate>,
     machines: Arc<crate::machines::Machines>,
     epoch: u64,
     send_timeout: Duration,

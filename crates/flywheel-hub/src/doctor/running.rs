@@ -2,9 +2,12 @@
 //! whether that hub is this binary.
 
 use super::{Check, Level};
-use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::time::Duration;
 
 /// The hub serving the state dir, read without touching anything.
@@ -33,13 +36,18 @@ pub(crate) fn running_hub(dir: &Path) -> Option<Running> {
         // A stale file from a hub that died.
         return None;
     }
-    let description = crate::handoff::describe_within(dir, Duration::from_secs(2)).ok();
+    // How it runs comes over the handoff socket (unix); unknown elsewhere.
+    #[cfg(unix)]
+    let (version, binary) = crate::handoff::describe_within(dir, Duration::from_secs(2))
+        .map_or((None, None), |d| (Some(d.version), d.binary));
+    #[cfg(not(unix))]
+    let (version, binary) = (None, None);
     Some(Running {
         pid: info.pid,
         listen: info.listen,
         port: info.listen.port(),
-        version: description.as_ref().map(|d| d.version.clone()),
-        binary: description.and_then(|d| d.binary),
+        version,
+        binary,
         path: process_path(info.pid),
     })
 }
@@ -48,6 +56,12 @@ pub(crate) fn running_hub(dir: &Path) -> Option<Running> {
 /// is `path` and its `fdinfo` lists a lock (Linux). `None` where `/proc`
 /// cannot tell. (`/proc/locks` will not do: it hides a lock whose taker
 /// has exited, and a handed-off hub holds the lock its predecessor took.)
+#[cfg(not(unix))]
+pub(crate) fn hub_holds_lock(_pid: u32, _path: &Path) -> Option<bool> {
+    None
+}
+
+#[cfg(unix)]
 pub(crate) fn hub_holds_lock(pid: u32, path: &Path) -> Option<bool> {
     use std::os::unix::fs::MetadataExt;
     let target = std::fs::metadata(path).ok()?;
@@ -79,7 +93,14 @@ pub fn fdinfo_has_flock(info: &str) -> bool {
     })
 }
 
+/// `PATH` of another process: unknown off unix.
+#[cfg(not(unix))]
+fn process_path(_pid: u32) -> Option<OsString> {
+    None
+}
+
 /// `PATH` from `/proc/<pid>/environ` (Linux; same user).
+#[cfg(unix)]
 fn process_path(pid: u32) -> Option<OsString> {
     use std::os::unix::ffi::OsStrExt;
     let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;

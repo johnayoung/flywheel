@@ -570,6 +570,7 @@ mod tests {
         assert!(parse_span("5m3").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn with_no_hub_run_takes_the_file_lock_and_passes_the_exit_status_on() {
         let dir = tempfile::tempdir().unwrap();

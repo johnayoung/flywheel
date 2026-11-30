@@ -70,7 +70,7 @@ impl Scope {
     fn roots(&self) -> Vec<PathBuf> {
         self.roots
             .iter()
-            .filter_map(|b| std::fs::canonicalize(b).ok())
+            .filter_map(|b| crate::util::canonical(b).ok())
             .collect()
     }
 
@@ -95,7 +95,7 @@ impl Scope {
         let roots = self.roots();
         let mut outside = false;
         for candidate in candidates {
-            let Ok(path) = std::fs::canonicalize(&candidate) else {
+            let Ok(path) = crate::util::canonical(&candidate) else {
                 continue;
             };
             if !roots.iter().any(|r| path.starts_with(r)) {
@@ -151,10 +151,11 @@ impl Scope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::Canonical;
 
     fn setup() -> (tempfile::TempDir, Scope) {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().canonical().unwrap();
         let repo = root.join("repo");
         let other = root.join("other");
         std::fs::create_dir_all(repo.join("src/sub")).unwrap();
@@ -177,7 +178,7 @@ mod tests {
     #[test]
     fn relative_paths_resolve_against_the_cwd_then_the_folders() {
         let (dir, scope) = setup();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().canonical().unwrap();
         let found = scope.find("src/main.rs").unwrap();
         assert_eq!(found.path, root.join("repo/src/main.rs"));
         assert_eq!(found.size, 13);
@@ -205,10 +206,11 @@ mod tests {
         assert!(matches!(scope.find(""), Err(FileError::Invalid(_))));
     }
 
+    #[cfg(unix)]
     #[test]
     fn nothing_outside_the_roots_is_read() {
         let (dir, scope) = setup();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().canonical().unwrap();
         let secret = root.join("secret.txt");
         assert!(matches!(
             scope.read(secret.to_str().unwrap()),

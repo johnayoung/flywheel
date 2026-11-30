@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Handing the board to another hub process (a live handoff).
+#[cfg(unix)]
 #[path = "handoff/status_side.rs"]
 pub(crate) mod handoff;
 
@@ -1373,7 +1374,9 @@ mod tests {
         );
         // They move with a live handoff.
         board.note_questions("a", generation, questions.clone());
+        #[cfg(unix)]
         let copy = StatusBoard::handoff_import(board.handoff_export());
+        #[cfg(unix)]
         assert_eq!(
             copy.status("a", Audience::Anyone, None).unwrap().questions,
             questions

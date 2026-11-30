@@ -1,10 +1,11 @@
 //! Running a command the way graders run: `/bin/sh -c` in its own process
 //! group, output captured to a log file, a wall-clock bound that kills the
-//! whole group, and optionally under a named lock (a hub lease with a
+//! whole group (on Windows, the command itself: no process groups), and optionally under a named lock (a hub lease with a
 //! `flock` fallback, the `scripts/check.sh` convention), so eval's oracle
 //! runs and trials take turns with every other test suite on the machine.
 
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -126,11 +127,9 @@ impl FileLock {
             .truncate(false)
             .write(true)
             .open(path)?;
-        use std::os::fd::AsRawFd;
-        // SAFETY: flock on a descriptor this function owns.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        // flock(2) on unix (what `scripts/check.sh`'s `flock` takes),
+        // LockFileEx on Windows.
+        file.lock()?;
         Ok(Self { _file: file })
     }
 }
@@ -207,6 +206,7 @@ pub fn run(spec: &Spec<'_>) -> std::io::Result<Ran> {
     }
     // Its own process group, so a timeout reaches every child.
     // SAFETY: setpgid is async-signal-safe and touches only this child.
+    #[cfg(unix)]
     unsafe {
         cmd.pre_exec(|| {
             if libc::setpgid(0, 0) != 0 {
@@ -217,6 +217,7 @@ pub fn run(spec: &Spec<'_>) -> std::io::Result<Ran> {
     }
     let started = Instant::now();
     let mut child = cmd.spawn()?;
+    #[cfg(unix)]
     let pgid = i32::try_from(child.id()).unwrap_or(0);
     let mut timed_out = false;
     let status = loop {
@@ -226,13 +227,18 @@ pub fn run(spec: &Spec<'_>) -> std::io::Result<Ran> {
         if spec.timeout.is_some_and(|t| started.elapsed() >= t) {
             timed_out = true;
             // SAFETY: signalling the group this function created.
+            #[cfg(unix)]
             unsafe {
                 libc::killpg(pgid, libc::SIGTERM);
             }
+            #[cfg(unix)]
             std::thread::sleep(Duration::from_secs(2));
+            #[cfg(unix)]
             unsafe {
                 libc::killpg(pgid, libc::SIGKILL);
             }
+            #[cfg(not(unix))]
+            let _ = child.kill();
             break child.wait()?;
         }
         std::thread::sleep(Duration::from_millis(100));

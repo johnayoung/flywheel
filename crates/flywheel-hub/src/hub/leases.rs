@@ -1104,6 +1104,15 @@ fn within(holder: &Holder, host: &str) -> Vec<String> {
 
 /// SIGTERM to process `pid`'s group (its own when the group is the
 /// hub's, or init's): the group signalled, if any.
+#[cfg(windows)]
+fn signal_group(pid: u32) -> Option<i32> {
+    // No process groups: the process and everything it started.
+    crate::sys::terminate_tree(pid)
+        .then(|| i32::try_from(pid).ok())
+        .flatten()
+}
+
+#[cfg(unix)]
 fn signal_group(pid: u32) -> Option<i32> {
     let pid = libc::pid_t::try_from(pid).ok()?;
     // SAFETY: getpgid and kill take plain integers.
@@ -1132,13 +1141,7 @@ fn process_gone(holder: &Holder, host: &str) -> bool {
     if theirs != host {
         return false;
     }
-    let Ok(pid_t) = libc::pid_t::try_from(*pid) else {
-        return true;
-    };
-    // SAFETY: signal 0 only checks that the pid exists.
-    let alive = unsafe { libc::kill(pid_t, 0) } == 0
-        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    if !alive {
+    if !crate::daemon::process_alive(*pid) {
         return true;
     }
     match (started, process_start(*pid)) {

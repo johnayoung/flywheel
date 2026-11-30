@@ -53,7 +53,7 @@ pub(super) async fn session_ws(
     headers: HeaderMap,
     query: Result<Query<TermQuery>, QueryRejection>,
     credential: Option<axum::Extension<CredentialWatch>>,
-    gate: Option<axum::Extension<crate::handoff::Gate>>,
+    gate: Option<axum::Extension<crate::gate::Gate>>,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
     if !origin_ok(&headers, client, &app.options) {
@@ -529,7 +529,7 @@ pub(super) async fn close_for_relaunch(viewer: &mut Viewer) {
 struct Ends {
     shutdown: watch::Receiver<bool>,
     credential: CredentialWatch,
-    gate: Option<crate::handoff::Gate>,
+    gate: Option<crate::gate::Gate>,
     send_timeout: Duration,
 }
 
@@ -909,7 +909,7 @@ async fn pump(
 }
 
 /// Resolves once a live handoff froze the hub (never without a gate).
-pub(super) async fn handoff_restarting(gate: Option<&crate::handoff::Gate>) {
+pub(super) async fn handoff_restarting(gate: Option<&crate::gate::Gate>) {
     match gate {
         Some(gate) => gate.restarting().await,
         None => std::future::pending().await,

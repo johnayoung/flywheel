@@ -355,6 +355,7 @@ pub fn is_local_branch(tools: &Tools, dir: &Path, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::Canonical;
 
     #[test]
     fn status_entries_are_counted_with_renames_skipping_their_source() {
@@ -395,7 +396,7 @@ mod tests {
     /// A repo with a committed grader script that fails and a test file.
     fn repo() -> (tempfile::TempDir, std::path::PathBuf, String) {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().canonical().unwrap();
         sh_git(&root, &["init", "-q", "-b", "main"]);
         std::fs::write(root.join("check.sh"), "exit 1\n").unwrap();
         std::fs::create_dir(root.join("tests")).unwrap();

@@ -221,6 +221,7 @@ fn tree() -> clap::Command {
     tree
 }
 
+#[cfg(unix)]
 #[test]
 fn reference_documents_every_verb_and_flag() {
     let tree = tree();

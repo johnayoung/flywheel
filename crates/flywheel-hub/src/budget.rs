@@ -168,7 +168,7 @@ impl Pool {
             .write(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(path)?;
-        let path = std::fs::canonicalize(path)?;
+        let path = crate::util::canonical(path)?;
         let pool = Self {
             path,
             jobs: jobs.max(1),

@@ -175,8 +175,28 @@ pub(crate) fn read_secret(
 }
 
 /// Terminal echo off while it lives.
+#[cfg(unix)]
 struct EchoOff(libc::termios);
 
+/// Console input echo off while it lives (the saved mode).
+#[cfg(windows)]
+struct EchoOff(u32);
+
+#[cfg(windows)]
+impl EchoOff {
+    fn new() -> Option<Self> {
+        crate::sys::set_stdin_echo(false).map(Self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        crate::sys::restore_stdin_mode(self.0);
+    }
+}
+
+#[cfg(unix)]
 impl EchoOff {
     fn new() -> Option<Self> {
         // SAFETY: tcgetattr/tcsetattr on stdin with an owned termios.
@@ -193,6 +213,7 @@ impl EchoOff {
     }
 }
 
+#[cfg(unix)]
 impl Drop for EchoOff {
     fn drop(&mut self) {
         // SAFETY: restores the attributes read in `new`.
@@ -306,11 +327,17 @@ fn print_machine(out: &mut dyn Write, view: &Value, probe: Option<&Value>) {
 /// machines file (no OS keyring; docs/hub/security.md says why), with its mode
 /// when it exists.
 fn credential_store(state: &StateDirArg) -> Result<Value, String> {
-    use std::os::unix::fs::PermissionsExt;
     let path = resolve_state_dir(state)?.join(MACHINES_FILE);
-    let mode = std::fs::metadata(&path)
-        .ok()
-        .map(|m| format!("{:04o}", m.permissions().mode() & 0o7777));
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&path)
+            .ok()
+            .map(|m| format!("{:04o}", m.permissions().mode() & 0o7777))
+    };
+    // Windows: no mode bits; the file's ACL is the user profile's.
+    #[cfg(windows)]
+    let mode: Option<String> = None;
     Ok(json!({ "kind": "file", "path": path.display().to_string(), "mode": mode }))
 }
 

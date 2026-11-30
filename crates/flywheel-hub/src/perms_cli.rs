@@ -6,6 +6,7 @@
 
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::find_session;
+use crate::util::Canonical;
 use crate::util::{fail, print_json, str_field};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
@@ -159,7 +160,7 @@ fn target(conn: &Endpoint, raw: &str) -> Result<(String, Value), String> {
     let path = Path::new(raw);
     let local = conn.local_info().is_some();
     if local && (raw.contains('/') || raw == "." || raw == "..") && path.is_dir() {
-        let abs = path.canonicalize().map_err(|e| format!("{raw}: {e}"))?;
+        let abs = path.canonical().map_err(|e| format!("{raw}: {e}"))?;
         return Ok(folder(abs.to_string_lossy().into_owned()));
     }
     if path.is_absolute() {

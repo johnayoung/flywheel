@@ -305,10 +305,23 @@ fn descendants(leader: u32) -> Vec<u32> {
     found
 }
 
+/// Windows: end the processes an end found outside the terminal's
+/// process tree at once (there is no hangup to send first), each only
+/// while it still runs the command it had.
+#[cfg(windows)]
+fn hang_up_outside(pids: Vec<(u32, String)>) {
+    for (pid, command) in &pids {
+        if command_of(*pid) == *command {
+            let _ = crate::sys::terminate(*pid);
+        }
+    }
+}
+
 /// Hang up the processes an end found outside the terminal's session
 /// (`pids`, with the command each had): SIGHUP, then SIGKILL after
 /// [`super::KILL_GRACE`] to any still running the same command (a pid
 /// reused meanwhile is left alone).
+#[cfg(unix)]
 fn hang_up_outside(pids: Vec<(u32, String)>) {
     if pids.is_empty() {
         return;

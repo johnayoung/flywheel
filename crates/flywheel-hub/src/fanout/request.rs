@@ -9,6 +9,7 @@ use super::{
     MAX_TIMEOUT_SECS, MIN_CANDIDATES, Pin,
 };
 use crate::agent::{AgentLaunch, SessionKind};
+use crate::util::Canonical;
 use serde::Deserialize;
 use std::path::{Component, Path, PathBuf};
 
@@ -279,7 +280,7 @@ pub fn pin_graders(
                 if !meta.is_file() || meta.len() > MAX_PIN_BYTES {
                     continue;
                 }
-                let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                let canonical = path.canonical().unwrap_or_else(|_| path.to_path_buf());
                 if let Some(pin) = pins.iter_mut().find(|p| p.path == canonical) {
                     pin.held_out |= grader.held_out;
                     continue;

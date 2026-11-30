@@ -1351,7 +1351,25 @@ fn apply_status(v: &mut HubView, event: &Value) {
     }
 }
 
+/// Windows: Ctrl-Break / console close end the client (resizes are
+/// read with each redraw).
+#[cfg(windows)]
+async fn signals_task(tx: Sender<Ev>) {
+    let (Ok(mut brk), Ok(mut close)) = (
+        tokio::signal::windows::ctrl_break(),
+        tokio::signal::windows::ctrl_close(),
+    ) else {
+        return;
+    };
+    let ev = tokio::select! {
+        _ = brk.recv() => Ev::Terminate("interrupted (Ctrl-Break)".into()),
+        _ = close.recv() => Ev::Terminate("the console closed".into()),
+    };
+    let _ = tx.send(ev);
+}
+
 /// SIGWINCH -> [`Ev::Winch`]; SIGTERM / SIGHUP / SIGQUIT end the client.
+#[cfg(unix)]
 async fn signals_task(tx: Sender<Ev>) {
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut winch), Ok(mut term), Ok(mut hup), Ok(mut quit)) = (

@@ -1,5 +1,10 @@
 //! The flywheel integration tests, one binary: each module is a former
 //! `tests/<name>.rs` file. Shared helpers are wired once here.
+//!
+//! Unix-only: they drive the binary through shell scripts, signals, and
+//! process groups (the Windows build serves the hub; see docs/hub.md).
+
+#![cfg(unix)]
 
 #[path = "../../../flywheel-core/tests/support/pg_container.rs"]
 mod pg_container;

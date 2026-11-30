@@ -251,6 +251,12 @@ pub fn recordings_check(dir: &Path, limits: crate::record::RecordLimits) -> Chec
     check.detail(format!("in {}", recordings.dir().display()))
 }
 
+#[cfg(windows)]
+fn free_bytes(path: &Path) -> Option<u64> {
+    crate::sys::free_bytes(path)
+}
+
+#[cfg(unix)]
 fn free_bytes(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;

@@ -10,6 +10,7 @@ use super::{
     ActionError, Git, MAX_MESSAGE_BYTES, MAX_TITLE_CHARS, RAN_OUTPUT_BYTES, READ_LIMIT, Target,
     Tools,
 };
+use crate::util::Canonical;
 use crate::util::plural;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -26,7 +27,7 @@ impl RepoLock {
             .maybe(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
             .map(PathBuf::from)
             .unwrap_or_else(|| dir.to_path_buf());
-        let key = key.canonicalize().unwrap_or(key);
+        let key = key.canonical().unwrap_or(key);
         let mut busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
         if busy.contains(&key) {
             return Err(ActionError::Conflict(

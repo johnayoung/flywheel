@@ -15,7 +15,7 @@
 use super::Peer;
 use super::slots::{Admission, Phase, Slots, UNAUTH_PER_CLIENT, unauthenticated_cap};
 use super::tls_listen::{Sniffed, TlsAccept, Transport};
-use crate::handoff::GatedListener;
+use crate::gate::GatedListener;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -24,7 +24,10 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use std::future::Future;
 use std::net::IpAddr;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
+#[cfg(windows)]
+use std::os::windows::io::{AsRawSocket, RawSocket};
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,6 +55,7 @@ const MAX_CONNECTIONS: usize = 1024;
 /// Authenticated connections served at once: a quarter of the descriptors this process
 /// may open (the rest are PTYs, state files, and git), within
 /// `MIN_CONNECTIONS..=MAX_CONNECTIONS`.
+#[cfg(unix)]
 pub fn connection_cap() -> usize {
     let soft = fd_limit().map_or(1024, |(soft, _)| soft);
     usize::try_from(soft / 4)
@@ -59,7 +63,15 @@ pub fn connection_cap() -> usize {
         .clamp(MIN_CONNECTIONS, MAX_CONNECTIONS)
 }
 
+/// Windows has no descriptor limit to share (handles run to millions):
+/// the most.
+#[cfg(windows)]
+pub fn connection_cap() -> usize {
+    MAX_CONNECTIONS
+}
+
 /// The `(soft, hard)` descriptor limits.
+#[cfg(unix)]
 fn fd_limit() -> Option<(libc::rlim_t, libc::rlim_t)> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -72,6 +84,7 @@ fn fd_limit() -> Option<(libc::rlim_t, libc::rlim_t)> {
 
 /// Raise the soft descriptor limit to the hard one (a systemd user unit
 /// starts at 1024). Best effort: the cap follows whatever is in force.
+#[cfg(unix)]
 pub fn raise_fd_limit() {
     let Some((soft, hard)) = fd_limit() else {
         return;
@@ -89,6 +102,7 @@ pub fn raise_fd_limit() {
 
 /// Whether bytes wait unread on socket `fd` (its connection task owns the
 /// stream, so the descriptor is open).
+#[cfg(unix)]
 fn bytes_waiting(fd: RawFd) -> bool {
     let mut byte = 0u8;
     // SAFETY: recv peeks at most one byte into a valid buffer, without
@@ -101,6 +115,21 @@ fn bytes_waiting(fd: RawFd) -> bool {
             libc::MSG_PEEK | libc::MSG_DONTWAIT,
         )
     };
+    n > 0
+}
+
+/// Whether bytes wait unread on `socket` (tokio's sockets are
+/// non-blocking, so a peek with nothing there fails at once).
+#[cfg(windows)]
+fn bytes_waiting(socket: RawSocket) -> bool {
+    use windows_sys::Win32::Networking::WinSock::{MSG_PEEK, SOCKET, recv};
+    let Ok(socket) = SOCKET::try_from(socket) else {
+        return false;
+    };
+    let mut byte = 0u8;
+    // SAFETY: recv peeks at most one byte into a valid buffer; the
+    // connection task owns the socket, so it is open.
+    let n = unsafe { recv(socket, &raw mut byte, 1, MSG_PEEK) };
     n > 0
 }
 
@@ -150,7 +179,10 @@ pub async fn run(
         let admission = Admission::new(Arc::clone(&slots), Arc::clone(&conn));
         let request_slots = Arc::clone(&slots);
         let request_conn = Arc::clone(&conn);
+        #[cfg(unix)]
         let fd = stream.as_raw_fd();
+        #[cfg(windows)]
+        let fd = stream.as_raw_socket();
         let (stream, secure) = Sniffed::new(stream, tls.clone());
         let service = app
             .clone()

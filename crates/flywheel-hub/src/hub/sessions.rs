@@ -13,6 +13,7 @@ use crate::pty::{ExitInfo, PtySession, SpawnSpec};
 use crate::report;
 use crate::state::{SessionRecord, SessionState, StateError, new_id, validate_name};
 use crate::status::{Signal, StatusSource};
+use crate::util::Canonical;
 use chrono::Utc;
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, Weak};
@@ -386,7 +387,7 @@ impl Hub {
             return Ok(repo.to_path_buf());
         }
         let canonical = repo
-            .canonicalize()
+            .canonical()
             .map_err(|e| StateError::Invalid(format!("folder {}: {e}", repo.display())))?;
         if !workspace.has_folder(&canonical) {
             return Err(StateError::Invalid(format!(

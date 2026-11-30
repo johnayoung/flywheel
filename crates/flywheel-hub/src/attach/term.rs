@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Once};
 use std::thread::JoinHandle;
+#[cfg(unix)]
 use std::time::Duration;
 
 /// Raw mode is on (restoring it is due).
@@ -129,9 +130,19 @@ impl Drop for StdinReader {
     }
 }
 
+/// Windows: a console's input cannot be polled as bytes the way a unix
+/// tty's can, so the terminal client ends at once, saying where to go.
+#[cfg(windows)]
+fn read_loop<T>(_stop: &AtomicBool, tx: &Sender<T>, wrap: fn(Input) -> T) {
+    let _ = tx.send(wrap(Input::Closed(
+        "the terminal client is unix-only; on Windows open the web UI (`fw hub url`)".into(),
+    )));
+}
+
 /// Poll stdin (100 ms at a time, so a stop is noticed) and forward reads.
 /// Never reads once stopped: what is typed next belongs to whoever reads
 /// stdin then (the picker).
+#[cfg(unix)]
 fn read_loop<T>(stop: &AtomicBool, tx: &Sender<T>, wrap: fn(Input) -> T) {
     let mut buf = vec![0u8; 64 * 1024];
     let poll_ms = i32::try_from(Duration::from_millis(100).as_millis()).unwrap_or(100);

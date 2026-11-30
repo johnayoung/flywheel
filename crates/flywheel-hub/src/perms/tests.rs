@@ -1,5 +1,6 @@
 use super::rule::{Anchors, Rule, Target};
 use super::*;
+use crate::util::Canonical;
 use std::process::Command;
 
 /// A captured permission-dialog screen (`detect/fixtures/`).
@@ -78,7 +79,7 @@ fn repo(dir: &Path) -> PathBuf {
     git(dir, &["config", "core.excludesFile", "/dev/null"]);
     git(dir, &["config", "user.email", "t@example.com"]);
     git(dir, &["config", "user.name", "t"]);
-    dir.canonicalize().unwrap()
+    dir.canonical().unwrap()
 }
 
 // --- shell -------------------------------------------------------------------
@@ -485,6 +486,7 @@ fn the_narrowest_useful_rule_is_proposed() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn dangerous_requests_get_no_proposal() {
     for c in [
@@ -551,6 +553,7 @@ fn dangerous_requests_get_no_proposal() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn requests_are_read_off_captured_claude_screens() {
     let cwd = Path::new("/tmp/hub18-cap/repo");
@@ -978,7 +981,7 @@ fn sources_come_in_precedence_order_and_worktrees_share_local() {
         &root,
         &["worktree", "add", "-q", "-b", "task", wt.to_str().unwrap()],
     );
-    let wt = wt.canonicalize().unwrap();
+    let wt = wt.canonical().unwrap();
     let write = |path: &Path, text: &str| {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
@@ -1080,6 +1083,7 @@ fn sources_come_in_precedence_order_and_worktrees_share_local() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn writes_are_atomic_and_keep_the_mode() {
     use std::os::unix::fs::PermissionsExt;
@@ -1210,6 +1214,7 @@ fn codex_view_and_writes_use_documented_keys() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn the_journal_suggests_by_frequency() {
     let dir = tempfile::tempdir().unwrap();
@@ -1396,6 +1401,7 @@ fn no_home_means_no_user_layer_to_write() {
     assert!(env.user_layer(false).is_ok());
 }
 
+#[cfg(unix)]
 #[test]
 fn trust_lists_every_codex_indirection_under_the_root() {
     let dir = tempfile::tempdir().unwrap();
@@ -1674,6 +1680,7 @@ fn pending_requests_survive_a_handoff_export() {
     assert_eq!(none.pending_for("s1"), None);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_secret_read_names_the_directory_it_covers() {
     let reason = |raw: &str| {

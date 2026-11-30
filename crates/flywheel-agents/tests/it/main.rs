@@ -10,9 +10,13 @@ mod claude_normalizer_edges;
 mod claude_plan;
 mod claude_plan_edges;
 mod codex_normalizer;
+#[cfg(unix)]
 mod contract_claude;
 mod contract_claude_control;
+#[cfg(unix)]
 mod contract_codex;
+#[cfg(unix)]
 mod hosts;
+#[cfg(unix)]
 mod probes;
 mod process_groups;

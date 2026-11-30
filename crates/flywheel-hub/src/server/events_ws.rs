@@ -54,7 +54,7 @@ pub(super) async fn events_ws(
     client: Client,
     headers: HeaderMap,
     credential: Option<axum::Extension<CredentialWatch>>,
-    gate: Option<axum::Extension<crate::handoff::Gate>>,
+    gate: Option<axum::Extension<crate::gate::Gate>>,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
     if !origin_ok(&headers, client, &app.options) {
@@ -341,7 +341,7 @@ fn sessions_message() -> Message {
 struct Ends {
     shutdown: watch::Receiver<bool>,
     credential: CredentialWatch,
-    gate: Option<crate::handoff::Gate>,
+    gate: Option<crate::gate::Gate>,
     limit: Duration,
 }
 

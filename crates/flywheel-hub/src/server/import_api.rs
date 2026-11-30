@@ -5,6 +5,7 @@
 use super::ApiQuery;
 use super::{ApiJson, ApiResult, AppState, blocking, error_response};
 use crate::state::expand_home;
+use crate::util::Canonical;
 use crate::vscode::{self, DEFAULT_SEARCH_DEPTH, ResolveEnv};
 use axum::Json;
 use axum::extract::State;
@@ -103,7 +104,7 @@ pub(super) async fn find_code_workspaces(
                     "paths": parsed
                         .folders
                         .iter()
-                        .map(|f| f.path.canonicalize().unwrap_or_else(|_| f.path.clone()))
+                        .map(|f| f.path.canonical().unwrap_or_else(|_| f.path.clone()))
                         .collect::<Vec<_>>(),
                     "skipped": parsed.skipped.len(),
                     "workspace_id": workspaces

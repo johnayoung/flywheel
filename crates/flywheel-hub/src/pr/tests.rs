@@ -1,6 +1,8 @@
 //! What gh says, parsed; problems sorted; logs tidied and redacted; the
 //! events a change makes. The hub end to end (a scripted `gh`, a real
 //! server): `tests/it/pr.rs`.
+// Windows: most of these tests are unix-only (paths, `sh`).
+#![cfg_attr(not(unix), allow(unused_imports))]
 
 use super::gh::{Gh, MergeMethods, classify, log_args, plain, tail, tidy_log};
 use super::watch::{Snap, transitions};
@@ -101,6 +103,7 @@ fn parse_checks(raw: serde_json::Value) -> Vec<Check> {
         .collect()
 }
 
+#[cfg(unix)]
 #[test]
 fn checks_parse_with_runs_jobs_durations_and_a_rollup() {
     let checks = parse_checks(serde_json::json!([
@@ -250,6 +253,7 @@ fn snap(state: &str, review: Option<&str>, buckets: &[&str]) -> Snap {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn changes_make_events_and_a_first_look_makes_none() {
     let pending = snap("OPEN", None, &["pending"]);
@@ -300,6 +304,7 @@ fn raw_pr(number: u64, head: &str, state: &str, cross: bool) -> serde_json::Valu
     })
 }
 
+#[cfg(unix)]
 #[test]
 fn a_branch_named_like_a_number_is_never_bound_to_that_pull_request() {
     let dir = tempfile::tempdir().unwrap();
@@ -346,6 +351,7 @@ fn a_branch_named_like_a_number_is_never_bound_to_that_pull_request() {
     assert_eq!(gh.pr_view("feat").unwrap(), None);
 }
 
+#[cfg(unix)]
 #[test]
 fn terminal_control_from_github_is_stripped() {
     // Bracketed-paste end, an OSC 52 clipboard write, a carriage return,

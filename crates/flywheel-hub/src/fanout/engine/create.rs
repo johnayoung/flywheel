@@ -6,6 +6,7 @@ use crate::fanout::facts::{self};
 use crate::fanout::{Candidate, CreateFanout, Fanout, FanoutView, task_name};
 use crate::hub::{CreateSession, HubError, HubEvent, NewWorktree, RemoveOptions, SessionView};
 use crate::state::new_id;
+use crate::util::Canonical;
 use chrono::Utc;
 
 impl Fanouts {
@@ -30,7 +31,7 @@ impl Fanouts {
         let folder = match &request.folder {
             Some(path) => {
                 let canonical = path
-                    .canonicalize()
+                    .canonical()
                     .map_err(|e| invalid(format!("folder {}: {e}", path.display())))?;
                 if !workspace.has_folder(&canonical) {
                     return Err(invalid(format!(

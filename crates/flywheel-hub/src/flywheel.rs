@@ -1765,6 +1765,7 @@ mod tests {
         assert_eq!(run.last_tool, None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn worker_session_runs_the_worker_then_a_shell() {
         let argv = worker_session_command(&["/opt/fw".into(), "worker".into()]);

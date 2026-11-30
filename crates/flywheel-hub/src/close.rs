@@ -462,6 +462,7 @@ impl Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::Canonical;
 
     fn git(dir: &Path, args: &[&str]) {
         let out = std::process::Command::new("git")
@@ -504,8 +505,8 @@ mod tests {
         git(&wt, &["add", "a"]);
         git(&wt, &["commit", "-q", "-m", "a"]);
         crate::git::WorktreeRef {
-            repo: repo.canonicalize().unwrap(),
-            path: wt.canonicalize().unwrap(),
+            repo: repo.canonical().unwrap(),
+            path: wt.canonical().unwrap(),
             branch: "feat".into(),
             base: "main".into(),
         }

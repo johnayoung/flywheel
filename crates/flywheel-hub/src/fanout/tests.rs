@@ -1,6 +1,7 @@
 use super::*;
 use crate::state::HubStore;
 use crate::status::AgentStatus;
+use crate::util::Canonical;
 use serde_json::json;
 use std::time::Duration;
 
@@ -397,10 +398,11 @@ fn a_pass_that_changes_nothing_ranks_after_real_passes() {
     assert!(why.contains("below c2: it changes nothing"), "{why}");
 }
 
+#[cfg(unix)]
 #[test]
 fn grader_scripts_are_pinned_or_protected() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     let repo = root.join("repo");
     std::fs::create_dir_all(repo.join("scripts")).unwrap();
     std::fs::write(repo.join("scripts/check.sh"), "exit 0\n").unwrap();
@@ -594,7 +596,7 @@ fn state_files_from_before_fanouts_load_and_fanouts_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    let repo = repo.canonicalize().unwrap();
+    let repo = repo.canonical().unwrap();
     let v3 = json!({
         "version": 3,
         "workspaces": [{"id": "w1", "name": "demo", "folders": [{"path": repo}], "created_at": "2026-11-01T00:00:00Z"}],

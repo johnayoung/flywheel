@@ -9,6 +9,7 @@ use crate::handoff::{self, EXIT_BUSY, EXIT_NO_HUB, EXIT_REFUSED, HandoffError, L
 use crate::hub::{Hub, HubOptions};
 use crate::remote::RuntimeInfo;
 use crate::state::RelaunchMode;
+use crate::util::Canonical;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -417,7 +418,7 @@ fn probe(binary: &Path) -> Result<Support, String> {
 fn upgrade_binary(given: Option<&Path>, err: &mut dyn Write) -> Result<(PathBuf, Support), String> {
     let this = || std::env::current_exe().map_err(|e| format!("cannot locate this program: {e}"));
     let resolve = |path: &Path| {
-        path.canonicalize()
+        path.canonical()
             .map_err(|e| format!("--binary {}: {e}", path.display()))
     };
     if let Some(given) = given {
@@ -430,7 +431,7 @@ fn upgrade_binary(given: Option<&Path>, err: &mut dyn Write) -> Result<(PathBuf,
         })?;
         return Ok((path, support));
     }
-    if let Some(on_path) = crate::agent::which("fw").and_then(|p| p.canonicalize().ok()) {
+    if let Some(on_path) = crate::agent::which("fw").and_then(|p| p.canonical().ok()) {
         match probe(&on_path) {
             Ok(support) => return Ok((on_path, support)),
             Err(e) => {

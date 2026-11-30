@@ -6,6 +6,7 @@ use super::{
     Tools,
 };
 use crate::git::WorktreeRef;
+use crate::util::Canonical;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -655,8 +656,8 @@ pub fn diff(
         let full = target.dir.join(path);
         let parent_ok = full
             .parent()
-            .and_then(|p| p.canonicalize().ok())
-            .zip(target.dir.canonicalize().ok())
+            .and_then(|p| p.canonical().ok())
+            .zip(target.dir.canonical().ok())
             .is_some_and(|(p, top)| p.starts_with(top));
         let listed = git
             .raw(

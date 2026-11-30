@@ -123,7 +123,15 @@ impl OwnerIdentity {
     }
 }
 
+/// This host's name (`COMPUTERNAME` on Windows); empty if it cannot be
+/// read.
+#[cfg(windows)]
+pub fn local_hostname() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
 /// This host's name (`gethostname(2)`); empty if it cannot be read.
+#[cfg(unix)]
 pub fn local_hostname() -> String {
     let mut buf = [0u8; 256];
     // SAFETY: the buffer is valid for `buf.len()` bytes and gethostname
@@ -159,6 +167,7 @@ pub fn process_start_time(pid: u32) -> Option<String> {
 /// or `EPERM` means it exists) that is not a zombie: an owner that exited
 /// but was never reaped by its parent still answers `kill(pid, 0)` (and
 /// keeps its start time), yet runs nothing -- its container is an orphan.
+#[cfg(unix)]
 pub fn pid_alive(pid: u32) -> bool {
     let Ok(raw) = libc::pid_t::try_from(pid) else {
         return false;
@@ -174,8 +183,16 @@ pub fn pid_alive(pid: u32) -> bool {
     !is_zombie(pid)
 }
 
+/// Windows: not known to be gone, so an owner is taken to be alive and its
+/// container is never reaped as an orphan from here.
+#[cfg(not(unix))]
+pub fn pid_alive(_pid: u32) -> bool {
+    true
+}
+
 /// Whether `/proc/<pid>/stat` names a zombie (`Z`) or dead (`X`) process;
 /// unreadable (no `/proc`, or gone meanwhile): not known to be one.
+#[cfg(unix)]
 fn is_zombie(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
@@ -1560,7 +1577,8 @@ esac"#;
     }
 }
 
-#[cfg(test)]
+// Unix-only: the tests drive scripts, modes, and signals.
+#[cfg(all(test, unix))]
 mod tests {
     use super::testing::{
         HANG_BODY, HAPPY_BODY, live_lock, recorded_calls, recorded_env, require_docker,

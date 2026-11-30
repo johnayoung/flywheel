@@ -8,6 +8,7 @@
 
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::{query_escape, resolve};
+use crate::util::Canonical;
 use crate::util::{fail, print_json, str_field};
 use serde_json::Value;
 use std::io::Write;
@@ -131,7 +132,7 @@ pub(crate) fn here(workspaces: &[Value]) -> Result<(String, Option<usize>), Stri
 /// (its path's length, its index).
 fn holding(workspace: &Value) -> Option<(usize, usize)> {
     let cwd = std::env::current_dir().ok()?;
-    let cwd = cwd.canonicalize().unwrap_or(cwd);
+    let cwd = cwd.canonical().unwrap_or(cwd);
     workspace["folders"]
         .as_array()?
         .iter()

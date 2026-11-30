@@ -17,11 +17,13 @@ fn draft(kind: &str, ws: &str, session: &str) -> Draft {
     }))
 }
 
+#[cfg(unix)]
 fn mode(path: &std::path::Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+#[cfg(unix)]
 #[test]
 fn rows_append_survive_a_reopen_and_page_newest_first() {
     let dir = tempfile::tempdir().unwrap();
@@ -53,6 +55,7 @@ fn rows_append_survive_a_reopen_and_page_newest_first() {
     assert_eq!(journal.len(), 6);
 }
 
+#[cfg(unix)]
 #[test]
 fn the_journal_rotates_by_size_keeps_its_files_and_forgets_the_rest() {
     let dir = tempfile::tempdir().unwrap();
@@ -524,6 +527,7 @@ fn a_digest_counts_turns_commands_cost_fanouts_and_reviews() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn presence_is_per_client_and_a_return_after_a_while_is_reported_once() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,5 +1,10 @@
 //! The flywheel-hub integration tests, one binary: each module is a former
 //! `tests/<name>.rs` file. Shared helpers are wired once here.
+//!
+//! Unix-only: sessions run `sh` scripts and the tests read modes and send
+//! signals. The Windows hub is checked by running it (docs/hub.md).
+
+#![cfg(unix)]
 
 #[path = "../support/mod.rs"]
 mod support;

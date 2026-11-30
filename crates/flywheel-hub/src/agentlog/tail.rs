@@ -83,7 +83,7 @@ impl JsonlTail {
     ) -> std::io::Result<bool> {
         let mut file = File::open(&self.path)?;
         let meta = file.metadata()?;
-        let identity = crate::util::file_identity(&meta);
+        let identity = crate::util::open_identity(&file)?;
         if self.identity.is_some_and(|known| known != identity) || meta.len() < self.offset {
             // Replaced or truncated: start over.
             self.offset = 0;

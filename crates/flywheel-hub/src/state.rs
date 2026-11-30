@@ -15,6 +15,7 @@ use crate::config::home_dir;
 use crate::git::WorktreeRef;
 use crate::layout::Layout;
 use crate::pty::ExitInfo;
+use crate::util::Canonical;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -932,7 +933,7 @@ pub fn validate_folder(raw: &Path) -> Result<PathBuf, StateError> {
             raw.display()
         )));
     }
-    let canonical = path.canonicalize().map_err(|e| {
+    let canonical = path.canonical().map_err(|e| {
         let why = match e.kind() {
             std::io::ErrorKind::NotFound => "does not exist".to_owned(),
             std::io::ErrorKind::PermissionDenied => {

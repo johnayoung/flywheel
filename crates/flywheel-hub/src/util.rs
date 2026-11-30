@@ -145,6 +145,42 @@ pub(crate) fn approved(yes: bool, json: bool, question: &str, err: &mut dyn Writ
     ask(question, err)
 }
 
+/// `std::fs::canonicalize`, minus Windows' verbatim prefix: `\\?\C:\x`
+/// is `C:\x`, `\\?\UNC\host\share` is `\\host\share`. Programs (cmd.exe
+/// first) refuse a verbatim working directory, and people read these
+/// paths. The same path on unix.
+pub fn canonical(path: impl AsRef<Path>) -> std::io::Result<std::path::PathBuf> {
+    let resolved = std::fs::canonicalize(path)?;
+    Ok(plain_path(resolved))
+}
+
+/// `path` without a Windows verbatim prefix (unchanged elsewhere).
+pub fn plain_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(windows)]
+    if let Some(text) = path.to_str() {
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+/// [`canonical`] as a method on paths.
+pub trait Canonical {
+    fn canonical(&self) -> std::io::Result<std::path::PathBuf>;
+}
+
+impl Canonical for Path {
+    fn canonical(&self) -> std::io::Result<std::path::PathBuf> {
+        canonical(self)
+    }
+}
+
 /// One word as a shell reads it back verbatim: as is when every character
 /// is plain, else single-quoted (a leading `~`, `^` or `=` is quoted too:
 /// shells expand those at a word's start). For showing a command a person
@@ -242,28 +278,48 @@ pub(crate) fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
-/// Which file `meta` describes: device and inode, so a file replaced at
-/// the same path (rotated, rewritten by rename) is told apart. Off unix
-/// there is no such id: every file reads `(0, 0)`.
-pub fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
+/// Which open file this is: device and inode (unix), volume serial and
+/// file index (Windows), so a file replaced at the same path (rotated,
+/// rewritten by rename) is told apart.
+pub fn open_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
+        let meta = file.metadata()?;
+        Ok((meta.dev(), meta.ino()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = meta;
-        (0, 0)
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        // SAFETY: plain data, filled in by the call below.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle is `file`'s, open for the call; `info` is a
+        // valid out pointer.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Ok((u64::from(info.dwVolumeSerialNumber), index))
     }
 }
 
-/// [`file_identity`] of the file at `path` (following symlinks), `None`
+/// [`open_identity`] of the file at `path` (following symlinks), `None`
 /// when it cannot be read.
 pub fn path_identity(path: &Path) -> Option<(u64, u64)> {
-    std::fs::metadata(path)
-        .ok()
-        .map(|meta| file_identity(&meta))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        open_identity(&std::fs::File::open(path).ok()?).ok()
+    }
 }
 
 #[cfg(test)]

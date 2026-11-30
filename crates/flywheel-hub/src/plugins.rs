@@ -36,7 +36,7 @@
 //! one (there is no download path).
 
 use crate::hub::{Hub, HubEvent};
-use crate::util::file_identity;
+use crate::util::path_identity;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -842,9 +842,8 @@ impl PluginHost {
 
     fn print(&self) -> ScanPrint {
         let meta = |path: &Path| {
-            std::fs::metadata(path)
-                .ok()
-                .map(|m| (file_identity(&m), m.len(), m.modified().ok()))
+            let m = std::fs::metadata(path).ok()?;
+            Some((path_identity(path)?, m.len(), m.modified().ok()))
         };
         let mut print = vec![(
             ENABLED_FILE.to_owned(),

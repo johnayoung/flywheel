@@ -22,6 +22,7 @@
 //! moved) and so forwarded to a collector with the rest.
 
 pub mod pressure;
+pub mod shared;
 
 use pressure::{Constraint, Pressure, Sampler};
 use serde::Serialize;

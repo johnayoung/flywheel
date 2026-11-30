@@ -371,9 +371,10 @@ stale_idle = "14d"
 | `build_sweep.stale_idle` | - | `14d` | restart |
 
 **Build budget:** sessions get `MAKEFLAGS`/`CARGO_MAKEFLAGS` (`-j<jobs> --jobserver-auth=fifo:<state-dir>/build-jobserver.fifo`, `jobs - 1` tokens) and `RUST_TEST_THREADS`/`NEXTEST_TEST_THREADS`;
-the hub's own values win (the jobserver pair together). Unheld: refilled.
+in a Cargo repo's linked worktree, `CARGO_BUILD_BUILD_DIR=<state-dir>/builds/<repo>-<hash>` (shared per repo; binaries stay in `target/`).
+The hub's own values win (the jobserver pair together). Unheld: refilled.
 
-**Build sweep:** deletes only `target/` (own dir, Cargo, git-ignored) of a known repo's linked worktrees, never a main checkout's. Kept: a live session or process (cwd, files, maps, mounts) in it,
+**Build sweep:** deletes only `target/` (own dir, Cargo, git-ignored) of a known repo's linked worktrees, never a main checkout's; and shared build dirs no process uses. Kept: a live session or process (cwd, files, maps, mounts) in it,
 `.fw-keep-build` at its root (line 1: RFC 3339 expiry), or untouched under `merged_idle` (HEAD in the default branch) / `stale_idle`; anything unsure. Rechecked before each delete, oldest first; checked every 10 min.
 
 Elsewhere: push (`notify.toml`: secrets), detection overrides (`agent-detection/`), plugins (`plugins/`), UI settings (`settings.json`).

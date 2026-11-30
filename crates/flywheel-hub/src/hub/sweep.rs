@@ -145,11 +145,13 @@ impl Hub {
         let config = self.options.build_sweep;
         let (folders, repos) = self.sweep_roots();
         let sessions = |dir: &Path| self.session_in(dir);
+        let shared = crate::budget::shared::all(&self.options.state_dir);
         let mut report = sweep::survey(&Look {
             repos: &repos,
             folders: &folders,
             config,
             sessions: &sessions,
+            shared: &shared,
             all,
         });
         if dry_run {

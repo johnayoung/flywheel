@@ -83,6 +83,9 @@ pub enum Why {
     Merged,
     /// Idle for `stale_idle`, whatever its branch.
     Stale,
+    /// A repo's shared build dir (`budget::shared`) no process uses: only
+    /// a rebuild is lost, so it may go whenever a disk needs the room.
+    Shared,
 }
 
 impl Why {
@@ -90,6 +93,7 @@ impl Why {
         match self {
             Self::Merged => "merged",
             Self::Stale => "stale",
+            Self::Shared => "shared",
         }
     }
 }
@@ -394,6 +398,8 @@ pub struct Look<'a> {
     pub config: SweepConfig,
     /// The hub session (not exited) working in a directory, named.
     pub sessions: &'a dyn Fn(&Path) -> Option<String>,
+    /// The repos' shared build dirs (`budget::shared::all`).
+    pub shared: &'a [PathBuf],
     pub all: bool,
 }
 
@@ -487,6 +493,46 @@ pub fn survey(look: &Look<'_>) -> Report {
             bytes: measured.bytes,
             newest: DateTime::<Utc>::from(measured.newest),
             why,
+            delete: false,
+            dev,
+        });
+    }
+    for dir in look.shared {
+        let keep = |reason: Reason, detail: String| Kept {
+            path: dir.clone(),
+            reason,
+            detail,
+        };
+        match scan.user_of(dir) {
+            Err(why) => {
+                kept.push(keep(Reason::Uncertain, format!("processes: {why}")));
+                continue;
+            }
+            Ok(Some(user)) => {
+                kept.push(keep(Reason::Process, user.text()));
+                continue;
+            }
+            Ok(None) => {}
+        }
+        let whole = wall + Duration::from_secs(86_400 * 365);
+        let (measured, dev) = match (
+            disk::measure(dir, whole),
+            disk::device(dir).map_err(|e| e.to_string()),
+        ) {
+            (Ok(m), Ok(dev)) => (m, dev),
+            (Err(e), _) | (_, Err(e)) => {
+                kept.push(keep(Reason::Uncertain, format!("build dir: {e}")));
+                continue;
+            }
+        };
+        candidates.push(Candidate {
+            path: dir.clone(),
+            repo: dir.clone(),
+            branch: None,
+            target: dir.clone(),
+            bytes: measured.bytes,
+            newest: DateTime::<Utc>::from(measured.newest),
+            why: Why::Shared,
             delete: false,
             dev,
         });
@@ -642,6 +688,13 @@ pub fn execute(
 /// Right before deleting `c`'s `target/`: still a linked worktree with
 /// that build dir, and checks 1-3 against a fresh look at every process.
 fn recheck(c: &Candidate, sessions: &dyn Fn(&Path) -> Option<String>) -> Option<(Reason, String)> {
+    if c.why == Why::Shared {
+        return match procs::Scan::take().user_of(&c.path) {
+            Err(why) => Some((Reason::Uncertain, format!("processes: {why}"))),
+            Ok(Some(user)) => Some((Reason::Process, user.text())),
+            Ok(None) => None,
+        };
+    }
     if !is_linked(&c.path) {
         return Some((Reason::NotLinked, "not a linked worktree".into()));
     }

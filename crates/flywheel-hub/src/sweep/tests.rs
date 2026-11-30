@@ -84,6 +84,7 @@ fn look<'a>(
         folders: repos,
         config: SweepConfig::default(),
         sessions,
+        shared: &[],
         all,
     }
 }
@@ -168,6 +169,43 @@ fn a_process_that_starts_in_a_candidate_before_deletion_keeps_it() {
     execute(&mut report, SweepConfig::default(), &in_a, &mut |_| {});
     assert_eq!(report.skipped[0].reason, Reason::Session);
     assert!(a.join("target").exists());
+}
+
+#[test]
+fn a_shared_build_dir_no_process_uses_may_go_and_one_in_use_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let busy = root.join("builds/busy-0123456789ab");
+    let idle = root.join("builds/idle-0123456789ab");
+    for d in [&busy, &idle] {
+        std::fs::create_dir_all(d.join("debug/deps")).unwrap();
+        std::fs::write(d.join("debug/deps/out"), vec![1u8; 8192]).unwrap();
+    }
+    let mut child = Command::new("sleep")
+        .arg("60")
+        .current_dir(&busy)
+        .spawn()
+        .unwrap();
+    let shared = [busy.clone(), idle.clone()];
+    let none: [PathBuf; 0] = [];
+    let mut report = survey(&Look {
+        repos: &none,
+        folders: &none,
+        config: SweepConfig::default(),
+        sessions: &nobody,
+        shared: &shared,
+        all: true,
+    });
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(report.candidates.len(), 1, "{report:#?}");
+    assert_eq!(report.candidates[0].why, Why::Shared);
+    assert!(report.candidates[0].bytes >= 8192);
+    assert_eq!(report.kept[0].path, busy);
+    assert_eq!(report.kept[0].reason, Reason::Process);
+    execute(&mut report, SweepConfig::default(), &nobody, &mut |_| {});
+    assert!(!idle.exists(), "{report:#?}");
+    assert!(busy.join("debug/deps/out").exists());
 }
 
 #[test]

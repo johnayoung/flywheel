@@ -60,7 +60,21 @@ impl Hub {
         if record.no_build_budget {
             return Vec::new();
         }
-        self.budget.env_for(explicit)
+        let mut env = self.budget.env_for(explicit);
+        // The repo's shared build dir, for a session in one of its linked
+        // worktrees (unless the hub's environment or the spawn names one).
+        let named =
+            |key: &str| std::env::var_os(key).is_some() || explicit.iter().any(|(k, _)| k == key);
+        if self.budget.config().enabled
+            && !named(crate::budget::shared::ENV)
+            && let Some(dir) = crate::budget::shared::for_cwd(&self.options.state_dir, &record.cwd)
+        {
+            env.push((
+                crate::budget::shared::ENV.to_owned(),
+                dir.to_string_lossy().into_owned(),
+            ));
+        }
+        env
     }
 
     /// Look at the pool and the machine every [`TICK`] (its own thread),

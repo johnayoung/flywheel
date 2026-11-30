@@ -4280,6 +4280,52 @@ async fn a_loop_runs_to_its_stop_with_receipts_and_no_prompt_in_between() {
 }
 
 #[tokio::test]
+async fn a_loop_on_a_folder_claude_has_not_trusted_stops_instead_of_waiting_on_its_dialog() {
+    let mut hub = TestHub::start().await;
+    hub.claude("lead", None, json!({})).await;
+    let repo = hub.root.join("repo");
+    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "base\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    std::fs::create_dir_all(hub.root.join("claude-config")).unwrap();
+    std::fs::write(
+        hub.root.join("claude-config/.claude.json"),
+        json!({"projects": {repo.to_str().unwrap(): {"hasTrustDialogAccepted": true}}}).to_string(),
+    )
+    .unwrap();
+    let workspace = hub.workspace.clone().unwrap();
+    let created = hub
+        .post(
+            "/api/loops",
+            json!({"name": "r", "goal": "Write found.md.", "workspace_id": workspace,
+                   "checks": [{"id": "D-1", "command": "test -f found.md"}], "start": true}),
+        )
+        .await;
+    let id = created["id"].as_str().unwrap().to_owned();
+    let deadline = Instant::now() + WAIT;
+    let lp = loop {
+        let lp = hub.get(&format!("/api/loops/{id}")).await;
+        if lp["state"] != "running" {
+            break lp;
+        }
+        assert!(Instant::now() < deadline, "{lp}");
+        sleep(Duration::from_millis(100)).await;
+    };
+    // The repo is trusted, its sibling worktree is not: no session starts.
+    assert_eq!(lp["state"], "stopped", "{lp}");
+    assert!(
+        lp["stop_reason"]
+            .as_str()
+            .unwrap()
+            .contains("has not trusted"),
+        "{lp}"
+    );
+    assert_eq!(lp["iterations"][0]["session"], "", "{lp}");
+}
+
+#[tokio::test]
 async fn a_loop_that_could_never_run_an_iteration_is_refused_at_create() {
     let mut hub = TestHub::start().await;
     hub.claude("lead", None, json!({})).await;

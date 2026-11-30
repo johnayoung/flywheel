@@ -31,6 +31,9 @@ const LOOPS_DIR: &str = "loops";
 /// How long an iteration's ended session gets to exit before its commit
 /// (the kill escalates to SIGKILL within it).
 const EXIT_WAIT: Duration = Duration::from_secs(super::KILL_GRACE.as_secs() + 2);
+/// How long an iteration may wait on a dialog (no one answers it) before
+/// it is cut.
+const BLOCKED_GRACE: chrono::Duration = chrono::Duration::seconds(60);
 /// Telemetry events read per page for an iteration's receipts.
 const EVENTS_PAGE: usize = 1000;
 /// The identity of the commits the hub makes for an iteration.
@@ -465,6 +468,17 @@ impl Hub {
             let dir = worktree
                 .as_ref()
                 .map_or(lp.folder.clone(), |w| w.path.clone());
+            if lp.kind == crate::agent::SessionKind::Claude
+                && let Some(config) =
+                    claude_global_config(self.options.claude_config_dir.as_deref())
+                && !crate::loops::claude_trusts(&config, &dir)
+            {
+                return Err(format!(
+                    "{UNTRUSTED}: Claude Code has not trusted {} or a folder above it (accept its \
+                     trust dialog once in a session there, then start the loop)",
+                    dir.display()
+                ));
+            }
             let base = worktree.as_ref().and_then(|_| head(&dir));
             let note = lp.note.clone();
             let name = self.unique_session_name(&format!("{}-it{n}", lp.name));
@@ -527,6 +541,12 @@ impl Hub {
                         &format!("its session did not start: {e}"),
                     ));
                     saved.stall += 1;
+                    // Every iteration would stop on the same dialog.
+                    if e.starts_with(UNTRUSTED) {
+                        saved.state = LoopState::Stopped;
+                        saved.stop_reason = Some(e);
+                        saved.finished_at = Some(Utc::now());
+                    }
                 }
             }
             Ok(())
@@ -560,8 +580,17 @@ impl Hub {
         });
         let late =
             Utc::now() - cur.started_at > chrono::Duration::minutes(i64::from(lp.stops.minutes));
+        // A dialog waiting on a person: no one is watching an iteration.
+        let stuck = self.agent_status(&cur.session).filter(|v| {
+            v.state == crate::status::State::Blocked && Utc::now() - v.since > BLOCKED_GRACE
+        });
         let cut = if let Some(why) = ended {
             Some(why)
+        } else if let Some(view) = stuck {
+            Some(format!(
+                "blocked on a dialog no one answers: {}",
+                view.detail.as_deref().unwrap_or("a prompt")
+            ))
         } else if finished || exited {
             None
         } else if late {
@@ -843,6 +872,22 @@ fn git_lines(dir: &Path, args: &[&str]) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The start of a session error that stops the loop: Claude Code would
+/// open every iteration on its folder-trust dialog.
+const UNTRUSTED: &str = "untrusted folder";
+
+/// Claude Code's global config beside its config dir: `~/.claude.json`
+/// for the default `~/.claude`, else `$CLAUDE_CONFIG_DIR/.claude.json`;
+/// `None` when unreadable (trust is then not judged).
+fn claude_global_config(config_dir: Option<&Path>) -> Option<serde_json::Value> {
+    let dir = config_dir?;
+    let path = match (dir.file_name(), dir.parent()) {
+        (Some(name), Some(home)) if name == ".claude" => home.join(".claude.json"),
+        _ => dir.join(".claude.json"),
+    };
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
 /// The root of the git repo holding `dir`, if any.

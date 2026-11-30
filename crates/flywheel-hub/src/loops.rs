@@ -642,6 +642,17 @@ fn clip(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
+/// Whether Claude Code trusts `dir` given its global config (`.claude.json`):
+/// `dir` or a folder above it has its trust dialog accepted. An untrusted
+/// folder opens on that dialog, which no one answers in a loop.
+pub fn claude_trusts(config: &serde_json::Value, dir: &std::path::Path) -> bool {
+    let projects = &config["projects"];
+    dir.ancestors().any(|d| {
+        d.to_str()
+            .is_some_and(|d| projects[d]["hasTrustDialogAccepted"].as_bool() == Some(true))
+    })
+}
+
 /// The last `max` bytes of `text`, cut at a char boundary.
 pub fn tail(text: &str, max: usize) -> &str {
     if text.len() <= max {
@@ -823,6 +834,22 @@ mod tests {
             "{} bytes",
             text.len()
         );
+    }
+
+    #[test]
+    fn claude_trust_is_the_folder_or_one_above_it() {
+        let config = serde_json::json!({"projects": {
+            "/home/u/code": {"hasTrustDialogAccepted": true},
+            "/tmp/x": {"hasTrustDialogAccepted": false}
+        }});
+        let p = std::path::Path::new;
+        assert!(claude_trusts(
+            &config,
+            p("/home/u/code/repo.worktrees/loop-a")
+        ));
+        assert!(!claude_trusts(&config, p("/tmp/x.worktrees/loop-a")));
+        assert!(!claude_trusts(&config, p("/tmp/x")));
+        assert!(!claude_trusts(&serde_json::json!({}), p("/home/u/code")));
     }
 
     #[test]

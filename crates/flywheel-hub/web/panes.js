@@ -168,12 +168,17 @@ window.FwHubPanes = function (ctx) {
     const pendingBadge = el("span", { className: "pane-pending", hidden: true, role: "status" });
     const bannerActions = el("span", { className: "banner-actions" });
     const banner = el("div", { className: "banner pane-banner", hidden: true, role: "status" }, bannerText, bannerActions);
-    const root = el("section", { className: "pane", dataset: { pane: paneId } }, head, el("div", { className: "pane-body" }, host, pendingBadge), banner);
+    // The answer to the operator's last prompt, pinned above the terminal
+    // (app-stage.js fills it); folded to one line, dismissable.
+    const answer = el("div", { className: "pane-answer", hidden: true });
+    const root = el("section", { className: "pane", dataset: { pane: paneId } }, head, answer, el("div", { className: "pane-body" }, host, pendingBadge), banner);
 
     const pane = {
       id: paneId,
       el: root,
       head,
+      answer,
+      answerOpen: false,
       host,
       sessionId: null,
       term: null,

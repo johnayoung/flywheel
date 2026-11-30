@@ -242,6 +242,13 @@ impl Hub {
         if relayed {
             mark_relayed(&mut drafts);
         }
+        if event == "UserPromptSubmit"
+            && let Some(prompt) = payload.get("prompt").and_then(serde_json::Value::as_str)
+        {
+            self.note_answer_prompt(session, prompt);
+        } else {
+            self.note_answer_turn_end(session, &drafts);
+        }
         if let Ok(record) = self.store().session(session) {
             name_session(&mut drafts, SessionKind::Claude, record);
         }
@@ -272,10 +279,13 @@ impl Hub {
         if let Some(title) = drafts.iter().find_map(|d| match &d.what {
             What::TurnStarted { title, .. } => Some(title.clone()),
             _ => None,
-        }) && !self.note_prompt(&record.id, &title)
-        {
-            mark_relayed(&mut drafts);
+        }) {
+            self.note_answer_prompt(&record.id, &title);
+            if !self.note_prompt(&record.id, &title) {
+                mark_relayed(&mut drafts);
+            }
         }
+        self.note_answer_turn_end(&record.id, &drafts);
         if drafts.iter().any(|d| matches!(d.what, What::Usage { .. })) {
             let priced = self
                 .commands
@@ -495,6 +505,20 @@ fn links_of(record: &SessionRecord) -> crate::telemetry::SessionLinks {
 
 /// Mark the prompt in `drafts` relayed: it answers nothing the session
 /// asked (see [`Hub::note_prompt`]).
+impl Hub {
+    /// A turn's end among `drafts`: its closing message pinned when the
+    /// operator started it (see `answers`).
+    fn note_answer_turn_end(&self, session: &str, drafts: &[Draft]) {
+        for draft in drafts {
+            match &draft.what {
+                What::TurnFinished { ending } => self.note_answer_end(session, ending.as_deref()),
+                What::TurnFailed { .. } => self.note_answer_failed(session),
+                _ => {}
+            }
+        }
+    }
+}
+
 fn mark_relayed(drafts: &mut [Draft]) {
     for draft in drafts {
         if let What::TurnStarted { relayed, .. } = &mut draft.what {

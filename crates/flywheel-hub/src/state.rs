@@ -334,6 +334,20 @@ pub struct SessionRecord {
     /// again after a compaction, inherited by a successor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_state: Option<crate::workstate::WorkState>,
+    /// The closing message of the last turn the operator started (see
+    /// `hub::answers`): the answer to what they last asked, pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<LastAnswer>,
+}
+
+/// The answer to the operator's last prompt (see [`SessionRecord::answer`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastAnswer {
+    /// What they asked (its start).
+    pub prompt: String,
+    /// The end of the turn's closing message, scrubbed and capped.
+    pub text: String,
+    pub at: DateTime<Utc>,
 }
 
 /// How a live upgrade relaunches the agent sessions it took over

@@ -172,14 +172,15 @@ Each session's turns, calls, subagents, plan, waits, context, cost, and rate lim
 
 - **Fleet** (`fw hub fleet [--lanes]`): lanes (needs you, moving, waiting, finished, idle), list, **Insights**; header: build slots, the machine's bound, disk use, the last sweep (`fw hub budget`).
 - **Needs you** (sidebar, `fw hub inbox`, `fw hub holds`): blocked, then `asking` (a closing question or an `ask_operator` ask), answered in the row; only your reply or its lead's message answers one, never a watch or relay. Holds: kind (`needs_input` `awaiting_approval` `permission` `gate`) + cause; alike ones fold into one row, answered at once. Answers kept: `fw hub decisions`.
-- **Inbox**: an ask answered before (same cause, 7 days) offers **Same answer**; **Later** snoozes an hour on every device (`fw hub holds --snooze`); empty: **All caught up**.
+- **Pinned answer**: a turn you prompted pins its closing message over the terminal (`answer`); dismissed until the next.
+- **Inbox**: an ask answered before (same cause, 7d) offers **Same answer**; **Later** snoozes it an hour hub-wide (`holds --snooze`).
 - **Handoffs**: the `handoff` tool (`prompt`, `name`?, `reason`?) saves one: a Needs you row until **Start** (**Review** edits) or **Dismiss**; a newer one with the same name replaces it. `fw hub continue SESSION [--handoff ID]` starts one, linked; refused while an earlier successor runs unless `--another`; its queue moves to the successor.
 - **Agent messages**: `list_sessions`, `message_session` (typed or queued, signed).
 - **Compaction**: Claude sessions compact at 400k (`CLAUDE_CODE_AUTO_COMPACT_WINDOW` overrides); after one, the hub restores the sessions it leads, its watches, its open ask, its rulings, and a hint to reload hub tools.
 - **Mid-turn**: a lead's message to its working child, or any `priority` one, goes in at once: Claude Enter (next tool call; `priority` or Haiku: Ctrl-X Ctrl-S on CLI 2.1.281+, else after the turn), Codex Enter (steer). Never while ending, compacting, or typed into; others wait for the turn.
 - **Fencing**: while a successor runs, the old session may only read, message it, propose a handoff, or end itself; messages to it go to the successor.
 - **Rulings** (`record_ruling`): the operator's words, verbatim; a `topic` replaces, `retire` drops. Said after compaction, inherited on handoff.
-- **Saved state** (`save_state`): one snapshot (6000 chars) of what only the agent knows; each save replaces it. Said after compaction, inherited on handoff; `session_status` shows its age.
+- **Saved state** (`save_state`): one snapshot (6000 chars), each save replaces it; said after compaction, inherited on handoff.
 - **Asks**: `decide` and approvals need `context` and `recommendation`; an update that needs nothing is a closing message, not an ask.
 - **Agent starts**: `start_session` starts a linked session as the caller (kind, account, perms); `session_status` reads one (branch tip, unread queue, cost incl. children). Children report via a `children` watch; waiting lead: `background`. Policy (pane menu, `fw hub starts --policy`, `agent_starts.policy`): `ask`, `allowed`, `off`; `[agent_starts]` limits; `fw hub new` inside an agent obeys it.
 - **Agent ends**: `end_session` (`graceful`: `final_prompt` at the turn boundary, then the end; `at_rest`); `replace_session` (successor first; only `model` changes). Never mid-flight (rest rules, no open call or subagent); past `wait_minutes` (20, max 120): called off.

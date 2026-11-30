@@ -461,6 +461,14 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
   user-select: none;
 }
 .pane.focused .pane-head { color: var(--ink-2); }
+/* The answer to the operator's last prompt, pinned over the terminal. */
+.pane-answer { flex: none; border-bottom: 1px solid var(--rule); background: var(--paper, var(--bg)); font: 400 11px/1.45 var(--mono); color: var(--ink-2); }
+.pane-answer-bar { display: flex; align-items: center; min-width: 0; }
+.pane-answer-toggle { flex: 1 1 auto; display: flex; align-items: baseline; gap: .5rem; min-width: 0; padding: .28rem .45rem; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.pane-answer-kicker { flex: none; font-size: 9px; letter-spacing: .12em; text-transform: uppercase; color: var(--signal); }
+.pane-answer-age { flex: none; color: var(--ink-3); }
+.pane-answer-line { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pane-answer-text { max-height: 40vh; overflow: auto; padding: 0 .6rem .5rem; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); }
 .pane-head .glyph svg { width: .72rem; height: .72rem; }
 .pane-head .dot { width: .42rem; height: .42rem; box-shadow: none; }
 /* Narrow panes: the name keeps its room; the size badge gives way first,

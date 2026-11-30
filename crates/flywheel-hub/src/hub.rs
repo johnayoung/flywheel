@@ -14,6 +14,7 @@ pub use close::close_words;
 pub use endings::{AgentEnd, AgentReplace, FORCE_REFUSED};
 pub(crate) use holds::permission_decision;
 pub use relaunches::stale_note;
+mod answers;
 mod labels;
 pub mod leases;
 mod links;
@@ -652,6 +653,9 @@ pub struct Hub {
     /// on their way to the sessions they answer (`hub/holds.rs`).
     decisions: crate::holds::DecisionStore,
     batches: Mutex<std::collections::HashMap<String, String>>,
+    /// Sessions whose running turn the operator started: their prompt's
+    /// start (see `answers`).
+    operator_turns: Mutex<std::collections::HashMap<String, String>>,
     /// What every agent session does (see [`crate::telemetry`]).
     telemetry: Arc<crate::telemetry::Telemetry>,
     /// The compile-job pool sessions share (see [`crate::budget`]).
@@ -825,6 +829,7 @@ impl Hub {
             perms: Arc::new(crate::perms::Runtime::new(&options_state_dir, perms_env)),
             decisions: crate::holds::DecisionStore::new(&options_state_dir),
             batches: Mutex::default(),
+            operator_turns: Mutex::default(),
             audit: std::sync::OnceLock::new(),
             _serve_lock: serve_lock,
         }))

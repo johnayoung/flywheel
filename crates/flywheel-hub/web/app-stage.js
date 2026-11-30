@@ -246,9 +246,52 @@ function wirePane(pane) {
   bindDrop(pane.el, () => pane.id);
 }
 
+// The answer to the operator's last prompt (the session's `answer`),
+// pinned over its terminal until dismissed on this device (a newer answer
+// comes back): one line folded, the whole kept text open.
+const ANSWER_SEEN = "answer.dismissed.";
+function renderPaneAnswer(pane, session) {
+  const answer = session && session.answer;
+  const dismissed = answer && localStorage.getItem(ANSWER_SEEN + session.id) === answer.at;
+  if (!answer || dismissed) {
+    if (!pane.answer.hidden) {
+      pane.answer.hidden = true;
+      pane.answer.replaceChildren();
+    }
+    return;
+  }
+  pane.answer.hidden = false;
+  const first = answer.text.split("\n").find((l) => l.trim()) || "";
+  const toggle = () => {
+    pane.answerOpen = !pane.answerOpen;
+    renderPaneAnswer(pane, sessionById(pane.sessionId));
+  };
+  const dismiss = () => {
+    localStorage.setItem(ANSWER_SEEN + session.id, answer.at);
+    pane.answerOpen = false;
+    renderPaneAnswer(pane, sessionById(pane.sessionId));
+  };
+  morph(pane.answer, [
+    el(
+      "div",
+      { className: "pane-answer-bar" },
+      el(
+        "button",
+        { type: "button", className: "pane-answer-toggle", "aria-expanded": String(pane.answerOpen), title: pane.answerOpen ? "Fold the answer" : `The answer to "${answer.prompt}": open`, onclick: toggle },
+        el("span", { className: "pane-answer-kicker", textContent: "Answer" }),
+        el("span", { className: "pane-answer-age", textContent: age(answer.at) }),
+        el("span", { className: "pane-answer-line", textContent: pane.answerOpen ? `to: ${answer.prompt}` : first }),
+      ),
+      iconButton("x", "Dismiss: back when a newer answer comes", dismiss),
+    ),
+    pane.answerOpen ? el("div", { className: "pane-answer-text", tabIndex: 0, textContent: answer.text }) : null,
+  ].filter(Boolean));
+}
+
 function renderPaneHead(pane) {
   const session = sessionById(pane.sessionId);
   if (session) pane.lastName = session.name;
+  renderPaneAnswer(pane, session);
   if (!session || phone()) {
     pane.head.replaceChildren();
     return;

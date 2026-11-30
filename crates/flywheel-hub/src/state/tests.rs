@@ -141,6 +141,7 @@ fn running_session(workspace_id: &str, cwd: &Path) -> SessionRecord {
         handoffs: Vec::new(),
         rulings: Vec::new(),
         work_state: None,
+        answer: None,
         start_sessions: None,
         start_requests: Vec::new(),
         starts_made: 0,

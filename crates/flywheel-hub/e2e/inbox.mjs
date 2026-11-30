@@ -83,7 +83,8 @@ esac
 printf '> '
 while IFS= read -r line; do
   clean=$(printf '%s' "$line" | tr -cd 'a-zA-Z0-9 ,.-' | sed 's/^200//; s/201$//')
-  [ -n "$clean" ] && rep UserPromptSubmit "{\\"prompt\\":\\"$clean\\"}" && echo "got: $clean"
+  [ -n "$clean" ] && rep UserPromptSubmit "{\\"prompt\\":\\"$clean\\"}" && echo "got: $clean" \\
+    && rep Stop "{\\"last_assistant_message\\":\\"Deploying to $clean.\\\\n\\\\nIt takes ten minutes.\\"}"
 done
 `,
   { mode: 0o755 },
@@ -118,6 +119,23 @@ try {
   const regionGroup = async () => ((await api("GET", "/api/holds")).groups || []).find((g) => g.cause === "deploy region");
 
   const ws = await api("POST", "/api/workspaces", { name: "e2e", folders: [repo] });
+  browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
+  const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const pp = await phone.newPage();
+  await pp.goto(`${base}/login?token=${token}`);
+  await pp.waitForURL(`${base}/`);
+  // Nothing waits: the start screen says so.
+  const caught = await until("all caught up", () => pp.evaluate(() => document.querySelector("#empty-attention .attn-caught-up")?.textContent || ""), 20000).catch(() => "");
+  check(caught === "All caught up: nothing waits on you.", `phone: all caught up (${caught})`);
+  const place = await pp.evaluate(() => {
+    const r = document.querySelector("#empty-attention .attn-caught-up").getBoundingClientRect();
+    const shifted = [...document.querySelectorAll("*")].filter((n) => n.scrollLeft > 0).map((n) => `${n.tagName}#${n.id}.${n.className}:${n.scrollLeft}`);
+    return { left: r.left, right: r.right, scrollX: window.scrollX, shifted };
+  });
+  check(place.left >= 0 && place.right <= 391 && place.scrollX === 0 && !place.shifted.length, `phone: nothing is scrolled sideways (${JSON.stringify(place)})`);
+  await pp.screenshot({ path: path.join(out, "phone-caught-up.png") });
+  // Then, asks arrive.
+
   // a asks and is answered.
   const a = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "a", prompt: "ASKME", cols: 100, rows: 30 });
   const first = await until("a's ask", regionGroup);
@@ -133,11 +151,7 @@ try {
   });
   check(second.previous && second.previous.answer === "us-east" && second.previous.session_name === "a", `b's ask carries a's answer (${JSON.stringify(second.previous)})`);
 
-  browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
-  const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
-  const pp = await phone.newPage();
-  await pp.goto(`${base}/login?token=${token}`);
-  await pp.waitForURL(`${base}/`);
+  await pp.reload();
   await pp.waitForSelector("#empty-attention .attn-prev", { timeout: 15000 }).catch(() => {});
   const card = await pp.evaluate(() => {
     const prev = document.querySelector("#empty-attention .attn-prev");
@@ -171,16 +185,26 @@ try {
   const given = await until("b answered", async () => (await api("GET", `/api/decisions?session=${b.id}`)).decisions.find((d) => d.answer === "us-east"), 20000).catch(() => null);
   check(!!given && given.by === "operator", `"Same answer" answers b with us-east, as the operator (${JSON.stringify(given)})`);
 
-  // Nothing waits: the start screen says so.
-  const caught = await until("all caught up", () => pp.evaluate(() => document.querySelector("#empty-attention .attn-caught-up")?.textContent || ""), 20000).catch(() => "");
-  check(caught === "All caught up: nothing waits on you.", `phone: all caught up (${caught})`);
-  const place = await pp.evaluate(() => {
-    const r = document.querySelector("#empty-attention .attn-caught-up").getBoundingClientRect();
-    const shifted = [...document.querySelectorAll("*")].filter((n) => n.scrollLeft > 0).map((n) => `${n.tagName}#${n.id}.${n.className}:${n.scrollLeft}`);
-    return { left: r.left, right: r.right, scrollX: window.scrollX, shifted };
+  // The answer to what the operator sent is pinned over b's terminal on
+  // the desktop: one line, opened in full, dismissed.
+  const desk = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await desk.newPage();
+  await until("b's answer pinned", async () => (await api("GET", `/api/sessions/${b.id}`)).answer, 20000);
+  await page.goto(`${base}/login?token=${token}#session=${b.id}`);
+  await page.waitForSelector(".pane .pane-answer:not([hidden])", { timeout: 15000 }).catch(() => {});
+  const bar = await page.evaluate(() => {
+    const a = document.querySelector(".pane .pane-answer:not([hidden])");
+    return a ? { text: a.textContent, term: !!a.closest(".pane").querySelector(".pane-term .xterm") } : null;
   });
-  check(place.left >= 0 && place.right <= 391 && place.scrollX === 0 && !place.shifted.length, `phone: nothing is scrolled sideways (${JSON.stringify(place)})`);
-  await pp.screenshot({ path: path.join(out, "phone-caught-up.png") });
+  check(bar && /Answer.*Deploying to us-east\./.test(bar.text) && bar.term, `desktop: the answer is pinned over the terminal (${JSON.stringify(bar)})`);
+  await page.locator(".pane .pane-answer-toggle").click();
+  const open = await page.evaluate(() => document.querySelector(".pane .pane-answer-text")?.textContent || "");
+  check(open === "Deploying to us-east.\n\nIt takes ten minutes.", `desktop: opened, it shows the whole answer (${JSON.stringify(open)})`);
+  await page.screenshot({ path: path.join(out, "desktop-pinned-answer.png") });
+  await page.locator(".pane .pane-answer .icon").click();
+  const gone = await page.evaluate(() => document.querySelector(".pane .pane-answer").hidden);
+  check(gone, "desktop: dismissed, the strip goes");
+
 } finally {
   if (browser) await browser.close();
   hub.kill("SIGTERM");

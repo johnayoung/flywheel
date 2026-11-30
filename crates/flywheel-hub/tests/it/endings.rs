@@ -3605,6 +3605,67 @@ async fn a_leads_cost_counts_the_sessions_under_it() {
     );
 }
 
+async fn pinned_answer(hub: &TestHub, id: &str) -> Value {
+    hub.session(id).await["answer"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_answer_to_the_operators_last_prompt_stays_pinned() {
+    let mut hub = TestHub::start().await;
+    let agent = hub.claude("solo", None, json!({})).await;
+    agent
+        .hook("UserPromptSubmit", json!({"prompt": "Simplify the plan?"}))
+        .await;
+    agent
+        .hook(
+            "Stop",
+            json!({"last_assistant_message": "Yes: three steps.\n\n1. A\n2. B\n3. C"}),
+        )
+        .await;
+    let deadline = Instant::now() + WAIT;
+    while pinned_answer(&hub, &agent.id).await.is_null() {
+        assert!(Instant::now() < deadline, "nothing pinned");
+        sleep(Duration::from_millis(50)).await;
+    }
+    let answer = pinned_answer(&hub, &agent.id).await;
+    assert_eq!(answer["prompt"], "Simplify the plan?");
+    assert!(
+        answer["text"].as_str().unwrap().ends_with("3. C"),
+        "{answer}"
+    );
+    // A relayed turn (a hub notice, a watch) does not replace it.
+    agent
+        .hook(
+            "UserPromptSubmit",
+            json!({"prompt": "From the flywheel hub: your message abc was delivered."}),
+        )
+        .await;
+    agent
+        .hook("Stop", json!({"last_assistant_message": "Noted."}))
+        .await;
+    sleep(WOULD_HAVE).await;
+    assert_eq!(pinned_answer(&hub, &agent.id).await, answer);
+    // The operator's next prompt's answer does.
+    agent
+        .hook("UserPromptSubmit", json!({"prompt": "And step 2?"}))
+        .await;
+    agent
+        .hook(
+            "Stop",
+            json!({"last_assistant_message": "B is the migration."}),
+        )
+        .await;
+    let deadline = Instant::now() + WAIT;
+    while pinned_answer(&hub, &agent.id).await["prompt"] != "And step 2?" {
+        assert!(Instant::now() < deadline, "not replaced");
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        pinned_answer(&hub, &agent.id).await["text"],
+        "B is the migration."
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_that_dies_wakes_its_lead_and_one_it_ended_does_not() {
     let mut hub = TestHub::start().await;

@@ -1,7 +1,7 @@
 name: Release
 
 # Builds the `flywheel` and `fw` binaries for every supported target,
-# packages each target as a tar.gz with a sha256 sum, and attaches them to a
+# packages each target as a tar.gz (Windows: a zip) with a sha256 sum, and attaches them to a
 # GitHub Release for the tag.
 #
 # Triggers:
@@ -45,6 +45,8 @@ jobs:
             runner: macos-14
           - target: aarch64-apple-darwin
             runner: macos-14
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2022
     steps:
       - uses: actions/checkout@v4
         with:
@@ -62,6 +64,7 @@ jobs:
         run: cargo build --release --locked -p flywheel --target ${{ matrix.target }}
       - name: Smoke-test native binaries
         if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
         run: |
           set -euo pipefail
           for bin in flywheel fw; do
@@ -79,17 +82,25 @@ jobs:
           name="flywheel-${ref}-${{ matrix.target }}"
           stage="dist/${name}"
           mkdir -p "${stage}"
-          cp "target/${{ matrix.target }}/release/flywheel" "target/${{ matrix.target }}/release/fw" "${stage}/"
           cp LICENSE README.md "${stage}/"
-          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
-          (cd dist && shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256")
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            cp "target/${{ matrix.target }}/release/flywheel.exe" "target/${{ matrix.target }}/release/fw.exe" "${stage}/"
+            archive="${name}.zip"
+            (cd dist && 7z a -tzip -bso0 "${archive}" "${name}")
+          else
+            cp "target/${{ matrix.target }}/release/flywheel" "target/${{ matrix.target }}/release/fw" "${stage}/"
+            archive="${name}.tar.gz"
+            tar -C dist -czf "dist/${archive}" "${name}"
+          fi
+          (cd dist && sha256sum "${archive}" 2>/dev/null > "${archive}.sha256" || shasum -a 256 "${archive}" > "${archive}.sha256")
           echo "name=${name}" >> "$GITHUB_OUTPUT"
+          echo "archive=${archive}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.package.outputs.name }}
           path: |
-            dist/${{ steps.package.outputs.name }}.tar.gz
-            dist/${{ steps.package.outputs.name }}.tar.gz.sha256
+            dist/${{ steps.package.outputs.archive }}
+            dist/${{ steps.package.outputs.archive }}.sha256
           if-no-files-found: error
 
   release:
@@ -108,7 +119,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          cat ./*.tar.gz.sha256 > SHA256SUMS
+          cat ./*.sha256 > SHA256SUMS
           sha256sum --check SHA256SUMS
       - name: Publish
         env:
@@ -118,8 +129,8 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "${TAG}" > /dev/null 2>&1; then
-            gh release upload "${TAG}" dist/*.tar.gz dist/*.sha256 dist/SHA256SUMS --clobber
+            gh release upload "${TAG}" dist/*.tar.gz dist/*.zip dist/*.sha256 dist/SHA256SUMS --clobber
           else
-            gh release create "${TAG}" dist/*.tar.gz dist/*.sha256 dist/SHA256SUMS \
+            gh release create "${TAG}" dist/*.tar.gz dist/*.zip dist/*.sha256 dist/SHA256SUMS \
               --title "${TAG}" --generate-notes --verify-tag
           fi

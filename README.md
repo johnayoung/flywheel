@@ -1,82 +1,118 @@
 # flywheel
 
-An orchestration loop for AI coding agents: the agent is the brain, flywheel is the control plane — it invokes the agent against a structured task, verifies completion claims with graders, and records the full execution history.
+**Run a fleet of AI coding agents from one place, and land only work that was verified.**
+
+[![Release](https://img.shields.io/github/v/release/johnayoung/flywheel)](https://github.com/johnayoung/flywheel/releases)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+![Rust 1.91+](https://img.shields.io/badge/rust-1.91%2B-orange)
+![Platforms](https://img.shields.io/badge/platforms-linux%20%7C%20macos%20%7C%20windows-lightgrey)
+
+flywheel drives Claude Code and Codex through their own CLIs. Two halves, one binary (`fw`):
+
+- **`fw hub`** — a web workspace whose server owns every agent terminal. Browsers, phones, and other machines come and go; sessions keep running. A fleet board, a Needs-you inbox, live work maps, and lead agents that start, watch, and review their own workers.
+- **`fw worker`** — the landing loop. Each task runs in its own git worktree, is checked by graders the agent cannot edit (including blind held-out tests), and lands by fast-forward or pull request only when they pass.
+
+![A lead session with its live work map](docs/images/hub-session.png)
+
+## Why
+
+Agents are fast and confident, and wrong often enough that you cannot merge on their word. flywheel treats every agent claim as untrusted:
+
+- **Graders gate landing.** Nothing lands that was not verified against the exact base it lands on (a moved base means rebase and re-verify).
+- **Held-out oracles.** A test authored blind, before the work, decides whether a task is done, so the agent never writes the test that grades it.
+- **The worker never commits to your branch.** Landing is a fast-forward merge or a PR with the grader receipts in its body.
+- **Changes to the agent setup are measured.** `fw eval` replays past tasks under a new CLAUDE.md, model, or skill set and compares pass rate and cost against the measured noise before anything is promoted.
+
+## The hub
+
+<table>
+<tr>
+<td width="62%"><img src="docs/images/hub-fleet.png" alt="Fleet board: every agent session by state"></td>
+<td width="38%"><img src="docs/images/hub-phone.png" alt="The hub on a phone: answer an agent's question"></td>
+</tr>
+<tr>
+<td>Fleet board: every agent session, most urgent first, with cost and context.</td>
+<td>On a phone: answer what an agent asks, from anywhere.</td>
+</tr>
+</table>
+
+- **Sessions outlive the browser.** The server owns each PTY; `fw hub upgrade` swaps the binary with sessions kept.
+- **Needs you.** Questions, permission prompts, and finished reports surface in one inbox; answers go straight back to the agent.
+- **Leads and workers.** An agent can start sessions in their own worktrees, watch them, message them, and end them through the hub's MCP tools, within limits you set.
+- **Telemetry from hooks, not scraping.** Tool calls, turns, plans, context, and cost per session, folded into the board and a timeline you can replay.
+- **Many machines.** Hubs peer with each other; start and drive a session on another machine from one UI. Linux, macOS, and Windows.
+
+![Workspaces, Needs you, and running sessions](docs/images/hub-home.png)
+
+## Install
+
+```bash
+cargo install --git https://github.com/johnayoung/flywheel flywheel   # Rust 1.91+; gives fw and flywheel
+```
+
+Prebuilt binaries (Linux x86_64/aarch64 static, macOS x86_64/aarch64, Windows x86_64) are on every [release](https://github.com/johnayoung/flywheel/releases). The agent CLIs (`claude`, `codex`) must be on `PATH` and logged in.
 
 ## Quickstart
 
-Install (gives `flywheel` and its alias `fw`):
+The hub:
 
 ```bash
-cargo install --git https://github.com/johnayoung/flywheel flywheel   # Rust 1.91+
-cargo install --path crates/flywheel                                   # or from a checkout
+fw hub start     # detached on 127.0.0.1:7420; prints a one-time login URL
+fw hub open      # this machine's browser, signed in
+id=$(fw hub new myrepo --create --folder ~/code/myrepo --kind claude --prompt "Fix the failing test")
+fw hub wait "$id" --until done
 ```
 
-Prebuilt binaries (linux x86_64/aarch64, macOS x86_64/aarch64) are attached to each [GitHub Release](https://github.com/johnayoung/flywheel/releases).
+Phone or another machine: `tailscale serve --bg http://127.0.0.1:7420`, then `fw hub url --qr`. Security model first: [docs/hub.md](docs/hub.md).
+
+The landing loop:
 
 ```bash
-flywheel init           # set up the project + skills; prints a suggested .flywheel.toml (writes nothing into the repo)
-claude login            # or export ANTHROPIC_API_KEY=... -- authenticate the agent CLI first
-flywheel worker --once  # claim one task, run it, exit
-flywheel                # operator console (alias: fw)
+fw init             # set up the project and the authoring skills (writes nothing into the repo)
+fw worker --once    # claim one task, run it in a worktree, verify, land, exit
+fw                  # operator console
 ```
 
-Any git repo works, `fw init` or not: flywheel keeps its state under `$FLYWHEEL_HOME/projects/<id>/` (default `~/.flywheel`), keyed by an id it stores in the repo's `.git/config`. `fw project ls` lists the known projects.
-
-Settings: `~/.flywheel/config.toml` (yours), an optional committed `.flywheel.toml` (`verify`, `protected_paths`, `land`, `project_id`; honored after `fw trust`), and a per-project `config.toml` in the home. `fw config` shows the effective values and where each came from ([docs/configuration.md](docs/configuration.md)).
-
-The worker drives the agent through its CLI (`claude`, or `codex` via `fw worker --agent codex`), so the CLI must be on `PATH` and authenticated before the first run.
-
-`flywheel <verb> --help` lists each verb's flags (`status`, `live`, `history`, `show`, `say`, `interrupt`, `approve`, `reject`, `audit`, ...).
-
-## Authoring skills
-
-Tasks are the input to the loop; flywheel ships the spec-driven pipeline that produces them as Claude Code skills (five pipeline skills plus an operator runbook). `fw init` installs them at user level (`$CLAUDE_CONFIG_DIR/skills`, default `~/.claude/skills`; `--no-skills` skips):
-
-- **`/fw-spec`** — interview an idea into ungameable, end-state success criteria, written as a numbered spec.
-- **`/fw-plan`** — compile a spec or request into right-sized tasks, each spined on the strongest reward-hack-resistant grader the worker can run out-of-band.
-- **`/fw-verify`** — blind-author the discriminating held-out test oracle for the planned tasks before execute, so the agent being graded never writes the test that grades it.
-- **`/fw-retro`** — forensic audit of how the loop executed a phase; every finding carries a re-runnable CLI pointer and stops at diagnosis.
-- **`/fw-improve`** — turn cited retro findings into ranked, scoped proposals, each ending in a handoff (`/fw-spec`, `/fw-plan`, or accept).
-- **`/flywheel-ops`** — operate the running loop: start and drain the worker, read run state from grader receipts, recover parked or stranded work.
-
-Specs, tasks, audits, and proposals live in the project dir, never the repo: the skills resolve each path with `fw project path --specs|--tasks|--root`, and `fw spec export DIR` copies the specs out if you want them committed.
-
-They are project-agnostic templates: re-running `fw init` regenerates the managed files and leaves any you have edited untouched. Each skill's cited design rationale lives in [`docs/research/`](docs/research/).
+flywheel keeps its state under `~/.flywheel/projects/<id>/`, never in your repo. Settings: [docs/configuration.md](docs/configuration.md).
 
 ## How work lands
 
-Each task runs in its own git worktree on a `flywheel/<phase>/<task-id>` branch. When the graders pass, the work lands through the configured landing strategy (`land = "merge" | "pr"`):
+Each task runs on a `flywheel/<phase>/<task-id>` branch in its own worktree. When its graders pass it lands through `land = "merge" | "pr"`:
 
-- `merge` (default) — fast-forward the branch into the worker's base branch. If the base advanced underneath a finished task, the branch is rebased and its command graders re-run before the merge, so nothing lands that was not verified against the exact base it lands on.
-- `pr` — push the branch and open a pull request with the grader receipts in the body; review and CI own the merge.
+- `merge` (default): fast-forward into the worker's base. If the base moved, the branch is rebased and its command graders re-run first.
+- `pr`: push and open a pull request with the grader receipts; review and CI own the merge.
 
-Either way the work itself is never trusted blind: agent claims feed verification, graders gate the landing, and a `protected_paths` list keeps a task from rewriting the verification surface (grader config, CI) it is judged by. The worker never commits to your branch directly.
+`protected_paths` keeps a task from rewriting the checks it is judged by.
+
+## Writing tasks
+
+`fw init` installs Claude Code skills that turn an idea into verified work: `/fw-spec` (end-state success criteria), `/fw-plan` (right-sized tasks, each spined on a grader), `/fw-verify` (blind held-out oracles), `/fw-retro` and `/fw-improve` (audit a run, propose fixes). Specs and tasks live in the project dir; `fw spec export DIR` copies them out.
 
 ## Crates
 
-A Cargo workspace of eight crates under `crates/`. Dependencies point one way only — core imports nothing downstream.
+One Cargo workspace; dependencies point one way, and core imports nothing downstream.
 
 | Crate | Role |
 | --- | --- |
-| `flywheel-agents` | Multi-agent execution layer below core: adapters (Claude Code stream-json, Codex), normalized events, execution hosts. Depends on no other flywheel crate. |
-| `flywheel-core` | Lifecycle of a single task: invoke, validate envelopes, verify via graders, record attempts, retry. |
-| `flywheel-orchestrator` | Drives many tasks on top of core: prerequisite DAG, work sources, claims/leases, multi-worker, phases, the autopilot intake daemon, and the `SubmitStrategy` landing seam. |
-| `flywheel-worktree` | Git-worktree landing strategies — FF-merge (default) or pull request — plus the worker daemon. |
-| `flywheel-container` | Docker sandbox execution backend: runs the agent CLI inside a container against a bind-mounted worktree. Activated via `fw worker --sandbox container --image IMAGE`. |
-| `flywheel-eval` | `fw eval`: frozen task sets replayed under pinned agent-setup variants, judged by held-out oracles, reported with the measured noise. |
-| `flywheel-hub` | `fw hub`: web workspace of server-owned agent terminals (axum server, REST + WebSocket API, embedded web UI). Depends on no other flywheel crate. |
-| `flywheel` | The `flywheel` / `fw` binaries: verb router and operator console. Bundles the container backend. |
+| `flywheel-agents` | Agent adapters (Claude Code stream-json, Codex), normalized events, execution hosts. |
+| `flywheel-core` | One task's lifecycle: invoke, validate the envelope, verify via graders, record attempts, retry. |
+| `flywheel-orchestrator` | Many tasks: prerequisite DAG, work sources, claims and leases, phases, autopilot intake, the landing seam. |
+| `flywheel-worktree` | Git-worktree landing (FF-merge or PR) and the worker daemon. |
+| `flywheel-container` | Docker sandbox backend (`fw worker --sandbox container --image IMAGE`). |
+| `flywheel-eval` | `fw eval`: frozen task sets replayed under agent-setup variants, judged by held-out oracles. |
+| `flywheel-hub` | `fw hub`: axum server, REST + WebSocket API, the embedded web UI, session telemetry. |
+| `flywheel` | The `fw` / `flywheel` binaries and the operator console. |
 
-Development: `scripts/check.sh` runs the gate (rustfmt, clippy, cargo test; quiet on success). See [CONTRIBUTING.md](CONTRIBUTING.md).
+Development: `scripts/check.sh` is the gate (rustfmt, clippy, tests). See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Docs
 
-Full index: **[docs/README.md](docs/README.md)**. The `docs/` specs are authoritative — they override any inferred behavior. Start with [vision.md](docs/vision.md), then read down your layer:
+Index: **[docs/README.md](docs/README.md)**. Start with [vision.md](docs/vision.md). Every curated page is also built in: `fw docs <topic>`.
 
-- **Core (a single task):** [loop.md](docs/loop.md) · [task-schema.md](docs/task-schema.md) · [task-lifecycle.md](docs/task-lifecycle.md) · [persistence-tables.md](docs/persistence-tables.md) · [data-taxonomy.md](docs/data-taxonomy.md)
-- **Orchestration (many tasks):** [orchestration.md](docs/orchestration.md) · [work-sources.md](docs/work-sources.md) · [strategy.md](docs/strategy.md) · [held-out-gate.md](docs/held-out-gate.md) · [sandbox.md](docs/sandbox.md) · [container-backend.md](docs/container-backend.md)
-- **Operating flywheel:** [cli.md](docs/cli.md) · [configuration.md](docs/configuration.md) · [autopilot.md](docs/autopilot.md) · [workflow.md](docs/workflow.md) · [team-mode.md](docs/team-mode.md) · [hub.md](docs/hub.md)
-- **Agents:** [agent-harness.md](docs/agent-harness.md)
+- **Hub:** [hub.md](docs/hub.md) · [reference](docs/hub/reference.md) · [workflows](docs/hub/workflows.md) · [security](docs/hub/security.md) · [API](docs/hub/api.md)
+- **Operating:** [cli.md](docs/cli.md) · [configuration.md](docs/configuration.md) · [team-mode.md](docs/team-mode.md) · [autopilot.md](docs/autopilot.md) · [eval.md](docs/eval.md) · [workflow.md](docs/workflow.md)
+- **Landing and isolation:** [orchestration.md](docs/orchestration.md) · [strategy.md](docs/strategy.md) · [held-out-gate.md](docs/held-out-gate.md) · [sandbox.md](docs/sandbox.md) · [work-sources.md](docs/work-sources.md)
+- **Core:** [loop.md](docs/loop.md) · [task-schema.md](docs/task-schema.md) · [task-lifecycle.md](docs/task-lifecycle.md) · [persistence-tables.md](docs/persistence-tables.md)
 
 ## License
 

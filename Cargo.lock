@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "flywheel"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "clap",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "flywheel-agents"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "libc",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "flywheel-container"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "flywheel-agents",
  "flywheel-core",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "flywheel-core"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -998,7 +998,7 @@ dependencies = [
 
 [[package]]
 name = "flywheel-eval"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "flywheel-agents",
@@ -1021,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "flywheel-hub"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "alacritty_terminal",
  "axum",
@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "flywheel-orchestrator"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -1093,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "flywheel-worktree"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "criterion",

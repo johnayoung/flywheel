@@ -134,10 +134,10 @@ Human output is one line per step in the fixed order `preflight build drain back
 
 ```
 self-update: preflight ok -- /src/flywheel at 3f2a9c1d0b7e, install dir /home/me/.cargo/bin
-self-update: build ok -- fw 0.6.1 at 3f2a9c1d0b7e
+self-update: build ok -- fw 0.7.0 at 3f2a9c1d0b7e
 self-update: drain skipped
 ...
-self-update: install ok -- fw and flywheel 0.6.1 (3f2a9c1d0b7e) in /home/me/.cargo/bin
+self-update: install ok -- fw and flywheel 0.7.0 (3f2a9c1d0b7e) in /home/me/.cargo/bin
 ...
 self-update: updated
 ```

@@ -1,12 +1,14 @@
 # flywheel documentation
 
-flywheel is an orchestration loop for AI coding agents: the agent is the brain, flywheel is the control plane — it invokes the agent against a structured task, verifies completion claims with graders, and records the full execution history.
+flywheel runs a fleet of AI coding agents and lands only verified work: `fw hub` is the web workspace that owns every agent terminal, and the landing loop (`fw worker`) runs each task in its own worktree, verifies it with graders the agent cannot edit, and lands it by fast-forward or pull request.
 
 These docs are **authoritative specs** — they override any behavior inferred from reading the code. New to the project? Start with [vision.md](vision.md), then read down the layer that matches what you are doing.
 
 ## Start here
 
 - [vision.md](vision.md) — what the loop is and is not, the core principles, and the North Star.
+- [hub.md](hub.md) — running agents: security, a 60-second quickstart, and the feature map.
+- [eval.md](eval.md) — measuring a change to the agent setup before it is promoted.
 
 ## Core — a single task (`flywheel-core`)
 

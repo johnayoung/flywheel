@@ -642,15 +642,33 @@ fn clip(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
-/// Whether Claude Code trusts `dir` given its global config (`.claude.json`):
-/// `dir` or a folder above it has its trust dialog accepted. An untrusted
-/// folder opens on that dialog, which no one answers in a loop.
+/// Whether the operator trusts `dir` in Claude Code's global config
+/// (`.claude.json`): `dir` or a folder above it has its trust dialog
+/// accepted. Claude itself asks again in a new folder (a worktree) even
+/// under a trusted one: see [`trust_in_claude`].
 pub fn claude_trusts(config: &serde_json::Value, dir: &std::path::Path) -> bool {
     let projects = &config["projects"];
     dir.ancestors().any(|d| {
         d.to_str()
             .is_some_and(|d| projects[d]["hasTrustDialogAccepted"].as_bool() == Some(true))
     })
+}
+
+/// Mark `dir` trusted in Claude Code's global config, as accepting its
+/// trust dialog there would (its other fields kept). `false`: it was.
+pub fn trust_in_claude(config: &mut serde_json::Value, dir: &str) -> bool {
+    if config["projects"][dir]["hasTrustDialogAccepted"].as_bool() == Some(true) {
+        return false;
+    }
+    if !config["projects"].is_object() {
+        config["projects"] = serde_json::json!({});
+    }
+    let entry = &mut config["projects"][dir];
+    if !entry.is_object() {
+        *entry = serde_json::json!({});
+    }
+    entry["hasTrustDialogAccepted"] = true.into();
+    true
 }
 
 /// The last `max` bytes of `text`, cut at a char boundary.
@@ -850,6 +868,11 @@ mod tests {
         assert!(!claude_trusts(&config, p("/tmp/x.worktrees/loop-a")));
         assert!(!claude_trusts(&config, p("/tmp/x")));
         assert!(!claude_trusts(&serde_json::json!({}), p("/home/u/code")));
+        let mut config = serde_json::json!({"projects": {"/w": {"allowedTools": ["x"]}}, "k": 1});
+        assert!(trust_in_claude(&mut config, "/w"));
+        assert!(!trust_in_claude(&mut config, "/w"));
+        assert_eq!(config["projects"]["/w"]["allowedTools"][0], "x");
+        assert!(claude_trusts(&config, p("/w")) && config["k"] == 1);
     }
 
     #[test]

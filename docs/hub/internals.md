@@ -16,7 +16,7 @@ Front door: [hub](../hub.md).
 - Weak links: recent output (kept across `upgrade`) resumes a dropped viewer, row diffs pace slow ones ([hub-api](api.md#terminal-websocket)).
 - Not replayed: custom tab stops, blink/overline. Not emulated: `?47`/`?1047`, kitty keyboard.
 - The server answers terminal queries (DA, DSR, DECRQM, OSC 4/10/11/12) once; clients must not. Colours: the last viewer-reported theme (dark first).
-- Bounds: OSC strings 64 KiB, titles 4 KiB (stack 10), hyperlinks 2 KiB, 8 combining marks per cell.
+- Bounds: OSC strings 64 KiB, titles 4 KiB (stack 10), links 2 KiB, 8 combining marks a cell.
 
 ## Lifecycle and restore
 

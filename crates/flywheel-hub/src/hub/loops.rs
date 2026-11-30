@@ -468,16 +468,8 @@ impl Hub {
             let dir = worktree
                 .as_ref()
                 .map_or(lp.folder.clone(), |w| w.path.clone());
-            if lp.kind == crate::agent::SessionKind::Claude
-                && let Some(config) =
-                    claude_global_config(self.options.claude_config_dir.as_deref())
-                && !crate::loops::claude_trusts(&config, &dir)
-            {
-                return Err(format!(
-                    "{UNTRUSTED}: Claude Code has not trusted {} or a folder above it (accept its \
-                     trust dialog once in a session there, then start the loop)",
-                    dir.display()
-                ));
+            if lp.kind == crate::agent::SessionKind::Claude {
+                claude_trust(self.options.claude_config_dir.as_deref(), &lp.folder, &dir)?;
             }
             let base = worktree.as_ref().and_then(|_| head(&dir));
             let note = lp.note.clone();
@@ -878,16 +870,58 @@ fn git_lines(dir: &Path, args: &[&str]) -> Vec<String> {
 /// open every iteration on its folder-trust dialog.
 const UNTRUSTED: &str = "untrusted folder";
 
-/// Claude Code's global config beside its config dir: `~/.claude.json`
-/// for the default `~/.claude`, else `$CLAUDE_CONFIG_DIR/.claude.json`;
-/// `None` when unreadable (trust is then not judged).
-fn claude_global_config(config_dir: Option<&Path>) -> Option<serde_json::Value> {
-    let dir = config_dir?;
-    let path = match (dir.file_name(), dir.parent()) {
-        (Some(name), Some(home)) if name == ".claude" => home.join(".claude.json"),
-        _ => dir.join(".claude.json"),
+/// Make sure Claude Code opens `dir` (the loop's worktree of `folder`)
+/// without its trust dialog, which no one answers in a loop: the
+/// operator's trust of `folder` (or a folder above it) is carried to the
+/// worktree, as accepting the dialog there would. An untrusted folder is
+/// an [`UNTRUSTED`] error. Claude's global config sits beside its config
+/// dir (`~/.claude.json` for `~/.claude`, else
+/// `$CLAUDE_CONFIG_DIR/.claude.json`); unreadable: not judged.
+fn claude_trust(config_dir: Option<&Path>, folder: &Path, dir: &Path) -> Result<(), String> {
+    let Some(config_dir) = config_dir else {
+        return Ok(());
     };
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    let path = match (config_dir.file_name(), config_dir.parent()) {
+        (Some(name), Some(home)) if name == ".claude" => home.join(".claude.json"),
+        _ => config_dir.join(".claude.json"),
+    };
+    let Some(mut config) = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    else {
+        return Ok(());
+    };
+    if !crate::loops::claude_trusts(&config, folder) {
+        return Err(format!(
+            "{UNTRUSTED}: Claude Code has not trusted {} (accept its trust dialog once in a \
+             session there, then start the loop)",
+            folder.display()
+        ));
+    }
+    let Some(key) = dir.to_str() else {
+        return Ok(());
+    };
+    if !crate::loops::trust_in_claude(&mut config, key) {
+        return Ok(());
+    }
+    // Beside it, then renamed over it: Claude reads a whole file or the old one.
+    let text = serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension(format!("json.fw-hub-{}", std::process::id()));
+    let written = std::fs::write(&tmp, text)
+        .and_then(|()| {
+            let mode = std::fs::metadata(&path)?.permissions();
+            std::fs::set_permissions(&tmp, mode)
+        })
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "trusting {} in {}: {e}",
+            dir.display(),
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// The root of the git repo holding `dir`, if any.

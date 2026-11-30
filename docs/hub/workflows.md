@@ -31,7 +31,7 @@ Fenced blocks from the agent's record, **exactly as written**.
 - In-session commands (Claude Code's `!` bash mode): an inline `` `! cmd` `` or a block of `! cmd` lines is a shell command; Copy / Send drop the `!`.
 - Send pastes (bracketed if enabled), Send + Run adds Enter; multi-line without bracketed paste: 409. `--copy`: OSC 52, over SSH too (tmux: `set -g set-clipboard on`).
 - **Commands drawer** (`Alt C`): newest first; Send goes to the companion shell. Keys: `j`/`k`, `c` copy, `1`-`9` card, `s` send, `Shift S` send + run.
-- **Replies**: every assistant message as written (newest 100, 64 KiB each). `Alt Y` copies the last; the Replies tab copies one whole or by block; a reply in a pane has a hover copy.
+- **Replies**: every assistant message as written (newest 100, 64 KiB each). `Alt Y` copies the last; the Replies tab copies one whole or by block; panes: hover copy.
 
 ## Usage and cost
 
@@ -131,7 +131,7 @@ Repos flywheel knows (project id) get the verified loop, read-only (`--no-flywhe
 ## Loops
 
 A goal the hub drives (`fw hub loop new`, rail **Loops**): each iteration a fresh session in worktree `loop-NAME`; after its turn the hub commits and runs the oracle (shell checks it holds; `--held-out` ones never shown): kept if more deliverables pass, else reverted.
-Stops: all deliverables pass, `--iterations`, `--quota` (weekly), `--stall`. Rows keep receipts (fetches, edits, commands); `note` steers the next.
+Stops: all deliverables pass, `--iterations`, `--quota` (weekly), `--stall`. Rows keep receipts (fetches, edits, commands); `note` steers the next. Claude's repo trust is copied to it; none: it stops.
 
 ## Prompt queue
 
@@ -198,7 +198,7 @@ Each session's turns, calls, subagents, plan, waits, context, cost, and rate lim
 - **Work** (**work** pill, `fw hub fleet SESSION --turns`): live **map** (stations open; turns replay); plan; per turn a call strip, files, commands, cost, ending. Rows: call or thinking, age.
 - **Progress** is observed (turns, subagents, calls) and declared (todo or task tools, Codex's plan, `report_progress`): a claim, no percentage.
 - **Capture**: Claude Code hooks POST to the hub (a process per event only for `SessionStart` before CLI 2.1.322, or under `allowedHttpHookUrls`); its status line: context, cost, quota. Codex: its rollout; hub tools over MCP.
-- **Many hosts**: `[telemetry] upstream = "NAME"` batches this hub's events to that machine (`fw hub machine add`); its Fleet lists every hub's sessions.
+- **Many hosts**: `[telemetry] upstream = "NAME"` batches events to that machine (`fw hub machine add`); its Fleet lists every hub's sessions.
 
 ## Digests
 
@@ -217,6 +217,6 @@ Palette **Permissions: FOLDER**, `fw hub perms show`.
 - Written to `.claude/settings.local.json` (warned when tracked; `--gitignore`) or, opt-in, user. Preview: file, diff, sentence, an overriding deny/ask. Atomic, layout kept; Yes is typed only if the dialog on screen is that request; the rule is typed back to confirm.
 - **Never proposed**: every command, `rm`, `sudo`, `curl`/`wget`, interpreters, `git push` (also `git -C dir push`), `git *`, `cp`/`mv`/`tee`/`sed`/`awk *`, `gh pr merge`, `fw`/`flywheel`, `find *`, exec subcommands (`npm exec`, `git rebase`), `timeout 5 *`, whole MCP servers, pipes into a shell,
   substitutions, `&&` `;` `|`, writes outside the repo or to `.claude/` `.codex/` `.git/` `.gitmodules` `.mcp.json`.
-- **Suggestions**: `permission-requests.jsonl` (0600, 30 days; rules only) per repo, most frequent first, minus covered.
+- **Suggestions**: `permission-requests.jsonl` (0600, 30 days; rules only) per repo, most frequent first.
 - **Codex**: prefix rules to `.codex/rules/default.rules` (loaded once trusted) or `~/.codex`; `trust_level` in `$CODEX_HOME/config.toml`, `approval_policy` / `sandbox_mode` in `.codex/config.toml`.
   Typed back: `never`, `danger-full-access`, trusting a project whose `.codex/` holds those, a dangerous rule, or `notify`/`mcp_servers`/hooks; a symlinked `.codex` is refused. Writes log and emit `perms.allowed`.

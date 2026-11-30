@@ -4280,7 +4280,7 @@ async fn a_loop_runs_to_its_stop_with_receipts_and_no_prompt_in_between() {
 }
 
 #[tokio::test]
-async fn a_loop_on_a_folder_claude_has_not_trusted_stops_instead_of_waiting_on_its_dialog() {
+async fn a_loop_carries_claude_trust_to_its_worktree_and_stops_on_an_untrusted_repo() {
     let mut hub = TestHub::start().await;
     hub.claude("lead", None, json!({})).await;
     let repo = hub.root.join("repo");
@@ -4289,12 +4289,9 @@ async fn a_loop_on_a_folder_claude_has_not_trusted_stops_instead_of_waiting_on_i
     std::fs::write(repo.join("README.md"), "base\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "init"]);
+    let claude_json = hub.root.join("claude-config/.claude.json");
     std::fs::create_dir_all(hub.root.join("claude-config")).unwrap();
-    std::fs::write(
-        hub.root.join("claude-config/.claude.json"),
-        json!({"projects": {repo.to_str().unwrap(): {"hasTrustDialogAccepted": true}}}).to_string(),
-    )
-    .unwrap();
+    std::fs::write(&claude_json, json!({"projects": {}}).to_string()).unwrap();
     let workspace = hub.workspace.clone().unwrap();
     let created = hub
         .post(
@@ -4313,7 +4310,7 @@ async fn a_loop_on_a_folder_claude_has_not_trusted_stops_instead_of_waiting_on_i
         assert!(Instant::now() < deadline, "{lp}");
         sleep(Duration::from_millis(100)).await;
     };
-    // The repo is trusted, its sibling worktree is not: no session starts.
+    // An untrusted repo: no session starts.
     assert_eq!(lp["state"], "stopped", "{lp}");
     assert!(
         lp["stop_reason"]
@@ -4323,6 +4320,33 @@ async fn a_loop_on_a_folder_claude_has_not_trusted_stops_instead_of_waiting_on_i
         "{lp}"
     );
     assert_eq!(lp["iterations"][0]["session"], "", "{lp}");
+    // Once the operator trusts the repo, its worktree is trusted for them.
+    std::fs::write(
+        &claude_json,
+        json!({"projects": {repo.to_str().unwrap(): {"hasTrustDialogAccepted": true}}}).to_string(),
+    )
+    .unwrap();
+    hub.post(&format!("/api/loops/{id}/start"), json!({})).await;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let lp = hub.get(&format!("/api/loops/{id}")).await;
+        if lp["current"]["session"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+        {
+            let config: Value =
+                serde_json::from_slice(&std::fs::read(&claude_json).unwrap()).unwrap();
+            let worktree = lp["worktree"]["path"].as_str().unwrap();
+            assert_eq!(
+                config["projects"][worktree]["hasTrustDialogAccepted"], true,
+                "{config}"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "{lp}");
+        sleep(Duration::from_millis(100)).await;
+    }
+    hub.post(&format!("/api/loops/{id}/stop"), json!({})).await;
 }
 
 #[tokio::test]

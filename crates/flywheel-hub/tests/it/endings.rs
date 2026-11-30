@@ -1801,6 +1801,79 @@ async fn an_end_closes_its_worktree_only_when_nothing_is_lost() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_starts_and_is_replaced_inside_an_adopted_worktree() {
+    let mut hub = TestHub::start().await;
+    let repo = hub.root.join("repo");
+    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("f"), "0").unwrap();
+    git(&repo, &["add", "f"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let wt = hub.root.join("repo.worktrees/fix-it");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "fix-it",
+            wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let wt = wt.canonicalize().unwrap();
+    let lead = hub.claude("lead", None, json!({})).await;
+    lead.turn().await;
+    hub.policy(&lead, "allowed").await;
+
+    // Not tracked: a folder outside the workspace is refused.
+    let (error, said) = lead
+        .tool(
+            "start_session",
+            json!({"name": "w1", "prompt": "fix it", "folder": wt}),
+        )
+        .await;
+    assert!(error && said.contains("not part of workspace"), "{said}");
+
+    lead.ok("adopt_worktree", json!({"path": wt})).await;
+    let said = lead
+        .ok(
+            "start_session",
+            json!({"name": "w1", "prompt": "fix it", "folder": wt}),
+        )
+        .await;
+    assert!(said.contains("w1"), "{said}");
+    let w1 = hub.named("w1").await.expect("w1 started");
+    assert_eq!(
+        w1["cwd"].as_str().map(PathBuf::from),
+        Some(wt.clone()),
+        "{w1}"
+    );
+    assert_eq!(w1["worktree"]["branch"], "fix-it", "{w1}");
+    let w1 = hub.agent(&w1);
+    w1.env(None).await;
+    w1.turn().await;
+
+    // Its replacement, named the same folder, runs there too.
+    lead.ok(
+        "replace_session",
+        json!({"to": "w1", "name": "w2", "prompt": "carry on", "folder": wt,
+               "final_prompt": "stop here"}),
+    )
+    .await;
+    w1.typed_has("stop here").await;
+    w1.turn().await;
+    hub.gone(&w1.id).await;
+    let w2 = hub.named("w2").await.expect("w2 started");
+    assert_eq!(
+        w2["cwd"].as_str().map(PathBuf::from),
+        Some(wt.clone()),
+        "{w2}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worktree_made_with_plain_git_is_adopted_and_closed_by_the_rules() {
     let mut hub = TestHub::start().await;
     let repo = hub.root.join("repo");

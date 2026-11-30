@@ -246,11 +246,25 @@ impl Hub {
             .map_err(StateError::Invalid)?
             .ok_or_else(|| refused("give the new session's whole first prompt"))?;
         let workspace = self.workspace(&from.workspace_id)?;
-        let folder = start
+        // A folder that is a worktree the hub tracks (adopted, or another
+        // session's) runs the session in it; else it is a workspace folder.
+        let in_worktree = start
             .folder
             .as_deref()
-            .map(|f| self.workspace_folder(&workspace, f))
-            .transpose()?;
+            .and_then(|f| self.tracked_worktree(&workspace, f));
+        let folder = match &in_worktree {
+            Some(_) => None,
+            None => start
+                .folder
+                .as_deref()
+                .map(|f| self.workspace_folder(&workspace, f))
+                .transpose()?,
+        };
+        if in_worktree.is_some() && start.worktree.is_some() {
+            return Err(refused(
+                "folder is an existing worktree: it cuts no new one (drop worktree)",
+            ));
+        }
         let worktree = match start.worktree {
             Some(w) => Some(WorktreeRequest {
                 task: trimmed(Some(&w.task))
@@ -271,6 +285,7 @@ impl Hub {
             prompt: Some(prompt),
             folder,
             worktree,
+            in_worktree,
             launch: (!launch.is_empty()).then_some(launch),
             account: from.account.clone(),
             created_at: Utc::now(),
@@ -341,6 +356,7 @@ impl Hub {
             created_at: Utc::now(),
             labels: request.labels,
             build_budget: request.build_budget,
+            in_worktree: None,
         };
         self.decide_start(&opener, policy, pending)
     }
@@ -379,6 +395,56 @@ impl Hub {
         }
     }
 
+    /// The worktree the hub tracks at `folder` (not itself a workspace
+    /// folder): one adopted into this workspace's repos, or a session's
+    /// own in this workspace.
+    pub(super) fn tracked_worktree(
+        &self,
+        workspace: &crate::state::Workspace,
+        folder: &std::path::Path,
+    ) -> Option<WorktreeRef> {
+        if workspace.has_folder(folder) {
+            return None;
+        }
+        let path = folder.canonicalize().ok()?;
+        let in_workspace = |w: &WorktreeRef| {
+            workspace.has_folder(&w.repo)
+                || w.repo
+                    .canonicalize()
+                    .is_ok_and(|r| workspace.has_folder(&r))
+        };
+        let store = self.store();
+        let adopted = store
+            .changes()
+            .iter()
+            .map(|c| &c.worktree)
+            .find(|w| w.path == path && in_workspace(w))
+            .cloned();
+        adopted.or_else(|| {
+            store
+                .sessions()
+                .iter()
+                .filter(|s| s.workspace_id == workspace.id)
+                .filter_map(|s| s.worktree.as_ref())
+                .find(|w| w.path == path)
+                .cloned()
+        })
+    }
+
+    /// A pending start whose folder is a tracked worktree runs in it.
+    pub(super) fn resolve_in_worktree(&self, pending: &mut PendingStart) -> Result<(), HubError> {
+        let Some(folder) = pending.folder.clone() else {
+            return Ok(());
+        };
+        let workspace = self.workspace(&pending.workspace_id)?;
+        if let Some(found) = self.tracked_worktree(&workspace, &folder) {
+            pending.folder = None;
+            pending.worktree = None;
+            pending.in_worktree = Some(found);
+        }
+        Ok(())
+    }
+
     /// The session request `pending` (asked by `from`) opens: its folder,
     /// else `from`'s own directory (a new worktree is cut from `from`'s
     /// repo; without one it shares `from`'s worktree).
@@ -389,6 +455,7 @@ impl Hub {
     ) -> Result<CreateSession, HubError> {
         let (repo, shared): (Option<PathBuf>, Option<WorktreeRef>) =
             match (&pending.folder, &pending.worktree, &from.worktree) {
+                _ if pending.in_worktree.is_some() => (None, pending.in_worktree.clone()),
                 (Some(folder), _, _) => (Some(folder.clone()), None),
                 (None, Some(_), Some(own)) => (Some(own.repo.clone()), None),
                 (None, None, Some(own)) => (None, Some(own.clone())),

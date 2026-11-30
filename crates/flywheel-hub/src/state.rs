@@ -654,6 +654,10 @@ pub struct PendingStart {
     /// Run it in a new sibling worktree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorktreeRequest>,
+    /// Run it in this existing worktree the hub tracks (adopted, or
+    /// another session's), named as its folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_worktree: Option<crate::git::WorktreeRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<AgentLaunch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

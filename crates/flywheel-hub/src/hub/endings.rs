@@ -698,10 +698,15 @@ impl Hub {
             .map_err(StateError::Invalid)?
             .ok_or_else(|| refused("give the new session's whole first prompt"))?;
         let workspace = self.workspace(&target.workspace_id)?;
+        // A tracked worktree (adopted, or a session's) passes as is: the
+        // successor runs in it (resolve_in_worktree).
         let folder = replace
             .folder
             .as_deref()
-            .map(|f| self.workspace_folder(&workspace, f))
+            .map(|f| match self.tracked_worktree(&workspace, f) {
+                Some(w) => Ok(w.path),
+                None => self.workspace_folder(&workspace, f),
+            })
             .transpose()?;
         let worktree = match replace.worktree {
             Some(w) => Some(WorktreeRequest {
@@ -744,7 +749,9 @@ impl Hub {
             worktree,
         };
         // Resolved now, so a bad directory is refused now.
-        self.start_request(&target, &successor_start(&target, &successor))?;
+        let mut pending = successor_start(&target, &successor);
+        self.resolve_in_worktree(&mut pending)?;
+        self.start_request(&target, &pending)?;
         let owner = self.session_owner(&target.id)?;
         let owns = owner.as_deref() == Some(caller);
         let why = match (owns, policy == StartPolicy::Ask) {
@@ -1623,7 +1630,9 @@ impl Hub {
             .session()
             .ok_or_else(|| refused("only an agent's end starts a successor"))?
             .to_owned();
-        let mut request = self.start_request(record, &successor_start(record, successor))?;
+        let mut pending = successor_start(record, successor);
+        self.resolve_in_worktree(&mut pending)?;
+        let mut request = self.start_request(record, &pending)?;
         // What it takes over, said by the hub (its children pass to it as
         // the old one ends).
         if let (Some(prompt), Some(brief)) = (&request.prompt, self.handover_brief(&record.id)) {
@@ -2115,6 +2124,7 @@ fn successor_start(record: &SessionRecord, successor: &Successor) -> PendingStar
         prompt: Some(successor.prompt.clone()),
         folder: successor.folder.clone(),
         worktree: successor.worktree.clone(),
+        in_worktree: None,
         launch: (!launch.is_empty()).then_some(launch),
         account: record.account.clone(),
         created_at: Utc::now(),

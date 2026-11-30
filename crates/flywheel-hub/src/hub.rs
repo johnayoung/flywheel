@@ -19,6 +19,7 @@ mod labels;
 pub mod leases;
 mod links;
 mod log;
+pub mod loops;
 pub mod map;
 mod quota;
 mod relaunches;
@@ -671,6 +672,8 @@ pub struct Hub {
     sweep: sweep::SweepRuntime,
     /// How far each watch has looked in the log (see [`crate::watch`]).
     watches: crate::watch::Engine,
+    /// The loop driver's memory (see `hub/loops.rs`).
+    loops: loops::Runtime,
     /// Leases on named resources (see [`crate::leases`]).
     leases: leases::LeaseRuntime,
     /// Review records (see [`crate::reviews`]).
@@ -795,6 +798,7 @@ impl Hub {
             budget,
             sweep: sweep::SweepRuntime::load(&options.state_dir),
             watches: crate::watch::Engine::default(),
+            loops: loops::Runtime::default(),
             leases: leases::LeaseRuntime::open(&options.state_dir),
             reviews: crate::reviews::ReviewStore::new(&options.state_dir),
             capture: telemetry::Capture::load(&options.state_dir),

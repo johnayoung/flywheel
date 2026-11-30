@@ -85,6 +85,7 @@ mod import_api;
 mod leases_api;
 mod listen;
 mod log_api;
+mod loops_api;
 mod notify_api;
 mod perms_api;
 mod plugins_api;
@@ -317,6 +318,21 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
             axum::routing::delete(watches_api::remove_watch).patch(watches_api::edit_watch),
         )
         .route("/api/watches/{id}/run", post(watches_api::run_watch))
+        .route(
+            "/api/loops",
+            get(loops_api::list_loops).post(loops_api::add_loop),
+        )
+        .route(
+            "/api/loops/{id}",
+            get(loops_api::get_loop)
+                .patch(loops_api::edit_loop)
+                .delete(loops_api::remove_loop),
+        )
+        .route(
+            "/api/loops/{id}/note",
+            axum::routing::put(loops_api::note_loop),
+        )
+        .route("/api/loops/{id}/{action}", post(loops_api::act_loop))
         .route(
             "/api/leases",
             get(leases_api::list_leases).post(leases_api::acquire_lease),

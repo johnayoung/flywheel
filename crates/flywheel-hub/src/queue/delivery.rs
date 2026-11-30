@@ -24,6 +24,7 @@ impl Hub {
         }
         self.reconcile_queues();
         self.start_watches();
+        self.start_loops();
         self.start_leases();
         self.start_budget();
         self.start_sweep();

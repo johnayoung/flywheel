@@ -289,6 +289,29 @@ try {
   check(["(root)", "a", "b"].every((n) => map.names.includes(n)), `desktop: Map lists the repo's modules (${JSON.stringify(map.names)})`);
   check(map.notes.some((n) => /Import cycle: \(root\)\/a <-> \(root\)\/b/.test(n)), `desktop: Map notes the a <-> b cycle (${JSON.stringify(map.notes)})`);
   await page.screenshot({ path: path.join(out, "desktop-map.png") });
+  await page.keyboard.press("Escape");
+
+  // The loop drawer (vision M7): a draft loop, its stops and oracle.
+  await api("POST", "/api/loops", {
+    name: "research", goal: "Find three tools worth copying.", workspace_id: mapWs.id,
+    checks: [
+      { id: "D-1", command: "test -f found.md" },
+      { id: "D-2", command: "grep -q three found.md", held_out: true },
+      { id: "F-1", kind: "form", command: "true" },
+    ],
+  });
+  await page.locator('.rail-tool[data-action="loops"]').click();
+  await page.locator("#dlg-loops .lp-row", { hasText: "research" }).click();
+  await page.waitForSelector("#dlg-loops .lp-track", { timeout: 10000 }).catch(() => {});
+  const drawn = await page.evaluate(() => ({
+    hero: document.querySelector("#dlg-loops .lp-hero")?.textContent,
+    cells: document.querySelectorAll("#dlg-loops .lp-cell").length,
+    held: [...document.querySelectorAll("#dlg-loops .lp-sub")].some((p) => /1 held-out check you can see/.test(p.textContent)),
+    start: [...document.querySelectorAll("#dlg-loops .lp-actions button")].map((b) => b.textContent),
+  }));
+  check(drawn.hero === "0 of 2" && drawn.cells === 12 && drawn.held, `desktop: the loop drawer shows deliverables, the 12-cell track, held-out count (${JSON.stringify(drawn)})`);
+  check(drawn.start.includes("Start") && drawn.start.includes("Stop"), `desktop: a draft loop offers Start and Stop (${drawn.start})`);
+  await page.screenshot({ path: path.join(out, "desktop-loop.png") });
 
 } finally {
   if (browser) await browser.close();

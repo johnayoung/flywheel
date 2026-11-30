@@ -99,7 +99,7 @@ A session lists `agent` (`state`, `detail`, `since`, `questions`), `agent_sessio
 | POST | `/api/sessions/{id}/handoff/compose` | `{"source":{"kind":"selection\|transcript\|command\|last_command\|output\|diff",...},"max_bytes"?}` -> `{"prompt"}` |
 | POST | `/api/sessions/{id}/handoff` | `{"prompt","from"?,"source"?}`: pasted + Enter (128 KiB) |
 
-**Two-step**: `{"dry_run":true}` -> a plan (summary, `commands`, warnings, `refusal`, `needs_rebase`, `fingerprint`; commit adds `suspects`), then the body with `"confirm":fingerprint` runs it -> `{"ok","ran","url"?}`; 409 refused / changed since.
+**Two-step**: `{"dry_run":true}` -> a plan (summary, `commands`, warnings, `refusal`, `needs_rebase`, `fingerprint`; commit adds `suspects`), then `"confirm":fingerprint` runs it -> `{"ok","ran","url"?}`; 409 refused / changed.
 
 ## Fan-outs and Flywheel
 
@@ -159,7 +159,7 @@ Fan-outs off: 503.
 | PUT | `/api/digest/config` | `{"times"?,"timezone"?,"channels"?,"quiet_if_empty"?,"rev"?}` (omitted: kept; `timezone:""`: system) -> rewrites hub.toml `[digest]`; 422; 409 stale `rev` |
 | GET | `/api/digests/{id}` | one of the last 14 |
 
-Times: RFC 3339, unix ms, an age (`90m`), `last-seen`. `ws`, `session`: id, prefix, or name. `kind`: comma list (`review` = `review.*`); beyond plugin events: `turn.finished`, `commands.suggested`, `usage`, `plugin.ran`, `hub.stopped`, `build.swept`, `build.sweep_short`. A peer or `machines=none`: this hub alone.
+Times: RFC 3339, unix ms, an age (`90m`), `last-seen`. `ws`, `session`: id, prefix, or name. `kind`: comma list (`review` = `review.*`); also `turn.finished`, `commands.suggested`, `usage`, `plugin.ran`, `hub.stopped`, `build.swept`, `build.sweep_short`. A peer or `machines=none`: this hub alone.
 
 ## Settings, config, plugins, notify, TLS
 
@@ -379,6 +379,10 @@ Behaviour: [hub-workflows](workflows.md#prompt-queue). `{item}`: id prefix (4+) 
 | GET / POST | `/api/watches[?session=]` | list/arm `{"owner","filter"\|"at"\|"every"\|"check","check_on"?,"prompt","window_secs"?,"pace_secs"?,"after"?}` -> 201; 400 non-agent; 409 >20/owner, >2000/hub |
 | PATCH / DELETE | `/api/watches/{id}` | `{"prompt"}` / disarm (4+ prefix) |
 | POST | `/api/watches/{id}/run` | time/check watch due now |
+| GET / POST | `/api/loops` | list / `{"name","goal","workspace_id","checks":[{"id","command","kind"?,"held_out"?}],"stops"?,"start"?,...}` -> 201 |
+| GET / PATCH / DELETE | `/api/loops/{id}` | one / `{"stops"?,"checks"?}` / forget (409 mid-iteration) |
+| POST | `/api/loops/{id}/{action}` | `start`, `pause`, `stop` |
+| PUT | `/api/loops/{id}/note` | `{"note"}` for the next iteration |
 | GET / POST | `/api/leases[?resource=]` | ask `{"resource","mode"?,"ttl_secs"?,"wait_secs"?,"note"?,"holder"?}`: 202 waiting, 409 busy |
 | GET / DELETE | `/api/leases/waiters/{id}[?wait=]` | collect (202: waiting) / cancel |
 | POST | `/api/leases/{id}/renew` | `{"holder"?,"ttl_secs"?}` |

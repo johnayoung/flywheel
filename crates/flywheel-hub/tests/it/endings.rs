@@ -4150,6 +4150,193 @@ async fn the_map_is_read_from_the_code_and_binds_each_sessions_work() {
     assert_eq!(missing.status(), 404);
 }
 
+/// Loops (vision M7): the hub drives each iteration as a fresh session in
+/// the loop's own worktree, runs the oracle itself (held-out checks never
+/// shown), keeps or reverts each iteration's tree, records receipts from
+/// telemetry, and stops when every deliverable passes, with no prompt
+/// from anyone in between.
+#[tokio::test]
+async fn a_loop_runs_to_its_stop_with_receipts_and_no_prompt_in_between() {
+    let mut hub = TestHub::start().await;
+    let repo = hub.root.join("repo");
+    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "base\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let lead = hub.claude("lead", None, json!({})).await;
+    let workspace = hub.workspace.clone().unwrap();
+    let created = hub
+        .post(
+            "/api/loops",
+            json!({
+                "name": "research",
+                "goal": "Write found.md naming three things.",
+                "workspace_id": workspace,
+                "checks": [
+                    {"id": "D-1", "command": "test -f found.md"},
+                    {"id": "D-2", "command": "grep -q three found.md", "held_out": true},
+                    {"id": "F-1", "kind": "form", "command": "test -f README.md"}
+                ],
+                "stops": {"iterations": 6, "quota_pct": 50, "stall": 3, "minutes": 5},
+                "start": true
+            }),
+        )
+        .await;
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["state"], "running", "{created}");
+
+    // Each iteration: wait for its session, act as its agent, end the turn.
+    let mut seen = 0;
+    let mut prompts = Vec::new();
+    for (n, text) in [(1, Some("one\n")), (2, None), (3, Some("one two three\n"))] {
+        let current = loop {
+            let lp = hub.get(&format!("/api/loops/{id}")).await;
+            if lp["current"]["n"] == n && lp["current"]["phase"] == "working" {
+                break lp["current"].clone();
+            }
+            assert!(lp["iterations"].as_array().unwrap().len() < n, "{lp}");
+            sleep(Duration::from_millis(100)).await;
+        };
+        let view = hub.session(current["session"].as_str().unwrap()).await;
+        let agent = hub.agent(&view);
+        agent.env(None).await;
+        let argv = std::fs::read(agent.path("argv")).unwrap();
+        prompts.push(String::from_utf8_lossy(&argv).into_owned());
+        let dir = PathBuf::from(view["worktree"]["path"].as_str().unwrap());
+        assert!(
+            dir.ends_with("loop-research"),
+            "its own worktree: {}",
+            dir.display()
+        );
+        if let Some(text) = text {
+            std::fs::write(dir.join("found.md"), text).unwrap();
+        } else {
+            std::fs::write(dir.join("scratch.md"), "a dead end\n").unwrap();
+        }
+        agent
+            .hook("UserPromptSubmit", json!({"prompt": "go"}))
+            .await;
+        agent
+            .hook(
+                "PreToolUse",
+                json!({"tool_name": "WebFetch", "tool_use_id": format!("w{n}"),
+                       "tool_input": {"url": format!("https://example.com/{n}")}}),
+            )
+            .await;
+        agent.hook("Stop", json!({})).await;
+        seen = n;
+    }
+    assert_eq!(seen, 3);
+    let lp = loop {
+        let lp = hub.get(&format!("/api/loops/{id}")).await;
+        if lp["state"] != "running" {
+            break lp;
+        }
+        sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(lp["state"], "done", "{lp}");
+    assert_eq!(lp["stop_reason"], "all 2 deliverable check(s) pass");
+    let rows = lp["iterations"].as_array().unwrap();
+    let outcomes: Vec<&str> = rows
+        .iter()
+        .map(|r| r["outcome"].as_str().unwrap())
+        .collect();
+    assert_eq!(outcomes, ["kept", "negative", "kept"], "{lp}");
+    let delivered: Vec<u64> = rows
+        .iter()
+        .map(|r| r["delivered"].as_u64().unwrap())
+        .collect();
+    assert_eq!(delivered, [1, 1, 2]);
+    assert!(rows[0]["commit"].is_string() && rows[1]["commit"].is_null());
+    assert_eq!(rows[1]["changed"], json!(["scratch.md"]));
+    assert_eq!(
+        rows[0]["receipts"]["fetched"],
+        json!(["https://example.com/1"]),
+        "{lp}"
+    );
+    // A negative iteration's tree is reverted; kept work stays.
+    let wt = PathBuf::from(lp["worktree"]["path"].as_str().unwrap());
+    assert!(!wt.join("scratch.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(wt.join("found.md")).unwrap(),
+        "one two three\n"
+    );
+    // Held-out checks are never shown; a visible failure is.
+    for prompt in &prompts {
+        assert!(prompt.contains("Write found.md naming three things."));
+        assert!(
+            !prompt.contains("D-2") && !prompt.contains("grep -q three"),
+            "{prompt}"
+        );
+    }
+    assert!(prompts[1].contains("iteration 1: kept"), "{}", prompts[1]);
+    // Nothing was sent to the lead or any session but the iterations'.
+    let queue = hub.get(&format!("/api/sessions/{}/queue", lead.id)).await;
+    assert_eq!(queue["items"].as_array().map_or(0, Vec::len), 0, "{queue}");
+    // Its sessions are ended, labelled with the loop.
+    let view = hub.session(rows[2]["session"].as_str().unwrap()).await;
+    assert_eq!(view["labels"]["loop"], "research", "{view}");
+}
+
+#[tokio::test]
+async fn a_loop_that_could_never_run_an_iteration_is_refused_at_create() {
+    let mut hub = TestHub::start().await;
+    hub.claude("lead", None, json!({})).await;
+    let repo = hub.root.join("repo");
+    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    std::fs::write(repo.join("README.md"), "base\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let workspace = hub.workspace.clone().unwrap();
+    let new = |name: &str, extra: Value| {
+        let mut body = json!({
+            "name": name,
+            "goal": "Write found.md.",
+            "workspace_id": workspace,
+            "checks": [{"id": "D-1", "command": "test -f found.md"}],
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    };
+    let codex = new("c", json!({"kind": "codex", "account": "work"}));
+    let (status, body) = hub
+        .call(reqwest::Method::POST, "/api/loops", Some(codex))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("claude loops"), "{body}");
+    // A leftover worktree of the same name would refuse every iteration.
+    std::fs::create_dir_all(hub.root.join("repo.worktrees/loop-dup")).unwrap();
+    let (status, body) = hub
+        .call(
+            reqwest::Method::POST,
+            "/api/loops",
+            Some(new("dup", json!({}))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    // A folder inside a repo, not its root, would have its agent edit the
+    // operator's checkout.
+    let (status, body) = hub
+        .call(
+            reqwest::Method::PATCH,
+            &format!("/api/workspaces/{workspace}"),
+            Some(json!({"repos": [repo, repo.join("sub")]})),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    let sub = new("sub", json!({"folder": repo.join("sub")}));
+    let (status, body) = hub
+        .call(reqwest::Method::POST, "/api/loops", Some(sub))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("not its root"), "{body}");
+}
+
 /// The `id` of `agent`'s only check watch, once it has run `runs` times.
 async fn check_ran(hub: &TestHub, agent: &Agent, runs: u64) -> Value {
     let deadline = Instant::now() + WAIT;

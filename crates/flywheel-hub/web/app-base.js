@@ -906,6 +906,13 @@ const fleet = window.FwHubFleet({
   },
 });
 
+// Loops (loops.js): the loop drawer beside the session view.
+const loops = window.FwHubLoops({
+  el, icon, rawApi,
+  openSession: (id) => openSession(id),
+  toast: (...args) => commands.toast(...args),
+});
+
 // Scheduled digests (digest.js): the digest card, its notification, and
 // Settings > Digest.
 const digests = window.FwHubDigest({

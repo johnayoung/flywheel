@@ -606,6 +606,10 @@ const actions = {
   "toggle-queue": () => promptQueue.togglePill(),
   "toggle-work": () => work.togglePill(),
   fleet: () => fleet.open(),
+  loops: () => {
+    document.body.classList.remove("side-open");
+    loops.open();
+  },
   search: () => search.open(),
   activity: () => activity.open(),
   settings: () => {

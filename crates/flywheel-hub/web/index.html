@@ -43,6 +43,7 @@
 <link rel="stylesheet" href="/assets/app-pr.css">
 <link rel="stylesheet" href="/assets/app-autopilot.css">
 <link rel="stylesheet" href="/assets/app-evals.css">
+<link rel="stylesheet" href="/assets/app-loops.css">
 <link rel="stylesheet" href="/assets/app-work.css">
 <link rel="stylesheet" href="/assets/app-fleet.css">
 <link rel="stylesheet" href="/assets/app-mobile.css">
@@ -99,6 +100,7 @@
   <symbol id="i-dots" viewBox="0 0 16 16"><circle cx="3.5" cy="8" r="1.3" fill="currentColor"/><circle cx="8" cy="8" r="1.3" fill="currentColor"/><circle cx="12.5" cy="8" r="1.3" fill="currentColor"/></symbol>
   <symbol id="i-folder" viewBox="0 0 16 16"><path d="M1.8 3.2h4.4l1.4 1.6h6.6v8H1.8Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M1.8 6.6h12.4" stroke="currentColor" stroke-width="1.2"/></symbol>
   <symbol id="i-home" viewBox="0 0 16 16"><path d="M2.5 7.5 8 2.8l5.5 4.7M4 6.4v7.1h3v-4h2v4h3V6.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
+  <symbol id="i-loop" viewBox="0 0 16 16"><path d="M12.8 6.2A5 5 0 0 0 3.6 5.4M3.2 9.8a5 5 0 0 0 9.2.8" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3.2 2.6v3h3M12.8 13.4v-3h-3" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
   <symbol id="i-fleet" viewBox="0 0 16 16"><path d="M2 3.5h2M2 8h2M2 12.5h2" stroke="currentColor" stroke-width="2"/><path d="M6.5 3.5H14M6.5 8H14M6.5 12.5H14" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
   <symbol id="i-work" viewBox="0 0 16 16"><path d="m2 4 1.4 1.4L6 2.8M2 11.2l1.4 1.4L6 10" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8.5 4.2H14M8.5 11.6H14" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
   <symbol id="i-up" viewBox="0 0 16 16"><path d="M8 13.5V3M3.8 7.2 8 3l4.2 4.2" fill="none" stroke="currentColor" stroke-width="1.6"/></symbol>
@@ -116,6 +118,7 @@
       <div class="rail-tools">
         <button type="button" class="rail-tool" data-action="search" data-key-title="search.open" data-title="Search every session" title="Search every session (Ctrl Shift F)" aria-label="Search every session"><svg aria-hidden="true"><use href="#i-search"/></svg></button>
         <button type="button" class="rail-tool" data-action="fleet" title="Fleet board: every agent session, most urgent first" aria-label="Fleet board"><svg aria-hidden="true"><use href="#i-fleet"/></svg></button>
+        <button type="button" class="rail-tool" data-action="loops" title="Loops: goals the hub pursues in iterations, judged by checks the agent can't change" aria-label="Loops"><svg aria-hidden="true"><use href="#i-loop"/></svg></button>
         <button type="button" class="rail-tool" data-action="activity" title="Activity: what happened, on every machine" aria-label="Activity"><svg aria-hidden="true"><use href="#i-activity"/></svg></button>
         <button type="button" class="rail-tool settings-gear" id="settings-gear" data-action="settings" title="Settings" aria-label="Settings"><svg aria-hidden="true"><use href="#i-gear"/></svg></button>
         <button type="button" class="rail-tool" id="side-more-toggle" aria-expanded="false" aria-controls="side-more" title="More: palette, fan-out, broadcast, theme, alerts, machines, sharing, sign out" aria-label="More"><svg aria-hidden="true"><use href="#i-dots"/></svg></button>
@@ -949,6 +952,7 @@
 <script src="/assets/map.js"></script>
 <script src="/assets/work.js"></script>
 <script src="/assets/fleet.js"></script>
+<script src="/assets/loops.js"></script>
 <script src="/assets/digest.js"></script>
 <script src="/assets/perms.js"></script>
 <script src="/assets/app-base.js"></script>

@@ -6,7 +6,7 @@ Every `fw hub` verb, flag, and file (`docs_drift.rs` checks). Front door: [hub](
 
 - `SESSION` / `WS`: id, unique id prefix, or name (exact name beats prefix; `activity` also takes names its journal or a machine knows).
 - A closed output pipe (`| head -1`) ends a verb quietly (exit 0).
-- Exit codes: 0 ok, 1 failed, 2 bad usage/config, 3 no hub for the state dir, 4 handoff refused as incompatible, 5 hub busy (retry). `doctor`, `tls`, `config` work hubless (exit 0) and say so.
+- Exit codes: 0 ok, 1 failed, 2 bad usage/config, 3 no hub for the state dir, 4 handoff refused (incompatible), 5 hub busy (retry). `doctor`, `tls`, `config` work hubless (exit 0), saying so.
 - Every verb but `report` takes `--state-dir DIR` (default `$FLYWHEEL_HOME/hub`).
 - `{remote}` = `[--url URL] [--token T] [--fingerprint SHA256]`: a hub elsewhere; prefer `FW_HUB_TOKEN` (argv is world-readable).
 - `{machine}` = `[--machine NAME]`: a machine registered on that hub, via its proxy; `{where}` = `{remote} {machine}`.
@@ -168,6 +168,15 @@ fw hub watch ls [SESSION] [--json] {where}
 fw hub watch edit WATCH PROMPT|- [--json] {where}  # new prompt; filter, time, cursor stay
 fw hub watch rm WATCH [--json] {where}  # a prompt it queued stays
 fw hub watch run WATCH [--json] {where}
+fw hub loop new NAME --goal TEXT|- [--workspace W] [--folder N] [--check ID=CMD]... [--held-out ID=CMD]... [--form ID=CMD]... [--iterations N] [--quota PCT] [--stall N] [--minutes MIN] [--kind K] [--model M] [--permission-mode M] [--account A] [--start] [--json] {where}
+fw hub loop edit LOOP [--check ID=CMD]... [--held-out ID=CMD]... [--form ID=CMD]... [--iterations N] [--quota PCT] [--stall N] [--minutes MIN] [--json] {where}  # a check: new oracle
+fw hub loop ls [--json] {where}
+fw hub loop show LOOP [--json] {where}  # the ledger
+fw hub loop start LOOP [--json] {where}
+fw hub loop pause LOOP [--json] {where}
+fw hub loop stop LOOP [--json] {where}
+fw hub loop rm LOOP [--json] {where}
+fw hub loop note LOOP TEXT|- [--json] {where}
 fw hub lease acquire RESOURCE [--shared] [--ttl SPAN] [--wait SPAN] [--note T] [--json] {where}
 fw hub lease run RESOURCE [--shared] [--ttl SPAN] [--wait SPAN] [--note T] [--or-flock PATH] {where} -- CMD...
 fw hub lease release LEASE|RESOURCE [--json] {where}
@@ -201,13 +210,13 @@ fw hub autopilot FOLDER deny RUN [--feedback TEXT] [--gate N] [--attempt N] [--y
 | `import` | VS Code `*.code-workspace` (JSONC) `folders` (non-local skipped, listed); `--update` replaces them |
 | `open` | a one-time code via a 0600 redirect page (never argv); opener `$BROWSER`, else `wslview`, `cmd.exe /c start`, `xdg-open` / `open` |
 | `url` | a fresh code under every URL reaching the hub; `--qr` draws the first remote one; never the token |
-| `report` | the hook entry point: needs the session's env, prints nothing, fails with 1 (2 would stop a Claude `Stop`). `--event statusline`: Claude Code's status line; prints `--chain`'s output (your own status line command) or a short default, exits 0 |
+| `report` | the hook entry point: needs the session's env, prints nothing, fails with 1 (2 would stop a Claude `Stop`). `--event statusline`: Claude Code's status line; prints `--chain`'s output (your status line) or a short default, exits 0 |
 
 The rest: [hub-workflows](workflows.md), [hub-internals](internals.md).
 
 ## Serve flags
 
-Taken by `serve`, `start`, `install-service`; each sets the [hub.toml](#hubtoml) key of its row there (a flag wins), but `--notify-url`: the ntfy push URL over `notify.toml` `url` (shows in `ps`: prefer the file).
+Taken by `serve`, `start`, `install-service`; each sets its row's [hub.toml](#hubtoml) key (flag wins); `--notify-url` overrides `notify.toml` `url` (shows in `ps`: prefer the file).
 
 | Flag | |
 |---|---|
@@ -234,7 +243,7 @@ Taken by `serve`, `start`, `install-service`; each sets the [hub.toml](#hubtoml)
 
 ## hub.toml
 
-`<state-dir>/hub.toml`; **flag > file > default** (a list flag replaces the list). Unknown keys and bad values are errors (`serve` exits 2). Re-read within 1 s: live keys apply, the rest at restart; an invalid edit is ignored.
+`<state-dir>/hub.toml`; **flag > file > default** (a list flag replaces the list). Unknown keys, bad values: errors (`serve` exits 2). Re-read within 1 s: live keys apply, the rest at restart; invalid edits ignored.
 
 ```toml
 [server]
@@ -381,7 +390,7 @@ in a Cargo repo's linked worktree, `CARGO_BUILD_BUILD_DIR=<state-dir>/builds/<re
 The hub's own values win (the jobserver pair together). Unheld: refilled.
 
 **Build sweep:** deletes only `target/` (own dir, Cargo, git-ignored) of a known repo's linked worktrees, never a main checkout's; shared build dirs and `CACHEDIR.TAG` caches up to 2 levels under `roots`, unused and idle 1 h. Kept: a live session or process (cwd, files, maps, mounts) in it,
-`.fw-keep-build` at its root (line 1: RFC 3339 expiry), or untouched under `merged_idle` (HEAD in the default branch) / `stale_idle`; anything unsure. Rechecked before each delete, oldest first; checked every 10 min.
+`.fw-keep-build` at its root (line 1: RFC 3339 expiry), or untouched under `merged_idle` (HEAD in the default branch) / `stale_idle`; anything unsure. Rechecked before each delete, oldest first; every 10 min.
 
 Elsewhere: push (`notify.toml`: secrets), detection overrides (`agent-detection/`), plugins (`plugins/`), UI settings (`settings.json`).
 
@@ -400,7 +409,7 @@ detail = false  # leave out what a blocked agent asks (default true)
 
 ## plugin.toml
 
-**A plugin runs as you, unsandboxed.** Copy a directory to `<state-dir>/plugins/<name>/`; **disabled** until `fw hub plugin enable NAME`; re-scanned every 2 s. Sample: `crates/flywheel-hub/plugins/hello`. Protocol: [hub-api](api.md#plugins).
+**A plugin runs as you, unsandboxed.** Copy a dir to `<state-dir>/plugins/<name>/`; **disabled** until `fw hub plugin enable NAME`; re-scanned every 2 s. Sample: `plugins/hello`. Protocol: [hub-api](api.md#plugins).
 
 ```toml
 description = "Ping me when an agent is stuck"
@@ -423,15 +432,15 @@ command = ["./summarize.py"]  # optional: else the top-level one
 
 Sections: Appearance, Terminal, Keyboard, Notifications, Agents, Plugins, Digest (writes hub.toml `[digest]`), Server (hub.toml, read-only).
 
-**Key bindings**: up to 4 per action, `mod+...+key`. Refused (422): keys the browser/OS keep (`ctrl+w`, `ctrl+t`, `alt+tab`, `meta+`), keys terminals need (no modifier, `ctrl+c`, `ctrl+d`, ...), duplicates per scope.
+**Key bindings**: up to 4 per action, `mod+...+key`. Refused (422): keys the browser/OS keep (`ctrl+w`, `ctrl+t`, `alt+tab`, `meta+`), keys terminals need (no modifier, `ctrl+c`, `ctrl+d`), duplicates per scope.
 
 ## Keyboard shortcuts
 
 In a terminal (fixed): **Shift+Enter** types `^J` (a new prompt line in agents). **Ctrl+C** copies a selection (none: `^C`); **Ctrl+V** pastes (image-only clipboard: `^V`, for Claude Code).
 
-`session.reference` (`alt+i`) puts another session into the focused one, unsent: a reference its agent reads live (`fw hub read <id> --source recent --lines 200`, same machine only), or that session's last 200 lines, pasted.
+`session.reference` (`alt+i`) puts another session into the focused one, unsent: a reference its agent reads live (`fw hub read <id> --source recent --lines 200`, same machine), or its last 200 lines.
 
-Defaults, all rebindable (Settings > Keyboard). `mod` = Ctrl (Cmd on macOS); `alt` = Alt (Ctrl Option on macOS); `prefix.*` keys follow `prefix.arm` when the pane prefix is on.
+Defaults, all rebindable (Settings > Keyboard). `mod` = Ctrl (Cmd on macOS); `alt` = Alt (Ctrl Option on macOS); `prefix.*` keys follow `prefix.arm` when on.
 
 | Action | Default | Does |
 |---|---|---|
@@ -520,4 +529,4 @@ All files 0600, the dir 0700.
 - `token`; `logins.json` (login-cookie digests); `state.json` (workspaces, sessions, layouts, templates, fan-outs, queues; schema 6); `settings.json`; `hub.toml`, `notify.toml`; `coord.db` (leases), `reviews.db`, `reports/`.
 - `server.json`, `serve.lock`, `report.sock`, `handoff.sock` (the running hub's address, lock, sockets); `hub.log[.1..3]`.
 - `machines.json` (plaintext credentials), `peers.json`, `shares.json` (digests); `commands/<id>.json` (blocks, replies, usage), `usage-archive.json` (removed sessions').
-- `recordings/`, `plugins/`, `plugins.json`, `plugin-logs/`, `agent-detection/`, `tls/` (local CA); `activity*.jsonl`, `activity-clients.json`; `digest.json`, `digest.lock`; `open-<id>.html`; `claude-accounts/<name>.token`.
+- `recordings/`, `plugins/`, `plugins.json`, `plugin-logs/`, `agent-detection/`, `tls/` (local CA); `activity*.jsonl`, `activity-clients.json`; `digest.json`, `digest.lock`; `loops.json`, `loops/`; `open-<id>.html`; `claude-accounts/<name>.token`.

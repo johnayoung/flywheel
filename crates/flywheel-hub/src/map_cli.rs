@@ -115,7 +115,7 @@ fn run(args: &MapArgs, out: &mut dyn Write) -> Result<i32, String> {
 
 /// The workspace with the innermost folder holding the current directory,
 /// and that folder's index.
-fn here(workspaces: &[Value]) -> Result<(String, Option<usize>), String> {
+pub(crate) fn here(workspaces: &[Value]) -> Result<(String, Option<usize>), String> {
     workspaces
         .iter()
         .filter_map(|w| {

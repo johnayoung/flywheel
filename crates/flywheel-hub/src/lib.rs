@@ -66,6 +66,8 @@ pub mod layout;
 mod lease_cli;
 pub mod leases;
 pub mod lifecycle;
+mod loop_cli;
+pub mod loops;
 pub mod machine_cli;
 pub mod machines;
 pub mod map;

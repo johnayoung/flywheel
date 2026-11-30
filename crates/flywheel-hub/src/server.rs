@@ -316,6 +316,7 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
             "/api/watches/{id}",
             axum::routing::delete(watches_api::remove_watch).patch(watches_api::edit_watch),
         )
+        .route("/api/watches/{id}/run", post(watches_api::run_watch))
         .route(
             "/api/leases",
             get(leases_api::list_leases).post(leases_api::acquire_lease),

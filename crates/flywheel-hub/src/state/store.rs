@@ -1292,6 +1292,58 @@ impl HubStore {
     /// Queue `lines` (log events) for watch `id`'s owner, and move its
     /// cursor to `looked`, in one write: into the prompt it has waiting in
     /// that queue, else a new prompt. Whether a new prompt was queued.
+    /// Make time watch `id` due at `at`.
+    pub fn watch_due(
+        &mut self,
+        id: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<crate::watch::Watch, StateError> {
+        let index = self
+            .doc
+            .watches
+            .iter()
+            .position(|w| w.id == id)
+            .ok_or_else(|| StateError::NotFound(format!("watch {id}")))?;
+        let previous = self.doc.watches[index].clone();
+        if let Some(time) = self.doc.watches[index].time.as_mut() {
+            time.next = at;
+        }
+        let now = self.doc.watches[index].clone();
+        self.save_or_rollback(move |doc| doc.watches[index] = previous)?;
+        Ok(now)
+    }
+
+    /// Keep a check watch's run (`keep`; else only count it) and set its
+    /// next run after `now`.
+    pub fn record_check(
+        &mut self,
+        id: &str,
+        run: crate::check::Run,
+        now: chrono::DateTime<chrono::Utc>,
+        keep: bool,
+    ) -> Result<(), StateError> {
+        let at = self
+            .doc
+            .watches
+            .iter()
+            .position(|w| w.id == id)
+            .ok_or_else(|| StateError::NotFound(format!("watch {id}")))?;
+        let previous = self.doc.watches[at].clone();
+        let watch = &mut self.doc.watches[at];
+        if let Some(check) = watch.check.as_mut() {
+            check.runs = check.runs.saturating_add(1);
+            if keep {
+                check.last = Some(run);
+            }
+        }
+        if let Some(time) = watch.time.as_mut()
+            && let Some(next) = time.after(now)
+        {
+            time.next = next;
+        }
+        self.save_or_rollback(move |doc| doc.watches[at] = previous)
+    }
+
     pub fn queue_watch(
         &mut self,
         id: &str,

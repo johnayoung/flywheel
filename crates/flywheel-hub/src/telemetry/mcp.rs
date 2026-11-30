@@ -171,17 +171,10 @@ pub trait Host {
     fn record_ruling(&self, action: crate::rulings::RulingAction) -> Result<String, String>;
     /// Replace the caller's saved working state with `text`, or read it.
     fn save_state(&self, text: Option<&str>) -> Result<String, String>;
-    /// Arm a watch that wakes the caller when the log matches `filter`,
-    /// or at a time (`at`, `every`).
-    fn watch(
-        &self,
-        filter: &str,
-        prompt: &str,
-        window_secs: Option<u32>,
-        pace_secs: Option<u32>,
-        at: Option<&str>,
-        every: Option<&str>,
-    ) -> Result<String, String>;
+    /// Arm a watch that wakes the caller when the log matches its filter,
+    /// at a time (`at`, `every`), or when a check's result calls for it
+    /// (its owner and cursor are set by the host).
+    fn watch(&self, new: crate::watch::NewWatch) -> Result<String, String>;
     /// Replace the prompt of the caller's watch `id`.
     fn edit_watch(&self, id: &str, prompt: &str) -> Result<String, String>;
     /// Disarm one of the caller's watches (`all`: every one).
@@ -229,7 +222,8 @@ mcp__flywheel__handoff with that session's whole prompt instead of printing one.
 parallel work to a new agent session, call mcp__flywheel__start_session (handoff stays for \
 continuing your own work); to wait on the sessions you started, call mcp__flywheel__watch once \
 (for example filter \"children state=done|blocked|failed\") and end your turn instead of polling \
-session_status; to retire one, call mcp__flywheel__end_session or \
+session_status; to wait on something outside the hub (a deploy, production, CI), call \
+mcp__flywheel__watch with check (a command the hub runs for you) instead of a sleep loop or monitor; to retire one, call mcp__flywheel__end_session or \
 mcp__flywheel__replace_session, never a shell kill. When the operator rules on how the work goes \
 (a decision, a rule, what not to do), call mcp__flywheel__record_ruling with their words: the hub \
 says it again after compaction and to your successor. Keep what only you know about the work \
@@ -715,7 +709,11 @@ fn watch_tool() -> Value {
                         match. By time instead of filter: at (\"2026-11-23T12:00Z\" or \
                         \"+36h\") wakes you once; every (\"6h\", at least 5m) wakes you \
                         repeatedly; a time watch survives hub restarts and passes to your \
-                        successor. A finished turn's closing message (its report) comes in \
+                        successor. To watch something outside the hub (production, a \
+                        deploy, CI), give check: a shell command the hub runs every (default \
+                        5m, at least 1m) in your directory, waking you only on check_on: \
+                        change (exit status or output differ from the last run; the default), \
+                        fail, or pass (once); never poll with sleep loops or monitors. A finished turn's closing message (its report) comes in \
                         full with its event. Arming a filter you already watch replaces that \
                         watch's prompt; id (any watch of yours, time ones too) with prompt \
                         replaces only its prompt, when the old one no longer holds. A watch \
@@ -726,7 +724,9 @@ fn watch_tool() -> Value {
                 "id": { "type": "string", "description": "Optional: a watch of yours (its id) whose prompt to replace; give only prompt with it." },
                 "filter": { "type": "string", "description": "What to watch for (see above); not with at or every." },
                 "at": { "type": "string", "description": "Optional: wake once at this time (RFC 3339 UTC, or +36h)." },
-                "every": { "type": "string", "description": "Optional: wake this often (6h, 1d; at least 5m); with at, from then." },
+                "every": { "type": "string", "description": "Optional: wake this often (6h, 1d; at least 5m; a check at least 1m); with at, from then." },
+                "check": { "type": "string", "description": "Optional: a shell command the hub runs on every; print only the state you watch (a status, a version), not timestamps." },
+                "check_on": { "type": "string", "enum": ["change", "fail", "pass"], "description": "Optional, with check: what wakes you. Default change." },
                 "prompt": { "type": "string", "description": "What to tell yourself when it fires: what to do next." },
                 "window_secs": {
                     "type": "integer",
@@ -1181,9 +1181,17 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 };
                 let given = |key: &str| Some(arg(key).trim()).filter(|v| !v.is_empty());
                 if let Some(id) = given("id") {
-                    let extra = ["filter", "at", "every", "window_secs", "pace_secs"]
-                        .iter()
-                        .any(|k| args.get(*k).is_some_and(|v| !v.is_null() && v != ""));
+                    let extra = [
+                        "filter",
+                        "at",
+                        "every",
+                        "window_secs",
+                        "pace_secs",
+                        "check",
+                        "check_on",
+                    ]
+                    .iter()
+                    .any(|k| args.get(*k).is_some_and(|v| !v.is_null() && v != ""));
                     Ok(if extra {
                         text_result(
                             "Not edited: with id, give only prompt (unwatch and arm again to \
@@ -1198,14 +1206,17 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                     })
                 } else {
                     Ok(
-                        match host.watch(
-                            arg("filter"),
-                            arg("prompt"),
-                            secs("window_secs"),
-                            secs("pace_secs"),
-                            given("at"),
-                            given("every"),
-                        ) {
+                        match host.watch(crate::watch::NewWatch {
+                            filter: arg("filter").to_owned(),
+                            prompt: arg("prompt").to_owned(),
+                            window_secs: secs("window_secs"),
+                            pace_secs: secs("pace_secs"),
+                            at: given("at").map(str::to_owned),
+                            every: given("every").map(str::to_owned),
+                            check: given("check").map(str::to_owned),
+                            check_on: given("check_on").map(str::to_owned),
+                            ..crate::watch::NewWatch::default()
+                        }) {
                             Ok(said) => text_result(said, false),
                             Err(why) => text_result(format!("Not watching: {why}"), true),
                         },
@@ -1463,17 +1474,10 @@ mod tests {
         fn save_state(&self, text: Option<&str>) -> Result<String, String> {
             Ok(format!("{text:?}"))
         }
-        fn watch(
-            &self,
-            filter: &str,
-            prompt: &str,
-            window_secs: Option<u32>,
-            pace_secs: Option<u32>,
-            _at: Option<&str>,
-            _every: Option<&str>,
-        ) -> Result<String, String> {
+        fn watch(&self, new: crate::watch::NewWatch) -> Result<String, String> {
             Ok(format!(
-                "{filter} / {prompt} / {window_secs:?} / {pace_secs:?}"
+                "{} / {} / {:?} / {:?}",
+                new.filter, new.prompt, new.window_secs, new.pace_secs
             ))
         }
         fn edit_watch(&self, id: &str, prompt: &str) -> Result<String, String> {

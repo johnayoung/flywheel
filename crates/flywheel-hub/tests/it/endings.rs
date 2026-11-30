@@ -3971,3 +3971,109 @@ async fn a_lead_and_its_workers_are_one_workstream_told_from_evidence() {
     assert_eq!(streams[1]["lead"]["name"], "solo");
     assert_eq!(streams[1]["headline"], "On: go. 1 done.");
 }
+
+/// The `id` of `agent`'s only check watch, once it has run `runs` times.
+async fn check_ran(hub: &TestHub, agent: &Agent, runs: u64) -> Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let listed = hub.get(&format!("/api/watches?session={}", agent.id)).await;
+        let found = listed["watches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["check"].is_object())
+            .cloned();
+        if let Some(w) = &found
+            && w["check"]["runs"].as_u64() >= Some(runs)
+        {
+            return w.clone();
+        }
+        assert!(Instant::now() < deadline, "no check run {runs}: {listed}");
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Check watches (#26): the hub runs the command, the first run is the
+/// baseline, and only a changed result (or expired credentials) wakes
+/// the agent; a pass watch wakes once and ends.
+#[tokio::test]
+async fn a_check_watch_wakes_its_agent_only_when_the_result_changes() {
+    let mut hub = TestHub::start().await;
+    let repo = hub.root.join("repo");
+    std::fs::write(repo.join("state.txt"), "healthy\n").unwrap();
+    let lead = hub.claude("lead", None, json!({})).await;
+    lead.turn().await;
+    let (error, said) = lead
+        .tool(
+            "watch",
+            json!({"check": "cat state.txt", "every": "30s", "prompt": "p"}),
+        )
+        .await;
+    assert!(error && said.contains("at least 1m for a check"), "{said}");
+    let said = lead
+        .ok(
+            "watch",
+            json!({"check": "cat state.txt", "every": "1m", "prompt": "Production moved: look."}),
+        )
+        .await;
+    assert!(said.contains("the hub runs `cat state.txt`"), "{said}");
+    assert!(said.contains("first now"), "{said}");
+    let watch = check_ran(&hub, &lead, 1).await;
+    assert_eq!(watch["check"]["last"]["output"], "healthy", "{watch}");
+    let id = watch["id"].as_str().unwrap().to_owned();
+    // Unchanged: no wake.
+    hub.post(&format!("/api/watches/{id}/run"), json!({})).await;
+    check_ran(&hub, &lead, 2).await;
+    let queue = hub.queue(&lead.id).await;
+    assert!(
+        queue["items"]
+            .as_array()
+            .is_none_or(|items| items.is_empty())
+            && !lead.typed().contains("Production moved"),
+        "{queue}"
+    );
+
+    std::fs::write(repo.join("state.txt"), "degraded\n").unwrap();
+    hub.post(&format!("/api/watches/{id}/run"), json!({})).await;
+    check_ran(&hub, &lead, 3).await;
+    hub.told(&lead, "Production moved: look.").await;
+    hub.told(&lead, "output changed: exit 0").await;
+    hub.told(&lead, "degraded").await;
+
+    // Expired credentials wake it with what to do, whatever it watches.
+    std::fs::write(
+        repo.join("state.txt"),
+        "An error occurred (ExpiredToken) when calling the GetCallerIdentity operation\n",
+    )
+    .unwrap();
+    hub.post(&format!("/api/watches/{id}/run"), json!({})).await;
+    check_ran(&hub, &lead, 4).await;
+    hub.told(&lead, "credentials: AWS ExpiredToken").await;
+    hub.told(&lead, "only the operator can log in").await;
+
+    // A pass watch: nothing until it passes, then once, and it ends.
+    lead.ok("unwatch", json!({"id": id})).await;
+    lead.ok(
+        "watch",
+        json!({"check": "test -e ready", "check_on": "pass", "every": "1m",
+               "prompt": "The deploy is ready."}),
+    )
+    .await;
+    let pass = check_ran(&hub, &lead, 1).await;
+    assert_eq!(pass["check"]["last"]["exit"], 1, "{pass}");
+    std::fs::write(repo.join("ready"), "").unwrap();
+    let pid = pass["id"].as_str().unwrap().to_owned();
+    hub.post(&format!("/api/watches/{pid}/run"), json!({}))
+        .await;
+    hub.told(&lead, "The deploy is ready.").await;
+    let deadline = Instant::now() + WAIT;
+    while hub.get(&format!("/api/watches?session={}", lead.id)).await["watches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["check"].is_object())
+    {
+        assert!(Instant::now() < deadline, "the pass watch never ended");
+        sleep(Duration::from_millis(50)).await;
+    }
+}

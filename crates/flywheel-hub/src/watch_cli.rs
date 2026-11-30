@@ -27,6 +27,8 @@ enum WatchCommand {
     Edit(EditArgs),
     /// Disarm a watch (a prompt it queued stays queued).
     Rm(RmArgs),
+    /// Make a time or check watch due now (a check runs within a second).
+    Run(RmArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -48,7 +50,7 @@ struct AddArgs {
     session: String,
     /// What to match (`state=done|blocked|failed children`, `team=web
     /// kind=review`; see `fw hub tail`). Its own events never match.
-    #[arg(long = "on", value_name = "FILTER", required_unless_present_any = ["at", "every"])]
+    #[arg(long = "on", value_name = "FILTER", required_unless_present_any = ["at", "every", "check"])]
     on: Option<String>,
     /// Wake it once at this time instead (2026-11-23T12:00Z, or +36h).
     #[arg(long, value_name = "TIME", conflicts_with = "on")]
@@ -57,6 +59,19 @@ struct AddArgs {
     /// then.
     #[arg(long, value_name = "SPAN", conflicts_with = "on")]
     every: Option<String>,
+    /// Run this shell command on --every (default 5m, at least 1m) in the
+    /// session's directory and wake it only on --check-on.
+    #[arg(
+        long,
+        value_name = "COMMAND",
+        conflicts_with = "on",
+        allow_hyphen_values = true
+    )]
+    check: Option<String>,
+    /// With --check: what wakes it: change (exit status or output differ
+    /// from the last run; default), fail, or pass (once, then it ends).
+    #[arg(long, value_name = "WHEN", requires = "check")]
+    check_on: Option<String>,
     /// What the session is told when it fires (`-`: read stdin).
     #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
     prompt: String,
@@ -123,7 +138,8 @@ fn run(args: &WatchArgs, out: &mut dyn Write) -> Result<(), String> {
             crate::eventlog::Filter::parse(&on)?;
             let conn = Endpoint::resolve(&add.endpoint)?;
             let mut body = json!({ "owner": add.session, "filter": on, "prompt": prompt,
-                                   "at": add.at, "every": add.every });
+                                   "at": add.at, "every": add.every,
+                                   "check": add.check, "check_on": add.check_on });
             if let Some(window) = add.window {
                 body["window_secs"] = json!(window);
             }
@@ -175,6 +191,19 @@ fn run(args: &WatchArgs, out: &mut dyn Write) -> Result<(), String> {
                 let _ = writeln!(out, "edited {}", str_field(&edited, "id"));
             }
         }
+        WatchCommand::Run(run) => {
+            let conn = Endpoint::resolve(&run.endpoint)?;
+            let due = conn.blocking_call(
+                "POST",
+                &format!("/api/watches/{}/run", query_escape(run.watch.trim())),
+                Some(&json!({})),
+            )?;
+            if run.json {
+                print_json(out, &due);
+            } else {
+                let _ = writeln!(out, "due now: {}", str_field(&due, "id"));
+            }
+        }
         WatchCommand::Rm(rm) => {
             let conn = Endpoint::resolve(&rm.endpoint)?;
             let removed = conn.blocking_call(
@@ -211,7 +240,27 @@ fn print_watches(out: &mut dyn Write, listed: &Value, conn: &Endpoint) {
     };
     for watch in watches {
         let filter = &watch["filter"];
+        let check = watch.get("check").filter(|c| c.is_object());
         let shown = match watch.get("time").filter(|t| t.is_object()) {
+            Some(time) if check.is_some() => format!(
+                "check `{}` on {}, every {}s, next {}{}",
+                str_field(check.unwrap_or(&Value::Null), "command"),
+                str_field(check.unwrap_or(&Value::Null), "on"),
+                time["every_secs"].as_u64().unwrap_or(0),
+                str_field(time, "next"),
+                check
+                    .and_then(|c| c.get("last"))
+                    .filter(|l| l.is_object())
+                    .map(|l| format!(
+                        ", last {} at {}",
+                        l["exit"].as_i64().map_or_else(
+                            || str_field(l, "error").to_owned(),
+                            |c| format!("exit {c}")
+                        ),
+                        str_field(l, "at")
+                    ))
+                    .unwrap_or_default()
+            ),
             Some(time) => format!(
                 "{}next {}",
                 time["every_secs"]

@@ -160,10 +160,11 @@ fw hub queue clear SESSION [--all] [--json] {where}
 fw hub queue move SESSION ITEM POS [--json] {where}
 fw hub queue pause SESSION [--json] {where}
 fw hub queue resume SESSION [--json] {where}
-fw hub watch add SESSION (--on FILTER | --at TIME | --every SPAN) --prompt TEXT|- [--window SECS] [--pace SECS] [--after CURSOR] [--json] {where}
+fw hub watch add SESSION (--on FILTER | --at TIME | --every SPAN | --check CMD [--check-on WHEN]) --prompt TEXT|- [--window SECS] [--pace SECS] [--after CURSOR] [--json] {where}
 fw hub watch ls [SESSION] [--json] {where}
 fw hub watch edit WATCH PROMPT|- [--json] {where}  # new prompt; filter, time, cursor stay
 fw hub watch rm WATCH [--json] {where}  # a prompt it queued stays
+fw hub watch run WATCH [--json] {where}
 fw hub lease acquire RESOURCE [--shared] [--ttl SPAN] [--wait SPAN] [--note T] [--json] {where}
 fw hub lease run RESOURCE [--shared] [--ttl SPAN] [--wait SPAN] [--note T] [--or-flock PATH] {where} -- CMD...
 fw hub lease release LEASE|RESOURCE [--json] {where}
@@ -230,7 +231,7 @@ Taken by `serve`, `start`, `install-service`; each sets the [hub.toml](#hubtoml)
 
 ## hub.toml
 
-`<state-dir>/hub.toml`; **flag > file > default** (a list flag replaces the list). Unknown keys and bad values are errors (`serve` exits 2). Re-read within 1 s: live keys apply, the rest at restart; an invalid edit keeps the last good.
+`<state-dir>/hub.toml`; **flag > file > default** (a list flag replaces the list). Unknown keys and bad values are errors (`serve` exits 2). Re-read within 1 s: live keys apply, the rest at restart; an invalid edit is ignored.
 
 ```toml
 [server]
@@ -423,11 +424,11 @@ Sections: Appearance, Terminal, Keyboard, Notifications, Agents, Plugins, Digest
 
 ## Keyboard shortcuts
 
-In a terminal (fixed): **Shift+Enter** types a newline (`^J`: a new prompt line in agents, Enter in a shell). **Ctrl+C** copies a selection (none: `^C`); **Ctrl+V** pastes (image-only clipboard: `^V`, for Claude Code). macOS: Cmd+C/V. Shift+drag selects under mouse mode.
+In a terminal (fixed): **Shift+Enter** types `^J` (a new prompt line in agents). **Ctrl+C** copies a selection (none: `^C`); **Ctrl+V** pastes (image-only clipboard: `^V`, for Claude Code). macOS: Cmd+C/V. Shift+drag selects under mouse mode.
 
-`session.reference` (`alt+i`) puts another session into the focused one, at the cursor and unsent: a reference its agent reads live (`fw hub read <id> --source recent --lines 200`, same machine only), or that session's last 200 lines, pasted.
+`session.reference` (`alt+i`) puts another session into the focused one, unsent: a reference its agent reads live (`fw hub read <id> --source recent --lines 200`, same machine only), or that session's last 200 lines, pasted.
 
-Defaults, all rebindable (Settings > Keyboard). `mod` = Ctrl (Cmd on macOS); `alt` = Alt (Ctrl Option on macOS); `prefix.*` keys follow `prefix.arm` when the pane prefix is on (twice sends `^B`).
+Defaults, all rebindable (Settings > Keyboard). `mod` = Ctrl (Cmd on macOS); `alt` = Alt (Ctrl Option on macOS); `prefix.*` keys follow `prefix.arm` when the pane prefix is on.
 
 | Action | Default | Does |
 |---|---|---|
@@ -516,4 +517,4 @@ All files 0600, the dir 0700.
 - `token`; `logins.json` (login-cookie digests); `state.json` (workspaces, sessions, layouts, templates, fan-outs, queues; schema 6); `settings.json`; `hub.toml`, `notify.toml`; `coord.db` (leases), `reviews.db`, `reports/`.
 - `server.json`, `serve.lock`, `report.sock`, `handoff.sock` (the running hub's address, lock, sockets); `hub.log[.1..3]`.
 - `machines.json` (plaintext credentials), `peers.json`, `shares.json` (digests); `commands/<id>.json` (blocks, replies, usage), `usage-archive.json` (removed sessions').
-- `recordings/`, `plugins/`, `plugins.json`, `plugin-logs/`, `agent-detection/`, `tls/` (local CA); `activity*.jsonl`, `activity-clients.json`; `digest.json`, `digest.lock`; `open-<id>.html` (`open` redirects); `claude-accounts/<name>.token`.
+- `recordings/`, `plugins/`, `plugins.json`, `plugin-logs/`, `agent-detection/`, `tls/` (local CA); `activity*.jsonl`, `activity-clients.json`; `digest.json`, `digest.lock`; `open-<id>.html`; `claude-accounts/<name>.token`.

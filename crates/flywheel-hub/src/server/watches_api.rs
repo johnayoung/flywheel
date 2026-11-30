@@ -1,6 +1,7 @@
 //! Watches over HTTP (see [`crate::watch`]): `GET /api/watches` (every
 //! watch, or `?session=` one owner's), `POST /api/watches` (arm one), and
-//! `DELETE /api/watches/{id}` (disarm it).
+//! `DELETE /api/watches/{id}` (disarm it), `POST /api/watches/{id}/run`
+//! (a time or check watch due now).
 
 use super::{ApiJson, ApiQuery, ApiResult, AppState, blocking};
 use crate::watch::NewWatch;
@@ -56,6 +57,16 @@ pub(super) async fn edit_watch(
     let hub = Arc::clone(&app.hub);
     let edited = blocking(move || hub.watch_edit(&id, &edit.prompt, None)).await?;
     Ok(Json(edited).into_response())
+}
+
+/// `POST /api/watches/{id}/run`: a time or check watch due now.
+pub(super) async fn run_watch(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let hub = Arc::clone(&app.hub);
+    let due = blocking(move || hub.watch_run_now(&id)).await?;
+    Ok(Json(due).into_response())
 }
 
 pub(super) async fn remove_watch(

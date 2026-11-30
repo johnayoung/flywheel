@@ -31,6 +31,7 @@ mod budget_cli;
 mod capture_cli;
 mod change_cli;
 pub mod changes;
+pub mod check;
 pub mod cli;
 pub mod close;
 mod close_cli;

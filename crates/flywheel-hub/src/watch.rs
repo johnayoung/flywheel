@@ -95,6 +95,18 @@ pub const MAX_BEHIND_DAYS: i64 = 1;
 const TICK: Duration = Duration::from_millis(250);
 /// Rows one tick reads.
 const SCAN_ROWS: usize = 5000;
+/// Check runs at once, hub-wide.
+const MAX_CHECKS_RUNNING: usize = 16;
+/// Where check runs write their output (in the state dir).
+const CHECKS_DIR: &str = "checks";
+
+/// A check's environment: the hub's own, minus the hub's variables.
+fn check_env() -> Vec<(String, String)> {
+    std::env::vars()
+        .filter(|(k, _)| !k.starts_with("FLYWHEEL_HUB_") && !k.starts_with("FW_HUB_"))
+        .collect()
+}
+
 /// How often a quiet watch's cursor is saved (so a restart rescans less).
 const SAVE_EVERY: Duration = Duration::from_secs(60);
 
@@ -154,6 +166,11 @@ pub struct Watch {
     /// never matches the log). Passes to the owner's successor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time: Option<TimeTrigger>,
+    /// A check watch: a time watch that runs this command when due and
+    /// wakes its owner only when the result calls for it
+    /// ([`crate::check`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<crate::check::Check>,
 }
 
 /// When a time watch fires.
@@ -201,15 +218,24 @@ impl TimeTrigger {
 
 /// The time trigger `new` asks for (`None`: an event watch).
 fn time_trigger(new: &NewWatch, now: DateTime<Utc>) -> Result<Option<TimeTrigger>, String> {
+    let checks = new.check.as_deref().is_some_and(|c| !c.trim().is_empty());
+    let min_every = if checks {
+        crate::check::MIN_EVERY_SECS
+    } else {
+        MIN_EVERY_SECS
+    };
     let given = |v: &Option<String>| {
         v.as_deref()
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_owned)
     };
-    let (at, every) = (given(&new.at), given(&new.every));
+    let (at, mut every) = (given(&new.at), given(&new.every));
     if at.is_none() && every.is_none() {
-        return Ok(None);
+        if !checks {
+            return Ok(None);
+        }
+        every = Some("5m".into());
     }
     let at = at.map(|a| parse_at(&a, now)).transpose()?;
     if let Some(at) = at {
@@ -224,14 +250,23 @@ fn time_trigger(new: &NewWatch, now: DateTime<Utc>) -> Result<Option<TimeTrigger
         .map(|e| crate::lease_cli::parse_span(&e))
         .transpose()?;
     if let Some(secs) = every_secs
-        && !(MIN_EVERY_SECS..=MAX_EVERY_SECS).contains(&secs)
+        && !(min_every..=MAX_EVERY_SECS).contains(&secs)
     {
         return Err(format!(
-            "every is {}-{} (at least 5m, at most 30d)",
-            MIN_EVERY_SECS, MAX_EVERY_SECS
+            "every is {}-{} (at least {}, at most 30d)",
+            min_every,
+            MAX_EVERY_SECS,
+            if checks { "1m for a check" } else { "5m" }
         ));
     }
+    if checks && every_secs.is_none() {
+        return Err("a check runs every SPAN (at least 1m); at alone runs it once".into());
+    }
+    // A check runs once at once (its baseline), then on its period.
     let next = at.unwrap_or_else(|| {
+        if checks {
+            return now;
+        }
         now + chrono::Duration::seconds(i64::from(every_secs.unwrap_or(MIN_EVERY_SECS)))
     });
     Ok(Some(TimeTrigger {
@@ -277,6 +312,24 @@ impl Watch {
 
     /// The queued prompt's text for `batch`.
     pub fn text(&self, batch: &Batch) -> String {
+        if let (Some(check), Some(time)) = (&self.check, &self.time) {
+            let count = batch.lines.len() + batch.more as usize;
+            return format!(
+                "{}\n\n[watch {}: the hub ran `{}` in {} {} (on {})]{}\n{}\n",
+                self.prompt.trim_end(),
+                self.short(),
+                check.command,
+                check.dir.display(),
+                time.words(),
+                check.on.as_str(),
+                if count > 1 {
+                    format!(" {count} results while this waited:")
+                } else {
+                    String::new()
+                },
+                batch.lines.join("\n---\n"),
+            );
+        }
         if let Some(time) = &self.time {
             let count = batch.lines.len() + batch.more as usize;
             return format!(
@@ -336,9 +389,16 @@ pub struct NewWatch {
     /// A time watch: once at this time (RFC 3339, or `+36h`)...
     #[serde(default)]
     pub at: Option<String>,
-    /// ...and/or this often (`6h`, at least 5m).
+    /// ...and/or this often (`6h`, at least 5m; a check at least 1m).
     #[serde(default)]
     pub every: Option<String>,
+    /// A check watch: run this shell command when due (see
+    /// [`crate::check`]).
+    #[serde(default)]
+    pub check: Option<String>,
+    /// What of its result wakes the owner: change (default), fail, pass.
+    #[serde(default)]
+    pub check_on: Option<String>,
 }
 
 /// One event in a watch's prompt: when, who, what. A finished turn's
@@ -446,6 +506,8 @@ struct Scan {
     /// The log's end at the last scan.
     head: i64,
     saved: Option<Instant>,
+    /// Check watches whose command runs now.
+    checking: std::collections::HashSet<String>,
 }
 
 impl Hub {
@@ -487,6 +549,38 @@ impl Hub {
         }
         let time = time_trigger(new, Utc::now()).map_err(StateError::Invalid)?;
         let parsed = Filter::parse(&new.filter).map_err(StateError::Invalid)?;
+        let check = match new
+            .check
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            Some(command) => {
+                crate::check::validate(command).map_err(StateError::Invalid)?;
+                if !parsed.is_empty() {
+                    return Err(StateError::Invalid(
+                        "a check watch runs a command on time, not on events: no filter".into(),
+                    )
+                    .into());
+                }
+                Some(crate::check::Check {
+                    command: command.to_owned(),
+                    dir: owner.cwd.clone(),
+                    on: crate::check::On::parse(new.check_on.as_deref().unwrap_or(""))
+                        .map_err(StateError::Invalid)?,
+                    runs: 0,
+                    last: None,
+                })
+            }
+            None if new
+                .check_on
+                .as_deref()
+                .is_some_and(|o| !o.trim().is_empty()) =>
+            {
+                return Err(StateError::Invalid("check_on needs a check command".into()).into());
+            }
+            None => None,
+        };
         if time.is_some() && !parsed.is_empty() {
             return Err(StateError::Invalid(
                 "a watch wakes on events (filter) or on time (at, every), not both".into(),
@@ -559,6 +653,7 @@ impl Hub {
             events: 0,
             batch: None,
             time,
+            check,
         };
         self.store()
             .add_watch(watch.clone(), MAX_PER_OWNER, MAX_PER_HUB)?;
@@ -577,6 +672,24 @@ impl Hub {
             },
             Some(caller),
         )?;
+        if let (Some(check), Some(time)) = (&watch.check, &watch.time) {
+            return Ok(format!(
+                "Watch {} armed: the hub runs `{}` in {} {}, first now, and wakes you only \
+                 {} (and if its output says its credentials expired). Do not poll it \
+                 yourself: end your turn; unwatch {} stops it. It survives hub restarts and \
+                 passes to your successor.",
+                watch.short(),
+                check.command,
+                check.dir.display(),
+                time.words(),
+                match check.on {
+                    crate::check::On::Change => "when its exit status or output changes",
+                    crate::check::On::Fail => "when it starts failing",
+                    crate::check::On::Pass => "once it passes (then the watch ends)",
+                },
+                watch.short()
+            ));
+        }
         if let Some(time) = &watch.time {
             return Ok(format!(
                 "Watch {} armed {}: next {}. It wakes you with your prompt then (queued, \
@@ -697,6 +810,20 @@ impl Hub {
             .rearm_watch(&watch.id, prompt, watch.window_secs, None)?;
         self.queue_changed();
         Ok(edited)
+    }
+
+    /// Make a time or check watch due now (a check runs at the next tick;
+    /// its period goes on from then).
+    pub fn watch_run_now(&self, id: &str) -> Result<Watch, HubError> {
+        let watch = self.watch_named(id)?;
+        if watch.time.is_none() {
+            return Err(StateError::Invalid(format!(
+                "watch {} wakes on events: only a time or check watch runs now",
+                watch.short()
+            ))
+            .into());
+        }
+        Ok(self.store().watch_due(&watch.id, Utc::now())?)
     }
 
     /// The `watch` tool given an `id`: replace that watch's prompt.
@@ -856,7 +983,7 @@ impl Hub {
 
     /// One look at the log for every watch: gather what matches, queue
     /// what has waited its window. Whether anything is still gathering.
-    pub(crate) fn watch_tick(&self) -> bool {
+    pub(crate) fn watch_tick(self: &Arc<Self>) -> bool {
         let (timed, watches): (Vec<Watch>, Vec<Watch>) = self
             .store()
             .watches()
@@ -1047,10 +1174,14 @@ impl Hub {
     /// Fire the time watches due at `now`: a prompt queued (or, while
     /// the last waits, a line added to it), the next time set (a one-shot
     /// gone), in one write.
-    fn time_tick(&self, timed: &[Watch], now: DateTime<Utc>) {
+    fn time_tick(self: &Arc<Self>, timed: &[Watch], now: DateTime<Utc>) {
         for watch in timed {
             let Some(time) = &watch.time else { continue };
             if time.next > now {
+                continue;
+            }
+            if watch.check.is_some() {
+                self.start_check(watch);
                 continue;
             }
             let late = (now - time.next).num_seconds();
@@ -1102,6 +1233,143 @@ impl Hub {
                 // again next tick.
                 Err(e) => eprintln!("fw hub: watch {}: not queued: {e}", watch.short()),
             }
+        }
+    }
+
+    /// Run `watch`'s check on a thread of its own, one run per watch at a
+    /// time and at most [`MAX_CHECKS_RUNNING`] at once (the rest wait a
+    /// tick); [`Hub::finish_check`] decides whether its owner wakes.
+    fn start_check(self: &Arc<Self>, watch: &Watch) {
+        let Some(check) = watch.check.clone() else {
+            return;
+        };
+        {
+            let mut scan = self.engine();
+            if scan.checking.len() >= MAX_CHECKS_RUNNING || !scan.checking.insert(watch.id.clone())
+            {
+                return;
+            }
+        }
+        let dir = self.state_dir().join(CHECKS_DIR);
+        let out = dir.join(format!("{}.out", watch.id));
+        let env = check_env();
+        let weak = Arc::downgrade(self);
+        let id = watch.id.clone();
+        let spawned = std::thread::Builder::new()
+            .name("hub-check".into())
+            .spawn(move || {
+                let run = match std::fs::create_dir_all(&dir) {
+                    Ok(()) => crate::check::run(
+                        &check.command,
+                        &check.dir,
+                        &env,
+                        &out,
+                        crate::check::TIMEOUT,
+                    ),
+                    Err(e) => crate::check::run(
+                        &check.command,
+                        &check.dir,
+                        &env,
+                        &std::env::temp_dir().join(format!("fw-hub-check-{id}.out")),
+                        crate::check::TIMEOUT,
+                    )
+                    .with_note(&format!("(state dir unwritable: {e})")),
+                };
+                let _ = std::fs::remove_file(&out);
+                if let Some(hub) = weak.upgrade() {
+                    hub.finish_check(&id, run);
+                    hub.engine().checking.remove(&id);
+                }
+            });
+        if let Err(e) = spawned {
+            self.engine().checking.remove(&watch.id);
+            eprintln!("fw hub: watch {}: check not run: {e}", watch.short());
+        }
+    }
+
+    /// A check ran: wake its owner if the result calls for it, then keep
+    /// the result and set the next run, in that order (a hub that stops
+    /// between wakes it again rather than never).
+    pub(crate) fn finish_check(&self, id: &str, run: crate::check::Run) {
+        let now = Utc::now();
+        let Some(watch) = self.store().watches().iter().find(|w| w.id == id).cloned() else {
+            return;
+        };
+        let Some(check) = &watch.check else { return };
+        let reason = crate::check::wakes(check.on, check.last.as_ref(), &run);
+        let mut keep = true;
+        if let Some(reason) = &reason {
+            let mut line = format!(
+                "{} {}: {}, {:.1}s\n{}",
+                run.at.format("%H:%M:%S UTC"),
+                reason,
+                run.status(),
+                run.took_ms as f64 / 1000.0,
+                if run.output.is_empty() {
+                    "(no output)"
+                } else {
+                    run.output.as_str()
+                }
+            );
+            if let Some(sig) = &run.expired {
+                line.push_str(&format!(
+                    "\nIts credentials look expired ({sig}): only the operator can log in \
+                     again. Ask them once (ask_operator), then end your turn; this check keeps \
+                     running and wakes you when its result changes."
+                ));
+            }
+            match self.store().queue_watch(
+                id,
+                std::slice::from_ref(&line),
+                "",
+                "",
+                watch.cursor,
+                Some(now),
+            ) {
+                Ok(fresh) => {
+                    eprintln!(
+                        "fw hub: watch {} -> {}: check {reason} {}",
+                        watch.short(),
+                        watch.owner,
+                        if fresh {
+                            "queued"
+                        } else {
+                            "joined its waiting prompt"
+                        }
+                    );
+                    self.log_hub_event(
+                        "watch.fired",
+                        Some(&watch.owner),
+                        serde_json::json!({
+                            "watch": watch.id,
+                            "trigger": "check",
+                            "reason": reason,
+                            "exit": run.exit,
+                            "expired": run.expired,
+                        }),
+                    );
+                    self.queue_changed();
+                }
+                // Not queued (its owner is ending, its queue is full): the
+                // result is not kept, so the next run wakes it.
+                Err(e) => {
+                    keep = false;
+                    eprintln!("fw hub: watch {}: not queued: {e}", watch.short());
+                }
+            }
+        }
+        let passed = keep && reason.is_some() && check.on == crate::check::On::Pass;
+        if let Err(e) = self.store().record_check(id, run, now, keep) {
+            eprintln!(
+                "fw hub: watch {}: check result not saved: {e}",
+                watch.short()
+            );
+        }
+        if passed && let Err(e) = self.watch_remove(id) {
+            eprintln!(
+                "fw hub: watch {}: not ended after passing: {e}",
+                watch.short()
+            );
         }
     }
 
@@ -1296,6 +1564,7 @@ mod time_tests {
                 every_secs: Some(21600),
                 next: at(0),
             }),
+            check: None,
         };
         let batch = Batch {
             item: "i".into(),
@@ -1343,6 +1612,7 @@ mod pace_tests {
             events: 0,
             batch: None,
             time: None,
+            check: None,
         }
     }
 

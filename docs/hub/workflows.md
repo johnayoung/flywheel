@@ -123,7 +123,7 @@ fw hub fanout new demo --from-task fix-retry --agent claude:opus --agent claude:
 Repos flywheel knows (project id) get the verified loop, read-only (`--no-flywheel`: off); state: `$FLYWHEEL_HOME/projects/<id>/`. Untrusted `.flywheel.toml`: shows `fw trust`. **Postgres DSN:** `store`, else hub env.
 
 - Phases, tasks, `plans` (verified/total, spend), live runs, 12 newest runs + grader receipts, worker and autopilot liveness, claims, alerts (**Needs you** until **Mark seen**). Open: the chip's badge, `Alt F`, palette.
-- **Start worker here**: `fw worker` in a split; a task's **run**: `fw worker --task <id>` (offers unmet prereqs); `queued in <session>`: a scoped worker runs it. Outcome: `verified`, `not verified`, `refused`, `worker exit N`. **Output**: `fw show` summary, redacted transcript.
+- **Start worker here**: `fw worker` in a split; a task's **run**: `fw worker --task <id>` (offers unmet prereqs); `queued in <session>`: a scoped worker runs it. **Output**: `fw show` summary, redacted transcript.
 - **Autopilot** (`fw hub autopilot`): **Start** (confirmed: lands unattended) = `fw autopilot` in a session; stop = Ctrl-C; pause/resume = its `--pause|--resume`.
 - Shown (ledger): tier verdicts, newest deciding cycle (emitted, dropped + why), 20 newest decisions, parked gates. **Approve** / **Deny** = `fw approve` / `fw reject` pinned to the gate (one per gate; deny takes feedback), each an audit row.
 - **Evals** (`fw eval`): runs with progress and spend; **open** shows each variant vs the baseline (interval, MDE, verdict), the task x variant grid, a trial (verdict, trace, diff, oracle log). Read-only.
@@ -146,7 +146,7 @@ Per agent session, prompts the hub types itself, in order ("when done, do X"): `
 
 **Watches** (`fw hub watch add lead --on 'children state=done|failed' --prompt ...`, `watch`/`unwatch` tools, the Queue drawer): a match queues the prompt, events, and cursors into the owner. A stuck lease a child waits on: `children kind=lease`. Re-arming replaces. Rate-limited turns wake at reset.
 Matches within `--window` (3 s), or while its prompt waits, join it (40 listed). Children watches hold finished turns `--pace` (300 s); asking, blocked, failed, or a child dying (not a relaunch or an end it asked for) wakes at once. Never its own events; ends with its owner. Time watches (`--at`, `--every` 5m+) fire by clock, survive restarts, and pass to the owner's successor.
-**Checks** (`--check CMD`, `--every` 1m+): the hub runs it; wakes on `--check-on` `change` (default), `fail`, `pass` (once), or expired credentials.
+**Checks** (`--check CMD`, `--every` 1m+): the hub runs it; wakes on `--check-on` `change` (default), `fail`, `pass` (once), or expired credentials, also a Needs you row (**Logged in** reruns it).
 
 **Leases** (`lease` tool, `fw hub lease`): shared or exclusive, a ttl, a fair line per resource; a wait past 50 s is granted by prompt. Ends: release, ttl, holder end, `break`. An exclusive ask from inside its holder fails at once.
 

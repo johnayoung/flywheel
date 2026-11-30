@@ -120,6 +120,7 @@ window.FwHubAttention = function (ctx) {
   let holdGroups = [];
   // Stuck leases (holds `lease:...`): a row each, whatever their count.
   let leaseHolds = [];
+  const isCred = (h) => /^cred:/.test(h.id);
   // The operator's earlier answer to a like ask, by hold id (any group,
   // one hold or more: the hub's `previous`).
   let previousByHold = new Map();
@@ -145,7 +146,8 @@ window.FwHubAttention = function (ctx) {
     ctx
       .api("GET", "/api/holds")
       .then((listed) => {
-        const isLease = (h) => /^lease:/.test(h.id);
+        // Holds no session row stands for: stuck leases, lapsed credentials.
+        const isLease = (h) => /^(lease|cred):/.test(h.id);
         const leases = (listed.groups || []).flatMap((g) => (g.holds || []).filter(isLease));
         const next = (listed.groups || [])
           .map((g) => ({ ...g, holds: (g.holds || []).filter((h) => !isLease(h)) }))
@@ -756,6 +758,80 @@ window.FwHubAttention = function (ctx) {
     );
   }
 
+  // A check watch whose output says its credentials expired: only the
+  // operator can log in again. Logged in runs the check at once (the row
+  // goes when it reads clean); Stop watching disarms it.
+  function credRow(h) {
+    const stop = el("button", {
+      type: "button",
+      className: "slab ghost attn-dismiss",
+      textContent: "Stop watching",
+      title: "Disarm the check watch",
+      onclick: () => answerCred(h, "stop watching", stop),
+    });
+    const retry = el("button", {
+      type: "button",
+      className: "slab attn-start",
+      textContent: "Logged in",
+      title: "You logged in again: the hub runs the check now",
+      onclick: () => answerCred(h, "logged in", retry),
+    });
+    return el(
+      "li",
+      { dataset: { hold: h.id } },
+      el(
+        "button",
+        {
+          type: "button",
+          className: "attn-row handoff",
+          dataset: { id: h.session || "" },
+          title: h.session ? `Open ${h.session_name || "its session"}` : h.cause,
+          onclick: () => h.session && openSession(h.session),
+        },
+        el("span", { className: "glyph count", textContent: "!" }),
+        el(
+          "span",
+          { className: "attn-text" },
+          el("span", { className: "attn-line" }, el("b", { className: "attn-name", textContent: h.cause.replace(/^credentials: /, ""), title: h.cause })),
+          el("span", { className: "attn-detail", textContent: h.session_name ? `${h.session_name}'s check` : "", title: h.question }),
+        ),
+        el(
+          "span",
+          { className: "attn-meta" },
+          el("span", { className: "attn-status group needs_input", textContent: "login" }),
+          el("span", { className: "attn-age", textContent: age(new Date(h.since).toISOString()) }),
+        ),
+      ),
+      el(
+        "div",
+        { className: "attn-ask attn-pending" },
+        el("pre", { className: "attn-handoff-preview", textContent: h.question }),
+        el("div", { className: "attn-handoff-actions" }, stop, retry),
+      ),
+    );
+  }
+
+  async function answerCred(h, answer, button) {
+    if (button) button.disabled = true;
+    try {
+      const done = await ctx.api("POST", "/api/holds/answer", { holds: [h.id], answer });
+      const result = (done.results || [])[0] || {};
+      if (result.ok === false) ctx.toast(`Not done: ${result.error}`, { tone: "bad" });
+      else ctx.toast(result.said || "Done");
+    } catch (error) {
+      ctx.toast(`Not done: ${error.message}`, { tone: "bad" });
+    } finally {
+      if (button) button.disabled = false;
+      holdsAt = 0;
+      // The check runs within a second; read again after it.
+      setTimeout(() => {
+        holdsAt = 0;
+        refreshHolds(holdsSig);
+      }, 2500);
+      refreshHolds(holdsSig);
+    }
+  }
+
   async function answerLease(h, resource, answer, button) {
     if (answer === "release") {
       const sure = ctx.confirm
@@ -1238,6 +1314,8 @@ window.FwHubAttention = function (ctx) {
         ...allEnds.map((e) => e.end.id),
         // A lease turning stuck (or not) shows on its sessions' views.
         ...state.sessions.flatMap((s) => ((s.leases && s.leases.stuck) || []).map((x) => x.lease.id)),
+        // So does a check's login lapsing (or coming back).
+        ...state.sessions.flatMap((s) => s.lapsed || []),
         flywheel ? flywheel.attention().length : 0,
       ].join(","),
     );
@@ -1282,7 +1360,8 @@ window.FwHubAttention = function (ctx) {
     const alerts = loop.reduce((n, e) => n + (e.count || 1), 0);
     // The heading's counts, on one line.
     const said = [
-      leases.length ? `${leases.length} lease${leases.length === 1 ? "" : "s"} stuck` : "",
+      leases.filter(isCred).length ? `${leases.filter(isCred).length} login${leases.filter(isCred).length === 1 ? "" : "s"} lapsed` : "",
+      leases.filter((h) => !isCred(h)).length ? `${leases.filter((h) => !isCred(h)).length} lease${leases.filter((h) => !isCred(h)).length === 1 ? "" : "s"} stuck` : "",
       groups.length ? `${groups.reduce((n, g) => n + g.holds.length, 0)} in ${groups.length} group${groups.length === 1 ? "" : "s"}` : "",
       blocked ? `${blocked} blocked` : "",
       passed.length ? `${passed.length} handoff${passed.length === 1 ? "" : "s"}` : "",
@@ -1309,7 +1388,7 @@ window.FwHubAttention = function (ctx) {
       el(
         "ul",
         { className: "attn-list" },
-        leases.map(leaseRow),
+        leases.map((h) => (isCred(h) ? credRow(h) : leaseRow(h))),
         groups.map((g) => groupRow(g, full)),
         list.filter((e) => e.level === 0).map((e) => row(e, full)),
         passed.map(handoffRow),

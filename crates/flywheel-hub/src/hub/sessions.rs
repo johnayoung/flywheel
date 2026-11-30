@@ -76,6 +76,18 @@ impl Hub {
         let leases = Some(self.leases_of(&record.id))
             .filter(|v| !v.leases.is_empty() || !v.waiters.is_empty());
         let parent = super::endings::effective_parent(&record, self.store().sessions());
+        let lapsed = self
+            .store()
+            .watches()
+            .iter()
+            .filter(|w| w.owner == record.id)
+            .filter_map(|w| {
+                let last = w.check.as_ref()?.last.as_ref()?;
+                last.expired
+                    .as_ref()
+                    .map(|_| format!("cred:{}:{}", w.id, last.at.timestamp_millis()))
+            })
+            .collect();
         SessionView {
             record,
             parent,
@@ -90,6 +102,7 @@ impl Hub {
             pr,
             start_policy,
             leases,
+            lapsed,
         }
     }
 

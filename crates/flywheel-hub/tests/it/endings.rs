@@ -4050,6 +4050,38 @@ async fn a_check_watch_wakes_its_agent_only_when_the_result_changes() {
     check_ran(&hub, &lead, 4).await;
     hub.told(&lead, "credentials: AWS ExpiredToken").await;
     hub.told(&lead, "only the operator can log in").await;
+    hub.told(&lead, "do not ask them yourself").await;
+    // ...and the operator sees it in Needs you; logging in and saying so
+    // runs the check at once, and a clean run clears it.
+    let holds = hub.get("/api/holds").await;
+    let cred = holds["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g["holds"].as_array().unwrap().clone())
+        .find(|h| h["id"].as_str().unwrap().starts_with("cred:"))
+        .unwrap_or_else(|| panic!("no credentials hold: {holds}"));
+    assert_eq!(cred["cause"], "credentials: AWS ExpiredToken", "{cred}");
+    assert_eq!(cred["session"].as_str(), Some(lead.id.as_str()));
+    std::fs::write(repo.join("state.txt"), "healthy\n").unwrap();
+    let answered = hub
+        .post(
+            "/api/holds/answer",
+            json!({"holds": [cred["id"]], "answer": "logged in"}),
+        )
+        .await;
+    assert_eq!(answered["results"][0]["ok"], true, "{answered}");
+    check_ran(&hub, &lead, 5).await;
+    let deadline = Instant::now() + WAIT;
+    while hub.get("/api/holds").await.to_string().contains("cred:") {
+        assert!(
+            Instant::now() < deadline,
+            "the credentials hold never cleared"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+    let decided = hub.get("/api/decisions?cause=credentials").await;
+    assert!(decided.to_string().contains("logged in"), "{decided}");
 
     // A pass watch: nothing until it passes, then once, and it ends.
     lead.ok("unwatch", json!({"id": id})).await;

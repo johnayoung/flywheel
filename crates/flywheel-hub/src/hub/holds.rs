@@ -118,6 +118,43 @@ pub(super) fn stuck_hold(stuck: &super::leases::Stuck, name_of: &dyn Fn(&str) ->
     }
 }
 
+/// A check watch whose last run says its credentials expired, as a hold:
+/// only the operator can log in again. Alike lapses (same signature)
+/// group, so one login answers every check it broke.
+pub(super) fn credentials_hold(
+    watch: &crate::watch::Watch,
+    name_of: &dyn Fn(&str) -> String,
+) -> Option<Hold> {
+    let check = watch.check.as_ref()?;
+    let last = check.last.as_ref()?;
+    let sig = last.expired.as_ref()?;
+    Some(Hold {
+        id: format!("cred:{}:{}", watch.id, last.at.timestamp_millis()),
+        kind: HoldKind::NeedsInput,
+        cause: format!("credentials: {sig}"),
+        session_name: Some(name_of(&watch.owner)),
+        session: Some(watch.owner.clone()),
+        folder: Some(check.dir.clone()),
+        question: holds::cap(
+            &format!(
+                "{sig}: `{}` (watch {}) can no longer read what it watches. Log in again, \
+                 then answer logged in: the hub runs the check at once. Its output: {}",
+                check.command,
+                watch.short(),
+                last.output
+            ),
+            holds::TEXT_CAP,
+        ),
+        recommendation: Some("logged in".into()),
+        answers: vec![CRED_RETRY.into(), CRED_STOP.into()],
+        since: last.at.timestamp_millis(),
+    })
+}
+
+/// The answers to a credentials hold.
+const CRED_RETRY: &str = "logged in";
+const CRED_STOP: &str = "stop watching";
+
 /// The decision on an approval hold.
 pub(super) fn approval_decision(hold: Hold, answer: &str) -> NewDecision {
     NewDecision {
@@ -269,6 +306,11 @@ impl Hub {
             }
         }
         out.extend(self.stuck_leases().iter().map(|s| stuck_hold(s, &name_of)));
+        out.extend(
+            self.watches(None)
+                .iter()
+                .filter_map(|w| credentials_hold(w, &name_of)),
+        );
         out
     }
 
@@ -418,6 +460,21 @@ impl Hub {
             self.batches().insert(id.to_owned(), batch.to_owned());
         }
         let done = match prefix {
+            "cred" => match answer.to_ascii_lowercase().as_str() {
+                CRED_RETRY | "done" | "yes" | "retry" => self
+                    .watch_run_now(session)
+                    .map(|w| format!("watch {} runs again now", w.short())),
+                CRED_STOP | "stop" | "unwatch" => self
+                    .watch_remove(session)
+                    .map(|w| format!("watch {} stopped", w.short())),
+                other => Err(StateError::Invalid(format!(
+                    "{other:?}: answer {CRED_RETRY} or {CRED_STOP}"
+                ))
+                .into()),
+            }
+            .inspect(|_| {
+                self.record_decision(approval_decision(current.clone(), answer));
+            }),
             "lease" => self.answer_stuck_lease(session, answer).inspect(|_| {
                 self.record_decision(approval_decision(current.clone(), answer));
             }),

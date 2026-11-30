@@ -205,6 +205,22 @@ try {
   const gone = await page.evaluate(() => document.querySelector(".pane .pane-answer").hidden);
   check(gone, "desktop: dismissed, the strip goes");
 
+  // A check whose output says its login lapsed is a Needs-you row;
+  // Logged in runs it again, and a clean run clears the row.
+  fs.writeFileSync(path.join(repo, "cred.txt"), "An error occurred (ExpiredToken) when calling GetCallerIdentity\n");
+  await api("POST", "/api/watches", { owner: b.id, check: "cat cred.txt", every: "1m", prompt: "Prod check moved." });
+  await page.waitForSelector('li[data-hold^="cred:"]', { timeout: 10000 }).catch(() => {});
+  const login = await page.evaluate(() => {
+    const li = document.querySelector('li[data-hold^="cred:"]');
+    return li ? li.textContent : null;
+  });
+  check(login && /AWS ExpiredToken/.test(login) && /Logged in/.test(login), `desktop: a lapsed login is a Needs-you row (${login})`);
+  await page.screenshot({ path: path.join(out, "desktop-login-lapsed.png") });
+  fs.writeFileSync(path.join(repo, "cred.txt"), "account 1234\n");
+  await page.locator('li[data-hold^="cred:"] button:visible', { hasText: "Logged in" }).click();
+  await until("the login row clears", async () => page.evaluate(() => !document.querySelector('li[data-hold^="cred:"]')), 20000);
+  check(true, "desktop: Logged in reruns the check and the row goes");
+
   // The fleet board's Work view: a lead and what it started are one
   // workstream, with a headline built from what the hub saw.
   await api("PUT", `/api/sessions/${a.id}/start-policy`, { policy: "allowed" });

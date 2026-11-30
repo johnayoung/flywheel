@@ -375,7 +375,9 @@ impl Watch {
 pub struct NewWatch {
     /// The session it wakes (id, prefix, or name).
     pub owner: String,
-    /// A filter string (see [`crate::eventlog`]).
+    /// A filter string (see [`crate::eventlog`]); none for a time or
+    /// check watch.
+    #[serde(default)]
     pub filter: String,
     pub prompt: String,
     #[serde(default)]
@@ -909,6 +911,14 @@ impl Hub {
         let removed = self.store().remove_watch(id)?;
         self.forget_scan(std::slice::from_ref(&removed.id));
         self.queue_changed();
+        if removed
+            .check
+            .as_ref()
+            .and_then(|c| c.last.as_ref())
+            .is_some_and(|l| l.expired.is_some())
+        {
+            self.emit(crate::hub::HubEvent::Sessions);
+        }
         Ok(removed)
     }
 
@@ -1314,8 +1324,9 @@ impl Hub {
             if let Some(sig) = &run.expired {
                 line.push_str(&format!(
                     "\nIts credentials look expired ({sig}): only the operator can log in \
-                     again. Ask them once (ask_operator), then end your turn; this check keeps \
-                     running and wakes you when its result changes."
+                     again. The hub has asked them (Needs you) and runs this check again when \
+                     they answer; do not ask them yourself. End your turn: the check wakes you \
+                     when its result changes."
                 ));
             }
             match self.store().queue_watch(
@@ -1359,6 +1370,9 @@ impl Hub {
             }
         }
         let passed = keep && reason.is_some() && check.on == crate::check::On::Pass;
+        // A login lapsing or coming back moves a Needs-you hold.
+        let lapse_moved = keep
+            && run.expired.is_some() != check.last.as_ref().is_some_and(|l| l.expired.is_some());
         if let Err(e) = self.store().record_check(id, run, now, keep) {
             eprintln!(
                 "fw hub: watch {}: check result not saved: {e}",
@@ -1370,6 +1384,9 @@ impl Hub {
                 "fw hub: watch {}: not ended after passing: {e}",
                 watch.short()
             );
+        }
+        if lapse_moved {
+            self.emit(crate::hub::HubEvent::Sessions);
         }
     }
 

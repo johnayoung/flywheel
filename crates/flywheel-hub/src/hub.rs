@@ -455,6 +455,10 @@ pub struct SessionView {
     /// The leases it holds and waits for (see [`crate::leases`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub leases: Option<leases::LeaseView>,
+    /// Its check watches whose last run says their credentials expired:
+    /// the Needs-you holds they raise (`cred:...`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lapsed: Vec<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if takes &T

@@ -4183,3 +4183,17 @@ async fn an_agents_start_is_refused_when_its_accounts_quota_is_all_but_used() {
             .is_none_or(|s| s["state"] != "running")
     );
 }
+
+/// Accounts list names only, and say what an account session lacks.
+#[tokio::test]
+async fn the_account_list_says_an_account_lacks_the_logins_connectors() {
+    let hub = TestHub::start().await;
+    let listed = hub.get("/api/claude-accounts").await;
+    assert_eq!(listed["accounts"], json!([]), "{listed}");
+    assert_eq!(
+        listed["note"].as_str(),
+        Some(flywheel_hub::accounts::CONNECTOR_NOTE),
+        "{listed}"
+    );
+    assert!(flywheel_hub::accounts::CONNECTOR_NOTE.contains("claude.ai connectors"));
+}

@@ -1032,6 +1032,9 @@ fn new_session(args: &NewArgs, err: &mut dyn Write) -> Result<Value, String> {
         }
     }
     let view = conn.blocking_call("POST", "/api/sessions", Some(&body))?;
+    if args.account.is_some() {
+        let _ = writeln!(err, "fw hub: {}", crate::accounts::CONNECTOR_NOTE);
+    }
     if let Some(worktree) = view.get("worktree") {
         let _ = writeln!(
             err,

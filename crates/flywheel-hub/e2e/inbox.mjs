@@ -221,6 +221,21 @@ try {
   await until("the login row clears", async () => page.evaluate(() => !document.querySelector('li[data-hold^="cred:"]')), 20000);
   check(true, "desktop: Logged in reruns the check and the row goes");
 
+  // Picking an account in New session says it lacks the login's
+  // claude.ai connectors.
+  await api("POST", "/api/claude-accounts", { name: "work", token: "sk-ant-oat01-" + "x".repeat(40) });
+  await page.evaluate(() => openSessionDialog());
+  await page.locator('#kind-picker input[value="claude"]').check({ force: true }).catch(() => {});
+  await page.waitForSelector("#ao-account:not([hidden])", { timeout: 10000 }).catch(() => {});
+  await page.selectOption("#agent-account", "work").catch(() => {});
+  const note = await page.evaluate(() => {
+    const n = document.querySelector("#agent-account-note");
+    return n && !n.hidden ? n.textContent : null;
+  });
+  check(note && /claude\.ai connectors are not loaded/.test(note), `desktop: an account pick says it lacks the connectors (${note})`);
+  await page.screenshot({ path: path.join(out, "desktop-account-note.png") });
+  await page.keyboard.press("Escape");
+
   // The fleet board's Work view: a lead and what it started are one
   // workstream, with a headline built from what the hub saw.
   await api("PUT", `/api/sessions/${a.id}/start-policy`, { policy: "allowed" });

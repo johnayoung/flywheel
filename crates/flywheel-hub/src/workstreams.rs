@@ -179,7 +179,8 @@ fn headline(
 ) -> String {
     let mut parts = Vec::new();
     if let Some(doing) = lead.doing.as_deref().filter(|d| !d.trim().is_empty()) {
-        parts.push(format!("On: {}.", one_line(doing, 80)));
+        let doing = one_line(doing, 80);
+        parts.push(format!("On: {}.", doing.trim_end_matches(['.', ':', ';'])));
     }
     let said: Vec<String> = states.iter().map(|(s, n)| format!("{n} {s}")).collect();
     let total = members.len() + 1;
@@ -234,7 +235,7 @@ mod tests {
     #[test]
     fn a_lead_and_everyone_under_it_are_one_workstream_told_from_evidence() {
         let mut lead = member("lead", None, "working");
-        lead.doing = Some("Land the retry milestone".into());
+        lead.doing = Some("Land the retry milestone.".into());
         lead.cost_usd = Some(4.0);
         let mut w1 = member("w1", Some("lead"), "done");
         w1.ahead = 3;

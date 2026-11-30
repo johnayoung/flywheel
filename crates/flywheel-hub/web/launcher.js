@@ -296,16 +296,20 @@ window.FwHubLauncher = function (ctx) {
   // The account a Claude session launches with (`fw hub account`): the
   // CLI's own login unless one is picked; the pick is remembered per
   // workspace (FwHubAccounts, below).
+  // A picked account lacks the login's claude.ai connectors: said there.
+  const syncAccountNote = window.FwHubAccounts.hint(accountSelect, $("#agent-account-note"));
   let accountsSeq = 0;
   async function loadAccounts() {
     const seq = ++accountsSeq;
     window.FwHubAccounts.fill(accountSelect, el, [], workspaceId);
     accountBox.hidden = true;
+    syncAccountNote();
     if (kind !== "claude" || !workspaceId) return;
     const list = await window.FwHubAccounts.list(api);
     if (seq !== accountsSeq || !list || !list.length) return;
     window.FwHubAccounts.fill(accountSelect, el, list, workspaceId);
     accountBox.hidden = false;
+    syncAccountNote();
   }
   accountSelect.addEventListener("change", () => window.FwHubAccounts.remember(workspaceId, accountSelect.value));
 
@@ -705,13 +709,27 @@ window.FwHubLauncher = function (ctx) {
 // workspace (one memory for both).
 window.FwHubAccounts = {
   key: (workspaceId) => `fw-hub.claude-account.${workspaceId}`,
+  // What an account session lacks, as the hub says it (its connectors).
+  note: "",
   // The account list from `path` (a machine's hub), or null when unread.
   async list(api, path = "/api/claude-accounts") {
     try {
-      return (await api("GET", path)).accounts || [];
+      const listed = await api("GET", path);
+      if (listed.note) this.note = listed.note;
+      return listed.accounts || [];
     } catch (_) {
       return null;
     }
+  },
+  // Show `hint` (the note) while `select` picks an account.
+  hint(select, hint) {
+    const sync = () => {
+      hint.textContent = this.note;
+      hint.hidden = !select.value || !this.note;
+    };
+    select.addEventListener("change", sync);
+    sync();
+    return sync;
   },
   remembered(workspaceId) {
     try {

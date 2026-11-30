@@ -22,6 +22,11 @@ pub const TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 /// Variables that outrank [`TOKEN_ENV`] in Claude Code's auth order; a
 /// session with an account runs without them.
 pub const OUTRANKING_ENV: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+/// What running under an account costs, said wherever one is picked: a
+/// setup token carries inference only, so the operator's claude.ai
+/// connectors (and anything else tied to the full login) are not there.
+pub const CONNECTOR_NOTE: &str = "An account runs on a setup token: your claude.ai \
+     connectors are not loaded in its sessions. The CLI login has them.";
 /// Longest account name.
 pub const MAX_NAME_CHARS: usize = 40;
 /// Largest token accepted.

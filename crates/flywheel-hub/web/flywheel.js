@@ -1097,6 +1097,14 @@ window.FwHubFlywheel = function (ctx) {
       a.pick = select.value;
       if (a.workspaceId) window.FwHubAccounts.remember(a.workspaceId, select.value);
     });
+    // A picked account lacks the login's connectors: its title says so.
+    const base = select.title;
+    const sync = () => {
+      select.title = select.value && window.FwHubAccounts.note ? `${base}. ${window.FwHubAccounts.note}` : base;
+      select.classList.toggle("fw-account-token", !!select.value);
+    };
+    select.addEventListener("change", sync);
+    sync();
     return select;
   }
 

@@ -43,11 +43,12 @@ pub(super) async fn list(
     Ok(Json(json!({ "conversations": list })).into_response())
 }
 
-/// `{"accounts": [{"name","updated"}]}`: names only, never tokens.
+/// `{"accounts": [{"name","updated"}], "note"}`: names only, never
+/// tokens; `note` says what an account session lacks.
 pub(super) async fn accounts(State(app): State<AppState>) -> ApiResult<Response> {
     let hub = Arc::clone(&app.hub);
     let list = blocking(move || Ok(crate::accounts::list(hub.state_dir()))).await?;
-    Ok(Json(json!({ "accounts": list })).into_response())
+    Ok(Json(json!({ "accounts": list, "note": crate::accounts::CONNECTOR_NOTE })).into_response())
 }
 
 #[derive(Deserialize)]

@@ -79,6 +79,8 @@
 }
 
 .field-hint { letter-spacing: .04em; text-transform: none; color: var(--ink-3); opacity: .8; }
+.account-note { grid-column: 1 / -1; margin: 0; color: var(--brass); opacity: 1; font-size: 10.5px; }
+.account-note[hidden] { display: none; }
 
 .field input, .field select, .repo-row input {
   width: 100%;

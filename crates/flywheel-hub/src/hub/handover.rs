@@ -27,8 +27,8 @@ impl Hub {
 
     /// The brief for a session taking over `from`'s work: each running
     /// session `from` controls (name, id, state, what it is on), what
-    /// `from` still asks the operator, and how reports reach the new
-    /// session. `None` when there is nothing to hand over.
+    /// `from` still asks the operator, its rulings and saved state, and how
+    /// reports reach the new session. `None` when there is nothing to hand over.
     pub(crate) fn handover_brief(&self, from: &str) -> Option<String> {
         let name = self.store().session(from).ok()?.name.clone();
         let children = self.controlled_by(from);
@@ -41,7 +41,8 @@ impl Hub {
             from,
             &format!("The operator's rulings {name} recorded (now yours; they still hold):"),
         );
-        if children.is_empty() && ask.is_none() && rulings.is_empty() {
+        let state = self.state_lines(from, &format!("{name}'s saved state (now yours)"));
+        if children.is_empty() && ask.is_none() && rulings.is_empty() && state.is_empty() {
             return None;
         }
         let mut lines = vec![format!("--- Handed over by the hub from {name} ---")];
@@ -64,6 +65,7 @@ impl Hub {
             ));
         }
         lines.extend(rulings);
+        lines.extend(state);
         Some(lines.join("\n"))
     }
 
@@ -114,7 +116,8 @@ impl Hub {
     /// What the hub puts back into agent session `id`'s context after a
     /// compaction (a `SessionStart` hook's additional context): the hub's
     /// tools to load again, the sessions it leads, its watches, what it
-    /// still asks the operator, and the operator's rulings it recorded. Compaction keeps the task and drops how
+    /// still asks the operator, the operator's rulings it recorded, and its saved
+    /// state. Compaction keeps the task and drops how
     /// to work; this is the state the hub owns, so it is said exactly.
     pub(crate) fn compaction_brief(&self, id: &str) -> Option<String> {
         self.store().session(id).ok()?;
@@ -174,6 +177,10 @@ impl Hub {
             "The operator's rulings you recorded (verbatim; they still hold, whatever the \
              summary above says):",
         ));
+        lines.extend(self.state_lines(
+            id,
+            "Your saved state (save_state; newer than the summary above where they differ)",
+        ));
         Some(lines.join("\n"))
     }
 
@@ -184,6 +191,7 @@ impl Hub {
     /// rulings. Best effort.
     pub(crate) fn hand_over(&self, from: &str, to: &str) {
         self.inherit_rulings(from, to);
+        self.inherit_state(from, to);
         for child in self.controlled_by(from) {
             if child.id == to {
                 continue;

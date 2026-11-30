@@ -345,6 +345,12 @@ impl mcp::Host for AgentHost {
             .map_err(|e| e.to_string())
     }
 
+    fn save_state(&self, text: Option<&str>) -> Result<String, String> {
+        self.hub
+            .agent_save_state(&self.session, text)
+            .map_err(|e| e.to_string())
+    }
+
     fn watch(
         &self,
         filter: &str,

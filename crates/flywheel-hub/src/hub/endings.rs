@@ -1658,6 +1658,7 @@ impl Hub {
             r.continues = Some(continues);
         })?;
         self.inherit_rulings(&record.id, &new_id);
+        self.inherit_state(&record.id, &new_id);
         self.refresh_parents();
         self.emit(HubEvent::Sessions);
         Ok(new_id)
@@ -2217,6 +2218,7 @@ mod tests {
             opened_by: opened_by.map(str::to_owned),
             handoffs: Vec::new(),
             rulings: Vec::new(),
+            work_state: None,
             start_sessions: None,
             start_requests: Vec::new(),
             starts_made: 0,

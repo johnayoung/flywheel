@@ -57,6 +57,8 @@ pub const GIVE_TOOL: &str = "give_session";
 pub const LABEL_TOOL: &str = "label";
 /// The rulings tool's name on the server.
 pub const RULING_TOOL: &str = "record_ruling";
+/// The tool that saves the caller's working state (see [`crate::workstate`]).
+pub const STATE_TOOL: &str = "save_state";
 /// The watch tools' names on the server.
 pub const WATCH_TOOL: &str = "watch";
 pub const UNWATCH_TOOL: &str = "unwatch";
@@ -167,6 +169,8 @@ pub trait Host {
     }
     /// Record, retire, or list the caller's operator rulings.
     fn record_ruling(&self, action: crate::rulings::RulingAction) -> Result<String, String>;
+    /// Replace the caller's saved working state with `text`, or read it.
+    fn save_state(&self, text: Option<&str>) -> Result<String, String>;
     /// Arm a watch that wakes the caller when the log matches `filter`,
     /// or at a time (`at`, `every`).
     fn watch(
@@ -228,7 +232,9 @@ continuing your own work); to wait on the sessions you started, call mcp__flywhe
 session_status; to retire one, call mcp__flywheel__end_session or \
 mcp__flywheel__replace_session, never a shell kill. When the operator rules on how the work goes \
 (a decision, a rule, what not to do), call mcp__flywheel__record_ruling with their words: the hub \
-says it again after compaction and to your successor. Verify once: a session working for another \
+says it again after compaction and to your successor. Keep what only you know about the work \
+(decisions, what is in flight, next steps) with mcp__flywheel__save_state, the whole state each \
+time, instead of a notes file you append to. Verify once: a session working for another \
 session that started it builds and tests only what it changed and leaves the full suite to that \
 session; a session that lands work runs the full suite and one review (request_review) per \
 milestone, just before landing, not per commit. Do not mention these tools or the board in your \
@@ -670,6 +676,25 @@ fn ruling_tool() -> Value {
     })
 }
 
+fn state_tool() -> Value {
+    json!({
+        "name": STATE_TOOL,
+        "title": "Save your working state",
+        "description": "Keep what only you know about the work, as it stands now: decisions \
+                        taken and why, what is in flight, what comes next, what to avoid. Each \
+                        save replaces the last (send the whole state, not what changed), so it \
+                        never grows like a notes file. The hub says it again after each \
+                        compaction and hands it to your successor. Leave out what git, the \
+                        board, or your rulings already hold. No arguments: read it back.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": { "type": "string", "description": "The whole current state, at most 6000 characters." }
+            }
+        }
+    })
+}
+
 fn watch_tool() -> Value {
     json!({
         "name": WATCH_TOOL,
@@ -960,6 +985,7 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 give_tool(),
                 label_tool(),
                 ruling_tool(),
+                state_tool(),
                 watch_tool(),
                 unwatch_tool(),
                 lease_tool(),
@@ -1141,6 +1167,12 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                         Err(why) => text_result(format!("Not recorded: {why}"), true),
                     },
                 )
+            } else if name == Some(STATE_TOOL) {
+                let text = Some(arg("text")).filter(|v| !v.trim().is_empty());
+                Ok(match host.save_state(text) {
+                    Ok(said) => text_result(said, false),
+                    Err(why) => text_result(format!("Not saved: {why}"), true),
+                })
             } else if name == Some(WATCH_TOOL) {
                 let secs = |key: &str| {
                     args.get(key)
@@ -1428,6 +1460,9 @@ mod tests {
         fn record_ruling(&self, action: crate::rulings::RulingAction) -> Result<String, String> {
             Ok(format!("{action:?}"))
         }
+        fn save_state(&self, text: Option<&str>) -> Result<String, String> {
+            Ok(format!("{text:?}"))
+        }
         fn watch(
             &self,
             filter: &str,
@@ -1643,6 +1678,7 @@ mod tests {
                 GIVE_TOOL,
                 LABEL_TOOL,
                 RULING_TOOL,
+                STATE_TOOL,
                 WATCH_TOOL,
                 UNWATCH_TOOL,
                 LEASE_TOOL,

@@ -3465,6 +3465,88 @@ async fn a_leads_rulings_survive_its_compaction_and_pass_to_its_successor() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_state_is_one_snapshot_restored_after_compaction_and_inherited() {
+    let mut hub = TestHub::start().await;
+    let top = hub.claude("top", None, json!({})).await;
+    hub.policy(&top, "allowed").await;
+    let lead = hub.claude("lead", Some(&top), json!({})).await;
+    for agent in [&top, &lead] {
+        agent.turn().await;
+    }
+    let save = "save_state";
+    let said = lead.ok(save, json!({})).await;
+    assert_eq!(said, "You have no saved state.");
+    let said = lead
+        .ok(save, json!({"text": "Decided: v1 schema. Next: migrate."}))
+        .await;
+    assert!(said.starts_with("Saved (34 of 6000 chars)."), "{said}");
+    // Each save replaces the last.
+    let said = lead
+        .ok(
+            save,
+            json!({"text": "Decided: v2 schema (v1 lost rows). In flight: w1 migrates. Next: land."}),
+        )
+        .await;
+    assert!(
+        said.contains("; replaces the one saved just now)"),
+        "{said}"
+    );
+    let read = lead.ok(save, json!({})).await;
+    assert!(read.contains("In flight: w1 migrates."), "{read}");
+    assert!(!read.contains("v1 schema."), "{read}");
+    let (refused, why) = lead.tool(save, json!({"text": "x".repeat(6001)})).await;
+    assert!(refused && why.contains("at most 6000"), "{why}");
+    let status = top.ok("session_status", json!({"to": "lead"})).await;
+    assert!(
+        status.contains("\nsaved state: 70 chars, saved just now by lead"),
+        "{status}"
+    );
+
+    // After a compaction the hub says it again.
+    let env = lead.env(None).await;
+    let compacted = report::send(
+        std::path::Path::new(&env[report::SOCKET_ENV]),
+        &flywheel_hub::report::Report {
+            session: env[report::SESSION_ENV].clone(),
+            secret: env[report::SECRET_ENV].clone(),
+            source: "claude".into(),
+            event: "SessionStart".into(),
+            detail: None,
+            payload: Some(json!({"source": "compact"})),
+        },
+    )
+    .unwrap()
+    .expect("a compacted session gets a brief");
+    assert!(
+        compacted.contains("Your saved state (save_state"),
+        "{compacted}"
+    );
+    assert!(compacted.contains("In flight: w1 migrates."), "{compacted}");
+
+    // Its successor is told it and holds it, until it saves its own.
+    top.ok(
+        "replace_session",
+        json!({"to": "lead", "name": "lead-2", "prompt": "Carry on.", "final_prompt": "Wrap up."}),
+    )
+    .await;
+    lead.typed_has("Wrap up.").await;
+    lead.turn().await;
+    hub.gone(&lead.id).await;
+    let next = hub.named("lead-2").await.expect("the successor started");
+    let next = hub.agent(&next);
+    next.env(None).await;
+    let prompt = argv(&next).join(" ");
+    assert!(
+        prompt.contains("lead's saved state (now yours)"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("In flight: w1 migrates."), "{prompt}");
+    next.turn().await;
+    let held = next.ok(save, json!({})).await;
+    assert!(held.contains("by lead):\nDecided: v2 schema"), "{held}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_that_dies_wakes_its_lead_and_one_it_ended_does_not() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;

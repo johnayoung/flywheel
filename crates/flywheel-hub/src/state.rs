@@ -330,6 +330,10 @@ pub struct SessionRecord {
     /// oldest first: said again after a compaction, inherited on handoff.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rulings: Vec<crate::rulings::Ruling>,
+    /// Its agent's saved working state (see [`crate::workstate`]): said
+    /// again after a compaction, inherited by a successor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_state: Option<crate::workstate::WorkState>,
 }
 
 /// How a live upgrade relaunches the agent sessions it took over

@@ -764,6 +764,14 @@ impl Hub {
                 lines.push(format!("last error: {error}"));
             }
         }
+        if let Some(state) = &target.work_state {
+            lines.push(format!(
+                "saved state: {} chars, saved {} by {}",
+                state.text.chars().count(),
+                crate::workstate::ago(state.at, chrono::Utc::now()),
+                state.by
+            ));
+        }
         if let Some(plan) = self
             .telemetry()
             .detail(None, &target.id)
@@ -838,6 +846,7 @@ mod tests {
             opened_by: opened_by.map(str::to_owned),
             handoffs: Vec::new(),
             rulings: Vec::new(),
+            work_state: None,
             start_sessions: None,
             start_requests: Vec::new(),
             starts_made: 0,

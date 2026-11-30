@@ -36,6 +36,7 @@ pub fn sandbox_agent_primitives(
         }
     };
     let cap = &sandbox.capabilities;
+    let harness = policy.and_then(|p| p.harness.as_ref());
     AgentPrimitives {
         agent_id: policy.and_then(|p| p.agent_id.clone()),
         agent_transport: None,
@@ -48,9 +49,18 @@ pub fn sandbox_agent_primitives(
         mcp_strict: cap.mcp_strict,
         exec_enabled: sandbox.exec.enabled,
         exec_auto_allow: sandbox.exec.auto_allow,
-        agent_env: resolve_agent_env(&sandbox.env, Some(environ)),
+        agent_env: {
+            let mut env = resolve_agent_env(&sandbox.env, Some(environ));
+            // The promoted harness's env wins over the sandbox's.
+            if let Some(harness) = harness {
+                env.extend(harness.setup.env.clone());
+            }
+            env
+        },
         grader_env: resolve_grader_env(&sandbox.env, Some(environ)),
         credential: policy.and_then(|p| p.agent_credential.clone()),
+        append_system_prompt: harness.and_then(|h| h.setup.rules.clone()),
+        harness: harness.map(crate::harness::Version::label),
     }
 }
 

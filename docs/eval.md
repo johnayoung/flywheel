@@ -13,6 +13,7 @@ Measure whether a change to the agent setup (CLAUDE.md, skills, MCP config, prom
 fw eval set build core               # mine past runs into core@draft (--include landed,hard; --since; --max; --tasks)
 fw eval set validate core@draft      # V1-V7 per task, holding the test-suite lock (see below)
 fw eval set calibrate core --variant BASE -k 3 --budget 100   # tiers from how often the baseline passed
+fw eval set drop core TASK --why W   # out of the draft, kept in sets/core/dropped/
 fw eval set freeze core              # -> core@v1: hashed, refs pinned, read-only (--split dev=.6,val=.2,test=.2)
 fw eval set ls | show core@v1 | diff core@v1 core@v2
 ```
@@ -72,6 +73,7 @@ model = "opus"
 fw = "current"                       # or a path to an fw binary (hashed)
 permission_mode = "bypassPermissions"
 settings = "settings/x.json"         # -> .claude/settings.local.json (hooks, env, permissions)
+rules = "x.rules.md"                 # appended to the system prompt via the trial's harness (claude only, max 8 KB)
 [env]                                # set on the worker; the agent inherits it
 [[repo]]                             # one overlay commit per task base
 path = "CLAUDE.md"
@@ -188,7 +190,27 @@ Validation is inverted: the oracle passes at the base and fails once a commit is
 | Trial artifacts, plans, `review.md`, final commits (`results.git`) | `evals/runs/<run>/` |
 | Live traces | the hub's `telemetry.db` (`--hub-state-dir`), labelled `fw.eval=<run>` and kept past retention |
 
-For a later harness-promotion loop:
-- **Splits:** a proposer reads `dev` results only; `test` is for promotion.
-- **Frozen inputs:** each run records the set hash, the review brief's hash, and every variant hash, so a changed evaluator shows.
-- **Stable contract:** the report JSON (`schema`).
+Each run records the set hash, the review brief's hash, and every variant hash, so a changed evaluator shows. The report JSON (`schema`) is a stable contract.
+
+## Harness
+
+The harness is what workers add to every Claude Code agent run: `model`, `rules` (appended system prompt), and `env`. It lives in `$FLYWHEEL_HOME/projects/<id>/harness.json` as numbered versions; nothing is written to the repo. Each worker cycle reads it, and every attempt records `agent_context.harness = "vN:<hash>"`. Codex workers and the container backend run without it. Model precedence: `--model` > harness > config.
+
+```bash
+fw harness show | log [--json]
+fw harness propose --run RUN NAME [--scope rules|model] [--baseline V]   # reader over RUN's dev split -> evals/variants/NAME.toml (+ NAME.rules.md)
+fw eval replay SET --split test --variant BASE --variant NAME -k 3
+fw harness promote NAME --run RUN [--baseline V] [--why TEXT]
+fw harness reject NAME --run RUN --why TEXT
+fw harness rollback [--why TEXT]
+```
+
+- **Proposer:** a read-only agent with a frozen brief (`crates/flywheel-eval/proposer.md`; its hash is noted in the variant file) reads dev-split trials staged in a temp dir: index, `review.json`, `checks.json`, `oracle.log`, `final.diff`. Read is denied on the flywheel home and the repo. The staged copy is kept in `evals/runs/<run>/proposals/NAME/`.
+- **Promotion refuses** unless all of these hold:
+  - the run is of a frozen set, unchanged since it ran;
+  - the baseline runs the current rules and the model workers run now;
+  - the candidate differs from it only in model or rules;
+  - every graded task is in the `test` split;
+  - no primary metric is worse and one is better.
+  A variant's `[env]` is worker env, never harness env.
+- **Fallback:** an unreadable manifest runs the last good copy (`harness.json.prev`), else the repo's own setup. Writes hold a lock. A live guard rolls back when the first-attempt pass rate under the current version drops 25 points below the previous one's (at least 6 first attempts each; the previous one's newest 30).

@@ -16,6 +16,7 @@ mod eval_cli;
 mod eval_trial;
 mod exec_cli;
 mod gate_decision_cli;
+mod harness_cli;
 mod home_project;
 mod hub_attach;
 mod hub_audit;

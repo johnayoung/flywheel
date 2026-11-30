@@ -15,6 +15,7 @@ pub mod docs;
 pub mod eval_replay;
 pub mod eval_verbs;
 pub mod exec;
+pub mod harness_verbs;
 pub mod history_screen;
 pub mod hub_audit;
 pub mod hub_autopilot;

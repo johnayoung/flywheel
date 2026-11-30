@@ -620,6 +620,40 @@ fn make_read_only(dir: &Path) -> Result<(), SetError> {
     Ok(())
 }
 
+/// Take `ids` out of `name`'s draft: each task's file, oracle, specs, and
+/// proof move to `sets/<name>/dropped/<id>/` with `why.txt` (kept, outside
+/// the draft so no frozen version carries them).
+/// A later `build` that mines the task again adds it back.
+pub fn drop_tasks(evals: &Path, name: &str, ids: &[String], why: &str) -> Result<(), SetError> {
+    let draft = SetDir::draft(evals, name);
+    let mut manifest = draft.load()?;
+    for id in ids {
+        if !manifest.tasks.iter().any(|t| &t.id == id) {
+            return Err(SetError::Invalid(format!("{name}@draft has no task {id}")));
+        }
+    }
+    for id in ids {
+        let to = evals.join("sets").join(name).join("dropped").join(id);
+        if to.exists() {
+            std::fs::remove_dir_all(&to).map_err(io(&to))?;
+        }
+        std::fs::create_dir_all(&to).map_err(io(&to))?;
+        for (from, file) in [
+            (draft.task_file(id), "task.json"),
+            (draft.oracle_dir(id), "oracle"),
+            (draft.spec_dir(id), "spec"),
+            (draft.proof_file(id), "proof.json"),
+        ] {
+            if from.exists() {
+                std::fs::rename(&from, to.join(file)).map_err(io(&from))?;
+            }
+        }
+        std::fs::write(to.join("why.txt"), format!("{why}\n")).map_err(io(&to))?;
+        manifest.tasks.retain(|t| &t.id != id);
+    }
+    draft.save(&manifest)
+}
+
 /// Freeze `name`'s draft into its next version.
 ///
 /// Refused unless every task has a passing proof made against its current

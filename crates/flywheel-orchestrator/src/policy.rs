@@ -399,6 +399,10 @@ pub struct WorkPolicy {
     pub submit_recovery_agent_max_wall_seconds: f64,
     pub phase_verify: Option<String>,
     pub sandbox: SandboxPolicy,
+    /// The project's current harness version (vision M8), read by the
+    /// worker each cycle ([`crate::harness::load_active`]); `None`: the
+    /// repo's own setup.
+    pub harness: Option<crate::harness::Version>,
     pub deadlines: DeadlineConfig,
     pub autopilot_target_depth: i64,
     pub autopilot_landing: String,
@@ -536,6 +540,7 @@ impl Default for WorkPolicy {
             submit_recovery_agent_max_wall_seconds: DEFAULT_RECOVERY_AGENT_MAX_WALL_SECONDS,
             phase_verify: None,
             sandbox: SandboxPolicy::default(),
+            harness: None,
             deadlines: DeadlineConfig::default(),
             autopilot_target_depth: DEFAULT_AUTOPILOT_TARGET_DEPTH,
             autopilot_landing: DEFAULT_AUTOPILOT_LANDING.to_string(),

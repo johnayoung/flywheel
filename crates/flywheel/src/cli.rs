@@ -436,6 +436,10 @@ pub fn route(
         // Eval sets, variant replays, and their reports.
         return crate::eval_verbs::run_eval(rest, out, err);
     }
+    if verb == crate::harness_verbs::HARNESS_VERB {
+        // The agent harness workers run, promoted on eval evidence.
+        return crate::harness_verbs::run_harness(rest, out, err);
+    }
     if verb == crate::db_verbs::DB_VERB {
         // Migrate the store in place to this build's schema.
         return crate::db_verbs::run_db(rest, out, err);

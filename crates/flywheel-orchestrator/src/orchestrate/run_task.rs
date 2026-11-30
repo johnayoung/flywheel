@@ -76,6 +76,10 @@ pub struct AgentPrimitives {
     /// authenticates with (its token file is read at each spawn); `None`
     /// keeps the inherited agent auth.
     pub credential: Option<flywheel_core::agents_invoke::AgentCredential>,
+    /// The harness's rules, appended to the agent's system prompt.
+    pub append_system_prompt: Option<String>,
+    /// The harness version the run's attempts are pinned to (its label).
+    pub harness: Option<String>,
 }
 
 /// Everything the loop hands the runner for one task execution.

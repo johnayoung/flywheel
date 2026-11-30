@@ -157,6 +157,10 @@ pub struct VariantFile {
     pub repo: Vec<RepoOpSpec>,
     #[serde(default)]
     pub user: UserSpec,
+    /// A file of rules appended to the agent's system prompt: what a
+    /// promoted harness version carries (`fw harness`; Claude only).
+    #[serde(default)]
+    pub rules: Option<PathBuf>,
 }
 
 fn default_agent() -> String {
@@ -208,6 +212,10 @@ pub struct ResolvedVariant {
     /// Digests of user files a Codex agent reads that the variant cannot
     /// leave out (so a change between runs shows).
     pub unisolated: BTreeMap<String, String>,
+    /// The rules appended to the agent's system prompt (blob); a trial
+    /// applies them through the harness manifest, as a worker does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_blob: Option<String>,
     /// The content hash: everything above but `name`.
     pub hash: String,
 }
@@ -358,6 +366,7 @@ pub fn resolve(
     let claude = agent == "claude-code";
     if !claude {
         let user_level = file.setting_sources.is_some()
+            || file.rules.is_some()
             || file.settings.is_some()
             || file.user != UserSpec::default()
             || file.permission_mode.is_some();
@@ -543,6 +552,22 @@ pub fn resolve(
         }
     }
 
+    let rules_blob = match &file.rules {
+        Some(path) => {
+            let path = at(path);
+            let text = std::fs::read_to_string(&path).map_err(io(&path))?;
+            let setup = flywheel_orchestrator::harness::Setup {
+                rules: Some(text.clone()),
+                ..Default::default()
+            };
+            setup
+                .validate()
+                .map_err(|e| SetError::Invalid(format!("rules {}: {e}", path.display())))?;
+            Some(put_blob(&env.blobs, text.as_bytes())?)
+        }
+        None => None,
+    };
+
     let mut unisolated = BTreeMap::new();
     if !claude {
         for rel in ["AGENTS.md", "config.toml"] {
@@ -580,6 +605,7 @@ pub fn resolve(
         skills,
         mcp_servers,
         unisolated,
+        rules_blob,
         hash: String::new(),
     };
     resolved.hash = variant_hash(&resolved);

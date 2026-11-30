@@ -543,13 +543,67 @@ pub fn resolve_landing_base(
 
 // --- Flag / policy resolution ------------------------------------------------------------
 
-/// The agent model id: an explicit `--model` wins, else the `model` key,
-/// else `None` (the agent's own default).
+/// `policy` with the project's current harness version bound (read from
+/// `project_dir`'s manifest, falling back as [`harness::load_active`]
+/// does). Says so in the log when the version changes or a fallback is
+/// taken.
+fn with_harness(
+    policy: Option<&Arc<WorkPolicy>>,
+    project_dir: &Path,
+    last: &mut Option<String>,
+    log: &dyn Fn(&str),
+) -> Option<Arc<WorkPolicy>> {
+    let policy = policy?;
+    // Rules reach only Claude Code's own invocation: a codex agent or the
+    // container backend (its own agent call) would record a version it
+    // never ran, so neither runs one.
+    let agent = policy.agent_id.as_deref().unwrap_or(DEFAULT_AGENT_ID);
+    let unsupported = if agent != DEFAULT_AGENT_ID {
+        Some(format!("agent {agent}"))
+    } else if policy.sandbox.backend == "container" {
+        Some("the container backend".to_owned())
+    } else {
+        None
+    };
+    let (active, warning) = match &unsupported {
+        Some(_) => (None, None),
+        None => flywheel_orchestrator::harness::load_active(project_dir),
+    };
+    let label = active
+        .as_ref()
+        .map(flywheel_orchestrator::harness::Version::label);
+    let state = Some(format!("{label:?}{warning:?}"));
+    if *last != state {
+        if let Some(warning) = &warning {
+            log(&format!("harness: {warning}"));
+        }
+        log(&match (&label, &unsupported) {
+            (_, Some(why)) => format!("harness: not applied under {why}"),
+            (Some(label), None) => format!("harness: running {label}"),
+            (None, None) => "harness: running the repo's own setup".to_owned(),
+        });
+        *last = state;
+    }
+    if active.is_none() && policy.harness.is_none() {
+        return Some(Arc::clone(policy));
+    }
+    let mut bound = (**policy).clone();
+    bound.harness = active;
+    Some(Arc::new(bound))
+}
+
+/// The agent model id: an explicit `--model` wins, else the promoted
+/// harness's, else the `model` key, else `None` (the agent's own default).
 pub fn resolve_model(flag: Option<&str>, policy: Option<&WorkPolicy>) -> Option<String> {
     if let Some(model) = flag.filter(|m| !m.is_empty()) {
         return Some(model.to_owned());
     }
-    policy.and_then(|p| p.model.clone())
+    policy.and_then(|p| {
+        p.harness
+            .as_ref()
+            .and_then(|h| h.setup.model.clone())
+            .or_else(|| p.model.clone())
+    })
 }
 
 /// Python `int()` over a flag value: surrounding whitespace, an optional
@@ -685,6 +739,8 @@ pub fn run_task_options_for(
             transport: agent.agent_transport.clone(),
             command_override: None,
             credential: agent.credential.clone(),
+            append_system_prompt: agent.append_system_prompt.clone(),
+            harness: agent.harness.clone(),
         },
         max_retries: Some(config.max_retries),
         grader_env: config.grader_env.clone(),
@@ -1099,6 +1155,19 @@ pub fn run_once(request: RunOnceRequest) -> Result<OrchestratorReport, RunOnceEr
     let registries = default_store_registries();
     let policy = request.policy.clone();
     let stores = open_stores_for(policy.as_deref(), &request.db_path, &registries, &environ)?;
+    // The live tripwire on a promoted harness (vision M8): a rollback it
+    // makes applies from the next cycle, when the manifest is read again.
+    if let Some(project) = policy.as_deref().and_then(|p| p.project.as_ref())
+        && policy.as_deref().is_some_and(|p| p.harness.is_some())
+    {
+        match flywheel_orchestrator::harness::guard_and_fall_back(&*stores.core, &project.dir) {
+            Ok(Some(why)) => log(&format!(
+                "harness: rolled back automatically ({why}); `fw harness log` shows it"
+            )),
+            Ok(None) => {}
+            Err(e) => log(&format!("harness: the live check could not run: {e}")),
+        }
+    }
     let runtime = match request.runtime.clone() {
         Some(runtime) => runtime,
         None => Arc::new(
@@ -2159,7 +2228,9 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
             &args,
             &member_flags,
             concurrency,
-            model.as_deref(),
+            // Only a --model flag: members resolve the harness and config
+            // model themselves, every cycle.
+            args.model.as_deref().filter(|m| !m.is_empty()),
             &db_path,
             args.worker_id.as_deref(),
             Arc::clone(&log),
@@ -2354,6 +2425,7 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
     // claim, a sandbox that will not prepare, a running member), once per
     // change, so a pane never looks frozen.
     let mut last_waiting: Option<String> = None;
+    let mut last_harness: Option<String> = None;
     let mut run_cycle = || -> Result<CycleOutcome, CycleError> {
         // Default-on run-log retention: hold the project's logs/runs/ at or
         // under the configured bound before draining. Worktree retention runs
@@ -2373,13 +2445,20 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
             &db_path,
             &worktrees_dir,
         );
-        request.model = model.clone();
+        // The promoted harness, read fresh each cycle (vision M8).
+        let cycle_policy = with_harness(
+            policy.as_ref(),
+            &project.dir,
+            &mut last_harness,
+            &*cycle_log,
+        );
+        request.model = resolve_model(args.model.as_deref(), cycle_policy.as_deref());
         request.max_turns = clamp_u32(args.max_turns);
         request.max_retries = clamp_u32(args.max_retries);
         request.worker_id = args.worker_id.clone();
         request.lease_seconds = args.lease_seconds;
         request.reconcile_seconds = Some(args.reconcile_seconds).filter(|s| *s != 0.0);
-        request.policy = policy.clone();
+        request.policy = cycle_policy;
         request.held_out_source = held_out.clone();
         request.shutdown = Some(shutdown.clone());
         request.runtime = Some(Arc::clone(&runtime));
@@ -2506,6 +2585,52 @@ mod tests {
 
     fn policy() -> WorkPolicy {
         WorkPolicy::default()
+    }
+
+    #[test]
+    fn a_harness_binds_only_for_claude_code_on_the_local_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        flywheel_orchestrator::harness::Manifest::single(
+            flywheel_orchestrator::harness::Setup {
+                rules: Some("Be brief.".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .save(&flywheel_orchestrator::harness::path_in(dir.path()))
+        .unwrap();
+        let lines = Mutex::new(Vec::new());
+        let log = |l: &str| lines.lock().unwrap().push(l.to_owned());
+        let mut last = None;
+        let claude = Arc::new(policy());
+        let bound = with_harness(Some(&claude), dir.path(), &mut last, &log).unwrap();
+        assert!(bound.harness.is_some());
+        // Logged once per change, not every cycle.
+        with_harness(Some(&claude), dir.path(), &mut last, &log);
+        assert_eq!(lines.lock().unwrap().len(), 1);
+
+        let codex = Arc::new(WorkPolicy {
+            agent_id: Some("codex".into()),
+            ..policy()
+        });
+        let mut last = None;
+        let bound = with_harness(Some(&codex), dir.path(), &mut last, &log).unwrap();
+        assert!(bound.harness.is_none());
+        let mut container = policy();
+        container.sandbox.backend = "container".into();
+        let mut last = None;
+        let bound = with_harness(Some(&Arc::new(container)), dir.path(), &mut last, &log).unwrap();
+        assert!(bound.harness.is_none());
+        let lines = lines.lock().unwrap();
+        assert!(
+            lines[1].contains("not applied under agent codex"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[2].contains("not applied under the container backend"),
+            "{lines:?}"
+        );
     }
 
     fn submitter(repo: &Path) -> GitWorktreeSubmitter {
@@ -2903,6 +3028,8 @@ mod tests {
                 agent_env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
                 grader_env: None,
                 credential: None,
+                append_system_prompt: None,
+                harness: None,
             },
             invoke: None,
             config,
@@ -3196,6 +3323,8 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
             sandbox: PathBuf::from("/sb"),
             agent: AgentPrimitives {
                 credential: Some(credential.clone()),
+                append_system_prompt: None,
+                harness: None,
                 ..AgentPrimitives::default()
             },
             invoke: None,

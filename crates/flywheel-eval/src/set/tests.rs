@@ -145,6 +145,48 @@ fn freeze_refuses_unproven_failed_and_edited_tasks() {
 }
 
 #[test]
+fn a_dropped_task_leaves_the_draft_with_its_files_kept_and_the_rest_freezes() {
+    let repo = TempRepo::new();
+    let evals = tempfile::tempdir().unwrap();
+    let store = EvalStore::in_memory("p1").unwrap();
+    let (dir, base, reference) = draft(evals.path(), &repo);
+    prove(&dir, "t1", &base, &reference, true);
+    prove(&dir, "t2", &base, &reference, false);
+    let err = drop_tasks(evals.path(), "core", &["t9".into()], "x").unwrap_err();
+    assert!(err.to_string().contains("no task t9"), "{err}");
+    drop_tasks(
+        evals.path(),
+        "core",
+        &["t2".into()],
+        "oracle passes at base",
+    )
+    .unwrap();
+    let kept = evals.path().join("sets/core/dropped/t2");
+    assert!(kept.join("task.json").is_file() && kept.join("oracle/oracle.sh").is_file());
+    assert!(kept.join("proof.json").is_file());
+    assert_eq!(
+        std::fs::read_to_string(kept.join("why.txt")).unwrap(),
+        "oracle passes at base\n"
+    );
+    assert!(!dir.task_file("t2").exists() && !dir.oracle_dir("t2").exists());
+    let frozen = freeze(
+        evals.path(),
+        "core",
+        &store,
+        SplitRatios::default(),
+        1,
+        now(),
+    )
+    .unwrap();
+    assert_eq!(frozen.tasks.len(), 1);
+    assert!(
+        !SetDir::frozen(evals.path(), "core", 1)
+            .oracle_dir("t2")
+            .exists()
+    );
+}
+
+#[test]
 fn freeze_pins_refs_indexes_the_version_and_counts_up() {
     let repo = TempRepo::new();
     let evals = tempfile::tempdir().unwrap();

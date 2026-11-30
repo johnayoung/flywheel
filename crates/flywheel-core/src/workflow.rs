@@ -638,6 +638,11 @@ pub struct AgentOptions {
     /// rubric judge, the recovery summarizer) authenticates with, read at
     /// each spawn; `None` leaves the inherited environment's auth as is.
     pub credential: Option<AgentCredential>,
+    /// Text appended to the agent's system prompt (the harness's rules).
+    pub append_system_prompt: Option<String>,
+    /// The harness this run's attempts ran under (`v3:1a2b3c4d5e6f`),
+    /// recorded on each attempt's `agent_context` as `harness`.
+    pub harness: Option<String>,
 }
 
 impl Default for AgentOptions {
@@ -658,6 +663,8 @@ impl Default for AgentOptions {
             transport: None,
             command_override: None,
             credential: None,
+            append_system_prompt: None,
+            harness: None,
         }
     }
 }
@@ -702,6 +709,13 @@ pub fn build_agent_configuration(agent_id: &str, options: &AgentOptions) -> Agen
     }
     if let Some(transport) = &options.transport {
         adapter.insert("transport".into(), json!(transport));
+    }
+    if let Some(prompt) = options
+        .append_system_prompt
+        .as_deref()
+        .filter(|p| !p.is_empty())
+    {
+        adapter.insert("append_system_prompt".into(), json!(prompt));
     }
     configuration
 }
@@ -1014,6 +1028,9 @@ pub async fn build_agent_context(
         effective_agent_id(options).to_owned(),
     );
     context.insert("sandbox".to_owned(), sandbox.display().to_string());
+    if let Some(harness) = &options.agent.harness {
+        context.insert("harness".to_owned(), harness.clone());
+    }
     if let Some(sha) = resolve_base_commit_sha(sandbox).await {
         context.insert("base_commit_sha".to_owned(), sha);
     }
@@ -2900,6 +2917,8 @@ mod tests {
             transport: Some("cli".into()),
             command_override: Some(strings(&["/bin/true"])),
             credential: None,
+            append_system_prompt: Some("Keep diffs small.".into()),
+            harness: Some("v2:abc".into()),
         };
         let configuration = build_agent_configuration("claude-code", &options);
         assert_eq!(configuration.model_id.as_deref(), Some("claude-sonnet-4-5"));
@@ -2925,6 +2944,8 @@ mod tests {
             json!({"enabled": true, "autoAllowBashIfSandboxed": false})
         );
         assert_eq!(adapter["transport"], json!("cli"));
+        // The harness's rules reach the CLI as --append-system-prompt.
+        assert_eq!(adapter["append_system_prompt"], json!("Keep diffs small."));
         let settings =
             flywheel_agents::claude_code::cli::build_settings_value(&configuration).unwrap();
         let settings: Value = serde_json::from_str(&settings.unwrap()).unwrap();

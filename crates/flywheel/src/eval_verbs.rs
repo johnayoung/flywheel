@@ -133,6 +133,8 @@ enum SetCommand {
     Validate(ValidateArgs),
     /// Freeze NAME's validated draft into its next immutable version.
     Freeze(FreezeArgs),
+    /// Take tasks out of NAME's draft (kept under sets/NAME/dropped/, with why).
+    Drop(DropArgs),
     /// Every set: frozen versions and drafts.
     Ls(JsonArg),
     /// One set's tasks (NAME = its latest version, NAME@vN, NAME@draft).
@@ -205,6 +207,16 @@ struct ValidateArgs {
     /// Skip V5's fw-process probe.
     #[arg(long)]
     no_noise: bool,
+}
+
+#[derive(Debug, Args)]
+struct DropArgs {
+    name: String,
+    #[arg(required = true, value_name = "TASK")]
+    tasks: Vec<String>,
+    /// Why they leave the set (kept beside each).
+    #[arg(long)]
+    why: String,
 }
 
 #[derive(Debug, Args)]
@@ -1145,6 +1157,14 @@ pub fn run_eval(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
         EvalCommand::Set(SetCommand::Build(a)) => set_build(&ctx, a, out),
         EvalCommand::Set(SetCommand::Validate(a)) => set_validate(&ctx, a, out, err),
         EvalCommand::Set(SetCommand::Freeze(a)) => set_freeze(&ctx, a, out),
+        EvalCommand::Set(SetCommand::Drop(a)) => {
+            set::drop_tasks(&ctx.evals, &a.name, &a.tasks, &a.why)
+                .map(|()| {
+                    let _ = writeln!(out, "dropped {} from {}@draft", a.tasks.join(", "), a.name);
+                    0
+                })
+                .map_err(|e| e.to_string())
+        }
         EvalCommand::Set(SetCommand::Ls(a)) => set_ls(&ctx, a, out),
         EvalCommand::Set(SetCommand::Show(a)) => set_show(&ctx, a, out),
         EvalCommand::Set(SetCommand::Diff(a)) => set_diff(&ctx, a, out),

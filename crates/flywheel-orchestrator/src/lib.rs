@@ -23,6 +23,7 @@ pub mod flake;
 pub mod github;
 pub mod github_ci;
 pub mod github_review;
+pub mod harness;
 pub mod held_out_gate;
 pub mod history;
 pub mod home;

@@ -163,10 +163,15 @@ fn world() -> World {
     std::fs::write(
         variants.join("rule-off.toml"),
         format!(
-            "model = \"fake\"\n[env]\nPATH = \"{}:{}\"\n[[repo]]\npath = \"CLAUDE.md\"\nop = \"strip\"\npattern = '(?m)^RULE: skip check\\.sh\\n'\n",
+            "model = \"fake\"\nrules = \"harness-rules.md\"\n[env]\nPATH = \"{}:{}\"\n[[repo]]\npath = \"CLAUDE.md\"\nop = \"strip\"\npattern = '(?m)^RULE: skip check\\.sh\\n'\n",
             home.join("bin").display(),
             std::env::var("PATH").unwrap_or_default()
         ),
+    )
+    .unwrap();
+    std::fs::write(
+        variants.join("harness-rules.md"),
+        "HARNESS-RULE: small diffs\n",
     )
     .unwrap();
     World {
@@ -226,6 +231,11 @@ fn a_trial_runs_the_real_worker_from_the_base_and_is_graded_out_of_band() {
     // The agent ran with no user-level layer and the variant's mode.
     let argv = std::fs::read_to_string(w.home.join("claude-argv.log")).unwrap();
     assert!(argv.contains("--setting-sources=project,local"), "{argv}");
+    // The variant's rules reached it through the trial home's harness.
+    assert!(
+        argv.contains("--append-system-prompt HARNESS-RULE: small diffs"),
+        "{argv}"
+    );
     // Its per-path Claude Code state was kept as an artifact, then removed.
     let leftover: Vec<_> = std::fs::read_dir(w.home.join("claude-config/projects"))
         .map(|d| d.flatten().map(|e| e.file_name()).collect())

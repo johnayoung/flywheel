@@ -332,6 +332,22 @@ fn execute(
     )
     .map_err(|e| e.to_string())?;
 
+    // The variant's rules reach the agent as a promoted harness's would:
+    // through the trial home's manifest, read by the worker.
+    if let Some(blob) = &plan.variant.rules_blob {
+        let rules = crate::variant::get_blob(&plan.blobs, blob).map_err(|e| e.to_string())?;
+        let setup = flywheel_orchestrator::harness::Setup {
+            rules: Some(String::from_utf8_lossy(&rules).into_owned()),
+            ..Default::default()
+        };
+        flywheel_orchestrator::harness::Manifest::single(
+            setup,
+            Some(plan.variant.name.clone()),
+            Some(plan.variant.hash.clone()),
+        )
+        .save(&flywheel_orchestrator::harness::path_in(&project_dir))?;
+    }
+
     // 4. The worker.
     let mut argv = vec![
         plan.variant.fw_path.display().to_string(),

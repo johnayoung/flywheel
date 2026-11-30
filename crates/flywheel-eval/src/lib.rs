@@ -25,6 +25,7 @@ pub mod mine;
 pub mod mirror;
 pub mod oracle;
 pub mod proc;
+pub mod promote;
 pub mod report;
 pub mod review;
 pub mod schedule;

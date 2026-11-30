@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 /// Where [`PRICES`] come from, and as of when.
-pub const PRICE_SOURCE: &str = "Anthropic API pricing (claude-api reference, cached 2026-10-06: per-model input/output/cache-read rates; cache writes 1.25x input for 5-minute TTL, 2x for 1-hour; fast mode 2x) and OpenAI API pricing (openai.com/api/pricing, 2025-11) for GPT-5 models; first-party API list prices, not Bedrock/Vertex or subscription plans";
+pub const PRICE_SOURCE: &str = "Anthropic API pricing (claude-api reference, cached 2026-11-03: per-model input/output/cache-read rates; cache writes 1.25x input for 5-minute TTL, 2x for 1-hour; fast mode 2x) and OpenAI API pricing (openai.com/api/pricing, 2025-11) for GPT-5 models; first-party API list prices, not Bedrock/Vertex or subscription plans";
 pub const PRICE_AS_OF: &str = "2026-10-06";
 /// Per-day totals kept per session (the week rollup needs 7).
 pub const KEEP_DAYS: i64 = 62;
@@ -126,6 +126,14 @@ pub const CACHE_WRITE_1H: f64 = 2.0;
 /// `anthropic.`, Vertex's `@date`) are billed differently and stay
 /// unpriced.
 pub const PRICES: &[ModelPrice] = &[
+    ModelPrice {
+        fast: Some(2.0),
+        ..model("claude-fable-5-2", rate(8.0, 40.0, 0.20))
+    },
+    ModelPrice {
+        fast: Some(2.0),
+        ..model("claude-mythos-5-2", rate(8.0, 40.0, 0.20))
+    },
     model("claude-fable-5-1", rate(10.0, 50.0, 0.25)),
     model("claude-mythos-5-1", rate(10.0, 50.0, 0.25)),
     model("claude-fable-5", rate(10.0, 50.0, 1.0)),
@@ -917,6 +925,7 @@ mod tests {
         assert!(price_of("claude-haiku-4-5-2025").is_none());
         assert!(price_of("anthropic.claude-haiku-4-5").is_none());
         assert!(price_of("claude-sonnet-5-5").is_some());
+        assert!(price_of("claude-fable-5-2").is_some());
         // GPT-5: cached input at its own rate.
         let gpt = Tokens {
             input: 1_000_000,

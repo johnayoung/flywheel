@@ -584,6 +584,32 @@ impl Hub {
         }
     }
 
+    /// What the sessions under `id` (its children, theirs, and so on;
+    /// ended ones still on the hub too) cost, and how many there are.
+    pub(crate) fn cost_under(&self, id: &str) -> (f64, usize) {
+        let sessions = self.store().sessions().to_vec();
+        let mut under = Vec::new();
+        let mut frontier = vec![id.to_owned()];
+        while let Some(parent) = frontier.pop() {
+            for s in &sessions {
+                if s.id != id
+                    && !under.contains(&s.id)
+                    && super::endings::effective_parent(s, &sessions).as_deref()
+                        == Some(parent.as_str())
+                {
+                    under.push(s.id.clone());
+                    frontier.push(s.id.clone());
+                }
+            }
+        }
+        let cost = under
+            .iter()
+            .filter_map(|sid| self.telemetry().snapshot(sid))
+            .filter_map(|snap| snap.usage.and_then(|u| u.cost_usd))
+            .sum();
+        (cost, under.len())
+    }
+
     /// Session `to` (name or id) as agent session `asker` sees it: its
     /// state, plan, open ask, last note, who started it, runtime, and cost.
     pub fn agent_session_status(&self, asker: &str, to: &str) -> Result<String, HubError> {
@@ -731,7 +757,16 @@ impl Hub {
             .and_then(|s| s.usage.as_ref())
             .and_then(|u| u.cost_usd)
         {
-            lines.push(format!("cost: ${cost:.2}"));
+            let (under, count) = self.cost_under(&target.id);
+            if count > 0 {
+                lines.push(format!(
+                    "cost: ${cost:.2}; ${:.2} with the {} under it",
+                    cost + under,
+                    super::endings::plural(count, "session")
+                ));
+            } else {
+                lines.push(format!("cost: ${cost:.2}"));
+            }
         }
         if !target.rulings.is_empty() {
             lines.push(format!(

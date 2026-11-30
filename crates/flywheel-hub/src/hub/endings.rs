@@ -197,7 +197,7 @@ pub(crate) fn preview(item: &QueueItem) -> String {
     one_line(first, PREVIEW_CHARS)
 }
 
-fn plural(n: usize, one: &str) -> String {
+pub(super) fn plural(n: usize, one: &str) -> String {
     if n == 1 {
         format!("1 {one}")
     } else {

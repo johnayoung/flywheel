@@ -3547,6 +3547,39 @@ async fn a_saved_state_is_one_snapshot_restored_after_compaction_and_inherited()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leads_cost_counts_the_sessions_under_it() {
+    let mut hub = TestHub::start().await;
+    let top = hub.claude("top", None, json!({})).await;
+    hub.policy(&top, "allowed").await;
+    let lead = hub.claude("lead", Some(&top), json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let kid = hub.claude("kid", Some(&lead), json!({})).await;
+    for (agent, cost) in [(&top, 1.0), (&lead, 2.0), (&kid, 0.5)] {
+        agent.turn().await;
+        agent
+            .hook("statusline", json!({"cost": {"total_cost_usd": cost}}))
+            .await;
+    }
+    let status = |to: &'static str| top.ok("session_status", json!({"to": to}));
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let said = status("lead").await;
+        if said.contains("\ncost: $2.00; $2.50 with the 1 session under it") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{said}");
+        sleep(Duration::from_millis(50)).await;
+    }
+    let said = status("kid").await;
+    assert!(said.contains("\ncost: $0.50\n"), "{said}");
+    let said = lead.ok("session_status", json!({"to": "top"})).await;
+    assert!(
+        said.contains("cost: $1.00; $3.50 with the 2 sessions under it"),
+        "{said}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_that_dies_wakes_its_lead_and_one_it_ended_does_not() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;

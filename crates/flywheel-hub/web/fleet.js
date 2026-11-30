@@ -1066,7 +1066,11 @@ window.FwHubFleet = function (ctx) {
       const names = c.sessions.map((id) => (page.work.find((w) => w.session === id) || { name: id }).name);
       notes.push(el("li", { className: "fl-map-note alert", textContent: `${c.component} is changed by ${names.join(" and ")} at once` }));
     }
-    for (const cycle of page.cycles) notes.push(el("li", { className: "fl-map-note", textContent: `Import cycle: ${cycle.join(" <-> ")}` }));
+    for (const cycle of page.cycles) {
+      const shown = cycle.slice(0, 6).join(" <-> ");
+      const text = cycle.length > 6 ? `${shown} <-> ... (${cycle.length} components)` : shown;
+      notes.push(el("li", { className: "fl-map-note", textContent: `Import cycle: ${text}`, title: cycle.join(" <-> ") }));
+    }
     const idle = page.work.filter((w) => !w.components.length);
     if (idle.length) notes.push(el("li", { className: "fl-map-note", textContent: `No change yet: ${idle.map((w) => w.name).join(", ")}` }));
     mapEl.replaceChildren(...[picker, grid, notes.length ? el("ul", { className: "fl-map-notes" }, ...notes) : null].filter(Boolean));

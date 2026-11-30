@@ -16,9 +16,10 @@ pub(crate) struct MapArgs {
     /// The workspace (id, unique id prefix, or name). Default: the one
     /// with a folder holding the current directory.
     workspace: Option<String>,
-    /// Which of its folders (0-based).
-    #[arg(long, value_name = "N", default_value_t = 0)]
-    folder: usize,
+    /// Which of its folders (0-based). Default: the one holding the
+    /// current directory, else the first.
+    #[arg(long, value_name = "N")]
+    folder: Option<usize>,
     /// Every component, not only the ones with work on them.
     #[arg(long, conflicts_with = "replay")]
     all: bool,
@@ -64,17 +65,20 @@ fn run(args: &MapArgs, out: &mut dyn Write) -> Result<i32, String> {
     }
     let conn = Endpoint::resolve(&args.endpoint)?;
     let workspaces = conn.blocking_workspaces()?;
-    let id = match &args.workspace {
-        Some(query) => str_field(resolve(&workspaces, query, "workspace")?, "id").to_owned(),
+    let (id, folder) = match &args.workspace {
+        Some(query) => {
+            let workspace = resolve(&workspaces, query, "workspace")?;
+            (
+                str_field(workspace, "id").to_owned(),
+                holding(workspace).map(|(_, i)| i),
+            )
+        }
         None => here(&workspaces)?,
     };
+    let folder = args.folder.or(folder).unwrap_or(0);
     let view = conn.blocking_call(
         "GET",
-        &format!(
-            "/api/map?workspace={}&folder={}",
-            query_escape(&id),
-            args.folder
-        ),
+        &format!("/api/map?workspace={}&folder={folder}", query_escape(&id)),
         None,
     )?;
     if args.json {
@@ -85,25 +89,33 @@ fn run(args: &MapArgs, out: &mut dyn Write) -> Result<i32, String> {
     Ok(0)
 }
 
-/// The workspace with a folder holding the current directory.
-fn here(workspaces: &[Value]) -> Result<String, String> {
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let cwd = cwd.canonicalize().unwrap_or(cwd);
+/// The workspace with the innermost folder holding the current directory,
+/// and that folder's index.
+fn here(workspaces: &[Value]) -> Result<(String, Option<usize>), String> {
     workspaces
         .iter()
         .filter_map(|w| {
-            let depth = w["folders"]
-                .as_array()?
-                .iter()
-                .filter_map(|f| f["path"].as_str())
-                .filter(|p| cwd.starts_with(p))
-                .map(str::len)
-                .max()?;
-            Some((depth, str_field(w, "id").to_owned()))
+            let (depth, index) = holding(w)?;
+            Some((depth, str_field(w, "id").to_owned(), index))
         })
         .max()
-        .map(|(_, id)| id)
+        .map(|(_, id, index)| (id, Some(index)))
         .ok_or_else(|| "no workspace holds this directory: name one (fw hub ws ls)".to_owned())
+}
+
+/// The innermost of `workspace`'s folders holding the current directory:
+/// (its path's length, its index).
+fn holding(workspace: &Value) -> Option<(usize, usize)> {
+    let cwd = std::env::current_dir().ok()?;
+    let cwd = cwd.canonicalize().unwrap_or(cwd);
+    workspace["folders"]
+        .as_array()?
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| Some((f["path"].as_str()?, i)))
+        .filter(|(p, _)| cwd.starts_with(p))
+        .map(|(p, i)| (p.len(), i))
+        .max()
 }
 
 fn print_map(out: &mut dyn Write, view: &Value, all: bool) {
@@ -121,44 +133,54 @@ fn print_map(out: &mut dyn Write, view: &Value, all: bool) {
         cycles.len(),
         work.len()
     );
-    let mut layer = "";
-    let mut quiet = 0usize;
+    let mut layers: Vec<(&str, Vec<&Value>)> = Vec::new();
     for c in components {
-        let busy = str_field(c, "stage") != "on-main";
-        if str_field(c, "layer") != layer {
-            if quiet > 0 {
-                let _ = writeln!(out, "  ({quiet} more on main)");
-            }
-            quiet = 0;
-            layer = str_field(c, "layer");
-            let _ = writeln!(out, "{layer}");
+        match layers.last_mut() {
+            Some((name, list)) if *name == str_field(c, "layer") => list.push(c),
+            _ => layers.push((str_field(c, "layer"), vec![c])),
         }
-        if !busy && !all {
-            quiet += 1;
+    }
+    let mut quiet_layers = 0usize;
+    for (layer, list) in &layers {
+        let busy: Vec<&&Value> = list
+            .iter()
+            .filter(|c| all || str_field(c, "stage") != "on-main")
+            .collect();
+        if busy.is_empty() {
+            quiet_layers += 1;
             continue;
         }
-        let names: Vec<String> = c["work"]
-            .as_array()
-            .unwrap_or(&empty)
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|id| {
-                work.iter()
-                    .find(|w| str_field(w, "session") == id)
-                    .map_or_else(|| id.to_owned(), |w| str_field(w, "name").to_owned())
-            })
-            .collect();
+        let _ = writeln!(out, "{layer}");
+        for c in &busy {
+            let names: Vec<String> = c["work"]
+                .as_array()
+                .unwrap_or(&empty)
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|id| {
+                    work.iter()
+                        .find(|w| str_field(w, "session") == id)
+                        .map_or_else(|| id.to_owned(), |w| str_field(w, "name").to_owned())
+                })
+                .collect();
+            let _ = writeln!(
+                out,
+                "  {:<24} {:<9} {:>6} lines  {}",
+                str_field(c, "name"),
+                str_field(c, "stage"),
+                c["lines"].as_u64().unwrap_or(0),
+                names.join(", ")
+            );
+        }
+        if busy.len() < list.len() {
+            let _ = writeln!(out, "  ({} more on main)", list.len() - busy.len());
+        }
+    }
+    if quiet_layers > 0 {
         let _ = writeln!(
             out,
-            "  {:<24} {:<9} {:>6} lines  {}",
-            str_field(c, "name"),
-            str_field(c, "stage"),
-            c["lines"].as_u64().unwrap_or(0),
-            names.join(", ")
+            "({quiet_layers} layer(s) with no work; --all lists them)"
         );
-    }
-    if quiet > 0 {
-        let _ = writeln!(out, "  ({quiet} more on main)");
     }
     if !work.is_empty() {
         let _ = writeln!(out, "\nwork:");
@@ -171,10 +193,15 @@ fn print_map(out: &mut dyn Write, view: &Value, all: bool) {
                 .collect();
             let _ = writeln!(
                 out,
-                "  {:<20} {:<9} {:<8} {}{}",
+                "  {:<20} {:<9} {:<8} {}{}{}",
                 str_field(w, "name"),
                 str_field(w, "stage"),
                 str_field(w, "state"),
+                if w["shared"].as_bool() == Some(true) {
+                    "(shared checkout) "
+                } else {
+                    ""
+                },
                 if boxes.is_empty() {
                     "(no change yet)".to_owned()
                 } else {
@@ -202,7 +229,14 @@ fn print_map(out: &mut dyn Write, view: &Value, all: bool) {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        let _ = writeln!(out, "cycle: {}", names.join(" <-> "));
+        // A crate root that re-exports joins most of its modules in one.
+        let shown = names.len().min(6);
+        let more = if names.len() > shown {
+            format!(" <-> ... ({} components)", names.len())
+        } else {
+            String::new()
+        };
+        let _ = writeln!(out, "cycle: {}{more}", names[..shown].join(" <-> "));
     }
 }
 

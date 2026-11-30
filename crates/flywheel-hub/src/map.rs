@@ -262,6 +262,66 @@ pub fn components_of(model: &Model, paths: &[String]) -> Vec<String> {
     out
 }
 
+/// What a change did to the structure: components and imports it added
+/// or removed, the import cycles it made (sharing no component with a
+/// cycle before), and the components it pulled into a cycle that already
+/// was (modules of one crate commonly form one cycle through its root, so
+/// joining it is a note, not a new loop).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Drift {
+    pub added_components: Vec<String>,
+    pub removed_components: Vec<String>,
+    /// `from -> to`.
+    pub added_edges: Vec<String>,
+    pub removed_edges: Vec<String>,
+    pub new_cycles: Vec<Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub joined_cycles: Vec<String>,
+}
+
+impl Drift {
+    pub fn is_empty(&self) -> bool {
+        self.added_components.is_empty()
+            && self.removed_components.is_empty()
+            && self.added_edges.is_empty()
+            && self.removed_edges.is_empty()
+            && self.new_cycles.is_empty()
+            && self.joined_cycles.is_empty()
+    }
+}
+
+/// The structural difference from `before` to `after`.
+pub fn diff(before: &Model, after: &Model) -> Drift {
+    let ids =
+        |m: &Model| -> BTreeSet<String> { m.components.iter().map(|c| c.id.clone()).collect() };
+    let edges = |m: &Model| -> BTreeSet<String> {
+        m.edges
+            .iter()
+            .map(|e| format!("{} -> {}", e.from, e.to))
+            .collect()
+    };
+    let (was, now) = (ids(before), ids(after));
+    let (was_e, now_e) = (edges(before), edges(after));
+    let cyclic: BTreeSet<&String> = before.cycles.iter().flatten().collect();
+    let mut new_cycles = Vec::new();
+    let mut joined_cycles = Vec::new();
+    for cycle in &after.cycles {
+        if cycle.iter().any(|id| cyclic.contains(id)) {
+            joined_cycles.extend(cycle.iter().filter(|id| !cyclic.contains(id)).cloned());
+        } else {
+            new_cycles.push(cycle.clone());
+        }
+    }
+    Drift {
+        added_components: now.difference(&was).cloned().collect(),
+        removed_components: was.difference(&now).cloned().collect(),
+        added_edges: now_e.difference(&was_e).cloned().collect(),
+        removed_edges: was_e.difference(&now_e).cloned().collect(),
+        new_cycles,
+        joined_cycles,
+    }
+}
+
 /// Import cycles between components (strongly connected groups of two or
 /// more), the largest first.
 fn cycles(edges: &[Edge]) -> Vec<Vec<String>> {
@@ -877,6 +937,35 @@ mod tests {
                 "crate::task::run"
             ]
         );
+    }
+
+    #[test]
+    fn a_change_that_closes_an_import_loop_is_drift_and_one_inside_a_loop_is_not() {
+        let base = [
+            ("Cargo.toml", "[package]\nname = \"t\"\n"),
+            ("src/lib.rs", "mod a;\nmod b;\nmod c;\n"),
+            ("src/a.rs", "use crate::b::B;\n"),
+            ("src/b.rs", "pub struct B;\n"),
+            ("src/c.rs", "pub struct C;\n"),
+        ];
+        let before = derive(&src(&base));
+        let mut next = base;
+        next[3] = ("src/b.rs", "use crate::a::A;\npub struct B;\n");
+        let looped = derive(&src(&next));
+        let drift = diff(&before, &looped);
+        assert_eq!(drift.added_edges, ["(root)/b -> (root)/a"]);
+        assert_eq!(
+            drift.new_cycles,
+            [vec!["(root)/a".to_owned(), "(root)/b".to_owned()]]
+        );
+        // A module pulled into the loop joins it: a note, no new cycle.
+        let mut again = next;
+        again[4] = ("src/c.rs", "use crate::a::A;\n");
+        again[2] = ("src/a.rs", "use crate::b::B;\nfn f() { crate::c::g(); }\n");
+        let joined = diff(&looped, &derive(&src(&again)));
+        assert!(joined.new_cycles.is_empty());
+        assert_eq!(joined.joined_cycles, ["(root)/c"]);
+        assert!(diff(&looped, &looped).is_empty());
     }
 
     #[test]

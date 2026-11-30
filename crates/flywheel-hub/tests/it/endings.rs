@@ -4023,7 +4023,7 @@ async fn the_map_is_read_from_the_code_and_binds_each_sessions_work() {
     let wa = dir_of(&hub.session(&a.id).await);
     std::fs::write(
         wa.join("crates/cli/src/main.rs"),
-        "use app_core::task;\nfn main() { }\n",
+        "use app_core::task;\nfn main() { app_core::store::open(); }\n",
     )
     .unwrap();
     git(&wa, &["commit", "-q", "-am", "cli"]);
@@ -4124,6 +4124,14 @@ async fn the_map_is_read_from_the_code_and_binds_each_sessions_work() {
         ]
     );
     assert_eq!(work[1]["shared"], true, "{view}");
+    // Drift: what worker-a's commit did to the structure.
+    assert_eq!(
+        work[0]["drift"]["added_edges"],
+        json!(["cli/(root) -> core/store"]),
+        "{view}"
+    );
+    assert_eq!(work[0]["drift"]["new_cycles"], json!([]));
+    assert_eq!(work[3].get("drift"), None, "no commits, no drift");
     assert_eq!(work[3].get("shared"), None);
     assert_eq!(view["contested"].as_array().unwrap().len(), 1, "{view}");
     assert_eq!(view["contested"][0]["component"], "cli/(root)", "{view}");

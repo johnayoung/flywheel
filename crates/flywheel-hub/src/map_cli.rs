@@ -2,7 +2,9 @@
 //! [`crate::map`]): a repo's components by layer, the work in flight on
 //! each (witnessed stage, session), import cycles, and components two
 //! sessions change at once. `--replay N` derives the map at each of the
-//! last N commits of a local repo (no hub needed).
+//! last N commits of a local repo, and `--diff BASE` what HEAD did to the
+//! structure since it left BASE, failing on a new import cycle (both need
+//! no hub).
 
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::{query_escape, resolve};
@@ -28,8 +30,14 @@ pub(crate) struct MapArgs {
     /// that every path it changed is on the map. Needs no hub.
     #[arg(long, value_name = "N", conflicts_with = "workspace")]
     replay: Option<usize>,
-    /// With --replay: the repo.
-    #[arg(long, value_name = "DIR", requires = "replay")]
+    /// What HEAD did to the structure since it left BASE (their merge
+    /// base): components and imports added or removed, import cycles it
+    /// made, modules that joined one. Exit 1 on a new cycle (a drift check
+    /// for `verify`). Needs no hub.
+    #[arg(long, value_name = "BASE", conflicts_with_all = ["workspace", "replay", "all"])]
+    diff: Option<String>,
+    /// With --replay or --diff: the repo (default: here).
+    #[arg(long, value_name = "DIR")]
     dir: Option<PathBuf>,
     /// Print JSON instead of text.
     #[arg(long)]
@@ -46,11 +54,27 @@ pub(crate) fn map(args: &MapArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
 }
 
 fn run(args: &MapArgs, out: &mut dyn Write) -> Result<i32, String> {
+    let dir = || match &args.dir {
+        Some(dir) => Ok(dir.clone()),
+        None => std::env::current_dir().map_err(|e| e.to_string()),
+    };
+    if args.dir.is_some() && args.replay.is_none() && args.diff.is_none() {
+        return Err("--dir goes with --replay or --diff".to_owned());
+    }
+    if let Some(base) = &args.diff {
+        let drift = crate::hub::map::drift_of(&dir()?, base, "HEAD")?;
+        if args.json {
+            print_json(
+                out,
+                &serde_json::to_value(&drift).map_err(|e| e.to_string())?,
+            );
+        } else {
+            print_drift(out, base, &drift);
+        }
+        return Ok(i32::from(!drift.new_cycles.is_empty()));
+    }
     if let Some(count) = args.replay {
-        let dir = match &args.dir {
-            Some(dir) => dir.clone(),
-            None => std::env::current_dir().map_err(|e| e.to_string())?,
-        };
+        let dir = dir()?;
         let steps = crate::hub::map::replay(&dir, count)?;
         if args.json {
             print_json(
@@ -237,6 +261,40 @@ fn print_map(out: &mut dyn Write, view: &Value, all: bool) {
             String::new()
         };
         let _ = writeln!(out, "cycle: {}{more}", names[..shown].join(" <-> "));
+    }
+}
+
+fn print_drift(out: &mut dyn Write, base: &str, drift: &crate::map::Drift) {
+    if drift.is_empty() {
+        let _ = writeln!(out, "no structural change since {base}");
+        return;
+    }
+    let list = |out: &mut dyn Write, sign: &str, items: &[String]| {
+        for item in items {
+            let _ = writeln!(out, "  {sign} {item}");
+        }
+    };
+    let _ = writeln!(
+        out,
+        "since {base}: components +{} -{}, imports +{} -{}",
+        drift.added_components.len(),
+        drift.removed_components.len(),
+        drift.added_edges.len(),
+        drift.removed_edges.len()
+    );
+    list(out, "+", &drift.added_components);
+    list(out, "-", &drift.removed_components);
+    list(out, "+", &drift.added_edges);
+    list(out, "-", &drift.removed_edges);
+    if !drift.joined_cycles.is_empty() {
+        let _ = writeln!(
+            out,
+            "joined an existing cycle: {}",
+            drift.joined_cycles.join(", ")
+        );
+    }
+    for cycle in &drift.new_cycles {
+        let _ = writeln!(out, "NEW CYCLE: {}", cycle.join(" <-> "));
     }
 }
 

@@ -8,7 +8,7 @@
 //! covers every commit ahead).
 
 use super::{Hub, HubError};
-use crate::map::{self, Component, Edge, Model};
+use crate::map::{self, Component, Drift, Edge, Model};
 use crate::state::SessionState;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -51,6 +51,10 @@ pub struct MapWork {
     /// so they never make a component contested.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
+    /// What its commits did to the structure (worktree sessions with
+    /// commits): imports added, cycles made.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift: Option<Drift>,
 }
 
 /// The map of one repo.
@@ -154,6 +158,9 @@ impl Hub {
                 _ if !files.is_empty() => "changing",
                 _ => "claimed",
             };
+            let drift = base
+                .and_then(|base| drift_of(&dir, base, "HEAD").ok())
+                .filter(|d| !d.is_empty());
             out.push(MapWork {
                 session: record.id.clone(),
                 name: record.name.clone(),
@@ -164,6 +171,7 @@ impl Hub {
                 components: map::components_of(model, &files),
                 files,
                 shared: false,
+                drift,
             });
         }
         for (i, item) in out.iter_mut().enumerate() {
@@ -287,6 +295,55 @@ fn git_text(dir: &Path, args: &[&str]) -> Option<String> {
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// What `head` (in `dir`'s repo) did to the structure since it left
+/// `base`: the model at their merge base against the model at `head`.
+/// Cached by the two commits.
+pub fn drift_of(dir: &Path, base: &str, head: &str) -> Result<Drift, String> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), Drift>>> = OnceLock::new();
+    let rev = |r: &str| {
+        git_text(
+            dir,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{r}^{{commit}}"),
+            ],
+        )
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| format!("no commit {r}"))
+    };
+    let tip = rev(head)?;
+    let fork = git_text(dir, &["merge-base", base, &tip])
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .map_or_else(|| rev(base), Ok)?;
+    let key = (fork.clone(), tip.clone());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        return Ok(hit.clone());
+    }
+    let drift = if fork == tip {
+        Drift::default()
+    } else {
+        let mut blobs = BlobCache::default();
+        let before = map::derive(&read_tree(dir, &fork, &mut blobs)?);
+        let after = map::derive(&read_tree(dir, &tip, &mut blobs)?);
+        map::diff(&before, &after)
+    };
+    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.len() >= 256 {
+        cache.clear();
+    }
+    cache.insert(key, drift.clone());
+    Ok(drift)
 }
 
 /// The model of `repo` at `commit`, derived once per commit.

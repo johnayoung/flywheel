@@ -50,7 +50,7 @@ fw hub share revoke [ID|LABEL] [--all] [--session S] {remote}
 Sessions:
 
 ```bash
-fw hub ls [--label K[=V]]... [--needs] [--filter WORDS] [--json] {where}  # K=A|B: any of; fw.state: live status
+fw hub ls [--label K[=V]]... [--needs] [--filter WORDS] [--json] {where}  # K=A|B: any of
 fw hub new WS [--kind shell|claude|codex] [--folder PATH|LABEL] [--name N] [--create] [--worktree TASK] [--base REF] [--json] {where} [-- ARGV...]
     [--prompt TEXT|-] [--model M] [--permission-mode P] [--approval A] [--sandbox S] [--template NAME]
     [--resume ID | --continue]  # agents: pick up a conversation of the folder (no --prompt, no --worktree)
@@ -61,7 +61,7 @@ fw hub label SESSION [K=V]... [--unset K]... [--if V | --if-unset] [--json] {whe
 fw hub account ls [--json] [--state-dir DIR]
 fw hub account add NAME [--replace] [--state-dir DIR]  # token from `claude setup-token`, on stdin (no echo)
 fw hub account rm NAME [--state-dir DIR]
-fw hub conversations WS [--kind claude|codex] [--folder PATH|LABEL] [--limit N] [--json] {where}  # newest first: id, time, title or first prompt
+fw hub conversations WS [--kind claude|codex] [--folder PATH|LABEL] [--limit N] [--json] {where}  # newest first
 fw hub template ls [WS] [--json] {where}
 fw hub template save WS NAME [--kind claude|codex] [--prompt TEXT|-] [--model M] [--permission-mode P] [--approval A] [--sandbox S] [--worktree] [--no-worktree] [--replace] [--edit] {where}
 fw hub template rm WS NAME {where}
@@ -88,14 +88,15 @@ fw hub search QUERY [--regex] [--case] [--session S] [--workspace W] [--kind K].
 fw hub activity [--since AGE|TIME|last-seen] [--until T] [--workspace W] [--session S] [--kind K]... [--limit N] [--json] {where}
 fw hub tail [--session S]... [--ws W]... [--state S]... [--label K[=V]]... [--kind K]... [--after CURSOR|now] [--follow|-f] [--limit N] [--host HUB_ID] [--json] {where}
 fw hub fleet [SESSION [--turns [N]]] [--status STATUS]... [--label K[=V]]... [--hours N] [--host HUB_ID] [--limit N] [--batch KEY | --all | --lanes | --work] [--json] {where}
-fw hub inbox [--hours N] [--host HUB_ID] [--json] {where}  # pending handoffs, blocked and asking sessions, with how to answer
-fw hub continue SESSION [--handoff ID] [--name NAME] [--prompt TEXT|-] [--another] [--json] {where}  # a linked successor (default: the only pending handoff); refused while one runs unless --another
+fw hub inbox [--hours N] [--host HUB_ID] [--json] {where}  # handoffs, blocked and asking sessions
+fw hub continue SESSION [--handoff ID] [--name NAME] [--prompt TEXT|-] [--another] [--json] {where}  # a linked successor (default: the pending handoff)
 fw hub starts SESSION [--policy ask|allowed|off|default] [--start ID | --decline ID] [--json] {where}
 fw hub ends SESSION [--approve ID | --decline ID | --cancel] [--json] {where}  # --cancel: its own end
 fw hub holds [--kind K] [--answer A HOLD|N... [--except ID[=A]]...] [--snooze MIN HOLD|N...] [--json] {where}  # N: a group's number
 fw hub decisions [--kind K] [--session S] [--since AGE|TIME] [--limit N] [--json] {where}
 fw hub map [WORKSPACE] [--folder N] [--all] [--json] {where}
 fw hub map --replay N [--dir DIR] [--json]  # each of the last N commits; 1: off the map
+fw hub map --diff BASE [--dir DIR] [--json]  # since BASE; 1: a new import cycle
 fw hub insights [--hours N] [--project NAME] [--host HUB_ID] [--json] {where}
 fw hub budget [--json] {where}  # build slots in use, by session; machine pressure; disks; other hubs
 fw hub sweep [--dry-run] [--all] [--json] {where}  # delete idle worktrees' target/

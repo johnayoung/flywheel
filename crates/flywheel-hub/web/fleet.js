@@ -1066,6 +1066,22 @@ window.FwHubFleet = function (ctx) {
       const names = c.sessions.map((id) => (page.work.find((w) => w.session === id) || { name: id }).name);
       notes.push(el("li", { className: "fl-map-note alert", textContent: `${c.component} is changed by ${names.join(" and ")} at once` }));
     }
+    // Drift: what each session's commits did to the structure.
+    for (const w of page.work) {
+      const d = w.drift;
+      if (!d) continue;
+      for (const cycle of d.new_cycles || []) {
+        notes.push(el("li", { className: "fl-map-note alert", textContent: `${w.name} makes an import cycle: ${cycle.join(" <-> ")}` }));
+      }
+      const parts = [];
+      if (d.added_components.length) parts.push(`adds ${plural(d.added_components.length, "component")} (${d.added_components.join(", ")})`);
+      if (d.added_edges.length) parts.push(`adds ${plural(d.added_edges.length, "import")}`);
+      if (d.removed_edges.length || d.removed_components.length) parts.push(`removes ${plural(d.removed_edges.length, "import")}, ${plural(d.removed_components.length, "component")}`);
+      if (d.joined_cycles && d.joined_cycles.length) parts.push(`pulls ${d.joined_cycles.join(", ")} into a cycle`);
+      if (parts.length) {
+        notes.push(el("li", { className: "fl-map-note", textContent: `${w.name} ${parts.join("; ")}`, title: d.added_edges.concat(d.removed_edges.map((e) => `- ${e}`)).join("\n") }));
+      }
+    }
     for (const cycle of page.cycles) {
       const shown = cycle.slice(0, 6).join(" <-> ");
       const text = cycle.length > 6 ? `${shown} <-> ... (${cycle.length} components)` : shown;

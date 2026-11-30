@@ -156,6 +156,8 @@ pub struct HubOptions {
     /// Build output of finished worktrees reclaimed (see [`crate::sweep`]);
     /// automatic sweeps off unless the config turns them on.
     pub build_sweep: crate::sweep::SweepConfig,
+    /// `build_sweep.roots`: where Cargo caches may also be swept.
+    pub build_sweep_roots: Vec<PathBuf>,
     /// How often automatic sweeps look at the disks; tests shorten it.
     pub build_sweep_every: Duration,
 }
@@ -204,6 +206,7 @@ impl HubOptions {
             build_budget: crate::budget::BudgetConfig::off(),
             budget_sample_every: crate::budget::SAMPLE_EVERY,
             build_sweep: crate::sweep::SweepConfig::off(),
+            build_sweep_roots: Vec::new(),
             build_sweep_every: crate::sweep::CHECK_EVERY,
         }
     }

@@ -86,6 +86,9 @@ pub enum Why {
     /// A repo's shared build dir (`budget::shared`) no process uses: only
     /// a rebuild is lost, so it may go whenever a disk needs the room.
     Shared,
+    /// A Cargo cache dir (`CACHEDIR.TAG`) under `build_sweep.roots` no
+    /// process uses: the same.
+    Cache,
 }
 
 impl Why {
@@ -94,6 +97,7 @@ impl Why {
             Self::Merged => "merged",
             Self::Stale => "stale",
             Self::Shared => "shared",
+            Self::Cache => "cache",
         }
     }
 }
@@ -357,6 +361,50 @@ fn trees(repos: &[PathBuf]) -> (Vec<Tree>, Vec<PathBuf>, Vec<String>) {
 }
 
 /// Whether `dir` is a linked worktree's top: its `.git` is a file.
+/// What Cargo (and any tool following the cache-directory-tag spec)
+/// writes first in `CACHEDIR.TAG`: everything beside it is regenerable.
+const CACHEDIR_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
+
+/// Cache dirs under `roots`: each root, or a directory one or two levels
+/// below it, holding a `CACHEDIR.TAG` with the spec's signature, not a
+/// symlink, and not a Cargo project's own `target/` (worktree rules cover
+/// those, and a main checkout's is never taken).
+pub fn caches(roots: &[PathBuf]) -> Vec<PathBuf> {
+    fn tagged(dir: &Path) -> bool {
+        std::fs::read_to_string(dir.join("CACHEDIR.TAG"))
+            .is_ok_and(|t| t.starts_with(CACHEDIR_SIGNATURE))
+    }
+    let own_target = |dir: &Path| dir.parent().is_some_and(|p| p.join("Cargo.toml").exists());
+    let mut found = Vec::new();
+    let mut stack: Vec<(PathBuf, u8)> = roots.iter().map(|r| (r.clone(), 0)).collect();
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        if tagged(&dir) {
+            if !own_target(&dir) {
+                found.push(dir);
+            }
+            continue;
+        }
+        if depth < 2
+            && let Ok(entries) = std::fs::read_dir(&dir)
+        {
+            stack.extend(
+                entries
+                    .filter_map(Result::ok)
+                    .map(|e| (e.path(), depth + 1)),
+            );
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
 fn is_linked(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.file_type().is_file())
 }
@@ -400,6 +448,8 @@ pub struct Look<'a> {
     pub sessions: &'a dyn Fn(&Path) -> Option<String>,
     /// The repos' shared build dirs (`budget::shared::all`).
     pub shared: &'a [PathBuf],
+    /// Cargo cache dirs found under `build_sweep.roots` ([`caches`]).
+    pub caches: &'a [PathBuf],
     pub all: bool,
 }
 
@@ -497,7 +547,8 @@ pub fn survey(look: &Look<'_>) -> Report {
             dev,
         });
     }
-    for dir in look.shared {
+    let shared = look.shared.iter().map(|d| (d, Why::Shared));
+    for (dir, why) in shared.chain(look.caches.iter().map(|d| (d, Why::Cache))) {
         let keep = |reason: Reason, detail: String| Kept {
             path: dir.clone(),
             reason,
@@ -532,7 +583,7 @@ pub fn survey(look: &Look<'_>) -> Report {
             target: dir.clone(),
             bytes: measured.bytes,
             newest: DateTime::<Utc>::from(measured.newest),
-            why: Why::Shared,
+            why,
             delete: false,
             dev,
         });
@@ -688,7 +739,7 @@ pub fn execute(
 /// Right before deleting `c`'s `target/`: still a linked worktree with
 /// that build dir, and checks 1-3 against a fresh look at every process.
 fn recheck(c: &Candidate, sessions: &dyn Fn(&Path) -> Option<String>) -> Option<(Reason, String)> {
-    if c.why == Why::Shared {
+    if matches!(c.why, Why::Shared | Why::Cache) {
         return match procs::Scan::take().user_of(&c.path) {
             Err(why) => Some((Reason::Uncertain, format!("processes: {why}"))),
             Ok(Some(user)) => Some((Reason::Process, user.text())),

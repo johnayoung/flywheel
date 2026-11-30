@@ -85,6 +85,7 @@ fn look<'a>(
         config: SweepConfig::default(),
         sessions,
         shared: &[],
+        caches: &[],
         all,
     }
 }
@@ -194,6 +195,7 @@ fn a_shared_build_dir_no_process_uses_may_go_and_one_in_use_stays() {
         config: SweepConfig::default(),
         sessions: &nobody,
         shared: &shared,
+        caches: &[],
         all: true,
     });
     child.kill().unwrap();
@@ -206,6 +208,34 @@ fn a_shared_build_dir_no_process_uses_may_go_and_one_in_use_stays() {
     execute(&mut report, SweepConfig::default(), &nobody, &mut |_| {});
     assert!(!idle.exists(), "{report:#?}");
     assert!(busy.join("debug/deps/out").exists());
+}
+
+#[test]
+fn cache_dirs_under_the_roots_are_tagged_ones_not_a_projects_own_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let tag = |d: &Path, text: &str| {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("CACHEDIR.TAG"), text).unwrap();
+    };
+    let sig = "Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n";
+    tag(&root.join("review-target"), sig);
+    tag(&root.join("lead/arb-target"), sig);
+    tag(&root.join("a/b/too-deep"), sig);
+    tag(&root.join("bad"), "Signature: something else\n");
+    std::fs::create_dir_all(root.join("proj")).unwrap();
+    std::fs::write(root.join("proj/Cargo.toml"), "").unwrap();
+    tag(&root.join("proj/target"), sig);
+    std::os::unix::fs::symlink(root.join("review-target"), root.join("link")).unwrap();
+    assert_eq!(
+        caches(std::slice::from_ref(&root)),
+        vec![root.join("lead/arb-target"), root.join("review-target")]
+    );
+    assert_eq!(
+        caches(&[root.join("review-target")]),
+        vec![root.join("review-target")]
+    );
+    assert!(caches(&[root.join("missing")]).is_empty());
 }
 
 #[test]

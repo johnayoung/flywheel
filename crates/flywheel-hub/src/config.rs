@@ -109,6 +109,8 @@ pub struct BuildSweepSection {
     pub low_watermark: Option<u8>,
     pub merged_idle: Option<DurationSetting>,
     pub stale_idle: Option<DurationSetting>,
+    /// Directories whose Cargo caches (`CACHEDIR.TAG`) a sweep may take.
+    pub roots: Option<Vec<String>>,
 }
 
 /// Session telemetry (see [`crate::telemetry`]).
@@ -502,6 +504,8 @@ pub struct Effective {
     pub telemetry_upstream: Option<String>,
     pub build_budget: crate::budget::BudgetConfig,
     pub build_sweep: crate::sweep::SweepConfig,
+    /// `build_sweep.roots`, `~` expanded.
+    pub build_sweep_roots: Vec<std::path::PathBuf>,
     sources: Vec<(&'static str, Source)>,
 }
 
@@ -565,6 +569,7 @@ pub const KEYS: &[(&str, Apply)] = &[
     ("build_sweep.low_watermark", Apply::Restart),
     ("build_sweep.merged_idle", Apply::Restart),
     ("build_sweep.stale_idle", Apply::Restart),
+    ("build_sweep.roots", Apply::Restart),
 ];
 
 impl Effective {
@@ -678,6 +683,7 @@ impl Effective {
             "build_sweep.stale_idle" => {
                 json!(crate::share::format_ttl(self.build_sweep.stale_idle))
             }
+            "build_sweep.roots" => json!(self.build_sweep_roots),
             _ => Value::Null,
         }
     }
@@ -735,6 +741,33 @@ pub fn read_file(path: &Path) -> Result<Option<FileConfig>, String> {
 }
 
 /// `[build_sweep]` over its defaults; bad values reported as `key: why`.
+/// `build_sweep.roots`: absolute directories (`~` expanded).
+fn resolve_sweep_roots(
+    file: &BuildSweepSection,
+    sources: &mut Vec<(&'static str, Source)>,
+    errors: &mut Vec<String>,
+) -> Vec<std::path::PathBuf> {
+    const KEY: &str = "build_sweep.roots";
+    let Some(roots) = &file.roots else {
+        sources.push((KEY, Source::Default));
+        return Vec::new();
+    };
+    sources.push((KEY, Source::File));
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let mut out = Vec::new();
+    for raw in roots {
+        let path = crate::state::expand_home(Path::new(raw.trim()), home.as_deref());
+        if path.is_absolute() && path != Path::new("/") {
+            out.push(path);
+        } else {
+            errors.push(format!(
+                "{KEY}: {raw:?} must be an absolute directory (or ~/...), not /"
+            ));
+        }
+    }
+    out
+}
+
 fn resolve_sweep(
     file: &BuildSweepSection,
     sources: &mut Vec<(&'static str, Source)>,
@@ -1287,6 +1320,7 @@ pub fn resolve(
         ),
     };
     let build_sweep = resolve_sweep(&file.build_sweep, &mut sources, &mut errors);
+    let build_sweep_roots = resolve_sweep_roots(&file.build_sweep, &mut sources, &mut errors);
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -1294,6 +1328,7 @@ pub fn resolve(
         telemetry_upstream,
         build_budget,
         build_sweep,
+        build_sweep_roots,
         bind,
         port,
         public_urls,
@@ -1942,6 +1977,7 @@ high_watermark = 90        # % used: sweep down to low_watermark
 low_watermark = 85
 merged_idle = "1d"
 stale_idle = "14d"
+roots = ["~/scratch"]      # also Cargo caches (CACHEDIR.TAG) under these
 "#;
 
 #[cfg(test)]

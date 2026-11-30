@@ -199,6 +199,18 @@ struct AgentHost {
     session: String,
 }
 
+impl AgentHost {
+    /// A note on the caller's account quota after a start (` Note: ...`),
+    /// or nothing.
+    fn quota_note(&self) -> String {
+        let caller = self.hub.store().session(&self.session).ok().cloned();
+        caller
+            .and_then(|c| self.hub.quota_gate(&c).ok().flatten())
+            .map(|n| format!(" {n}"))
+            .unwrap_or_default()
+    }
+}
+
 impl mcp::Host for AgentHost {
     fn list_sessions(&self, mine: bool) -> String {
         self.hub.agent_sessions(&self.session, mine)
@@ -226,9 +238,10 @@ impl mcp::Host for AgentHost {
             crate::hub::Opened::Started(view) => Ok(format!(
                 "Started {name} (id {id}), opened by you. It shows in list_sessions. Its report \
                  (its closing message) wakes you through your children watch: end your turn to \
-                 wait instead of polling session_status.",
+                 wait instead of polling session_status.{note}",
                 name = view.record.name,
                 id = view.record.id,
+                note = self.quota_note(),
             )),
             crate::hub::Opened::Waiting { request, .. } => Ok(format!(
                 "Waiting for the operator (request {rid}). You will get a message when it starts \

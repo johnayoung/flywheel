@@ -239,6 +239,8 @@ impl Hub {
                 from.name
             )));
         }
+        // Its account's quota: refused when a window is all but used.
+        self.quota_gate(&from)?;
         let name = trimmed(Some(&start.name))
             .ok_or_else(|| refused("give the new session a short name"))?;
         let name = validate_name(&name)?;
@@ -766,6 +768,20 @@ impl Hub {
                 ));
             } else {
                 lines.push(format!("cost: ${cost:.2}"));
+            }
+        }
+        if target.runs_agent() {
+            let windows = self.account_quota(target.kind, target.account.as_deref());
+            if !windows.is_empty() {
+                lines.push(format!(
+                    "quota ({}): {}",
+                    target.account.as_deref().unwrap_or("default login"),
+                    windows
+                        .iter()
+                        .map(|w| format!("{} {:.0}%", w.window, w.used_pct))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
             }
         }
         if !target.rulings.is_empty() {

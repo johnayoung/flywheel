@@ -4109,3 +4109,77 @@ async fn a_check_watch_wakes_its_agent_only_when_the_result_changes() {
         sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// `agent`'s status line, as Claude Code reports it: its account's
+/// rate-limit windows.
+async fn status_line(agent: &Agent, seven_day: f64) {
+    let env = agent.env(None).await;
+    let resets = chrono::Utc::now().timestamp() + 3 * 86_400;
+    report::send(
+        Path::new(&env[report::SOCKET_ENV]),
+        &report::Report {
+            session: env[report::SESSION_ENV].clone(),
+            secret: env[report::SECRET_ENV].clone(),
+            source: "claude".into(),
+            event: "statusline".into(),
+            detail: None,
+            payload: Some(json!({"rate_limits": {
+                "seven_day": {"used_percentage": seven_day, "resets_at": resets},
+                "five_hour": {"used_percentage": 10.0, "resets_at": resets - 86_000}}})),
+        },
+    )
+    .unwrap();
+}
+
+/// Quota as a resource: an agent starting a session under an account
+/// whose window is nearly used up is told; past 95% it is refused, with
+/// the reset and the accounts that have room; session_status shows it.
+#[tokio::test]
+async fn an_agents_start_is_refused_when_its_accounts_quota_is_all_but_used() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    lead.turn().await;
+    let start = |name: &str| json!({"name": name, "prompt": "do the thing"});
+
+    status_line(&lead, 85.0).await;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let said = lead.ok("session_status", json!({"to": "lead"})).await;
+        if said.contains("quota (default login): seven_day 85%, five_hour 10%") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{said}");
+        sleep(Duration::from_millis(50)).await;
+    }
+    let said = lead.ok("start_session", start("w1")).await;
+    assert!(said.starts_with("Started w1"), "{said}");
+    assert!(
+        said.contains("Note: the default login's seven_day window is 85% used, resetting"),
+        "{said}"
+    );
+
+    status_line(&lead, 97.0).await;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let (error, said) = lead.tool("start_session", start("w2")).await;
+        if error {
+            assert!(
+                said.contains("the default login's seven_day window is 97% used, resetting"),
+                "{said}"
+            );
+            assert!(said.contains("a new session would stop on it"), "{said}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "never refused: {said}");
+        // Started before the reading landed: end it and try again.
+        lead.ok("end_session", json!({"to": "w2", "mode": "now"}))
+            .await;
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        hub.named("w2")
+            .await
+            .is_none_or(|s| s["state"] != "running")
+    );
+}

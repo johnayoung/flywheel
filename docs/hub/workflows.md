@@ -183,7 +183,7 @@ Each session's turns, calls, subagents, plan, waits, context, cost, and rate lim
 - **Saved state** (`save_state`): one snapshot (6000 chars), each save replaces it; said after compaction, inherited on handoff.
 - **Asks**: `decide` and approvals need `context` and `recommendation`; an update that needs nothing is a closing message, not an ask.
 - **Agent starts**: `start_session` starts a linked session as the caller (kind, account, perms); `session_status` (branch tip, unread queue, cost incl. children), `list_sessions`. Children report via a `children` watch; waiting lead: `background`.
-  Policy (pane menu, `fw hub starts --policy`, `agent_starts.policy`): `ask`, `allowed`, `off`; `[agent_starts]` limits; `fw hub new` in an agent obeys it.
+  Policy (pane menu, `fw hub starts --policy`, `agent_starts.policy`): `ask`, `allowed`, `off`; `[agent_starts]` limits; `fw hub new` in an agent obeys it. Its account's quota: refused at 95% of a window, noted from 80% (`session_status`).
 - **Agent ends**: `end_session` (`graceful`: `final_prompt` at the turn boundary, then the end; `at_rest`); `replace_session` (successor first; only `model` changes). Never mid-flight (rest rules, no open call or subagent); past `wait_minutes` (20, max 120): called off.
 - **Close** (`end_session` `dry_run`/`close`, `fw hub close`, Close dialog) checklist (merged?, dirty, untracked, `target/` size, sharers): `remove` if clean and unshared (branch kept unless merged); `clean` own `target/`, `report` kept; `session` remove (default if yours); rechecked.
 - **Adopt** (`adopt_worktree`, `fw hub change`): a plain-git worktree tracked as if started (base from its reflog, upstream, or the repo's branch); a workspace's folded **Worktrees** line (adopt, close).

@@ -420,11 +420,11 @@ command = ["./summarize.py"]  # optional: else the top-level one
 
 Sections: Appearance, Terminal, Keyboard, Notifications, Agents, Plugins, Digest (writes hub.toml `[digest]`), Server (hub.toml, read-only).
 
-**Key bindings**: up to 4 per action, `mod+...+key`. Refused (422): keys the browser/OS keep (`ctrl+w`, `ctrl+t`, `alt+tab`, `meta+`), keys terminals need (no modifier, `ctrl+c`, `ctrl+d`, ...), duplicates per scope. Warned: `alt+b/f`, `ctrl+<letter>`.
+**Key bindings**: up to 4 per action, `mod+...+key`. Refused (422): keys the browser/OS keep (`ctrl+w`, `ctrl+t`, `alt+tab`, `meta+`), keys terminals need (no modifier, `ctrl+c`, `ctrl+d`, ...), duplicates per scope.
 
 ## Keyboard shortcuts
 
-In a terminal (fixed): **Shift+Enter** types `^J` (a new prompt line in agents). **Ctrl+C** copies a selection (none: `^C`); **Ctrl+V** pastes (image-only clipboard: `^V`, for Claude Code). macOS: Cmd+C/V. Shift+drag selects under mouse mode.
+In a terminal (fixed): **Shift+Enter** types `^J` (a new prompt line in agents). **Ctrl+C** copies a selection (none: `^C`); **Ctrl+V** pastes (image-only clipboard: `^V`, for Claude Code).
 
 `session.reference` (`alt+i`) puts another session into the focused one, unsent: a reference its agent reads live (`fw hub read <id> --source recent --lines 200`, same machine only), or that session's last 200 lines, pasted.
 

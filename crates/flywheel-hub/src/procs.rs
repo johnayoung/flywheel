@@ -123,11 +123,28 @@ mod tests {
 
     #[test]
     fn a_child_sees_this_process_among_its_ancestors() {
+        // Killed however the test ends, so no sleep outlives it.
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
         let me = std::process::id();
-        let mut child = std::process::Command::new("sleep")
-            .arg("5")
-            .spawn()
-            .unwrap();
+        let child = Reap(
+            std::process::Command::new("sleep")
+                .arg("5")
+                .spawn()
+                .unwrap(),
+        );
+        let child = &child.0;
+        // Just spawned, it may not have exec'd sleep yet.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !command(child.id(), 100).is_some_and(|c| c.starts_with("sleep 5")) {
+            assert!(std::time::Instant::now() < deadline, "sleep never ran");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(parent(child.id()), Some(me));
         assert!(is_within(child.id(), me));
         assert!(!is_within(me, child.id()));
@@ -140,8 +157,6 @@ mod tests {
                 .any(|l| l.starts_with(&format!("  {} sleep 5", child.id()))),
             "{shown:?}"
         );
-        let _ = child.kill();
-        let _ = child.wait();
         assert!(!ancestors(me).is_empty());
         assert!(describe(me).starts_with(&format!("pid {me} (")));
     }

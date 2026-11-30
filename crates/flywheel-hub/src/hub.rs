@@ -19,6 +19,7 @@ mod labels;
 pub mod leases;
 mod links;
 mod log;
+mod quota;
 mod relaunches;
 pub mod reviews;
 mod rulings;

@@ -356,12 +356,30 @@ fn a_replay_pauses_at_its_budget_and_a_resume_finishes_every_cell() {
         .next()
         .unwrap()
         .to_owned();
-    let done = ok(&fw_confined(
+    // A cell lost to a machinery error is tried again on resume.
+    let db = rusqlite::Connection::open(w.project.join("flywheel.sqlite")).unwrap();
+    let lost = db
+        .execute(
+            "UPDATE eval_trials SET status = 'infra_error', validity = 'infra_error'
+             WHERE trial_id = (SELECT trial_id FROM eval_trials
+                               WHERE run_id = ?1 AND status = 'pending' LIMIT 1)",
+            [&run_id],
+        )
+        .unwrap();
+    assert_eq!(lost, 1);
+    drop(db);
+    let resumed = fw_confined(
         &w.repo,
         &w.home,
         &w.fly,
         &["eval", "replay", "--resume", &run_id, "--budget", "100"],
-    ));
+    );
+    assert!(
+        String::from_utf8_lossy(&resumed.stderr).contains("(infra error)"),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let done = ok(&resumed);
     assert!(done.contains(&format!("run {run_id} done")), "{done}");
     let runs = ok(&fw_confined(
         &w.repo,

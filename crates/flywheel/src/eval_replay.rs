@@ -404,6 +404,16 @@ fn replay_run(
                 .set_run_budget(run_id, Some(budget))
                 .map_err(|e| e.to_string())?;
         }
+        // A machinery error is not evidence: a resume gives each such cell
+        // another try.
+        for t in store.trials(run_id).map_err(|e| e.to_string())? {
+            if t.status() == flywheel_eval::store::TrialStatus::InfraError {
+                store
+                    .requeue(run_id, &t.trial_id)
+                    .map_err(|e| e.to_string())?;
+                let _ = writeln!(err, "requeued {} (infra error)", t.trial_id);
+            }
+        }
         store
             .set_run_status(run_id, RunStatus::Running, None)
             .map_err(|e| e.to_string())?;

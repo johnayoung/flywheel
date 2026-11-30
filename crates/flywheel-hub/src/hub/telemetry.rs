@@ -212,6 +212,34 @@ impl Hub {
 
     /// Record what an authenticated report says. True when the report was
     /// telemetry alone (the status line): nothing else is to be done.
+    /// A plan or an ask an agent declared through the hub's MCP tool
+    /// (`tool`, its `args`): recorded as Claude Code's `PreToolUse` hook
+    /// would carry it, for a harness without that hook (Codex); a Claude
+    /// session's hook already did.
+    pub(crate) fn record_declared(&self, session: &str, tool: &str, args: &serde_json::Value) {
+        let kind = match self.store().session(session) {
+            Ok(record) => record.kind,
+            Err(_) => return,
+        };
+        if kind != SessionKind::Codex {
+            return;
+        }
+        let name = format!("mcp__{}__{tool}", crate::telemetry::mcp::SERVER_NAME);
+        let id = format!("mcp-{}", crate::state::new_id());
+        let at = now_ms();
+        let mut drafts = claude::hook(
+            "PreToolUse",
+            &serde_json::json!({"tool_name": name, "tool_use_id": id, "tool_input": args}),
+            at,
+        );
+        drafts.extend(claude::hook(
+            "PostToolUse",
+            &serde_json::json!({"tool_name": name, "tool_use_id": id}),
+            at,
+        ));
+        self.telemetry.record(session, drafts);
+    }
+
     pub(super) fn record_report(
         &self,
         session: &str,

@@ -80,6 +80,7 @@ impl TestHub {
             .into_owned();
         options.agents.codex = root.join("bin/no-codex").to_string_lossy().into_owned();
         options.report_command = Some(vec!["/opt/flywheel/bin/fw".into(), "hub".into()]);
+        options.codex_home = Some(root.join("codex-home"));
         options.claude_config_dir = Some(root.join("claude-config"));
         options.queue_typing_quiet = QUIET;
         options.lease_block_secs = 1;
@@ -4196,4 +4197,114 @@ async fn the_account_list_says_an_account_lacks_the_logins_connectors() {
         "{listed}"
     );
     assert!(flywheel_hub::accounts::CONNECTOR_NOTE.contains("claude.ai connectors"));
+}
+
+/// Codex gets the hub's tools (its MCP server, headers from the
+/// session's environment) and the sentence asking for them; its plan and
+/// its ask, declared through those tools, are recorded as Claude's hooks
+/// would record them, so the board and Needs you show them alike.
+#[tokio::test]
+async fn a_codex_session_has_the_hubs_tools_and_its_plan_and_ask_are_recorded() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    lead.turn().await;
+    // As `fw hub serve` sets it: agents reach the hub here.
+    hub.hub.set_agent_url(format!("http://{}", hub.addr));
+    // The hub's codex is the stand-in too (resolved at spawn).
+    std::os::unix::fs::symlink(hub.root.join("bin/claude"), hub.root.join("bin/no-codex")).unwrap();
+    let view = hub
+        .post(
+            "/api/sessions",
+            json!({"workspace_id": hub.workspace, "kind": "codex", "name": "cx",
+                   "cols": 100, "rows": 30}),
+        )
+        .await;
+    let cx = Agent {
+        name: "cx".into(),
+        id: view["id"].as_str().unwrap().to_owned(),
+        log: hub.root.join("log"),
+        transcript: hub.root.join("log/cx-none.jsonl"),
+        hub: format!("http://{}", hub.addr),
+        http: hub.http.clone(),
+    };
+    let env = cx.env(None).await;
+    let argv = std::fs::read_to_string(cx.path("argv")).unwrap();
+    let argv: Vec<&str> = argv.split('\0').filter(|a| !a.is_empty()).collect();
+    assert!(
+        argv.iter()
+            .any(|a| a.starts_with("mcp_servers.flywheel.url=")
+                && a.ends_with("/api/telemetry/mcp\"")),
+        "{argv:?}"
+    );
+    assert!(
+        argv.iter()
+            .any(|a| a.starts_with("developer_instructions=") && a.contains("report_progress")),
+        "{argv:?}"
+    );
+    assert!(
+        !argv.iter().any(|a| a.contains(&env[report::SECRET_ENV])),
+        "the secret stays out of argv"
+    );
+
+    cx.ok(
+        "report_progress",
+        json!({"items": [{"title": "Port the parser", "status": "in_progress"},
+                         {"title": "Test it", "status": "pending"}]}),
+    )
+    .await;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let streams = hub.get("/api/workstreams").await;
+        if streams.to_string().contains("On: Port the parser.") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no plan: {streams}");
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    cx.ok(
+        "ask_operator",
+        json!({"kind": "decide", "text": "Keep the old grammar?", "options": ["keep", "drop"],
+               "recommendation": "drop", "context": "The old grammar has had no callers since v2; keeping it doubles the parser tests, dropping it removes 800 lines with nothing depending on them."}),
+    )
+    .await;
+    // Codex's rollout ends the turn; its notify names the thread.
+    let now = chrono::Utc::now();
+    let ts = |s: i64| (now + chrono::Duration::seconds(s)).to_rfc3339();
+    let day = hub.root.join("codex-home/sessions/2026/11/29");
+    std::fs::create_dir_all(&day).unwrap();
+    let lines = [
+        json!({"timestamp": ts(-5), "type": "session_meta", "payload": {"id": "thr_cx"}}),
+        json!({"timestamp": ts(1), "type": "event_msg",
+               "payload": {"type": "task_complete", "last_agent_message": "Asked."}}),
+    ];
+    std::fs::write(
+        day.join("rollout-2026-11-29T10-00-00-thr_cx.jsonl"),
+        lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+    )
+    .unwrap();
+    report::send(
+        Path::new(&env[report::SOCKET_ENV]),
+        &report::Report {
+            session: env[report::SESSION_ENV].clone(),
+            secret: env[report::SECRET_ENV].clone(),
+            source: "codex".into(),
+            event: "notify".into(),
+            detail: None,
+            payload: Some(json!({"type": "agent-turn-complete", "thread-id": "thr_cx",
+                                 "turn-id": "1", "last-assistant-message": "Asked."})),
+        },
+    )
+    .unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let holds = hub.get("/api/holds").await;
+        let text = holds.to_string();
+        if text.contains("Keep the old grammar?") {
+            assert!(text.contains(&format!("ask:{}", cx.id)), "{holds}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no ask: {holds}");
+        sleep(Duration::from_millis(50)).await;
+    }
 }

@@ -192,8 +192,8 @@ Each session's turns, calls, subagents, plan, waits, context, cost, and rate lim
 - **Labels**: `key=value`, one per key (`fw hub label`, `label` tool, `--label`); `--if V`/`--if-unset` claim. The hub's: `fw.kind`, `fw.parent`, `fw.change`, `fw.pr`, `fw.verified`, `fw.state` (live). Sidebar: group-by, `label:` filter.
 - **Captured runs** (`fw hub capture install`): `claude -p`/SDK/terminal runs roll up by hub session or `FLYWHEEL_BATCH` (set by `fw worker`); over `_BUDGET`: flagged.
 - **Work** (the header's **work** pill, `fw hub fleet SESSION --turns`): live **map** (stations open; turns replay); plan; per turn a call strip, files, commands, cost, ending. Rows: call or thinking, its age.
-- **Progress** is observed (turns, subagents, calls) and declared (todo or task tools, Codex's plan, `report_progress`): a claim; no plan, no percentage.
-- **Capture**: Claude Code hooks POST to the hub (a process per event only for `SessionStart` before CLI 2.1.322, or under `allowedHttpHookUrls`); its status line: context, cost, 5 h / 7 d gauges. Codex: its rollout.
+- **Progress** is observed (turns, subagents, calls) and declared (todo or task tools, Codex's plan, `report_progress`): a claim, no percentage.
+- **Capture**: Claude Code hooks POST to the hub (a process per event only for `SessionStart` before CLI 2.1.322, or under `allowedHttpHookUrls`); its status line: context, cost, quota. Codex: its rollout; hub tools over MCP.
 - **Many hosts**: `[telemetry] upstream = "NAME"` sends this hub's events to that machine (`fw hub machine add`) in batches, held while down; its Fleet lists every hub's sessions.
 
 ## Digests

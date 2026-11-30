@@ -691,8 +691,17 @@ pub fn prompt_args(kind: SessionKind, prompt: &str) -> Vec<String> {
 }
 
 /// Extra argv for a Codex session: its turn-complete notifier runs
-/// `report --source codex --event notify <payload-json>`.
-pub fn codex_args(report: Option<&[String]>) -> Vec<String> {
+/// `report --source codex --event notify <payload-json>`; when the hub
+/// serves agents (`hub_url`), the hub's MCP server too (its headers from
+/// the session's environment, so the secret is never in argv) and the
+/// sentence asking for its tools' use, after the user's own
+/// `developer_instructions` (`theirs`), which `-c` would otherwise
+/// replace.
+pub fn codex_args(
+    report: Option<&[String]>,
+    hub_url: Option<&str>,
+    theirs: Option<&str>,
+) -> Vec<String> {
     let Some(report) = report.filter(|r| !r.is_empty()) else {
         return Vec::new();
     };
@@ -702,7 +711,44 @@ pub fn codex_args(report: Option<&[String]>) -> Vec<String> {
         .chain(["report", "--source", "codex", "--event", "notify"])
         .map(toml_string)
         .collect();
-    vec!["-c".to_owned(), format!("notify=[{}]", argv.join(","))]
+    let mut args = vec!["-c".to_owned(), format!("notify=[{}]", argv.join(","))];
+    if let Some(url) = hub_url {
+        let server = crate::telemetry::mcp::SERVER_NAME;
+        args.extend([
+            "-c".to_owned(),
+            format!(
+                "mcp_servers.{server}.url={}",
+                toml_string(&format!("{url}{MCP_PATH}"))
+            ),
+            "-c".to_owned(),
+            format!(
+                "mcp_servers.{server}.env_http_headers={{{} = {}, {} = {}}}",
+                toml_string(SESSION_HEADER),
+                toml_string(crate::report::SESSION_ENV),
+                toml_string(SECRET_HEADER),
+                toml_string(crate::report::SECRET_ENV),
+            ),
+        ]);
+        let nudge = crate::telemetry::mcp::codex_nudge();
+        let text = match theirs.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(theirs) => format!("{theirs}\n\n{nudge}"),
+            None => nudge,
+        };
+        args.extend([
+            "-c".to_owned(),
+            format!("developer_instructions={}", toml_string(&text)),
+        ]);
+    }
+    args
+}
+
+/// The user's own `developer_instructions` in `<codex_home>/config.toml`.
+pub fn codex_user_instructions(codex_home: Option<&Path>) -> Option<String> {
+    let text = std::fs::read_to_string(codex_home?.join("config.toml")).ok()?;
+    let doc: toml::Table = text.parse().ok()?;
+    doc.get("developer_instructions")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// A TOML basic string (`-c key=value` values are TOML).
@@ -1369,8 +1415,12 @@ mod tests {
 
     #[test]
     fn codex_notify_is_a_toml_array_of_the_report_command() {
-        assert!(codex_args(None).is_empty());
-        let args = codex_args(Some(&["/opt/my \"fw\"\\bin".to_owned(), "hub".to_owned()]));
+        assert!(codex_args(None, Some("http://h"), None).is_empty());
+        let args = codex_args(
+            Some(&["/opt/my \"fw\"\\bin".to_owned(), "hub".to_owned()]),
+            None,
+            None,
+        );
         assert_eq!(
             args,
             [
@@ -1379,6 +1429,68 @@ mod tests {
             ]
         );
         assert_eq!(toml_string("a\nb\u{1}"), "\"a\\nb\\u0001\"");
+    }
+
+    #[test]
+    fn a_codex_session_gets_the_hubs_tools_and_the_sentence_after_its_own() {
+        let report = ["fw".to_owned(), "hub".to_owned()];
+        let args = codex_args(
+            Some(&report),
+            Some("http://127.0.0.1:7420"),
+            Some("Always answer in French.\n"),
+        );
+        // Every -c value is TOML, as Codex reads it.
+        fn merge(into: &mut toml::Table, from: toml::Table) {
+            for (k, v) in from {
+                match (into.get_mut(&k), v) {
+                    (Some(toml::Value::Table(have)), toml::Value::Table(more)) => merge(have, more),
+                    (_, v) => {
+                        into.insert(k, v);
+                    }
+                }
+            }
+        }
+        let mut merged = toml::Table::new();
+        for pair in args.chunks(2) {
+            assert_eq!(pair[0], "-c");
+            let doc: toml::Table = pair[1]
+                .parse()
+                .unwrap_or_else(|e| panic!("{}: {e}", pair[1]));
+            merge(&mut merged, doc);
+        }
+        let server = &merged["mcp_servers"]["flywheel"];
+        assert_eq!(
+            server["url"].as_str(),
+            Some("http://127.0.0.1:7420/api/telemetry/mcp")
+        );
+        assert_eq!(
+            server["env_http_headers"][SECRET_HEADER].as_str(),
+            Some(crate::report::SECRET_ENV)
+        );
+        assert_eq!(
+            server["env_http_headers"][SESSION_HEADER].as_str(),
+            Some(crate::report::SESSION_ENV)
+        );
+        let said = merged["developer_instructions"].as_str().unwrap();
+        assert!(
+            said.starts_with("Always answer in French.\n\nYour flywheel MCP server"),
+            "{said}"
+        );
+        assert!(said.contains("call the report_progress tool"), "{said}");
+        assert!(!said.contains("mcp__flywheel__"), "{said}");
+        assert!(!args.iter().any(|a| a.contains("secret-value")));
+
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(codex_user_instructions(Some(home.path())), None);
+        std::fs::write(
+            home.path().join("config.toml"),
+            "model = \"x\"\ndeveloper_instructions = \"Be terse.\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            codex_user_instructions(Some(home.path())).as_deref(),
+            Some("Be terse.")
+        );
     }
 
     #[test]

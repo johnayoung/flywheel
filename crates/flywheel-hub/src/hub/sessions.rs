@@ -770,7 +770,12 @@ impl Hub {
                     argv.extend(options.args(kind));
                 }
                 SessionKind::Codex => {
-                    argv.extend(agent::codex_args(report));
+                    let theirs = agent::codex_user_instructions(self.options.codex_home.as_deref());
+                    argv.extend(agent::codex_args(
+                        report,
+                        hub_url.as_deref(),
+                        theirs.as_deref(),
+                    ));
                     argv.extend(options.args(kind));
                     if let Some(thread) = record.agent_session_id.as_deref().filter(|_| resume) {
                         argv.extend(agent::codex_resume_args(thread));

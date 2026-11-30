@@ -285,7 +285,18 @@ fn restore_resumes_agent_conversations_natively() {
     let args = args_of(&codex[1]);
     assert_eq!(args[0], "-c", "{args:?}");
     assert!(args[1].starts_with("notify=["), "{args:?}");
-    assert_eq!(&args[2..], ["resume", thread], "{args:?}");
+    // Then the hub's tools (its MCP server) and the sentence asking for them.
+    assert!(
+        args.iter()
+            .any(|a| a.starts_with("mcp_servers.flywheel.url=")),
+        "{args:?}"
+    );
+    assert!(
+        args.iter()
+            .any(|a| a.starts_with("developer_instructions=")),
+        "{args:?}"
+    );
+    assert_eq!(&args[args.len() - 2..], ["resume", thread], "{args:?}");
     assert_eq!(field(&codex[1], "cwd="), repo.to_str().unwrap());
 
     let sessions = env.sessions();

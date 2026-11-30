@@ -212,6 +212,10 @@ impl AgentHost {
 }
 
 impl mcp::Host for AgentHost {
+    fn declared(&self, tool: &str, args: &serde_json::Value) {
+        self.hub.record_declared(&self.session, tool, args);
+    }
+
     fn list_sessions(&self, mine: bool) -> String {
         self.hub.agent_sessions(&self.session, mine)
     }

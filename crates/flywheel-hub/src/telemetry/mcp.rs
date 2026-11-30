@@ -116,6 +116,10 @@ pub struct ReplaceArgs {
 
 /// What the tools that act do, for the session calling them.
 pub trait Host {
+    /// The caller declared a plan or an ask (`report_progress`,
+    /// `ask_operator`, already checked): a harness whose hooks do not
+    /// carry the call (Codex) has it recorded here.
+    fn declared(&self, _tool: &str, _args: &Value) {}
     /// The other agent sessions, one line each (`mine`: only those the
     /// caller started).
     fn list_sessions(&self, mine: bool) -> String;
@@ -210,6 +214,15 @@ pub trait Host {
 const PROTOCOL: &str = "2025-06-18";
 
 /// What the hub appends to a session's system prompt.
+/// [`NUDGE`] for Codex, which names an MCP tool by its server and tool
+/// name rather than `mcp__server__tool`.
+pub fn codex_nudge() -> String {
+    format!(
+        "Your {SERVER_NAME} MCP server gives you the tools named below. {}",
+        NUDGE.replace(&format!("mcp__{SERVER_NAME}__"), "")
+    )
+}
+
 pub const NUDGE: &str = "This session is shown on its operator's fleet board. When a task takes \
 more than one step, call the mcp__flywheel__report_progress tool with your full list of steps \
 before you start, and again each time a step starts, finishes, or the plan changes: always the \
@@ -1302,11 +1315,13 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
             } else if let (Some(ASK_TOOL), Some(why)) = (name, super::ask::ask_problem(args)) {
                 Ok(text_result(format!("Not asked: {why}."), true))
             } else if name == Some(ASK_TOOL) {
+                host.declared(ASK_TOOL, args);
                 Ok(json!({
                     "content": [{ "type": "text", "text": "The operator sees your ask. End your turn now; their reply arrives as your next prompt." }],
                     "isError": false,
                 }))
             } else if name == Some(TOOL) {
+                host.declared(TOOL, args);
                 let items = params
                     .get("arguments")
                     .and_then(|a| a.get("items"))

@@ -49,6 +49,10 @@ pub(crate) struct FleetArgs {
     /// (nobody has looked since), idle; each grouped by project.
     #[arg(long, conflicts_with_all = ["session", "status", "batch", "all", "limit"])]
     lanes: bool,
+    /// This hub's agent sessions by workstream: each lead with everyone
+    /// under it, where it stands (states, commits, reviews), and cost.
+    #[arg(long, conflicts_with_all = ["session", "status", "batch", "all", "limit", "lanes"])]
+    work: bool,
     /// Print JSON instead of text.
     #[arg(long)]
     json: bool,
@@ -104,6 +108,15 @@ fn run(args: &FleetArgs, out: &mut dyn Write) -> Result<(), String> {
             print_json(out, &found);
         } else {
             print_session(out, &found);
+        }
+        return Ok(());
+    }
+    if args.work {
+        let view = conn.blocking_call("GET", "/api/workstreams", None)?;
+        if args.json {
+            print_json(out, &view);
+        } else {
+            print_work(out, &view);
         }
         return Ok(());
     }
@@ -386,6 +399,56 @@ fn print_batches(out: &mut dyn Write, batches: &[Value], sessions: &[Value], now
         );
     }
     let _ = writeln!(out, "runs of one batch: fw hub fleet --batch KEY");
+}
+
+/// Workstreams: a lead per block, its headline and cost, then each
+/// session under it with its state, branch, and how far its work came.
+fn print_work(out: &mut dyn Write, view: &Value) {
+    let streams = view["workstreams"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    if streams.is_empty() {
+        let _ = writeln!(out, "No agent sessions.");
+        return;
+    }
+    let line = |m: &Value| {
+        let mut said = format!(
+            "{} [{}]",
+            m["name"].as_str().unwrap_or("?"),
+            m["state"].as_str().unwrap_or("?")
+        );
+        if let Some(branch) = m["branch"].as_str() {
+            said.push_str(&format!(" {branch}"));
+        }
+        let ahead = m["ahead"].as_u64().unwrap_or(0);
+        if ahead > 0 {
+            let reviewed = m["reviewed"].as_u64().unwrap_or(0);
+            said.push_str(&format!(" +{ahead} ({reviewed} reviewed)"));
+        }
+        let dirty = m["dirty"].as_u64().unwrap_or(0);
+        if dirty > 0 {
+            said.push_str(&format!(" {dirty} uncommitted"));
+        }
+        if let Some(doing) = m["doing"].as_str() {
+            said.push_str(&format!(": {}", doing.chars().take(80).collect::<String>()));
+        }
+        said
+    };
+    for (i, w) in streams.iter().enumerate() {
+        if i > 0 {
+            let _ = writeln!(out);
+        }
+        let _ = writeln!(
+            out,
+            "{}  ${:.2}",
+            line(&w["lead"]),
+            w["cost_usd"].as_f64().unwrap_or(0.0)
+        );
+        let _ = writeln!(out, "  {}", w["headline"].as_str().unwrap_or(""));
+        for m in w["members"].as_array().map_or(&[][..], Vec::as_slice) {
+            let _ = writeln!(out, "  - {}", line(m));
+        }
+    }
 }
 
 /// The fleet in lanes: a line of counts, then each lane but idle with its
@@ -1150,5 +1213,23 @@ mod tests {
             shown.contains("  [>] ship it  (10m, 8 calls, 1 failed)\n      now: Bash: cargo test")
         );
         assert!(shown.contains("    [x] Explore Map routes  (1m, 1 calls)"));
+    }
+
+    #[test]
+    fn work_prints_each_lead_its_headline_and_its_sessions() {
+        let view = json!({"now": 0, "workstreams": [{
+            "lead": {"name": "lead", "state": "working", "doing": "Land it", "ahead": 0, "dirty": 0},
+            "members": [{"name": "w1", "state": "done", "branch": "feat-a", "ahead": 2,
+                         "reviewed": 1, "dirty": 3}],
+            "headline": "On: Land it. 2 sessions: 1 working, 1 done.", "cost_usd": 1.5}]});
+        assert_eq!(
+            text(|out| print_work(out, &view)),
+            "lead [working]: Land it  $1.50\n  On: Land it. 2 sessions: 1 working, 1 done.\n  \
+             - w1 [done] feat-a +2 (1 reviewed) 3 uncommitted\n"
+        );
+        assert_eq!(
+            text(|out| print_work(out, &json!({"workstreams": []}))),
+            "No agent sessions.\n"
+        );
     }
 }

@@ -643,6 +643,21 @@ pub(super) async fn lanes(
     }
 }
 
+/// `GET /api/workstreams`: every agent session on this hub, by
+/// workstream (a lead and everyone under it), each with a headline built
+/// from what the hub witnessed (see [`crate::workstreams`]).
+pub(super) async fn workstreams(State(app): State<AppState>) -> Response {
+    let hub = Arc::clone(&app.hub);
+    match tokio::task::spawn_blocking(move || hub.workstreams()).await {
+        Ok(streams) => Json(json!({
+            "now": crate::telemetry::now_ms(),
+            "workstreams": streams,
+        }))
+        .into_response(),
+        Err(join) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &join.to_string()),
+    }
+}
+
 #[derive(Deserialize, Default)]
 pub(super) struct SessionParams {
     host: Option<String>,

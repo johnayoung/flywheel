@@ -87,7 +87,7 @@ fw hub commands SESSION [--last] [--all] [--json] [--copy] [--limit N] {where}
 fw hub search QUERY [--regex] [--case] [--session S] [--workspace W] [--kind K]... [--source scrollback|transcript|commands]... [--limit N] [--per-session N] [--offset N] [--json] {where}  # 1: no hits
 fw hub activity [--since AGE|TIME|last-seen] [--until T] [--workspace W] [--session S] [--kind K]... [--limit N] [--json] {where}
 fw hub tail [--session S]... [--ws W]... [--state S]... [--label K[=V]]... [--kind K]... [--after CURSOR|now] [--follow|-f] [--limit N] [--host HUB_ID] [--json] {where}
-fw hub fleet [SESSION [--turns [N]]] [--status STATUS]... [--label K[=V]]... [--hours N] [--host HUB_ID] [--limit N] [--batch KEY | --all | --lanes] [--json] {where}
+fw hub fleet [SESSION [--turns [N]]] [--status STATUS]... [--label K[=V]]... [--hours N] [--host HUB_ID] [--limit N] [--batch KEY | --all | --lanes | --work] [--json] {where}
 fw hub inbox [--hours N] [--host HUB_ID] [--json] {where}  # pending handoffs, blocked and asking sessions, with how to answer
 fw hub continue SESSION [--handoff ID] [--name NAME] [--prompt TEXT|-] [--another] [--json] {where}  # a linked successor (default: the only pending handoff); refused while one runs unless --another
 fw hub starts SESSION [--policy ask|allowed|off|default] [--start ID | --decline ID] [--json] {where}

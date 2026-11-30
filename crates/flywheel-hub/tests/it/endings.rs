@@ -3880,3 +3880,94 @@ async fn a_leads_message_goes_into_its_workers_running_turn_and_a_peers_waits() 
     kid.hook("Stop", json!({})).await;
     kid.typed_has("FYI the bench moved.").await;
 }
+
+/// The board (#16, #37): a lead and the sessions under it are one
+/// workstream, its headline built from what the hub witnessed: states,
+/// commits on each worker's branch, their review coverage, uncommitted
+/// files, and the lead's declared step.
+#[tokio::test]
+async fn a_lead_and_its_workers_are_one_workstream_told_from_evidence() {
+    let mut hub = TestHub::start().await;
+    let repo = hub.root.join("repo");
+    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("f"), "0\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let done = hub
+        .claude(
+            "done-w",
+            Some(&lead),
+            json!({"worktree": {"task": "feat-a"}}),
+        )
+        .await;
+    let messy = hub
+        .claude(
+            "messy-w",
+            Some(&lead),
+            json!({"worktree": {"task": "feat-b"}}),
+        )
+        .await;
+    let solo = hub.claude("solo", None, json!({})).await;
+    for agent in [&lead, &done, &messy, &solo] {
+        agent.turn().await;
+    }
+    lead.hook(
+        "PreToolUse",
+        json!({"tool_name": "mcp__flywheel__report_progress", "tool_use_id": "p1",
+               "tool_input": {"items": [{"title": "Land the board", "status": "in_progress"}]}}),
+    )
+    .await;
+    let dir_of = |view: &Value| PathBuf::from(view["worktree"]["path"].as_str().unwrap());
+    let wt = dir_of(&hub.session(&done.id).await);
+    let base = git(&wt, &["rev-parse", "HEAD"]);
+    for n in 1..=2 {
+        std::fs::write(wt.join("f"), format!("{n}\n")).unwrap();
+        git(&wt, &["commit", "-q", "-am", &format!("a{n}")]);
+    }
+    let head = git(&wt, &["rev-parse", "HEAD"]);
+    lead.ok(
+        "record_review",
+        json!({"repo": wt, "base": base, "head": head, "verdict": "READY"}),
+    )
+    .await;
+    std::fs::write(dir_of(&hub.session(&messy.id).await).join("new.txt"), "x").unwrap();
+    // Badges refresh on activity: a turn each, then wait for them.
+    done.turn().await;
+    messy.turn().await;
+
+    let mut last = Value::Null;
+    for _ in 0..100 {
+        last = hub.get("/api/workstreams").await;
+        let first = &last["workstreams"][0];
+        if first["committed"] == 1 && first["reviewed"] == 1 && first["uncommitted"] == 1 {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    let streams = last["workstreams"].as_array().unwrap();
+    assert_eq!(streams.len(), 2, "{last}");
+    let first = &streams[0];
+    assert_eq!(first["lead"]["name"], "lead", "{last}");
+    assert_eq!(first["members"].as_array().unwrap().len(), 2, "{last}");
+    assert_eq!(
+        first["headline"],
+        "On: Land the board. 3 sessions: 1 working, 2 done. 1 with commits (1 reviewed), 1 uncommitted.",
+        "{last}"
+    );
+    let worker = first["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "done-w")
+        .unwrap();
+    assert_eq!(worker["branch"], "feat-a", "{worker}");
+    assert_eq!(
+        (worker["ahead"].as_u64(), worker["reviewed"].as_u64()),
+        (Some(2), Some(2))
+    );
+    assert_eq!(streams[1]["lead"]["name"], "solo");
+    assert_eq!(streams[1]["headline"], "On: go. 1 done.");
+}

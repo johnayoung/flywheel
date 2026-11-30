@@ -58,7 +58,7 @@ window.FwHubFleet = function (ctx) {
     rows: [], // { key, machine, snap }, most urgent first
     batches: [], // { key, machine, batch }, the latest active first
     opened: new Map(), // batch row key -> its runs' rows (null while loading)
-    view: ["list", "insights"].includes(localStorage.getItem("fw-fleet-view")) ? localStorage.getItem("fw-fleet-view") : "lanes",
+    view: ["list", "insights", "work"].includes(localStorage.getItem("fw-fleet-view")) ? localStorage.getItem("fw-fleet-view") : "lanes",
     insights: null, // the last insights page
     insightHours: 168,
     lanes: null, // the last lanes page
@@ -77,6 +77,7 @@ window.FwHubFleet = function (ctx) {
   const list = $("#fl-list");
   const board = $("#fl-lanes");
   const report = $("#fl-insights");
+  const work = $("#fl-work");
 
   const keyOf = (machine, snap) => `${machine || ""}|${snap.host}|${snap.session}`;
   const costOf = (snap) => (snap.usage && snap.usage.cost_usd) || 0;
@@ -581,10 +582,20 @@ window.FwHubFleet = function (ctx) {
     renderViews();
     const lanes = ui.view === "lanes";
     const insights = ui.view === "insights";
-    $("#fl-filters").hidden = lanes || insights;
-    list.hidden = lanes || insights;
+    const byWork = ui.view === "work";
+    $("#fl-filters").hidden = lanes || insights || byWork;
+    list.hidden = lanes || insights || byWork;
     board.hidden = !lanes;
     report.hidden = !insights;
+    work.hidden = !byWork;
+    if (byWork) {
+      renderStatus();
+      const streams = ui.work || [];
+      const sessions = streams.reduce((n, w) => n + 1 + w.members.length, 0);
+      $("#fl-sum").replaceChildren(el("b", { textContent: plural(streams.length, "workstream") }), streams.length ? ` · ${plural(sessions, "session")}, from commits, reviews, and the hub's own view` : "");
+      renderWork();
+      return;
+    }
     if (insights) {
       renderStatus();
       const hours = ui.insightHours;
@@ -826,8 +837,102 @@ window.FwHubFleet = function (ctx) {
     );
   }
 
+  // --- workstreams ---------------------------------------------------------
+
+  async function loadWork() {
+    const seq = ++ui.lanesSeq;
+    try {
+      const page = await rawApi("GET", "/api/workstreams");
+      if (seq !== ui.lanesSeq || !dialog.open) return;
+      ui.work = page.workstreams;
+      ui.error = "";
+      parts.setClock(page.now);
+    } catch (error) {
+      if (seq !== ui.lanesSeq) return;
+      ui.error = error.message;
+    }
+    if (ui.view === "work") render();
+  }
+
+  function workSoon() {
+    if (ui.workTimer) return;
+    ui.workTimer = setTimeout(() => {
+      ui.workTimer = 0;
+      if (dialog.open && ui.view === "work") loadWork();
+    }, 1500);
+  }
+
+  // What a member's branch shows: commits, their review, uncommitted files.
+  function evidence(member) {
+    const bits = [];
+    if (member.branch) bits.push(member.branch);
+    if (member.ahead) {
+      const reviewed = member.reviewed || 0;
+      bits.push(`${plural(member.ahead, "commit")}${reviewed >= member.ahead ? ", reviewed" : reviewed ? `, ${reviewed} reviewed` : ", not reviewed"}`);
+    }
+    if (member.dirty) bits.push(`${plural(member.dirty, "file")} uncommitted`);
+    if (member.cost_usd != null) bits.push(dollars(member.cost_usd));
+    return bits.join(" · ");
+  }
+
+  async function openMember(member) {
+    const session = sessionById(member.id);
+    if (!session || !session.live) return;
+    close();
+    await ctx.openSession(session.id);
+    ctx.openWork(session.id);
+  }
+
+  function memberCard(member) {
+    const look = parts.lookOf(member.state === "ended" ? "idle" : member.state);
+    const line = evidence(member);
+    return el(
+      "button",
+      {
+        type: "button",
+        className: `fl-card ${member.state}`,
+        title: member.doing || member.state,
+        onclick: () => openMember(member),
+      },
+      el(
+        "span",
+        { className: "fl-card-top" },
+        el("span", { className: `dot ${look.dot}` }),
+        el("b", { className: "fl-name", textContent: member.name }),
+        el("span", { className: "fl-wk-state", textContent: member.state }),
+        el("span", { className: "fl-card-age fl-num" }, parts.live(member.last, 0, true)),
+      ),
+      member.doing ? el("span", { className: "fl-card-why", textContent: member.doing }) : null,
+      line ? el("span", { className: "fl-card-sub fl-num", textContent: line }) : null,
+    );
+  }
+
+  function renderWork() {
+    const streams = ui.work;
+    if (!streams) {
+      work.replaceChildren(el("p", { className: "act-empty", textContent: ui.error ? "" : "Loading..." }));
+      return;
+    }
+    if (!streams.length) {
+      work.replaceChildren(el("p", { className: "act-empty", textContent: "No agent sessions on this hub." }));
+      return;
+    }
+    work.replaceChildren(...streams.map((stream) => el(
+      "section",
+      { className: "fl-wk", "aria-label": `${stream.lead.name}: ${stream.headline}` },
+      el(
+        "h3",
+        { className: "fl-lane-head" },
+        el("span", { textContent: stream.lead.name }),
+        stream.cost_usd > 0 ? el("b", { className: "fl-num", textContent: dollars(stream.cost_usd) }) : null,
+      ),
+      el("p", { className: "fl-wk-headline", textContent: stream.headline }),
+      el("div", { className: "fl-wk-cards" }, memberCard(stream.lead), ...stream.members.map(memberCard)),
+    )));
+  }
+
   function renderViews() {
-    $("#fl-views").replaceChildren(...[["lanes", "Lanes"], ["list", "List"], ["insights", "Insights"]].map(([key, label]) => el(
+    $("#fl-views").replaceChildren(...[["lanes", "Lanes"], ["work", "Work"], ["list", "List"], ["insights", "Insights"]].map(([key, label]) => el(
       "button",
       {
         type: "button",
@@ -846,6 +951,7 @@ window.FwHubFleet = function (ctx) {
     localStorage.setItem("fw-fleet-view", view);
     if (view === "lanes") loadLanes();
     else if (view === "insights") loadInsights();
+    else if (view === "work") loadWork();
     else load(false);
     render();
   }
@@ -857,6 +963,10 @@ window.FwHubFleet = function (ctx) {
     if (!dialog.open || !snap || typeof snap !== "object" || !snap.session) return;
     if (ui.view === "lanes") {
       if (!machine) lanesSoon();
+      return;
+    }
+    if (ui.view === "work") {
+      if (!machine) workSoon();
       return;
     }
     if (ui.view === "insights") return;
@@ -980,19 +1090,23 @@ window.FwHubFleet = function (ctx) {
     render();
     if (!dialog.open) dialog.showModal();
     ui.insights = null;
+    ui.work = null;
     if (ui.view === "lanes") loadLanes();
     else if (ui.view === "insights") loadInsights();
+    else if (ui.view === "work") loadWork();
     else load(false);
     loadBudget();
     clearInterval(ui.timer);
     let ticks = 0;
     ui.timer = setInterval(() => {
       if (document.visibilityState !== "visible") return;
-      parts.tick(ui.view === "lanes" ? board : list);
+      parts.tick(ui.view === "lanes" ? board : ui.view === "work" ? work : list);
       ticks += 1;
       if (ticks % 5 === 0) loadBudget();
       // A tool call becomes a wait with time alone.
       if (ui.view === "lanes" && ticks % 15 === 0) loadLanes();
+      // Commits and reviews land without a telemetry push.
+      if (ui.view === "work" && ticks % 15 === 0) loadWork();
     }, 1000);
   }
 

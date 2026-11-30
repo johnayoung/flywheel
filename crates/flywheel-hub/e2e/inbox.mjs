@@ -205,6 +205,27 @@ try {
   const gone = await page.evaluate(() => document.querySelector(".pane .pane-answer").hidden);
   check(gone, "desktop: dismissed, the strip goes");
 
+  // The fleet board's Work view: a lead and what it started are one
+  // workstream, with a headline built from what the hub saw.
+  await api("PUT", `/api/sessions/${a.id}/start-policy`, { policy: "allowed" });
+  const kid = (await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "a-kid", opened_by: a.id, cols: 100, rows: 30 }));
+  await until("a-kid listed", async () => (await api("GET", "/api/workstreams")).workstreams.some((w) => w.members.some((m) => m.id === kid.id)));
+  await page.locator('.rail-tool[data-action="fleet"]').click();
+  await page.locator("#fl-views .rv-tab", { hasText: "Work" }).click();
+  await page.waitForSelector("#fl-work .fl-wk", { timeout: 10000 }).catch(() => {});
+  const board = await page.evaluate(() => [...document.querySelectorAll("#fl-work .fl-wk")].map((s) => ({
+    lead: s.querySelector(".fl-lane-head span")?.textContent,
+    headline: s.querySelector(".fl-wk-headline")?.textContent,
+    cards: [...s.querySelectorAll(".fl-card .fl-name")].map((n) => n.textContent),
+  })));
+  const mine = board.find((w) => w.lead === "a");
+  check(mine && mine.cards.join(",") === "a,a-kid" && /2 sessions: /.test(mine.headline), `desktop: Work shows a with a-kid under it (${JSON.stringify(board)})`);
+  check(board.length === 2, `desktop: two workstreams, a's and b's (${board.length})`);
+  await page.screenshot({ path: path.join(out, "desktop-work.png") });
+  await page.locator("#fl-work .fl-card", { hasText: "a-kid" }).click();
+  await until("Work opens the session", async () => page.evaluate((id) => location.hash.includes(id), kid.id), 10000);
+  check(true, "desktop: a card opens its session");
+
 } finally {
   if (browser) await browser.close();
   hub.kill("SIGTERM");

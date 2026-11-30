@@ -122,6 +122,7 @@ pub mod watch;
 mod watch_cli;
 pub mod web;
 pub mod workstate;
+pub mod workstreams;
 
 /// `docs/hub/*.md` checked against the CLI, hub.toml, keymap, and routes.
 #[cfg(test)]

@@ -231,8 +231,8 @@ pub fn lock_pids(path: &Path) -> Vec<u32> {
     let dev = meta.dev();
     let want = format!(
         "{:02x}:{:02x}:{}",
-        libc::major(dev),
-        libc::minor(dev),
+        libc::major(dev as libc::dev_t),
+        libc::minor(dev as libc::dev_t),
         meta.ino()
     );
     let table = std::fs::read_to_string("/proc/locks").unwrap_or_default();

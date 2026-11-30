@@ -351,8 +351,8 @@ fn lock_holders(path: &Path) -> Vec<u32> {
     };
     let want = format!(
         "{:02x}:{:02x}:{}",
-        libc::major(meta.dev()),
-        libc::minor(meta.dev()),
+        libc::major(meta.dev() as libc::dev_t),
+        libc::minor(meta.dev() as libc::dev_t),
         meta.ino()
     );
     fs::read_to_string("/proc/locks")

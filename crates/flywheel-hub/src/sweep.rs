@@ -38,6 +38,9 @@ pub const SWEPT_EVENT: &str = "build.swept";
 /// The hub event and activity kind of a sweep that ran out of candidates
 /// with a disk still past its high watermark.
 pub const SHORT_EVENT: &str = "build.sweep_short";
+/// How long a shared build dir or a cache must sit untouched before it may
+/// go: one written minutes ago belongs to someone between two builds.
+pub const CACHE_IDLE: Duration = Duration::from_secs(3600);
 /// The last sweep, in the state dir.
 pub const LAST_FILE: &str = "build-sweep.json";
 
@@ -576,6 +579,17 @@ pub fn survey(look: &Look<'_>) -> Report {
                 continue;
             }
         };
+        if wall.duration_since(measured.newest).unwrap_or_default() < CACHE_IDLE {
+            kept.push(keep(
+                Reason::Fresh,
+                format!(
+                    "changed {} ago; a cache needs {} idle",
+                    ago(measured.newest, wall),
+                    crate::share::format_ttl(CACHE_IDLE)
+                ),
+            ));
+            continue;
+        }
         candidates.push(Candidate {
             path: dir.clone(),
             repo: dir.clone(),

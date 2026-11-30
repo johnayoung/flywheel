@@ -136,8 +136,8 @@ fn print_report(out: &mut dyn Write, report: &Value) {
         };
         let _ = writeln!(
             out,
-            "  {mark:<12} {}/target  {}, {}, untouched since {}",
-            str_field(c, "path"),
+            "  {mark:<12} {}  {}, {}, untouched since {}",
+            str_field(c, "target"),
             human_bytes(num(c, "bytes")),
             str_field(c, "why"),
             str_field(c, "newest"),

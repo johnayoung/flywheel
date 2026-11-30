@@ -178,16 +178,19 @@ fn a_shared_build_dir_no_process_uses_may_go_and_one_in_use_stays() {
     let root = dir.path().canonicalize().unwrap();
     let busy = root.join("builds/busy-0123456789ab");
     let idle = root.join("builds/idle-0123456789ab");
-    for d in [&busy, &idle] {
+    let fresh = root.join("builds/fresh-0123456789ab");
+    for d in [&busy, &idle, &fresh] {
         std::fs::create_dir_all(d.join("debug/deps")).unwrap();
         std::fs::write(d.join("debug/deps/out"), vec![1u8; 8192]).unwrap();
     }
+    age(&busy, DAY);
+    age(&idle, DAY);
     let mut child = Command::new("sleep")
         .arg("60")
         .current_dir(&busy)
         .spawn()
         .unwrap();
-    let shared = [busy.clone(), idle.clone()];
+    let shared = [busy.clone(), idle.clone(), fresh.clone()];
     let none: [PathBuf; 0] = [];
     let mut report = survey(&Look {
         repos: &none,
@@ -205,9 +208,12 @@ fn a_shared_build_dir_no_process_uses_may_go_and_one_in_use_stays() {
     assert!(report.candidates[0].bytes >= 8192);
     assert_eq!(report.kept[0].path, busy);
     assert_eq!(report.kept[0].reason, Reason::Process);
+    assert_eq!(report.kept[1].path, fresh, "written minutes ago: someone's");
+    assert_eq!(report.kept[1].reason, Reason::Fresh);
     execute(&mut report, SweepConfig::default(), &nobody, &mut |_| {});
     assert!(!idle.exists(), "{report:#?}");
     assert!(busy.join("debug/deps/out").exists());
+    assert!(fresh.join("debug/deps/out").exists());
 }
 
 #[test]

@@ -236,7 +236,7 @@
 .fl-wk-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: .5rem; }
 .fl-wk-state { color: var(--ink-3); font-size: 10px; }
 .fl-map { display: grid; gap: .6rem; min-width: 0; }
-.fl-map-ws { justify-self: start; max-width: 20rem; }
+.fl-map-ws { justify-self: start; max-width: 20rem; padding: .2rem .4rem; border: 1px solid var(--rule-2); border-radius: 2px; background: var(--bg-2); color: var(--ink); font: 400 11px var(--mono); }
 .fl-map-grid {
   display: grid;
   grid-template-columns: minmax(8rem, 11rem) repeat(4, minmax(7rem, 1fr)) minmax(12rem, 2.4fr);

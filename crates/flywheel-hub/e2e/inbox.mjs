@@ -257,6 +257,39 @@ try {
   await until("Work opens the session", async () => page.evaluate((id) => location.hash.includes(id), kid.id), 10000);
   check(true, "desktop: a card opens its session");
 
+  // The Map view (vision M6): a real repo's components by layer and stage.
+  const mapRepo = path.join(tmp, "map-repo");
+  const files = {
+    "Cargo.toml": '[package]\nname = "tool"\n',
+    "src/main.rs": "mod a;\nmod b;\nuse crate::{\n    a::run,\n    b::B,\n};\nfn main() {}\n",
+    "src/a.rs": "use super::b::B;\npub fn run() {}\n",
+    "src/b.rs": "use crate::a::run;\npub struct B;\n",
+  };
+  for (const [f, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(mapRepo, f)), { recursive: true });
+    fs.writeFileSync(path.join(mapRepo, f), text);
+  }
+  const git = (...args) => new Promise((resolve, reject) => {
+    const p = spawn("git", ["-C", mapRepo, "-c", "user.name=e2e", "-c", "user.email=e2e@localhost", ...args], { stdio: "ignore" });
+    p.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`git ${args[0]}: ${code}`))));
+  });
+  await git("init", "-q", "-b", "main");
+  await git("add", ".");
+  await git("commit", "-q", "-m", "init");
+  const mapWs = await api("POST", "/api/workspaces", { name: "map", folders: [mapRepo] });
+  await page.locator('.rail-tool[data-action="fleet"]').click();
+  await page.locator("#fl-views .rv-tab", { hasText: "Map" }).click();
+  await until("the new workspace offered", async () => page.locator(`#fl-map .fl-map-ws option[value="${mapWs.id}"]`).count());
+  await page.locator("#fl-map .fl-map-ws").selectOption(mapWs.id);
+  await page.waitForSelector("#fl-map .fl-map-grid", { timeout: 15000 }).catch(() => {});
+  const map = await page.evaluate(() => ({
+    names: [...document.querySelectorAll("#fl-map .fl-map-name")].map((n) => n.textContent),
+    notes: [...document.querySelectorAll("#fl-map .fl-map-note")].map((n) => n.textContent),
+  }));
+  check(["(root)", "a", "b"].every((n) => map.names.includes(n)), `desktop: Map lists the repo's modules (${JSON.stringify(map.names)})`);
+  check(map.notes.some((n) => /Import cycle: \(root\)\/a <-> \(root\)\/b/.test(n)), `desktop: Map notes the a <-> b cycle (${JSON.stringify(map.notes)})`);
+  await page.screenshot({ path: path.join(out, "desktop-map.png") });
+
 } finally {
   if (browser) await browser.close();
   hub.kill("SIGTERM");

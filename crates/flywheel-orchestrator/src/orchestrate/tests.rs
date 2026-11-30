@@ -581,6 +581,11 @@ struct ScriptedStrategy {
     blank_refusals: Mutex<HashSet<String>>,
     /// Tasks whose sandbox teardown panics (after counting).
     panicking_teardowns: Mutex<HashSet<String>>,
+    /// Per task: what a landing would land; its parks are failures a
+    /// rerun confirmed, on that tree.
+    trees: Mutex<HashMap<String, String>>,
+    /// Per task: the tree it moves to once its first park is recorded.
+    moves: Mutex<HashMap<String, String>>,
 }
 
 impl ScriptedStrategy {
@@ -599,7 +604,27 @@ impl ScriptedStrategy {
             panicking_probes: Mutex::new(HashSet::new()),
             blank_refusals: Mutex::new(HashSet::new()),
             panicking_teardowns: Mutex::new(HashSet::new()),
+            trees: Mutex::new(HashMap::new()),
+            moves: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Script `task_id`'s parks as confirmed failures on `tree`.
+    fn confirmed_on(self: &Arc<Self>, task_id: &str, tree: &str) -> Arc<Self> {
+        self.trees
+            .lock()
+            .unwrap()
+            .insert(task_id.to_owned(), tree.to_owned());
+        self.clone()
+    }
+
+    /// After `task_id`'s next park, what it lands on moves to `tree`.
+    fn moves_to(self: &Arc<Self>, task_id: &str, tree: &str) -> Arc<Self> {
+        self.moves
+            .lock()
+            .unwrap()
+            .insert(task_id.to_owned(), tree.to_owned());
+        self.clone()
     }
 
     fn refuse_blank(self: &Arc<Self>, task_id: &str) -> Arc<Self> {
@@ -753,14 +778,30 @@ impl SubmitStrategy for ScriptedStrategy {
                 {
                     return SubmitOutcome::parked(kind, "scripted unrecorded park");
                 }
+                let tree = self.trees.lock().unwrap().get(&request.task_id).cloned();
                 self.append(
                     &request.run_id,
                     DomainEventPayload::LandingParked(LandingParked {
                         park_kind: kind.clone(),
                         detail: format!("scripted park {kind}"),
+                        receipts: tree
+                            .iter()
+                            .map(|_| flywheel_core::events::GateGraderReceipt {
+                                grader_name: Some("verify".into()),
+                                reran: true,
+                                ..Default::default()
+                            })
+                            .collect(),
+                        tree: tree.unwrap_or_default(),
                         ..LandingParked::default()
                     }),
                 );
+                if let Some(moved) = self.moves.lock().unwrap().remove(&request.task_id) {
+                    self.trees
+                        .lock()
+                        .unwrap()
+                        .insert(request.task_id.clone(), moved);
+                }
                 SubmitOutcome::parked(kind, "scripted park")
             }
             Some(None) => {
@@ -773,6 +814,7 @@ impl SubmitStrategy for ScriptedStrategy {
                         agent_turns: None,
                         agent_wall_seconds: None,
                         batch: Some(flywheel_core::events::LandedBatch::single("batch-fixture")),
+                        ..Default::default()
                     }),
                 );
                 // A landed branch has no commits beyond the base any more:
@@ -808,7 +850,14 @@ impl SubmitStrategy for ScriptedStrategy {
         }
         match self.landable.lock().unwrap().get(&request.task_id) {
             Some(false) => LandabilityVerdict::not_landable("scripted: not landable"),
-            _ => LandabilityVerdict::landable(),
+            _ => LandabilityVerdict::landable().with_tree(
+                self.trees
+                    .lock()
+                    .unwrap()
+                    .get(&request.task_id)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
         }
     }
 }
@@ -1970,6 +2019,67 @@ async fn landing_redrive_is_bounded_and_routes_to_the_queue_once() {
     run(req).await;
     assert_eq!(strategy.submits().len(), 3);
     assert_eq!(f.claims.list_human_review_queue().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_failure_a_rerun_confirmed_is_not_redriven_until_what_it_lands_on_moves() {
+    let f = Fixture::new();
+    let strategy = f
+        .strategy()
+        .park_sequence(
+            "parked",
+            vec![Some(flywheel_core::events::PARK_KIND_STANDING_VERIFY), None],
+        )
+        .confirmed_on("parked", "b1..t1");
+    let mut req = f.request(MemorySource::new(vec![item("parked")]));
+    req.strategy = Some(strategy.clone());
+    req.landing_redrive_bound = Some(3);
+    let report = run(req.clone()).await;
+    let run_id = report.runs[0].run_id.clone();
+    // Only the first land: the same tree would fail the same check.
+    assert_eq!(strategy.submits().len(), 1);
+    let queue = f.claims.list_human_review_queue().unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(
+        queue[0].reason,
+        flywheel_core::events::PARK_KIND_STANDING_VERIFY
+    );
+    assert!(
+        queue[0]
+            .detail
+            .contains("a rerun on the same tree confirmed the failure")
+            && queue[0].detail.contains("b1..t1"),
+        "{}",
+        queue[0].detail
+    );
+    let redriven: Vec<String> = f
+        .control
+        .list_domain_events(&run_id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEventPayload::LandingRedriven(r) => Some(r.result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(redriven, ["routed"]);
+
+    // The base moved: the same park is re-driven, and lands.
+    let f = Fixture::new();
+    let strategy = f
+        .strategy()
+        .park_sequence(
+            "parked",
+            vec![Some(flywheel_core::events::PARK_KIND_STANDING_VERIFY), None],
+        )
+        .confirmed_on("parked", "b1..t1")
+        .moves_to("parked", "b2..t1");
+    let mut req = f.request(MemorySource::new(vec![item("parked")]));
+    req.strategy = Some(strategy.clone());
+    req.landing_redrive_bound = Some(3);
+    run(req).await;
+    assert_eq!(strategy.submits().len(), 2);
+    assert!(f.claims.list_human_review_queue().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -4654,6 +4764,7 @@ async fn parked_landings_and_approval_gates_settle_as_parked() {
                     agent_turns: None,
                     agent_wall_seconds: None,
                     batch: Some(flywheel_core::events::LandedBatch::single("batch-fixture")),
+                    ..Default::default()
                 }),
             ),
             landed.version,
@@ -4979,6 +5090,7 @@ fn unlanded_prereq_landed() -> DomainEventPayload {
         agent_turns: None,
         agent_wall_seconds: None,
         batch: Some(flywheel_core::events::LandedBatch::single("batch-fixture")),
+        ..Default::default()
     })
 }
 

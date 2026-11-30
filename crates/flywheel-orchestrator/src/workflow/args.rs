@@ -108,6 +108,8 @@ pub struct HistoryArgs {
     pub phase: Option<String>,
     pub limit: i64,
     pub json: bool,
+    /// List the flakes the landing edge caught instead of runs.
+    pub flakes: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -312,6 +314,7 @@ fn options_for(verb: &str) -> Vec<OptSpec> {
                 one("--phase"),
                 one("--limit"),
                 flag("--json"),
+                flag("--flakes"),
             ]);
         }
         "show" => {
@@ -524,6 +527,7 @@ struct Collected {
     orchestrate: OrchestrateArgs,
     status_json: bool,
     rollup: bool,
+    flakes: bool,
     watch: i64,
     history_status: Vec<String>,
     phase: Option<String>,
@@ -567,6 +571,7 @@ fn collect(verb: &str, tokens: Vec<Token>) -> Result<Collected, ArgError> {
                     }
                     "--json" => c.status_json = true,
                     "--rollup" => c.rollup = true,
+                    "--flakes" => c.flakes = true,
                     "--watch" => c.watch = parse_int(verb, name, &v)?,
                     "--status" => {
                         check_choice(verb, name, &v, &HISTORY_STATUS_CHOICES)?;
@@ -648,6 +653,7 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, ArgError> {
             phase: c.phase.clone(),
             limit: c.limit,
             json: c.status_json,
+            flakes: c.flakes,
         }),
         "show" => {
             let Some(run_or_task_id) = positionals.next() else {
@@ -955,7 +961,7 @@ options:
 
 const HISTORY_USAGE: &str = "usage: flywheel history [-h] [--tasks-dir TASKS_DIR]
                         [--db DB] [--status {done,failed,failed_validation}]
-                        [--phase PHASE] [--limit N] [--json]
+                        [--phase PHASE] [--limit N] [--json] [--flakes]
 ";
 
 const HISTORY_OPTIONS: &str = "  --status {done,failed,failed_validation}
@@ -966,6 +972,8 @@ const HISTORY_OPTIONS: &str = "  --status {done,failed,failed_validation}
   --limit N             Cap the number of task rows printed (default: 0 =
                         all).
   --json                Emit machine-readable JSON instead of a text table.
+  --flakes              List the flakes caught at landing (a check that failed,
+                        then passed on a rerun of the same tree) instead of runs.
 ";
 
 const SHOW_USAGE: &str = "usage: flywheel show [-h] [--tasks-dir TASKS_DIR] [--db DB]
@@ -1284,8 +1292,13 @@ mod tests {
                 phase: None,
                 limit: 3,
                 json: true,
+                flakes: false,
             })
         );
+        assert!(matches!(
+            cmd(&["history", "--flak"]),
+            Command::History(HistoryArgs { flakes: true, .. })
+        ));
         assert_eq!(
             cmd(&["status", "--tasks=x", "--db", "y", "--roll"]),
             Command::Status(StatusArgs {

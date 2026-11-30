@@ -462,6 +462,124 @@ pub fn collect_history_rows<S: LifecycleStore + ?Sized>(
     Ok(rows)
 }
 
+/// One flake the landing edge caught (vision M5): a check that failed and
+/// then passed on a rerun of the same tree, so it landed instead of
+/// parking. `history --flakes` files them, newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlakeRow {
+    pub ts: DateTime<Utc>,
+    pub task_id: String,
+    pub run_id: String,
+    /// `verify` (the standing verify or a re-verify grader, on the landing)
+    /// or `held-out` (a held-out oracle).
+    pub gate: &'static str,
+    pub check: String,
+    /// The tests its failing run named, when its runner's output was known.
+    pub failures: Vec<String>,
+}
+
+/// Every flake on the ledger of a finished run, newest first.
+pub fn collect_flakes<S: LifecycleStore + DomainEventStore + ?Sized>(
+    store: &S,
+) -> Result<Vec<FlakeRow>, StoreError> {
+    let filter = LifecycleFilter::default().with_statuses([Status::Done]);
+    let mut rows = Vec::new();
+    for lifecycle in store.list_lifecycles(&filter)? {
+        for event in store.list_domain_events(&lifecycle.run_id)? {
+            let (gate, receipts) = match &event.payload {
+                DomainEventPayload::Landed(landed) => ("verify", &landed.receipts),
+                DomainEventPayload::HeldOutGateEvaluated(gate) => ("held-out", &gate.receipts),
+                _ => continue,
+            };
+            for receipt in receipts.iter().filter(|r| r.flaky) {
+                rows.push(FlakeRow {
+                    ts: event.ts,
+                    task_id: lifecycle.task_id.clone(),
+                    run_id: lifecycle.run_id.clone(),
+                    gate,
+                    check: receipt.grader_name.clone().unwrap_or_default(),
+                    failures: receipt.failures.clone(),
+                });
+            }
+        }
+    }
+    rows.sort_by(|a, b| b.ts.cmp(&a.ts));
+    Ok(rows)
+}
+
+/// `history --flakes`: each flaky test (or check, when its tests were not
+/// named) with how often and when it last flaked, then every flake.
+pub fn render_flakes_text(rows: &[FlakeRow]) -> String {
+    if rows.is_empty() {
+        return "no flakes caught: no landing check has failed and then passed on a rerun"
+            .to_owned();
+    }
+    let mut counts: Vec<(String, usize, DateTime<Utc>)> = Vec::new();
+    for row in rows {
+        let names: Vec<String> = if row.failures.is_empty() {
+            vec![row.check.clone()]
+        } else {
+            row.failures.clone()
+        };
+        for name in names {
+            match counts.iter_mut().find(|(n, ..)| *n == name) {
+                Some((_, count, _)) => *count += 1,
+                None => counts.push((name, 1, row.ts)),
+            }
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+    let mut lines = vec![format!(
+        "{} flake(s) caught at landing, each landed after passing a rerun of the same tree:",
+        rows.len()
+    )];
+    for (name, count, last) in &counts {
+        lines.push(format!(
+            "  {count:>3}x  {}  last {}",
+            short(name, 90),
+            format_history_ts(Some(*last))
+        ));
+    }
+    lines.push(String::new());
+    lines.push(format!(
+        "{:<16}  {:<8}  {:<28}  {:<36}  TESTS",
+        "WHEN", "GATE", "TASK", "RUN"
+    ));
+    for row in rows {
+        lines.push(format!(
+            "{:<16}  {:<8}  {:<28}  {:<36}  {}",
+            format_history_ts(Some(row.ts)),
+            row.gate,
+            short(&row.task_id, 28),
+            row.run_id,
+            if row.failures.is_empty() {
+                short(&row.check, 60)
+            } else {
+                short(&row.failures.join(", "), 60)
+            }
+        ));
+    }
+    lines.join("\n")
+}
+
+/// `history --flakes --json`.
+pub fn flakes_to_json(rows: &[FlakeRow]) -> Value {
+    Value::Array(
+        rows.iter()
+            .map(|row| {
+                json!({
+                    "ts": format_timestamp(&row.ts),
+                    "task_id": row.task_id,
+                    "run_id": row.run_id,
+                    "gate": row.gate,
+                    "check": row.check,
+                    "failures": row.failures,
+                })
+            })
+            .collect(),
+    )
+}
+
 /// Resolve a `show` argument to a run id.
 ///
 /// A literal run id wins; otherwise the argument is treated as a task id
@@ -996,18 +1114,7 @@ fn format_decision_lines(event: &DomainEvent) -> Vec<String> {
                 summary.push_str(&format!("  {}", short(&gate.reason, 80)));
             }
             let mut lines = vec![summary];
-            for receipt in &gate.receipts {
-                let verdict = if receipt.passed { "pass" } else { "FAIL" };
-                let name = receipt
-                    .grader_name
-                    .as_deref()
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or("(unnamed)");
-                lines.push(format!(
-                    "      {verdict}  {name}  {}",
-                    short(&receipt.output_excerpt, 120)
-                ));
-            }
+            lines.extend(gate.receipts.iter().map(receipt_line));
             lines
         }
         DomainEventPayload::LandingParked(parked) => {
@@ -1015,7 +1122,9 @@ fn format_decision_lines(event: &DomainEvent) -> Vec<String> {
             if !parked.detail.is_empty() {
                 line.push_str(&format!("  {}", short(&parked.detail, 80)));
             }
-            vec![line]
+            let mut lines = vec![line];
+            lines.extend(parked.receipts.iter().map(receipt_line));
+            lines
         }
         DomainEventPayload::Landed(landed) => {
             let mut lines = vec![format!(
@@ -1028,6 +1137,7 @@ fn format_decision_lines(event: &DomainEvent) -> Vec<String> {
                     batch.id, batch.index, batch.size
                 ));
             }
+            lines.extend(landed.receipts.iter().map(receipt_line));
             lines
         }
         DomainEventPayload::LandingRedriven(redriven) => {
@@ -1041,6 +1151,49 @@ fn format_decision_lines(event: &DomainEvent) -> Vec<String> {
             vec![line]
         }
         other => vec![format!("  {}", other.kind().as_str())],
+    }
+}
+
+/// One check's receipt: `pass`/`FAIL`/`FLAKY`, its name, how long it ran,
+/// whether a rerun confirmed it, the tests it named, and its output.
+fn receipt_line(receipt: &flywheel_core::events::GateGraderReceipt) -> String {
+    let verdict = match (receipt.passed, receipt.flaky) {
+        (true, true) => "FLAKY",
+        (true, false) => "pass",
+        (false, _) => "FAIL",
+    };
+    let name = receipt
+        .grader_name
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .unwrap_or("(unnamed)");
+    let mut notes = Vec::new();
+    if let Some(ms) = receipt.duration_ms {
+        notes.push(format_duration_ms(ms));
+    }
+    if receipt.reran && !receipt.passed {
+        notes.push("failed twice".to_owned());
+    }
+    if !receipt.failures.is_empty() {
+        notes.push(short(&receipt.failures.join(", "), 80));
+    }
+    let notes = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", notes.join("; "))
+    };
+    format!(
+        "      {verdict}  {name}{notes}  {}",
+        short(&receipt.output_excerpt, 120)
+    )
+}
+
+/// `850 ms`, `12.3 s`, `4m05s`.
+fn format_duration_ms(ms: u64) -> String {
+    match ms {
+        0..1000 => format!("{ms} ms"),
+        1000..60_000 => format!("{:.1} s", ms as f64 / 1000.0),
+        _ => format!("{}m{:02}s", ms / 60_000, (ms / 1000) % 60),
     }
 }
 
@@ -1629,11 +1782,13 @@ mod tests {
                         grader_name: Some("oracle".to_owned()),
                         passed: true,
                         output_excerpt: "3 passed\nin 0.1s".to_owned(),
+                        ..Default::default()
                     },
                     GateGraderReceipt {
                         grader_name: None,
                         passed: false,
                         output_excerpt: String::new(),
+                        ..Default::default()
                     },
                 ],
             }),
@@ -2563,6 +2718,7 @@ attempts :
                     grader_name: Some("hidden-pass".to_owned()),
                     passed: true,
                     output_excerpt: "marker-ok-55 all good".to_owned(),
+                    ..Default::default()
                 },
                 GateGraderReceipt {
                     grader_name: Some("hidden-fail".to_owned()),
@@ -2570,6 +2726,7 @@ attempts :
                     output_excerpt: format!(
                         "marker-bad-55\n{oracle}: line 3: sk-ant-abcdefghijklmnopqrstu: not found"
                     ),
+                    ..Default::default()
                 },
             ],
         });
@@ -2656,6 +2813,73 @@ attempts :
             ["  redriven  re-parked  (was held-out-gate)"]
         );
         assert!(decision_to_json(&automatic).get("initiator").is_none());
+    }
+
+    #[test]
+    fn flakes_are_filed_from_landings_and_gates_and_receipts_say_how_they_ran() {
+        use flywheel_core::events::{GateGraderReceipt, Landed};
+        let store = InMemoryStore::new();
+        let append = |run: &str, ts: DateTime<Utc>, payload: DomainEventPayload| {
+            let lc = store.load_lifecycle(run).unwrap().unwrap();
+            store
+                .append_domain_event(&DomainEvent::new(run, ts, payload), lc.version)
+                .unwrap();
+        };
+        seed_terminal(&store, "a", "run-a", Status::Done, "", t0(), "");
+        seed_terminal(&store, "b", "run-b", Status::Done, "", t0(), "");
+        let flaky = GateGraderReceipt {
+            grader_name: Some("scripts/check.sh".into()),
+            passed: true,
+            flaky: true,
+            reran: true,
+            duration_ms: Some(125_000),
+            failures: vec!["t::race".into()],
+            ..GateGraderReceipt::default()
+        };
+        let landed = DomainEventPayload::Landed(Landed {
+            strategy: "merge".into(),
+            landed_ref: "abc".into(),
+            receipts: vec![flaky.clone()],
+            ..Landed::default()
+        });
+        append("run-a", t0() + Duration::minutes(10), landed.clone());
+        append(
+            "run-b",
+            t0() + Duration::minutes(20),
+            DomainEventPayload::HeldOutGateEvaluated(HeldOutGateEvaluated {
+                outcome: "pass".into(),
+                reason: "ok".into(),
+                receipts: vec![
+                    GateGraderReceipt {
+                        grader_name: Some("oracle".into()),
+                        passed: true,
+                        ..GateGraderReceipt::default()
+                    },
+                    GateGraderReceipt {
+                        grader_name: Some("oracle-2".into()),
+                        ..flaky.clone()
+                    },
+                ],
+            }),
+        );
+        let rows = collect_flakes(&store).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].task_id.as_str(), rows[0].gate), ("b", "held-out"));
+        assert_eq!((rows[1].task_id.as_str(), rows[1].gate), ("a", "verify"));
+        let text = render_flakes_text(&rows);
+        assert!(text.starts_with("2 flake(s) caught"), "{text}");
+        assert!(
+            text.contains("  2x  t::race  last 2026-06-01 12:20"),
+            "{text}"
+        );
+        assert_eq!(flakes_to_json(&rows)[1]["failures"][0], "t::race");
+        assert!(render_flakes_text(&[]).starts_with("no flakes caught"));
+
+        let event = DomainEvent::new("run-a", t0(), landed);
+        assert_eq!(
+            format_decision_lines(&event)[1],
+            "      FLAKY  scripts/check.sh (2m05s; t::race)  "
+        );
     }
 
     #[test]

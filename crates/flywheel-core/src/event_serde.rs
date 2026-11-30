@@ -495,18 +495,25 @@ mod tests {
                 grader_name: Some("check".into()),
                 passed: false,
                 output_excerpt: "boom\n".into(),
+                duration_ms: Some(4200),
+                reran: true,
+                flaky: false,
+                failures: vec!["a::b".into()],
             }],
             agent_turns: Some(12),
             agent_wall_seconds: Some(90.5),
+            tree: "b1..t2".into(),
         }));
         assert_eq!(
             Value::Object(event_payload(&event.payload).unwrap()),
             json!({
                 "park_kind": "merge-conflict",
                 "detail": "resolver exhausted",
-                "receipts": [{"grader_name": "check", "passed": false, "output_excerpt": "boom\n"}],
+                "receipts": [{"grader_name": "check", "passed": false, "output_excerpt": "boom\n",
+                              "duration_ms": 4200, "reran": true, "failures": ["a::b"]}],
                 "agent_turns": 12,
-                "agent_wall_seconds": 90.5
+                "agent_wall_seconds": 90.5,
+                "tree": "b1..t2"
             })
         );
     }
@@ -531,6 +538,7 @@ mod tests {
             agent_turns: Some(3),
             agent_wall_seconds: Some(1.25),
             batch: None,
+            ..Default::default()
         }));
         assert_eq!(
             Value::Object(event_payload(&pr.payload).unwrap()),
@@ -612,11 +620,13 @@ mod tests {
                         grader_name: Some("oracle-a".into()),
                         passed: true,
                         output_excerpt: "all good\n".into(),
+                        ..Default::default()
                     },
                     GateGraderReceipt {
                         grader_name: None,
                         passed: false,
                         output_excerpt: "assertion failed\n".into(),
+                        ..Default::default()
                     },
                 ],
             },

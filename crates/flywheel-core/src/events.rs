@@ -287,6 +287,22 @@ pub struct GateGraderReceipt {
     pub passed: bool,
     #[serde(default)]
     pub output_excerpt: String,
+    /// How long the check ran (ms; both runs when it was rerun). `None`
+    /// on records written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// A failing check is rerun once on the same tree: set when it was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reran: bool,
+    /// It failed, and passed when rerun on the same tree (or every test
+    /// that failed passed in the other run): a flake, not a regression.
+    /// `passed` is then true and `output_excerpt` is the failing run's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flaky: bool,
+    /// The tests a failing run named as failed (a flake's: the first
+    /// run's), when its output was in a known runner's format.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<String>,
 }
 
 /// Records that a DONE run's branch could not be landed at submit time and
@@ -324,6 +340,12 @@ pub struct LandingParked {
     pub agent_turns: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_wall_seconds: Option<f64>,
+    /// What the strategy would land, as it identifies it (the merge
+    /// strategy: `<base tip>..<branch tip>`): a re-drive of an unchanged
+    /// tree whose failure was confirmed by a rerun is not made. Empty when
+    /// unknown, and omitted.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tree: String,
 }
 
 /// Records that a DONE run's branch actually landed at submit time, carrying
@@ -365,6 +387,11 @@ pub struct Landed {
     pub agent_wall_seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<LandedBatch>,
+    /// The standing verify's receipts on the tree that landed: its
+    /// duration, and whether it passed only on a rerun (a flake). Empty
+    /// without a `verify` command, and omitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<GateGraderReceipt>,
 }
 
 /// The landing batch a [`Landed`] witness landed through (spec 00089).
@@ -1169,6 +1196,7 @@ mod tests {
                     grader_name: Some("oracle".into()),
                     passed: false,
                     output_excerpt: "boom\n".into(),
+                    ..Default::default()
                 }],
             }),
             DomainEventPayload::LandingRedriven(LandingRedriven {

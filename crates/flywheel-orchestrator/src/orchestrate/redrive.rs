@@ -9,7 +9,7 @@ use crate::claims::{
     STOP_DANGLING_PREREQUISITE, STOP_NO_PROGRESS, STOP_NO_PROGRESS_RESET, STOP_RETRIES_ESCALATED,
     TaskClaim,
 };
-use crate::held_out_gate::{GateOptions, HeldOutGraderSource, LandingDecision, gate_landing};
+use crate::held_out_gate::{GateOptions, HeldOutGraderSource, LandingDecision, gate_landing_on};
 use crate::sources::LogSink;
 use crate::strategy::{
     CandidateTree, LandabilityVerdict, SubmitOutcome, SubmitRequest, SubmitStrategy, panic_message,
@@ -100,6 +100,23 @@ pub struct RedriveOutcome {
     pub attempts: u32,
     /// The last observed park cause (empty for `Landed`).
     pub park_kind: String,
+}
+
+/// The tree a re-attempt would land, when it is the one `park` failed on
+/// and a rerun confirmed that failure (a check failed twice there): `None`
+/// when anything moved, the strategy has no tree notion, or the park was
+/// not confirmed (a flake passes its rerun and never parks).
+fn unchanged_since_confirmed(
+    strategy: &dyn SubmitStrategy,
+    request: &SubmitRequest,
+    park: &LandingParked,
+) -> Option<String> {
+    let confirmed = park.receipts.iter().any(|r| r.reran && !r.passed);
+    if !confirmed || park.tree.is_empty() {
+        return None;
+    }
+    let now = probe_landability(Some(strategy), request).ok()?;
+    (now.landable && now.tree == park.tree).then_some(now.tree)
 }
 
 /// Every `LandingParked` event on `run_id`, in ledger order.
@@ -254,13 +271,18 @@ pub(super) async fn land_once<E>(
         ..request.clone()
     });
     let mut log_line = |line: &str| emit(path.log, line);
-    let decision = gate_landing(
+    let decision = gate_landing_on(
         path.control.as_ref(),
         path.held_out_source,
         graded.as_ref().unwrap_or(request),
         path.gate_options,
         || (path.now)(),
         &mut log_line,
+        || {
+            probe_landability(Some(path.strategy), request)
+                .map(|verdict| verdict.tree)
+                .unwrap_or_default()
+        },
     )
     .await;
     drop(candidate);
@@ -423,7 +445,18 @@ pub async fn redrive_parked_landings(
         // `submit_guarded`); `None` while the ledger's last park is current.
         let mut unrecorded: Option<(String, String)> = None;
         let mut unrecorded_count = 0u32;
+        // Set when the latest park's failure was confirmed by a rerun on
+        // the very tree a re-attempt would land again: it would rerun the
+        // same check on the same input, so it is routed instead.
+        let mut confirmed: Option<String> = None;
         while made < ctx.bound {
+            if unrecorded.is_none()
+                && let Some(last) = parks.last()
+                && let Some(tree) = unchanged_since_confirmed(ctx.strategy, request, last)
+            {
+                confirmed = Some(tree);
+                break;
+            }
             let Some(claim) = super::acquire_with_grace(
                 ctx.claims.as_ref(),
                 &task_id,
@@ -552,11 +585,18 @@ pub async fn redrive_parked_landings(
             });
             continue;
         }
-        if made >= ctx.bound {
-            let mut detail = format!(
-                "landing re-drive exhausted {} re-attempt(s) without landing; last park cause {:?}: {}",
-                ctx.bound, park_kind, last_detail
-            );
+        if made >= ctx.bound || confirmed.is_some() {
+            let mut detail = match &confirmed {
+                Some(tree) => format!(
+                    "a rerun on the same tree confirmed the failure and nothing it lands on has \
+                     moved ({tree}); not re-driven ({attempts} re-attempt(s) made); park cause \
+                     {park_kind:?}: {last_detail}"
+                ),
+                None => format!(
+                    "landing re-drive exhausted {} re-attempt(s) without landing; last park cause {:?}: {}",
+                    ctx.bound, park_kind, last_detail
+                ),
+            };
             if unrecorded_count > 0 {
                 detail = format!(
                     "{detail} ({unrecorded_count} re-attempt(s) parked without a recorded landing-parked event)"

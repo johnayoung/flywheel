@@ -127,6 +127,10 @@ pub struct GateVerdict {
     pub reason: String,
     #[serde(default)]
     pub results: Vec<GraderResultRecord>,
+    /// The first run's records when a grader failed and the gate was run
+    /// again on the same tree (`results` is the rerun's, which decides).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub first_run: Vec<GraderResultRecord>,
 }
 
 impl GateVerdict {
@@ -135,6 +139,7 @@ impl GateVerdict {
             outcome,
             reason: reason.into(),
             results: Vec::new(),
+            first_run: Vec::new(),
         }
     }
 
@@ -157,15 +162,23 @@ impl GateVerdict {
     }
 
     /// One bounded receipt per executed held-out grader, in execution order.
+    /// A rerun's receipts say which grader flaked ([`crate::flake`]).
     pub fn receipts(&self) -> Vec<GateGraderReceipt> {
-        self.results
-            .iter()
-            .map(|record| GateGraderReceipt {
-                grader_name: record.grader_name.clone(),
-                passed: record.passed,
-                output_excerpt: gate_grader_excerpt(&record.payload, GATE_EXCERPT_MAX_BYTES),
-            })
-            .collect()
+        let receipts = record_receipts(&self.results);
+        if self.first_run.is_empty() {
+            return receipts;
+        }
+        crate::flake::rerun_verdict(
+            record_receipts(&self.first_run),
+            false,
+            Some((receipts, self.passed())),
+        )
+        .1
+    }
+
+    /// True when a grader failed and passed when the gate ran again.
+    pub fn flaked(&self) -> bool {
+        self.passed() && !self.first_run.is_empty()
     }
 
     /// The ledger witness for this evaluation (emitted for every outcome).
@@ -176,6 +189,28 @@ impl GateVerdict {
             receipts: self.receipts(),
         }
     }
+}
+
+/// One bounded receipt per record, with its duration and failed tests.
+fn record_receipts(records: &[GraderResultRecord]) -> Vec<GateGraderReceipt> {
+    records
+        .iter()
+        .map(|record| {
+            let excerpt = gate_grader_excerpt(&record.payload, GATE_EXCERPT_MAX_BYTES);
+            GateGraderReceipt {
+                grader_name: record.grader_name.clone(),
+                passed: record.passed,
+                failures: if record.passed {
+                    Vec::new()
+                } else {
+                    crate::flake::failing_tests(&excerpt)
+                },
+                output_excerpt: excerpt,
+                duration_ms: Some(record.duration_ms),
+                ..GateGraderReceipt::default()
+            }
+        })
+        .collect()
 }
 
 // --- Sources ---------------------------------------------------------------------------
@@ -714,32 +749,61 @@ where
         per_grader_timeout: options.per_grader_timeout,
         ..CommandGraderOptions::default()
     };
-    let recorder = GateGraderRecorder::default();
     // Held-out gate checks sit outside the lifecycle's attempt numbering;
     // the engine returns receipts, it does not persist lifecycle history.
-    let records =
-        match run_command_graders(&gate_task, &recorder, run_id, 0, &runner_options, now).await {
-            Ok(records) => records,
-            Err(err) => {
-                return GateVerdict::fail_closed(format!("grader runner errored ({err})"));
-            }
-        };
-
-    let ran_all = records.len() == expected;
-    let all_passed = records.iter().all(|record| record.passed);
-    if ran_all && all_passed {
+    let mut now = now;
+    let mut run_once = async || {
+        let recorder = GateGraderRecorder::default();
+        run_command_graders(&gate_task, &recorder, run_id, 0, &runner_options, &mut now).await
+    };
+    let passed = |records: &[GraderResultRecord]| {
+        records.len() == expected && records.iter().all(|record| record.passed)
+    };
+    let records = match run_once().await {
+        Ok(records) => records,
+        Err(err) => {
+            return GateVerdict::fail_closed(format!("grader runner errored ({err})"));
+        }
+    };
+    if passed(&records) {
         return GateVerdict {
             outcome: GateOutcome::Pass,
             reason: format!(
                 "all {expected} held-out grader(s) passed against the committed result"
             ),
             results: records,
+            first_run: Vec::new(),
+        };
+    }
+    // A failure is rerun once on the same tree before it blocks: one that
+    // passes then is a flake ([`crate::flake`]).
+    let first_run = records;
+    let records = match run_once().await {
+        Ok(records) => records,
+        Err(err) => {
+            return GateVerdict::fail_closed(format!("grader runner errored ({err})"));
+        }
+    };
+    if passed(&records) {
+        return GateVerdict {
+            outcome: GateOutcome::Pass,
+            reason: format!(
+                "all {expected} held-out grader(s) passed against the committed result on a \
+                 rerun (a flake: {})",
+                fail_reason(&first_run, expected)
+            ),
+            results: records,
+            first_run,
         };
     }
     GateVerdict {
         outcome: GateOutcome::Fail,
-        reason: fail_reason(&records, expected),
+        reason: format!(
+            "{} (confirmed on a rerun of the same tree)",
+            fail_reason(&records, expected)
+        ),
         results: records,
+        first_run,
     }
 }
 
@@ -856,6 +920,8 @@ pub fn record_held_out_gate_park<S>(
     store: &S,
     run_id: &str,
     detail: &str,
+    receipts: Vec<GateGraderReceipt>,
+    tree: &str,
     now: DateTime<Utc>,
 ) -> Result<bool, StoreError>
 where
@@ -870,6 +936,8 @@ where
         DomainEventPayload::LandingParked(LandingParked {
             park_kind: PARK_KIND_HELD_OUT_GATE.to_owned(),
             detail: detail.to_owned(),
+            receipts,
+            tree: tree.to_owned(),
             ..LandingParked::default()
         }),
     );
@@ -959,8 +1027,26 @@ pub async fn gate_landing<S, F>(
     source: Option<&dyn HeldOutGraderSource>,
     request: &SubmitRequest,
     options: &GateOptions,
+    now: F,
+    log: &mut (dyn FnMut(&str) + Send),
+) -> LandingDecision
+where
+    S: LifecycleStore + DomainEventStore + ?Sized,
+    F: FnMut() -> DateTime<Utc>,
+{
+    gate_landing_on(store, source, request, options, now, log, String::new).await
+}
+
+/// [`gate_landing`], recording on a park what it would have landed
+/// (`tree`, asked only then: [`crate::strategy::LandabilityVerdict::tree`]).
+pub async fn gate_landing_on<S, F>(
+    store: &S,
+    source: Option<&dyn HeldOutGraderSource>,
+    request: &SubmitRequest,
+    options: &GateOptions,
     mut now: F,
     log: &mut (dyn FnMut(&str) + Send),
+    tree: impl FnOnce() -> String,
 ) -> LandingDecision
 where
     S: LifecycleStore + DomainEventStore + ?Sized,
@@ -1001,7 +1087,14 @@ where
             verdict: Some(verdict),
         };
     }
-    if let Err(err) = record_held_out_gate_park(store, &request.run_id, &verdict.reason, now()) {
+    if let Err(err) = record_held_out_gate_park(
+        store,
+        &request.run_id,
+        &verdict.reason,
+        verdict.receipts(),
+        &tree(),
+        now(),
+    ) {
         log(&format!(
             "[orchestrate] {}: failed to record held-out-gate landing-parked event ({err})",
             request.task_id
@@ -1922,6 +2015,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_grader_that_fails_once_and_passes_on_the_rerun_is_a_flake_and_lands() {
+        let tmp = TempDir::new().unwrap();
+        let committed = tree(&tmp, "tree");
+        let root = tmp.path().join("held_out");
+        let mark = tmp.path().join("ran-once");
+        register(
+            &root,
+            "task-flaky",
+            json!([
+                cmd("true", "steady"),
+                cmd(
+                    &format!(
+                        "test -f {m} || {{ touch {m}; echo 'test t::race ... FAILED'; exit 1; }}",
+                        m = shell_quote(&mark.to_string_lossy())
+                    ),
+                    "racy"
+                )
+            ]),
+        );
+        let verdict = evaluate(&task("task-flaky"), &root, &committed, "run-fl").await;
+        assert!(verdict.passed() && verdict.flaked(), "{}", verdict.reason);
+        assert!(
+            verdict.reason.contains("rerun (a flake"),
+            "{}",
+            verdict.reason
+        );
+        let receipts = verdict.receipts();
+        assert!(!receipts[0].flaky);
+        assert!(receipts[1].flaky && receipts[1].passed && receipts[1].reran);
+        assert_eq!(receipts[1].failures, ["t::race"]);
+        assert!(
+            receipts[1].output_excerpt.contains("FAILED"),
+            "the failing run's output"
+        );
+    }
+
+    #[tokio::test]
     async fn verdict_event_carries_bounded_receipts() {
         let tmp = TempDir::new().unwrap();
         let committed = tree(&tmp, "tree");
@@ -1938,18 +2068,31 @@ mod tests {
         let event = verdict.to_event();
         assert_eq!(event.outcome, "fail");
         assert_eq!(event.reason, verdict.reason);
+        assert!(event.receipts.iter().all(|r| r.duration_ms.is_some()));
+        assert!(event.receipts[1].reran, "a failure is confirmed by a rerun");
+        let receipts: Vec<GateGraderReceipt> = event
+            .receipts
+            .iter()
+            .map(|r| GateGraderReceipt {
+                duration_ms: None,
+                reran: false,
+                ..r.clone()
+            })
+            .collect();
         assert_eq!(
-            event.receipts,
+            receipts,
             vec![
                 GateGraderReceipt {
                     grader_name: Some("first".into()),
                     passed: true,
                     output_excerpt: "ok-out\n".into(),
+                    ..Default::default()
                 },
                 GateGraderReceipt {
                     grader_name: Some("second".into()),
                     passed: false,
                     output_excerpt: "bad\n".into(),
+                    ..Default::default()
                 },
             ]
         );
@@ -2022,7 +2165,10 @@ mod tests {
         let before = store.load_lifecycle("run-1").unwrap().unwrap();
         let verdict = GateVerdict::new(GateOutcome::Fail, "held-out gate FAILED");
         assert!(record_held_out_gate_verdict(&store, "run-1", &verdict, Utc::now()).unwrap());
-        assert!(record_held_out_gate_park(&store, "run-1", &verdict.reason, Utc::now()).unwrap());
+        assert!(
+            record_held_out_gate_park(&store, "run-1", &verdict.reason, Vec::new(), "", Utc::now())
+                .unwrap()
+        );
         let after = store.load_lifecycle("run-1").unwrap().unwrap();
         assert_eq!(after.version, before.version + 2);
         assert_eq!(after.status, before.status);
@@ -2058,7 +2204,9 @@ mod tests {
         let store = InMemoryStore::new();
         let verdict = GateVerdict::new(GateOutcome::Pass, "ok");
         assert!(!record_held_out_gate_verdict(&store, "ghost", &verdict, Utc::now()).unwrap());
-        assert!(!record_held_out_gate_park(&store, "ghost", "x", Utc::now()).unwrap());
+        assert!(
+            !record_held_out_gate_park(&store, "ghost", "x", Vec::new(), "", Utc::now()).unwrap()
+        );
         assert!(store.list_domain_events("ghost").unwrap().is_empty());
     }
 

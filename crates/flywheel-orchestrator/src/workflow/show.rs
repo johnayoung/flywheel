@@ -35,6 +35,19 @@ pub fn cmd_history(
     fallback_phases: &BTreeMap<String, String>,
     out: &mut dyn Write,
 ) -> Result<i32, WorkflowError> {
+    if args.flakes {
+        let rows = crate::history::collect_flakes(store)?;
+        if args.json {
+            writeln!(
+                out,
+                "{}",
+                py_json_dumps_indent2(&crate::history::flakes_to_json(&rows))
+            )?;
+        } else {
+            writeln!(out, "{}", crate::history::render_flakes_text(&rows))?;
+        }
+        return Ok(0);
+    }
     let statuses: Vec<Status> = if args.status.is_empty() {
         TERMINAL_STATUSES.to_vec()
     } else {
@@ -287,6 +300,7 @@ mod tests {
                     grader_name: Some("oracle-x".into()),
                     passed: false,
                     output_excerpt: excerpt.into(),
+                    ..Default::default()
                 }],
             }),
         );

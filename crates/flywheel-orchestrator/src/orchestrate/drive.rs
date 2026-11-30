@@ -2,7 +2,7 @@
 //! submit, report to the source, tear down the sandbox, release the lease.
 
 use crate::claims::{ClaimStore, TaskClaim};
-use crate::held_out_gate::{GateOptions, GateOutcome, HeldOutGraderSource, gate_landing};
+use crate::held_out_gate::{GateOptions, GateOutcome, HeldOutGraderSource, gate_landing_on};
 use crate::landing_queue::LandingTicket;
 use crate::sources::{GraderReceipt, LogSink, WorkItem, WorkReport, WorkSource};
 use crate::strategy::{SandboxHandle, SubmitRequest, SubmitStrategy, submit_guarded};
@@ -373,13 +373,20 @@ pub(super) async fn drive_under_lease(
     let submit_request =
         submit_request_for(item, &run_id, status, &sandbox).with_receipts(receipts.clone());
     let mut log_line = |line: &str| emit(ctx.log.as_ref(), line);
-    let decision = gate_landing(
+    let decision = gate_landing_on(
         ctx.control.as_ref(),
         ctx.held_out_source.as_deref(),
         &submit_request,
         &ctx.gate_options,
         || (ctx.now)(),
         &mut log_line,
+        || {
+            ctx.landability_probe
+                .as_deref()
+                .and_then(|probe| probe_landability(Some(probe), &submit_request).ok())
+                .map(|verdict| verdict.tree)
+                .unwrap_or_default()
+        },
     )
     .await;
     let (gate, gate_reason): (Option<GateOutcome>, String) = match &decision {

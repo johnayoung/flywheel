@@ -35,6 +35,7 @@ use flywheel_core::store::{
     DomainEventStore, GraderResultRecord, GraderResultStore, JsonObject, LifecycleStore, StoreError,
 };
 use flywheel_core::task::Grader;
+use flywheel_orchestrator::flake;
 use flywheel_orchestrator::held_out_gate::{
     GateOptions, HeldOutGraderSource, evaluate_held_out_gate,
 };
@@ -819,6 +820,31 @@ fn run_shell(command: &str, cwd: &Path, env: Option<&BTreeMap<String, String>>) 
     }
 }
 
+/// A landing's receipts: the standing verify's, after any re-verify
+/// grader that passed only on a rerun (a flake worth keeping on record).
+fn flaked(
+    reverify: Vec<GateGraderReceipt>,
+    verify: Vec<GateGraderReceipt>,
+) -> Vec<GateGraderReceipt> {
+    reverify
+        .into_iter()
+        .filter(|r| r.flaky)
+        .chain(verify)
+        .collect()
+}
+
+/// A failed command's output tail for the log (stderr, else stdout).
+fn failed_tail(proc: &GitOutput) -> String {
+    char_tail(
+        if proc.stderr.is_empty() {
+            &proc.stdout
+        } else {
+            &proc.stderr
+        },
+        2000,
+    )
+}
+
 /// The last `limit` characters of `text` after trimming.
 fn char_tail(text: &str, limit: usize) -> String {
     let trimmed = text.trim();
@@ -1398,7 +1424,28 @@ impl GitWorktreeSubmitter {
                  its base"
             )));
         }
-        Ok(LandabilityVerdict::landable())
+        Ok(LandabilityVerdict::landable().with_tree(self.tree_identity(req)?))
+    }
+
+    /// What landing `req` would land: `<base tip>..<branch tip>`. The same
+    /// identity on a later probe means nothing it depends on has moved.
+    pub fn tree_identity(&self, req: &SubmitRequest) -> Result<String, GitError> {
+        let phase = self.phase_of(req.task_file.as_deref());
+        let branch = self.branch(&req.task_id, &phase);
+        let base = self.landing_base_for(&phase)?;
+        let tip = |name: &str| -> Result<String, GitError> {
+            let out = git(&self.repo_root, &["rev-parse", "--verify", "--quiet", name])?;
+            Ok(if out.ok() {
+                out.trimmed().to_owned()
+            } else {
+                String::new()
+            })
+        };
+        let (base_tip, branch_tip) = (tip(&base)?, tip(&branch)?);
+        if base_tip.is_empty() || branch_tip.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(format!("{base_tip}..{branch_tip}"))
     }
 
     // --- the ladder ----------------------------------------------------------------------------
@@ -1513,7 +1560,7 @@ impl GitWorktreeSubmitter {
                 worktree.display()
             ));
             return Ok(self.park(
-                &req.run_id,
+                req,
                 PARK_KIND_UNCOMMITTED_WORK,
                 format!(
                     "DONE with an uncommitted tree on {branch}; worktree preserved at {}",
@@ -1557,7 +1604,7 @@ impl GitWorktreeSubmitter {
                 landing.worktree.display()
             ));
             return Ok(self.park(
-                &req.run_id,
+                req,
                 PARK_KIND_PROTECTED_PATHS,
                 format!(
                     "{} touches protected path(s) {joined}; refusing to merge, worktree preserved at {}",
@@ -1581,7 +1628,7 @@ impl GitWorktreeSubmitter {
                     landing.worktree.display()
                 ));
                 return Ok(self.park(
-                    &req.run_id,
+                    req,
                     PARK_KIND_STANDING_VERIFY,
                     format!(
                         "{} failed the standing build invariant (the `verify` key) against the \
@@ -1611,7 +1658,13 @@ impl GitWorktreeSubmitter {
                     "Merged {} into {land_ref} ({} commit(s))",
                     landing.branch, landing.commit_count
                 ));
-                return self.land(&landing, &land_ref, RUNG_FAST_FORWARD, None);
+                return self.land(
+                    &landing,
+                    &land_ref,
+                    RUNG_FAST_FORWARD,
+                    None,
+                    verify.receipts,
+                );
             }
         }
 
@@ -1634,7 +1687,7 @@ impl GitWorktreeSubmitter {
                 landing.worktree.display()
             ));
             return Ok(self.park(
-                &req.run_id,
+                req,
                 PARK_KIND_DIVERGENT_BASE,
                 format!(
                     "{} failed post-rebase re-verification against the advanced {}; its command \
@@ -1657,7 +1710,7 @@ impl GitWorktreeSubmitter {
                 landing.worktree.display()
             ));
             return Ok(self.park(
-                &req.run_id,
+                req,
                 PARK_KIND_STANDING_VERIFY,
                 format!(
                     "{} failed the standing build invariant (the `verify` key) against the rebased \
@@ -1682,7 +1735,13 @@ impl GitWorktreeSubmitter {
                 "Merged {} into {land_ref} after rebase ({} commit(s))",
                 landing.branch, landing.commit_count
             ));
-            return self.land(&landing, &land_ref, RUNG_REBASE, None);
+            return self.land(
+                &landing,
+                &land_ref,
+                RUNG_REBASE,
+                None,
+                flaked(reverify.receipts, verify.receipts),
+            );
         }
         self.log(format!(
             "post-rebase FF failed for {}; parking worktree at {}",
@@ -1690,7 +1749,7 @@ impl GitWorktreeSubmitter {
             landing.worktree.display()
         ));
         Ok(self.park(
-            &req.run_id,
+            req,
             PARK_KIND_DIVERGENT_BASE,
             format!(
                 "{} cannot fast-forward {land_ref} even after a clean rebase + re-verify; \
@@ -1755,7 +1814,7 @@ impl GitWorktreeSubmitter {
                 worktree.display()
             ));
             return Ok(self.park(
-                &req.run_id,
+                req,
                 PARK_KIND_MERGE_CONFLICT,
                 format!(
                     "{branch} cannot fast-forward or rebase onto {base}; the merge-fallback of \
@@ -1824,7 +1883,7 @@ impl GitWorktreeSubmitter {
                     worktree.display()
                 ));
                 return Ok(self.park(
-                    &req.run_id,
+                    req,
                     PARK_KIND_MERGE_CONFLICT,
                     format!(
                         "{branch} merge-fallback conflicted and the bounded conflict-resolution \
@@ -1853,7 +1912,7 @@ impl GitWorktreeSubmitter {
                 worktree.display()
             ));
             return Ok(self.park(
-                &req.run_id,
+                req,
                 PARK_KIND_MERGE_CONFLICT,
                 format!(
                     "{branch} merge-fallback conflicted and the bounded conflict-resolution \
@@ -1939,7 +1998,7 @@ impl GitWorktreeSubmitter {
                  parking worktree at {wt}"
             ));
             return Ok(self.park(
-                &req.run_id,
+                req,
                 PARK_KIND_PROTECTED_PATHS,
                 format!(
                     "{branch} {prefix}touches protected path(s) {joined} on the {tree} tree it \
@@ -1956,7 +2015,7 @@ impl GitWorktreeSubmitter {
                 "{label} re-verification failed for {branch}; parking worktree at {wt}"
             ));
             return Ok(self.park(
-                &req.run_id,
+                req,
                 PARK_KIND_DIVERGENT_BASE,
                 format!(
                     "{branch} {prefix}failed post-merge re-verification against the merged {base}; \
@@ -1973,7 +2032,7 @@ impl GitWorktreeSubmitter {
                 "{label} standing verify failed for {branch}; parking worktree at {wt}"
             ));
             return Ok(self.park(
-                &req.run_id,
+                req,
                 PARK_KIND_STANDING_VERIFY,
                 format!(
                     "{branch} {prefix}failed the standing build invariant (the `verify` key) against \
@@ -1990,7 +2049,7 @@ impl GitWorktreeSubmitter {
                 "{label} held-out gate blocked {branch}; parking worktree at {wt}"
             ));
             return Ok(self.park(
-                &req.run_id,
+                req,
                 PARK_KIND_HELD_OUT_GATE,
                 format!(
                     "{branch} {prefix}was blocked by the declared held-out landing gate on the \
@@ -2011,7 +2070,7 @@ impl GitWorktreeSubmitter {
                 "{label} FF of {branch} onto {land_ref} was refused; parking worktree at {wt}"
             ));
             return Ok(self.park(
-                &req.run_id,
+                req,
                 PARK_KIND_DIVERGENT_BASE,
                 format!(
                     "{branch} passed {label} re-verification but the fast-forward onto {land_ref} \
@@ -2031,7 +2090,13 @@ impl GitWorktreeSubmitter {
                 "Merged {branch} into {land_ref} via merge-fallback ({commit_count} commit(s))"
             )),
         }
-        self.land(landing, &land_ref, rung.rung(), usage)
+        self.land(
+            landing,
+            &land_ref,
+            rung.rung(),
+            usage,
+            flaked(reverify.receipts, verify.receipts),
+        )
     }
 
     /// Record the landed witness and dispose of the worktree per retention.
@@ -2041,6 +2106,7 @@ impl GitWorktreeSubmitter {
         land_ref: &str,
         rung: &str,
         usage: Option<AgentUsage>,
+        receipts: Vec<GateGraderReceipt>,
     ) -> Result<SubmitOutcome, SubmitError> {
         let landed_ref = git(&self.repo_root, &["rev-parse", land_ref])?
             .trimmed()
@@ -2054,6 +2120,7 @@ impl GitWorktreeSubmitter {
                 agent_turns: usage.map(|u| u.turns),
                 agent_wall_seconds: usage.map(|u| u.wall_seconds),
                 batch: Some(landing.batch.clone()),
+                receipts,
             },
         );
         self.teardown_on_done(&landing.worktree, &landing.branch)?;
@@ -2077,7 +2144,7 @@ impl GitWorktreeSubmitter {
                     worktree.display()
                 ));
                 self.park(
-                    &request.run_id,
+                    request,
                     PARK_KIND_SUBMIT_ERROR,
                     format!(
                         "submit raised {}: {err}; worktree left parked at {}",
@@ -2097,33 +2164,28 @@ impl GitWorktreeSubmitter {
     fn contain_panic(&self, request: &SubmitRequest, message: &str) -> SubmitOutcome {
         let detail = format!("submit strategy panicked: {message}");
         self.log(format!("submit panic for {}: {message}", request.task_id));
-        self.park(
-            &request.run_id,
-            PARK_KIND_SUBMIT_ERROR,
-            detail,
-            Vec::new(),
-            None,
-        )
+        self.park(request, PARK_KIND_SUBMIT_ERROR, detail, Vec::new(), None)
     }
 
     /// Record the park witness and return the park outcome; the worktree and
     /// branch are left exactly as they are.
     fn park(
         &self,
-        run_id: &str,
+        req: &SubmitRequest,
         park_kind: &str,
         detail: String,
         receipts: Vec<GateGraderReceipt>,
         usage: Option<AgentUsage>,
     ) -> SubmitOutcome {
         self.record_landing_park(
-            run_id,
+            &req.run_id,
             &LandingParked {
                 park_kind: park_kind.to_owned(),
                 detail: detail.clone(),
                 receipts,
                 agent_turns: usage.map(|u| u.turns),
                 agent_wall_seconds: usage.map(|u| u.wall_seconds),
+                tree: self.tree_identity(req).unwrap_or_default(),
             },
         );
         SubmitOutcome::parked(park_kind, detail)
@@ -2167,6 +2229,7 @@ impl GitWorktreeSubmitter {
                 grader_name: Some(grader_label(record)),
                 passed: record.passed,
                 output_excerpt: payload_excerpt(&record.payload),
+                ..Default::default()
             })
             .collect();
         if verdict.blocks_landing() {
@@ -2249,40 +2312,68 @@ impl GitWorktreeSubmitter {
             env: self.grader_env.clone(),
             ..CommandGraderOptions::default()
         };
-        let recorder = ReverifyRecorder::new();
-        let run = block_on_dedicated_thread(|| async {
-            // Merge-gate checks sit outside the lifecycle's attempt numbering;
-            // receipts are logged, not persisted.
-            run_command_graders(&req.task, &recorder, &req.run_id, 0, &options, Utc::now).await
-        })
-        .map_err(SubmitError::Runtime)?;
-        let records = match run {
-            Ok(records) => records,
-            Err(err) => {
-                // The in-memory recorder never fails and no artifacts dir is
-                // set, so this is unreachable in practice; fail closed anyway.
+        let once = || -> Result<(bool, Vec<GateGraderReceipt>), SubmitError> {
+            let recorder = ReverifyRecorder::new();
+            let run = block_on_dedicated_thread(|| async {
+                // Merge-gate checks sit outside the lifecycle's attempt numbering;
+                // receipts are logged, not persisted.
+                run_command_graders(&req.task, &recorder, &req.run_id, 0, &options, Utc::now).await
+            })
+            .map_err(SubmitError::Runtime)?;
+            let records = match run {
+                Ok(records) => records,
+                Err(err) => {
+                    // The in-memory recorder never fails and no artifacts dir is
+                    // set, so this is unreachable in practice; fail closed anyway.
+                    self.log(format!(
+                        "re-verify {}: grader runner errored ({err}); treating as failed",
+                        req.task_id
+                    ));
+                    recorder.records()
+                }
+            };
+            let mut receipts = Vec::with_capacity(records.len());
+            for record in &records {
+                let label = grader_label(record);
+                let verdict = if record.passed { "pass" } else { "FAIL" };
                 self.log(format!(
-                    "re-verify {}: grader runner errored ({err}); treating as failed",
-                    req.task_id
+                    "re-verify {}: {verdict} [{label}] ({}ms)",
+                    req.task_id, record.duration_ms
                 ));
-                recorder.records()
+                let excerpt = payload_excerpt(&record.payload);
+                receipts.push(GateGraderReceipt {
+                    grader_name: Some(record.grader_name.clone().unwrap_or(label)),
+                    passed: record.passed,
+                    failures: if record.passed {
+                        Vec::new()
+                    } else {
+                        flake::failing_tests(&excerpt)
+                    },
+                    output_excerpt: excerpt,
+                    duration_ms: Some(record.duration_ms),
+                    ..Default::default()
+                });
             }
+            let passed = records.len() == command_count && records.iter().all(|r| r.passed);
+            Ok((passed, receipts))
         };
-        let mut receipts = Vec::with_capacity(records.len());
-        for record in &records {
-            let label = grader_label(record);
-            let verdict = if record.passed { "pass" } else { "FAIL" };
-            self.log(format!(
-                "re-verify {}: {verdict} [{label}] ({}ms)",
-                req.task_id, record.duration_ms
-            ));
-            receipts.push(GateGraderReceipt {
-                grader_name: Some(record.grader_name.clone().unwrap_or(label)),
-                passed: record.passed,
-                output_excerpt: payload_excerpt(&record.payload),
-            });
+        let (passed, receipts) = once()?;
+        if passed {
+            return Ok(CheckVerdict { passed, receipts });
         }
-        let passed = records.len() == command_count && records.iter().all(|r| r.passed);
+        // A failure is rerun once on the same tree before it parks.
+        self.log(format!(
+            "re-verify {}: rerunning the command graders on the same tree",
+            req.task_id
+        ));
+        let (again, rerun) = once()?;
+        let (passed, receipts) = flake::rerun_verdict(receipts, false, Some((rerun, again)));
+        if passed {
+            self.log(format!(
+                "re-verify {} is a FLAKE (failed, then passed on the same tree)",
+                req.task_id
+            ));
+        }
         Ok(CheckVerdict { passed, receipts })
     }
 
@@ -2300,34 +2391,57 @@ impl GitWorktreeSubmitter {
             req.task_id,
             worktree.display()
         ));
-        let proc = run_shell(command, worktree, self.grader_env.as_ref());
-        let passed = proc.ok();
-        if !passed {
-            let tail = char_tail(
-                if proc.stderr.is_empty() {
-                    &proc.stdout
-                } else {
-                    &proc.stderr
-                },
-                2000,
+        let once = || {
+            let started = std::time::Instant::now();
+            let proc = run_shell(command, worktree, self.grader_env.as_ref());
+            let took = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let output = format!("{}\n{}", proc.stdout, proc.stderr);
+            let excerpt = bounded_output_excerpt(
+                &[proc.stdout.as_str(), proc.stderr.as_str()],
+                GATE_EXCERPT_MAX_BYTES,
             );
+            let run = flake::CheckRun::new(proc.ok(), &output, excerpt, took);
+            (run, proc)
+        };
+        let (first, proc) = once();
+        let rerun = if first.passed {
+            None
+        } else {
             self.log(format!(
-                "standing verify FAILED (exit {}) for {}: {tail}",
+                "standing verify FAILED (exit {}) for {} in {}ms: {}; rerunning it on the same tree",
                 proc.code
                     .map_or_else(|| "signal".to_owned(), |c| c.to_string()),
-                req.task_id
+                req.task_id,
+                first.duration_ms,
+                failed_tail(&proc)
+            ));
+            let (second, proc) = once();
+            if !second.passed {
+                self.log(format!(
+                    "standing verify FAILED again (exit {}) for {}: {}",
+                    proc.code
+                        .map_or_else(|| "signal".to_owned(), |c| c.to_string()),
+                    req.task_id,
+                    failed_tail(&proc)
+                ));
+            }
+            Some(second)
+        };
+        let receipt = flake::receipt(Some(command.clone()), &first, rerun.as_ref());
+        if receipt.flaky {
+            self.log(format!(
+                "standing verify for {} is a FLAKE (failed, then passed on the same tree){}",
+                req.task_id,
+                if receipt.failures.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", receipt.failures.join(", "))
+                }
             ));
         }
         CheckVerdict {
-            passed,
-            receipts: vec![GateGraderReceipt {
-                grader_name: Some(command.clone()),
-                passed,
-                output_excerpt: bounded_output_excerpt(
-                    &[proc.stdout.as_str(), proc.stderr.as_str()],
-                    GATE_EXCERPT_MAX_BYTES,
-                ),
-            }],
+            passed: receipt.passed,
+            receipts: vec![receipt],
         }
     }
 
@@ -3268,7 +3382,11 @@ mod tests {
         let base_before = rev(&repo, "main");
         let branch_before = rev(&repo, "flywheel/01-phase/t1");
         let ok = s.is_landable(&submit_req(&tf, "t1", &wt, Status::Done, &["true"]));
-        assert_eq!(ok, LandabilityVerdict::landable());
+        assert_eq!(
+            ok,
+            LandabilityVerdict::landable().with_tree(format!("{base_before}..{branch_before}")),
+            "it names what it would land"
+        );
         assert!(wt.exists());
         assert_eq!(rev(&repo, "main"), base_before);
         assert_eq!(rev(&repo, "flywheel/01-phase/t1"), branch_before);
@@ -3551,6 +3669,48 @@ mod tests {
                 .is_landed()
         );
         assert!(!wt2.exists());
+    }
+
+    #[test]
+    fn a_standing_verify_that_fails_once_lands_as_a_flake_and_one_that_fails_twice_parks() {
+        let (dir, repo) = repo();
+        let mark = dir.path().join("ran-once");
+        let store = ledger();
+        let s = submitter(&repo, Arc::clone(&store)).with_verify_command(format!(
+            "test -f '{m}' || {{ touch '{m}'; echo 'test t::race ... FAILED'; exit 1; }}",
+            m = mark.display()
+        ));
+        let (tf, wt) = prepared(&s, &repo, "01-phase", "t1", "true");
+        commit(&wt, "feature.txt", "x", "work");
+        assert!(
+            s.submit(&submit_req(&tf, "t1", &wt, Status::Done, &["true"]))
+                .is_landed()
+        );
+        let landed = landed(&store);
+        let receipt = &landed[0].receipts[0];
+        assert!(
+            receipt.passed && receipt.flaky && receipt.reran,
+            "{receipt:?}"
+        );
+        assert_eq!(receipt.failures, ["t::race"]);
+        assert!(receipt.duration_ms.is_some(), "the landing's verify time");
+        assert!(parked(&store).is_empty());
+
+        // Failing the same test twice on the same tree: confirmed, parked
+        // with what it would land.
+        let store = ledger();
+        let s = submitter(&repo, Arc::clone(&store))
+            .with_verify_command("echo 'test t::real ... FAILED'; exit 1");
+        let (tf, wt) = prepared(&s, &repo, "01-phase", "t1b", "true");
+        commit(&wt, "other.txt", "x", "work");
+        let req = submit_req(&tf, "t1b", &wt, Status::Done, &["true"]);
+        assert!(s.submit(&req).is_parked());
+        let parks = parked(&store);
+        let receipt = &parks[0].receipts[0];
+        assert!(!receipt.passed && receipt.reran && !receipt.flaky);
+        assert_eq!(receipt.failures, ["t::real"]);
+        assert_eq!(parks[0].tree, s.tree_identity(&req).unwrap());
+        assert!(parks[0].tree.contains(".."), "{}", parks[0].tree);
     }
 
     #[test]

@@ -68,7 +68,7 @@ pub use sweep::{
 };
 
 use crate::claims::{ClaimStore, ClaimStoreError, TaskClaim};
-use crate::held_out_gate::{GateOptions, GateOutcome, HeldOutGraderSource, gate_landing};
+use crate::held_out_gate::{GateOptions, GateOutcome, HeldOutGraderSource, gate_landing_on};
 use crate::policy::WorkPolicy;
 use crate::rollup::{
     TaskState, TaskStatusRow, satisfied_prerequisites_from_store, status_rows_for_items, task_state,
@@ -902,13 +902,18 @@ pub async fn orchestrate(
                 )
                 .with_item(item);
                 let mut log_line = |line: &str| emit(log.as_ref(), line);
-                let decision = gate_landing(
+                let decision = gate_landing_on(
                     control.as_ref(),
                     request.held_out_source.as_deref(),
                     &land_request,
                     &gate_options,
                     || clock(),
                     &mut log_line,
+                    || {
+                        redrive::probe_landability(Some(strategy.as_ref()), &land_request)
+                            .map(|verdict| verdict.tree)
+                            .unwrap_or_default()
+                    },
                 )
                 .await;
                 if decision.lands() {

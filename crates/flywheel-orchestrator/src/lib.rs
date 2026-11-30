@@ -19,6 +19,7 @@ pub mod autopilot_supervised_run;
 pub mod claims;
 pub mod claims_postgres;
 pub mod config;
+pub mod flake;
 pub mod github;
 pub mod github_ci;
 pub mod github_review;

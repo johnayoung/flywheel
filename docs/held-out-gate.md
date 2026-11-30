@@ -31,7 +31,7 @@ Four properties an operator must internalize:
 - **The verdict is the grader exit code, never the agent's self-report.** The engine is not given the agent's terminal status. An agent reporting done while a held-out grader exits non-zero yields `Fail`.
 - **Command graders only.** A non-command held-out registration is a misconfiguration and fails closed (D-5). The committed tree is passed as `cwd` to every grader, so each observes the agent's committed changes.
 
-`GateVerdict.reason` is an operator-readable summary (`fail_reason`): how many of N graders ran, each failed grader's label, termination, and exit code, and how many never ran (the runner stops at the first failure).
+`GateVerdict.reason` is an operator-readable summary (`fail_reason`): how many of N graders ran, each failed grader's label, termination, and exit code, and how many never ran (the runner stops at the first failure). A failing gate runs once more on the same tree before it blocks: a pass then is a flake (`Pass`, `first_run` kept, the flaked grader's receipt `flaky`); a second failure blocks, its reason ending `(confirmed on a rerun of the same tree)` ([strategy.md](strategy.md), Flakes).
 
 ## The no-commit fence
 

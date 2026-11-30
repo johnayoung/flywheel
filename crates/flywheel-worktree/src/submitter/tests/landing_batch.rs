@@ -194,7 +194,24 @@ impl Fixture {
     }
 
     /// Every standing-verify invocation: (tree, passed, markers).
+    /// Every verify of a distinct tree: a failure's rerun on the same tree
+    /// (flake detection) is folded into it.
     fn verifies(&self) -> Vec<(String, bool, BTreeSet<String>)> {
+        let mut out: Vec<(String, bool, BTreeSet<String>)> = Vec::new();
+        for run in self.verify_runs() {
+            if let Some(last) = out.last()
+                && !last.1
+                && last.0 == run.0
+            {
+                out.pop();
+            }
+            out.push(run);
+        }
+        out
+    }
+
+    /// Every verify run, reruns included.
+    fn verify_runs(&self) -> Vec<(String, bool, BTreeSet<String>)> {
         let raw = fs::read_to_string(self.dir.path().join("verify.log")).unwrap_or_default();
         raw.lines()
             .map(|line| {
@@ -434,6 +451,10 @@ fn landing_batch_failed_tip_lands_the_others_parks_only_the_culprit_with_n_plus_
     // n+1 verifies: the failed tip, then one per entry against the real base.
     let verifies = fx.verifies();
     assert_eq!(verifies.len(), 4, "{verifies:?}");
+    // Each failure was rerun on its own tree before it counted.
+    let runs = fx.verify_runs();
+    assert_eq!(runs.len(), 6, "{runs:?}");
+    assert_eq!((runs[0].0 == runs[1].0, runs[1].1), (true, false));
     assert!(!verifies[0].1);
     assert_eq!(verifies[0].2, markers(&ids));
     assert_eq!(

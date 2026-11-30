@@ -419,6 +419,12 @@ pub struct LandabilityVerdict {
     pub landable: bool,
     #[serde(default)]
     pub reason: String,
+    /// What a landing would land, as the strategy identifies it (the merge
+    /// strategy: `<base tip>..<branch tip>`); empty when it has no notion.
+    /// Unchanged since a park whose failure a rerun confirmed, the landing
+    /// re-driver does not re-attempt it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tree: String,
 }
 
 impl LandabilityVerdict {
@@ -429,13 +435,21 @@ impl LandabilityVerdict {
         Self {
             landable: true,
             reason: String::new(),
+            tree: String::new(),
         }
+    }
+
+    /// The same verdict, naming what it would land.
+    pub fn with_tree(mut self, tree: impl Into<String>) -> Self {
+        self.tree = tree.into();
+        self
     }
 
     pub fn not_landable(reason: impl Into<String>) -> Self {
         Self {
             landable: false,
             reason: reason.into(),
+            tree: String::new(),
         }
     }
 }

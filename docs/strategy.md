@@ -91,6 +91,8 @@ flowchart TD
 - An entry that cannot stack (rebase conflict onto the stack, command graders fail there, or it would park before stacking: uncommitted tree, protected paths, no commits) is deferred, not parked: it settles through the one-at-a-time ladder after the batch with batch size 1. Its stack-mates are not penalized.
 - Not batched: a lone entry (today's rung, one verify), `verify` unset, `fw reland`, the landing re-driver, and `land = "pr"`.
 
+**Flakes (vision M5).** A landing check that fails (the standing `verify`, a re-verify grader, a held-out oracle) is rerun once on the same tree before anything parks. It lands as a flake when the rerun passes, or when the two runs failed disjoint tests (named from cargo test/nextest, pytest, go test, jest/vitest output). Receipts carry `duration_ms`, `reran`, `flaky`, `failures`; `Landed.receipts` holds the landing's verify receipts. `fw history --flakes` lists every flake. A park whose failure the rerun confirmed records `tree` (`<base tip>..<branch tip>`); the landing re-driver routes it to review instead of re-attempting while that tree is unchanged.
+
 Landing targets the branch you have checked out (in-tree FF). `verify` (spec 00064) is the repo-wide standing build gate; `park_kind` values are queryable on the run's ledger and surfaced by `fw status` (see [configuration.md](configuration.md)).
 
 ## Future strategies

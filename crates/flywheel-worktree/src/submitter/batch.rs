@@ -20,6 +20,10 @@ use super::*;
 use crate::trailers::stamp_commit_messages_chained;
 use std::collections::BTreeSet;
 
+/// A stacked batch that landed: each member's stamped tip, and the
+/// standing verify's receipts on the tip.
+type StackLanded = (Vec<String>, Vec<GateGraderReceipt>);
+
 /// The built-in batch bound (D-1): no config key, no flag.
 pub const LANDING_BATCH_MAX: usize = 4;
 
@@ -147,10 +151,15 @@ impl GitWorktreeSubmitter {
                 None
             }
         };
-        if let Some(stamped) = landed {
+        if let Some((stamped, receipts)) = landed {
             // The base already advanced: settle every member (queue errors
             // propagate as for any settlement), then the deferred entries.
-            self.settle_batch(queue, std::mem::take(&mut stack.members), &stamped)?;
+            self.settle_batch(
+                queue,
+                std::mem::take(&mut stack.members),
+                &stamped,
+                &receipts,
+            )?;
             let rest: Vec<QueueEntry> = drained
                 .into_iter()
                 .filter(|e| stack.deferred.contains(&e.run_id))
@@ -204,7 +213,7 @@ impl GitWorktreeSubmitter {
         queue: &LandingQueue,
         drained: &[QueueEntry],
         stack: &mut Stack,
-    ) -> Result<Option<Vec<String>>, SubmitError> {
+    ) -> Result<Option<StackLanded>, SubmitError> {
         for entry in drained {
             match self.stack_entry(entry, stack) {
                 Ok(()) => {}
@@ -309,7 +318,7 @@ impl GitWorktreeSubmitter {
             "landing batch {id}: merged {size} entries into {land_ref}"
         ));
 
-        Ok(Some(stamped))
+        Ok(Some((stamped, verify.receipts)))
     }
 
     /// Record, tear down, and settle every member of a batch that landed.
@@ -318,6 +327,7 @@ impl GitWorktreeSubmitter {
         queue: &LandingQueue,
         members: Vec<StackMember>,
         stamped: &[String],
+        receipts: &[GateGraderReceipt],
     ) -> Result<(), SubmitError> {
         for (member, new_tip) in members.iter().zip(stamped) {
             let rung = if member.rebased {
@@ -334,6 +344,7 @@ impl GitWorktreeSubmitter {
                     agent_turns: None,
                     agent_wall_seconds: None,
                     batch: member.entry.batch.clone(),
+                    receipts: receipts.to_vec(),
                 },
             );
             if let Err(err) = self.teardown_on_done(&member.worktree, &member.branch) {

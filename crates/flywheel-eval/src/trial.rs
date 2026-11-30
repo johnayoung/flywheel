@@ -525,6 +525,9 @@ fn execute(
     if verdict.ran.timed_out || (verdict.ran.code.is_none() && !verdict.passed) {
         return Err(format!("the oracle did not finish: {}", verdict.detail));
     }
+    if let Some(why) = &verdict.void {
+        return Err(format!("the oracle voided its run: {why}"));
+    }
     let mut passed = verdict.passed;
     let mut detail = verdict.detail.clone();
     let mut checks: Vec<serde_json::Value> = verdict

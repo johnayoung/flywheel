@@ -11,6 +11,11 @@
 //! and the hub-session variables are removed. An oracle may write
 //! per-check scores to `$FLYWHEEL_EVAL_REWARD`
 //! (`{"checks": [{"id", "passed", "note"}]}`).
+//!
+//! An oracle that cannot trust its own run (its isolation was disturbed)
+//! voids it: a failing run whose output has a line starting `ABORT ` is
+//! no verdict on the agent's work ([`Verdict::void`]), and the trial is a
+//! machinery error that `--resume` runs again.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -142,6 +147,9 @@ pub struct Verdict {
     pub checks: Vec<CheckScore>,
     /// `exit 1 (held-out-oracle:x)`.
     pub detail: String,
+    /// The oracle voided its own run (a failing run's `ABORT ` line,
+    /// read from the log): why.
+    pub void: Option<String>,
 }
 
 /// How an oracle runs.
@@ -173,6 +181,12 @@ pub fn run(oracle: &Oracle, tree: &Path, options: &RunOptions) -> std::io::Resul
         env.push(("CARGO_TARGET_DIR".into(), target.display().to_string()));
     }
     env.extend(options.env.iter().cloned());
+    // Only this run's output is read for a void: the log may hold others.
+    let log_start = options
+        .log
+        .as_deref()
+        .and_then(|l| std::fs::metadata(l).ok())
+        .map_or(0, |m| m.len());
     let mut total = 0.0;
     let mut last = None;
     let mut detail = String::new();
@@ -209,13 +223,30 @@ pub fn run(oracle: &Oracle, tree: &Path, options: &RunOptions) -> std::io::Resul
         .and_then(|v| v.get("checks").cloned())
         .and_then(|c| serde_json::from_value::<Vec<CheckScore>>(c).ok())
         .unwrap_or_default();
+    let void = if passed {
+        None
+    } else {
+        options.log.as_deref().and_then(|l| voided(l, log_start))
+    };
     Ok(Verdict {
         passed,
         ran: last.expect("an oracle has at least one command"),
         secs: total,
         checks,
         detail: if passed { "pass".into() } else { detail },
+        void,
     })
+}
+
+/// The last `ABORT ` line `log` gained past byte `from`, if any.
+fn voided(log: &Path, from: u64) -> Option<String> {
+    let bytes = std::fs::read(log).ok()?;
+    let start = usize::try_from(from).ok()?.min(bytes.len());
+    String::from_utf8_lossy(&bytes[start..])
+        .lines()
+        .rev()
+        .find_map(|l| l.trim_start().strip_prefix("ABORT "))
+        .map(|why| why.trim().to_owned())
 }
 
 /// A reusable clean checkout for grading: a `--no-checkout` local clone of
@@ -424,6 +455,31 @@ mod tests {
                 note: String::new()
             }]
         );
+    }
+
+    #[test]
+    fn an_oracle_that_aborts_voids_its_run() {
+        let (_evals, set) = set_with_oracle("echo 'ABORT o: isolation disturbed'\nexit 1\n");
+        let dest = tempfile::tempdir().unwrap();
+        let oracle = materialize(&set, "t1", &dest.path().join("o")).unwrap();
+        let repo = TempRepo::new();
+        let base = repo.commit("base", &[("a.txt", "1")]);
+        let tree = GradeTree::open(repo.path(), &dest.path().join("tree")).unwrap();
+        tree.checkout(&base).unwrap();
+        let log = dest.path().join("oracle.log");
+        std::fs::write(&log, "ABORT from an earlier run\n").unwrap();
+        let options = RunOptions {
+            log: Some(log),
+            ..RunOptions::default()
+        };
+        let verdict = run(&oracle, &tree.path, &options).unwrap();
+        assert!(!verdict.passed);
+        assert_eq!(verdict.void.as_deref(), Some("o: isolation disturbed"));
+        // A plain failure is a verdict, whatever an earlier run said.
+        let (_evals, set) = set_with_oracle("exit 1\n");
+        let oracle = materialize(&set, "t1", &dest.path().join("o2")).unwrap();
+        let verdict = run(&oracle, &tree.path, &options).unwrap();
+        assert_eq!(verdict.void, None);
     }
 
     #[test]

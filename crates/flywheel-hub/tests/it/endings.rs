@@ -2039,6 +2039,81 @@ async fn a_replaced_leads_successor_hears_its_children() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_waits_for_a_lead_goes_to_its_successor() {
+    let mut hub = TestHub::start().await;
+    let top = hub.claude("top", None, json!({})).await;
+    hub.policy(&top, "allowed").await;
+    let lead = hub.claude("lead", Some(&top), json!({})).await;
+    let peer = hub.claude("peer", None, json!({})).await;
+    for agent in [&top, &lead, &peer] {
+        agent.turn().await;
+    }
+    // Replaced while working: the set-aside message goes to the successor.
+    lead.hook("UserPromptSubmit", json!({"prompt": "work"}))
+        .await;
+    let said = peer
+        .ok(
+            "message_session",
+            json!({"to": "lead", "text": "the schema moved"}),
+        )
+        .await;
+    assert!(said.starts_with("Queued for lead"), "{said}");
+    let said = top
+        .ok(
+            "replace_session",
+            json!({"to": "lead", "name": "lead-2", "prompt": "Carry on.",
+                   "final_prompt": "Wrap up."}),
+        )
+        .await;
+    assert!(
+        said.contains("passed to the successor once it starts"),
+        "{said}"
+    );
+    hub.told(&peer, "it goes to lead-2, its successor").await;
+    lead.hook("Stop", json!({})).await;
+    lead.typed_has("Wrap up.").await;
+    lead.turn().await;
+    hub.gone(&lead.id).await;
+    let next = hub.named("lead-2").await.expect("the successor started");
+    let next = hub.agent(&next);
+    hub.told(&peer, "now waits for lead-2").await;
+    next.env(None).await;
+    next.turn().await;
+    next.typed_has("the schema moved").await;
+
+    // Handed off: what waited for it waits for the session that continues.
+    next.hook("UserPromptSubmit", json!({"prompt": "work"}))
+        .await;
+    peer.ok(
+        "message_session",
+        json!({"to": "lead-2", "text": "main is green again"}),
+    )
+    .await;
+    next.ok(
+        "handoff",
+        json!({"prompt": "Goal: finish.", "name": "lead-3", "reason": "Long context"}),
+    )
+    .await;
+    let (status, third) = hub
+        .call(
+            reqwest::Method::POST,
+            &format!("/api/sessions/{}/continue", next.id),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{third}");
+    assert!(
+        waiting(&hub.queue(&next.id).await).is_empty(),
+        "nothing waits for the one handing off"
+    );
+    assert_eq!(
+        waiting(&hub.queue(third["id"].as_str().unwrap()).await),
+        ["main is green again"]
+    );
+    hub.told(&peer, "now waits for lead-3").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turn_stopped_by_a_rate_limit_is_woken_when_it_resets() {
     use flywheel_hub::watch::RESUME_PROMPT;
     let mut hub = TestHub::start().await;
@@ -2360,6 +2435,11 @@ async fn ownership_passes_on_and_everything_else_asks_the_operator() {
     let lead2 = hub.agent(&next);
     lead2.env(None).await;
     hub.policy(&lead2, "allowed").await;
+    lead2.turn().await;
+    // What waited for the old lead (the news of its end) waits for it.
+    lead2
+        .typed_has(&format!("stranger (id {}) ended", stranger.id))
+        .await;
     lead2.turn().await;
     assert_eq!(hub.session(&worker.id).await["owner"], lead2.id.as_str());
     assert_eq!(

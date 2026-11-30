@@ -951,8 +951,15 @@ impl Hub {
                     &format!(
                         "From the flywheel hub: your message {} queued for {} was set aside: {} is \
                          ending (asked by {}). It is delivered after all if the end is called off; \
-                         else it is dropped.",
-                        item.id, target.name, target.name, by.name
+                         else {}.",
+                        item.id,
+                        target.name,
+                        target.name,
+                        by.name,
+                        match &replacing {
+                            Some(name) => format!("it goes to {name}, its successor"),
+                            None => "it is dropped".to_owned(),
+                        }
                     ),
                 );
             }
@@ -998,8 +1005,13 @@ impl Hub {
                 })
                 .collect();
             said.push(format!(
-                "Set aside {} it had queued (back if the end is called off): {}.",
+                "Set aside {} it had queued ({}back if the end is called off): {}.",
                 plural(dropped.len(), "message"),
+                if replacing.is_some() {
+                    "passed to the successor once it starts, "
+                } else {
+                    ""
+                },
                 listed.join("; ")
             ));
         }
@@ -1652,7 +1664,8 @@ impl Hub {
     }
 
     /// Record how `record` ended (its end in progress is over); the set-
-    /// aside messages are dropped for good.
+    /// aside messages go with it ([`Self::announce_end`] passes them to a
+    /// successor).
     fn record_end(
         &self,
         record: &SessionRecord,
@@ -1709,6 +1722,16 @@ impl Hub {
         end: &EndRecord,
         killed: bool,
     ) {
+        if let Some(successor) = &end.successor {
+            // Not under the paste turn: telling their senders types.
+            let held: Vec<QueueItem> = ending
+                .held
+                .iter()
+                .filter(|i| i.from.as_deref() != Some(successor.as_str()))
+                .cloned()
+                .collect();
+            self.pass_queue(&record.id, successor, held);
+        }
         if let Some(close) = ending.close.clone().filter(|c| !c.is_empty()) {
             self.close_after_end(record, close, &ending.id, ending.by.session());
         }

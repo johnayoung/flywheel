@@ -459,7 +459,7 @@ fn end_tool() -> Value {
         "title": "End an agent session",
         "description": "End another agent session you own (one you started, one given to you, \
                         or one your predecessor owned), for example to retire a worker. Its \
-                        other queued messages are set aside. graceful (default): final_prompt \
+                        other queued messages are set aside (a replacement gets them). graceful (default): final_prompt \
                         is delivered at its next turn boundary as its last prompt (say: wrap up, \
                         commit, report, stop); once that turn is over and no tool call or \
                         subagent runs, the session ends. at_rest: no final prompt; it ends at its \

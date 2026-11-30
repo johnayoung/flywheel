@@ -216,6 +216,83 @@ impl Hub {
         if !self.controlled_by(to).is_empty() {
             self.ensure_children_watch(to);
         }
+        // What waited in its queue was meant for the work: it goes on too.
+        let waiting = self
+            .store()
+            .update_queue(from, |q| {
+                let (pass, keep): (Vec<_>, Vec<_>) =
+                    std::mem::take(&mut q.items).into_iter().partition(|i| {
+                        matches!(i.state, crate::queue::ItemState::Pending)
+                            && i.from.as_deref() != Some(to)
+                    });
+                q.items = keep;
+                pass
+            })
+            .unwrap_or_default();
+        self.pass_queue(from, to, waiting);
         self.emit(super::HubEvent::Sessions);
+    }
+
+    /// Queue `items` (taken from `from`'s queue) for `to`, in order, as
+    /// waiting; past [`crate::queue::MAX_PENDING`] the rest are dropped,
+    /// and their senders told. Each passed one is a `queue.passed` event.
+    pub(crate) fn pass_queue(&self, from: &str, to: &str, items: Vec<crate::queue::QueueItem>) {
+        if items.is_empty() {
+            return;
+        }
+        let to_name = self.session_name(to);
+        let from_name = self.session_name(from);
+        let (passed, over) = self
+            .store()
+            .update_queue(to, |q| {
+                let room = crate::queue::MAX_PENDING.saturating_sub(q.pending_count());
+                let mut passed = Vec::new();
+                let mut over = Vec::new();
+                for (n, mut item) in items.into_iter().enumerate() {
+                    if n >= room {
+                        over.push(item);
+                        continue;
+                    }
+                    item.state = crate::queue::ItemState::Pending;
+                    item.blocked_at = None;
+                    passed.push(item.clone());
+                    q.insert_pending(item);
+                }
+                (passed, over)
+            })
+            .unwrap_or_else(|e| {
+                eprintln!("fw hub: queue of {from}: not passed to {to}: {e}");
+                (Vec::new(), Vec::new())
+            });
+        for item in &passed {
+            if let Some(sender) = item.from.as_deref() {
+                self.tell(
+                    sender,
+                    &format!(
+                        "From the flywheel hub: your message {} for {from_name} now waits for \
+                         {to_name} (id {to}), which took over its work.",
+                        item.id
+                    ),
+                );
+            }
+        }
+        for item in &over {
+            if let Some(sender) = item.from.as_deref() {
+                self.tell(
+                    sender,
+                    &format!(
+                        "From the flywheel hub: your message {} for {from_name} was dropped: \
+                         {to_name} took over its work and its queue is full.",
+                        item.id
+                    ),
+                );
+            }
+        }
+        self.log_hub_event(
+            "queue.passed",
+            Some(to),
+            serde_json::json!({ "from": from, "to": to, "passed": passed.len(), "dropped": over.len() }),
+        );
+        self.queue_changed();
     }
 }

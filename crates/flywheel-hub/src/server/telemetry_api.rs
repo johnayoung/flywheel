@@ -181,6 +181,7 @@ pub(super) async fn progress_tool(
     };
     let host = AgentHost {
         hub: Arc::clone(&app.hub),
+        machines: Arc::clone(&app.machines),
         session,
     };
     // The acting tools take the hub's locks: off the async runtime.
@@ -196,6 +197,8 @@ pub(super) async fn progress_tool(
 /// The hub, as the session calling a tool sees it.
 struct AgentHost {
     hub: Arc<crate::hub::Hub>,
+    /// Other hubs: a lead's children there, a child's lead there.
+    machines: Arc<crate::machines::Machines>,
     session: String,
 }
 
@@ -234,6 +237,15 @@ impl mcp::Host for AgentHost {
                 }),
             model: args.model.clone(),
         };
+        if let Some(machine) = args.machine.as_deref() {
+            return super::remote_agents::start(
+                &self.hub,
+                &self.machines,
+                &self.session,
+                machine,
+                &start,
+            );
+        }
         match self
             .hub
             .agent_start(&self.session, start)
@@ -256,6 +268,13 @@ impl mcp::Host for AgentHost {
     }
 
     fn session_status(&self, to: &str) -> Result<String, String> {
+        // A child it started on another machine first: a session here
+        // with the same name is someone else's.
+        if let Some(remote) =
+            super::remote_agents::status_child(&self.hub, &self.machines, &self.session, to)
+        {
+            return remote;
+        }
         self.hub
             .agent_session_status(&self.session, to)
             .map_err(|e| e.to_string())
@@ -268,9 +287,30 @@ impl mcp::Host for AgentHost {
         priority: bool,
         topic: Option<&str>,
     ) -> Result<String, String> {
+        if let Some(remote) = super::remote_agents::message_child(
+            &self.hub,
+            &self.machines,
+            &self.session,
+            to,
+            text,
+            topic,
+        ) {
+            return remote;
+        }
         self.hub
             .agent_message(&self.session, to, text, priority, topic)
             .map_err(|e| e.to_string())
+            .or_else(|local| {
+                super::remote_agents::message_parent(
+                    &self.hub,
+                    &self.machines,
+                    &self.session,
+                    to,
+                    text,
+                    topic,
+                )
+                .unwrap_or(Err(local))
+            })
     }
 
     fn end_session(
@@ -290,6 +330,17 @@ impl mcp::Host for AgentHost {
             close,
             dry_run,
         };
+        if let Some(remote) = super::remote_agents::end_child(
+            &self.hub,
+            &self.machines,
+            &self.session,
+            to,
+            mode,
+            final_prompt,
+            dry_run,
+        ) {
+            return remote;
+        }
         self.hub
             .agent_end(&self.session, end)
             .map_err(|e| e.to_string())

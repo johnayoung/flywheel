@@ -294,6 +294,10 @@ pub struct SessionRecord {
     /// removing one does not give the start back.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub starts_made: u32,
+    /// Sessions its agent started on other machines (vision M9): the only
+    /// ones it may message, check, or end there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_children: Vec<RemoteChild>,
     /// The agent session given control of this one (`give_session`): its
     /// id. `None`: whoever opened it (see [`crate::hub`]'s endings for the
     /// effective owner).
@@ -649,6 +653,20 @@ impl StartPolicy {
             .find(|p| p.as_str().eq_ignore_ascii_case(raw))
             .ok_or_else(|| format!("{raw:?} is not one of ask, allowed, off"))
     }
+}
+
+/// A session an agent started on another machine, as that machine's
+/// hub answered the start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteChild {
+    /// The id of the hub it runs on.
+    pub hub_id: String,
+    /// Its id there.
+    pub session: String,
+    pub name: String,
+    /// It ended (closed through its lead), so it no longer counts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
 
 /// A session an agent asked to start, waiting until the operator starts

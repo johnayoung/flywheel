@@ -266,6 +266,7 @@ impl Hub {
             start_sessions: None,
             start_requests: Vec::new(),
             starts_made: 0,
+            remote_children: Vec::new(),
             owner: None,
             ending: None,
             ended: None,

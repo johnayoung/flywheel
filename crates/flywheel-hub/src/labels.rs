@@ -55,6 +55,9 @@ pub const HUB_PREFIX: &str = "fw.";
 pub const KIND: &str = "fw.kind";
 /// The agent session that opened it (its id).
 pub const PARENT: &str = "fw.parent";
+/// The hub its `fw.parent` lives on (that hub's id), when the parent is
+/// on another machine (a cross-machine start).
+pub const PARENT_HUB: &str = "fw.parent_hub";
 /// The change it works on: its worktree's branch.
 pub const CHANGE: &str = "fw.change";
 /// Its branch's pull request number, once one is known.

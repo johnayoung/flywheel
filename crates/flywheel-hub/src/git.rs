@@ -215,6 +215,52 @@ pub fn git_answer(dir: &Path, args: &[&str]) -> Result<(bool, String), String> {
     }
 }
 
+/// `dir`'s `origin` URL, when it has one.
+pub fn origin_url(dir: &Path) -> Option<String> {
+    match git_answer(dir, &["remote", "get-url", "origin"]) {
+        Ok((true, url)) if !url.trim().is_empty() => Some(url.trim().to_owned()),
+        _ => None,
+    }
+}
+
+/// A remote URL as the repository it names, so one repository's URLs
+/// compare equal across machines: `git@host:o/r.git`,
+/// `ssh://git@host/o/r`, and `https://host/o/r.git` are all `host/o/r`; a
+/// local path stays a path. Host is case-insensitive; the path is not.
+pub fn repository_key(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    let url = url.strip_suffix(".git").unwrap_or(url);
+    let (host, path) = if let Some((_, rest)) = url.split_once("://") {
+        let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
+        match rest.split_once('/') {
+            Some((host, path)) => (host, path),
+            None => (rest, ""),
+        }
+    } else if let Some((left, path)) = url.split_once(':').filter(|(l, _)| !l.contains('/')) {
+        (left.rsplit_once('@').map_or(left, |(_, h)| h), path)
+    } else {
+        return url.to_owned();
+    };
+    let host = host.rsplit_once(':').map_or(host, |(h, port)| {
+        if port.chars().all(|c| c.is_ascii_digit()) {
+            h
+        } else {
+            host
+        }
+    });
+    format!(
+        "{}/{}",
+        host.to_ascii_lowercase(),
+        path.trim_start_matches('/')
+    )
+}
+
+/// `git fetch origin` in `dir` (a start from another machine cuts its
+/// worktree from what that machine pushed).
+pub fn fetch_origin(dir: &Path) -> Result<(), String> {
+    git(dir, &["fetch", "--quiet", "origin"]).map(|_| ())
+}
+
 /// Check a task name: it becomes a directory and (after the prefix) a
 /// branch, so letters, digits, `.`, `_`, `-` only, starting with a letter
 /// or digit, at most [`MAX_TASK_CHARS`].
@@ -1281,6 +1327,22 @@ pub fn upstream_branch(repo: &Path, branch: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_repository_has_one_key_whatever_its_url_form() {
+        let key = "github.com/Owner/repo";
+        for url in [
+            "git@github.com:Owner/repo.git",
+            "ssh://git@github.com/Owner/repo",
+            "ssh://git@github.com:22/Owner/repo.git",
+            "https://github.com/Owner/repo.git",
+            "https://user@GitHub.com/Owner/repo/",
+        ] {
+            assert_eq!(repository_key(url), key, "{url}");
+        }
+        assert_ne!(repository_key("https://github.com/owner/repo"), key);
+        assert_eq!(repository_key("/srv/git/repo.git"), "/srv/git/repo");
+    }
 
     fn run(dir: &Path, args: &[&str]) {
         let status = std::process::Command::new("git")

@@ -23,9 +23,9 @@ use crate::state::{
 };
 use crate::telemetry::ItemStatus;
 use chrono::Utc;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// What an agent asks the `start_session` tool for.
 #[derive(Debug, Clone, Default)]
@@ -80,26 +80,43 @@ fn depth_of(record: &SessionRecord, sessions: &[SessionRecord]) -> usize {
 }
 
 /// Why `caller` may not start one more session now, naming the limit.
+///
+/// `away`: its children running on other machines; `pending`: its starts
+/// there still in flight (each counts as running and as started).
 fn over_limit(
     caller: &SessionRecord,
     sessions: &[SessionRecord],
     limits: &AgentStarts,
+    away: usize,
+    pending: usize,
 ) -> Option<String> {
+    // A child of a lead on another hub starts nothing: that hub cannot
+    // see its starts, so no depth limit would hold across machines.
+    if caller.labels.contains_key(crate::labels::PARENT_HUB) {
+        return Some(format!(
+            "{} was started from another machine: it starts no sessions (agent_starts.max_depth \
+             holds across machines); ask its lead",
+            caller.name
+        ));
+    }
     let mine = sessions
         .iter()
         .filter(|s| running_agent(s) && s.opened_by.as_deref() == Some(caller.id.as_str()))
-        .count();
+        .count()
+        + away
+        + pending;
     if mine >= limits.max_running {
         return Some(format!(
             "limit agent_starts.max_running ({}) reached: {} already runs {mine} sessions it \
-             started; one must end first",
+             started (on this machine and others); one must end first",
             limits.max_running, caller.name
         ));
     }
-    if caller.starts_made as usize >= limits.max_total {
+    let made = caller.starts_made as usize + pending;
+    if made >= limits.max_total {
         return Some(format!(
-            "limit agent_starts.max_total ({}) reached: {} has started {} sessions",
-            limits.max_total, caller.name, caller.starts_made
+            "limit agent_starts.max_total ({}) reached: {} has started {made} sessions",
+            limits.max_total, caller.name
         ));
     }
     let depth = depth_of(caller, sessions) + 1;
@@ -112,7 +129,10 @@ fn over_limit(
     }
     let hub = sessions
         .iter()
-        .filter(|s| running_agent(s) && s.opened_by.is_some())
+        .filter(|s| {
+            running_agent(s)
+                && (s.opened_by.is_some() || s.labels.contains_key(crate::labels::PARENT_HUB))
+        })
         .count();
     if hub >= limits.max_hub {
         return Some(format!(
@@ -181,9 +201,11 @@ impl Hub {
     /// Why agent session `id` may not start one more session now.
     pub(super) fn check_start_limits(&self, id: &str) -> Result<SessionRecord, HubError> {
         let limits = self.tunables().agent_starts;
+        let caller = self.store().session(id)?.clone();
+        let away = self.remote_running(&caller);
+        let pending = self.remote_in_flight(id);
         let store = self.store();
-        let caller = store.session(id)?.clone();
-        match over_limit(&caller, store.sessions(), &limits) {
+        match over_limit(&caller, store.sessions(), &limits, away, pending) {
             Some(why) => Err(refused(why)),
             None => Ok(caller),
         }
@@ -839,6 +861,305 @@ impl Hub {
     }
 }
 
+/// A start on another machine, checked on this hub: the session request
+/// to send there (`POST /api/sessions`), and its name.
+#[derive(Debug)]
+pub struct RemoteStart {
+    pub name: String,
+    pub body: serde_json::Value,
+    /// Its slot against the lead's limits while the start is in flight.
+    pub reservation: RemoteReservation,
+}
+
+/// A start on another machine in flight, counted against its lead's
+/// limits until dropped.
+#[derive(Debug)]
+pub struct RemoteReservation {
+    pending: Arc<Mutex<HashMap<String, usize>>>,
+    caller: String,
+}
+
+impl RemoteReservation {
+    fn take(pending: &Arc<Mutex<HashMap<String, usize>>>, caller: &str) -> Self {
+        *pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(caller.to_owned())
+            .or_default() += 1;
+        Self {
+            pending: Arc::clone(pending),
+            caller: caller.to_owned(),
+        }
+    }
+}
+
+impl Drop for RemoteReservation {
+    fn drop(&mut self) {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = pending.get_mut(&self.caller) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                pending.remove(&self.caller);
+            }
+        }
+    }
+}
+
+impl Hub {
+    /// Agent session `caller`'s `start_session` on another machine,
+    /// checked here as a local start is (policy `allowed` only: the
+    /// operator approves starts here, not there; quota; limits, its
+    /// running children on other machines counted from this hub's
+    /// telemetry). It runs in a new worktree there, cut from the caller's
+    /// branch as pushed to `origin` (refused when the push is behind).
+    pub fn remote_start_request(
+        &self,
+        caller: &str,
+        start: &AgentStart,
+    ) -> Result<RemoteStart, HubError> {
+        let from = self.store().session(caller)?.clone();
+        if !from.runs_agent() {
+            return Err(refused(format!(
+                "{} is not an agent session: only an agent starts sessions",
+                from.name
+            )));
+        }
+        match self.start_policy(&from) {
+            StartPolicy::Allowed => {}
+            StartPolicy::Off => {
+                return Err(refused(format!(
+                    "starting sessions is off for {}; ask the operator to start it",
+                    from.name
+                )));
+            }
+            StartPolicy::Ask => {
+                return Err(refused(
+                    "a start on another machine needs start-sessions allowed (the operator \
+                     approves starts here, and this one would not wait): start it on this \
+                     machine, or ask the operator",
+                ));
+            }
+        }
+        self.quota_gate(&from)?;
+        self.check_start_limits(caller)?;
+        let name = trimmed(Some(&start.name))
+            .ok_or_else(|| refused("give the new session a short name"))?;
+        let name = validate_name(&name)?;
+        let prompt = agent::validate_prompt(Some(&start.prompt))
+            .map_err(StateError::Invalid)?
+            .ok_or_else(|| refused("give the new session's whole first prompt"))?;
+        let folder = start.folder.clone().unwrap_or_else(|| from.cwd.clone());
+        let origin = crate::git::origin_url(&folder).ok_or_else(|| {
+            refused(format!(
+                "{} has no origin remote: another machine reaches the repo through origin",
+                folder.display()
+            ))
+        })?;
+        let branch = match start
+            .worktree
+            .as_ref()
+            .and_then(|w| trimmed(w.base.as_deref()))
+        {
+            Some(base) => base,
+            None => {
+                crate::git::git_answer(&folder, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+                    .ok()
+                    .and_then(|(ok, b)| ok.then_some(b))
+                    .filter(|b| !b.is_empty())
+                    .ok_or_else(|| {
+                        refused(format!(
+                            "{} is on no branch: give worktree.base, a branch pushed to origin",
+                            folder.display()
+                        ))
+                    })?
+            }
+        };
+        let local = crate::git::commit_id(&folder, &branch).map_err(refused)?;
+        let pushed = crate::git::git_answer(
+            &folder,
+            &["ls-remote", "origin", &format!("refs/heads/{branch}")],
+        )
+        .ok()
+        .and_then(|(ok, out)| ok.then_some(out))
+        .and_then(|out| out.split_whitespace().next().map(str::to_owned));
+        if pushed.as_deref() != Some(local.as_str()) {
+            return Err(refused(format!(
+                "{branch} at {} is not what origin has ({}): push it first (git push origin \
+                 {branch}); the other machine cuts from origin",
+                &local[..local.len().min(12)],
+                pushed
+                    .as_deref()
+                    .map_or("no such branch", |p| &p[..p.len().min(12)])
+            )));
+        }
+        let task = start
+            .worktree
+            .as_ref()
+            .and_then(|w| trimmed(Some(&w.task)))
+            .unwrap_or_else(|| name.clone());
+        let mut launch: AgentLaunch = from.launch.clone().unwrap_or_default();
+        if let Some(model) = trimmed(start.model.as_deref()) {
+            launch.model = Some(model);
+        }
+        let mut body = serde_json::json!({
+            "origin": origin,
+            "kind": from.kind.as_str(),
+            "name": name,
+            "prompt": started_prompt(
+                &from,
+                &format!(
+                    "You run on another machine than {lead}: push your branch to origin before \
+                     your report, so {lead} can merge it; message {lead} by its id.\n\n{prompt}",
+                    lead = from.name
+                ),
+            ),
+            "worktree": { "task": task, "base": format!("origin/{branch}") },
+            "parent": { "hub_id": self.telemetry().host(), "session": from.id },
+        });
+        if let (Some(obj), Ok(serde_json::Value::Object(extra))) =
+            (body.as_object_mut(), serde_json::to_value(&launch))
+        {
+            for (k, v) in extra {
+                obj.entry(k).or_insert(v);
+            }
+        }
+        // Checked again with the slot taken, under the gate local starts
+        // hold: the slot stays taken until the other machine answers.
+        let reservation = {
+            let _gate = self
+                .start_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.check_start_limits(caller)?;
+            RemoteReservation::take(&self.remote_pending, caller)
+        };
+        Ok(RemoteStart {
+            name,
+            body,
+            reservation,
+        })
+    }
+
+    /// Record `caller`'s start that `hub_id` answered with `child` (its
+    /// id there), count it, and arm its children watch (the child's report
+    /// reaches it through this hub's telemetry, forwarded by that machine).
+    pub fn remote_started(&self, start: RemoteStart, hub_id: &str, child: &str) {
+        let caller = start.reservation.caller.clone();
+        let record = crate::state::RemoteChild {
+            hub_id: hub_id.to_owned(),
+            session: child.to_owned(),
+            name: start.name.clone(),
+            ended: false,
+        };
+        // The caller may be gone meanwhile: nothing left to count on.
+        let _ = self.store().update_session(&caller, |s| {
+            s.starts_made = s.starts_made.saturating_add(1);
+            s.remote_children.push(record);
+        });
+        self.ensure_children_watch(&caller);
+    }
+
+    /// Count `caller`'s start whose answer never came: it may run there.
+    pub fn remote_start_unknown(&self, start: RemoteStart) {
+        let _ = self.store().count_start(&start.reservation.caller);
+    }
+
+    /// Mark `caller`'s child `child` on another machine ended.
+    pub fn remote_child_ended(&self, caller: &str, child: &str) {
+        let _ = self.store().update_session(caller, |s| {
+            for c in s.remote_children.iter_mut().filter(|c| c.session == child) {
+                c.ended = true;
+            }
+        });
+    }
+
+    /// `caller`'s child on another machine named `to` (its id there, or
+    /// its name), among the ones it started and has not ended.
+    pub fn remote_child(&self, caller: &str, to: &str) -> Option<crate::state::RemoteChild> {
+        let to = to.trim();
+        let record = self.store().session(caller).ok()?.clone();
+        let ended = self.remote_ended(&record);
+        record.remote_children.into_iter().find(|c| {
+            !c.ended
+                && !ended.contains(&(c.hub_id.clone(), c.session.clone()))
+                && (c.session == to || c.name == to)
+        })
+    }
+
+    /// What this hub's telemetry has of `caller`'s child `child` on
+    /// another machine (each machine forwards its events here).
+    pub fn remote_snapshot(
+        &self,
+        caller: &str,
+        child: &crate::state::RemoteChild,
+    ) -> Option<crate::telemetry::Snapshot> {
+        self.remote_telemetry(caller)
+            .into_iter()
+            .find(|s| s.host == child.hub_id && s.session == child.session)
+    }
+
+    /// Starts `caller` has in flight on other machines.
+    fn remote_in_flight(&self, caller: &str) -> usize {
+        self.remote_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(caller)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// `record`'s children on other machines that still count as running:
+    /// every one it started there, until it ends it or the telemetry
+    /// forwarded here says it ended.
+    fn remote_running(&self, record: &SessionRecord) -> usize {
+        if record.remote_children.iter().all(|c| c.ended) {
+            return 0;
+        }
+        let ended = self.remote_ended(record);
+        record
+            .remote_children
+            .iter()
+            .filter(|c| !c.ended && !ended.contains(&(c.hub_id.clone(), c.session.clone())))
+            .count()
+    }
+
+    /// `(hub, session)` of `record`'s children elsewhere that ended, as
+    /// the telemetry forwarded here has them.
+    fn remote_ended(&self, record: &SessionRecord) -> HashSet<(String, String)> {
+        if record.remote_children.is_empty() {
+            return HashSet::new();
+        }
+        self.remote_telemetry(&record.id)
+            .into_iter()
+            .filter(|s| s.status == "ended")
+            .map(|s| (s.host, s.session))
+            .collect()
+    }
+
+    /// The telemetry here of sessions labelled as `caller`'s children on
+    /// other hubs. Only what `caller` recorded starting is acted on.
+    fn remote_telemetry(&self, caller: &str) -> Vec<crate::telemetry::Snapshot> {
+        let own = self.telemetry().host().to_owned();
+        let query = crate::telemetry::FleetQuery {
+            limit: 500,
+            labels: vec![crate::labels::Term {
+                key: crate::labels::PARENT.to_owned(),
+                values: vec![caller.to_owned()],
+            }],
+            ..Default::default()
+        };
+        self.telemetry()
+            .fleet(&query)
+            .map(|page| {
+                page.sessions
+                    .into_iter()
+                    .filter(|s| s.host != own)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
 /// `prompt` under the lines that say who started the session and where
 /// its results go.
 fn started_prompt(caller: &SessionRecord, prompt: &str) -> String {
@@ -902,6 +1223,7 @@ mod tests {
             start_sessions: None,
             start_requests: Vec::new(),
             starts_made: 0,
+            remote_children: Vec::new(),
             owner: None,
             ending: None,
             ended: None,
@@ -938,7 +1260,7 @@ mod tests {
             record("b", Some("lead"), true),
         ];
         says(
-            over_limit(&lead, &sessions, &limits()),
+            over_limit(&lead, &sessions, &limits(), 0, 0),
             "agent_starts.max_running",
         );
         // An exited child does not count against running.
@@ -947,12 +1269,30 @@ mod tests {
             record("a", Some("lead"), true),
             record("b", Some("lead"), false),
         ];
-        assert_eq!(over_limit(&lead, &sessions, &limits()), None);
+        assert_eq!(over_limit(&lead, &sessions, &limits(), 0, 0), None);
+        // Children on other machines, and starts there in flight, count.
+        says(
+            over_limit(&lead, &sessions, &limits(), 1, 0),
+            "agent_starts.max_running",
+        );
+        says(
+            over_limit(&lead, &sessions, &limits(), 0, 1),
+            "agent_starts.max_running",
+        );
+        // A child of a lead on another hub starts nothing.
+        let mut remote = record("remote", None, true);
+        remote
+            .labels
+            .insert(crate::labels::PARENT_HUB.to_owned(), "a".repeat(32));
+        says(
+            over_limit(&remote, &[remote.clone()], &limits(), 0, 0),
+            "started from another machine",
+        );
         // The total counts starts made, whatever became of them.
         let mut spent = lead.clone();
         spent.starts_made = 3;
         says(
-            over_limit(&spent, &[spent.clone()], &limits()),
+            over_limit(&spent, &[spent.clone()], &limits(), 0, 0),
             "agent_starts.max_total",
         );
         // lead <- mid <- low: a start by low would be 3 deep.
@@ -960,9 +1300,9 @@ mod tests {
         let low = record("low", Some("mid"), true);
         let chain = vec![lead.clone(), mid.clone(), low.clone()];
         assert_eq!(depth_of(&low, &chain), 2);
-        assert_eq!(over_limit(&mid, &chain, &limits()), None);
+        assert_eq!(over_limit(&mid, &chain, &limits(), 0, 0), None);
         says(
-            over_limit(&low, &chain, &limits()),
+            over_limit(&low, &chain, &limits(), 0, 0),
             "agent_starts.max_depth",
         );
         // Four agent-started sessions run on the hub.
@@ -974,7 +1314,10 @@ mod tests {
             record("x3", Some("q"), true),
             record("x4", Some("q"), true),
         ];
-        says(over_limit(&other, &busy, &limits()), "agent_starts.max_hub");
+        says(
+            over_limit(&other, &busy, &limits(), 0, 0),
+            "agent_starts.max_hub",
+        );
     }
 
     #[test]

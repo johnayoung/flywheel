@@ -95,6 +95,7 @@ mod proxy;
 mod pwa;
 mod queue_api;
 mod record_api;
+mod remote_agents;
 mod review_api;
 mod search_api;
 mod sessions_api;

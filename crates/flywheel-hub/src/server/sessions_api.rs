@@ -90,6 +90,19 @@ pub(super) async fn create_session(
     State(app): State<AppState>,
     ApiJson(request): ApiJson<CreateSession>,
 ) -> ApiResult<Response> {
+    // A parent on another hub only from a hub registered here (whose
+    // machine link carries the child's messages back).
+    if let Some(parent) = &request.parent
+        && app.machines.by_hub_id(&parent.hub_id).is_none()
+    {
+        return Ok(error_response(
+            StatusCode::FORBIDDEN,
+            &format!(
+                "hub {} is not a machine of this hub: `fw hub machine add` it here first",
+                parent.hub_id
+            ),
+        ));
+    }
     let hub = Arc::clone(&app.hub);
     Ok(match blocking(move || hub.open_session(request)).await? {
         Opened::Started(view) => (StatusCode::CREATED, Json(view)).into_response(),

@@ -146,6 +146,8 @@ impl Fanouts {
                 resume: None,
                 account: None,
                 opened_by: None,
+                origin: None,
+                parent: None,
                 shared_worktree: None,
                 labels: Default::default(),
                 build_budget: None,

@@ -7,6 +7,7 @@ mod support;
 mod activity;
 mod broadcast;
 mod commands;
+mod cross_machine;
 mod digest;
 mod endings;
 mod event_log;

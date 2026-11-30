@@ -95,6 +95,8 @@ pub struct StartArgs {
     /// A new worktree's task, and the branch to cut it from.
     pub worktree: Option<(String, Option<String>)>,
     pub model: Option<String>,
+    /// A registered machine to start it on (`auto`: the least busy).
+    pub machine: Option<String>,
 }
 
 /// What an agent asks `replace_session` for.
@@ -408,7 +410,11 @@ fn start_tool() -> Value {
                     },
                     "required": ["task"]
                 },
-                "model": { "type": "string", "description": "Optional: its model. Default: yours." }
+                "model": { "type": "string", "description": "Optional: its model. Default: yours." },
+                "machine": {
+                    "type": "string",
+                    "description": "Optional: start it on another machine's hub (a name from `fw hub machine ls`, or auto: the least busy one with the repo). It runs in a new worktree there, cut from your branch as pushed to origin (push first), and pushes its own branch for you to merge. Default: this machine."
+                }
             },
             "required": ["name", "prompt"]
         }
@@ -1041,6 +1047,7 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                     worktree: given(args.get("worktree"), "task")
                         .map(|task| (task, given(args.get("worktree"), "base"))),
                     model: given(Some(args), "model"),
+                    machine: given(Some(args), "machine"),
                 };
                 Ok(
                     if start.name.trim().is_empty() || start.prompt.trim().is_empty() {

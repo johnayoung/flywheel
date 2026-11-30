@@ -259,7 +259,17 @@ pub struct ImportReport {
 /// A request to open a session.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CreateSession {
+    /// Empty when `origin` names the folder instead.
+    #[serde(default)]
     pub workspace_id: String,
+    /// The folder by its git `origin` URL instead of a workspace id (a
+    /// start from another machine, whose paths differ): the first folder,
+    /// across workspaces, whose origin is the same repository.
+    pub origin: Option<String>,
+    /// Its parent when that is an agent session on another hub (a
+    /// cross-machine start): labelled `fw.parent` / `fw.parent_hub`, and
+    /// the folder's origin is fetched before a worktree is cut.
+    pub parent: Option<RemoteParent>,
     /// One of the workspace's folders; defaults to the first. Also
     /// accepted as `folder`.
     #[serde(alias = "folder")]
@@ -299,6 +309,15 @@ pub struct CreateSession {
     pub labels: crate::labels::Labels,
     /// `false`: start it outside the build budget (see [`crate::budget`]).
     pub build_budget: Option<bool>,
+}
+
+/// An agent session on another hub that starts one here.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+pub struct RemoteParent {
+    /// That hub's id (`hub-id`, 32 hex).
+    pub hub_id: String,
+    /// The session's id there.
+    pub session: String,
 }
 
 /// [`CreateSession::resume`]'s value for the folder's newest conversation.
@@ -645,6 +664,9 @@ pub struct Hub {
     /// Held across an agent start's limit check and its launch, so two
     /// starts at once cannot both pass a limit with room for one.
     start_gate: Mutex<()>,
+    /// Starts on other machines in flight, per lead: counted against its
+    /// limits until the other machine answers.
+    remote_pending: Arc<Mutex<HashMap<String, usize>>>,
     /// Read-only share links (`fw hub share`).
     shares: crate::share::ShareStore,
     /// Session recordings (`fw hub record`).
@@ -829,6 +851,7 @@ impl Hub {
             grading: Arc::default(),
             tunables: RwLock::new(tunables),
             start_gate: Mutex::new(()),
+            remote_pending: Arc::default(),
             shares: crate::share::ShareStore::load(&options_state_dir),
             recordings: Arc::new(crate::record::Recordings::new(
                 &options_state_dir,

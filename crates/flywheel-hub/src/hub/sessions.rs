@@ -115,8 +115,19 @@ impl Hub {
     /// Spawn a session in one of a workspace's folders.
     pub fn create_session(
         self: &Arc<Self>,
-        request: CreateSession,
+        mut request: CreateSession,
     ) -> Result<SessionView, HubError> {
+        if let Some(origin) = request.origin.as_deref().map(str::trim) {
+            if !request.workspace_id.is_empty() || request.repo.is_some() {
+                return Err(StateError::Invalid(
+                    "name the folder by workspace or by origin, not both".into(),
+                )
+                .into());
+            }
+            let (workspace_id, folder) = self.folder_by_origin(origin)?;
+            request.workspace_id = workspace_id;
+            request.repo = Some(folder);
+        }
         let workspace = self.workspace(&request.workspace_id)?;
         let cwd = match (&request.shared_worktree, &request.repo) {
             (Some(shared), _) if request.worktree.is_none() => shared.path.clone(),
@@ -193,6 +204,29 @@ impl Hub {
             .map(|(k, v)| (k.clone(), Some(v.clone())))
             .collect();
         crate::labels::apply(&mut first_labels, &given, None, false)?;
+        if let Some(parent) = &request.parent {
+            if request.opened_by.is_some() {
+                return Err(StateError::Invalid(
+                    "a session has one parent: opened_by here or a parent on another hub".into(),
+                )
+                .into());
+            }
+            if parent.hub_id.len() != 32 || !parent.hub_id.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(StateError::Invalid("parent.hub_id: a hub id (32 hex)".into()).into());
+            }
+            let seeded: crate::labels::Change = [
+                (
+                    crate::labels::PARENT.to_owned(),
+                    Some(parent.session.clone()),
+                ),
+                (
+                    crate::labels::PARENT_HUB.to_owned(),
+                    Some(parent.hub_id.clone()),
+                ),
+            ]
+            .into();
+            crate::labels::apply(&mut first_labels, &seeded, None, true)?;
+        }
         let opened_by = match request.opened_by.as_deref().map(str::trim) {
             None | Some("") => None,
             // An opener on another hub (`fw hub new --url` from inside a
@@ -220,6 +254,12 @@ impl Hub {
             .into());
         }
         // Everything else checked: only now cut the worktree (git work).
+        // A start from another machine cuts from what that machine pushed.
+        if request.parent.is_some() && request.worktree.is_some() {
+            git::fetch_origin(&cwd).map_err(|e| {
+                StateError::Invalid(format!("git fetch origin in {}: {e}", cwd.display()))
+            })?;
+        }
         let worktree = match &request.worktree {
             Some(new) => {
                 let mut plan = git::plan(
@@ -279,6 +319,7 @@ impl Hub {
             start_sessions: None,
             start_requests: Vec::new(),
             starts_made: 0,
+            remote_children: Vec::new(),
             owner: None,
             ending: None,
             ended: None,
@@ -315,6 +356,24 @@ impl Hub {
             let _ = git::remove(worktree, true);
         }
         launched
+    }
+
+    /// The first folder, across workspaces in order, whose `origin` is the
+    /// same repository as `origin` (see [`git::repository_key`]).
+    pub(crate) fn folder_by_origin(&self, origin: &str) -> Result<(String, PathBuf), HubError> {
+        let wanted = git::repository_key(origin);
+        for workspace in self.workspaces() {
+            for folder in &workspace.folders {
+                if git::origin_url(&folder.path).is_some_and(|u| git::repository_key(&u) == wanted)
+                {
+                    return Ok((workspace.id.clone(), folder.path.clone()));
+                }
+            }
+        }
+        Err(StateError::Invalid(format!(
+            "no folder on this hub has origin {origin}: add a clone of it to a workspace"
+        ))
+        .into())
     }
 
     /// `repo` as one of `workspace`'s folders (canonical), else refused.
@@ -628,6 +687,7 @@ impl Hub {
             start_sessions: None,
             start_requests: Vec::new(),
             starts_made: 0,
+            remote_children: Vec::new(),
             owner: None,
             ending: None,
             ended: None,

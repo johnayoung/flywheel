@@ -71,6 +71,8 @@ impl Hub {
             let sessions = store.sessions();
             sessions
                 .iter()
+                // A parent on another hub is not one of these sessions.
+                .filter(|record| !record.labels.contains_key(labels::PARENT_HUB))
                 .filter_map(|record| {
                     let parent = super::endings::effective_parent(record, sessions);
                     (record.labels.get(labels::PARENT) != parent.as_ref())

@@ -810,6 +810,13 @@ impl Machines {
             .clone()
     }
 
+    /// The machine whose hub has id `hub_id` (as its `whoami` said).
+    pub fn by_hub_id(&self, hub_id: &str) -> Option<Arc<Machine>> {
+        self.list()
+            .into_iter()
+            .find(|m| m.record().hub_id.as_deref() == Some(hub_id))
+    }
+
     pub fn get(&self, name: &str) -> Option<Arc<Machine>> {
         self.list().into_iter().find(|m| m.name() == name)
     }

@@ -145,6 +145,7 @@ fn running_session(workspace_id: &str, cwd: &Path) -> SessionRecord {
         start_sessions: None,
         start_requests: Vec::new(),
         starts_made: 0,
+        remote_children: Vec::new(),
         owner: None,
         ending: None,
         ended: None,

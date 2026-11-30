@@ -66,7 +66,15 @@ struct PeerEntry {
     created: u64,
     /// Hex SHA-256 of the secret.
     digest: String,
+    /// The hub ids whose telemetry it sent (`POST /api/telemetry/batch`):
+    /// each is this peer's alone, so no other peer sends events as it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hosts: Vec<String>,
 }
+
+/// The most hub ids one peer's telemetry may carry (a hub and the hubs it
+/// relays).
+pub const MAX_PEER_HOSTS: usize = 64;
 
 #[derive(Serialize, Deserialize)]
 struct PeersFile {
@@ -183,6 +191,7 @@ impl Peers {
             name,
             created: unix_now(),
             digest: secret_digest(&secret),
+            hosts: Vec::new(),
         };
         let info = info(&entry);
         self.entries.push(entry);
@@ -206,6 +215,38 @@ impl Peers {
     /// Whether peer `id` still exists.
     pub fn contains(&self, id: &str) -> bool {
         self.entries.iter().any(|e| e.id == id)
+    }
+
+    /// Claim `hosts` (hub ids its telemetry names) for peer `id`: refused
+    /// when another peer sent one first, or past [`MAX_PEER_HOSTS`].
+    /// `Ok(true)`: it claimed one it had not (save).
+    pub fn claim_hosts(&mut self, id: &str, hosts: &[String]) -> Result<bool, String> {
+        if let Some(other) = self
+            .entries
+            .iter()
+            .find(|e| e.id != id && hosts.iter().any(|h| e.hosts.contains(h)))
+        {
+            return Err(format!(
+                "telemetry as a hub that peer {} reports for: each hub's events come from one peer",
+                other.name
+            ));
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or_else(|| "the peer was revoked".to_owned())?;
+        let new: Vec<&String> = hosts.iter().filter(|h| !entry.hosts.contains(h)).collect();
+        if new.is_empty() {
+            return Ok(false);
+        }
+        if entry.hosts.len() + new.len() > MAX_PEER_HOSTS {
+            return Err(format!(
+                "a peer's telemetry names at most {MAX_PEER_HOSTS} hubs"
+            ));
+        }
+        entry.hosts.extend(new.into_iter().cloned());
+        Ok(true)
     }
 
     /// Forget the peer named or with id `which`.
@@ -409,6 +450,17 @@ impl PeerStore {
         Ok(revoked)
     }
 
+    /// Claim (and save) `hosts` for peer `id` (see [`Peers::claim_hosts`]).
+    pub fn claim_hosts(&self, id: &str, hosts: &[String]) -> Result<(), String> {
+        let mut guard = self.lock();
+        let peers = guard.peers.as_mut().map_err(|e| e.clone())?;
+        if peers.claim_hosts(id, hosts)? {
+            peers.save(&self.state_dir).map_err(|e| e.to_string())?;
+            guard.stamp = file_stamp(&self.state_dir);
+        }
+        Ok(())
+    }
+
     pub fn list(&self) -> Result<Vec<(PeerInfo, Option<u64>)>, PeerError> {
         self.lock()
             .peers
@@ -455,6 +507,28 @@ mod tests {
         assert_eq!(reloaded.revoke("laptop").unwrap().id, info.id);
         assert!(reloaded.verify(&credential).is_none());
         assert!(reloaded.revoke(&info.id).is_err());
+    }
+
+    #[test]
+    fn a_hub_reports_telemetry_through_one_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut peers = Peers::load(dir.path()).unwrap();
+        let (b, _) = peers.issue("b").unwrap();
+        let (c, _) = peers.issue("c").unwrap();
+        let hb = vec!["b".repeat(32)];
+        assert_eq!(peers.claim_hosts(&b.id, &hb), Ok(true));
+        assert_eq!(peers.claim_hosts(&b.id, &hb), Ok(false));
+        // Another peer cannot send events as b's hub.
+        let err = peers.claim_hosts(&c.id, &hb).unwrap_err();
+        assert!(err.contains("peer b"), "{err}");
+        // The claim is saved; a revoked peer's hubs are free again.
+        peers.save(dir.path()).unwrap();
+        let mut peers = Peers::load(dir.path()).unwrap();
+        assert!(peers.claim_hosts(&c.id, &hb).is_err());
+        peers.revoke("b").unwrap();
+        assert_eq!(peers.claim_hosts(&c.id, &hb), Ok(true));
+        let many: Vec<String> = (0..=MAX_PEER_HOSTS).map(|i| format!("{i:032x}")).collect();
+        assert!(peers.claim_hosts(&c.id, &many).is_err());
     }
 
     #[test]

@@ -395,9 +395,21 @@ async fn a_lead_starts_hears_and_ends_a_child_on_another_machine() {
         )
         .await;
     assert!(said.contains("Dry run"), "{said}");
-    let said = lead
-        .ok("end_session", json!({"to": kid_id, "mode": "at_rest"}))
-        .await;
+    // Just after its turn it settles: B refuses until it is at rest.
+    let deadline = Instant::now() + WAIT;
+    let said = loop {
+        let (error, said) = lead
+            .tool("end_session", json!({"to": kid_id, "mode": "at_rest"}))
+            .await;
+        if !error {
+            break said;
+        }
+        assert!(
+            said.contains("try again") && Instant::now() < deadline,
+            "{said}"
+        );
+        sleep(Duration::from_millis(200)).await;
+    };
     assert!(said.contains("Ended"), "{said}");
     // Ended: no longer the lead's to reach.
     let (error, said) = lead.tool("session_status", json!({"to": kid_id})).await;

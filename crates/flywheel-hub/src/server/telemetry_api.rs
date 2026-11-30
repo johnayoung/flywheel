@@ -839,6 +839,7 @@ const DEFAULT_TURNS: usize = 20;
 
 pub(super) async fn batch(
     State(app): State<AppState>,
+    peer: Option<axum::Extension<crate::peers::PeerInfo>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -847,19 +848,31 @@ pub(super) async fn batch(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.trim().eq_ignore_ascii_case(forward::DEFLATED));
     let telemetry = Arc::clone(app.hub.telemetry());
+    let peers = Arc::clone(&app.peers);
     let taken = tokio::task::spawn_blocking(move || {
-        let events = forward::decode(&body, deflated, BATCH_INFLATED_MAX)?;
+        let bad = |e: String| (StatusCode::BAD_REQUEST, e);
+        let events = forward::decode(&body, deflated, BATCH_INFLATED_MAX).map_err(bad)?;
         let received = events.len();
+        // A peer's events name only hubs no other peer reports for.
+        if let Some(axum::Extension(peer)) = &peer {
+            let mut hosts: Vec<String> = events.iter().map(|e| e.host.clone()).collect();
+            hosts.sort_unstable();
+            hosts.dedup();
+            peers
+                .claim_hosts(&peer.id, &hosts)
+                .map_err(|e| (StatusCode::FORBIDDEN, e))?;
+        }
         telemetry
             .ingest(events)
             .map(|accepted| (received, accepted))
+            .map_err(bad)
     })
     .await;
     match taken {
         Ok(Ok((received, accepted))) => {
             Json(json!({ "received": received, "accepted": accepted })).into_response()
         }
-        Ok(Err(message)) => error_response(StatusCode::BAD_REQUEST, &message),
+        Ok(Err((status, message))) => error_response(status, &message),
         Err(join) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("worker task failed: {join}"),

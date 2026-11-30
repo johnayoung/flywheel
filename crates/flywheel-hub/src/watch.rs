@@ -80,6 +80,27 @@ fn real_end(row: &LogRow, owner: &str) -> bool {
         && row.body.get("by").and_then(serde_json::Value::as_str) != Some(owner)
 }
 
+/// Whether `row` is a session's own check watch firing.
+fn child_check_fired(row: &LogRow) -> bool {
+    row.kind == "watch.fired"
+        && row.body.get("trigger").and_then(serde_json::Value::as_str) == Some("check")
+}
+
+/// Whether `row` is a turn that only acknowledged `owner`'s no-reply
+/// message (see `turn.finished`'s `quiet_for`) and ended at rest.
+fn acknowledges(row: &LogRow, owner: &str) -> bool {
+    row.kind == "turn.finished"
+        && row
+            .body
+            .get("quiet_for")
+            .and_then(serde_json::Value::as_str)
+            == Some(owner)
+        && row
+            .state
+            .as_deref()
+            .is_none_or(|state| PACED_STATES.contains(&state))
+}
+
 pub const DEFAULT_CHILDREN_FILTER: &str = "children state=done|blocked|failed|asking";
 /// That watch's prompt.
 pub const DEFAULT_CHILDREN_PROMPT: &str = "A session you started moved (the hub armed this \
@@ -1112,12 +1133,18 @@ impl Hub {
                     }
                     // An end matches only when real; a children watch always
                     // hears a child's real end, whatever states it names.
+                    // A children watch also hears a child's own check
+                    // firing (its long job ended or changed); a turn that
+                    // only acknowledged the owner's no-reply message wakes
+                    // none of the owner's watches.
+                    let children = watches[at].filter.children.is_some();
                     let hit = if row.state.as_deref() == Some("ended") {
                         real_end(row, &watches[at].owner)
-                            && (watches[at].filter.children.is_some()
-                                || queries[at].matches(row, now))
+                            && (children || queries[at].matches(row, now))
+                    } else if children && child_check_fired(row) {
+                        true
                     } else {
-                        queries[at].matches(row, now)
+                        !acknowledges(row, &watches[at].owner) && queries[at].matches(row, now)
                     };
                     if hit {
                         matched.push((at, row.clone()));
@@ -1370,6 +1397,7 @@ impl Hub {
                         serde_json::json!({
                             "watch": watch.id,
                             "trigger": "check",
+                            "check": check.command.chars().take(80).collect::<String>(),
                             "reason": reason,
                             "exit": run.exit,
                             "expired": run.expired,

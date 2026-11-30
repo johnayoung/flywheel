@@ -652,11 +652,22 @@ fn the_fleet_lists_what_needs_a_person_first_and_counts_by_status() {
     let turn = || What::TurnStarted {
         title: "work".to_owned(),
         relayed: false,
+        from: None,
+        fyi: false,
     };
     let h2 = "a".repeat(32);
     push(HOST, "working", 1, 1_000, turn());
     push(HOST, "done", 1, 2_000, turn());
-    push(HOST, "done", 2, 3_000, What::TurnFinished { ending: None });
+    push(
+        HOST,
+        "done",
+        2,
+        3_000,
+        What::TurnFinished {
+            ending: None,
+            quiet_for: None,
+        },
+    );
     push(&h2, "blocked", 1, 500, turn());
     push(
         &h2,
@@ -795,8 +806,13 @@ fn every_kind_is_listed_and_round_trips_through_the_store() {
         What::TurnStarted {
             title: "t".into(),
             relayed: false,
+            from: None,
+            fyi: false,
         },
-        What::TurnFinished { ending: None },
+        What::TurnFinished {
+            ending: None,
+            quiet_for: None,
+        },
         What::TurnFailed {
             error: "e".into(),
             detail: None,
@@ -1198,6 +1214,8 @@ fn ten_thousand_sessions_on_a_hundred_hosts_fold_and_list() {
                     0 => What::TurnStarted {
                         title: format!("task {n}"),
                         relayed: false,
+                        from: None,
+                        fyi: false,
                     },
                     1 | 3 | 5 => What::ToolStarted {
                         id: call,
@@ -1225,7 +1243,10 @@ fn ten_thousand_sessions_on_a_hundred_hosts_fold_and_list() {
                         reason: WaitReason::Question,
                         tool: None,
                     },
-                    _ if n % 10 == 1 => What::TurnFinished { ending: None },
+                    _ if n % 10 == 1 => What::TurnFinished {
+                        ending: None,
+                        quiet_for: None,
+                    },
                     _ => continue,
                 };
                 events.push(event(host, session, round + 1, what));
@@ -1318,6 +1339,8 @@ fn a_new_session_arriving_as_one_large_batch_is_on_the_board_at_once() {
                 What::TurnStarted {
                     title: "long".to_owned(),
                     relayed: false,
+                    from: None,
+                    fyi: false,
                 }
             } else if seq == 500 {
                 What::Compact {
@@ -1391,7 +1414,7 @@ fn a_turn_that_ends_on_a_question_is_asking_until_the_next_prompt() {
     let events = telemetry.events(None, "s", 0, 10, false).unwrap();
     assert!(matches!(
         &events[1].what,
-        What::TurnFinished { ending: Some(e) } if e.ends_with("branch too?")
+        What::TurnFinished { ending: Some(e), .. } if e.ends_with("branch too?")
     ));
     // The reply is the next prompt: the ask is answered.
     hooks(
@@ -1787,6 +1810,8 @@ fn captured_runs_are_rolled_up_by_batch_parent_or_outside() {
                 What::TurnStarted {
                     title: "go".to_owned(),
                     relayed: false,
+                    from: None,
+                    fyi: false,
                 },
             ),
             Draft::new(
@@ -1911,6 +1936,8 @@ fn a_store_from_before_rollups_gains_the_batch_column() {
             What::TurnStarted {
                 title: "go".to_owned(),
                 relayed: false,
+                from: None,
+                fyi: false,
             },
         )],
     );

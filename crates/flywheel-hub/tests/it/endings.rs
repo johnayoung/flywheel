@@ -4742,3 +4742,95 @@ async fn a_codex_session_has_the_hubs_tools_and_its_plan_and_ask_are_recorded() 
         sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// A lead hears a worker's report but not its acknowledgement of a
+/// no-reply message, hears a worker's own check firing (its long job
+/// moved), and sees in session_status what a worker has armed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lead_hears_reports_and_job_checks_but_not_acknowledgements() {
+    let mut hub = TestHub::start().await;
+    let repo = hub.root.join("repo");
+    std::fs::write(repo.join("job.txt"), "running\n").unwrap();
+    let lead = hub.claude("lead", None, json!({})).await;
+    lead.turn().await;
+    hub.policy(&lead, "allowed").await;
+    lead.ok("start_session", json!({"name": "w1", "prompt": "dig in"}))
+        .await;
+    let w1 = hub.agent(&hub.named("w1").await.expect("w1 started"));
+    w1.env(None).await;
+    w1.turn().await;
+    lead.ok(
+        "watch",
+        json!({"filter": "children state=done|blocked|failed|asking",
+               "prompt": "A worker moved.", "window_secs": 0, "pace_secs": 0}),
+    )
+    .await;
+
+    // A no-reply message says so to its reader.
+    lead.ok(
+        "message_session",
+        json!({"to": "w1", "text": "merged, carry on", "fyi": true}),
+    )
+    .await;
+    w1.typed_has("No reply needed: for your information.").await;
+    let fyi = "From lead: a message from that agent session\n\n\
+               No reply needed: for your information.\n\nmerged, carry on";
+    // Acknowledged with no work: the lead is not woken.
+    w1.hook("UserPromptSubmit", json!({"prompt": fyi})).await;
+    w1.hook(
+        "Stop",
+        json!({"last_assistant_message": "Noted, carrying on."}),
+    )
+    .await;
+    // Worked on (a call of its own), then reported: the lead hears it.
+    w1.hook("UserPromptSubmit", json!({"prompt": fyi})).await;
+    w1.hook(
+        "PreToolUse",
+        json!({"tool_name": "Bash", "tool_use_id": "c1", "tool_input": {"command": "ls"}}),
+    )
+    .await;
+    w1.hook(
+        "PostToolUse",
+        json!({"tool_name": "Bash", "tool_use_id": "c1", "tool_input": {"command": "ls"},
+               "tool_response": {"stdout": "x"}}),
+    )
+    .await;
+    w1.hook(
+        "Stop",
+        json!({"last_assistant_message": "REPORT: the root cause is the lease."}),
+    )
+    .await;
+    hub.told(&lead, "REPORT: the root cause is the lease.")
+        .await;
+    assert!(
+        !hub.queue(&lead.id)
+            .await
+            .to_string()
+            .contains("Noted, carrying on.")
+            && !lead.typed().contains("Noted, carrying on."),
+        "an acknowledgement woke the lead"
+    );
+
+    // Nothing armed, then its check: session_status says which.
+    let status = lead.ok("session_status", json!({"to": "w1"})).await;
+    assert!(status.contains("watches: none armed"), "{status}");
+    w1.ok(
+        "watch",
+        json!({"check": "cat job.txt", "every": "1m", "prompt": "The job moved."}),
+    )
+    .await;
+    let watch = check_ran(&hub, &w1, 1).await;
+    let status = lead.ok("session_status", json!({"to": "w1"})).await;
+    assert!(
+        status.contains("check `cat job.txt` every 1m, last exit 0"),
+        "{status}"
+    );
+    // The job dies: the worker is woken, and so is its lead.
+    std::fs::write(repo.join("job.txt"), "dead\n").unwrap();
+    let id = watch["id"].as_str().unwrap();
+    hub.post(&format!("/api/watches/{id}/run"), json!({})).await;
+    check_ran(&hub, &w1, 2).await;
+    hub.told(&w1, "The job moved.").await;
+    hub.told(&lead, "watch.fired").await;
+    hub.told(&lead, "check=cat job.txt").await;
+}

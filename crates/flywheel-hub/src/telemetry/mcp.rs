@@ -462,6 +462,10 @@ fn message_tool() -> Value {
                     "type": "boolean",
                     "description": "Optional: true queues it ahead of the other messages waiting for that session (behind earlier priority ones); it goes into the session's running turn (Claude Code: send now, which may cut its reply short), so keep it for what cannot wait. Default false."
                 },
+                "fyi": {
+                    "type": "boolean",
+                    "description": "Optional: true marks it no reply needed (a heads-up, a thanks, carry on). A turn that only acknowledges it, doing no work, does not wake your watches; one that works, asks, or fails does. Default false."
+                },
                 "topic": {
                     "type": "string",
                     "description": "Optional: a short key for what this message is about (ruling:schema, stop). A newer message from you with the same topic replaces your older one while it is still unread in that session's queue (keeping its place; the reply quotes the replaced text, so carry over what still matters); if the older one was already delivered, the new one arrives with a first line saying it supersedes it. Letters, digits, . _ : / -; at most 64."
@@ -732,7 +736,7 @@ fn watch_tool() -> Value {
                         deploy, CI), give check: a shell command the hub runs every (default \
                         5m, at least 1m) in your directory, waking you only on check_on: \
                         change (exit status or output differ from the last run; the default), \
-                        fail, or pass (once); never poll with sleep loops or monitors. A finished turn's closing message (its report) comes in \
+                        fail, or pass (once); never poll with sleep loops or monitors. Arm one when you start a long job (a run, a deploy) and end your turn: your lead hears it fire too. A finished turn's closing message (its report) comes in \
                         full with its event. Arming a filter you already watch replaces that \
                         watch's prompt; id (any watch of yours, time ones too) with prompt \
                         replaces only its prompt, when the old one no longer holds. A watch \
@@ -1067,12 +1071,15 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
             } else if name == Some(MESSAGE_TOOL) {
                 let priority = args.get("priority").and_then(Value::as_bool) == Some(true);
                 let topic = Some(arg("topic")).filter(|v| !v.trim().is_empty());
-                Ok(
-                    match host.message(arg("to"), arg("text"), priority, topic) {
-                        Ok(said) => text_result(said, false),
-                        Err(why) => text_result(format!("Not sent: {why}"), true),
-                    },
-                )
+                let text = if args.get("fyi").and_then(Value::as_bool) == Some(true) {
+                    format!("{}\n\n{}", crate::holds::FYI_LINE, arg("text").trim_start())
+                } else {
+                    arg("text").to_owned()
+                };
+                Ok(match host.message(arg("to"), &text, priority, topic) {
+                    Ok(said) => text_result(said, false),
+                    Err(why) => text_result(format!("Not sent: {why}"), true),
+                })
             } else if name == Some(END_TOOL) {
                 let given = |key: &str| Some(arg(key)).filter(|v| !v.trim().is_empty());
                 let wait = args

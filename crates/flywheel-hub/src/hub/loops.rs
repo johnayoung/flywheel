@@ -748,7 +748,9 @@ impl Hub {
                 crate::telemetry::event::What::ToolStarted { name, summary, .. } => {
                     calls.push((name.as_str(), summary.as_deref()));
                 }
-                crate::telemetry::event::What::TurnFinished { ending: Some(e) } => {
+                crate::telemetry::event::What::TurnFinished {
+                    ending: Some(e), ..
+                } => {
                     ending = Some(e.clone());
                 }
                 _ => {}

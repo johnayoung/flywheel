@@ -128,9 +128,12 @@ pub fn hook(event: &str, payload: &Value, ts: i64) -> Vec<Draft> {
         "UserPromptSubmit" => vec![main(What::TurnStarted {
             title: prompt_title(str_of(payload, "prompt").unwrap_or_default()),
             relayed: false,
+            from: None,
+            fyi: false,
         })],
         "Stop" => vec![main(What::TurnFinished {
             ending: str_of(payload, "last_assistant_message").and_then(summary::ending),
+            quiet_for: None,
         })],
         "StopFailure" => {
             let error = owned(payload, "error").unwrap_or_else(|| "error".to_owned());

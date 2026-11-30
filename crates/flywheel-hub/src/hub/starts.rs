@@ -635,6 +635,41 @@ impl Hub {
 
     /// Session `to` (name or id) as agent session `asker` sees it: its
     /// state, plan, open ask, last note, who started it, runtime, and cost.
+    /// The watches `session` has armed, in one line: what wakes it, and
+    /// so whether a long job it started is watched.
+    fn watches_line(&self, session: &str, now: i64) -> String {
+        let armed: Vec<String> = self
+            .store()
+            .watches()
+            .iter()
+            .filter(|w| w.owner == session)
+            .map(|w| match (&w.check, &w.time) {
+                (Some(check), time) => {
+                    let last = check.last.as_ref().map_or_else(String::new, |run| {
+                        format!(
+                            ", last {} {} ago",
+                            run.status(),
+                            span(now - run.at.timestamp_millis())
+                        )
+                    });
+                    let command: String = check.command.chars().take(80).collect();
+                    format!(
+                        "{} check `{command}` {}{last}",
+                        w.short(),
+                        time.as_ref().map_or_else(String::new, |t| t.words())
+                    )
+                }
+                (None, Some(time)) => format!("{} {}", w.short(), time.words()),
+                (None, None) => format!("{} on `{}`", w.short(), w.filter),
+            })
+            .collect();
+        if armed.is_empty() {
+            "watches: none armed (nothing wakes it but a message or the operator)".to_owned()
+        } else {
+            format!("watches: {}", armed.join("; "))
+        }
+    }
+
     pub fn agent_session_status(&self, asker: &str, to: &str) -> Result<String, HubError> {
         let (target, starter) = {
             let store = self.store();
@@ -765,6 +800,7 @@ impl Hub {
                 from.join(", ")
             ));
         }
+        lines.push(self.watches_line(&target.id, now));
         lines.push(format!(
             "runtime: {}",
             // An ended session ran until it ended.

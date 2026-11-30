@@ -528,6 +528,27 @@ pub fn sender_of_prompt(prompt: &str, known: impl Fn(&str) -> bool) -> Sender {
     Sender::Operator
 }
 
+/// The line a no-reply message (`message_session` with `fyi`) opens with,
+/// under its sender line.
+pub const FYI_LINE: &str = "No reply needed: for your information.";
+
+/// Whether `prompt` is only no-reply messages: each message in it (joined
+/// ones too) opens with [`FYI_LINE`] under its sender line.
+pub fn fyi_prompt(prompt: &str) -> bool {
+    let text = unwrap_paste(prompt.trim_start());
+    let separator = format!("\n\n{}\n\n", crate::queue::JOINED_LINE);
+    text.split(separator.as_str()).all(|part| {
+        let part = part.trim_start();
+        let body = match part.split_once("\n\n") {
+            Some((head, body)) if head.starts_with("From ") && head.ends_with("agent session") => {
+                body
+            }
+            _ => part,
+        };
+        body.trim_start().starts_with(FYI_LINE)
+    })
+}
+
 /// `prompt` without the `<pasted_content id="...">` wrapper Claude Code
 /// shows a long paste in (the whole prompt one paste), else `prompt`.
 fn unwrap_paste(prompt: &str) -> &str {
@@ -679,6 +700,21 @@ mod tests {
         // A second store on the same file (the next hub process) reads them.
         let again = DecisionStore::new(dir.path());
         assert_eq!(again.query(&DecisionQuery::default()).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_prompt_is_no_reply_only_when_every_message_in_it_says_so() {
+        let head = "From lead in x: a message from that agent session";
+        let fyi = format!("{head}\n\n{FYI_LINE}\n\nmerged, carry on");
+        assert!(fyi_prompt(&fyi));
+        assert!(fyi_prompt(&format!(
+            "<pasted_content id=\"1\">\n{fyi}\n</pasted_content id=\"1\">"
+        )));
+        let joined = |second: &str| format!("{fyi}\n\n{}\n\n{second}", crate::queue::JOINED_LINE);
+        assert!(fyi_prompt(&joined(&format!("{FYI_LINE}\n\nalso this"))));
+        assert!(!fyi_prompt(&joined("what is the root cause?")));
+        assert!(!fyi_prompt(&format!("{head}\n\nwhat is the root cause?")));
+        assert!(!fyi_prompt("fix the build"));
     }
 
     #[test]

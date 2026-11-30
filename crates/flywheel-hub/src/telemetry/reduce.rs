@@ -36,6 +36,15 @@ const PLAN_TOOLS: &[&str] = &[
     "TaskUpdate",
     "update_plan",
 ];
+/// Whether a call is the flywheel hub's own tool or a plan update: no work
+/// of the turn's own (an acknowledgement may message, or update its plan).
+fn is_hub_tool(name: &str) -> bool {
+    PLAN_TOOLS.contains(&name)
+        || name.starts_with("mcp__flywheel__")
+        || name.starts_with("flywheel__")
+        || name.starts_with("flywheel.")
+}
+
 /// Tools that spawn a subagent.
 const SPAWNING: &[&str] = &["Agent", "Task"];
 
@@ -256,6 +265,11 @@ pub struct SessionState {
     /// turn ends.
     #[serde(default)]
     held: Option<Ask>,
+    /// The running turn answers a no-reply message (`fyi`) from this
+    /// session and has done no work yet: ending so, it is only an
+    /// acknowledgement (its `turn.finished` names the sender `quiet_for`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fyi_from: Option<String>,
     #[serde(default)]
     blocked_ms: u64,
     #[serde(default)]
@@ -561,6 +575,12 @@ impl SessionState {
                 "tool".clone_into(name);
             }
         }
+        if let What::TurnFinished { quiet_for, .. } = &mut event.what {
+            let fyi = self.fyi_from.take();
+            if quiet_for.is_none() {
+                *quiet_for = fyi;
+            }
+        }
         match &event.what {
             What::SessionStarted {
                 harness,
@@ -616,6 +636,7 @@ impl SessionState {
                 // session still waits on it (its status shows `ended`
                 // until then).
                 self.close_wait(ts);
+                self.fyi_from = None;
                 self.finish_turn(ts, WorkStatus::Cancelled);
                 self.restore_held();
                 self.finish_subagents(ts);
@@ -623,7 +644,12 @@ impl SessionState {
                 self.compacting = None;
                 self.ended = true;
             }
-            What::TurnStarted { title, relayed } => {
+            What::TurnStarted {
+                title,
+                relayed,
+                from,
+                fyi,
+            } => {
                 self.close_wait(ts);
                 self.prompted = Some(self.prompted.map_or(ts, |at| at.max(ts)));
                 self.ended = false;
@@ -637,6 +663,7 @@ impl SessionState {
                     if let Some(turn) = self.item_mut(&id) {
                         turn.title.clone_from(title);
                     }
+                    self.fyi_from = from.clone().filter(|_| *fyi);
                     event.work = Some(id);
                     return;
                 }
@@ -657,13 +684,20 @@ impl SessionState {
                 // turn: the agent goes on, and its one Stop ends both.
                 // An interrupt ends the turn when it happens (below).
                 if let Some(running) = self.turn.clone() {
+                    // Taken into a turn, a message other than the same
+                    // sender's no-reply one makes it more than an
+                    // acknowledgement.
+                    if !*fyi || *from != self.fyi_from {
+                        self.fyi_from = None;
+                    }
                     event.work = Some(running);
                     return;
                 }
+                self.fyi_from = from.clone().filter(|_| *fyi);
                 self.last_call = None;
                 event.work = Some(self.start_turn(ts, title));
             }
-            What::TurnFinished { ending } => {
+            What::TurnFinished { ending, .. } => {
                 self.close_wait(ts);
                 event.work = self.turn.clone();
                 let ended_on = self.ask_at_end(ending.as_deref(), ts);
@@ -683,6 +717,7 @@ impl SessionState {
                 self.finish_turn(ts, WorkStatus::Done);
             }
             What::TurnFailed { error, detail } => {
+                self.fyi_from = None;
                 self.ask = self.held.take();
                 self.close_wait(ts);
                 event.work = self.turn.clone();
@@ -707,6 +742,9 @@ impl SessionState {
                 }
                 let work = self.work_of(agent.as_deref(), ts);
                 self.tools += 1;
+                if !is_hub_tool(name) {
+                    self.fyi_from = None;
+                }
                 let doing = match summary {
                     Some(summary) => format!("{name}: {summary}"),
                     None => name.clone(),

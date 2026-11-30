@@ -148,7 +148,8 @@ Per agent session, prompts the hub types itself, in order ("when done, do X"): `
 | Order | drag, up/down, `queue move`; pending editable; 50 pending, 64 KiB each |
 
 **Watches** (`fw hub watch add lead --on 'children state=done|failed' --prompt ...`, `watch`/`unwatch` tools, the Queue drawer): a match queues the prompt, events, and cursors into the owner. Stuck lease: `children kind=lease`. Re-arming replaces.
-Matches within `--window` (3 s) or while it waits join it. Children watches hold finished turns `--pace` (300 s), a child's newest replacing its older; asking, blocked, failed, or a child dying (not a relaunch or an end it asked for) wakes at once. Never its own events; ends with its owner. Time watches (`--at`, `--every` 5m+) fire by clock, survive restarts, and pass to the owner's successor.
+Matches within `--window` (3 s) or while it waits join it. Children watches hold finished turns `--pace` (300 s), a child's newest replacing its older; asking, blocked, failed, a child's check firing, or a child dying (not a relaunch or an end it asked for) wakes at once.
+Never its own events, nor a turn that only acknowledged its `message_session` `fyi` (no work); ends with its owner. Time watches (`--at`, `--every` 5m+) fire by clock, survive restarts, and pass to the owner's successor.
 **Checks** (`--check CMD`, `--every` 1m+): the hub runs it; wakes on `--check-on` `change` (default), `fail`, `pass` (once), or expired credentials, also a Needs you row (**Logged in** reruns it).
 
 **Leases** (`lease` tool, `fw hub lease`): shared or exclusive, a ttl, a fair line per resource; a wait past 50 s is granted by prompt. Ends: release, ttl, holder end, `break`. An exclusive ask from inside its holder fails at once.
@@ -186,7 +187,7 @@ Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`
 - **Rulings** (`record_ruling`): the operator's words, verbatim; a `topic` replaces, `retire` drops. Said after compaction, inherited on handoff.
 - **Saved state** (`save_state`): one snapshot (6000 chars), replaced by each save; said after compaction, inherited on handoff.
 - **Asks**: `decide` and approvals need `context` and `recommendation`; an update needing nothing is a closing message.
-- **Agent starts**: `start_session` starts a linked session as the caller (kind, account, perms); `session_status` (branch tip, unread queue, cost incl. children), `list_sessions`. Children report via a `children` watch; waiting lead: `background`.
+- **Agent starts**: `start_session` starts a linked session as the caller (kind, account, perms); `session_status` (branch tip, unread queue, watches, cost incl. children), `list_sessions`. Children report via a `children` watch; waiting lead: `background`.
   Policy (pane menu, `fw hub starts --policy`, `agent_starts.policy`): `ask`, `allowed`, `off`; `[agent_starts]` limits; `fw hub new` in an agent obeys it. Its account's quota: refused at 95% of a window, noted from 80% (`session_status`).
 - **Agent ends**: `end_session` (`graceful`: `final_prompt` at the turn boundary, then the end; `at_rest`); `replace_session` (successor first; only `model` changes). Never mid-flight (an open call or subagent); past `wait_minutes` (20, max 120): called off.
 - **Close** (`end_session` `dry_run`/`close`, `fw hub close`, Close dialog) checklist (merged?, dirty, untracked, `target/` size, sharers): `remove` if clean and unshared (branch kept unless merged); `clean` own `target/`, `report` kept; `session` remove (default if yours); rechecked.

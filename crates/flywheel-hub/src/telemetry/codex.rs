@@ -87,16 +87,24 @@ fn event_msg(payload: &Value, ts: i64) -> Vec<Draft> {
         Some("task_started") => vec![draft(What::TurnStarted {
             title: String::new(),
             relayed: false,
+            from: None,
+            fyi: false,
         })],
         Some("task_complete") => vec![draft(What::TurnFinished {
             ending: str_of(payload, "last_agent_message").and_then(summary::ending),
+            quiet_for: None,
         })],
-        Some("turn_aborted") => vec![draft(What::TurnFinished { ending: None })],
+        Some("turn_aborted") => vec![draft(What::TurnFinished {
+            ending: None,
+            quiet_for: None,
+        })],
         Some("user_message") => str_of(payload, "message")
             .map(|text| {
                 draft(What::TurnStarted {
                     title: summary::text(text),
                     relayed: false,
+                    from: None,
+                    fyi: false,
                 })
             })
             .into_iter()
@@ -117,6 +125,8 @@ fn event_msg(payload: &Value, ts: i64) -> Vec<Draft> {
             vec![draft(What::TurnStarted {
                 title: summary::text(&text),
                 relayed: false,
+                from: None,
+                fyi: false,
             })]
         }
         Some("token_count") => token_count(payload, ts),

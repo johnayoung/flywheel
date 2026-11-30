@@ -187,6 +187,8 @@ mod tests {
             what: What::TurnStarted {
                 title: "fix the build".to_owned(),
                 relayed: false,
+                from: None,
+                fyi: false,
             },
         };
         let events = vec![event(1), event(2)];

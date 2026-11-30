@@ -273,6 +273,11 @@ impl Hub {
         if event == "UserPromptSubmit"
             && let Some(prompt) = payload.get("prompt").and_then(serde_json::Value::as_str)
         {
+            self.mark_sender(&mut drafts, prompt);
+        }
+        if event == "UserPromptSubmit"
+            && let Some(prompt) = payload.get("prompt").and_then(serde_json::Value::as_str)
+        {
             self.note_answer_prompt(session, prompt);
         } else {
             self.note_answer_turn_end(session, &drafts);
@@ -539,9 +544,43 @@ impl Hub {
     fn note_answer_turn_end(&self, session: &str, drafts: &[Draft]) {
         for draft in drafts {
             match &draft.what {
-                What::TurnFinished { ending } => self.note_answer_end(session, ending.as_deref()),
+                What::TurnFinished { ending, .. } => {
+                    self.note_answer_end(session, ending.as_deref())
+                }
                 What::TurnFailed { .. } => self.note_answer_failed(session),
                 _ => {}
+            }
+        }
+    }
+}
+
+impl Hub {
+    /// Name on the prompt in `drafts` the agent session whose message
+    /// `prompt` is, and whether it said no reply is needed.
+    fn mark_sender(&self, drafts: &mut [Draft], prompt: &str) {
+        let from = {
+            let store = self.store();
+            let sessions = store.sessions();
+            match crate::holds::sender_of_prompt(prompt, |n| {
+                sessions.iter().any(|known| known.name == n)
+            }) {
+                crate::holds::Sender::Agent(name) => sessions
+                    .iter()
+                    .filter(|s| s.name == name)
+                    .max_by_key(|s| (s.state.is_running(), s.created_at))
+                    .map(|s| s.id.clone()),
+                _ => None,
+            }
+        };
+        let Some(from) = from else { return };
+        let no_reply = crate::holds::fyi_prompt(prompt);
+        for draft in drafts {
+            if let What::TurnStarted {
+                from: sender, fyi, ..
+            } = &mut draft.what
+            {
+                *sender = Some(from.clone());
+                *fyi = no_reply;
             }
         }
     }

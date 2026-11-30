@@ -315,7 +315,7 @@ pub fn fold(work: &[WorkItem], events: &[Event], limit: usize, complete: bool) -
                 fold.cost_last = Some(*c);
                 cost_seen = Some(*c);
             }
-            What::TurnFinished { ending } => fold.ending.clone_from(ending),
+            What::TurnFinished { ending, .. } => fold.ending.clone_from(ending),
             What::TurnFailed { error, detail } => {
                 fold.error = Some(match detail {
                     Some(detail) => format!("{error}: {detail}"),
@@ -569,6 +569,7 @@ mod tests {
                 "t2",
                 What::TurnFinished {
                     ending: Some("Tests fail on x.".into()),
+                    quiet_for: None,
                 },
             ),
         ];

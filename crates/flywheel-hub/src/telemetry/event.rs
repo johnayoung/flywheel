@@ -336,6 +336,12 @@ pub enum What {
         /// answers nothing the session asked.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         relayed: bool,
+        /// The agent session whose message (`message_session`) it is: its id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        /// That message said no reply is needed (`fyi`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fyi: bool,
     },
     #[serde(rename = "turn.finished")]
     TurnFinished {
@@ -344,6 +350,11 @@ pub enum What {
         /// operator with.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ending: Option<String>,
+        /// The session whose no-reply message (`fyi`) started the turn,
+        /// when the turn did no work of its own: an acknowledgement, which
+        /// wakes none of that session's watches.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiet_for: Option<String>,
     },
     /// The turn ended on an error (an API failure, a rate limit).
     #[serde(rename = "turn.failed")]

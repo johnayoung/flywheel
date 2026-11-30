@@ -172,6 +172,7 @@ Each session's turns, calls, subagents, plan, waits, context, cost, and rate lim
 
 - **Fleet** (`fw hub fleet [--lanes]`): lanes (needs you, moving, waiting, finished, idle), list, **Insights**; header: build slots, the machine's bound, disk use, the last sweep (`fw hub budget`).
 - **Needs you** (sidebar, `fw hub inbox`, `fw hub holds`): blocked, then `asking` (a closing question or an `ask_operator` ask), answered in the row; only your reply or its lead's message answers one, never a watch or relay. Holds: kind (`needs_input` `awaiting_approval` `permission` `gate`) + cause; alike ones fold into one row, answered at once. Answers kept: `fw hub decisions`.
+- **Inbox**: an ask answered before (same cause, 7 days) offers **Same answer**; **Later** snoozes an hour on every device (`fw hub holds --snooze`); empty: **All caught up**.
 - **Handoffs**: the `handoff` tool (`prompt`, `name`?, `reason`?) saves one: a Needs you row until **Start** (**Review** edits) or **Dismiss**; a newer one with the same name replaces it. `fw hub continue SESSION [--handoff ID]` starts one, linked; refused while an earlier successor runs unless `--another`; its queue moves to the successor.
 - **Agent messages**: `list_sessions`, `message_session` (typed or queued, signed).
 - **Compaction**: Claude sessions compact at 400k (`CLAUDE_CODE_AUTO_COMPACT_WINDOW` overrides); after one, the hub restores the sessions it leads, its watches, its open ask, its rulings, and a hint to reload hub tools.

@@ -3317,6 +3317,32 @@ async fn like_holds_are_answered_as_one_and_every_answer_is_kept() {
     let kept = decisions(&hub, &format!("session={}", b.id)).await;
     assert_eq!(kept[0]["answer"], "us-east, it is cheaper");
     assert_eq!(kept[0]["by"], "operator");
+    // A third asks it again later: its row carries the newest answer.
+    let c = hub.claude("asker-c", None, json!({})).await;
+    c.hook("UserPromptSubmit", json!({"prompt": "deploy"}))
+        .await;
+    let ask = json!({"tool_name": "mcp__flywheel__ask_operator", "tool_use_id": "tu2",
+                     "tool_input": {"kind": "decide", "text": "Which region now?",
+                                    "options": ["eu-west", "us-east"], "hold": "awaiting_approval",
+                                    "recommendation": "eu-west",
+                                    "context": "Same choice as before, for the new service.",
+                                    "cause": "deploy region"}});
+    c.hook("PreToolUse", ask.clone()).await;
+    c.hook("PostToolUse", ask).await;
+    c.hook(
+        "Stop",
+        json!({"last_assistant_message": "Which region now?"}),
+    )
+    .await;
+    let group = group_of(&hub, "awaiting_approval", "deploy region", 1).await;
+    assert_eq!(
+        group["previous"]["answer"], "us-east, it is cheaper",
+        "{group}"
+    );
+    assert_eq!(group["previous"]["session_name"], "asker-b");
+    assert_eq!(group["previous"]["question"], "Which region?");
+    c.hook("UserPromptSubmit", json!({"prompt": "eu-west"}))
+        .await;
     // Its lead's signed message that answers is the lead's.
     a.hook("Stop", json!({"last_assistant_message": "Ship it now?"}))
         .await;
@@ -3363,7 +3389,7 @@ async fn like_holds_are_answered_as_one_and_every_answer_is_kept() {
     );
     // Newest first, all kinds, and only since a time.
     let all = decisions(&hub, "").await;
-    assert_eq!(all.len(), 7);
+    assert_eq!(all.len(), 8);
     let newest = all[0]["at"].as_i64().unwrap();
     assert_eq!(decisions(&hub, &format!("since={newest}")).await.len(), 1);
     let (status, _) = hub

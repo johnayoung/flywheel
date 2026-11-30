@@ -16,13 +16,22 @@ pub(crate) struct HoldsArgs {
     /// Answer the HOLDs named (an id, or a group's number as listed):
     /// approve, decline, yes (a permission prompt, once), deny[: FEEDBACK]
     /// (a gate), or any reply (an ask).
-    #[arg(long, value_name = "ANSWER", requires = "holds")]
+    #[arg(
+        long,
+        value_name = "ANSWER",
+        requires = "holds",
+        conflicts_with = "snooze"
+    )]
     answer: Option<String>,
+    /// Snooze the HOLDs named for this many minutes (at most 10080, a
+    /// week): they leave Needs you until then; 0 wakes them.
+    #[arg(long, value_name = "MINUTES", requires = "holds")]
+    snooze: Option<i64>,
     /// With --answer: a hold left out of the group, or answered its own
     /// way (`ID=ANSWER`); repeatable.
     #[arg(long, value_name = "ID[=ANSWER]", requires = "answer")]
     except: Vec<String>,
-    /// With --answer: the holds or group numbers to answer.
+    /// With --answer or --snooze: the holds or group numbers.
     holds: Vec<String>,
     /// Print JSON instead of text.
     #[arg(long)]
@@ -181,6 +190,21 @@ pub(crate) fn holds(args: &HoldsArgs, out: &mut dyn Write, err: &mut dyn Write) 
             None => "/api/holds".to_owned(),
         };
         let listed = conn.blocking_call("GET", &path, None)?;
+        if let Some(minutes) = args.snooze {
+            let groups = listed["groups"].as_array().cloned().unwrap_or_default();
+            let ids = resolve_holds(&args.holds, &groups)?;
+            conn.blocking_call(
+                "POST",
+                "/api/holds/snooze",
+                Some(&json!({ "holds": ids, "minutes": minutes })),
+            )?;
+            let _ = if minutes == 0 {
+                writeln!(out, "Woke {}.", ids.join(", "))
+            } else {
+                writeln!(out, "Snoozed {} for {minutes} min.", ids.join(", "))
+            };
+            return Ok(());
+        }
         let Some(answer) = &args.answer else {
             if args.json {
                 print_json(out, &listed);
@@ -234,8 +258,27 @@ pub(crate) fn holds(args: &HoldsArgs, out: &mut dyn Write, err: &mut dyn Write) 
 
 fn print_holds(out: &mut dyn Write, listed: &Value) {
     let groups = listed["groups"].as_array().cloned().unwrap_or_default();
+    let snoozed = listed["snoozed"].as_array().cloned().unwrap_or_default();
+    let print_snoozed = |out: &mut dyn Write| {
+        for hold in &snoozed {
+            let _ = writeln!(
+                out,
+                "snoozed {}  {} ({})",
+                field(hold, "id").unwrap_or("?"),
+                one_line(field(hold, "question").unwrap_or(""), 100),
+                hold["until"]
+                    .as_i64()
+                    .and_then(chrono::DateTime::from_timestamp_millis)
+                    .map_or_else(String::new, |t| format!(
+                        "until {}",
+                        t.with_timezone(&chrono::Local).format("%H:%M")
+                    )),
+            );
+        }
+    };
     if groups.is_empty() {
-        let _ = writeln!(out, "Nothing waits on you.");
+        let _ = writeln!(out, "All caught up: nothing waits on you.");
+        print_snoozed(out);
         return;
     }
     for (i, group) in groups.iter().enumerate() {
@@ -248,6 +291,17 @@ fn print_holds(out: &mut dyn Write, listed: &Value) {
             holds.len(),
             field(group, "cause").unwrap_or(""),
         );
+        if let Some(answer) = group["previous"].get("answer").and_then(Value::as_str) {
+            let _ = writeln!(
+                out,
+                "   answered before ({}): {}",
+                group["previous"]
+                    .get("session_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("an ask"),
+                one_line(answer, 120)
+            );
+        }
         for hold in &holds {
             let answers = hold["answers"]
                 .as_array()
@@ -270,9 +324,10 @@ fn print_holds(out: &mut dyn Write, listed: &Value) {
             }
         }
     }
+    print_snoozed(out);
     let _ = writeln!(
         out,
-        "\nAnswer a group: fw hub holds --answer approve 1 [--except ID[=ANSWER]]"
+        "\nAnswer a group: fw hub holds --answer approve 1 [--except ID[=ANSWER]]; later: --snooze 60 1"
     );
 }
 

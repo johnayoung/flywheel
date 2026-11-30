@@ -1,0 +1,195 @@
+// End-to-end check of Needs you as one inbox in a real browser: an agent
+// asks what another was already answered (same cause), and its card says
+// how ("You answered this ... for a: us-east") with a "Same answer" step
+// that gives it again; once nothing waits, the start screen says "All
+// caught up". The fake `claude` asks through the hub's own report hooks.
+// Opt-in, like layout.mjs:
+//
+//   node crates/flywheel-hub/e2e/inbox.mjs [OUT_DIR]
+//
+// Env: FW (default target/debug/fw), PLAYWRIGHT, CHROMIUM, PORT (as
+// layout.mjs). Runs a hub on a temp state dir with a fake `claude` first
+// on PATH; never touches the default state dir or port 7420.
+import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+
+const require = createRequire(import.meta.url);
+const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
+
+const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../..");
+const fw = process.env.FW || path.join(root, "target/debug/fw");
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fw-hub-inbox-e2e-"));
+const out = process.argv[2] || path.join(tmp, "shots");
+fs.mkdirSync(out, { recursive: true });
+
+const failures = [];
+function check(ok, what) {
+  console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
+  if (!ok) failures.push(what);
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      server.close(() => resolve(port));
+    });
+    server.on("error", reject);
+  });
+}
+async function until(what, probe, ms = 15000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const got = await probe();
+    if (got) return got;
+    if (Date.now() > end) throw new Error(`timed out: ${what}`);
+    await sleep(100);
+  }
+}
+
+const bin = path.join(tmp, "bin");
+fs.mkdirSync(bin);
+const claudeConfig = path.join(tmp, "claude-config");
+fs.mkdirSync(claudeConfig);
+// A claude that asks the region (its prompt says ASKME) through the
+// hub's hooks, then reports each line typed into it as a prompt.
+const ask = JSON.stringify({
+  tool_name: "mcp__flywheel__ask_operator",
+  tool_use_id: "t1",
+  tool_input: {
+    kind: "decide",
+    text: "Which region?",
+    options: ["eu-west", "us-east"],
+    recommendation: "eu-west",
+    context: "Most users are in Europe; us-east is cheaper.",
+    cause: "deploy region",
+  },
+});
+fs.writeFileSync(
+  path.join(bin, "claude"),
+  `#!/bin/sh
+rep() { printf '%s' "$2" | "$FW_BIN" hub report --source claude --event "$1" --stdin; }
+case "$*" in *ASKME*)
+  rep UserPromptSubmit '{"prompt":"deploy"}'
+  rep PreToolUse '${ask}'
+  rep PostToolUse '${ask}'
+  rep Stop '{"last_assistant_message":"Which region?"}';;
+esac
+printf '> '
+while IFS= read -r line; do
+  clean=$(printf '%s' "$line" | tr -cd 'a-zA-Z0-9 ,.-' | sed 's/^200//; s/201$//')
+  [ -n "$clean" ] && rep UserPromptSubmit "{\\"prompt\\":\\"$clean\\"}" && echo "got: $clean"
+done
+`,
+  { mode: 0o755 },
+);
+const repo = path.join(tmp, "repo");
+fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+const state = path.join(tmp, "state");
+const port = process.env.PORT ? Number(process.env.PORT) : await freePort();
+const base = `http://127.0.0.1:${port}`;
+const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", String(port), "--no-flywheel"], {
+  env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SHELL: "/bin/sh", CLAUDE_CONFIG_DIR: claudeConfig, FW_BIN: fw },
+  stdio: ["ignore", "ignore", "inherit"],
+});
+
+let browser;
+try {
+  for (let i = 0; !fs.existsSync(path.join(state, "server.json")); i++) {
+    if (i > 300) throw new Error("hub did not start");
+    await sleep(100);
+  }
+  const token = fs.readFileSync(path.join(state, "token"), "utf8").trim();
+  const api = async (method, url, body) => {
+    const response = await fetch(base + url, {
+      method,
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await response.text();
+    if (!response.ok) throw new Error(`${method} ${url}: ${response.status} ${text}`);
+    return text ? JSON.parse(text) : null;
+  };
+  const regionGroup = async () => ((await api("GET", "/api/holds")).groups || []).find((g) => g.cause === "deploy region");
+
+  const ws = await api("POST", "/api/workspaces", { name: "e2e", folders: [repo] });
+  // a asks and is answered.
+  const a = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "a", prompt: "ASKME", cols: 100, rows: 30 });
+  const first = await until("a's ask", regionGroup);
+  check(!first.previous, "a first ask carries no earlier answer");
+  await api("POST", "/api/holds/answer", { holds: first.holds.map((h) => h.id), answer: "us-east" });
+  await until("a's answer recorded", async () => (await api("GET", `/api/decisions?session=${a.id}`)).decisions.find((d) => d.answer === "us-east"));
+
+  // b asks the same: its group carries a's answer.
+  const b = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "b", prompt: "ASKME", cols: 100, rows: 30 });
+  const second = await until("b's ask", async () => {
+    const g = await regionGroup();
+    return g && g.holds.some((h) => h.session === b.id) ? g : null;
+  });
+  check(second.previous && second.previous.answer === "us-east" && second.previous.session_name === "a", `b's ask carries a's answer (${JSON.stringify(second.previous)})`);
+
+  browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
+  const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const pp = await phone.newPage();
+  await pp.goto(`${base}/login?token=${token}`);
+  await pp.waitForURL(`${base}/`);
+  await pp.waitForSelector("#empty-attention .attn-prev", { timeout: 15000 }).catch(() => {});
+  const card = await pp.evaluate(() => {
+    const prev = document.querySelector("#empty-attention .attn-prev");
+    if (!prev) return null;
+    const r = prev.getBoundingClientRect();
+    const button = prev.querySelector("button");
+    return { text: prev.textContent, right: r.right, button: button ? button.getBoundingClientRect().height : 0 };
+  });
+  check(card && /You answered this .* ago for a: us-east/.test(card.text), `phone: the card says the earlier answer (${card && card.text})`);
+  check(card && card.right <= 391, `phone: the line fits the screen (${card && card.right})`);
+  await pp.screenshot({ path: path.join(out, "phone-previous-answer.png") });
+  // Later: off the list on every device, one "snoozed" line; Wake: back.
+  const form = await pp.evaluate(() => {
+    const f = document.querySelector("#empty-attention .attn-reply");
+    return f ? [...f.children].map((c) => Math.round(c.getBoundingClientRect().right)) : [];
+  });
+  check(form.length === 2 && form.every((r) => r <= 391), `phone: reply and send fit one line (${form})`);
+  await pp.locator("#empty-attention .attn-later").first().click();
+  const asleep = await until("snoozed", async () => {
+    const listed = await api("GET", "/api/holds");
+    return (listed.snoozed || []).length === 1 && !listed.groups.length ? listed : null;
+  }).catch(() => null);
+  check(!!asleep && asleep.snoozed[0].session === b.id && asleep.snoozed[0].until > Date.now(), "Later snoozes b's ask on the hub");
+  const line = await until("snoozed line", () => pp.evaluate(() => (document.querySelector("#empty-attention .attn-ask") ? "" : document.querySelector("#empty-attention .attn-snoozed")?.textContent || ""))).catch(() => "");
+  check(/^1 snoozedWake$/.test(line), `phone: the card leaves, one snoozed line stays (${line})`);
+  await pp.screenshot({ path: path.join(out, "phone-snoozed.png") });
+  await pp.locator("#empty-attention .attn-snoozed button", { hasText: "Wake" }).click();
+  const back = await until("woken", () => pp.evaluate(() => !!document.querySelector("#empty-attention .attn-prev"))).catch(() => false);
+  check(back && !(await api("GET", "/api/holds")).snoozed.length, "Wake puts the card back");
+  await pp.locator("#empty-attention .attn-prev button", { hasText: "Same answer" }).click();
+  const given = await until("b answered", async () => (await api("GET", `/api/decisions?session=${b.id}`)).decisions.find((d) => d.answer === "us-east"), 20000).catch(() => null);
+  check(!!given && given.by === "operator", `"Same answer" answers b with us-east, as the operator (${JSON.stringify(given)})`);
+
+  // Nothing waits: the start screen says so.
+  const caught = await until("all caught up", () => pp.evaluate(() => document.querySelector("#empty-attention .attn-caught-up")?.textContent || ""), 20000).catch(() => "");
+  check(caught === "All caught up: nothing waits on you.", `phone: all caught up (${caught})`);
+  const place = await pp.evaluate(() => {
+    const r = document.querySelector("#empty-attention .attn-caught-up").getBoundingClientRect();
+    const shifted = [...document.querySelectorAll("*")].filter((n) => n.scrollLeft > 0).map((n) => `${n.tagName}#${n.id}.${n.className}:${n.scrollLeft}`);
+    return { left: r.left, right: r.right, scrollX: window.scrollX, shifted };
+  });
+  check(place.left >= 0 && place.right <= 391 && place.scrollX === 0 && !place.shifted.length, `phone: nothing is scrolled sideways (${JSON.stringify(place)})`);
+  await pp.screenshot({ path: path.join(out, "phone-caught-up.png") });
+} finally {
+  if (browser) await browser.close();
+  hub.kill("SIGTERM");
+  await new Promise((r) => hub.once("exit", r));
+}
+
+console.log(`screenshots: ${out}`);
+if (failures.length) {
+  console.log(`${failures.length} check(s) failed`);
+  process.exit(1);
+}
+fs.rmSync(state, { recursive: true, force: true });

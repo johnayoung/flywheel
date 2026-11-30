@@ -92,7 +92,7 @@ fw hub inbox [--hours N] [--host HUB_ID] [--json] {where}  # pending handoffs, b
 fw hub continue SESSION [--handoff ID] [--name NAME] [--prompt TEXT|-] [--another] [--json] {where}  # a linked successor (default: the only pending handoff); refused while one runs unless --another
 fw hub starts SESSION [--policy ask|allowed|off|default] [--start ID | --decline ID] [--json] {where}
 fw hub ends SESSION [--approve ID | --decline ID | --cancel] [--json] {where}  # --cancel: its own end
-fw hub holds [--kind K] [--answer A HOLD|N... [--except ID[=A]]...] [--json] {where}  # N: a group's number
+fw hub holds [--kind K] [--answer A HOLD|N... [--except ID[=A]]...] [--snooze MIN HOLD|N...] [--json] {where}  # N: a group's number
 fw hub decisions [--kind K] [--session S] [--since AGE|TIME] [--limit N] [--json] {where}
 fw hub insights [--hours N] [--project NAME] [--host HUB_ID] [--json] {where}
 fw hub budget [--json] {where}  # build slots in use, by session; machine pressure; disks; other hubs

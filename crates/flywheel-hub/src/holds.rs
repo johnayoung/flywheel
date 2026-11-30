@@ -25,8 +25,10 @@ use std::path::{Path, PathBuf};
 
 /// The decision store's file in the state dir.
 pub const DECISIONS_FILE: &str = "decisions.db";
-/// The schema this hub writes (`PRAGMA user_version`).
-const SCHEMA: i64 = 1;
+/// The schema this hub writes (`PRAGMA user_version`): 2 adds snoozes.
+const SCHEMA: i64 = 2;
+/// The longest snooze (a week), in minutes.
+pub const SNOOZE_MAX_MINUTES: i64 = 7 * 24 * 60;
 /// The longest question, recommendation, or answer kept (characters).
 pub const TEXT_CAP: usize = 2000;
 /// The longest cause kept (characters).
@@ -74,6 +76,60 @@ pub struct HoldGroup {
     pub kind: HoldKind,
     pub cause: String,
     pub holds: Vec<Hold>,
+    /// The operator's newest answer to an earlier ask on the same cause
+    /// (within [`PREVIOUS_WITHIN_MS`]): the same question, already
+    /// decided, so it can be given again in one step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Previous>,
+}
+
+/// An earlier answer to a like ask (see [`HoldGroup::previous`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Previous {
+    pub answer: String,
+    pub question: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
+    /// When (Unix ms).
+    pub at: i64,
+}
+
+/// How far back an earlier answer is offered again (7 days).
+pub const PREVIOUS_WITHIN_MS: i64 = 7 * 24 * 3600 * 1000;
+
+/// Fill each ask group's [`HoldGroup::previous`] from `store`: the
+/// operator's newest answer (not a skip) to a hold of the same kind and
+/// cause, outside the group, at or after `now - PREVIOUS_WITHIN_MS`. Only
+/// agents' asks: a permission or start answered once is no answer for
+/// the next.
+pub fn with_previous(groups: &mut [HoldGroup], store: &DecisionStore, now: i64) {
+    for group in groups.iter_mut() {
+        if !group.holds.iter().all(|h| h.id.starts_with("ask:")) {
+            continue;
+        }
+        let found = store.query(&DecisionQuery {
+            kind: Some(group.kind),
+            cause: Some(group.cause.clone()),
+            since: Some(now - PREVIOUS_WITHIN_MS),
+            limit: Some(20),
+            ..DecisionQuery::default()
+        });
+        group.previous = found.ok().and_then(|found| {
+            found
+                .into_iter()
+                .find(|d| {
+                    d.by == "operator"
+                        && d.answer != SKIP
+                        && !group.holds.iter().any(|h| h.id == d.hold)
+                })
+                .map(|d| Previous {
+                    answer: d.answer,
+                    question: d.question,
+                    session_name: d.session_name,
+                    at: d.at,
+                })
+        });
+    }
 }
 
 /// Group `holds` by kind and cause: groups by kind (in [`HoldKind::ALL`]
@@ -91,6 +147,7 @@ pub fn group(mut holds: Vec<Hold>) -> Vec<HoldGroup> {
                 kind: hold.kind,
                 cause: hold.cause.clone(),
                 holds: vec![hold],
+                previous: None,
             }),
         }
     }
@@ -245,6 +302,9 @@ pub struct DecisionQuery {
     pub since: Option<i64>,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Only this cause.
+    #[serde(default)]
+    pub cause: Option<String>,
 }
 
 /// The decision record: one SQLite file, opened lazily (a hub whose file
@@ -323,11 +383,12 @@ impl DecisionStore {
                  WHERE (?1 IS NULL OR kind = ?1)
                    AND (?2 IS NULL OR session = ?2 OR session_name = ?2)
                    AND (?3 IS NULL OR at >= ?3)
+                   AND (?5 IS NULL OR cause = ?5)
                  ORDER BY at DESC, id DESC
                  LIMIT ?4",
             )?;
             let rows = statement.query_map(
-                params![kind, query.session, query.since, limit as i64],
+                params![kind, query.session, query.since, limit as i64, query.cause],
                 |row| {
                     let kind: String = row.get(2)?;
                     Ok(Decision {
@@ -346,6 +407,34 @@ impl DecisionStore {
                     })
                 },
             )?;
+            rows.collect()
+        })
+    }
+
+    /// Snooze `holds` until `until` (Unix ms); `None`: wake them now.
+    pub fn snooze(&self, holds: &[String], until: Option<i64>) -> Result<(), String> {
+        self.with(|conn| {
+            for hold in holds {
+                match until {
+                    Some(until) => conn.execute(
+                        "INSERT INTO snoozes (hold, until) VALUES (?1, ?2)
+                         ON CONFLICT(hold) DO UPDATE SET until = excluded.until",
+                        params![hold, until],
+                    )?,
+                    None => conn.execute("DELETE FROM snoozes WHERE hold = ?1", params![hold])?,
+                };
+            }
+            Ok(())
+        })
+    }
+
+    /// The holds snoozed past `now`, with when each wakes (a snooze run
+    /// out is dropped).
+    pub fn snoozed(&self, now: i64) -> Result<Vec<(String, i64)>, String> {
+        self.with(|conn| {
+            conn.execute("DELETE FROM snoozes WHERE until <= ?1", params![now])?;
+            let mut statement = conn.prepare_cached("SELECT hold, until FROM snoozes")?;
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
             rows.collect()
         })
     }
@@ -383,7 +472,11 @@ fn migrate(conn: &Connection, _from: i64) -> rusqlite::Result<()> {
          CREATE INDEX IF NOT EXISTS decisions_at ON decisions (at);
          CREATE INDEX IF NOT EXISTS decisions_session ON decisions (session, at);
          CREATE INDEX IF NOT EXISTS decisions_kind ON decisions (kind, at);
-         CREATE INDEX IF NOT EXISTS decisions_hold ON decisions (hold);",
+         CREATE INDEX IF NOT EXISTS decisions_hold ON decisions (hold);
+         CREATE TABLE IF NOT EXISTS snoozes (
+             hold  TEXT PRIMARY KEY,
+             until INTEGER NOT NULL
+         );",
     )
 }
 

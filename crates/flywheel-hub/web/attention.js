@@ -120,6 +120,12 @@ window.FwHubAttention = function (ctx) {
   let holdGroups = [];
   // Stuck leases (holds `lease:...`): a row each, whatever their count.
   let leaseHolds = [];
+  // The operator's earlier answer to a like ask, by hold id (any group,
+  // one hold or more: the hub's `previous`).
+  let previousByHold = new Map();
+  // Holds snoozed on the hub (every device): out of the list until then.
+  let snoozedHolds = [];
+  const snoozedIds = () => new Set(snoozedHolds.map((h) => h.id));
   let holdsSig = "";
   let holdsAt = 0;
   let holdsBusy = false;
@@ -144,9 +150,17 @@ window.FwHubAttention = function (ctx) {
         const next = (listed.groups || [])
           .map((g) => ({ ...g, holds: (g.holds || []).filter((h) => !isLease(h)) }))
           .filter((g) => g.holds.length > 1);
-        const changed = JSON.stringify(next) !== JSON.stringify(holdGroups) || JSON.stringify(leases) !== JSON.stringify(leaseHolds);
+        const previous = new Map();
+        for (const g of listed.groups || []) if (g.previous) for (const h of g.holds || []) previous.set(h.id, g.previous);
+        const changed =
+          JSON.stringify(next) !== JSON.stringify(holdGroups) ||
+          JSON.stringify(leases) !== JSON.stringify(leaseHolds) ||
+          JSON.stringify([...previous]) !== JSON.stringify([...previousByHold]) ||
+          JSON.stringify(listed.snoozed || []) !== JSON.stringify(snoozedHolds);
+        snoozedHolds = listed.snoozed || [];
         holdGroups = next;
         leaseHolds = leases;
+        previousByHold = previous;
         if (!changed) return;
         if (ctx.rerender) ctx.rerender();
         else render();
@@ -169,6 +183,47 @@ window.FwHubAttention = function (ctx) {
       }
     }
     return { ids, blocked };
+  }
+
+  // The line saying how the operator answered a like ask before, with
+  // the one step that gives that answer again (`give`).
+  function previousLine(previous, give) {
+    if (!previous) return null;
+    const who = previous.session_name ? ` for ${previous.session_name}` : "";
+    return el(
+      "div",
+      { className: "attn-prev", title: `Asked then: ${previous.question}` },
+      el("span", { className: "attn-prev-text" }, `You answered this ${age(new Date(previous.at).toISOString())} ago${who}: `, el("b", { textContent: previous.answer })),
+      el("button", { type: "button", className: "chip attn-option", textContent: "Same answer", title: `Reply "${previous.answer}"`, onclick: give }),
+    );
+  }
+
+  // Snooze holds for an hour (minutes 0: wake them), then re-read.
+  async function snooze(ids, minutes = 60) {
+    try {
+      await ctx.api("POST", "/api/holds/snooze", { holds: ids, minutes });
+      ctx.toast(minutes ? `Snoozed for ${minutes} min` : "Back in Needs you");
+    } catch (e) {
+      ctx.toast(`Not snoozed: ${e.message}`, { tone: "bad" });
+      return;
+    }
+    holdsSig = "";
+    holdsAt = 0;
+    if (ctx.rerender) ctx.rerender();
+    else render();
+  }
+  const laterButton = (ids) =>
+    el("button", { type: "button", className: "chip attn-later", textContent: "Later", title: "Snooze for an hour, on every device", onclick: () => snooze(ids) });
+
+  // The line for what is snoozed: how many, and the step that wakes them.
+  function snoozedRow() {
+    const n = snoozedHolds.length;
+    return el(
+      "li",
+      { dataset: { id: "snoozed" }, className: "attn-snoozed" },
+      el("span", { className: "muted", textContent: `${n} snoozed`, title: snoozedHolds.map((h) => `${h.session_name || h.cause}: ${h.question}`).join("\n") }),
+      el("button", { type: "button", className: "chip", textContent: "Wake", title: "Put them back in Needs you", onclick: () => snooze(snoozedHolds.map((h) => h.id), 0) }),
+    );
   }
 
   async function answerGroup(g, answer, node) {
@@ -354,6 +409,8 @@ window.FwHubAttention = function (ctx) {
       actions = el(
         "div",
         { className: "attn-group-reply" },
+        previousLine(g.previous, () => answerGroup(g, g.previous.answer, null)),
+        g.holds.every((h) => /^ask:/.test(h.id)) ? el("div", { className: "attn-options" }, laterButton(g.holds.map((h) => h.id))) : null,
         shared.length ? el("div", { className: "attn-options" }, shared.map((a) => el("button", { type: "button", className: "chip attn-option", textContent: a, title: `Reply "${a}" to all`, onclick: () => answerGroup(g, a, null) }))) : null,
         form,
       );
@@ -984,6 +1041,10 @@ window.FwHubAttention = function (ctx) {
         : null,
       ask.context ? el("div", { className: "attn-context", tabIndex: 0, textContent: ask.context }) : null,
       recommended ? el("p", { className: "attn-rec" }, "Recommended: ", el("b", { textContent: recommended })) : null,
+      (() => {
+        const previous = previousByHold.get(`ask:${session.id}:${ask.since}`);
+        return previousLine(previous, () => reply(session, previous.answer));
+      })(),
       ask.command
         ? el(
             "div",
@@ -1002,21 +1063,21 @@ window.FwHubAttention = function (ctx) {
           )
         : null,
       ask.kind === "handoff" && ask.prompt ? handoffBox(session, ask) : null,
-      (ask.options || []).length
-        ? el(
-            "div",
-            { className: "attn-options" },
-            ask.options.map((option) =>
-              el("button", {
-                type: "button",
-                className: `chip attn-option${recommended && option.trim() === recommended ? " recommended" : ""}`,
-                textContent: option,
-                title: `Reply "${option}"`,
-                onclick: () => reply(session, option),
-              }),
-            ),
-          )
-        : null,
+      // Its choices, then Later (snooze it an hour).
+      el(
+        "div",
+        { className: "attn-options" },
+        (ask.options || []).map((option) =>
+          el("button", {
+            type: "button",
+            className: `chip attn-option${recommended && option.trim() === recommended ? " recommended" : ""}`,
+            textContent: option,
+            title: `Reply "${option}"`,
+            onclick: () => reply(session, option),
+          }),
+        ),
+        laterButton([`ask:${session.id}:${ask.since}`]),
+      ),
       form,
     );
   }
@@ -1181,12 +1242,15 @@ window.FwHubAttention = function (ctx) {
       ].join(","),
     );
     // Rows a group stands for step aside.
+    // So do the snoozed ones.
     const inGroup = grouped();
+    const asleep = snoozedIds();
+    const away = (id) => inGroup.ids.has(id) || asleep.has(id);
     const list = all.filter((e) =>
-      e.level === 0 ? !inGroup.blocked.has(e.session.id) : e.level === 1 ? !inGroup.ids.has(`ask:${e.session.id}:${e.ask.since}`) : true,
+      e.level === 0 ? !inGroup.blocked.has(e.session.id) : e.level === 1 ? !away(`ask:${e.session.id}:${e.ask.since}`) : true,
     );
-    const starts = allStarts.filter((e) => !inGroup.ids.has(`start:${e.session.id}:${e.start.id}`));
-    const ends = allEnds.filter((e) => !inGroup.ids.has(`end:${e.session.id}:${e.end.id}`));
+    const starts = allStarts.filter((e) => !away(`start:${e.session.id}:${e.start.id}`));
+    const ends = allEnds.filter((e) => !away(`end:${e.session.id}:${e.end.id}`));
     const groups = holdGroups;
     shown = new Set(list.map((e) => e.session.id));
     for (const g of groups) for (const h of g.holds) if (h.session && !/^(start|end):/.test(h.id)) shown.add(h.session);
@@ -1196,9 +1260,18 @@ window.FwHubAttention = function (ctx) {
     const queues = ctx.queue ? ctx.queue().attention() : [];
     for (const root of [$("#attention"), $("#empty-attention")]) {
       if (!root) continue;
-      const any = leaseHolds.length || groups.length || list.length || passed.length || starts.length || ends.length || loop.length || graded.length || queues.length;
-      root.hidden = !any;
-      morph(root, any ? content(list, passed, starts, ends, loop, graded, queues, groups, root.id === "empty-attention", leaseHolds) : []);
+      const any = leaseHolds.length || groups.length || list.length || passed.length || starts.length || ends.length || loop.length || graded.length || queues.length || snoozedHolds.length;
+      const full = root.id === "empty-attention";
+      // The start screen says so when nothing waits; the sidebar hides.
+      root.hidden = !any && !full;
+      morph(
+        root,
+        any
+          ? content(list, passed, starts, ends, loop, graded, queues, groups, full, leaseHolds)
+          : full
+            ? [el("p", { className: "attn-caught-up", textContent: "All caught up: nothing waits on you." })]
+            : [],
+      );
     }
   }
 
@@ -1220,6 +1293,7 @@ window.FwHubAttention = function (ctx) {
       alerts ? `${alerts} flywheel` : "",
       graded.length ? `${graded.length} fan-out${graded.length === 1 ? "" : "s"}` : "",
       queues.length ? `${queues.length} queue${queues.length === 1 ? "" : "s"} stalled` : "",
+      snoozedHolds.length ? `${snoozedHolds.length} snoozed` : "",
     ]
       .filter(Boolean)
       .join(" · ");
@@ -1248,6 +1322,7 @@ window.FwHubAttention = function (ctx) {
         list.filter((e) => e.level === 2 && e.agent.state === "failed").map((e) => row(e, full)),
         finishedRows(list.filter((e) => e.level === 2 && e.agent.state !== "failed"), full),
         loop.map(flywheelRow),
+        snoozedHolds.length ? snoozedRow() : null,
       ),
     ];
   }

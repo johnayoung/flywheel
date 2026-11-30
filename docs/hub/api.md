@@ -362,8 +362,9 @@ Manifest: [hub-reference](reference.md#plugintoml).
 
 | Method | Path | |
 |---|---|---|
-| GET | `/api/holds[?kind=]` | `groups`: `kind`, `cause`, `holds` |
+| GET | `/api/holds[?kind=]` | `groups`: `kind`, `cause`, `holds`, `previous`?; `snoozed` |
 | POST | `/api/holds/answer` | `{"holds","answer","overrides"?:{id:answer\|"skip"}}` -> `batch`, `results`; not peers |
+| POST | `/api/holds/snooze` | `{"holds","minutes"}` (0 wakes; at most 10080) -> `until`; not peers |
 | GET | `/api/decisions[?kind=&session=&since=MS&limit=]` | newest first |
 
 ## Prompt queues

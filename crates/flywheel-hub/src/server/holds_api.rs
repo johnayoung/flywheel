@@ -3,6 +3,11 @@
 //! * `GET /api/holds[?kind=K]` -- `{"groups": [HoldGroup], "count"}`: what
 //!   the operator is waited on for now, grouped by kind and cause (this
 //!   hub's sessions, plus the manual gates parked in its adopted folders);
+//!   an ask group carries `previous`, the operator's answer to a like ask
+//!   in the last 7 days; `snoozed` lists the holds snoozed (each with
+//!   `until`), left out of the groups and the count;
+//! * `POST /api/holds/snooze {"holds": [id], "minutes"}` -- snooze them
+//!   (at most a week), or wake them (`minutes: 0`). Refused to peers;
 //! * `POST /api/holds/answer {"holds": [id], "answer", "overrides"?:
 //!   {id: answer}}` -- answer each hold (`overrides` per hold; `skip`
 //!   leaves one out): `{"batch"?, "results": [{"hold", "ok", "said" |
@@ -79,8 +84,72 @@ pub(super) async fn list(
         .into_iter()
         .filter(|h| kind.is_none_or(|k| h.kind == k))
         .collect();
-    let count = holds.len();
-    Json(json!({ "groups": holds::group(holds), "count": count })).into_response()
+    let hub = Arc::clone(&app.hub);
+    let (groups, snoozed, count) = match blocking(move || {
+        let now = chrono::Utc::now().timestamp_millis();
+        let until: HashMap<String, i64> = hub
+            .decisions()
+            .snoozed(now)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let (asleep, awake): (Vec<Hold>, Vec<Hold>) =
+            holds.into_iter().partition(|h| until.contains_key(&h.id));
+        let snoozed: Vec<Value> = asleep
+            .into_iter()
+            .map(|h| {
+                let mut value = json!(h);
+                value["until"] = json!(until[&h.id]);
+                value
+            })
+            .collect();
+        let count = awake.len();
+        let mut groups = holds::group(awake);
+        holds::with_previous(&mut groups, hub.decisions(), now);
+        Ok((groups, snoozed, count))
+    })
+    .await
+    {
+        Ok(listed) => listed,
+        Err(e) => return e.into_response(),
+    };
+    Json(json!({ "groups": groups, "count": count, "snoozed": snoozed })).into_response()
+}
+
+#[derive(Deserialize)]
+pub(super) struct SnoozeRequest {
+    holds: Vec<String>,
+    /// How long; 0 wakes them now.
+    minutes: i64,
+}
+
+/// `POST /api/holds/snooze`: snooze holds (they leave Needs you until
+/// then, on every device), or wake them (`minutes: 0`).
+pub(super) async fn snooze(
+    State(app): State<AppState>,
+    ApiJson(request): ApiJson<SnoozeRequest>,
+) -> Response {
+    if request.holds.is_empty() || request.holds.len() > ANSWER_MAX {
+        return error_response(StatusCode::BAD_REQUEST, "holds: 1 to 200 hold ids");
+    }
+    if !(0..=holds::SNOOZE_MAX_MINUTES).contains(&request.minutes) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "minutes: 0 (wake) to 10080 (a week)",
+        );
+    }
+    let until = (request.minutes > 0)
+        .then(|| chrono::Utc::now().timestamp_millis() + request.minutes * 60_000);
+    let hub = Arc::clone(&app.hub);
+    let ids = request.holds.clone();
+    match tokio::task::spawn_blocking(move || hub.decisions().snooze(&ids, until)).await {
+        Ok(Ok(())) => {
+            app.hub.emit(crate::hub::HubEvent::Sessions);
+            Json(json!({ "holds": request.holds, "until": until })).into_response()
+        }
+        Ok(Err(e)) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        Err(join) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &join.to_string()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -242,6 +311,7 @@ pub(super) async fn decisions(
         session: query.session.filter(|s| !s.trim().is_empty()),
         since: query.since,
         limit: query.limit,
+        cause: None,
     };
     let hub = Arc::clone(&app.hub);
     match tokio::task::spawn_blocking(move || hub.decisions().query(&query)).await {

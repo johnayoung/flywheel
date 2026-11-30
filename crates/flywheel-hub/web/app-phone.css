@@ -375,6 +375,8 @@ body.kb-open .compose textarea { min-height: 3rem; max-height: 30vh; }
   /* The start screen's actions are 44px targets too. */
   .empty-actions button, .empty .first-run button { min-height: 44px; }
   .empty:has(.empty-attention:not([hidden])) { align-content: start; padding-top: .6rem; overflow-y: auto; }
+  /* The wheel stays out of the scroller: no sideways overflow to pan. */
+  .empty:has(.empty-attention:not([hidden])) .empty-wheel { position: fixed; }
   .empty-attention { display: block; position: relative; z-index: 1; width: 100%; margin: 0; }
   .empty-attention .attn-list { max-height: none; }
   .empty:has(.empty-attention:not([hidden])) h1 { font-size: clamp(1.8rem, 9vw, 2.6rem); }
@@ -421,6 +423,10 @@ body.kb-open .compose textarea { min-height: 3rem; max-height: 30vh; }
 .attn-question { margin: 0; color: var(--ink); font-weight: 600; overflow-wrap: anywhere; }
 .attn-about, .attn-rec { margin: 0; color: var(--ink-3); font-size: 11px; }
 .attn-rec b { color: var(--ink); }
+.attn-prev { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0; color: var(--ink-3); font-size: 11px; }
+.attn-prev b { color: var(--ink); }
+.attn-snoozed { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; font-size: 11px; }
+.attn-caught-up { margin: 0; padding: 10px 12px; color: var(--ink-3); font-size: 12px; }
 .attn-about-link { padding: 0; border: 0; background: none; color: var(--ink); font: inherit; font-weight: 600; text-decoration: underline; cursor: pointer; }
 .attn-context {
   max-height: 12rem;

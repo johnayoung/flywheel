@@ -687,7 +687,7 @@ impl Hub {
             q.supersede(from, &topic, priority, |read| compose(read, &topic))
         })?;
         match found {
-            super::Supersede::Replaced { item, place } => {
+            super::Supersede::Replaced { item, place, was } => {
                 drop(turn);
                 self.note_superseded(id, from, &topic, &item, true, false);
                 self.queue_changed();
@@ -701,7 +701,17 @@ impl Hub {
                         why: format!("replaced your unread message on topic {topic}"),
                         pending,
                     },
-                    super::Supersede::Replaced { item, place },
+                    super::Supersede::Replaced {
+                        item,
+                        place,
+                        was: was
+                            .iter()
+                            .map(|t| {
+                                let t = t.strip_prefix(head).unwrap_or(t);
+                                t.trim().to_owned()
+                            })
+                            .collect(),
+                    },
                 ))
             }
             found => {

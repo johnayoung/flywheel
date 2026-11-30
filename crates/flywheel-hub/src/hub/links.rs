@@ -393,12 +393,15 @@ impl Hub {
             topic,
         )?;
         let after_read = match (&superseded, topic) {
-            (crate::queue::Supersede::Replaced { item, place }, Some(topic)) => {
+            (crate::queue::Supersede::Replaced { item, place, was }, Some(topic)) => {
                 return Ok(format!(
                     "Replaced your unread message {} on topic {topic} for {} (still #{place} in \
-                     its queue): it reads only the new text, when its turn is done.",
+                     its queue): it reads only the new text, when its turn is done. It never \
+                     reads what that replaced (below); anything from it still needed, resend \
+                     on the topic with it included.\n--- replaced, unread ---\n{}",
                     &item[..item.len().min(8)],
-                    target.name
+                    target.name,
+                    replaced_text(was)
                 ));
             }
             (crate::queue::Supersede::AfterRead { .. }, Some(topic)) => format!(
@@ -540,6 +543,23 @@ pub(crate) fn lineage_words(starter: Option<String>, parent: Option<String>) -> 
         (None, None) => None,
     }
 }
+
+/// The texts a superseded message held, for its sender: oldest first,
+/// at most [`REPLACED_SHOWN`] chars in all.
+fn replaced_text(was: &[String]) -> String {
+    let all = was.join("\n---\n");
+    match all.char_indices().nth(REPLACED_SHOWN) {
+        Some((cut, _)) => format!(
+            "{}\n[... {} more chars]",
+            &all[..cut],
+            all[cut..].chars().count()
+        ),
+        None => all,
+    }
+}
+
+/// How much of a superseded message's text its sender is shown.
+const REPLACED_SHOWN: usize = 2000;
 
 #[cfg(test)]
 mod successor_name_tests {

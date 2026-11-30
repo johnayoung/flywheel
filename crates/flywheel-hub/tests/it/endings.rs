@@ -801,6 +801,12 @@ async fn a_newer_message_on_a_topic_supersedes_the_older_one() {
         .await;
     assert!(said.starts_with("Replaced your unread message"), "{said}");
     assert!(said.contains("still #1 in its queue"), "{said}");
+    // Its sender sees what the agent will now never read.
+    let (_, replaced) = said
+        .split_once("--- replaced, unread ---\n")
+        .expect("the replaced text is shown");
+    assert!(replaced.contains("stop the capture"), "{said}");
+    assert!(!replaced.contains("From "), "no sender header: {said}");
     let view = hub.queue(&worker.id).await;
     assert_eq!(
         waiting(&view),

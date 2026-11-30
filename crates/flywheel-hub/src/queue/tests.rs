@@ -500,7 +500,8 @@ fn a_topic_replaces_the_senders_waiting_item_in_place() {
         got,
         Supersede::Replaced {
             item: "a".into(),
-            place: 1
+            place: 1,
+            was: vec!["prompt a".into(), "prompt d".into()]
         }
     );
     let ids: Vec<&str> = q.items.iter().map(|i| i.id.as_str()).collect();
@@ -517,7 +518,8 @@ fn raising_priority_moves_the_replaced_item_up() {
         got,
         Supersede::Replaced {
             item: "b".into(),
-            place: 1
+            place: 1,
+            was: vec!["prompt b".into()]
         }
     );
     assert!(q.items[0].priority && q.items[0].id == "b");

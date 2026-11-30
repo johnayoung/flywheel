@@ -242,8 +242,13 @@ pub enum Supersede {
     /// No earlier message on the topic.
     None,
     /// The earlier one still waited: its text was replaced in place (same
-    /// id); `place`: 1-based among the items not yet delivered.
-    Replaced { item: String, place: usize },
+    /// id); `place`: 1-based among the items not yet delivered; `was`:
+    /// the texts the agent will now never read (that one's first).
+    Replaced {
+        item: String,
+        place: usize,
+        was: Vec<String>,
+    },
     /// The earlier one was delivered (or is being sent) at `at`: the new
     /// one says it supersedes it.
     AfterRead { at: DateTime<Utc> },
@@ -435,6 +440,11 @@ impl SessionQueue {
                 None => Supersede::None,
             };
         };
+        let was: Vec<String> = pending
+            .iter()
+            .filter_map(|id| self.items.iter().find(|i| &i.id == id))
+            .map(|i| i.text.clone())
+            .collect();
         self.items.retain(|i| !rest.contains(&i.id));
         let text = compose(read_at);
         let raise = self.item_mut(keep).is_some_and(|item| {
@@ -455,6 +465,7 @@ impl SessionQueue {
         Supersede::Replaced {
             item: keep.clone(),
             place,
+            was,
         }
     }
 

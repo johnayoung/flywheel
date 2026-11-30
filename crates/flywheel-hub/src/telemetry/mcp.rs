@@ -445,7 +445,7 @@ fn message_tool() -> Value {
                 },
                 "topic": {
                     "type": "string",
-                    "description": "Optional: a short key for what this message is about (ruling:schema, stop). A newer message from you with the same topic replaces your older one while it is still unread in that session's queue (keeping its place); if the older one was already delivered, the new one arrives with a first line saying it supersedes it. Letters, digits, . _ : / -; at most 64."
+                    "description": "Optional: a short key for what this message is about (ruling:schema, stop). A newer message from you with the same topic replaces your older one while it is still unread in that session's queue (keeping its place; the reply quotes the replaced text, so carry over what still matters); if the older one was already delivered, the new one arrives with a first line saying it supersedes it. Letters, digits, . _ : / -; at most 64."
                 }
             },
             "required": ["to", "text"]

@@ -228,8 +228,11 @@ continuing your own work); to wait on the sessions you started, call mcp__flywhe
 session_status; to retire one, call mcp__flywheel__end_session or \
 mcp__flywheel__replace_session, never a shell kill. When the operator rules on how the work goes \
 (a decision, a rule, what not to do), call mcp__flywheel__record_ruling with their words: the hub \
-says it again after compaction and to your successor. Do not mention these tools or the board in \
-your replies.";
+says it again after compaction and to your successor. Verify once: a session working for another \
+session that started it builds and tests only what it changed and leaves the full suite to that \
+session; a session that lands work runs the full suite and one review (request_review) per \
+milestone, just before landing, not per commit. Do not mention these tools or the board in your \
+replies.";
 
 fn tool() -> Value {
     json!({
@@ -776,7 +779,8 @@ fn record_review_tool() -> Value {
                         report (path to your full review; the hub keeps a copy). follow_up_of: \
                         the review id this re-review answers. If you record for a subagent you \
                         ran, set reviewer to its label. Records cannot be changed: record a \
-                        follow-up instead.",
+                        follow-up instead. READY_WITH_CHANGES with only low or info findings \
+                        counted is a pass: its fixes are follow-ups, not another round.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -836,7 +840,11 @@ fn request_review_tool() -> Value {
                         the diff yourself. The hub starts it as your child in a new worktree \
                         at head; it reviews read-only, records its verdict (record_review), and \
                         ends its turn with the verdict and findings, which arrive through your \
-                        children watch. Then check_reviewed confirms coverage.",
+                        children watch. Then check_reviewed confirms coverage. Review once per \
+                        milestone, just before landing, over everything that lands, not per \
+                        commit. Asked again on the same base after a review sent the change \
+                        back, it is the next round: it checks those findings and the commits \
+                        since. A change gets at most 3 rounds; then ask the operator.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -844,7 +852,8 @@ fn request_review_tool() -> Value {
                 "base": { "type": "string", "description": "The commit the range starts after (SHA or ref)." },
                 "head": { "type": "string", "description": "The last commit to review (SHA or ref, e.g. a child's branch)." },
                 "focus": { "type": "string", "description": "Optional: what the change claims and what to check hardest (the author's report)." },
-                "name": { "type": "string", "description": "Optional: the reviewer's name. Default: review-<head>." }
+                "name": { "type": "string", "description": "Optional: the reviewer's name. Default: review-<head>." },
+                "extra_round": { "type": "boolean", "description": "Optional: a round past the limit of 3, only after the operator ruled to go on." }
             },
             "required": ["base", "head"]
         }
@@ -856,10 +865,11 @@ fn check_reviewed_tool() -> Value {
         "name": CHECK_REVIEWED_TOOL,
         "title": "Check review coverage",
         "description": "Check that every commit in repo's base..head is covered by a READY \
-                        review (directly or through follow-ups). Answers ok, then each uncovered \
-                        commit with why: no review, NOT_READY, READY_WITH_CHANGES with no READY \
-                        follow-up, or reviewed only by its author. Use it before merging or \
-                        releasing reviewed work.",
+                        review (directly or through follow-ups; READY_WITH_CHANGES whose \
+                        findings are all low or info counts as READY). Answers ok, then each \
+                        uncovered commit with why: no review, NOT_READY, READY_WITH_CHANGES \
+                        with no READY follow-up, or reviewed only by its author. Use it before \
+                        merging or releasing reviewed work.",
         "inputSchema": {
             "type": "object",
             "properties": {

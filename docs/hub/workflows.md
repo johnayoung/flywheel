@@ -145,15 +145,16 @@ Per agent session, prompts the hub types itself, in order ("when done, do X"): `
 | Order | drag, up/down, `queue move`; pending editable; 50 pending, 64 KiB each |
 
 **Watches** (`fw hub watch add lead --on 'children state=done|failed' --prompt ...`, `watch`/`unwatch` tools, the Queue drawer): a match queues the prompt, events, and cursors into the owner. A stuck lease a child waits on: `children kind=lease`. Closing messages come whole; re-arming replaces. Rate-limited turns wake at reset.
-Matches within `--window` (3 s), or while its prompt waits, join it (40 listed). A children watch holds finished turns `--pace` (300 s); asking, blocked, failed, or a child dying (not a relaunch or an end it asked for) wakes at once. Its own events never match; it ends with its owner. Time watches (`--at`, `--every` 5m+) fire by clock, survive restarts, and pass to the owner's successor.
+Matches within `--window` (3 s), or while its prompt waits, join it (40 listed). Children watches hold finished turns `--pace` (300 s); asking, blocked, failed, or a child dying (not a relaunch or an end it asked for) wakes at once. Never its own events; ends with its owner. Time watches (`--at`, `--every` 5m+) fire by clock, survive restarts, and pass to the owner's successor.
 
-**Leases** (`lease` tool, `fw hub lease`): shared or exclusive, a ttl, a fair line per resource; a wait past 50 s is granted by prompt. Ends: release, ttl, holder end, `break`. An exclusive ask from inside its holder (an ancestor process) fails at once.
+**Leases** (`lease` tool, `fw hub lease`): shared or exclusive, a ttl, a fair line per resource; a wait past 50 s is granted by prompt. Ends: release, ttl, holder end, `break`. An exclusive ask from inside its holder fails at once.
 
 **Stuck leases**: held past `max(3x p90, p90+10m)` (1 h, no history) while someone waits: a Needs-you hold (Release: break + SIGTERM its process group; Keep waiting), STUCK in the inspector, `lease.stuck` in waiters' logs.
 
-**Reviews** (`record_review` / `check_reviewed` tools, `fw hub verdict`): a verdict on `base..head`, kept once (re-review: `follow_up_of`). `request_review`: a reviewer child at head; its verdict is its closing message. Covered: a READY chain tip, no later NOT_READY, not by its author. Inspector: its branch's coverage.
+**Reviews** (`record_review` / `check_reviewed` tools, `fw hub verdict`): a verdict on `base..head`, kept once (re-review: `follow_up_of`). `request_review`: a reviewer child at head; its verdict is its closing message. Covered: a READY tip (or low/info-only READY_WITH_CHANGES), no later NOT_READY, not by its author.
+One per milestone; re-asked: next round (3, then the operator). Inspector: its branch's coverage.
 
-**Broadcast**: one prompt to many agents (Ctrl-click rows, a workspace's **Send to all agents**, palette, `fw hub broadcast api web-1 "rebase"`). Each: sent if its queue would deliver now, else queued, else refused (why). `--header` names the recipients.
+**Broadcast**: one prompt to many agents (Ctrl-click rows, a workspace's **Send to all agents**, palette, `fw hub broadcast`). Each: sent if its queue would deliver now, else queued, else refused (why). `--header` names the recipients.
 
 ## Activity
 

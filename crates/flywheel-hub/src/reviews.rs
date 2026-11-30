@@ -86,6 +86,11 @@ impl Findings {
         self.critical + self.high + self.medium + self.low + self.info
     }
 
+    /// Findings worth another round: critical, high, or medium.
+    pub fn blocking(&self) -> u32 {
+        self.critical + self.high + self.medium
+    }
+
     /// `critical=0,high=1,...` (any order, any subset).
     pub fn parse(raw: &str) -> Result<Self, String> {
         let mut found = Self::default();
@@ -158,7 +163,27 @@ impl Review {
     pub fn short(&self) -> String {
         self.id.chars().take(8).collect()
     }
+
+    /// Ready to land: READY, or READY_WITH_CHANGES whose counted findings
+    /// are all low or info (its fixes are follow-ups, not another round).
+    /// A READY_WITH_CHANGES with no counts is not: its severity is unknown.
+    pub fn passes(&self) -> bool {
+        match self.verdict {
+            Verdict::Ready => true,
+            Verdict::ReadyWithChanges => self.findings.blocking() == 0 && self.findings.total() > 0,
+            Verdict::NotReady => false,
+        }
+    }
+
+    /// Passes only through low findings (follow-ups owed).
+    pub fn passes_with_follow_ups(&self) -> bool {
+        self.verdict == Verdict::ReadyWithChanges && self.passes()
+    }
 }
+
+/// Review rounds one change gets before its lead must bring the decision
+/// to the operator.
+pub const MAX_ROUNDS: u32 = 3;
 
 /// Which records to read: newest first.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -372,6 +397,27 @@ impl ReviewStore {
     }
 
     /// Records `query` names, newest first.
+    /// Which round of its change `review` is: 1, plus one per review it
+    /// follows up, up its chain.
+    pub fn round(&self, review: &Review) -> Result<u32, String> {
+        let mut round = 1;
+        let mut seen = HashSet::from([review.id.clone()]);
+        let mut parent = review.follow_up_of.clone();
+        while let Some(id) = parent {
+            if !seen.insert(id.clone()) {
+                break;
+            }
+            match self.get(&id)? {
+                Some(earlier) => {
+                    round += 1;
+                    parent = earlier.follow_up_of;
+                }
+                None => break,
+            }
+        }
+        Ok(round)
+    }
+
     pub fn query(&self, query: &ReviewQuery) -> Result<Vec<Review>, String> {
         let limit = query.limit.unwrap_or(100).clamp(1, QUERY_MAX) as i64;
         let repo = query
@@ -536,7 +582,7 @@ impl ReviewStore {
             let own = |t: &Review| t.author.as_deref() == Some(t.reviewer.as_str());
             let newest_ready = tips
                 .iter()
-                .filter(|t| t.verdict == Verdict::Ready && !own(t))
+                .filter(|t| t.passes() && !own(t))
                 .max_by_key(|t| t.at);
             let newest_not = tips
                 .iter()
@@ -551,7 +597,7 @@ impl ReviewStore {
                 (None, Some(not)) => Err(Uncovered::NotReady {
                     review: not.id.clone(),
                 }),
-                (None, None) => match tips.iter().find(|t| t.verdict == Verdict::Ready) {
+                (None, None) => match tips.iter().find(|t| t.passes()) {
                     Some(mine) => Err(Uncovered::SelfReview {
                         review: mine.id.clone(),
                     }),
@@ -684,6 +730,26 @@ mod tests {
             author: Option<&str>,
             follows: Option<&str>,
         ) -> String {
+            self.review_found(
+                commits,
+                verdict,
+                reviewer,
+                author,
+                follows,
+                Findings::default(),
+            )
+        }
+
+        /// [`Self::review`] with findings counted.
+        fn review_found(
+            &self,
+            commits: &[&str],
+            verdict: Verdict,
+            reviewer: &str,
+            author: Option<&str>,
+            follows: Option<&str>,
+            findings: Findings,
+        ) -> String {
             self.n.set(self.n.get() + 1);
             let id = format!("r{:015}", self.n.get());
             self.store
@@ -696,7 +762,7 @@ mod tests {
                         recorded_by: reviewer.into(),
                         author: author.map(str::to_owned),
                         verdict,
-                        findings: Findings::default(),
+                        findings,
                         report: None,
                         follow_up_of: follows.map(str::to_owned),
                         note: None,
@@ -773,6 +839,59 @@ mod tests {
             f.check(&["c1", "c2", "c3", "c4"]).ok,
             "the chain ends READY"
         );
+    }
+
+    #[test]
+    fn low_findings_alone_pass_and_owe_follow_ups_not_a_round() {
+        let f = Fixture::new();
+        let low = Findings {
+            low: 2,
+            info: 1,
+            ..Findings::default()
+        };
+        let medium = Findings {
+            medium: 1,
+            low: 2,
+            ..Findings::default()
+        };
+        f.review_found(&["c1"], Verdict::ReadyWithChanges, "rev", None, None, low);
+        assert!(f.check(&["c1"]).ok, "low and info only: covered");
+        let blocked = f.review_found(
+            &["c2"],
+            Verdict::ReadyWithChanges,
+            "rev",
+            None,
+            None,
+            medium,
+        );
+        assert_eq!(
+            why(&f.check(&["c2"]), "c2"),
+            Some(Uncovered::ReadyWithChanges { review: blocked }),
+            "a medium finding still needs a round"
+        );
+        let own = f.review_found(
+            &["c3"],
+            Verdict::ReadyWithChanges,
+            "w1",
+            Some("w1"),
+            None,
+            low,
+        );
+        assert_eq!(
+            why(&f.check(&["c3"]), "c3"),
+            Some(Uncovered::SelfReview { review: own }),
+            "its author's own pass never covers"
+        );
+    }
+
+    #[test]
+    fn a_change_counts_its_review_rounds_up_its_chain() {
+        let f = Fixture::new();
+        let one = f.review(&["c1"], Verdict::NotReady, "rev", None, None);
+        let two = f.review(&["c2"], Verdict::NotReady, "rev", None, Some(&one));
+        let three = f.review(&["c3"], Verdict::Ready, "rev", None, Some(&two));
+        let round = |id: &str| f.store.round(&f.store.get(id).unwrap().unwrap()).unwrap();
+        assert_eq!((round(&one), round(&two), round(&three)), (1, 2, 3));
     }
 
     #[test]

@@ -1448,6 +1448,119 @@ async fn a_requested_review_starts_a_reviewer_child_at_the_head() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_gets_three_review_rounds_then_goes_to_the_operator() {
+    let mut hub = TestHub::start().await;
+    let repo = hub.root.join("repo");
+    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    let mut shas = Vec::new();
+    for n in 0..5 {
+        std::fs::write(repo.join("f"), format!("{n}\n")).unwrap();
+        git(&repo, &["add", "f"]);
+        git(&repo, &["commit", "-q", "-m", &format!("c{n}")]);
+        shas.push(git(&repo, &["rev-parse", "HEAD"]));
+    }
+    let lead = hub.claude("lead", None, json!({})).await;
+    let rev = hub.claude("rev", None, json!({})).await;
+    for agent in [&lead, &rev] {
+        agent.turn().await;
+    }
+    hub.policy(&lead, "allowed").await;
+    let record = |head: &str, verdict: &str, findings: Value, follows: Option<&str>| {
+        json!({"base": shas[0], "head": head, "verdict": verdict, "findings": findings,
+               "follow_up_of": follows})
+    };
+    let id_of = |said: &str| {
+        said["Recorded review ".len()..]
+            .split(' ')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+
+    // Round 1 sends it back; asked again on the same base, the next
+    // reviewer is told it is round 2, about those findings.
+    let said = rev
+        .ok(
+            "record_review",
+            record(&shas[1], "NOT_READY", json!({"high": 1}), None),
+        )
+        .await;
+    assert!(said.contains("Round 1 of 3"), "{said}");
+    let first = id_of(&said);
+    let said = lead
+        .ok(
+            "request_review",
+            json!({"base": shas[0], "head": shas[2], "name": "rr-2"}),
+        )
+        .await;
+    assert!(
+        said.contains(&format!("Round 2 of 3: it checks the findings of {first}")),
+        "{said}"
+    );
+
+    let said = rev
+        .ok(
+            "record_review",
+            record(&shas[2], "NOT_READY", json!({"medium": 1}), Some(&first)),
+        )
+        .await;
+    assert!(said.contains("Round 2 of 3"), "{said}");
+    let second = id_of(&said);
+    let said = rev
+        .ok(
+            "record_review",
+            record(
+                &shas[3],
+                "READY_WITH_CHANGES",
+                json!({"medium": 1}),
+                Some(&second),
+            ),
+        )
+        .await;
+    assert!(said.contains("Round 3 of 3 and still not ready"), "{said}");
+    let third = id_of(&said);
+
+    // A fourth round is refused until the operator rules to go on.
+    let (error, said) = lead
+        .tool(
+            "request_review",
+            json!({"base": shas[0], "head": shas[4], "name": "rr-4"}),
+        )
+        .await;
+    assert!(error && said.contains("has had 3 review rounds"), "{said}");
+    assert!(said.contains("ask_operator"), "{said}");
+    let said = lead
+        .ok(
+            "request_review",
+            json!({"base": shas[0], "head": shas[4], "name": "rr-4", "extra_round": true}),
+        )
+        .await;
+    assert!(said.contains("Round 4 of 3"), "{said}");
+
+    // Low findings alone pass: coverage holds, the fixes are follow-ups.
+    let said = rev
+        .ok(
+            "record_review",
+            record(
+                &shas[4],
+                "READY_WITH_CHANGES",
+                json!({"low": 2}),
+                Some(&third),
+            ),
+        )
+        .await;
+    assert!(said.contains("counts as READY for coverage"), "{said}");
+    let said = lead
+        .ok(
+            "check_reviewed",
+            json!({"range": format!("{}..{}", shas[0], shas[4])}),
+        )
+        .await;
+    assert!(said.starts_with("ok: all 4 commits"), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reviews_are_recorded_by_sha_and_coverage_says_what_is_missing() {
     let mut hub = TestHub::start().await;
     let proj = hub.root.join("repo/proj");

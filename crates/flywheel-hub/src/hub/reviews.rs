@@ -237,6 +237,8 @@ impl Hub {
                 "reviewer": review.reviewer,
                 "follow_up_of": review.follow_up_of,
                 "commits": review.commits,
+                "round": self.reviews.round(&review).unwrap_or(1),
+                "passes": review.passes(),
             }),
         );
         Ok(review)
@@ -351,9 +353,10 @@ impl Hub {
         input: &ReviewInput,
     ) -> Result<String, HubError> {
         let review = self.record_review(Some(caller), input)?;
+        let round = self.reviews.round(&review).unwrap_or(1);
         Ok(format!(
             "Recorded review {} of {}..{} ({} commit{}): {}{}{}. Leads find it by SHA \
-             (check_reviewed); records cannot change: record a follow-up instead.",
+             (check_reviewed); records cannot change: record a follow-up instead.{}",
             review.short(),
             &review.base[..12],
             &review.head[..12],
@@ -369,7 +372,8 @@ impl Hub {
                 " (you are its author: it does not count as coverage)"
             } else {
                 ""
-            }
+            },
+            round_text(&review, round),
         ))
     }
 
@@ -400,6 +404,10 @@ pub struct ReviewRequest {
     /// The reviewer session's name (default `review-<head>`).
     #[serde(default)]
     pub name: Option<String>,
+    /// A round past [`crate::reviews::MAX_ROUNDS`], once the operator
+    /// ruled to go on.
+    #[serde(default)]
+    pub extra_round: bool,
 }
 
 impl Hub {
@@ -427,6 +435,28 @@ impl Hub {
         let commits = git::range_commits(&dir, &base, &head, crate::reviews::MAX_COMMITS)
             .map_err(StateError::Invalid)?
             .len();
+        // A change already reviewed and sent back: this is its next round,
+        // which checks the fixes and the commits since, not the whole range.
+        let prior = self.unfinished_review(&dir, &common, &base, &head);
+        let round = match &prior {
+            Some(p) => self.reviews.round(p).unwrap_or(1) + 1,
+            None => 1,
+        };
+        if round > crate::reviews::MAX_ROUNDS && !request.extra_round {
+            let p = prior.as_ref().expect("a later round has a prior review");
+            return Err(StateError::Invalid(format!(
+                "{} has had {} review rounds (latest {}: {}); the limit is {}. Stop fixing \
+                 and re-reviewing: ask the operator (ask_operator, kind decide) whether to \
+                 land as is, change course, or go on, with the open findings. If they rule \
+                 to go on, call request_review again with extra_round true.",
+                &head[..12],
+                round - 1,
+                p.short(),
+                p.verdict.as_str(),
+                crate::reviews::MAX_ROUNDS,
+            ))
+            .into());
+        }
         let author = self
             .review_author(&common, &head)
             .and_then(|id| self.store().session(&id).ok().map(|s| s.name.clone()));
@@ -451,13 +481,16 @@ impl Hub {
             .filter(|n| !n.is_empty())
             .map_or_else(|| format!("review-{short}"), str::to_owned);
         let task = format!("review-{short}-{}", &new_id()[..4]);
-        let prompt = review_prompt(
+        let mut prompt = review_prompt(
             &base,
             &head,
             commits,
             author.as_deref(),
             request.focus.as_deref(),
         );
+        if let Some(p) = &prior {
+            prompt.push_str(&follow_up_prompt(p, &head, round));
+        }
         let opened = self.agent_start(
             caller,
             super::AgentStart {
@@ -472,11 +505,20 @@ impl Hub {
             },
         )?;
         let range = format!("{}..{}", &base[..12], &head[..12]);
+        let of_rounds = match &prior {
+            Some(p) => format!(
+                " Round {round} of {}: it checks the findings of {} and the commits since.",
+                crate::reviews::MAX_ROUNDS,
+                p.short()
+            ),
+            None => String::new(),
+        };
         Ok(match opened {
             super::Opened::Started(view) => format!(
-                "Started reviewer {} (id {}) on {range} ({commits} commit{}). Its verdict \
-                 arrives as its closing message through your children watch; do not read the \
-                 diff yourself. check_reviewed {range} confirms coverage once it records.",
+                "Started reviewer {} (id {}) on {range} ({commits} commit{}).{of_rounds} Its \
+                 verdict arrives as its closing message through your children watch; do not \
+                 read the diff yourself. check_reviewed {range} confirms coverage once it \
+                 records.",
                 view.record.name,
                 view.record.id,
                 if commits == 1 { "" } else { "s" },
@@ -488,6 +530,85 @@ impl Hub {
             ),
         })
     }
+}
+
+impl Hub {
+    /// The newest review of the change `base..head` grows from (same base,
+    /// its head at or before `head`), when it sent the change back (does
+    /// not pass): the review the next round answers.
+    fn unfinished_review(
+        &self,
+        dir: &Path,
+        common: &Path,
+        base: &str,
+        head: &str,
+    ) -> Option<Review> {
+        let query = ReviewQuery {
+            repo: Some(common.to_path_buf()),
+            limit: Some(200),
+            ..ReviewQuery::default()
+        };
+        let newest = self
+            .reviews
+            .query(&query)
+            .ok()?
+            .into_iter()
+            .filter(|r| r.retracted.is_none() && r.base == base)
+            .filter(|r| r.head == head || git::is_ancestor(dir, &r.head, head))
+            .max_by_key(|r| r.at)?;
+        (!newest.passes()).then_some(newest)
+    }
+}
+
+/// What a recorded review means for its change: a pass owing follow-ups,
+/// or how many rounds are left.
+fn round_text(review: &Review, round: u32) -> String {
+    let max = crate::reviews::MAX_ROUNDS;
+    if review.passes_with_follow_ups() {
+        return " Only low or info findings: this counts as READY for coverage. Its fixes \
+                are follow-ups, not another review round."
+            .to_owned();
+    }
+    if review.passes() {
+        return String::new();
+    }
+    if round >= max {
+        format!(
+            " Round {round} of {max} and still not ready: do not start another round. The \
+             lead asks the operator (ask_operator, kind decide) whether to land as is, change \
+             course, or go on."
+        )
+    } else {
+        format!(
+            " Round {round} of {max}: the next round (request_review on the same base) checks \
+             these findings and the commits after this head only."
+        )
+    }
+}
+
+/// What a follow-up round's reviewer is told beyond the first prompt.
+fn follow_up_prompt(prior: &Review, head: &str, round: u32) -> String {
+    let report = prior.report.as_ref().map_or_else(String::new, |r| {
+        format!(" Its full review: {}.", r.stored.display())
+    });
+    let f = &prior.findings;
+    format!(
+        "\n\nThis is review round {round} of {max} of this change. Review {id} (round {prev}) \
+         found it {verdict} (critical {c}, high {h}, medium {m}, low {l}).{report} Check only \
+         that those findings are fixed (git diff {from}..{head}) and the commits after {from}; \
+         do not re-raise what it already accepted or add new low-severity points on code it \
+         reviewed. Record with follow_up_of {id}. Low or info findings alone are a pass \
+         (READY_WITH_CHANGES with them counted): they become follow-ups, not another round.",
+        max = crate::reviews::MAX_ROUNDS,
+        id = prior.id,
+        prev = round - 1,
+        verdict = prior.verdict.as_str(),
+        c = f.critical,
+        h = f.high,
+        m = f.medium,
+        l = f.low,
+        from = &prior.head[..12.min(prior.head.len())],
+    )
 }
 
 /// A reviewer's first prompt for `base..head`.
@@ -514,7 +635,9 @@ fn review_prompt(
          prove or disprove a finding; do not run a full suite unless the change needs it.\n\
          3. Write the full review to a file outside the repo (/tmp/review-{short}.md) and call \
          mcp__flywheel__record_review with base {base}, head {head}, verdict READY, \
-         READY_WITH_CHANGES, or NOT_READY, findings counted by severity, and that report.\n\
+         READY_WITH_CHANGES, or NOT_READY, findings counted by severity, and that report. Only \
+         low or info findings: READY_WITH_CHANGES with them counted, which passes (they become \
+         follow-ups, not another round).\n\
          4. End your turn with the verdict on the first line, then each finding that matters \
          with file:line and why, at most ~1500 characters in all. That closing message is all \
          your starter reads.",

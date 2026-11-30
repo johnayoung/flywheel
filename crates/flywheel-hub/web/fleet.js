@@ -32,6 +32,13 @@
 // wait, and free memory, and what bounds it; each workspace disk's use
 // and the last build sweep's reclaimed bytes; every 5 s while open.
 //
+// Map is the living map of a workspace's repo (GET /api/map, `fw hub
+// map`): its components by layer, derived from the code at HEAD, in a
+// frontier: each component in the column of the most advanced work on it
+// (claimed, changing, committed, reviewed), else on main. A component
+// with work names its sessions and opens the first; import cycles and
+// components two sessions change at once are listed below it.
+//
 // Insights say where time and money went (GET /api/telemetry/insights,
 // `fw hub insights`): per project, tool time by command, polling, what
 // keeps failing, files written again and again, and the context tax.
@@ -39,7 +46,7 @@
 "use strict";
 
 window.FwHubFleet = function (ctx) {
-  const { $, el, rawApi, machines, sessionById, workspaceById } = ctx;
+  const { $, el, rawApi, machines, sessionById, workspaceById, mapWorkspaces } = ctx;
   const { dollars, plural } = window.FwHubFmt;
   const parts = ctx.work.parts;
 
@@ -58,7 +65,9 @@ window.FwHubFleet = function (ctx) {
     rows: [], // { key, machine, snap }, most urgent first
     batches: [], // { key, machine, batch }, the latest active first
     opened: new Map(), // batch row key -> its runs' rows (null while loading)
-    view: ["list", "insights", "work"].includes(localStorage.getItem("fw-fleet-view")) ? localStorage.getItem("fw-fleet-view") : "lanes",
+    view: ["list", "insights", "work", "map"].includes(localStorage.getItem("fw-fleet-view")) ? localStorage.getItem("fw-fleet-view") : "lanes",
+    map: null, // the last map page
+    mapWorkspace: localStorage.getItem("fw-fleet-map-ws") || "",
     insights: null, // the last insights page
     insightHours: 168,
     lanes: null, // the last lanes page
@@ -78,6 +87,7 @@ window.FwHubFleet = function (ctx) {
   const board = $("#fl-lanes");
   const report = $("#fl-insights");
   const work = $("#fl-work");
+  const mapEl = $("#fl-map");
 
   const keyOf = (machine, snap) => `${machine || ""}|${snap.host}|${snap.session}`;
   const costOf = (snap) => (snap.usage && snap.usage.cost_usd) || 0;
@@ -583,11 +593,23 @@ window.FwHubFleet = function (ctx) {
     const lanes = ui.view === "lanes";
     const insights = ui.view === "insights";
     const byWork = ui.view === "work";
-    $("#fl-filters").hidden = lanes || insights || byWork;
-    list.hidden = lanes || insights || byWork;
+    const byMap = ui.view === "map";
+    $("#fl-filters").hidden = lanes || insights || byWork || byMap;
+    list.hidden = lanes || insights || byWork || byMap;
     board.hidden = !lanes;
     report.hidden = !insights;
     work.hidden = !byWork;
+    mapEl.hidden = !byMap;
+    if (byMap) {
+      renderStatus();
+      const page = ui.map;
+      $("#fl-sum").replaceChildren(...(page ? [
+        el("b", { textContent: plural(page.components.length, "component") }),
+        ` · ${plural(page.work.length, "session")} at work · ${plural(page.edges.length, "import")} · ${plural(page.cycles.length, "cycle")}, from the code at ${page.head.slice(0, 8)}`,
+      ] : []));
+      renderMap();
+      return;
+    }
     if (byWork) {
       renderStatus();
       const streams = ui.work || [];
@@ -931,8 +953,127 @@ window.FwHubFleet = function (ctx) {
     )));
   }
 
+  // --- map ---------------------------------------------------------------
+
+  const STAGES = [["claimed", "Claimed"], ["changing", "Changing"], ["committed", "Committed"], ["reviewed", "Reviewed"], ["on-main", "On main"]];
+
+  // The workspace mapped: the one picked here, else the one last used.
+  function mapTarget() {
+    const { list: spaces, current } = mapWorkspaces();
+    const git = spaces.filter((w) => (w.folders || []).some((f) => f.git));
+    const pick = git.find((w) => w.id === ui.mapWorkspace) || git.find((w) => w.id === current) || git[0];
+    return { spaces: git, pick };
+  }
+
+  async function loadMap() {
+    const seq = ++ui.lanesSeq;
+    const { pick } = mapTarget();
+    if (!pick) {
+      ui.map = null;
+      ui.error = "No workspace with a git folder to map.";
+      if (ui.view === "map") render();
+      return;
+    }
+    try {
+      const folder = Math.max(0, (pick.folders || []).findIndex((f) => f.git));
+      const page = await rawApi("GET", `/api/map?workspace=${encodeURIComponent(pick.id)}&folder=${folder}`);
+      if (seq !== ui.lanesSeq || !dialog.open) return;
+      ui.map = page;
+      ui.error = "";
+    } catch (error) {
+      if (seq !== ui.lanesSeq) return;
+      ui.error = error.message;
+    }
+    if (ui.view === "map") render();
+  }
+
+  function mapChip(component, page) {
+    const sessions = component.work.map((id) => page.work.find((w) => w.session === id)).filter(Boolean);
+    const contested = page.contested.some((c) => c.component === component.id);
+    const cyclic = page.cycles.some((c) => c.includes(component.id));
+    const title = [`${component.id}: ${plural(component.files, "file")}, ${plural(component.lines, "line")}`];
+    if (contested) title.push("changed by more than one session at once");
+    if (cyclic) title.push("in an import cycle");
+    for (const w of sessions) title.push(`${w.name} (${w.stage}, ${w.state})${w.doing ? `: ${w.doing}` : ""}`);
+    return el(
+      sessions.length ? "button" : "span",
+      {
+        type: sessions.length ? "button" : undefined,
+        className: `fl-map-chip ${component.stage}${contested ? " contested" : ""}${cyclic ? " cyclic" : ""}`,
+        title: title.join("\n"),
+        onclick: sessions.length ? () => openMember({ id: sessions[0].session }) : undefined,
+      },
+      el("span", { className: "fl-map-name", textContent: component.name }),
+      sessions.length ? el("span", { className: "fl-map-who", textContent: sessions.map((w) => w.name).join(", ") }) : null,
+    );
+  }
+
+  function renderMap() {
+    const { spaces, pick } = mapTarget();
+    const picker = spaces.length > 1 ? el(
+      "select",
+      {
+        className: "fl-map-ws",
+        "aria-label": "Workspace mapped",
+        onchange: (event) => {
+          ui.mapWorkspace = event.target.value;
+          localStorage.setItem("fw-fleet-map-ws", ui.mapWorkspace);
+          ui.map = null;
+          render();
+          loadMap();
+        },
+      },
+      ...spaces.map((w) => el("option", { value: w.id, textContent: w.name, selected: pick && w.id === pick.id })),
+    ) : null;
+    const page = ui.map;
+    if (!page) {
+      mapEl.replaceChildren(...[picker, el("p", { className: "act-empty", textContent: ui.error ? "" : "Reading the code..." })].filter(Boolean));
+      return;
+    }
+    const layers = [];
+    for (const component of page.components) {
+      let layer = layers[layers.length - 1];
+      if (!layer || layer.name !== component.layer) {
+        layer = { name: component.layer, components: [] };
+        layers.push(layer);
+      }
+      layer.components.push(component);
+    }
+    const grid = el(
+      "div",
+      { className: "fl-map-grid", role: "table", "aria-label": "Components by layer and stage" },
+      el("span", { className: "fl-map-col", role: "columnheader" }),
+      ...STAGES.map(([, label]) => el("span", { className: "fl-map-col", role: "columnheader", textContent: label })),
+      ...layers.flatMap((layer) => {
+        const busy = layer.components.filter((c) => c.stage !== "on-main").length;
+        return [
+          el(
+            "span",
+            { className: "fl-map-layer", role: "rowheader" },
+            el("b", { textContent: layer.name }),
+            el("span", { className: "fl-card-sub", textContent: busy ? `${layer.components.length} · ${busy} at work` : String(layer.components.length) }),
+          ),
+          ...STAGES.map(([stage]) => el(
+            "span",
+            { className: `fl-map-cell ${stage}`, role: "cell" },
+            ...layer.components.filter((c) => c.stage === stage).map((c) => mapChip(c, page)),
+          )),
+        ];
+      }),
+    );
+    const notes = [];
+    for (const c of page.contested) {
+      const names = c.sessions.map((id) => (page.work.find((w) => w.session === id) || { name: id }).name);
+      notes.push(el("li", { className: "fl-map-note alert", textContent: `${c.component} is changed by ${names.join(" and ")} at once` }));
+    }
+    for (const cycle of page.cycles) notes.push(el("li", { className: "fl-map-note", textContent: `Import cycle: ${cycle.join(" <-> ")}` }));
+    const idle = page.work.filter((w) => !w.components.length);
+    if (idle.length) notes.push(el("li", { className: "fl-map-note", textContent: `No change yet: ${idle.map((w) => w.name).join(", ")}` }));
+    mapEl.replaceChildren(...[picker, grid, notes.length ? el("ul", { className: "fl-map-notes" }, ...notes) : null].filter(Boolean));
+  }
+
   function renderViews() {
-    $("#fl-views").replaceChildren(...[["lanes", "Lanes"], ["work", "Work"], ["list", "List"], ["insights", "Insights"]].map(([key, label]) => el(
+    $("#fl-views").replaceChildren(...[["lanes", "Lanes"], ["work", "Work"], ["map", "Map"], ["list", "List"], ["insights", "Insights"]].map(([key, label]) => el(
       "button",
       {
         type: "button",
@@ -952,6 +1093,7 @@ window.FwHubFleet = function (ctx) {
     if (view === "lanes") loadLanes();
     else if (view === "insights") loadInsights();
     else if (view === "work") loadWork();
+    else if (view === "map") loadMap();
     else load(false);
     render();
   }
@@ -969,6 +1111,7 @@ window.FwHubFleet = function (ctx) {
       if (!machine) workSoon();
       return;
     }
+    if (ui.view === "map") return;
     if (ui.view === "insights") return;
     const source = ui.sources.find((s) => s.machine === (machine || null));
     if (!source) return;
@@ -1091,22 +1234,26 @@ window.FwHubFleet = function (ctx) {
     if (!dialog.open) dialog.showModal();
     ui.insights = null;
     ui.work = null;
+    ui.map = null;
     if (ui.view === "lanes") loadLanes();
     else if (ui.view === "insights") loadInsights();
     else if (ui.view === "work") loadWork();
+    else if (ui.view === "map") loadMap();
     else load(false);
     loadBudget();
     clearInterval(ui.timer);
     let ticks = 0;
     ui.timer = setInterval(() => {
       if (document.visibilityState !== "visible") return;
-      parts.tick(ui.view === "lanes" ? board : ui.view === "work" ? work : list);
+      if (ui.view !== "map") parts.tick(ui.view === "lanes" ? board : ui.view === "work" ? work : list);
       ticks += 1;
       if (ticks % 5 === 0) loadBudget();
       // A tool call becomes a wait with time alone.
       if (ui.view === "lanes" && ticks % 15 === 0) loadLanes();
       // Commits and reviews land without a telemetry push.
       if (ui.view === "work" && ticks % 15 === 0) loadWork();
+      // Work moves on the map with commits and edits: read it again.
+      if (ui.view === "map" && ticks % 20 === 0) loadMap();
     }, 1000);
   }
 

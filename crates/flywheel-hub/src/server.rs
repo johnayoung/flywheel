@@ -610,6 +610,7 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
         .route("/api/telemetry/fleet", get(telemetry_api::fleet))
         .route("/api/telemetry/lanes", get(telemetry_api::lanes))
         .route("/api/workstreams", get(telemetry_api::workstreams))
+        .route("/api/map", get(telemetry_api::map))
         .route("/api/telemetry/insights", get(telemetry_api::insights))
         .route(
             "/api/telemetry/capture/hooks",
@@ -837,7 +838,7 @@ fn error_response(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-struct ApiError(HubError);
+pub(super) struct ApiError(HubError);
 
 impl From<HubError> for ApiError {
     fn from(e: HubError) -> Self {

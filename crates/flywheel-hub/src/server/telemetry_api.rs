@@ -657,6 +657,27 @@ pub(super) async fn workstreams(State(app): State<AppState>) -> Response {
 }
 
 #[derive(Deserialize, Default)]
+pub(super) struct MapParams {
+    workspace: String,
+    #[serde(default)]
+    folder: Option<usize>,
+}
+
+/// `GET /api/map?workspace=ID[&folder=N]`: the living map of a
+/// workspace folder's repo (see [`crate::hub::map`]).
+pub(super) async fn map(
+    State(app): State<AppState>,
+    ApiQuery(params): ApiQuery<MapParams>,
+) -> Response {
+    let hub = Arc::clone(&app.hub);
+    match tokio::task::spawn_blocking(move || hub.map(&params.workspace, params.folder)).await {
+        Ok(Ok(view)) => Json(view).into_response(),
+        Ok(Err(e)) => super::ApiError::from(e).into_response(),
+        Err(join) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &join.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
 pub(super) struct SessionParams {
     host: Option<String>,
     /// Events after this `seq`.

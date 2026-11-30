@@ -3973,6 +3973,175 @@ async fn a_lead_and_its_workers_are_one_workstream_told_from_evidence() {
     assert_eq!(streams[1]["headline"], "On: go. 1 done.");
 }
 
+/// The living map (vision M6): components and imports from the code at
+/// HEAD, and each agent session's work bound to the components it changed,
+/// at its witnessed stage; two sessions on one component are contested.
+#[tokio::test]
+async fn the_map_is_read_from_the_code_and_binds_each_sessions_work() {
+    let mut hub = TestHub::start().await;
+    let repo = hub.root.join("repo");
+    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    let write = |path: &str, text: &str| {
+        let path = repo.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+    write("crates/core/Cargo.toml", "[package]\nname = \"app-core\"\n");
+    write("crates/core/src/lib.rs", "pub mod task;\npub mod store;\n");
+    write("crates/core/src/task.rs", "use crate::store::Store;\n");
+    write("crates/core/src/store.rs", "pub struct Store;\n");
+    write("crates/cli/Cargo.toml", "[package]\nname = \"app-cli\"\n");
+    write(
+        "crates/cli/src/main.rs",
+        "use app_core::task;\nfn main() {}\n",
+    );
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let a = hub
+        .claude(
+            "worker-a",
+            Some(&lead),
+            json!({"worktree": {"task": "feat-a"}}),
+        )
+        .await;
+    let b = hub
+        .claude(
+            "worker-b",
+            Some(&lead),
+            json!({"worktree": {"task": "feat-b"}}),
+        )
+        .await;
+    let helper = hub.claude("helper", Some(&lead), json!({})).await;
+    for agent in [&lead, &a, &b, &helper] {
+        agent.turn().await;
+    }
+    let dir_of = |view: &Value| PathBuf::from(view["worktree"]["path"].as_str().unwrap());
+    let wa = dir_of(&hub.session(&a.id).await);
+    std::fs::write(
+        wa.join("crates/cli/src/main.rs"),
+        "use app_core::task;\nfn main() { }\n",
+    )
+    .unwrap();
+    git(&wa, &["commit", "-q", "-am", "cli"]);
+    let wb = dir_of(&hub.session(&b.id).await);
+    std::fs::write(wb.join("crates/core/src/cache.rs"), "pub struct Cache;\n").unwrap();
+    std::fs::write(wb.join("crates/cli/src/main.rs"), "fn main() {}\n").unwrap();
+    // The main checkout's change is both main-checkout sessions': shared.
+    std::fs::write(repo.join("crates/core/src/extra.rs"), "pub struct X;\n").unwrap();
+    a.turn().await;
+    b.turn().await;
+
+    let workspace = hub.workspace.clone().unwrap();
+    let mut view = Value::Null;
+    for _ in 0..100 {
+        view = hub.get(&format!("/api/map?workspace={workspace}")).await;
+        let stage_of = |id: &str| {
+            view["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == id)
+                .map(|c| c["stage"].clone())
+        };
+        if stage_of("cli/(root)") == Some(json!("committed")) {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    let ids: Vec<&str> = view["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "(root)/(root)",
+            "cli/(root)",
+            "core/(root)",
+            "core/cache",
+            "core/extra",
+            "core/store",
+            "core/task"
+        ],
+        "{view}"
+    );
+    let edges: Vec<(String, String)> = view["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["from"].as_str().unwrap().into(),
+                e["to"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        edges,
+        [
+            ("cli/(root)".to_owned(), "core/task".to_owned()),
+            ("core/task".to_owned(), "core/store".to_owned())
+        ]
+    );
+    let component = |id: &str| {
+        view["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        component("cli/(root)")["stage"],
+        "committed",
+        "the most advanced work"
+    );
+    assert_eq!(
+        component("core/cache")["stage"],
+        "changing",
+        "a new module is placed"
+    );
+    assert_eq!(component("core/store")["stage"], "on-main");
+    let work = view["work"].as_array().unwrap();
+    let names: Vec<(&str, &str)> = work
+        .iter()
+        .map(|w| (w["name"].as_str().unwrap(), w["stage"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("worker-a", "committed"),
+            ("helper", "changing"),
+            ("lead", "changing"),
+            ("worker-b", "changing")
+        ]
+    );
+    assert_eq!(work[1]["shared"], true, "{view}");
+    assert_eq!(work[3].get("shared"), None);
+    assert_eq!(view["contested"].as_array().unwrap().len(), 1, "{view}");
+    assert_eq!(view["contested"][0]["component"], "cli/(root)", "{view}");
+    assert_eq!(
+        view["contested"][0]["sessions"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(view["cycles"], json!([]));
+    let missing = hub
+        .http
+        .get(format!("http://{}/api/map?workspace=nope", hub.addr))
+        .bearer_auth(hub.hub.token().expose())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+}
+
 /// The `id` of `agent`'s only check watch, once it has run `runs` times.
 async fn check_ran(hub: &TestHub, agent: &Agent, runs: u64) -> Value {
     let deadline = Instant::now() + WAIT;

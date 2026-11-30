@@ -68,6 +68,8 @@ pub mod leases;
 pub mod lifecycle;
 pub mod machine_cli;
 pub mod machines;
+pub mod map;
+mod map_cli;
 pub mod net;
 pub mod notify;
 pub mod paths;

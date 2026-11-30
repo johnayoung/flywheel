@@ -168,6 +168,13 @@ enum HubCommand {
     /// context window, and cost, most urgent first; with SESSION, that
     /// session's plan and its turns with their subagents.
     Fleet(crate::fleet_cli::FleetArgs),
+    /// The living map of a workspace's repo: its components by layer,
+    /// derived from the code at HEAD (packages and their top-level
+    /// modules, the imports between them), the work in flight on each
+    /// (session, witnessed stage), import cycles, and components two
+    /// sessions change at once; --replay N derives it at each of the last
+    /// N commits.
+    Map(crate::map_cli::MapArgs),
     /// Every agent session that waits on you, most urgent first: harness
     /// dialogs (blocked), then turns that ended asking for an answer, a
     /// decision, or a command only you can run (asking), each with what
@@ -823,6 +830,7 @@ fn dispatch_verb(
         HubCommand::Activity(args) => crate::activity_cli::run(&args, out, err),
         HubCommand::Tail(args) => crate::tail_cli::tail(&args, out, err),
         HubCommand::Fleet(args) => crate::fleet_cli::fleet(&args, out, err),
+        HubCommand::Map(args) => crate::map_cli::map(&args, out, err),
         HubCommand::Inbox(args) => crate::fleet_cli::inbox(&args, out, err),
         HubCommand::Holds(args) => crate::holds_cli::holds(&args, out, err),
         HubCommand::Decisions(args) => crate::holds_cli::decisions(&args, out, err),

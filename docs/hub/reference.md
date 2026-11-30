@@ -94,6 +94,8 @@ fw hub starts SESSION [--policy ask|allowed|off|default] [--start ID | --decline
 fw hub ends SESSION [--approve ID | --decline ID | --cancel] [--json] {where}  # --cancel: its own end
 fw hub holds [--kind K] [--answer A HOLD|N... [--except ID[=A]]...] [--snooze MIN HOLD|N...] [--json] {where}  # N: a group's number
 fw hub decisions [--kind K] [--session S] [--since AGE|TIME] [--limit N] [--json] {where}
+fw hub map [WORKSPACE] [--folder N] [--all] [--json] {where}
+fw hub map --replay N [--dir DIR] [--json]  # each of the last N commits; 1: off the map
 fw hub insights [--hours N] [--project NAME] [--host HUB_ID] [--json] {where}
 fw hub budget [--json] {where}  # build slots in use, by session; machine pressure; disks; other hubs
 fw hub sweep [--dry-run] [--all] [--json] {where}  # delete idle worktrees' target/

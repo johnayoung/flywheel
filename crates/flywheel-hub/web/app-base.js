@@ -896,6 +896,7 @@ const work = window.FwHubWork({
 // for, most urgent first.
 const fleet = window.FwHubFleet({
   $, el, rawApi, machines, sessionById, workspaceById, work,
+  mapWorkspaces: () => ({ list: state.localWorkspaces || [], current: state.currentWorkspace }),
   openSession: (id) => openSession(id),
   openWork: (id) => work.open(id),
   showWork: (options) => work.show(options),

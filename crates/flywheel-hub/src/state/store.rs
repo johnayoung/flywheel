@@ -1344,10 +1344,13 @@ impl HubStore {
         self.save_or_rollback(move |doc| doc.watches[at] = previous)
     }
 
+    /// Each line with its fold key: a line with a key replaces the waiting
+    /// prompt's earlier line of the same key (a child's newer finished
+    /// turn its older one), counted as folded.
     pub fn queue_watch(
         &mut self,
         id: &str,
-        lines: &[String],
+        lines: &[(String, Option<String>)],
         from: &str,
         to: &str,
         looked: i64,
@@ -1380,13 +1383,26 @@ impl HubStore {
                 item: crate::state::new_id(),
                 lines: Vec::new(),
                 more: 0,
+                keys: Vec::new(),
+                folded: 0,
                 from: from.to_owned(),
                 to: to.to_owned(),
             },
         };
-        for line in lines {
+        // A batch saved before keys existed: none of its lines fold.
+        batch.keys.resize(batch.lines.len(), None);
+        for (line, key) in lines {
+            let key = key.clone();
+            if let Some(key) = &key
+                && let Some(at) = batch.keys.iter().position(|k| k.as_ref() == Some(key))
+            {
+                batch.lines.remove(at);
+                batch.keys.remove(at);
+                batch.folded += 1;
+            }
             if batch.lines.len() < MAX_LINES {
                 batch.lines.push(line.clone());
+                batch.keys.push(key);
             } else {
                 batch.more += 1;
             }

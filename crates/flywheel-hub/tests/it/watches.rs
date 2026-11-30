@@ -362,12 +362,30 @@ async fn a_lead_is_woken_once_for_children_finishing_together() {
         assert!(text.contains(&format!(" {name} (")), "{text}");
     }
     assert!(text.contains("-> done"), "{text}");
-    // One more while it waits joins the same prompt.
+    // One more while it waits joins the same prompt: c1's newer finished
+    // turn replaces its older one (a lead needs each child's latest).
     children[0].fire("UserPromptSubmit", None).await;
-    children[0].fire("Stop", None).await;
-    let items = watch_items(&t, &lead.id, 4).await;
-    assert_eq!(items.len(), 1, "{items:?}");
-    let joined = items[0]["text"].as_str().unwrap().to_owned();
+    children[0]
+        .fire_with(
+            "Stop",
+            json!({ "last_assistant_message": "REPORT: c1 is done." }),
+        )
+        .await;
+    let deadline = Instant::now() + WAIT;
+    let joined = loop {
+        let items = watch_items(&t, &lead.id, 3).await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        let text = items[0]["text"].as_str().unwrap().to_owned();
+        if text.contains("folded") {
+            break text;
+        }
+        assert!(Instant::now() < deadline, "never folded: {text}");
+        sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(joined.matches(" c1 (").count(), 1, "{joined}");
+    assert!(joined.contains("REPORT: c1 is done."), "{joined}");
+    assert!(joined.contains("1 earlier finished turn"), "{joined}");
+    assert!(joined.contains("-> asking"), "{joined}");
     assert!(
         !joined.contains(" lead ("),
         "the lead's own events never match: {joined}"

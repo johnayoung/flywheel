@@ -123,6 +123,13 @@ pub struct Batch {
     /// Matches past [`MAX_LINES`], counted.
     #[serde(default)]
     pub more: u32,
+    /// Each line's fold key (a children watch: the session whose finished
+    /// turn it is), aligned with `lines`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<Option<String>>,
+    /// Earlier finished turns replaced by their session's newer one.
+    #[serde(default, skip_serializing_if = "crate::state::is_zero")]
+    pub folded: u32,
     /// The cursor just before its first event, and after its last.
     pub from: String,
     pub to: String,
@@ -345,7 +352,7 @@ impl Watch {
                 }
             );
         }
-        let count = batch.lines.len() + batch.more as usize;
+        let count = batch.lines.len() + batch.more as usize + batch.folded as usize;
         let mut text = format!(
             "{}\n\n[watch {} on `{}`] {count} event{} (cursor {} .. {}):\n",
             self.prompt.trim_end(),
@@ -364,6 +371,15 @@ impl Watch {
             text.push_str(&format!(
                 "- and {} more: fw hub tail --after {} (filter: {})\n",
                 batch.more, batch.from, self.filter
+            ));
+        }
+        if batch.folded > 0 {
+            text.push_str(&format!(
+                "- {} earlier finished turn{} of these sessions folded into their latest \
+                 (fw hub tail --after {} has them)\n",
+                batch.folded,
+                if batch.folded == 1 { "" } else { "s" },
+                batch.from
             ));
         }
         text
@@ -1209,7 +1225,7 @@ impl Hub {
             );
             let queued = self.store().queue_watch(
                 &watch.id,
-                std::slice::from_ref(&line),
+                &[(line.clone(), None)],
                 "",
                 "",
                 watch.cursor,
@@ -1331,7 +1347,7 @@ impl Hub {
             }
             match self.store().queue_watch(
                 id,
-                std::slice::from_ref(&line),
+                &[(line.clone(), None)],
                 "",
                 "",
                 watch.cursor,
@@ -1405,7 +1421,51 @@ impl Hub {
         let first = rows.first().map_or(looked, |r| r.at - 1);
         let from = Cursor { epoch, at: first }.encode();
         let to = Cursor { epoch, at: looked }.encode();
-        let lines = lines_within(rows, MAX_ENDINGS_BYTES);
+        // A children watch: a child's newer finished turn replaces its
+        // older ones (what its lead needs is each child's latest state and
+        // report); asks, blocks, and failures are kept every one.
+        let folding = watch.filter.children.is_some();
+        let fold_key = |row: &LogRow| {
+            (folding
+                && row
+                    .state
+                    .as_deref()
+                    .is_some_and(|s| PACED_STATES.contains(&s)))
+            .then(|| row.session.clone())
+        };
+        // Full closing messages go to the lines that stay; a superseded
+        // one is a short line the batch folds away (and counts).
+        let superseded: Vec<bool> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                fold_key(row).is_some_and(|key| {
+                    rows[i + 1..]
+                        .iter()
+                        .any(|r| fold_key(r).as_ref() == Some(&key))
+                })
+            })
+            .collect();
+        let staying: Vec<LogRow> = rows
+            .iter()
+            .zip(&superseded)
+            .filter(|(_, s)| !**s)
+            .map(|(r, _)| r.clone())
+            .collect();
+        let mut full = lines_within(&staying, MAX_ENDINGS_BYTES).into_iter();
+        let lines: Vec<String> = rows
+            .iter()
+            .zip(&superseded)
+            .map(|(row, s)| {
+                if *s {
+                    line_with(row, false)
+                } else {
+                    full.next().unwrap_or_default()
+                }
+            })
+            .collect();
+        let lines: Vec<(String, Option<String>)> =
+            lines.into_iter().zip(rows.iter().map(fold_key)).collect();
         let delivered = self
             .store()
             .queue_watch(&watch.id, &lines, &from, &to, looked, None)?;
@@ -1587,6 +1647,8 @@ mod time_tests {
             item: "i".into(),
             lines: vec!["a".into(), "b".into()],
             more: 0,
+            keys: Vec::new(),
+            folded: 0,
             from: String::new(),
             to: String::new(),
         };
@@ -1711,6 +1773,8 @@ mod pace_tests {
             item: "i".into(),
             lines: vec!["earlier".into()],
             more: 0,
+            keys: Vec::new(),
+            folded: 0,
             from: String::new(),
             to: String::new(),
         });

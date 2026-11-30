@@ -19,7 +19,7 @@ Front door: [hub](../hub.md).
 - `/login?code=` (or `?token=`) sets an `HttpOnly; SameSite=Strict` cookie holding a fresh per-login secret, never the token (`Secure` under https); it lasts `server.login_days` (30) after last use (written hourly at most), 256 max; `POST /logout` ends one.
 - Scripts: `Authorization: Bearer <token>`. Cross-origin `Origin` is refused on WebSocket upgrades and every non-GET.
 - 10 wrong credentials per client address (IPv6 /64) in 10 minutes -> 429, except with a live login cookie; direct local connections (and local tunnels such as `ssh -L`) are exempt.
-- Unauthenticated connections get their own pool and 3 s for a request head: a flood never locks you out. A WebSocket that stops reading is dropped after 60 s.
+- Unauthenticated connections get their own pool and 3 s for a request head: a flood never locks you out. An agent session's own credential counts as authenticated. A WebSocket that stops reading is dropped after 60 s.
 
 ## Remote access
 

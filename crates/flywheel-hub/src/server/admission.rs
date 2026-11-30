@@ -22,7 +22,8 @@ use std::time::Instant;
 /// What a request presents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Presented {
-    /// A live login cookie, the token, or a peer credential.
+    /// A live login cookie, the token, a peer credential, or an agent
+    /// session's own (its session id and secret headers).
     Credential,
     /// A live share link's credential (in its `/share/` path): an
     /// outsider's, which never takes a main slot.
@@ -49,6 +50,24 @@ fn presented(app: &AppState, request: &Request, client: Client) -> Presented {
     if let Some(bearer) = header_str(headers, header::AUTHORIZATION).and_then(bearer_value)
         && !locked()
         && (token.matches(bearer) || app.peers.verify(bearer).is_some())
+    {
+        return Presented::Credential;
+    }
+    // An agent session's own credential (its tool calls, hooks): a
+    // credential like the token, so a slow tool call (a start on another
+    // machine, a busy hub) is not cut at the unauthenticated deadline.
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    if let (Some(session), Some(secret)) = (
+        header(crate::agent::SESSION_HEADER),
+        header(crate::agent::SECRET_HEADER),
+    ) && !locked()
+        && app.hub.agent_authenticated(session, secret)
     {
         return Presented::Credential;
     }

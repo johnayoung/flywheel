@@ -271,6 +271,21 @@ async fn a_lead_starts_hears_and_ends_a_child_on_another_machine() {
 
     let lead = a.agent("lead").await;
     lead.turn("ready").await;
+    // An agent's own credential is a credential: its connection is kept
+    // (a slow tool call is not cut at the unauthenticated deadline); a
+    // wrong secret is not.
+    let keep = |secret: &str| {
+        lead.http
+            .post(format!("{}/api/telemetry/mcp", lead.hub))
+            .header(SESSION_HEADER, &lead.id)
+            .header(SECRET_HEADER, secret)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .send()
+    };
+    let kept = keep(&lead.secret).await.unwrap();
+    assert!(kept.headers().get("connection").is_none(), "{kept:?}");
+    let wrong = keep(&"0".repeat(lead.secret.len())).await.unwrap();
+    assert_eq!(wrong.headers()["connection"], "close");
     // A start elsewhere cannot wait on the operator here: allowed only.
     let (refused, said) = lead
         .tool(

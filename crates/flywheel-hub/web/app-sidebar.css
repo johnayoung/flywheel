@@ -361,6 +361,10 @@ body.list-hidden .side-list { display: none; }
 .inspector .session-cost { display: inline; }
 .inspector .session-git { margin-top: 0; }
 .insp-label { display: inline-block; margin: 0 .3rem .15rem 0; padding: 0 .3rem; border: 1px solid var(--rule-2); border-radius: 3px; font-size: 10px; color: var(--ink-2); }
+/* Its links (an artifact, the state history, the final report): ink,
+   underlined in the rule colour, the signal on hover. */
+.inspector .why-val a { color: var(--ink); text-decoration: underline; text-decoration-color: var(--rule-2); text-underline-offset: 2px; }
+.inspector .why-val a:hover { color: var(--signal); text-decoration-color: var(--signal); }
 .insp-acts { display: flex; flex-wrap: wrap; gap: .3rem; margin-top: .5rem; }
 .insp-acts .chip { padding: .2rem .5rem; font-size: 10px; }
 .insp-acts .chip.danger:hover { color: var(--alert); border-color: var(--alert); }

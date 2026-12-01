@@ -43,32 +43,34 @@ Routes (`docs_drift.rs`: those mounted), WebSockets, plugins. Front door: [hub](
 | POST | `/api/sessions/{id}/relaunch` | `{"cols"?,"rows"?}`: an ended session, same id; 409 running. `{"never"}`: opt out of upgrade relaunches |
 | POST | `/api/sessions/{id}/restart` | old `/relaunch` |
 | POST | `/api/sessions/relaunch-all` | `{"update"?,"kinds"?,"ids"?,"now"?}`: agents (default all) at their next safe point; `update`: `claude update` first |
-| POST | `/api/sessions/{id}/continue` | `{"handoff"?,"prompt"?,"name"?,"another"?}` (default: the only pending): linked successor, 201; 409 one runs |
-| DELETE | `/api/sessions/{id}/handoffs/{handoff}` | dismiss a pending handoff; 204 |
-| POST / DELETE | `/api/sessions/{id}/starts/{start}` | start `{"prompt"?,"name"?}` (201) / decline (204) a waiting agent start |
+| POST | `/api/sessions/{id}/continue` | `{"handoff"?,"prompt"?,"name"?,"another"?}` (default: the pending one): linked successor, 201; 409 one runs |
+| DELETE | `/api/sessions/{id}/handoffs/{handoff}` | dismiss a pending one; 204 |
+| POST / DELETE | `/api/sessions/{id}/starts/{start}` | start `{"prompt"?,"name"?}` (201) / decline (204) a waiting start |
 | POST / DELETE | `/api/sessions/{id}/ends/{end}` | approve (200) / decline (204) an agent's end |
 | DELETE | `/api/sessions/{id}/ending` | call off its end |
 | GET / PATCH | `/api/sessions/{id}/labels` | `{"labels","state"}` / `{"labels":{k:v\|null},"if"?\|"if_unset"?}`; 409 condition failed |
 | PUT | `/api/sessions/{id}/start-policy` | `{"policy"}`: `ask` `allowed` `off` `default` |
 | PUT | `/api/sessions/{id}/owner` | `{"owner"}`: a lead or null |
-| GET | `/api/sessions/{id}/screen[?source=visible\|recent&lines=N]` | rendered text: `visible` rows, or `recent` lines (1..100000, 100); cursor, modes |
+| GET | `/api/sessions/{id}/screen[?source=visible\|recent&lines=N]` | text: `visible` rows or `recent` lines (1..100000, 100); cursor, modes |
 | GET | `/api/sessions/{id}/explain` | as `fw hub explain --json` |
 | POST | `/api/sessions/{id}/input` | `{"data","paste"?,"enter"?}`; 409 not running / not reading |
-| POST | `/api/sessions/{id}/paste` | `{"text","run"?}`: `/input` with `paste`, trailing newlines dropped, 1 MiB; 409 unsafe multi-line |
+| POST | `/api/sessions/{id}/paste` | `{"text","run"?}`: `/input` + `paste`, trailing newlines dropped, 1 MiB; 409 unsafe multi-line |
 | GET | `/api/sessions/{id}/commands[?limit=N&all=true]` | newest first (shell unless `all`; `limit` 1..500, 50) |
 | GET | `/api/sessions/{id}/replies[?limit=N]` | newest first (`limit` 1..100, 20): `text`, `blocks`, `match_key` |
-| GET | `/api/sessions/{id}/file?path=` | a file under its cwd, worktree, or workspace folders (symlinks resolved): `{"path","size","text","truncated"}` (2 MiB); 403 outside, 404, 415 binary |
+| GET | `/api/sessions/{id}/file?path=` | a file under its folders or artifacts dir (symlinks resolved): `{"path","size","text","truncated"}` (2 MiB); 403 outside, 404, 415 binary |
+| GET | `/api/sessions/{id}/artifacts` | its artifacts, newest first |
+| GET | `/api/sessions/{id}/state` | its saves; `?format=text` |
 | POST | `/api/sessions/{id}/files/check` | `{"paths":[...]}` (64): `{"files":[{"path","size"}\|null]}`, in order |
 | GET | `/api/sessions/{id}/transcript[?around=N&before=N&after=N]` | messages, paged (30, max 200); 400 a shell |
 | POST | `/api/sessions/{id}/companion` | `{"text"?,"run"?}`: companion shell (201 / 200 running), `text` pasted when ready |
-| GET | `/api/sessions/{id}/worktree` | path, branch, base, dirty / untracked / unmerged, removal `refusal` |
+| GET | `/api/sessions/{id}/worktree` | path, branch, base, dirty/untracked/unmerged, removal `refusal` |
 | GET | `/api/worktrees/plan?folder=&task=&base=` | `{"plan"\|null,"error"}` |
 | GET | `/api/sessions/{id}/ws` | terminal WebSocket (below) |
 | GET | `/api/kinds` | session kinds, each `available` |
-| GET | `/api/claude-accounts` | `{accounts:[{name,updated}],note}` (no tokens; `note`: lacks connectors); `"account":NAME` on create launches under one |
+| GET | `/api/claude-accounts` | `{accounts:[{name,updated}],note}` (no tokens; `note`: lacks connectors); create takes `"account":NAME` |
 | POST | `/api/claude-accounts` | `{name,token,replace?}` -> 201 `{name,updated}` (taken: 409 unless `replace`) |
 | DELETE | `/api/claude-accounts/{name}` | 204 |
-| GET | `/api/workspaces/{id}/conversations` | `?kind=claude\|codex&folder?&limit?` (1-200, 30): past conversations, newest first; `"resume":ID\|"latest"` on create resumes one |
+| GET | `/api/workspaces/{id}/conversations` | `?kind=claude\|codex&folder?&limit?` (1-200, 30): newest first; create takes `"resume":ID\|"latest"` |
 | GET | `/api/usage` | hub and per-workspace `today` / `week` / `total` |
 | GET | `/api/search?q=[&regex=&case=&ws=&session=&kind=&source=&limit=&per_session=&offset=]` | hits grouped per session; `truncated`, `partial` ([hub-internals](internals.md#search)) |
 
@@ -234,11 +236,11 @@ Behaviour: [hub-workflows](workflows.md#permissions). `?folder=` (absolute, in a
 | GET | `/share/{credential}/assets/{*path}` | its assets |
 | any | `/share/{credential}/{*rest}` | 403 |
 
-Unreadable queries / login bodies: a 4xx page (JSON if `Accept: application/json`).
+Bad queries / login bodies: a 4xx page (JSON on `Accept: application/json`).
 
 ## Terminal WebSocket
 
-`/api/sessions/{id}/ws`: `{"type":"snapshot","cols","rows","alt_screen","bytes"}`, then binary (those `bytes`, then output). Clients size, replay, fit, send `resize`.
+`/api/sessions/{id}/ws`: `{"type":"snapshot","cols","rows","alt_screen","bytes"}`, then binary (those `bytes`, then output).
 
 | Server text message | |
 |---|---|
@@ -251,7 +253,7 @@ Client sends `input` `{"data"}`, `resize` `{"cols","rows"}`, `theme` `{"foregrou
 
 **Protocol 2** (`?proto=2`, the web UI's; another `proto`: 400): `lite=1&fps=N` (1-30, 4), `z=1`, `since=S&epoch=E`, `client=KEY` (1-64 `[A-Za-z0-9_-]`).
 
-- `snapshot` adds `seq` (output offset, one per raw byte) and `epoch` (hex stream id; a relaunch starts another).
+- `snapshot` adds `seq` (output offset, per raw byte) and `epoch` (hex stream id; a relaunch starts another).
 - `since`/`epoch` still kept (512 KiB): `{"type":"resume","seq":S,"epoch"}`, the missed output, a `size` (lite, over 16 KiB: a frame); else a snapshot with `continued` (`false`: another stream).
 - `{"type":"frame","seq","cols","rows","bytes"}` + one binary repainting what changed.
 - Lite: at most `fps` updates/s (raw when <= 1 KiB, else a frame); a raw viewer 64+ chunks behind gets one update.

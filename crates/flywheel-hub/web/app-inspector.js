@@ -2,7 +2,7 @@
 // sidebar row with everything the row leaves out (a row is a dot, a name,
 // and one fact): what it is doing, its plan, context, cost, where it
 // runs, its account, who started it and what it started, its queue, PR,
-// review pair, a pending relaunch or end. It floats (fixed, beside the
+// review pair, its saved state and artifacts, a pending relaunch or end. It floats (fixed, beside the
 // sidebar), so no row moves for it. Opened by hovering a row, by I on a
 // focused row, or by a row's Details button (touch: the attached row's);
 // on a phone it is a sheet. `fw hub ls --filter NAME` and `fw hub fleet
@@ -180,6 +180,67 @@ const inspector = (() => {
     ];
   }
 
+  // Its saved working state (save_state): when and by whom, its first
+  // line, and every save on record in a tab.
+  function stateLine(session) {
+    const ws = session.work_state;
+    if (!ws) return null;
+    const first = ws.text.split("\n").find((l) => l.trim()) || "";
+    return [
+      muted(`${age(ws.at)} ago by ${ws.by}`),
+      " ",
+      el("span", { textContent: first.length > 90 ? `${first.slice(0, 90)}…` : first, title: ws.text }),
+      " ",
+      el("a", {
+        href: `/api/sessions/${encodeURIComponent(session.id)}/state?format=text`,
+        target: "_blank",
+        rel: "noopener",
+        textContent: "history",
+      }),
+    ];
+  }
+
+  // What it wrote outside the repo (its artifacts dir), newest first; a
+  // name opens the file viewer. Read on open, kept 30 s.
+  const artifactLists = new Map();
+  const ARTIFACTS_SHOWN = 8;
+  function artifactsLine(session) {
+    if (session.kind !== "claude" && session.kind !== "codex") return null;
+    if (session.machine) return null;
+    const key = session.id;
+    const known = artifactLists.get(key);
+    if (!known || Date.now() - known.at > 30000) {
+      artifactLists.set(key, { at: Date.now(), listing: known ? known.listing : null });
+      api("GET", `/api/sessions/${encodeURIComponent(key)}/artifacts`).then(
+        (listing) => {
+          artifactLists.set(key, { at: Date.now(), listing });
+          if (shownId === key) draw();
+        },
+        () => {},
+      );
+    }
+    const listing = artifactLists.get(key).listing;
+    if (!listing || !listing.count) return null;
+    const links = listing.files.slice(0, ARTIFACTS_SHOWN).map((f) => el("a", {
+      href: "#",
+      className: "insp-artifact",
+      textContent: f.path,
+      title: `${f.path} (${f.size} bytes)`,
+      onclick: (event) => {
+        event.preventDefault();
+        close();
+        files.open(session.id, `${listing.dir}/${f.path}`);
+      },
+    }));
+    const more = listing.count - links.length;
+    return [
+      muted(`${window.FwHubFmt.plural(listing.count, "file")}, ${window.FwHubFmt.bytes(listing.bytes)}:`),
+      " ",
+      ...links.flatMap((a, i) => (i ? [", ", a] : [a])),
+      more > 0 ? muted(` +${more} more`) : null,
+    ];
+  }
+
   // Leases it holds (resource, mode, time left) and waits for.
   function leasesLine(session) {
     const view = session.leases;
@@ -257,6 +318,8 @@ const inspector = (() => {
       row("family", familyLine(session)),
       row("review", handoff.pairChip(session)),
       row("queue", promptQueue.rowChip(session)),
+      row("state", stateLine(session)),
+      row("artifacts", artifactsLine(session)),
       row("leases", leasesLine(session)),
       row("reviews", reviewsLine(session)),
       row("pr", pullRequests.rowChip(session)),

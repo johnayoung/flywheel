@@ -118,6 +118,18 @@ pub async fn run(
 }
 
 /// Send the next batch; how many events the collector took.
+/// `event` as a collector gets it: a saved state's text stays on this
+/// hub (its size and author go up; what the agent wrote does not).
+fn for_collector(mut event: Event) -> Event {
+    if let super::What::Hub { event: name, data } = &mut event.what
+        && name == "state.saved"
+        && let Some(body) = data.as_object_mut()
+    {
+        body.remove("text");
+    }
+    event
+}
+
 async fn send_one(
     telemetry: &Arc<Telemetry>,
     machines: &Machines,
@@ -141,7 +153,10 @@ async fn send_one(
     let machine = machines.get(upstream).ok_or_else(|| {
         format!("no machine named {upstream:?} is registered (`fw hub machine add`)")
     })?;
-    let events: Vec<Event> = batch.into_iter().map(|(_, event)| event).collect();
+    let events: Vec<Event> = batch
+        .into_iter()
+        .map(|(_, event)| for_collector(event))
+        .collect();
     let sent = events.len();
     let body = encode(&events).map_err(|e| e.to_string())?;
     let response = machine
@@ -172,6 +187,31 @@ async fn send_one(
 mod tests {
     use super::*;
     use crate::telemetry::What;
+
+    #[test]
+    fn a_saved_states_text_never_leaves_this_hub() {
+        let event = |data: serde_json::Value| Event {
+            host: "h".into(),
+            session: "s".into(),
+            seq: 1,
+            ts: 1,
+            agent: None,
+            work: None,
+            item: None,
+            what: super::super::What::Hub {
+                event: "state.saved".into(),
+                data,
+            },
+            moved: None,
+        };
+        let sent = for_collector(event(
+            serde_json::json!({"chars": 4, "by": "lead", "text": "secret"}),
+        ));
+        let super::super::What::Hub { data, .. } = sent.what else {
+            panic!("a hub event")
+        };
+        assert_eq!(data, serde_json::json!({"chars": 4, "by": "lead"}));
+    }
 
     #[test]
     fn a_batch_round_trips_and_is_bounded() {

@@ -118,13 +118,35 @@ fn is_session_id(name: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// The newest file anywhere under `dir` (dot files too, any depth up to
+/// a bound, symlinks not followed), unix ms: an orphan's age.
+fn newest_anywhere(dir: &Path, depth: usize) -> Option<i64> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut newest: Option<i64> = None;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let at = if meta.is_dir() {
+            if depth >= 64 {
+                continue;
+            }
+            newest_anywhere(&entry.path(), depth + 1)
+        } else {
+            meta.modified().ok().map(millis)
+        };
+        newest = newest.max(at);
+    }
+    newest
+}
+
 /// When the dir was last of use: its removed stamp, else its newest file
 /// (or the dir itself when empty).
 fn last_used(dir: &Path) -> Option<SystemTime> {
     if let Ok(stamp) = std::fs::metadata(dir.join(REMOVED_STAMP)) {
         return stamp.modified().ok();
     }
-    let newest = list(dir).files.first().map(|f| f.modified);
+    let newest = newest_anywhere(dir, 0);
     let own = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
     match (newest, own) {
         (Some(ms), Some(own)) => {
@@ -273,6 +295,52 @@ mod tests {
         assert!(crate::reports::artifacts_dir(state.path(), B).exists());
         assert!(crate::reports::artifacts_dir(state.path(), live).exists());
         assert!(archive.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_never_followed_or_pruned_through() {
+        let state = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep.md"), "x").unwrap();
+        let month = Duration::from_secs(31 * 24 * 60 * 60);
+        // A session-id-named symlink in artifacts/: not a dir of ours.
+        let root = state.path().join(crate::reports::ARTIFACTS_DIR);
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join(B)).unwrap();
+        // An old orphan holding a link out: the dir goes, the target stays.
+        let dir = crate::reports::ensure_artifacts_dir(state.path(), A).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.join("out")).unwrap();
+        std::fs::write(dir.join(REMOVED_STAMP), "").unwrap();
+        set_old(&dir.join(REMOVED_STAMP), month);
+        assert!(
+            list(&dir).files.is_empty(),
+            "a link is not listed or walked"
+        );
+        let none = |_: &str| false;
+        assert_eq!(
+            prune(state.path(), &none, SystemTime::now(), KEEP_AFTER_REMOVAL),
+            [A]
+        );
+        assert!(root.join(B).exists(), "the link is left alone");
+        assert!(
+            outside.path().join("keep.md").exists(),
+            "nothing outside is touched"
+        );
+    }
+
+    #[test]
+    fn an_orphan_written_only_in_a_dot_dir_is_young() {
+        let state = tempfile::tempdir().unwrap();
+        let month = Duration::from_secs(31 * 24 * 60 * 60);
+        let dir = crate::reports::ensure_artifacts_dir(state.path(), A).unwrap();
+        std::fs::write(dir.join("old.md"), "x").unwrap();
+        set_old(&dir.join("old.md"), month);
+        std::fs::create_dir_all(dir.join(".cache")).unwrap();
+        std::fs::write(dir.join(".cache/fresh"), "x").unwrap();
+        set_old(&dir, month);
+        let none = |_: &str| false;
+        assert!(prune(state.path(), &none, SystemTime::now(), KEEP_AFTER_REMOVAL).is_empty());
     }
 
     #[test]

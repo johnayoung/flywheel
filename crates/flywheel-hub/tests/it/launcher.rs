@@ -298,8 +298,15 @@ async fn agents_launch_with_their_first_prompt_model_and_permission_mode() {
     let args = hub.launched("codex").await;
     assert_eq!(args[0], "-c");
     assert!(args[1].starts_with("notify=["), "{}", args[1]);
+    // Its artifacts dir is a sandbox writable root.
+    assert_eq!(args[2], "-c");
+    assert!(
+        args[3].starts_with("sandbox_workspace_write.writable_roots=["),
+        "{}",
+        args[3]
+    );
     assert_eq!(
-        args[2..],
+        args[4..],
         [
             "-m",
             "gpt-5-codex",

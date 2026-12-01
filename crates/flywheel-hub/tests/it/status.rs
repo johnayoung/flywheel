@@ -877,14 +877,18 @@ async fn codex_status_from_its_screen_and_turn_complete_notify() {
     assert!(session.get("agent_session_id").is_none(), "{session}");
 
     // Launched with `-c notify=[<fw>, "hub", "report", ...]` (TOML).
+    // Its artifacts dir is a sandbox writable root.
     let (args, env) = launched(&hub, "codex").await;
+    let artifacts = env.get("FLYWHEEL_ARTIFACTS").expect("FLYWHEEL_ARTIFACTS");
     assert_eq!(
         args,
         [
             "-c".to_owned(),
             format!(
                 r#"notify=["{REPORT_PROGRAM}","hub","report","--source","codex","--event","notify"]"#
-            )
+            ),
+            "-c".to_owned(),
+            format!(r#"sandbox_workspace_write.writable_roots=["{artifacts}"]"#),
         ]
     );
     // The composer: idle before any turn.

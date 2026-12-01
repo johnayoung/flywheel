@@ -798,6 +798,40 @@ pub fn codex_user_instructions(codex_home: Option<&Path>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// `-c` argv that adds `dir` (a session's artifacts dir) to Codex's
+/// workspace-write sandbox roots, keeping the user's own
+/// `sandbox_workspace_write.writable_roots` from `<codex_home>/config.toml`
+/// (a `-c` value replaces the key, it does not extend it).
+pub fn codex_writable_root_args(codex_home: Option<&Path>, dir: &Path) -> Vec<String> {
+    let mut roots: Vec<String> = codex_home
+        .and_then(|home| std::fs::read_to_string(home.join("config.toml")).ok())
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|doc| {
+            doc.get("sandbox_workspace_write")?
+                .get("writable_roots")?
+                .as_array()
+                .map(|roots| {
+                    roots
+                        .iter()
+                        .filter_map(|r| r.as_str().map(str::to_owned))
+                        .collect()
+                })
+        })
+        .unwrap_or_default();
+    let dir = dir.to_string_lossy().into_owned();
+    if !roots.contains(&dir) {
+        roots.push(dir);
+    }
+    let list: Vec<String> = roots.iter().map(|r| toml_string(r)).collect();
+    vec![
+        "-c".to_owned(),
+        format!(
+            "sandbox_workspace_write.writable_roots=[{}]",
+            list.join(",")
+        ),
+    ]
+}
+
 /// A TOML basic string (`-c key=value` values are TOML).
 pub fn toml_string(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
@@ -1130,6 +1164,41 @@ mod tests {
             report: Some(report),
             ..ClaudeWiring::default()
         }
+    }
+
+    #[test]
+    fn codex_writable_roots_keep_the_users_and_add_the_artifacts_dir() {
+        let dir = Path::new("/state/artifacts/s1");
+        assert_eq!(
+            codex_writable_root_args(None, dir),
+            [
+                "-c",
+                "sandbox_workspace_write.writable_roots=[\"/state/artifacts/s1\"]"
+            ]
+        );
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.toml"),
+            "[sandbox_workspace_write]\nwritable_roots = [\"/data\", \"/state/artifacts/s1\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            codex_writable_root_args(Some(home.path()), dir)[1],
+            "sandbox_workspace_write.writable_roots=[\"/data\",\"/state/artifacts/s1\"]"
+        );
+    }
+
+    #[test]
+    fn the_artifacts_dir_is_allowed_without_a_hub_address() {
+        let report = report_prefix();
+        let settings = claude_settings(&ClaudeWiring {
+            artifacts: Some(Path::new("/state/artifacts/s1")),
+            ..wired(&report)
+        });
+        assert_eq!(
+            settings["permissions"],
+            serde_json::json!({ "additionalDirectories": ["/state/artifacts/s1"] })
+        );
     }
 
     #[test]

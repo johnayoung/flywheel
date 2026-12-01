@@ -463,6 +463,30 @@ impl Store {
         Ok(events)
     }
 
+    /// The newest `limit` hub events `kind` of one session, newest first,
+    /// as (ts, body).
+    pub fn hub_events(
+        &self,
+        host: &str,
+        session: &str,
+        kind: &str,
+        limit: usize,
+    ) -> Result<Vec<(i64, serde_json::Value)>, StoreError> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT ts, body FROM events WHERE host = ?1 AND session = ?2 AND kind = ?3
+             ORDER BY seq DESC LIMIT ?4",
+        )?;
+        let rows = query
+            .query_map(
+                params![host, session, kind, limit.clamp(1, EVENTS_PAGE_MAX) as i64],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )?
+            .filter_map(Result::ok)
+            .filter_map(|(ts, body)| serde_json::from_str(&body).ok().map(|b| (ts, b)))
+            .collect();
+        Ok(rows)
+    }
+
     /// The newest `limit` leases released (`lease.released` events), as
     /// (resource, how long it was held in ms).
     pub fn lease_holds(&self, limit: usize) -> Result<Vec<(String, i64)>, StoreError> {

@@ -347,6 +347,18 @@ impl Telemetry {
         lock(&self.inner.read).lease_holds(limit)
     }
 
+    /// This hub's newest `limit` hub events `kind` of `session` (see
+    /// [`Store::hub_events`]).
+    pub fn hub_events(
+        &self,
+        session: &str,
+        kind: &str,
+        limit: usize,
+    ) -> Result<Vec<(i64, serde_json::Value)>, StoreError> {
+        self.flush();
+        lock(&self.inner.read).hub_events(&self.inner.host, session, kind, limit)
+    }
+
     /// Each host's newest hub event `kind` since `since` (see
     /// [`Store::latest_per_host`]).
     pub fn latest_per_host(

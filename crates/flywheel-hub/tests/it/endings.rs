@@ -3641,6 +3641,27 @@ async fn a_saved_state_is_one_snapshot_restored_after_compaction_and_inherited()
     let read = lead.ok(save, json!({})).await;
     assert!(read.contains("In flight: w1 migrates."), "{read}");
     assert!(!read.contains("v1 schema."), "{read}");
+    // ...but every save is kept: history reads them back, newest first.
+    let past = lead.ok(save, json!({"history": 5})).await;
+    assert!(
+        past.starts_with("Your last 2 saves, newest first:"),
+        "{past}"
+    );
+    let (v2, v1) = (
+        past.find("Decided: v2 schema").unwrap(),
+        past.find("Decided: v1 schema").unwrap(),
+    );
+    assert!(v2 < v1, "{past}");
+    let api = hub.get(&format!("/api/sessions/{}/state", lead.id)).await;
+    assert!(
+        api["current"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Decided: v2"),
+        "{api}"
+    );
+    assert_eq!(api["history"].as_array().unwrap().len(), 2, "{api}");
+    assert_eq!(api["history"][1]["by"], "lead", "{api}");
     let (refused, why) = lead.tool(save, json!({"text": "x".repeat(6001)})).await;
     assert!(refused && why.contains("at most 6000"), "{why}");
     let status = top.ok("session_status", json!({"to": "lead"})).await;
@@ -3691,6 +3712,15 @@ async fn a_saved_state_is_one_snapshot_restored_after_compaction_and_inherited()
     next.turn().await;
     let held = next.ok(save, json!({})).await;
     assert!(held.contains("by lead):\nDecided: v2 schema"), "{held}");
+    // Its history goes on from its predecessor's.
+    next.ok(save, json!({"text": "Landed v2."})).await;
+    let past = next.ok(save, json!({"history": 20})).await;
+    assert!(
+        past.starts_with("Your last 3 saves, newest first:"),
+        "{past}"
+    );
+    assert!(past.contains("by lead-2 ---\nLanded v2."), "{past}");
+    assert!(past.contains("by lead ---\nDecided: v1 schema"), "{past}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4953,4 +4983,52 @@ async fn a_lead_hears_reports_and_job_checks_but_not_acknowledgements() {
     hub.told(&w1, "The job moved.").await;
     hub.told(&lead, "watch.fired").await;
     hub.told(&lead, "check=cat job.txt").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sessions_artifacts_are_listed_readable_and_stamped_when_it_is_removed() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    lead.turn().await;
+    let env = lead.env(None).await;
+    let dir = std::path::PathBuf::from(&env["FLYWHEEL_ARTIFACTS"]);
+    std::fs::create_dir_all(dir.join("notes")).unwrap();
+    std::fs::write(dir.join("review-abc.md"), "# Review of abc\nREADY\n").unwrap();
+    std::fs::write(dir.join("notes/log.txt"), "step 1\n").unwrap();
+
+    let listed = hub
+        .get(&format!("/api/sessions/{}/artifacts", lead.id))
+        .await;
+    assert_eq!(listed["count"], 2, "{listed}");
+    let mut paths: Vec<&str> = listed["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["notes/log.txt", "review-abc.md"]);
+
+    // The file viewer reads them, by absolute path, as for any of its files.
+    let path = dir.join("review-abc.md");
+    let file = hub
+        .get(&format!(
+            "/api/sessions/{}/file?path={}",
+            lead.id,
+            path.display()
+        ))
+        .await;
+    assert_eq!(file["text"], "# Review of abc\nREADY\n", "{file}");
+
+    // Removed from the hub: the dir is kept, stamped, for the pruner.
+    let (status, _) = hub
+        .call(
+            reqwest::Method::DELETE,
+            &format!("/api/sessions/{}", lead.id),
+            None,
+        )
+        .await;
+    assert!(status.is_success());
+    assert!(dir.join("review-abc.md").exists());
+    assert!(dir.join(flywheel_hub::artifacts::REMOVED_STAMP).exists());
 }

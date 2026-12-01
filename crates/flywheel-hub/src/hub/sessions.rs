@@ -1111,6 +1111,8 @@ impl Hub {
         let relaid = store.remove_session(id)?;
         let live = self.live().remove(id);
         drop(store);
+        // Its artifacts dir ages from now (see `crate::artifacts::prune`).
+        crate::artifacts::mark_removed(&self.options.state_dir, id);
         self.drop_watches_of(id);
         self.drop_leases_of(id);
         self.board().untrack(id);

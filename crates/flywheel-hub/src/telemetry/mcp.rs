@@ -176,7 +176,7 @@ pub trait Host {
     /// Record, retire, or list the caller's operator rulings.
     fn record_ruling(&self, action: crate::rulings::RulingAction) -> Result<String, String>;
     /// Replace the caller's saved working state with `text`, or read it.
-    fn save_state(&self, text: Option<&str>) -> Result<String, String>;
+    fn save_state(&self, text: Option<&str>, history: Option<usize>) -> Result<String, String>;
     /// Arm a watch that wakes the caller when the log matches its filter,
     /// at a time (`at`, `every`), or when a check's result calls for it
     /// (its owner and cursor are set by the host).
@@ -702,13 +702,16 @@ fn state_tool() -> Value {
         "description": "Keep what only you know about the work, as it stands now: decisions \
                         taken and why, what is in flight, what comes next, what to avoid. Each \
                         save replaces the last (send the whole state, not what changed), so it \
-                        never grows like a notes file. The hub says it again after each \
-                        compaction and hands it to your successor. Leave out what git, the \
-                        board, or your rulings already hold. No arguments: read it back.",
+                        never grows like a notes file; every save is kept, so history: N reads \
+                        the past ones back instead of a log you append to. The hub says it \
+                        again after each compaction and hands it to your successor. Leave out \
+                        what git, the board, or your rulings already hold. No arguments: read \
+                        it back.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "text": { "type": "string", "description": "The whole current state, at most 6000 characters." }
+                "text": { "type": "string", "description": "The whole current state, at most 6000 characters." },
+                "history": { "type": "integer", "description": "Optional, without text: read back your last N saves (at most 20), each in full, newest first; a successor's include its predecessor's." }
             }
         }
     })
@@ -1198,7 +1201,11 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 )
             } else if name == Some(STATE_TOOL) {
                 let text = Some(arg("text")).filter(|v| !v.trim().is_empty());
-                Ok(match host.save_state(text) {
+                let history = args
+                    .get("history")
+                    .and_then(Value::as_u64)
+                    .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+                Ok(match host.save_state(text, history) {
                     Ok(said) => text_result(said, false),
                     Err(why) => text_result(format!("Not saved: {why}"), true),
                 })
@@ -1502,8 +1509,8 @@ mod tests {
         fn record_ruling(&self, action: crate::rulings::RulingAction) -> Result<String, String> {
             Ok(format!("{action:?}"))
         }
-        fn save_state(&self, text: Option<&str>) -> Result<String, String> {
-            Ok(format!("{text:?}"))
+        fn save_state(&self, text: Option<&str>, history: Option<usize>) -> Result<String, String> {
+            Ok(format!("{text:?} {history:?}"))
         }
         fn watch(&self, new: crate::watch::NewWatch) -> Result<String, String> {
             Ok(format!(

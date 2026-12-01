@@ -62,6 +62,7 @@
 
 mod activity_api;
 mod admission;
+mod artifacts_api;
 mod auth;
 mod autopilot_api;
 mod broadcast_api;
@@ -456,6 +457,11 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
         )
         .route("/api/sessions/{id}/paste", post(commands_api::paste))
         .route("/api/sessions/{id}/file", get(files_api::read_file))
+        .route(
+            "/api/sessions/{id}/artifacts",
+            get(artifacts_api::artifacts),
+        )
+        .route("/api/sessions/{id}/state", get(artifacts_api::state))
         .route(
             "/api/sessions/{id}/files/check",
             post(files_api::check_files),

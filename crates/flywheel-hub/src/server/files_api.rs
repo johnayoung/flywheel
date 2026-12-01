@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 /// Where `id`'s paths resolve: its process's directory now, then the
 /// roots -- the directory it was opened in, its worktree, its workspace's
-/// folders.
+/// folders, its artifacts dir.
 fn scope(hub: &Hub, id: &str) -> Result<Scope, crate::hub::HubError> {
     let view = hub.session(id)?;
     let record = view.record;
@@ -27,6 +27,9 @@ fn scope(hub: &Hub, id: &str) -> Result<Scope, crate::hub::HubError> {
     if let Ok(workspace) = hub.workspace(&record.workspace_id) {
         roots.extend(workspace.folders.into_iter().map(|f| f.path));
     }
+    // Its artifacts dir (outside every repo): last, so a relative path
+    // finds the work first.
+    roots.push(crate::reports::artifacts_dir(hub.state_dir(), &record.id));
     roots.dedup();
     let now = view.live.and_then(|l| l.cwd);
     Ok(Scope {

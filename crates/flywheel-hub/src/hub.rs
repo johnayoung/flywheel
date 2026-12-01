@@ -747,6 +747,7 @@ impl Hub {
         let server = ReportServer::bind(&hub.options.state_dir, hub.report_handler())?;
         *hub.report.lock().unwrap_or_else(PoisonError::into_inner) = Some(server);
         crate::transcript::spawn_watcher(&hub);
+        crate::artifacts::spawn_pruner(&hub);
         git::spawn_watcher(&hub);
         crate::pr::spawn_watcher(&hub);
         hub.start_queues();

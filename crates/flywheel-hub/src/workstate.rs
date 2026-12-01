@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 /// Longest saved state (characters).
 pub const MAX_CHARS: usize = 6000;
+/// Most past saves read back at once.
+pub const HISTORY_MAX: usize = 20;
 
 /// The snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

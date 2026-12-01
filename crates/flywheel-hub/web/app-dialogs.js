@@ -26,19 +26,39 @@ function confirmDialog({ kicker, title, body, ok, tone }) {
   });
 }
 
-// --- dialogs: relaunch all --------------------------------------------
+// --- dialogs: relaunch ----------------------------------------------
 
-// Relaunch every running agent session in place at its next safe point
-// (`fw hub relaunch --all`), optionally updating Claude Code first.
-async function relaunchAllDialog() {
+// Relaunch running agent sessions in place at their next safe point
+// (`fw hub relaunch`): `ids` (one, or a sidebar selection, on any
+// machine), else every one on this machine (`--all`); Claude Code updated
+// first on the checkbox (on each one's machine).
+async function relaunchAllDialog(ids) {
   document.body.classList.remove("side-open");
   const dialog = $("#dlg-relaunch-all");
-  const agents = state.sessions.filter((s) => s.state === "running" && !s.machine && (s.kind === "claude" || s.kind === "codex"));
-  $("#rla-body").textContent = agents.length
-    ? `${agents.length} running agent session${agents.length === 1 ? "" : "s"} on this machine. Each relaunches in place and resumes its conversation once it is at rest: one at a time, never mid-turn.`
-    : "No agent session is running on this machine.";
-  $("#rla-state").textContent = "";
-  $("#rla-ok").disabled = !agents.length;
+  // Running its agent (not a plain shell an agent came back as).
+  const running = (s) => s && s.state === "running" && isAgent(s) && !s.fallback_command;
+  const all = !ids;
+  const agents = all
+    ? state.sessions.filter((s) => running(s) && !s.machine)
+    : ids.map(sessionById).filter(running);
+  const n = agents.length;
+  const skipped = all ? 0 : ids.length - n;
+  const one = !all && n === 1 ? agents[0] : null;
+  $("#rla-title").textContent = all
+    ? "Relaunch every agent session"
+    : one ? `Relaunch ${one.name}` : `Relaunch ${n} sessions`;
+  const where = all ? " on this machine" : one ? "" : `: ${agents.map((s) => s.name).join(", ")}`;
+  const how = one
+    ? "It relaunches in place and resumes its conversation once it is at rest: never mid-turn."
+    : "Each relaunches in place and resumes its conversation once it is at rest: one at a time, never mid-turn.";
+  $("#rla-body").textContent = n
+    ? `${one ? "" : `${n} running agent session${n === 1 ? "" : "s"}${where}. `}${how}`
+    : "No running agent session to relaunch.";
+  if (skipped) $("#rla-body").textContent += ` ${skipped} selected ${skipped === 1 ? "is" : "are"} not running an agent: relaunch ${skipped === 1 ? "it" : "them"} in place instead.`;
+  $("#rla-kicker").textContent = all ? "relaunch all" : "relaunch";
+  $("#rla-ok").textContent = all ? "Relaunch all" : "Relaunch";
+  $("#rla-ok").disabled = !n;
+  $("#rla-update").checked = false;
   dialog.returnValue = "";
   dialog.showModal();
   const ok = await new Promise((resolve) => {
@@ -47,13 +67,24 @@ async function relaunchAllDialog() {
   if (!ok) return;
   const update = $("#rla-update").checked;
   if (update) commands.toast("Updating Claude Code...");
-  try {
-    const done = await rawApi("POST", "/api/sessions/relaunch-all", { update });
-    commands.toast(done.message, { tone: done.relaunched ? "" : "bad", timeout: 9000 });
-    refresh();
-  } catch (err) {
-    commands.toast(`Relaunch all failed: ${err.message}`, { tone: "bad" });
+  // One call per machine, each to the hub that owns its sessions.
+  const byMachine = new Map();
+  for (const s of agents) {
+    const m = s.machine || "";
+    if (!byMachine.has(m)) byMachine.set(m, []);
+    byMachine.get(m).push(s.id);
   }
+  if (all) byMachine.set("", []);
+  await Promise.all([...byMachine].map(async ([machine, list]) => {
+    const on = machine ? `${machine}: ` : "";
+    try {
+      const done = await rawApi("POST", `${machine ? machines.prefix(machine) : ""}/api/sessions/relaunch-all`, { update, ids: list });
+      commands.toast(`${on}${done.message}`, { tone: done.relaunched ? "" : "bad", timeout: 9000 });
+    } catch (err) {
+      commands.toast(`${on}relaunch failed: ${err.message}`, { tone: "bad" });
+    }
+  }));
+  refresh();
 }
 
 // Close buttons inside dialogs, and focus return to the terminal.

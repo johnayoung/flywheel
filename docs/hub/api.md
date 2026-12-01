@@ -42,7 +42,7 @@ Routes (`docs_drift.rs`: those mounted), WebSockets, plugins. Front door: [hub](
 | POST | `/api/changes/{id}/close` | as `/close` above |
 | POST | `/api/sessions/{id}/relaunch` | `{"cols"?,"rows"?}`: an ended session, same id; 409 running. `{"never"}`: opt out of upgrade relaunches |
 | POST | `/api/sessions/{id}/restart` | old `/relaunch` |
-| POST | `/api/sessions/relaunch-all` | `{"update"?,"kinds"?}`: every agent at its next safe point; `update`: `claude update` first |
+| POST | `/api/sessions/relaunch-all` | `{"update"?,"kinds"?,"ids"?}`: agents (default all) at their next safe point; `update`: `claude update` first |
 | POST | `/api/sessions/{id}/continue` | `{"handoff"?,"prompt"?,"name"?,"another"?}` (default: the only pending): linked successor, 201; 409 one runs |
 | DELETE | `/api/sessions/{id}/handoffs/{handoff}` | dismiss a pending handoff; 204 |
 | POST / DELETE | `/api/sessions/{id}/starts/{start}` | start `{"prompt"?,"name"?}` (201) / decline (204) a waiting agent start |

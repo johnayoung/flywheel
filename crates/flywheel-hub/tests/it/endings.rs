@@ -3060,6 +3060,42 @@ async fn relaunch_all_relaunches_every_agent_at_its_next_safe_point() {
     respawned(&hub, &busy, &busy_before).await;
 }
 
+/// One session or a selection (the UI's details card, palette, and
+/// Ctrl-click bar; `fw hub relaunch S1 S2`): only those relaunch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relaunching_a_selection_relaunches_only_those() {
+    let mut hub = TestHub::start().await;
+    let picked = hub.claude("picked", None, json!({})).await;
+    let other = hub.claude("other", None, json!({})).await;
+    picked.turn().await;
+    other.turn().await;
+    let picked_before = picked.env(None).await[report::SECRET_ENV].clone();
+    let other_before = other.env(None).await[report::SECRET_ENV].clone();
+
+    // Unknown or not running an agent: refused, nothing marked.
+    let (status, _) = hub
+        .call(
+            reqwest::Method::POST,
+            "/api/sessions/relaunch-all",
+            Some(json!({ "ids": [picked.id, "nope"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(hub.session(&picked.id).await["stale"].is_null());
+
+    let done = hub
+        .post("/api/sessions/relaunch-all", json!({ "ids": [picked.id] }))
+        .await;
+    assert_eq!(
+        done["message"], "picked relaunches at its next safe point",
+        "{done}"
+    );
+    respawned(&hub, &picked, &picked_before).await;
+    sleep(WOULD_HAVE).await;
+    assert_eq!(other.env(None).await[report::SECRET_ENV], other_before);
+    assert!(hub.session(&other.id).await["stale"].is_null());
+}
+
 /// The noise-floor session (2026-11-19): a background task's notice
 /// started a turn, its last tool call returned, and while the model was
 /// still thinking Claude reported `idle_prompt`. The hub read that as at

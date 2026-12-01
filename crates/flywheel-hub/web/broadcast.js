@@ -82,6 +82,7 @@ window.FwHubBroadcast = function (ctx) {
       bar.replaceChildren(
         el("span", { className: "bc-bar-count", textContent: `${n} agent${n === 1 ? "" : "s"} selected` }),
         el("button", { type: "button", className: "slab", onclick: () => open([...ui.picked]) }, icon("broadcast"), "Send prompt"),
+        el("button", { type: "button", className: "slab ghost", title: "Relaunch them at their next safe point, resuming their conversations", onclick: () => ctx.relaunch([...ui.picked]) }, icon("redo"), "Relaunch"),
         el("button", { type: "button", className: "slab ghost", textContent: "Clear", onclick: clearPicked }),
       );
     }

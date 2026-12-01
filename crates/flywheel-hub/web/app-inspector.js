@@ -200,6 +200,9 @@ const inspector = (() => {
       session.state === "running" && session.live
         ? act("stop", "Stop: hang up, keep the scrollback", () => stopSession(session.id))
         : act("relaunch", "Relaunch in place", () => relaunch(session.id)),
+      session.state === "running" && (session.kind === "claude" || session.kind === "codex") && !session.fallback_command
+        ? act("relaunch", "Relaunch at its next safe point, resuming its conversation", () => relaunchAllDialog([session.id]))
+        : null,
       act("close", "Close session", () => closeSession(session.id), true));
   }
 

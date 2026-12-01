@@ -87,7 +87,7 @@ impl Hub {
     /// and the mode they relaunch by.
     pub fn mark_stale(&self, from: &str) -> (usize, RelaunchMode) {
         let mode = self.options.relaunch_on_upgrade;
-        let marked = self.mark(from, None, mode, &[]).len();
+        let marked = self.mark(from, None, mode, &[], &[]).len();
         if marked > 0 {
             eprintln!(
                 "fw hub: {marked} agent session{} from flywheel {from} to relaunch ({})",
@@ -98,13 +98,15 @@ impl Hub {
         (marked, mode)
     }
 
-    /// Relaunch every running agent session (of `kinds`; empty: every
-    /// kind) in place at its next safe point, the way an upgrade does,
-    /// `cause` on each one's timeline. Returns each session marked: its
-    /// name and why it is not relaunched on its own (`None`: it is).
+    /// Relaunch the running agent sessions `ids` (empty: every one, of
+    /// `kinds`; empty: every kind) in place at their next safe point, the
+    /// way an upgrade does, `cause` on each one's timeline. Returns each
+    /// session marked: its name and why it is not relaunched on its own
+    /// (`None`: it is).
     pub fn relaunch_all(
         &self,
         kinds: &[SessionKind],
+        ids: &[String],
         cause: &str,
     ) -> Vec<(String, Option<String>)> {
         let marked = self.mark(
@@ -112,6 +114,7 @@ impl Hub {
             Some(cause),
             RelaunchMode::SafePoints,
             kinds,
+            ids,
         );
         eprintln!(
             "fw hub: {} agent session{} to relaunch ({cause})",
@@ -121,14 +124,16 @@ impl Hub {
         marked
     }
 
-    /// Mark the running agent sessions of `kinds` (empty: every kind)
-    /// stale; returns each one marked, by name, with why it is held.
+    /// Mark the running agent sessions `ids` (empty: all) of `kinds`
+    /// (empty: every kind) stale; returns each one marked, by name, with
+    /// why it is held.
     fn mark(
         &self,
         from: &str,
         cause: Option<&str>,
         mode: RelaunchMode,
         kinds: &[SessionKind],
+        ids: &[String],
     ) -> Vec<(String, Option<String>)> {
         let now = Utc::now();
         let records: Vec<SessionRecord> = self
@@ -137,6 +142,7 @@ impl Hub {
             .iter()
             .filter(|s| s.state.is_running() && s.runs_agent())
             .filter(|s| kinds.is_empty() || kinds.contains(&s.kind))
+            .filter(|s| ids.is_empty() || ids.contains(&s.id))
             .cloned()
             .collect();
         let mut marked = Vec::new();
@@ -597,10 +603,33 @@ pub struct RelaunchAllSession {
 }
 
 impl Hub {
-    /// Update Claude Code first when `update`, then relaunch every running
-    /// agent session (of `kinds`; empty: every kind) at its next safe
-    /// point. A failed update relaunches nothing.
-    pub fn relaunch_every(&self, update: bool, kinds: &[SessionKind]) -> RelaunchAll {
+    /// Update Claude Code first when `update`, then relaunch the running
+    /// agent sessions `ids` (empty: every one, of `kinds`; empty: every
+    /// kind) at their next safe point. A failed update relaunches nothing;
+    /// an id that is not a running agent session refuses them all.
+    pub fn relaunch_every(
+        &self,
+        update: bool,
+        kinds: &[SessionKind],
+        ids: &[String],
+    ) -> Result<RelaunchAll, super::HubError> {
+        for id in ids {
+            let record = self.store().session(id).cloned()?;
+            let why = if !record.state.is_running() {
+                "is not running: relaunch it in place instead"
+            } else if !record.kind.is_agent() {
+                "is a shell: only agent sessions relaunch at a safe point"
+            } else if record.fallback_command.is_some() {
+                "runs a plain shell (its agent did not resume): stop it and relaunch it in place"
+            } else {
+                continue;
+            };
+            return Err(crate::state::StateError::Conflict(format!(
+                "session {} {why}",
+                record.name
+            ))
+            .into());
+        }
         let updates: Vec<AgentUpdate> = if update {
             vec![self.update_claude()]
         } else {
@@ -608,51 +637,53 @@ impl Hub {
         };
         let said: Vec<String> = updates.iter().map(AgentUpdate::summary).collect();
         if updates.iter().any(|u| !u.ok) {
-            return RelaunchAll {
+            return Ok(RelaunchAll {
                 message: format!("{}; nothing relaunched", said.join("; ")),
                 updates,
                 relaunched: false,
                 sessions: Vec::new(),
-            };
+            });
         }
         let cause = match updates.iter().find(|u| u.before != u.after) {
             Some(u) => format!(
                 "after the Claude Code update to {}",
                 u.after.as_deref().unwrap_or("a new version")
             ),
-            None => "on the operator's relaunch of every session".to_owned(),
+            None if ids.is_empty() => "on the operator's relaunch of every session".to_owned(),
+            None => "on the operator's relaunch".to_owned(),
         };
         let sessions: Vec<RelaunchAllSession> = self
-            .relaunch_all(kinds, &cause)
+            .relaunch_all(kinds, ids, &cause)
             .into_iter()
             .map(|(name, held)| RelaunchAllSession { name, held })
             .collect();
         let held = sessions.iter().filter(|s| s.held.is_some()).count();
         let due = sessions.len() - held;
         let mut message = said;
-        message.push(match (due, held) {
-            (0, 0) => "no running agent sessions to relaunch".to_owned(),
-            (due, 0) => format!(
-                "{due} session{} relaunch at their next safe point, one at a time",
-                if due == 1 { "" } else { "s" }
-            ),
-            (0, held) => format!(
-                "{held} session{} cannot be relaunched on {}",
-                if held == 1 { "" } else { "s" },
-                if held == 1 { "its own" } else { "their own" }
-            ),
-            (due, held) => format!(
-                "{due} session{} relaunch at their next safe point; {held} cannot be relaunched \
-                 on their own",
-                if due == 1 { "" } else { "s" }
-            ),
+        let due_text = match due {
+            1 => "1 session relaunches at its next safe point".to_owned(),
+            n => format!("{n} sessions relaunch at their next safe point, one at a time"),
+        };
+        let held_text = match held {
+            1 => "1 cannot be relaunched on its own".to_owned(),
+            n => format!("{n} cannot be relaunched on their own"),
+        };
+        message.push(match (sessions.as_slice(), due, held) {
+            ([], _, _) => "no running agent sessions to relaunch".to_owned(),
+            ([one], _, _) => match &one.held {
+                None => format!("{} relaunches at its next safe point", one.name),
+                Some(why) => format!("{} cannot be relaunched on its own: {why}", one.name),
+            },
+            (_, _, 0) => due_text,
+            (_, 0, _) => format!("{held} sessions cannot be relaunched on their own"),
+            _ => format!("{due_text}; {held_text}"),
         });
-        RelaunchAll {
+        Ok(RelaunchAll {
             updates,
             relaunched: true,
             sessions,
             message: message.join("; "),
-        }
+        })
     }
 }
 

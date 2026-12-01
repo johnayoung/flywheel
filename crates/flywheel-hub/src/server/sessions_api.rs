@@ -218,16 +218,21 @@ pub(super) struct RelaunchAllRequest {
     /// Only sessions of these kinds; default: every agent kind.
     #[serde(default)]
     kinds: Vec<crate::agent::SessionKind>,
+    /// Only these sessions (ids); default: every running agent session.
+    #[serde(default)]
+    ids: Vec<String>,
 }
 
-/// Relaunch every running agent session in place at its next safe point,
-/// resuming its conversation; Claude Code updated first on `update`.
+/// Relaunch every running agent session (or those `ids`) in place at its
+/// next safe point, resuming its conversation; Claude Code updated first
+/// on `update`.
 pub(super) async fn relaunch_all(
     State(app): State<AppState>,
     ApiJson(request): ApiJson<RelaunchAllRequest>,
 ) -> ApiResult<Response> {
     let hub = Arc::clone(&app.hub);
-    let done = blocking(move || Ok(hub.relaunch_every(request.update, &request.kinds))).await?;
+    let done =
+        blocking(move || hub.relaunch_every(request.update, &request.kinds, &request.ids)).await?;
     Ok(Json(done).into_response())
 }
 

@@ -848,6 +848,7 @@ const broadcast = window.FwHubBroadcast({
   refresh: () => refresh().catch(() => {}),
   openSession: (id) => openSession(id),
   openQueue: (id) => promptQueue.open(id),
+  relaunch: (ids) => relaunchAllDialog(ids),
 });
 
 // The activity timeline and "while you were away" (activity.js).

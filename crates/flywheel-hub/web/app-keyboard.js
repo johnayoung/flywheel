@@ -48,6 +48,9 @@ function paletteCommands() {
     cmd(`Rename ${attached.name}`, k("session.rename"), () => startRename(attached.id), "pen");
     if (attached.state === "running" && attached.live) {
       cmd(`Stop ${attached.name}`, "keep scrollback", () => stopSession(attached.id), "stop");
+      if (isAgent(attached) && !attached.fallback_command) {
+        cmd(`Relaunch ${attached.name}`, "at its next safe point, resuming its conversation", () => relaunchAllDialog([attached.id]), "redo");
+      }
     } else {
       cmd(`Relaunch ${attached.name}`, "same session, fresh process", () => relaunch(attached.id), "redo");
     }

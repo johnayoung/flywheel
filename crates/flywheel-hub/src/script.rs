@@ -1558,30 +1558,31 @@ pub(crate) fn conversations(
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct RelaunchArgs {
-    /// Session id, unique id prefix, or name.
+    /// Sessions (id, unique id prefix, or name). An ended or stopped one
+    /// starts again now; a running agent session relaunches at its next
+    /// safe point (at rest, nothing it started running), resuming its
+    /// conversation.
     #[arg(required_unless_present = "all", conflicts_with = "all")]
-    session: Option<String>,
-    /// Relaunch every running agent session in place, each at its next
-    /// safe point (at rest, nothing it started running), one at a time,
-    /// resuming its conversation: to pick up a new agent CLI, MCP config,
-    /// or hooks.
+    sessions: Vec<String>,
+    /// Relaunch every running agent session at its next safe point, one at
+    /// a time: to pick up a new agent CLI, MCP config, or hooks.
     #[arg(long, conflicts_with_all = ["never", "auto"])]
     all: bool,
-    /// With --all: update Claude Code first (`claude update` on the hub's
-    /// machine); a failed update relaunches nothing.
-    #[arg(long, requires = "all")]
+    /// Update Claude Code first (`claude update` on the hub's machine); a
+    /// failed update relaunches nothing.
+    #[arg(long, conflicts_with_all = ["never", "auto"])]
     update: bool,
     /// With --all: only sessions of this kind (claude, codex; repeatable).
     #[arg(long = "kind", value_name = "KIND", requires = "all", value_parser = ["claude", "codex"])]
     kinds: Vec<String>,
-    /// With --all: wait until every relaunch is done or held.
-    #[arg(long, requires = "all")]
+    /// Wait until every relaunch at a safe point is done or held.
+    #[arg(long, conflicts_with_all = ["never", "auto"])]
     wait: bool,
-    /// Do not relaunch it: opt it out of relaunches after `fw hub upgrade`
-    /// and --all.
+    /// Do not relaunch them: opt them out of relaunches after `fw hub
+    /// upgrade` and --all.
     #[arg(long, conflicts_with = "auto")]
     never: bool,
-    /// Do not relaunch it: opt it back in to relaunches after upgrades.
+    /// Do not relaunch them: opt them back in to relaunches after upgrades.
     #[arg(long)]
     auto: bool,
     #[command(flatten)]
@@ -1589,53 +1590,80 @@ pub(crate) struct RelaunchArgs {
 }
 
 pub(crate) fn relaunch(args: &RelaunchArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    if args.all {
-        return relaunch_all(args, out, err);
-    }
-    let result = connect(&args.endpoint).and_then(|conn| {
-        let (id, _) = find_session(&conn, args.session.as_deref().unwrap_or_default())?;
-        let body = if args.never || args.auto {
-            json!({ "never": args.never })
-        } else {
-            json!({})
-        };
-        conn.blocking_call("POST", &format!("/api/sessions/{id}/relaunch"), Some(&body))
-    });
-    match result {
-        Ok(view) if args.never || args.auto => {
-            let _ = writeln!(
-                out,
-                "session {:?} {} relaunched after hub upgrades",
-                str_field(&view, "name"),
-                if args.never { "will not be" } else { "will be" }
-            );
-            0
-        }
-        Ok(view) => {
-            let _ = writeln!(
-                out,
-                "relaunched session {:?} ({}) in {}",
-                str_field(&view, "name"),
-                str_field(&view, "id"),
-                str_field(&view, "cwd")
-            );
-            0
-        }
-        Err(message) => fail(err, &message),
-    }
-}
-
-/// `fw hub relaunch --all`: update first on --update, mark every agent
-/// session, and with --wait follow them until none is left to relaunch.
-fn relaunch_all(args: &RelaunchArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let conn = match connect(&args.endpoint) {
         Ok(conn) => conn,
         Err(message) => return fail(err, &message),
     };
+    if args.all {
+        return relaunch_running(&conn, args, &[], out, err);
+    }
+    let mut found = Vec::new();
+    for query in &args.sessions {
+        match find_session(&conn, query) {
+            Ok(session) => found.push(session),
+            Err(message) => return fail(err, &message),
+        }
+    }
+    if args.never || args.auto {
+        for (id, _) in &found {
+            let body = json!({ "never": args.never });
+            match conn.blocking_call("POST", &format!("/api/sessions/{id}/relaunch"), Some(&body)) {
+                Ok(view) => {
+                    let _ = writeln!(
+                        out,
+                        "session {:?} {} relaunched after hub upgrades",
+                        str_field(&view, "name"),
+                        if args.never { "will not be" } else { "will be" }
+                    );
+                }
+                Err(message) => return fail(err, &message),
+            }
+        }
+        return 0;
+    }
+    // Running agent sessions wait for a safe point; the rest start now.
+    let (running, ended): (Vec<_>, Vec<_>) = found.into_iter().partition(|(_, view)| {
+        view["state"] == "running" && matches!(view["kind"].as_str(), Some("claude" | "codex"))
+    });
+    for (id, _) in &ended {
+        match conn.blocking_call(
+            "POST",
+            &format!("/api/sessions/{id}/relaunch"),
+            Some(&json!({})),
+        ) {
+            Ok(view) => {
+                let _ = writeln!(
+                    out,
+                    "relaunched session {:?} ({}) in {}",
+                    str_field(&view, "name"),
+                    str_field(&view, "id"),
+                    str_field(&view, "cwd")
+                );
+            }
+            Err(message) => return fail(err, &message),
+        }
+    }
+    if running.is_empty() {
+        return 0;
+    }
+    let ids: Vec<String> = running.into_iter().map(|(id, _)| id).collect();
+    relaunch_running(&conn, args, &ids, out, err)
+}
+
+/// Relaunch running agent sessions `ids` (empty: every one) at their next
+/// safe point: update first on --update, and with --wait follow them
+/// until none is left to relaunch.
+fn relaunch_running(
+    conn: &Endpoint,
+    args: &RelaunchArgs,
+    ids: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     if args.update {
         let _ = writeln!(out, "updating Claude Code (claude update) ...");
     }
-    let body = json!({ "update": args.update, "kinds": args.kinds });
+    let body = json!({ "update": args.update, "kinds": args.kinds, "ids": ids });
     let done = match conn.blocking_call("POST", "/api/sessions/relaunch-all", Some(&body)) {
         Ok(done) => done,
         Err(message) => return fail(err, &message),
@@ -1671,6 +1699,7 @@ fn relaunch_all(args: &RelaunchArgs, out: &mut dyn Write, err: &mut dyn Write) -
         let pending: Vec<&Value> = sessions
             .iter()
             .filter(|s| s["stale"].is_object() && s["stale"]["held"].is_null())
+            .filter(|s| ids.is_empty() || ids.iter().any(|id| s["id"] == id.as_str()))
             .collect();
         if pending.is_empty() {
             let _ = writeln!(out, "every session was relaunched");

@@ -26,6 +26,36 @@ function confirmDialog({ kicker, title, body, ok, tone }) {
   });
 }
 
+// --- dialogs: relaunch all --------------------------------------------
+
+// Relaunch every running agent session in place at its next safe point
+// (`fw hub relaunch --all`), optionally updating Claude Code first.
+async function relaunchAllDialog() {
+  document.body.classList.remove("side-open");
+  const dialog = $("#dlg-relaunch-all");
+  const agents = state.sessions.filter((s) => s.state === "running" && !s.machine && (s.kind === "claude" || s.kind === "codex"));
+  $("#rla-body").textContent = agents.length
+    ? `${agents.length} running agent session${agents.length === 1 ? "" : "s"} on this machine. Each relaunches in place and resumes its conversation once it is at rest: one at a time, never mid-turn.`
+    : "No agent session is running on this machine.";
+  $("#rla-state").textContent = "";
+  $("#rla-ok").disabled = !agents.length;
+  dialog.returnValue = "";
+  dialog.showModal();
+  const ok = await new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "ok"), { once: true });
+  });
+  if (!ok) return;
+  const update = $("#rla-update").checked;
+  if (update) commands.toast("Updating Claude Code...");
+  try {
+    const done = await rawApi("POST", "/api/sessions/relaunch-all", { update });
+    commands.toast(done.message, { tone: done.relaunched ? "" : "bad", timeout: 9000 });
+    refresh();
+  } catch (err) {
+    commands.toast(`Relaunch all failed: ${err.message}`, { tone: "bad" });
+  }
+}
+
 // Close buttons inside dialogs, and focus return to the terminal.
 document.querySelectorAll("dialog").forEach((dialog) => {
   dialog.addEventListener("click", (event) => {

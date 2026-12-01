@@ -1558,9 +1558,27 @@ pub(crate) fn conversations(
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct RelaunchArgs {
-    #[command(flatten)]
-    target: SessionArg,
-    /// Do not relaunch it: opt it out of relaunches after `fw hub upgrade`.
+    /// Session id, unique id prefix, or name.
+    #[arg(required_unless_present = "all", conflicts_with = "all")]
+    session: Option<String>,
+    /// Relaunch every running agent session in place, each at its next
+    /// safe point (at rest, nothing it started running), one at a time,
+    /// resuming its conversation: to pick up a new agent CLI, MCP config,
+    /// or hooks.
+    #[arg(long, conflicts_with_all = ["never", "auto"])]
+    all: bool,
+    /// With --all: update Claude Code first (`claude update` on the hub's
+    /// machine); a failed update relaunches nothing.
+    #[arg(long, requires = "all")]
+    update: bool,
+    /// With --all: only sessions of this kind (claude, codex; repeatable).
+    #[arg(long = "kind", value_name = "KIND", requires = "all", value_parser = ["claude", "codex"])]
+    kinds: Vec<String>,
+    /// With --all: wait until every relaunch is done or held.
+    #[arg(long, requires = "all")]
+    wait: bool,
+    /// Do not relaunch it: opt it out of relaunches after `fw hub upgrade`
+    /// and --all.
     #[arg(long, conflicts_with = "auto")]
     never: bool,
     /// Do not relaunch it: opt it back in to relaunches after upgrades.
@@ -1571,8 +1589,11 @@ pub(crate) struct RelaunchArgs {
 }
 
 pub(crate) fn relaunch(args: &RelaunchArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if args.all {
+        return relaunch_all(args, out, err);
+    }
     let result = connect(&args.endpoint).and_then(|conn| {
-        let (id, _) = find_session(&conn, &args.target.session)?;
+        let (id, _) = find_session(&conn, args.session.as_deref().unwrap_or_default())?;
         let body = if args.never || args.auto {
             json!({ "never": args.never })
         } else {
@@ -1601,6 +1622,80 @@ pub(crate) fn relaunch(args: &RelaunchArgs, out: &mut dyn Write, err: &mut dyn W
             0
         }
         Err(message) => fail(err, &message),
+    }
+}
+
+/// `fw hub relaunch --all`: update first on --update, mark every agent
+/// session, and with --wait follow them until none is left to relaunch.
+fn relaunch_all(args: &RelaunchArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let conn = match connect(&args.endpoint) {
+        Ok(conn) => conn,
+        Err(message) => return fail(err, &message),
+    };
+    if args.update {
+        let _ = writeln!(out, "updating Claude Code (claude update) ...");
+    }
+    let body = json!({ "update": args.update, "kinds": args.kinds });
+    let done = match conn.blocking_call("POST", "/api/sessions/relaunch-all", Some(&body)) {
+        Ok(done) => done,
+        Err(message) => return fail(err, &message),
+    };
+    let _ = writeln!(out, "{}", str_field(&done, "message"));
+    for session in done["sessions"].as_array().into_iter().flatten() {
+        if let Some(held) = session["held"].as_str() {
+            let _ = writeln!(
+                out,
+                "  {}: not relaunched: {held}",
+                str_field(session, "name")
+            );
+        }
+    }
+    if done["relaunched"] != json!(true) {
+        for update in done["updates"].as_array().into_iter().flatten() {
+            let tail = str_field(update, "output");
+            if !tail.is_empty() {
+                let _ = writeln!(err, "{}", crate::search_cli::plain(tail));
+            }
+        }
+        return 1;
+    }
+    if !args.wait {
+        return 0;
+    }
+    let mut last = None;
+    loop {
+        let sessions = match conn.blocking_sessions() {
+            Ok(sessions) => sessions,
+            Err(message) => return fail(err, &message),
+        };
+        let pending: Vec<&Value> = sessions
+            .iter()
+            .filter(|s| s["stale"].is_object() && s["stale"]["held"].is_null())
+            .collect();
+        if pending.is_empty() {
+            let _ = writeln!(out, "every session was relaunched");
+            return 0;
+        }
+        let line = format!(
+            "{} to relaunch: {}",
+            pending.len(),
+            pending
+                .iter()
+                .map(|s| {
+                    let waits = s["stale"]["waits"].as_str();
+                    match waits {
+                        Some(why) => format!("{} (waits: {why})", str_field(s, "name")),
+                        None => str_field(s, "name").to_owned(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if last.as_ref() != Some(&line) {
+            let _ = writeln!(out, "{line}");
+            last = Some(line);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
     }
 }
 

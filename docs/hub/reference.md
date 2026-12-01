@@ -76,6 +76,7 @@ fw hub change adopt PATH [--base B] [--session S] [--json] {where}
 fw hub change ls [--untracked] [--json] {where}
 fw hub change close ID [--remove-worktree] [--clean-build] [--report P] [--dry-run] [--json] {where}
 fw hub relaunch SESSION [--never|--auto] {where}
+fw hub relaunch --all [--update] [--kind K] [--wait] {where}  # each agent at its next safe point
 fw hub explain [SESSION] [--file SCREEN.txt|-] [--kind claude|codex|shell] [--json] {where}
 fw hub import FILE.code-workspace... [--name N] [--update] [--json]
 ```

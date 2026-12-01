@@ -121,7 +121,7 @@
         <button type="button" class="rail-tool" data-action="loops" title="Loops: goals the hub pursues in iterations, judged by checks the agent can't change" aria-label="Loops"><svg aria-hidden="true"><use href="#i-loop"/></svg></button>
         <button type="button" class="rail-tool" data-action="activity" title="Activity: what happened, on every machine" aria-label="Activity"><svg aria-hidden="true"><use href="#i-activity"/></svg></button>
         <button type="button" class="rail-tool settings-gear" id="settings-gear" data-action="settings" title="Settings" aria-label="Settings"><svg aria-hidden="true"><use href="#i-gear"/></svg></button>
-        <button type="button" class="rail-tool" id="side-more-toggle" aria-expanded="false" aria-controls="side-more" title="More: palette, fan-out, broadcast, theme, alerts, machines, sharing, sign out" aria-label="More"><svg aria-hidden="true"><use href="#i-dots"/></svg></button>
+        <button type="button" class="rail-tool" id="side-more-toggle" aria-expanded="false" aria-controls="side-more" title="More: palette, fan-out, broadcast, theme, alerts, relaunch all, machines, sharing, sign out" aria-label="More"><svg aria-hidden="true"><use href="#i-dots"/></svg></button>
       </div>
     </nav>
     <div id="side-list" class="side-list">
@@ -153,6 +153,7 @@
         <button type="button" class="chip" id="bc-open" data-action="broadcast" title="Broadcast: one prompt to several agents (Ctrl-click rows to pick)" hidden><svg aria-hidden="true"><use href="#i-broadcast"/></svg><span class="chip-label">broadcast</span></button>
         <button type="button" class="chip tool" id="theme-toggle" data-action="cycle-theme" title="Theme"><span class="theme-swatch" aria-hidden="true"></span><span class="chip-label">theme <span id="theme-label">auto</span></span></button>
         <button type="button" class="chip tool alerts" id="alerts-toggle" aria-pressed="false"><span class="alerts-dot" aria-hidden="true"></span><span id="alerts-label" class="chip-label">alerts off</span></button>
+        <button type="button" class="chip tool" data-action="relaunch-all" title="Relaunch every agent session at its next safe point, resuming its conversation (Claude Code updated first, if you choose)"><svg aria-hidden="true"><use href="#i-redo"/></svg><span class="chip-label">relaunch all</span></button>
         <button type="button" class="chip tool" data-action="machines" title="Other machines' hubs"><svg aria-hidden="true"><use href="#i-machines"/></svg><span class="chip-label">machines</span></button>
         <button type="button" class="chip tool" data-action="sharing" title="Share links and recordings"><svg aria-hidden="true"><use href="#i-link"/></svg><span class="chip-label">sharing</span></button>
         <button type="button" class="chip tool" data-action="logout" title="Sign out of this browser"><svg aria-hidden="true"><use href="#i-exit"/></svg><span class="chip-label">sign out</span></button>
@@ -687,6 +688,22 @@
     <footer class="sheet-foot">
       <button type="submit" class="slab ghost" value="cancel">Cancel</button>
       <button type="submit" class="slab danger" value="ok" id="confirm-ok">Confirm</button>
+    </footer>
+  </form>
+</dialog>
+
+<dialog id="dlg-relaunch-all" class="sheet narrow" aria-labelledby="rla-title">
+  <form method="dialog">
+    <header class="sheet-head">
+      <span class="sheet-kicker">relaunch all</span>
+      <h2 id="rla-title">Relaunch every agent session</h2>
+    </header>
+    <p class="sheet-body" id="rla-body"></p>
+    <label class="import-update"><input type="checkbox" id="rla-update"> update Claude Code first: runs claude update on this machine</label>
+    <p class="cwt-state" id="rla-state" role="status"></p>
+    <footer class="sheet-foot">
+      <button type="submit" class="slab ghost" value="cancel">Cancel</button>
+      <button type="submit" class="slab" value="ok" id="rla-ok">Relaunch all</button>
     </footer>
   </form>
 </dialog>

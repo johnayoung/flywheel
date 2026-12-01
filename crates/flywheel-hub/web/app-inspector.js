@@ -81,12 +81,14 @@ const inspector = (() => {
     return out.length ? out.join("; ") : null;
   }
 
-  // A process from before the hub's last upgrade: relaunched at its next rest.
+  // A process from before the hub's last upgrade, or one the operator
+  // relaunches with every session: relaunched at its next rest.
   function relaunchLine(session) {
     const s = session.stale;
     if (!s || session.state !== "running") return null;
-    if (s.held) return `held: ${s.held} (from flywheel ${s.from}; relaunch it yourself)`;
-    return `${s.hung_up_at ? "relaunching" : "pending"} (from flywheel ${s.from})${s.waits ? `; waits: ${s.waits}` : ""}`;
+    const why = s.cause || `from flywheel ${s.from}`;
+    if (s.held) return `held: ${s.held} (${why}; relaunch it yourself)`;
+    return `${s.hung_up_at ? "relaunching" : "pending"} (${why})${s.waits ? `; waits: ${s.waits}` : ""}`;
   }
 
   // An end in progress, or how it ended.

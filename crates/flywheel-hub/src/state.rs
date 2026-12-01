@@ -396,6 +396,11 @@ pub struct Stale {
     pub since: DateTime<Utc>,
     /// The flywheel version of the hub it was taken over from.
     pub from: String,
+    /// Why it relaunches when not a hub upgrade: the operator relaunched
+    /// every session (`fw hub relaunch --all`), as the timeline says it
+    /// ("after the Claude Code update to 2.1.5").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
     pub mode: RelaunchMode,
     /// Why it is not relaunched on its own (opted out, mode off, nothing
     /// to resume, a relaunch that failed); `None`: at its next safe point.

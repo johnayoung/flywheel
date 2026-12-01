@@ -211,6 +211,27 @@ pub(super) async fn restart_session(
 }
 
 #[derive(Deserialize, Default)]
+pub(super) struct RelaunchAllRequest {
+    /// Update Claude Code first (`claude update`).
+    #[serde(default)]
+    update: bool,
+    /// Only sessions of these kinds; default: every agent kind.
+    #[serde(default)]
+    kinds: Vec<crate::agent::SessionKind>,
+}
+
+/// Relaunch every running agent session in place at its next safe point,
+/// resuming its conversation; Claude Code updated first on `update`.
+pub(super) async fn relaunch_all(
+    State(app): State<AppState>,
+    ApiJson(request): ApiJson<RelaunchAllRequest>,
+) -> ApiResult<Response> {
+    let hub = Arc::clone(&app.hub);
+    let done = blocking(move || Ok(hub.relaunch_every(request.update, &request.kinds))).await?;
+    Ok(Json(done).into_response())
+}
+
+#[derive(Deserialize, Default)]
 pub(super) struct ContinueRequest {
     /// The new session's first prompt; default: the pending handoff's.
     prompt: Option<String>,

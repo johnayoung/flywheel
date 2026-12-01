@@ -67,9 +67,12 @@ pub fn stale_note(stale: &Stale) -> String {
     }
 }
 
-/// What the timeline says of a relaunch after an upgrade.
+/// What the timeline says of a relaunch.
 fn why_text(stale: &Stale) -> String {
-    format!("after the hub upgrade from flywheel {}", stale.from)
+    match &stale.cause {
+        Some(cause) => cause.clone(),
+        None => format!("after the hub upgrade from flywheel {}", stale.from),
+    }
 }
 
 impl Hub {
@@ -84,15 +87,59 @@ impl Hub {
     /// and the mode they relaunch by.
     pub fn mark_stale(&self, from: &str) -> (usize, RelaunchMode) {
         let mode = self.options.relaunch_on_upgrade;
+        let marked = self.mark(from, None, mode, &[]).len();
+        if marked > 0 {
+            eprintln!(
+                "fw hub: {marked} agent session{} from flywheel {from} to relaunch ({})",
+                if marked == 1 { "" } else { "s" },
+                mode.as_str()
+            );
+        }
+        (marked, mode)
+    }
+
+    /// Relaunch every running agent session (of `kinds`; empty: every
+    /// kind) in place at its next safe point, the way an upgrade does,
+    /// `cause` on each one's timeline. Returns each session marked: its
+    /// name and why it is not relaunched on its own (`None`: it is).
+    pub fn relaunch_all(
+        &self,
+        kinds: &[SessionKind],
+        cause: &str,
+    ) -> Vec<(String, Option<String>)> {
+        let marked = self.mark(
+            env!("CARGO_PKG_VERSION"),
+            Some(cause),
+            RelaunchMode::SafePoints,
+            kinds,
+        );
+        eprintln!(
+            "fw hub: {} agent session{} to relaunch ({cause})",
+            marked.len(),
+            if marked.len() == 1 { "" } else { "s" }
+        );
+        marked
+    }
+
+    /// Mark the running agent sessions of `kinds` (empty: every kind)
+    /// stale; returns each one marked, by name, with why it is held.
+    fn mark(
+        &self,
+        from: &str,
+        cause: Option<&str>,
+        mode: RelaunchMode,
+        kinds: &[SessionKind],
+    ) -> Vec<(String, Option<String>)> {
         let now = Utc::now();
         let records: Vec<SessionRecord> = self
             .store()
             .sessions()
             .iter()
             .filter(|s| s.state.is_running() && s.runs_agent())
+            .filter(|s| kinds.is_empty() || kinds.contains(&s.kind))
             .cloned()
             .collect();
-        let mut marked = 0;
+        let mut marked = Vec::new();
         for record in &records {
             let held = self.relaunch_held(record, mode);
             let saved = self
@@ -104,6 +151,7 @@ impl Hub {
                         r.stale = Some(Stale {
                             since: now,
                             from: from.to_owned(),
+                            cause: cause.map(str::to_owned),
                             mode,
                             held: held.clone(),
                             hung_up_at: None,
@@ -113,20 +161,15 @@ impl Hub {
                     }
                 });
             match saved {
-                Ok(()) => marked += 1,
+                Ok(()) => marked.push((record.name.clone(), held)),
                 Err(e) => eprintln!("fw hub: session {}: not marked stale: {e}", record.id),
             }
         }
-        if marked > 0 {
-            eprintln!(
-                "fw hub: {marked} agent session{} from flywheel {from} to relaunch ({})",
-                if marked == 1 { "" } else { "s" },
-                mode.as_str()
-            );
+        if !marked.is_empty() {
             self.queue_runtime().wakeup.nudge();
             self.emit(HubEvent::Sessions);
         }
-        (marked, mode)
+        marked
     }
 
     /// Why stale `record` is never relaunched on its own (`None`: it is,
@@ -200,13 +243,13 @@ impl Hub {
     pub(crate) fn relaunch_hold(&self, record: &SessionRecord) -> Option<&'static str> {
         let stale = record.stale.as_ref()?;
         if stale.hung_up_at.is_some() {
-            return Some("it is being relaunched after the hub upgrade");
+            return Some("it is being relaunched");
         }
         (stale.held.is_none()
             && record.ending.is_none()
             && record.state.is_running()
             && self.relaunch_ready(record).is_ok())
-        .then_some("it is relaunched after the hub upgrade first")
+        .then_some("it is relaunched first")
     }
 
     fn set_stale(&self, id: &str, edit: impl FnOnce(&mut Stale)) {
@@ -349,8 +392,10 @@ impl Hub {
         }
         self.set_stale(&fresh.id, |s| s.hung_up_at = Some(Utc::now()));
         eprintln!(
-            "fw hub: session {} ({}): relaunching after the upgrade",
-            fresh.name, fresh.id
+            "fw hub: session {} ({}): relaunching {}",
+            fresh.name,
+            fresh.id,
+            fresh.stale.as_ref().map(why_text).unwrap_or_default()
         );
         if let Err(e) = self.kill_session(&fresh.id) {
             let why = format!("it could not be hung up: {e}");
@@ -439,6 +484,241 @@ impl Hub {
     }
 }
 
+/// How long an agent CLI's own update may take.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long `PROGRAM --version` may take.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
+/// How much of an update's output is kept (its tail).
+const UPDATE_TAIL: usize = 2000;
+
+/// An agent CLI updated before a relaunch of every session.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AgentUpdate {
+    /// `claude`.
+    pub kind: String,
+    /// The program run, resolved on `PATH`.
+    pub program: String,
+    /// `PROGRAM --version` before and after (`None`: unknown).
+    pub before: Option<String>,
+    pub after: Option<String>,
+    /// Whether the update exited 0.
+    pub ok: bool,
+    /// The tail of its output, or why it did not run.
+    pub output: String,
+}
+
+impl AgentUpdate {
+    /// One line for people: `Claude Code 2.1.3 -> 2.1.5`, `... already
+    /// at 2.1.5`, `... update failed: WHY`.
+    pub fn summary(&self) -> String {
+        let name = if self.kind == "claude" {
+            "Claude Code"
+        } else {
+            &self.kind
+        };
+        let version = |v: &Option<String>| v.clone().unwrap_or_else(|| "unknown".to_owned());
+        if !self.ok {
+            let why = self.output.lines().rev().find(|l| !l.trim().is_empty());
+            return format!(
+                "{name} update failed: {}",
+                why.unwrap_or("no output").trim()
+            );
+        }
+        if self.after.is_none() {
+            format!("{name} update ran (version unknown)")
+        } else if self.before == self.after {
+            format!("{name} already at {}", version(&self.after))
+        } else {
+            format!(
+                "{name} {} -> {}",
+                version(&self.before),
+                version(&self.after)
+            )
+        }
+    }
+}
+
+impl Hub {
+    /// Update Claude Code (`claude update`, the program sessions launch) on
+    /// this machine; running sessions keep their process until relaunched.
+    pub fn update_claude(&self) -> AgentUpdate {
+        let program = self
+            .options
+            .agents
+            .program(SessionKind::Claude)
+            .unwrap_or("claude");
+        let mut update = AgentUpdate {
+            kind: "claude".to_owned(),
+            program: program.to_owned(),
+            before: None,
+            after: None,
+            ok: false,
+            output: String::new(),
+        };
+        let Some(path) = crate::agent::which(program) else {
+            update.output = format!("{program} is not on this hub's PATH");
+            return update;
+        };
+        update.program = path.display().to_string();
+        let out = self.options.state_dir.join("agent-update.out");
+        update.before = version_of(&path, &out);
+        match run_capped(&path, &["update"], &out, UPDATE_TIMEOUT) {
+            Ok((ok, output)) => {
+                update.ok = ok;
+                update.output = output;
+            }
+            Err(why) => update.output = why,
+        }
+        update.after = version_of(&path, &out);
+        let _ = std::fs::remove_file(&out);
+        update
+    }
+}
+
+/// What a relaunch of every session did (`fw hub relaunch --all`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RelaunchAll {
+    /// The agent CLIs updated first (`--update`).
+    pub updates: Vec<AgentUpdate>,
+    /// Whether sessions were marked: not when an update failed.
+    pub relaunched: bool,
+    /// Each session marked: its name, and why it is not relaunched on its
+    /// own (`None`: at its next safe point).
+    pub sessions: Vec<RelaunchAllSession>,
+    /// One line for people.
+    pub message: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RelaunchAllSession {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+}
+
+impl Hub {
+    /// Update Claude Code first when `update`, then relaunch every running
+    /// agent session (of `kinds`; empty: every kind) at its next safe
+    /// point. A failed update relaunches nothing.
+    pub fn relaunch_every(&self, update: bool, kinds: &[SessionKind]) -> RelaunchAll {
+        let updates: Vec<AgentUpdate> = if update {
+            vec![self.update_claude()]
+        } else {
+            Vec::new()
+        };
+        let said: Vec<String> = updates.iter().map(AgentUpdate::summary).collect();
+        if updates.iter().any(|u| !u.ok) {
+            return RelaunchAll {
+                message: format!("{}; nothing relaunched", said.join("; ")),
+                updates,
+                relaunched: false,
+                sessions: Vec::new(),
+            };
+        }
+        let cause = match updates.iter().find(|u| u.before != u.after) {
+            Some(u) => format!(
+                "after the Claude Code update to {}",
+                u.after.as_deref().unwrap_or("a new version")
+            ),
+            None => "on the operator's relaunch of every session".to_owned(),
+        };
+        let sessions: Vec<RelaunchAllSession> = self
+            .relaunch_all(kinds, &cause)
+            .into_iter()
+            .map(|(name, held)| RelaunchAllSession { name, held })
+            .collect();
+        let held = sessions.iter().filter(|s| s.held.is_some()).count();
+        let due = sessions.len() - held;
+        let mut message = said;
+        message.push(match (due, held) {
+            (0, 0) => "no running agent sessions to relaunch".to_owned(),
+            (due, 0) => format!(
+                "{due} session{} relaunch at their next safe point, one at a time",
+                if due == 1 { "" } else { "s" }
+            ),
+            (0, held) => format!(
+                "{held} session{} cannot be relaunched on {}",
+                if held == 1 { "" } else { "s" },
+                if held == 1 { "its own" } else { "their own" }
+            ),
+            (due, held) => format!(
+                "{due} session{} relaunch at their next safe point; {held} cannot be relaunched \
+                 on their own",
+                if due == 1 { "" } else { "s" }
+            ),
+        });
+        RelaunchAll {
+            updates,
+            relaunched: true,
+            sessions,
+            message: message.join("; "),
+        }
+    }
+}
+
+/// The `major.minor.patch` `PROGRAM --version` prints.
+fn version_of(program: &std::path::Path, out: &std::path::Path) -> Option<String> {
+    let (ok, output) = run_capped(program, &["--version"], out, VERSION_TIMEOUT).ok()?;
+    if !ok {
+        return None;
+    }
+    let (major, minor, patch) = output
+        .lines()
+        .find_map(crate::agent::parse_claude_version)?;
+    Some(format!("{major}.{minor}.{patch}"))
+}
+
+/// Run `program args` (stdin closed, output into `out`), killed at
+/// `timeout`: whether it exited 0, and the tail of its output.
+fn run_capped(
+    program: &std::path::Path,
+    args: &[&str],
+    out: &std::path::Path,
+    timeout: Duration,
+) -> Result<(bool, String), String> {
+    let file = std::fs::File::create(out).map_err(|e| format!("cannot write its output: {e}"))?;
+    let err_file = file
+        .try_clone()
+        .map_err(|e| format!("cannot write its output: {e}"))?;
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(file)
+        .stderr(err_file)
+        .spawn()
+        .map_err(|e| format!("{} did not start: {e}", program.display()))?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("timed out after {}s", timeout.as_secs()));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                break Err(format!("lost: {e}"));
+            }
+        }
+    };
+    let bytes = std::fs::read(out).unwrap_or_default();
+    let text = crate::pr::plain(&String::from_utf8_lossy(&bytes));
+    let mut start = text.len().saturating_sub(UPDATE_TAIL);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = text[start..].trim().to_owned();
+    match status {
+        Ok(status) => Ok((status.success(), tail)),
+        Err(why) if tail.is_empty() => Err(why),
+        Err(why) => Err(format!("{why}: {tail}")),
+    }
+}
+
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -449,6 +729,7 @@ mod tests {
         Stale {
             since: Utc::now(),
             from: "0.6.0".into(),
+            cause: None,
             mode: RelaunchMode::SafePoints,
             held: held.map(str::to_owned),
             hung_up_at: hung_up.then(Utc::now),
@@ -468,6 +749,51 @@ mod tests {
             stale_note(&stale(Some("opted out"), false)),
             "relaunch pending (not automatic: opted out)"
         );
+    }
+
+    #[test]
+    fn an_update_says_what_changed() {
+        let update = |before: &str, after: &str, ok: bool, output: &str| AgentUpdate {
+            kind: "claude".into(),
+            program: "/bin/claude".into(),
+            before: Some(before.into()),
+            after: Some(after.into()),
+            ok,
+            output: output.into(),
+        };
+        assert_eq!(
+            update("2.1.3", "2.1.5", true, "").summary(),
+            "Claude Code 2.1.3 -> 2.1.5"
+        );
+        assert_eq!(
+            update("2.1.5", "2.1.5", true, "").summary(),
+            "Claude Code already at 2.1.5"
+        );
+        assert_eq!(
+            update("2.1.5", "2.1.5", false, "Checking\nno permission\n").summary(),
+            "Claude Code update failed: no permission"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_capped_run_keeps_its_output_and_dies_at_its_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("agent");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nif [ \"$1\" = slow ]; then sleep 5; fi\nprintf '\\033[1mv1.2\\033[0m\\n'\nexit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = dir.path().join("out");
+        assert_eq!(
+            run_capped(&script, &["fast"], &out, Duration::from_secs(10)),
+            Ok((false, "v1.2".to_owned()))
+        );
+        let slow = run_capped(&script, &["slow"], &out, Duration::from_millis(200));
+        assert_eq!(slow, Err("timed out after 0s".to_owned()));
     }
 
     #[test]

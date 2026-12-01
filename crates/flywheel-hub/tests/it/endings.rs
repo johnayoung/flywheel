@@ -3021,6 +3021,45 @@ async fn an_upgrade_relaunches_agents_at_rest_and_never_interrupts_busy_ones() {
     );
 }
 
+/// `fw hub relaunch --all` (and the UI's "relaunch all"): every agent
+/// session relaunches the way an upgrade does it, at its next safe point,
+/// and the busy one says why it relaunches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relaunch_all_relaunches_every_agent_at_its_next_safe_point() {
+    let mut hub = TestHub::start().await;
+    let idle = hub.claude("idle", None, json!({})).await;
+    let busy = hub.claude("busy", None, json!({})).await;
+    idle.turn().await;
+    busy.hook("UserPromptSubmit", json!({"prompt": "long job"}))
+        .await;
+    let idle_before = idle.env(None).await[report::SECRET_ENV].clone();
+    let busy_before = busy.env(None).await[report::SECRET_ENV].clone();
+
+    let done = hub
+        .post("/api/sessions/relaunch-all", json!({ "kinds": ["claude"] }))
+        .await;
+    assert_eq!(done["relaunched"], true, "{done}");
+    assert_eq!(done["updates"], json!([]), "{done}");
+    assert_eq!(done["sessions"].as_array().unwrap().len(), 2, "{done}");
+    assert_eq!(
+        done["message"], "2 sessions relaunch at their next safe point, one at a time",
+        "{done}"
+    );
+
+    respawned(&hub, &idle, &idle_before).await;
+    sleep(WOULD_HAVE).await;
+    assert_eq!(busy.env(None).await[report::SECRET_ENV], busy_before);
+    let view = hub.session(&busy.id).await;
+    assert_eq!(
+        view["stale"]["cause"], "on the operator's relaunch of every session",
+        "{view}"
+    );
+    assert_eq!(view["stale"]["waits"], "working", "{view}");
+
+    busy.hook("Stop", json!({})).await;
+    respawned(&hub, &busy, &busy_before).await;
+}
+
 /// The noise-floor session (2026-11-19): a background task's notice
 /// started a turn, its last tool call returned, and while the model was
 /// still thinking Claude reported `idle_prompt`. The hub read that as at

@@ -116,6 +116,7 @@ function paletteCommands() {
   for (const t of THEMES) {
     cmd(`Theme: ${t}`, t === theme ? "current" : "", () => applyTheme(t), "gear");
   }
+  cmd("Relaunch all agent sessions", "at their next safe point; update Claude Code first", () => relaunchAllDialog(), "redo");
   cmd("Keyboard shortcuts", settings.keyOf("keys.show"), () => settings.showKeys(), "chev");
   settings.paletteItems(cmd);
   onboarding.paletteItems(cmd);
@@ -620,6 +621,7 @@ const actions = {
     document.body.classList.remove("side-open");
     machines.openDialog();
   },
+  "relaunch-all": () => relaunchAllDialog(),
   share: () => sharing.open(state.attached),
   "toggle-record": () => sharing.toggleRecord(state.attached),
   "toggle-lite": () => net.toggle(),

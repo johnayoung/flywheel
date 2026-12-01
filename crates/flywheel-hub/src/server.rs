@@ -121,7 +121,7 @@ use events_ws::{events_ws, text};
 use sessions_api::{
     approve_end, approve_start, cancel_ending, check_folder, continue_session, create_session,
     decline_end, decline_start, dismiss_handoff, get_session, kill_session, list_kinds,
-    list_sessions, restart_session, session_input, session_screen, set_start_policy,
+    list_sessions, relaunch_all, restart_session, session_input, session_screen, set_start_policy,
     update_session,
 };
 use terminal_ws::{handoff_restarting, session_ws};
@@ -412,6 +412,7 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
             get(import_api::find_code_workspaces),
         )
         .route("/api/sessions/{id}/kill", post(kill_session))
+        .route("/api/sessions/relaunch-all", post(relaunch_all))
         .route("/api/sessions/{id}/relaunch", post(restart_session))
         .route("/api/sessions/{id}/continue", post(continue_session))
         .route(

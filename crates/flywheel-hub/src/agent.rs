@@ -240,6 +240,8 @@ pub struct ClaudeWiring<'a> {
     pub status_line: Option<&'a serde_json::Value>,
     /// `--autocompact` this window (a CLI that takes the flag).
     pub autocompact: Option<&'a str>,
+    /// The session's artifacts dir: writable without a prompt.
+    pub artifacts: Option<&'a Path>,
 }
 
 /// One hook handler: a POST to the hub when the wiring allows it for
@@ -374,6 +376,10 @@ pub fn claude_settings(wiring: &ClaudeWiring<'_>) -> serde_json::Value {
             crate::telemetry::claude::GIVE_TOOL,
         ] });
     }
+    if let Some(dir) = wiring.artifacts {
+        settings["permissions"]["additionalDirectories"] =
+            serde_json::json!([dir.to_string_lossy()]);
+    }
     settings
 }
 
@@ -457,7 +463,14 @@ pub fn claude_args(session_id: &str, resume: bool, wiring: &ClaudeWiring<'_>) ->
             args.push("--mcp-config".to_owned());
             args.push(claude_mcp_config(url).to_string());
             args.push("--append-system-prompt".to_owned());
-            args.push(crate::telemetry::mcp::NUDGE.to_owned());
+            args.push(match wiring.artifacts {
+                Some(dir) => format!(
+                    "{} Your artifacts dir is {}.",
+                    crate::telemetry::mcp::NUDGE,
+                    dir.display()
+                ),
+                None => crate::telemetry::mcp::NUDGE.to_owned(),
+            });
         }
     }
     args
@@ -1235,8 +1248,16 @@ mod tests {
             http_hooks: true,
             status_line: Some(&theirs),
             autocompact: None,
+            artifacts: Some(Path::new("/state/artifacts/s1")),
         };
         let settings = claude_settings(&wiring);
+        // The artifacts dir is writable without a prompt, next to the
+        // hub tools' allowlist.
+        assert_eq!(
+            settings["permissions"]["additionalDirectories"],
+            serde_json::json!(["/state/artifacts/s1"])
+        );
+        assert!(settings["permissions"]["allow"].is_array());
         // No process per event: every hook but SessionStart is a POST
         // that names its session from the environment.
         let pre = &settings["hooks"]["PreToolUse"][0]["hooks"][0];

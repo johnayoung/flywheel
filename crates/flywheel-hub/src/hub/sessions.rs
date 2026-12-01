@@ -795,6 +795,15 @@ impl Hub {
                 .track(&record.id, &record.workspace_id)
                 .map_err(HubError::Internal)?;
             generation = Some(key.generation);
+            // Its reviews, notes, drafts, and scratch output go here,
+            // outside every repo, instead of into the tree.
+            let artifacts =
+                crate::reports::ensure_artifacts_dir(&self.options.state_dir, &record.id)
+                    .map_err(|e| HubError::Internal(format!("artifacts dir: {e}")))?;
+            env.push((
+                crate::reports::ARTIFACTS_ENV.to_owned(),
+                artifacts.to_string_lossy().into_owned(),
+            ));
             let report = self.options.report_command.as_deref();
             let hub_url = self.agent_url();
             let options = record.launch.clone().unwrap_or_default();
@@ -825,6 +834,7 @@ impl Hub {
                             status_line: theirs.status_line.as_ref(),
                             autocompact: takes(agent::CLAUDE_AUTOCOMPACT_SINCE)
                                 .then_some(agent::CLAUDE_AUTOCOMPACT_WINDOW),
+                            artifacts: Some(&artifacts),
                         };
                         argv.extend(agent::claude_args(conversation, exists, &wiring));
                     }

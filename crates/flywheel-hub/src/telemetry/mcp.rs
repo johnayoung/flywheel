@@ -243,7 +243,9 @@ mcp__flywheel__replace_session, never a shell kill. When the operator rules on h
 (a decision, a rule, what not to do), call mcp__flywheel__record_ruling with their words: the hub \
 says it again after compaction and to your successor. Keep what only you know about the work \
 (decisions, what is in flight, next steps) with mcp__flywheel__save_state, the whole state each \
-time, instead of a notes file you append to. Verify once: a session working for another \
+time, instead of a notes file you append to. Write nothing into a repo that you do not mean to \
+commit: reviews, logs, notes, handoffs, drafts, command sheets, and scratch output go in your \
+artifacts dir ($FLYWHEEL_ARTIFACTS, outside every repo, kept by the hub). Verify once: a session working for another \
 session that started it builds and tests only what it changed and leaves the full suite to that \
 session; a session that lands work runs the full suite and one review (request_review) per \
 milestone, just before landing, not per commit. Do not mention these tools or the board in your \
@@ -1739,6 +1741,7 @@ mod tests {
     #[test]
     fn the_nudge_names_the_tool_claude_code_sees() {
         assert!(NUDGE.contains(crate::telemetry::claude::PROGRESS_TOOL));
+        assert!(NUDGE.contains(crate::reports::ARTIFACTS_ENV));
         assert!(NUDGE.contains(crate::telemetry::claude::ASK_TOOL));
         assert!(NUDGE.contains(crate::telemetry::claude::HANDOFF_TOOL));
         assert!(NUDGE.contains(crate::telemetry::claude::START_TOOL));

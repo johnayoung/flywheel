@@ -521,13 +521,13 @@ Also: `F2` / double-click renames and `Delete` closes a focused sidebar row.
 | `FLYWHEEL_PG_DSN`, `DATABASE_URL` | the Flywheel panel's Postgres DSN |
 | `BROWSER` | `fw hub open`'s opener |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | transcripts / rollouts (default `~/.claude`, `~/.codex`) |
-| set in sessions | `FLYWHEEL_HUB_SESSION`, `FLYWHEEL_HUB_WORKSPACE`, `TERM=xterm-256color`; agents `FLYWHEEL_HUB_REPORT_SOCKET`, `FLYWHEEL_HUB_REPORT_SECRET`; a Claude session with an account `CLAUDE_CODE_OAUTH_TOKEN`, minus the outranking `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` |
+| set in sessions | `FLYWHEEL_HUB_SESSION`, `FLYWHEEL_HUB_WORKSPACE`, `TERM=xterm-256color`; agents `FLYWHEEL_HUB_REPORT_SOCKET`, `FLYWHEEL_HUB_REPORT_SECRET`, `FLYWHEEL_ARTIFACTS`; a Claude session with an account `CLAUDE_CODE_OAUTH_TOKEN`, minus the outranking `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` |
 
 ## State dir
 
 All files 0600, the dir 0700.
 
-- `token`; `logins.json` (login-cookie digests); `state.json` (workspaces, sessions, layouts, templates, fan-outs, queues; schema 6); `settings.json`; `hub.toml`, `notify.toml`; `coord.db` (leases), `reviews.db`, `reports/`.
+- `token`; `logins.json` (login-cookie digests); `state.json` (workspaces, sessions, layouts, templates, fan-outs, queues; schema 6); `settings.json`; `hub.toml`, `notify.toml`; `coord.db` (leases), `reviews.db`, `reports/`, `artifacts/<id>`.
 - `server.json`, `serve.lock`, `report.sock`, `handoff.sock` (the running hub's address, lock, sockets); `hub.log[.1..3]`.
 - `machines.json` (plaintext credentials), `peers.json`, `shares.json` (digests); `commands/<id>.json` (blocks, replies, usage), `usage-archive.json` (removed sessions').
 - `recordings/`, `plugins/`, `plugins.json`, `plugin-logs/`, `agent-detection/`, `tls/` (local CA); `activity*.jsonl`, `activity-clients.json`; `digest.json`, `digest.lock`; `loops.json`, `loops/`; `open-<id>.html`; `claude-accounts/<name>.token`.

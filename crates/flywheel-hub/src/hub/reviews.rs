@@ -55,6 +55,7 @@ impl Hub {
         crate::reports::roots_of(
             &caller.cwd,
             caller.worktree.as_ref().map(|w| w.path.as_path()),
+            Some(&crate::reports::artifacts_dir(self.state_dir(), &caller.id)),
             &folders,
         )
     }
@@ -634,7 +635,9 @@ fn review_prompt(
          2. Check it does what it claims, and look for correctness bugs, missing or weak \
          tests, and broken project rules (CLAUDE.md). Run the targeted tests or commands that \
          prove or disprove a finding; do not run a full suite unless the change needs it.\n\
-         3. Write the full review to a file outside the repo (/tmp/review-{short}.md) and call \
+         3. Write the full review to your artifacts dir, never into the repo \
+         ($FLYWHEEL_ARTIFACTS/review-{short}.md; the hub refuses a report outside it and the \
+         repo), and call \
          mcp__flywheel__record_review with base {base}, head {head}, verdict READY, \
          READY_WITH_CHANGES, or NOT_READY, findings counted by severity, and that report. Only \
          low or info findings: READY_WITH_CHANGES with them counted, which passes (they become \
@@ -711,7 +714,11 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("verdict on the first line"), "{prompt}");
-        assert!(prompt.contains("/tmp/review-bbbbbbbb.md"), "{prompt}");
+        assert!(
+            prompt.contains("$FLYWHEEL_ARTIFACTS/review-bbbbbbbb.md"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("/tmp"), "{prompt}");
         let bare = review_prompt(&base, &head, 1, None, None);
         assert!(
             bare.starts_with(&format!("Review 1 commit {base}..{head}. ")),

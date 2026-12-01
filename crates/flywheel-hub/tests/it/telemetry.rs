@@ -260,6 +260,21 @@ async fn hooks_posted_to_the_hub_drive_status_and_are_recorded() {
     let server = &mcp["mcpServers"]["flywheel"];
     assert_eq!(server["url"], format!("{}/api/telemetry/mcp", hub.base()));
     assert!(arg_after(&args, "--append-system-prompt").contains("report_progress"));
+    // Its artifacts dir: outside the repo, made at spawn, in its
+    // environment, writable without a prompt, and named in its prompt.
+    let artifacts = env
+        .get("FLYWHEEL_ARTIFACTS")
+        .expect("FLYWHEEL_ARTIFACTS in env");
+    assert!(std::path::Path::new(artifacts).is_dir(), "{artifacts}");
+    assert!(
+        artifacts.ends_with(&format!("/artifacts/{sid}")),
+        "{artifacts}"
+    );
+    assert_eq!(
+        settings["permissions"]["additionalDirectories"],
+        json!([artifacts])
+    );
+    assert!(arg_after(&args, "--append-system-prompt").contains(artifacts.as_str()));
     let headers = pre["headers"].clone();
     for var in pre["allowedEnvVars"].as_array().unwrap() {
         assert!(env.contains_key(var.as_str().unwrap()), "{var} not in env");

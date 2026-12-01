@@ -2,6 +2,10 @@
 //! final status file. Copied into `<state-dir>/reports/` when given, so
 //! they outlive the worktree they were written in.
 //!
+//! Each agent session also gets an artifacts dir outside every repo
+//! (`<state-dir>/artifacts/<session>`, [`ARTIFACTS_ENV`]): where its
+//! reviews, notes, drafts, and scratch output go instead of the tree.
+//!
 //! An agent may only name a regular file under the directories its
 //! session works in (its cwd, its worktree, its workspace's folders and
 //! their sibling `.worktrees` dirs), symlinks resolved first: the hub
@@ -20,6 +24,30 @@ pub const REPORTS_DIR: &str = "reports";
 pub const MAX_REPORT_BYTES: u64 = 256 * 1024;
 /// Characters of its first line kept as its title.
 const TITLE_CHARS: usize = 120;
+
+/// The artifacts dir in the state dir.
+pub const ARTIFACTS_DIR: &str = "artifacts";
+/// Names a session's artifacts dir in its environment.
+pub const ARTIFACTS_ENV: &str = "FLYWHEEL_ARTIFACTS";
+
+/// Session `id`'s artifacts dir: `<state_dir>/artifacts/<id>`.
+pub fn artifacts_dir(state_dir: &Path, id: &str) -> PathBuf {
+    state_dir.join(ARTIFACTS_DIR).join(id)
+}
+
+/// [`artifacts_dir`], created owner-only when missing.
+pub fn ensure_artifacts_dir(state_dir: &Path, id: &str) -> std::io::Result<PathBuf> {
+    let dir = artifacts_dir(state_dir, id);
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir)?;
+    Ok(dir)
+}
 
 /// A report the hub keeps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,11 +148,17 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// The directories an agent session may name reports under: its cwd,
-/// its worktree, and its workspace's folders with their `.worktrees`
-/// siblings.
-pub fn roots_of(cwd: &Path, worktree: Option<&Path>, folders: &[PathBuf]) -> Vec<PathBuf> {
+/// its worktree, its artifacts dir, and its workspace's folders with
+/// their `.worktrees` siblings.
+pub fn roots_of(
+    cwd: &Path,
+    worktree: Option<&Path>,
+    artifacts: Option<&Path>,
+    folders: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut roots = vec![cwd.to_path_buf()];
     roots.extend(worktree.map(Path::to_path_buf));
+    roots.extend(artifacts.map(Path::to_path_buf));
     for folder in folders {
         roots.push(folder.clone());
         if let (Some(parent), Some(name)) = (folder.parent(), folder.file_name()) {
@@ -148,7 +182,7 @@ mod tests {
         let state = dir.path().join("state");
         let report = work.join("REVIEW.md");
         std::fs::write(&report, "\n# Review of abc\n\nfine\n").unwrap();
-        let roots = roots_of(&work, None, &[]);
+        let roots = roots_of(&work, None, None, &[]);
         let kept = keep(&state, "reviews", "r1", &report, Some(&roots)).unwrap();
         assert_eq!(kept.title, "Review of abc");
         assert_eq!(
@@ -181,7 +215,38 @@ mod tests {
 
     #[test]
     fn a_folders_worktrees_are_roots_too() {
-        let roots = roots_of(Path::new("/w/a"), None, &[PathBuf::from("/code/repo")]);
+        let roots = roots_of(
+            Path::new("/w/a"),
+            None,
+            None,
+            &[PathBuf::from("/code/repo")],
+        );
         assert!(roots.contains(&PathBuf::from("/code/repo.worktrees")));
+    }
+
+    #[test]
+    fn a_report_in_the_sessions_artifacts_dir_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("repo");
+        std::fs::create_dir_all(&work).unwrap();
+        let state = dir.path().join("state");
+        let artifacts = ensure_artifacts_dir(&state, "s1").unwrap();
+        assert_eq!(artifacts, state.join(ARTIFACTS_DIR).join("s1"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&artifacts).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        let report = artifacts.join("review-abc.md");
+        std::fs::write(&report, "# Review of abc\n").unwrap();
+        let without = roots_of(&work, None, None, &[]);
+        assert!(keep(&state, "reviews", "r1", &report, Some(&without)).is_err());
+        let with = roots_of(&work, None, Some(&artifacts), &[]);
+        assert!(keep(&state, "reviews", "r2", &report, Some(&with)).is_ok());
+        // Another session's artifacts are not this one's.
+        let other = ensure_artifacts_dir(&state, "s2").unwrap().join("x.md");
+        std::fs::write(&other, "x").unwrap();
+        assert!(keep(&state, "reviews", "r3", &other, Some(&with)).is_err());
     }
 }

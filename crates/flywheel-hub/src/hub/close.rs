@@ -171,6 +171,7 @@ impl Hub {
         let roots = crate::reports::roots_of(
             &record.cwd,
             record.worktree.as_ref().map(|w| w.path.as_path()),
+            Some(&crate::reports::artifacts_dir(self.state_dir(), &record.id)),
             &folders,
         );
         let done = crate::close::apply(

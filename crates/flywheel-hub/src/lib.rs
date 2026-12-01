@@ -109,6 +109,7 @@ pub mod server;
 pub mod settings;
 pub mod share;
 pub mod share_cli;
+pub mod shell_env;
 pub mod sqlite_store;
 pub mod state;
 pub mod status;

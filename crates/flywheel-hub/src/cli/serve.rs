@@ -9,6 +9,17 @@ pub(super) fn serve_cmd(
     err: &mut dyn Write,
     extensions: &HubExtensions,
 ) -> i32 {
+    // Started outside a shell (at boot, by a service manager): take the
+    // login shell's PATH, so agent CLIs and the tools sessions run are
+    // found. First, before this process starts any thread.
+    #[cfg(unix)]
+    let path_note = crate::shell_env::resolve().map(|(path, note)| {
+        // SAFETY: no other thread runs yet (the log redirect, the runtime,
+        // and the hub all start below), so nothing reads the environment
+        // while it changes.
+        unsafe { std::env::set_var("PATH", path) };
+        note
+    });
     // Detached (`fw hub start`): everything this process writes to stdout
     // and stderr goes to the rotating log from here on. Declared first so
     // it is dropped last, after the final message.
@@ -36,6 +47,10 @@ pub(super) fn serve_cmd(
             std::process::id(),
             Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
         );
+    }
+    #[cfg(unix)]
+    if let Some(note) = path_note {
+        let _ = writeln!(err, "{note}");
     }
     let hub_args = args.hub;
     let state_dir = match resolve_state_dir(&hub_args.state) {

@@ -111,7 +111,13 @@ scripts/run_silent.sh "build tests" cargo test --workspace --no-run
 # names the holder. A run nested inside one holding the lock (a tool or a
 # check.sh its tests start) fails at once instead of waiting on itself:
 # the holder lists itself in FLYWHEEL_FLOCKS_HELD for what it runs.
-lock="${XDG_RUNTIME_DIR:-/tmp}/flywheel-check.lock"
+# The runtime dir only when it is there (a boot with no login session
+# leaves XDG_RUNTIME_DIR naming a dir nobody made); `fw eval` agrees.
+run_dir=/tmp
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && -w "$XDG_RUNTIME_DIR" ]]; then
+  run_dir=$XDG_RUNTIME_DIR
+fi
+lock="$run_dir/flywheel-check.lock"
 wait_secs="${FLYWHEEL_CHECK_LOCK_WAIT:-14400}"
 
 # This shell's ancestors' pids, one per line.

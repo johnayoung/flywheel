@@ -86,6 +86,40 @@ pub fn which(program: &str) -> Option<PathBuf> {
     resolve_program(program, std::env::var_os("PATH").as_deref())
 }
 
+/// Where per-user installs put agent CLIs, under the home dir: Claude
+/// Code's native installer and `uv`/`pipx` use `~/.local/bin`, its old
+/// local install `~/.claude/local`. A hub started outside a login shell
+/// (at boot, by a service manager) often has none of them on `PATH`.
+const USER_BIN_DIRS: [&str; 2] = [".local/bin", ".claude/local"];
+
+/// Resolve an agent CLI: on `PATH`, else (a bare name) in the per-user
+/// install dirs under `home` ([`USER_BIN_DIRS`]).
+pub fn resolve_agent_program(
+    program: &str,
+    path: Option<&OsStr>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    resolve_program(program, path).or_else(|| {
+        if program.is_empty() || program.contains('/') {
+            return None;
+        }
+        let home = home?;
+        USER_BIN_DIRS
+            .iter()
+            .map(|dir| home.join(dir).join(program))
+            .find(|candidate| is_executable(candidate))
+    })
+}
+
+/// [`resolve_agent_program`] against this process's `PATH` and `HOME`.
+pub fn which_agent(program: &str) -> Option<PathBuf> {
+    resolve_agent_program(
+        program,
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+    )
+}
+
 #[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -1016,6 +1050,37 @@ mod tests {
         assert_eq!(resolve_program("missing", Some(&path)), None);
         assert_eq!(resolve_program("claude", None), None);
         assert_eq!(resolve_program("", Some(&path)), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_clis_off_path_are_found_in_the_user_install_dirs() {
+        let home = tempfile::tempdir().unwrap();
+        let on_path = tempfile::tempdir().unwrap();
+        let local = home.path().join(".local/bin");
+        std::fs::create_dir_all(&local).unwrap();
+        let native = script(&local, "claude", 0o755);
+        let path = std::env::join_paths([on_path.path()]).unwrap();
+        // A hub started at boot: PATH without ~/.local/bin.
+        assert_eq!(
+            resolve_agent_program("claude", Some(&path), Some(home.path())),
+            Some(native)
+        );
+        // PATH still wins.
+        let first = script(on_path.path(), "claude", 0o755);
+        assert_eq!(
+            resolve_agent_program("claude", Some(&path), Some(home.path())),
+            Some(first)
+        );
+        assert_eq!(
+            resolve_agent_program("codex", Some(&path), Some(home.path())),
+            None
+        );
+        // An explicit path is never searched for elsewhere.
+        assert_eq!(
+            resolve_agent_program("/nowhere/claude", Some(&path), Some(home.path())),
+            None
+        );
     }
 
     #[cfg(unix)]

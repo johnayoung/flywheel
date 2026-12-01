@@ -139,7 +139,7 @@ impl Hub {
     /// one a session's status line last showed. `None` until either is
     /// known (a hub's first session ever, on an install of unknown shape).
     pub(crate) fn claude_version_of(&self, program: &str) -> Option<(u32, u32, u32)> {
-        agent::which(program)
+        agent::which_agent(program)
             .and_then(|path| agent::installed_claude_version(&path))
             .or_else(|| {
                 *self

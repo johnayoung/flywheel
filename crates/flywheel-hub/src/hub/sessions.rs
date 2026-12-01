@@ -916,7 +916,7 @@ impl Hub {
     /// Resolve an agent kind's CLI, or explain that it is not installed.
     pub(crate) fn agent_program(&self, kind: SessionKind) -> Result<PathBuf, HubError> {
         let program = self.options.agents.program(kind).unwrap_or_default();
-        which(program).ok_or_else(|| {
+        agent::which_agent(program).ok_or_else(|| {
             StateError::Invalid(format!(
                 "{} is not installed: no {program:?} on the hub's PATH",
                 kind.as_str()

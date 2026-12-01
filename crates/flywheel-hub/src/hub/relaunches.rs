@@ -561,8 +561,8 @@ impl Hub {
             ok: false,
             output: String::new(),
         };
-        let Some(path) = crate::agent::which(program) else {
-            update.output = format!("{program} is not on this hub's PATH");
+        let Some(path) = crate::agent::which_agent(program) else {
+            update.output = format!("{program} is not on this hub's PATH or in ~/.local/bin");
             return update;
         };
         update.program = path.display().to_string();

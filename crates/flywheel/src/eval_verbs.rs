@@ -331,7 +331,15 @@ pub fn test_suite_lock_from(env: &dyn Fn(&str) -> Option<String>) -> Option<Path
 }
 
 pub(crate) fn test_suite_lock() -> Option<PathBuf> {
-    test_suite_lock_from(&|k| std::env::var(k).ok())
+    test_suite_lock_from(&|k| {
+        let value = std::env::var(k).ok();
+        // The runtime dir only when it is there, as scripts/check.sh: a
+        // boot with no login session leaves it naming a dir nobody made.
+        if k == "XDG_RUNTIME_DIR" {
+            return value.filter(|dir| std::path::Path::new(dir).is_dir());
+        }
+        value
+    })
 }
 
 /// Take the test-suite lock (see [`test_suite_lock`]) for the rest of the

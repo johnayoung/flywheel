@@ -635,7 +635,8 @@ fn review_prompt(
          2. Check it does what it claims, and look for correctness bugs, missing or weak \
          tests, and broken project rules (CLAUDE.md). Run the targeted tests or commands that \
          prove or disprove a finding; do not run a full suite unless the change needs it.\n\
-         3. Write the full review to your artifacts dir, never into the repo \
+         3. Write the full review, and any PoC test, log, or scratch file, to your artifacts \
+         dir, never into the repo or a scratch folder of your own \
          ($FLYWHEEL_ARTIFACTS/review-{short}.md; the hub refuses a report outside it and the \
          repo), and call \
          mcp__flywheel__record_review with base {base}, head {head}, verdict READY, \

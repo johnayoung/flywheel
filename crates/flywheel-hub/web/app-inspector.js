@@ -91,6 +91,36 @@ const inspector = (() => {
     return `${s.hung_up_at ? "relaunching" : "pending"} (${why})${s.waits ? `; waits: ${s.waits}` : ""}`;
   }
 
+  // "Relaunch now": a relaunch that waits on processes its agent started
+  // (a dev server, a watcher) stops them instead; still never mid-turn.
+  function relaunchNow(session) {
+    const s = session.stale;
+    if (!s || s.held || s.now || s.hung_up_at || !s.waits || !/process/.test(s.waits) || session.state !== "running") return null;
+    return el("div", { className: "insp-acts" }, el("button", {
+      type: "button",
+      className: "chip danger",
+      textContent: "relaunch now",
+      title: "Stop what its agent started and relaunch it once its turn is over",
+      onclick: async () => {
+        close();
+        const ok = await confirmDialog({
+          kicker: "relaunch now",
+          title: `Relaunch ${session.name} now?`,
+          body: `What its agent started is stopped with it: ${s.waits.replace(/^\d+ processes it started still run: |^a process it started still runs: /, "")}. It still waits for its turn to end, and resumes its conversation.`,
+          ok: "Stop them and relaunch",
+        });
+        if (!ok) return;
+        try {
+          const done = await rawApi("POST", `${session.machine ? machines.prefix(session.machine) : ""}/api/sessions/relaunch-all`, { ids: [session.id], now: true });
+          commands.toast(done.message, { timeout: 6000 });
+          refresh();
+        } catch (err) {
+          commands.toast(`Relaunch failed: ${err.message}`, { tone: "bad" });
+        }
+      },
+    }));
+  }
+
   // An end in progress, or how it ended.
   function endLine(session) {
     const byName = (by) => (by && by.kind === "session" ? nameOf(by.id) : "you");
@@ -231,6 +261,7 @@ const inspector = (() => {
       row("reviews", reviewsLine(session)),
       row("pr", pullRequests.rowChip(session)),
       row("relaunch", relaunchLine(session)),
+      relaunchNow(session),
       row("end", endLine(session)),
       row("closed", closeLine(session)),
       row("recording", session.recording || ""),

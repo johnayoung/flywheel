@@ -87,7 +87,7 @@ impl Hub {
     /// and the mode they relaunch by.
     pub fn mark_stale(&self, from: &str) -> (usize, RelaunchMode) {
         let mode = self.options.relaunch_on_upgrade;
-        let marked = self.mark(from, None, mode, &[], &[]).len();
+        let marked = self.mark(from, None, mode, (&[], &[]), false).len();
         if marked > 0 {
             eprintln!(
                 "fw hub: {marked} agent session{} from flywheel {from} to relaunch ({})",
@@ -108,13 +108,14 @@ impl Hub {
         kinds: &[SessionKind],
         ids: &[String],
         cause: &str,
+        now: bool,
     ) -> Vec<(String, Option<String>)> {
         let marked = self.mark(
             env!("CARGO_PKG_VERSION"),
             Some(cause),
             RelaunchMode::SafePoints,
-            kinds,
-            ids,
+            (kinds, ids),
+            now,
         );
         eprintln!(
             "fw hub: {} agent session{} to relaunch ({cause})",
@@ -132,10 +133,10 @@ impl Hub {
         from: &str,
         cause: Option<&str>,
         mode: RelaunchMode,
-        kinds: &[SessionKind],
-        ids: &[String],
+        (kinds, ids): (&[SessionKind], &[String]),
+        now: bool,
     ) -> Vec<(String, Option<String>)> {
-        let now = Utc::now();
+        let at = Utc::now();
         let records: Vec<SessionRecord> = self
             .store()
             .sessions()
@@ -155,9 +156,10 @@ impl Hub {
                     Some(stale) if stale.hung_up_at.is_some() => {}
                     _ => {
                         r.stale = Some(Stale {
-                            since: now,
+                            since: at,
                             from: from.to_owned(),
                             cause: cause.map(str::to_owned),
+                            now,
                             mode,
                             held: held.clone(),
                             hung_up_at: None,
@@ -219,6 +221,10 @@ impl Hub {
     /// safe point), else `Ok`.
     fn relaunch_ready(&self, record: &SessionRecord) -> Result<(), String> {
         self.at_rest(record, true)?;
+        if record.stale.as_ref().is_some_and(|s| s.now) {
+            // "Relaunch now": what its agent started goes with it.
+            return Ok(());
+        }
         let since = self
             .agent_status(&record.id)
             .map_or_else(Utc::now, |s| s.since);
@@ -403,7 +409,10 @@ impl Hub {
             fresh.id,
             fresh.stale.as_ref().map(why_text).unwrap_or_default()
         );
-        if let Err(e) = self.kill_session(&fresh.id) {
+        // What its agent started goes with it, outside its terminal too:
+        // a "relaunch now" must not leave a server holding its port.
+        let processes = self.end_processes(&fresh);
+        if let Err(e) = self.hang_up_with_its_work(&fresh, &processes) {
             let why = format!("it could not be hung up: {e}");
             self.set_stale(&fresh.id, |s| {
                 s.hung_up_at = None;
@@ -610,8 +619,8 @@ impl Hub {
     pub fn relaunch_every(
         &self,
         update: bool,
-        kinds: &[SessionKind],
-        ids: &[String],
+        (kinds, ids): (&[SessionKind], &[String]),
+        now: bool,
     ) -> Result<RelaunchAll, super::HubError> {
         for id in ids {
             let record = self.store().session(id).cloned()?;
@@ -653,7 +662,7 @@ impl Hub {
             None => "on the operator's relaunch".to_owned(),
         };
         let sessions: Vec<RelaunchAllSession> = self
-            .relaunch_all(kinds, ids, &cause)
+            .relaunch_all(kinds, ids, &cause, now)
             .into_iter()
             .map(|(name, held)| RelaunchAllSession { name, held })
             .collect();
@@ -761,6 +770,7 @@ mod tests {
             since: Utc::now(),
             from: "0.6.0".into(),
             cause: None,
+            now: false,
             mode: RelaunchMode::SafePoints,
             held: held.map(str::to_owned),
             hung_up_at: hung_up.then(Utc::now),

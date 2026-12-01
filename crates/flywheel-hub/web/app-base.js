@@ -1121,6 +1121,28 @@ function settleRemoved(seq, ws, ss) {
 function mergeLists() {
   state.workspaces = [...(state.localWorkspaces || []), ...machines.workspaces()];
   state.sessions = [...(state.localSessions || []), ...machines.sessions()];
+  noteRelaunches();
+}
+
+// A relaunch (after an upgrade, or the operator's) said as it happens:
+// a toast once a session is relaunched, or its relaunch failed. The
+// first list only remembers.
+let lastStale = null;
+function noteRelaunches() {
+  const now = new Map(state.sessions.filter((s) => s.stale).map((s) => [s.id, s.stale]));
+  if (lastStale) {
+    for (const s of state.sessions) {
+      const before = lastStale.get(s.id);
+      if (!before) continue;
+      const after = now.get(s.id);
+      if (!after && s.state === "running") {
+        commands.toast(`${s.name} relaunched${before.cause ? ` ${before.cause}` : ""}`, { timeout: 6000 });
+      } else if (after && after.gave_up && after.gave_up !== before.gave_up) {
+        commands.toast(`${s.name}: relaunch given up: ${after.gave_up}`, { tone: "bad", timeout: 12000 });
+      }
+    }
+  }
+  lastStale = now;
 }
 
 // A machine's lists or state changed: refresh (this hub's lists are

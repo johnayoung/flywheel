@@ -1578,6 +1578,10 @@ pub(crate) struct RelaunchArgs {
     /// Wait until every relaunch at a safe point is done or held.
     #[arg(long, conflicts_with_all = ["never", "auto"])]
     wait: bool,
+    /// Do not wait for the processes an agent started (a dev server, a
+    /// watcher): they are stopped with it. Still never mid-turn.
+    #[arg(long, conflicts_with_all = ["never", "auto"])]
+    now: bool,
     /// Do not relaunch them: opt them out of relaunches after `fw hub
     /// upgrade` and --all.
     #[arg(long, conflicts_with = "auto")]
@@ -1663,7 +1667,7 @@ fn relaunch_running(
     if args.update {
         let _ = writeln!(out, "updating Claude Code (claude update) ...");
     }
-    let body = json!({ "update": args.update, "kinds": args.kinds, "ids": ids });
+    let body = json!({ "update": args.update, "kinds": args.kinds, "ids": ids, "now": args.now });
     let done = match conn.blocking_call("POST", "/api/sessions/relaunch-all", Some(&body)) {
         Ok(done) => done,
         Err(message) => return fail(err, &message),

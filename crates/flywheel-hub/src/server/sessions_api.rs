@@ -221,6 +221,10 @@ pub(super) struct RelaunchAllRequest {
     /// Only these sessions (ids); default: every running agent session.
     #[serde(default)]
     ids: Vec<String>,
+    /// Do not wait for the processes their agents started (they go with
+    /// them); still never mid-turn.
+    #[serde(default)]
+    now: bool,
 }
 
 /// Relaunch every running agent session (or those `ids`) in place at its
@@ -231,8 +235,10 @@ pub(super) async fn relaunch_all(
     ApiJson(request): ApiJson<RelaunchAllRequest>,
 ) -> ApiResult<Response> {
     let hub = Arc::clone(&app.hub);
-    let done =
-        blocking(move || hub.relaunch_every(request.update, &request.kinds, &request.ids)).await?;
+    let done = blocking(move || {
+        hub.relaunch_every(request.update, (&request.kinds, &request.ids), request.now)
+    })
+    .await?;
     Ok(Json(done).into_response())
 }
 

@@ -3096,6 +3096,51 @@ async fn relaunching_a_selection_relaunches_only_those() {
     assert!(hub.session(&other.id).await["stale"].is_null());
 }
 
+/// An idle agent that left a server running (fw-city-vision's
+/// `python3 -m http.server`, 2026-12-01): a relaunch waits on it, saying
+/// so, and "relaunch now" stops it with the session, still at rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relaunch_now_stops_what_an_idle_agent_left_running() {
+    let mut hub = TestHub::start().await;
+    std::fs::write(hub.root.join("log/spawn-next"), "").unwrap();
+    let agent = hub.claude("server", None, json!({})).await;
+    let job: u32 = std::fs::read_to_string(agent.path("bg"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    agent.turn().await;
+    let before = agent.env(None).await[report::SECRET_ENV].clone();
+
+    hub.post("/api/sessions/relaunch-all", json!({ "ids": [agent.id] }))
+        .await;
+    sleep(WOULD_HAVE).await;
+    assert_eq!(agent.env(None).await[report::SECRET_ENV], before);
+    let view = hub.session(&agent.id).await;
+    let waits = view["stale"]["waits"].as_str().unwrap_or_default();
+    // Named by what runs (`sleep 300`), not Claude's shell-snapshot shell.
+    assert!(
+        waits.contains("it started still run")
+            && waits.contains(": ")
+            && waits.contains(" sleep 300"),
+        "{view}"
+    );
+
+    hub.post(
+        "/api/sessions/relaunch-all",
+        json!({ "ids": [agent.id], "now": true }),
+    )
+    .await;
+    respawned(&hub, &agent, &before).await;
+    let deadline = Instant::now() + WAIT;
+    while std::fs::read_to_string(format!("/proc/{job}/stat"))
+        .is_ok_and(|stat| !stat.contains(") Z "))
+    {
+        assert!(Instant::now() < deadline, "the job outlived the relaunch");
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// The noise-floor session (2026-11-19): a background task's notice
 /// started a turn, its last tool call returned, and while the model was
 /// still thinking Claude reported `idle_prompt`. The hub read that as at

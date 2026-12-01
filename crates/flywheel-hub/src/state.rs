@@ -401,6 +401,11 @@ pub struct Stale {
     /// ("after the Claude Code update to 2.1.5").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<String>,
+    /// The operator's "relaunch now": it does not wait for the processes
+    /// its agent started (a dev server, a watcher), which go with it; it
+    /// still waits for its turn to end.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub now: bool,
     pub mode: RelaunchMode,
     /// Why it is not relaunched on its own (opted out, mode off, nothing
     /// to resume, a relaunch that failed); `None`: at its next safe point.

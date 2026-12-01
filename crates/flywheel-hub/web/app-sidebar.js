@@ -266,6 +266,10 @@ async function deleteWorkspace(workspace) {
 // ended: how. Everything else is the inspector's (app-inspector.js).
 function rowFact(session, st) {
   if (session.ending) return { text: "ending", tone: "brass" };
+  // A relaunch under way or due (one held is the inspector's).
+  const stale = session.state === "running" && session.stale;
+  if (stale && stale.hung_up_at) return { text: "relaunching", tone: "brass" };
+  if (stale && !stale.held) return { text: stale.waits ? "relaunch waits" : "to relaunch", tone: "brass" };
   const agent = agentStatus(session);
   if (agent) {
     if (st.quiet) return { text: st.label, tone: "quiet" };

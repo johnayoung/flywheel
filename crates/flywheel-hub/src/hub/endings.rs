@@ -526,7 +526,7 @@ impl Hub {
     /// The processes other than its agent in session `record`'s terminal
     /// or started by it (its Bash tool runs commands in sessions of their
     /// own), each marked when it is the agent's own helper.
-    fn end_processes(&self, record: &SessionRecord) -> Vec<ProcessNote> {
+    pub(super) fn end_processes(&self, record: &SessionRecord) -> Vec<ProcessNote> {
         self.live_session(&record.id)
             .map(|pty| {
                 let leader = pty.pid();
@@ -559,7 +559,14 @@ impl Hub {
     pub(super) fn work_running(&self, record: &SessionRecord) -> Option<String> {
         let processes = self.end_processes(record);
         let work = work_of(&processes);
-        let first = work.first()?;
+        work.first()?;
+        // Named by what runs, not the shell Claude Code wraps each command
+        // in (`bash -c source .../shell-snapshots/...`).
+        let wrapper = |command: &str| command.contains("/shell-snapshots/");
+        let first = work
+            .iter()
+            .find(|p| !wrapper(&p.command))
+            .or_else(|| work.first())?;
         let named = format!("{} {}", first.pid, one_line(&first.command, 60));
         Some(match work.len() {
             1 => format!("a process it started still runs: {named}"),
@@ -1313,11 +1320,16 @@ impl Hub {
     /// The operator hangs session `id` up at once (`fw hub kill`, the pane
     /// menu): recorded as ended by the operator, with what went with it.
     /// An end in progress is over; its asker is told.
-    pub fn operator_kill(&self, id: &str) -> Result<(), HubError> {
-        let record = self.store().session(id)?.clone();
-        let (killed, dirty) = self.end_losses(&record);
+    /// Hang session `record` up with everything its agent started, the
+    /// processes outside its terminal's session too (its Bash tool runs
+    /// each command in a session of its own): `killed` lists them.
+    pub(super) fn hang_up_with_its_work(
+        &self,
+        record: &SessionRecord,
+        killed: &[ProcessNote],
+    ) -> Result<(), HubError> {
         let inside: Vec<u32> = self
-            .live_session(id)
+            .live_session(&record.id)
             .map(|pty| pty.session_processes())
             .unwrap_or_default();
         let outside: Vec<(u32, String)> = killed
@@ -1325,9 +1337,16 @@ impl Hub {
             .filter(|p| !inside.contains(&p.pid))
             .map(|p| (p.pid, p.command.clone()))
             .collect();
-        self.note_ending(id, &Actor::Operator);
-        self.kill_session(id)?;
+        self.kill_session(&record.id)?;
         hang_up_outside(outside);
+        Ok(())
+    }
+
+    pub fn operator_kill(&self, id: &str) -> Result<(), HubError> {
+        let record = self.store().session(id)?.clone();
+        let (killed, dirty) = self.end_losses(&record);
+        self.note_ending(id, &Actor::Operator);
+        self.hang_up_with_its_work(&record, &killed)?;
         let end = EndRecord {
             by: Actor::Operator,
             at: Utc::now(),

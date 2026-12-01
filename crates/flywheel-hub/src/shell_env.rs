@@ -6,8 +6,10 @@
 //! shell once, as an interactive login shell, for its environment (the
 //! way VS Code's remote server resolves it), and puts the dirs of that
 //! `PATH` it lacks first. The `PATH` it was given keeps its order: a dir
-//! its caller put first stays ahead of the profile's. Any failure keeps
-//! the `PATH` it has.
+//! its caller put first stays ahead of the profile's. The trade: a
+//! profile that reorders dirs the given `PATH` already has (`/usr/local/bin`
+//! ahead of `/usr/bin`) is not followed. Any failure keeps the `PATH` it
+//! has.
 
 use std::io::Read;
 use std::path::Path;

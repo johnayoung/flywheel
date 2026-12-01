@@ -4,8 +4,10 @@
 //! nvm, pyenv, ...), so it finds no agent CLI and its sessions' tools miss
 //! commands the user's own terminal has. `fw hub serve` asks the user's
 //! shell once, as an interactive login shell, for its environment (the
-//! way VS Code's remote server resolves it), and puts that `PATH`'s dirs
-//! first. Any failure keeps the `PATH` it has.
+//! way VS Code's remote server resolves it), and puts the dirs of that
+//! `PATH` it lacks first. The `PATH` it was given keeps its order: a dir
+//! its caller put first stays ahead of the profile's. Any failure keeps
+//! the `PATH` it has.
 
 use std::io::Read;
 use std::path::Path;
@@ -85,15 +87,28 @@ fn parse_path(output: &str) -> Option<String> {
         .filter(|path| !path.is_empty())
 }
 
-/// `login`'s dirs first, then `current`'s not among them; each once.
+/// The dirs of `login` that `current` lacks, in `login`'s order and each
+/// once, then `current` as it is: the order `current` was given in wins,
+/// so a dir its caller put first is never moved behind the profile's.
 pub fn merge_paths(login: &str, current: &str) -> String {
-    let mut seen = std::collections::HashSet::new();
+    let added = missing_dirs(login, current);
+    if added.is_empty() {
+        return current.to_owned();
+    }
+    let mut dirs = added;
+    if !current.is_empty() {
+        dirs.push(current);
+    }
+    dirs.join(":")
+}
+
+/// The dirs of `login` not in `current`, in `login`'s order, each once.
+fn missing_dirs<'a>(login: &'a str, current: &str) -> Vec<&'a str> {
+    let mut seen: std::collections::HashSet<&str> = current.split(':').collect();
     login
         .split(':')
-        .chain(current.split(':'))
         .filter(|dir| !dir.is_empty() && seen.insert(*dir))
-        .collect::<Vec<_>>()
-        .join(":")
+        .collect()
 }
 
 /// Whether this process was started outside any shell: bash, zsh, and
@@ -115,15 +130,14 @@ pub fn resolve() -> Option<(String, String)> {
     let current = std::env::var("PATH").unwrap_or_default();
     match login_path(Path::new(&shell), TIMEOUT) {
         Ok(login) => {
-            let merged = merge_paths(&login, &current);
-            let added = merged.split(':').count() - merge_paths("", &current).split(':').count();
-            (merged != current).then(|| {
+            let added = missing_dirs(&login, &current).len();
+            (added > 0).then(|| {
                 let note = format!(
                     "fw hub: PATH from your login shell ({}): {added} dir{} added",
                     shell.to_string_lossy(),
                     if added == 1 { "" } else { "s" }
                 );
-                (merged, note)
+                (merge_paths(&login, &current), note)
             })
         }
         Err(why) => Some((
@@ -181,11 +195,24 @@ mod tests {
     }
 
     #[test]
-    fn the_login_dirs_go_first_and_none_twice() {
+    fn only_the_login_dirs_it_lacks_are_added_and_its_order_is_kept() {
+        // A caller's dir first (a test's fake agent CLI) stays first: the
+        // profile's dirs it already has are not moved ahead of it.
         assert_eq!(
-            merge_paths("/a:/usr/bin:/b", "/c:/usr/bin::/a"),
-            "/a:/usr/bin:/b:/c"
+            merge_paths(
+                "/home/u/.local/bin:/usr/bin",
+                "/fake:/usr/bin:/home/u/.local/bin"
+            ),
+            "/fake:/usr/bin:/home/u/.local/bin"
         );
+        // Dirs it lacks go first, in the login order, each once.
+        assert_eq!(
+            merge_paths("/a:/usr/bin:/b:/a", "/c:/usr/bin::/a"),
+            "/b:/c:/usr/bin::/a"
+        );
+        assert_eq!(merge_paths("/nvm:/usr/bin", "/usr/bin"), "/nvm:/usr/bin");
         assert_eq!(merge_paths("", "/c"), "/c");
+        assert_eq!(merge_paths("/a", ""), "/a");
+        assert_eq!(missing_dirs("/a:/b", "/b"), vec!["/a"]);
     }
 }

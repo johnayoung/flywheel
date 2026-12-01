@@ -56,8 +56,8 @@ const state = path.join(tmp, "state");
 const port = process.env.PORT ? Number(process.env.PORT) : await freePort();
 const base = `http://127.0.0.1:${port}`;
 const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", String(port), "--no-flywheel"], {
-  // HOME: an empty one, so the login shell's PATH (put first by `fw hub
-  // serve`) cannot find a real `claude` ahead of the fake.
+  // HOME: an empty one, so nothing from the user's profile reaches the
+  // hub or its sessions.
   env: { ...process.env, HOME: tmp, PATH: `${bin}:${process.env.PATH}`, SHELL: "/bin/sh", CLAUDE_CONFIG_DIR: claudeConfig, FW_BIN: fw },
   stdio: ["ignore", "ignore", "inherit"],
 });

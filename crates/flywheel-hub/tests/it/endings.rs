@@ -4941,8 +4941,9 @@ async fn a_childs_done_report_asks_its_lead_to_end_it() {
 
 /// The hub ends an agent's child that sits finished and idle past
 /// `agent_starts.close_idle_after`, and tells its lead; not before, not
-/// with the key off, not a top-level session, not one with a message
-/// queued.
+/// with the key off, and never one that is top-level, has a message
+/// queued, asks the operator, failed, has a session running under it or a
+/// start waiting, holds a lease, keeps a watch, or the operator started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_child_finished_and_idle_too_long_is_ended_for_its_lead() {
     let mut hub = TestHub::start().await;
@@ -4957,7 +4958,23 @@ async fn a_child_finished_and_idle_too_long_is_ended_for_its_lead() {
     let idle = hub.claude("idle", Some(&lead), json!({})).await;
     let top = hub.claude("top", Some(&lead), json!({})).await;
     let held = hub.claude("held", Some(&lead), json!({})).await;
-    for agent in [&lead, &idle, &top, &held] {
+    let asking = hub.claude("asking", Some(&lead), json!({})).await;
+    let failed = hub.claude("failed", Some(&lead), json!({})).await;
+    let mid = hub.claude("mid", Some(&lead), json!({})).await;
+    hub.policy(&mid, "allowed").await;
+    let grand = hub.claude("grand", Some(&mid), json!({})).await;
+    let leased = hub.claude("leased", Some(&lead), json!({})).await;
+    let watcher = hub.claude("watcher", Some(&lead), json!({})).await;
+    let dragged = hub.claude("dragged", None, json!({})).await;
+    let starter = hub.claude("starter", Some(&lead), json!({})).await;
+    hub.policy(&starter, "ask").await;
+    let said = starter
+        .ok("start_session", json!({"name": "later", "prompt": "do it"}))
+        .await;
+    assert!(said.starts_with("Waiting for the operator"), "{said}");
+    for agent in [
+        &lead, &idle, &top, &held, &mid, &leased, &watcher, &dragged, &starter,
+    ] {
         agent.turn().await;
     }
     lead.ok("give_session", json!({"to": "top", "owner": "operator"}))
@@ -4969,17 +4986,62 @@ async fn a_child_finished_and_idle_too_long_is_ended_for_its_lead() {
         json!({"text": "one more thing"}),
     )
     .await;
-    let ids = [idle.id.clone(), top.id.clone(), held.id.clone()];
+    // Ended its turn on an ask to the operator.
+    asking
+        .hook("UserPromptSubmit", json!({"prompt": "go"}))
+        .await;
+    asking
+        .hook(
+            "PreToolUse",
+            json!({"tool_name": "mcp__flywheel__ask_operator", "tool_use_id": "tu1",
+                   "tool_input": {"kind": "run", "text": "Restart the relay; it needs sudo.",
+                                  "command": "sudo systemctl restart rh-relay"}}),
+        )
+        .await;
+    asking
+        .hook("Stop", json!({"last_assistant_message": "Over to you."}))
+        .await;
+    // A turn that died on an API error: to be resumed.
+    failed
+        .hook("UserPromptSubmit", json!({"prompt": "go"}))
+        .await;
+    failed
+        .hook("StopFailure", json!({"error": "rate_limit"}))
+        .await;
+    // Its own child still works.
+    grand
+        .hook("UserPromptSubmit", json!({"prompt": "go"}))
+        .await;
+    let said = leased
+        .ok(
+            "lease",
+            json!({"action": "acquire", "resource": "cpu:idle-test"}),
+        )
+        .await;
+    assert!(said.starts_with("Granted l"), "{said}");
+    watcher
+        .ok(
+            "watch",
+            json!({"filter": "label team=web", "prompt": "the web team moved"}),
+        )
+        .await;
+    let (status, view) = hub
+        .call(
+            reqwest::Method::PUT,
+            &format!("/api/sessions/{}/owner", dragged.id),
+            Some(json!({"owner": lead.id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let kept = [
+        &top, &held, &asking, &failed, &mid, &grand, &leased, &watcher, &dragged, &starter,
+    ];
     // Off, and then under its threshold: nothing ends.
     sleep(Duration::from_secs(3)).await;
-    for id in &ids {
-        assert!(hub.session(id).await["ending"].is_null());
-    }
+    assert!(hub.session(&idle.id).await["ending"].is_null());
     set(&hub, Some(Duration::from_secs(3600)));
     sleep(Duration::from_secs(1)).await;
-    for id in &ids {
-        assert!(hub.session(id).await["ending"].is_null());
-    }
+    assert!(hub.session(&idle.id).await["ending"].is_null());
     // Past it: the finished child ends, and its lead hears it once.
     set(&hub, Some(Duration::from_secs(2)));
     hub.gone(&idle.id).await;
@@ -4992,11 +5054,15 @@ async fn a_child_finished_and_idle_too_long_is_ended_for_its_lead() {
     )
     .await;
     sleep(Duration::from_secs(1)).await;
-    for kept in [&top, &held] {
-        let view = hub.session(&kept.id).await;
-        assert_eq!(view["state"], "running", "{view}");
-        assert!(view["ending"].is_null(), "{view}");
+    for agent in kept {
+        let view = hub.session(&agent.id).await;
+        assert_eq!(view["state"], "running", "{}: {view}", agent.name);
+        assert!(view["ending"].is_null(), "{}: {view}", agent.name);
     }
+    let asked = hub.session(&asking.id).await;
+    assert_eq!(asked["agent"]["state"], "asking", "{asked}");
+    let died = hub.session(&failed.id).await;
+    assert_eq!(died["agent"]["state"], "failed", "{died}");
 }
 
 /// Accounts list names only, and say what an account session lacks.

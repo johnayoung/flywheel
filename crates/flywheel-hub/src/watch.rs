@@ -114,6 +114,9 @@ pub const MAX_AHEAD_DAYS: i64 = 366;
 pub const MAX_BEHIND_DAYS: i64 = 1;
 /// How often the engine looks at the log.
 const TICK: Duration = Duration::from_millis(250);
+/// The longest wait between idle-close sweeps
+/// ([`Hub::idle_close_tick`]).
+const IDLE_SWEEP: Duration = Duration::from_secs(30);
 /// Rows one tick reads.
 const SCAN_ROWS: usize = 5000;
 /// Check runs at once, hub-wide.
@@ -547,9 +550,26 @@ struct Scan {
     saved: Option<Instant>,
     /// Check watches whose command runs now.
     checking: std::collections::HashSet<String>,
+    /// When the idle-close sweep last ran.
+    idle_swept: Option<Instant>,
 }
 
 impl Hub {
+    /// Whether the idle-close sweep runs now: every tenth of
+    /// `agent_starts.close_idle_after`, at most every [`IDLE_SWEEP`].
+    fn idle_close_due(&self) -> bool {
+        let Some(after) = self.tunables().agent_starts.close_idle_after else {
+            return false;
+        };
+        let every = (after / 10).min(IDLE_SWEEP);
+        let mut scan = self.engine();
+        if scan.idle_swept.is_some_and(|at| at.elapsed() < every) {
+            return false;
+        }
+        scan.idle_swept = Some(Instant::now());
+        true
+    }
+
     fn engine(&self) -> std::sync::MutexGuard<'_, Scan> {
         self.watch_engine()
             .inner
@@ -1560,7 +1580,9 @@ impl Hub {
                     // the saved cursors.
                     if !hub.queue_runtime().is_paused() {
                         hub.watch_tick();
-                        hub.idle_close_tick();
+                        if hub.idle_close_due() {
+                            hub.idle_close_tick();
+                        }
                     }
                 }
             });

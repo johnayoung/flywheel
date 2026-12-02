@@ -102,6 +102,10 @@ pub struct AgentReplace {
 /// ids are hex, so it names no session.
 pub const OPERATOR_OWNER: &str = "operator";
 
+/// Who telemetry and the end record name for the hub's own end of a
+/// finished, idle session (`agent_starts.close_idle_after`).
+const HUB_ACTOR: &str = "hub (idle)";
+
 /// Whether `record` lives (or will, once the hub restores it).
 fn alive(record: &SessionRecord) -> bool {
     record.state == SessionState::Running || record.state.is_restorable()
@@ -948,18 +952,28 @@ impl Hub {
             "fw hub: session {}: ending ({}, request {id}, by {})",
             target.id,
             mode.as_str(),
-            by.name
+            if idle_close.is_some() {
+                "the hub: finished and idle"
+            } else {
+                by.name.as_str()
+            }
         );
         self.queue_changed();
+        // The hub's own end of an idle session is the hub's, not its owner's.
+        let by_tag = if idle_close.is_some() {
+            HUB_ACTOR.to_owned()
+        } else {
+            by.id.clone()
+        };
         let requested = |target_id: Option<String>| What::EndRequested {
-            by: by.id.clone(),
+            by: by_tag.clone(),
             mode: mode.as_str().to_owned(),
             dropped: u32::try_from(dropped.len()).unwrap_or(u32::MAX),
             target: target_id,
         };
         self.record_both(
             &target.id,
-            Some(&by.id),
+            Some(by.id.as_str()).filter(|_| idle_close.is_none()),
             requested(None),
             requested(Some(target.id.clone())),
         );
@@ -1496,13 +1510,16 @@ impl Hub {
         !ending.is_empty()
     }
 
-    /// The backstop for a lead that does not close what it started: an
-    /// agent-started session finished and idle past
-    /// `agent_starts.close_idle_after` is ended at rest for its owner, who
-    /// is told once it ended. Not a top-level one, nor one with anything
-    /// queued, an end in progress, a lease held, a session running under
-    /// it, or a time or check watch of its own. Runs on the watches'
-    /// thread.
+    /// The backstop for a lead that does not close what it started: a
+    /// session an agent opened, under a running agent, shown done or idle
+    /// past `agent_starts.close_idle_after`, is ended at rest by the hub;
+    /// its owner is told once it ended. Never one asking the operator or
+    /// failed (to be resumed), a top-level one, nor one with anything
+    /// queued, an end in progress, a lease held, a session under it
+    /// (here or on another machine), a start waiting on the operator, or
+    /// a watch of its own (its `children` watch aside: the checks before
+    /// cover what that waits on). Runs on the watches' thread, at most
+    /// every 30 s.
     pub(crate) fn idle_close_tick(self: &Arc<Self>) {
         let Some(after) = self.tunables().agent_starts.close_idle_after else {
             return;
@@ -1512,7 +1529,12 @@ impl Hub {
             let sessions = store.sessions();
             sessions
                 .iter()
-                .filter(|s| running_agent(s) && s.ending.is_none())
+                .filter(|s| {
+                    running_agent(s)
+                        && s.ending.is_none()
+                        && s.opened_by.is_some()
+                        && s.start_requests.is_empty()
+                })
                 .filter_map(|s| {
                     let owner = effective_owner(s, sessions)?;
                     let owner = sessions
@@ -1534,8 +1556,11 @@ impl Hub {
             let Some(status) = self.agent_status(&record.id) else {
                 continue;
             };
-            if !matches!(status.status, AgentStatus::Done | AgentStatus::Idle)
+            // The shown state: asking (waits on the operator) and failed
+            // (a turn that died; resume it) roll up as done, and stay.
+            if !matches!(status.state, State::Done | State::Idle)
                 || (now - status.since).to_std().unwrap_or_default() < after
+                || self.remote_running(&record) > 0
             {
                 continue;
             }
@@ -1547,11 +1572,11 @@ impl Hub {
                 .store()
                 .watches()
                 .iter()
-                .any(|w| w.owner == record.id && (w.time.is_some() || w.check.is_some()));
+                .any(|w| w.owner == record.id && w.filter.children.is_none());
             if queued
                 || waits
                 || !self.leases_of(&record.id).leases.is_empty()
-                || self.at_rest(&record, false).is_err()
+                || self.at_rest(&record, true).is_err()
             {
                 continue;
             }
@@ -1576,7 +1601,7 @@ impl Hub {
             });
             match started {
                 Ok(_) => eprintln!(
-                    "fw hub: session {}: finished and idle {}: ending it for {}",
+                    "fw hub: session {}: finished and idle {}: the hub ends it (its owner: {})",
                     record.id,
                     crate::share::format_ttl(after),
                     owner.name
@@ -1899,7 +1924,11 @@ impl Hub {
             killed,
             dirty,
             successor: ending.successor.clone(),
-            by_name: ending.by.session().map(|id| self.session_name(id)),
+            by_name: if ending.idle_close.is_some() {
+                Some(HUB_ACTOR.to_owned())
+            } else {
+                ending.by.session().map(|id| self.session_name(id))
+            },
             successor_name: ending.successor.as_deref().map(|id| self.session_name(id)),
             close: None,
         };
@@ -1964,11 +1993,19 @@ impl Hub {
         );
         self.emit(HubEvent::Sessions);
         let by = ending.by.session();
+        let idle = ending.idle_close.is_some();
+        let ended = |target: Option<String>| {
+            let mut event = ended_event(end, target);
+            if idle && let What::Ended { by, .. } = &mut event {
+                HUB_ACTOR.clone_into(by);
+            }
+            event
+        };
         self.record_both(
             &record.id,
-            by,
-            ended_event(end, None),
-            ended_event(end, Some(record.id.clone())),
+            by.filter(|_| !idle),
+            ended(None),
+            ended(Some(record.id.clone())),
         );
         if let Some(successor) = &end.successor {
             self.telemetry().record(

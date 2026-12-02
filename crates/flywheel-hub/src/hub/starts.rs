@@ -1176,7 +1176,7 @@ impl Hub {
     /// `record`'s children on other machines that still count as running:
     /// every one it started there, until it ends it or the telemetry
     /// forwarded here says it ended.
-    fn remote_running(&self, record: &SessionRecord) -> usize {
+    pub(super) fn remote_running(&self, record: &SessionRecord) -> usize {
         if record.remote_children.iter().all(|c| c.ended) {
             return 0;
         }

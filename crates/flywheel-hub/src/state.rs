@@ -600,10 +600,13 @@ pub struct EndRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalWhy {
-    /// The asker does not own the session.
+    /// The asker did not own the session. No longer created (any agent
+    /// may end any session): kept so a request stored before still reads
+    /// and can be approved or declined.
     NotOwner,
     /// A replacement starts a session, and the asker's start policy is ask.
     StartPolicyAsk,
+    /// Both of the above. No longer created; kept for stored requests.
     Both,
 }
 
@@ -716,6 +719,10 @@ pub struct PendingStart {
     /// `Some(false)`: it starts outside the build budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_budget: Option<bool>,
+    /// It starts as the operator's (a top-level session), not its
+    /// starter's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub top_level: bool,
 }
 
 /// A new worktree a pending start asks for: its task, and the branch to

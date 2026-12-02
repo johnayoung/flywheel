@@ -2361,7 +2361,7 @@ fn urlencode(text: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ownership_passes_on_and_everything_else_asks_the_operator() {
+async fn ownership_passes_on_and_any_agent_ends_or_gives_any_session() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
@@ -2371,58 +2371,12 @@ async fn ownership_passes_on_and_everything_else_asks_the_operator() {
         agent.turn().await;
     }
 
-    // Not its own: kept for the operator; declined, the asker is told.
-    let said = stranger
-        .ok(
-            "end_session",
-            json!({"to": "worker", "final_prompt": "Stop."}),
-        )
-        .await;
-    assert!(
-        said.starts_with("Waiting for the operator's approval (end request "),
-        "{said}"
-    );
-    assert!(said.contains("its owner is lead"), "{said}");
-    let asked = hub.session(&stranger.id).await["end_requests"].clone();
-    assert_eq!(asked[0]["why"], "not_owner", "{asked}");
-    assert_eq!(asked[0]["target"], worker.id.as_str());
-    let request = asked[0]["id"].as_str().unwrap().to_owned();
-    let (status, _) = hub
-        .call(
-            reqwest::Method::DELETE,
-            &format!("/api/sessions/{}/ends/{request}", stranger.id),
-            None,
-        )
-        .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    hub.told(&stranger, &format!("declined your end request {request}"))
-        .await;
-    // It takes that message up, as an agent does (an end at rest waits for
-    // the turn a delivered prompt starts).
-    stranger.turn().await;
-    assert!(hub.session(&worker.id).await["ending"].is_null());
-
-    // An operator-started session: only ever with approval. Approved, it
-    // ends as asked, by the asker.
+    // Not its own: any agent ends any running agent session at once, and
+    // its owner is told. An operator-started one too.
     let said = lead
         .ok("end_session", json!({"to": "stranger", "mode": "at_rest"}))
         .await;
-    assert!(said.contains("the operator started it"), "{said}");
-    let request = hub.session(&lead.id).await["end_requests"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let (status, view) = hub
-        .call(
-            reqwest::Method::POST,
-            &format!("/api/sessions/{}/ends/{request}", lead.id),
-            Some(json!({})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{view}");
-    assert_eq!(view["ending"]["mode"], "at_rest");
-    hub.told(&lead, &format!("approved your end request {request}"))
-        .await;
+    assert!(said.starts_with("Ending stranger (id "), "{said}");
     let view = hub.ended(&stranger.id).await;
     assert_eq!(view["ended"]["by"]["id"], lead.id.as_str());
     assert!(
@@ -2430,6 +2384,9 @@ async fn ownership_passes_on_and_everything_else_asks_the_operator() {
             .as_array()
             .is_none_or(Vec::is_empty)
     );
+    hub.told(&lead, &format!("stranger (id {}) ended", stranger.id))
+        .await;
+    lead.turn().await;
 
     // The handoff's successor takes over at once (the old lead stays on
     // the hub): its children, its watches, and a brief of them.
@@ -2442,11 +2399,6 @@ async fn ownership_passes_on_and_everything_else_asks_the_operator() {
     let lead2 = hub.agent(&next);
     lead2.env(None).await;
     hub.policy(&lead2, "allowed").await;
-    lead2.turn().await;
-    // What waited for the old lead (the news of its end) waits for it.
-    lead2
-        .typed_has(&format!("stranger (id {}) ended", stranger.id))
-        .await;
     lead2.turn().await;
     assert_eq!(hub.session(&worker.id).await["owner"], lead2.id.as_str());
     assert_eq!(
@@ -2518,18 +2470,22 @@ async fn ownership_passes_on_and_everything_else_asks_the_operator() {
     assert_eq!(status, StatusCode::ACCEPTED);
     hub.ended(&lead.id).await;
 
-    // Given away: the new owner may, the old one no longer may.
+    // Given away by a session that does not own it: the owner is told,
+    // and the new owner hears its reports.
     let helper = hub.claude("helper", Some(&lead2), json!({})).await;
     helper.turn().await;
-    let (error, said) = helper
-        .tool("give_session", json!({"to": "worker", "owner": "helper"}))
-        .await;
-    assert!(error && said.contains("only its owner gives"), "{said}");
-    let said = lead2
+    let said = helper
         .ok("give_session", json!({"to": "worker", "owner": "helper"}))
         .await;
     assert!(said.contains("is now helper's"), "{said}");
-    hub.told(&helper, "gave you control of worker").await;
+    hub.told(
+        &lead2,
+        &format!(
+            "helper (id {}) gave worker (id {}) to helper, one of your sessions.",
+            helper.id, worker.id
+        ),
+    )
+    .await;
     assert_eq!(hub.session(&worker.id).await["owner"], helper.id.as_str());
     assert!(
         hub.kinds(&worker.id)
@@ -2537,16 +2493,120 @@ async fn ownership_passes_on_and_everything_else_asks_the_operator() {
             .iter()
             .any(|k| k == "session.owner_changed")
     );
+    // Not into a loop: helper is under lead 2, so lead 2 cannot go under it.
+    let (error, said) = helper
+        .tool("give_session", json!({"to": "lead 2", "owner": "helper"}))
+        .await;
+    assert!(error && said.contains("that would be a loop"), "{said}");
+    // Its old owner ends it at once now; its new one is told.
+    lead2.turn().await;
     let said = lead2
         .ok("end_session", json!({"to": "worker", "mode": "at_rest"}))
         .await;
-    assert!(said.starts_with("Waiting for the operator"), "{said}");
-    let said = helper
-        .ok("end_session", json!({"to": "worker", "mode": "at_rest"}))
-        .await;
     assert!(said.starts_with("Ending worker (id "), "{said}");
+    hub.told(
+        &helper,
+        &format!(
+            "lead 2 (id {}) is ending worker (id {}), one of your sessions.",
+            lead2.id, worker.id
+        ),
+    )
+    .await;
     let view = hub.ended(&worker.id).await;
-    assert_eq!(view["ended"]["by"]["id"], helper.id.as_str());
+    assert_eq!(view["ended"]["by"]["id"], lead2.id.as_str());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_given_to_the_operator_is_a_root() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    let other = hub.claude("other", None, json!({})).await;
+    for agent in [&lead, &worker, &other] {
+        agent.turn().await;
+    }
+    parent_is(&hub, &worker.id, Some(&lead.id)).await;
+    let said = other
+        .ok("give_session", json!({"to": "worker", "owner": "operator"}))
+        .await;
+    assert!(said.contains("is now the operator's"), "{said}");
+    let view = parent_is(&hub, &worker.id, None).await;
+    assert_eq!(view["owner"], "operator");
+    assert_eq!(view["opened_by"], lead.id.as_str());
+    hub.told(&lead, "gave worker (id ").await;
+    let mine = lead.ok("list_sessions", json!({"mine": true})).await;
+    assert!(!mine.contains("worker (id"), "{mine}");
+    let (error, said) = other
+        .tool("give_session", json!({"to": "worker", "owner": "operator"}))
+        .await;
+    assert!(error && said.contains("the operator's already"), "{said}");
+    // The sidebar's undo puts the same value back, and takes it again.
+    let (status, view) = hub
+        .call(
+            reqwest::Method::PUT,
+            &format!("/api/sessions/{}/owner", worker.id),
+            Some(json!({"owner": lead.id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    parent_is(&hub, &worker.id, Some(&lead.id)).await;
+    let (status, view) = hub
+        .call(
+            reqwest::Method::PUT,
+            &format!("/api/sessions/{}/owner", worker.id),
+            Some(json!({"owner": "operator"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    parent_is(&hub, &worker.id, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_not_owner_end_request_still_approves() {
+    let mut hub = TestHub::start().await;
+    let asker = hub.claude("asker", None, json!({})).await;
+    let target = hub.claude("target", None, json!({})).await;
+    asker.turn().await;
+    target.turn().await;
+    let (asker_id, target_id) = (asker.id.clone(), target.id.clone());
+    // A request parked before ownership stopped gating ends.
+    let hub = hub
+        .restart(|doc| {
+            for session in doc["sessions"].as_array_mut().unwrap() {
+                if session["id"] == asker_id.as_str() {
+                    session["end_requests"] = json!([{
+                        "id": "oldrequest1",
+                        "target": target_id,
+                        "mode": "at_rest",
+                        "why": "not_owner",
+                        "created_at": "2026-12-01T00:00:00Z"
+                    }]);
+                }
+            }
+        })
+        .await;
+    let asker = hub.agent(&hub.session(&asker.id).await);
+    let target = hub.agent(&hub.session(&target.id).await);
+    asker.env(None).await;
+    target.env(None).await;
+    asker.turn().await;
+    target.turn().await;
+    assert_eq!(
+        hub.session(&asker.id).await["end_requests"][0]["why"],
+        "not_owner"
+    );
+    let (status, view) = hub
+        .call(
+            reqwest::Method::POST,
+            &format!("/api/sessions/{}/ends/oldrequest1", asker.id),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["ending"]["mode"], "at_rest");
+    let view = hub.ended(&target.id).await;
+    assert_eq!(view["ended"]["by"]["id"], asker.id.as_str());
 }
 
 /// Session `sid`'s view once its `parent` (and `fw.parent`) reads `want`.
@@ -4767,6 +4827,77 @@ async fn an_agents_start_is_refused_when_its_accounts_quota_is_all_but_used() {
             .await
             .is_none_or(|s| s["state"] != "running")
     );
+}
+
+/// start_session's account: one this hub knows, quota-checked as that
+/// account; an unknown one is refused naming the known ones. top_level
+/// starts a session that answers to the operator.
+#[tokio::test]
+async fn an_agent_starts_under_a_known_account_or_at_the_top_level() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    lead.turn().await;
+    flywheel_hub::accounts::add(&hub.root.join("state"), "work", "tok-work", false).unwrap();
+
+    let (error, said) = lead
+        .tool(
+            "start_session",
+            json!({"name": "w0", "prompt": "do it", "account": "nosuch"}),
+        )
+        .await;
+    assert!(error, "{said}");
+    assert!(said.contains("no claude account \"nosuch\""), "{said}");
+    assert!(
+        said.contains("default (the CLI's own login), work"),
+        "{said}"
+    );
+
+    // The caller's own login is all but used: under work it still starts.
+    status_line(&lead, 97.0).await;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let (error, said) = lead
+            .tool("start_session", json!({"name": "w1", "prompt": "do it"}))
+            .await;
+        if error {
+            assert!(said.contains("97% used"), "{said}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "never refused: {said}");
+        lead.ok("end_session", json!({"to": "w1", "mode": "now"}))
+            .await;
+        sleep(Duration::from_millis(50)).await;
+    }
+    let said = lead
+        .ok(
+            "start_session",
+            json!({"name": "w2", "prompt": "do it", "account": "work"}),
+        )
+        .await;
+    assert!(said.starts_with("Started w2"), "{said}");
+    let w2 = hub.named("w2").await.unwrap();
+    assert_eq!(w2["account"], "work", "{w2}");
+    assert_eq!(w2["parent"], lead.id.as_str(), "{w2}");
+
+    let said = lead
+        .ok(
+            "start_session",
+            json!({"name": "standing", "prompt": "lead it", "account": "work",
+                   "top_level": true}),
+        )
+        .await;
+    assert!(said.contains("as a top-level session"), "{said}");
+    let standing = hub.named("standing").await.unwrap();
+    let standing = parent_is(&hub, standing["id"].as_str().unwrap(), None).await;
+    assert_eq!(standing["owner"], "operator", "{standing}");
+    assert_eq!(standing["opened_by"], lead.id.as_str(), "{standing}");
+    let listed = lead.ok("list_sessions", json!({})).await;
+    assert!(listed.contains("standing (id"), "{listed}");
+    let mine = lead.ok("list_sessions", json!({"mine": true})).await;
+    assert!(!mine.contains("standing (id"), "{mine}");
+    let argv = std::fs::read_to_string(hub.agent(&standing).path("argv")).unwrap();
+    assert!(argv.contains("you answer to the operator"), "{argv}");
 }
 
 /// Accounts list names only, and say what an account session lacks.

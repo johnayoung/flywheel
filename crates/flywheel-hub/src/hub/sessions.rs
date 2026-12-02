@@ -321,7 +321,9 @@ impl Hub {
             start_requests: Vec::new(),
             starts_made: 0,
             remote_children: Vec::new(),
-            owner: None,
+            owner: request
+                .top_level
+                .then(|| super::endings::OPERATOR_OWNER.to_owned()),
             ending: None,
             ended: None,
             end_requests: Vec::new(),

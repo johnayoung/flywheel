@@ -14,10 +14,13 @@
 //! end in progress is kept on the session's record, so a hub restart (a
 //! live `fw hub upgrade` too) carries it on.
 //!
-//! Who may end what: the session's effective owner ([`effective_owner`]),
-//! at once; anyone else only with the operator's approval (a Needs-you
-//! row). Nobody ends itself; force is the operator's alone. These rules
-//! bind the tools, not an agent with a shell (it can read the hub's token).
+//! Who may end what: any agent session may end, replace, or give any
+//! other running agent session, at once (the operator's ruling of
+//! 2026-12-02); its effective owner ([`effective_owner`]) is told when
+//! someone else does. A replacement waits on the operator only when the
+//! caller's start policy is `ask`. Nobody ends itself; force is the
+//! operator's alone. These rules bind the tools, not an agent with a shell
+//! (it can read the hub's token).
 
 use super::starts::{refused, running_agent, span, trimmed};
 use super::{Hub, HubError, HubEvent, SessionView};
@@ -94,6 +97,11 @@ pub struct AgentReplace {
     pub session: Option<crate::close::SessionChoice>,
 }
 
+/// The `owner` of a session handed to the operator: a top-level session
+/// (no owner, no parent; its report goes to the operator's board). Session
+/// ids are hex, so it names no session.
+pub const OPERATOR_OWNER: &str = "operator";
+
 /// Whether `record` lives (or will, once the hub restores it).
 fn alive(record: &SessionRecord) -> bool {
     record.state == SessionState::Running || record.state.is_restorable()
@@ -102,11 +110,15 @@ fn alive(record: &SessionRecord) -> bool {
 /// Who controls `record`: its `owner` if given, else the agent that
 /// opened it; an owner that has ended hands control on to its newest
 /// successor (its replacement, a handoff's continuation), and so on.
-/// `None`: the operator started it, and nobody was given it.
+/// `None`: the operator started it, and nobody was given it, or it was
+/// given to the operator ([`OPERATOR_OWNER`]).
 pub(crate) fn effective_owner(
     record: &SessionRecord,
     sessions: &[SessionRecord],
 ) -> Option<String> {
+    if record.owner.as_deref() == Some(OPERATOR_OWNER) {
+        return None;
+    }
     let start = record.owner.clone().or_else(|| record.opened_by.clone())?;
     Some(controller(start, sessions))
 }
@@ -114,11 +126,15 @@ pub(crate) fn effective_owner(
 /// The session `record` hangs under (the tree, `mine`, `children`
 /// watches, `fw.parent`): its [`effective_owner`] while that session is
 /// still on the hub; once it was removed, its opener's chain instead;
-/// that gone too, `None` (a root). `opened_by` stays the history.
+/// that gone too, `None` (a root; one given to the operator is one at
+/// once). `opened_by` stays the history.
 pub(crate) fn effective_parent(
     record: &SessionRecord,
     sessions: &[SessionRecord],
 ) -> Option<String> {
+    if record.owner.as_deref() == Some(OPERATOR_OWNER) {
+        return None;
+    }
     let present = |id: &String| *id != record.id && sessions.iter().any(|s| s.id == *id);
     record
         .owner
@@ -625,9 +641,8 @@ impl Hub {
         ))?)
     }
 
-    /// Agent session `caller` ends another (the `end_session` tool): at
-    /// once when it owns it, else kept for the operator's approval. What
-    /// to tell the agent.
+    /// Agent session `caller` ends another (the `end_session` tool), at
+    /// once. What to tell the agent.
     pub fn agent_end(self: &Arc<Self>, caller: &str, end: AgentEnd) -> Result<String, HubError> {
         let from = self.store().session(caller)?.clone();
         let target = self.session_named(&end.to)?;
@@ -668,25 +683,6 @@ impl Hub {
             _ => {}
         }
         let wait = wait_of(end.wait_minutes)?;
-        let owner = self.session_owner(&target.id)?;
-        if owner.as_deref() != Some(caller) {
-            return self.ask_end(
-                &from,
-                &target,
-                PendingEnd {
-                    id: new_id(),
-                    target: target.id.clone(),
-                    mode: end.mode,
-                    final_prompt,
-                    wait_minutes: Some(wait),
-                    replace: None,
-                    why: ApprovalWhy::NotOwner,
-                    created_at: Utc::now(),
-                    close,
-                },
-                owner.as_deref(),
-            );
-        }
         self.begin_end(
             &target,
             &from,
@@ -772,15 +768,10 @@ impl Hub {
         let mut pending = successor_start(&target, &successor);
         self.resolve_in_worktree(&mut pending)?;
         self.start_request(&target, &pending)?;
-        let owner = self.session_owner(&target.id)?;
-        let owns = owner.as_deref() == Some(caller);
-        let why = match (owns, policy == StartPolicy::Ask) {
-            (true, false) => None,
-            (false, false) => Some(ApprovalWhy::NotOwner),
-            (true, true) => Some(ApprovalWhy::StartPolicyAsk),
-            (false, true) => Some(ApprovalWhy::Both),
-        };
-        if let Some(why) = why {
+        // A replacement starts a session: the caller's start policy may
+        // ask the operator first. Ownership no longer does.
+        if policy == StartPolicy::Ask {
+            let owner = self.session_owner(&target.id)?;
             return self.ask_end(
                 &from,
                 &target,
@@ -791,7 +782,7 @@ impl Hub {
                     final_prompt: Some(final_prompt),
                     wait_minutes: Some(wait),
                     replace: Some(successor),
-                    why,
+                    why: ApprovalWhy::StartPolicyAsk,
                     created_at: Utc::now(),
                     close: close.clone(),
                 },
@@ -817,6 +808,8 @@ impl Hub {
         pending: PendingEnd,
         owner: Option<&str>,
     ) -> Result<String, HubError> {
+        // NotOwner and Both are no longer created (any agent may end any
+        // session); kept so a request stored before that still reads.
         let why = match pending.why {
             ApprovalWhy::NotOwner => format!(
                 "{} is not yours to end ({})",
@@ -847,9 +840,10 @@ impl Hub {
         ))
     }
 
-    /// Start ending `target` for `by` (an agent; its request approved, or
-    /// it owns the target): set its queue aside, queue the final prompt,
-    /// and keep the end on its record. What to tell the agent.
+    /// Start ending `target` for `by` (an agent, at once or its request
+    /// approved): set its queue aside, queue the final prompt, and keep
+    /// the end on its record; its owner, when not `by`, is told. What to
+    /// tell the agent.
     #[allow(clippy::too_many_arguments)]
     fn begin_end(
         &self,
@@ -868,6 +862,7 @@ impl Hub {
             .transpose()?;
         let (killed, dirty) = self.end_losses(target);
         let replacing = replace.as_ref().map(|s| s.name.clone());
+        let owner = self.session_owner(&target.id)?;
         let (dropped, paused) = {
             let mut store = self.store();
             let current = store.session(&target.id)?.clone();
@@ -964,6 +959,18 @@ impl Hub {
             requested(None),
             requested(Some(target.id.clone())),
         );
+        self.tell_owner(
+            owner.as_deref(),
+            by,
+            &target.id,
+            &match &replacing {
+                Some(name) => format!(
+                    "is replacing {} (id {}) with {name}",
+                    target.name, target.id
+                ),
+                None => format!("is ending {} (id {})", target.name, target.id),
+            },
+        );
         for item in &dropped {
             if let Some(sender) = item.from.as_deref().filter(|s| *s != by.id) {
                 self.tell(
@@ -1042,8 +1049,57 @@ impl Hub {
         Ok(said.join(" "))
     }
 
+    /// Tell `owner` (the effective owner of `target`) what `by` did to it:
+    /// `did` ("is ending worker (id ..)"). Not when `by` is the owner or
+    /// the target, nor when the owner is not a running agent.
+    fn tell_owner(&self, owner: Option<&str>, by: &SessionRecord, target: &str, did: &str) {
+        let Some(owner) = owner.filter(|o| *o != by.id && *o != target) else {
+            return;
+        };
+        let runs = self.store().session(owner).is_ok_and(running_agent);
+        if runs {
+            self.tell(
+                owner,
+                &format!(
+                    "From the flywheel hub: {} (id {}) {did}, one of your sessions.",
+                    by.name, by.id
+                ),
+            );
+        }
+    }
+
+    /// Refused when putting `target` under `next` makes a loop: `next` is
+    /// `target` or hangs under it.
+    fn refuse_loop(&self, target: &SessionRecord, next: &SessionRecord) -> Result<(), HubError> {
+        if next.id == target.id {
+            return Err(refused("a session cannot own itself"));
+        }
+        let store = self.store();
+        let sessions = store.sessions();
+        let mut at = Some(next.id.clone());
+        let mut seen = HashSet::new();
+        while let Some(here) = at {
+            if here == target.id {
+                return Err(refused(format!(
+                    "{} is under {} already: that would be a loop",
+                    next.name, target.name
+                )));
+            }
+            if !seen.insert(here.clone()) {
+                break;
+            }
+            at = sessions
+                .iter()
+                .find(|s| s.id == here)
+                .and_then(|s| effective_parent(s, sessions));
+        }
+        Ok(())
+    }
+
     /// Agent session `caller` gives control of session `to` to session
-    /// `new_owner` (the `give_session` tool): only its owner may.
+    /// `new_owner` (the `give_session` tool), or to the operator
+    /// ([`OPERATOR_OWNER`]: a top-level session). Any agent may; the
+    /// previous owner is told.
     pub fn give_session(
         &self,
         caller: &str,
@@ -1055,31 +1111,48 @@ impl Hub {
             return Err(refused(format!("{} is not an agent session", from.name)));
         }
         let target = self.session_named(to)?;
-        let next = self.session_named(new_owner)?;
         let owner = self.session_owner(&target.id)?;
-        if owner.as_deref() != Some(caller) {
-            return Err(refused(format!(
-                "only its owner gives {} away ({})",
-                target.name,
-                self.owner_words(owner.as_deref(), caller)
-            )));
-        }
-        if next.id == caller {
-            return Err(refused(format!("{} is yours already", target.name)));
-        }
-        if next.id == target.id {
-            return Err(refused("a session cannot own itself"));
-        }
-        if !running_agent(&next) {
-            return Err(refused(format!(
-                "{} is not a running agent session",
-                next.name
-            )));
-        }
+        let to_operator = new_owner.trim() == OPERATOR_OWNER;
+        let next = if to_operator {
+            if target.owner.as_deref() == Some(OPERATOR_OWNER) {
+                return Err(refused(format!(
+                    "{} is the operator's already",
+                    target.name
+                )));
+            }
+            None
+        } else {
+            let next = self.session_named(new_owner)?;
+            if next.id == target.id {
+                return Err(refused("a session cannot own itself"));
+            }
+            if owner.as_deref() == Some(next.id.as_str()) {
+                return Err(refused(format!(
+                    "{} is {}'s already",
+                    target.name,
+                    if next.id == caller {
+                        "yours"
+                    } else {
+                        next.name.as_str()
+                    }
+                )));
+            }
+            if !running_agent(&next) {
+                return Err(refused(format!(
+                    "{} is not a running agent session",
+                    next.name
+                )));
+            }
+            self.refuse_loop(&target, &next)?;
+            Some(next)
+        };
         let previous = target.owner.clone();
-        let next_id = next.id.clone();
+        let next_owner = next
+            .as_ref()
+            .map_or_else(|| OPERATOR_OWNER.to_owned(), |n| n.id.clone());
+        let stored = next_owner.clone();
         self.store()
-            .update_session(&target.id, |r| r.owner = Some(next_id))?;
+            .update_session(&target.id, |r| r.owner = Some(stored))?;
         self.refresh_parents();
         self.emit(HubEvent::Sessions);
         self.telemetry().record(
@@ -1087,72 +1160,77 @@ impl Hub {
             vec![Draft::new(
                 now_ms(),
                 What::OwnerChanged {
-                    from: previous.or(Some(caller.to_owned())),
-                    to: next.id.clone(),
+                    from: previous.or(owner.clone()),
+                    to: next_owner,
                     by: caller.to_owned(),
                 },
             )],
         );
-        self.tell(
-            &next.id,
-            &format!(
-                "From the flywheel hub: {} (id {}) gave you control of {} (id {}). You may end or \
-                 replace it (end_session, replace_session), or give it on (give_session); check \
-                 on it with session_status.",
-                from.name, from.id, target.name, target.id
-            ),
+        let given_to = next.as_ref().map_or("the operator", |n| n.name.as_str());
+        self.tell_owner(
+            owner.as_deref(),
+            &from,
+            &target.id,
+            &format!("gave {} (id {}) to {given_to}", target.name, target.id),
         );
-        Ok(format!(
-            "{} (id {}) is now {}'s: it may end, replace, or give it; you no longer may.",
-            target.name, target.id, next.name
-        ))
+        match next {
+            Some(next) => {
+                if next.id != caller {
+                    self.tell(
+                        &next.id,
+                        &format!(
+                            "From the flywheel hub: {} (id {}) gave you control of {} (id {}). \
+                             Its report (its closing message) reaches you through your children \
+                             watch; you may end or replace it (end_session, replace_session), or \
+                             give it on (give_session); check on it with session_status.",
+                            from.name, from.id, target.name, target.id
+                        ),
+                    );
+                }
+                self.ensure_children_watch(&next.id);
+                Ok(format!(
+                    "{} (id {}) is now {}'s: its report goes to it.",
+                    target.name, target.id, next.name
+                ))
+            }
+            None => Ok(format!(
+                "{} (id {}) is now the operator's: a top-level session; its report goes to the \
+                 operator's board.",
+                target.name, target.id
+            )),
+        }
     }
 
     /// The operator puts session `id` under agent session `owner` (the
-    /// sidebar's drag onto a lead), or back under whoever opened it
-    /// (`None`). Refused: a session under itself or under one of its own
-    /// (a loop), or an owner that is not a running agent. The new owner is
-    /// told and watches its children. The session, as it now is.
+    /// sidebar's drag onto a lead), at the top level ([`OPERATOR_OWNER`]),
+    /// or back under whoever opened it (`None`). Refused: a session under
+    /// itself or under one of its own (a loop), or an owner that is not a
+    /// running agent. The new owner is told and watches its children. The
+    /// session, as it now is.
     pub fn set_owner(&self, id: &str, owner: Option<&str>) -> Result<SessionView, HubError> {
         let target = self.store().session(id)?.clone();
-        let next = match owner.map(str::trim).filter(|o| !o.is_empty()) {
+        let wanted = owner.map(str::trim).filter(|o| !o.is_empty());
+        let to_operator = wanted == Some(OPERATOR_OWNER);
+        let next = match wanted.filter(|_| !to_operator) {
             None => None,
             Some(wanted) => {
                 let next = self.session_named(wanted)?;
-                if next.id == target.id {
-                    return Err(refused("a session cannot own itself"));
-                }
-                if !running_agent(&next) {
+                if !running_agent(&next) && next.id != target.id {
                     return Err(refused(format!(
                         "{} is not a running agent session",
                         next.name
                     )));
                 }
-                // Not under one of its own: walk up from the new owner.
-                let store = self.store();
-                let sessions = store.sessions();
-                let mut at = Some(next.id.clone());
-                let mut seen = HashSet::new();
-                while let Some(here) = at {
-                    if here == target.id {
-                        return Err(refused(format!(
-                            "{} is under {} already: that would be a loop",
-                            next.name, target.name
-                        )));
-                    }
-                    if !seen.insert(here.clone()) {
-                        break;
-                    }
-                    at = sessions
-                        .iter()
-                        .find(|s| s.id == here)
-                        .and_then(|s| effective_parent(s, sessions));
-                }
+                self.refuse_loop(&target, &next)?;
                 Some(next)
             }
         };
         let previous = target.owner.clone();
-        let next_id = next.as_ref().map(|n| n.id.clone());
+        let next_id = match &next {
+            Some(n) => Some(n.id.clone()),
+            None if to_operator => Some(OPERATOR_OWNER.to_owned()),
+            None => None,
+        };
         self.store()
             .update_session(&target.id, |r| r.owner = next_id)?;
         self.refresh_parents();
@@ -1170,7 +1248,13 @@ impl Hub {
                 now_ms(),
                 What::OwnerChanged {
                     from: previous,
-                    to: now_under.clone().unwrap_or_default(),
+                    to: now_under.clone().unwrap_or_else(|| {
+                        if to_operator {
+                            OPERATOR_OWNER.to_owned()
+                        } else {
+                            String::new()
+                        }
+                    }),
                     by: "operator".to_owned(),
                 },
             )],
@@ -1684,7 +1768,14 @@ impl Hub {
         }
         let view = self.start_for(&by, request)?;
         let new_id = view.record.id.clone();
-        let (owner, continues) = (by.clone(), record.id.clone());
+        // A top-level session's successor stays the operator's; else the
+        // session that ended it controls it.
+        let owner = if record.owner.as_deref() == Some(OPERATOR_OWNER) {
+            OPERATOR_OWNER.to_owned()
+        } else {
+            by.clone()
+        };
+        let continues = record.id.clone();
         self.store().update_session(&new_id, |r| {
             r.owner = Some(owner);
             r.continues = Some(continues);
@@ -2185,6 +2276,7 @@ fn successor_start(record: &SessionRecord, successor: &Successor) -> PendingStar
         account: record.account.clone(),
         created_at: Utc::now(),
         build_budget: record.no_build_budget.then_some(false),
+        top_level: false,
         // The work goes on under the same labels (the hub sets its own).
         labels: record
             .labels

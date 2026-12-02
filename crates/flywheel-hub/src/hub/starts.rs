@@ -40,6 +40,10 @@ pub struct AgentStart {
     pub worktree: Option<WorktreeRequest>,
     /// Default: the agent's own.
     pub model: Option<String>,
+    /// One of this hub's accounts for its kind; default: the agent's own.
+    pub account: Option<String>,
+    /// Start it as the operator's (a top-level session), not the agent's.
+    pub top_level: bool,
 }
 
 /// What became of a request to open a session.
@@ -226,10 +230,15 @@ impl Hub {
             .unwrap_or_else(PoisonError::into_inner);
         let caller = self.check_start_limits(caller)?;
         if let Some(prompt) = request.prompt.take().filter(|p| !p.trim().is_empty()) {
-            request.prompt = Some(started_prompt(&caller, &prompt));
+            request.prompt = Some(started_prompt(&caller, &prompt, request.top_level));
         }
         request.opened_by = Some(caller.id.clone());
+        let top_level = request.top_level;
         let view = self.create_session(request)?;
+        if top_level {
+            // Its `fw.parent`, seeded from its opener, goes: it is a root.
+            self.refresh_parents();
+        }
         // The caller may be gone meanwhile: nothing left to count on.
         let _ = self.store().count_start(&caller.id);
         // Its report is its closing message: a watch carries it back.
@@ -262,8 +271,9 @@ impl Hub {
                 from.name
             )));
         }
+        let account = self.start_account(&from, start.account.as_deref())?;
         // Its account's quota: refused when a window is all but used.
-        self.quota_gate(&from)?;
+        self.quota_gate(from.kind, account.as_deref())?;
         let name = trimmed(Some(&start.name))
             .ok_or_else(|| refused("give the new session a short name"))?;
         let name = validate_name(&name)?;
@@ -312,10 +322,11 @@ impl Hub {
             worktree,
             in_worktree,
             launch: (!launch.is_empty()).then_some(launch),
-            account: from.account.clone(),
+            account,
             created_at: Utc::now(),
             labels: Default::default(),
             build_budget: from.no_build_budget.then_some(false),
+            top_level: start.top_level,
         };
         // Resolved now, so a bad folder is refused now.
         self.start_request(&from, &pending)?;
@@ -382,6 +393,7 @@ impl Hub {
             labels: request.labels,
             build_budget: request.build_budget,
             in_worktree: None,
+            top_level: false,
         };
         self.decide_start(&opener, policy, pending)
     }
@@ -504,6 +516,7 @@ impl Hub {
             shared_worktree: shared,
             labels: pending.labels.clone(),
             build_budget: pending.build_budget,
+            top_level: pending.top_level,
             ..CreateSession::default()
         })
     }
@@ -975,7 +988,12 @@ impl Hub {
                 ));
             }
         }
-        self.quota_gate(&from)?;
+        if start.account.is_some() || start.top_level {
+            return Err(refused(
+                "account and top_level are for a start on this machine (drop machine)",
+            ));
+        }
+        self.quota_gate(from.kind, from.account.as_deref())?;
         self.check_start_limits(caller)?;
         let name = trimmed(Some(&start.name))
             .ok_or_else(|| refused("give the new session a short name"))?;
@@ -1047,6 +1065,7 @@ impl Hub {
                      your report, so {lead} can merge it; message {lead} by its id.\n\n{prompt}",
                     lead = from.name
                 ),
+                false,
             ),
             "worktree": { "task": task, "base": format!("origin/{branch}") },
             "parent": { "hub_id": self.telemetry().host(), "session": from.id },
@@ -1197,7 +1216,7 @@ impl Hub {
 
 /// `prompt` under the lines that say who started the session and where
 /// its results go.
-fn started_prompt(caller: &SessionRecord, prompt: &str) -> String {
+fn started_prompt(caller: &SessionRecord, prompt: &str, top_level: bool) -> String {
     let from = crate::agent_handoff::header(
         &crate::agent_handoff::Provenance {
             session_id: caller.id.clone(),
@@ -1209,6 +1228,15 @@ fn started_prompt(caller: &SessionRecord, prompt: &str) -> String {
         caller.cwd.file_name().and_then(|n| n.to_str()),
         "this session was started by that agent session",
     );
+    if top_level {
+        return format!(
+            "{from}\n\n{name} (id {id}) started you as a top-level session: you answer to the \
+             operator, not to {name}. Your closing message goes to the operator's board.\n\n\
+             {prompt}",
+            name = caller.name,
+            id = caller.id,
+        );
+    }
     format!(
         "{from}\n\nYou were started by {name} (id {id}). Your report is your closing \
          message: when you finish, or stop on something only {name} or the operator can \
@@ -1365,7 +1393,7 @@ mod tests {
     #[test]
     fn the_started_prompt_names_its_starter() {
         let lead = record("lead1", None, true);
-        let prompt = started_prompt(&lead, "Goal: fix it");
+        let prompt = started_prompt(&lead, "Goal: fix it", false);
         assert!(prompt.starts_with("From s-lead1 in r: "), "{prompt}");
         assert!(prompt.contains("started by s-lead1 (id lead1)"), "{prompt}");
         assert!(prompt.contains("closing message"), "{prompt}");

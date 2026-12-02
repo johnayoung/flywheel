@@ -310,6 +310,10 @@ pub struct CreateSession {
     pub labels: crate::labels::Labels,
     /// `false`: start it outside the build budget (see [`crate::budget`]).
     pub build_budget: Option<bool>,
+    /// Start it as the operator's (a top-level session; an agent's start,
+    /// not part of the API).
+    #[serde(skip)]
+    pub top_level: bool,
 }
 
 /// An agent session on another hub that starts one here.

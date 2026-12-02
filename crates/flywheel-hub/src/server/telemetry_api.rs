@@ -203,12 +203,12 @@ struct AgentHost {
 }
 
 impl AgentHost {
-    /// A note on the caller's account quota after a start (` Note: ...`),
-    /// or nothing.
-    fn quota_note(&self) -> String {
+    /// A note on `account`'s quota after a start under it (` Note:
+    /// ...`), or nothing.
+    fn quota_note(&self, account: Option<&str>) -> String {
         let caller = self.hub.store().session(&self.session).ok().cloned();
         caller
-            .and_then(|c| self.hub.quota_gate(&c).ok().flatten())
+            .and_then(|c| self.hub.quota_gate(c.kind, account).ok().flatten())
             .map(|n| format!(" {n}"))
             .unwrap_or_default()
     }
@@ -236,6 +236,8 @@ impl mcp::Host for AgentHost {
                     base: base.clone(),
                 }),
             model: args.model.clone(),
+            account: args.account.clone(),
+            top_level: args.top_level,
         };
         if let Some(machine) = args.machine.as_deref() {
             return super::remote_agents::start(
@@ -251,13 +253,21 @@ impl mcp::Host for AgentHost {
             .agent_start(&self.session, start)
             .map_err(|e| e.to_string())?
         {
+            crate::hub::Opened::Started(view) if args.top_level => Ok(format!(
+                "Started {name} (id {id}) as a top-level session: it answers to the operator, \
+                 and its report goes to the operator's board, not to you. It shows in \
+                 list_sessions.{note}",
+                name = view.record.name,
+                id = view.record.id,
+                note = self.quota_note(view.record.account.as_deref()),
+            )),
             crate::hub::Opened::Started(view) => Ok(format!(
                 "Started {name} (id {id}), opened by you. It shows in list_sessions. Its report \
                  (its closing message) wakes you through your children watch: end your turn to \
                  wait instead of polling session_status.{note}",
                 name = view.record.name,
                 id = view.record.id,
-                note = self.quota_note(),
+                note = self.quota_note(view.record.account.as_deref()),
             )),
             crate::hub::Opened::Waiting { request, .. } => Ok(format!(
                 "Waiting for the operator (request {rid}). You will get a message when it starts \

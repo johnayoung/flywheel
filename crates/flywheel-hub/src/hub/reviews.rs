@@ -504,6 +504,7 @@ impl Hub {
                     base: Some(head.clone()),
                 }),
                 model: None,
+                ..Default::default()
             },
         )?;
         let range = format!("{}..{}", &base[..12], &head[..12]);

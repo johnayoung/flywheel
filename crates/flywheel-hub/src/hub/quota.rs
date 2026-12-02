@@ -55,20 +55,24 @@ impl Hub {
         freshest
     }
 
-    /// Whether `from` may start another session under its account: `Err`
-    /// when a window is at [`REFUSE_PCT`], else a note when one is past
-    /// [`WARN_PCT`].
-    pub(crate) fn quota_gate(&self, from: &SessionRecord) -> Result<Option<String>, HubError> {
-        let windows = self.account_quota(from.kind, from.account.as_deref());
+    /// Whether another `kind` session may start under `account` (`None`:
+    /// the CLI's own login): `Err` when a window is at [`REFUSE_PCT`], else
+    /// a note when one is past [`WARN_PCT`].
+    pub(crate) fn quota_gate(
+        &self,
+        kind: SessionKind,
+        account: Option<&str>,
+    ) -> Result<Option<String>, HubError> {
+        let windows = self.account_quota(kind, account);
         let Some(top) = windows.first().filter(|w| w.used_pct >= WARN_PCT) else {
             return Ok(None);
         };
-        let account = from.account.as_deref().map_or_else(
+        let named = account.map_or_else(
             || "the default login".to_owned(),
             |a| format!("account {a}"),
         );
         let said = format!(
-            "{account}'s {} window is {:.0}% used{}",
+            "{named}'s {} window is {:.0}% used{}",
             top.window,
             top.used_pct,
             resets(top.resets_at)
@@ -78,15 +82,49 @@ impl Hub {
                 "Note: {said}; this session's work counts against it too."
             )));
         }
-        let room = self.accounts_with_room(from.kind, from.account.as_deref());
+        let room = self.accounts_with_room(kind, account);
         Err(super::starts::refused(format!(
             "{said}: a new session would stop on it. Wait for the reset (a watch with at), \
-             finish with the sessions you have, or ask the operator to start it{}",
+             finish with the sessions you have, or start it under another account{}",
             if room.is_empty() {
                 ".".to_owned()
             } else {
                 format!(" under {} (room left).", room.join(", "))
             }
+        )))
+    }
+
+    /// The account an agent's start runs under: `asked` when it names one
+    /// of this hub's accounts for `from`'s kind (`default`: the CLI's own
+    /// login, unless an account has that name), else `from`'s own.
+    pub(crate) fn start_account(
+        &self,
+        from: &SessionRecord,
+        asked: Option<&str>,
+    ) -> Result<Option<String>, HubError> {
+        let Some(asked) = asked.map(str::trim).filter(|a| !a.is_empty()) else {
+            return Ok(from.account.clone());
+        };
+        let known: Vec<String> = if from.kind == SessionKind::Claude {
+            crate::accounts::list(self.state_dir())
+                .into_iter()
+                .map(|a| a.name)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if known.iter().any(|k| k == asked) {
+            return Ok(Some(asked.to_owned()));
+        }
+        if asked == "default" {
+            return Ok(None);
+        }
+        let mut listed = vec!["default (the CLI's own login)".to_owned()];
+        listed.extend(known);
+        Err(super::starts::refused(format!(
+            "no {} account {asked:?} on this hub: known are {}",
+            from.kind.as_str(),
+            listed.join(", ")
         )))
     }
 

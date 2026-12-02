@@ -10,9 +10,9 @@
 //! dismisses it, a session started (or kept for the operator), the other
 //! agent sessions on the hub, one session's status, and a message typed
 //! into one (or queued, with priority if asked). Session lifecycle:
-//! `end_session` and `replace_session` retire a session the caller owns
-//! (else they wait for the operator's approval), `give_session` hands
-//! that control on, and `queued_messages` / `cancel_message` show and take
+//! `end_session` and `replace_session` retire any running agent session
+//! (its owner is told), `give_session` hands control of one to another
+//! session or the operator, and `queued_messages` / `cancel_message` show and take
 //! back the caller's own messages still waiting in another's queue.
 //!
 //! Agents rarely keep a plan on their own; the hub gives every Claude
@@ -97,6 +97,10 @@ pub struct StartArgs {
     pub model: Option<String>,
     /// A registered machine to start it on (`auto`: the least busy).
     pub machine: Option<String>,
+    /// One of this hub's accounts for its kind; default: the caller's.
+    pub account: Option<String>,
+    /// It answers to the operator, not the caller.
+    pub top_level: bool,
 }
 
 /// What an agent asks `replace_session` for.
@@ -388,7 +392,8 @@ fn start_tool() -> Value {
         "name": START_TOOL,
         "title": "Start an agent session",
         "description": "Start a new agent session to work in parallel (same kind, account, and \
-                        permission options as you; it is linked to you). Write its complete \
+                        permission options as you unless given; it is linked to you, or the \
+                        operator's with top_level). Write its complete \
                         first prompt: it has none of this conversation. It starts at once, or \
                         waits for the operator's approval if they set it so; either way keep \
                         working, and call it again for more sessions. It reports by ending \
@@ -416,6 +421,8 @@ fn start_tool() -> Value {
                     "required": ["task"]
                 },
                 "model": { "type": "string", "description": "Optional: its model. Default: yours." },
+                "account": { "type": "string", "description": "Optional: one of this hub's accounts for your kind (default: the CLI's own login). Default: yours." },
+                "top_level": { "type": "boolean", "description": "Optional: it answers to the operator, not you (a standing lead): no parent, its report goes to the operator's board." },
                 "machine": {
                     "type": "string",
                     "description": "Optional: start it on another machine's hub (a name from `fw hub machine ls`, or auto: the least busy one with the repo). It runs in a new worktree there, cut from your branch as pushed to origin (push first), and pushes its own branch for you to merge. Default: this machine."
@@ -485,8 +492,8 @@ fn end_tool() -> Value {
     json!({
         "name": END_TOOL,
         "title": "End an agent session",
-        "description": "End another agent session you own (one you started, one given to you, \
-                        or one your predecessor owned), for example to retire a worker. Its \
+        "description": "End any other running agent session, at once (its owner, if not you, \
+                        is told), for example to retire a worker. Its \
                         other queued messages are set aside (a replacement gets them). graceful (default): final_prompt \
                         is delivered at its next turn boundary as its last prompt (say: wrap up, \
                         commit, report, stop); once that turn is over and no tool call or \
@@ -494,8 +501,7 @@ fn end_tool() -> Value {
                         next rest. Nothing happens mid-flight: if it does not get there within \
                         wait_minutes, the end is called off and it keeps running. The reply says \
                         what would be lost (processes in its terminal, uncommitted work, which \
-                        is never touched); the outcome arrives later as a message. Ending a \
-                        session you do not own waits for the operator's approval. You cannot \
+                        is never touched); the outcome arrives later as a message. You cannot \
                         end yourself. dry_run: true answers its close checklist and ends \
                         nothing (branch merged into its base?, uncommitted and untracked \
                         files, build output size, other sessions there, which cleanups are \
@@ -546,7 +552,7 @@ fn replace_tool() -> Value {
     json!({
         "name": REPLACE_TOOL,
         "title": "Replace an agent session",
-        "description": "Retire a session you own and start its successor, for example on \
+        "description": "Retire any running agent session and start its successor, for example on \
                         another model or with a fresh context. final_prompt winds the old one \
                         down (like end_session graceful); once that turn is over and nothing \
                         runs, the new session starts (the old one's kind, account, and \
@@ -635,15 +641,17 @@ fn give_tool() -> Value {
     json!({
         "name": GIVE_TOOL,
         "title": "Give a session to another",
-        "description": "Give control of a session you own to another running agent session (for \
-                        example to your successor before you hand off): it may then end, \
-                        replace, or give it, and you no longer may. A session you start is yours \
-                        until you give it; when you end, your successor inherits it.",
+        "description": "Give control of any session to a running agent session (for example \
+                        to your successor before you hand off), or to the operator (owner \
+                        \"operator\": a top-level session whose report goes to the operator's \
+                        board). Its reports then go to the new owner; the old one is told. Any \
+                        agent may end, replace, or give any session; a session you start is \
+                        yours until given, and your successor inherits yours.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "to": { "type": "string", "description": "The session to give: its name or id." },
-                "owner": { "type": "string", "description": "The new owner: its name or id." }
+                "owner": { "type": "string", "description": "The new owner: its name or id, or operator." }
             },
             "required": ["to", "owner"]
         }
@@ -1060,6 +1068,8 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                         .map(|task| (task, given(args.get("worktree"), "base"))),
                     model: given(Some(args), "model"),
                     machine: given(Some(args), "machine"),
+                    account: given(Some(args), "account"),
+                    top_level: args.get("top_level").and_then(Value::as_bool) == Some(true),
                 };
                 Ok(
                     if start.name.trim().is_empty() || start.prompt.trim().is_empty() {

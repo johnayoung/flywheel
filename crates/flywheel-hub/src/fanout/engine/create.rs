@@ -210,7 +210,10 @@ impl Fanouts {
             promoted: Vec::new(),
             seen_graded_at: None,
         };
-        if let Err(e) = hub.store().insert_fanout(fanout.clone()) {
+        // Bound first: an `if let` keeps its scrutinee's store guard through
+        // the block, and the undo removes sessions (it takes the store).
+        let inserted = hub.store().insert_fanout(fanout.clone());
+        if let Err(e) = inserted {
             undo(&started);
             return Err(e.into());
         }

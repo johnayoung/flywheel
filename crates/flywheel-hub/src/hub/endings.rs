@@ -1307,7 +1307,11 @@ impl Hub {
         // Taken before it starts, so two clicks start one end; put back
         // when it cannot start for a reason that may pass.
         let taken = self.store().remove_end_request(id, end)?;
-        let target = match self.store().session(&pending.target).cloned() {
+        // Read, then let go of the store: a `match` keeps its scrutinee's
+        // guard through the arms, and telling the asker takes it again
+        // (the hub deadlocked on exactly this).
+        let found = self.store().session(&pending.target).cloned();
+        let target = match found {
             Ok(target) => target,
             Err(_) => {
                 self.emit(HubEvent::Sessions);

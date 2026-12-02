@@ -2609,6 +2609,71 @@ async fn a_stored_not_owner_end_request_still_approves() {
     assert_eq!(view["ended"]["by"]["id"], asker.id.as_str());
 }
 
+/// Approving a stored end request whose target was removed answers (not
+/// found, the asker told) and leaves the hub answering: the store is not
+/// held across the telling (it once was, and the hub froze for good).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approving_an_end_of_a_removed_session_drops_it_and_the_hub_answers() {
+    let mut hub = TestHub::start().await;
+    let asker = hub.claude("asker", None, json!({})).await;
+    asker.turn().await;
+    let asker_id = asker.id.clone();
+    let hub = hub
+        .restart(|doc| {
+            for session in doc["sessions"].as_array_mut().unwrap() {
+                if session["id"] == asker_id.as_str() {
+                    session["end_requests"] = json!([{
+                        "id": "staleend01",
+                        "target": "0123456789abcdef0123456789abcdef",
+                        "mode": "at_rest",
+                        "why": "not_owner",
+                        "created_at": "2026-12-01T00:00:00Z"
+                    }]);
+                }
+            }
+        })
+        .await;
+    let asker = hub.agent(&hub.session(&asker_id).await);
+    asker.env(None).await;
+    asker.turn().await;
+    let answers = Duration::from_secs(15);
+    let (status, view) = timeout(
+        answers,
+        hub.call(
+            reqwest::Method::POST,
+            &format!("/api/sessions/{asker_id}/ends/staleend01"),
+            Some(json!({})),
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        // A deadlocked hub never lets the runtime shut down: a panic here
+        // would hang the run, so say it on stderr (not captured) and stop.
+        use std::io::Write as _;
+        let _ = std::io::stderr().write_all(
+            b"approving an end of a removed session never answered: the hub deadlocked\n",
+        );
+        std::process::abort();
+    });
+    assert_eq!(status, StatusCode::NOT_FOUND, "{view}");
+    let (status, view) = timeout(
+        answers,
+        hub.call(
+            reqwest::Method::GET,
+            &format!("/api/sessions/{asker_id}"),
+            None,
+        ),
+    )
+    .await
+    .expect("the hub answers after the approval");
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert!(
+        view["end_requests"].as_array().is_none_or(Vec::is_empty),
+        "the request is dropped: {view}"
+    );
+    hub.told(&asker, "its session was removed").await;
+}
+
 /// Session `sid`'s view once its `parent` (and `fw.parent`) reads `want`.
 async fn parent_is(hub: &TestHub, sid: &str, want: Option<&str>) -> Value {
     let deadline = Instant::now() + WAIT;

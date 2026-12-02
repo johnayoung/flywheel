@@ -242,8 +242,11 @@ parallel work to a new agent session, call mcp__flywheel__start_session (handoff
 continuing your own work); to wait on the sessions you started, call mcp__flywheel__watch once \
 (for example filter \"children state=done|blocked|failed\") and end your turn instead of polling \
 session_status; to wait on something outside the hub (a deploy, production, CI), call \
-mcp__flywheel__watch with check (a command the hub runs for you) instead of a sleep loop or monitor; to retire one, call mcp__flywheel__end_session or \
-mcp__flywheel__replace_session, never a shell kill. When the operator rules on how the work goes \
+mcp__flywheel__watch with check (a command the hub runs for you) instead of a sleep loop or monitor. \
+A session you start does one narrow job: when its report says that job is finished (landed or \
+dropped), end it in that same turn (mcp__flywheel__end_session, mode at_rest); never give a \
+finished session new work, start a fresh one; message it only to fix or finish its own job; retire \
+one with end_session or mcp__flywheel__replace_session, never a shell kill. When the operator rules on how the work goes \
 (a decision, a rule, what not to do), call mcp__flywheel__record_ruling with their words: the hub \
 says it again after compaction and to your successor. Keep what only you know about the work \
 (decisions, what is in flight, next steps) with mcp__flywheel__save_state, the whole state each \
@@ -400,7 +403,9 @@ fn start_tool() -> Value {
                         its turn: unless you already watch your children, the hub arms \
                         \"children state=done|blocked|failed|asking\" for you, and each \
                         report arrives as your next prompt in full, so end your turn to wait \
-                        rather than polling session_status. Message it with message_session. \
+                        rather than polling session_status. It does one narrow job: once its \
+                        report says that job is finished, end it (end_session at_rest) in that \
+                        turn; never give it new work, and message it only to fix or finish it. \
                         To continue your own work in a fresh session, use handoff instead.",
         "inputSchema": {
             "type": "object",

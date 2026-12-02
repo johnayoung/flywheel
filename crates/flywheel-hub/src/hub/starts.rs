@@ -280,6 +280,17 @@ impl Hub {
         let prompt = agent::validate_prompt(Some(&start.prompt))
             .map_err(StateError::Invalid)?
             .ok_or_else(|| refused("give the new session's whole first prompt"))?;
+        // A child does one job and stops; its starter closes it.
+        let prompt = if start.top_level {
+            prompt
+        } else {
+            format!(
+                "From the flywheel hub: you were started by {lead} for one job. Do it, report it \
+                 by ending your turn, and stop; {lead} ends this session after. Do not take on \
+                 further work.\n\n{prompt}",
+                lead = from.name
+            )
+        };
         let workspace = self.workspace(&from.workspace_id)?;
         // A folder that is a worktree the hub tracks (adopted, or another
         // session's) runs the session in it; else it is a workspace folder.
@@ -1305,6 +1316,7 @@ mod tests {
             max_total: 3,
             max_depth: 2,
             max_hub: 4,
+            close_idle_after: None,
         }
     }
 

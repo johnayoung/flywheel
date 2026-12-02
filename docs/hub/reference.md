@@ -309,6 +309,7 @@ max_running = 10           # per starter; max_total: ever
 max_total = 40
 max_depth = 3              # opened-by chain length
 max_hub = 40               # agent-started, hub-wide
+close_idle_after = "1h"    # or "off"
 
 [digest]                   # scheduled summaries; off until times are set
 times = ["08:00", "18:00"] # local times in timezone
@@ -371,6 +372,7 @@ roots = ["~/scratch"]      # also Cargo caches (CACHEDIR.TAG) under these
 | `agent_starts.max_total` | - | `40` (1-1000) | live |
 | `agent_starts.max_depth` | - | `3` (1-20) | live |
 | `agent_starts.max_hub` | - | `40` (1-1000) | live |
+| `agent_starts.close_idle_after` | - | `"1h"` (`"off"`) | live |
 | `digest.times` | - | `[]` (off; at most 8) | live |
 | `digest.timezone` | - | the system's, else UTC | live |
 | `digest.channels` | - | all three | live |

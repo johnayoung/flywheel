@@ -187,9 +187,9 @@ Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`
 - **Rulings** (`record_ruling`): the operator's words, verbatim; a `topic` replaces, `retire` drops. Said after compaction, inherited on handoff.
 - **Saved state** (`save_state`): one snapshot (6000 chars), replaced by each save; said after compaction, inherited on handoff.
 - **Asks**: `decide` and approvals need `context` and `recommendation`; an update needing nothing is a closing message.
-- **Agent starts**: `start_session` starts a linked session as the caller (kind, perms; `account`; `top_level`: a root); `session_status` (branch tip, unread queue, watches, cost incl. children), `list_sessions`. Children report via a `children` watch; waiting lead: `background`.
+- **Agent starts**: `start_session` starts a linked session as the caller (kind, perms; `account`; `top_level`: a root); `session_status`, `list_sessions`. A child does one job, reports via a `children` watch, is ended (idle `close_idle_after`: by the hub).
   Policy (pane menu, `fw hub starts --policy`, `agent_starts.policy`): `ask`, `allowed`, `off`; `[agent_starts]` limits; `fw hub new` in an agent obeys it. Its account's quota: refused at 95% of a window, noted from 80% (`session_status`).
-- **Agent ends**: `end_session` (`graceful`: `final_prompt` at the turn boundary, then the end; `at_rest`); `replace_session` (successor first; only `model` changes). Never mid-flight (an open call or subagent); past `wait_minutes` (20, max 120): called off.
+- **Agent ends**: `end_session` (`graceful`: `final_prompt` at the turn boundary, then the end; `at_rest`); `replace_session` (successor first; only `model` changes). Never mid-flight; past `wait_minutes` (20; 120 max): off.
 - **Close** (`end_session` `dry_run`/`close`, `fw hub close`, Close dialog) checklist (merged?, dirty, untracked, `target/` size, sharers): `remove` if clean and unshared (branch kept unless merged); `clean` own `target/`, `report` kept; `session` remove (default if yours); rechecked.
 - **Adopt** (`adopt_worktree`, `fw hub change`): a plain-git worktree tracked as if started (base from its reflog, upstream, or the repo's branch).
 - **While ending**: its queue is set aside (senders told), then passed to a successor (else dropped); answers name what dies (processes) and dirty work (kept).
@@ -199,7 +199,7 @@ Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`
 - **Work** (**work** pill, `fw hub fleet SESSION --turns`): live **map** (stations open; turns replay); plan; per turn a call strip, files, commands, cost, ending. Rows: call or thinking, age.
 - **Progress** is observed (turns, subagents, calls) and declared (todo or task tools, Codex's plan, `report_progress`): a claim, no percentage.
 - **Capture**: Claude Code hooks POST to the hub (a process per event only for `SessionStart` before CLI 2.1.322, or under `allowedHttpHookUrls`); its status line: context, cost, quota. Codex: its rollout; hub tools over MCP.
-- **Many hosts**: `[telemetry] upstream = "NAME"` batches events to that machine (`fw hub machine add`); its Fleet lists every hub's sessions. `start_session` `machine` (`auto`: least busy): the child runs there from your pushed branch (`allowed`; machines both ways, its upstream yours); message, status, end by id or name (no `force`); it starts nothing.
+- **Many hosts**: `[telemetry] upstream = "NAME"` batches events to that machine (`fw hub machine add`); its Fleet lists every hub's sessions. `start_session` `machine` (`auto`: least busy): the child runs there from your pushed branch (`allowed`; machines both ways, its upstream yours); message, status, end it (no `force`); it starts nothing.
 
 ## Digests
 

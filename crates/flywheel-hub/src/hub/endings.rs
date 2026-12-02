@@ -691,6 +691,7 @@ impl Hub {
             wait,
             None,
             close,
+            None,
         )
     }
 
@@ -797,6 +798,7 @@ impl Hub {
             wait,
             Some(successor),
             close,
+            None,
         )
     }
 
@@ -854,6 +856,7 @@ impl Hub {
         wait: u32,
         replace: Option<Successor>,
         close: Option<crate::close::CloseChoices>,
+        idle_close: Option<u64>,
     ) -> Result<String, HubError> {
         let id = new_id();
         let now = Utc::now();
@@ -927,6 +930,7 @@ impl Hub {
                 successor: None,
                 requested_at: now,
                 close,
+                idle_close,
             };
             if let Err(e) = store.update_session(&target.id, |r| r.ending = Some(ending)) {
                 // Put the queue back as it was.
@@ -1329,6 +1333,7 @@ impl Hub {
                 pending.wait_minutes.unwrap_or(DEFAULT_WAIT_MINUTES),
                 pending.replace.clone(),
                 pending.close.clone(),
+                None,
             )
         })();
         match started {
@@ -1489,6 +1494,96 @@ impl Hub {
             self.drive_end(record);
         }
         !ending.is_empty()
+    }
+
+    /// The backstop for a lead that does not close what it started: an
+    /// agent-started session finished and idle past
+    /// `agent_starts.close_idle_after` is ended at rest for its owner, who
+    /// is told once it ended. Not a top-level one, nor one with anything
+    /// queued, an end in progress, a lease held, a session running under
+    /// it, or a time or check watch of its own. Runs on the watches'
+    /// thread.
+    pub(crate) fn idle_close_tick(self: &Arc<Self>) {
+        let Some(after) = self.tunables().agent_starts.close_idle_after else {
+            return;
+        };
+        let candidates: Vec<(SessionRecord, SessionRecord)> = {
+            let store = self.store();
+            let sessions = store.sessions();
+            sessions
+                .iter()
+                .filter(|s| running_agent(s) && s.ending.is_none())
+                .filter_map(|s| {
+                    let owner = effective_owner(s, sessions)?;
+                    let owner = sessions
+                        .iter()
+                        .find(|o| o.id == owner && o.id != s.id && o.runs_agent())?;
+                    Some((s.clone(), owner.clone()))
+                })
+                .filter(|(s, _)| {
+                    !sessions.iter().any(|c| {
+                        c.id != s.id
+                            && running_agent(c)
+                            && effective_owner(c, sessions).as_deref() == Some(s.id.as_str())
+                    })
+                })
+                .collect()
+        };
+        let now = Utc::now();
+        for (record, owner) in candidates {
+            let Some(status) = self.agent_status(&record.id) else {
+                continue;
+            };
+            if !matches!(status.status, AgentStatus::Done | AgentStatus::Idle)
+                || (now - status.since).to_std().unwrap_or_default() < after
+            {
+                continue;
+            }
+            let queued = self
+                .store()
+                .queue(&record.id)
+                .is_some_and(|q| q.head().is_some());
+            let waits = self
+                .store()
+                .watches()
+                .iter()
+                .any(|w| w.owner == record.id && (w.time.is_some() || w.check.is_some()));
+            if queued
+                || waits
+                || !self.leases_of(&record.id).leases.is_empty()
+                || self.at_rest(&record, false).is_err()
+            {
+                continue;
+            }
+            // Its record goes when its owner opened it, as end_session's.
+            let close = (record.opened_by.as_deref() == Some(owner.id.as_str())).then(|| {
+                crate::close::CloseChoices {
+                    session: Some(crate::close::SessionChoice::Remove),
+                    ..Default::default()
+                }
+            });
+            let started = self.close_choices(&record, close).and_then(|close| {
+                self.begin_end(
+                    &record,
+                    &owner,
+                    EndMode::AtRest,
+                    None,
+                    DEFAULT_WAIT_MINUTES,
+                    None,
+                    close,
+                    Some(after.as_secs()),
+                )
+            });
+            match started {
+                Ok(_) => eprintln!(
+                    "fw hub: session {}: finished and idle {}: ending it for {}",
+                    record.id,
+                    crate::share::format_ttl(after),
+                    owner.name
+                ),
+                Err(e) => eprintln!("fw hub: session {}: idle close: {e}", record.id),
+            }
+        }
     }
 
     fn set_ending(&self, id: &str, edit: impl FnOnce(&mut Ending)) {
@@ -1900,7 +1995,16 @@ impl Hub {
                 record.name,
                 record.name
             ),
-            None if killed => format!("{} (id {}) ended", record.name, record.id),
+            None if killed => match ending.idle_close {
+                Some(secs) => format!(
+                    "ended {} (id {}) after {} finished and idle; start a fresh session for new \
+                     work",
+                    record.name,
+                    record.id,
+                    crate::share::format_ttl(std::time::Duration::from_secs(secs))
+                ),
+                None => format!("{} (id {}) ended", record.name, record.id),
+            },
             None => format!(
                 "{} (id {}) exited on its own before the end was done",
                 record.name, record.id

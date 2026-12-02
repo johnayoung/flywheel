@@ -695,8 +695,10 @@ const PAGES: [(&str, &str); 6] = [
 /// and shared build dirs (a rule, a tool flag, an env var, a sweep
 /// candidate), after condensing workflows.md: 3 bytes were left; to 105
 /// KiB for cross-machine starts (a tool parameter, a label), after
-/// condensing workflows.md's telemetry line: 155 bytes over.
-const HUB_DOCS_MAX_BYTES: usize = 105 * 1024;
+/// condensing workflows.md's telemetry line: 155 bytes over; to 106 KiB
+/// for closing children (a key, its example line, the one-job rule),
+/// after condensing workflows.md's agent lines: 2 bytes were left.
+const HUB_DOCS_MAX_BYTES: usize = 106 * 1024;
 /// One reference page's budget. Raised from 25 KiB to 26 for asks,
 /// handoffs, and session links (a route, two event kinds, the snapshot's
 /// `ask` and `links`): api.md was condensed first and still 80 bytes over.

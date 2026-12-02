@@ -4879,6 +4879,12 @@ async fn an_agent_starts_under_a_known_account_or_at_the_top_level() {
     let w2 = hub.named("w2").await.unwrap();
     assert_eq!(w2["account"], "work", "{w2}");
     assert_eq!(w2["parent"], lead.id.as_str(), "{w2}");
+    // An agent's child is told it does one job; a top-level one is not.
+    let argv = std::fs::read_to_string(hub.agent(&w2).path("argv")).unwrap();
+    assert!(
+        argv.contains("you were started by lead for one job. Do it, report it"),
+        "{argv}"
+    );
 
     let said = lead
         .ok(
@@ -4898,6 +4904,99 @@ async fn an_agent_starts_under_a_known_account_or_at_the_top_level() {
     assert!(!mine.contains("standing (id"), "{mine}");
     let argv = std::fs::read_to_string(hub.agent(&standing).path("argv")).unwrap();
     assert!(argv.contains("you answer to the operator"), "{argv}");
+    assert!(!argv.contains("for one job"), "{argv}");
+    // An operator's start is not an agent's: no such line.
+    let own = hub
+        .claude("own", None, json!({"prompt": "Goal: mine."}))
+        .await;
+    let argv = std::fs::read_to_string(own.path("argv")).unwrap();
+    assert!(!argv.contains("for one job"), "{argv}");
+}
+
+/// A child's finished turn, delivered to its lead, says to end it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_childs_done_report_asks_its_lead_to_end_it() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    lead.turn().await;
+    worker.turn().await;
+    lead.ok(
+        "watch",
+        json!({"filter": "children state=done", "prompt": "children finished",
+               "pace_secs": 0}),
+    )
+    .await;
+    worker.turn().await;
+    hub.told(
+        &lead,
+        &format!(
+            "If worker's job is finished, end it now: end_session to={} mode=at_rest.",
+            worker.id
+        ),
+    )
+    .await;
+}
+
+/// The hub ends an agent's child that sits finished and idle past
+/// `agent_starts.close_idle_after`, and tells its lead; not before, not
+/// with the key off, not a top-level session, not one with a message
+/// queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_finished_and_idle_too_long_is_ended_for_its_lead() {
+    let mut hub = TestHub::start().await;
+    let set = |hub: &TestHub, after: Option<Duration>| {
+        let mut tunables = hub.hub.tunables();
+        tunables.agent_starts.close_idle_after = after;
+        hub.hub.set_tunables(tunables);
+    };
+    set(&hub, None);
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let idle = hub.claude("idle", Some(&lead), json!({})).await;
+    let top = hub.claude("top", Some(&lead), json!({})).await;
+    let held = hub.claude("held", Some(&lead), json!({})).await;
+    for agent in [&lead, &idle, &top, &held] {
+        agent.turn().await;
+    }
+    lead.ok("give_session", json!({"to": "top", "owner": "operator"}))
+        .await;
+    hub.post(&format!("/api/sessions/{}/queue/pause", held.id), json!({}))
+        .await;
+    hub.post(
+        &format!("/api/sessions/{}/queue", held.id),
+        json!({"text": "one more thing"}),
+    )
+    .await;
+    let ids = [idle.id.clone(), top.id.clone(), held.id.clone()];
+    // Off, and then under its threshold: nothing ends.
+    sleep(Duration::from_secs(3)).await;
+    for id in &ids {
+        assert!(hub.session(id).await["ending"].is_null());
+    }
+    set(&hub, Some(Duration::from_secs(3600)));
+    sleep(Duration::from_secs(1)).await;
+    for id in &ids {
+        assert!(hub.session(id).await["ending"].is_null());
+    }
+    // Past it: the finished child ends, and its lead hears it once.
+    set(&hub, Some(Duration::from_secs(2)));
+    hub.gone(&idle.id).await;
+    hub.told(
+        &lead,
+        &format!(
+            "ended idle (id {}) after 2s finished and idle; start a fresh session for new work",
+            idle.id
+        ),
+    )
+    .await;
+    sleep(Duration::from_secs(1)).await;
+    for kept in [&top, &held] {
+        let view = hub.session(&kept.id).await;
+        assert_eq!(view["state"], "running", "{view}");
+        assert!(view["ending"].is_null(), "{view}");
+    }
 }
 
 /// Accounts list names only, and say what an account session lacks.

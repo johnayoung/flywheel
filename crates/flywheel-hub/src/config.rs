@@ -251,6 +251,8 @@ pub struct AgentStartsSection {
     pub max_total: Option<usize>,
     pub max_depth: Option<usize>,
     pub max_hub: Option<usize>,
+    /// `"1h"` (default), seconds, or `"off"`.
+    pub close_idle_after: Option<DurationSetting>,
 }
 
 /// `[agent_starts]` resolved: whether a session's agent may start
@@ -267,6 +269,9 @@ pub struct AgentStarts {
     pub max_depth: usize,
     /// Running agent-started sessions on the hub.
     pub max_hub: usize,
+    /// An agent-started session finished and idle this long is ended by
+    /// the hub (`None`: never).
+    pub close_idle_after: Option<Duration>,
 }
 
 impl Default for AgentStarts {
@@ -277,6 +282,7 @@ impl Default for AgentStarts {
             max_total: 40,
             max_depth: 3,
             max_hub: 40,
+            close_idle_after: Some(Duration::from_secs(3600)),
         }
     }
 }
@@ -556,6 +562,7 @@ pub const KEYS: &[(&str, Apply)] = &[
     ("agent_starts.max_total", Apply::Live),
     ("agent_starts.max_depth", Apply::Live),
     ("agent_starts.max_hub", Apply::Live),
+    ("agent_starts.close_idle_after", Apply::Live),
     ("digest.times", Apply::Live),
     ("digest.timezone", Apply::Live),
     ("digest.channels", Apply::Live),
@@ -666,6 +673,11 @@ impl Effective {
             "agent_starts.max_total" => json!(self.agent_starts.max_total),
             "agent_starts.max_depth" => json!(self.agent_starts.max_depth),
             "agent_starts.max_hub" => json!(self.agent_starts.max_hub),
+            "agent_starts.close_idle_after" => json!(
+                self.agent_starts
+                    .close_idle_after
+                    .map_or_else(|| "off".to_owned(), crate::share::format_ttl)
+            ),
             "digest.times" => json!(self.digest.times_text()),
             "digest.timezone" => json!(self.digest.timezone.name()),
             "digest.channels" => json!(self.digest.channels.names()),
@@ -1413,6 +1425,34 @@ fn resolve_agent_starts(
             MAX_AGENT_STARTS,
             defaults.max_hub,
         ),
+        close_idle_after: {
+            source(
+                "agent_starts.close_idle_after",
+                section.close_idle_after.is_some(),
+            );
+            let parsed = match &section.close_idle_after {
+                None => Ok(defaults.close_idle_after.map(|d| d.as_secs())),
+                Some(DurationSetting::Text(t)) if t.trim().eq_ignore_ascii_case("off") => Ok(None),
+                Some(DurationSetting::Seconds(n)) => Ok(Some(*n)),
+                Some(DurationSetting::Text(t)) => crate::util::parse_duration(t).map(Some),
+            };
+            match parsed {
+                Ok(None) => None,
+                Ok(Some(secs)) if secs > 0 => Some(Duration::from_secs(secs)),
+                Ok(Some(_)) => {
+                    errors.push(
+                        "agent_starts.close_idle_after: must be more than 0 (or \"off\")".into(),
+                    );
+                    defaults.close_idle_after
+                }
+                Err(why) => {
+                    errors.push(format!(
+                        "agent_starts.close_idle_after: {why} (e.g. 30m, 1h, or \"off\")"
+                    ));
+                    defaults.close_idle_after
+                }
+            }
+        },
     }
 }
 
@@ -1956,6 +1996,7 @@ max_running = 10           # per starter; max_total: ever
 max_total = 40
 max_depth = 3              # opened-by chain length
 max_hub = 40               # agent-started, hub-wide
+close_idle_after = "1h"    # or "off"
 
 [digest]                   # scheduled summaries; off until times are set
 times = ["08:00", "18:00"] # local times in timezone

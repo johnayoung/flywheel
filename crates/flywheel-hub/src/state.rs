@@ -547,6 +547,10 @@ pub struct Ending {
     /// [`crate::close`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close: Option<crate::close::CloseChoices>,
+    /// The hub ends it for its owner: finished and idle this long
+    /// (seconds; `agent_starts.close_idle_after`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_close: Option<u64>,
 }
 
 /// A process an end killed with the session.

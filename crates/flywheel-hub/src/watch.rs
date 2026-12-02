@@ -1492,6 +1492,28 @@ impl Hub {
                 }
             })
             .collect();
+        // A child's finished turn: its lead is asked to close it once its
+        // job is done (one job per session; a fresh one for new work).
+        let lines: Vec<String> = lines
+            .into_iter()
+            .zip(rows.iter().zip(&superseded))
+            .map(|(mut line, (row, superseded))| {
+                if folding && !*superseded && row.state.as_deref() == Some("done") {
+                    let open = self.store().session(&row.session).is_ok_and(|r| {
+                        r.state == crate::state::SessionState::Running && r.ending.is_none()
+                    });
+                    if open {
+                        let who = row.name.as_deref().unwrap_or(row.session.as_str());
+                        line.push_str(&format!(
+                            "\n    If {who}'s job is finished, end it now: end_session to={} \
+                             mode=at_rest.",
+                            row.session
+                        ));
+                    }
+                }
+                line
+            })
+            .collect();
         let lines: Vec<(String, Option<String>)> =
             lines.into_iter().zip(rows.iter().map(fold_key)).collect();
         let delivered = self
@@ -1538,6 +1560,7 @@ impl Hub {
                     // the saved cursors.
                     if !hub.queue_runtime().is_paused() {
                         hub.watch_tick();
+                        hub.idle_close_tick();
                     }
                 }
             });

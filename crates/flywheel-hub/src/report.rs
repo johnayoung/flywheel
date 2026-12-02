@@ -41,6 +41,9 @@ pub const SOCKET_FILE: &str = "report.addr";
 pub const SOCKET_ENV: &str = "FLYWHEEL_HUB_REPORT_SOCKET";
 pub const SECRET_ENV: &str = "FLYWHEEL_HUB_REPORT_SECRET";
 pub const SESSION_ENV: &str = "FLYWHEEL_HUB_SESSION";
+/// The event `fw hub role` sends: not a status, a question; the reply's
+/// context is the session's role as JSON (see [`crate::hub::Role`]).
+pub const ROLE_EVENT: &str = "role";
 /// Largest report line accepted (hook payloads carry prompts and tool
 /// input; they are cut, not refused, by the client).
 pub const MAX_REPORT_BYTES: usize = 256 * 1024;

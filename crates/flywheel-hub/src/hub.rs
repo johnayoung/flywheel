@@ -257,6 +257,20 @@ pub struct ImportReport {
     pub skipped: Vec<vscode::Skipped>,
 }
 
+/// Whom a session answers to (`fw hub role`), as its record says now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "kebab-case")]
+pub enum Role {
+    /// The operator's: nobody controls it.
+    TopLevel,
+    /// Another session's: `lead` (its id; `name` while on the hub).
+    Worker {
+        lead: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+}
+
 /// A request to open a session.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CreateSession {
@@ -879,6 +893,8 @@ impl Hub {
     fn report_handler(self: &Arc<Self>) -> Arc<report::Handler> {
         let weak = Arc::downgrade(self);
         Arc::new(move |report: Report| match weak.upgrade() {
+            // A question, not a status: nothing is applied.
+            Some(hub) if report.event == report::ROLE_EVENT => hub.role_report(&report).map(Some),
             Some(hub) => {
                 let restore = hub.restores_on(&report);
                 hub.handle_report(report)?;

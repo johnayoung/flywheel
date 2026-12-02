@@ -154,6 +154,8 @@ Never its own events, nor a turn that only acknowledged its `message_session` `f
 
 **Leases** (`lease` tool, `fw hub lease`): shared or exclusive, a ttl, a fair line per resource; a wait past 50 s is granted by prompt. Ends: release, ttl, holder end, `break`. An exclusive ask from inside its holder fails at once.
 
+**Session role** (`fw hub role [--json]`): whom this session answers to, from the hub's record now (a give, restart, relaunch); its helper agents share it. `top-level` exit 0, `worker: answers to NAME (id ID)` 1, hub not answering 3, no hub session 4. A full gate runs only on 0. The query is the authority.
+
 **Stuck leases**: held past `max(3x p90, p90+10m)` (1 h, no history) while someone waits: a Needs-you hold (Release: break + SIGTERM its group; Keep waiting), STUCK, `lease.stuck`.
 
 **Reviews** (`record_review` / `check_reviewed` tools, `fw hub verdict`): a verdict on `base..head`, kept once (re-review: `follow_up_of`). `request_review`: a reviewer child at head; its verdict is its closing message. Covered: a READY tip (or low-only READY_WITH_CHANGES), no later NOT_READY, not its author's.

@@ -47,5 +47,5 @@ Syntax, flags, files: [hub-reference](hub/reference.md); `fw hub <verb> --help` 
 | Agent output | `commands` `search` `activity` `tail` `fleet` `inbox` `holds` `decisions` `insights` `map` `capture` `digest` `record` |
 | Git and agents together | `review` `merge` `pr` `handoff` `ask-review` `fanout` `autopilot` |
 | Settings | `config` `plugin` `perms` |
-| Hooks | `report` |
+| Hooks | `report`, `role` |
 

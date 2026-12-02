@@ -7,7 +7,7 @@ Every `fw hub` verb, flag, and file (`docs_drift.rs` checks). Front door: [hub](
 - `SESSION` / `WS`: id, unique id prefix, or name (exact name beats prefix; `activity` also takes names its journal or a machine knows).
 - A closed output pipe (`| head -1`) ends a verb quietly (exit 0).
 - Exit codes: 0 ok, 1 failed, 2 bad usage/config, 3 no hub for the state dir, 4 handoff refused (incompatible), 5 hub busy (retry). `doctor`, `tls`, `config` work hubless (exit 0), saying so.
-- Every verb but `report` takes `--state-dir DIR` (default `$FLYWHEEL_HOME/hub`).
+- Every verb but `report` and `role` takes `--state-dir DIR` (default `$FLYWHEEL_HOME/hub`).
 - `{remote}` = `[--url URL] [--token T] [--fingerprint SHA256]`: a hub elsewhere; prefer `FW_HUB_TOKEN` (argv is world-readable).
 - `{machine}` = `[--machine NAME]`: a machine registered on that hub, via its proxy; `{where}` = `{remote} {machine}`.
 - `{serve}` = the [serve flags](#serve-flags).
@@ -148,6 +148,7 @@ fw hub plugin enable NAME
 fw hub plugin disable NAME
 fw hub plugin logs NAME [--lines|-n N] [--json]
 fw hub report --source claude|codex --event E [--detail D] [--stdin] [--chain COMMAND] [PAYLOAD]
+fw hub role [--json]
 fw hub perms show FOLDER|SESSION [--json] {remote}
 fw hub perms allow FOLDER|SESSION RULE... [--file local|project|user] [--agent claude|codex] [--gitignore] [--no-answer] [--yes] [--json] {remote}
 fw hub perms suggest FOLDER|SESSION [--days N] [--json] {remote}

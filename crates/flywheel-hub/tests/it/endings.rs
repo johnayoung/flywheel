@@ -2674,6 +2674,115 @@ async fn approving_an_end_of_a_removed_session_drops_it_and_the_hub_answers() {
     hub.told(&asker, "its session was removed").await;
 }
 
+/// `fw hub role` run with `agent`'s environment (as its helper agents
+/// would): its exit status, stdout, and stderr.
+async fn role_of(env: HashMap<String, String>, json: bool) -> (i32, String, String) {
+    tokio::task::spawn_blocking(move || {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code =
+            flywheel_hub::cli::role_main(json, &|name| env.get(name).cloned(), &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    })
+    .await
+    .unwrap()
+}
+
+/// `agent`'s role once it answers `want` (the hub may be restoring it).
+async fn role_is(agent: &Agent, want: i32) -> String {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let (code, out, err) = role_of(agent.env(None).await, false).await;
+        if code == want {
+            return out;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{}: role exit {code}, want {want}: {out} {err}",
+            agent.name
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_tells_whether_it_is_top_level_or_a_worker_as_its_record_says_now() {
+    use flywheel_hub::cli::{
+        ROLE_HUB_UNREACHABLE, ROLE_NOT_A_SESSION, ROLE_TOP_LEVEL, ROLE_WORKER,
+    };
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    let other = hub.claude("other", None, json!({})).await;
+    for agent in [&lead, &worker, &other] {
+        agent.turn().await;
+    }
+    // A session the operator started: top-level.
+    assert_eq!(role_is(&lead, ROLE_TOP_LEVEL).await, "top-level\n");
+    // A session another started: a worker, naming its lead.
+    let said = role_is(&worker, ROLE_WORKER).await;
+    assert_eq!(said, format!("worker: answers to lead (id {})\n", lead.id));
+    let (code, out, _) = role_of(worker.env(None).await, true).await;
+    assert_eq!(code, ROLE_WORKER);
+    let parsed: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(
+        parsed,
+        json!({"role": "worker", "lead": lead.id, "name": "lead"})
+    );
+    // Given to another session: still a worker, now of that one.
+    other
+        .ok("give_session", json!({"to": "worker", "owner": "other"}))
+        .await;
+    let said = role_is(&worker, ROLE_WORKER).await;
+    assert_eq!(
+        said,
+        format!("worker: answers to other (id {})\n", other.id)
+    );
+    // Given to the operator: top-level, at once (no relaunch).
+    other
+        .ok("give_session", json!({"to": "worker", "owner": "operator"}))
+        .await;
+    assert_eq!(role_is(&worker, ROLE_TOP_LEVEL).await, "top-level\n");
+    // A wrong secret is not answered: the role is unknown.
+    let mut forged = worker.env(None).await;
+    forged.insert(report::SECRET_ENV.to_owned(), "not-the-secret".to_owned());
+    let (code, out, err) = role_of(forged, false).await;
+    assert_eq!((code, out.as_str()), (ROLE_HUB_UNREACHABLE, ""), "{err}");
+    // Outside a hub session.
+    let (code, _, err) = role_of(HashMap::new(), false).await;
+    assert_eq!(code, ROLE_NOT_A_SESSION, "{err}");
+    assert!(
+        err.contains("not running inside a hub agent session"),
+        "{err}"
+    );
+    // The record outlives a restart: still read from it.
+    let lead_id = lead.id.clone();
+    let hub = hub.restart(|_| {}).await;
+    let lead = hub.agent(&hub.session(&lead_id).await);
+    let worker = hub.agent(&hub.session(&worker.id).await);
+    assert_eq!(role_is(&lead, ROLE_TOP_LEVEL).await, "top-level\n");
+    assert_eq!(role_is(&worker, ROLE_TOP_LEVEL).await, "top-level\n");
+    // The hub down: a distinct status, nothing on stdout.
+    let env = lead.env(None).await;
+    let mut hub = hub;
+    let _ = hub.stop.take().unwrap().send(());
+    timeout(WAIT, hub.server.take().unwrap())
+        .await
+        .expect("server shut down in time")
+        .unwrap()
+        .unwrap();
+    drop(hub);
+    let (code, out, err) = role_of(env, true).await;
+    assert_eq!(code, ROLE_HUB_UNREACHABLE, "{out} {err}");
+    let parsed: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(parsed["role"], "unknown");
+    assert!(err.contains("the hub did not answer"), "{err}");
+}
+
 /// Session `sid`'s view once its `parent` (and `fw.parent`) reads `want`.
 async fn parent_is(hub: &TestHub, sid: &str, want: Option<&str>) -> Value {
     let deadline = Instant::now() + WAIT;

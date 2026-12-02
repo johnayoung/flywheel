@@ -263,9 +263,11 @@ fn reference_documents_every_verb_and_flag() {
         let flags = long_flags(cmd);
         let mut covered = BTreeSet::new();
         let state_dir = flags.contains("state-dir");
-        if state_dir == (path == "report") {
+        // `report` and `role` run inside a session: its environment, not a
+        // state dir, says which hub.
+        if state_dir == matches!(path.as_str(), "report" | "role") {
             errors.push(format!(
-                "`fw hub {path}`: --state-dir {} (the Conventions say every verb but report takes it)",
+                "`fw hub {path}`: --state-dir {} (the Conventions say every verb but report and role takes it)",
                 if state_dir { "present" } else { "absent" }
             ));
         }

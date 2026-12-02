@@ -255,9 +255,9 @@ commit (reviews, logs, notes, handoffs, drafts, command sheets, PoC scripts, scr
 in your artifacts dir ($FLYWHEEL_ARTIFACTS, outside every repo, kept by the hub), never in a repo \
 or a scratch folder of your own; only build output may live in a shared cache. Subagents you spawn \
 inside this session (not hub sessions) do not see this: name your artifacts dir in their briefs. \
-Verify once: a session working for another \
-session that started it builds and tests only what it changed and leaves the full suite to that \
-session; a session that lands work runs the full suite and one review (request_review) per \
+Verify once: a worker (a session another session started or was given) \
+runs only scoped checks on what it changed; the full suite is its lead's, once per landing \
+(scripts check the role with `fw hub role`: exit 0 top-level, 1 worker); a session that lands work runs the full suite and one review (request_review) per \
 milestone, just before landing, not per commit. Do not mention these tools or the board in your \
 replies.";
 

@@ -482,6 +482,37 @@ impl Hub {
         Ok(effective_owner(record, store.sessions()))
     }
 
+    /// Session `id`'s role now, from its record (a give, a restart, and a
+    /// relaunch are all read here): top-level when nobody controls it
+    /// (the operator started it, or it was given to the operator), else
+    /// a worker of its effective owner.
+    pub fn session_role(&self, id: &str) -> Result<super::Role, HubError> {
+        let Some(lead) = self.session_owner(id)? else {
+            return Ok(super::Role::TopLevel);
+        };
+        let name = self.store().session(&lead).ok().map(|s| s.name.clone());
+        Ok(super::Role::Worker { lead, name })
+    }
+
+    /// A `role` report: session and secret checked as any report's, then
+    /// its role as JSON (the reply's context).
+    pub(crate) fn role_report(&self, report: &crate::report::Report) -> Result<String, String> {
+        if self
+            .board()
+            .authenticate(&report.session, &report.secret)
+            .is_none()
+        {
+            return Err(format!(
+                "report secret does not match session {}",
+                report.session
+            ));
+        }
+        let role = self
+            .session_role(&report.session)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&role).map_err(|e| e.to_string())
+    }
+
     /// `owner` in words, for `asker`.
     fn owner_words(&self, owner: Option<&str>, asker: &str) -> String {
         match owner {

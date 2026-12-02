@@ -147,6 +147,12 @@ enum HubCommand {
     /// hooks inside a hub session; reads FLYWHEEL_HUB_SESSION,
     /// FLYWHEEL_HUB_REPORT_SOCKET, FLYWHEEL_HUB_REPORT_SECRET).
     Report(ReportArgs),
+    /// Whom this agent session answers to, as the hub's record says now
+    /// (run inside a hub session; its helper agents share the answer):
+    /// prints `top-level` (exit 0) or `worker: answers to NAME (id ID)`
+    /// (exit 1); exit 3 when the hub does not answer, 4 outside a hub
+    /// session. A full test gate refuses on anything but 0.
+    Role(RoleArgs),
     /// Print the code blocks an agent session suggested, exactly as
     /// written (shell commands unless --all), newest first; or copy the
     /// newest with OSC 52.
@@ -361,6 +367,105 @@ struct ReportArgs {
     chain: Option<String>,
     /// The event's JSON payload (Codex passes it as the last argument).
     payload: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+struct RoleArgs {
+    /// Print the answer as JSON (`{"role":"top-level"}`, `{"role":
+    /// "worker","lead":ID,"name":NAME}`, `{"role":"unknown","error":..}`).
+    #[arg(long)]
+    json: bool,
+}
+
+/// `fw hub role` exit status: the session is top-level (the operator's).
+pub const ROLE_TOP_LEVEL: i32 = 0;
+/// `fw hub role` exit status: the session works for another session.
+pub const ROLE_WORKER: i32 = 1;
+/// `fw hub role` exit status: the hub did not answer (down, hung past
+/// the report deadline, or refused the session): the role is unknown.
+pub const ROLE_HUB_UNREACHABLE: i32 = 3;
+/// `fw hub role` exit status: not run inside a hub agent session.
+pub const ROLE_NOT_A_SESSION: i32 = 4;
+
+/// `fw hub role`, reading the session's environment through `var`: asks
+/// the hub (over the session's report socket, with its secret) whom the
+/// session answers to now. Prints `top-level` or `worker: answers to
+/// NAME (id ID)` and exits [`ROLE_TOP_LEVEL`] / [`ROLE_WORKER`]; else a
+/// line on stderr and [`ROLE_HUB_UNREACHABLE`] / [`ROLE_NOT_A_SESSION`].
+pub fn role_main(
+    json: bool,
+    var: &dyn Fn(&str) -> Option<String>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let unknown = |out: &mut dyn Write, err: &mut dyn Write, code: i32, why: String| {
+        if json {
+            let _ = writeln!(
+                out,
+                "{}",
+                serde_json::json!({ "role": "unknown", "error": why })
+            );
+        }
+        let _ = writeln!(err, "fw hub role: {why}");
+        code
+    };
+    let vars = [
+        crate::report::SESSION_ENV,
+        crate::report::SOCKET_ENV,
+        crate::report::SECRET_ENV,
+    ]
+    .map(|name| var(name).filter(|v| !v.is_empty()).ok_or(name));
+    let [session, socket, secret] = match vars {
+        [Ok(a), Ok(b), Ok(c)] => [a, b, c],
+        [a, b, c] => {
+            let missing = [a, b, c].into_iter().find_map(Result::err).unwrap_or("");
+            return unknown(
+                out,
+                err,
+                ROLE_NOT_A_SESSION,
+                format!("{missing} is not set: not running inside a hub agent session"),
+            );
+        }
+    };
+    let question = crate::report::Report {
+        session,
+        secret,
+        source: "fw".to_owned(),
+        event: crate::report::ROLE_EVENT.to_owned(),
+        detail: None,
+        payload: None,
+    };
+    let answer = crate::report::send(Path::new(&socket), &question)
+        .map_err(|e| format!("the hub did not answer ({e}): the role is unknown"))
+        .and_then(|context| {
+            let context = context.ok_or("the hub sent no role (an older hub?)")?;
+            serde_json::from_str::<crate::hub::Role>(&context)
+                .map_err(|e| format!("the hub's answer does not read: {e}"))
+        });
+    let role = match answer {
+        Ok(role) => role,
+        Err(why) => return unknown(out, err, ROLE_HUB_UNREACHABLE, why),
+    };
+    if json {
+        let _ = writeln!(out, "{}", serde_json::to_string(&role).unwrap_or_default());
+    }
+    match role {
+        crate::hub::Role::TopLevel => {
+            if !json {
+                let _ = writeln!(out, "top-level");
+            }
+            ROLE_TOP_LEVEL
+        }
+        crate::hub::Role::Worker { lead, name } => {
+            if !json {
+                let _ = match name {
+                    Some(name) => writeln!(out, "worker: answers to {name} (id {lead})"),
+                    None => writeln!(out, "worker: answers to a removed session (id {lead})"),
+                };
+            }
+            ROLE_WORKER
+        }
+    }
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -847,6 +952,7 @@ fn dispatch_verb(
         HubCommand::Fanout(args) => crate::fanout_cli::main(&args, out, err),
         // Routed before parsing (see `report_main`); reached only via help.
         HubCommand::Report(_) => 0,
+        HubCommand::Role(args) => role_main(args.json, &|name| EnvReport.var(name), out, err),
         HubCommand::Start(args) => lifecycle::start(&args, out, err),
         HubCommand::Stop(args) => lifecycle::stop(&args, out, err),
         #[cfg(unix)]

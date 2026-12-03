@@ -120,6 +120,9 @@ window.FwHubAttention = function (ctx) {
   let holdGroups = [];
   // Stuck leases (holds `lease:...`): a row each, whatever their count.
   let leaseHolds = [];
+  // Specs with questions open (holds `spec:<id>`): a row each, answered
+  // in the Specs view.
+  let specHolds = [];
   const isCred = (h) => /^cred:/.test(h.id);
   // The operator's earlier answer to a like ask, by hold id (any group,
   // one hold or more: the hub's `previous`).
@@ -148,20 +151,24 @@ window.FwHubAttention = function (ctx) {
       .then((listed) => {
         // Holds no session row stands for: stuck leases, lapsed credentials.
         const isLease = (h) => /^(lease|cred):/.test(h.id);
+        const isSpec = (h) => /^spec:/.test(h.id);
         const leases = (listed.groups || []).flatMap((g) => (g.holds || []).filter(isLease));
+        const specs = (listed.groups || []).flatMap((g) => (g.holds || []).filter(isSpec));
         const next = (listed.groups || [])
-          .map((g) => ({ ...g, holds: (g.holds || []).filter((h) => !isLease(h)) }))
+          .map((g) => ({ ...g, holds: (g.holds || []).filter((h) => !isLease(h) && !isSpec(h)) }))
           .filter((g) => g.holds.length > 1);
         const previous = new Map();
         for (const g of listed.groups || []) if (g.previous) for (const h of g.holds || []) previous.set(h.id, g.previous);
         const changed =
           JSON.stringify(next) !== JSON.stringify(holdGroups) ||
           JSON.stringify(leases) !== JSON.stringify(leaseHolds) ||
+          JSON.stringify(specs) !== JSON.stringify(specHolds) ||
           JSON.stringify([...previous]) !== JSON.stringify([...previousByHold]) ||
           JSON.stringify(listed.snoozed || []) !== JSON.stringify(snoozedHolds);
         snoozedHolds = listed.snoozed || [];
         holdGroups = next;
         leaseHolds = leases;
+        specHolds = specs;
         previousByHold = previous;
         if (!changed) return;
         if (ctx.rerender) ctx.rerender();
@@ -758,6 +765,39 @@ window.FwHubAttention = function (ctx) {
     );
   }
 
+  // A spec with questions open: its row opens the Specs view on it (the
+  // questions are answered there, one at a time, not inline).
+  function specRow(h) {
+    const id = h.id.replace(/^spec:/, "");
+    const open = parseInt(h.question, 10);
+    return el(
+      "li",
+      { dataset: { hold: h.id } },
+      el(
+        "button",
+        {
+          type: "button",
+          className: "attn-row asking",
+          title: "Answer in the Specs view",
+          onclick: () => ctx.openSpec && ctx.openSpec(id),
+        },
+        el("span", { className: "glyph count", textContent: Number.isFinite(open) ? String(open) : "?" }),
+        el(
+          "span",
+          { className: "attn-text" },
+          el("span", { className: "attn-line" }, el("b", { className: "attn-name", textContent: h.cause, title: h.cause })),
+          el("span", { className: "attn-detail", textContent: h.question, title: h.question }),
+        ),
+        el(
+          "span",
+          { className: "attn-meta" },
+          el("span", { className: "attn-status asking", textContent: "spec" }),
+          el("span", { className: "attn-age", textContent: age(new Date(h.since).toISOString()) }),
+        ),
+      ),
+    );
+  }
+
   // A check watch whose output says its credentials expired: only the
   // operator can log in again. Logged in runs the check at once (the row
   // goes when it reads clean); Stop watching disarms it.
@@ -1317,6 +1357,8 @@ window.FwHubAttention = function (ctx) {
         // So does a check's login lapsing (or coming back).
         ...state.sessions.flatMap((s) => s.lapsed || []),
         flywheel ? flywheel.attention().length : 0,
+        // A spec asking (or done asking) is a hold too.
+        ctx.specSignature ? ctx.specSignature() : "",
       ].join(","),
     );
     // Rows a group stands for step aside.
@@ -1338,14 +1380,14 @@ window.FwHubAttention = function (ctx) {
     const queues = ctx.queue ? ctx.queue().attention() : [];
     for (const root of [$("#attention"), $("#empty-attention")]) {
       if (!root) continue;
-      const any = leaseHolds.length || groups.length || list.length || passed.length || starts.length || ends.length || loop.length || graded.length || queues.length || snoozedHolds.length;
+      const any = leaseHolds.length || specHolds.length || groups.length || list.length || passed.length || starts.length || ends.length || loop.length || graded.length || queues.length || snoozedHolds.length;
       const full = root.id === "empty-attention";
       // The start screen says so when nothing waits; the sidebar hides.
       root.hidden = !any && !full;
       morph(
         root,
         any
-          ? content(list, passed, starts, ends, loop, graded, queues, groups, full, leaseHolds)
+          ? content(list, passed, starts, ends, loop, graded, queues, groups, full, leaseHolds, specHolds)
           : full
             ? [el("p", { className: "attn-caught-up", textContent: "All caught up: nothing waits on you." })]
             : [],
@@ -1353,13 +1395,14 @@ window.FwHubAttention = function (ctx) {
     }
   }
 
-  function content(list, passed, starts, ends, loop, graded, queues, groups, full, leases = []) {
+  function content(list, passed, starts, ends, loop, graded, queues, groups, full, leases = [], specs = []) {
     const blocked = list.filter((e) => e.level === 0).length;
     const asking = list.filter((e) => e.level === 1).length;
     const failed = list.filter((e) => e.level === 2 && e.agent.state === "failed").length;
     const alerts = loop.reduce((n, e) => n + (e.count || 1), 0);
     // The heading's counts, on one line.
     const said = [
+      specs.length ? `${specs.length} spec${specs.length === 1 ? "" : "s"} asking` : "",
       leases.filter(isCred).length ? `${leases.filter(isCred).length} login${leases.filter(isCred).length === 1 ? "" : "s"} lapsed` : "",
       leases.filter((h) => !isCred(h)).length ? `${leases.filter((h) => !isCred(h)).length} lease${leases.filter((h) => !isCred(h)).length === 1 ? "" : "s"} stuck` : "",
       groups.length ? `${groups.reduce((n, g) => n + g.holds.length, 0)} in ${groups.length} group${groups.length === 1 ? "" : "s"}` : "",
@@ -1389,6 +1432,7 @@ window.FwHubAttention = function (ctx) {
         "ul",
         { className: "attn-list" },
         leases.map((h) => (isCred(h) ? credRow(h) : leaseRow(h))),
+        specs.map(specRow),
         groups.map((g) => groupRow(g, full)),
         list.filter((e) => e.level === 0).map((e) => row(e, full)),
         passed.map(handoffRow),

@@ -125,6 +125,10 @@ async function boot() {
   startPolling();
   connectEvents();
   if (!panelLink) digests.start();
+  // The specs list (specs.js); `#spec=<id>` (or `#specs`) opens the Specs view.
+  const specLink = /^#specs?(?:=([\w-]{1,64}))?$/.exec(window.location.hash);
+  if (specLink) history.replaceState(null, "", window.location.pathname);
+  specs.start(specLink ? specLink[1] || "" : null);
 }
 
 boot();

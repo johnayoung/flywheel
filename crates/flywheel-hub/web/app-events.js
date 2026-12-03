@@ -396,6 +396,8 @@ function onPush(message, machine) {
     work.onSnapshot(message.session, machine);
   } else if (message.type === "away" && !machine) {
     activity.onAway(message);
+  } else if (message.type === "spec" && !machine) {
+    specs.onEvent(message);
   } else if (message.type === "digest" && !machine) {
     digests.onPush(message);
   } else if (!machine && ["settings", "config", "plugins", "plugin_toast"].includes(message.type)) {

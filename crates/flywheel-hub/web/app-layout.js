@@ -357,6 +357,8 @@ async function openSession(id, place = {}) {
   delete state.wsErrors[session.workspace_id];
   rememberWorkspace(session.workspace_id);
   document.body.classList.remove("side-open");
+  // Opening a session shows the Sessions view.
+  if (specs.isOpen()) specs.show("sessions");
   const workspaceId = session.workspace_id;
   try {
     await ensureLayout(workspaceId);

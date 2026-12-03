@@ -1192,6 +1192,7 @@ function render() {
 
   launcher.render();
   broadcast.render();
+  specs.render();
   if (!tabRenaming) renderTabs();
   for (const pane of livePanes()) renderPaneHead(pane);
   renderMain();

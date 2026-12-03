@@ -682,6 +682,10 @@ const attention = window.FwHubAttention({
   copyText: (text) => commands.copyText(text),
   // Dismissing a handoff drops its prompt: asked first.
   confirm: (options) => confirmDialog(options),
+  // Spec holds open the Specs view (specs.js, created further down);
+  // the specs list re-reads the holds when it changes.
+  openSpec: (id) => specs.open(id),
+  specSignature: () => specs.signature(),
   // A row's dot (the one state every surface shows), and its inspector
   // (app-inspector.js) on hover or I.
   statusLook: (session) => statusLook(session),
@@ -939,6 +943,24 @@ const sharing = window.FwHubSharing({
   toast: (...args) => commands.toast(...args),
   copyText: (text) => commands.copyText(text),
   confirmDialog: (options) => confirmDialog(options),
+  refresh: () => refresh().catch(() => {}),
+});
+
+// The Specs view (specs.js): the second top-level view, beside Sessions.
+const specs = window.FwHubSpecs({
+  $, morph, rawApi, store, sessionById, NARROW,
+  toast: (...args) => commands.toast(...args),
+  liveCount: () => state.sessions.filter(runningNow).length,
+  // Every folder of this hub's workspaces: where a spec session works.
+  folders: () => (state.localWorkspaces || []).flatMap((w) =>
+    w.folders.filter((f) => !f.missing).map((f) => ({ workspace: w.name, name: folderLabel(f), path: f.path }))),
+  defaultFolder: () => {
+    const scoped = scopedWorkspace();
+    const folder = scoped && (state.localWorkspaces || []).includes(scoped) && scoped.folders.find((f) => !f.missing);
+    return folder ? folder.path : null;
+  },
+  // Its counts and the Needs-you rows follow the specs list.
+  rerender: () => render(),
   refresh: () => refresh().catch(() => {}),
 });
 

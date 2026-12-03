@@ -102,6 +102,7 @@ const ASSETS: &[(&str, &[u8], &str)] = &[
     ("autopilot.js", include_bytes!("../web/autopilot.js"), JS),
     ("evals.js", include_bytes!("../web/evals.js"), JS),
     ("loops.js", include_bytes!("../web/loops.js"), JS),
+    ("specs.js", include_bytes!("../web/specs.js"), JS),
     ("flywheel.js", include_bytes!("../web/flywheel.js"), JS),
     ("fanout.js", include_bytes!("../web/fanout.js"), JS),
     (
@@ -205,6 +206,11 @@ const ASSETS: &[(&str, &[u8], &str)] = &[
     (
         "app-fleet.css",
         include_bytes!("../web/app-fleet.css"),
+        "text/css; charset=utf-8",
+    ),
+    (
+        "app-specs.css",
+        include_bytes!("../web/app-specs.css"),
         "text/css; charset=utf-8",
     ),
     ("fleet.js", include_bytes!("../web/fleet.js"), JS),

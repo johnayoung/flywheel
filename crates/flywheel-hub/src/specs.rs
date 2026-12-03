@@ -39,10 +39,8 @@ pub const MAX_NAME_CHARS: usize = 64;
 pub const ASK_RECORDED: &str =
     "Recorded. End your turn now; the operator's answers arrive as your next prompt.";
 
-fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
-    if from < 1 {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS specs (
+/// Schema 1: the tables M1 shipped.
+const V1_DDL: &str = "CREATE TABLE IF NOT EXISTS specs (
                  id          TEXT PRIMARY KEY,
                  name        TEXT NOT NULL UNIQUE,
                  request     TEXT NOT NULL,
@@ -94,8 +92,11 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
                  opened_at    INTEGER NOT NULL,
                  submitted_at INTEGER,
                  PRIMARY KEY (spec_id, batch)
-             );",
-        )?;
+             );";
+
+fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
+    if from < 1 {
+        conn.execute_batch(V1_DDL)?;
     }
     if from < 2 {
         // What a landed spec actually took (M3 fills these at landing);

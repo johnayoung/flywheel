@@ -69,7 +69,7 @@ pub fn spec_files(root: &Path) -> Result<Vec<PathBuf>, SpecError> {
             let child = rel.join(entry.file_name());
             if kind.is_dir() {
                 stack.push(child);
-            } else if kind.is_file() {
+            } else if kind.is_file() && child.as_os_str() != NUMBER_LOCK {
                 out.push(child);
             }
         }
@@ -362,80 +362,29 @@ pub fn write_numbered_spec(root: &Path, slug: &str, markdown: &str) -> Result<Pa
     )))
 }
 
-/// The specs dir's numbering lock: `.spec-number.lock`, created exclusively
-/// and removed on drop. A lock older than a minute is a dead writer's and is
-/// taken over: renamed aside to a name only this taker uses (one rename of
-/// it can succeed), then created afresh. A taker whose rename moved a live
-/// lock instead (another taker already replaced the stale one) puts it back.
-struct NumberLock(PathBuf);
+/// The specs dir's numbering lock file. It stays in place: the lock is the
+/// OS file lock on it, which the OS drops when its holder exits, so a dead
+/// writer never leaves a lock to take over. Spec listings skip it.
+const NUMBER_LOCK: &str = ".spec-number.lock";
 
-/// How old a lock must be to count as a dead writer's.
-const STALE_LOCK: std::time::Duration = std::time::Duration::from_secs(60);
-
-fn is_stale(path: &Path) -> bool {
-    fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age > STALE_LOCK)
-}
-
-/// A name in `root` no other taker uses.
-fn aside_name(root: &Path) -> PathBuf {
-    static TAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = TAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    root.join(format!(
-        ".spec-number.lock.stale-{}-{nanos}-{n}",
-        std::process::id()
-    ))
-}
-
-/// Move the stale lock at `path` out of the way. Whether the lock was
-/// moved (or is gone): the caller then races `create_new` for it.
-fn take_over_stale(root: &Path, path: &Path) -> Result<(), SpecError> {
-    let aside = aside_name(root);
-    match fs::rename(path, &aside) {
-        Ok(()) => {}
-        // Another taker moved it first.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(io_err(path)(e)),
-    }
-    if is_stale(&aside) {
-        let _ = fs::remove_file(&aside);
-        return Ok(());
-    }
-    // The rename moved a live lock another taker had just made: put it
-    // back without replacing anything there now.
-    let restored = fs::hard_link(&aside, path);
-    let _ = fs::remove_file(&aside);
-    match restored {
-        Ok(()) => Ok(()),
-        Err(e) => Err(SpecError::Invalid(format!(
-            "{}: a live lock was moved aside and could not be put back: {e}",
-            path.display()
-        ))),
-    }
-}
+/// An exclusive OS lock on `.spec-number.lock`, released on drop or when
+/// the holding process dies.
+struct NumberLock(#[allow(dead_code)] fs::File);
 
 impl NumberLock {
     fn take(root: &Path) -> Result<Self, SpecError> {
-        let path = root.join(".spec-number.lock");
+        let path = root.join(NUMBER_LOCK);
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(io_err(&path))?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Ok(Self(path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if is_stale(&path) {
-                        take_over_stale(root, &path)?;
-                        continue;
-                    }
+            match file.try_lock() {
+                Ok(()) => return Ok(Self(file)),
+                Err(fs::TryLockError::WouldBlock) => {
                     if std::time::Instant::now() > deadline {
                         return Err(SpecError::Invalid(format!(
                             "{} is held by another writer",
@@ -444,15 +393,9 @@ impl NumberLock {
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                Err(e) => return Err(io_err(&path)(e)),
+                Err(fs::TryLockError::Error(e)) => return Err(io_err(&path)(e)),
             }
         }
-    }
-}
-
-impl Drop for NumberLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -480,43 +423,24 @@ mod tests {
         numbers.sort();
         numbers.dedup();
         assert_eq!(numbers.len(), 8, "duplicate spec numbers: {numbers:?}");
-        assert!(!root.join(".spec-number.lock").exists());
+        let listed = spec_files(&root).unwrap();
+        assert_eq!(listed.len(), 8, "the lock file is not a spec: {listed:?}");
     }
 
     #[test]
     fn stale_lock_race() {
-        // The interleaving that lost a lock: taker B moves the stale lock
-        // aside and takes a fresh one; taker A, which saw the stale lock
-        // before that, takes over late. A must leave B's live lock alone.
-        let dir = TempDir::new().unwrap();
-        let root = dir.path();
-        let lock = root.join(".spec-number.lock");
-        let file = fs::File::create(&lock).unwrap();
-        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
-            .unwrap();
-        drop(file);
-        take_over_stale(root, &lock).unwrap();
-        assert!(!lock.exists(), "the stale lock is moved aside");
-        let held = NumberLock::take(root).unwrap();
-        fs::write(&lock, "b").unwrap();
-        take_over_stale(root, &lock).unwrap();
-        assert_eq!(fs::read_to_string(&lock).unwrap(), "b", "B's lock was lost");
-        let names: Vec<_> = fs::read_dir(root).unwrap().collect();
-        assert_eq!(names.len(), 1, "nothing left aside");
-        drop(held);
-        assert!(!lock.exists());
-
-        // Two approves race one dead writer's lock, many times over: each
-        // exports under its own number and neither file is lost.
+        // A dead writer's lock file (left by an older build, or a crash)
+        // holds no OS lock: it blocks nobody. Two approves racing over it,
+        // many times over, each export under their own number and neither
+        // file is lost.
         for round in 0..40 {
             let dir = TempDir::new().unwrap();
             let root = dir.path().to_path_buf();
-            let lock = root.join(".spec-number.lock");
+            let lock = root.join(NUMBER_LOCK);
             let file = fs::File::create(&lock).unwrap();
             file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
                 .unwrap();
             drop(file);
-            assert!(is_stale(&lock));
             let start = std::sync::Arc::new(std::sync::Barrier::new(2));
             let handles: Vec<_> = ["one", "two"]
                 .into_iter()
@@ -537,13 +461,29 @@ mod tests {
             for (path, slug) in paths.iter().zip(["one", "two"]) {
                 assert_eq!(fs::read_to_string(path).unwrap(), format!("# {slug}\n"));
             }
-            let left: Vec<String> = fs::read_dir(&root)
-                .unwrap()
-                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|n| n.starts_with('.'))
-                .collect();
-            assert!(left.is_empty(), "round {round}: left behind {left:?}");
+            assert_eq!(spec_files(&root).unwrap().len(), 2, "round {round}");
         }
+
+        // A held lock makes the next writer wait for it, not take it over.
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        let held = NumberLock::take(&root).unwrap();
+        let waiter = {
+            let root = root.clone();
+            std::thread::spawn(move || write_numbered_spec(&root, "late", "x\n").unwrap())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !waiter.is_finished(),
+            "a writer went ahead while the lock was held"
+        );
+        drop(held);
+        let path = waiter.join().unwrap();
+        assert!(
+            path.ends_with("00001-FEATURE-late.md"),
+            "{}",
+            path.display()
+        );
     }
 
     fn run(args: &[&str]) -> (i32, String, String) {

@@ -37,6 +37,9 @@ fn delivered(result: Result<crate::queue::Delivery, HubError>) -> Value {
     }
 }
 
+/// What `spec_start` names a new spec session until its first `spec_ask`.
+const SPEC_SESSION_NAME: &str = "spec";
+
 /// A spec session's name: `spec-<slug>`.
 fn spec_session_name(slug: &str) -> String {
     format!("spec-{slug}")
@@ -56,8 +59,10 @@ impl Hub {
             .specs
             .ask(session, &folder, &ask, now_ms())
             .map_err(spec_err)?;
-        if asked.created {
-            // Named by its spec from now on (it started as `spec`).
+        // Named by its spec from now on, but only a session the Specs view
+        // started (named `spec`): any agent may call spec_ask, and an
+        // operator-named session keeps its name.
+        if asked.created && self.store().session(session)?.name == SPEC_SESSION_NAME {
             let name = self.unique_session_name(&spec_session_name(&asked.spec.name));
             if let Err(e) = self.rename_session(session, &name) {
                 eprintln!("fw hub: spec {}: naming its session: {e}", asked.spec.name);
@@ -303,7 +308,7 @@ impl Hub {
         let session = self.spec_session(
             folder,
             kind.unwrap_or(SessionKind::Claude),
-            "spec".to_owned(),
+            SPEC_SESSION_NAME.to_owned(),
             specs::start_prompt(request),
         )?;
         self.log_hub_event("spec.started", Some(&session), json!({ "folder": folder }));

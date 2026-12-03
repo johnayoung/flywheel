@@ -70,7 +70,7 @@ impl LazyDb {
 pub fn open_store(path: &Path, schema: i64, migrate: Migrate) -> Result<Connection, String> {
     let fail = |e: rusqlite::Error| format!("{}: {e}", path.display());
     create_private(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let conn = Connection::open(path).map_err(fail)?;
+    let mut conn = Connection::open(path).map_err(fail)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(fail)?;
     conn.pragma_update(None, "journal_mode", "WAL")
@@ -85,9 +85,21 @@ pub fn open_store(path: &Path, schema: i64, migrate: Migrate) -> Result<Connecti
         ));
     }
     if found < schema {
-        migrate(&conn, found).map_err(fail)?;
-        conn.pragma_update(None, "user_version", schema)
+        // One write transaction: the migration and the version bump land
+        // together or not at all, and a second process opening the same
+        // old file waits, then sees the bumped version and migrates nothing.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(fail)?;
+        let found: i64 = tx
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(fail)?;
+        if found < schema {
+            migrate(&tx, found).map_err(fail)?;
+            tx.pragma_update(None, "user_version", schema)
+                .map_err(fail)?;
+        }
+        tx.commit().map_err(fail)?;
     }
     Ok(conn)
 }

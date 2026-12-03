@@ -385,3 +385,29 @@ fn a_pick_follows_its_option_when_the_session_reorders_them() {
     // Nothing saved, nothing to keep.
     assert_eq!(remap_answer(None, &old, &[opt("A")]), None);
 }
+
+#[test]
+fn a_schema_1_specs_db_opens_and_keeps_its_specs() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let conn = rusqlite::Connection::open(dir.path().join(SPECS_FILE)).unwrap();
+        conn.execute_batch(V1_DDL).unwrap();
+        conn.execute(
+            "INSERT INTO specs (id, name, request, folder, state, size, created_at)
+             VALUES ('spec-0000aaaa', 'old-one', 'r', '/tmp', 'approved', 'M', 1)",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+    }
+    let store = SpecStore::new(dir.path());
+    let record = store.get("spec-0000aaaa").unwrap();
+    assert_eq!(record.spec.name, "old-one");
+    let history = store.history("M").unwrap();
+    assert_eq!(history.landed, 0);
+    store.landed("spec-0000aaaa", 2, 3, 40, 1.5).unwrap();
+    assert_eq!(store.history("M").unwrap().landed, 1);
+    // A second open of the migrated file migrates nothing.
+    let again = SpecStore::new(dir.path());
+    assert_eq!(again.history("M").unwrap().landed, 1);
+}

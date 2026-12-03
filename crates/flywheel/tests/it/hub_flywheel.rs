@@ -2935,3 +2935,24 @@ fn panel_landing_absent_for_a_task_without_a_queue_entry() {
         );
     }
 }
+
+#[test]
+fn an_approved_spec_is_exported_numbered_into_the_project_specs_dir() {
+    let fx = temp_repo();
+    let provider = fx.provider();
+    let specs = fx.project.paths.specs();
+    std::fs::create_dir_all(&specs).unwrap();
+    std::fs::write(specs.join("00041-FEATURE-earlier.md"), "# earlier\n").unwrap();
+    let path = provider
+        .export_spec(&fx.root, "dark-mode", "# Dark mode\n")
+        .unwrap();
+    assert_eq!(path, specs.join("00042-FEATURE-dark-mode.md"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Dark mode\n");
+    let again = provider
+        .export_spec(&fx.root, "dark-mode", "# Dark mode, v2\n")
+        .unwrap();
+    assert_eq!(again, specs.join("00043-FEATURE-dark-mode.md"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Dark mode\n");
+    // Nothing lands in the repo tree.
+    assert!(!fx.root.join("00042-FEATURE-dark-mode.md").exists());
+}

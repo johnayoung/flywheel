@@ -46,77 +46,59 @@ pub(super) async fn get(
     Ok(Json(view).into_response())
 }
 
-#[derive(Debug, Deserialize)]
-pub(super) struct AnswerBody {
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct ActBody {
+    #[serde(default)]
     qid: String,
     #[serde(default)]
     choice: Option<usize>,
     #[serde(default)]
     own: Option<String>,
-}
-
-pub(super) async fn answer(
-    State(app): State<AppState>,
-    Path(id): Path<String>,
-    ApiJson(body): ApiJson<AnswerBody>,
-) -> ApiResult<Response> {
-    let hub = Arc::clone(&app.hub);
-    let view = blocking(move || hub.spec_answer(&id, &body.qid, body.choice, body.own)).await?;
-    Ok(Json(view).into_response())
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct DiscussBody {
-    qid: String,
+    #[serde(default)]
     text: String,
 }
 
-pub(super) async fn discuss(
+/// `POST /api/specs/{id}/{action}`: `answer` `{qid, choice?|own?}`,
+/// `discuss` `{qid, text}`, `submit`, `approve`, or `resume` (no body).
+pub(super) async fn act(
     State(app): State<AppState>,
-    Path(id): Path<String>,
-    ApiJson(body): ApiJson<DiscussBody>,
+    Path((id, action)): Path<(String, String)>,
+    raw: axum::body::Bytes,
 ) -> ApiResult<Response> {
     let hub = Arc::clone(&app.hub);
-    let view = blocking(move || hub.spec_discuss(&id, &body.qid, &body.text)).await?;
-    Ok(Json(view).into_response())
-}
-
-pub(super) async fn submit(
-    State(app): State<AppState>,
-    Path(id): Path<String>,
-) -> ApiResult<Response> {
-    let hub = Arc::clone(&app.hub);
-    let view = blocking(move || hub.spec_submit(&id)).await?;
-    Ok(Json(view).into_response())
-}
-
-pub(super) async fn approve(
-    State(app): State<AppState>,
-    Path(id): Path<String>,
-) -> ApiResult<Response> {
-    let hub = Arc::clone(&app.hub);
+    // submit, approve, and resume take no body.
+    let body: ActBody = if raw.iter().all(u8::is_ascii_whitespace) {
+        ActBody::default()
+    } else {
+        serde_json::from_slice(&raw).map_err(|e| {
+            super::ApiError(HubError::from(StateError::Invalid(format!(
+                "the request body: {e}"
+            ))))
+        })?
+    };
     let flywheel = app.options.flywheel.clone();
-    let view = blocking(move || {
-        let Some(flywheel) = flywheel else {
-            return Err(HubError::from(StateError::Invalid(
-                "approving exports the spec to its project, and this hub runs without flywheel"
-                    .into(),
-            )));
-        };
-        let provider = Arc::clone(flywheel.provider());
-        hub.spec_approve(&id, &|folder, slug, markdown| {
-            provider.export_spec(folder, slug, markdown)
-        })
+    let view = blocking(move || match action.as_str() {
+        "answer" => hub.spec_answer(&id, &body.qid, body.choice, body.own),
+        "discuss" => hub.spec_discuss(&id, &body.qid, &body.text),
+        "submit" => hub.spec_submit(&id),
+        "resume" => hub.spec_resume(&id),
+        "approve" => {
+            let Some(flywheel) = flywheel else {
+                return Err(HubError::from(StateError::Invalid(
+                    "approving exports the spec to its project, and this hub runs without \
+                     flywheel"
+                        .into(),
+                )));
+            };
+            let provider = Arc::clone(flywheel.provider());
+            hub.spec_approve(&id, &|folder, slug, markdown| {
+                provider.export_spec(folder, slug, markdown)
+            })
+        }
+        other => Err(HubError::from(StateError::NotFound(format!(
+            "spec action {other:?} (answer, discuss, submit, approve, resume)"
+        )))),
     })
     .await?;
-    Ok(Json(view).into_response())
-}
-
-pub(super) async fn resume(
-    State(app): State<AppState>,
-    Path(id): Path<String>,
-) -> ApiResult<Response> {
-    let hub = Arc::clone(&app.hub);
-    let view = blocking(move || hub.spec_resume(&id)).await?;
     Ok(Json(view).into_response())
 }

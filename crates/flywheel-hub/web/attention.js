@@ -115,7 +115,7 @@ window.FwHubAttention = function (ctx) {
 
   // --- hold groups -------------------------------------------------------
 
-  const KIND_WORD = { needs_input: "needs input", awaiting_approval: "approval", permission: "permission", gate: "gate" };
+  const KIND_WORD = { needs_input: "needs input", awaiting_approval: "approval", permission: "permission", gate: "gate", spec: "spec" };
   // Groups of two or more holds, as the hub last listed them.
   let holdGroups = [];
   // Stuck leases (holds `lease:...`): a row each, whatever their count.
@@ -791,7 +791,7 @@ window.FwHubAttention = function (ctx) {
         el(
           "span",
           { className: "attn-meta" },
-          el("span", { className: "attn-status asking", textContent: "spec" }),
+          el("span", { className: "attn-status asking", textContent: KIND_WORD.spec }),
           el("span", { className: "attn-age", textContent: age(new Date(h.since).toISOString()) }),
         ),
       ),

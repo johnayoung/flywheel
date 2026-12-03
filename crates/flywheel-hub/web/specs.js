@@ -31,6 +31,8 @@ window.FwHubSpecs = function (ctx) {
     tab: {},
     pane: {},
     edit: {},
+    // Per spec: the last delivery to its session that failed (its error).
+    undelivered: {},
     discuss: null,
     cursor: null,
     focusThread: false,
@@ -87,6 +89,9 @@ window.FwHubSpecs = function (ctx) {
     });
     if (ui.pending.length !== before) savePending();
     if (ui.active && !ui.active.startsWith("pending:") && !ui.list.some((s) => s.id === ui.active)) setActive(null);
+    // A spec shown that this page has not read yet (a pending one that
+    // just asked): read it.
+    if (ui.active && !ui.active.startsWith("pending:") && !ui.records.has(ui.active)) loadRecord(ui.active);
     render();
     if (ctx.rerender) ctx.rerender();
   }
@@ -134,10 +139,11 @@ window.FwHubSpecs = function (ctx) {
   }
   function sessionLive(id, fallback) {
     const s = id && sessionById(id);
-    if (s) return !!s.live;
+    if (s) return s.state === "running";
     return !!fallback;
   }
-  const live = (r) => sessionLive(r.spec.session_id, r.session && r.session.live);
+  // A spec's session gone from the list (removed) is not running either.
+  const live = (r) => sessionLive(r.spec.session_id, false);
   const needsYou = (row) => row.state === "asking" && row.open > 0;
 
   function folderName(path) {
@@ -260,7 +266,12 @@ window.FwHubSpecs = function (ctx) {
 
   // Session health is invisible while it is fine; one line when it is not.
   function trouble(r, ph) {
-    if (ph === "approved" || (ph === "ready" && !ui.edit[r.spec.id]) || live(r)) return "";
+    if (ph === "approved") return "";
+    const failed = ui.undelivered[r.spec.id];
+    if (failed) {
+      return `<div class="sp-trouble"><span class="dot blocked"></span><span><b>Not delivered:</b> ${esc(failed)} Answers are saved.</span><button type="button" class="text-btn" data-sp-resume>resume</button></div>`;
+    }
+    if ((ph === "ready" && !ui.edit[r.spec.id]) || live(r)) return "";
     return `<div class="sp-trouble"><span class="dot blocked"></span><span><b>Session stopped.</b> Answers are saved.</span><button type="button" class="text-btn" data-sp-resume>resume</button></div>`;
   }
   function pendingTrouble(p) {
@@ -436,14 +447,24 @@ window.FwHubSpecs = function (ctx) {
   // --- actions ------------------------------------------------------------
 
   const specPath = (r, verb) => `/api/specs/${encodeURIComponent(r.spec.id)}${verb ? `/${verb}` : ""}`;
+  // Every verb answers with the spec as it now is; discuss and submit
+  // also say whether the session got the prompt.
   async function act(r, verb, body, done) {
+    const id = r.spec.id;
     try {
       const out = await rawApi("POST", specPath(r, verb), body);
+      if (out && out.spec) ui.records.set(id, out);
+      if (out && out.delivery) {
+        if (out.delivery.delivered === false) ui.undelivered[id] = out.delivery.error || "the session did not take the prompt";
+        else delete ui.undelivered[id];
+      }
+      if (verb === "resume") delete ui.undelivered[id];
       if (done) done(out);
     } catch (e) {
       toast(`Spec ${r.spec.name}: ${e.message || e}`, { timeout: 6000, tone: "bad" });
+      loadRecord(id);
     }
-    loadRecord(r.spec.id);
+    render();
     loadList();
   }
 
@@ -781,12 +802,21 @@ window.FwHubSpecs = function (ctx) {
     return row ? row.name : null;
   };
 
-  // After the boot: the list, and the view a link asked for (`""`: the
-  // Specs view as it was left; an id: that spec).
-  function begin(link) {
+  // A `#spec=<id>` link opens that spec, `#specs` the view as it was
+  // left; the hash is dropped once followed.
+  function follow() {
+    const link = /^#specs?(?:=([\w-]{1,64}))?$/.exec(window.location.hash);
+    if (!link) return;
+    history.replaceState(null, "", window.location.pathname);
+    if (link[1]) open(link[1]);
+    else setView("specs");
+  }
+  window.addEventListener("hashchange", follow);
+
+  // After the boot: the list, and the view a link asks for.
+  function begin() {
     loadList();
-    if (link) open(link);
-    else if (link === "") setView("specs");
+    follow();
   }
 
   return {

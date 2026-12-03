@@ -110,15 +110,15 @@
   font-stretch: 87.5%;
   text-align: left;
   cursor: pointer;
-  transition: transform .12s var(--ease), box-shadow .12s, border-color .12s;
+  transition: box-shadow .12s, border-color .12s;
 }
 .suggest-chip.git { border-left-color: var(--brass); }
 .suggest-chip.used { border-left-color: var(--signal); }
 .suggest-chip.worktree { opacity: .72; }
 .suggest-chip svg { flex: none; width: .65rem; height: .65rem; color: var(--ink-3); transition: color .12s; }
-.suggest-chip:hover { border-color: var(--ink-2); box-shadow: 2px 2px 0 var(--rule-2); transform: translate(-1px, -1px); opacity: 1; }
+.suggest-chip:hover { border-color: var(--ink-2); box-shadow: 2px 2px 0 var(--rule-2); opacity: 1; }
 .suggest-chip:hover svg { color: var(--signal); }
-.suggest-chip:active { box-shadow: none; transform: none; }
+.suggest-chip:active { box-shadow: none; }
 .suggest-chip:focus-visible { outline: 2px solid var(--signal); outline-offset: 1px; }
 .sg-text { display: grid; min-width: 0; line-height: 1.25; }
 .sg-text b, .sg-text small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

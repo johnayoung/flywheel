@@ -35,11 +35,11 @@
   letter-spacing: .1em;
   text-transform: uppercase;
   white-space: nowrap;
-  transition: transform .12s var(--ease), box-shadow .12s, background .12s;
+  transition: box-shadow .12s, background .12s;
 }
 
-.slab:not(:disabled):hover { box-shadow: 3px 3px 0 var(--ink); transform: translate(-1px, -1px); }
-.slab:not(:disabled):active { box-shadow: none; transform: none; }
+.slab:not(:disabled):hover { box-shadow: 3px 3px 0 var(--ink); }
+.slab:not(:disabled):active { box-shadow: none; }
 .slab svg { width: .75rem; height: .75rem; }
 .slab kbd { border-color: currentColor; color: inherit; background: transparent; opacity: .7; }
 

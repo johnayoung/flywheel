@@ -2445,6 +2445,42 @@ fn a_subagent_id_seen_again_finishes_its_newest_run() {
 }
 
 #[test]
+fn a_subagent_resumed_after_an_unannounced_end_leaves_no_run_behind() {
+    let (_dir, telemetry) = open();
+    let start = recent();
+    // Its first run never reports a stop (stopped mid-call), then it is
+    // resumed and that run ends normally.
+    hooks(
+        &telemetry,
+        "s",
+        start,
+        &[
+            ("UserPromptSubmit", json!({"prompt": "watch it"})),
+            ("SubagentStart", json!({"agent_id": "ag1"})),
+            (
+                "PreToolUse",
+                json!({"tool_name": "Bash", "tool_use_id": "b1", "agent_id": "ag1"}),
+            ),
+            ("Stop", json!({})),
+        ],
+    );
+    hooks(
+        &telemetry,
+        "s",
+        start + 10_000,
+        &[
+            ("UserPromptSubmit", json!({"prompt": "again"})),
+            ("SubagentStart", json!({"agent_id": "ag1"})),
+            ("SubagentStop", json!({"agent_id": "ag1"})),
+            ("Stop", json!({})),
+        ],
+    );
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!((snap.status.as_str(), snap.background), ("done", 0));
+    assert!(snap.tool.is_none(), "the dead run's call is gone");
+}
+
+#[test]
 fn what_refines_a_shown_state_is_read_back_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     {

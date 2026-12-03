@@ -917,6 +917,16 @@ impl SessionState {
                 }
             }
             What::SubagentStarted { id, kind } => {
+                // An agent id runs once at a time: a run of it still active
+                // ended unannounced (stopped, killed) before this resume.
+                for item in self.work.iter_mut().filter(|item| {
+                    item.agent.as_deref() == Some(id) && item.status == WorkStatus::Active
+                }) {
+                    item.status = WorkStatus::Done;
+                    item.finished = Some(ts);
+                    item.doing = None;
+                }
+                self.open.retain(|o| o.agent.as_deref() != Some(id));
                 // The oldest spawned item of its type nobody claimed yet.
                 let unclaimed = |item: &&mut WorkItem| {
                     item.source == WorkSource::Subagent

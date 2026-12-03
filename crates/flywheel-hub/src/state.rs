@@ -266,6 +266,11 @@ pub struct SessionRecord {
     /// session's directory, read-only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_of: Option<String>,
+    /// A requested reviewer (`request_review`), or a successor carrying its
+    /// review on: the head it reviews. Its worktree holds that head from
+    /// its cut, so it is never taken for that head's author.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewing: Option<String>,
     /// A Claude session's account ([`crate::accounts`]): it runs under that
     /// token instead of the CLI's own login, on every relaunch and restore.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -727,6 +732,9 @@ pub struct PendingStart {
     /// starter's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub top_level: bool,
+    /// It starts as a requested reviewer of this head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewing: Option<String>,
 }
 
 /// A new worktree a pending start asks for: its task, and the branch to

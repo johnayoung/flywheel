@@ -238,6 +238,7 @@ impl mcp::Host for AgentHost {
             model: args.model.clone(),
             account: args.account.clone(),
             top_level: args.top_level,
+            reviewing: None,
         };
         if let Some(machine) = args.machine.as_deref() {
             return super::remote_agents::start(

@@ -328,6 +328,9 @@ pub struct CreateSession {
     /// not part of the API).
     #[serde(skip)]
     pub top_level: bool,
+    /// Start it as a requested reviewer of this head (not part of the API).
+    #[serde(skip)]
+    pub reviewing: Option<String>,
 }
 
 /// An agent session on another hub that starts one here.

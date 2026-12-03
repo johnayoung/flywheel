@@ -256,6 +256,7 @@ impl Hub {
             launch: from.launch.clone(),
             reviewer: None,
             review_of: None,
+            reviewing: from.reviewing.clone(),
             account: from.account.clone(),
             continues: Some(from.id.clone()),
             opened_by: None,

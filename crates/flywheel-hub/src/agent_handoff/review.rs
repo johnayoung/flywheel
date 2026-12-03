@@ -530,6 +530,7 @@ impl Hub {
             launch: Some(launch),
             reviewer: None,
             review_of: Some(author.id.clone()),
+            reviewing: None,
             // A Claude reviewer of a Claude author bills the same account.
             account: author
                 .account

@@ -44,6 +44,8 @@ pub struct AgentStart {
     pub account: Option<String>,
     /// Start it as the operator's (a top-level session), not the agent's.
     pub top_level: bool,
+    /// Start it as a requested reviewer of this head.
+    pub reviewing: Option<String>,
 }
 
 /// What became of a request to open a session.
@@ -338,6 +340,7 @@ impl Hub {
             labels: Default::default(),
             build_budget: from.no_build_budget.then_some(false),
             top_level: start.top_level,
+            reviewing: start.reviewing,
         };
         // Resolved now, so a bad folder is refused now.
         self.start_request(&from, &pending)?;
@@ -405,6 +408,7 @@ impl Hub {
             build_budget: request.build_budget,
             in_worktree: None,
             top_level: false,
+            reviewing: None,
         };
         self.decide_start(&opener, policy, pending)
     }
@@ -528,6 +532,7 @@ impl Hub {
             labels: pending.labels.clone(),
             build_budget: pending.build_budget,
             top_level: pending.top_level,
+            reviewing: pending.reviewing.clone(),
             ..CreateSession::default()
         })
     }
@@ -1287,6 +1292,7 @@ mod tests {
             launch: None,
             reviewer: None,
             review_of: None,
+            reviewing: None,
             account: None,
             continues: None,
             opened_by: opened_by.map(str::to_owned),

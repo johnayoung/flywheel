@@ -1573,6 +1573,52 @@ async fn a_requested_reviewer_is_not_the_author_of_the_head_it_was_cut_at() {
         )
         .await;
     assert!(said.starts_with("ok: all 1 commit"), "{said}");
+
+    // A reviewer that hands its review on: its successor, in the same
+    // worktree, is no more the author than it was.
+    std::fs::write(repo.join("f"), "2\n").unwrap();
+    git(&repo, &["commit", "-q", "-am", "c2"]);
+    let next_head = git(&repo, &["rev-parse", "HEAD"]);
+    lead.ok("request_review", json!({"base": head, "head": next_head}))
+        .await;
+    let view = hub
+        .named(&format!("review-{}", &next_head[..8]))
+        .await
+        .expect("the second reviewer");
+    let handing = hub.agent(&view);
+    handing.env(None).await;
+    handing.turn().await;
+    handing
+        .ok(
+            "handoff",
+            json!({"prompt": "Finish the review.", "name": "review-on", "reason": "Long context"}),
+        )
+        .await;
+    let (status, on) = hub
+        .call(
+            reqwest::Method::POST,
+            &format!("/api/sessions/{}/continue", handing.id),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{on}");
+    let on = hub.agent(&on);
+    on.env(None).await;
+    on.turn().await;
+    let said = on
+        .ok(
+            "record_review",
+            json!({"base": head, "head": next_head, "verdict": "READY"}),
+        )
+        .await;
+    assert!(!said.contains("you are its author"), "{said}");
+    let said = lead
+        .ok(
+            "check_reviewed",
+            json!({"range": format!("{head}..{next_head}")}),
+        )
+        .await;
+    assert!(said.starts_with("ok: all 1 commit"), "{said}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -156,6 +156,7 @@ mod tests {
             launch: None,
             reviewer: None,
             review_of: None,
+            reviewing: None,
             account: None,
             continues: None,
             opened_by: None,

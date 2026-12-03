@@ -153,6 +153,7 @@ impl Fanouts {
                 labels: Default::default(),
                 build_budget: None,
                 top_level: false,
+                reviewing: None,
             });
             let view = match created {
                 Ok(view) => view,

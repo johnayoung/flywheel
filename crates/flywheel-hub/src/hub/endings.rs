@@ -2453,6 +2453,8 @@ fn successor_start(record: &SessionRecord, successor: &Successor) -> PendingStar
         created_at: Utc::now(),
         build_budget: record.no_build_budget.then_some(false),
         top_level: false,
+        // A reviewer's successor carries its review on.
+        reviewing: record.reviewing.clone(),
         // The work goes on under the same labels (the hub sets its own).
         labels: record
             .labels
@@ -2513,6 +2515,7 @@ mod tests {
             launch: None,
             reviewer: None,
             review_of: None,
+            reviewing: None,
             account: None,
             continues: None,
             opened_by: opened_by.map(str::to_owned),

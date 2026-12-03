@@ -311,6 +311,7 @@ impl Hub {
                 .iter()
                 .filter_map(|w| credentials_hold(w, &name_of)),
         );
+        out.extend(self.spec_holds());
         out
     }
 
@@ -431,6 +432,12 @@ impl Hub {
         let answer = answer.trim();
         if answer.is_empty() {
             return Err(StateError::Invalid("give an answer".into()).into());
+        }
+        if id.starts_with("spec:") {
+            return Err(StateError::Invalid(
+                "spec questions are answered in the Specs view".into(),
+            )
+            .into());
         }
         let mut parts = id.splitn(3, ':');
         let (prefix, session, rest) = (

@@ -42,7 +42,7 @@ fn kind_of(raw: Option<&str>) -> Result<Option<HoldKind>, &'static str> {
         None => Ok(None),
         Some(word) => HoldKind::parse(word)
             .map(Some)
-            .ok_or("kind is needs_input, awaiting_approval, permission, or gate"),
+            .ok_or("kind is needs_input, awaiting_approval, permission, gate, or spec"),
     }
 }
 

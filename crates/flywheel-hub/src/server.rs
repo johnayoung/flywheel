@@ -103,6 +103,7 @@ mod sessions_api;
 mod settings_api;
 mod share_api;
 mod slots;
+mod specs_api;
 mod sweep_api;
 mod telemetry_api;
 mod templates_api;
@@ -438,6 +439,13 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
             "/api/sessions/{id}/labels",
             get(sessions_api::get_labels).patch(sessions_api::patch_labels),
         )
+        .route("/api/specs", get(specs_api::list).post(specs_api::start))
+        .route("/api/specs/{id}", get(specs_api::get))
+        .route("/api/specs/{id}/answer", post(specs_api::answer))
+        .route("/api/specs/{id}/discuss", post(specs_api::discuss))
+        .route("/api/specs/{id}/submit", post(specs_api::submit))
+        .route("/api/specs/{id}/approve", post(specs_api::approve))
+        .route("/api/specs/{id}/resume", post(specs_api::resume))
         .route("/api/holds", get(holds_api::list))
         .route("/api/holds/answer", post(holds_api::answer))
         .route("/api/holds/snooze", post(holds_api::snooze))

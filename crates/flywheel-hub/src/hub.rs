@@ -25,6 +25,7 @@ mod quota;
 mod relaunches;
 pub mod reviews;
 mod rulings;
+mod specs;
 mod starts;
 mod workstate;
 mod workstreams;
@@ -595,6 +596,9 @@ pub enum HubEvent {
     /// A session's telemetry changed: its row on the fleet board (see
     /// [`crate::telemetry`]). At most one per session per flush.
     Telemetry { snapshot: serde_json::Value },
+    /// A spec changed (asked, answered, drafted, approved, ...): re-read
+    /// it and the list.
+    Spec { id: String },
 }
 
 /// Facts about the server-owned PTY (present until the session is removed
@@ -722,6 +726,8 @@ pub struct Hub {
     leases: leases::LeaseRuntime,
     /// Review records (see [`crate::reviews`]).
     reviews: crate::reviews::ReviewStore,
+    /// Specs and their interviews (see [`crate::specs`]).
+    specs: crate::specs::SpecStore,
     /// What the telemetry capture knows beside the store (see
     /// `hub/telemetry.rs`).
     capture: telemetry::Capture,
@@ -846,6 +852,7 @@ impl Hub {
             loops: loops::Runtime::default(),
             leases: leases::LeaseRuntime::open(&options.state_dir),
             reviews: crate::reviews::ReviewStore::new(&options.state_dir),
+            specs: crate::specs::SpecStore::new(&options.state_dir),
             capture: telemetry::Capture::load(&options.state_dir),
             commands: CommandBook::new(
                 options.claude_config_dir.clone(),

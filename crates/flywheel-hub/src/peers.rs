@@ -315,8 +315,16 @@ pub fn peer_forbidden(path: &str) -> bool {
         || under("/api/flywheel/tasks")
         || under("/api/flywheel/pauses")
         || is_record_control(path)
+        || is_spec_decision(path)
         || under("/m")
         || !path.starts_with("/api")
+}
+
+/// `/api/specs/{id}/...` (answering, approving, resuming a spec: the
+/// operator's, as answering holds is).
+fn is_spec_decision(path: &str) -> bool {
+    path.strip_prefix("/api/specs/")
+        .is_some_and(|rest| rest.contains('/'))
 }
 
 /// `/api/sessions/{id}/record/...` (start and stop recording a session).
@@ -604,6 +612,9 @@ mod tests {
             // And answering holds (permission prompts, gates).
             "/api/holds/answer",
             "/api/holds/snooze",
+            // And deciding a spec.
+            "/api/specs/spec-1/answer",
+            "/api/specs/spec-1/approve",
             "/m/b/api/sessions",
             "/",
             "/login",
@@ -611,6 +622,8 @@ mod tests {
             assert!(peer_forbidden(refused), "{refused}");
         }
         for allowed in [
+            "/api/specs",
+            "/api/specs/spec-1",
             "/api/sessions",
             "/api/sessions/abc/ws",
             "/api/events",

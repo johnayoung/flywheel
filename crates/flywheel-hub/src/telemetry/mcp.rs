@@ -71,6 +71,9 @@ pub const CHECK_REVIEWED_TOOL: &str = "check_reviewed";
 pub const REQUEST_REVIEW_TOOL: &str = "request_review";
 /// The adopt tool's name on the server.
 pub const ADOPT_TOOL: &str = "adopt_worktree";
+/// The spec interview tools' names on the server (see [`crate::specs`]).
+pub const SPEC_ASK_TOOL: &str = "spec_ask";
+pub const SPEC_DRAFT_TOOL: &str = "spec_draft";
 
 /// What an agent asks the `lease` tool for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -208,6 +211,15 @@ pub trait Host {
     ) -> Result<String, String>;
     /// Track a worktree made outside the hub.
     fn adopt_worktree(&self, adopt: &crate::hub::changes::Adopt) -> Result<String, String>;
+    /// Record a batch of spec questions (or answer a discussion in the
+    /// open one) for the caller's spec; never blocks.
+    fn spec_ask(&self, _args: &Value) -> Result<String, String> {
+        Err("this hub keeps no specs".into())
+    }
+    /// Record a new draft of the caller's spec.
+    fn spec_draft(&self, _args: &Value) -> Result<String, String> {
+        Err("this hub keeps no specs".into())
+    }
     /// Keep a proposed handoff for the operator; what to tell the agent.
     fn handoff(
         &self,
@@ -951,6 +963,128 @@ fn check_reviewed_tool() -> Value {
     })
 }
 
+fn spec_ask_tool() -> Value {
+    let option = json!({
+        "type": "object",
+        "properties": {
+            "label": { "type": "string", "description": "The option, in a few words." },
+            "detail": { "type": "string", "description": "What choosing it means." },
+            "effect": { "type": "string", "description": "What the operator will see under it, in a line." }
+        },
+        "required": ["label", "detail"]
+    });
+    json!({
+        "name": SPEC_ASK_TOOL,
+        "title": "Ask spec questions",
+        "description": "Ask the operator 1-5 questions about the spec you are writing (only what the \
+                        code cannot settle). The first call names the spec and gives the \
+                        operator's request. Returns at once: end your turn; the answers arrive as \
+                        your next prompt. While a batch is open, call it with only that batch's \
+                        question ids to answer a discussion (reply) or change their options. At \
+                        most 10 questions over a spec's life.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "First call: the spec's name, a kebab slug." },
+                "request": { "type": "string", "description": "First call: the operator's request, verbatim." },
+                "questions": {
+                    "type": "array",
+                    "description": "1-5 questions.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "A short id, new for a new batch (q1, q2, ...)." },
+                            "theme": { "type": "string", "description": "What it is about, in a few words." },
+                            "text": { "type": "string", "description": "The question." },
+                            "why": { "type": "string", "description": "Why it matters: what the code cannot settle." },
+                            "stakes": { "type": "string", "enum": ["high", "low"] },
+                            "options": { "type": "array", "items": option, "description": "2-4 options." },
+                            "recommended": { "type": "integer", "description": "The index of the option you recommend." },
+                            "reply": { "type": "string", "description": "Optional: your reply to the operator's discussion on this question." }
+                        },
+                        "required": ["id", "theme", "text", "why", "stakes", "options", "recommended"]
+                    }
+                }
+            },
+            "required": ["questions"]
+        }
+    })
+}
+
+fn spec_draft_tool() -> Value {
+    json!({
+        "name": SPEC_DRAFT_TOOL,
+        "title": "Write the spec",
+        "description": "Record a new version of the spec you are writing, as structured data the \
+                        operator reads and approves in the hub. Every criterion needs a check; a \
+                        held-out criterion needs a command check. Refused once the spec is \
+                        approved.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "draft": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "The spec's title." },
+                        "size": { "type": "string", "enum": ["S", "M", "L"] },
+                        "outcome": { "type": "string", "description": "What the operator sees when it is done." },
+                        "background": { "type": "string" },
+                        "scope_in": { "type": "array", "items": { "type": "string" } },
+                        "scope_out": { "type": "array", "items": { "type": "string" } },
+                        "criteria": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string", "description": "C1, C2, ..." },
+                                    "text": { "type": "string" },
+                                    "check": {
+                                        "type": "object",
+                                        "properties": {
+                                            "kind": { "type": "string", "enum": ["command", "manual"] },
+                                            "how": { "type": "string" }
+                                        },
+                                        "required": ["kind", "how"]
+                                    },
+                                    "visibility": { "type": "string", "enum": ["visible", "held-out"] },
+                                    "milestone": { "type": "string" }
+                                },
+                                "required": ["id", "text", "check", "visibility"]
+                            }
+                        },
+                        "decisions": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "text": { "type": "string" },
+                                    "source": { "type": "string", "description": "operator (which answer), code, or you." }
+                                },
+                                "required": ["text", "source"]
+                            }
+                        },
+                        "milestones": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "what": { "type": "string" },
+                                    "risk": { "type": "string", "description": "Optional: why its start waits on the operator (spends money, touches protected paths)." }
+                                },
+                                "required": ["name", "what"]
+                            }
+                        },
+                        "estimate": { "type": "string" }
+                    },
+                    "required": ["name", "size", "outcome", "criteria"]
+                }
+            },
+            "required": ["draft"]
+        }
+    })
+}
+
 /// The `label` tool's arguments as a change and its condition.
 fn label_args(
     args: &Value,
@@ -1037,6 +1171,8 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 request_review_tool(),
                 check_reviewed_tool(),
                 adopt_tool(),
+                spec_ask_tool(),
+                spec_draft_tool(),
             ] })),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str);
@@ -1334,6 +1470,16 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 Ok(match host.adopt_worktree(&adopt) {
                     Ok(said) => text_result(said, false),
                     Err(why) => text_result(format!("Not adopted: {why}"), true),
+                })
+            } else if name == Some(SPEC_ASK_TOOL) {
+                Ok(match host.spec_ask(args) {
+                    Ok(said) => text_result(said, false),
+                    Err(why) => text_result(format!("Not asked: {why}"), true),
+                })
+            } else if name == Some(SPEC_DRAFT_TOOL) {
+                Ok(match host.spec_draft(args) {
+                    Ok(said) => text_result(said, false),
+                    Err(why) => text_result(format!("Not recorded: {why}"), true),
                 })
             } else if name == Some(CHECK_REVIEWED_TOOL) {
                 let twins = args.get("patch_equivalent").and_then(Value::as_bool) == Some(true);
@@ -1745,9 +1891,16 @@ mod tests {
                 RECORD_REVIEW_TOOL,
                 REQUEST_REVIEW_TOOL,
                 CHECK_REVIEWED_TOOL,
-                ADOPT_TOOL
+                ADOPT_TOOL,
+                SPEC_ASK_TOOL,
+                SPEC_DRAFT_TOOL
             ]
         );
+        // A host that keeps no specs says so, as an error.
+        let spec = answer(&json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": {"name": SPEC_ASK_TOOL, "arguments": {"questions": []}}}))
+        .unwrap();
+        assert_eq!(spec["result"]["isError"], true);
         let asked = answer(&json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
             "params": {"name": ASK_TOOL, "arguments": {"kind": "run", "text": "Run it", "command": "sudo true"}}}))
         .unwrap();

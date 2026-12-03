@@ -96,14 +96,18 @@ pub enum HoldKind {
     Permission,
     /// A flywheel manual gate.
     Gate,
+    /// Spec questions waiting on the operator (answered in the Specs
+    /// view).
+    Spec,
 }
 
 impl HoldKind {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::NeedsInput,
         Self::AwaitingApproval,
         Self::Permission,
         Self::Gate,
+        Self::Spec,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -112,6 +116,7 @@ impl HoldKind {
             Self::AwaitingApproval => "awaiting_approval",
             Self::Permission => "permission",
             Self::Gate => "gate",
+            Self::Spec => "spec",
         }
     }
 

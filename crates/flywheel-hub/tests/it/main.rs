@@ -35,6 +35,7 @@ mod search;
 mod server;
 mod settings;
 mod share;
+mod specs;
 mod stalled_readers;
 mod status;
 mod sweep;

@@ -1,0 +1,339 @@
+use super::*;
+
+fn question(id: &str) -> Value {
+    json!({
+        "id": id, "theme": format!("theme {id}"), "text": format!("what about {id}?"),
+        "why": "the code cannot say", "stakes": "high",
+        "options": [
+            {"label": "first", "detail": "do the first", "effect": "you see one"},
+            {"label": "second", "detail": "do the second"}
+        ],
+        "recommended": 1
+    })
+}
+
+fn first_ask(ids: &[&str]) -> Ask {
+    parse_ask(&json!({
+        "name": "my-spec", "request": "build the thing",
+        "questions": ids.iter().map(|i| question(i)).collect::<Vec<_>>()
+    }))
+    .unwrap()
+}
+
+fn more(ids: &[&str]) -> Ask {
+    parse_ask(&json!({ "questions": ids.iter().map(|i| question(i)).collect::<Vec<_>>() })).unwrap()
+}
+
+fn draft_json() -> Value {
+    json!({
+        "name": "My spec", "size": "m", "outcome": "it works",
+        "scope_in": ["a"], "scope_out": ["b"],
+        "criteria": [
+            {"id": "C1", "text": "does a", "check": {"kind": "command", "how": "cargo test a"},
+             "visibility": "held-out", "milestone": "M1"},
+            {"id": "C2", "text": "looks | right", "check": {"kind": "manual", "how": "look"},
+             "visibility": "visible"}
+        ],
+        "decisions": [{"text": "one way", "source": "operator, Q1"}],
+        "milestones": [{"name": "M1", "what": "all", "risk": true}]
+    })
+}
+
+fn store() -> (tempfile::TempDir, SpecStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SpecStore::new(dir.path());
+    (dir, store)
+}
+
+fn you(choice: usize) -> Answer {
+    Answer {
+        choice: Some(choice),
+        own: None,
+        source: "you".into(),
+    }
+}
+
+#[test]
+fn ask_arguments_are_checked_and_errors_name_the_field() {
+    let mut bad = question("q1");
+    bad["options"] = json!([{"label": "only", "detail": "one"}]);
+    let err = parse_ask(&json!({"questions": [bad]})).unwrap_err();
+    assert!(err.contains("questions[0].options"), "{err}");
+    let mut bad = question("q1");
+    bad["recommended"] = json!(5);
+    let err = parse_ask(&json!({"questions": [bad]})).unwrap_err();
+    assert!(err.contains("questions[0].recommended"), "{err}");
+    let mut bad = question("q1");
+    bad["stakes"] = json!("medium");
+    assert!(
+        parse_ask(&json!({"questions": [bad]}))
+            .unwrap_err()
+            .contains("stakes")
+    );
+    let mut bad = question("q1");
+    bad["options"][1]["detail"] = json!("");
+    assert!(
+        parse_ask(&json!({"questions": [bad]}))
+            .unwrap_err()
+            .contains("questions[0].options[1].detail")
+    );
+    let six: Vec<Value> = (0..6).map(|i| question(&format!("q{i}"))).collect();
+    assert!(
+        parse_ask(&json!({"questions": six}))
+            .unwrap_err()
+            .contains("1-5")
+    );
+    assert!(
+        parse_ask(&json!({"name": "Not A Slug", "questions": [question("q1")]}))
+            .unwrap_err()
+            .contains("kebab")
+    );
+    let twice = parse_ask(&json!({"questions": [question("q1"), question("q1")]}));
+    assert!(twice.unwrap_err().contains("twice"));
+}
+
+#[test]
+fn the_first_ask_creates_the_spec_and_later_ones_open_batches_within_the_cap() {
+    let (dir, store) = store();
+    let folder = dir.path().join("repo");
+    let refused = store.ask("s1", &folder, &more(&["q1"]), 1).unwrap_err();
+    assert!(refused.to_string().contains("name is missing"), "{refused}");
+
+    let asked = store
+        .ask("s1", &folder, &first_ask(&["q1", "q2"]), 10)
+        .unwrap();
+    assert_eq!(asked.batch, 1);
+    assert!(asked.spec.id.starts_with("spec-") && asked.spec.id.len() == 13);
+    assert_eq!(asked.spec.state, SpecState::Asking);
+    let id = asked.spec.id.clone();
+
+    // A batch is open: only its questions may be named.
+    let err = store.ask("s1", &folder, &more(&["q3"]), 11).unwrap_err();
+    assert!(err.to_string().contains("batch 1 is open"), "{err}");
+
+    // Another session cannot take the name.
+    let err = store
+        .ask("s2", &folder, &first_ask(&["x"]), 12)
+        .unwrap_err();
+    assert!(err.to_string().contains("taken"), "{err}");
+
+    store.answer(&id, "q1", &you(0), 20).unwrap();
+    let (spec, batch, sent) = store.submit(&id, 30).unwrap();
+    assert_eq!((spec.state, batch), (SpecState::Writing, Some(1)));
+    assert_eq!(sent.len(), 2);
+    let q2 = sent.iter().find(|q| q.qid == "q2").unwrap();
+    assert_eq!(q2.answer.as_ref().unwrap().source, "recommended");
+    assert_eq!(q2.answer.as_ref().unwrap().choice, Some(1));
+
+    // A submitted question's id is not reused.
+    let err = store.ask("s1", &folder, &more(&["q1"]), 40).unwrap_err();
+    assert!(err.to_string().contains("earlier batch"), "{err}");
+    let asked = store
+        .ask("s1", &folder, &more(&["q3", "q4", "q5", "q6", "q7"]), 41)
+        .unwrap();
+    assert_eq!(asked.batch, 2);
+    store.submit(&id, 42).unwrap();
+    let err = store
+        .ask("s1", &folder, &more(&["q8", "q9", "q10", "q11"]), 43)
+        .unwrap_err();
+    assert!(err.to_string().contains("at most 10"), "{err}");
+
+    // The batches and answers outlive the store.
+    drop(store);
+    let again = SpecStore::new(dir.path());
+    let record = again.get(&id).unwrap();
+    assert_eq!(record.batches.len(), 2);
+    assert_eq!(record.questions.len(), 7);
+    assert_eq!(record.questions[0].qid, "q1");
+    assert_eq!(record.questions[0].answer, Some(you(0)));
+    assert_eq!(again.bound("s1").unwrap().unwrap().id, id);
+}
+
+#[test]
+fn a_reply_in_the_open_batch_updates_the_question_and_joins_its_discussion() {
+    let (dir, store) = store();
+    let id = store
+        .ask("s1", dir.path(), &first_ask(&["q1", "q2"]), 1)
+        .unwrap()
+        .spec
+        .id;
+    store.answer(&id, "q1", &you(0), 2).unwrap();
+    store.answer(&id, "q2", &you(1), 2).unwrap();
+    let (_, q) = store.discuss(&id, "q1", "  why not both?  ", 3).unwrap();
+    assert_eq!(q.messages.len(), 1);
+    assert_eq!(q.messages[0].who, "you");
+    assert_eq!(q.messages[0].text, "why not both?");
+    // The discussion leaves the question as it was.
+    assert_eq!(q.answer, Some(you(0)));
+    let prompt = discussion_prompt(&q, "why not both?");
+    assert!(prompt.starts_with("Discussion on spec question q1 (theme q1): why not both?"));
+    assert!(prompt.contains("Reply by calling spec_ask"));
+
+    // The reply changes q1's options (its pick goes) and keeps q2's.
+    let mut changed = question("q1");
+    changed["options"][0]["label"] = json!("both");
+    changed["reply"] = json!("both works");
+    let reply = parse_ask(&json!({"questions": [changed]})).unwrap();
+    let asked = store.ask("s1", dir.path(), &reply, 4).unwrap();
+    assert!(asked.updated);
+    assert_eq!(asked.batch, 1);
+    let record = store.get(&id).unwrap();
+    let q1 = &record.questions[0];
+    assert_eq!(q1.options[0].label, "both");
+    assert_eq!(q1.answer, None);
+    assert_eq!(q1.reply.as_deref(), Some("both works"));
+    assert_eq!(
+        q1.messages
+            .iter()
+            .map(|m| m.who.as_str())
+            .collect::<Vec<_>>(),
+        ["you", "agent"]
+    );
+    assert_eq!(record.questions[1].answer, Some(you(1)));
+    assert_eq!(record.open_unanswered(), 1);
+}
+
+#[test]
+fn drafts_are_versioned_and_refused_when_a_check_is_missing_or_wrong() {
+    let (dir, store) = store();
+    let id = store
+        .ask("s1", dir.path(), &first_ask(&["q1"]), 1)
+        .unwrap()
+        .spec
+        .id;
+    let draft = parse_draft(&draft_json()).unwrap();
+    assert_eq!(draft.size, "M");
+    assert_eq!(draft.milestones[0].risk.as_deref(), Some("risky"));
+    // A batch is open: the draft is kept, the state stays asking.
+    let (spec, v1) = store.draft("s1", &draft, 2).unwrap();
+    assert_eq!((spec.state, v1), (SpecState::Asking, 1));
+    store.submit(&id, 3).unwrap();
+    let (spec, v2) = store.draft("s1", &draft, 4).unwrap();
+    assert_eq!((spec.state, v2), (SpecState::Ready, 2));
+    assert_eq!(spec.size.as_deref(), Some("M"));
+
+    let mut no_check = draft_json();
+    no_check["criteria"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("check");
+    let err = parse_draft(&no_check).unwrap_err();
+    assert!(err.contains("criterion C2 has no check"), "{err}");
+    let mut empty_how = draft_json();
+    empty_how["criteria"][0]["check"]["how"] = json!("  ");
+    let err = parse_draft(&empty_how).unwrap_err();
+    assert!(
+        err.contains("criterion C1") && err.contains("check.how"),
+        "{err}"
+    );
+    let mut manual_held_out = draft_json();
+    manual_held_out["criteria"][1]["visibility"] = json!("held-out");
+    let err = parse_draft(&manual_held_out).unwrap_err();
+    assert!(err.contains("criterion C2 is held-out"), "{err}");
+    let mut none = draft_json();
+    none["criteria"] = json!([]);
+    assert!(parse_draft(&none).unwrap_err().contains("criteria"));
+    assert_eq!(store.get(&id).unwrap().draft.unwrap().version, 2);
+}
+
+#[test]
+fn edited_answers_are_sent_again_alone_and_approval_locks_the_spec() {
+    let (dir, store) = store();
+    let id = store
+        .ask("s1", dir.path(), &first_ask(&["q1", "q2"]), 1)
+        .unwrap()
+        .spec
+        .id;
+    let err = store.approvable(&id).unwrap_err();
+    assert!(err.to_string().contains("open"), "{err}");
+    let (spec, batch, sent) = store.submit(&id, 5).unwrap();
+    let prompt = answers_prompt(&spec.name, batch, &sent);
+    assert!(prompt.starts_with("Spec answers for my-spec, round 1:\n"));
+    assert!(prompt.contains("- theme q1: second (recommended)"));
+    assert!(prompt.ends_with("else write the spec with spec_draft."));
+
+    let err = store.submit(&id, 6).unwrap_err();
+    assert!(err.to_string().contains("no answer changed"), "{err}");
+    store
+        .answer(
+            &id,
+            "q2",
+            &Answer {
+                choice: None,
+                own: Some("my way".into()),
+                source: "you".into(),
+            },
+            7,
+        )
+        .unwrap();
+    let (spec, batch, sent) = store.submit(&id, 8).unwrap();
+    assert_eq!(batch, None);
+    assert_eq!(spec.state, SpecState::Writing);
+    let prompt = answers_prompt(&spec.name, batch, &sent);
+    assert!(prompt.starts_with("Changed spec answers for my-spec:\n"));
+    assert!(prompt.contains("- theme q2: my way (your own words)"));
+    assert!(!prompt.contains("theme q1"));
+    assert!(store.submit(&id, 9).is_err());
+
+    let err = store.approvable(&id).unwrap_err();
+    assert!(err.to_string().contains("no draft"), "{err}");
+    store
+        .draft("s1", &parse_draft(&draft_json()).unwrap(), 10)
+        .unwrap();
+    let (record, draft) = store.approvable(&id).unwrap();
+    let markdown = render_markdown(&record.spec, &draft, 1_764_720_000_000);
+    assert!(markdown.starts_with("# My spec\n"));
+    assert!(markdown.contains("| C1 | M1 | does a | command: cargo test a | held-out |"));
+    assert!(markdown.contains("looks \\| right"));
+    assert!(markdown.contains("| M1 | all | risky |"));
+    let spec = store
+        .approved(&id, Path::new("/x/00001-FEATURE-my-spec.md"), "abc", 11)
+        .unwrap();
+    assert_eq!(spec.state, SpecState::Approved);
+    assert_eq!(spec.export_sha.as_deref(), Some("abc"));
+    let err = store
+        .draft("s1", &parse_draft(&draft_json()).unwrap(), 12)
+        .unwrap_err();
+    assert!(err.to_string().contains("approved"), "{err}");
+    assert!(store.ask("s1", dir.path(), &more(&["q9"]), 13).is_err());
+    assert!(store.answer(&id, "q1", &you(0), 14).is_err());
+}
+
+#[test]
+fn the_resume_prompt_carries_the_request_answers_discussion_and_draft() {
+    let (dir, store) = store();
+    let id = store
+        .ask("s1", dir.path(), &first_ask(&["q1", "q2", "q3"]), 1)
+        .unwrap()
+        .spec
+        .id;
+    store.answer(&id, "q1", &you(0), 2).unwrap();
+    store
+        .answer(
+            &id,
+            "q2",
+            &Answer {
+                choice: None,
+                own: Some("in my words".into()),
+                source: "you".into(),
+            },
+            3,
+        )
+        .unwrap();
+    store.discuss(&id, "q3", "hmm, maybe", 4).unwrap();
+    store
+        .draft("s1", &parse_draft(&draft_json()).unwrap(), 5)
+        .unwrap();
+    let record = store.get(&id).unwrap();
+    let prompt = resume_prompt(&record);
+    assert!(prompt.contains("build the thing"));
+    assert!(prompt.contains("answer: first (you)"));
+    assert!(prompt.contains("answer: in my words (your own words)"));
+    assert!(prompt.contains("you: hmm, maybe"));
+    assert!(prompt.contains("The latest draft (version 1)"));
+    assert!(prompt.contains("\"outcome\":\"it works\""));
+    assert!(prompt.contains("Wait: end your turn now"));
+    let rebound = store.rebind(&id, "s2").unwrap();
+    assert_eq!(rebound.session_id.as_deref(), Some("s2"));
+    assert!(store.bound("s1").unwrap().is_none());
+}

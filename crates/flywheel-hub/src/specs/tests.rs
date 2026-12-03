@@ -337,3 +337,33 @@ fn the_resume_prompt_carries_the_request_answers_discussion_and_draft() {
     assert_eq!(rebound.session_id.as_deref(), Some("s2"));
     assert!(store.bound("s1").unwrap().is_none());
 }
+
+#[test]
+fn a_pick_follows_its_option_when_the_session_reorders_them() {
+    let opt = |l: &str| QuestionOption {
+        label: l.into(),
+        detail: String::new(),
+        effect: None,
+    };
+    let old = serde_json::to_string(&vec![opt("A"), opt("B"), opt("C")]).unwrap();
+    let picked_b = r#"{"choice":1,"source":"you"}"#;
+    // Reordered and one added: the pick moves with "B".
+    let moved = remap_answer(
+        Some(picked_b),
+        &old,
+        &[opt("New"), opt("C"), opt("B"), opt("A")],
+    );
+    let moved: Answer = serde_json::from_str(&moved.expect("kept")).unwrap();
+    assert_eq!(moved.choice, Some(2));
+    assert_eq!(moved.source, "you");
+    // The picked option is gone: the pick is cleared.
+    assert_eq!(
+        remap_answer(Some(picked_b), &old, &[opt("A"), opt("C")]),
+        None
+    );
+    // Own words stand whatever the options become.
+    let own = r#"{"own":"mine","source":"you"}"#;
+    assert!(remap_answer(Some(own), &old, &[opt("Z")]).is_some());
+    // Nothing saved, nothing to keep.
+    assert_eq!(remap_answer(None, &old, &[opt("A")]), None);
+}

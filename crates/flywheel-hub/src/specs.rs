@@ -777,6 +777,24 @@ fn set_state(tx: &Transaction<'_>, id: &str, state: SpecState) -> rusqlite::Resu
     Ok(())
 }
 
+/// The saved answer after a question's options are replaced: an own-words
+/// answer stands, a picked option follows its label to its new index, and a
+/// pick whose option is gone is cleared.
+fn remap_answer(
+    answer_json: Option<&str>,
+    old_options_json: &str,
+    new_options: &[QuestionOption],
+) -> Option<String> {
+    let mut answer: Answer = serde_json::from_str(answer_json?).ok()?;
+    if answer.own.is_some() {
+        return serde_json::to_string(&answer).ok();
+    }
+    let old: Vec<QuestionOption> = serde_json::from_str(old_options_json).ok()?;
+    let label = &old.get(answer.choice?)?.label;
+    answer.choice = Some(new_options.iter().position(|o| &o.label == label)?);
+    serde_json::to_string(&answer).ok()
+}
+
 fn add_message(
     tx: &Transaction<'_>,
     spec: &str,
@@ -957,17 +975,21 @@ impl SpecStore {
                 }
                 for q in &ask.questions {
                     let options = serde_json::to_string(&q.options).unwrap_or_default();
-                    let old_options: String = tx.query_row(
-                        "SELECT options_json FROM spec_questions WHERE spec_id = ?1 AND qid = ?2",
+                    let (old_options, old_answer): (String, Option<String>) = tx.query_row(
+                        "SELECT options_json, answer_json FROM spec_questions \
+                         WHERE spec_id = ?1 AND qid = ?2",
                         params![spec.id, q.id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )?;
-                    // New options make an earlier pick meaningless.
-                    let options_changed = old_options != options;
+                    // A pick follows its option by label when the session
+                    // reorders or adds options; it is cleared only when the
+                    // picked option is gone.
+                    let answer = remap_answer(old_answer.as_deref(), &old_options, &q.options);
+                    let cleared = old_answer.is_some() && answer.is_none();
                     tx.execute(
                         "UPDATE spec_questions SET theme = ?3, text = ?4, why = ?5, stakes = ?6, \
                          options_json = ?7, recommended = ?8, reply = COALESCE(?9, reply), \
-                         answer_json = CASE WHEN ?10 THEN NULL ELSE answer_json END, \
+                         answer_json = ?11, \
                          answered_at = CASE WHEN ?10 THEN NULL ELSE answered_at END \
                          WHERE spec_id = ?1 AND qid = ?2",
                         params![
@@ -980,7 +1002,8 @@ impl SpecStore {
                             options,
                             i64::try_from(q.recommended).unwrap_or(0),
                             q.reply,
-                            options_changed,
+                            cleared,
+                            answer,
                         ],
                     )?;
                     if let Some(reply) = &q.reply {

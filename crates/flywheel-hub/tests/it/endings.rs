@@ -1455,6 +1455,79 @@ async fn a_requested_review_starts_a_reviewer_child_at_the_head() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_requested_reviewer_is_not_the_author_of_the_head_it_was_cut_at() {
+    let mut hub = TestHub::start().await;
+    let repo = hub.root.join("repo");
+    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("f"), "0\n").unwrap();
+    git(&repo, &["add", "f"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub
+        .claude(
+            "worker",
+            Some(&lead),
+            json!({"worktree": {"task": "feat-a"}}),
+        )
+        .await;
+    for agent in [&lead, &worker] {
+        agent.turn().await;
+    }
+
+    // A worker reviewing the commit it made on its own branch is still its
+    // author.
+    let wt = PathBuf::from(
+        hub.session(&worker.id).await["worktree"]["path"]
+            .as_str()
+            .unwrap(),
+    );
+    std::fs::write(wt.join("f"), "w\n").unwrap();
+    git(&wt, &["commit", "-q", "-am", "w1"]);
+    let own = git(&wt, &["rev-parse", "HEAD"]);
+    let said = worker
+        .ok(
+            "record_review",
+            json!({"base": base, "head": own, "verdict": "READY"}),
+        )
+        .await;
+    assert!(said.contains("you are its author"), "{said}");
+
+    // The lead's own commit on main, with no worktree session holding it:
+    // the reviewer it asks for is cut at that head, yet its review covers.
+    std::fs::write(repo.join("f"), "1\n").unwrap();
+    git(&repo, &["commit", "-q", "-am", "c1"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    lead.ok("request_review", json!({"base": base, "head": head}))
+        .await;
+    let view = hub
+        .named(&format!("review-{}", &head[..8]))
+        .await
+        .expect("the reviewer session");
+    let dir = PathBuf::from(view["worktree"]["path"].as_str().unwrap());
+    assert_eq!(git(&dir, &["rev-parse", "HEAD"]), head);
+    let reviewer = hub.agent(&view);
+    reviewer.env(None).await;
+    reviewer.turn().await;
+    let said = reviewer
+        .ok(
+            "record_review",
+            json!({"base": base, "head": head, "verdict": "READY"}),
+        )
+        .await;
+    assert!(!said.contains("you are its author"), "{said}");
+    let said = lead
+        .ok(
+            "check_reviewed",
+            json!({"range": format!("{base}..{head}")}),
+        )
+        .await;
+    assert!(said.starts_with("ok: all 1 commit"), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_gets_three_review_rounds_then_goes_to_the_operator() {
     let mut hub = TestHub::start().await;
     let repo = hub.root.join("repo");

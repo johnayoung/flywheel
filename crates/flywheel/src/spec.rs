@@ -369,7 +369,9 @@ const NUMBER_LOCK: &str = ".spec-number.lock";
 
 /// An exclusive OS lock on `.spec-number.lock`, released on drop or when
 /// the holding process dies.
-struct NumberLock(#[allow(dead_code)] fs::File);
+struct NumberLock {
+    _file: fs::File,
+}
 
 impl NumberLock {
     fn take(root: &Path) -> Result<Self, SpecError> {
@@ -383,7 +385,7 @@ impl NumberLock {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Self(file)),
+                Ok(()) => return Ok(Self { _file: file }),
                 Err(fs::TryLockError::WouldBlock) => {
                     if std::time::Instant::now() > deadline {
                         return Err(SpecError::Invalid(format!(

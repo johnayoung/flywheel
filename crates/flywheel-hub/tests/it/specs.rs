@@ -741,3 +741,28 @@ fn render(draft: &flywheel_hub::specs::Draft) -> String {
     let stored = store.get(&spec.id).unwrap().draft.unwrap();
     flywheel_hub::specs::render_markdown(&spec, &stored, 3)
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_with_its_own_name_keeps_it_on_spec_ask() {
+    let hub = TestHub::start().await;
+    let (session, agent) = hub.spec_session("pin a row").await;
+    let (status, body) = hub
+        .call(
+            reqwest::Method::PATCH,
+            &format!("/api/sessions/{session}"),
+            Some(json!({"name": "my-lead"})),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    let (failed, said) = hub
+        .tool(
+            &agent,
+            "spec_ask",
+            json!({"name": "pin-row", "request": "pin a row",
+                   "questions": [question("q1", "where")]}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let view = hub.get(&format!("/api/specs/{}", spec_id(&said))).await;
+    assert_eq!(view["session"]["name"], "my-lead", "{view}");
+}

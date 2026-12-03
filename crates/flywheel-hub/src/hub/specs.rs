@@ -62,7 +62,12 @@ impl Hub {
         // Named by its spec from now on, but only a session the Specs view
         // started (named `spec`): any agent may call spec_ask, and an
         // operator-named session keeps its name.
-        if asked.created && self.store().session(session)?.name == SPEC_SESSION_NAME {
+        // The ask is already recorded, so a failed lookup only skips the rename.
+        let started_by_view = self
+            .store()
+            .session(session)
+            .is_ok_and(|s| s.name == SPEC_SESSION_NAME);
+        if asked.created && started_by_view {
             let name = self.unique_session_name(&spec_session_name(&asked.spec.name));
             if let Err(e) = self.rename_session(session, &name) {
                 eprintln!("fw hub: spec {}: naming its session: {e}", asked.spec.name);

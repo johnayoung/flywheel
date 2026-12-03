@@ -259,6 +259,10 @@ impl Batch {
                 .events
                 .iter()
                 .any(|e| matches!(e, HubEvent::Fanout { id: f } if f == id)),
+            HubEvent::Spec { id } => self
+                .events
+                .iter()
+                .any(|e| matches!(e, HubEvent::Spec { id: f } if f == id)),
             HubEvent::Plugins => self.events.contains(&HubEvent::Plugins),
             _ => false,
         };
@@ -319,6 +323,7 @@ fn event_message(hub: &Hub, client: &str, event: HubEvent) -> Option<Message> {
         }
         HubEvent::Activity { row } => text(json!({ "type": "activity", "row": row })),
         HubEvent::Digest { id } => text(json!({ "type": "digest", "id": id })),
+        HubEvent::Spec { id } => text(json!({ "type": "spec", "id": id })),
         HubEvent::Telemetry { snapshot } => {
             text(json!({ "type": "telemetry", "session": snapshot }))
         }

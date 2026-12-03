@@ -1,0 +1,363 @@
+//! Specs on the hub (see [`crate::specs`] for the store and its rules):
+//! the `spec_ask` / `spec_draft` tools of a session, the operator's
+//! answers and discussion delivered to it as prompts, approval and its
+//! export to the project's specs dir, a resumed session, and the
+//! `spec:<id>` hold while a batch waits on the operator.
+
+use super::starts::running_agent;
+use super::{CreateSession, Hub, HubError, HubEvent};
+use crate::agent::SessionKind;
+use crate::holds::{Hold, HoldKind};
+use crate::specs::{self, Answer, SpecError, SpecRecord};
+use crate::state::StateError;
+use crate::telemetry::now_ms;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Writes an approved spec's markdown into `folder`'s project specs dir
+/// as `NNNNN-FEATURE-<slug>.md`; the path written.
+pub type SpecExporter<'a> = &'a dyn Fn(&Path, &str, &str) -> Result<PathBuf, String>;
+
+fn spec_err(e: SpecError) -> HubError {
+    match e {
+        SpecError::NotFound(m) => StateError::NotFound(m).into(),
+        SpecError::Invalid(m) => StateError::Invalid(m).into(),
+        SpecError::Store(m) => HubError::Internal(m),
+    }
+}
+
+/// What became of a prompt to the spec session.
+fn delivered(result: Result<crate::queue::Delivery, HubError>) -> Value {
+    match result {
+        Ok(crate::queue::Delivery::Pasted { .. }) => json!({ "delivered": "sent" }),
+        Ok(crate::queue::Delivery::Queued { .. }) => json!({ "delivered": "queued" }),
+        Err(e) => json!({ "delivered": false, "error": e.to_string() }),
+    }
+}
+
+impl Hub {
+    fn spec_changed(&self, id: &str, event: &str, session: Option<&str>, data: Value) {
+        self.log_hub_event(event, session, data);
+        self.emit(HubEvent::Spec { id: id.to_owned() });
+    }
+
+    /// `spec_ask` from agent session `session`.
+    pub(crate) fn agent_spec_ask(&self, session: &str, args: &Value) -> Result<String, HubError> {
+        let ask = specs::parse_ask(args).map_err(StateError::Invalid)?;
+        let folder = self.store().session(session)?.folder().to_path_buf();
+        let asked = self
+            .specs
+            .ask(session, &folder, &ask, now_ms())
+            .map_err(spec_err)?;
+        self.spec_changed(
+            &asked.spec.id,
+            "spec.asked",
+            Some(session),
+            json!({ "spec": asked.spec.id, "batch": asked.batch, "questions": ask.questions.len(),
+                    "updated": asked.updated }),
+        );
+        Ok(format!(
+            "{}\n{}",
+            json!({ "spec": asked.spec.id, "batch": asked.batch }),
+            specs::ASK_RECORDED
+        ))
+    }
+
+    /// `spec_draft` from agent session `session`.
+    pub(crate) fn agent_spec_draft(&self, session: &str, args: &Value) -> Result<String, HubError> {
+        let draft = specs::parse_draft(args.get("draft").unwrap_or(&Value::Null))
+            .map_err(StateError::Invalid)?;
+        let (spec, version) = self
+            .specs
+            .draft(session, &draft, now_ms())
+            .map_err(spec_err)?;
+        self.spec_changed(
+            &spec.id,
+            "spec.drafted",
+            Some(session),
+            json!({ "spec": spec.id, "version": version }),
+        );
+        Ok(format!(
+            "{}\nDraft v{version} recorded; the operator reads it in the Specs view.",
+            json!({ "spec": spec.id, "version": version })
+        ))
+    }
+
+    /// Every spec, newest first, as list rows.
+    pub fn specs_list(&self) -> Result<Vec<Value>, HubError> {
+        let records = self.specs.list().map_err(spec_err)?;
+        Ok(records.iter().map(specs::summary).collect())
+    }
+
+    /// One spec, whole: its row, batches, questions, latest draft, and
+    /// its session.
+    pub fn spec_view(&self, id: &str) -> Result<Value, HubError> {
+        let record = self.specs.get(id).map_err(spec_err)?;
+        Ok(self.view_of(&record))
+    }
+
+    fn view_of(&self, record: &SpecRecord) -> Value {
+        let session = record.spec.session_id.as_deref().map(|sid| {
+            let store = self.store();
+            match store.session(sid) {
+                Ok(r) => json!({ "id": sid, "name": r.name, "live": running_agent(r) }),
+                Err(_) => json!({ "id": sid, "name": sid, "live": false }),
+            }
+        });
+        json!({
+            "spec": record.spec,
+            "batches": record.batches,
+            "questions": record.questions,
+            "draft": record.draft,
+            "session": session,
+        })
+    }
+
+    /// The operator's answer to `qid` (an option, or their own words).
+    pub fn spec_answer(
+        &self,
+        id: &str,
+        qid: &str,
+        choice: Option<usize>,
+        own: Option<String>,
+    ) -> Result<Value, HubError> {
+        let own = own.map(|o| o.trim().to_owned()).filter(|o| !o.is_empty());
+        let answer = Answer {
+            choice: if own.is_some() { None } else { choice },
+            own,
+            source: "you".into(),
+        };
+        self.specs
+            .answer(id, qid, &answer, now_ms())
+            .map_err(spec_err)?;
+        self.spec_changed(id, "spec.answered", None, json!({ "spec": id, "qid": qid }));
+        self.spec_view(id)
+    }
+
+    /// The operator's discussion on `qid`: kept, and sent to the spec
+    /// session as discussion (the question stays open).
+    pub fn spec_discuss(&self, id: &str, qid: &str, text: &str) -> Result<Value, HubError> {
+        let (spec, question) = self
+            .specs
+            .discuss(id, qid, text, now_ms())
+            .map_err(spec_err)?;
+        let prompt = specs::discussion_prompt(&question, text);
+        let sent = self.to_spec_session(spec.session_id.as_deref(), &prompt);
+        self.spec_changed(
+            id,
+            "spec.discussed",
+            spec.session_id.as_deref(),
+            json!({ "spec": id, "qid": qid }),
+        );
+        let mut out = self.spec_view(id)?;
+        out["delivery"] = sent;
+        Ok(out)
+    }
+
+    /// Send the answers (see [`specs::SpecStore::submit`]) to the spec
+    /// session.
+    pub fn spec_submit(&self, id: &str) -> Result<Value, HubError> {
+        let (spec, batch, questions) = self.specs.submit(id, now_ms()).map_err(spec_err)?;
+        let prompt = specs::answers_prompt(&spec.name, batch, &questions);
+        let sent = self.to_spec_session(spec.session_id.as_deref(), &prompt);
+        self.spec_changed(
+            id,
+            "spec.submitted",
+            spec.session_id.as_deref(),
+            json!({ "spec": id, "batch": batch, "answers": questions.len() }),
+        );
+        let mut out = self.spec_view(id)?;
+        out["delivery"] = sent;
+        Ok(out)
+    }
+
+    fn to_spec_session(&self, session: Option<&str>, prompt: &str) -> Value {
+        match session {
+            Some(session) => delivered(self.send_or_queue(session, prompt)),
+            None => json!({ "delivered": false, "error": "the spec has no session" }),
+        }
+    }
+
+    /// Approve `id`: its latest draft rendered and exported through
+    /// `export`, the file's sha256 kept; no draft is taken after.
+    pub fn spec_approve(&self, id: &str, export: SpecExporter<'_>) -> Result<Value, HubError> {
+        let (record, draft) = self.specs.approvable(id).map_err(spec_err)?;
+        let now = now_ms();
+        let markdown = specs::render_markdown(&record.spec, &draft, now);
+        let path = export(&record.spec.folder, &record.spec.name, &markdown)
+            .map_err(|e| StateError::Invalid(format!("exporting the spec: {e}")))?;
+        let written = std::fs::read(&path)
+            .map_err(|e| HubError::Internal(format!("{}: {e}", path.display())))?;
+        let sha: String = Sha256::digest(&written)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let spec = self
+            .specs
+            .approved(id, &path, &sha, now)
+            .map_err(spec_err)?;
+        self.spec_changed(
+            id,
+            "spec.approved",
+            spec.session_id.as_deref(),
+            json!({ "spec": id, "path": path, "sha256": sha, "version": draft.version }),
+        );
+        self.spec_view(id)
+    }
+
+    /// The workspace holding `folder` (as given, or canonical), and the
+    /// folder as it lists it.
+    fn spec_workspace(&self, folder: &Path) -> Result<(String, PathBuf), HubError> {
+        let workspaces = self.workspaces();
+        let canonical = folder.canonicalize().ok();
+        for w in &workspaces {
+            if w.has_folder(folder) {
+                return Ok((w.id.clone(), folder.to_path_buf()));
+            }
+            if let Some(c) = canonical.as_deref().filter(|c| w.has_folder(c)) {
+                return Ok((w.id.clone(), c.to_path_buf()));
+            }
+        }
+        Err(StateError::Invalid(format!(
+            "folder {} is in no workspace: add it to one first",
+            folder.display()
+        ))
+        .into())
+    }
+
+    fn spec_session(
+        self: &Arc<Self>,
+        folder: &Path,
+        kind: SessionKind,
+        name: String,
+        prompt: String,
+    ) -> Result<String, HubError> {
+        if !kind.is_agent() {
+            return Err(StateError::Invalid(format!(
+                "a spec session runs an agent: kind {} is not one",
+                kind.as_str()
+            ))
+            .into());
+        }
+        let (workspace_id, folder) = self.spec_workspace(folder)?;
+        let view = self.create_session(CreateSession {
+            workspace_id,
+            repo: Some(folder),
+            name: Some(name),
+            kind,
+            prompt: Some(prompt),
+            ..CreateSession::default()
+        })?;
+        Ok(view.record.id)
+    }
+
+    /// Start a spec session for `request` in `folder` (`kind`: claude
+    /// when not given); the spec appears on its first `spec_ask`.
+    pub fn spec_start(
+        self: &Arc<Self>,
+        request: &str,
+        folder: &Path,
+        kind: Option<SessionKind>,
+    ) -> Result<Value, HubError> {
+        let request = request.trim();
+        if request.is_empty() {
+            return Err(StateError::Invalid("request is empty".into()).into());
+        }
+        if request.chars().count() > specs::MAX_REQUEST_CHARS {
+            return Err(StateError::Invalid(format!(
+                "request is longer than {} characters",
+                specs::MAX_REQUEST_CHARS
+            ))
+            .into());
+        }
+        let session = self.spec_session(
+            folder,
+            kind.unwrap_or(SessionKind::Claude),
+            "spec".to_owned(),
+            specs::start_prompt(request),
+        )?;
+        self.log_hub_event("spec.started", Some(&session), json!({ "folder": folder }));
+        self.emit(HubEvent::Sessions);
+        Ok(json!({ "session": session }))
+    }
+
+    /// Start a new session for `id` where it stands (refused while its
+    /// session still runs), bound to it from now on.
+    pub fn spec_resume(self: &Arc<Self>, id: &str) -> Result<Value, HubError> {
+        let record = self.specs.get(id).map_err(spec_err)?;
+        if record.spec.state == specs::SpecState::Approved {
+            return Err(StateError::Invalid(format!(
+                "spec {} is approved: nothing to resume",
+                record.spec.name
+            ))
+            .into());
+        }
+        let old = record
+            .spec
+            .session_id
+            .as_deref()
+            .and_then(|s| self.store().session(s).ok().cloned());
+        if let Some(old) = old.as_ref().filter(|o| running_agent(o)) {
+            return Err(StateError::Conflict(format!(
+                "spec {} still has its session {} running",
+                record.spec.name, old.name
+            ))
+            .into());
+        }
+        let kind = old
+            .as_ref()
+            .map(|o| o.kind)
+            .filter(|k| k.is_agent())
+            .unwrap_or(SessionKind::Claude);
+        let session = self.spec_session(
+            &record.spec.folder,
+            kind,
+            format!("spec {}", record.spec.name),
+            specs::resume_prompt(&record),
+        )?;
+        self.specs.rebind(id, &session).map_err(spec_err)?;
+        self.spec_changed(
+            id,
+            "spec.resumed",
+            Some(&session),
+            json!({ "spec": id, "session": session }),
+        );
+        self.emit(HubEvent::Sessions);
+        self.spec_view(id)
+    }
+
+    /// One hold per spec whose open batch has questions unanswered.
+    pub(super) fn spec_holds(&self) -> Vec<Hold> {
+        let Ok(records) = self.specs.list() else {
+            return Vec::new();
+        };
+        records
+            .iter()
+            .filter_map(|record| {
+                let open = record.open_batch()?;
+                let unanswered = record.open_unanswered();
+                if unanswered == 0 {
+                    return None;
+                }
+                let session = record.spec.session_id.clone();
+                let session_name = session
+                    .as_deref()
+                    .and_then(|s| self.store().session(s).ok().map(|r| r.name.clone()));
+                Some(Hold {
+                    id: format!("spec:{}", record.spec.id),
+                    kind: HoldKind::Spec,
+                    cause: record.spec.name.clone(),
+                    session,
+                    session_name,
+                    folder: Some(record.spec.folder.clone()),
+                    question: format!("{unanswered} spec questions open"),
+                    recommendation: None,
+                    answers: Vec::new(),
+                    since: open.opened_at,
+                })
+            })
+            .collect()
+    }
+}

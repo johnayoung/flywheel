@@ -782,6 +782,14 @@ pub trait FlywheelProvider: Send + Sync + 'static {
         Err("this hub reads no eval runs".into())
     }
 
+    /// Write an approved spec's `markdown` into `folder`'s project specs
+    /// dir as `NNNNN-FEATURE-<slug>.md` (the next free number; never over
+    /// an existing file); the path written.
+    fn export_spec(&self, folder: &Path, slug: &str, markdown: &str) -> Result<PathBuf, String> {
+        let _ = (folder, slug, markdown);
+        Err("this hub exports no specs".into())
+    }
+
     /// The argv that runs the autopilot daemon for `folder` (run there),
     /// e.g. `[/path/to/fw, autopilot]`: never `--once`.
     fn autopilot_command(&self, folder: &Path) -> Vec<String>;

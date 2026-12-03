@@ -1819,6 +1819,17 @@ impl FlywheelProvider for HubFlywheel {
         ]
     }
 
+    fn export_spec(&self, folder: &Path, slug: &str, markdown: &str) -> Result<PathBuf, String> {
+        let home = self.home()?;
+        let (policy, _warnings) =
+            project_policy_at(&home, folder, Access::ReadOnly).map_err(|e| e.to_string())?;
+        let project = policy
+            .project
+            .ok_or_else(|| format!("{} resolves to no flywheel project", folder.display()))?;
+        crate::spec::write_numbered_spec(&project.paths().specs(), slug, markdown)
+            .map_err(|e| e.to_string())
+    }
+
     fn plan_task(&self, folder: &Path, draft: &TaskDraft) -> Result<TaskFilePlan, String> {
         crate::hub_tasks::plan_task(self, folder, draft)
     }

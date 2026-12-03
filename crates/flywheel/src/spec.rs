@@ -298,6 +298,68 @@ fn export(dir: &str, force: bool, out: &mut dyn Write) -> Result<(), SpecError> 
     )
 }
 
+/// The number a new spec in `root` takes: one past the highest leading
+/// 5-digit number of any file in `root` or `root/archive`, 1 when none.
+fn next_spec_number(root: &Path) -> Result<u32, SpecError> {
+    let mut highest = 0;
+    for dir in [root.to_path_buf(), root.join("archive")] {
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(&dir).map_err(io_err(&dir))? {
+            let name = entry.map_err(io_err(&dir))?.file_name();
+            let name = name.to_string_lossy();
+            let digits: String = name.chars().take_while(char::is_ascii_digit).collect();
+            if digits.len() == 5
+                && let Ok(n) = digits.parse::<u32>()
+            {
+                highest = highest.max(n);
+            }
+        }
+    }
+    Ok(highest + 1)
+}
+
+/// Write `markdown` into the specs dir `root` (created when missing) as
+/// `NNNNN-FEATURE-<slug>.md` under the next free number, never over an
+/// existing file; the path written.
+pub fn write_numbered_spec(root: &Path, slug: &str, markdown: &str) -> Result<PathBuf, SpecError> {
+    let slug_ok = !slug.is_empty()
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !slug.starts_with('-');
+    if !slug_ok {
+        return Err(SpecError::Invalid(format!(
+            "spec name {slug:?} is not a kebab slug"
+        )));
+    }
+    fs::create_dir_all(root).map_err(io_err(root))?;
+    let mut number = next_spec_number(root)?;
+    // Another writer may take a number between the scan and the write.
+    for _ in 0..100 {
+        let path = root.join(format!("{number:05}-FEATURE-{slug}.md"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(markdown.as_bytes())
+                    .and_then(|()| file.sync_all())
+                    .map_err(io_err(&path))?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
+            Err(e) => return Err(io_err(&path)(e)),
+        }
+    }
+    Err(SpecError::Invalid(format!(
+        "no free spec number in {}",
+        root.display()
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,5 +495,21 @@ mod tests {
             ]
         );
         assert!(spec_files(&tmp.path().join("nope")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_numbered_spec_takes_the_next_free_number_and_never_overwrites() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("specs");
+        let first = write_numbered_spec(&root, "first", "# a\n").unwrap();
+        assert_eq!(first, root.join("00001-FEATURE-first.md"));
+        put(&root, "00007-graders.sh", b"x\n");
+        put(&root, "archive/00009-FEATURE-old.md", b"x\n");
+        let next = write_numbered_spec(&root, "next", "# b\n").unwrap();
+        assert_eq!(next, root.join("00010-FEATURE-next.md"));
+        assert_eq!(fs::read_to_string(&next).unwrap(), "# b\n");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "# a\n");
+        let err = write_numbered_spec(&root, "Bad Name", "x").unwrap_err();
+        assert!(err.to_string().contains("kebab"), "{err}");
     }
 }

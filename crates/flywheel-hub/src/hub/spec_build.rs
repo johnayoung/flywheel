@@ -109,10 +109,11 @@ impl Hub {
                 crate::paths::default_state_dir().and_then(|d| d.parent().map(Path::to_path_buf))
             })
             .ok_or_else(|| invalid("no flywheel home: set FLYWHEEL_HOME or HOME"))?;
-        let id = match crate::git::git_answer(folder, &["config", "--get", "flywheel.projectid"]) {
-            Ok((true, id)) => id.trim().to_owned(),
-            _ => String::new(),
-        };
+        let id =
+            match crate::git::guarded_answer(folder, &["config", "--get", "flywheel.projectid"]) {
+                Ok((true, id)) => id.trim().to_owned(),
+                _ => String::new(),
+            };
         if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
         {
             return Err(invalid(format!(
@@ -261,19 +262,21 @@ impl Hub {
         let first = build::builder_prompt(prompt, &details);
         let kind = self.spec_kind(&record);
         let (workspace_id, folder) = self.spec_workspace(&record.spec.folder)?;
-        let head =
-            match crate::git::git_answer(&folder, &["rev-parse", "--verify", "HEAD^{commit}"]) {
-                Ok((true, head)) if !head.is_empty() => head,
-                _ => {
-                    return Err(invalid(format!(
-                        "{} has no commit to build on",
-                        folder.display()
-                    )));
-                }
-            };
+        let head = match crate::git::guarded_answer(
+            &folder,
+            &["rev-parse", "--verify", "HEAD^{commit}"],
+        ) {
+            Ok((true, head)) if !head.is_empty() => head,
+            _ => {
+                return Err(invalid(format!(
+                    "{} has no commit to build on",
+                    folder.display()
+                )));
+            }
+        };
         let mut plan = crate::git::plan(&folder, &branch, "", None).map_err(StateError::Invalid)?;
         plan.start = Some(head);
-        let worktree = crate::git::create(&folder, &plan).map_err(HubError::Internal)?;
+        let worktree = crate::git::create_guarded(&folder, &plan).map_err(HubError::Internal)?;
         let started = self.create_session(CreateSession {
             workspace_id,
             repo: Some(folder),
@@ -318,8 +321,62 @@ impl Hub {
         Ok(json!({ "session": session, "branch": branch, "folder": worktree.path }))
     }
 
+    /// The spec's folder, and what a builder of spec `spec_id` has
+    /// hidden: masked dirs and hidden files.
+    fn builder_masks(&self, spec_id: &str) -> Result<(PathBuf, build::SandboxPlan), HubError> {
+        let spec = self.specs.get(spec_id).map_err(spec_err)?.spec;
+        let project = self.spec_project_dir(&spec.folder)?;
+        let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let mut plan = build::SandboxPlan {
+            masks: vec![
+                private_dir(&project.join("held-out"))?,
+                private_dir(&project.join("verification"))?,
+                canonical(&self.options.state_dir),
+                // Checks writers run in the spec's folder.
+                canonical(&spec.folder),
+            ],
+            ..build::SandboxPlan::default()
+        };
+        let env = |name: &str| std::env::var_os(name);
+        let claude = self.options.claude_config_dir.clone().or_else(|| {
+            crate::agent::claude_config_dir(
+                env("CLAUDE_CONFIG_DIR").as_deref(),
+                env("HOME").as_deref(),
+            )
+        });
+        if let Some(dir) = claude {
+            // Claude Code's name for the folder's transcripts dir, and the
+            // `/` and `.` -> `-` form of it where the two differ.
+            let folder = spec.folder.to_string_lossy();
+            let names = [
+                crate::agent::claude_project_dir_name(&spec.folder),
+                folder.replace(['/', '.'], "-"),
+            ];
+            for name in names {
+                plan.masks
+                    .push(private_dir(&dir.join("projects").join(name))?);
+            }
+            // Every edited file's versions, and every typed prompt.
+            plan.masks.push(private_dir(&dir.join("file-history"))?);
+            plan.hidden_files
+                .push(existing_file(&dir.join("history.jsonl"))?);
+        }
+        let codex = self.options.codex_home.clone().or_else(|| {
+            crate::agent::codex_home(env("CODEX_HOME").as_deref(), env("HOME").as_deref())
+        });
+        if let Some(home) = codex.filter(|h| h.is_dir()) {
+            // Codex files every conversation under one tree by date.
+            plan.masks.push(private_dir(&home.join("sessions"))?);
+            plan.hidden_files
+                .push(existing_file(&home.join("history.jsonl"))?);
+        }
+        Ok((spec.folder, plan))
+    }
+
     /// bwrap's argv prefix for a spawn of builder `record` of spec
-    /// `spec_id`; refused (no spawn) without a working bwrap.
+    /// `spec_id`; refused (no spawn) without a working bwrap, or when what
+    /// it must be given back (its folder, its git dir) is a masked path,
+    /// holds one, or lies in one.
     pub(super) fn builder_sandbox(
         &self,
         record: &SessionRecord,
@@ -331,48 +388,62 @@ impl Hub {
                 record.name
             ))
         })?;
-        let spec = self.specs.get(spec_id).map_err(spec_err)?.spec;
-        let project = self.spec_project_dir(&spec.folder)?;
+        let (folder, mut plan) = self.builder_masks(spec_id)?;
         let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-        let mut masks = vec![
-            private_dir(&project.join("held-out"))?,
-            private_dir(&project.join("verification"))?,
-            canonical(&self.options.state_dir),
-            // Checks writers run in the spec's folder.
-            canonical(&spec.folder),
-        ];
-        if let Some(dir) = self.options.claude_config_dir.as_deref() {
-            // Claude Code's name for the folder's transcripts dir, and the
-            // `/` and `.` -> `-` form of it where the two differ.
-            let folder = spec.folder.to_string_lossy();
-            let names = [
-                crate::agent::claude_project_dir_name(&spec.folder),
-                folder.replace(['/', '.'], "-"),
-            ];
-            for name in names {
-                masks.push(private_dir(&dir.join("projects").join(name))?);
+        let cwd = canonical(&record.cwd);
+        let artifacts = canonical(&crate::reports::artifacts_dir(
+            &self.options.state_dir,
+            &record.id,
+        ));
+        let socket = self.report_socket();
+        let spec_git = git_common_dir(&folder);
+        let mut keeps = vec![cwd.clone()];
+        if let Some(common) = git_common_dir(&record.cwd) {
+            keeps.push(common.clone());
+            // What git in the spec's folder runs (hooks, config, attributes,
+            // HEAD) stays as it is: the hub and the writer use that repo.
+            for (name, dir) in [
+                ("hooks", true),
+                ("info", true),
+                ("config", false),
+                ("config.worktree", false),
+                ("HEAD", false),
+            ] {
+                let path = common.join(name);
+                plan.read_only.push(if dir {
+                    private_dir(&path)?
+                } else {
+                    existing_file(&path)?
+                });
+            }
+            // Its own worktree's config, read where worktree config is on.
+            if let Ok((true, own)) =
+                crate::git::guarded_answer(&record.cwd, &["rev-parse", "--absolute-git-dir"])
+            {
+                let own = canonical(Path::new(own.trim()));
+                if own.starts_with(&common) && own != common {
+                    plan.read_only
+                        .push(existing_file(&own.join("config.worktree"))?);
+                }
             }
         }
-        if let Some(home) = self.options.codex_home.as_deref().filter(|h| h.is_dir()) {
-            // Codex files every conversation under one tree by date.
-            masks.push(private_dir(&home.join("sessions"))?);
+        let inside_ok: Vec<PathBuf> = [Some(artifacts.clone()), Some(socket.clone()), spec_git]
+            .into_iter()
+            .flatten()
+            .collect();
+        for keep in &keeps {
+            if let Some(why) = build::keep_refusal(keep, &plan.masks, &inside_ok) {
+                return Err(invalid(format!(
+                    "{} cannot start: {why}. A session of a spec's build runs outside the \
+                     spec's folder, the hub's state dir, and the held-out and verification dirs",
+                    record.name
+                )));
+            }
         }
-        let mut keeps = vec![
-            canonical(&record.cwd),
-            canonical(&crate::reports::artifacts_dir(
-                &self.options.state_dir,
-                &record.id,
-            )),
-            self.report_socket(),
-        ];
-        if let Ok((true, common)) = crate::git::git_answer(
-            &record.cwd,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        ) {
-            keeps.push(canonical(Path::new(common.trim())));
-        }
+        keeps.extend([artifacts, socket]);
         keeps.retain(|k| k.exists());
-        Ok(build::sandbox_args(&program, &masks, &keeps))
+        plan.keeps = keeps;
+        Ok(build::sandbox_args(&program, &plan))
     }
 
     /// `spec_check` from agent session `session`.
@@ -537,7 +608,14 @@ impl Hub {
             }
             *running += 1;
         }
+        // In its own pid namespace where bwrap runs: nothing it starts
+        // outlives it, not even what left its process group.
+        let jail = self
+            .sandbox_program()
+            .ok()
+            .filter(|bwrap| jail_works(bwrap));
         let (end, output) = run_proof(
+            jail.as_deref(),
             &self.options.state_dir,
             &proof.folder,
             &proof.path,
@@ -676,7 +754,7 @@ impl Hub {
     /// Why builder-lineage session `caller` may not call `tool` with
     /// `args`: what would reach check source outside its sandbox.
     pub(super) fn builder_fenced(&self, caller: &str, tool: &str, args: &Value) -> Option<String> {
-        self.store().session(caller).ok()?.spec_builder.as_ref()?;
+        let spec = self.store().session(caller).ok()?.spec_builder.clone()?;
         let given = |key: &str| {
             args.get(key)
                 .and_then(Value::as_str)
@@ -698,6 +776,19 @@ impl Hub {
             }
             t if t == mcp::START_TOOL && given("machine").is_some() => {
                 Some("a builder starts sessions on this machine only, inside its sandbox".into())
+            }
+            t if t == mcp::START_TOOL && given("folder").is_some() => {
+                // Its child runs in that folder: bound back into the
+                // sandbox, it would undo a mask.
+                let folder = Path::new(given("folder")?);
+                let folder = folder
+                    .canonicalize()
+                    .unwrap_or_else(|_| folder.to_path_buf());
+                match self.builder_masks(&spec) {
+                    Ok((_, plan)) => build::keep_refusal(&folder, &plan.masks, &[])
+                        .map(|why| format!("a builder's session cannot start there: {why}")),
+                    Err(e) => Some(format!("a builder's session cannot start now: {e}")),
+                }
             }
             t if t == mcp::MESSAGE_TOOL || t == mcp::STATUS_TOOL => {
                 let to = given("to")?;
@@ -725,6 +816,36 @@ impl Hub {
     }
 }
 
+/// `file`, created empty (owner-only) where missing so a bind finds it.
+fn existing_file(file: &Path) -> Result<PathBuf, HubError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(dir) = file.parent() {
+        private_dir(dir)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(file)
+        .map_err(|e| HubError::Internal(format!("{}: {e}", file.display())))?;
+    Ok(file.canonicalize().unwrap_or_else(|_| file.to_path_buf()))
+}
+
+/// The canonical common git dir of the repo `dir` is in, asked with
+/// hooks and planted config off.
+fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+    match crate::git::guarded_answer(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ) {
+        Ok((true, common)) if !common.trim().is_empty() => {
+            let common = PathBuf::from(common.trim());
+            Some(common.canonicalize().unwrap_or(common))
+        }
+        _ => None,
+    }
+}
+
 /// Write `bytes` to `file` through a temporary file and a rename.
 fn write_atomic(file: &Path, bytes: &[u8]) -> Result<(), String> {
     let dir = file
@@ -746,8 +867,11 @@ fn write_atomic(file: &Path, bytes: &[u8]) -> Result<(), String> {
 /// Run `script` with a throwaway detached worktree of `folder`'s HEAD as
 /// its working directory, for at most `timeout`: how it ended and the
 /// last [`build::OUTPUT_TAIL`] bytes of its output. The worktree lives
-/// under the hub's state dir and is removed after.
+/// under the hub's state dir and is removed after. With `jail` (bwrap)
+/// the script runs in a pid namespace of its own, so all it started dies
+/// with it.
 fn run_proof(
+    jail: Option<&Path>,
     state_dir: &Path,
     folder: &Path,
     script: &Path,
@@ -763,7 +887,7 @@ fn run_proof(
     }
     let tree = root.join(&id);
     let tree_arg = tree.to_string_lossy().into_owned();
-    match crate::git::git_answer(folder, &["worktree", "add", "--detach", &tree_arg, "HEAD"]) {
+    match crate::git::guarded_answer(folder, &["worktree", "add", "--detach", &tree_arg, "HEAD"]) {
         Ok((true, _)) => {}
         Ok((false, out)) | Err(out) => {
             return (
@@ -773,22 +897,69 @@ fn run_proof(
         }
     }
     let out_path = root.join(format!("{id}.out"));
-    let end = run_bounded(script, &tree, &out_path, timeout);
+    let end = run_bounded(jail, script, &tree, &out_path, timeout);
+    let _ = std::fs::remove_file(started_file(&out_path));
     let output = std::fs::read(&out_path)
         .map(|bytes| build::tail(&bytes, build::OUTPUT_TAIL))
         .unwrap_or_default();
     let _ = std::fs::remove_file(&out_path);
-    let removed = crate::git::git_answer(folder, &["worktree", "remove", "--force", &tree_arg]);
+    let removed = crate::git::guarded_answer(folder, &["worktree", "remove", "--force", &tree_arg]);
     if !matches!(removed, Ok((true, _))) {
         let _ = std::fs::remove_dir_all(&tree);
-        let _ = crate::git::git_answer(folder, &["worktree", "prune"]);
+        let _ = crate::git::guarded_answer(folder, &["worktree", "prune"]);
     }
     (end, output)
 }
 
+/// Config every git the proof runs takes from its environment.
+const PROOF_GIT_ENV: [(&str, &str); 5] = [
+    ("GIT_CONFIG_COUNT", "2"),
+    ("GIT_CONFIG_KEY_0", "core.hooksPath"),
+    ("GIT_CONFIG_VALUE_0", "/dev/null"),
+    ("GIT_CONFIG_KEY_1", "core.fsmonitor"),
+    ("GIT_CONFIG_VALUE_1", "false"),
+];
+
+/// bwrap's arguments jailing a proof in its own pid namespace.
+const JAIL_ARGS: [&str; 8] = [
+    "--dev-bind",
+    "/",
+    "/",
+    "--die-with-parent",
+    "--unshare-pid",
+    "--proc",
+    "/proc",
+    "--new-session",
+];
+
+/// Whether `bwrap` can jail a proof here.
+fn jail_works(bwrap: &Path) -> bool {
+    std::process::Command::new(bwrap)
+        .args(JAIL_ARGS)
+        .args(["--", "true"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// The file a jailed proof's shell creates once it runs: beside `out`.
+fn started_file(out: &Path) -> PathBuf {
+    out.with_extension("started")
+}
+
 /// Run `script` in `cwd`, its output to `out`, killing its process group
-/// past `timeout`.
-fn run_bounded(script: &Path, cwd: &Path, out: &Path, timeout: Duration) -> ProofEnd {
+/// past `timeout`. With `jail` (bwrap) it runs as the only program of a
+/// fresh pid namespace that dies with bwrap: its exit, or the kill past
+/// `timeout`, takes down every descendant, `setsid` or not.
+fn run_bounded(
+    jail: Option<&Path>,
+    script: &Path,
+    cwd: &Path,
+    out: &Path,
+    timeout: Duration,
+) -> ProofEnd {
     use std::os::unix::process::CommandExt;
     let file = match std::fs::File::create(out) {
         Ok(file) => file,
@@ -798,7 +969,30 @@ fn run_bounded(script: &Path, cwd: &Path, out: &Path, timeout: Duration) -> Proo
         Ok(err) => err,
         Err(e) => return ProofEnd::Unrun(e.to_string()),
     };
-    let child = std::process::Command::new(script)
+    let started = started_file(out);
+    let _ = std::fs::remove_file(&started);
+    let mut command = match jail {
+        Some(bwrap) => {
+            // bwrap failing exits 1 like an accepted check: the script
+            // ran only if the shell inside marked it started. An exec
+            // failure there is 126 or 127, never 1.
+            let mut command = std::process::Command::new(bwrap);
+            command
+                .args(JAIL_ARGS)
+                .arg("--chdir")
+                .arg(cwd)
+                .args(["--", "/bin/sh", "-c", ": > \"$1\" && exec \"$0\""])
+                .arg(script)
+                .arg(&started);
+            command
+        }
+        None => std::process::Command::new(script),
+    };
+    // Git the check runs runs no hook or fsmonitor either.
+    for (name, value) in PROOF_GIT_ENV {
+        command.env(name, value);
+    }
+    let child = command
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(file)
@@ -812,6 +1006,11 @@ fn run_bounded(script: &Path, cwd: &Path, out: &Path, timeout: Duration) -> Proo
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
+            Ok(Some(_)) if jail.is_some() && !started.exists() => {
+                return ProofEnd::Unrun(
+                    "the pid-namespace sandbox did not start it (see the output)".into(),
+                );
+            }
             Ok(Some(status)) => return ProofEnd::Exited(status.code()),
             Ok(None) if Instant::now() >= deadline => {
                 if let Ok(pid) = i32::try_from(child.id()) {
@@ -827,5 +1026,154 @@ fn run_bounded(script: &Path, cwd: &Path, out: &Path, timeout: Duration) -> Proo
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => return ProofEnd::Unrun(e.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    fn script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The jail where this host has one.
+    fn jail() -> Option<PathBuf> {
+        let bwrap =
+            crate::agent::resolve_program(build::BWRAP, std::env::var_os("PATH").as_deref())?;
+        jail_works(&bwrap).then_some(bwrap)
+    }
+
+    /// Pids whose argv holds `mark`.
+    fn running(mark: &str) -> Vec<i32> {
+        let Ok(dir) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        dir.filter_map(|e| {
+            let entry = e.ok()?;
+            let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+            let argv = std::fs::read(entry.path().join("cmdline")).ok()?;
+            String::from_utf8_lossy(&argv).contains(mark).then_some(pid)
+        })
+        .collect()
+    }
+
+    /// Wait up to 5 s for no process to hold `mark`; kill what is left.
+    fn gone(mark: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if running(mark).is_empty() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for pid in running(mark) {
+            // SAFETY: kill(2) on a test's own leftover.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn a_proof_runs_no_hook_fsmonitor_or_config_a_builder_planted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let ran = tmp.path().join("ran");
+        let planted = format!("#!/bin/sh\necho \"$0\" >> '{}'\n", ran.display());
+        // What a builder could write into the git dir it shares: a hook,
+        // another hooks dir, an fsmonitor command.
+        script(&repo.join(".git/hooks/post-checkout"), &planted);
+        let other = tmp.path().join("other-hooks");
+        std::fs::create_dir(&other).unwrap();
+        script(&other.join("post-checkout"), &planted);
+        let monitor = tmp.path().join("monitor");
+        script(&monitor, &planted);
+        git(
+            &repo,
+            &["config", "core.hooksPath", other.to_str().unwrap()],
+        );
+        git(
+            &repo,
+            &["config", "core.fsmonitor", monitor.to_str().unwrap()],
+        );
+        let check = tmp.path().join("check.sh");
+        script(&check, "#!/bin/sh\ngit status --short >/dev/null\nexit 1\n");
+        let state = tmp.path().join("state");
+        let (end, output) = run_proof(None, &state, &repo, &check, Duration::from_secs(60));
+        assert_eq!(end, ProofEnd::Exited(Some(1)), "{output}");
+        assert!(
+            !ran.exists(),
+            "planted code ran: {}",
+            std::fs::read_to_string(&ran).unwrap_or_default()
+        );
+        // The throwaway tree is gone.
+        assert_eq!(
+            std::fs::read_dir(state.join("spec-proofs"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_jailed_proof_takes_setsid_descendants_down() {
+        let Some(bwrap) = jail() else {
+            eprintln!("skipped: bwrap cannot jail here");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        for (name, tail, timeout) in [
+            ("hangs", "sleep 600\n", Duration::from_secs(1)),
+            ("exits", "exit 1\n", Duration::from_secs(60)),
+        ] {
+            let mark = format!("fw-proof-escapee-{name}-{}", crate::state::new_id());
+            let check = tmp.path().join(format!("{name}.sh"));
+            script(
+                &check,
+                &format!(
+                    "#!/bin/sh\nsetsid sh -c 'while :; do sleep 1; done' {mark} &\n\
+                     sleep 0.3\n{tail}"
+                ),
+            );
+            let end = run_bounded(Some(&bwrap), &check, tmp.path(), &out, timeout);
+            if name == "hangs" {
+                assert!(matches!(end, ProofEnd::TimedOut(_)), "{end:?}");
+            } else {
+                assert_eq!(end, ProofEnd::Exited(Some(1)));
+            }
+            assert!(
+                gone(&mark),
+                "{name}: a setsid descendant outlived the proof"
+            );
+        }
+        // bwrap's own failure is no accepted exit 1.
+        let end = run_bounded(
+            Some(&bwrap),
+            &tmp.path().join("missing.sh"),
+            tmp.path(),
+            &out,
+            Duration::from_secs(60),
+        );
+        assert!(!end.accepted(), "{end:?}");
     }
 }

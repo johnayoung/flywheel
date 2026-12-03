@@ -154,6 +154,7 @@ impl<'a> Git<'a> {
             stdin: None,
             timeout,
             limit,
+            env: &[],
         }
     }
 

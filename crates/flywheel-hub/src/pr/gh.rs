@@ -162,6 +162,7 @@ impl<'a> Gh<'a> {
             stdin: None,
             timeout,
             limit,
+            env: &[],
         })?)
     }
 
@@ -678,6 +679,7 @@ pub(crate) fn remote_facts(tools: &Tools, dir: &Path, branch: &str) -> Option<(b
         stdin: None,
         timeout: GIT_TIMEOUT,
         limit: READ_LIMIT,
+        env: &[],
     })
     .ok()?;
     if !out.success() {

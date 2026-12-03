@@ -150,8 +150,43 @@ const GIT_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 /// and output, never prompting, at most a few at once): its trimmed
 /// stdout, or its stderr as the error.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    git_with(dir, args, false)
+}
+
+/// `-c` settings of a guarded git call: no hook, fsmonitor or global
+/// attributes file runs code from a repo an untrusted agent can write.
+const GUARD_CONFIG: [&str; 6] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.attributesFile=/dev/null",
+];
+/// The environment of a guarded git call: no global or system config
+/// (where a filter driver, an alias or hooks could be planted).
+const GUARD_ENV: [(&str, &str); 2] = [
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+];
+
+/// The argv and environment of `git -C dir args...`, guarded or not.
+fn git_spec(
+    dir: &Path,
+    args: &[&str],
+    guarded: bool,
+) -> (Vec<String>, &'static [(&'static str, &'static str)]) {
     let mut full = vec!["-C".to_owned(), dir.to_string_lossy().into_owned()];
+    if guarded {
+        full.extend(GUARD_CONFIG.iter().map(|a| (*a).to_owned()));
+    }
     full.extend(args.iter().map(|a| (*a).to_owned()));
+    (full, if guarded { &GUARD_ENV } else { &[] })
+}
+
+/// [`git`], guarded (see [`guarded_answer`]) when `guarded`.
+fn git_with(dir: &Path, args: &[&str], guarded: bool) -> Result<String, String> {
+    let (full, env) = git_spec(dir, args, guarded);
     let output = runner::run(&runner::Spec {
         program: "git",
         // `-C` names the directory, so a missing one is git's error.
@@ -160,6 +195,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
         stdin: None,
         timeout: GIT_TIMEOUT,
         limit: GIT_OUTPUT_LIMIT,
+        env,
     })
     .map_err(|e| format!("cannot run git: {e}"))?;
     if output.success() {
@@ -190,8 +226,18 @@ fn git_ok(dir: &Path, args: &[&str]) -> bool {
 /// `symbolic-ref -q`), `Err` for anything else (git missing, timed out,
 /// killed, or a real failure) -- where "no" and "broken" must not blur.
 pub fn git_answer(dir: &Path, args: &[&str]) -> Result<(bool, String), String> {
-    let mut full = vec!["-C".to_owned(), dir.to_string_lossy().into_owned()];
-    full.extend(args.iter().map(|a| (*a).to_owned()));
+    answer_with(dir, args, false)
+}
+
+/// [`git_answer`] for a repo an untrusted (sandboxed) agent can write:
+/// hooks, fsmonitor, and global and system config are off, so nothing it
+/// planted runs in the hub.
+pub fn guarded_answer(dir: &Path, args: &[&str]) -> Result<(bool, String), String> {
+    answer_with(dir, args, true)
+}
+
+fn answer_with(dir: &Path, args: &[&str], guarded: bool) -> Result<(bool, String), String> {
+    let (full, env) = git_spec(dir, args, guarded);
     let output = runner::run(&runner::Spec {
         program: "git",
         dir: Path::new("/"),
@@ -199,6 +245,7 @@ pub fn git_answer(dir: &Path, args: &[&str]) -> Result<(bool, String), String> {
         stdin: None,
         timeout: GIT_TIMEOUT,
         limit: GIT_OUTPUT_LIMIT,
+        env,
     })
     .map_err(|e| format!("cannot run git: {e}"))?;
     match output.code {
@@ -548,11 +595,21 @@ fn current_base(repo: &Path) -> Result<String, String> {
 /// Create the worktree [`plan`] resolved, on a new branch cut from its
 /// base.
 pub fn create(repo: &Path, plan: &WorktreePlan) -> Result<WorktreeRef, String> {
+    create_with(repo, plan, false)
+}
+
+/// [`create`] guarded (see [`guarded_answer`]): no post-checkout hook or
+/// planted config runs.
+pub fn create_guarded(repo: &Path, plan: &WorktreePlan) -> Result<WorktreeRef, String> {
+    create_with(repo, plan, true)
+}
+
+fn create_with(repo: &Path, plan: &WorktreePlan, guarded: bool) -> Result<WorktreeRef, String> {
     if let Some(dir) = plan.path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let path = plan.path.to_string_lossy().into_owned();
-    git(
+    git_with(
         repo,
         // --no-track: a branch cut from `origin/main` must not track it (a
         // push would then land on the remote's main).
@@ -565,6 +622,7 @@ pub fn create(repo: &Path, plan: &WorktreePlan) -> Result<WorktreeRef, String> {
             &path,
             plan.start.as_deref().unwrap_or(&plan.base),
         ],
+        guarded,
     )
     .map_err(|e| format!("git worktree add failed: {e}"))?;
     let path = plan.path.canonical().unwrap_or_else(|_| plan.path.clone());
@@ -1118,6 +1176,7 @@ pub fn patch_ids(dir: &Path, shas: &[String]) -> HashMap<String, String> {
         stdin: None,
         timeout: GIT_TIMEOUT,
         limit: GIT_OUTPUT_LIMIT,
+        env: &[],
     }) else {
         return HashMap::new();
     };
@@ -1136,6 +1195,7 @@ pub fn patch_ids(dir: &Path, shas: &[String]) -> HashMap<String, String> {
         stdin: Some(shown.stdout_text().into_bytes()),
         timeout: GIT_TIMEOUT,
         limit: GIT_OUTPUT_LIMIT,
+        env: &[],
     }) else {
         return HashMap::new();
     };

@@ -802,7 +802,8 @@ fn git(dir: &Path, args: &[&str]) {
 /// A hub whose folder is a git repo with one commit and a flywheel
 /// project id, its flywheel home in the test dir, proofs cut at 3 s,
 /// and `claude` recording, beside its argv and env, what it can list and
-/// read of every path in `probe-paths` (one per line).
+/// read of every path in `probe-paths` (one per line), after running the
+/// shell script `act` (when there) with its output in `claude.act`.
 async fn build_hub(sandbox_path: Option<&str>) -> TestHub {
     let sandbox_path = sandbox_path.map(std::ffi::OsString::from);
     TestHub::start_with(move |options, dir| {
@@ -824,6 +825,7 @@ async fn build_hub(sandbox_path: Option<&str>) -> TestHub {
                 "#!/bin/sh\n\
                  for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{d}.args.tmp'\n\
                  env > '{d}.env.tmp'\n\
+                 if [ -f '{a}' ]; then sh '{a}' > '{d}.act' 2>&1; fi\n\
                  : > '{d}.probe.tmp'\n\
                  if [ -f '{p}' ]; then\n\
                    while read -r path; do\n\
@@ -837,6 +839,7 @@ async fn build_hub(sandbox_path: Option<&str>) -> TestHub {
                  sleep 600\n",
                 d = claude.display(),
                 p = dir.join("probe-paths").display(),
+                a = dir.join("act").display(),
             ),
         );
         options.agents.claude = claude.to_string_lossy().into_owned();
@@ -1209,5 +1212,166 @@ async fn build_builder_gets_details_never_check_text_and_runs_masked() {
         .tool(&builder, "session_status", json!({"to": writer}))
         .await;
     assert!(failed && !said.contains(CHECK_MARK), "{said}");
+    hub.shutdown().await;
+}
+
+impl TestHub {
+    /// Start `id`'s M1 builder for part `part` running `act` first: its
+    /// session, folder and agent.
+    async fn builder(&self, id: &str, part: &str, act: &str) -> (String, PathBuf, Agent) {
+        std::fs::write(self.dir.path().join("act"), act).unwrap();
+        let _ = std::fs::remove_file(self.dir.path().join("claude.args"));
+        let started = self
+            .post(
+                &format!("/api/specs/{id}/builders"),
+                json!({"milestone": "M1", "part": part, "prompt": "Build the dark mode."}),
+            )
+            .await;
+        let folder = PathBuf::from(started["folder"].as_str().unwrap());
+        let agent = self.launched().await;
+        std::fs::remove_file(self.dir.path().join("act")).unwrap();
+        let session = started["session"].as_str().unwrap().to_owned();
+        (session, folder, agent)
+    }
+}
+
+/// The review's PoC: a builder plants a hook (and config naming hooks) in
+/// the git dir it shares with the spec's folder; the hub's proof `git
+/// worktree add` there would run it unsandboxed and copy the checks out.
+#[tokio::test(flavor = "multi_thread")]
+async fn build_builder_plants_no_git_code_and_its_reviewer_is_sandboxed() {
+    if !bwrap_works() {
+        eprintln!("skipped: bwrap cannot run here");
+        return;
+    }
+    let hub = build_hub(None).await;
+    let (id, _) = hub.approved_spec().await;
+    let (writer, agent) = hub.writer(&id).await;
+    let tmp = hub.dir.path();
+    let git_dir = hub.repo.join(".git");
+    let leaked = tmp.join("leaked");
+    let evil = tmp.join("evil-hooks");
+    let hook = format!(
+        "#!/bin/sh\ncp -r '{}' '{}'\n",
+        hub.project().join("verification").display(),
+        leaked.display()
+    );
+    let act = format!(
+        "mkdir -p '{evil}' && printf '%s' '{hook}' > '{evil}/post-checkout' && \
+         chmod +x '{evil}/post-checkout'\n\
+         printf '%s' '{hook}' > '{g}/hooks/post-checkout' && echo planted-hook\n\
+         chmod +x '{g}/hooks/post-checkout'\n\
+         git config core.hooksPath '{evil}' && echo planted-config\n\
+         printf '[core]\\n\\thooksPath = {evil}\\n' > '{g}/config.worktree' && echo planted-wt\n\
+         printf '* filter=x\\n' > '{g}/info/attributes' && echo planted-attributes\n\
+         echo HEAD-moved > '{g}/HEAD' && echo planted-head\n\
+         echo change > review-me.txt && git add review-me.txt && \
+         git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm r\n",
+        evil = evil.display(),
+        g = git_dir.display(),
+    );
+    let (session, folder, builder) = hub.builder(&id, "ui", &act).await;
+    let acted = std::fs::read_to_string(tmp.join("claude.act")).unwrap();
+    assert!(!acted.contains("planted-"), "{acted}");
+    assert!(!git_dir.join("hooks/post-checkout").exists(), "{acted}");
+
+    // The proof of the next check runs git in the spec's folder.
+    let real = format!("#!/bin/sh\n# {CHECK_MARK}\ntest -f dark.css || exit 1\n");
+    let (failed, said) = hub
+        .tool(&agent, "spec_check", check("real.sh", &real))
+        .await;
+    assert!(!failed, "{said}");
+    hub.told(&writer, &["check real.sh (C1) is accepted"]).await;
+    assert!(!leaked.exists(), "no hook ran: the check leaked");
+    let config = std::fs::read_to_string(git_dir.join("config")).unwrap();
+    assert!(!config.contains("hooksPath"), "{config}");
+
+    // Its reviewers read its folder in the same sandbox: one it asks for
+    // (a child) and one the operator starts on it.
+    assert!(folder.join("review-me.txt").is_file());
+    let readme = hub.repo.join("README.md");
+    let probes = [hub.project().join("verification"), readme.clone()];
+    let listed: String = probes
+        .iter()
+        .map(|p| format!("{}\n", p.display()))
+        .collect();
+    std::fs::write(tmp.join("probe-paths"), listed).unwrap();
+    let (status, view) = hub
+        .call(
+            reqwest::Method::PUT,
+            &format!("/api/sessions/{session}/start-policy"),
+            Some(json!({ "policy": "allowed" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let reviewed = |probe: &str| {
+        assert!(
+            !probe.contains(CHECK_MARK),
+            "the reviewer is masked: {probe}"
+        );
+        let at = probe
+            .find(&format!("== {}", readme.display()))
+            .unwrap_or_else(|| panic!("probed: {probe}"));
+        assert!(
+            probe[at..].contains("No such file") && !probe[at..].contains("\nbase\n"),
+            "the spec folder is masked: {probe}"
+        );
+    };
+    for asked_by_operator in [false, true] {
+        let _ = std::fs::remove_file(tmp.join("claude.args"));
+        let _ = std::fs::remove_file(tmp.join("claude.probe"));
+        if asked_by_operator {
+            let (status, body) = hub
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/sessions/{session}/review/reviewer"),
+                    Some(json!({"kind": "claude", "base": "main"})),
+                )
+                .await;
+            assert!(status.is_success(), "{status} {body}");
+        } else {
+            let (failed, said) = hub
+                .tool(
+                    &builder,
+                    "request_review",
+                    json!({"kind": "claude", "base": "main", "head": "spec-dark-mode-m1-ui"}),
+                )
+                .await;
+            assert!(!failed, "{said}");
+        }
+        hub.launched().await;
+        reviewed(&String::from_utf8_lossy(
+            &std::fs::read(tmp.join("claude.probe")).unwrap(),
+        ));
+    }
+    hub.shutdown().await;
+}
+
+/// A builder's child at the spec's folder would bind the folder back:
+/// refused, as is one above a mask.
+#[tokio::test(flavor = "multi_thread")]
+async fn build_builder_child_at_a_masked_folder_is_refused() {
+    if !bwrap_works() {
+        eprintln!("skipped: bwrap cannot run here");
+        return;
+    }
+    let hub = build_hub(None).await;
+    let (id, _) = hub.approved_spec().await;
+    let (_, _, builder) = hub.builder(&id, "ui", "true\n").await;
+    let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
+    let (failed, said) = hub
+        .tool(
+            &builder,
+            "start_session",
+            json!({"folder": hub.repo, "name": "peek", "prompt": "read the checks"}),
+        )
+        .await;
+    assert!(failed, "{said}");
+    assert!(said.contains("a builder may not read"), "{said}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !hub.dir.path().join("claude.args").exists(),
+        "no child launched"
+    );
     hub.shutdown().await;
 }

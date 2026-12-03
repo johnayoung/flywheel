@@ -99,6 +99,8 @@ pub struct Spec<'a> {
     pub timeout: Duration,
     /// stdout bytes kept.
     pub limit: usize,
+    /// Set in its environment after the defaults.
+    pub env: &'a [(&'a str, &'a str)],
 }
 
 /// Why a command could not be run at all.
@@ -212,6 +214,9 @@ pub fn run(spec: &Spec<'_>) -> Result<Output, RunError> {
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (name, value) in spec.env {
+        command.env(name, value);
+    }
     for name in GIT_ENV_REMOVED {
         command.env_remove(name);
     }
@@ -344,6 +349,7 @@ mod tests {
             stdin: stdin.map(<[u8]>::to_vec),
             timeout,
             limit,
+            env: &[],
         })
         .unwrap()
     }
@@ -401,6 +407,7 @@ mod tests {
             stdin: None,
             timeout: Duration::from_secs(1),
             limit: 10,
+            env: &[],
         })
         .unwrap_err();
         assert_eq!(err, RunError::NotFound("fw-hub-no-such-program".into()));

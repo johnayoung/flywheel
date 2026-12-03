@@ -97,6 +97,7 @@ fn exec(command: &Planned) -> Result<Output, RunError> {
         stdin: command.stdin.clone(),
         timeout: command.timeout,
         limit: READ_LIMIT,
+        env: &[],
     })
 }
 

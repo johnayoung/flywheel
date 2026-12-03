@@ -442,11 +442,46 @@ pub fn registry_with(existing: Option<&[u8]>, run: &Path, name: &str) -> Result<
     serde_json::to_vec_pretty(&json!({ "graders": graders })).map_err(|e| e.to_string())
 }
 
+/// What a builder's sandbox hides and lets through.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SandboxPlan {
+    /// Dirs replaced by empty ones.
+    pub masks: Vec<PathBuf>,
+    /// Paths bound back in read-write where they lie under a mask.
+    pub keeps: Vec<PathBuf>,
+    /// Files replaced by `/dev/null` (read empty, writes dropped).
+    pub hidden_files: Vec<PathBuf>,
+    /// Paths bound read-only over whatever the above made of them.
+    pub read_only: Vec<PathBuf>,
+}
+
+/// Why `keep` may not be bound back into a sandbox hiding `masks`: it is
+/// a mask or holds one (binding it would undo the mask), or it lies in a
+/// mask and is none of `inside_ok`.
+pub fn keep_refusal(keep: &Path, masks: &[PathBuf], inside_ok: &[PathBuf]) -> Option<String> {
+    if let Some(mask) = masks.iter().find(|m| m.starts_with(keep)) {
+        return Some(format!(
+            "{} is or holds {}, which a builder may not read",
+            keep.display(),
+            mask.display()
+        ));
+    }
+    let inside = masks.iter().find(|m| keep.starts_with(m))?;
+    (!inside_ok.iter().any(|ok| ok == keep)).then(|| {
+        format!(
+            "{} lies in {}, which a builder may not read",
+            keep.display(),
+            inside.display()
+        )
+    })
+}
+
 /// bwrap's argv prefix (ending `--`) running a command with the whole
-/// filesystem as it is, but each of `masks` replaced by an empty dir, and
-/// each of `keeps` that lies under a mask bound back in.
-pub fn sandbox_args(program: &Path, masks: &[PathBuf], keeps: &[PathBuf]) -> Vec<String> {
-    let mut masks: Vec<&PathBuf> = masks.iter().collect();
+/// filesystem as it is, but each of `plan`'s masks replaced by an empty
+/// dir, each keep that lies under a mask bound back in, each hidden file
+/// replaced by `/dev/null`, and each read-only path bound read-only last.
+pub fn sandbox_args(program: &Path, plan: &SandboxPlan) -> Vec<String> {
+    let mut masks: Vec<&PathBuf> = plan.masks.iter().collect();
     masks.sort();
     masks.dedup();
     // A mask under another is already hidden by it.
@@ -467,7 +502,8 @@ pub fn sandbox_args(program: &Path, masks: &[PathBuf], keeps: &[PathBuf]) -> Vec
     for mask in &outer {
         args.extend(["--tmpfs".into(), mask.to_string_lossy().into_owned()]);
     }
-    let mut keeps: Vec<&PathBuf> = keeps
+    let mut keeps: Vec<&PathBuf> = plan
+        .keeps
         .iter()
         .filter(|k| outer.iter().any(|m| k.starts_with(m)))
         .collect();
@@ -477,6 +513,23 @@ pub fn sandbox_args(program: &Path, masks: &[PathBuf], keeps: &[PathBuf]) -> Vec
     for keep in keeps {
         let k = keep.to_string_lossy().into_owned();
         args.extend(["--bind".into(), k.clone(), k]);
+    }
+    let mut hidden: Vec<&PathBuf> = plan.hidden_files.iter().collect();
+    hidden.sort();
+    hidden.dedup();
+    for file in hidden {
+        args.extend([
+            "--dev-bind".into(),
+            "/dev/null".into(),
+            file.to_string_lossy().into_owned(),
+        ]);
+    }
+    let mut read_only: Vec<&PathBuf> = plan.read_only.iter().collect();
+    read_only.sort();
+    read_only.dedup();
+    for path in read_only {
+        let p = path.to_string_lossy().into_owned();
+        args.extend(["--ro-bind".into(), p.clone(), p]);
     }
     args.extend(["--proc".into(), "/proc".into(), "--".into()]);
     args
@@ -566,8 +619,12 @@ mod tests {
         let p = PathBuf::from;
         let args = sandbox_args(
             Path::new("/usr/bin/bwrap"),
-            &[p("/state"), p("/state/x"), p("/home/held-out")],
-            &[p("/state/artifacts/s1"), p("/elsewhere")],
+            &SandboxPlan {
+                masks: vec![p("/state"), p("/state/x"), p("/home/held-out")],
+                keeps: vec![p("/state/artifacts/s1"), p("/elsewhere")],
+                hidden_files: vec![p("/home/.claude/history.jsonl")],
+                read_only: vec![p("/repo/.git/hooks")],
+            },
         );
         let joined = args.join(" ");
         assert!(
@@ -578,8 +635,38 @@ mod tests {
             "{joined}"
         );
         assert!(!joined.contains("/state/x"), "{joined}");
-        assert!(joined.ends_with("--bind /state/artifacts/s1 /state/artifacts/s1 --proc /proc --"));
+        assert!(
+            joined.ends_with(
+                "--bind /state/artifacts/s1 /state/artifacts/s1 \
+                 --dev-bind /dev/null /home/.claude/history.jsonl \
+                 --ro-bind /repo/.git/hooks /repo/.git/hooks --proc /proc --"
+            ),
+            "{joined}"
+        );
         assert!(!joined.contains("/elsewhere"), "{joined}");
+    }
+
+    #[test]
+    fn no_keep_is_a_mask_holds_one_or_lies_in_one_unless_allowed() {
+        let p = PathBuf::from;
+        let masks = [p("/repo"), p("/state"), p("/home/u/.claude/projects/-repo")];
+        let ok = [p("/state/artifacts/s1"), p("/repo/.git")];
+        for keep in ["/repo", "/", "/home/u", "/state"] {
+            let why = keep_refusal(Path::new(keep), &masks, &ok).unwrap();
+            assert!(why.contains("is or holds"), "{keep}: {why}");
+        }
+        for keep in ["/repo/sub", "/state/artifacts/s2", "/state/telemetry.db"] {
+            let why = keep_refusal(Path::new(keep), &masks, &ok).unwrap();
+            assert!(why.contains("lies in"), "{keep}: {why}");
+        }
+        for keep in [
+            "/state/artifacts/s1",
+            "/repo/.git",
+            "/repo.worktrees/b",
+            "/elsewhere",
+        ] {
+            assert_eq!(keep_refusal(Path::new(keep), &masks, &ok), None, "{keep}");
+        }
     }
 
     #[test]

@@ -757,6 +757,7 @@ fn every_kind_is_listed_and_round_trips_through_the_store() {
     let whats = [
         What::SessionStarted {
             harness: "claude".into(),
+            source: None,
             conversation: None,
             model: None,
             label: None,
@@ -1731,6 +1732,7 @@ fn a_handoff_call_is_a_tool_call_and_its_successor_links_back() {
             9_500,
             What::SessionStarted {
                 harness: "claude".into(),
+                source: None,
                 conversation: None,
                 model: None,
                 label: Some("claude 7".into()),
@@ -1751,6 +1753,7 @@ fn a_handoff_call_is_a_tool_call_and_its_successor_links_back() {
             9_600,
             What::SessionStarted {
                 harness: "claude".into(),
+                source: None,
                 conversation: None,
                 model: None,
                 label: Some("claude 7".into()),
@@ -1798,6 +1801,7 @@ fn captured_runs_are_rolled_up_by_batch_parent_or_outside() {
                 at,
                 What::SessionStarted {
                     harness: "claude".to_owned(),
+                    source: None,
                     conversation: Some(id.to_owned()),
                     model: None,
                     label: Some(id.to_owned()),
@@ -2026,6 +2030,7 @@ fn insights_count_time_by_command_waits_failures_rewrites_and_context() {
                 recent(),
                 What::SessionStarted {
                     harness: "claude".into(),
+                    source: None,
                     conversation: None,
                     model: Some("claude-opus-5-5".into()),
                     label: Some(s.into()),
@@ -2728,4 +2733,162 @@ fn a_decision_without_what_it_means_is_refused_and_not_recorded() {
         !drafts.iter().any(|d| matches!(d.what, What::Asked { .. })),
         "{drafts:?}"
     );
+}
+
+/// A session whose process left a subagent working in the background: a
+/// run started by an `Agent` call that returned at once, mid-call itself.
+fn a_background_subagent(telemetry: &Telemetry, start: i64) {
+    hooks(
+        telemetry,
+        "s",
+        start,
+        &[
+            (
+                "SessionStart",
+                json!({"session_id": "c1", "source": "startup"}),
+            ),
+            ("UserPromptSubmit", json!({"prompt": "review it"})),
+            (
+                "PreToolUse",
+                json!({"tool_name": "Agent", "tool_use_id": "spawn1"}),
+            ),
+            ("SubagentStart", json!({"agent_id": "ag1"})),
+            (
+                "PostToolUse",
+                json!({"tool_name": "Agent", "tool_use_id": "spawn1"}),
+            ),
+            (
+                "PreToolUse",
+                json!({"tool_name": "Bash", "tool_use_id": "b1", "agent_id": "ag1"}),
+            ),
+            ("Stop", json!({})),
+        ],
+    );
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!((snap.status.as_str(), snap.background), ("background", 1));
+}
+
+#[test]
+fn a_process_resumed_without_its_end_heard_leaves_no_subagent_behind() {
+    let (_dir, telemetry) = open();
+    let start = recent();
+    a_background_subagent(&telemetry, start);
+    // The process is killed (no SessionEnd, no SubagentStop): a new one
+    // resumes the conversation.
+    hooks(
+        &telemetry,
+        "s",
+        start + 60_000,
+        &[(
+            "SessionStart",
+            json!({"session_id": "c1", "source": "resume"}),
+        )],
+    );
+    assert_eq!(runs_of_ag1(&telemetry), [(WorkStatus::Cancelled, true)]);
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!(
+        (snap.status.as_str(), snap.background, snap.open_tools),
+        ("done", 0, 0)
+    );
+    hooks(
+        &telemetry,
+        "s",
+        start + 70_000,
+        &[
+            ("UserPromptSubmit", json!({"prompt": "you were relaunched"})),
+            ("Stop", json!({})),
+        ],
+    );
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!((snap.status.as_str(), snap.background), ("done", 0));
+}
+
+#[test]
+fn a_process_killed_mid_turn_and_resumed_is_not_left_working() {
+    let (_dir, telemetry) = open();
+    let start = recent();
+    hooks(
+        &telemetry,
+        "s",
+        start,
+        &[
+            (
+                "SessionStart",
+                json!({"session_id": "c1", "source": "startup"}),
+            ),
+            ("UserPromptSubmit", json!({"prompt": "build it"})),
+            (
+                "PreToolUse",
+                json!({"tool_name": "Bash", "tool_use_id": "b1"}),
+            ),
+        ],
+    );
+    assert_eq!(telemetry.snapshot("s").unwrap().status, "working");
+    hooks(
+        &telemetry,
+        "s",
+        start + 60_000,
+        &[(
+            "SessionStart",
+            json!({"session_id": "c1", "source": "resume"}),
+        )],
+    );
+    let detail = telemetry.detail(None, "s").unwrap();
+    assert_eq!(
+        (detail.snapshot.status.as_str(), detail.snapshot.open_tools),
+        ("done", 0)
+    );
+    assert!(
+        detail
+            .work
+            .iter()
+            .all(|w| w.status != WorkStatus::Active && w.doing.is_none()),
+        "{:?}",
+        detail.work
+    );
+}
+
+#[test]
+fn a_compaction_leaves_a_live_background_subagent_running() {
+    let (_dir, telemetry) = open();
+    let start = recent();
+    a_background_subagent(&telemetry, start);
+    // The same process goes on: its subagent is still working.
+    hooks(
+        &telemetry,
+        "s",
+        start + 60_000,
+        &[(
+            "SessionStart",
+            json!({"session_id": "c1", "source": "compact"}),
+        )],
+    );
+    assert_eq!(runs_of_ag1(&telemetry), [(WorkStatus::Active, false)]);
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!(
+        (snap.status.as_str(), snap.background, snap.open_tools),
+        ("background", 1, 1)
+    );
+}
+
+#[test]
+fn a_resume_after_a_clean_end_keeps_what_the_end_left() {
+    let (_dir, telemetry) = open();
+    let start = recent();
+    a_background_subagent(&telemetry, start);
+    hooks(
+        &telemetry,
+        "s",
+        start + 60_000,
+        &[
+            ("SessionEnd", json!({"reason": "other"})),
+            (
+                "SessionStart",
+                json!({"session_id": "c1", "source": "resume"}),
+            ),
+        ],
+    );
+    assert_eq!(runs_of_ag1(&telemetry), [(WorkStatus::Cancelled, true)]);
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!((snap.status.as_str(), snap.background), ("done", 0));
 }

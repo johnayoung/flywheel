@@ -120,6 +120,7 @@ pub fn hook(event: &str, payload: &Value, ts: i64) -> Vec<Draft> {
             label: None,
             dir: None,
             links: None,
+            source: owned(payload, "source"),
         })],
         "SessionEnd" => vec![main(What::SessionFinished {
             reason: owned(payload, "reason"),
@@ -336,6 +337,7 @@ pub fn status_line(payload: &Value, ts: i64) -> Vec<Draft> {
                 label: None,
                 dir: None,
                 links: None,
+                source: None,
             },
         ));
     }

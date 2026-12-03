@@ -630,6 +630,7 @@ fn name_session(drafts: &mut Vec<Draft>, kind: SessionKind, record: &SessionReco
                     label: name,
                     dir: cwd,
                     links: Some(links_of(record)),
+                    source: None,
                 },
             ),
         );

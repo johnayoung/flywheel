@@ -258,6 +258,11 @@ pub enum What {
         /// The sessions it is tied to.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         links: Option<SessionLinks>,
+        /// Why the agent reported a start (Claude Code's `SessionStart`
+        /// source): `startup` and `resume` are a new process, `clear` and
+        /// `compact` the same one going on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
     /// A new session took over this one's work (a handoff accepted).
     #[serde(rename = "session.continued")]

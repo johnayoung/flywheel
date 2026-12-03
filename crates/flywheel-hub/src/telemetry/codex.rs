@@ -59,6 +59,7 @@ pub fn line(value: &Value, now: i64) -> Vec<Draft> {
             label: None,
             dir: None,
             links: None,
+            source: None,
         })],
         Some("turn_context") => str_of(payload, "model")
             .map(|model| {
@@ -69,6 +70,7 @@ pub fn line(value: &Value, now: i64) -> Vec<Draft> {
                     label: None,
                     dir: None,
                     links: None,
+                    source: None,
                 })
             })
             .into_iter()

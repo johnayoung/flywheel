@@ -174,6 +174,7 @@ impl Hub {
                         )),
                         dir: cwd.map(summary::text),
                         links: Some(links),
+                        source: None,
                     },
                 ),
             );
@@ -293,6 +294,7 @@ fn priced(main: &Path, conversation: &str, now: i64) -> Vec<Draft> {
                 label: None,
                 dir: None,
                 links: None,
+                source: None,
             },
         ));
         drafts.push(Draft::new(

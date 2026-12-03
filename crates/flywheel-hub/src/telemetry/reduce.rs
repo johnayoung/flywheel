@@ -45,6 +45,12 @@ fn is_hub_tool(name: &str) -> bool {
         || name.starts_with("flywheel.")
 }
 
+/// Whether a start's source means a new agent process (Claude Code's
+/// `startup` and `resume`), not the same one going on (`clear`, `compact`).
+fn new_process(source: Option<&str>) -> bool {
+    matches!(source, Some("startup" | "resume"))
+}
+
 /// Tools that spawn a subagent.
 const SPAWNING: &[&str] = &["Agent", "Task"];
 
@@ -508,9 +514,11 @@ impl SessionState {
                 label,
                 dir,
                 links,
+                source,
                 ..
             } => {
-                links.as_ref().is_none_or(|l| *l == self.links)
+                !new_process(source.as_deref())
+                    && links.as_ref().is_none_or(|l| *l == self.links)
                     && !self.ended
                     && self.harness.is_some()
                     && (conversation.is_none() || *conversation == self.conversation)
@@ -589,7 +597,14 @@ impl SessionState {
                 label,
                 dir,
                 links,
+                source,
             } => {
+                // A new process with no end heard from the last one (it
+                // was killed, or crashed): that one's turn, calls, and
+                // subagents died with it.
+                if new_process(source.as_deref()) && !self.ended && self.harness.is_some() {
+                    self.process_gone(ts);
+                }
                 self.harness = Some(harness.clone());
                 if let Some(links) = links {
                     self.links = links.clone();
@@ -632,16 +647,7 @@ impl SessionState {
             | What::Relaunched { .. }
             | What::QueueCancelled { .. } => {}
             What::SessionFinished { .. } => {
-                // An unanswered ask outlives the process: a resumed
-                // session still waits on it (its status shows `ended`
-                // until then).
-                self.close_wait(ts);
-                self.fyi_from = None;
-                self.finish_turn(ts, WorkStatus::Cancelled);
-                self.restore_held();
-                self.finish_subagents(ts);
-                self.open.clear();
-                self.compacting = None;
+                self.process_gone(ts);
                 self.ended = true;
             }
             What::TurnStarted {
@@ -1171,6 +1177,20 @@ impl SessionState {
         // subagent's go on.
         self.open.retain(|o| o.agent.is_some());
         self.idle_since = Some(ts);
+    }
+
+    /// The agent's process is gone (it ended, or a new one started
+    /// without its end heard): its wait, turn, calls, and subagents with
+    /// it. An unanswered ask outlives the process: a resumed session still
+    /// waits on it (its status shows `ended` until then).
+    fn process_gone(&mut self, ts: i64) {
+        self.close_wait(ts);
+        self.fyi_from = None;
+        self.finish_turn(ts, WorkStatus::Cancelled);
+        self.restore_held();
+        self.finish_subagents(ts);
+        self.open.clear();
+        self.compacting = None;
     }
 
     fn finish_subagents(&mut self, ts: i64) {

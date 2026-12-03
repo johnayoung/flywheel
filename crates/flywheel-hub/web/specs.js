@@ -468,6 +468,20 @@ window.FwHubSpecs = function (ctx) {
     loadList();
   }
 
+  // Typed own words save after a pause; leaving the question saves them
+  // first, so a quick Next or Send answers never drops them.
+  function flushOwn(r) {
+    clearTimeout(ownTimer);
+    const input = main.querySelector("[data-sp-owntext]");
+    if (!input) return Promise.resolve();
+    const own = input.value.trim();
+    const q = questions(r).find((x) => x.qid === input.dataset.spOwntext);
+    if (!q || !own || (q.answer && q.answer.own === own)) return Promise.resolve();
+    q.answer = { own, source: "you" };
+    q.answered_at = Math.max(Date.now(), (submittedAt(r, q) || 0) + 1);
+    return act(r, "answer", { qid: q.qid, own });
+  }
+
   function pick(r, q, answer) {
     q.answer = { ...answer, source: "you" };
     q.answered_at = Math.max(Date.now(), (submittedAt(r, q) || 0) + 1);
@@ -476,13 +490,15 @@ window.FwHubSpecs = function (ctx) {
   }
 
   function next(r) {
+    flushOwn(r);
     ui.discuss = null;
     ui.cursor = null;
     ui.tab[r.spec.id] = Math.min((ui.tab[r.spec.id] || 0) + 1, current(r).length - 1);
     render();
   }
 
-  function submit(r) {
+  async function submit(r) {
+    await flushOwn(r);
     if (ui.edit[r.spec.id] && !changed(r).length) return;
     act(r, "submit", undefined, () => {
       ui.edit[r.spec.id] = false;
@@ -641,6 +657,7 @@ window.FwHubSpecs = function (ctx) {
     const qs = current(r);
     const q = qs[ui.tab[r.spec.id] || 0];
     if (ds.spTab != null) {
+      flushOwn(r);
       ui.tab[r.spec.id] = +ds.spTab;
       ui.discuss = null;
       ui.cursor = null;
@@ -747,6 +764,7 @@ window.FwHubSpecs = function (ctx) {
       next(r);
     } else if (k === "ArrowRight" || k === "ArrowLeft") {
       e.preventDefault();
+      flushOwn(r);
       ui.tab[r.spec.id] = Math.max(0, Math.min(qs.length - 1, i + (k === "ArrowRight" ? 1 : -1)));
       ui.discuss = null;
       ui.cursor = null;

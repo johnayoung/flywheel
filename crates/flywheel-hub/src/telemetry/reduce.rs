@@ -922,7 +922,7 @@ impl SessionState {
                 for item in self.work.iter_mut().filter(|item| {
                     item.agent.as_deref() == Some(id) && item.status == WorkStatus::Active
                 }) {
-                    item.status = WorkStatus::Done;
+                    item.status = WorkStatus::Cancelled;
                     item.finished = Some(ts);
                     item.doing = None;
                 }

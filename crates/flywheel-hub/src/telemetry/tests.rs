@@ -2444,14 +2444,10 @@ fn a_subagent_id_seen_again_finishes_its_newest_run() {
     assert_eq!((snap.status.as_str(), snap.background), ("done", 0));
 }
 
-#[test]
-fn a_subagent_resumed_after_an_unannounced_end_leaves_no_run_behind() {
-    let (_dir, telemetry) = open();
-    let start = recent();
-    // Its first run never reports a stop (stopped mid-call), then it is
-    // resumed and that run ends normally.
+/// Subagent ag1's first run, which never reports a stop (stopped mid-call).
+fn a_run_that_ends_unannounced(telemetry: &Telemetry, start: i64) {
     hooks(
-        &telemetry,
+        telemetry,
         "s",
         start,
         &[
@@ -2464,6 +2460,26 @@ fn a_subagent_resumed_after_an_unannounced_end_leaves_no_run_behind() {
             ("Stop", json!({})),
         ],
     );
+}
+
+/// Each of ag1's runs: its status, and whether it shows no call.
+fn runs_of_ag1(telemetry: &Telemetry) -> Vec<(WorkStatus, bool)> {
+    telemetry
+        .detail(None, "s")
+        .unwrap()
+        .work
+        .iter()
+        .filter(|w| w.agent.as_deref() == Some("ag1"))
+        .map(|w| (w.status, w.doing.is_none()))
+        .collect()
+}
+
+#[test]
+fn a_subagent_resumed_after_an_unannounced_end_leaves_no_run_behind() {
+    let (_dir, telemetry) = open();
+    let start = recent();
+    a_run_that_ends_unannounced(&telemetry, start);
+    // Resumed by message (no spawn: the adopt path), then it ends normally.
     hooks(
         &telemetry,
         "s",
@@ -2471,13 +2487,69 @@ fn a_subagent_resumed_after_an_unannounced_end_leaves_no_run_behind() {
         &[
             ("UserPromptSubmit", json!({"prompt": "again"})),
             ("SubagentStart", json!({"agent_id": "ag1"})),
+        ],
+    );
+    assert_eq!(
+        runs_of_ag1(&telemetry),
+        [(WorkStatus::Cancelled, true), (WorkStatus::Active, true)],
+        "the dead run is cut short at once, its call gone; the resumed one runs"
+    );
+    hooks(
+        &telemetry,
+        "s",
+        start + 20_000,
+        &[
             ("SubagentStop", json!({"agent_id": "ag1"})),
             ("Stop", json!({})),
         ],
     );
     let snap = telemetry.snapshot("s").unwrap();
     assert_eq!((snap.status.as_str(), snap.background), ("done", 0));
-    assert!(snap.tool.is_none(), "the dead run's call is gone");
+}
+
+#[test]
+fn a_subagent_respawned_after_an_unannounced_end_leaves_no_run_behind() {
+    let (_dir, telemetry) = open();
+    let start = recent();
+    a_run_that_ends_unannounced(&telemetry, start);
+    // Resumed through a fresh spawn (the claim path): the dead run is cut
+    // short at once, before the new run ends, and the new run owns the id.
+    hooks(
+        &telemetry,
+        "s",
+        start + 10_000,
+        &[
+            ("UserPromptSubmit", json!({"prompt": "again"})),
+            (
+                "PreToolUse",
+                json!({"tool_name": "Agent", "tool_use_id": "t2",
+                       "tool_input": {"description": "Resume watch"}}),
+            ),
+            ("SubagentStart", json!({"agent_id": "ag1"})),
+        ],
+    );
+    assert_eq!(
+        runs_of_ag1(&telemetry),
+        [(WorkStatus::Cancelled, true), (WorkStatus::Active, true)],
+        "the dead run is cut short, its call gone; the resumed one runs"
+    );
+    let detail = telemetry.detail(None, "s").unwrap();
+    assert_eq!(detail.snapshot.subagents_active, 1);
+    hooks(
+        &telemetry,
+        "s",
+        start + 20_000,
+        &[
+            ("SubagentStop", json!({"agent_id": "ag1"})),
+            (
+                "PostToolUse",
+                json!({"tool_name": "Agent", "tool_use_id": "t2"}),
+            ),
+            ("Stop", json!({})),
+        ],
+    );
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!((snap.status.as_str(), snap.background), ("done", 0));
 }
 
 #[test]

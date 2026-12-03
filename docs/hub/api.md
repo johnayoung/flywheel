@@ -14,7 +14,7 @@ Routes (`docs_drift.rs`: those mounted), WebSockets, plugins. Front door: [hub](
 |---|---|---|
 | GET / POST | `/api/workspaces` | list (with `templates`) / create `{"name","folders"}` |
 | GET / PATCH / DELETE | `/api/workspaces/{id}` | PATCH `name` / `folders`; 409 a running session's folder / sessions running |
-| GET / PUT | `/api/workspaces/{id}/layout` | `{"rev","tabs":[{"id","name","root"}]}`; node `{"type":"pane","id","session"?}` or `{"type":"split","dir":"right\|down","ratio","a","b"}`; PUT -> `rev`+1; 409 stale; 400 invalid (ratio 0.05..0.95, 12 tabs/panes) |
+| GET / PUT | `/api/workspaces/{id}/layout` | `{"rev","tabs":[{"id","name","root"}]}`; node `{"type":"pane","id","session"?}` or `{"type":"split","dir":"right\|down","ratio","a","b"}`; PUT: `rev`+1; 409 stale; 400 invalid (ratio 0.05..0.95, 12 tabs/panes) |
 | POST | `/api/workspaces/import` | `{"path","name"?,"update"?}` (hub-side file): 201 / 200 updated / 409 taken |
 | GET | `/api/code-workspaces[?root=]` | `.code-workspace` files under `--import-root` |
 | GET | `/api/folders/check?path=` | `ok`, `git` / `error` |
@@ -31,7 +31,7 @@ Routes (`docs_drift.rs`: those mounted), WebSockets, plugins. Front door: [hub](
 
 | Method | Path | |
 |---|---|---|
-| GET / POST | `/api/sessions[?workspace_id=&label=]` | list / create `{"workspace_id","folder"?,"kind"?,"command"?:[argv],"worktree"?:{"task","base"?},"prompt"?,"labels"?,"build_budget"?:false,...}`; an agent's start under `ask`: 202 `{"waiting","opened_by"}` |
+| GET / POST | `/api/sessions[?workspace_id=&label=]` | list/create `{"workspace_id","folder"?,"kind"?,"command"?:[argv],"worktree"?:{"task","base"?},"prompt"?,"labels"?,"build_budget"?:false,...}`; an agent's start under `ask` 202 `{"waiting","opened_by"}` |
 | GET / PATCH / DELETE | `/api/sessions/{id}` | PATCH `{"name"}`; DELETE kills, forgets (204; `?remove_worktree=true[&force=true]`) |
 | POST | `/api/sessions/{id}/kill` | 202: SIGHUP (3 s: SIGKILL), kept |
 | GET | `/api/sessions/{id}/checklist` | close checklist |
@@ -162,7 +162,7 @@ Fan-outs off: 503.
 | PUT | `/api/digest/config` | `{"times"?,"timezone"?,"channels"?,"quiet_if_empty"?,"rev"?}` (omitted: kept; `timezone:""`: system) -> rewrites hub.toml `[digest]`; 422; 409 stale `rev` |
 | GET | `/api/digests/{id}` | one of the last 14 |
 
-Times: RFC 3339, unix ms, an age (`90m`), `last-seen`. `ws`, `session`: id, prefix, or name. `kind`: comma list (`review` = `review.*`); also `turn.finished`, `commands.suggested`, `usage`, `plugin.ran`, `hub.stopped`, `build.swept`, `build.sweep_short`. A peer or `machines=none`: this hub alone.
+Times: RFC 3339, unix ms, age (`90m`), `last-seen`. `ws`, `session`: id, prefix, or name. `kind`: comma list (`review` = `review.*`); also `turn.finished`, `commands.suggested`, `usage`, `plugin.ran`, `hub.stopped`, `build.swept`, `build.sweep_short`. A peer or `machines=none`: this hub alone.
 
 ## Settings, config, plugins, notify, TLS
 
@@ -182,7 +182,7 @@ Times: RFC 3339, unix ms, an age (`90m`), `last-seen`. `ws`, `session`: id, pref
 
 ## Permissions
 
-Behaviour: [hub-workflows](workflows.md#permissions). `?folder=` (absolute, in a workspace) or `?session=` (bodies: same keys).
+Behaviour: [hub-workflows](workflows.md#permissions). `?folder=` (absolute, in a workspace) or `?session=` (bodies too).
 
 | Method | Path | |
 |---|---|---|
@@ -254,14 +254,14 @@ Client sends `input` `{"data"}`, `resize` `{"cols","rows"}`, `theme` `{"foregrou
 **Protocol 2** (`?proto=2`, the web UI's; another `proto`: 400): `lite=1&fps=N` (1-30, 4), `z=1`, `since=S&epoch=E`, `client=KEY` (1-64 `[A-Za-z0-9_-]`).
 
 - `snapshot` adds `seq` (output offset, per raw byte) and `epoch` (hex stream id; a relaunch starts another).
-- `since`/`epoch` still kept (512 KiB): `{"type":"resume","seq":S,"epoch"}`, the missed output, a `size` (lite, over 16 KiB: a frame); else a snapshot with `continued` (`false`: another stream).
+- `since`/`epoch` kept (512 KiB): `{"type":"resume","seq":S,"epoch"}`, missed output, `size` (lite, >16 KiB: a frame); else a snapshot, `continued` (`false`: another stream).
 - `{"type":"frame","seq","cols","rows","bytes"}` + one binary repainting what changed.
 - Lite: at most `fps` updates/s (raw when <= 1 KiB, else a frame); a raw viewer 64+ chunks behind gets one update.
 - `z=1`: binary = `0` + bytes, or `1` + u32 BE length + raw deflate (one stream per socket, sync-flushed).
 - `input` may carry `id` (growing per `client`): `{"type":"ack","id"}` once taken (never typed twice); `{"type":"nack","id","retry"}` refused (`retry`: mid-handoff, resend).
 - `{"type":"mode","lite","fps"?,"paused"?}` switches pacing (`paused`: silent until unpaused). `{"type":"ping"}` -> `{"type":"pong"}`.
 
-Close: **4001** token rotated, **4002** logout / login expired, **4003** peer revoked, **4004** share ended, **4005** relaunched, **1012** live handoff (both: reconnect). Machine proxy: **4010** (its 4001-4003), **4011** removed, **1011** link lost.
+Close: **4001** token rotated, **4002** logout/login expired, **4003** peer revoked, **4004** share ended, **4005** relaunched, **1012** live handoff (both reconnect). Machine proxy: **4010** (its 4001-4003), **4011** removed, **1011** lost.
 
 ## Telemetry
 
@@ -270,7 +270,7 @@ Behaviour: [hub-workflows](workflows.md#fleet-and-work).
 | Method | Path | |
 |---|---|---|
 | GET | `/api/map?workspace=&folder=` | `repo`, `head`, `components` (`stage`, `work`), `edges`, `cycles`, `work`, `contested` |
-| GET | `/api/telemetry/fleet[?status=&label=&host=&hours=&limit=&offset=&rollup=1&batch=]` | `sessions` (urgent first), `total`, `counts`, `hosts`; `hours=0`: any age; `rollup=1`: `batches`; `batch=KEY`: its runs |
+| GET | `/api/telemetry/fleet[?status=&label=&host=&hours=&limit=&offset=&rollup=1&batch=]` | `sessions` (urgent 1st), `total`, `counts`, `hosts`; `hours=0`: any age; `rollup=1`: `batches`; `batch`: its runs |
 | GET | `/api/telemetry/lanes[?host=&hours=]` | `lanes` (`id`, `count`, `groups` of `cards`), `total`, `placed`, `runs` |
 | GET | `/api/telemetry/insights[?host=&hours=&project=]` | `insights`: `projects`, `time`, `waiting`, `failing`, `rewritten`, `context` |
 | GET | `/api/workstreams` | `workstreams`: `lead`, `members`, `headline`, counts, `cost_usd` |
@@ -314,13 +314,13 @@ Kinds: `session.started`, `session.continued`, `session.end_requested`, `session
 | `spec` | `"id"` | a spec changed |
 | `telemetry` | `"session"`: its snapshot | a session's telemetry changed (4/s each at most) |
 
-Client sends `{"type":"view","session_id","visible"?:[ids],"present"?}`: on screen counts as viewed; `present`: someone is at the page.
+Client sends `{"type":"view","session_id","visible"?:[ids],"present"?}`: on screen counts as viewed; `present`: someone is there.
 
 ## Plugins
 
 Manifest: [hub-reference](reference.md#plugintoml).
 
-- **Run**: cwd the plugin dir, own group; stdin `{"version":1,"type":"event"|"action","plugin","event"|"action","at","hub","payload"}`; env an allowlist + `FW_HUB_PLUGIN`, `FW_HUB_PLUGIN_DIR`, `FW_HUB_PLUGIN_TRIGGER` (`event:<name>` / `action:<id>`), `FW_HUB_STATE_DIR`, never the token.
+- **Run**: cwd the plugin dir, own group; stdin `{"version":1,"type":"event"|"action","plugin","event"|"action","at","hub","payload"}`; env an allowlist + `FW_HUB_PLUGIN`, `FW_HUB_PLUGIN_DIR`, `FW_HUB_PLUGIN_TRIGGER` (`event:<name>`/`action:<id>`), `FW_HUB_STATE_DIR`, never the token.
 - **Limits**: SIGTERM at `timeout_secs`, SIGKILL 0.5 s later; 64 KiB output kept; `plugins.max_concurrent` at once; over 64 waiting, drop. Logs: `plugin-logs/<name>.jsonl` (200 runs past 512 KiB).
 - **Response** (stdout JSON): `{"toast": "text" | {"message","tone":"info|ok|warn|error"}}`; actions also `{"paste":{"text","run"?,"session"?}}` (64 KiB).
 
@@ -373,12 +373,12 @@ Manifest: [hub-reference](reference.md#plugintoml).
 | POST | `/api/holds/snooze` | `{"holds","minutes"}` (0 wakes; at most 10080) -> `until`; not peers |
 | GET | `/api/decisions[?kind=&session=&since=MS&limit=]` | newest first |
 | GET / POST | `/api/specs` | rows / start `{"request","folder","kind"?}` -> 201 `session` |
-| GET | `/api/specs/{id}` | `spec`, `batches`, `questions`, `draft`, `session` (`live`) |
-| POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve` (export), `resume`; not peers |
+| GET | `/api/specs/{id}` | `spec`, `batches`, `questions`, `draft`, `session` |
+| POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve`, `resume`; then `writer`/`builders` `{"milestone","part"?,"prompt"?}` 201, 409 no bwrap; not peers |
 
 ## Prompt queues
 
-Behaviour: [hub-workflows](workflows.md#prompt-queue). `{item}`: id prefix (4+) or position (1 = next). Writes return the queue.
+Behaviour: [hub-workflows](workflows.md#prompt-queue). `{item}`: id prefix (4+) or position (1: next). Writes return the queue.
 
 | Method | Path | |
 |---|---|---|

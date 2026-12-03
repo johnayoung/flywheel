@@ -1,6 +1,7 @@
 //! Specs over HTTP (see [`crate::specs`]): `GET|POST /api/specs` (the
 //! list; start a spec session), `GET /api/specs/{id}` (one, whole), and
-//! `POST /api/specs/{id}/{answer|discuss|submit|approve|resume}`.
+//! `POST /api/specs/{id}/{answer|discuss|submit|approve|resume}`, and an
+//! approved spec's `writer` and `builders` (201: a session started).
 
 use super::{ApiJson, ApiResult, AppState, blocking};
 use crate::agent::SessionKind;
@@ -56,10 +57,18 @@ pub(super) struct ActBody {
     own: Option<String>,
     #[serde(default)]
     text: String,
+    #[serde(default)]
+    milestone: String,
+    #[serde(default)]
+    part: String,
+    #[serde(default)]
+    prompt: String,
 }
 
 /// `POST /api/specs/{id}/{action}`: `answer` `{qid, choice?|own?}`,
-/// `discuss` `{qid, text}`, `submit`, `approve`, or `resume` (no body).
+/// `discuss` `{qid, text}`, `submit`, `approve`, or `resume` (no body);
+/// `writer` `{milestone}` and `builders` `{milestone, part, prompt}`
+/// start a session (201).
 pub(super) async fn act(
     State(app): State<AppState>,
     Path((id, action)): Path<(String, String)>,
@@ -77,7 +86,10 @@ pub(super) async fn act(
         })?
     };
     let flywheel = app.options.flywheel.clone();
+    let starts = matches!(action.as_str(), "writer" | "builders");
     let view = blocking(move || match action.as_str() {
+        "writer" => hub.spec_writer(&id, &body.milestone),
+        "builders" => hub.spec_builder_start(&id, &body.milestone, &body.part, &body.prompt),
         "answer" => hub.spec_answer(&id, &body.qid, body.choice, body.own),
         "discuss" => hub.spec_discuss(&id, &body.qid, &body.text),
         "submit" => hub.spec_submit(&id),
@@ -96,9 +108,12 @@ pub(super) async fn act(
             })
         }
         other => Err(HubError::from(StateError::NotFound(format!(
-            "spec action {other:?} (answer, discuss, submit, approve, resume)"
+            "spec action {other:?} (answer, discuss, submit, approve, resume, writer, builders)"
         )))),
     })
     .await?;
+    if starts {
+        return Ok((StatusCode::CREATED, Json(view)).into_response());
+    }
     Ok(Json(view).into_response())
 }

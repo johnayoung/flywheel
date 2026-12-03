@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 /// The spec store's file in the state dir.
 pub const SPECS_FILE: &str = "specs.db";
-const SCHEMA: i64 = 2;
+const SCHEMA: i64 = 3;
 /// Questions one `spec_ask` call may open.
 pub const MAX_BATCH: usize = 5;
 /// Questions over a spec's life.
@@ -108,8 +108,53 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
              ALTER TABLE specs ADD COLUMN actual_cost_usd REAL;",
         )?;
     }
+    if from < 3 {
+        conn.execute_batch(V3_DDL)?;
+    }
     Ok(())
 }
+
+/// Schema 3: the build seams (see [`build`]): builder and checks-writer
+/// sessions, accepted held-out checks (never their source: that lives in
+/// the project's verification dir), and the details builders are told.
+const V3_DDL: &str = "CREATE TABLE IF NOT EXISTS spec_builders (
+                 spec_id    TEXT NOT NULL,
+                 milestone  TEXT NOT NULL,
+                 part       TEXT NOT NULL,
+                 session_id TEXT NOT NULL,
+                 branch     TEXT NOT NULL,
+                 started_at INTEGER NOT NULL,
+                 PRIMARY KEY (spec_id, milestone, part, session_id)
+             );
+             CREATE INDEX IF NOT EXISTS spec_builders_session ON spec_builders (session_id);
+             CREATE TABLE IF NOT EXISTS spec_writers (
+                 spec_id    TEXT NOT NULL,
+                 milestone  TEXT NOT NULL,
+                 session_id TEXT NOT NULL,
+                 started_at INTEGER NOT NULL,
+                 PRIMARY KEY (spec_id, milestone, session_id)
+             );
+             CREATE INDEX IF NOT EXISTS spec_writers_session ON spec_writers (session_id);
+             CREATE TABLE IF NOT EXISTS spec_checks (
+                 spec_id       TEXT NOT NULL,
+                 milestone     TEXT NOT NULL,
+                 criterion     TEXT NOT NULL,
+                 name          TEXT NOT NULL,
+                 path          TEXT NOT NULL,
+                 sha           TEXT NOT NULL,
+                 bindings_json TEXT NOT NULL,
+                 fixtures_json TEXT NOT NULL,
+                 accepted_at   INTEGER NOT NULL,
+                 PRIMARY KEY (spec_id, milestone, name)
+             );
+             CREATE TABLE IF NOT EXISTS spec_details (
+                 spec_id   TEXT NOT NULL,
+                 milestone TEXT NOT NULL,
+                 seq       INTEGER NOT NULL,
+                 kind      TEXT NOT NULL CHECK (kind IN ('binding', 'fixture')),
+                 text      TEXT NOT NULL,
+                 PRIMARY KEY (spec_id, milestone, seq)
+             );";
 
 /// Where a spec is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1580,6 +1625,202 @@ impl SpecStore {
         })
     }
 
+    /// Record `session` as the checks writer of `id`'s `milestone`.
+    pub fn add_writer(&self, id: &str, milestone: &str, session: &str, now: i64) -> Res<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO spec_writers (spec_id, milestone, session_id, started_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, milestone, session, now],
+            )
+            .map(drop)
+        })
+    }
+
+    /// The `(spec, milestone)` pairs `session` writes checks for.
+    pub fn writer_of(&self, session: &str) -> Res<Vec<(String, String)>> {
+        self.with(|c| {
+            c.prepare_cached(
+                "SELECT spec_id, milestone FROM spec_writers WHERE session_id = ?1 \
+                 ORDER BY started_at",
+            )?
+            .query_map(params![session], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
+        })
+    }
+
+    /// Every checks-writer session of `id`, oldest first.
+    pub fn writers(&self, id: &str) -> Res<Vec<String>> {
+        self.with(|c| {
+            c.prepare_cached(
+                "SELECT DISTINCT session_id FROM spec_writers WHERE spec_id = ?1 \
+                 ORDER BY started_at",
+            )?
+            .query_map(params![id], |r| r.get(0))?
+            .collect()
+        })
+    }
+
+    /// Record `session` as the builder of `id`'s `milestone` part `part`,
+    /// on `branch`.
+    pub fn add_builder(&self, builder: &build::Builder) -> Res<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO spec_builders \
+                 (spec_id, milestone, part, session_id, branch, started_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    builder.spec_id,
+                    builder.milestone,
+                    builder.part,
+                    builder.session_id,
+                    builder.branch,
+                    builder.started_at
+                ],
+            )
+            .map(drop)
+        })
+    }
+
+    /// The builder row of `session`, if it builds a part of a spec.
+    pub fn builder_of(&self, session: &str) -> Res<Option<build::Builder>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT spec_id, milestone, part, session_id, branch, started_at \
+                 FROM spec_builders WHERE session_id = ?1 ORDER BY started_at DESC LIMIT 1",
+                params![session],
+                |r| {
+                    Ok(build::Builder {
+                        spec_id: r.get(0)?,
+                        milestone: r.get(1)?,
+                        part: r.get(2)?,
+                        session_id: r.get(3)?,
+                        branch: r.get(4)?,
+                        started_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+        })
+    }
+
+    /// The accepted checks of `id`'s `milestone` (where they live and
+    /// what they bind to; never their source), oldest first.
+    pub fn checks(&self, id: &str, milestone: &str) -> Res<Vec<build::AcceptedCheck>> {
+        self.with(|c| {
+            c.prepare_cached(
+                "SELECT spec_id, milestone, criterion, name, path, sha, bindings_json, \
+                 fixtures_json, accepted_at FROM spec_checks \
+                 WHERE spec_id = ?1 AND milestone = ?2 ORDER BY accepted_at, rowid",
+            )?
+            .query_map(params![id, milestone], |r| {
+                let list = |raw: String| serde_json::from_str(&raw).unwrap_or_default();
+                Ok(build::AcceptedCheck {
+                    spec_id: r.get(0)?,
+                    milestone: r.get(1)?,
+                    criterion: r.get(2)?,
+                    name: r.get(3)?,
+                    path: PathBuf::from(r.get::<_, String>(4)?),
+                    sha: r.get(5)?,
+                    bindings: list(r.get(6)?),
+                    fixtures: list(r.get(7)?),
+                    accepted_at: r.get(8)?,
+                })
+            })?
+            .collect()
+        })
+    }
+
+    /// Keep an accepted check and the details builders are told because
+    /// of it (each new one once, in order); refused when `check.name` is
+    /// already accepted for its milestone.
+    pub fn accept_check(&self, check: &build::AcceptedCheck, details: &[build::Detail]) -> Res<()> {
+        let list = |items: &[String]| serde_json::to_string(items).unwrap_or_else(|_| "[]".into());
+        self.transaction(|tx| {
+            let taken: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM spec_checks WHERE spec_id = ?1 AND milestone = ?2 AND name = ?3",
+                    params![check.spec_id, check.milestone, check.name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if taken.is_some() {
+                return Err(invalid(format!(
+                    "check {} is already accepted for {}",
+                    check.name, check.milestone
+                )));
+            }
+            tx.execute(
+                "INSERT INTO spec_checks (spec_id, milestone, criterion, name, path, sha, \
+                 bindings_json, fixtures_json, accepted_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    check.spec_id,
+                    check.milestone,
+                    check.criterion,
+                    check.name,
+                    check.path.to_string_lossy(),
+                    check.sha,
+                    list(&check.bindings),
+                    list(&check.fixtures),
+                    check.accepted_at
+                ],
+            )?;
+            for detail in details {
+                let known: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM spec_details WHERE spec_id = ?1 AND milestone = ?2 \
+                         AND kind = ?3 AND text = ?4",
+                        params![
+                            check.spec_id,
+                            check.milestone,
+                            detail.kind.as_str(),
+                            detail.text
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if known.is_some() {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO spec_details (spec_id, milestone, seq, kind, text) \
+                     SELECT ?1, ?2, COALESCE(MAX(seq), 0) + 1, ?3, ?4 FROM spec_details \
+                     WHERE spec_id = ?1 AND milestone = ?2",
+                    params![
+                        check.spec_id,
+                        check.milestone,
+                        detail.kind.as_str(),
+                        detail.text
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The details builders of `id`'s `milestone` are told, in order.
+    pub fn details(&self, id: &str, milestone: &str) -> Res<Vec<build::Detail>> {
+        self.with(|c| {
+            c.prepare_cached(
+                "SELECT kind, text FROM spec_details WHERE spec_id = ?1 AND milestone = ?2 \
+                 ORDER BY seq",
+            )?
+            .query_map(params![id, milestone], |r| {
+                let kind: String = r.get(0)?;
+                Ok(build::Detail {
+                    kind: if kind == "fixture" {
+                        build::DetailKind::Fixture
+                    } else {
+                        build::DetailKind::Binding
+                    },
+                    text: r.get(1)?,
+                })
+            })?
+            .collect()
+        })
+    }
+
     /// What landed specs of `size` actually took: how many landed, and
     /// their median once there are at least [`HISTORY_MIN`].
     pub fn history(&self, size: &str) -> Res<History> {
@@ -1918,6 +2159,8 @@ pub fn summary(record: &SpecRecord) -> Value {
         "updated": record.updated(),
     })
 }
+
+pub mod build;
 
 #[cfg(test)]
 mod tests;

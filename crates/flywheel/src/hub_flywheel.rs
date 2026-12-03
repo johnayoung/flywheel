@@ -1819,6 +1819,16 @@ impl FlywheelProvider for HubFlywheel {
         ]
     }
 
+    fn land_command(&self, _folder: &Path, branch: &str, task_id: &str) -> Vec<String> {
+        vec![
+            self.program.to_string_lossy().into_owned(),
+            "land".to_owned(),
+            branch.to_owned(),
+            "--task".to_owned(),
+            task_id.to_owned(),
+        ]
+    }
+
     fn export_spec(&self, folder: &Path, slug: &str, markdown: &str) -> Result<PathBuf, String> {
         let home = self.home()?;
         let (policy, _warnings) =
@@ -1967,6 +1977,15 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn land_command_runs_fw_land_for_the_branch_as_the_task() {
+        let provider = HubFlywheel::new("/opt/fw");
+        assert_eq!(
+            provider.land_command(Path::new("/repo"), "spec-x-m2", "spec-x-m2"),
+            ["/opt/fw", "land", "spec-x-m2", "--task", "spec-x-m2"]
+        );
     }
 
     #[test]

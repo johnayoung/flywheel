@@ -728,6 +728,11 @@ pub trait FlywheelProvider: Send + Sync + 'static {
     /// `[/path/to/fw, reland, ID]`.
     fn reland_command(&self, folder: &Path, task_id: &str) -> Vec<String>;
 
+    /// The argv that lands `branch`'s current head as task `task_id` of
+    /// `folder` through reland's landing path (run there), e.g.
+    /// `[/path/to/fw, land, BRANCH, --task, ID]`.
+    fn land_command(&self, folder: &Path, branch: &str, task_id: &str) -> Vec<String>;
+
     /// Clear the active session-limit pauses of `folder` that `target`
     /// matches as `fw pauses clear` does, attributed `hub` with `reason`
     /// verbatim; the cleared ids, ascending. Nothing matching records

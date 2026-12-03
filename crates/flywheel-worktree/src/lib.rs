@@ -11,6 +11,7 @@
 
 pub mod daemon;
 pub mod disk_preflight;
+pub mod land;
 pub mod phase;
 pub mod pool;
 pub mod pr;

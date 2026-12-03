@@ -7,7 +7,9 @@
 use crate::claims::{ClaimStore, RESOLUTION_ATTRIBUTION_RELAND, STOP_RESOLVED};
 use crate::held_out_gate::{GateOptions, HeldOutGraderSource};
 use crate::sources::{LogSink, WorkItem};
-use crate::strategy::{LandingCandidate, SubmitOutcome, SubmitRequest, SubmitStrategy};
+use crate::strategy::{
+    CandidateTree, LandingCandidate, SubmitOutcome, SubmitRequest, SubmitStrategy,
+};
 use flywheel_core::events::{
     DomainEventKind, DomainEventPayload, REDRIVE_INITIATOR_OPERATOR, REDRIVE_RESULT_LANDED,
     REDRIVE_RESULT_REPARKED,
@@ -230,43 +232,6 @@ pub async fn reland(
             reason,
         }));
     }
-    let now = (ctx.now)();
-    if let Some(existing) = ctx.claims.load_claim(&task_id)?
-        && existing.worker_id != ctx.worker_id
-        && existing.lease_expires_at > now
-    {
-        return Ok(RelandOutcome::Refused(RelandRefusal::ClaimHeld {
-            run_id,
-            holder: existing.worker_id,
-        }));
-    }
-    let Some(claim) = super::acquire_with_grace(
-        ctx.claims.as_ref(),
-        &task_id,
-        ctx.worker_id,
-        now,
-        ctx.lease_seconds,
-        &BTreeSet::new(),
-        ctx.steal_grace_seconds,
-    )?
-    else {
-        let holder = ctx
-            .claims
-            .load_claim(&task_id)?
-            .map(|claim| claim.worker_id)
-            .unwrap_or_default();
-        return Ok(RelandOutcome::Refused(RelandRefusal::ClaimHeld {
-            run_id,
-            holder,
-        }));
-    };
-    emit(
-        ctx.log,
-        format!(
-            "[reland] {task_id}: re-landing run {run_id} under worker {}",
-            ctx.worker_id
-        ),
-    );
     let prepare = || -> Result<_, String> {
         if let Some(workspace) = ctx.workspace {
             workspace.materialize(&request)?;
@@ -278,9 +243,19 @@ pub async fn reland(
         }
         ctx.candidate.candidate_tree(&request).map(Some)
     };
-    let outcome = match land_once(&ctx.landing_path(), claim, &request, prepare).await? {
-        LandingAttempt::Submitted(outcome) => outcome,
-        LandingAttempt::LeaseLost => {
+    let announce = format!(
+        "[reland] {task_id}: re-landing run {run_id} under worker {}",
+        ctx.worker_id
+    );
+    let outcome = match operator_landing(ctx, &request, &announce, prepare).await? {
+        OperatorLanding::Submitted(outcome) => outcome,
+        OperatorLanding::ClaimHeld(holder) => {
+            return Ok(RelandOutcome::Refused(RelandRefusal::ClaimHeld {
+                run_id,
+                holder,
+            }));
+        }
+        OperatorLanding::LeaseLost => {
             emit(
                 ctx.log,
                 format!(
@@ -289,7 +264,7 @@ pub async fn reland(
             );
             return Ok(RelandOutcome::LeaseLost { run_id });
         }
-        LandingAttempt::Unprepared(reason) => {
+        OperatorLanding::Unprepared(reason) => {
             return Ok(RelandOutcome::Refused(RelandRefusal::Workspace {
                 run_id,
                 reason,
@@ -361,4 +336,64 @@ pub async fn reland(
             Ok(RelandOutcome::NoOp { run_id, reason })
         }
     }
+}
+
+/// What [`operator_landing`] did with the one attempt.
+pub(super) enum OperatorLanding {
+    /// The gate and `submit` ran; the outcome witness is recorded.
+    Submitted(SubmitOutcome),
+    /// Another worker holds the task's claim (this worker id): nothing
+    /// claimed, nothing recorded.
+    ClaimHeld(String),
+    /// The lease was lost before the irreversible step; nothing submitted.
+    LeaseLost,
+    /// `prepare` failed under the claim (released); no gate ran.
+    Unprepared(String),
+}
+
+/// The landing function an operator's one-shot attempt takes -- `fw
+/// reland` and `fw land` alike: refuse when another worker holds the task's
+/// claim, otherwise acquire it, log `announce`, and make exactly one
+/// attempt through the re-driver's landing path ([`land_once`]: `prepare`
+/// under the claim, the held-out gate on the candidate tree it returns,
+/// then `submit` under the merge lock), releasing the claim after.
+pub(super) async fn operator_landing(
+    ctx: &RelandContext<'_>,
+    request: &SubmitRequest,
+    announce: &str,
+    prepare: impl FnOnce() -> Result<Option<CandidateTree>, String>,
+) -> Result<OperatorLanding, OrchestrateError> {
+    let task_id = &request.task_id;
+    let now = (ctx.now)();
+    if let Some(existing) = ctx.claims.load_claim(task_id)?
+        && existing.worker_id != ctx.worker_id
+        && existing.lease_expires_at > now
+    {
+        return Ok(OperatorLanding::ClaimHeld(existing.worker_id));
+    }
+    let Some(claim) = super::acquire_with_grace(
+        ctx.claims.as_ref(),
+        task_id,
+        ctx.worker_id,
+        now,
+        ctx.lease_seconds,
+        &BTreeSet::new(),
+        ctx.steal_grace_seconds,
+    )?
+    else {
+        let holder = ctx
+            .claims
+            .load_claim(task_id)?
+            .map(|claim| claim.worker_id)
+            .unwrap_or_default();
+        return Ok(OperatorLanding::ClaimHeld(holder));
+    };
+    emit(ctx.log, announce);
+    Ok(
+        match land_once(&ctx.landing_path(), claim, request, prepare).await? {
+            LandingAttempt::Submitted(outcome) => OperatorLanding::Submitted(outcome),
+            LandingAttempt::LeaseLost => OperatorLanding::LeaseLost,
+            LandingAttempt::Unprepared(reason) => OperatorLanding::Unprepared(reason),
+        },
+    )
 }

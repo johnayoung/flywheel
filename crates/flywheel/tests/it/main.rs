@@ -36,6 +36,7 @@ mod hub_queue;
 mod hub_record_handoff;
 mod hub_slowloris;
 mod hub_status;
+mod land_cli;
 mod nested_locks;
 mod pauses_verb;
 mod reland_cli;

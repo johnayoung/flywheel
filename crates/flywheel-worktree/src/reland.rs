@@ -23,14 +23,14 @@ use flywheel_core::harness::DEFAULT_AGENT_ID;
 use flywheel_core::invoker_client::Clock;
 use flywheel_orchestrator::held_out_gate::{GateOptions, HeldOutGraderSource};
 use flywheel_orchestrator::orchestrate::{
-    RelandContext, RelandOutcome, RelandWorkspace, harness_config_from_policy, reland,
-    sandbox_agent_primitives,
+    OrchestrateError, RelandContext, RelandOutcome, RelandWorkspace, harness_config_from_policy,
+    reland, sandbox_agent_primitives,
 };
 use flywheel_orchestrator::policy::{WorkPolicy, resolve_grader_env, resolve_sandbox_root};
-use flywheel_orchestrator::sources::{DirectoryWorkSource, WorkSource};
-use flywheel_orchestrator::store_factory::build_store;
+use flywheel_orchestrator::sources::{DirectoryWorkSource, WorkItem, WorkSource};
+use flywheel_orchestrator::store_factory::{StoreBundle, build_store};
 use flywheel_orchestrator::store_registry::environ_from_process;
-use flywheel_orchestrator::strategy::SubmitRequest;
+use flywheel_orchestrator::strategy::{SubmitRequest, SubmitStrategy};
 use flywheel_orchestrator::workflow::args::DEFAULT_LEASE_SECONDS;
 use flywheel_orchestrator::workflow::{
     Access, default_store_registries, load_effective_policy, open_stores_for, store_config_for,
@@ -240,122 +240,215 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
 
 /// Assemble the worker's landing inputs and make the one attempt.
 fn run(args: &RelandArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32, String> {
-    let repo_root = repo_root().map_err(|failure| failure.to_string())?;
-    let log = make_logger("[fw]");
-    let policy = load_effective_policy(Access::Execute)
-        .map_err(|failure| format!("policy error: {failure}"))?
-        .filter(|p| p.project.is_some())
-        .ok_or_else(|| "policy error: no home project for this repo".to_owned())?;
-    let policy = Arc::new(policy);
-    let Some(project) = policy.project.clone() else {
-        return Err("policy error: no home project for this repo".to_owned());
-    };
-    let paths = project.paths();
-    let phase_base = resolve_landing_base(&repo_root, Some(&policy), Some(&log))
-        .map_err(|failure| format!("policy error: {failure}"))?;
-    let tasks_dir = paths.tasks();
-    let worktrees_dir = resolve_sandbox_root(None, &repo_root, &paths.worktrees());
-    let db_path = args.db.clone().unwrap_or_else(|| paths.db());
-    let lock_path = paths.merge_lock();
-
-    let items = DirectoryWorkSource::new(&tasks_dir)
-        .list_work()
-        .map_err(|failure| format!("cannot list tasks in {}: {failure}", tasks_dir.display()))?;
-    let Some(item) = items.into_iter().find(|item| item.task.id == args.task_id) else {
+    let setup = LandingSetup::load(args.db.clone())?;
+    let Some(item) = setup
+        .list_tasks()?
+        .into_iter()
+        .find(|item| item.task.id == args.task_id)
+    else {
         let _ = writeln!(
             out,
             "{}: refused: no active task {} in {}; nothing recorded",
             args.task_id,
             args.task_id,
-            tasks_dir.display()
+            setup.tasks_dir.display()
         );
         return Ok(1);
     };
-
-    let environ = environ_from_process();
-    let registries = default_store_registries();
-    let stores = open_stores_for(Some(&policy), &db_path, &registries, &environ)
-        .map_err(|failure| format!("store error: {failure}"))?;
-    let submit_store = build_store(
-        &registries,
-        &store_config_for(Some(&policy), &db_path),
-        &environ,
-    )
-    .map_err(|failure| format!("store error: {failure}"))?;
-
-    let held_out_source = build_held_out_source(Some(&policy), &repo_root).map(Arc::new);
-    if let Some(source) = &held_out_source {
-        source
-            .check_root()
-            .map_err(|failure| format!("held-out gate unusable: {failure}"))?;
-        log(&format!(
-            "held-out gate active root={}",
-            source.root.display()
-        ));
-    }
-    let held_out: Option<Arc<dyn HeldOutGraderSource>> =
-        held_out_source.map(|source| source as Arc<dyn HeldOutGraderSource>);
-
-    let build_request = landing_build_request(
-        &policy,
-        &environ,
-        repo_root,
-        tasks_dir,
-        worktrees_dir,
-        phase_base,
-        lock_path,
-        Arc::clone(&log),
-        Arc::new(Arc::clone(&submit_store)),
-        held_out.clone(),
-    );
-    let strategy = worker_registry()
-        .build(strategy_name_for(Some(&policy)), &build_request)
-        .map_err(|failure| failure.to_string())?;
-    // The git half of the landing: the candidate tree the held-out gate
-    // grades and the workspace preflight / re-materialization.
-    let git_side = build_merge_submitter(&build_request);
+    let kit = setup.open()?;
     let workspace = GitRelandWorkspace {
-        submitter: &git_side,
+        submitter: &kit.git_side,
     };
-
-    let agent = sandbox_agent_primitives(Some(&policy), &environ);
-    let harness = harness_config_from_policy(Some(&policy), 0, agent.grader_env.clone());
-    let gate_options = GateOptions {
-        env: agent.grader_env.clone(),
-        per_grader_timeout: harness
-            .deadlines
-            .duration_for_class(DeadlineClass::CommandGrader),
-    };
-    let lease_seconds = DEFAULT_LEASE_SECONDS;
-    let heartbeat_interval = (lease_seconds / 3.0).max(0.001);
     let worker_id = format!("reland-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-    let clock: Clock = Arc::new(chrono::Utc::now);
-    let sink = Arc::clone(&log);
-    let ctx = RelandContext {
-        control: &stores.core,
-        claims: &stores.claims,
-        strategy: strategy.as_ref(),
-        candidate: &git_side,
-        workspace: Some(&workspace),
-        worker_id: &worker_id,
-        held_out_source: held_out.as_deref(),
-        gate_options: &gate_options,
-        lease_seconds,
-        heartbeat_interval,
-        steal_grace_seconds: heartbeat_interval,
-        now: &clock,
-        log: Some(&sink),
-    };
-    let sandbox = git_side.worktree(&item.task.id);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|failure| failure.to_string())?;
-    let outcome = runtime
-        .block_on(reland(&ctx, &item, sandbox))
-        .map_err(|failure| failure.to_string())?;
+    let sandbox = kit.git_side.worktree(&item.task.id);
+    let ctx = kit.context(&worker_id, &workspace);
+    let outcome = kit.block_on(reland(&ctx, &item, sandbox))?;
     let _ = err.flush();
     Ok(report(&args.task_id, &outcome, out))
+}
+
+/// The landing inputs an operator's one-shot attempt (`fw reland`, `fw
+/// land`) assembles exactly as the worker does: the `Access::Execute`
+/// policy, the stores, the policy-selected submit strategy, the held-out
+/// gate source, and the git half of the merge strategy.
+pub(crate) struct LandingKit {
+    pub(crate) git_side: GitWorktreeSubmitter,
+    stores: StoreBundle,
+    strategy: Arc<dyn SubmitStrategy>,
+    held_out: Option<Arc<dyn HeldOutGraderSource>>,
+    gate_options: GateOptions,
+    log: crate::submitter::Logger,
+    clock: Clock,
+}
+
+/// The first half of a [`LandingKit`]: the repo's `Access::Execute` policy
+/// and the project paths, read before anything is opened.
+pub(crate) struct LandingSetup {
+    pub(crate) tasks_dir: PathBuf,
+    repo_root: PathBuf,
+    policy: Arc<WorkPolicy>,
+    phase_base: String,
+    worktrees_dir: PathBuf,
+    db_path: PathBuf,
+    lock_path: PathBuf,
+    log: crate::submitter::Logger,
+}
+
+impl LandingSetup {
+    /// Load the repo's policy (refusing an untrusted repo file unattended)
+    /// and resolve the landing base and project paths.
+    pub(crate) fn load(db: Option<PathBuf>) -> Result<Self, String> {
+        let repo_root = repo_root().map_err(|failure| failure.to_string())?;
+        let log = make_logger("[fw]");
+        let policy = load_effective_policy(Access::Execute)
+            .map_err(|failure| format!("policy error: {failure}"))?
+            .filter(|p| p.project.is_some())
+            .ok_or_else(|| "policy error: no home project for this repo".to_owned())?;
+        let policy = Arc::new(policy);
+        let Some(project) = policy.project.clone() else {
+            return Err("policy error: no home project for this repo".to_owned());
+        };
+        let paths = project.paths();
+        let phase_base = resolve_landing_base(&repo_root, Some(&policy), Some(&log))
+            .map_err(|failure| format!("policy error: {failure}"))?;
+        let worktrees_dir = resolve_sandbox_root(None, &repo_root, &paths.worktrees());
+        Ok(Self {
+            tasks_dir: paths.tasks(),
+            repo_root,
+            policy,
+            phase_base,
+            worktrees_dir,
+            db_path: db.unwrap_or_else(|| paths.db()),
+            lock_path: paths.merge_lock(),
+            log,
+        })
+    }
+
+    /// The project's active task definitions.
+    pub(crate) fn list_tasks(&self) -> Result<Vec<WorkItem>, String> {
+        DirectoryWorkSource::new(&self.tasks_dir)
+            .list_work()
+            .map_err(|failure| {
+                format!(
+                    "cannot list tasks in {}: {failure}",
+                    self.tasks_dir.display()
+                )
+            })
+    }
+
+    /// Open the stores, the strategy, and the held-out gate source.
+    pub(crate) fn open(self) -> Result<LandingKit, String> {
+        let Self {
+            tasks_dir,
+            repo_root,
+            policy,
+            phase_base,
+            worktrees_dir,
+            db_path,
+            lock_path,
+            log,
+        } = self;
+        let environ = environ_from_process();
+        let registries = default_store_registries();
+        let stores = open_stores_for(Some(&policy), &db_path, &registries, &environ)
+            .map_err(|failure| format!("store error: {failure}"))?;
+        let submit_store = build_store(
+            &registries,
+            &store_config_for(Some(&policy), &db_path),
+            &environ,
+        )
+        .map_err(|failure| format!("store error: {failure}"))?;
+
+        let held_out_source = build_held_out_source(Some(&policy), &repo_root).map(Arc::new);
+        if let Some(source) = &held_out_source {
+            source
+                .check_root()
+                .map_err(|failure| format!("held-out gate unusable: {failure}"))?;
+            log(&format!(
+                "held-out gate active root={}",
+                source.root.display()
+            ));
+        }
+        let held_out: Option<Arc<dyn HeldOutGraderSource>> =
+            held_out_source.map(|source| source as Arc<dyn HeldOutGraderSource>);
+
+        let build_request = landing_build_request(
+            &policy,
+            &environ,
+            repo_root,
+            tasks_dir,
+            worktrees_dir,
+            phase_base,
+            lock_path,
+            Arc::clone(&log),
+            Arc::new(Arc::clone(&submit_store)),
+            held_out.clone(),
+        );
+        let strategy = worker_registry()
+            .build(strategy_name_for(Some(&policy)), &build_request)
+            .map_err(|failure| failure.to_string())?;
+        // The git half of the landing: the candidate tree the held-out gate
+        // grades and the workspace preflight / re-materialization.
+        let git_side = build_merge_submitter(&build_request);
+
+        let agent = sandbox_agent_primitives(Some(&policy), &environ);
+        let harness = harness_config_from_policy(Some(&policy), 0, agent.grader_env.clone());
+        let gate_options = GateOptions {
+            env: agent.grader_env.clone(),
+            per_grader_timeout: harness
+                .deadlines
+                .duration_for_class(DeadlineClass::CommandGrader),
+        };
+        Ok(LandingKit {
+            git_side,
+            stores,
+            strategy,
+            held_out,
+            gate_options,
+            log,
+            clock: Arc::new(chrono::Utc::now),
+        })
+    }
+}
+
+impl LandingKit {
+    /// The landing context one attempt under `worker_id` runs with.
+    pub(crate) fn context<'k>(
+        &'k self,
+        worker_id: &'k str,
+        workspace: &'k dyn RelandWorkspace,
+    ) -> RelandContext<'k> {
+        let heartbeat_interval = (DEFAULT_LEASE_SECONDS / 3.0).max(0.001);
+        RelandContext {
+            control: &self.stores.core,
+            claims: &self.stores.claims,
+            strategy: self.strategy.as_ref(),
+            candidate: &self.git_side,
+            workspace: Some(workspace),
+            worker_id,
+            held_out_source: self.held_out.as_deref(),
+            gate_options: &self.gate_options,
+            lease_seconds: DEFAULT_LEASE_SECONDS,
+            heartbeat_interval,
+            steal_grace_seconds: heartbeat_interval,
+            now: &self.clock,
+            log: Some(&self.log),
+        }
+    }
+
+    /// Drive one orchestrator landing entry point to completion.
+    pub(crate) fn block_on<T>(
+        &self,
+        attempt: impl std::future::Future<Output = Result<T, OrchestrateError>>,
+    ) -> Result<T, String> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|failure| failure.to_string())?;
+        runtime
+            .block_on(attempt)
+            .map_err(|failure| failure.to_string())
+    }
 }
 
 /// The [`SubmitBuildRequest`] the worker builds, from the same policy.

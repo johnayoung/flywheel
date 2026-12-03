@@ -21,6 +21,7 @@
 
 mod drive;
 mod heartbeat;
+mod land;
 mod prereqs;
 mod primitives;
 mod redrive;
@@ -33,6 +34,7 @@ mod tests;
 
 pub use drive::{ProgressProbeFactory, final_grader_receipts};
 pub use heartbeat::ClaimHeartbeat;
+pub use land::{LandOutcome, land};
 pub use prereqs::{
     DEFAULT_MAX_RETRIES, DEFAULT_MAX_TURNS, LandingRecordError, LatestLifecycleRow,
     STRANDED_STATUSES, UnlandedPrerequisite, latest_lifecycle_row, reachability_held_prerequisites,

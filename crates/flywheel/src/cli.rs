@@ -18,6 +18,9 @@
 //! * worker: `worker [--once] [--task ID]` -> the git-worktree daemon loop
 //! * reland: `reland TASK_ID [--db PATH]` -> one landing attempt for a
 //!   parked task (`flywheel_worktree::reland`)
+//! * land: `land BRANCH --task ID [--db PATH]` -> one landing attempt for
+//!   a branch's head as task ID, through reland's landing path
+//!   (`flywheel_worktree::land`)
 //! * daemons: `autopilot`, `triage` (and the headless
 //!   `autopilot-supervised` run path)
 //! * audit: `audit RUN_ID` -> the core audit stream; `audit --project
@@ -171,6 +174,7 @@ Verbs:
   resolve ID        abandon a strand (--reason TEXT) so its phase archives
   pauses [--json]  list session-limit pauses; pauses clear SEL --reason TEXT
   reland TASK_ID   retry a parked task's landing on its branch head (--db PATH)
+  land BRANCH      land a branch's head as a task (--task ID; --db PATH)
   recheck-blocked  re-evaluate blocked lifecycles' requires
   validate         statically validate active tasks' graders (lint)
   audit RUN_ID     stream the totally-ordered audit records for a run
@@ -370,6 +374,11 @@ pub fn route(
         // One operator-initiated landing attempt for a parked task, through
         // the worker's strategy and the orchestrator's re-land entry point.
         return flywheel_worktree::reland::main_with(rest, out, err);
+    }
+    if verb == flywheel_worktree::land::LAND_VERB {
+        // One operator-initiated landing of a branch's head as a task,
+        // through the same landing path as `reland`.
+        return flywheel_worktree::land::main_with(rest, out, err);
     }
     if verb == AUTOPILOT_VERB {
         // The autopilot intake daemon: neverending by default; --once runs
@@ -1402,6 +1411,23 @@ mod tests {
         assert!(err.contains("TASK_ID"), "{err}");
         let (code, _out, _err) = run(&["reland", "a", "b"], &unbound());
         assert_eq!(code, 2);
+    }
+
+    // --- land --------------------------------------------------------------------
+
+    #[test]
+    fn land_is_listed_and_routes_help_and_usage() {
+        assert!(USAGE.contains("\n  land BRANCH"));
+        let (code, out, err) = run(&["land", "--help"], &unbound());
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.contains("fw land BRANCH --task ID [--db PATH]"),
+            "{out}"
+        );
+        let (code, out, err) = run(&["land", "b"], &unbound());
+        assert_eq!(code, 2);
+        assert_eq!(out, "");
+        assert!(err.contains("--task"), "{err}");
     }
 
     // --- top-level surface ---------------------------------------------------

@@ -238,7 +238,7 @@ window.FwHubSpecs = function (ctx) {
           : `<button type="button" class="text-btn" data-sp-pane="spec">read draft v${r.draft.version}</button>`
         : "";
     const body = showDoc ? specDoc(r, ph) : ph === "asking" ? question(r) + context(r) : thinking(r) + context(r);
-    paintMain(head(folderName(r.spec.folder), r.spec.name, pill, label, trouble(r, ph), link), `<p class="sp-request">${esc(r.spec.request)}</p>${body}`);
+    paintMain(head(folderName(r.spec.folder), r.spec.name, pill, label, trouble(r, ph), link), showDoc ? body : `<p class="sp-request">${esc(r.spec.request)}</p>${body}`);
   }
 
   function paintMain(header, body, fresh) {
@@ -404,17 +404,15 @@ window.FwHubSpecs = function (ctx) {
     const decisions = d.decisions || [];
     const milestones = d.milestones || [];
     const more =
-      d.background || decisions.length || milestones.length || d.estimate
-        ? `<details class="sp-more"><summary>Background, decisions and milestones</summary>
-        ${d.background ? `<p class="sp-p">${esc(d.background)}</p>` : ""}
+      `<details class="sp-more"><summary>Background, decisions and milestones</summary>
+        <p class="sp-p">Asked for as "${esc(r.spec.request)}". ${esc(d.background || "")}</p>
         ${decisions.length ? `<ul class="sp-sum">${decisions.map((x) => `<li><span class="pm-kind">${esc(x.source)}</span><span><b>${esc(x.text)}</b></span><span></span></li>`).join("")}</ul>` : ""}
         ${
           milestones.length || d.estimate
             ? `<dl class="sp-crit-dl sp-plan">${milestones.length ? `<dt>milestones</dt><dd>${milestones.map((m) => `<b>${esc(m.name)}</b> ${esc(m.what)}${m.risk ? ` <span class="sp-risk">risk: ${esc(m.risk)}</span>` : ""}`).join("<br>")}</dd>` : ""}${d.estimate ? `<dt>estimate</dt><dd>${esc(d.estimate)}</dd>` : ""}</dl>`
             : ""
         }
-      </details>`
-        : "";
+      </details>`;
     let foot;
     if (ph === "approved") {
       foot = `${r.spec.export_path ? `<p class="sp-note">Exported to <code>${esc(r.spec.export_path)}</code>.</p>` : ""}<div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab" disabled>Approved</button></div>`;
@@ -446,6 +444,7 @@ window.FwHubSpecs = function (ctx) {
       toast(`Spec ${r.spec.name}: ${e.message || e}`, { timeout: 6000, tone: "bad" });
     }
     loadRecord(r.spec.id);
+    loadList();
   }
 
   function pick(r, q, answer) {

@@ -42,6 +42,9 @@ impl Hub {
     /// its work passed to a running successor: a message to that
     /// successor and an end of itself still go through.
     pub fn fenced(&self, caller: &str, tool: &str, args: &serde_json::Value) -> Option<String> {
+        if let Some(why) = self.builder_fenced(caller, tool, args) {
+            return Some(why);
+        }
         if OPEN_TOOLS.contains(&tool) {
             return None;
         }

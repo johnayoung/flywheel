@@ -20,7 +20,7 @@ use std::sync::Arc;
 /// as `NNNNN-FEATURE-<slug>.md`; the path written.
 pub type SpecExporter<'a> = &'a dyn Fn(&Path, &str, &str) -> Result<PathBuf, String>;
 
-fn spec_err(e: SpecError) -> HubError {
+pub(super) fn spec_err(e: SpecError) -> HubError {
     match e {
         SpecError::NotFound(m) => StateError::NotFound(m).into(),
         SpecError::Invalid(m) => StateError::Invalid(m).into(),
@@ -46,7 +46,7 @@ fn spec_session_name(slug: &str) -> String {
 }
 
 impl Hub {
-    fn spec_changed(&self, id: &str, event: &str, session: Option<&str>, data: Value) {
+    pub(super) fn spec_changed(&self, id: &str, event: &str, session: Option<&str>, data: Value) {
         self.log_hub_event(event, session, data);
         self.emit(HubEvent::Spec { id: id.to_owned() });
     }
@@ -247,7 +247,7 @@ impl Hub {
 
     /// The workspace holding `folder` (as given, or canonical), and the
     /// folder as it lists it.
-    fn spec_workspace(&self, folder: &Path) -> Result<(String, PathBuf), HubError> {
+    pub(super) fn spec_workspace(&self, folder: &Path) -> Result<(String, PathBuf), HubError> {
         let workspaces = self.workspaces();
         let canonical = folder.canonicalize().ok();
         for w in &workspaces {
@@ -265,7 +265,7 @@ impl Hub {
         .into())
     }
 
-    fn spec_session(
+    pub(super) fn spec_session(
         self: &Arc<Self>,
         folder: &Path,
         kind: SessionKind,
@@ -366,11 +366,13 @@ impl Hub {
         self.spec_view(id)
     }
 
-    /// One hold per spec whose open batch has questions unanswered.
+    /// One hold per spec whose open batch has questions unanswered, and
+    /// one per spec whose builder waits on bwrap.
     pub(super) fn spec_holds(&self) -> Vec<Hold> {
         let Ok(records) = self.specs.list() else {
             return Vec::new();
         };
+        let waiting = self.sandbox_holds();
         records
             .iter()
             .filter_map(|record| {
@@ -396,6 +398,7 @@ impl Hub {
                     since: open.opened_at,
                 })
             })
+            .chain(waiting)
             .collect()
     }
 }

@@ -154,6 +154,7 @@ impl Fanouts {
                 build_budget: None,
                 top_level: false,
                 reviewing: None,
+                spec_builder: None,
             });
             let view = match created {
                 Ok(view) => view,

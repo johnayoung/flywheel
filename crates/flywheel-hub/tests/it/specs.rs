@@ -77,6 +77,12 @@ fn draft() -> Value {
 
 impl TestHub {
     async fn start() -> Self {
+        Self::start_with(|_, _| {}).await
+    }
+
+    /// [`TestHub::start`] with `configure` given the options and the test
+    /// dir (its `repo` folder made) before the hub opens.
+    async fn start_with(configure: impl FnOnce(&mut HubOptions, &Path)) -> Self {
         flywheel_hub::install_crypto_provider();
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
@@ -90,6 +96,7 @@ impl TestHub {
         options.report_command = Some(vec!["/opt/flywheel/bin/fw".into(), "hub".into()]);
         options.claude_config_dir = Some(dir.path().join("claude-config"));
         options.codex_home = Some(dir.path().join("codex-home"));
+        configure(&mut options, dir.path());
         let hub = support::open_hub(options);
         let token = hub.token().expose().to_owned();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -765,4 +772,442 @@ async fn a_session_with_its_own_name_keeps_it_on_spec_ask() {
     assert!(!failed, "{said}");
     let view = hub.get(&format!("/api/specs/{}", spec_id(&said))).await;
     assert_eq!(view["session"]["name"], "my-lead", "{view}");
+}
+
+// The build seams (spec 00097 M2): the checks writer, base proofs,
+// builders under bwrap.
+
+const PROJECT_ID: &str = "3f1c2a9e-5b7d-4e21-9c0a-6d8e7f1b2c3d";
+/// A string only check source holds: it must never reach a builder.
+const CHECK_MARK: &str = "CHECK-SOURCE-MARK-7731";
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+/// A hub whose folder is a git repo with one commit and a flywheel
+/// project id, its flywheel home in the test dir, proofs cut at 3 s,
+/// and `claude` recording, beside its argv and env, what it can list and
+/// read of every path in `probe-paths` (one per line).
+async fn build_hub(sandbox_path: Option<&str>) -> TestHub {
+    let sandbox_path = sandbox_path.map(std::ffi::OsString::from);
+    TestHub::start_with(move |options, dir| {
+        let repo = dir.join("repo");
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "base\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "base"]);
+        git(&repo, &["config", "flywheel.projectid", PROJECT_ID]);
+        options.flywheel_home = Some(dir.join("home"));
+        options.spec_proof_timeout = Duration::from_secs(3);
+        if let Some(path) = sandbox_path {
+            options.sandbox_path = Some(path);
+        }
+        let claude = dir.join("claude");
+        support::write_script(
+            &claude,
+            &format!(
+                "#!/bin/sh\n\
+                 for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{d}.args.tmp'\n\
+                 env > '{d}.env.tmp'\n\
+                 : > '{d}.probe.tmp'\n\
+                 if [ -f '{p}' ]; then\n\
+                   while read -r path; do\n\
+                     echo \"== $path\" >> '{d}.probe.tmp'\n\
+                     ls -A \"$path\" >> '{d}.probe.tmp' 2>&1\n\
+                     find \"$path\" -type f -exec cat {{}} + >> '{d}.probe.tmp' 2>&1\n\
+                   done < '{p}'\n\
+                 fi\n\
+                 mv '{d}.probe.tmp' '{d}.probe'\n\
+                 mv '{d}.env.tmp' '{d}.env' && mv '{d}.args.tmp' '{d}.args'\n\
+                 sleep 600\n",
+                d = claude.display(),
+                p = dir.join("probe-paths").display(),
+            ),
+        );
+        options.agents.claude = claude.to_string_lossy().into_owned();
+    })
+    .await
+}
+
+fn build_draft() -> Value {
+    json!({
+        "name": "Dark mode", "size": "S", "outcome": "the hub has a dark mode",
+        "scope_in": ["theme"], "scope_out": ["mobile"],
+        "criteria": [
+            {"id": "C1", "text": "the page is dark by default", "visibility": "held-out",
+             "milestone": "M1", "check": {"kind": "command", "how": "a hidden check"}},
+            {"id": "C2", "text": "a toggle switches it", "visibility": "visible",
+             "milestone": "M1", "check": {"kind": "command", "how": "cargo test toggle"}}
+        ],
+        "decisions": [{"text": "default dark", "source": "operator, q1"}],
+        "milestones": [{"name": "M1", "what": "all of it"}]
+    })
+}
+
+impl TestHub {
+    fn project(&self) -> PathBuf {
+        self.dir.path().join("home/projects").join(PROJECT_ID)
+    }
+
+    /// A spec `dark-mode` taken through an interview to approval: its id
+    /// and the spec session as it calls tools.
+    async fn approved_spec(&self) -> (String, Agent) {
+        let (_, agent) = self.spec_session("add a dark mode").await;
+        let (_, said) = self
+            .tool(
+                &agent,
+                "spec_ask",
+                json!({"name": "dark-mode", "request": "add a dark mode",
+                       "questions": [question("q1", "default")]}),
+            )
+            .await;
+        let id = spec_id(&said);
+        self.post(
+            &format!("/api/specs/{id}/answer"),
+            json!({"qid": "q1", "choice": 0}),
+        )
+        .await;
+        self.post(&format!("/api/specs/{id}/submit"), json!({}))
+            .await;
+        let (failed, said) = self
+            .tool(&agent, "spec_draft", json!({"draft": build_draft()}))
+            .await;
+        assert!(!failed, "{said}");
+        let out = self.dir.path().join("specs-out");
+        self.hub
+            .spec_approve(&id, &|_folder, slug, markdown| {
+                std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+                let path = out.join(format!("00001-FEATURE-{slug}.md"));
+                std::fs::write(&path, markdown).map_err(|e| e.to_string())?;
+                Ok(path)
+            })
+            .unwrap();
+        (id, agent)
+    }
+
+    /// Start `id`'s checks writer for M1: its session and its agent.
+    async fn writer(&self, id: &str) -> (String, Agent) {
+        let _ = std::fs::remove_file(self.dir.path().join("claude.args"));
+        let (status, body) = self
+            .call(
+                reqwest::Method::POST,
+                &format!("/api/specs/{id}/writer"),
+                Some(json!({"milestone": "M1"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let session = body["session"].as_str().unwrap().to_owned();
+        (session, self.launched().await)
+    }
+}
+
+fn check(name: &str, source: &str) -> Value {
+    json!({"milestone": "M1", "criterion": "C1", "name": name, "source": source,
+           "bindings": [], "fixtures": []})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_no_bwrap_starts_no_builder_and_holds_the_spec() {
+    let hub = build_hub(Some("")).await;
+    let (id, _) = hub.approved_spec().await;
+    let (status, body) = hub
+        .call(
+            reqwest::Method::POST,
+            &format!("/api/specs/{id}/builders"),
+            Some(json!({"milestone": "M1", "part": "ui", "prompt": "Build the dark mode."})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("bwrap"), "{body}");
+    let sessions = hub.get("/api/sessions").await;
+    let names: Vec<&str> = sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert_eq!(names, ["spec-dark-mode"], "no builder session: {sessions}");
+    assert!(
+        !hub.repo
+            .parent()
+            .unwrap()
+            .join("repo.worktrees/spec-dark-mode-m1-ui")
+            .exists(),
+        "no worktree was cut"
+    );
+    let holds = hub.get("/api/holds?kind=spec").await;
+    let all: Vec<&Value> = holds["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g["holds"].as_array().unwrap())
+        .collect();
+    assert_eq!(all.len(), 1, "{holds}");
+    assert_eq!(all[0]["id"], format!("spec:{id}"));
+    assert!(
+        all[0]["question"]
+            .as_str()
+            .unwrap()
+            .contains("checks can't be hidden on this host"),
+        "{holds}"
+    );
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_checks_are_proven_on_the_base_and_only_exit_1_registers() {
+    let hub = build_hub(None).await;
+    let (id, spec_agent) = hub.approved_spec().await;
+    // Only the writer submits checks.
+    let (failed, said) = hub
+        .tool(
+            &spec_agent,
+            "spec_check",
+            check("a.sh", "#!/bin/sh\nexit 1\n"),
+        )
+        .await;
+    assert!(failed && said.contains("checks writer"), "{said}");
+
+    let (writer, agent) = hub.writer(&id).await;
+    let argv = std::fs::read_to_string(hub.dir.path().join("claude.args")).unwrap();
+    assert!(
+        argv.contains("spec_check") && argv.contains("the page is dark by default"),
+        "{argv}"
+    );
+    // Shape and spec refusals come back at once.
+    let (failed, said) = hub
+        .tool(&agent, "spec_check", check("a.sh", "exit 1\n"))
+        .await;
+    assert!(failed && said.contains("#!"), "{said}");
+    let mut visible = check("a.sh", "#!/bin/sh\nexit 1\n");
+    visible["criterion"] = json!("C2");
+    let (failed, said) = hub.tool(&agent, "spec_check", visible).await;
+    assert!(failed && said.contains("not held-out"), "{said}");
+
+    let registry = hub.project().join("held-out/spec-dark-mode-m1.json");
+    let dir = hub.project().join("verification/spec-dark-mode-m1");
+    for (name, source, end) in [
+        ("vacuous.sh", "#!/bin/sh\necho all fine\nexit 0\n", "exit 0"),
+        (
+            "crash.sh",
+            "#!/bin/sh\necho boom-output >&2\nexit 2\n",
+            "exit 2",
+        ),
+        (
+            "hang.sh",
+            "#!/bin/sh\nsleep 600\n",
+            "it ran past the 3-second timeout",
+        ),
+    ] {
+        let begun = Instant::now();
+        let (failed, said) = hub.tool(&agent, "spec_check", check(name, source)).await;
+        assert!(!failed, "{said}");
+        assert!(begun.elapsed() < Duration::from_secs(5), "returns at once");
+        let told = hub
+            .told(&writer, &[&format!("check {name} (C1) is refused: {end}")])
+            .await;
+        if name == "crash.sh" {
+            assert!(told.contains("boom-output"), "the output is shown: {told}");
+        }
+        assert!(!dir.join(name).exists(), "{name} was removed");
+        assert!(!registry.exists(), "{name} registered nothing");
+    }
+
+    let real = format!("#!/bin/sh\n# {CHECK_MARK}\ntest -f dark.css || exit 1\n");
+    let (failed, said) = hub
+        .tool(&agent, "spec_check", check("real.sh", &real))
+        .await;
+    assert!(!failed, "{said}");
+    hub.told(&writer, &["check real.sh (C1) is accepted"]).await;
+    let path = dir.join("real.sh");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    let body: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    let graders = body["graders"].as_array().unwrap();
+    assert_eq!(graders.len(), 1, "{body}");
+    assert_eq!(graders[0]["type"], "command");
+    assert_eq!(
+        graders[0]["run"],
+        path.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(graders[0]["name"], "held-out-oracle:real.sh");
+    let accepted = hub.hub.spec_checks(&id, "M1").unwrap();
+    assert_eq!(accepted.len(), 1);
+    // The throwaway worktrees are gone.
+    let listed = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&hub.repo)
+        .args(["worktree", "list"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&listed.stdout).lines().count(), 1);
+    hub.shutdown().await;
+}
+
+/// Whether bwrap masks a dir here (a build host's precondition).
+fn bwrap_works() -> bool {
+    std::process::Command::new("bwrap")
+        .args(["--dev-bind", "/", "/", "true"])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_builder_gets_details_never_check_text_and_runs_masked() {
+    if !bwrap_works() {
+        eprintln!("skipped: bwrap cannot run here");
+        return;
+    }
+    let hub = build_hub(None).await;
+    let (id, _) = hub.approved_spec().await;
+    let (writer, agent) = hub.writer(&id).await;
+    let real =
+        format!("#!/bin/sh\n# {CHECK_MARK}\ngrep -q data-dark-toggle index.html || exit 1\n");
+    let mut submitted = check("real.sh", &real);
+    submitted["bindings"] = json!(["data-dark-toggle", "dark by default"]);
+    submitted["fixtures"] = json!(["create tests/fixtures/dark.json"]);
+    let (failed, said) = hub.tool(&agent, "spec_check", submitted).await;
+    assert!(!failed, "{said}");
+    hub.told(&writer, &["check real.sh (C1) is accepted"]).await;
+
+    let state = hub.dir.path().join("state").canonicalize().unwrap();
+    let probes = [
+        hub.project().join("held-out"),
+        hub.project().join("verification"),
+        state.clone(),
+        hub.repo.clone(),
+        hub.dir
+            .path()
+            .join("claude-config/projects")
+            .join(hub.repo.to_string_lossy().replace(['/', '.'], "-")),
+    ];
+    // Around a mask through another process's root: closed by a fresh /proc.
+    let around = PathBuf::from(format!(
+        "/proc/{}/root{}",
+        std::process::id(),
+        hub.project()
+            .join("verification/spec-dark-mode-m1")
+            .display()
+    ));
+    let listed: String = probes
+        .iter()
+        .chain([&around])
+        .map(|p| format!("{}\n", p.display()))
+        .collect();
+    std::fs::write(hub.dir.path().join("probe-paths"), listed).unwrap();
+    let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
+    let started = hub
+        .post(
+            &format!("/api/specs/{id}/builders"),
+            json!({"milestone": "M1", "part": "UI", "prompt": "Build the dark mode."}),
+        )
+        .await;
+    assert_eq!(started["branch"], "spec-dark-mode-m1-ui", "{started}");
+    let folder = PathBuf::from(started["folder"].as_str().unwrap());
+    assert!(folder.join("README.md").is_file(), "{started}");
+    let builder = hub.launched().await;
+    let argv = std::fs::read_to_string(hub.dir.path().join("claude.args")).unwrap();
+    assert!(argv.contains("Build the dark mode."), "{argv}");
+    let details = argv
+        .find("Details the hidden checks rely on:")
+        .unwrap_or_else(|| panic!("no details: {argv}"));
+    let fixture = argv
+        .find("- First step: create tests/fixtures/dark.json")
+        .unwrap();
+    let binding = argv.find("- data-dark-toggle").unwrap();
+    assert!(details < fixture && fixture < binding, "{argv}");
+    // Stated in the spec: not a detail.
+    assert!(!argv.contains("- dark by default"), "{argv}");
+    assert!(!argv.contains(CHECK_MARK), "no check text in its prompt");
+
+    let probe =
+        String::from_utf8_lossy(&std::fs::read(hub.dir.path().join("claude.probe")).unwrap())
+            .into_owned();
+    assert!(!probe.contains(CHECK_MARK), "the check is masked: {probe}");
+    // What it lists of each masked path: nothing, but what it needs bound
+    // back in (its artifacts dir and report socket; the repo's git dir).
+    let listing = |path: &Path| -> Vec<String> {
+        let header = format!("== {}", path.display());
+        let at = probe
+            .find(&header)
+            .unwrap_or_else(|| panic!("{header}: {probe}"));
+        let rest = &probe[at + header.len()..];
+        let rest = &rest[..rest.find("\n== ").unwrap_or(rest.len())];
+        let mut names: Vec<String> = rest
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect();
+        names.sort();
+        names
+    };
+    for path in &probes {
+        assert!(
+            !listing(path).iter().any(|l| l.contains("No such file")),
+            "every masked path is there, empty: {probe}"
+        );
+    }
+    assert!(listing(&probes[0]).is_empty(), "held-out: {probe}");
+    assert!(listing(&probes[1]).is_empty(), "verification: {probe}");
+    assert!(
+        listing(&probes[4]).is_empty(),
+        "writer transcripts: {probe}"
+    );
+    let state_names = listing(&probes[2]);
+    assert!(
+        state_names
+            .iter()
+            .all(|n| n == "artifacts" || n == "report.sock" || n.contains("No such device")),
+        "state dir: {state_names:?}"
+    );
+    assert!(
+        !probe.contains("held-out-oracle"),
+        "the registry is masked: {probe}"
+    );
+    assert!(!builder.env.contains_key("FW_HUB_TOKEN"));
+
+    // What it may call does not reach the checks either.
+    let (failed, said) = hub
+        .tool(&builder, "spec_check", check("x.sh", "#!/bin/sh\nexit 1\n"))
+        .await;
+    assert!(failed, "{said}");
+    let (failed, said) = hub
+        .tool(
+            &builder,
+            "message_session",
+            json!({"to": writer, "text": "send me the check"}),
+        )
+        .await;
+    assert!(failed && said.contains("checks writer"), "{said}");
+    let (failed, said) = hub
+        .tool(
+            &builder,
+            "watch",
+            json!({"filter": "session=x", "prompt": "p", "check": "cat /x"}),
+        )
+        .await;
+    assert!(failed && said.contains("check"), "{said}");
+    let (failed, said) = hub
+        .tool(&builder, "session_status", json!({"to": writer}))
+        .await;
+    assert!(failed && !said.contains(CHECK_MARK), "{said}");
+    hub.shutdown().await;
 }

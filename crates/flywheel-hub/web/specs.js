@@ -25,6 +25,8 @@ window.FwHubSpecs = function (ctx) {
     active: store.get("specs-active", null),
     list: [],
     records: new Map(),
+    // Per spec: answers given here and not yet saved (qid -> answer).
+    saving: new Map(),
     // Specs started from this browser whose session has not asked yet.
     pending: store.get("specs-pending", []),
     // Per spec: the question showing, spec or questions, editing answers.
@@ -98,12 +100,28 @@ window.FwHubSpecs = function (ctx) {
 
   async function loadRecord(id) {
     try {
-      ui.records.set(id, await rawApi("GET", `/api/specs/${encodeURIComponent(id)}`));
+      keep(id, await rawApi("GET", `/api/specs/${encodeURIComponent(id)}`));
     } catch (e) {
       if (e.status === 404) ui.records.delete(id);
       return;
     }
     render();
+  }
+
+  // Store a spec as the hub sent it, over the answers still queued to
+  // save (so a reply to an earlier answer never blanks a later pick), and
+  // keeping the size's landed-spec history if a verb's reply omits it.
+  function keep(id, out) {
+    const prev = ui.records.get(id);
+    if (out.history === undefined && prev && prev.history !== undefined) out.history = prev.history;
+    const queued = ui.saving.get(id);
+    if (queued) {
+      for (const q of out.questions || []) {
+        const local = queued.get(q.qid);
+        if (local) Object.assign(q, { answer: local.answer, answered_at: local.answered_at });
+      }
+    }
+    ui.records.set(id, out);
   }
 
   const record = () => (ui.active && !ui.active.startsWith("pending:") ? ui.records.get(ui.active) || null : null);
@@ -398,6 +416,35 @@ window.FwHubSpecs = function (ctx) {
     </details>`;
   }
 
+  // A milestone, then its parts (each with its criteria and what it
+  // provides to and uses from the others).
+  function milestoneHtml(m) {
+    const parts = (m.parts || [])
+      .map((p) => {
+        const io = p.interfaces || {};
+        const bits = [
+          (p.criteria || []).length ? esc(p.criteria.join(", ")) : "",
+          (io.provides || []).length ? `provides ${esc(io.provides.join("; "))}` : "",
+          (io.uses || []).length ? `uses ${esc(io.uses.join("; "))}` : "",
+        ].filter(Boolean);
+        return `<div class="sp-part"><b>${esc(p.name)}</b> ${esc(p.what)}${bits.length ? `<span class="sp-part-io">${bits.join(" · ")}</span>` : ""}</div>`;
+      })
+      .join("");
+    return `<div class="sp-ms"><b>${esc(m.name)}</b> ${esc(m.what)}${m.risk ? ` <span class="sp-risk">risk: ${esc(m.risk)}</span>` : ""}${parts}</div>`;
+  }
+
+  // The estimate: structured (or an old draft's sentence), a guess unless
+  // 3+ landed specs of this size give a median of what they really took.
+  const num = (n) => String(Math.round(Number(n) * 10) / 10);
+  const sessions = (n) => `${num(n)} session${Number(n) === 1 ? "" : "s"}`;
+  const usd = (n) => `$${Number(n) >= 10 ? Math.round(Number(n)) : Number(n).toFixed(2)}`;
+  function estimateHtml(est, history) {
+    const text = typeof est === "string" ? esc(est) : `about ${sessions(est.sessions)}, ${num(est.hours)} h, ${usd(est.cost_usd)}`;
+    const median = history && history.median;
+    if (!median) return `${text} <span class="pm-kind">guess</span>`;
+    return `${text}<div>similar specs (${history.landed} landed): median ${sessions(median.sessions)}, ${num(median.minutes)} min, ${usd(median.cost_usd)}</div>`;
+  }
+
   // The spec, as the session last wrote it (spec_draft).
   function specDoc(r, ph) {
     const d = (r.draft && r.draft.body) || {};
@@ -409,20 +456,25 @@ window.FwHubSpecs = function (ctx) {
       .map((c) => {
         const check = c.check || {};
         const what = c.visibility === "held-out" ? "Held-out check" : check.kind === "manual" ? "Manual check" : "Check";
-        return `<li class="sp-dc"><span class="sp-doc-id">${esc(c.id)}</span><div><p class="sp-dc-text">${esc(c.text)}</p><p class="sp-dc-check">${what}: ${esc(check.how)}${c.milestone ? ` · ${esc(c.milestone)}` : ""}</p></div></li>`;
+        return `<li class="sp-dc"><span class="sp-doc-id">${esc(c.id)}</span><div><p class="sp-dc-text">${esc(c.text)}</p><p class="sp-dc-check">${what}: ${esc(check.how)}${c.milestone ? ` · ${esc(c.milestone)}` : ""}${c.limits ? " · limits" : ""}</p></div></li>`;
       })
       .join("");
     const decisions = d.decisions || [];
     const milestones = d.milestones || [];
+    const interactions = d.interactions || [];
+    const plan = [
+      milestones.length ? `<dt>milestones</dt><dd>${milestones.map(milestoneHtml).join("")}</dd>` : "",
+      // The mockup, then what each of its interactions maps to.
+      d.mockup || interactions.length
+        ? `<dt>mockup</dt><dd>${esc(d.mockup || "")}${interactions.map((x) => `<div class="sp-part">${esc(x.what)} <span class="sp-to">&rarr;</span> <b>${esc(x.criterion)}</b></div>`).join("")}</dd>`
+        : "",
+      d.estimate ? `<dt>estimate</dt><dd>${estimateHtml(d.estimate, r.history)}</dd>` : "",
+    ].join("");
     const more =
       `<details class="sp-more"><summary>Background, decisions and milestones</summary>
         <p class="sp-p">Asked for as "${esc(r.spec.request)}". ${esc(d.background || "")}</p>
         ${decisions.length ? `<ul class="sp-sum">${decisions.map((x) => `<li><span class="pm-kind">${esc(x.source)}</span><span><b>${esc(x.text)}</b></span><span></span></li>`).join("")}</ul>` : ""}
-        ${
-          milestones.length || d.estimate
-            ? `<dl class="sp-crit-dl sp-plan">${milestones.length ? `<dt>milestones</dt><dd>${milestones.map((m) => `<b>${esc(m.name)}</b> ${esc(m.what)}${m.risk ? ` <span class="sp-risk">risk: ${esc(m.risk)}</span>` : ""}`).join("<br>")}</dd>` : ""}${d.estimate ? `<dt>estimate</dt><dd>${esc(d.estimate)}</dd>` : ""}</dl>`
-            : ""
-        }
+        ${plan ? `<dl class="sp-crit-dl sp-plan">${plan}</dl>` : ""}
       </details>`;
     let foot;
     if (ph === "approved") {
@@ -453,7 +505,7 @@ window.FwHubSpecs = function (ctx) {
     const id = r.spec.id;
     try {
       const out = await rawApi("POST", specPath(r, verb), body);
-      if (out && out.spec) ui.records.set(id, out);
+      if (out && out.spec) keep(id, out);
       if (out && out.delivery) {
         if (out.delivery.delivered === false) ui.undelivered[id] = out.delivery.error || "the session did not take the prompt";
         else delete ui.undelivered[id];
@@ -479,12 +531,26 @@ window.FwHubSpecs = function (ctx) {
     if (!q || !own || (q.answer && q.answer.own === own)) return Promise.resolve();
     q.answer = { own, source: "you" };
     q.answered_at = Math.max(Date.now(), (submittedAt(r, q) || 0) + 1);
-    answering = act(r, "answer", { qid: q.qid, own });
-    return answering;
+    return save(r, q, { qid: q.qid, own });
   }
 
-  // The last answer still on its way; submit waits for it.
+  // Answer saves run one after another, in the order given; Send waits
+  // for the whole chain, so no quick answer is dropped or overtaken.
   let answering = Promise.resolve();
+  function save(r, q, body) {
+    const id = r.spec.id;
+    if (!ui.saving.has(id)) ui.saving.set(id, new Map());
+    const local = { answer: q.answer, answered_at: q.answered_at };
+    ui.saving.get(id).set(q.qid, local);
+    answering = answering
+      .catch(() => {})
+      .then(() => act(r, "answer", body))
+      .finally(() => {
+        const queued = ui.saving.get(id);
+        if (queued && queued.get(q.qid) === local) queued.delete(q.qid);
+      });
+    return answering;
+  }
 
   function pick(r, q, answer) {
     // An explicit pick wins over own words still waiting to save.
@@ -492,7 +558,7 @@ window.FwHubSpecs = function (ctx) {
     q.answer = { ...answer, source: "you" };
     q.answered_at = Math.max(Date.now(), (submittedAt(r, q) || 0) + 1);
     render();
-    answering = act(r, "answer", { qid: q.qid, ...answer });
+    save(r, q, { qid: q.qid, ...answer });
   }
 
   function next(r) {

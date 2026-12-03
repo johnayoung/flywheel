@@ -115,3 +115,9 @@ body.sp-specs #sp-main { display: flex; flex-direction: column; flex: 1; min-hei
 .sp-crit-dl b { color: var(--ink); }
 .sp-risk { color: var(--alert); }
 .sp-foot { display: grid; gap: .7rem; padding-top: .4rem; }
+/* the plan: milestones with their parts, mockup interactions, estimate */
+.sp-ms + .sp-ms { margin-top: .35rem; }
+.sp-part { margin: .2rem 0 0 .9rem; }
+.sp-part-io { display: block; color: var(--ink-2); }
+.sp-to { color: var(--ink-2); }
+.sp-plan .pm-kind { margin-left: .4rem; }

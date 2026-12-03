@@ -10,7 +10,7 @@ use std::io::Write;
 #[derive(Debug, clap::Args)]
 pub(crate) struct HoldsArgs {
     /// Only holds of this kind: needs_input, awaiting_approval,
-    /// permission, gate.
+    /// permission, gate, spec.
     #[arg(long, value_name = "KIND")]
     kind: Option<String>,
     /// Answer the HOLDs named (an id, or a group's number as listed):

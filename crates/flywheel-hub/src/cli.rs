@@ -189,7 +189,7 @@ enum HubCommand {
     /// it asks and how to answer.
     Inbox(crate::fleet_cli::InboxArgs),
     /// What waits on you, grouped by kind (needs_input,
-    /// awaiting_approval, permission, gate) and cause; `--answer` answers
+    /// awaiting_approval, permission, gate, spec) and cause; `--answer` answers
     /// holds or whole groups at once, `--except` leaves some out or
     /// answers them their own way.
     Holds(crate::holds_cli::HoldsArgs),

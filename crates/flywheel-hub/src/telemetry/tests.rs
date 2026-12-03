@@ -853,7 +853,10 @@ fn every_kind_is_listed_and_round_trips_through_the_store() {
             id: "a".into(),
             kind: None,
         },
-        What::SubagentFinished { id: "a".into() },
+        What::SubagentFinished {
+            id: "a".into(),
+            stopped: false,
+        },
         What::PlanSet {
             source: "todo".into(),
             items: vec![],
@@ -2891,4 +2894,59 @@ fn a_resume_after_a_clean_end_keeps_what_the_end_left() {
     assert_eq!(runs_of_ag1(&telemetry), [(WorkStatus::Cancelled, true)]);
     let snap = telemetry.snapshot("s").unwrap();
     assert_eq!((snap.status.as_str(), snap.background), ("done", 0));
+}
+
+/// The main agent stops a background task with `TaskStop`, as Claude Code
+/// reports it (no SubagentStop follows one stopped).
+fn task_stop(telemetry: &Telemetry, start: i64, task: &str) {
+    hooks(
+        telemetry,
+        "s",
+        start,
+        &[
+            ("UserPromptSubmit", json!({"prompt": "stop it"})),
+            (
+                "PreToolUse",
+                json!({"tool_name": "TaskStop", "tool_use_id": "stop1", "tool_input": {"task_id": task}}),
+            ),
+            (
+                "PostToolUse",
+                json!({"tool_name": "TaskStop", "tool_use_id": "stop1", "tool_input": {"task_id": task}}),
+            ),
+            ("Stop", json!({})),
+        ],
+    );
+}
+
+#[test]
+fn a_subagent_stopped_with_task_stop_leaves_no_run_behind() {
+    let (_dir, telemetry) = open();
+    let start = recent();
+    a_background_subagent(&telemetry, start);
+    task_stop(&telemetry, start + 60_000, "ag1");
+    assert_eq!(runs_of_ag1(&telemetry), [(WorkStatus::Cancelled, true)]);
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!(
+        (snap.status.as_str(), snap.background, snap.open_tools),
+        ("done", 0, 0)
+    );
+    // A SubagentStop arriving after all leaves it stopped.
+    hooks(
+        &telemetry,
+        "s",
+        start + 70_000,
+        &[("SubagentStop", json!({"agent_id": "ag1"}))],
+    );
+    assert_eq!(runs_of_ag1(&telemetry), [(WorkStatus::Cancelled, true)]);
+}
+
+#[test]
+fn stopping_a_shell_task_leaves_a_running_subagent_alone() {
+    let (_dir, telemetry) = open();
+    let start = recent();
+    a_background_subagent(&telemetry, start);
+    task_stop(&telemetry, start + 60_000, "bash_7");
+    assert_eq!(runs_of_ag1(&telemetry), [(WorkStatus::Active, false)]);
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!((snap.status.as_str(), snap.background), ("background", 1));
 }

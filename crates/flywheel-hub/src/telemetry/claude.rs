@@ -158,18 +158,28 @@ pub fn hook(event: &str, payload: &Value, ts: i64) -> Vec<Draft> {
             drafts.extend(declared(tool_name, input).map(draft));
             drafts
         }
-        "PostToolUse" => vec![draft(What::ToolFinished {
-            summary: None,
-            id: call_id(),
-            name: tool_name.to_owned(),
-            outcome: Outcome::Ok,
-            duration_ms: payload.get("duration_ms").and_then(Value::as_u64),
-            error: None,
-            tokens: payload
-                .get("tool_response")
-                .and_then(|r| r.get("totalTokens"))
-                .and_then(Value::as_u64),
-        })],
+        "PostToolUse" => {
+            let mut drafts = vec![draft(What::ToolFinished {
+                summary: None,
+                id: call_id(),
+                name: tool_name.to_owned(),
+                outcome: Outcome::Ok,
+                duration_ms: payload.get("duration_ms").and_then(Value::as_u64),
+                error: None,
+                tokens: payload
+                    .get("tool_response")
+                    .and_then(|r| r.get("totalTokens"))
+                    .and_then(Value::as_u64),
+            })];
+            // A background task stopped: when it is a subagent (its task id
+            // is the agent's id), its run ends here, with no SubagentStop.
+            if tool_name == "TaskStop"
+                && let Some(id) = owned(input, "task_id")
+            {
+                drafts.push(main(What::SubagentFinished { id, stopped: true }));
+            }
+            drafts
+        }
         "PostToolUseFailure" => {
             let interrupted = payload.get("is_interrupt").and_then(Value::as_bool) == Some(true);
             vec![draft(What::ToolFinished {
@@ -230,7 +240,7 @@ pub fn hook(event: &str, payload: &Value, ts: i64) -> Vec<Draft> {
             .collect(),
         "SubagentStop" => agent
             .clone()
-            .map(|id| main(What::SubagentFinished { id }))
+            .map(|id| main(What::SubagentFinished { id, stopped: false }))
             .into_iter()
             .collect(),
         "PreCompact" | "PostCompact" => vec![main(What::Compact {

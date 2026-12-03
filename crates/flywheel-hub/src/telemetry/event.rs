@@ -443,8 +443,14 @@ pub enum What {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kind: Option<String>,
     },
+    /// A subagent run ended: on its own, or `stopped` (its agent stopped it
+    /// with `TaskStop`; no `SubagentStop` follows).
     #[serde(rename = "subagent.finished")]
-    SubagentFinished { id: String },
+    SubagentFinished {
+        id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stopped: bool,
+    },
     /// The agent declared (or rewrote) its whole plan.
     #[serde(rename = "plan.set")]
     PlanSet {

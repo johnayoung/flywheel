@@ -956,7 +956,7 @@ impl SessionState {
                     }
                 });
             }
-            What::SubagentFinished { id } => {
+            What::SubagentFinished { id, stopped } => {
                 // Its newest item: an id seen again is a new run.
                 if let Some(item) = self
                     .work
@@ -965,7 +965,11 @@ impl SessionState {
                     .find(|item| item.agent.as_deref() == Some(id))
                 {
                     if item.status == WorkStatus::Active {
-                        item.status = WorkStatus::Done;
+                        item.status = if *stopped {
+                            WorkStatus::Cancelled
+                        } else {
+                            WorkStatus::Done
+                        };
                         item.finished = Some(ts);
                     }
                     item.doing = None;

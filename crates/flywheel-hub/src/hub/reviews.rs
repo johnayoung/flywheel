@@ -100,7 +100,9 @@ impl Hub {
     /// The session whose worktree branch holds `head` in repo `common`
     /// (its tip first). A worktree cut at a commit that already holds
     /// `head` (a requested reviewer's, cut at the head it reviews) got
-    /// `head` from its base, not from its own work: never its author.
+    /// `head` from its base, not from its own work: never its author,
+    /// unless the session continues another (a successor carries its
+    /// predecessor's work, whose record may be gone).
     fn review_author(&self, common: &Path, head: &str) -> Option<String> {
         let sessions: Vec<SessionRecord> = self
             .store()
@@ -118,10 +120,11 @@ impl Hub {
                 continue;
             }
             // Its base a commit (a branch base moves as others land).
-            if git::commit_id(&worktree.repo, &worktree.base)
-                .ok()
-                .as_deref()
-                == Some(worktree.base.as_str())
+            if session.continues.is_none()
+                && git::commit_id(&worktree.repo, &worktree.base)
+                    .ok()
+                    .as_deref()
+                    == Some(worktree.base.as_str())
                 && git::is_ancestor(&worktree.repo, head, &worktree.base)
             {
                 continue;

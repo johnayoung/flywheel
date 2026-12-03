@@ -1495,6 +1495,54 @@ async fn a_requested_reviewer_is_not_the_author_of_the_head_it_was_cut_at() {
         .await;
     assert!(said.contains("you are its author"), "{said}");
 
+    // So is one cut at a commit that commits on top of it.
+    let pinned = hub
+        .claude(
+            "pinned",
+            Some(&lead),
+            json!({"worktree": {"task": "feat-b", "base": base}}),
+        )
+        .await;
+    pinned.turn().await;
+    let pt = PathBuf::from(
+        hub.session(&pinned.id).await["worktree"]["path"]
+            .as_str()
+            .unwrap(),
+    );
+    std::fs::write(pt.join("f"), "p\n").unwrap();
+    git(&pt, &["commit", "-q", "-am", "p1"]);
+    let pinned_head = git(&pt, &["rev-parse", "HEAD"]);
+    let said = pinned
+        .ok(
+            "record_review",
+            json!({"base": base, "head": pinned_head, "verdict": "READY"}),
+        )
+        .await;
+    assert!(said.contains("you are its author"), "{said}");
+
+    // A successor cut at its replaced predecessor's head carries that work
+    // on: still its author, though the predecessor's record is gone.
+    lead.ok(
+        "replace_session",
+        json!({"to": "worker", "name": "worker-2", "prompt": "Carry on.",
+               "final_prompt": "Wrap up.", "worktree": {"task": "feat-a2", "base": own}}),
+    )
+    .await;
+    worker.typed_has("Wrap up.").await;
+    worker.turn().await;
+    hub.gone(&worker.id).await;
+    let next = hub.named("worker-2").await.expect("the successor started");
+    let next = hub.agent(&next);
+    next.env(None).await;
+    next.turn().await;
+    let said = next
+        .ok(
+            "record_review",
+            json!({"base": base, "head": own, "verdict": "READY"}),
+        )
+        .await;
+    assert!(said.contains("you are its author"), "{said}");
+
     // The lead's own commit on main, with no worktree session holding it:
     // the reviewer it asks for is cut at that head, yet its review covers.
     std::fs::write(repo.join("f"), "1\n").unwrap();

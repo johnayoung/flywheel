@@ -1012,13 +1012,75 @@ fn spec_ask_tool() -> Value {
 }
 
 fn spec_draft_tool() -> Value {
+    // Built in pieces: one json! of the whole schema overflows the macro
+    // recursion limit.
+    let milestones = json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "what": { "type": "string" },
+                "risk": { "type": "string", "description": "Optional: why its start waits on the operator (spends money, touches protected paths)." },
+                "parts": {
+                    "type": "array",
+                    "description": "Optional: parts built in parallel, one builder each.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "what": { "type": "string" },
+                            "criteria": { "type": "array", "items": { "type": "string" }, "description": "Criterion ids it delivers." },
+                            "interfaces": {
+                                "type": "object",
+                                "description": "Required when the milestone has 2+ parts.",
+                                "properties": {
+                                    "provides": { "type": "array", "items": { "type": "string" } },
+                                    "uses": { "type": "array", "items": { "type": "string" } }
+                                }
+                            }
+                        },
+                        "required": ["name", "what", "criteria"]
+                    }
+                }
+            },
+            "required": ["name", "what"]
+        }
+    });
+    let interactions = json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "what": { "type": "string" },
+                "criterion": { "type": "string", "description": "A criterion id, or out." }
+            },
+            "required": ["what", "criterion"]
+        }
+    });
+    let estimate = json!({
+        "type": "object",
+        "properties": {
+            "sessions": { "type": "integer" },
+            "hours": { "type": "number" },
+            "cost_usd": { "type": "number" }
+        },
+        "required": ["sessions", "hours", "cost_usd"]
+    });
     json!({
         "name": SPEC_DRAFT_TOOL,
         "title": "Write the spec",
         "description": "Record a new version of the spec you are writing, as structured data the \
                         operator reads and approves in the hub. Every criterion needs a check; a \
-                        held-out criterion needs a command check. Refused once the spec is \
-                        approved.",
+                        held-out criterion needs a command check. A milestone may split into \
+                        parts built in parallel; each part names the criterion ids it delivers, \
+                        and when a milestone has 2+ parts every part gives interfaces (what it \
+                        provides to and uses from the others). With a mockup, list every \
+                        interaction it shows, each mapped to a criterion id or \"out\". An L draft \
+                        needs a criterion with limits: true (two clients, two writers, max sizes) \
+                        or a decision whose text starts with \"No limits:\" saying why none apply. \
+                        The estimate is an object {sessions, hours, cost_usd}, not text. Refused \
+                        once the spec is approved.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1047,7 +1109,8 @@ fn spec_draft_tool() -> Value {
                                         "required": ["kind", "how"]
                                     },
                                     "visibility": { "type": "string", "enum": ["visible", "held-out"] },
-                                    "milestone": { "type": "string" }
+                                    "milestone": { "type": "string" },
+                                    "limits": { "type": "boolean", "description": "It states the limits: two clients, two writers, max sizes." }
                                 },
                                 "required": ["id", "text", "check", "visibility"]
                             }
@@ -1063,19 +1126,10 @@ fn spec_draft_tool() -> Value {
                                 "required": ["text", "source"]
                             }
                         },
-                        "milestones": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "name": { "type": "string" },
-                                    "what": { "type": "string" },
-                                    "risk": { "type": "string", "description": "Optional: why its start waits on the operator (spends money, touches protected paths)." }
-                                },
-                                "required": ["name", "what"]
-                            }
-                        },
-                        "estimate": { "type": "string" }
+                        "milestones": milestones,
+                        "mockup": { "type": "string", "description": "Optional: where the mockup is (path or URL); then interactions is required." },
+                        "interactions": interactions,
+                        "estimate": estimate
                     },
                     "required": ["name", "size", "outcome", "criteria"]
                 }

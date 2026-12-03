@@ -37,6 +37,11 @@ fn delivered(result: Result<crate::queue::Delivery, HubError>) -> Value {
     }
 }
 
+/// A spec session's name: `spec-<slug>`.
+fn spec_session_name(slug: &str) -> String {
+    format!("spec-{slug}")
+}
+
 impl Hub {
     fn spec_changed(&self, id: &str, event: &str, session: Option<&str>, data: Value) {
         self.log_hub_event(event, session, data);
@@ -51,6 +56,13 @@ impl Hub {
             .specs
             .ask(session, &folder, &ask, now_ms())
             .map_err(spec_err)?;
+        if asked.created {
+            // Named by its spec from now on (it started as `spec`).
+            let name = self.unique_session_name(&spec_session_name(&asked.spec.name));
+            if let Err(e) = self.rename_session(session, &name) {
+                eprintln!("fw hub: spec {}: naming its session: {e}", asked.spec.name);
+            }
+        }
         self.spec_changed(
             &asked.spec.id,
             "spec.asked",
@@ -106,8 +118,15 @@ impl Hub {
                 Err(_) => json!({ "id": sid, "name": sid, "live": false }),
             }
         });
+        // What landed specs of this size took; null with no size yet.
+        let history = record
+            .spec
+            .size
+            .as_deref()
+            .and_then(|size| self.specs.history(size).ok());
         json!({
             "spec": record.spec,
+            "history": history,
             "batches": record.batches,
             "questions": record.questions,
             "draft": record.draft,
@@ -323,7 +342,7 @@ impl Hub {
         let session = self.spec_session(
             &record.spec.folder,
             kind,
-            format!("spec {}", record.spec.name),
+            self.unique_session_name(&spec_session_name(&record.spec.name)),
             specs::resume_prompt(&record),
         )?;
         self.specs.rebind(id, &session).map_err(spec_err)?;

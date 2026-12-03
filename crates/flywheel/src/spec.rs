@@ -364,8 +364,61 @@ pub fn write_numbered_spec(root: &Path, slug: &str, markdown: &str) -> Result<Pa
 
 /// The specs dir's numbering lock: `.spec-number.lock`, created exclusively
 /// and removed on drop. A lock older than a minute is a dead writer's and is
-/// taken over.
+/// taken over: renamed aside to a name only this taker uses (one rename of
+/// it can succeed), then created afresh. A taker whose rename moved a live
+/// lock instead (another taker already replaced the stale one) puts it back.
 struct NumberLock(PathBuf);
+
+/// How old a lock must be to count as a dead writer's.
+const STALE_LOCK: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn is_stale(path: &Path) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age > STALE_LOCK)
+}
+
+/// A name in `root` no other taker uses.
+fn aside_name(root: &Path) -> PathBuf {
+    static TAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = TAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    root.join(format!(
+        ".spec-number.lock.stale-{}-{nanos}-{n}",
+        std::process::id()
+    ))
+}
+
+/// Move the stale lock at `path` out of the way. Whether the lock was
+/// moved (or is gone): the caller then races `create_new` for it.
+fn take_over_stale(root: &Path, path: &Path) -> Result<(), SpecError> {
+    let aside = aside_name(root);
+    match fs::rename(path, &aside) {
+        Ok(()) => {}
+        // Another taker moved it first.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_err(path)(e)),
+    }
+    if is_stale(&aside) {
+        let _ = fs::remove_file(&aside);
+        return Ok(());
+    }
+    // The rename moved a live lock another taker had just made: put it
+    // back without replacing anything there now.
+    let restored = fs::hard_link(&aside, path);
+    let _ = fs::remove_file(&aside);
+    match restored {
+        Ok(()) => Ok(()),
+        Err(e) => Err(SpecError::Invalid(format!(
+            "{}: a live lock was moved aside and could not be put back: {e}",
+            path.display()
+        ))),
+    }
+}
 
 impl NumberLock {
     fn take(root: &Path) -> Result<Self, SpecError> {
@@ -379,13 +432,8 @@ impl NumberLock {
             {
                 Ok(_) => return Ok(Self(path)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age > std::time::Duration::from_secs(60));
-                    if stale {
-                        let _ = fs::remove_file(&path);
+                    if is_stale(&path) {
+                        take_over_stale(root, &path)?;
                         continue;
                     }
                     if std::time::Instant::now() > deadline {
@@ -433,6 +481,69 @@ mod tests {
         numbers.dedup();
         assert_eq!(numbers.len(), 8, "duplicate spec numbers: {numbers:?}");
         assert!(!root.join(".spec-number.lock").exists());
+    }
+
+    #[test]
+    fn stale_lock_race() {
+        // The interleaving that lost a lock: taker B moves the stale lock
+        // aside and takes a fresh one; taker A, which saw the stale lock
+        // before that, takes over late. A must leave B's live lock alone.
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let lock = root.join(".spec-number.lock");
+        let file = fs::File::create(&lock).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+            .unwrap();
+        drop(file);
+        take_over_stale(root, &lock).unwrap();
+        assert!(!lock.exists(), "the stale lock is moved aside");
+        let held = NumberLock::take(root).unwrap();
+        fs::write(&lock, "b").unwrap();
+        take_over_stale(root, &lock).unwrap();
+        assert_eq!(fs::read_to_string(&lock).unwrap(), "b", "B's lock was lost");
+        let names: Vec<_> = fs::read_dir(root).unwrap().collect();
+        assert_eq!(names.len(), 1, "nothing left aside");
+        drop(held);
+        assert!(!lock.exists());
+
+        // Two approves race one dead writer's lock, many times over: each
+        // exports under its own number and neither file is lost.
+        for round in 0..40 {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path().to_path_buf();
+            let lock = root.join(".spec-number.lock");
+            let file = fs::File::create(&lock).unwrap();
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+                .unwrap();
+            drop(file);
+            assert!(is_stale(&lock));
+            let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let handles: Vec<_> = ["one", "two"]
+                .into_iter()
+                .map(|slug| {
+                    let (root, start) = (root.clone(), std::sync::Arc::clone(&start));
+                    std::thread::spawn(move || {
+                        start.wait();
+                        write_numbered_spec(&root, slug, &format!("# {slug}\n")).unwrap()
+                    })
+                })
+                .collect();
+            let paths: Vec<PathBuf> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            let numbers: Vec<String> = paths
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy()[..5].to_owned())
+                .collect();
+            assert_ne!(numbers[0], numbers[1], "round {round}: one number twice");
+            for (path, slug) in paths.iter().zip(["one", "two"]) {
+                assert_eq!(fs::read_to_string(path).unwrap(), format!("# {slug}\n"));
+            }
+            let left: Vec<String> = fs::read_dir(&root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with('.'))
+                .collect();
+            assert!(left.is_empty(), "round {round}: left behind {left:?}");
+        }
     }
 
     fn run(args: &[&str]) -> (i32, String, String) {

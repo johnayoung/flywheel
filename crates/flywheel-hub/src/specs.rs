@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 /// The spec store's file in the state dir.
 pub const SPECS_FILE: &str = "specs.db";
-const SCHEMA: i64 = 1;
+const SCHEMA: i64 = 2;
 /// Questions one `spec_ask` call may open.
 pub const MAX_BATCH: usize = 5;
 /// Questions over a spec's life.
@@ -95,6 +95,16 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
                  submitted_at INTEGER,
                  PRIMARY KEY (spec_id, batch)
              );",
+        )?;
+    }
+    if from < 2 {
+        // What a landed spec actually took (M3 fills these at landing);
+        // `history` reads them per size.
+        conn.execute_batch(
+            "ALTER TABLE specs ADD COLUMN landed_at INTEGER;
+             ALTER TABLE specs ADD COLUMN actual_sessions INTEGER;
+             ALTER TABLE specs ADD COLUMN actual_minutes INTEGER;
+             ALTER TABLE specs ADD COLUMN actual_cost_usd REAL;",
         )?;
     }
     Ok(())
@@ -304,6 +314,8 @@ pub struct Asked {
     pub batch: i64,
     /// It answered a discussion in the open batch (no new batch).
     pub updated: bool,
+    /// This call created the spec.
+    pub created: bool,
 }
 
 fn too_long(field: &str, text: &str, max: usize) -> Result<(), String> {
@@ -482,6 +494,9 @@ pub struct Criterion {
     pub visibility: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub milestone: Option<String>,
+    /// It states the limits: two clients, two writers, max sizes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limits: bool,
 }
 
 /// One decision and where it came from.
@@ -503,6 +518,76 @@ pub struct Milestone {
         deserialize_with = "risk_of"
     )]
     pub risk: Option<String>,
+    /// Parts built in parallel, each by its own builder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Part>,
+}
+
+/// What a part provides to and uses from the other parts of its milestone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Interfaces {
+    #[serde(default)]
+    pub provides: Vec<String>,
+    #[serde(default)]
+    pub uses: Vec<String>,
+}
+
+impl Interfaces {
+    fn is_empty(&self) -> bool {
+        self.provides.iter().all(|x| x.trim().is_empty())
+            && self.uses.iter().all(|x| x.trim().is_empty())
+    }
+}
+
+/// One part of a milestone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Part {
+    pub name: String,
+    pub what: String,
+    /// The criterion ids it delivers.
+    #[serde(default)]
+    pub criteria: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interfaces: Option<Interfaces>,
+}
+
+/// One interaction the mockup shows, mapped to the criterion that checks
+/// it or to `out` (not built by this spec).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Interaction {
+    pub what: String,
+    pub criterion: String,
+}
+
+/// The effort a spec takes: a structured guess, or (drafts written before
+/// the structured shape) free text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Estimate {
+    Plan(EstimatePlan),
+    Text(String),
+}
+
+/// A structured estimate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EstimatePlan {
+    pub sessions: u32,
+    pub hours: f64,
+    pub cost_usd: f64,
+}
+
+impl std::fmt::Display for Estimate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plan(p) => write!(
+                f,
+                "about {} sessions, {} h, ${}",
+                p.sessions, p.hours, p.cost_usd
+            ),
+            Self::Text(t) => f.write_str(t.trim()),
+        }
+    }
 }
 
 /// `risk` as a reason: a string, `true` (risky, no reason), or nothing.
@@ -515,7 +600,7 @@ fn risk_of<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::
 }
 
 /// A structured spec draft (`spec_draft`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
     pub name: String,
     /// `S`, `M`, or `L`.
@@ -533,8 +618,14 @@ pub struct Draft {
     pub decisions: Vec<Decision>,
     #[serde(default)]
     pub milestones: Vec<Milestone>,
+    /// A mockup of what the operator sees (a path or a URL).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimate: Option<String>,
+    pub mockup: Option<String>,
+    /// Every interaction the mockup shows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interactions: Vec<Interaction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<Estimate>,
 }
 
 /// `spec_draft`'s `draft`, checked; errors name the criterion.
@@ -544,6 +635,24 @@ pub fn parse_draft(raw: &Value) -> Result<Draft, String> {
     }
     if serde_json::to_vec(raw).map_or(0, |v| v.len()) > MAX_DRAFT_BYTES {
         return Err(format!("draft is larger than {MAX_DRAFT_BYTES} bytes"));
+    }
+    match raw.get("estimate") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(_)) => {
+            return Err(
+                "draft.estimate must be an object {sessions, hours, cost_usd}, \
+                        not a string"
+                    .into(),
+            );
+        }
+        Some(e) => {
+            let plan: EstimatePlan = serde_json::from_value(e.clone())
+                .map_err(|e| format!("draft.estimate: {e} (give {{sessions, hours, cost_usd}})"))?;
+            let ok = |x: f64| x.is_finite() && x >= 0.0;
+            if !ok(plan.hours) || !ok(plan.cost_usd) {
+                return Err("draft.estimate: hours and cost_usd must be 0 or more".into());
+            }
+        }
     }
     let mut draft: Draft =
         serde_json::from_value(raw.clone()).map_err(|e| format!("draft: {e}"))?;
@@ -594,7 +703,93 @@ pub fn parse_draft(raw: &Value) -> Result<Draft, String> {
             ));
         }
     }
+    check_parts(&mut draft, &seen)?;
+    check_mockup(&mut draft, &seen)?;
+    if draft.size == "L"
+        && !draft.criteria.iter().any(|c| c.limits)
+        && !draft
+            .decisions
+            .iter()
+            .any(|d| d.text.trim_start().starts_with(NO_LIMITS))
+    {
+        return Err(format!(
+            "an L draft needs a limits criterion (limits: true; two clients, two writers, max \
+             sizes) or a decision starting {NO_LIMITS:?} that says why none apply"
+        ));
+    }
     Ok(draft)
+}
+
+/// The decision prefix that excuses an L draft from a limits criterion.
+pub const NO_LIMITS: &str = "No limits:";
+
+/// Parts: a criterion they name exists; with 2+ parts in a milestone,
+/// every part states its interfaces.
+fn check_parts(draft: &mut Draft, ids: &std::collections::HashSet<String>) -> Result<(), String> {
+    for m in &mut draft.milestones {
+        let several = m.parts.len() >= 2;
+        for (i, p) in m.parts.iter_mut().enumerate() {
+            p.name = p.name.trim().to_owned();
+            let who = if p.name.is_empty() {
+                format!("milestone {} part {}", m.name.trim(), i + 1)
+            } else {
+                format!("milestone {} part {}", m.name.trim(), p.name)
+            };
+            if p.name.is_empty() {
+                return Err(format!("{who} has no name"));
+            }
+            if p.what.trim().is_empty() {
+                return Err(format!("{who} has no what"));
+            }
+            for c in &mut p.criteria {
+                *c = c.trim().to_owned();
+                if !ids.contains(c.as_str()) {
+                    return Err(format!(
+                        "{who} names criterion {c:?}, which is not in draft.criteria"
+                    ));
+                }
+            }
+            if several && p.interfaces.as_ref().is_none_or(Interfaces::is_empty) {
+                return Err(format!(
+                    "{who} has no interfaces: when a milestone has 2+ parts, each states what it \
+                     provides to and uses from the others (interfaces.provides / .uses)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A mockup lists its interactions, each mapped to a criterion or `out`.
+fn check_mockup(draft: &mut Draft, ids: &std::collections::HashSet<String>) -> Result<(), String> {
+    draft.mockup = draft
+        .mockup
+        .take()
+        .map(|m| m.trim().to_owned())
+        .filter(|m| !m.is_empty());
+    if draft.mockup.is_some() && draft.interactions.is_empty() {
+        return Err(
+            "draft.mockup is set but draft.interactions is empty: list every interaction the \
+             mockup shows, each mapped to a criterion id or \"out\""
+                .into(),
+        );
+    }
+    for (i, x) in draft.interactions.iter_mut().enumerate() {
+        x.criterion = x.criterion.trim().to_owned();
+        if x.what.trim().is_empty() {
+            return Err(format!("interaction {} has no what", i + 1));
+        }
+        if x.criterion != "out" && !ids.contains(x.criterion.as_str()) {
+            return Err(format!(
+                "interaction {} ({}) names criterion {:?}, which is not in draft.criteria \
+                 (give a criterion id or \"out\")",
+                i + 1,
+                x.what.trim(),
+                x.criterion
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// What the store refuses or fails with.
@@ -910,6 +1105,7 @@ impl SpecStore {
                     spec_row,
                 )
                 .optional()?;
+            let created = bound.is_none();
             let spec = match bound {
                 Some(spec) if spec.state == SpecState::Approved => {
                     return Err(invalid(format!(
@@ -1016,6 +1212,7 @@ impl SpecStore {
                     spec,
                     batch: open,
                     updated: true,
+                    created,
                 });
             }
             if let Some(q) = ask
@@ -1071,6 +1268,7 @@ impl SpecStore {
                 spec,
                 batch,
                 updated: false,
+                created,
             })
         })
     }
@@ -1318,8 +1516,8 @@ impl SpecStore {
         Ok((record, draft))
     }
 
-    /// Mark `id` approved, exported to `path` with content hash `sha`.
-    /// Mark `id` approved as exported from draft `version`; refused when a
+    /// Mark `id` approved, exported to `path` with content hash `sha`,
+    /// as exported from draft `version`; refused when a
     /// newer draft arrived meanwhile (the export is then stale).
     pub fn approved(&self, id: &str, version: i64, path: &Path, sha: &str, now: i64) -> Res<Spec> {
         self.transaction(|tx| {
@@ -1354,6 +1552,90 @@ impl SpecStore {
             )?;
             read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))
         })
+    }
+
+    /// Record that approved spec `id` landed at `at`, and what it took:
+    /// agent sessions, wall minutes, and cost (from telemetry).
+    pub fn landed(&self, id: &str, at: i64, sessions: i64, minutes: i64, cost_usd: f64) -> Res<()> {
+        if sessions < 0 || minutes < 0 || !(cost_usd.is_finite() && cost_usd >= 0.0) {
+            return Err(SpecError::Invalid(format!(
+                "spec {id}: landing actuals must be 0 or more"
+            )));
+        }
+        self.transaction(|tx| {
+            let spec = read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))?;
+            if spec.state != SpecState::Approved {
+                return Err(invalid(format!(
+                    "spec {} is not approved: only an approved spec lands",
+                    spec.name
+                )));
+            }
+            tx.execute(
+                "UPDATE specs SET landed_at = ?2, actual_sessions = ?3, actual_minutes = ?4, \
+                 actual_cost_usd = ?5 WHERE id = ?1",
+                params![id, at, sessions, minutes, cost_usd],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// What landed specs of `size` actually took: how many landed, and
+    /// their median once there are at least [`HISTORY_MIN`].
+    pub fn history(&self, size: &str) -> Res<History> {
+        let rows: Vec<(i64, i64, f64)> = self.with(|c| {
+            c.prepare_cached(
+                "SELECT actual_sessions, actual_minutes, actual_cost_usd FROM specs \
+                 WHERE size = ?1 AND landed_at IS NOT NULL AND actual_sessions IS NOT NULL \
+                 AND actual_minutes IS NOT NULL AND actual_cost_usd IS NOT NULL",
+            )?
+            .query_map(params![size], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect()
+        })?;
+        let median = (rows.len() >= HISTORY_MIN).then(|| {
+            #[allow(clippy::cast_precision_loss)]
+            let col = |f: fn(&(i64, i64, f64)) -> f64| median(rows.iter().map(f).collect());
+            Median {
+                sessions: col(|r| r.0 as f64),
+                minutes: col(|r| r.1 as f64),
+                cost_usd: col(|r| r.2),
+            }
+        });
+        Ok(History {
+            size: size.to_owned(),
+            landed: rows.len(),
+            median,
+        })
+    }
+}
+
+/// Landed specs of one size needed before their median is shown.
+pub const HISTORY_MIN: usize = 3;
+
+/// What landed specs of one size took (`GET /api/specs/{id}` `history`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct History {
+    pub size: String,
+    pub landed: usize,
+    /// Present once `landed` >= [`HISTORY_MIN`].
+    pub median: Option<Median>,
+}
+
+/// The median actuals of landed specs.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Median {
+    pub sessions: f64,
+    pub minutes: f64,
+    pub cost_usd: f64,
+}
+
+/// The median of a non-empty list (the mean of the middle two when even).
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let n = values.len();
+    if n % 2 == 1 {
+        values[n / 2]
+    } else {
+        f64::midpoint(values[n / 2 - 1], values[n / 2])
     }
 }
 
@@ -1411,7 +1693,10 @@ pub fn start_prompt(request: &str) -> String {
          outcome, scope in and out, criteria (each with id, text, a check of kind command or \
          manual with how, visibility visible or held-out; held-out needs a command check), \
          decisions with their source, milestones (risk on any that spends money or touches \
-         protected paths), and size S, M, or L. A discussion on a question arrives as a prompt: \
+         protected paths; parts a milestone splits into, each naming its criteria and, with 2+ \
+         parts, its interfaces), mockup interactions (each mapped to a criterion or out), a limits \
+         criterion on an L spec, size S, M, or L, and an estimate {{sessions, hours, cost_usd}}. \
+         spec_draft's description gives the rules. A discussion on a question arrives as a prompt: \
          answer it with spec_ask on that question id and a reply. Never ask the operator in plain \
          text."
     )
@@ -1551,7 +1836,11 @@ pub fn render_markdown(spec: &Spec, draft: &StoredDraft, approved_at: i64) -> St
             "| {} | {} | {} | {} | {} |",
             cell(&c.id),
             cell(c.milestone.as_deref().unwrap_or("")),
-            cell(&c.text),
+            cell(&if c.limits {
+                format!("{} (limits)", c.text.trim())
+            } else {
+                c.text.clone()
+            }),
             cell(&check),
             cell(&c.visibility)
         );
@@ -1575,9 +1864,42 @@ pub fn render_markdown(spec: &Spec, draft: &StoredDraft, approved_at: i64) -> St
                 cell(m.risk.as_deref().unwrap_or("none"))
             );
         }
+        for m in d.milestones.iter().filter(|m| !m.parts.is_empty()) {
+            let _ = write!(
+                out,
+                "\n### Parts of {}\n\n| part | builds | criteria | provides | uses |\n\
+                 |------|--------|----------|----------|------|\n",
+                m.name.trim()
+            );
+            for p in &m.parts {
+                let i = p.interfaces.clone().unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "| {} | {} | {} | {} | {} |",
+                    cell(&p.name),
+                    cell(&p.what),
+                    cell(&p.criteria.join(", ")),
+                    cell(&i.provides.join("; ")),
+                    cell(&i.uses.join("; "))
+                );
+            }
+        }
     }
-    if let Some(estimate) = d.estimate.as_deref().filter(|e| !e.trim().is_empty()) {
-        let _ = writeln!(out, "\nEstimate: {}", estimate.trim());
+    if d.mockup.is_some() || !d.interactions.is_empty() {
+        out.push_str("\n## Mockup\n\n");
+        if let Some(mockup) = d.mockup.as_deref() {
+            let _ = writeln!(out, "{}\n", mockup.trim());
+        }
+        out.push_str("| interaction | criterion |\n|-------------|-----------|\n");
+        for x in &d.interactions {
+            let _ = writeln!(out, "| {} | {} |", cell(&x.what), cell(&x.criterion));
+        }
+    }
+    if let Some(estimate) = d.estimate.as_ref() {
+        let estimate = estimate.to_string();
+        if !estimate.is_empty() {
+            let _ = writeln!(out, "\nEstimate: {estimate}");
+        }
     }
     out
 }

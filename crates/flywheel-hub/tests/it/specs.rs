@@ -302,6 +302,10 @@ async fn answers_reach_the_session_as_one_prompt_and_survive_the_hub() {
     assert!(begun.elapsed() < Duration::from_secs(1));
     assert!(said.contains("End your turn now"), "{said}");
     let id = spec_id(&said);
+    // The first spec_ask names the session by its spec.
+    let view = hub.get(&format!("/api/specs/{id}")).await;
+    assert_eq!(view["session"]["name"], "spec-dark-mode", "{view}");
+    assert_eq!(view["history"], Value::Null, "no size before a draft");
 
     let list = hub.get("/api/specs").await;
     assert_eq!(list[0]["id"], id.as_str());
@@ -471,6 +475,10 @@ async fn a_killed_spec_session_resumes_with_every_answer_and_approval_locks_the_
     assert_eq!(view["spec"]["state"], "ready");
     assert_eq!(view["draft"]["version"], 1);
     assert_eq!(view["draft"]["body"]["outcome"], "the hub has a dark mode");
+    assert_eq!(
+        view["history"],
+        json!({"size": "S", "landed": 0, "median": null})
+    );
     // This hub runs without flywheel: approving over HTTP is refused.
     let (status, _) = hub
         .call(
@@ -505,4 +513,231 @@ async fn a_killed_spec_session_resumes_with_every_answer_and_approval_locks_the_
         .await;
     assert!(failed && said.contains("approved"), "{said}");
     hub.shutdown().await;
+}
+
+/// A draft with `criteria` C1-C3 and the given extra keys.
+fn shaped(extra: Value) -> Value {
+    let mut d = json!({
+        "name": "Shaped", "size": "M", "outcome": "it works",
+        "criteria": [
+            {"id": "C1", "text": "a", "visibility": "visible",
+             "check": {"kind": "command", "how": "cargo test a"}},
+            {"id": "C2", "text": "b", "visibility": "visible",
+             "check": {"kind": "command", "how": "cargo test b"}},
+            {"id": "C3", "text": "c", "visibility": "held-out",
+             "check": {"kind": "command", "how": "cargo test c"}}
+        ]
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        d[k] = v.clone();
+    }
+    d
+}
+
+fn spec_err(draft: &Value) -> String {
+    flywheel_hub::specs::parse_draft(draft).unwrap_err()
+}
+
+#[test]
+fn draft_parts_one_valid_two_invalid() {
+    use flywheel_hub::specs::parse_draft;
+    let valid = shaped(json!({"milestones": [
+        {"name": "M1", "what": "server and view", "parts": [
+            {"name": "server", "what": "the routes", "criteria": ["C1", "C3"],
+             "interfaces": {"provides": ["GET /api/x"], "uses": []}},
+            {"name": "view", "what": "the page", "criteria": ["C2"],
+             "interfaces": {"provides": [], "uses": ["GET /api/x"]}}
+        ]},
+        {"name": "M2", "what": "alone", "parts": [
+            {"name": "solo", "what": "one part needs no interfaces", "criteria": ["C1"]}
+        ]}
+    ]}));
+    let draft = parse_draft(&valid).unwrap();
+    assert_eq!(draft.milestones[0].parts.len(), 2);
+    let md = render(&draft);
+    assert!(md.contains("### Parts of M1"), "{md}");
+    assert!(
+        md.contains("| server | the routes | C1, C3 | GET /api/x |  |"),
+        "{md}"
+    );
+
+    // A milestone with 2+ parts where one part lacks interfaces.
+    let mut bare = valid.clone();
+    bare["milestones"][0]["parts"][1]["interfaces"] = json!({"provides": [], "uses": []});
+    let err = spec_err(&bare);
+    assert!(
+        err.contains("milestone M1 part view") && err.contains("interfaces"),
+        "{err}"
+    );
+    let mut none = valid.clone();
+    none["milestones"][0]["parts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("interfaces");
+    let err = spec_err(&none);
+    assert!(err.contains("milestone M1 part server"), "{err}");
+
+    // A part naming an unknown criterion.
+    let mut unknown = valid;
+    unknown["milestones"][1]["parts"][0]["criteria"] = json!(["C9"]);
+    let err = spec_err(&unknown);
+    assert!(
+        err.contains("milestone M2 part solo") && err.contains("C9"),
+        "{err}"
+    );
+}
+
+#[test]
+fn draft_mockup_needs_interactions_mapped_to_criteria() {
+    use flywheel_hub::specs::parse_draft;
+    let valid = shaped(json!({
+        "mockup": "/tmp/mockup/index.html",
+        "interactions": [
+            {"what": "click watch", "criterion": "C2"},
+            {"what": "drag a row", "criterion": "out"}
+        ]
+    }));
+    let draft = parse_draft(&valid).unwrap();
+    let md = render(&draft);
+    assert!(
+        md.contains("## Mockup") && md.contains("| click watch | C2 |"),
+        "{md}"
+    );
+
+    let mut missing = valid.clone();
+    missing.as_object_mut().unwrap().remove("interactions");
+    let err = spec_err(&missing);
+    assert!(err.contains("interactions"), "{err}");
+    let mut empty = valid.clone();
+    empty["interactions"] = json!([]);
+    assert!(spec_err(&empty).contains("interactions"));
+
+    let mut unknown = valid;
+    unknown["interactions"][0]["criterion"] = json!("C7");
+    let err = spec_err(&unknown);
+    assert!(err.contains("click watch") && err.contains("C7"), "{err}");
+}
+
+#[test]
+fn draft_limits_on_an_l_spec() {
+    use flywheel_hub::specs::parse_draft;
+    let large = shaped(json!({"size": "L"}));
+    let err = spec_err(&large);
+    assert!(
+        err.contains("limits") && err.contains("No limits:"),
+        "{err}"
+    );
+
+    let mut marked = large.clone();
+    marked["criteria"][1]["limits"] = json!(true);
+    let draft = parse_draft(&marked).unwrap();
+    assert!(draft.criteria[1].limits);
+    assert!(render(&draft).contains("| b (limits) |"));
+
+    let mut excused = large.clone();
+    excused["decisions"] = json!([
+        {"text": "No limits: one writer, one reader, tiny rows", "source": "you"}
+    ]);
+    parse_draft(&excused).unwrap();
+    let mut elsewhere = large;
+    elsewhere["decisions"] = json!([{"text": "we have no limits: none", "source": "you"}]);
+    assert!(spec_err(&elsewhere).contains("limits"));
+    // S and M drafts need neither.
+    parse_draft(&shaped(json!({"size": "S"}))).unwrap();
+}
+
+#[test]
+fn estimate_is_structured_and_history_medians_three_landed() {
+    use flywheel_hub::specs::{Estimate, parse_ask, parse_draft};
+    // New drafts give an object; a string is refused naming the field.
+    let err = spec_err(&shaped(json!({"estimate": "about a day"})));
+    assert!(err.contains("draft.estimate"), "{err}");
+    let err = spec_err(&shaped(json!({"estimate": {"sessions": 2}})));
+    assert!(err.contains("draft.estimate"), "{err}");
+    let draft = parse_draft(&shaped(
+        json!({"estimate": {"sessions": 3, "hours": 1.5, "cost_usd": 12}}),
+    ))
+    .unwrap();
+    assert!(
+        render(&draft).contains("Estimate: about 3 sessions, 1.5 h, $12"),
+        "{}",
+        render(&draft)
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = SpecStore::new(dir.path());
+    // A draft stored with a string estimate (before the shape) still loads.
+    let ask = |name: &str| {
+        parse_ask(&json!({"name": name, "request": "r", "questions": [question("q1", "t")]}))
+            .unwrap()
+    };
+    store
+        .ask("old-session", Path::new("/repo"), &ask("old"), 1)
+        .unwrap();
+    let mut old = draft.clone();
+    old.estimate = Some(Estimate::Text("about a day".into()));
+    let (spec, _) = store.draft("old-session", &old, 2).unwrap();
+    let kept = store.get(&spec.id).unwrap().draft.unwrap();
+    assert_eq!(
+        kept.body.estimate,
+        Some(Estimate::Text("about a day".into()))
+    );
+    assert!(
+        flywheel_hub::specs::render_markdown(&spec, &kept, 3).contains("Estimate: about a day")
+    );
+
+    // 0 landed specs of a size: no median.
+    let h = store.history("M").unwrap();
+    assert_eq!((h.landed, h.median.clone()), (0, None));
+    let refused = store.landed(&spec.id, 4, 1, 1, 1.0).unwrap_err();
+    assert!(refused.to_string().contains("not approved"), "{refused}");
+
+    // Three landed M specs (one S that must not count): the median.
+    let actuals = [(2, 90, 10.0), (4, 30, 30.0), (3, 60, 20.0), (9, 900, 99.0)];
+    for (i, (sessions, minutes, cost)) in actuals.into_iter().enumerate() {
+        let session = format!("s{i}");
+        store
+            .ask(&session, Path::new("/repo"), &ask(&format!("spec-{i}")), 10)
+            .unwrap();
+        let mut d = draft.clone();
+        if i == 3 {
+            d.size = "S".into();
+        }
+        let (spec, version) = store.draft(&session, &d, 11).unwrap();
+        store
+            .approved(&spec.id, version, Path::new("/x.md"), "sha", 12)
+            .unwrap();
+        store.landed(&spec.id, 13, sessions, minutes, cost).unwrap();
+        if i == 1 {
+            let two = store.history("M").unwrap();
+            assert_eq!((two.landed, two.median), (2, None), "under 3: a guess");
+        }
+    }
+    let h = serde_json::to_value(store.history("M").unwrap()).unwrap();
+    assert_eq!(
+        h,
+        json!({"size": "M", "landed": 3,
+               "median": {"sessions": 3.0, "minutes": 60.0, "cost_usd": 20.0}})
+    );
+    assert_eq!(store.history("S").unwrap().landed, 1);
+    assert_eq!(store.history("L").unwrap().landed, 0);
+}
+
+fn render(draft: &flywheel_hub::specs::Draft) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SpecStore::new(dir.path());
+    store
+        .ask(
+            "render",
+            Path::new("/repo"),
+            &flywheel_hub::specs::parse_ask(
+                &json!({"name": "r", "request": "r", "questions": [question("q1", "t")]}),
+            )
+            .unwrap(),
+            1,
+        )
+        .unwrap();
+    let (spec, _) = store.draft("render", draft, 2).unwrap();
+    let stored = store.get(&spec.id).unwrap().draft.unwrap();
+    flywheel_hub::specs::render_markdown(&spec, &stored, 3)
 }

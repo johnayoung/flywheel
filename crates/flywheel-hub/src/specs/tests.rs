@@ -286,8 +286,26 @@ fn edited_answers_are_sent_again_alone_and_approval_locks_the_spec() {
     assert!(markdown.contains("| C1 | M1 | does a | command: cargo test a | held-out |"));
     assert!(markdown.contains("looks \\| right"));
     assert!(markdown.contains("| M1 | all | risky |"));
+    // A draft that arrived after the export makes the approve stale.
+    assert!(
+        store
+            .approved(
+                &id,
+                draft.version - 1,
+                Path::new("/x/00001-FEATURE-my-spec.md"),
+                "abc",
+                11
+            )
+            .is_err()
+    );
     let spec = store
-        .approved(&id, Path::new("/x/00001-FEATURE-my-spec.md"), "abc", 11)
+        .approved(
+            &id,
+            draft.version,
+            Path::new("/x/00001-FEATURE-my-spec.md"),
+            "abc",
+            11,
+        )
         .unwrap();
     assert_eq!(spec.state, SpecState::Approved);
     assert_eq!(spec.export_sha.as_deref(), Some("abc"));

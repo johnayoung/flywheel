@@ -335,8 +335,10 @@ pub fn write_numbered_spec(root: &Path, slug: &str, markdown: &str) -> Result<Pa
         )));
     }
     fs::create_dir_all(root).map_err(io_err(root))?;
+    // Writers with different slugs would both pass create_new on the same
+    // number, so the scan and the write happen under a lock file.
+    let _lock = NumberLock::take(root)?;
     let mut number = next_spec_number(root)?;
-    // Another writer may take a number between the scan and the write.
     for _ in 0..100 {
         let path = root.join(format!("{number:05}-FEATURE-{slug}.md"));
         match fs::OpenOptions::new()
@@ -360,10 +362,78 @@ pub fn write_numbered_spec(root: &Path, slug: &str, markdown: &str) -> Result<Pa
     )))
 }
 
+/// The specs dir's numbering lock: `.spec-number.lock`, created exclusively
+/// and removed on drop. A lock older than a minute is a dead writer's and is
+/// taken over.
+struct NumberLock(PathBuf);
+
+impl NumberLock {
+    fn take(root: &Path) -> Result<Self, SpecError> {
+        let path = root.join(".spec-number.lock");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > std::time::Duration::from_secs(60));
+                    if stale {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    if std::time::Instant::now() > deadline {
+                        return Err(SpecError::Invalid(format!(
+                            "{} is held by another writer",
+                            path.display()
+                        )));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => return Err(io_err(&path)(e)),
+            }
+        }
+    }
+}
+
+impl Drop for NumberLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn writers_with_different_slugs_never_share_a_number() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    write_numbered_spec(&root, &format!("s{i}"), "x").unwrap()
+                })
+            })
+            .collect();
+        let mut numbers: Vec<String> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().file_name().unwrap().to_string_lossy()[..5].to_owned())
+            .collect();
+        numbers.sort();
+        numbers.dedup();
+        assert_eq!(numbers.len(), 8, "duplicate spec numbers: {numbers:?}");
+        assert!(!root.join(".spec-number.lock").exists());
+    }
 
     fn run(args: &[&str]) -> (i32, String, String) {
         let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();

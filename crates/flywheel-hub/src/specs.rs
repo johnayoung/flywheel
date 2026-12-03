@@ -1319,8 +1319,20 @@ impl SpecStore {
     }
 
     /// Mark `id` approved, exported to `path` with content hash `sha`.
-    pub fn approved(&self, id: &str, path: &Path, sha: &str, now: i64) -> Res<Spec> {
+    /// Mark `id` approved as exported from draft `version`; refused when a
+    /// newer draft arrived meanwhile (the export is then stale).
+    pub fn approved(&self, id: &str, version: i64, path: &Path, sha: &str, now: i64) -> Res<Spec> {
         self.transaction(|tx| {
+            let latest: Option<i64> = tx.query_row(
+                "SELECT MAX(version) FROM spec_drafts WHERE spec_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )?;
+            if latest != Some(version) {
+                return Err(invalid(format!(
+                    "spec {id} got a new draft while it was being approved: read it and approve again"
+                )));
+            }
             let changed = tx.execute(
                 "UPDATE specs SET state = 'approved', approved_at = ?2, export_path = ?3, \
                  export_sha = ?4 WHERE id = ?1 AND state != 'approved'",
@@ -1405,8 +1417,13 @@ pub fn start_prompt(request: &str) -> String {
     )
 }
 
+/// Discussion messages per question carried into a resume prompt, newest kept.
+const RESUME_MESSAGES: usize = 4;
+/// Characters kept of each of them.
+const RESUME_MESSAGE_CHARS: usize = 600;
+
 /// What a new session for `record` is told: the request, every saved
-/// answer and discussion, the latest draft, and where it stands.
+/// answer and the latest discussion, the latest draft, and where it stands.
 pub fn resume_prompt(record: &SpecRecord) -> String {
     let spec = &record.spec;
     let mut out = format!(
@@ -1451,8 +1468,19 @@ pub fn resume_prompt(record: &SpecRecord) -> String {
                 }
                 None => out.push_str("  answer: none yet\n"),
             }
-            for m in &q.messages {
-                let _ = writeln!(out, "  {}: {}", m.who, m.text);
+            // Bounded: discussion is unbounded in the store, the prompt is not.
+            let skip = q.messages.len().saturating_sub(RESUME_MESSAGES);
+            if skip > 0 {
+                let _ = writeln!(out, "  ({skip} earlier discussion messages omitted)");
+            }
+            for m in &q.messages[skip..] {
+                let text: String = m.text.chars().take(RESUME_MESSAGE_CHARS).collect();
+                let cut = if text.len() < m.text.len() {
+                    " [cut]"
+                } else {
+                    ""
+                };
+                let _ = writeln!(out, "  {}: {text}{cut}", m.who);
             }
         }
     }

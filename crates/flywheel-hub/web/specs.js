@@ -479,14 +479,20 @@ window.FwHubSpecs = function (ctx) {
     if (!q || !own || (q.answer && q.answer.own === own)) return Promise.resolve();
     q.answer = { own, source: "you" };
     q.answered_at = Math.max(Date.now(), (submittedAt(r, q) || 0) + 1);
-    return act(r, "answer", { qid: q.qid, own });
+    answering = act(r, "answer", { qid: q.qid, own });
+    return answering;
   }
 
+  // The last answer still on its way; submit waits for it.
+  let answering = Promise.resolve();
+
   function pick(r, q, answer) {
+    // An explicit pick wins over own words still waiting to save.
+    if (answer.choice != null) clearTimeout(ownTimer);
     q.answer = { ...answer, source: "you" };
     q.answered_at = Math.max(Date.now(), (submittedAt(r, q) || 0) + 1);
     render();
-    act(r, "answer", { qid: q.qid, ...answer });
+    answering = act(r, "answer", { qid: q.qid, ...answer });
   }
 
   function next(r) {
@@ -499,6 +505,7 @@ window.FwHubSpecs = function (ctx) {
 
   async function submit(r) {
     await flushOwn(r);
+    await answering;
     if (ui.edit[r.spec.id] && !changed(r).length) return;
     act(r, "submit", undefined, () => {
       ui.edit[r.spec.id] = false;
@@ -736,7 +743,9 @@ window.FwHubSpecs = function (ctx) {
         say(r, e.target.dataset.spSay, e.target.value);
       } else if (e.target.dataset.spOwntext && e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
-        next(r);
+        const last = (ui.tab[r.spec.id] || 0) >= current(r).length - 1;
+        if (last) submit(r);
+        else next(r);
       } else if (e.key === "Escape") {
         e.target.blur();
       }

@@ -183,6 +183,11 @@ impl Hub {
     /// Approve `id`: its latest draft rendered and exported through
     /// `export`, the file's sha256 kept; no draft is taken after.
     pub fn spec_approve(&self, id: &str, export: SpecExporter<'_>) -> Result<Value, HubError> {
+        // One approve at a time: two at once would both export.
+        static APPROVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = APPROVING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (record, draft) = self.specs.approvable(id).map_err(spec_err)?;
         let now = now_ms();
         let markdown = specs::render_markdown(&record.spec, &draft, now);
@@ -194,10 +199,14 @@ impl Hub {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let spec = self
-            .specs
-            .approved(id, &path, &sha, now)
-            .map_err(spec_err)?;
+        let spec = match self.specs.approved(id, draft.version, &path, &sha, now) {
+            Ok(spec) => spec,
+            Err(e) => {
+                // Nothing approved: the exported file must not stay behind.
+                let _ = std::fs::remove_file(&path);
+                return Err(spec_err(e));
+            }
+        };
         self.spec_changed(
             id,
             "spec.approved",

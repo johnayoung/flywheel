@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 
 /// The spec store's file in the state dir.
 pub const SPECS_FILE: &str = "specs.db";
-const SCHEMA: i64 = 2;
+/// 3 was the removed build stage's tables; 4 drops them, so a store a hub
+/// with that stage wrote still opens.
+const SCHEMA: i64 = 4;
 /// Questions one `spec_ask` call may open.
 pub const MAX_BATCH: usize = 5;
 /// Questions over a spec's life.
@@ -106,6 +108,15 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
              ALTER TABLE specs ADD COLUMN actual_sessions INTEGER;
              ALTER TABLE specs ADD COLUMN actual_minutes INTEGER;
              ALTER TABLE specs ADD COLUMN actual_cost_usd REAL;",
+        )?;
+    }
+    if from < 4 {
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS spec_builders;
+             DROP TABLE IF EXISTS spec_writers;
+             DROP TABLE IF EXISTS spec_checks;
+             DROP TABLE IF EXISTS spec_details;
+             DROP TABLE IF EXISTS spec_bases;",
         )?;
     }
     Ok(())

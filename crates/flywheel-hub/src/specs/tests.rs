@@ -411,3 +411,41 @@ fn a_schema_1_specs_db_opens_and_keeps_its_specs() {
     let again = SpecStore::new(dir.path());
     assert_eq!(again.history("M").unwrap().landed, 1);
 }
+
+#[test]
+fn a_schema_3_specs_db_opens_without_the_removed_build_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SPECS_FILE);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        migrate(&conn, 0).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE spec_builders (spec_id TEXT, session_id TEXT);
+             CREATE INDEX spec_builders_session ON spec_builders (session_id);
+             CREATE TABLE spec_writers (spec_id TEXT);
+             CREATE TABLE spec_checks (spec_id TEXT);
+             CREATE TABLE spec_details (spec_id TEXT);
+             CREATE TABLE spec_bases (spec_id TEXT);
+             INSERT INTO specs (id, name, request, folder, state, size, created_at)
+             VALUES ('spec-0000bbbb', 'kept', 'r', '/tmp', 'approved', 'S', 1);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
+    }
+    let store = SpecStore::new(dir.path());
+    assert_eq!(store.get("spec-0000bbbb").unwrap().spec.name, "kept");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let left: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name IN
+             ('spec_builders', 'spec_writers', 'spec_checks', 'spec_details', 'spec_bases')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, SCHEMA);
+}

@@ -1008,3 +1008,107 @@ async fn spec_start_obeys_policy_ask_until_the_operator_approves() {
     assert_eq!(spec["spec"]["posted_by_session"], caller_id.as_str());
     hub.shutdown().await;
 }
+
+/// A tool-started spec session is named `spec 2` while its caller is still
+/// named `spec`; its first spec_ask names it by its spec all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn spec_start_renames_a_session_started_as_spec_2() {
+    let hub = TestHub::start().await;
+    let (caller_id, caller) = hub.spec_session("the first request").await;
+    let (session, agent) = start_as(&hub, &caller, json!({"request": "the second"})).await;
+    let record = hub.get(&format!("/api/sessions/{caller_id}")).await;
+    assert_eq!(record["name"], "spec", "{record}");
+    let record = hub.get(&format!("/api/sessions/{session}")).await;
+    assert_eq!(record["name"], "spec 2", "{record}");
+
+    let (failed, said) = hub
+        .tool(
+            &agent,
+            "spec_ask",
+            json!({"name": "the-second", "request": "the second",
+                   "questions": [question("q1", "default")]}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let view = hub.get(&format!("/api/specs/{}", spec_id(&said))).await;
+    assert_eq!(view["session"]["name"], "spec-the-second", "{view}");
+    let record = hub.get(&format!("/api/sessions/{session}")).await;
+    assert_eq!(record["name"], "spec-the-second", "{record}");
+    hub.shutdown().await;
+}
+
+/// spec_start is refused, and nothing launches, when the caller's
+/// account has all but used a rate-limit window.
+#[tokio::test(flavor = "multi_thread")]
+async fn spec_start_quota_refuses_an_account_that_is_all_but_used() {
+    use flywheel_hub::report;
+    let hub = TestHub::start().await;
+    let (_, caller) = hub.spec_session("the first request").await;
+    // The caller's status line, as Claude Code reports it.
+    let resets = chrono::Utc::now().timestamp() + 3 * 86_400;
+    report::send(
+        Path::new(&caller.env[report::SOCKET_ENV]),
+        &report::Report {
+            session: caller.env[report::SESSION_ENV].clone(),
+            secret: caller.env[report::SECRET_ENV].clone(),
+            source: "claude".into(),
+            event: "statusline".into(),
+            detail: None,
+            payload: Some(json!({"rate_limits": {
+                "seven_day": {"used_percentage": 97.0, "resets_at": resets}}})),
+        },
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while hub
+        .hub
+        .account_quota(flywheel_hub::agent::SessionKind::Claude, None)
+        .is_empty()
+    {
+        assert!(Instant::now() < deadline, "the reading never landed");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
+    let (failed, said) = hub
+        .tool(&caller, "spec_start", json!({"request": "over quota"}))
+        .await;
+    assert!(
+        failed
+            && said.contains("the default login's seven_day window is 97% used")
+            && said.contains("a new session would stop on it"),
+        "{said}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !hub.dir.path().join("claude.args").exists(),
+        "nothing launched"
+    );
+    hub.shutdown().await;
+}
+
+/// The agent-starts policy is for sessions starting sessions: the
+/// operator's own start from the Specs view goes ahead with it off.
+#[tokio::test(flavor = "multi_thread")]
+async fn specs_view_start_ignores_policy_off() {
+    let hub = TestHub::start().await;
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Off);
+    let (session, agent) = hub.spec_session("from the view, policy off").await;
+    let said = std::fs::read_to_string(hub.dir.path().join("claude.args")).unwrap();
+    assert!(said.contains("from the view, policy off"), "{said}");
+    let record = hub.get(&format!("/api/sessions/{session}")).await;
+    assert_eq!(record["name"], "spec", "{record}");
+    let (failed, said) = hub
+        .tool(
+            &agent,
+            "spec_ask",
+            json!({"name": "view-off", "request": "from the view, policy off",
+                   "questions": [question("q1", "default")]}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let view = hub.get(&format!("/api/specs/{}", spec_id(&said))).await;
+    assert_eq!(view["spec"]["session_id"], session.as_str(), "{view}");
+    assert_eq!(view["spec"]["posted_by"], "you", "{view}");
+    hub.shutdown().await;
+}

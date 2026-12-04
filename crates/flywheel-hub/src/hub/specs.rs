@@ -41,6 +41,17 @@ fn delivered(result: Result<crate::queue::Delivery, HubError>) -> Value {
 /// What `spec_start` names a new spec session until its first `spec_ask`.
 const SPEC_SESSION_NAME: &str = "spec";
 
+/// Whether `name` is the one `spec_start` gave: `spec`, or `spec N` when
+/// `spec` was taken at the start.
+fn is_start_name(name: &str) -> bool {
+    name.strip_prefix(SPEC_SESSION_NAME).is_some_and(|rest| {
+        rest.is_empty()
+            || rest
+                .strip_prefix(' ')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
 /// A spec session's name: `spec-<slug>`.
 fn spec_session_name(slug: &str) -> String {
     format!("spec-{slug}")
@@ -60,15 +71,15 @@ impl Hub {
             .specs
             .ask(session, &folder, &ask, now_ms())
             .map_err(spec_err)?;
-        // Named by its spec from now on, but only a session the Specs view
-        // started (named `spec`): any agent may call spec_ask, and an
+        // Named by its spec from now on, but only a session spec_start
+        // named (`spec`, or `spec N`): any agent may call spec_ask, and an
         // operator-named session keeps its name.
         // The ask is already recorded, so a failed lookup only skips the rename.
-        let started_by_view = self
+        let named_by_start = self
             .store()
             .session(session)
-            .is_ok_and(|s| s.name == SPEC_SESSION_NAME);
-        if asked.created && started_by_view {
+            .is_ok_and(|s| is_start_name(&s.name));
+        if asked.created && named_by_start {
             let name = self.unique_session_name(&spec_session_name(&asked.spec.name));
             if let Err(e) = self.rename_session(session, &name) {
                 eprintln!("fw hub: spec {}: naming its session: {e}", asked.spec.name);

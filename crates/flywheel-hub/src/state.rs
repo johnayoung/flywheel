@@ -735,6 +735,10 @@ pub struct PendingStart {
     /// It starts as a requested reviewer of this head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewing: Option<String>,
+    /// It is a spec session (`spec_start`): its starter is the spec's
+    /// poster once it starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spec: bool,
 }
 
 /// A new worktree a pending start asks for: its task, and the branch to

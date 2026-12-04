@@ -341,6 +341,7 @@ impl Hub {
             build_budget: from.no_build_budget.then_some(false),
             top_level: start.top_level,
             reviewing: start.reviewing,
+            spec: false,
         };
         // Resolved now, so a bad folder is refused now.
         self.start_request(&from, &pending)?;
@@ -409,12 +410,13 @@ impl Hub {
             in_worktree: None,
             top_level: false,
             reviewing: None,
+            spec: false,
         };
         self.decide_start(&opener, policy, pending)
     }
 
     /// Start `pending` now (`allowed`) or keep it for the operator (`ask`).
-    fn decide_start(
+    pub(super) fn decide_start(
         self: &Arc<Self>,
         from: &SessionRecord,
         policy: StartPolicy,
@@ -423,8 +425,9 @@ impl Hub {
         match policy {
             StartPolicy::Allowed => {
                 let request = self.start_request(from, &pending)?;
-                self.start_for(&from.id, request)
-                    .map(|view| Opened::Started(Box::new(view)))
+                let view = self.start_for(&from.id, request)?;
+                self.spec_posted(from, &pending, &view);
+                Ok(Opened::Started(Box::new(view)))
             }
             StartPolicy::Ask => {
                 // A start that could not run now is refused now, not after
@@ -576,6 +579,7 @@ impl Hub {
                 return Err(failed);
             }
         };
+        self.spec_posted(&from, &pending, &view);
         self.emit(HubEvent::Sessions);
         let edited = prompt.is_some_and(|p| !p.trim().is_empty()) || trimmed(name).is_some();
         self.record_decision(super::holds::approval_decision(

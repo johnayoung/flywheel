@@ -91,6 +91,10 @@ impl TestHub {
         options.claude_config_dir = Some(dir.path().join("claude-config"));
         options.codex_home = Some(dir.path().join("codex-home"));
         let hub = support::open_hub(options);
+        // Callers start specs at once unless a test sets another policy.
+        let mut tunables = hub.tunables();
+        tunables.agent_starts.policy = flywheel_hub::state::StartPolicy::Allowed;
+        hub.set_tunables(tunables);
         let token = hub.token().expose().to_owned();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -888,5 +892,115 @@ async fn spec_posted_by_is_you_or_the_session_by_its_name_at_post_time() {
     let view = hub.get(&format!("/api/specs/{id}")).await;
     assert_eq!(view["spec"]["posted_by_session"], poster.as_str());
     assert_eq!(view["spec"]["posted_by_name"], "spec-from-view", "{view}");
+    hub.shutdown().await;
+}
+
+fn set_policy(hub: &TestHub, policy: flywheel_hub::state::StartPolicy) {
+    let mut tunables = hub.hub.tunables();
+    tunables.agent_starts.policy = policy;
+    hub.hub.set_tunables(tunables);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spec_start_obeys_policy_off() {
+    let hub = TestHub::start().await;
+    let (_, caller) = hub.spec_session("the first request").await;
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Off);
+    let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
+    let (failed, said) = hub
+        .tool(&caller, "spec_start", json!({"request": "refused"}))
+        .await;
+    assert!(
+        failed && said.contains("starting sessions is off"),
+        "{said}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !hub.dir.path().join("claude.args").exists(),
+        "nothing launched"
+    );
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spec_start_obeys_the_agent_starts_limits() {
+    let hub = TestHub::start().await;
+    let (_, caller) = hub.spec_session("the first request").await;
+    let mut tunables = hub.hub.tunables();
+    tunables.agent_starts.max_total = 0;
+    hub.hub.set_tunables(tunables);
+    let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
+    let (failed, said) = hub
+        .tool(&caller, "spec_start", json!({"request": "over the limit"}))
+        .await;
+    assert!(failed && said.contains("agent_starts.max_total"), "{said}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !hub.dir.path().join("claude.args").exists(),
+        "nothing launched"
+    );
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spec_start_obeys_policy_allowed_and_records_the_poster() {
+    let hub = TestHub::start().await;
+    let (caller_id, caller) = hub.spec_session("the first request").await;
+    let (_, agent) = start_as(&hub, &caller, json!({"request": "allowed"})).await;
+    let (failed, said) = hub
+        .tool(
+            &agent,
+            "spec_ask",
+            json!({"name": "allowed-spec", "request": "allowed",
+                   "questions": [question("q1", "default")]}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let view = hub.get(&format!("/api/specs/{}", spec_id(&said))).await;
+    assert_eq!(view["spec"]["posted_by"], "session", "{view}");
+    assert_eq!(view["spec"]["posted_by_session"], caller_id.as_str());
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spec_start_obeys_policy_ask_until_the_operator_approves() {
+    let hub = TestHub::start().await;
+    let (caller_id, caller) = hub.spec_session("the first request").await;
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
+    let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
+    let (failed, said) = hub
+        .tool(&caller, "spec_start", json!({"request": "asked"}))
+        .await;
+    assert!(
+        !failed && said.contains("Waiting for the operator"),
+        "{said}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !hub.dir.path().join("claude.args").exists(),
+        "not started yet"
+    );
+
+    let record = hub.get(&format!("/api/sessions/{caller_id}")).await;
+    let pending = record["start_requests"][0]["id"]
+        .as_str()
+        .expect("a pending start");
+    let view = hub
+        .hub
+        .approve_start(&caller_id, pending, None, None)
+        .unwrap();
+    let agent = hub.launched().await;
+    let (failed, said) = hub
+        .tool(
+            &agent,
+            "spec_ask",
+            json!({"name": "asked-spec", "request": "asked",
+                   "questions": [question("q1", "default")]}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let spec = hub.get(&format!("/api/specs/{}", spec_id(&said))).await;
+    assert_eq!(spec["spec"]["session_id"], view.record.id.as_str(), "{spec}");
+    assert_eq!(spec["spec"]["posted_by_session"], caller_id.as_str());
     hub.shutdown().await;
 }

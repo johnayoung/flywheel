@@ -4,13 +4,14 @@
 //! export to the project's specs dir, a resumed session, and the
 //! `spec:<id>` hold while a batch waits on the operator.
 
-use super::starts::running_agent;
-use super::{CreateSession, Hub, HubError, HubEvent};
+use super::starts::{Opened, running_agent};
+use super::{CreateSession, Hub, HubError, HubEvent, SessionView};
 use crate::agent::SessionKind;
 use crate::holds::{Hold, HoldKind};
 use crate::specs::{self, Answer, Poster, SpecError, SpecRecord};
-use crate::state::StateError;
+use crate::state::{PendingStart, SessionRecord, StartPolicy, StateError, new_id};
 use crate::telemetry::now_ms;
+use chrono::Utc;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -115,26 +116,89 @@ impl Hub {
             .get("request")
             .and_then(Value::as_str)
             .ok_or_else(|| StateError::Invalid("request is missing".into()))?;
-        let (caller_folder, name) = {
-            let store = self.store();
-            let caller = store.session(session)?;
-            (caller.folder().to_path_buf(), caller.name.clone())
-        };
+        let request = Self::checked_request(request)?;
+        let from = self.store().session(session)?.clone();
+        if !from.runs_agent() {
+            return Err(StateError::Invalid(format!(
+                "{} is not an agent session: only an agent starts sessions",
+                from.name
+            ))
+            .into());
+        }
+        let policy = self.start_policy(&from);
+        if policy == StartPolicy::Off {
+            return Err(StateError::Invalid(format!(
+                "starting sessions is off for {} (its start-sessions setting, or hub.toml \
+                 agent_starts.policy); ask the operator to start the spec, or hand off",
+                from.name
+            ))
+            .into());
+        }
+        let account = self.start_account(&from, None)?;
+        self.quota_gate(from.kind, account.as_deref())?;
         let folder = args
             .get("folder")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|f| !f.is_empty())
             // An absolute folder replaces the caller's; a relative one is under it.
-            .map_or_else(|| caller_folder.clone(), |f| caller_folder.join(f));
-        let poster = Poster::Session {
-            id: session.to_owned(),
-            name,
+            .map_or_else(|| from.folder().to_path_buf(), |f| from.folder().join(f));
+        let (workspace_id, folder) = self.spec_workspace(&folder)?;
+        let pending = PendingStart {
+            id: new_id(),
+            workspace_id,
+            name: Some(SPEC_SESSION_NAME.to_owned()),
+            kind: from.kind,
+            prompt: Some(specs::start_prompt(request)),
+            folder: Some(folder),
+            worktree: None,
+            in_worktree: None,
+            launch: None,
+            account,
+            created_at: Utc::now(),
+            labels: Default::default(),
+            build_budget: from.no_build_budget.then_some(false),
+            // The operator's session: it answers to them in the Specs view.
+            top_level: true,
+            reviewing: None,
+            spec: true,
         };
-        let started = self.spec_start(request, &folder, None, &poster)?;
-        Ok(format!(
-            "{started}\nSpec session started; the operator answers its questions in the Specs view."
-        ))
+        Ok(match self.decide_start(&from, policy, pending)? {
+            Opened::Started(view) => format!(
+                "{}\nSpec session started; the operator answers its questions in the Specs view.",
+                json!({ "session": view.record.id })
+            ),
+            Opened::Waiting { request, .. } => format!(
+                "Waiting for the operator (request {}). You will get a message when the spec \
+                 session starts or is declined. Keep working.",
+                request.id
+            ),
+        })
+    }
+
+    /// A started spec session's request: the starter posted it.
+    pub(super) fn spec_posted(
+        &self,
+        from: &SessionRecord,
+        pending: &PendingStart,
+        view: &SessionView,
+    ) {
+        if !pending.spec {
+            return;
+        }
+        let poster = Poster::Session {
+            id: from.id.clone(),
+            name: from.name.clone(),
+        };
+        let id = &view.record.id;
+        if let Err(e) = self.specs.post(id, &poster) {
+            eprintln!("fw hub: spec session {id}: recording its poster: {e:?}");
+        }
+        self.log_hub_event(
+            "spec.started",
+            Some(id),
+            json!({ "folder": pending.folder }),
+        );
     }
 
     /// `spec_draft` from agent session `session`.
@@ -341,16 +405,8 @@ impl Hub {
         Ok(view.record.id)
     }
 
-    /// Start a spec session for `request` in `folder` (`kind`: claude
-    /// when not given), posted by `poster`; the spec appears on its first
-    /// `spec_ask`.
-    pub fn spec_start(
-        self: &Arc<Self>,
-        request: &str,
-        folder: &Path,
-        kind: Option<SessionKind>,
-        poster: &Poster,
-    ) -> Result<Value, HubError> {
+    /// `request` trimmed, refused when empty or too long.
+    fn checked_request(request: &str) -> Result<&str, HubError> {
         let request = request.trim();
         if request.is_empty() {
             return Err(StateError::Invalid("request is empty".into()).into());
@@ -362,6 +418,20 @@ impl Hub {
             ))
             .into());
         }
+        Ok(request)
+    }
+
+    /// Start a spec session for `request` in `folder` (`kind`: claude
+    /// when not given), posted by `poster`; the spec appears on its first
+    /// `spec_ask`.
+    pub fn spec_start(
+        self: &Arc<Self>,
+        request: &str,
+        folder: &Path,
+        kind: Option<SessionKind>,
+        poster: &Poster,
+    ) -> Result<Value, HubError> {
+        let request = Self::checked_request(request)?;
         let session = self.spec_session(
             folder,
             kind.unwrap_or(SessionKind::Claude),

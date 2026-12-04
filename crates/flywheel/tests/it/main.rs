@@ -45,6 +45,7 @@ mod self_update_drain;
 mod self_update_hub;
 mod self_update_install;
 mod self_update_stores;
+mod spec_approve_real_provider;
 mod stop_reason_in_loop;
 mod store_partition;
 mod worker_account;

@@ -359,11 +359,13 @@ impl Hub {
 
     /// The `record_review` agent tool.
     pub fn agent_record_review(
-        &self,
+        self: &std::sync::Arc<Self>,
         caller: &str,
         input: &ReviewInput,
     ) -> Result<String, HubError> {
         let review = self.record_review(Some(caller), input)?;
+        // The review of a spec build's branch decides its task.
+        self.spec_review_recorded(caller, &review);
         let round = self.reviews.round(&review).unwrap_or(1);
         Ok(format!(
             "Recorded review {} of {}..{} ({} commit{}): {}{}{}. Leads find it by SHA \
@@ -625,7 +627,7 @@ fn follow_up_prompt(prior: &Review, head: &str, round: u32) -> String {
 }
 
 /// A reviewer's first prompt for `base..head`.
-fn review_prompt(
+pub(super) fn review_prompt(
     base: &str,
     head: &str,
     commits: usize,

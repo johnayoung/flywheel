@@ -22,7 +22,7 @@ pub mod build;
 pub const SPECS_FILE: &str = "specs.db";
 /// 3 was the removed build stage's tables; 4 drops them, so a store a hub
 /// with that stage wrote still opens.
-const SCHEMA: i64 = 6;
+const SCHEMA: i64 = 7;
 /// Questions one `spec_ask` call may open.
 pub const MAX_BATCH: usize = 5;
 /// Questions over a spec's life.
@@ -165,6 +165,38 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
              CREATE INDEX IF NOT EXISTS spec_tasks_session ON spec_tasks (session_id);",
         )?;
     }
+    if from < 7 {
+        // Review, landing, and the sessions a build started (see `build`).
+        for column in [
+            "branch",
+            "base",
+            "head",
+            "reviewer_id",
+            "review_id",
+            "report",
+            "start_id",
+        ] {
+            let have: i64 = conn.query_row(
+                "SELECT count(*) FROM pragma_table_info('spec_tasks') WHERE name = ?1",
+                params![column],
+                |r| r.get(0),
+            )?;
+            if have == 0 {
+                conn.execute_batch(&format!("ALTER TABLE spec_tasks ADD COLUMN {column} TEXT;"))?;
+            }
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS spec_sessions (
+                 spec_id    TEXT NOT NULL,
+                 session_id TEXT NOT NULL,
+                 task_id    TEXT NOT NULL,
+                 role       TEXT NOT NULL,
+                 at         INTEGER NOT NULL,
+                 PRIMARY KEY (spec_id, session_id)
+             );
+             CREATE INDEX IF NOT EXISTS spec_sessions_session ON spec_sessions (session_id);",
+        )?;
+    }
     Ok(())
 }
 
@@ -216,7 +248,7 @@ impl SpecState {
 }
 
 /// One spec's row.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Spec {
     pub id: String,
     pub name: String,
@@ -234,6 +266,12 @@ pub struct Spec {
     pub posted_by_session: Option<String>,
     /// The posting session's name when it posted.
     pub posted_by_name: Option<String>,
+    /// When its last task landed: the spec reads built.
+    pub landed_at: Option<i64>,
+    /// What the build took (see [`SpecStore::landed`]).
+    pub actual_sessions: Option<i64>,
+    pub actual_minutes: Option<i64>,
+    pub actual_cost_usd: Option<f64>,
 }
 
 /// One option of a question.
@@ -388,7 +426,7 @@ pub struct Ask {
 }
 
 /// What `spec_ask` did.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Asked {
     pub spec: Spec,
     pub batch: i64,
@@ -924,7 +962,8 @@ pub fn new_spec_id() -> String {
 
 const SPEC_COLUMNS: &str = "id, name, request, folder, session_id, state, size, created_at, \
                             approved_at, export_path, export_sha, posted_by, posted_by_session, \
-                            posted_by_name";
+                            posted_by_name, landed_at, actual_sessions, actual_minutes, \
+                            actual_cost_usd";
 
 fn spec_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Spec> {
     Ok(Spec {
@@ -942,6 +981,10 @@ fn spec_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Spec> {
         posted_by: row.get(11)?,
         posted_by_session: row.get(12)?,
         posted_by_name: row.get(13)?,
+        landed_at: row.get(14)?,
+        actual_sessions: row.get(15)?,
+        actual_minutes: row.get(16)?,
+        actual_cost_usd: row.get(17)?,
     })
 }
 
@@ -2034,6 +2077,7 @@ pub fn summary(record: &SpecRecord) -> Value {
         "session": record.spec.session_id,
         "open": record.open_unanswered(),
         "updated": record.updated(),
+        "built": record.spec.landed_at.is_some(),
     })
 }
 

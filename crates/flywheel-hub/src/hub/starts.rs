@@ -506,13 +506,25 @@ impl Hub {
         from: &SessionRecord,
         pending: &PendingStart,
     ) -> Result<CreateSession, HubError> {
+        self.request_of(Some(from), pending)
+    }
+
+    /// [`Self::start_request`] for a start with no asking session (a
+    /// spec's build once its session is gone): the pending start names its
+    /// folder.
+    pub(super) fn request_of(
+        &self,
+        from: Option<&SessionRecord>,
+        pending: &PendingStart,
+    ) -> Result<CreateSession, HubError> {
+        let own = from.and_then(|f| f.worktree.as_ref());
         let (repo, shared): (Option<PathBuf>, Option<WorktreeRef>) =
-            match (&pending.folder, &pending.worktree, &from.worktree) {
+            match (&pending.folder, &pending.worktree, own) {
                 _ if pending.in_worktree.is_some() => (None, pending.in_worktree.clone()),
                 (Some(folder), _, _) => (Some(folder.clone()), None),
                 (None, Some(_), Some(own)) => (Some(own.repo.clone()), None),
                 (None, None, Some(own)) => (None, Some(own.clone())),
-                (None, _, None) => (Some(from.cwd.clone()), None),
+                (None, _, None) => (from.map(|f| f.cwd.clone()), None),
             };
         if let Some(repo) = &repo {
             let workspace = self.workspace(&pending.workspace_id)?;
@@ -607,24 +619,8 @@ impl Hub {
     pub fn decline_start(&self, id: &str, start: &str) -> Result<(), HubError> {
         let removed = self.store().remove_start_request(id, start)?;
         self.emit(HubEvent::Sessions);
-        // A builder's start the operator declined stops its task.
-        if let Some((spec, task)) = removed
-            .labels
-            .get(super::specs::SPEC_TASK_LABEL)
-            .and_then(|v| v.split_once('/'))
-        {
-            let _ = self.specs.set_task(
-                spec,
-                task,
-                crate::specs::build::STOPPED,
-                None,
-                Some("you declined the builder's start"),
-                crate::telemetry::now_ms(),
-            );
-            self.emit(HubEvent::Spec {
-                id: spec.to_owned(),
-            });
-        }
+        // A build's start the operator declined stops its task.
+        self.spec_start_declined(&removed);
         // Read, then let go of the store: telling it takes it again.
         let from = self.store().session(id).cloned();
         if let Ok(from) = from {

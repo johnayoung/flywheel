@@ -77,8 +77,17 @@ fn draft() -> Value {
 
 impl TestHub {
     async fn start() -> Self {
+        Self::start_in(tempfile::tempdir().unwrap(), true).await
+    }
+
+    /// The same hub again over its state dir (a restart).
+    async fn restart(self) -> Self {
+        let dir = self.shutdown().await;
+        Self::start_in(dir, false).await
+    }
+
+    async fn start_in(dir: tempfile::TempDir, fresh: bool) -> Self {
         flywheel_hub::install_crypto_provider();
-        let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let repo = repo.canonicalize().unwrap();
@@ -118,11 +127,13 @@ impl TestHub {
             stop: Some(stop),
             server: Some(server),
         };
-        me.post(
-            "/api/workspaces",
-            json!({ "name": "ws", "folders": [me.repo] }),
-        )
-        .await;
+        if fresh {
+            me.post(
+                "/api/workspaces",
+                json!({ "name": "ws", "folders": [me.repo] }),
+            )
+            .await;
+        }
         me
     }
 
@@ -1119,6 +1130,12 @@ struct Work {
     root: PathBuf,
     /// The task id whose write fails.
     fail_on: Option<String>,
+    /// The shell script a landing runs (`fw land BRANCH --task ID` as
+    /// `$@` after the program name); default: land.
+    land: String,
+    /// A command check this writer refuses (as the real task loader
+    /// refuses one that is not a shell command).
+    reject: Option<String>,
 }
 
 impl Work {
@@ -1126,6 +1143,15 @@ impl Work {
         Self {
             root: root.to_path_buf(),
             fail_on: None,
+            land: format!("echo \"$@\" > '{}/landed.txt'", root.display()),
+            reject: None,
+        }
+    }
+
+    fn landing(root: &Path, script: &str) -> Self {
+        Self {
+            land: script.to_owned(),
+            ..Self::new(root)
         }
     }
 
@@ -1181,6 +1207,14 @@ impl SpecWork for Work {
                 return Err(format!("unknown prerequisite {p}"));
             }
         }
+        if let Some(bad) = &self.reject
+            && let Some(g) = draft.graders.iter().find(|g| &g.run == bad)
+        {
+            return Err(format!(
+                "graders[0] command grader 'run' does not parse: {:?}",
+                g.run
+            ));
+        }
         let phase = draft.phase.clone().ok_or("no phase")?;
         let path = self
             .root
@@ -1221,6 +1255,13 @@ impl SpecWork for Work {
             listed: true,
             queue: Vec::new(),
         })
+    }
+
+    fn land_command(&self, _folder: &Path, branch: &str, task: &str) -> Vec<String> {
+        ["sh", "-c", &self.land, "fw", "land", branch, "--task", task]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
     }
 }
 
@@ -1277,12 +1318,16 @@ impl TestHub {
     /// A spec with `draft` written and no question open: its id, the
     /// spec session's id, and the session as an agent.
     async fn ready_spec(&self, draft: Value) -> (String, String, Agent) {
+        self.ready_named("staged", draft).await
+    }
+
+    async fn ready_named(&self, name: &str, draft: Value) -> (String, String, Agent) {
         let (session, agent) = self.spec_session("build it").await;
         let (_, said) = self
             .tool(
                 &agent,
                 "spec_ask",
-                json!({"name": "staged", "request": "build it",
+                json!({"name": name, "request": "build it",
                        "questions": [question("q1", "default")]}),
             )
             .await;
@@ -1301,13 +1346,13 @@ impl TestHub {
         (id, session, agent)
     }
 
-    /// The sessions of `spec` builders (labelled `spec.task`).
+    /// The sessions of `spec` builders (labelled `fw.spec_task`).
     async fn builders(&self) -> Vec<Value> {
         self.get("/api/sessions").await["sessions"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|s| s["labels"]["spec.task"].is_string())
+            .filter(|s| s["labels"]["fw.spec_task"].is_string())
             .cloned()
             .collect()
     }
@@ -1584,7 +1629,7 @@ async fn build_start_runs_one_builder_in_a_new_worktree_from_a_brief() {
     let builders = hub.builders().await;
     assert_eq!(builders.len(), 1, "{builders:?}");
     let b = &builders[0];
-    assert_eq!(b["labels"]["spec.task"], format!("{id}/staged-m1-alpha"));
+    assert_eq!(b["labels"]["fw.spec_task"], format!("{id}/staged-m1-alpha"));
     // An ordinary session in a new worktree of the spec's folder.
     assert_ne!(b["id"], spec_session.as_str());
     let cwd = b["cwd"].as_str().unwrap();
@@ -1789,5 +1834,818 @@ async fn build_start_declined_by_the_operator_stops_the_task() {
             .unwrap()
             .contains("declined")
     );
+    hub.shutdown().await;
+}
+
+// --- spec builds: report, review, land, stops, actuals, restart, limits ---
+
+/// A draft of two milestones, one task each (`built-m1`, `built-m2`): C1
+/// and C2 are command checks, C3 a manual one; it has an estimate.
+fn built_draft() -> Value {
+    json!({
+        "name": "Built", "size": "S", "outcome": "it is built",
+        "scope_in": ["a"], "scope_out": ["b"],
+        "criteria": [
+            {"id": "C1", "text": "one", "visibility": "visible", "milestone": "M1",
+             "check": {"kind": "command", "how": "cargo test one"}},
+            {"id": "C2", "text": "two", "visibility": "visible", "milestone": "M2",
+             "check": {"kind": "command", "how": "cargo test two"}},
+            {"id": "C3", "text": "three works by hand", "visibility": "visible",
+             "milestone": "M2", "check": {"kind": "manual", "how": "click it"}}],
+        "decisions": [{"text": "d", "source": "operator, q1"}],
+        "milestones": [{"name": "M1 First", "what": "first"},
+                       {"name": "M2 Second", "what": "second"}],
+        "estimate": {"sessions": 4, "hours": 1.5, "cost_usd": 6}
+    })
+}
+
+impl TestHub {
+    /// The hub lands with `Work` from now on.
+    fn lands_with(&self, script: &str) {
+        self.hub
+            .set_spec_work(Arc::new(Work::landing(self.dir.path(), script)));
+    }
+
+    fn fresh(&self) {
+        let _ = std::fs::remove_file(self.dir.path().join("claude.args"));
+    }
+
+    /// A ready `built_draft` spec approved with a landing that works: its
+    /// id, with the first builder running.
+    async fn built_spec(&self) -> (String, Agent) {
+        self.git_repo();
+        let (id, _, _) = self.ready_named("built", built_draft()).await;
+        self.lands_with(&format!(
+            "echo \"$@\" > '{}/landed.txt'",
+            self.dir.path().display()
+        ));
+        self.fresh();
+        self.hub
+            .spec_approve(&id, Some(2), &Work::new(self.dir.path()))
+            .unwrap();
+        let builder = self.launched().await;
+        (id, builder)
+    }
+
+    async fn view(&self, id: &str) -> Value {
+        self.get(&format!("/api/specs/{id}")).await
+    }
+
+    async fn wait_task(&self, id: &str, at: usize, state: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let view = self.view(id).await;
+            if view["tasks"][at]["state"] == state {
+                return view["tasks"][at].clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "task {at} never reached {state}: {}",
+                view["tasks"]
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Commit something in session `sid`'s worktree.
+    async fn commit_work(&self, sid: &str) {
+        let record = self.get(&format!("/api/sessions/{sid}")).await;
+        let cwd = PathBuf::from(record["cwd"].as_str().unwrap());
+        std::fs::write(cwd.join("work.txt"), sid).unwrap();
+        git(&cwd, &["add", "."]);
+        git(&cwd, &["commit", "-q", "-m", "work"]);
+    }
+
+    /// The builder of task `at` reports done after a commit: its
+    /// reviewer, once started.
+    async fn builder_done(&self, id: &str, at: usize, agent: &Agent) -> Agent {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let sid = loop {
+            let view = self.view(id).await;
+            if let Some(sid) = view["tasks"][at]["session"]["id"].as_str() {
+                break sid.to_owned();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "task {at} has no builder session: {}",
+                view["tasks"]
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        self.commit_work(&sid).await;
+        self.fresh();
+        let (failed, said) = self
+            .tool(
+                agent,
+                "build_report",
+                json!({"status": "done", "summary": "built it; checks pass"}),
+            )
+            .await;
+        assert!(!failed, "{said}");
+        self.launched().await
+    }
+
+    /// The reviewer records `verdict` with `findings` for task `at`.
+    async fn review(
+        &self,
+        id: &str,
+        at: usize,
+        reviewer: &Agent,
+        verdict: &str,
+        findings: Value,
+    ) -> (bool, String) {
+        let task = self.view(id).await["tasks"][at].clone();
+        self.tool(
+            reviewer,
+            "record_review",
+            json!({"base": task["base"], "head": task["head"], "verdict": verdict,
+                   "findings": findings}),
+        )
+        .await
+    }
+
+    /// POST a hook as `agent` (a statusline carries its cost).
+    async fn hook(&self, agent: &Agent, event: &str, mut payload: Value) {
+        payload["hook_event_name"] = json!(event);
+        let mut request = self
+            .http
+            .post(format!("http://{}/api/telemetry/hook", self.addr));
+        for (name, value) in agent.headers.as_object().unwrap() {
+            let var = value
+                .as_str()
+                .unwrap()
+                .trim_start_matches('$')
+                .trim_start_matches('{')
+                .trim_end_matches('}');
+            request = request.header(
+                name.as_str(),
+                agent.env.get(var).cloned().unwrap_or_default(),
+            );
+        }
+        let response = request.json(&payload).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{event}");
+    }
+
+    fn landed(&self) -> Option<String> {
+        std::fs::read_to_string(self.dir.path().join("landed.txt"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_review_land_a_ready_review_lands_the_branch_and_starts_the_next_builder() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let first = hub.view(&id).await["tasks"][0].clone();
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    // One fresh reviewer on the review model, read-only, linked from the spec.
+    let task = hub.wait_task(&id, 0, "in_review").await;
+    assert_eq!(model_of(&hub.args()), Some("fable"));
+    assert!(task["reviewer"]["id"].is_string(), "{task}");
+    assert_ne!(task["reviewer"]["id"], first["session"]["id"]);
+    assert_eq!(task["session"]["id"], first["session"]["id"]);
+    assert!(
+        hub.args()
+            .join("\n")
+            .contains("do not edit, commit, or push")
+    );
+    // Nothing lands before the review.
+    assert_eq!(hub.landed(), None);
+    hub.fresh();
+    let (failed, said) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
+    assert!(!failed, "{said}");
+    let landed = hub.wait_task(&id, 0, "landed").await;
+    let branch = landed["branch"].as_str().unwrap();
+    assert_eq!(
+        hub.landed().as_deref(),
+        Some(format!("land {branch} --task built-m1").as_str())
+    );
+    // The review's verdict and findings are on the spec.
+    assert_eq!(landed["review"]["verdict"], "READY", "{landed}");
+    assert_eq!(landed["review"]["passes"], true);
+    // The next task's builder started, in its own session.
+    let second = hub.wait_task(&id, 1, "building").await;
+    assert_ne!(second["session"]["id"], first["session"]["id"]);
+    hub.launched().await;
+    assert_eq!(model_of(&hub.args()), Some("sonnet"));
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_review_land_low_findings_alone_still_land() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    let (failed, said) = hub
+        .review(
+            &id,
+            0,
+            &reviewer,
+            "READY_WITH_CHANGES",
+            json!({"low": 2, "info": 1}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let landed = hub.wait_task(&id, 0, "landed").await;
+    assert_eq!(landed["review"]["findings"]["low"], 2, "{landed}");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_stops_a_blocked_builder_stops_the_build_and_retry_starts_a_fresh_one() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let first = hub.view(&id).await["tasks"][0]["session"]["id"].clone();
+    let (failed, said) = hub
+        .tool(
+            &builder,
+            "build_report",
+            json!({"status": "blocked", "summary": "C1 asks for a thing the code cannot do"}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let task = hub.wait_task(&id, 0, "stopped").await;
+    let reason = task["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("cannot meet the spec") && reason.contains("the code cannot do"),
+        "{reason}"
+    );
+    // Nothing further starts; it waits on Needs you with Retry and Withdraw.
+    hub.hub.spec_build_next(&id).unwrap();
+    assert_eq!(hub.builders().await.len(), 1);
+    let holds = hub.get("/api/holds?kind=spec").await;
+    let hold = &holds["groups"][0]["holds"][0];
+    assert_eq!(hold["id"], format!("spec-build:{id}"), "{holds}");
+    assert_eq!(hold["answers"], json!(["retry", "withdraw"]));
+    assert!(
+        hold["question"]
+            .as_str()
+            .unwrap()
+            .contains("the code cannot do")
+    );
+    // No automatic retry: a tick later it is still stopped.
+    hub.hub
+        .spec_build_tick_at(flywheel_hub::telemetry::now_ms() + 60_000);
+    assert_eq!(hub.view(&id).await["tasks"][0]["state"], "stopped");
+    // Retry starts a fresh builder for that task.
+    hub.fresh();
+    let view = hub.post(&format!("/api/specs/{id}/retry"), json!({})).await;
+    assert_eq!(view["tasks"][0]["state"], "building", "{view}");
+    assert_ne!(view["tasks"][0]["session"]["id"], first);
+    hub.launched().await;
+    assert_eq!(hub.get("/api/holds?kind=spec").await["count"], 0);
+    // The old builder reports no more for it.
+    let (failed, said) = hub
+        .tool(
+            &builder,
+            "build_report",
+            json!({"status": "done", "summary": "late"}),
+        )
+        .await;
+    assert!(failed, "{said}");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_stops_a_review_that_is_not_ready_stops_before_landing_and_shows_its_findings() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    let (failed, said) = hub
+        .review(
+            &id,
+            0,
+            &reviewer,
+            "NOT_READY",
+            json!({"high": 1, "medium": 2}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let task = hub.wait_task(&id, 0, "stopped").await;
+    let reason = task["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("NOT_READY") && reason.contains("high 1, medium 2"),
+        "{reason}"
+    );
+    assert_eq!(task["review"]["verdict"], "NOT_READY");
+    assert_eq!(
+        hub.landed(),
+        None,
+        "nothing lands on a review that is not ready"
+    );
+    hub.hub.spec_build_next(&id).unwrap();
+    assert_eq!(hub.builders().await.len(), 1);
+    // The same through Needs-you's own answer.
+    let holds = hub.get("/api/holds?kind=spec").await;
+    assert_eq!(
+        holds["groups"][0]["holds"][0]["id"],
+        format!("spec-build:{id}")
+    );
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_stops_a_failed_landing_shows_the_failing_check() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    hub.lands_with("echo 'gate cargo test one FAILED: 1 test failed' >&2; exit 3");
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    let (failed, said) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
+    assert!(!failed, "{said}");
+    let task = hub.wait_task(&id, 0, "stopped").await;
+    let reason = task["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("fw land")
+            && reason.contains("exit 3")
+            && reason.contains("cargo test one FAILED"),
+        "{reason}"
+    );
+    hub.hub.spec_build_next(&id).unwrap();
+    assert_eq!(hub.builders().await.len(), 1, "nothing further starts");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_stops_a_builder_quiet_for_thirty_minutes_is_stopped() {
+    let hub = TestHub::start().await;
+    let (id, _builder) = hub.built_spec().await;
+    let now = flywheel_hub::telemetry::now_ms();
+    // 29 minutes of quiet is not enough.
+    hub.hub.spec_build_tick_at(now + 29 * 60_000);
+    assert_eq!(hub.view(&id).await["tasks"][0]["state"], "building");
+    hub.hub.spec_build_tick_at(now + 31 * 60_000);
+    let task = hub.view(&id).await["tasks"][0].clone();
+    assert_eq!(task["state"], "stopped", "{task}");
+    assert!(
+        task["reason"]
+            .as_str()
+            .unwrap()
+            .contains("quiet for 30 minutes"),
+        "{task}"
+    );
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_stops_withdraw_removes_the_unlanded_task_files_and_starts_nothing() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let work = Work::new(hub.dir.path());
+    assert_eq!(work.files().len(), 2);
+    // A running build is not withdrawn from here.
+    let (status, said) = hub
+        .call(
+            reqwest::Method::POST,
+            &format!("/api/specs/{id}/withdraw"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    let (_, _) = hub
+        .tool(
+            &builder,
+            "build_report",
+            json!({"status": "blocked", "summary": "cannot"}),
+        )
+        .await;
+    hub.wait_task(&id, 0, "stopped").await;
+    let view = hub
+        .post(&format!("/api/specs/{id}/withdraw"), json!({}))
+        .await;
+    assert_eq!(view["tasks"][0]["state"], "withdrawn", "{view}");
+    assert_eq!(view["tasks"][1]["state"], "withdrawn");
+    assert!(work.files().is_empty(), "{:?}", work.files());
+    hub.hub.spec_build_next(&id).unwrap();
+    assert_eq!(hub.builders().await.len(), 1);
+    assert_eq!(hub.get("/api/holds?kind=spec").await["count"], 0);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_actuals_show_sessions_minutes_and_cost_and_feed_the_history() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    hub.hook(
+        &builder,
+        "statusline",
+        json!({"cost": {"total_cost_usd": 1.25}}),
+    )
+    .await;
+    hub.hook(
+        &reviewer,
+        "statusline",
+        json!({"cost": {"total_cost_usd": 0.5}}),
+    )
+    .await;
+    hub.review(&id, 0, &reviewer, "READY", json!({})).await;
+    hub.wait_task(&id, 0, "landed").await;
+    // Not built until the last task lands.
+    let mid = hub.view(&id).await;
+    assert_eq!(mid["built"], Value::Null, "{mid}");
+    hub.fresh();
+    let builder2 = hub.launched().await;
+    let reviewer2 = hub.builder_done(&id, 1, &builder2).await;
+    hub.hook(
+        &builder2,
+        "statusline",
+        json!({"cost": {"total_cost_usd": 2.0}}),
+    )
+    .await;
+    hub.review(&id, 1, &reviewer2, "READY", json!({})).await;
+    hub.wait_task(&id, 1, "landed").await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let view = loop {
+        let view = hub.view(&id).await;
+        if view["built"].is_object() {
+            break view;
+        }
+        assert!(Instant::now() < deadline, "never built: {view}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let built = &view["built"];
+    // Two builders and two reviewers, from approval to the last landing.
+    assert_eq!(built["sessions"], 4, "{built}");
+    let spec = &view["spec"];
+    let (approved, landed) = (
+        spec["approved_at"].as_i64().unwrap(),
+        spec["landed_at"].as_i64().unwrap(),
+    );
+    assert_eq!(
+        built["minutes"].as_i64().unwrap(),
+        (landed - approved + 30_000) / 60_000
+    );
+    let cost = built["cost_usd"].as_f64().unwrap();
+    assert!((cost - 3.75).abs() < 1e-9, "{built}");
+    // The estimate it is read beside, and the manual criteria to try.
+    assert_eq!(view["draft"]["body"]["estimate"]["sessions"], 4);
+    assert_eq!(built["manual"][0]["id"], "C3");
+    assert_eq!(built["manual"][0]["how"], "click it");
+    let list = hub.get("/api/specs").await;
+    assert_eq!(list[0]["built"], true);
+    // The per-size history reads it.
+    assert_eq!(view["history"]["size"], "S");
+    assert_eq!(view["history"]["landed"], 1, "{view}");
+    // Nothing more starts.
+    hub.hub.spec_build_next(&id).unwrap();
+    assert_eq!(hub.builders().await.len(), 2);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_restart_keeps_a_landing_going_and_starts_the_next_builder() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    // The hub goes down with the review in: the reviewer's verdict lands
+    // after the restart, through the reviewer's own session.
+    let before = hub.view(&id).await;
+    assert_eq!(before["tasks"][0]["state"], "in_review");
+    let _ = reviewer;
+    let hub = hub.restart().await;
+    hub.lands_with(&format!(
+        "echo \"$@\" > '{}/landed.txt'",
+        hub.dir.path().display()
+    ));
+    hub.hub.spec_builds_resume();
+    let after = hub.view(&id).await;
+    assert_eq!(after["tasks"][0]["state"], "in_review", "{after}");
+    assert_eq!(
+        after["tasks"][0]["reviewer"]["id"],
+        before["tasks"][0]["reviewer"]["id"]
+    );
+    assert_eq!(after["tasks"][0]["branch"], before["tasks"][0]["branch"]);
+    assert_eq!(after["tasks"][1]["state"], "pending");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_restart_redrives_a_landing_the_restart_cut_short() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let _ = hub.builder_done(&id, 0, &builder).await;
+    let task = hub.view(&id).await["tasks"][0].clone();
+    // The hub died while `fw land` ran: the task reads landing.
+    let state = hub.dir.path().join("state");
+    SpecStore::new(&state)
+        .move_task(&id, "built-m1", &["in_review"], "landing", None, 1)
+        .unwrap();
+    let hub = hub.restart().await;
+    assert_eq!(hub.landed(), None);
+    hub.lands_with(&format!(
+        "echo \"$@\" > '{}/landed.txt'",
+        hub.dir.path().display()
+    ));
+    hub.fresh();
+    hub.hub.spec_builds_resume();
+    let landed = hub.wait_task(&id, 0, "landed").await;
+    assert_eq!(
+        hub.landed().as_deref(),
+        Some(format!("land {} --task built-m1", task["branch"].as_str().unwrap()).as_str())
+    );
+    assert_eq!(landed["state"], "landed");
+    // And the hub keeps driving: the next builder starts.
+    hub.wait_task(&id, 1, "building").await;
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_restart_a_builder_or_reviewer_that_no_longer_exists_counts_as_stopped() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let sid = hub.view(&id).await["tasks"][0]["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    hub.hub.remove_session(&sid).unwrap();
+    let hub = hub.restart().await;
+    hub.hub.spec_builds_resume();
+    let task = hub.view(&id).await["tasks"][0].clone();
+    assert_eq!(task["state"], "stopped", "{task}");
+    let reason = task["reason"].as_str().unwrap();
+    assert!(reason.contains("no longer exists"), "{reason}");
+    // A reviewer that is gone likewise.
+    hub.fresh();
+    hub.post(&format!("/api/specs/{id}/retry"), json!({})).await;
+    let builder2 = hub.launched().await;
+    let _ = builder;
+    let reviewer = hub.builder_done(&id, 0, &builder2).await;
+    let _ = reviewer;
+    let rid = hub.view(&id).await["tasks"][0]["reviewer"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    hub.hub.remove_session(&rid).unwrap();
+    hub.hub.spec_builds_resume();
+    let task = hub.view(&id).await["tasks"][0].clone();
+    assert_eq!(task["state"], "stopped", "{task}");
+    assert!(
+        task["reason"].as_str().unwrap().contains("reviewer"),
+        "{task}"
+    );
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_restart_a_start_request_whose_holder_is_gone_counts_as_stopped() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, spec_session, _) = hub.ready_named("built", built_draft()).await;
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
+    hub.hub
+        .spec_approve(&id, Some(2), &Work::new(hub.dir.path()))
+        .unwrap();
+    assert_eq!(hub.view(&id).await["tasks"][0]["state"], "starting");
+    hub.hub.remove_session(&spec_session).unwrap();
+    hub.hub.spec_builds_resume();
+    let task = hub.view(&id).await["tasks"][0].clone();
+    assert_eq!(task["state"], "stopped", "{task}");
+    let reason = task["reason"].as_str().unwrap();
+    assert!(reason.contains("start request is gone"), "{reason}");
+    // The recovery the reason names works: Retry starts the builder
+    // without the spec's session (under the hub's own policy).
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Allowed);
+    hub.fresh();
+    let view = hub.post(&format!("/api/specs/{id}/retry"), json!({})).await;
+    assert_eq!(view["tasks"][0]["state"], "building", "{view}");
+    hub.launched().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_limits_only_the_builder_the_hub_started_can_report() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, spec_session, spec_agent) = hub.ready_named("built", built_draft()).await;
+    hub.lands_with("true");
+    hub.fresh();
+    hub.hub
+        .spec_approve(&id, Some(2), &Work::new(hub.dir.path()))
+        .unwrap();
+    let builder = hub.launched().await;
+    let report = json!({"status": "done", "summary": "done it"});
+    // The spec's own session, which started the builder, may not report.
+    let (failed, said) = hub.tool(&spec_agent, "build_report", report.clone()).await;
+    assert!(
+        failed && said.contains("not the builder the hub started"),
+        "{said}"
+    );
+    let _ = spec_session;
+    // Nor a session that merely carries the task's label.
+    assert_eq!(hub.view(&id).await["tasks"][0]["state"], "building");
+    // The builder itself reports once.
+    let sid = hub.view(&id).await["tasks"][0]["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    hub.commit_work(&sid).await;
+    hub.fresh();
+    let (failed, said) = hub.tool(&builder, "build_report", report.clone()).await;
+    assert!(!failed, "{said}");
+    let reviewer = hub.launched().await;
+    let (failed, said) = hub.tool(&builder, "build_report", report.clone()).await;
+    assert!(failed && said.contains("reports once"), "{said}");
+    // The reviewer is not the builder either.
+    let (failed, said) = hub.tool(&reviewer, "build_report", report).await;
+    assert!(failed && said.contains("record_review"), "{said}");
+    // A malformed report is refused with what is wrong.
+    let (failed, said) = hub
+        .tool(
+            &builder,
+            "build_report",
+            json!({"status": "maybe", "summary": "x"}),
+        )
+        .await;
+    assert!(failed && said.contains("done or blocked"), "{said}");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_limits_a_label_cannot_link_a_session_to_a_task() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, spec_session, _) = hub.ready_named("built", built_draft()).await;
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
+    hub.hub
+        .spec_approve(&id, Some(2), &Work::new(hub.dir.path()))
+        .unwrap();
+    assert_eq!(hub.view(&id).await["tasks"][0]["state"], "starting");
+    // The spec session asks to start another session carrying the task's
+    // label (the old key, and the new one).
+    let workspace = hub.get("/api/workspaces").await["workspaces"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ask = |label: &str| flywheel_hub::CreateSession {
+        workspace_id: workspace.clone(),
+        repo: Some(hub.repo.clone()),
+        name: Some("other".into()),
+        kind: flywheel_hub::agent::SessionKind::Claude,
+        opened_by: Some(spec_session.clone()),
+        labels: [(label.to_owned(), format!("{id}/built-m1"))].into(),
+        ..Default::default()
+    };
+    let hard = hub.hub.open_session(ask("fw.spec_task"));
+    assert!(hard.is_err(), "fw.* labels are the hub's");
+    hub.hub.open_session(ask("spec.task")).unwrap();
+    let record = hub.get(&format!("/api/sessions/{spec_session}")).await;
+    let requests = record["start_requests"].as_array().unwrap();
+    let other = requests
+        .iter()
+        .find(|r| r["labels"]["spec.task"].is_string())
+        .expect("the other request is held");
+    hub.hub
+        .approve_start(&spec_session, other["id"].as_str().unwrap(), None, None)
+        .unwrap();
+    // The task still waits on its own builder's start.
+    let task = hub.view(&id).await["tasks"][0].clone();
+    assert_eq!(task["state"], "starting", "{task}");
+    assert_eq!(task["session"], Value::Null);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_limits_two_clients_acting_at_once_yield_one_effect_and_one_refusal() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, _, _) = hub.ready_named("built", built_draft()).await;
+    hub.lands_with("true");
+    // Approve twice at once.
+    hub.fresh();
+    let results: Vec<Result<Value, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    hub.hub
+                        .spec_approve(&id, Some(2), &Work::new(hub.dir.path()))
+                        .map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(
+        results.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "{results:?}"
+    );
+    let refusal = results.iter().find_map(|r| r.as_ref().err()).unwrap();
+    assert!(refusal.contains("approved already"), "{refusal}");
+    let builder = hub.launched().await;
+    assert_eq!(hub.builders().await.len(), 1);
+    assert_eq!(Work::new(hub.dir.path()).files().len(), 2);
+    // Approve and withdraw at once: withdraw has no stopped build to take.
+    let (status, said) = hub
+        .call(
+            reqwest::Method::POST,
+            &format!("/api/specs/{id}/withdraw"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    assert!(
+        said["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("only a stopped build"),
+        "{said}"
+    );
+    // Retry twice at once, on a stopped build.
+    let (_, _) = hub
+        .tool(
+            &builder,
+            "build_report",
+            json!({"status": "blocked", "summary": "no"}),
+        )
+        .await;
+    hub.wait_task(&id, 0, "stopped").await;
+    hub.fresh();
+    let path = format!("/api/specs/{id}/retry");
+    let (a, b) = tokio::join!(
+        hub.call(reqwest::Method::POST, &path, Some(json!({}))),
+        hub.call(reqwest::Method::POST, &path, Some(json!({}))),
+    );
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::CONFLICT],
+        "{a:?} {b:?}"
+    );
+    hub.launched().await;
+    assert_eq!(hub.builders().await.len(), 2, "one fresh builder, not two");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_limits_one_builder_per_spec_and_each_approved_spec_runs_its_own() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (a, _, _) = hub.ready_named("alpha", built_draft()).await;
+    let (b, _, _) = hub.ready_named("beta", built_draft()).await;
+    hub.lands_with("true");
+    let work = Work::new(hub.dir.path());
+    hub.hub.spec_approve(&a, Some(2), &work).unwrap();
+    hub.hub.spec_approve(&b, Some(2), &work).unwrap();
+    for _ in 0..3 {
+        hub.hub.spec_build_next(&a).unwrap();
+        hub.hub.spec_build_next(&b).unwrap();
+    }
+    let builders = hub.builders().await;
+    assert_eq!(builders.len(), 2, "{builders:?}");
+    let labels: Vec<&str> = builders
+        .iter()
+        .map(|s| s["labels"]["fw.spec_task"].as_str().unwrap())
+        .collect();
+    assert!(
+        labels.contains(&format!("{a}/alpha-m1").as_str()),
+        "{labels:?}"
+    );
+    assert!(
+        labels.contains(&format!("{b}/beta-m1").as_str()),
+        "{labels:?}"
+    );
+    assert_eq!(hub.view(&a).await["tasks"][1]["state"], "pending");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_limits_refuses_a_check_the_loader_would_reject_naming_the_criterion() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, _, _) = hub.ready_named("built", built_draft()).await;
+    let mut work = Work::new(hub.dir.path());
+    work.reject = Some("cargo test two".into());
+    let err = hub
+        .hub
+        .spec_approve(&id, Some(2), &work)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("criterion C2") && err.contains("nothing was approved"),
+        "{err}"
+    );
+    assert!(work.files().is_empty());
+    assert!(!hub.dir.path().join("specs").exists(), "nothing exported");
+    assert_eq!(hub.view(&id).await["spec"]["state"], "ready");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_limits_a_builder_start_does_not_need_the_specs_session() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, spec_session, _) = hub.ready_named("built", built_draft()).await;
+    hub.hub.remove_session(&spec_session).unwrap();
+    hub.fresh();
+    let view = hub
+        .hub
+        .spec_approve(&id, Some(2), &Work::new(hub.dir.path()))
+        .unwrap();
+    assert_eq!(view["tasks"][0]["state"], "building", "{view}");
+    hub.launched().await;
+    assert_eq!(model_of(&hub.args()), Some("sonnet"));
+    // The hub's own start policy still applies.
     hub.shutdown().await;
 }

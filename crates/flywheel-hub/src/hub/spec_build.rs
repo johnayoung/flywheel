@@ -1,0 +1,1013 @@
+//! The hub driving an approved spec's build (see [`crate::specs::build`]):
+//! a builder's `build_report`, one branch reviewer through the review flow,
+//! `fw land`, the next task, the stops that wait on the operator (Retry,
+//! Withdraw), and the actuals once the last task lands. Plain code on the
+//! hub: it reacts to reports, review records, and a periodic tick, and
+//! keeps every step in specs.db so a restart goes on from there.
+
+use super::reviews::review_prompt;
+use super::specs::{BUILD_LOCK, spec_err};
+use super::starts::{Opened, refused, running_agent};
+use super::{Hub, HubError, HubEvent, SessionView, SpecWork};
+use crate::agent::SessionKind;
+use crate::config::SpecRole;
+use crate::git;
+use crate::holds::{Hold, HoldKind};
+use crate::reviews::Review;
+use crate::specs::build::{self, SpecTask};
+use crate::specs::{self, Spec};
+use crate::state::{
+    PendingStart, SessionState, StartPolicy, StateError, WorktreeRequest, new_id, validate_name,
+};
+use crate::telemetry::now_ms;
+use chrono::Utc;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// A builder or reviewer quiet this long without reporting is stopped.
+pub const QUIET_MS: i64 = 30 * 60 * 1000;
+/// How often the watches thread looks at the builds.
+const TICK_EVERY_MS: i64 = 5_000;
+/// How long a reviewer start may be in flight with nothing recorded.
+const START_GRACE_MS: i64 = 60_000;
+/// The longest report a builder gives.
+const MAX_REPORT_CHARS: usize = 4000;
+/// The tail of a failed landing's output kept as the stop's reason.
+const LAND_TAIL_CHARS: usize = 1500;
+
+/// What the hub keeps about builds beside the store.
+#[derive(Default)]
+pub(crate) struct BuildRuntime {
+    /// What exports, writes, and lands for the spec flow.
+    work: Mutex<Option<Arc<dyn SpecWork>>>,
+    /// Landings running now: (spec, task).
+    landing: Mutex<HashSet<(String, String)>>,
+    last_tick: AtomicI64,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `findings` in words: `critical 0, high 1, ...`.
+fn counts(r: &Review) -> String {
+    let f = &r.findings;
+    format!(
+        "critical {}, high {}, medium {}, low {}, info {}",
+        f.critical, f.high, f.medium, f.low, f.info
+    )
+}
+
+impl Hub {
+    /// What the build lands with, from now on (the embedding binary's
+    /// provider, once the server runs).
+    pub fn set_spec_work(&self, work: Arc<dyn SpecWork>) {
+        *lock(&self.builds.work) = Some(work);
+    }
+
+    fn spec_work(&self) -> Option<Arc<dyn SpecWork>> {
+        lock(&self.builds.work).clone()
+    }
+
+    // --- linking a started session to its task -------------------------
+
+    /// A session started by `pending` (the hub's own request): when that
+    /// start was a task's builder or reviewer, link them. Only a start
+    /// of an id the hub noted on the task links: no label or prompt a
+    /// session carries can.
+    pub(super) fn spec_linked(&self, pending: &PendingStart, view: &SessionView) {
+        for role in [build::BUILDER, build::REVIEWER] {
+            let key = format!("{role}:{}", pending.id);
+            let Ok(Some((spec, task))) = self.specs.task_of_start(&key) else {
+                continue;
+            };
+            if role == build::BUILDER {
+                self.link_builder(&spec, &task.task_id, &view.record.id);
+            } else {
+                self.link_reviewer(&spec, &task.task_id, &view.record.id);
+            }
+        }
+    }
+
+    pub(super) fn link_builder(&self, spec: &str, task: &str, session: &str) {
+        let now = now_ms();
+        let moved = self.specs.move_task(
+            spec,
+            task,
+            &[build::STARTING, build::PENDING],
+            build::BUILDING,
+            None,
+            now,
+        );
+        if !matches!(moved, Ok(true)) {
+            return;
+        }
+        let linked = self
+            .specs
+            .set_task(spec, task, build::BUILDING, Some(session), None, now)
+            .and_then(|()| self.specs.set_start(spec, task, None))
+            .and_then(|()| {
+                self.specs
+                    .note_session(spec, task, session, build::BUILDER, now)
+            });
+        if let Err(e) = linked {
+            eprintln!("fw hub: spec {spec}: linking builder of {task}: {e:?}");
+        }
+        self.set_hub_label(
+            session,
+            super::specs::SPEC_TASK_LABEL,
+            Some(&format!("{spec}/{task}")),
+        );
+        self.spec_changed(
+            spec,
+            "spec.build",
+            Some(session),
+            json!({ "spec": spec, "task": task }),
+        );
+    }
+
+    fn link_reviewer(&self, spec: &str, task: &str, session: &str) {
+        let now = now_ms();
+        let Ok(tasks) = self.specs.tasks(spec) else {
+            return;
+        };
+        if !tasks
+            .iter()
+            .any(|t| t.task_id == task && t.state == build::REVIEW)
+        {
+            return;
+        }
+        let linked = self
+            .specs
+            .set_reviewer(spec, task, Some(session))
+            .and_then(|()| self.specs.set_start(spec, task, None))
+            .and_then(|()| {
+                self.specs
+                    .set_task(spec, task, build::REVIEW, None, None, now)
+            })
+            .and_then(|()| {
+                self.specs
+                    .note_session(spec, task, session, build::REVIEWER, now)
+            });
+        if let Err(e) = linked {
+            eprintln!("fw hub: spec {spec}: linking reviewer of {task}: {e:?}");
+        }
+        self.spec_changed(
+            spec,
+            "spec.build",
+            Some(session),
+            json!({ "spec": spec, "task": task }),
+        );
+    }
+
+    /// The operator declined a start the hub made for a build: its task
+    /// stops.
+    pub(super) fn spec_start_declined(&self, removed: &PendingStart) {
+        for (role, what) in [(build::BUILDER, "builder"), (build::REVIEWER, "reviewer")] {
+            let key = format!("{role}:{}", removed.id);
+            if let Ok(Some((spec, task))) = self.specs.task_of_start(&key) {
+                self.stop_task(
+                    &spec,
+                    &task.task_id,
+                    &[build::STARTING, build::REVIEW, build::PENDING],
+                    &format!("you declined the {what}'s start"),
+                );
+            }
+        }
+    }
+
+    /// Stop `task` (from one of `from`) with `reason`: it and the build
+    /// wait for Retry or Withdraw. Whether it moved.
+    fn stop_task(&self, spec: &str, task: &str, from: &[&str], reason: &str) -> bool {
+        let _ = self.specs.set_start(spec, task, None);
+        let moved = matches!(
+            self.specs
+                .move_task(spec, task, from, build::STOPPED, Some(reason), now_ms()),
+            Ok(true)
+        );
+        if moved {
+            self.spec_changed(
+                spec,
+                "spec.build",
+                None,
+                json!({ "spec": spec, "task": task, "stopped": reason }),
+            );
+        }
+        moved
+    }
+
+    // --- starting sessions for a spec ------------------------------------
+
+    /// Start `pending` for `spec` as the spec's session would: under its
+    /// start policy, the agent-starts limits, and its account's quota.
+    /// With that session gone nothing is left to hold or count the start,
+    /// so it runs under the hub's own policy (off refuses), quota, and
+    /// hub-wide limit.
+    pub(super) fn start_under_spec(
+        self: &Arc<Self>,
+        spec: &Spec,
+        role: SpecRole,
+        mut pending: PendingStart,
+    ) -> Result<Opened, HubError> {
+        let from = spec
+            .session_id
+            .as_deref()
+            .and_then(|s| self.store().session(s).ok().cloned())
+            .filter(crate::state::SessionRecord::runs_agent);
+        let what = if role == SpecRole::Review {
+            "reviewer"
+        } else {
+            "builder"
+        };
+        let Some(from) = from else {
+            let limits = self.tunables().agent_starts;
+            if self.tunables().agent_starts.policy == StartPolicy::Off {
+                return Err(refused(format!(
+                    "starting sessions is off (hub.toml agent_starts.policy): the {what} was \
+                     not started"
+                )));
+            }
+            self.quota_gate(SessionKind::Claude, None)?;
+            let hub = self
+                .store()
+                .sessions()
+                .iter()
+                .filter(|s| running_agent(s) && s.opened_by.is_some())
+                .count();
+            if hub >= limits.max_hub {
+                return Err(refused(format!(
+                    "limit agent_starts.max_hub ({}) reached: {hub} agent-started sessions run \
+                     on this hub",
+                    limits.max_hub
+                )));
+            }
+            pending.kind = SessionKind::Claude;
+            pending.launch = self.role_launch(pending.kind, role);
+            let request = self.request_of(None, &pending)?;
+            let view = self.create_session(request)?;
+            self.spec_linked(&pending, &view);
+            return Ok(Opened::Started(Box::new(view)));
+        };
+        let policy = self.start_policy(&from);
+        if policy == StartPolicy::Off {
+            return Err(refused(format!(
+                "starting sessions is off for {} (its start-sessions setting, or hub.toml \
+                 agent_starts.policy): the {what} was not started",
+                from.name
+            )));
+        }
+        let account = self.start_account(&from, None)?;
+        self.quota_gate(from.kind, account.as_deref())?;
+        pending.kind = from.kind;
+        pending.account = account;
+        pending.build_budget = from.no_build_budget.then_some(false);
+        pending.launch = self.role_launch(from.kind, role);
+        self.decide_start(&from, policy, pending)
+    }
+
+    // --- a builder's report -----------------------------------------------
+
+    /// `build_report` from session `session`: it is done, or cannot meet
+    /// the spec. Accepted only from the session the hub started as a
+    /// task's builder, once.
+    pub(crate) fn agent_build_report(
+        self: &Arc<Self>,
+        session: &str,
+        args: &Value,
+    ) -> Result<String, HubError> {
+        let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("").trim();
+        let status = text("status");
+        let summary = text("summary");
+        if status != "done" && status != "blocked" {
+            return Err(StateError::Invalid("status is done or blocked".into()).into());
+        }
+        if summary.is_empty() {
+            return Err(StateError::Invalid(
+                "summary is empty: say what you did, or why the spec cannot be met".into(),
+            )
+            .into());
+        }
+        if summary.chars().count() > MAX_REPORT_CHARS {
+            return Err(StateError::Invalid(format!(
+                "summary is longer than {MAX_REPORT_CHARS} characters"
+            ))
+            .into());
+        }
+        let Some((spec_id, task)) = self.specs.task_of_builder(session).map_err(spec_err)? else {
+            let reviewer = matches!(self.specs.task_of_reviewer(session), Ok(Some(_)));
+            return Err(StateError::Invalid(if reviewer {
+                "this session reviews a spec's task: it records its verdict with record_review, \
+                 not build_report"
+            } else {
+                "this session is not the builder the hub started for a spec's task: only that \
+                 session reports for it"
+            }
+            .into())
+            .into());
+        };
+        let spec = self.specs.get(&spec_id).map_err(spec_err)?.spec;
+        if task.state != build::BUILDING {
+            return Err(StateError::Conflict(format!(
+                "task {} is {} already: its builder reports once",
+                task.task_id, task.state
+            ))
+            .into());
+        }
+        if status == "blocked" {
+            let reason = format!("the builder reports it cannot meet the spec: {summary}");
+            if !self.stop_task(&spec_id, &task.task_id, &[build::BUILDING], &reason) {
+                return Err(StateError::Conflict(format!(
+                    "task {} moved on already",
+                    task.task_id
+                ))
+                .into());
+            }
+            let _ = self.specs.set_report(&spec_id, &task.task_id, summary);
+            return Ok("Recorded: the build stops here and the operator is told.".into());
+        }
+        let (branch, base, head) = match self.branch_of(session) {
+            Ok(found) => found,
+            Err(why) => {
+                self.stop_task(&spec_id, &task.task_id, &[build::BUILDING], &why);
+                return Err(StateError::Invalid(why).into());
+            }
+        };
+        let moved = self.specs.move_task(
+            &spec_id,
+            &task.task_id,
+            &[build::BUILDING],
+            build::REVIEW,
+            None,
+            now_ms(),
+        );
+        if !matches!(moved, Ok(true)) {
+            return Err(
+                StateError::Conflict(format!("task {} moved on already", task.task_id)).into(),
+            );
+        }
+        self.specs
+            .set_submission(&spec_id, &task.task_id, &branch, &base, &head, summary)
+            .map_err(spec_err)?;
+        let task = SpecTask {
+            branch: Some(branch),
+            base: Some(base),
+            head: Some(head),
+            report: Some(summary.to_owned()),
+            ..task
+        };
+        self.spec_changed(
+            &spec_id,
+            "spec.build",
+            Some(session),
+            json!({ "spec": spec_id, "task": task.task_id, "reported": "done" }),
+        );
+        match self.start_reviewer(&spec, &task) {
+            Ok(Opened::Started(_)) => {}
+            Ok(Opened::Waiting { request, .. }) => {
+                let _ = self.specs.set_task(
+                    &spec_id,
+                    &task.task_id,
+                    build::REVIEW,
+                    None,
+                    Some(&format!(
+                        "waiting for you to allow the reviewer's start (request {})",
+                        request.id
+                    )),
+                    now_ms(),
+                );
+            }
+            Err(why) => {
+                self.stop_task(
+                    &spec_id,
+                    &task.task_id,
+                    &[build::REVIEW],
+                    &format!("the reviewer could not start: {why}"),
+                );
+            }
+        }
+        self.emit(HubEvent::Sessions);
+        Ok(
+            "Recorded: one reviewer reads your branch; the hub lands it on a pass. End your turn."
+                .into(),
+        )
+    }
+
+    /// A builder session's branch, the commit it forked from, and its
+    /// head: refused when it has no worktree or no commit of its own.
+    fn branch_of(&self, session: &str) -> Result<(String, String, String), String> {
+        let wt = self
+            .store()
+            .session(session)
+            .ok()
+            .and_then(|s| s.worktree.clone())
+            .ok_or_else(|| "the builder has no worktree: nothing to review".to_owned())?;
+        let head = git::commit_id(&wt.path, "HEAD")?;
+        let (found, base) = git::git_answer(&wt.path, &["merge-base", &wt.base, &head])?;
+        if !found {
+            return Err(format!(
+                "branch {} shares no history with {}",
+                wt.branch, wt.base
+            ));
+        }
+        if base == head {
+            return Err(format!(
+                "the builder reported done with no commit on {}: nothing to review",
+                wt.branch
+            ));
+        }
+        Ok((wt.branch, base, head))
+    }
+
+    // --- the branch reviewer ----------------------------------------------
+
+    /// One fresh reviewer for `task`'s branch, through the review flow: it
+    /// reads `base..head` in a worktree at head and records its verdict
+    /// with `record_review`.
+    fn start_reviewer(self: &Arc<Self>, spec: &Spec, task: &SpecTask) -> Result<Opened, HubError> {
+        let (Some(base), Some(head)) = (task.base.as_deref(), task.head.as_deref()) else {
+            return Err(refused("the task has no branch to review"));
+        };
+        let (_, folder) = self.spec_workspace(&spec.folder)?;
+        let (workspace_id, _) = self.spec_workspace(&spec.folder)?;
+        let commits = git::range_commits(&folder, base, head, crate::reviews::MAX_COMMITS)
+            .map_err(StateError::Invalid)?
+            .len();
+        let author = task
+            .session_id
+            .as_deref()
+            .and_then(|s| self.store().session(s).ok().map(|r| r.name.clone()));
+        let mut focus = format!(
+            "Task {} of spec {} (the approved spec: {}). It must deliver:",
+            task.task_id,
+            spec.name,
+            spec.export_path.as_deref().unwrap_or("not exported")
+        );
+        for c in &task.checks {
+            focus.push_str(&format!("\n- {}: {}", c.id, c.text));
+            if !c.how.is_empty() {
+                focus.push_str(&format!(" (check, {}: {})", c.kind, c.how));
+            }
+        }
+        focus.push_str(&format!(
+            "\nThe builder's report: {}\nRead the spec's Decisions: they are binding. Run each \
+             command check above and say which fail. NOT_READY if a criterion is not met. Do not \
+             run fw land: the hub lands the branch on a pass.",
+            task.report.as_deref().unwrap_or("none")
+        ));
+        let prompt = review_prompt(base, head, commits, author.as_deref(), Some(&focus));
+        let short = &head[..8.min(head.len())];
+        let name = validate_name(&format!("review-{}", task.task_id))?;
+        let pending = PendingStart {
+            id: new_id(),
+            workspace_id,
+            name: Some(self.unique_session_name(&name)),
+            kind: SessionKind::Claude,
+            prompt: Some(prompt),
+            folder: Some(folder),
+            worktree: Some(WorktreeRequest {
+                task: format!("review-{short}-{}", &new_id()[..4]),
+                base: Some(head.to_owned()),
+            }),
+            in_worktree: None,
+            launch: None,
+            account: None,
+            created_at: Utc::now(),
+            labels: Default::default(),
+            build_budget: None,
+            top_level: false,
+            reviewing: Some(head.to_owned()),
+            spec: false,
+        };
+        self.specs
+            .set_start(
+                &spec.id,
+                &task.task_id,
+                Some(&format!("{}:{}", build::REVIEWER, pending.id)),
+            )
+            .map_err(spec_err)?;
+        self.start_under_spec(spec, SpecRole::Review, pending)
+    }
+
+    /// A review recorded by agent session `caller`: when `caller` is the
+    /// reviewer of a task, that decides it: a pass lands the branch, any
+    /// other stops the build with the findings.
+    pub(super) fn spec_review_recorded(self: &Arc<Self>, caller: &str, review: &Review) {
+        let Ok(Some((spec_id, task))) = self.specs.task_of_reviewer(caller) else {
+            return;
+        };
+        if task.state != build::REVIEW || task.head.as_deref() != Some(review.head.as_str()) {
+            return;
+        }
+        let _ = self.specs.set_review(&spec_id, &task.task_id, &review.id);
+        if review.passes() {
+            let moved = self.specs.move_task(
+                &spec_id,
+                &task.task_id,
+                &[build::REVIEW],
+                build::LANDING,
+                None,
+                now_ms(),
+            );
+            if matches!(moved, Ok(true)) {
+                self.spec_changed(
+                    &spec_id,
+                    "spec.build",
+                    Some(caller),
+                    json!({ "spec": spec_id, "task": task.task_id, "review": review.id,
+                            "verdict": review.verdict.as_str() }),
+                );
+                self.begin_landing(&spec_id, &task.task_id);
+            }
+            return;
+        }
+        let report = review.report.as_ref().map_or_else(String::new, |r| {
+            format!(" Full review: {}.", r.stored.display())
+        });
+        let note = review
+            .note
+            .as_deref()
+            .map_or_else(String::new, |n| format!(" {n}"));
+        self.stop_task(
+            &spec_id,
+            &task.task_id,
+            &[build::REVIEW],
+            &format!(
+                "review {} is not READY: {} ({}).{report}{note}",
+                review.id,
+                review.verdict.as_str(),
+                counts(review)
+            ),
+        );
+    }
+
+    // --- landing -----------------------------------------------------------
+
+    /// Run `fw land` for `task` on its own thread (it runs the project's
+    /// gates, which take minutes); one at a time per task.
+    fn begin_landing(self: &Arc<Self>, spec: &str, task: &str) {
+        let key = (spec.to_owned(), task.to_owned());
+        if !lock(&self.builds.landing).insert(key.clone()) {
+            return;
+        }
+        let hub = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("hub-spec-land".into())
+            .spawn(move || {
+                hub.land_task(&key.0, &key.1);
+                lock(&hub.builds.landing).remove(&key);
+            });
+        if let Err(e) = spawned {
+            lock(&self.builds.landing).remove(&(spec.to_owned(), task.to_owned()));
+            self.stop_task(
+                spec,
+                task,
+                &[build::LANDING],
+                &format!("cannot start the landing: {e}"),
+            );
+        }
+    }
+
+    fn land_task(self: &Arc<Self>, spec_id: &str, task_id: &str) {
+        let stop = |why: String| {
+            self.stop_task(spec_id, task_id, &[build::LANDING], &why);
+        };
+        let Some(work) = self.spec_work() else {
+            return stop("this hub cannot land: it runs without flywheel".into());
+        };
+        let Ok(record) = self.specs.get(spec_id) else {
+            return;
+        };
+        let task = self
+            .specs
+            .tasks(spec_id)
+            .ok()
+            .and_then(|t| t.into_iter().find(|t| t.task_id == task_id));
+        let Some(branch) = task.and_then(|t| t.branch) else {
+            return stop("the task has no branch to land".into());
+        };
+        let argv = work.land_command(&record.spec.folder, &branch, task_id);
+        let Some((program, rest)) = argv.split_first() else {
+            return stop("no land command".into());
+        };
+        let out = std::process::Command::new(program)
+            .args(rest)
+            .current_dir(&record.spec.folder)
+            .stdin(std::process::Stdio::null())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let moved = self.specs.move_task(
+                    spec_id,
+                    task_id,
+                    &[build::LANDING],
+                    build::LANDED,
+                    None,
+                    now_ms(),
+                );
+                if !matches!(moved, Ok(true)) {
+                    return;
+                }
+                self.spec_changed(
+                    spec_id,
+                    "spec.build",
+                    None,
+                    json!({ "spec": spec_id, "task": task_id, "landed": branch }),
+                );
+                self.spec_finish(spec_id);
+                if let Err(e) = self.spec_build_next(spec_id) {
+                    eprintln!("fw hub: spec {spec_id}: starting its next builder: {e}");
+                }
+            }
+            Ok(o) => {
+                let mut said = String::from_utf8_lossy(&o.stderr).trim().to_owned();
+                let stdout = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+                if !stdout.is_empty() {
+                    said = format!("{stdout}\n{said}").trim().to_owned();
+                }
+                let tail: Vec<char> = said.chars().rev().take(LAND_TAIL_CHARS).collect();
+                let tail: String = tail.into_iter().rev().collect();
+                stop(format!(
+                    "fw land {branch} failed ({}): {tail}",
+                    o.status
+                        .code()
+                        .map_or_else(|| "killed".to_owned(), |c| format!("exit {c}"))
+                ));
+            }
+            Err(e) => stop(format!("cannot run {program}: {e}")),
+        }
+    }
+
+    /// When every task landed: the spec reads built, with what the build
+    /// took (the per-size history reads it).
+    fn spec_finish(&self, id: &str) {
+        let (Ok(record), Ok(tasks)) = (self.specs.get(id), self.specs.tasks(id)) else {
+            return;
+        };
+        if record.spec.landed_at.is_some()
+            || tasks.is_empty()
+            || tasks.iter().any(|t| t.state != build::LANDED)
+        {
+            return;
+        }
+        let now = now_ms();
+        let sessions = self.specs.build_sessions(id).unwrap_or_default();
+        let cost: f64 = sessions
+            .iter()
+            .filter_map(|(sid, ..)| self.telemetry().snapshot(sid))
+            .filter_map(|snap| snap.usage.and_then(|u| u.cost_usd))
+            .sum();
+        let minutes = (now - record.spec.approved_at.unwrap_or(now) + 30_000) / 60_000;
+        let kept = self.specs.landed(
+            id,
+            now,
+            i64::try_from(sessions.len()).unwrap_or(i64::MAX),
+            minutes.max(0),
+            cost.max(0.0),
+        );
+        match kept {
+            Ok(()) => self.spec_changed(
+                id,
+                "spec.built",
+                None,
+                json!({ "spec": id, "sessions": sessions.len(), "minutes": minutes,
+                        "cost_usd": cost }),
+            ),
+            Err(e) => eprintln!("fw hub: spec {id}: recording what it took: {e:?}"),
+        }
+    }
+
+    /// What the build of a built spec took beside its estimate, and its
+    /// manual criteria for the operator to try.
+    pub(super) fn built_view(&self, record: &specs::SpecRecord) -> Value {
+        let manual: Vec<Value> = record
+            .draft
+            .as_ref()
+            .map(|d| {
+                d.body
+                    .criteria
+                    .iter()
+                    .filter_map(|c| {
+                        let check = c.check.as_ref().filter(|k| k.kind == "manual")?;
+                        Some(json!({ "id": c.id, "text": c.text, "how": check.how }))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        json!({
+            "landed_at": record.spec.landed_at,
+            "sessions": record.spec.actual_sessions,
+            "minutes": record.spec.actual_minutes,
+            "cost_usd": record.spec.actual_cost_usd,
+            "manual": manual,
+        })
+    }
+
+    // --- Retry and Withdraw --------------------------------------------------
+
+    /// Start a fresh builder for the stopped task of spec `id`. One retry
+    /// takes effect: a second finds nothing stopped.
+    pub fn spec_retry(self: &Arc<Self>, id: &str) -> Result<Value, HubError> {
+        let record = self.specs.get(id).map_err(spec_err)?;
+        if record.spec.state != specs::SpecState::Approved {
+            return Err(StateError::Invalid(format!(
+                "spec {} is not approved: it has no build to retry",
+                record.spec.name
+            ))
+            .into());
+        }
+        let tasks = self.specs.tasks(id).map_err(spec_err)?;
+        let Some(task) = tasks.iter().find(|t| t.state == build::STOPPED) else {
+            return Err(StateError::Conflict(format!(
+                "spec {} has no stopped task: nothing to retry (retried already, or still running)",
+                record.spec.name
+            ))
+            .into());
+        };
+        let moved = self.specs.move_task(
+            id,
+            &task.task_id,
+            &[build::STOPPED],
+            build::PENDING,
+            None,
+            now_ms(),
+        );
+        if !matches!(moved, Ok(true)) {
+            return Err(
+                StateError::Conflict(format!("task {} is retried already", task.task_id)).into(),
+            );
+        }
+        self.specs.reset_task(id, &task.task_id).map_err(spec_err)?;
+        self.spec_changed(
+            id,
+            "spec.build",
+            None,
+            json!({ "spec": id, "task": task.task_id, "retried": true }),
+        );
+        self.spec_build_next(id)?;
+        self.spec_view(id)
+    }
+
+    /// Withdraw the stopped build of spec `id`: no further task starts and
+    /// the files of its unlanded tasks are removed. (Withdrawing a spec as
+    /// a whole, with a builder running, is a later step.)
+    pub fn spec_withdraw(self: &Arc<Self>, id: &str) -> Result<Value, HubError> {
+        let _one = BUILD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let record = self.specs.get(id).map_err(spec_err)?;
+        if record.spec.state != specs::SpecState::Approved {
+            return Err(StateError::Invalid(format!(
+                "spec {} is not approved: it has no build to withdraw",
+                record.spec.name
+            ))
+            .into());
+        }
+        let tasks = self.specs.tasks(id).map_err(spec_err)?;
+        let running = [
+            build::BUILDING,
+            build::STARTING,
+            build::REVIEW,
+            build::LANDING,
+        ];
+        if let Some(t) = tasks.iter().find(|t| running.contains(&t.state.as_str())) {
+            return Err(StateError::Conflict(format!(
+                "task {} is {}: only a stopped build is withdrawn",
+                t.task_id, t.state
+            ))
+            .into());
+        }
+        if !tasks.iter().any(|t| t.state == build::STOPPED) {
+            return Err(StateError::Conflict(format!(
+                "spec {} has no stopped build to withdraw",
+                record.spec.name
+            ))
+            .into());
+        }
+        for t in tasks
+            .iter()
+            .filter(|t| t.state == build::STOPPED || t.state == build::PENDING)
+        {
+            let _ = std::fs::remove_file(&t.path);
+            let _ = self.specs.move_task(
+                id,
+                &t.task_id,
+                &[build::STOPPED, build::PENDING],
+                build::WITHDRAWN,
+                Some("withdrawn by you"),
+                now_ms(),
+            );
+        }
+        self.spec_changed(
+            id,
+            "spec.build",
+            None,
+            json!({ "spec": id, "withdrawn": true }),
+        );
+        self.spec_view(id)
+    }
+
+    /// One hold per spec with a stopped task: its reason, Retry or
+    /// Withdraw (answered from Needs you).
+    pub(super) fn build_holds(&self) -> Vec<Hold> {
+        let Ok(records) = self.specs.list() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for record in records
+            .iter()
+            .filter(|r| r.spec.state == specs::SpecState::Approved)
+        {
+            let Ok(tasks) = self.specs.tasks(&record.spec.id) else {
+                continue;
+            };
+            let Some(task) = tasks.iter().find(|t| t.state == build::STOPPED) else {
+                continue;
+            };
+            let session = record.spec.session_id.clone();
+            let session_name = session
+                .as_deref()
+                .and_then(|s| self.store().session(s).ok().map(|r| r.name.clone()));
+            out.push(Hold {
+                id: format!("spec-build:{}", record.spec.id),
+                kind: HoldKind::Spec,
+                cause: record.spec.name.clone(),
+                session,
+                session_name,
+                folder: Some(record.spec.folder.clone()),
+                question: format!(
+                    "build stopped at {}: {}",
+                    task.task_id,
+                    task.reason.as_deref().unwrap_or("no reason kept")
+                ),
+                recommendation: Some("retry".into()),
+                answers: vec!["retry".into(), "withdraw".into()],
+                since: task.updated_at,
+            });
+        }
+        out
+    }
+
+    /// The operator's answer to a build hold (`spec-build:<spec>`).
+    pub(super) fn answer_build_hold(
+        self: &Arc<Self>,
+        id: &str,
+        answer: &str,
+    ) -> Result<String, HubError> {
+        let spec = id.strip_prefix("spec-build:").unwrap_or(id);
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "retry" => self
+                .spec_retry(spec)
+                .map(|_| "retrying with a fresh builder".to_owned()),
+            "withdraw" => self.spec_withdraw(spec).map(|_| "withdrawn".to_owned()),
+            other => {
+                Err(StateError::Invalid(format!("{other:?}: answer retry or withdraw")).into())
+            }
+        }
+    }
+
+    // --- driving: restart and the periodic look --------------------------------
+
+    /// Go on with every build the store holds (after a restart): the same
+    /// look [`Self::spec_build_tick_at`] takes.
+    pub fn spec_builds_resume(self: &Arc<Self>) {
+        self.spec_build_tick_at(now_ms());
+    }
+
+    /// The watches thread's call: look at the builds every few seconds.
+    pub(crate) fn spec_build_tick(self: &Arc<Self>) {
+        let now = now_ms();
+        let last = self.builds.last_tick.load(Ordering::Relaxed);
+        if now - last < TICK_EVERY_MS
+            || self
+                .builds
+                .last_tick
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        self.spec_build_tick_at(now);
+    }
+
+    /// Why session `sid` no longer counts, when it does not: gone from
+    /// the hub, or its agent ended.
+    fn session_gone(&self, sid: &str) -> Option<String> {
+        match self.store().session(sid) {
+            Err(_) => Some(format!("session {sid} no longer exists")),
+            Ok(r) if matches!(r.state, SessionState::Exited { .. }) => {
+                Some(format!("session {} ended", r.name))
+            }
+            Ok(_) => None,
+        }
+    }
+
+    fn quiet_for(&self, sid: &str, since: i64, now: i64) -> i64 {
+        let seen = self.telemetry().snapshot(sid).map_or(0, |s| s.last_ts);
+        now - since.max(seen)
+    }
+
+    /// Look at every live build as of `now`: stop a task whose builder or
+    /// reviewer is gone, ended, or quiet 30 minutes without reporting, or
+    /// whose start request is gone; re-drive a landing the restart cut
+    /// short; start the next ready task.
+    pub fn spec_build_tick_at(self: &Arc<Self>, now: i64) {
+        let Ok(ids) = self.specs.live_builds() else {
+            return;
+        };
+        for id in ids {
+            let Ok(tasks) = self.specs.tasks(&id) else {
+                continue;
+            };
+            for t in &tasks {
+                self.look_at(&id, t, now);
+            }
+            if let Err(e) = self.spec_build_next(&id) {
+                eprintln!("fw hub: spec {id}: starting its next builder: {e}");
+            }
+        }
+    }
+
+    fn start_held(&self, start: &str) -> bool {
+        self.store()
+            .sessions()
+            .iter()
+            .any(|s| s.start_requests.iter().any(|r| start.ends_with(&r.id)))
+    }
+
+    fn look_at(self: &Arc<Self>, spec: &str, t: &SpecTask, now: i64) {
+        let quiet = format!("quiet for {} minutes without reporting", QUIET_MS / 60_000);
+        match t.state.as_str() {
+            build::BUILDING => {
+                let Some(sid) = t.session_id.as_deref() else {
+                    return;
+                };
+                if let Some(gone) = self.session_gone(sid) {
+                    self.stop_task(
+                        spec,
+                        &t.task_id,
+                        &[build::BUILDING],
+                        &format!("the builder's {gone} before it reported"),
+                    );
+                } else if self.quiet_for(sid, t.updated_at, now) >= QUIET_MS {
+                    self.stop_task(
+                        spec,
+                        &t.task_id,
+                        &[build::BUILDING],
+                        &format!("the builder was {quiet}"),
+                    );
+                }
+            }
+            build::STARTING => {
+                let held = t.start_id.as_deref().is_some_and(|s| self.start_held(s));
+                if !held {
+                    self.stop_task(
+                        spec,
+                        &t.task_id,
+                        &[build::STARTING],
+                        "the builder's start request is gone (the session that held it was \
+                         removed): Retry starts it again",
+                    );
+                }
+            }
+            build::REVIEW => match (t.reviewer_id.as_deref(), t.start_id.as_deref()) {
+                (Some(sid), _) if t.review_id.is_none() => {
+                    if let Some(gone) = self.session_gone(sid) {
+                        self.stop_task(
+                            spec,
+                            &t.task_id,
+                            &[build::REVIEW],
+                            &format!("the reviewer's {gone} before it recorded a verdict"),
+                        );
+                    } else if self.quiet_for(sid, t.updated_at, now) >= QUIET_MS {
+                        self.stop_task(
+                            spec,
+                            &t.task_id,
+                            &[build::REVIEW],
+                            &format!("the reviewer was {quiet}"),
+                        );
+                    }
+                }
+                (None, Some(start)) if !self.start_held(start) => {
+                    self.stop_task(
+                        spec,
+                        &t.task_id,
+                        &[build::REVIEW],
+                        "the reviewer's start request is gone (the session that held it was \
+                         removed): Retry starts the build again",
+                    );
+                }
+                (None, None) if now - t.updated_at > START_GRACE_MS => {
+                    self.stop_task(
+                        spec,
+                        &t.task_id,
+                        &[build::REVIEW],
+                        "the reviewer was never started",
+                    );
+                }
+                _ => {}
+            },
+            build::LANDING => self.begin_landing(spec, &t.task_id),
+            _ => {}
+        }
+    }
+}

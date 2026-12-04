@@ -312,6 +312,7 @@ impl Hub {
                 .filter_map(|w| credentials_hold(w, &name_of)),
         );
         out.extend(self.spec_holds());
+        out.extend(self.build_holds());
         out
     }
 
@@ -432,6 +433,9 @@ impl Hub {
         let answer = answer.trim();
         if answer.is_empty() {
             return Err(StateError::Invalid("give an answer".into()).into());
+        }
+        if id.starts_with("spec-build:") {
+            return self.answer_build_hold(id, answer);
         }
         if id.starts_with("spec:") {
             return Err(StateError::Invalid(

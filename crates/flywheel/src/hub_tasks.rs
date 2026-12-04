@@ -240,6 +240,12 @@ pub fn plan_task(
     // are read back by it to the same task.
     let value = task_value(draft);
     let task = load_task_data(&value, &shown).map_err(|e| e.to_string())?;
+    // What the loop refuses to run (a command that is not a shell
+    // command) is refused here, not after the file is written.
+    let defects = flywheel_core::validation::validate_task(&task, folder);
+    if let Some(first) = defects.first() {
+        return Err(format!("{shown}: {}", first.detail));
+    }
     let mut contents = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
     contents.push('\n');
     let reread = load_task_str(&contents, &shown).map_err(|e| e.to_string())?;

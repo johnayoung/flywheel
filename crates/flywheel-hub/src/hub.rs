@@ -25,11 +25,12 @@ mod quota;
 mod relaunches;
 pub mod reviews;
 mod rulings;
+mod spec_build;
 mod specs;
 mod starts;
 mod workstate;
 mod workstreams;
-pub use specs::{SPEC_TASK_LABEL, SpecWork, ViaProvider};
+pub use specs::{OwnedProvider, SPEC_TASK_LABEL, SpecWork, ViaProvider};
 pub use starts::{AgentStart, Opened};
 mod restore;
 mod sessions;
@@ -732,6 +733,8 @@ pub struct Hub {
     reviews: crate::reviews::ReviewStore,
     /// Specs and their interviews (see [`crate::specs`]).
     specs: crate::specs::SpecStore,
+    /// What drives spec builds beside the store (see `hub/spec_build.rs`).
+    builds: spec_build::BuildRuntime,
     /// What the telemetry capture knows beside the store (see
     /// `hub/telemetry.rs`).
     capture: telemetry::Capture,
@@ -858,6 +861,7 @@ impl Hub {
             leases: leases::LeaseRuntime::open(&options.state_dir),
             reviews: crate::reviews::ReviewStore::new(&options.state_dir),
             specs: crate::specs::SpecStore::new(&options.state_dir),
+            builds: spec_build::BuildRuntime::default(),
             capture: telemetry::Capture::load(&options.state_dir),
             commands: CommandBook::new(
                 options.claude_config_dir.clone(),

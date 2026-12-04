@@ -493,6 +493,12 @@ impl mcp::Host for AgentHost {
             .map_err(|e| e.to_string())
     }
 
+    fn build_report(&self, args: &serde_json::Value) -> Result<String, String> {
+        self.hub
+            .agent_build_report(&self.session, args)
+            .map_err(|e| e.to_string())
+    }
+
     fn check_reviewed(
         &self,
         repo: &str,

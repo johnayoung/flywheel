@@ -12,7 +12,7 @@ Front door: [hub](../hub.md).
 
 ## Terminal emulation
 
-- One `alacritty_terminal` emulator per session; attach = a **snapshot** (scrollback, screens, cursor, pen, modes, title, palette), then live bytes. 2 MiB scrollback; a client behind gets the screen only.
+- One `alacritty_terminal` emulator per session; attach = a **snapshot** (scrollback, screens, cursor, pen, modes, title, palette), then live bytes. 2 MiB scrollback; a client behind gets the screen.
 - Weak links: recent output (kept across `upgrade`) resumes a dropped viewer, row diffs pace slow ones ([hub-api](api.md#terminal-websocket)).
 - Not replayed: custom tab stops, blink/overline. Not emulated: `?47`/`?1047`, kitty keyboard.
 - The server answers terminal queries (DA, DSR, DECRQM, OSC 4/10/11/12) once; clients must not. Colours: the last viewer-reported theme (dark first).
@@ -42,7 +42,7 @@ Replaces the hub process **ending no session**: same pids, screens, scrollback, 
 
 - Binary: `--binary`, else `fw` on `PATH`, else this one; inherits the old hub's env. Older agents' hooks keep the old binary's path: upgrade in place.
 - Over `handoff.sock` the old hub freezes (503, PTYs paused), closes WebSockets (**1012**), passes listener, locks, PTY masters, pidfds, snapshots, held input, resume ring; exits on ack. Input meanwhile: `nack`ed, resent.
-- Failure before commit thaws the old hub; a stuck new one dies at `--timeout`. Refused (exit 4, nothing changed): protocol skew, a pre-handoff hub, a binary without `--handoff`; `--allow-restart` restarts instead (sessions restored, not kept).
+- Failure before commit thaws the old hub; a stuck new one dies at `--timeout`. Refused (exit 4, nothing changed): protocol skew, a pre-handoff hub, a binary without `--handoff`; `--allow-restart` restarts instead (sessions restored).
 - Agents keep old tools, marked `stale`. `--relaunch safe-points` (default) resumes each in place, one at a time, once its turn ends idle. Never: `--never`, unresumable, ending. A failed resume stays exited; `session.relaunched`.
 - Handed-over processes are not children: exits via pidfd, no code. `attach`, `wait` reconnect within 2 min.
 

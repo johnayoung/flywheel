@@ -151,7 +151,7 @@ window.FwHubAttention = function (ctx) {
       .then((listed) => {
         // Holds no session row stands for: stuck leases, lapsed credentials.
         const isLease = (h) => /^(lease|cred):/.test(h.id);
-        const isSpec = (h) => /^spec:/.test(h.id);
+        const isSpec = (h) => /^spec(-build)?:/.test(h.id);
         const leases = (listed.groups || []).flatMap((g) => (g.holds || []).filter(isLease));
         const specs = (listed.groups || []).flatMap((g) => (g.holds || []).filter(isSpec));
         const next = (listed.groups || [])
@@ -798,6 +798,58 @@ window.FwHubAttention = function (ctx) {
     );
   }
 
+  // A spec whose build stopped: the reason, and Retry (a fresh builder for
+  // that task) or Withdraw (no further task starts).
+  function buildRow(h) {
+    const id = h.id.replace(/^spec-build:/, "");
+    const withdraw = el("button", {
+      type: "button",
+      className: "slab ghost attn-dismiss",
+      textContent: "Withdraw",
+      title: "No further task starts; the files of its unlanded tasks are removed",
+      onclick: () => answerCred(h, "withdraw", withdraw),
+    });
+    const retry = el("button", {
+      type: "button",
+      className: "slab attn-start",
+      textContent: "Retry",
+      title: "Start a fresh builder for the stopped task",
+      onclick: () => answerCred(h, "retry", retry),
+    });
+    return el(
+      "li",
+      { dataset: { hold: h.id } },
+      el(
+        "button",
+        {
+          type: "button",
+          className: "attn-row handoff",
+          title: "Open the spec",
+          onclick: () => ctx.openSpec && ctx.openSpec(id),
+        },
+        el("span", { className: "glyph count", textContent: "!" }),
+        el(
+          "span",
+          { className: "attn-text" },
+          el("span", { className: "attn-line" }, el("b", { className: "attn-name", textContent: h.cause, title: h.cause })),
+          el("span", { className: "attn-detail", textContent: h.question, title: h.question }),
+        ),
+        el(
+          "span",
+          { className: "attn-meta" },
+          el("span", { className: "attn-status group needs_input", textContent: "build stopped" }),
+          el("span", { className: "attn-age", textContent: age(new Date(h.since).toISOString()) }),
+        ),
+      ),
+      el(
+        "div",
+        { className: "attn-ask attn-pending" },
+        el("pre", { className: "attn-handoff-preview", textContent: h.question }),
+        el("div", { className: "attn-handoff-actions" }, withdraw, retry),
+      ),
+    );
+  }
+
   // A check watch whose output says its credentials expired: only the
   // operator can log in again. Logged in runs the check at once (the row
   // goes when it reads clean); Stop watching disarms it.
@@ -1402,7 +1454,8 @@ window.FwHubAttention = function (ctx) {
     const alerts = loop.reduce((n, e) => n + (e.count || 1), 0);
     // The heading's counts, on one line.
     const said = [
-      specs.length ? `${specs.length} spec${specs.length === 1 ? "" : "s"} asking` : "",
+      specs.filter((h) => !/^spec-build:/.test(h.id)).length ? `${specs.filter((h) => !/^spec-build:/.test(h.id)).length} spec${specs.filter((h) => !/^spec-build:/.test(h.id)).length === 1 ? "" : "s"} asking` : "",
+      specs.filter((h) => /^spec-build:/.test(h.id)).length ? `${specs.filter((h) => /^spec-build:/.test(h.id)).length} build${specs.filter((h) => /^spec-build:/.test(h.id)).length === 1 ? "" : "s"} stopped` : "",
       leases.filter(isCred).length ? `${leases.filter(isCred).length} login${leases.filter(isCred).length === 1 ? "" : "s"} lapsed` : "",
       leases.filter((h) => !isCred(h)).length ? `${leases.filter((h) => !isCred(h)).length} lease${leases.filter((h) => !isCred(h)).length === 1 ? "" : "s"} stuck` : "",
       groups.length ? `${groups.reduce((n, g) => n + g.holds.length, 0)} in ${groups.length} group${groups.length === 1 ? "" : "s"}` : "",
@@ -1432,7 +1485,7 @@ window.FwHubAttention = function (ctx) {
         "ul",
         { className: "attn-list" },
         leases.map((h) => (isCred(h) ? credRow(h) : leaseRow(h))),
-        specs.map(specRow),
+        specs.map((h) => (/^spec-build:/.test(h.id) ? buildRow(h) : specRow(h))),
         groups.map((g) => groupRow(g, full)),
         list.filter((e) => e.level === 0).map((e) => row(e, full)),
         passed.map(handoffRow),

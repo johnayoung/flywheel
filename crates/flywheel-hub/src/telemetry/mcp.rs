@@ -75,6 +75,8 @@ pub const ADOPT_TOOL: &str = "adopt_worktree";
 pub const SPEC_START_TOOL: &str = "spec_start";
 pub const SPEC_ASK_TOOL: &str = "spec_ask";
 pub const SPEC_DRAFT_TOOL: &str = "spec_draft";
+/// The tool a spec's builder session reports with.
+pub const BUILD_REPORT_TOOL: &str = "build_report";
 
 /// What an agent asks the `lease` tool for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -223,6 +225,10 @@ pub trait Host {
     }
     /// Record a new draft of the caller's spec.
     fn spec_draft(&self, _args: &Value) -> Result<String, String> {
+        Err("this hub keeps no specs".into())
+    }
+    /// The caller, a spec's builder, reports done or blocked.
+    fn build_report(&self, _args: &Value) -> Result<String, String> {
         Err("this hub keeps no specs".into())
     }
     /// Keep a proposed handoff for the operator; what to tell the agent.
@@ -1034,6 +1040,26 @@ fn spec_ask_tool() -> Value {
     })
 }
 
+fn build_report_tool() -> Value {
+    json!({
+        "name": BUILD_REPORT_TOOL,
+        "title": "Report the build",
+        "description": "Only for a session the hub started to build one task of an approved spec: \
+                        report once you are done (your work is committed on your branch; the hub \
+                        has a reviewer read it and lands it) or blocked (the spec or a criterion \
+                        cannot be met as written; the build stops and tells the operator). Then \
+                        end your turn. Refused from any other session.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": { "type": "string", "enum": ["done", "blocked"] },
+                "summary": { "type": "string", "description": "done: the outcome, the branch and commit, each check and its result. blocked: why it cannot be met." }
+            },
+            "required": ["status", "summary"]
+        }
+    })
+}
+
 fn spec_draft_tool() -> Value {
     // Built in pieces: one json! of the whole schema overflows the macro
     // recursion limit.
@@ -1251,6 +1277,7 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 spec_start_tool(),
                 spec_ask_tool(),
                 spec_draft_tool(),
+                build_report_tool(),
             ] })),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str);
@@ -1561,6 +1588,11 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 })
             } else if name == Some(SPEC_DRAFT_TOOL) {
                 Ok(match host.spec_draft(args) {
+                    Ok(said) => text_result(said, false),
+                    Err(why) => text_result(format!("Not recorded: {why}"), true),
+                })
+            } else if name == Some(BUILD_REPORT_TOOL) {
+                Ok(match host.build_report(args) {
                     Ok(said) => text_result(said, false),
                     Err(why) => text_result(format!("Not recorded: {why}"), true),
                 })
@@ -1977,7 +2009,8 @@ mod tests {
                 ADOPT_TOOL,
                 SPEC_START_TOOL,
                 SPEC_ASK_TOOL,
-                SPEC_DRAFT_TOOL
+                SPEC_DRAFT_TOOL,
+                BUILD_REPORT_TOOL
             ]
         );
         // A host that keeps no specs says so, as an error.

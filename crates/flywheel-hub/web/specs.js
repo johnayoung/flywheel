@@ -211,7 +211,7 @@ window.FwHubSpecs = function (ctx) {
       name: s.name,
       active: ui.active === s.id,
       dot: needsYou(s) ? "blocked" : s.state === "ready" || s.state === "approved" ? "agent-done" : "working",
-      meta: needsYou(s) ? `${s.open} open` : s.state === "asking" ? "answered" : s.state === "ready" ? "to approve" : s.state,
+      meta: needsYou(s) ? `${s.open} open` : s.state === "asking" ? "answered" : s.state === "ready" ? "to approve" : s.built ? "built" : s.state,
     });
     const asking = ui.list.filter(needsYou);
     const drafting = ui.list.filter((s) => !needsYou(s) && (s.state === "asking" || s.state === "writing"));
@@ -252,7 +252,7 @@ window.FwHubSpecs = function (ctx) {
       asking: ["asking", ui.edit[id] ? "editing answers" : open ? "needs you" : "answered"],
       writing: ["working", "writing"],
       ready: ["done", "to approve"],
-      approved: ["done", "approved"],
+      approved: ["done", r.built ? "built" : "approved"],
     }[ph];
     const showDoc = ph === "ready" || ph === "approved" || (ui.pane[id] === "spec" && !!r.draft);
     const link =
@@ -445,24 +445,55 @@ window.FwHubSpecs = function (ctx) {
   }
 
   // The tasks an approved spec was written as, and where each stands.
-  // Every row is two fixed lines (its note slot is always there), so a
-  // task changing state moves nothing.
-  const TASK_STATE = { pending: ["idle", "waiting"], starting: ["asking", "needs you"], building: ["working", "building"], stopped: ["failed", "stopped"] };
+  // Every row is two fixed lines (its note slot is always there), and the
+  // actions and actuals lines are always there too, so a task changing
+  // state moves nothing.
+  const TASK_STATE = {
+    pending: ["idle", "waiting"],
+    starting: ["asking", "needs you"],
+    building: ["working", "building"],
+    in_review: ["working", "in review"],
+    landing: ["working", "landing"],
+    landed: ["done", "landed"],
+    stopped: ["failed", "stopped"],
+    withdrawn: ["idle", "withdrawn"],
+  };
+  const sessionLink = (s) => (s ? `<button type="button" class="text-btn" data-sp-session="${esc(s.id)}">${esc(s.name)}</button> <span class="pm-kind">${esc(s.model || "default model")}</span>` : "");
+  // What the review of a task's branch found, in a line.
+  const reviewText = (v) => {
+    const f = v.findings || {};
+    const found = ["critical", "high", "medium", "low", "info"].filter((k) => f[k]).map((k) => `${f[k]} ${k}`).join(", ");
+    return `review ${v.verdict}${found ? `: ${found}` : ""}`;
+  };
   function taskRows(r) {
     const tasks = r.tasks || [];
     if (!tasks.length) return "";
     const rows = tasks
       .map((t) => {
         const [pill, label] = TASK_STATE[t.state] || ["unknown", t.state];
-        const sess = t.session
-          ? `<button type="button" class="text-btn" data-sp-session="${esc(t.session.id)}">${esc(t.session.name)}</button> <span class="pm-kind">${esc(t.session.model || "default model")}</span>`
-          : "";
+        const sess = [sessionLink(t.session), sessionLink(t.reviewer)].filter(Boolean).join(" · ");
         const waits = (t.prerequisites || []).length ? ` · waits on ${t.prerequisites.length} task${t.prerequisites.length === 1 ? "" : "s"}` : "";
-        const note = t.reason ? `<span class="sp-risk">${esc(t.reason)}</span>` : `delivers ${esc((t.checks || []).map((c) => c.id).join(", ") || "nothing named")}${waits}`;
-        return `<li class="sp-task"><span class="sp-task-id">${esc(t.task_id)}</span><span class="agent-pill ${pill}">${esc(label)}</span><span class="sp-task-sess">${sess}</span><span class="sp-task-note">${note}</span></li>`;
+        const delivers = `delivers ${esc((t.checks || []).map((c) => c.id).join(", ") || "nothing named")}${waits}`;
+        const note = t.reason ? `<span class="sp-risk">${esc(t.reason)}</span>` : t.review ? esc(reviewText(t.review)) : delivers;
+        return `<li class="sp-task"><span class="sp-task-id">${esc(t.task_id)}</span><span class="agent-pill ${pill}">${esc(label)}</span><span class="sp-task-sess">${sess}</span><span class="sp-task-note" title="${esc(t.reason || "")}">${note}</span></li>`;
       })
       .join("");
-    return `<section><h3 class="field-label">Build</h3><ol class="sp-tasks">${rows}</ol></section>`;
+    const stopped = tasks.some((t) => t.state === "stopped");
+    const actions = `<div class="sp-build-actions"><span class="sp-spacer"></span><button type="button" class="slab ghost" data-sp-withdraw${stopped && !ui.busy ? "" : " disabled"}>Withdraw</button><button type="button" class="slab" data-sp-retry${stopped && !ui.busy ? "" : " disabled"}>Retry</button></div>`;
+    return `<section><h3 class="field-label">Build</h3><ol class="sp-tasks">${rows}</ol>${actions}${builtHtml(r)}</section>`;
+  }
+
+  // What the build took beside the estimate, and the manual criteria to
+  // try, once the last task landed (the line is there, reading "--", before).
+  function builtHtml(r) {
+    const b = r.built;
+    const est = r.draft && r.draft.body && r.draft.body.estimate;
+    const took = b ? `${sessions(b.sessions)}, ${num(b.minutes)} min, ${usd(b.cost_usd)}` : "--";
+    const line = `<div class="sp-actuals"><span class="field-label">Took</span> <span>${took}</span>${est ? ` <span class="pm-kind">estimate: ${typeof est === "string" ? esc(est) : `${sessions(est.sessions)}, ${num(est.hours)} h, ${usd(est.cost_usd)}`}</span>` : ""}</div>`;
+    const manual = b && (b.manual || []).length
+      ? `<h3 class="field-label">To try by hand</h3><ul class="sp-sum">${b.manual.map((m) => `<li><span class="pm-kind">${esc(m.id)}</span><span><b>${esc(m.text)}</b>${m.how ? ` ${esc(m.how)}` : ""}</span><span></span></li>`).join("")}</ul>`
+      : "";
+    return line + manual;
   }
 
   // The estimate: structured (or an old draft's sentence), a guess unless
@@ -827,6 +858,16 @@ window.FwHubSpecs = function (ctx) {
           render();
         });
       });
+    } else if ("spRetry" in ds) {
+      act(r, "retry", undefined, () => toast(`${r.spec.name}: a fresh builder starts.`));
+    } else if ("spWithdraw" in ds) {
+      confirm({
+        kicker: "withdraw",
+        title: `Withdraw the build of ${r.spec.name}?`,
+        body: "No further task starts and the files of its unlanded tasks are removed. What landed stays.",
+        ok: "Withdraw",
+        tone: "plain",
+      }).then((yes) => yes && act(r, "withdraw", undefined, () => toast(`${r.spec.name}: build withdrawn.`)));
     } else if ("spResume" in ds) {
       act(r, "resume", undefined, () => {
         toast(`${r.spec.name}: a new session picks up from the saved answers.`);

@@ -102,25 +102,25 @@ A session lists `agent` (`state`, `detail`, `since`, `questions`), `agent_sessio
 | POST | `/api/sessions/{id}/handoff/compose` | `{"source":{"kind":"selection\|transcript\|command\|last_command\|output\|diff",...},"max_bytes"?}` -> `{"prompt"}` |
 | POST | `/api/sessions/{id}/handoff` | `{"prompt","from"?,"source"?}`: pasted + Enter (128 KiB) |
 
-**Two-step**: `{"dry_run":true}` -> a plan (summary, `commands`, warnings, `refusal`, `needs_rebase`, `fingerprint`; commit adds `suspects`), then `"confirm":fingerprint` runs it -> `{"ok","ran","url"?}`; 409 refused / changed.
+**Two-step**: `{"dry_run":true}` -> a plan (summary, `commands`, warnings, `refusal`, `needs_rebase`, `fingerprint`; commit adds `suspects`), then `"confirm":fingerprint` runs it -> `{"ok","ran","url"?}`; 409 refused or changed.
 
 ## Fan-outs and Flywheel
 
 | Method | Path | |
 |---|---|---|
 | GET / POST | `/api/fanouts` | list / launch `{"workspace_id","prompt","candidates":[{"kind","model"?,...}],"graders":[CMD\|{"run","name"?}],"base"?,"protect"?,"from_task"?,...}` -> 201 |
-| GET / DELETE | `/api/fanouts/{id}` | the ranked board / forget it (204; sessions, worktrees stay) |
+| GET / DELETE | `/api/fanouts/{id}` | the ranked board / forget it (204; sessions, worktrees kept) |
 | POST | `/api/fanouts/{id}/grade` | `{"candidate"}` -> 202 |
 | POST | `/api/fanouts/{id}/fix` | `{"candidate","dry_run"?}` |
-| POST | `/api/fanouts/{id}/pick` | `{"candidate","include_suspects"?}`, two-step (plan adds `merge`, `losers`) |
+| POST | `/api/fanouts/{id}/pick` | `{"candidate","include_suspects"?}`, two-step (plan: `merge`, `losers`) |
 | POST | `/api/fanouts/{id}/rebase` | `{"candidate"}`, two-step |
 | POST | `/api/fanouts/{id}/seen` | `{"graded_at"}` -> 204 (`needs_you` false) |
 | POST | `/api/fanouts/{id}/cleanup` | `{"candidates"?,"remove_worktrees"?,"force"?,"dry_run"?}` |
-| POST | `/api/fanouts/{id}/promote` | `{"task_id"?,"goal"?,...}`, two-step (plan: path, contents); 409 exists / changed |
-| GET | `/api/flywheel` | per adopted folder: counts, `plans`, alerts, live runs, worker |
-| GET | `/api/flywheel/panel?folder=` | `queued_in`, `relandable`, `waiting_on`, `landing` (`fw status --json`), `pauses` (`fw pauses --json`), `last_tool`, `plans[].tasks`; 404 unadopted |
+| POST | `/api/fanouts/{id}/promote` | `{"task_id"?,"goal"?,...}`, two-step (plan: path, contents); 409 exists or changed |
+| GET | `/api/flywheel` | per adopted folder: counts, `plans`, alerts, runs, worker |
+| GET | `/api/flywheel/panel?folder=` | `queued_in`, `relandable`, `waiting_on`, `landing` (`fw status --json`), `pauses` (`fw pauses --json`), `last_tool`, `plans[].tasks`; 404 not adopted |
 | GET | `/api/flywheel/run?folder=&run=&since=N` | `{"status","active","entries","next","attempts"}` (poll `since=next`) |
-| GET | `/api/flywheel/history?folder=&task=` | every run; attempts' `outcome`/`error`/`checks`; task `goal`, `checks` |
+| GET | `/api/flywheel/history?folder=&task=` | every run; attempts' `outcome`, `error`, `checks`; task `goal`, `checks` |
 | GET | `/api/flywheel/eval?folder=&run=[&trial=]` | `fw eval report --json`; with `trial`: its row, checks, review, diff, oracle log |
 | GET | `/api/flywheel/task?folder=&task=` | as a fan-out seed |
 | POST | `/api/flywheel/tasks` | `{"folder","task_id","goal","phase"?,"prerequisites"?,"checks":[{"run","name"?}]}`, two-step; 400 invalid |
@@ -129,11 +129,11 @@ A session lists `agent` (`state`, `detail`, `since`, `questions`), `agent_sessio
 | POST | `/api/flywheel/autopilot/stop` | `{"folder"}` -> 202 (Ctrl-C) |
 | POST | `/api/flywheel/autopilot/pause` | `{"folder"}` -> `{"paused","changed"}` |
 | POST | `/api/flywheel/autopilot/resume` | as `pause` |
-| POST | `/api/flywheel/autopilot/decide` | `{"folder","run","decision":"approve"/"deny","confirm":true}` + `gate`, `attempt`, `feedback`; 409 wrong gate / queued |
+| POST | `/api/flywheel/autopilot/decide` | `{"folder","run","decision":"approve"/"deny","confirm":true}` + `gate`, `attempt`, `feedback`; 409 wrong gate or queued |
 | POST | `/api/flywheel/steer/say` | `{"folder","run","message"}` -> 201 a `fw say`; 409 not running |
 | POST | `/api/flywheel/steer/interrupt` | `{"folder","run"}`: as `say`, for `fw interrupt` |
 | POST | `/api/flywheel/pauses/clear` | `{"folder","ids"?\|"account"?\|"all"?,"reason"}` -> `{"cleared":[id]}`; 409 no match |
-| POST | `/api/flywheel/reland` | `{"folder","task","workspace_id"?,"cols"?,"rows"?}` -> 201 its session; 409 nothing to re-land / running |
+| POST | `/api/flywheel/reland` | `{"folder","task","workspace_id"?,"cols"?,"rows"?}` -> 201 its session; 409 nothing to re-land or running |
 | POST | `/api/flywheel/worker` | `{"folder","workspace_id"?,"another"?,"tasks"?,"with_prereqs"?,"account"?,"cols"?,"rows"?}` -> 201 its session; 409 running, unless `another` |
 
 Fan-outs off: 503.
@@ -146,18 +146,18 @@ Fan-outs off: 503.
 | DELETE | `/api/shares/{which}` | id or label; views close |
 | POST | `/api/sessions/{id}/record/start` | 201 started, 200 already; 409 not running |
 | POST | `/api/sessions/{id}/record/stop` | 409 not recording |
-| GET | `/api/recordings` | `limits`, `total_bytes`, recordings newest first |
-| GET / DELETE | `/api/recordings/{name}` | the `.cast` (`application/x-asciicast`) / 204 (409 active) |
+| GET | `/api/recordings` | `limits`, `total_bytes`, recordings, newest first |
+| GET / DELETE | `/api/recordings/{name}` | the `.cast` / 204 (409 active) |
 
 ## Activity
 
 | Method | Path | |
 |---|---|---|
-| GET | `/api/activity[?since=&until=&ws=&session=&kind=&limit=&cursor=&machines=none]` | rows newest first, `next` (a `cursor`), `partial`; unknown selector: 404 |
-| GET | `/api/activity/digest[?since=&client=&until=&ws=&session=]` | the away digest ([hub-workflows](workflows.md#activity)); `since=last-seen` needs `client` |
+| GET | `/api/activity[?since=&until=&ws=&session=&kind=&limit=&cursor=&machines=none]` | rows newest first, `next` (a `cursor`), `partial`; unknown selector 404 |
+| GET | `/api/activity/digest[?since=&client=&until=&ws=&session=]` | the away digest ([hub-workflows](workflows.md#activity)); `last-seen` needs `client` |
 | POST | `/api/activity/seen` | `{"client"}` -> 204: its `last-seen` is now |
 | GET | `/api/digest` | schedule, `next`, `recent`, `push` host ([hub-workflows](workflows.md#digests)) |
-| GET | `/api/digest/preview[?since=]` | a digest, neither sent nor kept |
+| GET | `/api/digest/preview[?since=]` | a digest, not sent or kept |
 | POST | `/api/digest/send` | `{"since"?}` -> the digest sent, `delivery` |
 | PUT | `/api/digest/config` | `{"times"?,"timezone"?,"channels"?,"quiet_if_empty"?,"rev"?}` (omitted: kept; `timezone:""`: system) -> rewrites hub.toml `[digest]`; 422; 409 stale `rev` |
 | GET | `/api/digests/{id}` | one of the last 14 |
@@ -171,7 +171,7 @@ Times: RFC 3339, unix ms, an age (`90m`), `last-seen`. `ws`, `session`: id, pref
 | GET / PUT | `/api/settings` | `{"rev","values","keys"}`; PUT `{"rev","values"?:{id: value\|null},"keys"?:{action: [keys]\|null}}` (`null` resets); 409 stale; 422 `{"errors"}` |
 | POST | `/api/settings/keys/check` | `{"keys"}` -> `{"errors","warnings"}` |
 | GET | `/api/config` | as `fw hub config show --json` |
-| GET | `/api/plugins` | each plugin: enabled, valid, error, events, actions |
+| GET | `/api/plugins` | per plugin: enabled, valid, error, events, actions |
 | PUT | `/api/plugins/{name}` | `{"enabled"}` |
 | GET | `/api/plugins/{name}/logs[?limit=N]` | runs newest first (max 200) |
 | POST | `/api/plugins/{name}/actions/{action}` | `{"session_id"?}`; 409 disabled / no session |
@@ -186,7 +186,7 @@ Behaviour: [hub-workflows](workflows.md#permissions). `?folder=` (absolute, in a
 
 | Method | Path | |
 |---|---|---|
-| GET | `/api/perms` | sources, rules, a `pending` request's candidate rules |
+| GET | `/api/perms` | sources, rules, a `pending` request's candidates |
 | GET | `/api/perms/suggest` | `days` 1-30 (14) -> suggestions, `skipped_dangerous` |
 | POST | `/api/perms/preview` | `{"rules"}` (Claude) \| `{"patterns"}` (Codex) \| `{"setting","value"}`, `"file"?` -> path, diff, sentence, warning, `base`, `type_to_confirm`? |
 | POST | `/api/perms/allow` | preview's body + `"confirm":true`, its `"base"` (409 changed), `"typed"?`, `"gitignore"?`, `"answer"?` |
@@ -354,10 +354,10 @@ Manifest: [hub-reference](reference.md#plugintoml).
 | `pr.checks_passed` | as above |
 | `pr.review_changes_requested` | as above |
 | `pr.merged` | as above |
-| `record.stopped` | + `reason` `stopped` / `ended` (exit, write failure); not on hub stop, handoff |
+| `record.stopped` | + `reason` `stopped` / `ended` (exit, write failure); not on hub stop or handoff |
 | `autopilot.started` | `folder`, `name`, `pid`; no `session` (all `autopilot.*`: `folder`, `name`) |
 | `autopilot.stopped` | + `state` |
-| `autopilot.decision` | `cycle`, `emitted`, `dropped`, `reason`, `tasks`, tier lists; once per deciding cycle |
+| `autopilot.decision` | `cycle`, `emitted`, `dropped`, `reason`, `tasks`, tier lists; once per cycle |
 | `autopilot.approval_needed` | `task_id`, `run_id`, `instruction`, `gate`, `attempt` (once per gate, attempt) |
 | `autopilot.approved` | `task_id`, `run_id`, `gate`, `attempt`, `command_id`, `feedback` (bool, not the text) |
 | `autopilot.denied` | as `approved` |
@@ -373,8 +373,8 @@ Manifest: [hub-reference](reference.md#plugintoml).
 | POST | `/api/holds/snooze` | `{"holds","minutes"}` (0 wakes; at most 10080) -> `until`; not peers |
 | GET | `/api/decisions[?kind=&session=&since=MS&limit=]` | newest first |
 | GET / POST | `/api/specs` | list / start `{"request","folder","kind"?}` -> 201 `session`; poster: credential |
-| GET | `/api/specs/{id}` | `spec` (`posted_by`), `batches`, `questions`, `draft`, `session`, `tasks` |
-| POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve` `{"confirm":N}`, `resume`; not peers |
+| GET | `/api/specs/{id}` | `spec` (`posted_by`), `batches`, `questions`, `draft`, `session`, `tasks`, `built` |
+| POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve` `{"confirm":N}`, `resume`, `retry`, `withdraw` (409 unless stopped); not peers |
 
 ## Prompt queues
 

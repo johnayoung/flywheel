@@ -1580,6 +1580,7 @@ impl Hub {
                     // the saved cursors.
                     if !hub.queue_runtime().is_paused() {
                         hub.watch_tick();
+                        hub.spec_build_tick();
                         if hub.idle_close_due() {
                             hub.idle_close_tick();
                         }

@@ -245,7 +245,7 @@ Taken by `serve`, `start`, `install-service`; each sets its row's [hub.toml](#hu
 
 ## hub.toml
 
-`<state-dir>/hub.toml`; **flag > file > default** (a list flag replaces the list). Unknown keys, bad values: errors (`serve` exits 2). Re-read within 1 s: live keys apply, the rest at restart; invalid edits ignored.
+`<state-dir>/hub.toml`; **flag > file > default** (a list flag replaces it). Unknown keys, bad values: errors (`serve` exits 2). Re-read within 1 s: live keys apply, the rest at restart; invalid edits ignored.
 
 ```toml
 [server]

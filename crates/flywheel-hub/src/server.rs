@@ -764,6 +764,13 @@ pub async fn serve_gated(
     let (tx, rx) = watch::channel(false);
     let gate = listener.gate().clone();
     let trusted_proxies = options.trusted_proxies.clone();
+    // The builds the store holds go on, landing through the provider.
+    if let Some(flywheel) = &options.flywheel {
+        hub.set_spec_work(Arc::new(crate::hub::OwnedProvider(Arc::clone(
+            flywheel.provider(),
+        ))));
+        hub.spec_builds_resume();
+    }
     let tls = options
         .tls
         .as_ref()

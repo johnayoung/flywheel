@@ -14,10 +14,20 @@ pub const PENDING: &str = "pending";
 pub const STARTING: &str = "starting";
 /// Its builder session runs.
 pub const BUILDING: &str = "building";
+/// Its builder reported done: one reviewer reads the branch.
+pub const REVIEW: &str = "in_review";
+/// Reviewed ready: `fw land` runs.
+pub const LANDING: &str = "landing";
 /// Landed: what a task waits on in each of its prerequisites.
 pub const LANDED: &str = "landed";
 /// Stopped, with the reason.
 pub const STOPPED: &str = "stopped";
+/// Withdrawn after a stop: never starts, its task file removed.
+pub const WITHDRAWN: &str = "withdrawn";
+
+/// The role of a session a build started.
+pub const BUILDER: &str = "builder";
+pub const REVIEWER: &str = "reviewer";
 
 /// A criterion a task delivers, with how it is checked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -228,11 +238,26 @@ pub struct SpecTask {
     pub prerequisites: Vec<String>,
     /// The task file written.
     pub path: String,
-    /// [`PENDING`], [`STARTING`], [`BUILDING`], or [`STOPPED`].
+    /// [`PENDING`], [`STARTING`], [`BUILDING`], [`REVIEW`], [`LANDING`],
+    /// [`LANDED`], [`STOPPED`], or [`WITHDRAWN`].
     pub state: String,
+    /// The current builder's session.
     pub session_id: Option<String>,
     pub reason: Option<String>,
     pub updated_at: i64,
+    /// What the builder reported done: its branch, the commit it forked
+    /// from, its head, and its words.
+    pub branch: Option<String>,
+    pub base: Option<String>,
+    pub head: Option<String>,
+    pub report: Option<String>,
+    /// The branch reviewer's session, and the review it recorded.
+    pub reviewer_id: Option<String>,
+    pub review_id: Option<String>,
+    /// The pending start (the hub's own id) that makes this task's next
+    /// builder: only a start of this id is linked to the task.
+    #[serde(skip)]
+    pub start_id: Option<String>,
 }
 
 impl SpecTask {
@@ -278,25 +303,38 @@ pub fn brief(spec: &Spec, task: &SpecTask, export: &str) -> String {
 }
 
 fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SpecTask> {
+    task_row_at(row, 0)
+}
+
+/// The task whose columns start at column `at` of `row`.
+fn task_row_at(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<SpecTask> {
     let json = |s: String| serde_json::from_str(&s).unwrap_or_default();
     Ok(SpecTask {
-        task_id: row.get(0)?,
-        ord: row.get(1)?,
-        milestone: row.get(2)?,
-        part: row.get(3)?,
-        goal: row.get(4)?,
-        checks: serde_json::from_str(&row.get::<_, String>(5)?).unwrap_or_default(),
-        prerequisites: json(row.get::<_, String>(6)?),
-        path: row.get(7)?,
-        state: row.get(8)?,
-        session_id: row.get(9)?,
-        reason: row.get(10)?,
-        updated_at: row.get(11)?,
+        task_id: row.get(at)?,
+        ord: row.get(at + 1)?,
+        milestone: row.get(at + 2)?,
+        part: row.get(at + 3)?,
+        goal: row.get(at + 4)?,
+        checks: serde_json::from_str(&row.get::<_, String>(at + 5)?).unwrap_or_default(),
+        prerequisites: json(row.get::<_, String>(at + 6)?),
+        path: row.get(at + 7)?,
+        state: row.get(at + 8)?,
+        session_id: row.get(at + 9)?,
+        reason: row.get(at + 10)?,
+        updated_at: row.get(at + 11)?,
+        branch: row.get(at + 12)?,
+        base: row.get(at + 13)?,
+        head: row.get(at + 14)?,
+        reviewer_id: row.get(at + 15)?,
+        review_id: row.get(at + 16)?,
+        report: row.get(at + 17)?,
+        start_id: row.get(at + 18)?,
     })
 }
 
 const TASK_COLUMNS: &str = "task_id, ord, milestone, part, goal, checks_json, prereqs_json, \
-                            path, state, session_id, reason, updated_at";
+                            path, state, session_id, reason, updated_at, branch, base, head, \
+                            reviewer_id, review_id, report, start_id";
 
 impl SpecStore {
     /// Keep `tasks` (planned, written at `paths`) as spec `id`'s tasks,
@@ -368,5 +406,168 @@ impl SpecStore {
             return Err(SpecError::NotFound(format!("task {task} of spec {id}")));
         }
         Ok(())
+    }
+
+    /// Move task `task` of spec `id` from one of `from` to `to`, with its
+    /// reason, only when it is in one of them now: whether it moved. The
+    /// one place two clients acting at once are told apart.
+    pub fn move_task(
+        &self,
+        id: &str,
+        task: &str,
+        from: &[&str],
+        to: &str,
+        reason: Option<&str>,
+        now: i64,
+    ) -> Res<bool> {
+        let changed = self.with(|c| {
+            let mut changed = 0;
+            for f in from {
+                changed += c.execute(
+                    "UPDATE spec_tasks SET state = ?4, reason = ?5, updated_at = ?6 \
+                     WHERE spec_id = ?1 AND task_id = ?2 AND state = ?3",
+                    params![id, task, f, to, reason, now],
+                )?;
+            }
+            Ok(changed)
+        })?;
+        Ok(changed > 0)
+    }
+
+    /// The task (of which spec) whose pending start is `start`.
+    pub fn task_of_start(&self, start: &str) -> Res<Option<(String, SpecTask)>> {
+        self.task_where("start_id = ?1", start)
+    }
+
+    /// The task (of which spec) `session` builds now.
+    pub fn task_of_builder(&self, session: &str) -> Res<Option<(String, SpecTask)>> {
+        self.task_where("session_id = ?1", session)
+    }
+
+    /// The task (of which spec) `session` reviews now.
+    pub fn task_of_reviewer(&self, session: &str) -> Res<Option<(String, SpecTask)>> {
+        self.task_where("reviewer_id = ?1", session)
+    }
+
+    fn task_where(&self, filter: &str, value: &str) -> Res<Option<(String, SpecTask)>> {
+        self.with(|c| {
+            use rusqlite::OptionalExtension;
+            c.query_row(
+                &format!("SELECT spec_id, {TASK_COLUMNS} FROM spec_tasks WHERE {filter}"),
+                params![value],
+                |row| {
+                    let spec: String = row.get(0)?;
+                    Ok((spec, task_row_at(row, 1)?))
+                },
+            )
+            .optional()
+        })
+    }
+
+    /// Forget what the last attempt at `task` left (its branch, report,
+    /// reviewer, and review): a retry starts clean.
+    pub fn reset_task(&self, id: &str, task: &str) -> Res<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE spec_tasks SET branch = NULL, base = NULL, head = NULL, report = NULL, \
+                 reviewer_id = NULL, review_id = NULL, start_id = NULL \
+                 WHERE spec_id = ?1 AND task_id = ?2",
+                params![id, task],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Note the pending start that makes the next builder of `task`.
+    pub fn set_start(&self, id: &str, task: &str, start: Option<&str>) -> Res<()> {
+        self.set_column(id, task, "start_id", start)
+    }
+
+    /// Note task `task`'s branch reviewer, and (once recorded) its review.
+    pub fn set_reviewer(&self, id: &str, task: &str, session: Option<&str>) -> Res<()> {
+        self.set_column(id, task, "reviewer_id", session)
+    }
+
+    pub fn set_review(&self, id: &str, task: &str, review: &str) -> Res<()> {
+        self.set_column(id, task, "review_id", Some(review))
+    }
+
+    fn set_column(&self, id: &str, task: &str, column: &str, value: Option<&str>) -> Res<()> {
+        self.with(|c| {
+            c.execute(
+                &format!("UPDATE spec_tasks SET {column} = ?3 WHERE spec_id = ?1 AND task_id = ?2"),
+                params![id, task, value],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// What a builder reported done: its branch, the commit it forked
+    /// from, its head, and its words.
+    pub fn set_submission(
+        &self,
+        id: &str,
+        task: &str,
+        branch: &str,
+        base: &str,
+        head: &str,
+        report: &str,
+    ) -> Res<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE spec_tasks SET branch = ?3, base = ?4, head = ?5, report = ?6, \
+                 reviewer_id = NULL, review_id = NULL WHERE spec_id = ?1 AND task_id = ?2",
+                params![id, task, branch, base, head, report],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Keep a builder's words without a branch (it reported blocked).
+    pub fn set_report(&self, id: &str, task: &str, report: &str) -> Res<()> {
+        self.set_column(id, task, "report", Some(report))
+    }
+
+    /// Note that `session` (of `role`) was started for `task`.
+    pub fn note_session(
+        &self,
+        id: &str,
+        task: &str,
+        session: &str,
+        role: &str,
+        now: i64,
+    ) -> Res<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO spec_sessions (spec_id, session_id, task_id, role, at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, session, task, role, now],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The sessions spec `id`'s build started: (session, task, role).
+    pub fn build_sessions(&self, id: &str) -> Res<Vec<(String, String, String)>> {
+        self.with(|c| {
+            c.prepare_cached(
+                "SELECT session_id, task_id, role FROM spec_sessions WHERE spec_id = ?1 \
+                 ORDER BY at, rowid",
+            )?
+            .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect()
+        })
+    }
+
+    /// Every approved spec with a task not landed, withdrawn, or stopped:
+    /// the builds the hub still drives.
+    pub fn live_builds(&self) -> Res<Vec<String>> {
+        self.with(|c| {
+            c.prepare_cached(
+                "SELECT DISTINCT spec_id FROM spec_tasks WHERE state NOT IN (?1, ?2, ?3)",
+            )?
+            .query_map(params![LANDED, STOPPED, WITHDRAWN], |r| r.get(0))?
+            .collect()
+        })
     }
 }

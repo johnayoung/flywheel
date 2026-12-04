@@ -553,3 +553,77 @@ fn a_schema_5_specs_db_opens_and_keeps_tasks_after_the_upgrade() {
         ("stopped", Some("why"))
     );
 }
+
+#[test]
+fn a_schema_6_specs_db_opens_and_keeps_its_tasks_with_the_build_columns_added() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SPECS_FILE);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        migrate(&conn, 0).unwrap();
+        // The tables as schema 6 left them: tasks without the build
+        // columns, no sessions table.
+        conn.execute_batch(
+            "DROP TABLE spec_tasks;
+             DROP TABLE spec_sessions;
+             CREATE TABLE spec_tasks (
+                 spec_id TEXT NOT NULL, task_id TEXT NOT NULL, ord INTEGER NOT NULL,
+                 milestone TEXT NOT NULL, part TEXT, goal TEXT NOT NULL,
+                 checks_json TEXT NOT NULL, prereqs_json TEXT NOT NULL, path TEXT NOT NULL,
+                 state TEXT NOT NULL, session_id TEXT, reason TEXT, updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (spec_id, task_id)
+             );
+             INSERT INTO specs (id, name, request, folder, state, size, created_at)
+             VALUES ('spec-0000eeee', 'six', 'r', '/tmp', 'approved', 'S', 1);
+             INSERT INTO spec_tasks VALUES ('spec-0000eeee', 'six-m1', 0, 'M1', NULL, 'g',
+                 '[]', '[]', '/t/six-m1.json', 'building', 's1', NULL, 2);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 6).unwrap();
+    }
+    let store = SpecStore::new(dir.path());
+    let tasks = store.tasks("spec-0000eeee").unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        (tasks[0].state.as_str(), tasks[0].session_id.as_deref()),
+        ("building", Some("s1"))
+    );
+    assert!(tasks[0].branch.is_none() && tasks[0].reviewer_id.is_none());
+    // The new columns and table work.
+    store
+        .set_submission("spec-0000eeee", "six-m1", "b", "base", "head", "done")
+        .unwrap();
+    store
+        .note_session("spec-0000eeee", "six-m1", "s1", build::BUILDER, 3)
+        .unwrap();
+    assert_eq!(store.build_sessions("spec-0000eeee").unwrap().len(), 1);
+    assert_eq!(
+        store.tasks("spec-0000eeee").unwrap()[0].head.as_deref(),
+        Some("head")
+    );
+    // A move names where it comes from: a second one finds it moved.
+    assert!(
+        store
+            .move_task(
+                "spec-0000eeee",
+                "six-m1",
+                &["building"],
+                "in_review",
+                None,
+                4
+            )
+            .unwrap()
+    );
+    assert!(
+        !store
+            .move_task(
+                "spec-0000eeee",
+                "six-m1",
+                &["building"],
+                "in_review",
+                None,
+                5
+            )
+            .unwrap()
+    );
+}

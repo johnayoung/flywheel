@@ -1783,7 +1783,13 @@ pub fn start_prompt(request: &str) -> String {
          parts, its interfaces), mockup interactions (each mapped to a criterion or out), a limits \
          criterion on an L spec, size S, M, or L, and an estimate {{sessions, hours, cost_usd}}. \
          spec_draft's description gives the rules. Criteria state outcomes the operator can \
-         see; a mechanism goes in a decision, never in a criterion. The agents that build the \
+         see; a mechanism goes in a decision, never in a criterion. Give each criterion a command check wherever the \
+         behaviour can be tested without a person, and keep manual checks for look and feel \
+         only; a command check must fail before the work exists, so a test-name filter that \
+         matches nothing is not a check. Before drafting, ask what happens when the feature \
+         stalls, fails, or hits a limit, and cover each case that matters with a criterion or \
+         name it out of scope. For any new tool a session can call, say in a decision which \
+         existing policy and limits apply to it. The agents that build the \
          spec work with the operator: no criterion or decision defends against them. A \
          discussion on a question arrives as a prompt: \
          answer it with spec_ask on that question id and a reply. Never ask the operator in plain \

@@ -495,3 +495,14 @@ fn a_schema_4_specs_db_upgrades_in_place_and_keeps_posters() {
     let asked = store.ask("bare", Path::new("/tmp"), &third, 7).unwrap();
     assert_eq!(asked.spec.posted_by, None);
 }
+
+#[test]
+fn start_prompt_guides_checks() {
+    let prompt = start_prompt("build the thing");
+    assert!(prompt.contains("command check wherever the behaviour can be tested without a person"));
+    assert!(prompt.contains("manual checks for look and feel only"));
+    assert!(prompt.contains("a test-name filter that matches nothing is not a check"));
+    assert!(prompt.contains("what happens when the feature stalls, fails, or hits a limit"));
+    assert!(prompt.contains("name it out of scope"));
+    assert!(prompt.contains("which existing policy and limits apply to it"));
+}

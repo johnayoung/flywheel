@@ -579,6 +579,8 @@ impl Hub {
         }
         // Taken before the launch, so two clicks start one session; put
         // back if it does not start.
+        // Counted in flight until its session is linked to what it was for.
+        let _flying = self.start_flying(&pending.id);
         let taken = self.store().remove_start_request(id, start)?;
         let started = self
             .start_request(&from, &pending)

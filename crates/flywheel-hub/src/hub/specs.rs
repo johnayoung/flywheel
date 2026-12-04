@@ -790,6 +790,7 @@ impl Hub {
             reviewing: None,
             spec: false,
         };
+        let _flying = self.start_flying(&pending.id);
         self.specs
             .set_start(
                 &spec.id,

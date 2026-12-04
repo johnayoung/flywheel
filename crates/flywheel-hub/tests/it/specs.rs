@@ -2978,12 +2978,101 @@ async fn build_stops_a_claim_held_for_hours_stops_the_task() {
     assert!(!failed);
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(hub.view(&id).await["tasks"][0]["state"], "landing");
+    // It entered landing hours ago and the claim is still held.
+    SpecStore::new(&hub.dir.path().join("state"))
+        .set_task(&id, "built-m1", "landing", None, None, 1)
+        .unwrap();
     hub.hub
-        .spec_build_tick_at(flywheel_hub::telemetry::now_ms() + 3 * 3_600_000);
+        .spec_build_tick_at(flywheel_hub::telemetry::now_ms());
     let task = hub.wait_task(&id, 0, "stopped").await;
     assert!(
         task["reason"].as_str().unwrap().contains("held by"),
         "{task}"
     );
+    hub.shutdown().await;
+}
+
+/// Approve the held start `pending` of `from` while another thread ticks
+/// the build as fast as it can: the window between the request being taken
+/// and the session linked must not read as a lost start.
+fn approve_under_ticks(hub: &TestHub, from: &str, pending: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = Arc::new(AtomicBool::new(false));
+    let ticker = {
+        let hub = Arc::clone(&hub.hub);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                hub.spec_build_tick_at(flywheel_hub::telemetry::now_ms());
+            }
+        })
+    };
+    let started = hub.hub.approve_start(from, pending, None, None);
+    stop.store(true, Ordering::Relaxed);
+    ticker.join().unwrap();
+    started.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_restart_a_builder_approved_under_ask_is_not_stopped_while_it_starts() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, spec_session, _) = hub.ready_named("built", built_draft()).await;
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
+    hub.hub
+        .spec_approve(&id, Some(2), &Work::new(hub.dir.path()))
+        .unwrap();
+    assert_eq!(hub.view(&id).await["tasks"][0]["state"], "starting");
+    let record = hub.get(&format!("/api/sessions/{spec_session}")).await;
+    let pending = record["start_requests"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    approve_under_ticks(&hub, &spec_session, &pending);
+    let task = hub.wait_task(&id, 0, "building").await;
+    assert!(task["session"]["id"].is_string(), "{task}");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_restart_a_reviewer_approved_minutes_later_is_not_stopped_while_it_starts() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let sid = hub.builder_of(&id, 0).await;
+    hub.commit_work(&sid).await;
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
+    let (failed, said) = hub
+        .tool(
+            &builder,
+            "build_report",
+            json!({"status": "done", "summary": "built it"}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let task = hub.view(&id).await["tasks"][0].clone();
+    assert_eq!(task["state"], "in_review", "{task}");
+    // The operator allows the reviewer's start minutes after it was asked.
+    SpecStore::new(&hub.dir.path().join("state"))
+        .set_task(&id, "built-m1", "in_review", None, None, 1)
+        .unwrap();
+    let spec_session = hub.view(&id).await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let record = hub.get(&format!("/api/sessions/{spec_session}")).await;
+    let pending = record["start_requests"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    hub.fresh();
+    approve_under_ticks(&hub, &spec_session, &pending);
+    let reviewer = hub.launched().await;
+    let task = hub.view(&id).await["tasks"][0].clone();
+    assert_eq!(task["state"], "in_review", "{task}");
+    assert!(task["reviewer"]["id"].is_string(), "{task}");
+    // Its verdict counts.
+    let (failed, said) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
+    assert!(!failed, "{said}");
+    hub.wait_task(&id, 0, "landed").await;
     hub.shutdown().await;
 }

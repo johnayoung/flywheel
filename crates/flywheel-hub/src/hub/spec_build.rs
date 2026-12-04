@@ -47,7 +47,24 @@ pub(crate) struct BuildRuntime {
     work: Mutex<Option<Arc<dyn SpecWork>>>,
     /// Landings running now: (spec, task).
     landing: Mutex<HashSet<(String, String)>>,
+    /// Starts being made now (ids of pending starts): a start approved or
+    /// begun is in flight until its session is linked, so the tick does
+    /// not read the moment between "request taken" and "session linked"
+    /// as a lost request.
+    flying: Mutex<HashSet<String>>,
     last_tick: AtomicI64,
+}
+
+/// A pending start counted as in flight while this lives.
+pub(crate) struct Flying<'a> {
+    runtime: &'a BuildRuntime,
+    id: String,
+}
+
+impl Drop for Flying<'_> {
+    fn drop(&mut self) {
+        lock(&self.runtime.flying).remove(&self.id);
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -507,6 +524,7 @@ impl Hub {
             reviewing: Some(head.to_owned()),
             spec: false,
         };
+        let _flying = self.start_flying(&pending.id);
         self.specs
             .set_start(
                 &spec.id,
@@ -624,6 +642,7 @@ impl Hub {
             .tasks(spec_id)
             .ok()
             .and_then(|t| t.into_iter().find(|t| t.task_id == task_id));
+        let entered = task.as_ref().map_or(0, |t| t.updated_at);
         let Some((branch, head)) = task.and_then(|t| Some((t.branch?, t.head?))) else {
             return stop("the task has no branch to land".into());
         };
@@ -667,7 +686,10 @@ impl Hub {
                 }
                 // Another `fw land` of this task still runs (the last hub's):
                 // stay landing, the next tick looks again.
-                if said.contains("the task claim for") && said.contains("is held by") {
+                if said.contains("the task claim for")
+                    && said.contains("is held by")
+                    && now_ms() - entered < CLAIM_WAIT_MS
+                {
                     return;
                 }
                 let tail: Vec<char> = said.chars().rev().take(LAND_TAIL_CHARS).collect();
@@ -793,20 +815,28 @@ impl Hub {
             ))
             .into());
         };
-        let moved = self.specs.move_task(
-            id,
-            &task.task_id,
-            &[build::STOPPED],
-            build::PENDING,
-            None,
-            now_ms(),
-        );
-        if !matches!(moved, Ok(true)) {
-            return Err(
-                StateError::Conflict(format!("task {} is retried already", task.task_id)).into(),
+        {
+            // Under the build lock: the tick's next-builder start must not
+            // meet the task pending with the last attempt still on it (and
+            // have its fresh start cleared by the reset).
+            let _one = BUILD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+            let moved = self.specs.move_task(
+                id,
+                &task.task_id,
+                &[build::STOPPED],
+                build::PENDING,
+                None,
+                now_ms(),
             );
+            if !matches!(moved, Ok(true)) {
+                return Err(StateError::Conflict(format!(
+                    "task {} is retried already",
+                    task.task_id
+                ))
+                .into());
+            }
+            self.specs.reset_task(id, &task.task_id).map_err(spec_err)?;
         }
-        self.specs.reset_task(id, &task.task_id).map_err(spec_err)?;
         self.spec_changed(
             id,
             "spec.build",
@@ -995,7 +1025,22 @@ impl Hub {
         }
     }
 
+    /// Count start `id` as in flight until the guard drops.
+    pub(crate) fn start_flying(&self, id: &str) -> Flying<'_> {
+        lock(&self.builds.flying).insert(id.to_owned());
+        Flying {
+            runtime: &self.builds,
+            id: id.to_owned(),
+        }
+    }
+
     fn start_held(&self, start: &str) -> bool {
+        if lock(&self.builds.flying)
+            .iter()
+            .any(|id| start.ends_with(id.as_str()))
+        {
+            return true;
+        }
         self.store()
             .sessions()
             .iter()
@@ -1098,21 +1143,7 @@ impl Hub {
                 }
                 _ => {}
             },
-            build::LANDING => {
-                let running =
-                    lock(&self.builds.landing).contains(&(spec.to_owned(), t.task_id.clone()));
-                if !running && now - t.updated_at > CLAIM_WAIT_MS {
-                    self.stop_task(
-                        spec,
-                        &t.task_id,
-                        &[build::LANDING],
-                        "the landing did not finish in 2 hours: the task claim is held by \
-                         another fw land that has not finished",
-                    );
-                } else {
-                    self.begin_landing(spec, &t.task_id);
-                }
-            }
+            build::LANDING => self.begin_landing(spec, &t.task_id),
             _ => {}
         }
     }

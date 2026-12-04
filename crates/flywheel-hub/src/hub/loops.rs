@@ -20,7 +20,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -841,9 +841,8 @@ fn failed_row(lp: &Loop, cur: &Current, why: &str) -> Iteration {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<std::process::Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    crate::confine::git(dir)
+        .ok()?
         .args(COMMITTER)
         .args(args)
         .stdin(Stdio::null())

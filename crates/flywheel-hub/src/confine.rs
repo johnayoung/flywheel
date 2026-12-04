@@ -1,0 +1,163 @@
+//! Folders whose commands run only inside a sandbox: a spec builder's
+//! folders (see `hub::spec_build`). A builder writes its folder's git
+//! config, hooks, `.git` file, attributes, and build files, so anything
+//! the hub runs there (git for a badge, a close check, a review diff, gh)
+//! could run code the builder planted. Every command the hub runs with
+//! such a folder as its working directory or its `git -C` target goes
+//! through [`command`], which wraps it in that folder's sandbox (the
+//! builder's own masks), or refuses it when the sandbox is not there.
+//!
+//! The registry is process-wide: folders are registered by the hub that
+//! owns the builder, when it cuts the folder, spawns a session there, and
+//! opens its state (so a restarted hub confines them before it runs any
+//! git). A folder once confined stays confined for the process's life.
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{PoisonError, RwLock};
+
+/// How a confined folder's commands run: the sandbox's argv prefix (its
+/// program first, ending in `--`), or why there is none (then they do not
+/// run at all).
+pub type Sandbox = Result<Vec<String>, String>;
+
+static FOLDERS: RwLock<Vec<(PathBuf, Sandbox)>> = RwLock::new(Vec::new());
+
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Confine `folder` (and everything under it) to `sandbox`, replacing what
+/// it had.
+pub fn set(folder: &Path, sandbox: Sandbox) {
+    let root = canonical(folder);
+    let mut folders = FOLDERS.write().unwrap_or_else(PoisonError::into_inner);
+    match folders.iter_mut().find(|(r, _)| *r == root) {
+        Some((_, was)) => *was = sandbox,
+        None => folders.push((root, sandbox)),
+    }
+}
+
+/// The sandbox of the confined folder `dir` lies in (the innermost one),
+/// or `None` when `dir` is in none.
+pub fn of(dir: &Path) -> Option<Sandbox> {
+    let dir = canonical(dir);
+    let folders = FOLDERS.read().unwrap_or_else(PoisonError::into_inner);
+    folders
+        .iter()
+        .filter(|(root, _)| dir.starts_with(root))
+        .max_by_key(|(root, _)| root.components().count())
+        .map(|(_, sandbox)| sandbox.clone())
+}
+
+/// Whether `dir` lies in a confined folder.
+pub fn confined(dir: &Path) -> bool {
+    of(dir).is_some()
+}
+
+/// The folder a command works in: `dir`, or for git the target of its
+/// `-C` options (each relative to the one before).
+fn targets<'a>(
+    program: &OsStr,
+    dir: &Path,
+    args: impl IntoIterator<Item = &'a OsStr>,
+) -> Vec<PathBuf> {
+    let mut found = vec![dir.to_path_buf()];
+    let is_git = Path::new(program).file_name().is_some_and(|n| n == "git");
+    if is_git {
+        let mut at = dir.to_path_buf();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            if arg == "-C" {
+                let Some(next) = args.next() else { break };
+                at = at.join(next);
+                found.push(at.clone());
+            }
+        }
+    }
+    found
+}
+
+/// `program args...` run in `dir`, as a [`Command`] with its arguments
+/// set: wrapped in the sandbox of the confined folder `dir` (or a `git
+/// -C` target) lies in, plain when in none; refused when that folder's
+/// sandbox is unavailable. The caller sets the working directory.
+pub fn command<I, S>(program: &OsStr, dir: &Path, args: I) -> Result<Command, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let args: Vec<S> = args.into_iter().collect();
+    let sandbox = targets(program, dir, args.iter().map(AsRef::as_ref))
+        .iter()
+        .filter_map(|t| of(t))
+        // Refused beats any sandbox: a target without one does not run.
+        .reduce(|a, b| if a.is_err() { a } else { b });
+    match sandbox {
+        None => {
+            let mut command = Command::new(program);
+            command.args(&args);
+            Ok(command)
+        }
+        Some(Err(why)) => Err(format!(
+            "{} runs nothing outside a spec builder's sandbox: {why}",
+            dir.display()
+        )),
+        Some(Ok(prefix)) => {
+            let (bwrap, rest) = prefix
+                .split_first()
+                .ok_or_else(|| "an empty sandbox".to_owned())?;
+            let mut command = Command::new(bwrap);
+            command.args(rest).arg(program).args(&args);
+            Ok(command)
+        }
+    }
+}
+
+/// `git -C dir`, through [`command`]: add its arguments.
+pub fn git(dir: &Path) -> Result<Command, String> {
+    command(OsStr::new("git"), dir, [OsStr::new("-C"), dir.as_os_str()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_confined_folder_wraps_its_commands_and_a_refused_one_runs_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wrapped = tmp.path().join("wrapped");
+        let refused = tmp.path().join("refused");
+        let free = tmp.path().join("free");
+        for d in [&wrapped, &refused, &free] {
+            std::fs::create_dir(d).unwrap();
+        }
+        set(
+            &wrapped,
+            Ok(vec!["/usr/bin/bwrap".into(), "--x".into(), "--".into()]),
+        );
+        set(&refused, Err("no bwrap".into()));
+        let argv = |c: &Command| {
+            std::iter::once(c.get_program())
+                .chain(c.get_args())
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let git = OsStr::new("git");
+        let c = command(git, &wrapped.join("sub"), ["status"]).unwrap();
+        assert_eq!(argv(&c), ["/usr/bin/bwrap", "--x", "--", "git", "status"]);
+        // Through `-C` from elsewhere.
+        let target = wrapped.to_string_lossy().into_owned();
+        let c = command(git, Path::new("/"), ["-C", &target, "status"]).unwrap();
+        assert_eq!(argv(&c)[0], "/usr/bin/bwrap");
+        let c = command(git, &free, ["status"]).unwrap();
+        assert_eq!(argv(&c), ["git", "status"]);
+        let target = refused.to_string_lossy().into_owned();
+        assert!(command(git, Path::new("/"), ["-C", &target, "log"]).is_err());
+        assert!(command(OsStr::new("gh"), &refused, ["pr", "view"]).is_err());
+        // Other programs go by their working directory only.
+        let c = command(OsStr::new("gh"), &free, ["-C", &target]).unwrap();
+        assert_eq!(argv(&c)[0], "gh");
+    }
+}

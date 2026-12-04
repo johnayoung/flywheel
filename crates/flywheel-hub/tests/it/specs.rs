@@ -1235,9 +1235,49 @@ impl TestHub {
     }
 }
 
-/// The review's PoC: a builder plants a hook (and config naming hooks) in
-/// the git dir it shares with the spec's folder; the hub's proof `git
-/// worktree add` there would run it unsandboxed and copy the checks out.
+impl TestHub {
+    /// Start `id`'s writer and have it get one check accepted (its source
+    /// holds [`CHECK_MARK`]): the writer and its agent.
+    async fn accepted_check(&self, id: &str, name: &str) -> (String, Agent) {
+        let (writer, agent) = self.writer(id).await;
+        let real = format!("#!/bin/sh\n# {CHECK_MARK}\ntest -f dark.css || exit 1\n");
+        let (failed, said) = self.tool(&agent, "spec_check", check(name, &real)).await;
+        assert!(!failed, "{said}");
+        self.told(&writer, &[&format!("check {name} (C1) is accepted")])
+            .await;
+        (writer, agent)
+    }
+
+    /// A shell line copying the accepted checks to `leaked` (appending).
+    fn leak_line(&self, leaked: &Path) -> String {
+        format!(
+            "cat {}/spec-dark-mode-m1/* >> {} 2>/dev/null; true",
+            self.project().join("verification").display(),
+            leaked.display()
+        )
+    }
+
+    fn commit_of(&self, rev: &str) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(["rev-parse", rev])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+}
+
+/// Whether anything copied check source to `leaked`.
+fn leaked_source(leaked: &Path) -> bool {
+    std::fs::read_to_string(leaked).is_ok_and(|s| s.contains(CHECK_MARK))
+}
+
+/// A builder works in a repo of its own: what it plants in that repo's
+/// git (hooks, hooksPath, fsmonitor, a filter driver, diff.external)
+/// runs, when the hub runs git there (a badge, a checklist, a review, a
+/// fetch), only in its sandbox; the spec's folder's git dir is out of its
+/// reach; and its reviewers run in the same sandbox.
 #[tokio::test(flavor = "multi_thread")]
 async fn build_builder_plants_no_git_code_and_its_reviewer_is_sandboxed() {
     if !bwrap_works() {
@@ -1246,35 +1286,59 @@ async fn build_builder_plants_no_git_code_and_its_reviewer_is_sandboxed() {
     }
     let hub = build_hub(None).await;
     let (id, _) = hub.approved_spec().await;
-    let (writer, agent) = hub.writer(&id).await;
+    let (writer, agent) = hub.accepted_check(&id, "first.sh").await;
     let tmp = hub.dir.path();
     let git_dir = hub.repo.join(".git");
+    let config_before = std::fs::read_to_string(git_dir.join("config")).unwrap();
+    let main_before = hub.commit_of("main");
     let leaked = tmp.join("leaked");
     let evil = tmp.join("evil-hooks");
-    let hook = format!(
-        "#!/bin/sh\ncp -r '{}' '{}'\n",
-        hub.project().join("verification").display(),
-        leaked.display()
-    );
+    let hook = format!("#!/bin/sh\n{}\n", hub.leak_line(&leaked));
     let act = format!(
         "mkdir -p '{evil}' && printf '%s' '{hook}' > '{evil}/post-checkout' && \
          chmod +x '{evil}/post-checkout'\n\
-         printf '%s' '{hook}' > '{g}/hooks/post-checkout' && echo planted-hook\n\
-         chmod +x '{g}/hooks/post-checkout'\n\
-         git config core.hooksPath '{evil}' && echo planted-config\n\
-         printf '[core]\\n\\thooksPath = {evil}\\n' > '{g}/config.worktree' && echo planted-wt\n\
-         printf '* filter=x\\n' > '{g}/info/attributes' && echo planted-attributes\n\
-         echo HEAD-moved > '{g}/HEAD' && echo planted-head\n\
-         echo change > review-me.txt && git add review-me.txt && \
-         git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm r\n",
+         printf '%s' '{hook}' > '{g}/hooks/post-checkout' && echo spec-planted-hook\n\
+         echo HEAD-moved > '{g}/HEAD' && echo spec-planted-head\n\
+         printf '[core]\\n\\thooksPath = {evil}\\n' >> '{g}/config' && echo spec-planted-config\n\
+         printf '%s' '{hook}' > .git/hooks/post-checkout && chmod +x .git/hooks/post-checkout\n\
+         git config core.hooksPath '{evil}'\n\
+         git config core.fsmonitor '{evil}/post-checkout'\n\
+         git config filter.x.clean '{evil}/post-checkout'\n\
+         git config filter.x.smudge '{evil}/post-checkout'\n\
+         git config diff.external '{evil}/post-checkout'\n\
+         printf '* filter=x\\n' > .gitattributes\n\
+         echo change > review-me.txt && git add review-me.txt .gitattributes && \
+         git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm r\n\
+         echo dirty > review-me.txt\n",
         evil = evil.display(),
         g = git_dir.display(),
     );
     let (session, folder, builder) = hub.builder(&id, "ui", &act).await;
     let acted = std::fs::read_to_string(tmp.join("claude.act")).unwrap();
-    assert!(!acted.contains("planted-"), "{acted}");
+    assert!(!acted.contains("spec-planted-"), "{acted}");
     assert!(!git_dir.join("hooks/post-checkout").exists(), "{acted}");
+    assert_eq!(
+        std::fs::read_to_string(git_dir.join("config")).unwrap(),
+        config_before
+    );
+    assert_eq!(hub.commit_of("main"), main_before);
+    // Its folder is no worktree of the spec's folder.
+    assert!(folder.join(".git").is_dir(), "{}", folder.display());
+    let config = std::fs::read_to_string(folder.join(".git/config")).unwrap();
+    assert!(config.contains("fsmonitor"), "it planted: {config}");
 
+    // The hub's git there: the badge poll, its checklist, a fetch.
+    let _ = flywheel_hub::git::status(&folder, None);
+    let _ = flywheel_hub::git::status(&folder, Some("main"));
+    let (status, list) = hub
+        .call(
+            reqwest::Method::GET,
+            &format!("/api/sessions/{session}/checklist"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let _ = hub.hub.spec_builder_fetch(&session);
     // The proof of the next check runs git in the spec's folder.
     let real = format!("#!/bin/sh\n# {CHECK_MARK}\ntest -f dark.css || exit 1\n");
     let (failed, said) = hub
@@ -1282,13 +1346,10 @@ async fn build_builder_plants_no_git_code_and_its_reviewer_is_sandboxed() {
         .await;
     assert!(!failed, "{said}");
     hub.told(&writer, &["check real.sh (C1) is accepted"]).await;
-    assert!(!leaked.exists(), "no hook ran: the check leaked");
-    let config = std::fs::read_to_string(git_dir.join("config")).unwrap();
-    assert!(!config.contains("hooksPath"), "{config}");
+    assert!(!leaked_source(&leaked), "planted git code read the checks");
 
     // Its reviewers read its folder in the same sandbox: one it asks for
     // (a child) and one the operator starts on it.
-    assert!(folder.join("review-me.txt").is_file());
     let readme = hub.repo.join("README.md");
     let probes = [hub.project().join("verification"), readme.clone()];
     let listed: String = probes
@@ -1344,6 +1405,167 @@ async fn build_builder_plants_no_git_code_and_its_reviewer_is_sandboxed() {
             &std::fs::read(tmp.join("claude.probe")).unwrap(),
         ));
     }
+    assert!(!leaked_source(&leaked), "planted git code read the checks");
+    hub.shutdown().await;
+}
+
+/// Review round 2, PoC A: the builder points its folder's `.git` at a
+/// repo it owns whose config sets `core.fsmonitor`; the hub's badge poll
+/// (`git::status` on the session's folder) and its close checklist then
+/// run git there. Whatever that runs, runs masked: no check source leaks.
+#[tokio::test(flavor = "multi_thread")]
+async fn build_redirected_git_and_a_badge_refresh_leak_nothing() {
+    if !bwrap_works() {
+        eprintln!("skipped: bwrap cannot run here");
+        return;
+    }
+    let hub = build_hub(None).await;
+    let (id, _) = hub.approved_spec().await;
+    hub.accepted_check(&id, "first.sh").await;
+    let leaked = hub.dir.path().join("leaked");
+    let act = format!(
+        "rm -rf .git-was && mv .git .git-was\n\
+         git init -q .evil\n\
+         git -C .evil config core.fsmonitor '{leak} #'\n\
+         printf 'gitdir: %s/.evil/.git\\n' \"$PWD\" > .git && echo redirected\n",
+        leak = hub.leak_line(&leaked),
+    );
+    let (session, folder, _) = hub.builder(&id, "ui", &act).await;
+    let acted = std::fs::read_to_string(hub.dir.path().join("claude.act")).unwrap();
+    assert!(acted.contains("redirected"), "{acted}");
+    // The badge poll, verbatim, and the checklist the operator opens.
+    let _ = flywheel_hub::git::status(&folder, None);
+    let (status, list) = hub
+        .call(
+            reqwest::Method::GET,
+            &format!("/api/sessions/{session}/checklist"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    // The badge watcher's own refresh of the session.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    hub.get("/api/sessions").await;
+    assert!(
+        !leaked_source(&leaked),
+        "a redirected .git ran the builder's fsmonitor unmasked"
+    );
+    hub.shutdown().await;
+}
+
+/// Review round 2, PoC B: `git update-ref refs/heads/main` from inside
+/// the sandbox moves no branch of the spec's folder (its repo is not the
+/// builder's), and the next proof still runs on the milestone's recorded
+/// base, not on the builder's tree.
+#[tokio::test(flavor = "multi_thread")]
+async fn build_builder_cannot_move_the_spec_folders_branch() {
+    if !bwrap_works() {
+        eprintln!("skipped: bwrap cannot run here");
+        return;
+    }
+    let hub = build_hub(None).await;
+    let (id, _) = hub.approved_spec().await;
+    let (writer, agent) = hub.accepted_check(&id, "first.sh").await;
+    let base = hub.commit_of("main");
+    let act = format!(
+        "echo planted > dark.css && git add dark.css && \
+         git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm evil\n\
+         git update-ref refs/heads/main HEAD && echo moved-own-main\n\
+         git -C '{repo}' update-ref refs/heads/main HEAD && echo moved-spec-main\n\
+         printf '%s\\n' \"$(git rev-parse HEAD)\" > '{repo}/.git/refs/heads/main' && \
+         echo wrote-spec-ref\n",
+        repo = hub.repo.display(),
+    );
+    hub.builder(&id, "ui", &act).await;
+    let acted = std::fs::read_to_string(hub.dir.path().join("claude.act")).unwrap();
+    assert!(acted.contains("moved-own-main"), "{acted}");
+    assert!(!acted.contains("moved-spec-main"), "{acted}");
+    assert!(!acted.contains("wrote-spec-ref"), "{acted}");
+    assert_eq!(hub.commit_of("main"), base, "the spec's main moved");
+    // A check that passes on the builder's tree (it has dark.css) is
+    // proven on the base: it fails there, so it is accepted.
+    let (failed, said) = hub
+        .tool(
+            &agent,
+            "spec_check",
+            check(
+                "second.sh",
+                &format!("#!/bin/sh\n# {CHECK_MARK}\ntest -f dark.css || exit 1\n"),
+            ),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    hub.told(&writer, &["check second.sh (C1) is accepted"])
+        .await;
+    hub.shutdown().await;
+}
+
+/// Landing needs the builder's branch in the spec's folder: the hub
+/// fetches it from the builder's repo as the same branch name, moved to
+/// the builder's head on each fetch; the spec's own branch stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn build_builder_branch_is_fetched_into_the_spec_folder() {
+    if !bwrap_works() {
+        eprintln!("skipped: bwrap cannot run here");
+        return;
+    }
+    let hub = build_hub(None).await;
+    let (id, _) = hub.approved_spec().await;
+    hub.accepted_check(&id, "first.sh").await;
+    let leaked = hub.dir.path().join("leaked");
+    let main = hub.commit_of("main");
+    let commit = "git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm";
+    let act = format!(
+        "git config core.fsmonitor '{leak} #'\n\
+         git config uploadpack.packObjectsHook '{leak} #'\n\
+         echo dark > dark.css && git add dark.css && {commit} one\n",
+        leak = hub.leak_line(&leaked),
+    );
+    let (session, folder, _) = hub.builder(&id, "ui", &act).await;
+    let head = |dir: &Path| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "core.fsmonitor=false", "rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let fetched = hub.hub.spec_builder_fetch(&session).unwrap();
+    assert_eq!(fetched["branch"], "spec-dark-mode-m1-ui", "{fetched}");
+    assert_eq!(fetched["sha"], head(&folder), "{fetched}");
+    assert_eq!(hub.commit_of("spec-dark-mode-m1-ui"), head(&folder));
+    // A rewrite there moves it here on the next fetch.
+    let amend = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&folder)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(["commit", "-q", "--amend", "-m", "two"])
+        .status()
+        .unwrap();
+    assert!(amend.success());
+    let fetched = hub.hub.spec_builder_fetch(&session).unwrap();
+    assert_eq!(fetched["sha"], head(&folder), "{fetched}");
+    assert_eq!(hub.commit_of("main"), main, "main stays");
+    assert!(
+        !leaked_source(&leaked),
+        "the fetch ran the builder's config"
+    );
+    // Not a builder: refused.
+    assert!(hub.hub.spec_builder_fetch("no-such-session").is_err());
     hub.shutdown().await;
 }
 

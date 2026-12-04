@@ -14,7 +14,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// A blob larger than this is placed but not read (lines 0, no imports).
@@ -284,9 +284,8 @@ fn changed_files(dir: &Path, base: Option<&str>) -> Vec<String> {
 }
 
 fn git_text(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let out = crate::confine::git(dir)
+        .ok()?
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -381,9 +380,7 @@ pub fn read_tree(
     commit: &str,
     blobs: &mut BlobCache,
 ) -> Result<Vec<(String, Option<String>)>, String> {
-    let listing = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let listing = crate::confine::git(repo)?
         .args(["ls-tree", "-r", "-l", "-z", commit])
         .stdin(Stdio::null())
         .output()
@@ -436,9 +433,7 @@ fn cat_blobs(repo: &Path, shas: &[String]) -> Result<Vec<(String, Option<String>
     if shas.is_empty() {
         return Ok(Vec::new());
     }
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let mut child = crate::confine::git(repo)?
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

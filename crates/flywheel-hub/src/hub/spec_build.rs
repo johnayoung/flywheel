@@ -53,6 +53,8 @@ struct Proof {
     project: PathBuf,
     path: PathBuf,
     sha: String,
+    /// The milestone's recorded base commit: proven on it.
+    base: String,
     markdown: String,
     submission: build::CheckSubmission,
 }
@@ -188,6 +190,7 @@ impl Hub {
     pub fn spec_writer(self: &Arc<Self>, id: &str, milestone: &str) -> Result<Value, HubError> {
         let (record, draft, markdown) = self.approved_spec(id)?;
         let milestone = Self::known_milestone(&record, &draft, milestone)?;
+        self.milestone_base(id, &milestone, &record.spec.folder)?;
         let slug = record.spec.name.clone();
         let task = build::task_id(&slug, &milestone);
         let criteria = build::milestone_criteria(&draft.body, &milestone);
@@ -262,21 +265,14 @@ impl Hub {
         let first = build::builder_prompt(prompt, &details);
         let kind = self.spec_kind(&record);
         let (workspace_id, folder) = self.spec_workspace(&record.spec.folder)?;
-        let head = match crate::git::guarded_answer(
-            &folder,
-            &["rev-parse", "--verify", "HEAD^{commit}"],
-        ) {
-            Ok((true, head)) if !head.is_empty() => head,
-            _ => {
-                return Err(invalid(format!(
-                    "{} has no commit to build on",
-                    folder.display()
-                )));
-            }
-        };
+        let base = self.milestone_base(id, &milestone, &folder)?;
         let mut plan = crate::git::plan(&folder, &branch, "", None).map_err(StateError::Invalid)?;
-        plan.start = Some(head);
-        let worktree = crate::git::create_guarded(&folder, &plan).map_err(HubError::Internal)?;
+        plan.start = Some(base);
+        // A repo of its own, not a worktree: it shares no git dir (config,
+        // hooks, refs) with the spec's folder, which stays wholly masked.
+        let worktree = crate::git::clone_guarded(&folder, &plan).map_err(HubError::Internal)?;
+        // Whatever the hub runs there from now on runs in its sandbox.
+        crate::confine::set(&worktree.path, self.builder_git_sandbox(id));
         let started = self.create_session(CreateSession {
             workspace_id,
             repo: Some(folder),
@@ -319,6 +315,93 @@ impl Hub {
         );
         self.emit(super::HubEvent::Sessions);
         Ok(json!({ "session": session, "branch": branch, "folder": worktree.path }))
+    }
+
+    /// The base commit of `id`'s `milestone` (see
+    /// [`crate::specs::SpecStore::milestone_base`]): recorded from `folder`'s
+    /// HEAD by the milestone's first writer or builder start.
+    fn milestone_base(&self, id: &str, milestone: &str, folder: &Path) -> Result<String, HubError> {
+        if let Some(base) = self.specs.recorded_base(id, milestone).map_err(spec_err)? {
+            return Ok(base);
+        }
+        let head =
+            match crate::git::guarded_answer(folder, &["rev-parse", "--verify", "HEAD^{commit}"]) {
+                Ok((true, head)) if !head.trim().is_empty() => head.trim().to_owned(),
+                _ => {
+                    return Err(invalid(format!(
+                        "{} has no commit to build on",
+                        folder.display()
+                    )));
+                }
+            };
+        self.specs
+            .milestone_base(id, milestone, &head, now_ms())
+            .map_err(spec_err)
+    }
+
+    /// The sandbox every command the hub runs in a folder of spec
+    /// `spec_id`'s builders runs in (see [`crate::confine`]): the
+    /// builder's own masks, nothing bound back. `Err` (nothing runs there)
+    /// without a working bwrap or the masks.
+    pub(super) fn builder_git_sandbox(&self, spec_id: &str) -> crate::confine::Sandbox {
+        let program = self.sandbox_program()?;
+        let (_, plan) = self.builder_masks(spec_id).map_err(|e| e.to_string())?;
+        Ok(build::sandbox_args(&program, &plan))
+    }
+
+    /// Confine the folders of builder-lineage session `record` (its cwd
+    /// and its worktree) to its spec's sandbox; nothing for another
+    /// session.
+    pub(super) fn confine_builder(&self, record: &SessionRecord) {
+        let Some(spec) = &record.spec_builder else {
+            return;
+        };
+        let sandbox = self.builder_git_sandbox(spec);
+        crate::confine::set(&record.cwd, sandbox.clone());
+        if let Some(worktree) = &record.worktree {
+            crate::confine::set(&worktree.path, sandbox);
+        }
+    }
+
+    /// Fetch builder `session`'s branch from its own repo into its spec's
+    /// folder, as the same branch name there (moved to the builder's
+    /// head): `{branch, sha}`. Landing (`fw land BRANCH`) runs in the
+    /// spec's folder and needs it there.
+    ///
+    /// The fetch runs in the spec's folder, guarded; it reads the
+    /// builder's repo only through `git upload-pack`, which runs in the
+    /// builder's sandbox, since it is the one side that reads that repo's
+    /// config. The fetching side runs nothing of the builder's: it takes
+    /// objects (checked as they arrive) and moves exactly one ref.
+    pub fn spec_builder_fetch(&self, session: &str) -> Result<Value, HubError> {
+        let builder = self
+            .specs
+            .builder_of(session)
+            .map_err(spec_err)?
+            .ok_or_else(|| invalid(format!("{session} builds no part of a spec")))?;
+        let record = self.store().session(session)?.clone();
+        let worktree = record
+            .worktree
+            .clone()
+            .filter(crate::git::WorktreeRef::is_clone)
+            .ok_or_else(|| invalid(format!("{} has no repo of its own", record.name)))?;
+        let spec = self.specs.get(&builder.spec_id).map_err(spec_err)?.spec;
+        let sandbox = self.builder_git_sandbox(&builder.spec_id).map_err(|why| {
+            invalid(format!(
+                "{} cannot be read outside its sandbox: {why}",
+                record.name
+            ))
+        })?;
+        let sha = crate::git::fetch_branch(&spec.folder, &worktree.path, &builder.branch, &sandbox)
+            .map_err(HubError::Internal)?;
+        self.spec_changed(
+            &builder.spec_id,
+            "spec.builder_fetched",
+            Some(session),
+            json!({ "spec": builder.spec_id, "milestone": builder.milestone,
+                    "branch": builder.branch, "sha": sha }),
+        );
+        Ok(json!({ "branch": builder.branch, "sha": sha }))
     }
 
     /// The spec's folder, and what a builder of spec `spec_id` has
@@ -374,9 +457,10 @@ impl Hub {
     }
 
     /// bwrap's argv prefix for a spawn of builder `record` of spec
-    /// `spec_id`; refused (no spawn) without a working bwrap, or when what
-    /// it must be given back (its folder, its git dir) is a masked path,
-    /// holds one, or lies in one.
+    /// `spec_id`; refused (no spawn) without a working bwrap, or when its
+    /// folder is a masked path, holds one, or lies in one. Its folder is a
+    /// repo of its own (or a worktree of one), so no git dir of the spec's
+    /// folder is bound back: that folder stays wholly masked.
     pub(super) fn builder_sandbox(
         &self,
         record: &SessionRecord,
@@ -388,7 +472,7 @@ impl Hub {
                 record.name
             ))
         })?;
-        let (folder, mut plan) = self.builder_masks(spec_id)?;
+        let (_, mut plan) = self.builder_masks(spec_id)?;
         let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
         let cwd = canonical(&record.cwd);
         let artifacts = canonical(&crate::reports::artifacts_dir(
@@ -396,41 +480,13 @@ impl Hub {
             &record.id,
         ));
         let socket = self.report_socket();
-        let spec_git = git_common_dir(&folder);
-        let mut keeps = vec![cwd.clone()];
+        let mut keeps = vec![cwd];
+        // Its git dir, where its folder is a worktree (a builder's child
+        // cut from the builder's repo): checked like the folder.
         if let Some(common) = git_common_dir(&record.cwd) {
-            keeps.push(common.clone());
-            // What git in the spec's folder runs (hooks, config, attributes,
-            // HEAD) stays as it is: the hub and the writer use that repo.
-            for (name, dir) in [
-                ("hooks", true),
-                ("info", true),
-                ("config", false),
-                ("config.worktree", false),
-                ("HEAD", false),
-            ] {
-                let path = common.join(name);
-                plan.read_only.push(if dir {
-                    private_dir(&path)?
-                } else {
-                    existing_file(&path)?
-                });
-            }
-            // Its own worktree's config, read where worktree config is on.
-            if let Ok((true, own)) =
-                crate::git::guarded_answer(&record.cwd, &["rev-parse", "--absolute-git-dir"])
-            {
-                let own = canonical(Path::new(own.trim()));
-                if own.starts_with(&common) && own != common {
-                    plan.read_only
-                        .push(existing_file(&own.join("config.worktree"))?);
-                }
-            }
+            keeps.push(common);
         }
-        let inside_ok: Vec<PathBuf> = [Some(artifacts.clone()), Some(socket.clone()), spec_git]
-            .into_iter()
-            .flatten()
-            .collect();
+        let inside_ok = [artifacts.clone(), socket.clone()];
         for keep in &keeps {
             if let Some(why) = build::keep_refusal(keep, &plan.masks, &inside_ok) {
                 return Err(invalid(format!(
@@ -477,6 +533,16 @@ impl Hub {
         let (record, draft, markdown) = self.approved_spec(&spec_id)?;
         build::held_out_criterion(&draft.body, &submission.milestone, &submission.criterion)
             .map_err(StateError::Invalid)?;
+        let base = self
+            .specs
+            .recorded_base(&spec_id, &submission.milestone)
+            .map_err(spec_err)?
+            .ok_or_else(|| {
+                invalid(format!(
+                    "{} has no recorded base: start its writer again",
+                    submission.milestone
+                ))
+            })?;
         let accepted = self
             .specs
             .checks(&spec_id, &submission.milestone)
@@ -532,6 +598,7 @@ impl Hub {
             project,
             path,
             sha,
+            base,
             markdown,
             submission,
         };
@@ -618,6 +685,7 @@ impl Hub {
             jail.as_deref(),
             &self.options.state_dir,
             &proof.folder,
+            &proof.base,
             &proof.path,
             self.options.spec_proof_timeout,
         );
@@ -864,7 +932,7 @@ fn write_atomic(file: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
-/// Run `script` with a throwaway detached worktree of `folder`'s HEAD as
+/// Run `script` with a throwaway detached worktree of `folder` at `base` as
 /// its working directory, for at most `timeout`: how it ended and the
 /// last [`build::OUTPUT_TAIL`] bytes of its output. The worktree lives
 /// under the hub's state dir and is removed after. With `jail` (bwrap)
@@ -874,6 +942,7 @@ fn run_proof(
     jail: Option<&Path>,
     state_dir: &Path,
     folder: &Path,
+    base: &str,
     script: &Path,
     timeout: Duration,
 ) -> (ProofEnd, String) {
@@ -887,7 +956,7 @@ fn run_proof(
     }
     let tree = root.join(&id);
     let tree_arg = tree.to_string_lossy().into_owned();
-    match crate::git::guarded_answer(folder, &["worktree", "add", "--detach", &tree_arg, "HEAD"]) {
+    match crate::git::guarded_answer(folder, &["worktree", "add", "--detach", &tree_arg, base]) {
         Ok((true, _)) => {}
         Ok((false, out)) | Err(out) => {
             return (
@@ -1097,6 +1166,9 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
         git(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let base = crate::git::commit_id(&repo, "HEAD").unwrap();
+        // The branch moves on; the proof stays on the base.
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "later"]);
         let ran = tmp.path().join("ran");
         let planted = format!("#!/bin/sh\necho \"$0\" >> '{}'\n", ran.display());
         // What a builder could write into the git dir it shares: a hook,
@@ -1116,9 +1188,15 @@ mod tests {
             &["config", "core.fsmonitor", monitor.to_str().unwrap()],
         );
         let check = tmp.path().join("check.sh");
-        script(&check, "#!/bin/sh\ngit status --short >/dev/null\nexit 1\n");
+        script(
+            &check,
+            &format!(
+                "#!/bin/sh\ngit status --short >/dev/null\n\
+                 test \"$(git rev-parse HEAD)\" = {base} || exit 3\nexit 1\n"
+            ),
+        );
         let state = tmp.path().join("state");
-        let (end, output) = run_proof(None, &state, &repo, &check, Duration::from_secs(60));
+        let (end, output) = run_proof(None, &state, &repo, &base, &check, Duration::from_secs(60));
         assert_eq!(end, ProofEnd::Exited(Some(1)), "{output}");
         assert!(
             !ran.exists(),

@@ -9,7 +9,7 @@
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -193,9 +193,11 @@ fn drain(mut from: impl Read, limit: usize) -> (Vec<u8>, bool) {
 /// Run `spec` to its end or its deadline.
 pub fn run(spec: &Spec<'_>) -> Result<Output, RunError> {
     let _slot = Slot::take()?;
-    let mut command = Command::new(spec.program);
+    // In a spec builder's folder it runs in that builder's sandbox, or not
+    // at all (see `crate::confine`).
+    let mut command = crate::confine::command(OsStr::new(spec.program), spec.dir, spec.args.iter())
+        .map_err(RunError::Io)?;
     command
-        .args(spec.args.iter().map(OsStr::new))
         .current_dir(spec.dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")

@@ -166,10 +166,12 @@ pub fn run(
         Ok(file) => file,
         Err(e) => return finish(None, Some(format!("cannot write its output: {e}"))),
     };
-    let mut cmd = std::process::Command::new("sh");
-    cmd.arg("-c")
-        .arg(command)
-        .current_dir(dir)
+    // In a spec builder's folder: in its sandbox, or not at all.
+    let mut cmd = match crate::confine::command(std::ffi::OsStr::new("sh"), dir, ["-c", command]) {
+        Ok(cmd) => cmd,
+        Err(why) => return finish(None, Some(format!("did not start: {why}"))),
+    };
+    cmd.current_dir(dir)
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(std::process::Stdio::null())

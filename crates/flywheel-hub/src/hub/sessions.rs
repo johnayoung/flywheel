@@ -281,6 +281,11 @@ impl Hub {
             }
             None => None,
         };
+        // A builder's child's new worktree runs the hub's commands in the
+        // builder's sandbox from the moment it exists.
+        if let (Some(spec), Some(cut)) = (&spec_builder, &worktree) {
+            crate::confine::set(&cut.path, self.builder_git_sandbox(spec));
+        }
         let name = match (name, &worktree) {
             (Some(name), _) => name,
             (None, Some(_)) => self.unique_session_name(
@@ -399,7 +404,18 @@ impl Hub {
         let canonical = repo
             .canonical()
             .map_err(|e| StateError::Invalid(format!("folder {}: {e}", repo.display())))?;
-        if !workspace.has_folder(&canonical) {
+        // A spec builder's repo of its own counts as its workspace's: its
+        // children (a reviewer) cut their worktrees from it.
+        let builder_repo = || {
+            self.store().sessions().iter().any(|s| {
+                s.workspace_id == workspace.id
+                    && s.spec_builder.is_some()
+                    && s.worktree
+                        .as_ref()
+                        .is_some_and(|w| w.is_clone() && w.path == canonical)
+            })
+        };
+        if !workspace.has_folder(&canonical) && !builder_repo() {
             return Err(StateError::Invalid(format!(
                 "folder {} is not part of workspace {}",
                 canonical.display(),
@@ -769,6 +785,9 @@ impl Hub {
             ))
             .into());
         }
+        // A builder's folders run the hub's commands in its sandbox from
+        // before anything runs there.
+        self.confine_builder(record);
         let weak: Weak<Self> = Arc::downgrade(self);
         let exit_id = record.id.clone();
         let (kind, mut argv) = match &record.fallback_command {

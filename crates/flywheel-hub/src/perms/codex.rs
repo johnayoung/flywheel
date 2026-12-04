@@ -295,9 +295,10 @@ fn codex_dirs_under(root: &Path) -> Result<Vec<PathBuf>, (Vec<PathBuf>, String)>
 /// The `.codex/` directories (or symlinks) git tracks or would add under
 /// `root`, wherever they sit -- including the trees the walk skips.
 fn codex_dirs_in_git(root: &Path) -> Vec<PathBuf> {
-    let Ok(out) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let Ok(mut git) = crate::confine::git(root) else {
+        return Vec::new();
+    };
+    let Ok(out) = git
         .args([
             "ls-files",
             "-z",

@@ -154,6 +154,13 @@ const V3_DDL: &str = "CREATE TABLE IF NOT EXISTS spec_builders (
                  kind      TEXT NOT NULL CHECK (kind IN ('binding', 'fixture')),
                  text      TEXT NOT NULL,
                  PRIMARY KEY (spec_id, milestone, seq)
+             );
+             CREATE TABLE IF NOT EXISTS spec_bases (
+                 spec_id     TEXT NOT NULL,
+                 milestone   TEXT NOT NULL,
+                 sha         TEXT NOT NULL,
+                 recorded_at INTEGER NOT NULL,
+                 PRIMARY KEY (spec_id, milestone)
              );";
 
 /// Where a spec is.
@@ -1622,6 +1629,37 @@ impl SpecStore {
                 params![id, at, sessions, minutes, cost_usd],
             )?;
             Ok(())
+        })
+    }
+
+    /// The base commit of `id`'s `milestone`: the one recorded when its
+    /// first writer or builder started, else `head`, recorded now. Checks
+    /// are proven on it and builders cut from it, whatever the spec's
+    /// folder has checked out later.
+    pub fn milestone_base(&self, id: &str, milestone: &str, head: &str, now: i64) -> Res<String> {
+        self.with(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO spec_bases (spec_id, milestone, sha, recorded_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, milestone, head, now],
+            )?;
+            c.query_row(
+                "SELECT sha FROM spec_bases WHERE spec_id = ?1 AND milestone = ?2",
+                params![id, milestone],
+                |r| r.get(0),
+            )
+        })
+    }
+
+    /// The recorded base commit of `id`'s `milestone`, if one started.
+    pub fn recorded_base(&self, id: &str, milestone: &str) -> Res<Option<String>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT sha FROM spec_bases WHERE spec_id = ?1 AND milestone = ?2",
+                params![id, milestone],
+                |r| r.get(0),
+            )
+            .optional()
         })
     }
 

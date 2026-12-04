@@ -790,6 +790,18 @@ impl Hub {
         hub.recordings.clear_stale();
         // Records from before owners or labels existed get their parent.
         hub.refresh_parents();
+        // Builders' folders are confined before any git runs there (the
+        // badge watcher below, a close, a review).
+        let builders: Vec<_> = hub
+            .store()
+            .sessions()
+            .iter()
+            .filter(|s| s.spec_builder.is_some())
+            .cloned()
+            .collect();
+        for record in &builders {
+            hub.confine_builder(record);
+        }
         let server = ReportServer::bind(&hub.options.state_dir, hub.report_handler())?;
         *hub.report.lock().unwrap_or_else(PoisonError::into_inner) = Some(server);
         crate::transcript::spawn_watcher(&hub);

@@ -1,0 +1,35 @@
+{
+  "enabledPlugins": {
+    "cloudflare@cloudflare": false
+  },
+  "disableClaudeAiConnectors": true,
+  "skillOverrides": {
+    "amazon-bedrock": "off",
+    "aws-ai-ml": "off",
+    "aws-auth": "off",
+    "aws-billing-and-cost-management": "off",
+    "aws-blocks": "off",
+    "aws-cdk": "off",
+    "aws-cloudformation": "off",
+    "aws-compute": "off",
+    "aws-containers": "off",
+    "aws-database": "off",
+    "aws-deployment": "off",
+    "aws-iam": "off",
+    "aws-messaging-and-streaming": "off",
+    "aws-networking": "off",
+    "aws-observability": "off",
+    "aws-sdk-js-v3-usage": "off",
+    "aws-sdk-python-usage": "off",
+    "aws-sdk-swift-usage": "off",
+    "aws-security": "off",
+    "aws-serverless": "off",
+    "aws-storage": "off",
+    "aws-well-architected-review": "off",
+    "defi-integration": "off",
+    "launch-with-aws": "off",
+    "signing-in-to-aws": "off",
+    "supabase": "off",
+    "supabase-postgres-best-practices": "off"
+  }
+}

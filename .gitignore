@@ -16,9 +16,10 @@ Thumbs.db
 # $FLYWHEEL_HOME/projects/<id>/); safe to delete, never to commit.
 /.flywheel/
 
-# Claude Code local config (workflows are tracked; the rest is local)
+# Claude Code local config (workflows + shared settings.json are tracked; the rest is local)
 .claude/*
 !.claude/workflows/
+!.claude/settings.json
 
 # Serena MCP (symbol retrieval) per-project cache/config/memories
 .serena/

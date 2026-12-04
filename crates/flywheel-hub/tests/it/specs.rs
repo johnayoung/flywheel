@@ -1000,7 +1000,11 @@ async fn spec_start_obeys_policy_ask_until_the_operator_approves() {
         .await;
     assert!(!failed, "{said}");
     let spec = hub.get(&format!("/api/specs/{}", spec_id(&said))).await;
-    assert_eq!(spec["spec"]["session_id"], view.record.id.as_str(), "{spec}");
+    assert_eq!(
+        spec["spec"]["session_id"],
+        view.record.id.as_str(),
+        "{spec}"
+    );
     assert_eq!(spec["spec"]["posted_by_session"], caller_id.as_str());
     hub.shutdown().await;
 }

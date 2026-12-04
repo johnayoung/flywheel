@@ -4,12 +4,19 @@
 //! export to the project's specs dir, a resumed session, and the
 //! `spec:<id>` hold while a batch waits on the operator.
 
-use super::starts::{Opened, running_agent};
+use super::starts::{Opened, refused, running_agent};
 use super::{CreateSession, Hub, HubError, HubEvent, SessionView};
-use crate::agent::SessionKind;
+use crate::agent::{AgentLaunch, SessionKind};
+use crate::config::SpecRole;
+use crate::fanout::GraderSpec;
+use crate::fanout::promote::{TaskDraft, TaskFilePlan, TaskWritten};
+use crate::flywheel::FlywheelProvider;
 use crate::holds::{Hold, HoldKind};
-use crate::specs::{self, Answer, Poster, SpecError, SpecRecord};
-use crate::state::{PendingStart, SessionRecord, StartPolicy, StateError, new_id};
+use crate::specs::build::{self, PlannedTask, SpecTask};
+use crate::specs::{self, Answer, Poster, Spec, SpecError, SpecRecord};
+use crate::state::{
+    PendingStart, SessionRecord, StartPolicy, StateError, WorktreeRequest, new_id, validate_name,
+};
 use crate::telemetry::now_ms;
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -17,9 +24,90 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Writes an approved spec's markdown into `folder`'s project specs dir
-/// as `NNNNN-FEATURE-<slug>.md`; the path written.
-pub type SpecExporter<'a> = &'a dyn Fn(&Path, &str, &str) -> Result<PathBuf, String>;
+/// What approving a spec writes into its folder: the exported spec and
+/// the tasks of its directory work source (the [`FlywheelProvider`] seam).
+pub trait SpecWork {
+    /// The spec's markdown in the project's specs dir as
+    /// `NNNNN-FEATURE-<slug>.md`; the path written.
+    fn export_spec(&self, folder: &Path, slug: &str, markdown: &str) -> Result<PathBuf, String>;
+    /// What writing `draft` as a task would write (see
+    /// [`FlywheelProvider::plan_task`]).
+    fn plan_task(&self, folder: &Path, draft: &TaskDraft) -> Result<TaskFilePlan, String>;
+    /// Write `draft` as a new task file (see [`FlywheelProvider::write_task`]).
+    fn write_task(
+        &self,
+        folder: &Path,
+        draft: &TaskDraft,
+        contents: &str,
+    ) -> Result<TaskWritten, String>;
+}
+
+/// A flywheel provider as the spec flow's writer.
+pub struct ViaProvider<'a>(pub &'a dyn FlywheelProvider);
+
+impl SpecWork for ViaProvider<'_> {
+    fn export_spec(&self, folder: &Path, slug: &str, markdown: &str) -> Result<PathBuf, String> {
+        self.0.export_spec(folder, slug, markdown)
+    }
+    fn plan_task(&self, folder: &Path, draft: &TaskDraft) -> Result<TaskFilePlan, String> {
+        self.0.plan_task(folder, draft)
+    }
+    fn write_task(
+        &self,
+        folder: &Path,
+        draft: &TaskDraft,
+        contents: &str,
+    ) -> Result<TaskWritten, String> {
+        self.0.write_task(folder, draft, contents)
+    }
+}
+
+/// The label a builder session carries: `<spec id>/<task id>`.
+pub const SPEC_TASK_LABEL: &str = "spec.task";
+
+/// The task draft for `task` of `spec`, exported to `export`.
+fn task_draft(spec: &Spec, task: &PlannedTask, export: &Path) -> TaskDraft {
+    let mut tags = vec![
+        format!("spec-{}", spec.name),
+        format!(
+            "milestone:{}",
+            crate::fanout::promote::slug(&task.milestone, 40)
+        ),
+    ];
+    tags.extend(task.criteria().into_iter().map(|c| format!("delivers:{c}")));
+    TaskDraft {
+        task_id: task.id.clone(),
+        phase: Some(spec.name.clone()),
+        goal: task.goal.clone(),
+        notes: task.notes.clone(),
+        relevant: Vec::new(),
+        constraints: vec![
+            "Build only this task: the spec's other tasks are built separately.".into(),
+            "Follow the Decisions table of the approved spec; its decisions are binding.".into(),
+            "If a criterion cannot be met as written, stop and say so; do not work around it."
+                .into(),
+        ],
+        references: vec![format!(
+            "{} -- the approved spec (its criteria, decisions, and milestones)",
+            export.display()
+        )],
+        non_goals: Vec::new(),
+        edge_cases: Vec::new(),
+        tags,
+        graders: task
+            .checks
+            .iter()
+            .filter(|c| c.kind == "command")
+            .map(|c| GraderSpec {
+                run: c.how.clone(),
+                name: Some(c.id.clone()),
+                held_out: false,
+            })
+            .collect(),
+        protect: Vec::new(),
+        prerequisites: task.prerequisites.clone(),
+    }
+}
 
 fn spec_err(e: SpecError) -> HubError {
     match e {
@@ -174,6 +262,10 @@ impl Hub {
             reviewing: None,
             spec: true,
         };
+        let pending = PendingStart {
+            launch: self.role_launch(pending.kind, SpecRole::Spec),
+            ..pending
+        };
         Ok(match self.decide_start(&from, policy, pending)? {
             Opened::Started(view) => format!(
                 "{}\nSpec session started; the operator answers its questions in the Specs view.",
@@ -194,6 +286,29 @@ impl Hub {
         pending: &PendingStart,
         view: &SessionView,
     ) {
+        // A builder's start the operator allowed or the hub made.
+        let built = pending
+            .labels
+            .get(SPEC_TASK_LABEL)
+            .and_then(|v| v.split_once('/'));
+        if let Some((spec, task)) = built {
+            match self.specs.set_task(
+                spec,
+                task,
+                build::BUILDING,
+                Some(&view.record.id),
+                None,
+                now_ms(),
+            ) {
+                Ok(()) => self.spec_changed(
+                    spec,
+                    "spec.build",
+                    Some(&view.record.id),
+                    json!({ "spec": spec, "task": task }),
+                ),
+                Err(e) => eprintln!("fw hub: spec {spec}: linking builder of {task}: {e:?}"),
+            }
+        }
         if !pending.spec {
             return;
         }
@@ -245,14 +360,51 @@ impl Hub {
         Ok(self.view_of(&record))
     }
 
-    fn view_of(&self, record: &SpecRecord) -> Value {
-        let session = record.spec.session_id.as_deref().map(|sid| {
+    /// A session of a spec as the view lists it: its name, whether it
+    /// runs, and the model it runs on (as it reports, else as launched).
+    fn session_ref(&self, sid: &str) -> Value {
+        let (name, live, launched) = {
             let store = self.store();
             match store.session(sid) {
-                Ok(r) => json!({ "id": sid, "name": r.name, "live": running_agent(r) }),
-                Err(_) => json!({ "id": sid, "name": sid, "live": false }),
+                Ok(r) => (
+                    r.name.clone(),
+                    running_agent(r),
+                    r.launch.as_ref().and_then(|l| l.model.clone()),
+                ),
+                Err(_) => (sid.to_owned(), false, None),
             }
-        });
+        };
+        let reported = self.telemetry().snapshot(sid).and_then(|s| s.model);
+        json!({ "id": sid, "name": name, "live": live,
+                "model": reported.clone().or(launched), "model_reported": reported.is_some() })
+    }
+
+    fn view_of(&self, record: &SpecRecord) -> Value {
+        let session = record
+            .spec
+            .session_id
+            .as_deref()
+            .map(|sid| self.session_ref(sid));
+        let tasks: Vec<Value> = self
+            .specs
+            .tasks(&record.spec.id)
+            .unwrap_or_default()
+            .iter()
+            .map(|t| {
+                let mut v = serde_json::to_value(t).unwrap_or(Value::Null);
+                v["session"] = t
+                    .session_id
+                    .as_deref()
+                    .map_or(Value::Null, |sid| self.session_ref(sid));
+                v
+            })
+            .collect();
+        // What approving writes, for the confirmation: only while it can.
+        let build = record
+            .draft
+            .as_ref()
+            .filter(|_| record.spec.state != specs::SpecState::Approved)
+            .map(|d| json!({ "tasks": build::plan(&record.spec.name, &d.body).len() }));
         // What landed specs of this size took; null with no size yet.
         let history = record
             .spec
@@ -266,6 +418,8 @@ impl Hub {
             "questions": record.questions,
             "draft": record.draft,
             "session": session,
+            "tasks": tasks,
+            "build": build,
         })
     }
 
@@ -334,30 +488,86 @@ impl Hub {
         }
     }
 
-    /// Approve `id`: its latest draft rendered and exported through
-    /// `export`, the file's sha256 kept; no draft is taken after.
-    pub fn spec_approve(&self, id: &str, export: SpecExporter<'_>) -> Result<Value, HubError> {
+    /// How many tasks approving `id` writes, once `confirm` (what the
+    /// operator was told) matches it; refused before anything is done.
+    pub fn spec_approve_check(&self, id: &str, confirm: Option<usize>) -> Result<usize, HubError> {
+        let (record, draft) = self.specs.approvable(id).map_err(spec_err)?;
+        let count = build::plan(&record.spec.name, &draft.body).len();
+        if confirm != Some(count) {
+            return Err(StateError::Invalid(format!(
+                "approving spec {} starts a build and writes {count} task{}: confirm it with                  {{\"confirm\": {count}}}; nothing was approved",
+                record.spec.name,
+                if count == 1 { "" } else { "s" }
+            ))
+            .into());
+        }
+        Ok(count)
+    }
+
+    /// Approve `id` once `confirm` names its task count: its latest draft
+    /// exported and one task per milestone part written through `work`,
+    /// then the first ready task's builder started.
+    pub fn spec_approve(
+        self: &Arc<Self>,
+        id: &str,
+        confirm: Option<usize>,
+        work: &dyn SpecWork,
+    ) -> Result<Value, HubError> {
         // One approve at a time: two at once would both export.
         static APPROVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = APPROVING
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.spec_approve_check(id, confirm)?;
         let (record, draft) = self.specs.approvable(id).map_err(spec_err)?;
+        let planned = build::plan(&record.spec.name, &draft.body);
         let now = now_ms();
         let markdown = specs::render_markdown(&record.spec, &draft, now);
-        let path = export(&record.spec.folder, &record.spec.name, &markdown)
+        let path = work
+            .export_spec(&record.spec.folder, &record.spec.name, &markdown)
             .map_err(|e| StateError::Invalid(format!("exporting the spec: {e}")))?;
-        let written = std::fs::read(&path)
-            .map_err(|e| HubError::Internal(format!("{}: {e}", path.display())))?;
-        let sha: String = Sha256::digest(&written)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let spec = match self.specs.approved(id, draft.version, &path, &sha, now) {
+        let mut written: Vec<(PlannedTask, String)> = Vec::new();
+        // Nothing approved: what was written must not stay behind.
+        let undo = |written: &[(PlannedTask, String)]| {
+            for (_, file) in written {
+                let _ = std::fs::remove_file(file);
+            }
+            let _ = std::fs::remove_file(&path);
+        };
+        for task in &planned {
+            let task_draft = task_draft(&record.spec, task, &path);
+            let wrote = work
+                .plan_task(&record.spec.folder, &task_draft)
+                .and_then(|plan| work.write_task(&record.spec.folder, &task_draft, &plan.contents));
+            match wrote {
+                Ok(w) => written.push((task.clone(), w.path.to_string_lossy().into_owned())),
+                Err(e) => {
+                    undo(&written);
+                    return Err(
+                        StateError::Invalid(format!("writing task {}: {e}", task.id)).into(),
+                    );
+                }
+            }
+        }
+        let sha = match std::fs::read(&path) {
+            Ok(bytes) => Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            Err(e) => {
+                undo(&written);
+                return Err(HubError::Internal(format!("{}: {e}", path.display())));
+            }
+        };
+        let kept = self
+            .specs
+            .set_tasks(id, &written, now)
+            .and_then(|()| self.specs.approved(id, draft.version, &path, &sha, now));
+        let spec = match kept {
             Ok(spec) => spec,
             Err(e) => {
-                // Nothing approved: the exported file must not stay behind.
-                let _ = std::fs::remove_file(&path);
+                let _ = self.specs.clear_tasks(id);
+                undo(&written);
                 return Err(spec_err(e));
             }
         };
@@ -365,9 +575,161 @@ impl Hub {
             id,
             "spec.approved",
             spec.session_id.as_deref(),
-            json!({ "spec": id, "path": path, "sha256": sha, "version": draft.version }),
+            json!({ "spec": id, "path": path, "sha256": sha, "version": draft.version,
+                    "tasks": written.len() }),
         );
+        if let Err(e) = self.spec_build_next(id) {
+            eprintln!("fw hub: spec {}: starting its builder: {e}", spec.name);
+        }
         self.spec_view(id)
+    }
+
+    /// Start the builder of the first ready task of approved spec `id`
+    /// unless one runs already (or a task is stopped): a task is ready
+    /// when every prerequisite has landed. The start goes through the
+    /// agent-starts policy, limits, and quota as the spec session's; a
+    /// refusal stops the task with its reason.
+    pub fn spec_build_next(self: &Arc<Self>, id: &str) -> Result<(), HubError> {
+        static BUILDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = BUILDING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let record = self.specs.get(id).map_err(spec_err)?;
+        if record.spec.state != specs::SpecState::Approved {
+            return Ok(());
+        }
+        let tasks = self.specs.tasks(id).map_err(spec_err)?;
+        let busy = |t: &SpecTask| {
+            [build::BUILDING, build::STARTING, build::STOPPED].contains(&t.state.as_str())
+        };
+        if tasks.iter().any(busy) {
+            return Ok(());
+        }
+        let ready = tasks.iter().find(|t| {
+            t.state == build::PENDING
+                && t.prerequisites.iter().all(|p| {
+                    tasks
+                        .iter()
+                        .any(|o| o.task_id == *p && o.state == build::LANDED)
+                })
+        });
+        let Some(task) = ready else {
+            return Ok(());
+        };
+        match self.start_builder(&record.spec, task) {
+            Ok(Opened::Started(view)) => {
+                self.specs
+                    .set_task(
+                        id,
+                        &task.task_id,
+                        build::BUILDING,
+                        Some(&view.record.id),
+                        None,
+                        now_ms(),
+                    )
+                    .map_err(spec_err)?;
+            }
+            Ok(Opened::Waiting { request, .. }) => {
+                self.specs
+                    .set_task(
+                        id,
+                        &task.task_id,
+                        build::STARTING,
+                        None,
+                        Some(&format!(
+                            "waiting for you to allow the builder's start (request {})",
+                            request.id
+                        )),
+                        now_ms(),
+                    )
+                    .map_err(spec_err)?;
+            }
+            Err(why) => {
+                self.specs
+                    .set_task(
+                        id,
+                        &task.task_id,
+                        build::STOPPED,
+                        None,
+                        Some(&why.to_string()),
+                        now_ms(),
+                    )
+                    .map_err(spec_err)?;
+            }
+        }
+        self.spec_changed(
+            id,
+            "spec.build",
+            None,
+            json!({ "spec": id, "task": task.task_id }),
+        );
+        self.emit(HubEvent::Sessions);
+        Ok(())
+    }
+
+    /// Ask for `task`'s builder as the spec's session would: under its
+    /// start policy, the agent-starts limits, and its account's quota.
+    fn start_builder(self: &Arc<Self>, spec: &Spec, task: &SpecTask) -> Result<Opened, HubError> {
+        let from = spec
+            .session_id
+            .as_deref()
+            .and_then(|s| self.store().session(s).ok().cloned())
+            .filter(SessionRecord::runs_agent)
+            .ok_or_else(|| {
+                refused(
+                    "the spec's session is gone, and a builder starts from it (under its \
+                     agent-starts limits): resume the spec's session and retry",
+                )
+            })?;
+        let policy = self.start_policy(&from);
+        if policy == StartPolicy::Off {
+            return Err(refused(format!(
+                "starting sessions is off for {} (its start-sessions setting, or hub.toml \
+                 agent_starts.policy): the builder was not started",
+                from.name
+            )));
+        }
+        let account = self.start_account(&from, None)?;
+        self.quota_gate(from.kind, account.as_deref())?;
+        let export = spec.export_path.as_deref().unwrap_or_default();
+        let (workspace_id, folder) = self.spec_workspace(&spec.folder)?;
+        let name = validate_name(&format!("build-{}", task.task_id))?;
+        let pending = PendingStart {
+            id: new_id(),
+            workspace_id,
+            name: Some(self.unique_session_name(&name)),
+            kind: from.kind,
+            prompt: Some(build::brief(spec, task, export)),
+            folder: Some(folder),
+            worktree: Some(WorktreeRequest {
+                task: task.task_id.clone(),
+                base: None,
+            }),
+            in_worktree: None,
+            launch: self.role_launch(from.kind, SpecRole::Build),
+            account,
+            created_at: Utc::now(),
+            labels: [(
+                SPEC_TASK_LABEL.to_owned(),
+                format!("{}/{}", spec.id, task.task_id),
+            )]
+            .into(),
+            build_budget: from.no_build_budget.then_some(false),
+            // An ordinary session of the operator's, in the sidebar.
+            top_level: true,
+            reviewing: None,
+            spec: false,
+        };
+        self.decide_start(&from, policy, pending)
+    }
+
+    /// The launch options a session of `role` starts with: its model
+    /// (`specs.models.*`), for the agent kind that takes these names.
+    pub(crate) fn role_launch(&self, kind: SessionKind, role: SpecRole) -> Option<AgentLaunch> {
+        (kind == SessionKind::Claude).then(|| AgentLaunch {
+            model: Some(self.tunables().spec_models.of(role).to_owned()),
+            ..AgentLaunch::default()
+        })
     }
 
     /// The workspace holding `folder` (as given, or canonical), and the
@@ -411,6 +773,7 @@ impl Hub {
             name: Some(name),
             kind,
             prompt: Some(prompt),
+            launch: self.role_launch(kind, SpecRole::Spec).unwrap_or_default(),
             ..CreateSession::default()
         })?;
         Ok(view.record.id)

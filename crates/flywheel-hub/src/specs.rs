@@ -16,11 +16,13 @@ use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+pub mod build;
+
 /// The spec store's file in the state dir.
 pub const SPECS_FILE: &str = "specs.db";
 /// 3 was the removed build stage's tables; 4 drops them, so a store a hub
 /// with that stage wrote still opens.
-const SCHEMA: i64 = 5;
+const SCHEMA: i64 = 6;
 /// Questions one `spec_ask` call may open.
 pub const MAX_BATCH: usize = 5;
 /// Questions over a spec's life.
@@ -139,6 +141,28 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
                  posted_by_session TEXT,
                  posted_by_name    TEXT
              );",
+        )?;
+    }
+    if from < 6 {
+        // An approved spec's tasks and where each stands (see `build`).
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS spec_tasks (
+                 spec_id      TEXT NOT NULL,
+                 task_id      TEXT NOT NULL,
+                 ord          INTEGER NOT NULL,
+                 milestone    TEXT NOT NULL,
+                 part         TEXT,
+                 goal         TEXT NOT NULL,
+                 checks_json  TEXT NOT NULL,
+                 prereqs_json TEXT NOT NULL,
+                 path         TEXT NOT NULL,
+                 state        TEXT NOT NULL,
+                 session_id   TEXT,
+                 reason       TEXT,
+                 updated_at   INTEGER NOT NULL,
+                 PRIMARY KEY (spec_id, task_id)
+             );
+             CREATE INDEX IF NOT EXISTS spec_tasks_session ON spec_tasks (session_id);",
         )?;
     }
     Ok(())

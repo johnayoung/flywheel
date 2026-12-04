@@ -12,7 +12,7 @@
 "use strict";
 
 window.FwHubSpecs = function (ctx) {
-  const { $, morph, rawApi, store, sessionById, toast } = ctx;
+  const { $, morph, rawApi, store, sessionById, toast, confirm } = ctx;
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
   const svg = (n) => `<svg aria-hidden="true"><use href="#i-${n}"></use></svg>`;
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -444,6 +444,27 @@ window.FwHubSpecs = function (ctx) {
     return `<div class="sp-ms"><b>${esc(m.name)}</b> ${esc(m.what)}${m.risk ? ` <span class="sp-risk">risk: ${esc(m.risk)}</span>` : ""}${parts}</div>`;
   }
 
+  // The tasks an approved spec was written as, and where each stands.
+  // Every row is two fixed lines (its note slot is always there), so a
+  // task changing state moves nothing.
+  const TASK_STATE = { pending: ["idle", "waiting"], starting: ["asking", "needs you"], building: ["working", "building"], stopped: ["failed", "stopped"] };
+  function taskRows(r) {
+    const tasks = r.tasks || [];
+    if (!tasks.length) return "";
+    const rows = tasks
+      .map((t) => {
+        const [pill, label] = TASK_STATE[t.state] || ["unknown", t.state];
+        const sess = t.session
+          ? `<button type="button" class="text-btn" data-sp-session="${esc(t.session.id)}">${esc(t.session.name)}</button> <span class="pm-kind">${esc(t.session.model || "default model")}</span>`
+          : "";
+        const waits = (t.prerequisites || []).length ? ` · waits on ${t.prerequisites.length} task${t.prerequisites.length === 1 ? "" : "s"}` : "";
+        const note = t.reason ? `<span class="sp-risk">${esc(t.reason)}</span>` : `delivers ${esc((t.checks || []).map((c) => c.id).join(", ") || "nothing named")}${waits}`;
+        return `<li class="sp-task"><span class="sp-task-id">${esc(t.task_id)}</span><span class="agent-pill ${pill}">${esc(label)}</span><span class="sp-task-sess">${sess}</span><span class="sp-task-note">${note}</span></li>`;
+      })
+      .join("");
+    return `<section><h3 class="field-label">Build</h3><ol class="sp-tasks">${rows}</ol></section>`;
+  }
+
   // The estimate: structured (or an old draft's sentence), a guess unless
   // 3+ landed specs of this size give a median of what they really took.
   const num = (n) => String(Math.round(Number(n) * 10) / 10);
@@ -460,7 +481,6 @@ window.FwHubSpecs = function (ctx) {
   function specDoc(r, ph) {
     const d = (r.draft && r.draft.body) || {};
     const crit = d.criteria || [];
-    const held = crit.filter((c) => c.visibility === "held-out").length;
     const status = ph === "approved" ? "Approved and locked" : ph === "ready" ? "Written and checked by the hub" : `Draft v${r.draft.version}, revised after your next answers`;
     const list = (xs) => `<ul>${(xs || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
     const critRows = crit
@@ -491,15 +511,17 @@ window.FwHubSpecs = function (ctx) {
     if (ph === "approved") {
       foot = `${r.spec.export_path ? `<p class="sp-note">Exported to <code>${esc(r.spec.export_path)}</code>.</p>` : ""}<div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab" disabled>Approved</button></div>`;
     } else if (ph === "ready") {
-      foot = `<p class="sp-note">Approving locks the spec and writes it to the project's specs folder.</p>
+      const n = r.build ? r.build.tasks : 0;
+      foot = `<p class="sp-note">Approving starts a build: it locks the spec, writes it and ${n} task${n === 1 ? "" : "s"} to the project, and starts the first builder.</p>
         <div class="sp-actions"><button type="button" class="slab ghost" data-sp-edit>Edit answers</button><span class="sp-spacer"></span><button type="button" class="slab" data-sp-approve${ui.busy ? " disabled" : ""}>Approve spec</button></div>`;
     } else {
       foot = `<div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab" data-sp-pane="interview">Back to the questions</button></div>`;
     }
     return `<article class="sp-doc">
       <h1 class="sp-h1">${esc(d.name || r.spec.name)}</h1>
-      <p class="sp-meta">${status} · ${crit.length} criteri${crit.length === 1 ? "on" : "a"}, ${held} held out from the builder${d.size ? ` · size ${esc(d.size)}` : ""}</p>
+      <p class="sp-meta">${status} · ${crit.length} criteri${crit.length === 1 ? "on" : "a"}${d.size ? ` · size ${esc(d.size)}` : ""}${r.session && r.session.model ? ` · spec session on ${esc(r.session.model)}` : ""}</p>
       ${d.outcome ? `<section><p class="sp-doc-lead">${esc(d.outcome)}</p></section>` : ""}
+      ${taskRows(r)}
       <section><h3 class="field-label">Done when</h3><ol class="sp-dcs">${critRows}</ol></section>
       <section class="sp-scope"><div><h3 class="field-label">In scope</h3>${list(d.scope_in)}</div><div><h3 class="field-label">Out of scope</h3>${list(d.scope_out)}</div></section>
       ${more}
@@ -667,10 +689,10 @@ window.FwHubSpecs = function (ctx) {
     render();
   }
   main.addEventListener("click", (e) => {
-    const poster = e.target.closest("[data-sp-poster]");
+    const poster = e.target.closest("[data-sp-poster], [data-sp-session]");
     if (!poster) return;
     setView("sessions");
-    window.location.hash = `session=${poster.dataset.spPoster}`;
+    window.location.hash = `session=${poster.dataset.spPoster || poster.dataset.spSession}`;
   });
   side.addEventListener("click", (e) => {
     const row = e.target.closest("[data-sp-pick]");
@@ -786,14 +808,24 @@ window.FwHubSpecs = function (ctx) {
       ui.tab[r.spec.id] = 0;
       render();
     } else if ("spApprove" in ds) {
-      ui.busy = true;
-      render();
-      act(r, "approve", undefined, () => {
-        toast(`${r.spec.name} approved and locked.`);
-        loadList();
-      }).finally(() => {
-        ui.busy = false;
+      const n = r.build ? r.build.tasks : 0;
+      confirm({
+        kicker: "approve",
+        title: `Approve ${r.spec.name} and start its build?`,
+        body: `Approving locks the spec, writes it and ${n} task${n === 1 ? "" : "s"} to the project, and starts the first builder as a session in a new worktree.`,
+        ok: "Approve and build",
+        tone: "plain",
+      }).then((yes) => {
+        if (!yes) return;
+        ui.busy = true;
         render();
+        return act(r, "approve", { confirm: n }, () => {
+          toast(`${r.spec.name} approved: ${n} task${n === 1 ? "" : "s"} written.`);
+          loadList();
+        }).finally(() => {
+          ui.busy = false;
+          render();
+        });
       });
     } else if ("spResume" in ds) {
       act(r, "resume", undefined, () => {

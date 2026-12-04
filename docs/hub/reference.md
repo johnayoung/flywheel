@@ -312,6 +312,11 @@ max_depth = 3              # opened-by chain length
 max_hub = 40               # agent-started, hub-wide
 close_idle_after = "1h"    # or "off"
 
+[specs.models]             # model per role
+spec = "opus"
+review = "fable"
+build = "sonnet"
+
 [digest]                   # scheduled summaries; off until times are set
 times = ["08:00", "18:00"] # local times in timezone
 timezone = "Europe/Berlin" # IANA name; default the system's
@@ -374,6 +379,9 @@ roots = ["~/scratch"]      # also Cargo caches (CACHEDIR.TAG) under these
 | `agent_starts.max_depth` | - | `3` (1-20) | live |
 | `agent_starts.max_hub` | - | `40` (1-1000) | live |
 | `agent_starts.close_idle_after` | - | `"1h"` (`"off"`) | live |
+| `specs.models.spec` | - | `"opus"` | live |
+| `specs.models.review` | - | `"fable"` | live |
+| `specs.models.build` | - | `"sonnet"` | live |
 | `digest.times` | - | `[]` (off; at most 8) | live |
 | `digest.timezone` | - | the system's, else UTC | live |
 | `digest.channels` | - | all three | live |

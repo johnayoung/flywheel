@@ -950,6 +950,7 @@ const sharing = window.FwHubSharing({
 const specs = window.FwHubSpecs({
   $, morph, rawApi, store, sessionById, NARROW,
   toast: (...args) => commands.toast(...args),
+  confirm: (options) => confirmDialog(options),
   liveCount: () => state.sessions.filter(runningNow).length,
   // Every folder of this hub's workspaces: where a spec session works.
   folders: () => (state.localWorkspaces || []).flatMap((w) =>

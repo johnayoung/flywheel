@@ -76,6 +76,8 @@ pub struct FileConfig {
     pub leases: LeasesSection,
     #[serde(default)]
     pub agent_starts: AgentStartsSection,
+    #[serde(default)]
+    pub specs: SpecsSection,
     /// Scheduled digests (see [`crate::digest`]).
     #[serde(default)]
     pub digest: crate::digest::DigestSection,
@@ -85,6 +87,59 @@ pub struct FileConfig {
     pub build_budget: BuildBudgetSection,
     #[serde(default)]
     pub build_sweep: BuildSweepSection,
+}
+
+/// `[specs]`: how the spec flow runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecsSection {
+    pub models: Option<SpecModelsSection>,
+}
+
+/// `[specs.models]`: the model each role of the spec flow starts on, as
+/// the session start takes it (a Claude alias or id).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecModelsSection {
+    pub spec: Option<String>,
+    pub review: Option<String>,
+    pub build: Option<String>,
+}
+
+/// The model of each role of the spec flow (`specs.models.*`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SpecModels {
+    pub spec: String,
+    pub review: String,
+    pub build: String,
+}
+
+impl Default for SpecModels {
+    fn default() -> Self {
+        Self {
+            spec: "opus".into(),
+            review: "fable".into(),
+            build: "sonnet".into(),
+        }
+    }
+}
+
+/// A role of the spec flow that starts sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecRole {
+    Spec,
+    Review,
+    Build,
+}
+
+impl SpecModels {
+    pub fn of(&self, role: SpecRole) -> &str {
+        match role {
+            SpecRole::Spec => &self.spec,
+            SpecRole::Review => &self.review,
+            SpecRole::Build => &self.build,
+        }
+    }
 }
 
 /// One compile-job pool for every session (see [`crate::budget`]).
@@ -472,6 +527,7 @@ pub struct Tunables {
     /// Days a browser login lasts after its last use.
     pub login_days: u32,
     pub agent_starts: AgentStarts,
+    pub spec_models: SpecModels,
 }
 
 /// Every setting resolved, with where each came from.
@@ -505,6 +561,7 @@ pub struct Effective {
     pub lease_stuck: (Duration, Duration),
     pub login_days: u32,
     pub agent_starts: AgentStarts,
+    pub spec_models: SpecModels,
     pub digest: crate::digest::DigestConfig,
     /// The machine this hub forwards its telemetry to.
     pub telemetry_upstream: Option<String>,
@@ -563,6 +620,9 @@ pub const KEYS: &[(&str, Apply)] = &[
     ("agent_starts.max_depth", Apply::Live),
     ("agent_starts.max_hub", Apply::Live),
     ("agent_starts.close_idle_after", Apply::Live),
+    ("specs.models.spec", Apply::Live),
+    ("specs.models.review", Apply::Live),
+    ("specs.models.build", Apply::Live),
     ("digest.times", Apply::Live),
     ("digest.timezone", Apply::Live),
     ("digest.channels", Apply::Live),
@@ -600,6 +660,7 @@ impl Effective {
             queue_typing_quiet: self.queue_typing_quiet,
             login_days: self.login_days,
             agent_starts: self.agent_starts,
+            spec_models: self.spec_models.clone(),
         }
     }
 
@@ -678,6 +739,9 @@ impl Effective {
                     .close_idle_after
                     .map_or_else(|| "off".to_owned(), crate::share::format_ttl)
             ),
+            "specs.models.spec" => json!(self.spec_models.spec),
+            "specs.models.review" => json!(self.spec_models.review),
+            "specs.models.build" => json!(self.spec_models.build),
             "digest.times" => json!(self.digest.times_text()),
             "digest.timezone" => json!(self.digest.timezone.name()),
             "digest.channels" => json!(self.digest.channels.names()),
@@ -1241,6 +1305,7 @@ pub fn resolve(
         ),
     );
     let agent_starts = resolve_agent_starts(&file.agent_starts, &mut sources, &mut errors);
+    let spec_models = resolve_spec_models(file.specs.models.as_ref(), &mut sources, &mut errors);
     let days_in = |key: &str, days: u32, errors: &mut Vec<String>| {
         use crate::auth::{MAX_LOGIN_DAYS, MIN_LOGIN_DAYS};
         if (MIN_LOGIN_DAYS..=MAX_LOGIN_DAYS).contains(&days) {
@@ -1365,9 +1430,40 @@ pub fn resolve(
         lease_stuck,
         login_days,
         agent_starts,
+        spec_models,
         digest,
         sources,
     })
+}
+
+/// `[specs.models]`: the file over the defaults; a value is not empty.
+fn resolve_spec_models(
+    section: Option<&SpecModelsSection>,
+    sources: &mut Vec<(&'static str, Source)>,
+    errors: &mut Vec<String>,
+) -> SpecModels {
+    let given = section.cloned().unwrap_or_default();
+    let defaults = SpecModels::default();
+    let mut one = |key: &'static str, file: Option<String>, default: String| match file {
+        Some(raw) if raw.trim().is_empty() => {
+            errors.push(format!("{key}: must not be empty"));
+            sources.push((key, Source::File));
+            default
+        }
+        Some(raw) => {
+            sources.push((key, Source::File));
+            raw.trim().to_owned()
+        }
+        None => {
+            sources.push((key, Source::Default));
+            default
+        }
+    };
+    SpecModels {
+        spec: one("specs.models.spec", given.spec, defaults.spec),
+        review: one("specs.models.review", given.review, defaults.review),
+        build: one("specs.models.build", given.build, defaults.build),
+    }
 }
 
 /// `[agent_starts]`: the file over the defaults, each limit in its bounds.
@@ -1997,6 +2093,11 @@ max_total = 40
 max_depth = 3              # opened-by chain length
 max_hub = 40               # agent-started, hub-wide
 close_idle_after = "1h"    # or "off"
+
+[specs.models]             # model per role
+spec = "opus"
+review = "fable"
+build = "sonnet"
 
 [digest]                   # scheduled summaries; off until times are set
 times = ["08:00", "18:00"] # local times in timezone

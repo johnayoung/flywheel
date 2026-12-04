@@ -108,6 +108,7 @@ pub(super) fn serve_cmd(
     options.queue_typing_quiet = effective.queue_typing_quiet;
     options.lease_stuck = effective.lease_stuck;
     options.agent_starts = effective.agent_starts;
+    options.spec_models = effective.spec_models.clone();
     options.login_days = effective.login_days;
     options.build_budget = effective.build_budget;
     options.build_sweep = effective.build_sweep;

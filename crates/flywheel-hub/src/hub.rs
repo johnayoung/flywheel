@@ -29,6 +29,7 @@ mod specs;
 mod starts;
 mod workstate;
 mod workstreams;
+pub use specs::{SPEC_TASK_LABEL, SpecWork, ViaProvider};
 pub use starts::{AgentStart, Opened};
 mod restore;
 mod sessions;
@@ -142,6 +143,8 @@ pub struct HubOptions {
     pub login_days: u32,
     /// Agent sessions starting agent sessions (`[agent_starts]`).
     pub agent_starts: crate::config::AgentStarts,
+    /// The model each spec-flow role starts on (`[specs.models]`).
+    pub spec_models: crate::config::SpecModels,
     /// The longest a lease ask waits inside one call (see
     /// [`crate::leases::MAX_BLOCK_SECS`]); tests shorten it.
     pub lease_block_secs: u32,
@@ -204,6 +207,7 @@ impl HubOptions {
             queue_typing_quiet: crate::queue::DEFAULT_TYPING_QUIET,
             login_days: crate::auth::DEFAULT_LOGIN_DAYS,
             agent_starts: crate::config::AgentStarts::default(),
+            spec_models: crate::config::SpecModels::default(),
             lease_block_secs: crate::leases::MAX_BLOCK_SECS,
             queue_ack_timeout: crate::queue::ACK_TIMEOUT,
             lease_stuck: (
@@ -805,6 +809,7 @@ impl Hub {
             queue_typing_quiet: options.queue_typing_quiet,
             login_days: options.login_days,
             agent_starts: options.agent_starts,
+            spec_models: options.spec_models.clone(),
         };
         let record_limits = options.record_limits;
         let perms_env = crate::perms::Env::new(

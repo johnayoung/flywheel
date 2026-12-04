@@ -123,3 +123,12 @@ body.sp-specs #sp-main { display: flex; flex-direction: column; flex: 1; min-hei
 .sp-part-io { display: block; color: var(--ink-2); }
 .sp-to { color: var(--ink-2); }
 .sp-plan .pm-kind { margin-left: .4rem; }
+
+/* the build: one row per task, two fixed lines whatever its state */
+.sp-tasks { list-style: none; margin: 0; padding: 0; }
+.sp-task { display: grid; grid-template-columns: minmax(0, 1fr) 7rem minmax(0, 1.2fr); grid-template-rows: auto 1.5em; gap: .15rem .6rem; align-items: center; padding: .6rem 0; border-top: 1px solid var(--rule); font: 400 12px/1.45 var(--mono); }
+.sp-task:last-child { border-bottom: 1px solid var(--rule); }
+.sp-task-id { font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sp-task .agent-pill { justify-self: start; min-width: 5.6rem; }
+.sp-task-sess, .sp-task-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); font-size: 11px; }
+.sp-task-note { grid-column: 1 / -1; }

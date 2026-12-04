@@ -71,6 +71,9 @@ pub(super) struct ActBody {
     own: Option<String>,
     #[serde(default)]
     text: String,
+    /// `approve`: the task count the operator confirmed.
+    #[serde(default)]
+    confirm: Option<usize>,
 }
 
 /// `POST /api/specs/{id}/{action}`: `answer` `{qid, choice?|own?}`,
@@ -98,17 +101,19 @@ pub(super) async fn act(
         "submit" => hub.spec_submit(&id),
         "resume" => hub.spec_resume(&id),
         "approve" => {
+            hub.spec_approve_check(&id, body.confirm)?;
             let Some(flywheel) = flywheel else {
                 return Err(HubError::from(StateError::Invalid(
-                    "approving exports the spec to its project, and this hub runs without \
-                     flywheel"
+                    "approving exports the spec and writes its tasks to its project, and this \
+                     hub runs without flywheel"
                         .into(),
                 )));
             };
-            let provider = Arc::clone(flywheel.provider());
-            hub.spec_approve(&id, &|folder, slug, markdown| {
-                provider.export_spec(folder, slug, markdown)
-            })
+            hub.spec_approve(
+                &id,
+                body.confirm,
+                &crate::hub::ViaProvider(flywheel.provider().as_ref()),
+            )
         }
         other => Err(HubError::from(StateError::NotFound(format!(
             "spec action {other:?} (answer, discuss, submit, approve, resume)"

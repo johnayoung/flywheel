@@ -143,7 +143,7 @@ Fan-outs off: 503.
 | Method | Path | |
 |---|---|---|
 | GET / POST / DELETE | `/api/shares[?session=]` | list / mint `{"session_id","expires_in"?,"name"?}` -> 201 `{"credential","path"}` (once) / revoke all (of `session`) |
-| DELETE | `/api/shares/{which}` | id or label; views close (4004) |
+| DELETE | `/api/shares/{which}` | id or label; views close |
 | POST | `/api/sessions/{id}/record/start` | 201 started, 200 already; 409 not running |
 | POST | `/api/sessions/{id}/record/stop` | 409 not recording |
 | GET | `/api/recordings` | `limits`, `total_bytes`, recordings newest first |
@@ -199,7 +199,7 @@ Behaviour: [hub-workflows](workflows.md#permissions). `?folder=` (absolute, in a
 | POST | `/api/token/rotate` | 204 (as `fw hub token --rotate`) |
 | GET | `/api/whoami` | `scope` (`full` / `peer`), version, host, `hub_id` |
 | GET / POST | `/api/peers` | list / `{"name"}` -> 201 `{"peer","credential"}` |
-| DELETE | `/api/peers/{which}` | revoke by id or name |
+| DELETE | `/api/peers/{which}` | revoke (id or name) |
 | DELETE | `/api/peer` | a peer credential revokes itself |
 | GET / POST | `/api/machines` | list (link `status`) / `{"name","url","credential"\|"token","fingerprint"?,"replace"?}` -> 201 (200 `replace`) |
 | DELETE | `/api/machines/{name}` | also asks it to revoke the peer |
@@ -321,7 +321,7 @@ Client sends `{"type":"view","session_id","visible"?:[ids],"present"?}`: on scre
 Manifest: [hub-reference](reference.md#plugintoml).
 
 - **Run**: cwd the plugin dir, own group; stdin `{"version":1,"type":"event"|"action","plugin","event"|"action","at","hub","payload"}`; env an allowlist + `FW_HUB_PLUGIN`, `FW_HUB_PLUGIN_DIR`, `FW_HUB_PLUGIN_TRIGGER` (`event:<name>` / `action:<id>`), `FW_HUB_STATE_DIR`, never the token.
-- **Limits**: SIGTERM at `timeout_secs`, SIGKILL 0.5 s later; 64 KiB output kept; `plugins.max_concurrent` at once; over 64 waiting, drop. Logs: `plugin-logs/<name>.jsonl` (200 runs past 512 KiB).
+- **Limits**: SIGTERM at `timeout_secs`, SIGKILL 0.5 s on; 64 KiB output kept; `plugins.max_concurrent` at once; over 64 waiting: dropped. Logs: `plugin-logs/<name>.jsonl` (200 runs past 512 KiB).
 - **Response** (stdout JSON): `{"toast": "text" | {"message","tone":"info|ok|warn|error"}}`; actions also `{"paste":{"text","run"?,"session"?}}` (64 KiB).
 
 ### Plugin events
@@ -372,9 +372,9 @@ Manifest: [hub-reference](reference.md#plugintoml).
 | POST | `/api/holds/answer` | `{"holds","answer","overrides"?:{id:answer\|"skip"}}` -> `batch`, `results`; not peers |
 | POST | `/api/holds/snooze` | `{"holds","minutes"}` (0 wakes; at most 10080) -> `until`; not peers |
 | GET | `/api/decisions[?kind=&session=&since=MS&limit=]` | newest first |
-| GET / POST | `/api/specs` | rows / start `{"request","folder","kind"?}` -> 201 `session`; poster: the credential |
-| GET | `/api/specs/{id}` | `spec` (`posted_by`), `batches`, `questions`, `draft`, `session` (`live`) |
-| POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve`, `resume`; not peers |
+| GET / POST | `/api/specs` | list / start `{"request","folder","kind"?}` -> 201 `session`; poster: credential |
+| GET | `/api/specs/{id}` | `spec` (`posted_by`), `batches`, `questions`, `draft`, `session`, `tasks` |
+| POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve` `{"confirm":N}`, `resume`; not peers |
 
 ## Prompt queues
 

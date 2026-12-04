@@ -607,6 +607,24 @@ impl Hub {
     pub fn decline_start(&self, id: &str, start: &str) -> Result<(), HubError> {
         let removed = self.store().remove_start_request(id, start)?;
         self.emit(HubEvent::Sessions);
+        // A builder's start the operator declined stops its task.
+        if let Some((spec, task)) = removed
+            .labels
+            .get(super::specs::SPEC_TASK_LABEL)
+            .and_then(|v| v.split_once('/'))
+        {
+            let _ = self.specs.set_task(
+                spec,
+                task,
+                crate::specs::build::STOPPED,
+                None,
+                Some("you declined the builder's start"),
+                crate::telemetry::now_ms(),
+            );
+            self.emit(HubEvent::Spec {
+                id: spec.to_owned(),
+            });
+        }
         // Read, then let go of the store: telling it takes it again.
         let from = self.store().session(id).cloned();
         if let Ok(from) = from {

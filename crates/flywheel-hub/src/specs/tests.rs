@@ -506,3 +506,50 @@ fn start_prompt_guides_checks() {
     assert!(prompt.contains("name it out of scope"));
     assert!(prompt.contains("which existing policy and limits apply to it"));
 }
+
+#[test]
+fn a_schema_5_specs_db_opens_and_keeps_tasks_after_the_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SPECS_FILE);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        migrate(&conn, 0).unwrap();
+        conn.execute_batch(
+            "DROP TABLE spec_tasks;
+             INSERT INTO specs (id, name, request, folder, state, size, created_at)
+             VALUES ('spec-0000dddd', 'before', 'r', '/tmp', 'approved', 'S', 1);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 5).unwrap();
+    }
+    let store = SpecStore::new(dir.path());
+    assert_eq!(store.get("spec-0000dddd").unwrap().spec.name, "before");
+    assert!(store.tasks("spec-0000dddd").unwrap().is_empty());
+    let task = build::PlannedTask {
+        id: "before-m1".into(),
+        milestone: "M1".into(),
+        part: None,
+        goal: "g".into(),
+        notes: String::new(),
+        checks: Vec::new(),
+        prerequisites: Vec::new(),
+    };
+    store
+        .set_tasks("spec-0000dddd", &[(task, "/t/before-m1.json".into())], 5)
+        .unwrap();
+    store
+        .set_task(
+            "spec-0000dddd",
+            "before-m1",
+            build::STOPPED,
+            None,
+            Some("why"),
+            6,
+        )
+        .unwrap();
+    let tasks = store.tasks("spec-0000dddd").unwrap();
+    assert_eq!(
+        (tasks[0].state.as_str(), tasks[0].reason.as_deref()),
+        ("stopped", Some("why"))
+    );
+}

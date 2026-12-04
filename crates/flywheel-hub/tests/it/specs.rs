@@ -492,16 +492,8 @@ async fn a_killed_spec_session_resumes_with_every_answer_and_approval_locks_the_
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let out = hub.dir.path().join("specs");
-    let approved = hub
-        .hub
-        .spec_approve(&id, &|_folder, slug, markdown| {
-            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-            let path = out.join(format!("00001-FEATURE-{slug}.md"));
-            std::fs::write(&path, markdown).map_err(|e| e.to_string())?;
-            Ok(path)
-        })
-        .unwrap();
+    let work = Work::new(hub.dir.path());
+    let approved = hub.hub.spec_approve(&id, Some(1), &work).unwrap();
     assert_eq!(approved["spec"]["state"], "approved");
     let path = PathBuf::from(approved["spec"]["export_path"].as_str().unwrap());
     let written = std::fs::read(&path).unwrap();
@@ -1110,5 +1102,692 @@ async fn specs_view_start_ignores_policy_off() {
     let view = hub.get(&format!("/api/specs/{}", spec_id(&said))).await;
     assert_eq!(view["spec"]["session_id"], session.as_str(), "{view}");
     assert_eq!(view["spec"]["posted_by"], "you", "{view}");
+    hub.shutdown().await;
+}
+
+// --- spec builds: the approved spec as tasks, and its first builder -------
+
+use flywheel_hub::config::SpecRole;
+use flywheel_hub::fanout::promote::{TaskDraft, TaskFilePlan, TaskWritten};
+use flywheel_hub::hub::SpecWork;
+use flywheel_hub::specs::build;
+
+/// The spec flow's writer over real files: the spec into `specs/`, each
+/// task as `tasks/active/<phase>/<id>.json`; a prerequisite must exist
+/// and an id is never reused (as the real work source holds them to).
+struct Work {
+    root: PathBuf,
+    /// The task id whose write fails.
+    fail_on: Option<String>,
+}
+
+impl Work {
+    fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            fail_on: None,
+        }
+    }
+
+    fn defined(&self, id: &str) -> Option<PathBuf> {
+        let active = self.root.join("tasks/active");
+        std::fs::read_dir(&active)
+            .ok()?
+            .flatten()
+            .map(|phase| phase.path().join(format!("{id}.json")))
+            .find(|p| p.exists())
+    }
+
+    fn files(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Ok(phases) = std::fs::read_dir(self.root.join("tasks/active")) {
+            for phase in phases.flatten() {
+                for f in std::fs::read_dir(phase.path()).unwrap().flatten() {
+                    out.push(f.path());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn json(draft: &TaskDraft) -> Value {
+        json!({
+            "id": draft.task_id, "goal": draft.goal, "tags": draft.tags,
+            "prerequisites": draft.prerequisites,
+            "context": {"references": draft.references, "constraints": draft.constraints,
+                        "notes": draft.notes},
+            "graders": draft.graders.iter().map(|g| json!({"type": "command", "run": g.run,
+                        "name": g.name})).collect::<Vec<_>>(),
+        })
+    }
+}
+
+impl SpecWork for Work {
+    fn export_spec(&self, _folder: &Path, slug: &str, markdown: &str) -> Result<PathBuf, String> {
+        let dir = self.root.join("specs");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("00001-FEATURE-{slug}.md"));
+        std::fs::write(&path, markdown).map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+
+    fn plan_task(&self, folder: &Path, draft: &TaskDraft) -> Result<TaskFilePlan, String> {
+        if self.defined(&draft.task_id).is_some() {
+            return Err(format!("task {} is already defined", draft.task_id));
+        }
+        for p in &draft.prerequisites {
+            if self.defined(p).is_none() {
+                return Err(format!("unknown prerequisite {p}"));
+            }
+        }
+        let phase = draft.phase.clone().ok_or("no phase")?;
+        let path = self
+            .root
+            .join(format!("tasks/active/{phase}/{}.json", draft.task_id));
+        let mut contents = serde_json::to_string_pretty(&Self::json(draft)).unwrap();
+        contents.push('\n');
+        Ok(TaskFilePlan {
+            folder: folder.to_path_buf(),
+            relative: format!("tasks/active/{phase}/{}.json", draft.task_id),
+            path,
+            task_id: draft.task_id.clone(),
+            phase,
+            new_phase: false,
+            phases: Vec::new(),
+            contents,
+            notes: Vec::new(),
+        })
+    }
+
+    fn write_task(
+        &self,
+        folder: &Path,
+        draft: &TaskDraft,
+        contents: &str,
+    ) -> Result<TaskWritten, String> {
+        if self.fail_on.as_deref() == Some(draft.task_id.as_str()) {
+            return Err("the disk is full".into());
+        }
+        let plan = self.plan_task(folder, draft)?;
+        assert_eq!(plan.contents, contents);
+        std::fs::create_dir_all(plan.path.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(&plan.path, contents).map_err(|e| e.to_string())?;
+        Ok(TaskWritten {
+            path: plan.path,
+            relative: plan.relative,
+            task_id: plan.task_id,
+            phase: plan.phase,
+            listed: true,
+            queue: Vec::new(),
+        })
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t.t"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+/// A draft: M1 has two parts (C1 command; C2 command and C3 manual), M2
+/// none (C4 names it), M3 one part (C5); C2 is held-out in the draft.
+fn staged_draft() -> Value {
+    let part = |name: &str, criteria: Value| {
+        json!({"name": name, "what": format!("build {name}"), "criteria": criteria,
+               "interfaces": {"provides": [format!("{name} api")], "uses": []}})
+    };
+    json!({
+        "name": "Staged", "size": "M", "outcome": "it is staged",
+        "scope_in": ["a"], "scope_out": ["b"],
+        "criteria": [
+            {"id": "C1", "text": "one", "visibility": "visible",
+             "check": {"kind": "command", "how": "cargo test one"}},
+            {"id": "C2", "text": "two", "visibility": "held-out",
+             "check": {"kind": "command", "how": "cargo test two"}},
+            {"id": "C3", "text": "three", "visibility": "visible",
+             "check": {"kind": "manual", "how": "look at it"}},
+            {"id": "C4", "text": "four", "visibility": "visible", "milestone": "M2",
+             "check": {"kind": "command", "how": "cargo test four"}},
+            {"id": "C5", "text": "five", "visibility": "visible",
+             "check": {"kind": "command", "how": "cargo test five"}}],
+        "decisions": [{"text": "d", "source": "operator, q1"}],
+        "milestones": [
+            {"name": "M1 First", "what": "first",
+             "parts": [part("Alpha", json!(["C1"])), part("Beta", json!(["C2", "C3"]))]},
+            {"name": "M2 Second", "what": "second"},
+            {"name": "M3 Third", "what": "third", "parts": [part("Gamma", json!(["C5"]))]}]
+    })
+}
+
+impl TestHub {
+    /// The folder as a git repo with one commit (builders cut worktrees).
+    fn git_repo(&self) {
+        git(&self.repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(self.repo.join("README"), "x").unwrap();
+        git(&self.repo, &["add", "."]);
+        git(&self.repo, &["commit", "-q", "-m", "init"]);
+    }
+
+    /// A spec with `draft` written and no question open: its id, the
+    /// spec session's id, and the session as an agent.
+    async fn ready_spec(&self, draft: Value) -> (String, String, Agent) {
+        let (session, agent) = self.spec_session("build it").await;
+        let (_, said) = self
+            .tool(
+                &agent,
+                "spec_ask",
+                json!({"name": "staged", "request": "build it",
+                       "questions": [question("q1", "default")]}),
+            )
+            .await;
+        let id = spec_id(&said);
+        self.post(
+            &format!("/api/specs/{id}/answer"),
+            json!({"qid": "q1", "choice": 0}),
+        )
+        .await;
+        self.post(&format!("/api/specs/{id}/submit"), json!({}))
+            .await;
+        let (failed, said) = self
+            .tool(&agent, "spec_draft", json!({ "draft": draft }))
+            .await;
+        assert!(!failed, "{said}");
+        (id, session, agent)
+    }
+
+    /// The sessions of `spec` builders (labelled `spec.task`).
+    async fn builders(&self) -> Vec<Value> {
+        self.get("/api/sessions").await["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["labels"]["spec.task"].is_string())
+            .cloned()
+            .collect()
+    }
+
+    fn args(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.path().join("claude.args"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+fn model_of(args: &[String]) -> Option<&str> {
+    let at = args.iter().position(|a| a == "--model")?;
+    args.get(at + 1).map(String::as_str)
+}
+
+#[test]
+fn build_tasks_plan_one_per_part_with_milestone_order() {
+    let draft = flywheel_hub::specs::parse_draft(&staged_draft()).unwrap();
+    let tasks = build::plan("staged", &draft);
+    let ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "staged-m1-alpha",
+            "staged-m1-beta",
+            "staged-m2",
+            "staged-m3-gamma"
+        ]
+    );
+    let by = |id: &str| tasks.iter().find(|t| t.id == id).unwrap();
+    // Each names the criteria it delivers.
+    assert_eq!(by("staged-m1-alpha").criteria(), ["C1"]);
+    assert_eq!(by("staged-m1-beta").criteria(), ["C2", "C3"]);
+    assert_eq!(by("staged-m2").criteria(), ["C4"]);
+    assert_eq!(by("staged-m3-gamma").criteria(), ["C5"]);
+    // Milestone N waits on every task of N-1; none within a milestone.
+    assert!(by("staged-m1-alpha").prerequisites.is_empty());
+    assert!(by("staged-m1-beta").prerequisites.is_empty());
+    assert_eq!(
+        by("staged-m2").prerequisites,
+        ["staged-m1-alpha", "staged-m1-beta"]
+    );
+    assert_eq!(by("staged-m3-gamma").prerequisites, ["staged-m2"]);
+    // A draft with no milestones is one task.
+    let mut bare = draft.clone();
+    bare.milestones.clear();
+    let one = build::plan("staged", &bare);
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].criteria(), ["C1", "C2", "C3", "C4", "C5"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_tasks_are_written_with_graders_and_listed_on_the_spec() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, _, _) = hub.ready_spec(staged_draft()).await;
+    let work = Work::new(hub.dir.path());
+    let view = hub.hub.spec_approve(&id, Some(4), &work).unwrap();
+    assert_eq!(view["spec"]["state"], "approved");
+    // One file per part, under a phase named after the spec.
+    let names: Vec<String> = work
+        .files()
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "staged-m1-alpha.json",
+            "staged-m1-beta.json",
+            "staged-m2.json",
+            "staged-m3-gamma.json"
+        ]
+    );
+    assert!(
+        work.files()[0]
+            .to_string_lossy()
+            .contains("/tasks/active/staged/")
+    );
+    let read = |f: &str| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(work.defined(f).unwrap()).unwrap()).unwrap()
+    };
+    // The command checks are graders, the held-out one too; manual ones are not.
+    let beta = read("staged-m1-beta");
+    let graders = beta["graders"].as_array().unwrap();
+    assert_eq!(graders.len(), 1, "{beta}");
+    assert_eq!(graders[0]["run"], "cargo test two");
+    assert_eq!(graders[0]["name"], "C2");
+    assert!(
+        beta["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "delivers:C3")
+    );
+    assert_eq!(
+        read("staged-m2")["prerequisites"],
+        json!(["staged-m1-alpha", "staged-m1-beta"])
+    );
+    assert_eq!(read("staged-m1-alpha")["prerequisites"], json!([]));
+    // The spec view lists them with their state: one builds, the rest wait.
+    let tasks = view["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 4, "{view}");
+    let state = |id: &str| {
+        tasks.iter().find(|t| t["task_id"] == id).unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(state("staged-m1-alpha"), "building");
+    assert_eq!(state("staged-m1-beta"), "pending");
+    assert_eq!(state("staged-m2"), "pending");
+    assert_eq!(view["tasks"][2]["checks"][0]["id"], "C4");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_tasks_a_failed_write_approves_nothing_and_leaves_no_files() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, _, _) = hub.ready_spec(staged_draft()).await;
+    let mut work = Work::new(hub.dir.path());
+    work.fail_on = Some("staged-m1-beta".into());
+    let failed = hub.hub.spec_approve(&id, Some(4), &work).unwrap_err();
+    assert!(failed.to_string().contains("staged-m1-beta"), "{failed}");
+    assert!(work.files().is_empty(), "{:?}", work.files());
+    assert!(
+        !hub.dir
+            .path()
+            .join("specs/00001-FEATURE-staged.md")
+            .exists()
+    );
+    let view = hub.get(&format!("/api/specs/{id}")).await;
+    assert_eq!(view["spec"]["state"], "ready");
+    assert_eq!(view["tasks"], json!([]));
+    assert!(hub.builders().await.is_empty());
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approve_confirm_does_nothing_until_the_task_count_is_confirmed() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, _, _) = hub.ready_spec(staged_draft()).await;
+    // The view says how many tasks approving writes.
+    let view = hub.get(&format!("/api/specs/{id}")).await;
+    assert_eq!(view["build"]["tasks"], 4, "{view}");
+    let work = Work::new(hub.dir.path());
+    for confirm in [None, Some(3)] {
+        let refused = hub.hub.spec_approve(&id, confirm, &work).unwrap_err();
+        let said = refused.to_string();
+        assert!(
+            said.contains("starts a build and writes 4 tasks")
+                && said.contains("nothing was approved"),
+            "{said}"
+        );
+    }
+    // Over HTTP too: no body, and a wrong count.
+    for body in [None, Some(json!({"confirm": 1}))] {
+        let (status, said) = hub
+            .call(
+                reqwest::Method::POST,
+                &format!("/api/specs/{id}/approve"),
+                body,
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+        assert!(
+            said.to_string()
+                .contains("starts a build and writes 4 tasks"),
+            "{said}"
+        );
+    }
+    // Nothing approved, exported, written, or started.
+    let view = hub.get(&format!("/api/specs/{id}")).await;
+    assert_eq!(view["spec"]["state"], "ready");
+    assert_eq!(view["spec"]["export_path"], Value::Null);
+    assert!(work.files().is_empty());
+    assert!(!hub.dir.path().join("specs").exists());
+    assert!(hub.builders().await.is_empty());
+    // Confirmed with the count it was told: approved, written, started.
+    let view = hub.hub.spec_approve(&id, Some(4), &work).unwrap();
+    assert_eq!(view["spec"]["state"], "approved");
+    assert_eq!(work.files().len(), 4);
+    assert_eq!(hub.builders().await.len(), 1);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn role_models_default_to_opus_for_specs_and_sonnet_for_builders() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, _, _) = hub.ready_spec(staged_draft()).await;
+    // The spec session started on Opus.
+    let spec_args = hub.args();
+    assert_eq!(model_of(&spec_args), Some("opus"), "{spec_args:?}");
+    let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
+    let view = hub
+        .hub
+        .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
+        .unwrap();
+    hub.launched().await;
+    let builder_args = hub.args();
+    assert_eq!(model_of(&builder_args), Some("sonnet"), "{builder_args:?}");
+    // The view shows the model of each session.
+    assert_eq!(view["session"]["model"], "opus", "{view}");
+    assert_eq!(view["tasks"][0]["session"]["model"], "sonnet", "{view}");
+    // Reviewers default to Fable.
+    let tunables = hub.hub.tunables();
+    assert_eq!(tunables.spec_models.of(SpecRole::Review), "fable");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn role_models_follow_the_overrides_live() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let mut tunables = hub.hub.tunables();
+    tunables.spec_models.spec = "haiku".into();
+    tunables.spec_models.build = "opus".into();
+    hub.hub.set_tunables(tunables);
+    let (id, _, _) = hub.ready_spec(staged_draft()).await;
+    assert_eq!(model_of(&hub.args()), Some("haiku"));
+    let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
+    hub.hub
+        .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
+        .unwrap();
+    hub.launched().await;
+    assert_eq!(model_of(&hub.args()), Some("opus"));
+    hub.shutdown().await;
+}
+
+#[test]
+fn role_models_come_from_hub_toml_keys() {
+    use flywheel_hub::config::{self, Flags, Source};
+    let dir = tempfile::tempdir().unwrap();
+    let load = |text: &str| {
+        std::fs::write(dir.path().join(config::CONFIG_FILE), text).unwrap();
+        config::load(dir.path(), &Flags::default(), None)
+    };
+    let none = load("").unwrap();
+    assert_eq!(
+        (
+            none.spec_models.spec.as_str(),
+            none.spec_models.review.as_str(),
+            none.spec_models.build.as_str()
+        ),
+        ("opus", "fable", "sonnet")
+    );
+    assert_eq!(none.source("specs.models.review"), Source::Default);
+    let set = load("[specs.models]\nreview = \"claude-opus-4-1\"\nbuild = \"haiku\"\n").unwrap();
+    assert_eq!(set.spec_models.spec, "opus");
+    assert_eq!(set.spec_models.review, "claude-opus-4-1");
+    assert_eq!(set.spec_models.build, "haiku");
+    assert_eq!(set.source("specs.models.build"), Source::File);
+    assert_eq!(set.value("specs.models.build"), json!("haiku"));
+    assert_eq!(set.tunables().spec_models, set.spec_models);
+    let empty = load("[specs.models]\nspec = \"\"\n").unwrap_err();
+    assert!(empty.contains("specs.models.spec"), "{empty}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_start_runs_one_builder_in_a_new_worktree_from_a_brief() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, spec_session, _) = hub.ready_spec(staged_draft()).await;
+    let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
+    let work = Work::new(hub.dir.path());
+    let view = hub.hub.spec_approve(&id, Some(4), &work).unwrap();
+    hub.launched().await;
+    let builders = hub.builders().await;
+    assert_eq!(builders.len(), 1, "{builders:?}");
+    let b = &builders[0];
+    assert_eq!(b["labels"]["spec.task"], format!("{id}/staged-m1-alpha"));
+    // An ordinary session in a new worktree of the spec's folder.
+    assert_ne!(b["id"], spec_session.as_str());
+    let cwd = b["cwd"].as_str().unwrap();
+    assert_ne!(Path::new(cwd), hub.repo.as_path(), "{b}");
+    assert!(b["worktree"]["branch"].is_string(), "{b}");
+    // Linked from the spec.
+    assert_eq!(view["tasks"][0]["session"]["id"], b["id"], "{view}");
+    assert_eq!(view["tasks"][0]["state"], "building");
+    // Its brief: the goal, the criteria and checks, the exported spec, how to report.
+    let argv = hub.args().join("\n");
+    let export = view["spec"]["export_path"].as_str().unwrap();
+    for needle in [
+        "Build part Alpha of M1 First of spec staged",
+        "C1: one",
+        "cargo test one",
+        export,
+        "staged-m1-alpha.json",
+        "end your turn with a report",
+    ] {
+        assert!(argv.contains(needle), "{needle:?} missing from {argv}");
+    }
+    assert!(!argv.contains("cargo test two"), "another part's check");
+    // One builder per spec: nothing more starts while it runs.
+    hub.hub.spec_build_next(&id).unwrap();
+    hub.hub.spec_build_next(&id).unwrap();
+    assert_eq!(hub.builders().await.len(), 1);
+    let view = hub.get(&format!("/api/specs/{id}")).await;
+    assert_eq!(view["tasks"][1]["state"], "pending");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_start_refused_by_policy_off_stops_the_task_with_the_reason() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, _, _) = hub.ready_spec(staged_draft()).await;
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Off);
+    let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
+    let view = hub
+        .hub
+        .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
+        .unwrap();
+    // The spec is approved; its first task stopped, with why.
+    assert_eq!(view["spec"]["state"], "approved");
+    assert_eq!(view["tasks"][0]["state"], "stopped", "{view}");
+    assert!(
+        view["tasks"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("starting sessions is off"),
+        "{view}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !hub.dir.path().join("claude.args").exists(),
+        "nothing launched"
+    );
+    assert!(hub.builders().await.is_empty());
+    // A stopped task starts nothing further.
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Allowed);
+    hub.hub.spec_build_next(&id).unwrap();
+    assert!(hub.builders().await.is_empty());
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_start_refused_by_the_limits_stops_the_task_with_the_reason() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, _, _) = hub.ready_spec(staged_draft()).await;
+    let mut tunables = hub.hub.tunables();
+    tunables.agent_starts.max_total = 0;
+    hub.hub.set_tunables(tunables);
+    let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
+    let view = hub
+        .hub
+        .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
+        .unwrap();
+    assert_eq!(view["tasks"][0]["state"], "stopped", "{view}");
+    assert!(
+        view["tasks"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("agent_starts.max_total"),
+        "{view}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !hub.dir.path().join("claude.args").exists(),
+        "nothing launched"
+    );
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_start_refused_by_quota_stops_the_task_with_the_reason() {
+    use flywheel_hub::report;
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, _, agent) = hub.ready_spec(staged_draft()).await;
+    let resets = chrono::Utc::now().timestamp() + 3 * 86_400;
+    report::send(
+        Path::new(&agent.env[report::SOCKET_ENV]),
+        &report::Report {
+            session: agent.env[report::SESSION_ENV].clone(),
+            secret: agent.env[report::SECRET_ENV].clone(),
+            source: "claude".into(),
+            event: "statusline".into(),
+            detail: None,
+            payload: Some(json!({"rate_limits": {
+                "seven_day": {"used_percentage": 97.0, "resets_at": resets}}})),
+        },
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while hub
+        .hub
+        .account_quota(flywheel_hub::agent::SessionKind::Claude, None)
+        .is_empty()
+    {
+        assert!(Instant::now() < deadline, "the reading never landed");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
+    let view = hub
+        .hub
+        .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
+        .unwrap();
+    assert_eq!(view["tasks"][0]["state"], "stopped", "{view}");
+    assert!(
+        view["tasks"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("seven_day window is 97% used"),
+        "{view}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !hub.dir.path().join("claude.args").exists(),
+        "nothing launched"
+    );
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_start_under_policy_ask_waits_for_the_operator() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, spec_session, _) = hub.ready_spec(staged_draft()).await;
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
+    let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
+    let view = hub
+        .hub
+        .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
+        .unwrap();
+    assert_eq!(view["tasks"][0]["state"], "starting", "{view}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !hub.dir.path().join("claude.args").exists(),
+        "not started yet"
+    );
+    // The operator allows it: the builder starts and the spec links it.
+    let record = hub.get(&format!("/api/sessions/{spec_session}")).await;
+    let pending = record["start_requests"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let started = hub
+        .hub
+        .approve_start(&spec_session, &pending, None, None)
+        .unwrap();
+    hub.launched().await;
+    let view = hub.get(&format!("/api/specs/{id}")).await;
+    assert_eq!(view["tasks"][0]["state"], "building", "{view}");
+    assert_eq!(
+        view["tasks"][0]["session"]["id"],
+        started.record.id.as_str()
+    );
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_start_declined_by_the_operator_stops_the_task() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, spec_session, _) = hub.ready_spec(staged_draft()).await;
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
+    hub.hub
+        .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
+        .unwrap();
+    let record = hub.get(&format!("/api/sessions/{spec_session}")).await;
+    let pending = record["start_requests"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    hub.hub.decline_start(&spec_session, &pending).unwrap();
+    let view = hub.get(&format!("/api/specs/{id}")).await;
+    assert_eq!(view["tasks"][0]["state"], "stopped", "{view}");
+    assert!(
+        view["tasks"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("declined")
+    );
     hub.shutdown().await;
 }

@@ -50,7 +50,7 @@ fw hub kill fix-retry --rm --remove-worktree  # refused if work would be lost, u
 
 ## Review
 
-Any session in a git folder: pill `review`, `Alt G`, `fw hub review`. Base: the worktree's, else upstream (`--base`). **Every action is planned first**, then run by its `fingerprint` ([hub-api](api.md#review-handoff-peer-review)).
+Any session in a git folder: pill `review`, `Alt G`, `fw hub review`. Base: the worktree's, else upstream (`--base`). **Every action is planned first**, then run by its `fingerprint`.
 
 | Action | Runs | Refused when |
 |---|---|---|
@@ -69,11 +69,11 @@ Any session in a git folder: pill `review`, `Alt G`, `fw hub review`. Base: the 
 
 A branch with a PR: a badge on its row (`#7`, checks), a PR section in Review, `fw hub pr SESSION`. All via `gh` (missing or signed out: says why).
 
-- **Asked** per (folder, branch) by head (`gh pr list --head B`), if pushed, not default: checks running 1 min, open or none 5 min, merged/closed 30 min; at once after our actions or Refresh. 30 gh calls/min max; rate limit: 15 min pause.
+- **Asked** per (folder, branch) by head (`gh pr list --head B`), if pushed, not default: checks running 1 min, open or none 5 min, merged/closed 30 min; at once after our actions or Refresh. 30 gh calls/min; rate limit: 15 min pause.
 - **View log**: `gh run view --job J --log-failed`, last 400 lines, redacted.
 - **Ask agent to fix CI**: failing checks + the log's last 150 lines, pasted at rest, else queued. One ask per PR waits (newer replaces), dropped once checks pass or the PR closes; not re-pasted in 5 min.
 - **Re-run failed** (`gh run rerun R --failed`), **Ready** (`gh pr ready`),
-  **Merge** (`gh pr merge N --<method> --match-head-commit SHA`): planned, fingerprint-checked against a GitHub re-read (unreadable: refused). Refuses closed, draft, conflicting; failing or running checks, changes requested, review required: only with `--force N`.
+  **Merge** (`gh pr merge N --<method> --match-head-commit SHA`, the repo's default method): planned, fingerprint-checked against a GitHub re-read (unreadable: refused). Refuses closed, draft, conflicting; failing or running checks, changes requested, review required: only with `--force N`.
 - **Events** `pr.checks_failed`, `pr.checks_passed` (from running or red), `pr.review_changes_requested`, `pr.merged`.
 
 ## Handoff and peer review

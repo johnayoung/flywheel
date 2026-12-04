@@ -2355,7 +2355,14 @@ async fn build_restart_redrives_a_landing_the_restart_cut_short() {
     // The hub died while `fw land` ran: the task reads landing.
     let state = hub.dir.path().join("state");
     SpecStore::new(&state)
-        .move_task(&id, "built-m1", &["in_review"], "landing", None, 1)
+        .move_task(
+            &id,
+            "built-m1",
+            &["in_review"],
+            "landing",
+            None,
+            flywheel_hub::telemetry::now_ms(),
+        )
         .unwrap();
     let hub = hub.restart().await;
     assert_eq!(hub.landed(), None);
@@ -2775,7 +2782,14 @@ async fn build_restart_a_landing_that_finished_before_the_restart_reads_landed()
         &["merge", "-q", "--ff-only", task["branch"].as_str().unwrap()],
     );
     SpecStore::new(&hub.dir.path().join("state"))
-        .move_task(&id, "built-m1", &["in_review"], "landing", None, 1)
+        .move_task(
+            &id,
+            "built-m1",
+            &["in_review"],
+            "landing",
+            None,
+            flywheel_hub::telemetry::now_ms(),
+        )
         .unwrap();
     let hub = hub.restart().await;
     // A land that would fail if it ran: it must not run, nor stop the task.
@@ -2872,6 +2886,104 @@ async fn build_limits_a_plan_failure_that_is_not_a_check_names_no_criterion() {
     assert!(
         err.contains("already defined") && !err.contains("criterion C1"),
         "{err}"
+    );
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_restart_a_tick_while_the_reviewer_starts_does_not_stop_the_task() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let _ = hub.builder_done(&id, 0, &builder).await;
+    // The instant `start_reviewer` has noted its start and the session is
+    // not made yet: a start id, no reviewer.
+    let store = SpecStore::new(&hub.dir.path().join("state"));
+    store.set_reviewer(&id, "built-m1", None).unwrap();
+    store
+        .set_start(&id, "built-m1", Some("reviewer:in-flight"))
+        .unwrap();
+    let now = flywheel_hub::telemetry::now_ms();
+    hub.hub.spec_build_tick_at(now);
+    assert_eq!(hub.view(&id).await["tasks"][0]["state"], "in_review");
+    // Past the grace, a start that never came is lost.
+    hub.hub.spec_build_tick_at(now + 120_000);
+    let task = hub.view(&id).await["tasks"][0].clone();
+    assert_eq!(task["state"], "stopped", "{task}");
+    assert!(
+        task["reason"]
+            .as_str()
+            .unwrap()
+            .contains("start request is gone")
+    );
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_limits_a_gone_spec_session_under_ask_names_the_value_hub_toml_accepts() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, spec_session, _) = hub.ready_named("built", built_draft()).await;
+    hub.hub.remove_session(&spec_session).unwrap();
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
+    hub.hub
+        .spec_approve(&id, Some(2), &Work::new(hub.dir.path()))
+        .unwrap();
+    let task = hub.view(&id).await["tasks"][0].clone();
+    assert_eq!(task["state"], "stopped", "{task}");
+    let reason = task["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("no one can be asked") && reason.contains("agent_starts.policy to allowed"),
+        "{reason}"
+    );
+    // Following it works: Retry under `allowed` starts the builder.
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Allowed);
+    hub.fresh();
+    let view = hub.post(&format!("/api/specs/{id}/retry"), json!({})).await;
+    assert_eq!(view["tasks"][0]["state"], "building", "{view}");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_restart_a_land_refused_for_a_held_claim_stays_landing_and_lands_later() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    // The last hub's `fw land` still runs and holds the task claim.
+    hub.lands_with("echo 'the task claim for built-m1 is held by worker w1' >&2; exit 1");
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    let (failed, said) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
+    assert!(!failed, "{said}");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let now = flywheel_hub::telemetry::now_ms();
+    hub.hub.spec_build_tick_at(now);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(hub.view(&id).await["tasks"][0]["state"], "landing");
+    // The first run finishes (the branch is on the base); the next look
+    // reads it landed.
+    hub.lands_with(&format!(
+        "echo \"$@\" > '{}/landed.txt'",
+        hub.dir.path().display()
+    ));
+    hub.hub.spec_build_tick_at(now + 10_000);
+    hub.wait_task(&id, 0, "landed").await;
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_stops_a_claim_held_for_hours_stops_the_task() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    hub.lands_with("echo 'the task claim for built-m1 is held by worker w1' >&2; exit 1");
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    let (failed, _) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
+    assert!(!failed);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(hub.view(&id).await["tasks"][0]["state"], "landing");
+    hub.hub
+        .spec_build_tick_at(flywheel_hub::telemetry::now_ms() + 3 * 3_600_000);
+    let task = hub.wait_task(&id, 0, "stopped").await;
+    assert!(
+        task["reason"].as_str().unwrap().contains("held by"),
+        "{task}"
     );
     hub.shutdown().await;
 }

@@ -32,6 +32,9 @@ pub const QUIET_MS: i64 = 30 * 60 * 1000;
 const TICK_EVERY_MS: i64 = 5_000;
 /// How long a reviewer start may be in flight with nothing recorded.
 const START_GRACE_MS: i64 = 60_000;
+/// How long a landing may wait on another `fw land` that holds its task
+/// claim (one the previous hub left running) before it counts as stopped.
+const CLAIM_WAIT_MS: i64 = 2 * 60 * 60 * 1000;
 /// The longest report a builder gives.
 const MAX_REPORT_CHARS: usize = 4000;
 /// The tail of a failed landing's output kept as the stop's reason.
@@ -236,7 +239,7 @@ impl Hub {
             if limits.policy == StartPolicy::Ask {
                 return Err(refused(format!(
                     "the spec's session is gone, so no one can be asked to allow the {what}: \
-                     set hub.toml agent_starts.policy to allow, then Retry"
+                     set hub.toml agent_starts.policy to allowed, then Retry"
                 )));
             }
             self.quota_gate(SessionKind::Claude, None)?;
@@ -662,6 +665,11 @@ impl Hub {
                 if !stdout.is_empty() {
                     said = format!("{stdout}\n{said}").trim().to_owned();
                 }
+                // Another `fw land` of this task still runs (the last hub's):
+                // stay landing, the next tick looks again.
+                if said.contains("the task claim for") && said.contains("is held by") {
+                    return;
+                }
                 let tail: Vec<char> = said.chars().rev().take(LAND_TAIL_CHARS).collect();
                 let tail: String = tail.into_iter().rev().collect();
                 stop(format!(
@@ -1067,7 +1075,11 @@ impl Hub {
                         );
                     }
                 }
-                (None, Some(start)) if !self.start_held(start) => {
+                // A start in flight (the session is being made) is not a
+                // lost request: wait the same grace as a start not yet noted.
+                (None, Some(start))
+                    if now - t.updated_at > START_GRACE_MS && !self.start_held(start) =>
+                {
                     self.stop_task(
                         spec,
                         &t.task_id,
@@ -1086,7 +1098,21 @@ impl Hub {
                 }
                 _ => {}
             },
-            build::LANDING => self.begin_landing(spec, &t.task_id),
+            build::LANDING => {
+                let running =
+                    lock(&self.builds.landing).contains(&(spec.to_owned(), t.task_id.clone()));
+                if !running && now - t.updated_at > CLAIM_WAIT_MS {
+                    self.stop_task(
+                        spec,
+                        &t.task_id,
+                        &[build::LANDING],
+                        "the landing did not finish in 2 hours: the task claim is held by \
+                         another fw land that has not finished",
+                    );
+                } else {
+                    self.begin_landing(spec, &t.task_id);
+                }
+            }
             _ => {}
         }
     }

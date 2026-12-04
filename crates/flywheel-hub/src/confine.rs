@@ -28,25 +28,55 @@ fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// `path` with `.` and `..` resolved lexically (no filesystem access), so
+/// the form the hub passes around matches what it registered even when a
+/// component has since become a symlink.
+fn lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Both forms a folder is known by: as given (lexically normalized) and
+/// with symlinks resolved. A builder can replace its folder, or a parent
+/// it owns, with a symlink to somewhere else; matching only the resolved
+/// form would then let the hub's next command there run unconfined.
+fn forms(path: &Path) -> Vec<PathBuf> {
+    let mut forms = vec![lexical(path), canonical(path)];
+    forms.dedup();
+    forms
+}
+
 /// Confine `folder` (and everything under it) to `sandbox`, replacing what
-/// it had.
+/// it had. Registered under the path as given and its resolved form.
 pub fn set(folder: &Path, sandbox: Sandbox) {
-    let root = canonical(folder);
     let mut folders = FOLDERS.write().unwrap_or_else(PoisonError::into_inner);
-    match folders.iter_mut().find(|(r, _)| *r == root) {
-        Some((_, was)) => *was = sandbox,
-        None => folders.push((root, sandbox)),
+    for root in forms(folder) {
+        match folders.iter_mut().find(|(r, _)| *r == root) {
+            Some((_, was)) => *was = sandbox.clone(),
+            None => folders.push((root, sandbox.clone())),
+        }
     }
 }
 
 /// The sandbox of the confined folder `dir` lies in (the innermost one),
-/// or `None` when `dir` is in none.
+/// or `None` when `dir` is in none. `dir` matches by the path as given or
+/// by its resolved form, so a folder swapped for a symlink stays confined.
 pub fn of(dir: &Path) -> Option<Sandbox> {
-    let dir = canonical(dir);
+    let candidates = forms(dir);
     let folders = FOLDERS.read().unwrap_or_else(PoisonError::into_inner);
     folders
         .iter()
-        .filter(|(root, _)| dir.starts_with(root))
+        .filter(|(root, _)| candidates.iter().any(|d| d.starts_with(root)))
         .max_by_key(|(root, _)| root.components().count())
         .map(|(_, sandbox)| sandbox.clone())
 }
@@ -159,5 +189,28 @@ mod tests {
         // Other programs go by their working directory only.
         let c = command(OsStr::new("gh"), &free, ["-C", &target]).unwrap();
         assert_eq!(argv(&c)[0], "gh");
+    }
+
+    #[test]
+    fn a_confined_folder_swapped_for_a_symlink_stays_confined() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = tmp.path().join("clone");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&clone).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        set(
+            &clone,
+            Ok(vec!["/usr/bin/bwrap".into(), "--y".into(), "--".into()]),
+        );
+        // The builder moves its clone away and leaves a symlink to a repo
+        // it owns at the same path.
+        std::fs::rename(&clone, tmp.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &clone).unwrap();
+        assert!(confined(&clone), "the swapped path escaped confinement");
+        let git = git(&clone).unwrap();
+        assert_eq!(git.get_program(), "/usr/bin/bwrap");
+        let sub = clone.join("sub").join("..").join("x");
+        assert!(confined(&sub));
+        assert!(!confined(&elsewhere.join("..").join("unrelated")));
     }
 }

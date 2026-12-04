@@ -47,7 +47,6 @@ fn git_with(
         stdin,
         timeout: READ_TIMEOUT,
         limit: READ_LIMIT,
-        env: &[],
     })
     .map_err(|e| e.to_string())?;
     if !output.success() {

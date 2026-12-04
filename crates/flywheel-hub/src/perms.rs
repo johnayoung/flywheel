@@ -138,7 +138,6 @@ impl Folder {
             stdin: None,
             timeout: std::time::Duration::from_secs(10),
             limit: 64 * 1024,
-            env: &[],
         })
         .ok()
         .filter(|o| o.success())

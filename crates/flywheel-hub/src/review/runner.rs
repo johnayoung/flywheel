@@ -9,7 +9,7 @@
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -99,8 +99,6 @@ pub struct Spec<'a> {
     pub timeout: Duration,
     /// stdout bytes kept.
     pub limit: usize,
-    /// Set in its environment after the defaults.
-    pub env: &'a [(&'a str, &'a str)],
 }
 
 /// Why a command could not be run at all.
@@ -193,11 +191,9 @@ fn drain(mut from: impl Read, limit: usize) -> (Vec<u8>, bool) {
 /// Run `spec` to its end or its deadline.
 pub fn run(spec: &Spec<'_>) -> Result<Output, RunError> {
     let _slot = Slot::take()?;
-    // In a spec builder's folder it runs in that builder's sandbox, or not
-    // at all (see `crate::confine`).
-    let mut command = crate::confine::command(OsStr::new(spec.program), spec.dir, spec.args.iter())
-        .map_err(RunError::Io)?;
+    let mut command = Command::new(spec.program);
     command
+        .args(spec.args.iter().map(OsStr::new))
         .current_dir(spec.dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
@@ -216,9 +212,6 @@ pub fn run(spec: &Spec<'_>) -> Result<Output, RunError> {
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (name, value) in spec.env {
-        command.env(name, value);
-    }
     for name in GIT_ENV_REMOVED {
         command.env_remove(name);
     }
@@ -351,7 +344,6 @@ mod tests {
             stdin: stdin.map(<[u8]>::to_vec),
             timeout,
             limit,
-            env: &[],
         })
         .unwrap()
     }
@@ -409,7 +401,6 @@ mod tests {
             stdin: None,
             timeout: Duration::from_secs(1),
             limit: 10,
-            env: &[],
         })
         .unwrap_err();
         assert_eq!(err, RunError::NotFound("fw-hub-no-such-program".into()));

@@ -36,7 +36,6 @@ pub fn gh_status(tools: &Tools, dir: &Path, host: Option<&str>) -> (bool, bool, 
         stdin: None,
         timeout: GH_STATUS_TIMEOUT,
         limit: 64 * 1024,
-        env: &[],
     };
     match runner::run(&spec) {
         Ok(out) if out.success() => (true, true, None),

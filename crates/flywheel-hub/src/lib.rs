@@ -44,7 +44,6 @@ pub mod commands;
 pub mod commands_cli;
 pub mod config;
 pub mod config_cli;
-pub mod confine;
 pub mod conversations;
 pub mod daemon;
 pub mod detect;

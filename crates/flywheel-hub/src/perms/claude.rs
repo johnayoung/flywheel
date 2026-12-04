@@ -391,7 +391,6 @@ fn git_code(dir: &Path, args: &[&str]) -> Option<i32> {
         stdin: None,
         timeout: GIT_TIMEOUT,
         limit: 64 * 1024,
-        env: &[],
     })
     .ok()?;
     if output.timed_out {

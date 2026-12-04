@@ -155,7 +155,6 @@ fn running_session(workspace_id: &str, cwd: &Path) -> SessionRecord {
         stale: None,
         never_relaunch: false,
         no_build_budget: false,
-        spec_builder: None,
         labels: Default::default(),
     }
 }

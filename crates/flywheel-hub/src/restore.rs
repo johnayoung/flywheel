@@ -175,7 +175,6 @@ mod tests {
             stale: None,
             never_relaunch: false,
             no_build_budget: false,
-            spec_builder: None,
             labels: Default::default(),
         }
     }

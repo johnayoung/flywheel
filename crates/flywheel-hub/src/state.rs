@@ -332,12 +332,6 @@ pub struct SessionRecord {
     /// environment is what it would be without the feature.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_build_budget: bool,
-    /// The approved spec it builds a part of, as a builder or a session
-    /// opened by or continuing one: it runs under bwrap with every path
-    /// holding the spec's held-out checks masked (see
-    /// [`crate::specs::build`]), at every spawn.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spec_builder: Option<String>,
     /// Its labels (see [`crate::labels`]): `fw.*` keys set by the hub,
     /// the rest by the operator and agents.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

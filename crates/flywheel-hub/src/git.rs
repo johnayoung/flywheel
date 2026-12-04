@@ -41,14 +41,6 @@ pub struct WorktreeRef {
     pub base: String,
 }
 
-impl WorktreeRef {
-    /// A repo of its own ([`clone_guarded`]), not a linked worktree of
-    /// `repo`: its branch lives only there.
-    pub fn is_clone(&self) -> bool {
-        self.repo == self.path
-    }
-}
-
 /// What [`plan`] resolved for a new worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorktreePlan {
@@ -158,43 +150,8 @@ const GIT_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 /// and output, never prompting, at most a few at once): its trimmed
 /// stdout, or its stderr as the error.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    git_with(dir, args, false)
-}
-
-/// `-c` settings of a guarded git call: no hook, fsmonitor or global
-/// attributes file runs code from a repo an untrusted agent can write.
-const GUARD_CONFIG: [&str; 6] = [
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.attributesFile=/dev/null",
-];
-/// The environment of a guarded git call: no global or system config
-/// (where a filter driver, an alias or hooks could be planted).
-const GUARD_ENV: [(&str, &str); 2] = [
-    ("GIT_CONFIG_GLOBAL", "/dev/null"),
-    ("GIT_CONFIG_NOSYSTEM", "1"),
-];
-
-/// The argv and environment of `git -C dir args...`, guarded or not.
-fn git_spec(
-    dir: &Path,
-    args: &[&str],
-    guarded: bool,
-) -> (Vec<String>, &'static [(&'static str, &'static str)]) {
     let mut full = vec!["-C".to_owned(), dir.to_string_lossy().into_owned()];
-    if guarded {
-        full.extend(GUARD_CONFIG.iter().map(|a| (*a).to_owned()));
-    }
     full.extend(args.iter().map(|a| (*a).to_owned()));
-    (full, if guarded { &GUARD_ENV } else { &[] })
-}
-
-/// [`git`], guarded (see [`guarded_answer`]) when `guarded`.
-fn git_with(dir: &Path, args: &[&str], guarded: bool) -> Result<String, String> {
-    let (full, env) = git_spec(dir, args, guarded);
     let output = runner::run(&runner::Spec {
         program: "git",
         // `-C` names the directory, so a missing one is git's error.
@@ -203,7 +160,6 @@ fn git_with(dir: &Path, args: &[&str], guarded: bool) -> Result<String, String> 
         stdin: None,
         timeout: GIT_TIMEOUT,
         limit: GIT_OUTPUT_LIMIT,
-        env,
     })
     .map_err(|e| format!("cannot run git: {e}"))?;
     if output.success() {
@@ -234,18 +190,8 @@ fn git_ok(dir: &Path, args: &[&str]) -> bool {
 /// `symbolic-ref -q`), `Err` for anything else (git missing, timed out,
 /// killed, or a real failure) -- where "no" and "broken" must not blur.
 pub fn git_answer(dir: &Path, args: &[&str]) -> Result<(bool, String), String> {
-    answer_with(dir, args, false)
-}
-
-/// [`git_answer`] for a repo an untrusted (sandboxed) agent can write:
-/// hooks, fsmonitor, and global and system config are off, so nothing it
-/// planted runs in the hub.
-pub fn guarded_answer(dir: &Path, args: &[&str]) -> Result<(bool, String), String> {
-    answer_with(dir, args, true)
-}
-
-fn answer_with(dir: &Path, args: &[&str], guarded: bool) -> Result<(bool, String), String> {
-    let (full, env) = git_spec(dir, args, guarded);
+    let mut full = vec!["-C".to_owned(), dir.to_string_lossy().into_owned()];
+    full.extend(args.iter().map(|a| (*a).to_owned()));
     let output = runner::run(&runner::Spec {
         program: "git",
         dir: Path::new("/"),
@@ -253,7 +199,6 @@ fn answer_with(dir: &Path, args: &[&str], guarded: bool) -> Result<(bool, String
         stdin: None,
         timeout: GIT_TIMEOUT,
         limit: GIT_OUTPUT_LIMIT,
-        env,
     })
     .map_err(|e| format!("cannot run git: {e}"))?;
     match output.code {
@@ -603,21 +548,11 @@ fn current_base(repo: &Path) -> Result<String, String> {
 /// Create the worktree [`plan`] resolved, on a new branch cut from its
 /// base.
 pub fn create(repo: &Path, plan: &WorktreePlan) -> Result<WorktreeRef, String> {
-    create_with(repo, plan, false)
-}
-
-/// [`create`] guarded (see [`guarded_answer`]): no post-checkout hook or
-/// planted config runs.
-pub fn create_guarded(repo: &Path, plan: &WorktreePlan) -> Result<WorktreeRef, String> {
-    create_with(repo, plan, true)
-}
-
-fn create_with(repo: &Path, plan: &WorktreePlan, guarded: bool) -> Result<WorktreeRef, String> {
     if let Some(dir) = plan.path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let path = plan.path.to_string_lossy().into_owned();
-    git_with(
+    git(
         repo,
         // --no-track: a branch cut from `origin/main` must not track it (a
         // push would then land on the remote's main).
@@ -630,7 +565,6 @@ fn create_with(repo: &Path, plan: &WorktreePlan, guarded: bool) -> Result<Worktr
             &path,
             plan.start.as_deref().unwrap_or(&plan.base),
         ],
-        guarded,
     )
     .map_err(|e| format!("git worktree add failed: {e}"))?;
     let path = plan.path.canonical().unwrap_or_else(|_| plan.path.clone());
@@ -640,112 +574,6 @@ fn create_with(repo: &Path, plan: &WorktreePlan, guarded: bool) -> Result<Worktr
         branch: plan.branch.clone(),
         base: plan.base.clone(),
     })
-}
-
-/// A clone of `repo` at [`plan`]'s path, on a new branch at `plan.start`
-/// (else its base): a repo of its own that shares no git dir, config,
-/// hooks, or refs with `repo`. Cut guarded (see [`guarded_answer`]),
-/// over git's own transport (`--no-local`: objects are packed and sent,
-/// never hardlinked or copied with `repo`'s alternates), with no remote
-/// left: nothing of `repo` is reachable from it. Its [`WorktreeRef`]
-/// names it as its own repo ([`WorktreeRef::is_clone`]).
-pub fn clone_guarded(repo: &Path, plan: &WorktreePlan) -> Result<WorktreeRef, String> {
-    let parent = plan
-        .path
-        .parent()
-        .ok_or_else(|| format!("{} has no parent", plan.path.display()))?;
-    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    let start = plan.start.as_deref().unwrap_or(&plan.base);
-    let source = repo.to_string_lossy().into_owned();
-    let path = plan.path.to_string_lossy().into_owned();
-    let cut = || -> Result<(), String> {
-        git_with(
-            parent,
-            &[
-                "clone",
-                "--quiet",
-                "--no-local",
-                "--no-checkout",
-                "--no-tags",
-                "--",
-                &source,
-                &path,
-            ],
-            true,
-        )
-        .map_err(|e| format!("git clone failed: {e}"))?;
-        git_with(
-            &plan.path,
-            &[
-                "checkout",
-                "--quiet",
-                "--no-track",
-                "-b",
-                &plan.branch,
-                start,
-            ],
-            true,
-        )
-        .map_err(|e| format!("git checkout failed: {e}"))?;
-        git_with(&plan.path, &["remote", "remove", "origin"], true)?;
-        Ok(())
-    };
-    if let Err(e) = cut() {
-        let _ = std::fs::remove_dir_all(&plan.path);
-        return Err(e);
-    }
-    let path = plan.path.canonical().unwrap_or_else(|_| plan.path.clone());
-    Ok(WorktreeRef {
-        repo: path.clone(),
-        path,
-        branch: plan.branch.clone(),
-        base: start.to_owned(),
-    })
-}
-
-/// Fetch branch `branch` of the clone `clone` into `repo` as
-/// `refs/heads/<branch>` (moved to wherever the clone has it): its commit
-/// there. Run guarded in `repo`; on the clone's side `git upload-pack`
-/// runs as `upload_pack` (a sandbox's argv prefix, ending in `--`), since
-/// it reads the clone's config. Objects are checked as they arrive.
-pub fn fetch_branch(
-    repo: &Path,
-    clone: &Path,
-    branch: &str,
-    upload_pack: &[String],
-) -> Result<String, String> {
-    if !git_ok(repo, &["check-ref-format", "--branch", branch]) {
-        return Err(format!("{branch:?} is not a valid branch name"));
-    }
-    let mut program: Vec<String> = upload_pack
-        .iter()
-        .map(|a| crate::util::shell_quote(a))
-        .collect();
-    program.extend(["git".into(), "upload-pack".into()]);
-    let program = format!("--upload-pack={}", program.join(" "));
-    let refspec = format!("+refs/heads/{branch}:refs/heads/{branch}");
-    let clone = clone.to_string_lossy().into_owned();
-    git_with(
-        repo,
-        &[
-            "-c",
-            "fetch.fsckObjects=true",
-            "-c",
-            "protocol.file.allow=always",
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--no-recurse-submodules",
-            &program,
-            "--",
-            &clone,
-            &refspec,
-        ],
-        true,
-    )
-    .map_err(|e| format!("fetching {branch} from {clone} failed: {e}"))?;
-    commit_id(repo, &format!("refs/heads/{branch}"))
 }
 
 /// Why worktrees cannot be cut from `dir` (it is not a repository's root
@@ -910,12 +738,7 @@ pub fn removal_check(worktree: &WorktreeRef) -> Result<RemovalCheck, String> {
         missing,
         dirty,
         untracked,
-        // A clone gone took its branch with it.
-        unmerged: if missing && worktree.is_clone() {
-            0
-        } else {
-            unmerged(git_dir, &worktree.branch, &worktree.base)?
-        },
+        unmerged: unmerged(git_dir, &worktree.branch, &worktree.base)?,
     })
 }
 
@@ -925,9 +748,6 @@ pub fn remove(worktree: &WorktreeRef, force: bool) -> Result<Removed, String> {
     let check = removal_check(worktree)?;
     if !force && let Some(why) = check.refusal() {
         return Err(why);
-    }
-    if worktree.is_clone() {
-        return remove_clone(worktree, &check);
     }
     let repo = &worktree.repo;
     if !repo.is_dir() {
@@ -972,37 +792,6 @@ pub fn remove(worktree: &WorktreeRef, force: bool) -> Result<Removed, String> {
         path: worktree.path.clone(),
         branch: worktree.branch.clone(),
         branch_deleted,
-    })
-}
-
-/// Remove the clone `worktree` ([`clone_guarded`]): refused while its
-/// branch holds commits its base lacks, even forced, since they live
-/// nowhere else (fetch or land them first). Never runs git there.
-fn remove_clone(worktree: &WorktreeRef, check: &RemovalCheck) -> Result<Removed, String> {
-    if check.unmerged > 0 {
-        return Err(format!(
-            "{} is a repo of its own and its {} on {} live nowhere else: land or fetch the \
-             branch first",
-            worktree.path.display(),
-            plural(check.unmerged, "commit"),
-            worktree.branch
-        ));
-    }
-    if !check.missing {
-        std::fs::remove_dir_all(&worktree.path)
-            .map_err(|e| format!("{}: {e}", worktree.path.display()))?;
-    }
-    if let Some(parent) = worktree.path.parent()
-        && parent
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().ends_with(".worktrees"))
-    {
-        let _ = std::fs::remove_dir(parent);
-    }
-    Ok(Removed {
-        path: worktree.path.clone(),
-        branch: worktree.branch.clone(),
-        branch_deleted: true,
     })
 }
 
@@ -1329,7 +1118,6 @@ pub fn patch_ids(dir: &Path, shas: &[String]) -> HashMap<String, String> {
         stdin: None,
         timeout: GIT_TIMEOUT,
         limit: GIT_OUTPUT_LIMIT,
-        env: &[],
     }) else {
         return HashMap::new();
     };
@@ -1348,7 +1136,6 @@ pub fn patch_ids(dir: &Path, shas: &[String]) -> HashMap<String, String> {
         stdin: Some(shown.stdout_text().into_bytes()),
         timeout: GIT_TIMEOUT,
         limit: GIT_OUTPUT_LIMIT,
-        env: &[],
     }) else {
         return HashMap::new();
     };
@@ -1400,9 +1187,6 @@ pub fn remove_keeping_work(worktree: &WorktreeRef) -> Result<Removed, String> {
             check.dirty,
             check.untracked
         ));
-    }
-    if worktree.is_clone() {
-        return remove_clone(worktree, &check);
     }
     let repo = &worktree.repo;
     if check.missing {
@@ -1959,37 +1743,5 @@ mod tests {
         let mut names = branches(&repo);
         names.sort();
         assert_eq!(names, ["dev", "main"]);
-    }
-
-    #[test]
-    fn a_clone_is_a_repo_of_its_own_and_keeps_unlanded_work() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = repo(tmp.path());
-        let base = commit_id(&repo, "HEAD").unwrap();
-        let mut plan = plan(&repo, "part", "", None).unwrap();
-        plan.start = Some(base.clone());
-        let clone = clone_guarded(&repo, &plan).unwrap();
-        assert!(clone.is_clone() && clone.path.join(".git").is_dir());
-        assert_eq!(clone.base, base);
-        assert_eq!(common_dir(&clone.path).unwrap(), clone.path.join(".git"));
-        // Nothing of the repo reachable from it: no remote.
-        assert!(origin_url(&clone.path).is_none());
-        // Its own refs: moving its main moves no branch of the repo.
-        std::fs::write(clone.path.join("x"), "x\n").unwrap();
-        run(&clone.path, &["add", "x"]);
-        run(&clone.path, &["commit", "-q", "-m", "x"]);
-        run(&clone.path, &["update-ref", "refs/heads/main", "HEAD"]);
-        assert_eq!(commit_id(&repo, "main").unwrap(), base);
-        // Its commit lives only there: not removed, even forced.
-        let refused = remove(&clone, true).unwrap_err();
-        assert!(refused.contains("live nowhere else"), "{refused}");
-        // Fetched into the repo as its branch name, then removable.
-        let head = commit_id(&clone.path, "HEAD").unwrap();
-        assert_eq!(fetch_branch(&repo, &clone.path, "part", &[]).unwrap(), head);
-        assert_eq!(commit_id(&repo, "main").unwrap(), base);
-        run(&clone.path, &["reset", "-q", "--hard", &base]);
-        let removed = remove(&clone, false).unwrap();
-        assert!(!clone.path.exists(), "{removed:?}");
-        assert_eq!(commit_id(&repo, "part").unwrap(), head, "the branch stays");
     }
 }

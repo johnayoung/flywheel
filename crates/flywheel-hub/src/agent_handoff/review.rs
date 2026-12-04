@@ -553,9 +553,6 @@ impl Hub {
             stale: None,
             never_relaunch: false,
             no_build_budget: false,
-            // A builder's reviewer reads what the builder wrote, in its
-            // folder: it runs in the same sandbox.
-            spec_builder: author.spec_builder.clone(),
             labels: Default::default(),
         };
         let view = self.launch(record, None, None, false, prompt.as_deref())?;

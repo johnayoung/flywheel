@@ -1916,8 +1916,6 @@ impl Hub {
         let mut pending = successor_start(record, successor);
         self.resolve_in_worktree(&mut pending)?;
         let mut request = self.start_request(record, &pending)?;
-        // A builder's successor runs in its sandbox too.
-        request.spec_builder.clone_from(&record.spec_builder);
         // What it takes over, said by the hub (its children pass to it as
         // the old one ends).
         if let (Some(prompt), Some(brief)) = (&request.prompt, self.handover_brief(&record.id)) {
@@ -2536,7 +2534,6 @@ mod tests {
             stale: None,
             never_relaunch: false,
             no_build_budget: false,
-            spec_builder: None,
             labels: Default::default(),
         }
     }

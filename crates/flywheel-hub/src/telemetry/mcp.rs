@@ -74,8 +74,6 @@ pub const ADOPT_TOOL: &str = "adopt_worktree";
 /// The spec interview tools' names on the server (see [`crate::specs`]).
 pub const SPEC_ASK_TOOL: &str = "spec_ask";
 pub const SPEC_DRAFT_TOOL: &str = "spec_draft";
-/// The checks writer's tool (see [`crate::specs::build`]).
-pub const SPEC_CHECK_TOOL: &str = "spec_check";
 
 /// What an agent asks the `lease` tool for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -220,11 +218,6 @@ pub trait Host {
     }
     /// Record a new draft of the caller's spec.
     fn spec_draft(&self, _args: &Value) -> Result<String, String> {
-        Err("this hub keeps no specs".into())
-    }
-    /// Submit a held-out check of the spec milestone the caller writes
-    /// checks for; its proof on the base runs after this returns.
-    fn spec_check(&self, _args: &Value) -> Result<String, String> {
         Err("this hub keeps no specs".into())
     }
     /// Keep a proposed handoff for the operator; what to tell the agent.
@@ -1018,35 +1011,6 @@ fn spec_ask_tool() -> Value {
     })
 }
 
-fn spec_check_tool() -> Value {
-    let list = json!({ "type": "array", "items": { "type": "string" } });
-    json!({
-        "name": SPEC_CHECK_TOOL,
-        "title": "Submit a held-out check",
-        "description": "For a spec's checks writer only. Submit one held-out check for a \
-                        held-out criterion of the milestone you write checks for: a script the \
-                        hub runs with the built tree as its working directory (exit 0 passes). \
-                        Returns at once; the hub then runs it on the base in a throwaway \
-                        worktree and only exit 1 there is accepted and registered. Its verdict, \
-                        with the output of a refused one, arrives as your next prompt: end your \
-                        turn after submitting. Declare every concrete thing it binds to \
-                        (strings, selectors, routes, file names) in bindings, and anything it \
-                        needs in place in fixtures: builders are told those, never the source.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "milestone": { "type": "string" },
-                "criterion": { "type": "string", "description": "A held-out criterion id of the milestone." },
-                "name": { "type": "string", "description": "The check's file name: [a-z0-9._-]." },
-                "source": { "type": "string", "description": "The whole script, starting with a #! line." },
-                "bindings": list,
-                "fixtures": list
-            },
-            "required": ["milestone", "criterion", "name", "source"]
-        }
-    })
-}
-
 fn spec_draft_tool() -> Value {
     // Built in pieces: one json! of the whole schema overflows the macro
     // recursion limit.
@@ -1263,7 +1227,6 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 adopt_tool(),
                 spec_ask_tool(),
                 spec_draft_tool(),
-                spec_check_tool(),
             ] })),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str);
@@ -1571,11 +1534,6 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 Ok(match host.spec_draft(args) {
                     Ok(said) => text_result(said, false),
                     Err(why) => text_result(format!("Not recorded: {why}"), true),
-                })
-            } else if name == Some(SPEC_CHECK_TOOL) {
-                Ok(match host.spec_check(args) {
-                    Ok(said) => text_result(said, false),
-                    Err(why) => text_result(format!("Not submitted: {why}"), true),
                 })
             } else if name == Some(CHECK_REVIEWED_TOOL) {
                 let twins = args.get("patch_equivalent").and_then(Value::as_bool) == Some(true);
@@ -1989,8 +1947,7 @@ mod tests {
                 CHECK_REVIEWED_TOOL,
                 ADOPT_TOOL,
                 SPEC_ASK_TOOL,
-                SPEC_DRAFT_TOOL,
-                SPEC_CHECK_TOOL
+                SPEC_DRAFT_TOOL
             ]
         );
         // A host that keeps no specs says so, as an error.

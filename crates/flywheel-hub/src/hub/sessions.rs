@@ -239,12 +239,6 @@ impl Hub {
                 .filter(|opener| opener.runs_agent())
                 .map(|opener| opener.id.clone()),
         };
-        // A builder's sandbox passes to whatever it opens.
-        let spec_builder = request.spec_builder.clone().or_else(|| {
-            opened_by
-                .as_deref()
-                .and_then(|o| self.store().session(o).ok()?.spec_builder.clone())
-        });
         let tunables = self.tunables();
         let options = tunables
             .agent_defaults
@@ -281,11 +275,6 @@ impl Hub {
             }
             None => None,
         };
-        // A builder's child's new worktree runs the hub's commands in the
-        // builder's sandbox from the moment it exists.
-        if let (Some(spec), Some(cut)) = (&spec_builder, &worktree) {
-            crate::confine::set(&cut.path, self.builder_git_sandbox(spec));
-        }
         let name = match (name, &worktree) {
             (Some(name), _) => name,
             (None, Some(_)) => self.unique_session_name(
@@ -342,7 +331,6 @@ impl Hub {
             stale: None,
             never_relaunch: false,
             no_build_budget: request.build_budget == Some(false),
-            spec_builder,
             labels: first_labels,
         };
         if record
@@ -404,18 +392,7 @@ impl Hub {
         let canonical = repo
             .canonical()
             .map_err(|e| StateError::Invalid(format!("folder {}: {e}", repo.display())))?;
-        // A spec builder's repo of its own counts as its workspace's: its
-        // children (a reviewer) cut their worktrees from it.
-        let builder_repo = || {
-            self.store().sessions().iter().any(|s| {
-                s.workspace_id == workspace.id
-                    && s.spec_builder.is_some()
-                    && s.worktree
-                        .as_ref()
-                        .is_some_and(|w| w.is_clone() && w.path == canonical)
-            })
-        };
-        if !workspace.has_folder(&canonical) && !builder_repo() {
+        if !workspace.has_folder(&canonical) {
             return Err(StateError::Invalid(format!(
                 "folder {} is not part of workspace {}",
                 canonical.display(),
@@ -723,7 +700,6 @@ impl Hub {
             stale: None,
             never_relaunch: false,
             no_build_budget: agent.no_build_budget,
-            spec_builder: agent.spec_builder.clone(),
             labels: Default::default(),
         };
         Ok((self.launch(record, cols, rows, false, None)?, true))
@@ -785,9 +761,6 @@ impl Hub {
             ))
             .into());
         }
-        // A builder's folders run the hub's commands in its sandbox from
-        // before anything runs there.
-        self.confine_builder(record);
         let weak: Weak<Self> = Arc::downgrade(self);
         let exit_id = record.id.clone();
         let (kind, mut argv) = match &record.fallback_command {
@@ -911,12 +884,6 @@ impl Hub {
                 report::SECRET_ENV.to_owned(),
                 key.secret.expose().to_owned(),
             ));
-        }
-        if let Some(spec) = &record.spec_builder {
-            // Never unsandboxed: no bwrap now means no spawn.
-            let sandbox = self.builder_sandbox(record, spec)?;
-            argv.splice(0..0, sandbox);
-            env_remove.push(crate::endpoint::TOKEN_ENV.to_owned());
         }
         // The build budget's pool and test threads, unless the hub's own
         // environment or the spawn already sets them.

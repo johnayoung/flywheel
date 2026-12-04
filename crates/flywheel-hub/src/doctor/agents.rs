@@ -17,7 +17,6 @@ pub(crate) fn bounded(program: &Path, args: &[&str]) -> Option<runner::Output> {
         stdin: None,
         timeout: PROBE_TIMEOUT,
         limit: 64 * 1024,
-        env: &[],
     })
     .ok()
 }

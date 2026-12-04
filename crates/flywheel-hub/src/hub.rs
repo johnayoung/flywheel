@@ -25,7 +25,6 @@ mod quota;
 mod relaunches;
 pub mod reviews;
 mod rulings;
-mod spec_build;
 mod specs;
 mod starts;
 mod workstate;
@@ -169,15 +168,6 @@ pub struct HubOptions {
     pub build_sweep_roots: Vec<PathBuf>,
     /// How often automatic sweeps look at the disks; tests shorten it.
     pub build_sweep_every: Duration,
-    /// The `PATH` bwrap is looked up on for spec builders (`None`: the
-    /// hub's own); tests clear it.
-    pub sandbox_path: Option<std::ffi::OsString>,
-    /// How long a held-out check's proof on the base may run; tests
-    /// shorten it.
-    pub spec_proof_timeout: Duration,
-    /// The flywheel home whose `projects/<id>` holds a spec's held-out
-    /// checks (`None`: `$FLYWHEEL_HOME`, else `~/.flywheel`).
-    pub flywheel_home: Option<PathBuf>,
 }
 
 impl HubOptions {
@@ -226,9 +216,6 @@ impl HubOptions {
             build_sweep: crate::sweep::SweepConfig::off(),
             build_sweep_roots: Vec::new(),
             build_sweep_every: crate::sweep::CHECK_EVERY,
-            sandbox_path: None,
-            spec_proof_timeout: crate::specs::build::PROOF_TIMEOUT,
-            flywheel_home: None,
         }
     }
 }
@@ -345,10 +332,6 @@ pub struct CreateSession {
     /// Start it as a requested reviewer of this head (not part of the API).
     #[serde(skip)]
     pub reviewing: Option<String>,
-    /// Start it as a builder of this approved spec, sandboxed (not part
-    /// of the API; see [`crate::specs::build`]).
-    #[serde(skip)]
-    pub spec_builder: Option<String>,
 }
 
 /// An agent session on another hub that starts one here.
@@ -745,8 +728,6 @@ pub struct Hub {
     reviews: crate::reviews::ReviewStore,
     /// Specs and their interviews (see [`crate::specs`]).
     specs: crate::specs::SpecStore,
-    /// Spec builds in flight (see `hub/spec_build.rs`).
-    spec_build: spec_build::BuildRuntime,
     /// What the telemetry capture knows beside the store (see
     /// `hub/telemetry.rs`).
     capture: telemetry::Capture,
@@ -790,18 +771,6 @@ impl Hub {
         hub.recordings.clear_stale();
         // Records from before owners or labels existed get their parent.
         hub.refresh_parents();
-        // Builders' folders are confined before any git runs there (the
-        // badge watcher below, a close, a review).
-        let builders: Vec<_> = hub
-            .store()
-            .sessions()
-            .iter()
-            .filter(|s| s.spec_builder.is_some())
-            .cloned()
-            .collect();
-        for record in &builders {
-            hub.confine_builder(record);
-        }
         let server = ReportServer::bind(&hub.options.state_dir, hub.report_handler())?;
         *hub.report.lock().unwrap_or_else(PoisonError::into_inner) = Some(server);
         crate::transcript::spawn_watcher(&hub);
@@ -884,7 +853,6 @@ impl Hub {
             leases: leases::LeaseRuntime::open(&options.state_dir),
             reviews: crate::reviews::ReviewStore::new(&options.state_dir),
             specs: crate::specs::SpecStore::new(&options.state_dir),
-            spec_build: spec_build::BuildRuntime::default(),
             capture: telemetry::Capture::load(&options.state_dir),
             commands: CommandBook::new(
                 options.claude_config_dir.clone(),

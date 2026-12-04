@@ -275,7 +275,6 @@ impl Hub {
             stale: None,
             never_relaunch: false,
             no_build_budget: from.no_build_budget,
-            spec_builder: from.spec_builder.clone(),
             labels: Default::default(),
         };
         // Taken before the launch, so two starts of one handoff start one

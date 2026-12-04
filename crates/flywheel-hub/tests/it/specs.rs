@@ -766,3 +766,127 @@ async fn a_session_with_its_own_name_keeps_it_on_spec_ask() {
     let view = hub.get(&format!("/api/specs/{}", spec_id(&said))).await;
     assert_eq!(view["session"]["name"], "my-lead", "{view}");
 }
+
+/// Session `agent` starts a spec for `request` with `spec_start`: the new
+/// session's id and agent, once its CLI launched.
+async fn start_as(hub: &TestHub, agent: &Agent, arguments: Value) -> (String, Agent) {
+    let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
+    let (failed, said) = hub.tool(agent, "spec_start", arguments).await;
+    assert!(!failed, "{said}");
+    let first: Value = serde_json::from_str(said.lines().next().unwrap()).unwrap();
+    (
+        first["session"].as_str().unwrap().to_owned(),
+        hub.launched().await,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spec_start_tool_starts_a_spec_session_in_the_callers_folder() {
+    let hub = TestHub::start().await;
+    let (_, caller) = hub.spec_session("the first request").await;
+    let (session, agent) = start_as(
+        &hub,
+        &caller,
+        json!({"request": "a request from a session"}),
+    )
+    .await;
+    let said = std::fs::read_to_string(hub.dir.path().join("claude.args")).unwrap();
+    assert!(
+        said.contains("a request from a session") && said.contains("spec_ask"),
+        "{said}"
+    );
+    assert_eq!(
+        agent.env.get("PWD").map(PathBuf::from),
+        Some(hub.repo.clone()),
+        "the caller's folder"
+    );
+
+    let (failed, said) = hub
+        .tool(
+            &agent,
+            "spec_ask",
+            json!({"name": "from-a-session", "request": "a request from a session",
+                   "questions": [question("q1", "default")]}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let list = hub.get("/api/specs").await;
+    assert_eq!(list[0]["session"], session.as_str(), "{list}");
+    assert_eq!(list[0]["name"], "from-a-session");
+
+    // The request is checked as POST /api/specs checks it.
+    let (failed, said) = hub
+        .tool(&caller, "spec_start", json!({"request": "  "}))
+        .await;
+    assert!(failed && said.contains("request is empty"), "{said}");
+    let (failed, said) = hub
+        .tool(
+            &caller,
+            "spec_start",
+            json!({"request": "x", "folder": "/nowhere/at/all"}),
+        )
+        .await;
+    assert!(failed && said.contains("no workspace"), "{said}");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spec_posted_by_is_you_or_the_session_by_its_name_at_post_time() {
+    let hub = TestHub::start().await;
+    // From the Specs view (the hub token): you.
+    let (_, viewer) = hub.spec_session("from the view").await;
+    let (failed, said) = hub
+        .tool(
+            &viewer,
+            "spec_ask",
+            json!({"name": "from-view", "request": "from the view",
+                   "questions": [question("q1", "default")]}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let view = hub.get(&format!("/api/specs/{}", spec_id(&said))).await;
+    assert_eq!(view["spec"]["posted_by"], "you", "{view}");
+    assert_eq!(view["spec"]["posted_by_session"], Value::Null);
+
+    // From the session `viewer` (named spec-from-view): that session.
+    let (_, posted) = start_as(&hub, &viewer, json!({"request": "from a session"})).await;
+    let (failed, said) = hub
+        .tool(
+            &posted,
+            "spec_ask",
+            json!({"name": "from-session", "request": "from a session",
+                   "questions": [question("q1", "default")]}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let id = spec_id(&said);
+    let view = hub.get(&format!("/api/specs/{id}")).await;
+    let poster = view["spec"]["posted_by_session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(view["spec"]["posted_by"], "session", "{view}");
+    assert_eq!(view["spec"]["posted_by_name"], "spec-from-view");
+
+    // Renamed, then removed: the spec keeps the name it had.
+    let (status, body) = hub
+        .call(
+            reqwest::Method::PATCH,
+            &format!("/api/sessions/{poster}"),
+            Some(json!({"name": "renamed"})),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    let (status, body) = hub
+        .call(
+            reqwest::Method::DELETE,
+            &format!("/api/sessions/{poster}"),
+            None,
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    let view = hub.get(&format!("/api/specs/{id}")).await;
+    assert_eq!(view["spec"]["posted_by_session"], poster.as_str());
+    assert_eq!(view["spec"]["posted_by_name"], "spec-from-view", "{view}");
+    hub.shutdown().await;
+}

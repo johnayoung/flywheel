@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 pub const SPECS_FILE: &str = "specs.db";
 /// 3 was the removed build stage's tables; 4 drops them, so a store a hub
 /// with that stage wrote still opens.
-const SCHEMA: i64 = 4;
+const SCHEMA: i64 = 5;
 /// Questions one `spec_ask` call may open.
 pub const MAX_BATCH: usize = 5;
 /// Questions over a spec's life.
@@ -119,7 +119,46 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
              DROP TABLE IF EXISTS spec_bases;",
         )?;
     }
+    if from < 5 {
+        // Who posted the request: kept per spec session from its start
+        // until its first `spec_ask` creates the spec row, then on the row.
+        for column in ["posted_by", "posted_by_session", "posted_by_name"] {
+            let have: i64 = conn.query_row(
+                "SELECT count(*) FROM pragma_table_info('specs') WHERE name = ?1",
+                params![column],
+                |r| r.get(0),
+            )?;
+            if have == 0 {
+                conn.execute_batch(&format!("ALTER TABLE specs ADD COLUMN {column} TEXT;"))?;
+            }
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS spec_posters (
+                 session_id        TEXT PRIMARY KEY,
+                 posted_by         TEXT NOT NULL,
+                 posted_by_session TEXT,
+                 posted_by_name    TEXT
+             );",
+        )?;
+    }
     Ok(())
+}
+
+/// Who posted a spec request: the operator, or a session (its id, and
+/// its name when it posted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Poster {
+    You,
+    Session { id: String, name: String },
+}
+
+impl Poster {
+    fn columns(&self) -> (&'static str, Option<&str>, Option<&str>) {
+        match self {
+            Self::You => ("you", None, None),
+            Self::Session { id, name } => ("session", Some(id), Some(name)),
+        }
+    }
 }
 
 /// Where a spec is.
@@ -166,6 +205,11 @@ pub struct Spec {
     pub approved_at: Option<i64>,
     pub export_path: Option<String>,
     pub export_sha: Option<String>,
+    /// `you` or `session`; none for a spec from before posters were kept.
+    pub posted_by: Option<String>,
+    pub posted_by_session: Option<String>,
+    /// The posting session's name when it posted.
+    pub posted_by_name: Option<String>,
 }
 
 /// One option of a question.
@@ -855,7 +899,8 @@ pub fn new_spec_id() -> String {
 }
 
 const SPEC_COLUMNS: &str = "id, name, request, folder, session_id, state, size, created_at, \
-                            approved_at, export_path, export_sha";
+                            approved_at, export_path, export_sha, posted_by, posted_by_session, \
+                            posted_by_name";
 
 fn spec_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Spec> {
     Ok(Spec {
@@ -870,6 +915,9 @@ fn spec_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Spec> {
         approved_at: row.get(8)?,
         export_path: row.get(9)?,
         export_sha: row.get(10)?,
+        posted_by: row.get(11)?,
+        posted_by_session: row.get(12)?,
+        posted_by_name: row.get(13)?,
     })
 }
 
@@ -1102,6 +1150,21 @@ impl SpecStore {
         })
     }
 
+    /// Keep who posted the request that started spec session `session`,
+    /// until its first `spec_ask` copies it onto the spec.
+    pub fn post(&self, session: &str, poster: &Poster) -> Res<()> {
+        let (by, by_session, by_name) = poster.columns();
+        self.with(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO spec_posters \
+                 (session_id, posted_by, posted_by_session, posted_by_name) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![session, by, by_session, by_name],
+            )
+            .map(drop)
+        })
+    }
+
     /// `spec_ask` from `session` (its repo folder `folder`): a new spec on
     /// the first call, a new batch, or the open batch's questions updated
     /// in place (answering a discussion).
@@ -1149,8 +1212,15 @@ impl SpecStore {
                     let id = new_spec_id();
                     tx.execute(
                         "INSERT INTO specs (id, name, request, folder, session_id, state, \
-                         created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'asking', ?6)",
+                         created_at, posted_by, posted_by_session, posted_by_name) \
+                         SELECT ?1, ?2, ?3, ?4, ?5, 'asking', ?6, p.posted_by, \
+                         p.posted_by_session, p.posted_by_name \
+                         FROM (SELECT ?5 AS sid) LEFT JOIN spec_posters p ON p.session_id = sid",
                         params![id, name, request, folder.to_string_lossy(), session, now],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM spec_posters WHERE session_id = ?1",
+                        params![session],
                     )?;
                     read_spec(tx, &id)?.expect("just inserted")
                 }

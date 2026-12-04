@@ -14,12 +14,12 @@ Routes (`docs_drift.rs`: those mounted), WebSockets, plugins. Front door: [hub](
 |---|---|---|
 | GET / POST | `/api/workspaces` | list (with `templates`) / create `{"name","folders"}` |
 | GET / PATCH / DELETE | `/api/workspaces/{id}` | PATCH `name` / `folders`; 409 a running session's folder / sessions running |
-| GET / PUT | `/api/workspaces/{id}/layout` | `{"rev","tabs":[{"id","name","root"}]}`; node `{"type":"pane","id","session"?}` or `{"type":"split","dir":"right\|down","ratio","a","b"}`; PUT -> `rev`+1; 409 stale; 400 invalid (ratio 0.05..0.95, 12 tabs/panes) |
+| GET / PUT | `/api/workspaces/{id}/layout` | `{"rev","tabs":[{"id","name","root"}]}`; node `{"type":"pane","id","session"?}` or `{"type":"split","dir":"right\|down","ratio","a","b"}`; PUT -> `rev`+1; 409 stale; 400 invalid (ratio 0.05..0.95, 12 tabs) |
 | POST | `/api/workspaces/import` | `{"path","name"?,"update"?}` (hub-side file): 201 / 200 updated / 409 taken |
 | GET | `/api/code-workspaces[?root=]` | `.code-workspace` files under `--import-root` |
 | GET | `/api/folders/check?path=` | `ok`, `git` / `error` |
 | GET | `/api/repos/check` | alias |
-| GET | `/api/fs/dirs?path=[&prefix=]` | subdirectories (never files): `path`, `parent`, `entries:[{"name","path","git","hidden","link"?,"error"?}]`, `truncated` (2000) |
+| GET | `/api/fs/dirs?path=[&prefix=]` | directories only: `path`, `parent`, `entries:[{"name","path","git","hidden","link"?,"error"?}]`, `truncated` (2000) |
 | GET | `/api/fs/suggestions` | `suggestions:[{"path","source":"used\|found","workspace"?}]`: used folders, then repos under `~` (60 s cache) |
 | GET | `/api/templates[?workspace_id=]` | launch templates |
 | POST | `/api/workspaces/{id}/templates` | create (a taken `name`: 409 unless `"replace":true`) |
@@ -57,7 +57,7 @@ Routes (`docs_drift.rs`: those mounted), WebSockets, plugins. Front door: [hub](
 | POST | `/api/sessions/{id}/paste` | `{"text","run"?}`: `/input` + `paste` (1 MiB); 409 unsafe multi-line |
 | GET | `/api/sessions/{id}/commands[?limit=N&all=true]` | newest first (shell unless `all`; 1..500, 50) |
 | GET | `/api/sessions/{id}/replies[?limit=N]` | newest first (1..100, 20): `text`, `blocks`, `match_key` |
-| GET | `/api/sessions/{id}/file?path=` | a file in its folders or artifacts dir: `{"path","size","text","truncated"}` (2 MiB); 403 outside, 415 binary |
+| GET | `/api/sessions/{id}/file?path=` | a file in its folders or artifacts: `{"path","size","text","truncated"}` (2 MiB); 403 outside; 415 binary |
 | GET | `/api/sessions/{id}/artifacts` | its artifacts, newest first |
 | GET | `/api/sessions/{id}/state` | its saves; `?format=text` |
 | POST | `/api/sessions/{id}/files/check` | `{"paths":[...]}` (64): `{"files":[{"path","size"}\|null]}` |
@@ -72,7 +72,7 @@ Routes (`docs_drift.rs`: those mounted), WebSockets, plugins. Front door: [hub](
 | DELETE | `/api/claude-accounts/{name}` | 204 |
 | GET | `/api/workspaces/{id}/conversations` | `?kind=claude\|codex&folder?&limit?` (1-200, 30): newest first; create takes `"resume":ID\|"latest"` |
 | GET | `/api/usage` | hub and per-workspace `today` / `week` / `total` |
-| GET | `/api/search?q=[&regex=&case=&ws=&session=&kind=&source=&limit=&per_session=&offset=]` | hits grouped per session; `truncated`, `partial` ([hub-internals](internals.md#search)) |
+| GET | `/api/search?q=[&regex=&case=&ws=&session=&kind=&source=&limit=&per_session=&offset=]` | hits per session; `truncated`, `partial` ([hub-internals](internals.md#search)) |
 
 A session lists `agent` (`state`, `detail`, `since`, `questions`), `agent_session_id`, `launch`, `usage`, `worktree`, `git`, `pr`, `queue`, `recording`, `live` (`epoch`), pairings, `continues`, `opened_by`, `handoffs`, `start_sessions`, `start_policy`, `start_requests`, `starts_made`, `stale`, `lapsed` (`cred:` holds), `never_relaunch`, `no_build_budget`,
 `owner`, `ending`, `ended`, `end_requests`, `labels`, `leases`; queue items: `from`, `priority`. `label`: `k=v\|w,k2` (all hold).
@@ -372,9 +372,9 @@ Manifest: [hub-reference](reference.md#plugintoml).
 | POST | `/api/holds/answer` | `{"holds","answer","overrides"?:{id:answer\|"skip"}}` -> `batch`, `results`; not peers |
 | POST | `/api/holds/snooze` | `{"holds","minutes"}` (0 wakes; at most 10080) -> `until`; not peers |
 | GET | `/api/decisions[?kind=&session=&since=MS&limit=]` | newest first |
-| GET / POST | `/api/specs` | rows / start `{"request","folder","kind"?}` -> 201 `session` |
-| GET | `/api/specs/{id}` | `spec`, `batches`, `questions`, `draft`, `session` (`live`) |
-| POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve` (export), `resume`; not peers |
+| GET / POST | `/api/specs` | rows / start `{"request","folder","kind"?}` -> 201 `session`; poster: the credential |
+| GET | `/api/specs/{id}` | `spec` (`posted_by`), `batches`, `questions`, `draft`, `session` (`live`) |
+| POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve`, `resume`; not peers |
 
 ## Prompt queues
 

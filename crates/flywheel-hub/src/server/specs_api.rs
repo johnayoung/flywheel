@@ -8,7 +8,7 @@ use crate::hub::HubError;
 use crate::state::StateError;
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -30,10 +30,25 @@ pub(super) struct StartBody {
 
 pub(super) async fn start(
     State(app): State<AppState>,
+    headers: HeaderMap,
     ApiJson(body): ApiJson<StartBody>,
 ) -> ApiResult<Response> {
     let hub = Arc::clone(&app.hub);
-    let started = blocking(move || hub.spec_start(&body.request, &body.folder, body.kind)).await?;
+    // An agent session's own credential makes it the poster; a login, the
+    // hub token, or a peer is the operator.
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let agent = header(crate::agent::SESSION_HEADER).zip(header(crate::agent::SECRET_HEADER));
+    let started = blocking(move || {
+        let poster = hub.spec_poster(agent.as_ref().map(|(s, k)| (s.as_str(), k.as_str())));
+        hub.spec_start(&body.request, &body.folder, body.kind, &poster)
+    })
+    .await?;
     Ok((StatusCode::CREATED, Json(started)).into_response())
 }
 

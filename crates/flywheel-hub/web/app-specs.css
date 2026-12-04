@@ -30,6 +30,8 @@ body.sp-specs #sp-main { display: flex; flex-direction: column; flex: 1; min-hei
 .sp-flow { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
 .sp-col { width: 100%; max-width: 46rem; margin: 0 auto; padding: 2.4rem 1.6rem 3rem; display: grid; gap: 1.6rem; align-content: start; flex: 1; }
 .sp-request { margin: 0; font: 400 12px/1.5 var(--mono); color: var(--ink-2); }
+.sp-posted { font: 400 11px/1.45 var(--mono); color: var(--ink-3, var(--ink-2)); white-space: nowrap; }
+.sp-posted .text-btn { font: inherit; }
 .sp-h1 { margin: 0; font: 800 clamp(2.2rem, 4vw, 3.4rem)/.95 var(--display); text-transform: uppercase; letter-spacing: .01em; }
 .sp-note { margin: 0; font: 400 11px var(--mono); color: var(--ink-2); }
 .sp-note code { font: 400 11px var(--term); color: var(--ink-2); }

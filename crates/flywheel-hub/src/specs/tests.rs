@@ -449,3 +449,49 @@ fn a_schema_3_specs_db_opens_without_the_removed_build_tables() {
         .unwrap();
     assert_eq!(version, SCHEMA);
 }
+
+#[test]
+fn a_schema_4_specs_db_upgrades_in_place_and_keeps_posters() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SPECS_FILE);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        migrate(&conn, 0).unwrap();
+        conn.execute_batch(
+            "DROP TABLE spec_posters;
+             ALTER TABLE specs DROP COLUMN posted_by;
+             ALTER TABLE specs DROP COLUMN posted_by_session;
+             ALTER TABLE specs DROP COLUMN posted_by_name;
+             INSERT INTO specs (id, name, request, folder, state, size, created_at)
+             VALUES ('spec-0000cccc', 'before', 'r', '/tmp', 'approved', 'S', 1);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 4).unwrap();
+    }
+    let store = SpecStore::new(dir.path());
+    // A spec from before this change opens with no poster.
+    let old = store.get("spec-0000cccc").unwrap().spec;
+    assert_eq!((old.name.as_str(), old.posted_by), ("before", None));
+    // A poster kept at start lands on the spec at its first ask, once.
+    let poster = Poster::Session {
+        id: "s1".into(),
+        name: "caller".into(),
+    };
+    store.post("sess", &poster).unwrap();
+    let asked = store
+        .ask("sess", Path::new("/tmp"), &first_ask(&["q1"]), 5)
+        .unwrap();
+    assert_eq!(asked.spec.posted_by.as_deref(), Some("session"));
+    assert_eq!(asked.spec.posted_by_session.as_deref(), Some("s1"));
+    assert_eq!(asked.spec.posted_by_name.as_deref(), Some("caller"));
+    store.post("other", &Poster::You).unwrap();
+    let mut second = first_ask(&["q1"]);
+    second.name = Some("second".into());
+    let asked = store.ask("other", Path::new("/tmp"), &second, 6).unwrap();
+    assert_eq!(asked.spec.posted_by.as_deref(), Some("you"));
+    // A session that posted nothing (an agent calling spec_ask on its own).
+    let mut third = first_ask(&["q1"]);
+    third.name = Some("third".into());
+    let asked = store.ask("bare", Path::new("/tmp"), &third, 7).unwrap();
+    assert_eq!(asked.spec.posted_by, None);
+}

@@ -262,7 +262,7 @@ window.FwHubSpecs = function (ctx) {
           : `<button type="button" class="text-btn" data-sp-pane="spec">read draft v${r.draft.version}</button>`
         : "";
     const body = showDoc ? specDoc(r, ph) : ph === "asking" ? question(r) + context(r) : thinking(r) + context(r);
-    paintMain(head(folderName(r.spec.folder), r.spec.name, pill, label, trouble(r, ph), link), showDoc ? body : `<p class="sp-request">${esc(r.spec.request)}</p>${body}`);
+    paintMain(head(folderName(r.spec.folder), r.spec.name, pill, label, trouble(r, ph), link, postedBy(r.spec)), showDoc ? body : `<p class="sp-request">${esc(r.spec.request)}</p>${body}`);
   }
 
   function paintMain(header, body, fresh) {
@@ -274,10 +274,21 @@ window.FwHubSpecs = function (ctx) {
     }
   }
 
-  function head(ws, name, pill, label, troubleHtml, link) {
+  // Who posted the request; none for a spec from before posters were kept.
+  function postedBy(spec) {
+    if (spec.posted_by === "you") return `<span class="sp-posted">Posted by you</span>`;
+    if (spec.posted_by !== "session") return "";
+    const id = spec.posted_by_session;
+    const name = esc(spec.posted_by_name || id);
+    // The name opens the session while it exists, plain text after.
+    const who = id && sessionById(id) ? `<button type="button" class="text-btn" data-sp-poster="${esc(id)}">${name}</button>` : name;
+    return `<span class="sp-posted">Posted by session ${who}</span>`;
+  }
+
+  function head(ws, name, pill, label, troubleHtml, link, posted = "") {
     if (!name) return "";
     return `<header class="sp-head">
-      <div class="crumbs"><span class="crumb-ws">${esc(ws)}</span><span class="crumb-session">${esc(name)}</span><span class="agent-pill ${pill}">${esc(label)}</span></div>
+      <div class="crumbs"><span class="crumb-ws">${esc(ws)}</span><span class="crumb-session">${esc(name)}</span><span class="agent-pill ${pill}">${esc(label)}</span>${posted}</div>
       <div class="sp-head-r">${troubleHtml}${link}</div>
     </header>`;
   }
@@ -655,6 +666,12 @@ window.FwHubSpecs = function (ctx) {
     if (!key.startsWith("pending:")) loadRecord(key);
     render();
   }
+  main.addEventListener("click", (e) => {
+    const poster = e.target.closest("[data-sp-poster]");
+    if (!poster) return;
+    setView("sessions");
+    window.location.hash = `session=${poster.dataset.spPoster}`;
+  });
   side.addEventListener("click", (e) => {
     const row = e.target.closest("[data-sp-pick]");
     if (row) pickRow(row.dataset.spPick);

@@ -8,7 +8,7 @@ use super::starts::running_agent;
 use super::{CreateSession, Hub, HubError, HubEvent};
 use crate::agent::SessionKind;
 use crate::holds::{Hold, HoldKind};
-use crate::specs::{self, Answer, SpecError, SpecRecord};
+use crate::specs::{self, Answer, Poster, SpecError, SpecRecord};
 use crate::state::StateError;
 use crate::telemetry::now_ms;
 use serde_json::{Value, json};
@@ -84,6 +84,56 @@ impl Hub {
             "{}\n{}",
             json!({ "spec": asked.spec.id, "batch": asked.batch }),
             specs::ASK_RECORDED
+        ))
+    }
+
+    /// The poster of a request that came with `agent` (session id and
+    /// secret) or without: the session when its credential holds, else
+    /// the operator.
+    pub fn spec_poster(&self, agent: Option<(&str, &str)>) -> Poster {
+        agent
+            .filter(|(session, secret)| self.agent_authenticated(session, secret))
+            .and_then(|(session, _)| {
+                let store = self.store();
+                let record = store.session(session).ok()?;
+                Some(Poster::Session {
+                    id: session.to_owned(),
+                    name: record.name.clone(),
+                })
+            })
+            .unwrap_or(Poster::You)
+    }
+
+    /// `spec_start` from agent session `session`: a spec session for
+    /// `request` in `folder` (default the caller's), posted by the caller.
+    pub(crate) fn agent_spec_start(
+        self: &Arc<Self>,
+        session: &str,
+        args: &Value,
+    ) -> Result<String, HubError> {
+        let request = args
+            .get("request")
+            .and_then(Value::as_str)
+            .ok_or_else(|| StateError::Invalid("request is missing".into()))?;
+        let (caller_folder, name) = {
+            let store = self.store();
+            let caller = store.session(session)?;
+            (caller.folder().to_path_buf(), caller.name.clone())
+        };
+        let folder = args
+            .get("folder")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            // An absolute folder replaces the caller's; a relative one is under it.
+            .map_or_else(|| caller_folder.clone(), |f| caller_folder.join(f));
+        let poster = Poster::Session {
+            id: session.to_owned(),
+            name,
+        };
+        let started = self.spec_start(request, &folder, None, &poster)?;
+        Ok(format!(
+            "{started}\nSpec session started; the operator answers its questions in the Specs view."
         ))
     }
 
@@ -292,12 +342,14 @@ impl Hub {
     }
 
     /// Start a spec session for `request` in `folder` (`kind`: claude
-    /// when not given); the spec appears on its first `spec_ask`.
+    /// when not given), posted by `poster`; the spec appears on its first
+    /// `spec_ask`.
     pub fn spec_start(
         self: &Arc<Self>,
         request: &str,
         folder: &Path,
         kind: Option<SessionKind>,
+        poster: &Poster,
     ) -> Result<Value, HubError> {
         let request = request.trim();
         if request.is_empty() {
@@ -316,6 +368,7 @@ impl Hub {
             SPEC_SESSION_NAME.to_owned(),
             specs::start_prompt(request),
         )?;
+        self.specs.post(&session, poster).map_err(spec_err)?;
         self.log_hub_event("spec.started", Some(&session), json!({ "folder": folder }));
         self.emit(HubEvent::Sessions);
         Ok(json!({ "session": session }))

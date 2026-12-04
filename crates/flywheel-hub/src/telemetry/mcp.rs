@@ -72,6 +72,7 @@ pub const REQUEST_REVIEW_TOOL: &str = "request_review";
 /// The adopt tool's name on the server.
 pub const ADOPT_TOOL: &str = "adopt_worktree";
 /// The spec interview tools' names on the server (see [`crate::specs`]).
+pub const SPEC_START_TOOL: &str = "spec_start";
 pub const SPEC_ASK_TOOL: &str = "spec_ask";
 pub const SPEC_DRAFT_TOOL: &str = "spec_draft";
 
@@ -215,6 +216,10 @@ pub trait Host {
     /// open one) for the caller's spec; never blocks.
     fn spec_ask(&self, _args: &Value) -> Result<String, String> {
         Err("this hub keeps no specs".into())
+    }
+    /// Start a spec session for a request, posted by the caller.
+    fn spec_start(&self, _args: &Value) -> Result<String, String> {
+        Err("this host has no specs".into())
     }
     /// Record a new draft of the caller's spec.
     fn spec_draft(&self, _args: &Value) -> Result<String, String> {
@@ -963,6 +968,24 @@ fn check_reviewed_tool() -> Value {
     })
 }
 
+fn spec_start_tool() -> Value {
+    json!({
+        "name": SPEC_START_TOOL,
+        "title": "Start a spec",
+        "description": "Start a spec session for a request: it interviews the operator in the \
+                        Specs view, where the spec shows you as its poster. Returns the new \
+                        session at once.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "request": { "type": "string", "description": "What the spec is for, in the operator's terms (up to 8000 characters)." },
+                "folder": { "type": "string", "description": "Optional: the repo folder the spec session starts in (default: yours)." }
+            },
+            "required": ["request"]
+        }
+    })
+}
+
 fn spec_ask_tool() -> Value {
     let option = json!({
         "type": "object",
@@ -1225,6 +1248,7 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 request_review_tool(),
                 check_reviewed_tool(),
                 adopt_tool(),
+                spec_start_tool(),
                 spec_ask_tool(),
                 spec_draft_tool(),
             ] })),
@@ -1524,6 +1548,11 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 Ok(match host.adopt_worktree(&adopt) {
                     Ok(said) => text_result(said, false),
                     Err(why) => text_result(format!("Not adopted: {why}"), true),
+                })
+            } else if name == Some(SPEC_START_TOOL) {
+                Ok(match host.spec_start(args) {
+                    Ok(said) => text_result(said, false),
+                    Err(why) => text_result(format!("Not started: {why}"), true),
                 })
             } else if name == Some(SPEC_ASK_TOOL) {
                 Ok(match host.spec_ask(args) {
@@ -1946,6 +1975,7 @@ mod tests {
                 REQUEST_REVIEW_TOOL,
                 CHECK_REVIEWED_TOOL,
                 ADOPT_TOOL,
+                SPEC_START_TOOL,
                 SPEC_ASK_TOOL,
                 SPEC_DRAFT_TOOL
             ]

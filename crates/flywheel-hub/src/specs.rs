@@ -1699,7 +1699,11 @@ pub fn start_prompt(request: &str) -> String {
          code cannot settle with spec_ask (the first call also gives name, a kebab slug, and \
          request, the operator's words above): each with theme, text, why it matters, stakes \
          (high or low), 2-4 options (label, detail, and effect: what the operator will see under \
-         that option), and the index of your recommended option. End your turn after spec_ask; \
+         that option), and the index of your recommended option. Give request exactly as \
+         written above: add no requirement of your own to it. Ask whether before how: do not \
+         ask how to do something the operator did not ask for. Always offer the simplest option \
+         that meets the request, recommend it unless the request rules it out, and say in each \
+         option's detail what it adds to build and maintain. End your turn after spec_ask; \
          the answers arrive as your next prompt. On answers, ask follow-ups with spec_ask if they \
          raise new ambiguity (at most 10 questions in all), else write the spec with spec_draft: \
          outcome, scope in and out, criteria (each with id, text, a check of kind command or \
@@ -1708,7 +1712,10 @@ pub fn start_prompt(request: &str) -> String {
          protected paths; parts a milestone splits into, each naming its criteria and, with 2+ \
          parts, its interfaces), mockup interactions (each mapped to a criterion or out), a limits \
          criterion on an L spec, size S, M, or L, and an estimate {{sessions, hours, cost_usd}}. \
-         spec_draft's description gives the rules. A discussion on a question arrives as a prompt: \
+         spec_draft's description gives the rules. Criteria state outcomes the operator can \
+         see; a mechanism goes in a decision, never in a criterion. The agents that build the \
+         spec work with the operator: no criterion or decision defends against them. A \
+         discussion on a question arrives as a prompt: \
          answer it with spec_ask on that question id and a reply. Never ask the operator in plain \
          text."
     )

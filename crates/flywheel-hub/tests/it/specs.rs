@@ -1909,11 +1909,24 @@ impl TestHub {
 
     /// Commit something in session `sid`'s worktree.
     async fn commit_work(&self, sid: &str) {
+        self.commit_file(sid, "work.txt").await;
+    }
+
+    /// Commit file `name` in session `sid`'s worktree.
+    async fn commit_file(&self, sid: &str, name: &str) {
         let record = self.get(&format!("/api/sessions/{sid}")).await;
         let cwd = PathBuf::from(record["cwd"].as_str().unwrap());
-        std::fs::write(cwd.join("work.txt"), sid).unwrap();
+        std::fs::write(cwd.join(name), sid).unwrap();
         git(&cwd, &["add", "."]);
         git(&cwd, &["commit", "-q", "-m", "work"]);
+    }
+
+    /// The builder session id of task `at`.
+    async fn builder_of(&self, id: &str, at: usize) -> String {
+        self.view(id).await["tasks"][at]["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     }
 
     /// The builder of task `at` reports done after a commit: its
@@ -2297,12 +2310,11 @@ async fn build_actuals_show_sessions_minutes_and_cost_and_feed_the_history() {
 async fn build_restart_keeps_a_landing_going_and_starts_the_next_builder() {
     let hub = TestHub::start().await;
     let (id, builder) = hub.built_spec().await;
-    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    let _reviewer = hub.builder_done(&id, 0, &builder).await;
     // The hub goes down with the review in: the reviewer's verdict lands
     // after the restart, through the reviewer's own session.
     let before = hub.view(&id).await;
     assert_eq!(before["tasks"][0]["state"], "in_review");
-    let _ = reviewer;
     let hub = hub.restart().await;
     hub.lands_with(&format!(
         "echo \"$@\" > '{}/landed.txt'",
@@ -2317,6 +2329,20 @@ async fn build_restart_keeps_a_landing_going_and_starts_the_next_builder() {
     );
     assert_eq!(after["tasks"][0]["branch"], before["tasks"][0]["branch"]);
     assert_eq!(after["tasks"][1]["state"], "pending");
+    // The restored reviewer, started again by the operator, records its
+    // verdict after the restart: it lands the branch.
+    let rid = after["tasks"][0]["reviewer"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    hub.fresh();
+    hub.post(&format!("/api/sessions/{rid}/relaunch"), json!({}))
+        .await;
+    let reviewer = hub.launched().await;
+    let (failed, said) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
+    assert!(!failed, "{said}");
+    hub.wait_task(&id, 0, "landed").await;
+    assert!(hub.landed().is_some());
     hub.shutdown().await;
 }
 
@@ -2647,5 +2673,205 @@ async fn build_limits_a_builder_start_does_not_need_the_specs_session() {
     hub.launched().await;
     assert_eq!(model_of(&hub.args()), Some("sonnet"));
     // The hub's own start policy still applies.
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_review_land_a_commit_after_the_review_lands_nothing() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    // The builder stays alive and commits again after it reported.
+    let sid = hub.builder_of(&id, 0).await;
+    hub.commit_file(&sid, "later.txt").await;
+    let (failed, said) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
+    assert!(!failed, "{said}");
+    let task = hub.wait_task(&id, 0, "stopped").await;
+    let reason = task["reason"].as_str().unwrap();
+    assert!(reason.contains("moved since the review"), "{reason}");
+    assert_eq!(hub.landed(), None, "nothing landed");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_review_land_a_worktree_off_its_branch_is_refused_at_the_report() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let sid = hub.builder_of(&id, 0).await;
+    hub.commit_work(&sid).await;
+    let record = hub.get(&format!("/api/sessions/{sid}")).await;
+    let cwd = PathBuf::from(record["cwd"].as_str().unwrap());
+    // HEAD detached on a commit the branch does not have.
+    git(&cwd, &["checkout", "-q", "--detach"]);
+    git(&cwd, &["commit", "-q", "--allow-empty", "-m", "off branch"]);
+    let (failed, said) = hub
+        .tool(
+            &builder,
+            "build_report",
+            json!({"status": "done", "summary": "done"}),
+        )
+        .await;
+    assert!(failed && said.contains("not on its branch"), "{said}");
+    assert_eq!(hub.landed(), None);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_limits_a_ready_from_another_session_or_for_another_head_lands_nothing() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    let task = hub.view(&id).await["tasks"][0].clone();
+    // The builder (not the task's reviewer) records READY for the head.
+    let (_, said) = hub
+        .tool(
+            &builder,
+            "record_review",
+            json!({"base": task["base"], "head": task["head"], "verdict": "READY",
+                   "findings": {}}),
+        )
+        .await;
+    let _ = said;
+    assert_eq!(hub.view(&id).await["tasks"][0]["state"], "in_review");
+    assert_eq!(hub.landed(), None);
+    // The reviewer records READY for a head other than the reported one.
+    let sid = hub.builder_of(&id, 0).await;
+    hub.commit_file(&sid, "later.txt").await;
+    let record = hub.get(&format!("/api/sessions/{sid}")).await;
+    let cwd = PathBuf::from(record["cwd"].as_str().unwrap());
+    let tip = String::from_utf8(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&cwd)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let _ = hub
+        .tool(
+            &reviewer,
+            "record_review",
+            json!({"base": task["base"], "head": tip.trim(), "verdict": "READY",
+                   "findings": {}}),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(hub.view(&id).await["tasks"][0]["state"], "in_review");
+    assert_eq!(hub.landed(), None);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_restart_a_landing_that_finished_before_the_restart_reads_landed() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let _ = hub.builder_done(&id, 0, &builder).await;
+    let task = hub.view(&id).await["tasks"][0].clone();
+    // `fw land` merged the branch and the hub died before it noted that.
+    git(
+        &hub.repo,
+        &["merge", "-q", "--ff-only", task["branch"].as_str().unwrap()],
+    );
+    SpecStore::new(&hub.dir.path().join("state"))
+        .move_task(&id, "built-m1", &["in_review"], "landing", None, 1)
+        .unwrap();
+    let hub = hub.restart().await;
+    // A land that would fail if it ran: it must not run, nor stop the task.
+    hub.lands_with("echo 'task claim is held' >&2; exit 1");
+    hub.fresh();
+    hub.hub.spec_builds_resume();
+    hub.wait_task(&id, 0, "landed").await;
+    hub.wait_task(&id, 1, "building").await;
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_stops_a_failed_land_of_a_branch_that_did_land_reads_landed() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    // The land merges the branch, then reports a failure after the fact.
+    hub.lands_with(&format!(
+        "git -C '{}' merge -q --ff-only \"$2\"; exit 1",
+        hub.repo.display()
+    ));
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    let (failed, said) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
+    assert!(!failed, "{said}");
+    hub.wait_task(&id, 0, "landed").await;
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_restart_a_review_recorded_before_the_crash_is_acted_on() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    let (failed, said) = hub
+        .review(&id, 0, &reviewer, "NOT_READY", json!({"high": 1}))
+        .await;
+    assert!(!failed, "{said}");
+    hub.wait_task(&id, 0, "stopped").await;
+    // The crash: the review was kept but the task never moved off in_review.
+    let store = SpecStore::new(&hub.dir.path().join("state"));
+    store
+        .move_task(&id, "built-m1", &["stopped"], "in_review", None, 1)
+        .unwrap();
+    assert!(store.tasks(&id).unwrap()[0].review_id.is_some());
+    hub.hub.spec_builds_resume();
+    let task = hub.wait_task(&id, 0, "stopped").await;
+    assert!(
+        task["reason"].as_str().unwrap().contains("not READY"),
+        "{task}"
+    );
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_stops_retry_clears_the_old_builder_from_the_task() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let old = hub.builder_of(&id, 0).await;
+    let (failed, _) = hub
+        .tool(
+            &builder,
+            "build_report",
+            json!({"status": "blocked", "summary": "cannot"}),
+        )
+        .await;
+    assert!(!failed);
+    hub.wait_task(&id, 0, "stopped").await;
+    // The next start waits on the operator, so the task has no builder yet.
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
+    let view = hub.post(&format!("/api/specs/{id}/retry"), json!({})).await;
+    let task = &view["tasks"][0];
+    assert_ne!(task["state"], "building", "{view}");
+    assert!(
+        task["session"].is_null() || task["session"]["id"] != json!(old),
+        "{task}"
+    );
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_limits_a_plan_failure_that_is_not_a_check_names_no_criterion() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, _, _) = hub.ready_named("built", built_draft()).await;
+    let work = Work::new(hub.dir.path());
+    // A task of the same id exists already: nothing to do with C1.
+    let phase = hub.dir.path().join("tasks/active/p");
+    std::fs::create_dir_all(&phase).unwrap();
+    std::fs::write(phase.join("built-m1.json"), "{}").unwrap();
+    let err = hub
+        .hub
+        .spec_approve(&id, Some(2), &work)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("already defined") && !err.contains("criterion C1"),
+        "{err}"
+    );
     hub.shutdown().await;
 }

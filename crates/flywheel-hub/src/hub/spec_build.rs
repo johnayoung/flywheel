@@ -51,6 +51,15 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether the work of commit `head` is on the folder's current branch
+/// already (merged, squashed, or rebased in: `git cherry`).
+fn landed_already(folder: &std::path::Path, head: &str) -> bool {
+    match git::git_answer(folder, &["cherry", "HEAD", head]) {
+        Ok((true, out)) => !out.lines().any(|l| l.starts_with('+')),
+        _ => false,
+    }
+}
+
 /// `findings` in words: `critical 0, high 1, ...`.
 fn counts(r: &Review) -> String {
     let f = &r.findings;
@@ -93,27 +102,22 @@ impl Hub {
 
     pub(super) fn link_builder(&self, spec: &str, task: &str, session: &str) {
         let now = now_ms();
-        let moved = self.specs.move_task(
-            spec,
-            task,
-            &[build::STARTING, build::PENDING],
-            build::BUILDING,
-            None,
-            now,
-        );
-        if !matches!(moved, Ok(true)) {
-            return;
+        let linked =
+            self.specs
+                .link_builder(spec, task, &[build::STARTING, build::PENDING], session, now);
+        match linked {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                eprintln!("fw hub: spec {spec}: linking builder of {task}: {e:?}");
+                return;
+            }
         }
-        let linked = self
+        if let Err(e) = self
             .specs
-            .set_task(spec, task, build::BUILDING, Some(session), None, now)
-            .and_then(|()| self.specs.set_start(spec, task, None))
-            .and_then(|()| {
-                self.specs
-                    .note_session(spec, task, session, build::BUILDER, now)
-            });
-        if let Err(e) = linked {
-            eprintln!("fw hub: spec {spec}: linking builder of {task}: {e:?}");
+            .note_session(spec, task, session, build::BUILDER, now)
+        {
+            eprintln!("fw hub: spec {spec}: noting builder of {task}: {e:?}");
         }
         self.set_hub_label(
             session,
@@ -227,6 +231,12 @@ impl Hub {
                 return Err(refused(format!(
                     "starting sessions is off (hub.toml agent_starts.policy): the {what} was \
                      not started"
+                )));
+            }
+            if limits.policy == StartPolicy::Ask {
+                return Err(refused(format!(
+                    "the spec's session is gone, so no one can be asked to allow the {what}: \
+                     set hub.toml agent_starts.policy to allow, then Retry"
                 )));
             }
             self.quota_gate(SessionKind::Claude, None)?;
@@ -404,6 +414,20 @@ impl Hub {
             .and_then(|s| s.worktree.clone())
             .ok_or_else(|| "the builder has no worktree: nothing to review".to_owned())?;
         let head = git::commit_id(&wt.path, "HEAD")?;
+        // The branch the hub will land is the one named on the worktree:
+        // it must be where the builder stands, or what is reviewed and
+        // what lands would differ.
+        let tip = git::commit_id(&wt.path, &format!("refs/heads/{}", wt.branch))?;
+        if tip != head {
+            return Err(format!(
+                "the builder's worktree is not on its branch {}: HEAD {} is not the branch tip {}; \
+                 commit on {} and report again",
+                wt.branch,
+                &head[..8.min(head.len())],
+                &tip[..8.min(tip.len())],
+                wt.branch
+            ));
+        }
         let (found, base) = git::git_answer(&wt.path, &["merge-base", &wt.base, &head])?;
         if !found {
             return Err(format!(
@@ -501,10 +525,23 @@ impl Hub {
             return;
         }
         let _ = self.specs.set_review(&spec_id, &task.task_id, &review.id);
+        self.decide_review(&spec_id, &task.task_id, Some(caller), review);
+    }
+
+    /// Act on the review of `task`'s head: a pass lands the branch, any
+    /// other verdict stops the build. Also the tick's way to finish a
+    /// decision a crash cut between recording the review and acting.
+    fn decide_review(
+        self: &Arc<Self>,
+        spec_id: &str,
+        task_id: &str,
+        by: Option<&str>,
+        review: &Review,
+    ) {
         if review.passes() {
             let moved = self.specs.move_task(
-                &spec_id,
-                &task.task_id,
+                spec_id,
+                task_id,
                 &[build::REVIEW],
                 build::LANDING,
                 None,
@@ -512,13 +549,13 @@ impl Hub {
             );
             if matches!(moved, Ok(true)) {
                 self.spec_changed(
-                    &spec_id,
+                    spec_id,
                     "spec.build",
-                    Some(caller),
-                    json!({ "spec": spec_id, "task": task.task_id, "review": review.id,
+                    by,
+                    json!({ "spec": spec_id, "task": task_id, "review": review.id,
                             "verdict": review.verdict.as_str() }),
                 );
-                self.begin_landing(&spec_id, &task.task_id);
+                self.begin_landing(spec_id, task_id);
             }
             return;
         }
@@ -530,8 +567,8 @@ impl Hub {
             .as_deref()
             .map_or_else(String::new, |n| format!(" {n}"));
         self.stop_task(
-            &spec_id,
-            &task.task_id,
+            spec_id,
+            task_id,
             &[build::REVIEW],
             &format!(
                 "review {} is not READY: {} ({}).{report}{note}",
@@ -584,9 +621,29 @@ impl Hub {
             .tasks(spec_id)
             .ok()
             .and_then(|t| t.into_iter().find(|t| t.task_id == task_id));
-        let Some(branch) = task.and_then(|t| t.branch) else {
+        let Some((branch, head)) = task.and_then(|t| Some((t.branch?, t.head?))) else {
             return stop("the task has no branch to land".into());
         };
+        let folder = &record.spec.folder;
+        // A landing a restart cut short may have finished: do not run it
+        // again, and do not call it failed.
+        if landed_already(folder, &head) {
+            return self.task_landed(spec_id, task_id, &branch);
+        }
+        // Only the reviewed commit lands: anything committed to the branch
+        // since the review has not been read.
+        match git::commit_id(folder, &format!("refs/heads/{branch}")) {
+            Ok(tip) if tip == head => {}
+            Ok(tip) => {
+                return stop(format!(
+                    "branch {branch} moved since the review: its tip {} is not the reviewed \
+                     head {}; nothing was landed",
+                    &tip[..8.min(tip.len())],
+                    &head[..8.min(head.len())]
+                ));
+            }
+            Err(e) => return stop(format!("cannot read branch {branch} before landing: {e}")),
+        }
         let argv = work.land_command(&record.spec.folder, &branch, task_id);
         let Some((program, rest)) = argv.split_first() else {
             return stop("no land command".into());
@@ -597,29 +654,8 @@ impl Hub {
             .stdin(std::process::Stdio::null())
             .output();
         match out {
-            Ok(o) if o.status.success() => {
-                let moved = self.specs.move_task(
-                    spec_id,
-                    task_id,
-                    &[build::LANDING],
-                    build::LANDED,
-                    None,
-                    now_ms(),
-                );
-                if !matches!(moved, Ok(true)) {
-                    return;
-                }
-                self.spec_changed(
-                    spec_id,
-                    "spec.build",
-                    None,
-                    json!({ "spec": spec_id, "task": task_id, "landed": branch }),
-                );
-                self.spec_finish(spec_id);
-                if let Err(e) = self.spec_build_next(spec_id) {
-                    eprintln!("fw hub: spec {spec_id}: starting its next builder: {e}");
-                }
-            }
+            Ok(o) if o.status.success() => self.task_landed(spec_id, task_id, &branch),
+            Ok(_) if landed_already(folder, &head) => self.task_landed(spec_id, task_id, &branch),
             Ok(o) => {
                 let mut said = String::from_utf8_lossy(&o.stderr).trim().to_owned();
                 let stdout = String::from_utf8_lossy(&o.stdout).trim().to_owned();
@@ -636,6 +672,30 @@ impl Hub {
                 ));
             }
             Err(e) => stop(format!("cannot run {program}: {e}")),
+        }
+    }
+
+    fn task_landed(self: &Arc<Self>, spec_id: &str, task_id: &str, branch: &str) {
+        let moved = self.specs.move_task(
+            spec_id,
+            task_id,
+            &[build::LANDING],
+            build::LANDED,
+            None,
+            now_ms(),
+        );
+        if !matches!(moved, Ok(true)) {
+            return;
+        }
+        self.spec_changed(
+            spec_id,
+            "spec.build",
+            None,
+            json!({ "spec": spec_id, "task": task_id, "landed": branch }),
+        );
+        self.spec_finish(spec_id);
+        if let Err(e) = self.spec_build_next(spec_id) {
+            eprintln!("fw hub: spec {spec_id}: starting its next builder: {e}");
         }
     }
 
@@ -967,6 +1027,26 @@ impl Hub {
                         "the builder's start request is gone (the session that held it was \
                          removed): Retry starts it again",
                     );
+                }
+            }
+            build::REVIEW if t.review_id.is_some() => {
+                // A review was recorded and the hub went down before it acted.
+                let review = t
+                    .review_id
+                    .as_deref()
+                    .and_then(|r| self.reviews.get(r).ok().flatten());
+                match review {
+                    Some(r) if t.head.as_deref() == Some(r.head.as_str()) => {
+                        self.decide_review(spec, &t.task_id, None, &r);
+                    }
+                    _ => {
+                        self.stop_task(
+                            spec,
+                            &t.task_id,
+                            &[build::REVIEW],
+                            "the recorded review cannot be read: Retry starts the task again",
+                        );
+                    }
                 }
             }
             build::REVIEW => match (t.reviewer_id.as_deref(), t.start_id.as_deref()) {

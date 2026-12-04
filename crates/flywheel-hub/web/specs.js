@@ -475,7 +475,7 @@ window.FwHubSpecs = function (ctx) {
         const waits = (t.prerequisites || []).length ? ` · waits on ${t.prerequisites.length} task${t.prerequisites.length === 1 ? "" : "s"}` : "";
         const delivers = `delivers ${esc((t.checks || []).map((c) => c.id).join(", ") || "nothing named")}${waits}`;
         const note = t.reason ? `<span class="sp-risk">${esc(t.reason)}</span>` : t.review ? esc(reviewText(t.review)) : delivers;
-        return `<li class="sp-task"><span class="sp-task-id">${esc(t.task_id)}</span><span class="agent-pill ${pill}">${esc(label)}</span><span class="sp-task-sess">${sess}</span><span class="sp-task-note" title="${esc(t.reason || "")}">${note}</span></li>`;
+        return `<li class="sp-task"><span class="sp-task-id">${esc(t.task_id)}</span><span class="agent-pill ${pill}">${esc(label)}</span><span class="sp-task-sess">${sess}</span>${t.reason ? `<button type="button" class="sp-task-note sp-task-open" data-sp-reason="${esc(t.task_id)}" title="Show the whole reason">${note}</button>` : `<span class="sp-task-note">${note}</span>`}</li>`;
       })
       .join("");
     const stopped = tasks.some((t) => t.state === "stopped");
@@ -858,6 +858,9 @@ window.FwHubSpecs = function (ctx) {
           render();
         });
       });
+    } else if (ds.spReason) {
+      const t = (r.tasks || []).find((x) => x.task_id === ds.spReason);
+      if (t) confirm({ kicker: "stopped", title: `${t.task_id} stopped`, body: t.reason || "", ok: "Close", tone: "plain" });
     } else if ("spRetry" in ds) {
       act(r, "retry", undefined, () => toast(`${r.spec.name}: a fresh builder starts.`));
     } else if ("spWithdraw" in ds) {

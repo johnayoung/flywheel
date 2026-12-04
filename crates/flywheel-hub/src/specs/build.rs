@@ -470,11 +470,35 @@ impl SpecStore {
         self.with(|c| {
             c.execute(
                 "UPDATE spec_tasks SET branch = NULL, base = NULL, head = NULL, report = NULL, \
-                 reviewer_id = NULL, review_id = NULL, start_id = NULL \
+                 reviewer_id = NULL, review_id = NULL, start_id = NULL, session_id = NULL \
                  WHERE spec_id = ?1 AND task_id = ?2",
                 params![id, task],
             )
             .map(|_| ())
+        })
+    }
+
+    /// Make `session` the builder of `task` (from `from`), state and
+    /// session in one write; false when the task moved on.
+    pub fn link_builder(
+        &self,
+        id: &str,
+        task: &str,
+        from: &[&str],
+        session: &str,
+        now: i64,
+    ) -> Res<bool> {
+        self.with(|c| {
+            let mut changed = 0;
+            for f in from {
+                changed += c.execute(
+                    "UPDATE spec_tasks SET state = ?4, session_id = ?5, reason = NULL, \
+                     start_id = NULL, updated_at = ?6 \
+                     WHERE spec_id = ?1 AND task_id = ?2 AND state = ?3",
+                    params![id, task, f, BUILDING, session, now],
+                )?;
+            }
+            Ok(changed > 0)
         })
     }
 

@@ -629,12 +629,27 @@ impl Hub {
     ) -> Result<(), HubError> {
         let export = Path::new("the approved spec");
         for task in planned {
+            // Prerequisites are written by now only on approval, not here.
+            let mut bare = task.clone();
+            bare.prerequisites = Vec::new();
+            let Err(whole) = work.plan_task(&spec.folder, &task_draft(spec, &bare, export)) else {
+                continue;
+            };
+            // The task does not plan: blame a criterion only when its check
+            // is what fails (and the same task plans with that check made
+            // a plain command), otherwise report the failure as it is.
             for check in task.checks.iter().filter(|c| c.kind == "command") {
-                let mut alone = task.clone();
-                alone.checks = vec![check.clone()];
-                alone.prerequisites = Vec::new();
-                let probe = task_draft(spec, &alone, export);
-                if let Err(e) = work.plan_task(&spec.folder, &probe) {
+                let probe = |how: &str| {
+                    let mut alone = task.clone();
+                    let mut only = check.clone();
+                    only.how = how.to_owned();
+                    alone.checks = vec![only];
+                    alone.prerequisites = Vec::new();
+                    work.plan_task(&spec.folder, &task_draft(spec, &alone, export))
+                };
+                if let Err(e) = probe(&check.how)
+                    && probe("true").is_ok()
+                {
                     return Err(StateError::Invalid(format!(
                         "criterion {}: its command check {:?} would not load as a task grader: \
                          {e}; nothing was approved (make the check a shell command)",
@@ -643,6 +658,11 @@ impl Hub {
                     .into());
                 }
             }
+            return Err(StateError::Invalid(format!(
+                "task {} cannot be written: {whole}; nothing was approved",
+                task.id
+            ))
+            .into());
         }
         Ok(())
     }

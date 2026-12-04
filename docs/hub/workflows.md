@@ -16,7 +16,7 @@ fw hub commands "$id" --last > next.sh  # its newest shell block
 
 ## Agent launcher
 
-- **Resume** (`--resume ID`, `--continue`, the dialog's **Conversation**): a new session resumes a folder's Claude Code or Codex conversation (`fw hub conversations WS --kind K`) none has open; relaunch and restarts resume their own.
+- **Resume** (`--resume ID`, `--continue`, the dialog's **Conversation**): a new session resumes a folder's Claude Code or Codex conversation (`fw hub conversations WS --kind K`) none has open; relaunch, restarts resume their own.
 - **Accounts** (Claude): `claude setup-token` as the other account, Settings > Agents (or `fw hub account add work`), then `--account work` or the dialog's **Account** (per workspace). Spawns get `CLAUDE_CODE_OAUTH_TOKEN` (rows: `@work`); Claude's `env` setting outranks it.
 - **First prompt** (`--prompt`, 32 KiB): first user turn, create only. **Model**: `claude --model` / `codex -m`.
 - **Permissions**: Claude `--permission-mode` (`bypassPermissions` warns, marks it `unchecked`); Codex `-a` approval, `-s` sandbox; reapplied on relaunch and restore.
@@ -26,7 +26,7 @@ fw hub commands "$id" --last > next.sh  # its newest shell block
 
 Fenced blocks from the agent's record, **exactly as written**.
 
-- Sources: Claude's transcript (or Stop hook's `last_assistant_message`), Codex's rollout, else its `notify` payload; tailed each second; newest 500 kept.
+- Sources: Claude's transcript (or Stop hook's `last_assistant_message`), Codex's rollout, else its `notify` payload; tailed each second and hook report; newest 500 kept.
 - Shell blocks: `bash sh zsh shell console fish ...`, or untagged ones starting like a command; `console` keeps only commands.
 - In-session commands (Claude Code's `!` bash mode): an inline `` `! cmd` `` or a block of `! cmd` lines is a shell command; Copy / Send drop the `!`.
 - Send pastes (bracketed if enabled), Send + Run adds Enter; multi-line without bracketed paste: 409. `--copy`: OSC 52, over SSH too (tmux: `set -g set-clipboard on`).
@@ -63,6 +63,7 @@ Any session in a git folder: pill `review`, `Alt G`, `fw hub review`. Base: the 
 - **Commit all** checks every changed path. Ticked: `generated` (`node_modules/`, `__pycache__/`, `.venv/`, `*.egg-info/`, `.pyc`, a dir with `CACHEDIR.TAG` or `pyvenv.cfg`, `target/` by `Cargo.toml`);
   `secret` (`.env*`, keys by name or content, credentials, `*.tfvars`), `personal` (`.claude/settings.local.json`, `CLAUDE.local.md`), `junk` (`.DS_Store`, `*.log`). Unticked: `build` (`dist/`, `build/`, `coverage/`, `venv/`, other `target/`), `large` (5 MiB+).
 - No git identity: refused before staging; a failed step restores the index. **Merge** and fan-out **pick** refuse a branch adding a ticked kind (`--include-suspects`).
+- "Ask the agent" pastes a commit or conflict prompt (runner: argv, no shell, one per repo).
 
 ## Pull requests and CI
 
@@ -72,7 +73,7 @@ A branch with a PR: a badge on its row (`#7`, checks), a PR section in Review, `
 - **View log**: `gh run view --job J --log-failed`, last 400 lines, redacted.
 - **Ask agent to fix CI**: failing checks + the log's last 150 lines, pasted at rest, else queued. One ask per PR waits (newer replaces), dropped once checks pass or the PR closes; not re-pasted in 5 min.
 - **Re-run failed** (`gh run rerun R --failed`), **Ready** (`gh pr ready`),
-  **Merge** (`gh pr merge N --<method> --match-head-commit SHA`, the repo's default method): planned, fingerprint-checked against a GitHub re-read (unreadable: refused). Refuses closed, draft, conflicting; failing or running checks, changes requested, review required: only with `--force N`.
+  **Merge** (`gh pr merge N --<method> --match-head-commit SHA`): planned, fingerprint-checked against a GitHub re-read (unreadable: refused). Refuses closed, draft, conflicting; failing or running checks, changes requested, review required: only with `--force N`.
 - **Events** `pr.checks_failed`, `pr.checks_passed` (from running or red), `pr.review_changes_requested`, `pr.merged`.
 
 ## Handoff and peer review
@@ -98,7 +99,7 @@ fw hub fanout cleanup "$id" [--force] --yes
 
 - **Agent claims are untrusted**: a finished turn only queues grading; graders' exit codes decide.
 - **Graders are held out of the prompt only** (agents run as you): `--protect` a tracked grader's inputs (a change fails) or keep it outside the repo ([held-out gate](../held-out-gate.md)); absolute-path scripts are pinned by hash.
-- Grading: flywheel-core's runner (in order, `/bin/sh -c`, exit 0 passes, `--timeout` 900 s each, first failure stops); 2 at once. Rank: passing (smaller diff, then cost), failing, stale, grading, ungraded; a no-change pass can't be picked.
+- Grading: flywheel-core's runner (in order, `/bin/sh -c`, exit 0 passes, `--timeout` 900 s each, first failure stops); 2 at once. Rank: passing (smaller diff, then cost), failing, stale, grading, ungraded; a no-change pass: not pickable.
 - **Pick** needs a fresh pass on a clean tree at exactly the graded commit, then ff-merges it (plan + fingerprint); base moved: `--rebase` (grades again).
 - **Cleanup** removes losers' worktrees and sessions (unique work: `--force`; `--stop-only` keeps worktrees); `rm` forgets. 50 max.
 
@@ -113,7 +114,7 @@ fw hub fanout new demo --from-task fix-retry --agent claude:opus --agent claude:
 ```
 
 - **Promote** to land via `fw worker` (refused after a pick or for a used id): goal (`--goal`, seed task's, else prompt's first line), prompt -> `context.notes`, graders -> `command`, `--protect` -> constraints, `--reference` (winner, else leader). Then **Run <id> with worker here**.
-- **Fan out this task** (Flywheel panel): prompt = its goal, context; graders = its command plus **held-out** graders, added server-side (none/unreadable: refused). A prompt naming a held-out grader is refused; Ask to fix only says one failed.
+- **Fan out this task** (Flywheel panel): prompt = its goal, context; graders = its command plus **held-out** graders, added server-side (none/unreadable: refused). A prompt naming a held-out grader is refused; Ask to fix says only that one failed.
 
 ## Flywheel panel
 
@@ -123,14 +124,14 @@ Repos flywheel knows (project id) get the verified loop, read-only (`--no-flywhe
 - **Start worker here**: `fw worker` in a split; a task's **run**: `fw worker --task <id>` (offers unmet prereqs); `queued in <session>`: a scoped worker runs it. **Output**: `fw show`, redacted.
 - **Autopilot** (`fw hub autopilot`): **Start** (confirmed: lands unattended) = `fw autopilot` in a session; stop = Ctrl-C; pause/resume = `--pause|--resume`.
 - Shown: tier verdicts, newest deciding cycle (emitted, dropped + why), 20 newest decisions, parked gates. **Approve** / **Deny** = `fw approve` / `fw reject` pinned to the gate (one per gate; deny takes feedback), each an audit row.
-- **Evals** (`fw eval`): runs, progress, spend; **open**: each variant vs baseline (interval, MDE, verdict), a trial (verdict, trace, diff, oracle log).
-- A linked worktree reads its own store; `github*` sources: unlisted. Watcher per folder (stat 2s, re-read 15s).
-- **Audit**: start/end (exit, last reply), merge, review, PR, handoff, fan-out grades, approvals: `hub.*` rows in the folder's project store (`fw audit --project`), if any.
+- **Evals** (`fw eval`): runs, progress, spend; **open**: each variant vs baseline (interval, MDE, verdict), the task x variant grid, a trial (verdict, trace, diff, oracle log).
+- A linked worktree reads its own store; `github*` sources: unlisted. Watcher per folder (stat 2s, re-read 15s). Seam: `FlywheelProvider`.
+- **Audit**: start/end (exit, last reply), merge, review, PR, handoff, fan-out grades, approvals: `hub.*` rows in the folder's project store (`fw audit --project`), if any. Seam: `AuditSink`.
 
 ## Loops
 
-A goal the hub drives (`fw hub loop new`, rail **Loops**): each iteration a fresh session in worktree `loop-NAME`; after its turn the hub commits and runs the oracle (shell checks it holds; `--held-out` ones never shown): kept if more deliverables pass, else reverted.
-Stops: all deliverables pass, `--iterations`, `--quota` (weekly), `--stall`. Rows keep receipts (fetches, edits, commands); `note` steers the next.
+A goal the hub drives (`fw hub loop new`, rail **Loops**): each iteration a fresh `loop-NAME` worktree session; after its turn the hub commits and runs the oracle (shell checks it holds; `--held-out` ones never shown): kept if more deliverables pass, else reverted.
+Stops: all deliverables pass, `--iterations`, `--quota` (weekly), `--stall`. Rows keep receipts (fetches, edits, commands); `note` steers the next. Claude's repo trust is copied to it; none: it stops.
 
 ## Prompt queue
 
@@ -146,14 +147,14 @@ Per agent session, prompts the hub types itself, in order ("when done, do X"): `
 | Stalls | agent exited, paste refused, or no turn in 120 s (`queue.stalled`), until resumed or relaunched. A prompt that started no turn and is not in the transcript was lost: typed again once first |
 | Order | drag, up/down, `queue move`; pending editable; 50 pending, 64 KiB each |
 
-**Watches** (`fw hub watch add lead --on 'children state=done|failed' --prompt ...`, `watch`/`unwatch` tools, the Queue drawer): a match queues the prompt, events, and cursors into the owner. Stuck lease: `children kind=lease`. Re-arming replaces.
+**Watches** (`fw hub watch add lead --on 'children state=done|failed' --prompt ...`, `watch`/`unwatch` tools, the Queue drawer): a match queues the prompt, events, cursors into the owner. Stuck lease: `children kind=lease`. Re-arming replaces.
 Matches within `--window` (3 s) or while it waits join it. Children watches hold finished turns `--pace` (300 s), a child's newest replacing its older; asking, blocked, failed, a child's check firing, or a child dying (not a relaunch or a requested end) wakes at once.
 Never its own events, nor a turn that only acknowledged its `message_session` `fyi` (no work); ends with its owner. Time watches (`--at`, `--every` 5m+) fire by clock, survive restarts, and pass to the owner's successor.
 **Checks** (`--check CMD`, `--every` 1m+): the hub runs it; wakes on `--check-on` `change` (default), `fail`, `pass` (once), or expired credentials, also a Needs you row (**Logged in** reruns it).
 
-**Leases** (`lease` tool, `fw hub lease`): shared or exclusive, a ttl, a fair line per resource; a wait past 50 s is granted by prompt. Ends: release, ttl, holder end, `break`. An exclusive ask from inside its holder fails at once.
+**Leases** (`lease` tool, `fw hub lease`): shared or exclusive, a ttl, a fair line per resource; a wait past 50 s: granted by prompt. Ends: release, ttl, holder end, `break`. An exclusive ask inside its holder fails at once.
 
-**Session role** (`fw hub role [--json]`): whom this session answers to, from the hub's record now (a give, restart, relaunch); its helper agents share it. `top-level` exit 0, `worker: answers to NAME (id ID)` 1, hub not answering 3, no hub session 4. A full gate runs only on 0.
+**Session role** (`fw hub role [--json]`): whom this session answers to, from the hub's record now (a give, restart, relaunch); its helper agents share it. `top-level` exit 0, `worker: answers to NAME (id ID)` 1, hub not answering 3, no hub session 4. A full gate runs only on 0. The query is the authority.
 
 **Stuck leases**: held past `max(3x p90, p90+10m)` (1 h, no history) while one waits: a Needs-you hold (Release: break + SIGTERM its group; Keep waiting), STUCK, `lease.stuck`.
 
@@ -166,7 +167,7 @@ One per milestone; re-asked: next round (3, then the operator). Inspector: its b
 
 What happened, newest first: palette **Activity**, the header pill, `fw hub activity` (24 h: digest, then timeline; `--since last-seen`: since this CLI last looked).
 
-- **Rows**: plugin events (`status.changed` only to `blocked`), `turn.finished`, `commands.suggested`, `usage`, `plugin.ran`, `hub.stopped`, `build.swept`, `build.sweep_short`.
+- **Rows**: plugin events (`status.changed` only to `blocked`), `turn.finished`, `commands.suggested`, `usage`, `plugin.ran`, `hub.stopped`, `build.swept`, `build.sweep_short`. A row opens its object.
 - **Kept** in `activity.jsonl` (1 MiB or weekly, 30 days): kind, ids, names, short facts; never output, prompts, commands, paths; tokens `[redacted]`.
 - **Event log** (`fw hub tail [-f]`): every telemetry, label, and hub event (the rows above, `status.changed`, `queue.*`, `decision.made`, `flywheel.changed`) in arrival order, 30 days, by opaque cursor; a collector's holds every hub's.
 - **Filters** (FILTER: `state=done|failed children=lead team=web kind=review`): session, ws, state (events that moved a session there), labels (now, or either side of a change), kind or family. `fw hub wait --fleet FILTER` blocks for one.
@@ -178,23 +179,23 @@ Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`
 
 - **Fleet** (`fw hub fleet [--lanes|--work]`): lanes (needs you, moving, waiting, finished, idle), **Work** (per lead: a headline from commits, reviews), list, **Insights**, **Map**; header: build slots, the machine's bound, disk use, the last sweep (`fw hub budget`).
 - **Map** (`fw hub map`): components at HEAD (package, then first module under `src/`), imports, cycles; a session's changed files bind it at its stage (claimed, changing, committed, reviewed); two on one: contested. Its commits' drift: imports added, cycles made.
-- **Needs you** (sidebar, `fw hub inbox`, `fw hub holds`): blocked, then `asking` (a closing question or `ask_operator`), answered in the row by you or its lead. Holds: kind (`needs_input` `awaiting_approval` `permission` `gate` `spec`) + cause; alike ones fold into one row. Answers kept: `fw hub decisions`.
+- **Needs you** (sidebar, `fw hub inbox`, `fw hub holds`): blocked, then `asking` (a closing question or `ask_operator`), answered in the row (you or its lead). Holds: kind (`needs_input` `awaiting_approval` `permission` `gate` `spec`) + cause; alike ones fold into one row. Answers kept: `fw hub decisions`.
 - **Pinned answer**: a turn you prompted pins its closing message over the terminal until dismissed.
-- **Inbox**: an ask answered before (same cause, 7d) offers **Same answer**; **Later** snoozes it an hour (`holds --snooze`).
-- **Handoffs**: the `handoff` tool (`prompt`, `name`?, `reason`?) saves one: a Needs you row to **Start** (**Review** edits) or **Dismiss**. `fw hub continue SESSION [--handoff ID]` starts one, linked; refused while an earlier successor runs unless `--another`; its queue moves to the successor.
+- **Inbox**: an ask answered before (same cause, 7d) offers **Same answer**; **Later** snoozes it an hour hub-wide (`holds --snooze`).
+- **Handoffs**: the `handoff` tool (`prompt`, `name`?, `reason`?) saves one: a Needs you row to **Start** (**Review** edits) or **Dismiss**. `fw hub continue SESSION [--handoff ID]` starts one, linked; refused while an earlier successor runs unless `--another`; its queue moves there.
 - **Compaction**: Claude sessions compact at 400k (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`); after, the hub restores children, watches, open ask, rulings, a reload hint.
-- **Mid-turn**: a lead's message to its working child, or any `priority` one, goes in at once: Claude Enter (next tool call; `priority` or Haiku: Ctrl-X Ctrl-S on CLI 2.1.281+, else after the turn), Codex Enter (steer). Never while ending, compacting, or typed into; others wait.
+- **Mid-turn**: a lead's message to its working child, or any `priority` one, goes in at once: Claude Enter (next tool call; `priority` or Haiku: Ctrl-X Ctrl-S on CLI 2.1.281+, else after the turn), Codex Enter (steer). Never while ending, compacting, typed into; others wait.
 - **Fencing**: while a successor runs, the old session may only read, message it, hand off, or end; messages to it go there.
 - **Rulings** (`record_ruling`): the operator's words, verbatim; a `topic` replaces, `retire` drops. Said after compaction, inherited on handoff.
 - **Saved state** (`save_state`): one snapshot (6000 chars), replaced by each save; said after compaction, inherited on handoff.
 - **Asks**: `decide` and approvals need `context` and `recommendation`; an update needing nothing is a closing message.
-- **Agent starts**: `start_session` starts a linked session as the caller (kind, perms; `account`; `top_level`: a root); `session_status`, `list_sessions`. A child does one job, reports via a `children` watch, is ended (idle `close_idle_after`: by the hub).
-  Policy (pane menu, `fw hub starts --policy`, `agent_starts.policy`): `ask`, `allowed`, `off`; `[agent_starts]` limits; `fw hub new` in an agent obeys it. Its account's quota: refused at 95% of a window, noted from 80% (`session_status`).
+- **Agent starts**: `start_session` starts a linked session as the caller (kind, perms; `account`; `top_level`: a root); `session_status`, `list_sessions`. A child does one job, reports via a `children` watch, is ended (idle `close_idle_after`: hub).
+  Policy (pane menu, `fw hub starts --policy`, `agent_starts.policy`): `ask`, `allowed`, `off`; `[agent_starts]` limits; `fw hub new` in an agent obeys it. Account quota: refused at 95% of a window, noted from 80% (`session_status`).
 - **Agent ends**: `end_session` (`graceful`: `final_prompt` at the turn boundary, then the end; `at_rest`); `replace_session` (successor first; only `model` changes). Never mid-flight; past `wait_minutes` (20; 120 max): off.
 - **Close** (`end_session` `dry_run`/`close`, `fw hub close`, Close dialog) checklist (merged?, dirty, untracked, `target/` size, sharers): `remove` if clean and unshared (branch kept unless merged); `clean` own `target/`, `report` kept; `session` remove (default if yours); rechecked.
 - **Specs** (tools `spec_start` `spec_ask` `spec_draft`, Specs view): `spec_start` `{request, folder?}` follows Agent starts rules; reads `Posted by you`/`Posted by session <name>`. `spec_ask`: 1-5 questions (options, a recommendation; 10 max); answers come as prompts. `spec_draft` adds a version.
-- **Approve** asks once, exports `NNNNN-FEATURE-<name>.md`, writes a task per milestone part, starts one builder (a worktree session; one per spec). It ends with `build_report` `{status, summary}` (its session, once).
-- **Build**: done: a fresh read-only reviewer reads the branch; READY (or low/info only) runs `fw land BRANCH --task ID`, then the next task; the last landing reads **built**. A stop (blocked, not READY, land failed, session gone, quiet 30 min) halts it: reason on the spec and Needs you, **Retry** / **Withdraw**.
+- **Approve** asks once, exports `NNNNN-FEATURE-<name>.md`, writes a task per milestone part, starts one builder (a worktree session; one per spec) that ends with `build_report` `{status, summary}` (once).
+- **Build**: on done a fresh read-only reviewer reads the branch; READY (or low/info only) runs `fw land BRANCH --task ID`, then the next task; the last landing reads **built**. A stop (blocked, not READY, land failed, session gone, quiet 30 min) shows its reason on the spec and Needs you: **Retry** / **Withdraw**.
 - **Adopt** (`adopt_worktree`, `fw hub change`): a plain-git worktree tracked as if started (base from its reflog, upstream, or the repo's branch).
 - **While ending**: its queue is set aside (senders told), then passed to a successor (else dropped); answers name what dies (processes) and dirty work (kept).
 - **Who may**: any agent ends, replaces, gives any running agent at once (owner told; a replace under `ask`: **Approve**), not itself; force: `fw hub kill`. `give_session` (`operator`: a root); `queued_messages` / `cancel_message` (own); `message_session` `priority`, `topic`: replaces your unread one (reply quotes it), else `superseded: T`; none: joins it.

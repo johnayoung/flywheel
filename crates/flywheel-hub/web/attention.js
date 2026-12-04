@@ -807,7 +807,18 @@ window.FwHubAttention = function (ctx) {
       className: "slab ghost attn-dismiss",
       textContent: "Withdraw",
       title: "No further task starts; the files of its unlanded tasks are removed",
-      onclick: () => answerCred(h, "withdraw", withdraw),
+      onclick: async () => {
+        const sure = ctx.confirm
+          ? await ctx.confirm({
+              kicker: "withdraw",
+              title: `Withdraw the build of ${h.cause}?`,
+              body: "No further task starts and the files of its unlanded tasks are removed. What landed stays.",
+              ok: "Withdraw",
+              tone: "plain",
+            })
+          : true;
+        if (sure) answerCred(h, "withdraw", withdraw);
+      },
     });
     const retry = el("button", {
       type: "button",

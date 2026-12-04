@@ -147,14 +147,14 @@ Fan-outs off: 503.
 | POST | `/api/sessions/{id}/record/start` | 201 started, 200 already; 409 not running |
 | POST | `/api/sessions/{id}/record/stop` | 409 not recording |
 | GET | `/api/recordings` | `limits`, `total_bytes`, recordings, newest first |
-| GET / DELETE | `/api/recordings/{name}` | the `.cast` / 204 (409 active) |
+| GET / DELETE | `/api/recordings/{name}` | the `.cast` (`application/x-asciicast`) / 204 (409 active) |
 
 ## Activity
 
 | Method | Path | |
 |---|---|---|
 | GET | `/api/activity[?since=&until=&ws=&session=&kind=&limit=&cursor=&machines=none]` | rows newest first, `next` (a `cursor`), `partial`; unknown selector 404 |
-| GET | `/api/activity/digest[?since=&client=&until=&ws=&session=]` | the away digest ([hub-workflows](workflows.md#activity)); `last-seen` needs `client` |
+| GET | `/api/activity/digest[?since=&client=&until=&ws=&session=]` | the away digest; `last-seen` needs `client` |
 | POST | `/api/activity/seen` | `{"client"}` -> 204: its `last-seen` is now |
 | GET | `/api/digest` | schedule, `next`, `recent`, `push` host ([hub-workflows](workflows.md#digests)) |
 | GET | `/api/digest/preview[?since=]` | a digest, not sent or kept |

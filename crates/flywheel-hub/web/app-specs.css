@@ -132,5 +132,6 @@ body.sp-specs #sp-main { display: flex; flex-direction: column; flex: 1; min-hei
 .sp-task .agent-pill { justify-self: start; min-width: 5.6rem; }
 .sp-task-sess, .sp-task-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); font-size: 11px; }
 .sp-task-note { grid-column: 1 / -1; }
+.sp-task-open { display: block; width: 100%; padding: 0; border: 0; background: none; font-family: inherit; text-align: left; cursor: pointer; }
 .sp-build-actions { display: flex; align-items: center; gap: .5rem; margin-top: .6rem; min-height: 2rem; }
 .sp-actuals { margin-top: .6rem; min-height: 1.5em; font: 400 12px/1.45 var(--mono); color: var(--ink-2); }

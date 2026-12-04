@@ -7,7 +7,7 @@ Front door: [hub](../hub.md).
 - **Workspace**: unique name + 1..32 **folders** (existing dirs, git or plain), optionally labelled; a **missing** one refuses new sessions.
 - **Session**: one PTY in one folder: `shell` (`$SHELL` or an argv), `claude`, or `codex` (on `PATH`, else 400). `running`, `exited` (code or signal; scrollback stays), or `stopped` (hub stopped; `last_cwd`, `restore_error`).
 - `state.json`: atomic, schema 6; older migrate, newer refused. Kill hangs up the leader's group and background jobs (Linux: `/proc`).
-- One terminal size (max 500x300): a pane resizes the PTY only while focused or sole viewer; others clip. Input past 4 MiB queued for a stalled terminal is dropped (`nack` + `error`).
+- One terminal size (max 500x300): a pane resizes the PTY only while focused or sole viewer; others clip. Input past 4 MiB queued for a stalled terminal is dropped.
 - Env: [hub-reference](reference.md#environment), minus enclosing-agent markers (`CLAUDECODE`, `CLAUDE_CODE_*`, `AI_AGENT`, `CODEX_SANDBOX`, ...).
 
 ## Terminal emulation
@@ -20,7 +20,7 @@ Front door: [hub](../hub.md).
 
 ## Lifecycle and restore
 
-- `start` runs `fw hub serve` detached into `hub.log` (10 MiB, 3 kept); not ready (`server.json`) by `--timeout`: SIGTERM, log tail. `stop` SIGTERMs, waits for the lock; `--force` SIGKILLs (no restore record).
+- `start` runs `fw hub serve` detached into `hub.log`; not ready (`server.json`) by `--timeout`: SIGTERM, log tail. `stop` SIGTERMs, waits for the lock; `--force` SIGKILLs (no restore record).
 - One hub per state dir (`serve.lock`); a stale `server.json` is removed (the token never goes to whatever listens there now).
 - Shutdown records running sessions `stopped`, then SIGHUP, SIGKILL (`nohup`ed children too); SIGTERM during startup waits until serving.
 - `install-service`: `~/.config/systemd/user/<name>.service` (`KillMode=mixed`) + enable/linger steps.
@@ -43,7 +43,7 @@ Replaces the hub process **ending no session**: same pids, screens, scrollback, 
 - Binary: `--binary`, else `fw` on `PATH`, else this one; inherits the old hub's env. Older agents' hooks keep the old binary's path: upgrade in place.
 - Over `handoff.sock` the old hub freezes (503, PTYs paused), closes WebSockets (**1012**), passes listener, locks, PTY masters, pidfds, snapshots, held input, resume ring; exits on ack. Input meanwhile: `nack`ed, resent.
 - Failure before commit thaws the old hub; a stuck new one dies at `--timeout`. Refused (exit 4, nothing changed): protocol skew, a pre-handoff hub, a binary without `--handoff`; `--allow-restart` restarts instead (sessions restored).
-- Agents keep old tools, marked `stale`. `--relaunch safe-points` (default) resumes each in place, one at a time, once its turn ends idle. Never: `--never`, unresumable, ending. A failed resume stays exited; `session.relaunched`.
+- Agents keep old tools, marked `stale`. `--relaunch safe-points` (default) resumes each in place, one at a time, once its turn ends idle. Never: `--never`, unresumable, ending. A failed resume stays exited.
 - Handed-over processes are not children: exits via pidfd, no code. `attach`, `wait` reconnect within 2 min.
 
 ## Agent status
@@ -61,7 +61,7 @@ Replaces the hub process **ending no session**: same pids, screens, scrollback, 
 - Hook / `notify` reports win; screen rules fill gaps. Esc fires no Claude hook: a seen turn at the prompt 3 s is `idle`, a dialog closing onto a running turn `working`.
 - Seen is per client id (REST: anyone): a visible, focused page used in 5 min; a turn watched from start, to 30 min.
 - Rollup: a workspace's most urgent shown session, blocked > working > done > idle. Fan-out candidates roll up `idle` until a pick; an unseen grading is one `done`.
-- Claude: `--session-id <uuid>` (`agent_session_id`), hooks via `--settings` (merged with yours) POST to the hub or run `<this binary> hub report` ([hub-workflows](workflows.md#fleet-and-work)). Codex: `-c notify=[<this binary> hub report --source codex --event notify]`; `thread-id` is `agent_session_id`.
+- Claude: `--session-id <uuid>` (`agent_session_id`), hooks via `--settings` (merged with yours) POST to the hub or run `<this binary> hub report`. Codex: `-c notify=[<this binary> hub report --source codex --event notify]`; `thread-id` is `agent_session_id`.
 
 ## Detection manifests
 
@@ -94,7 +94,7 @@ Per workspace: tabs of split trees, one session per pane, stored on the hub; act
 - Sidebar: **rail** (Everything, workspace tiles) + **list** (Needs you, Moving, Resting; a tile: its sessions). Row: dot, name, one fact; leads nest kids; the rest: inspector (hover, `I`).
 - Title, favicon count blocked and done; `#session=<id>` survives reloads. A dropped or silent (no pong in 6 s) socket keeps the screen and reconnects (2-10 s), catching up.
 - Keys typed while down wait (`N queued`), sent in order once back; dropped (said) if the session changed. Unacked 500 ms: `sending…`. Assets: gzipped, `?v=`-addressed, cached for good.
-- Drawers share the stage's right edge; phones: sheets. First run: import offers, a 30 s tour. Themes: auto, dark, light (dim colours lifted to 4.5:1).
+- Drawers share the stage's right edge; phones: sheets. First run: import offers, a 30 s tour. Themes: auto, dark, light.
 - Vendored (`web/vendor/`, licensed): xterm.js 6.0.0 (+ fit, web-links, search); JetBrains Mono 2.304, JuliaMono for gaps.
 
 ## Phone

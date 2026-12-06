@@ -990,9 +990,6 @@ impl Hub {
         if let Some(export) = spec.export_path.as_deref() {
             let _ = std::fs::remove_file(export);
         }
-        // The draft it returns to is approvable again: it gets its review
-        // if it has none (the tick starts it once the lock is let go).
-        let _ = self.specs.retry_review(id, now_ms());
         let sent = self.to_spec_session(
             spec.session_id.as_deref(),
             &specs::reopen_prompt(&spec.name, record.draft.as_ref().map(|d| d.version)),
@@ -1004,8 +1001,6 @@ impl Hub {
             json!({ "spec": id }),
         );
         self.emit(HubEvent::Sessions);
-        drop(_one);
-        self.draft_reviews_begin(id);
         let mut out = self.spec_view(id)?;
         out["delivery"] = sent;
         Ok(out)
@@ -1117,13 +1112,13 @@ impl Hub {
         self.spec_build_tick_at(now);
     }
 
-    /// Why session `sid` no longer counts, when it does not: gone from
-    /// the hub, or its agent ended.
     /// Whether the hub is shutting down: nothing new begins.
     pub(super) fn stopping(&self) -> bool {
         self.queue_runtime().is_stopped()
     }
 
+    /// Why session `sid` no longer counts, when it does not: gone from
+    /// the hub, or its agent ended.
     pub(super) fn session_gone(&self, sid: &str) -> Option<String> {
         match self.store().session(sid) {
             Err(_) => Some(format!("session {sid} no longer exists")),

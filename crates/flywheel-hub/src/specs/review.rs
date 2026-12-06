@@ -259,21 +259,6 @@ impl SpecStore {
         })
     }
 
-    /// Give the newest draft's review another go when it ended as no
-    /// review (a reopened spec's draft, approved before its review began):
-    /// whether it did.
-    pub fn retry_review(&self, id: &str, now: i64) -> Res<bool> {
-        self.with(|c| {
-            c.execute(
-                "UPDATE spec_reviews SET state = ?3, start_id = NULL, session_id = NULL, \
-                 reason = NULL, updated_at = ?2 WHERE spec_id = ?1 AND state = ?4 \
-                 AND version = (SELECT MAX(version) FROM spec_drafts WHERE spec_id = ?1)",
-                params![id, now, STARTING, NONE],
-            )
-            .map(|n| n > 0)
-        })
-    }
-
     /// Say what the start of a claimed review waits on.
     pub fn note_review(&self, id: &str, version: i64, start: &str, reason: &str) -> Res<()> {
         self.with(|c| {

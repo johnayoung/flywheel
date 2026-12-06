@@ -98,7 +98,7 @@ impl SpecWork for OwnedProvider {
 /// [`crate::specs::SpecStore::task_of_start`]), never this label.
 pub const SPEC_TASK_LABEL: &str = "fw.spec_task";
 
-/// One build step at a time: starting a builder, withdrawing.
+/// One build step at a time: starting a builder, withdrawing, reopening.
 pub(super) static BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The task draft for `task` of `spec`, exported to `export`.
@@ -400,11 +400,13 @@ impl Hub {
             .session_id
             .as_deref()
             .map(|sid| self.session_ref(sid));
+        // A reopened spec has no tasks until it is approved again.
         let tasks: Vec<Value> = self
             .specs
             .tasks(&record.spec.id)
             .unwrap_or_default()
             .iter()
+            .filter(|_| record.spec.state.is_locked())
             .map(|t| {
                 let mut v = serde_json::to_value(t).unwrap_or(Value::Null);
                 v["session"] = t
@@ -436,7 +438,7 @@ impl Hub {
         let build = record
             .draft
             .as_ref()
-            .filter(|_| record.spec.state != specs::SpecState::Approved)
+            .filter(|_| !record.spec.state.is_locked())
             .map(|d| json!({ "tasks": build::plan(&record.spec.name, &d.body).len() }));
         // What landed specs of this size took; null with no size yet.
         let history = record
@@ -515,7 +517,7 @@ impl Hub {
         Ok(out)
     }
 
-    fn to_spec_session(&self, session: Option<&str>, prompt: &str) -> Value {
+    pub(super) fn to_spec_session(&self, session: Option<&str>, prompt: &str) -> Value {
         match session {
             Some(session) => delivered(self.send_or_queue(session, prompt)),
             None => json!({ "delivered": false, "error": "the spec has no session" }),
@@ -900,10 +902,11 @@ impl Hub {
     /// session still runs), bound to it from now on.
     pub fn spec_resume(self: &Arc<Self>, id: &str) -> Result<Value, HubError> {
         let record = self.specs.get(id).map_err(spec_err)?;
-        if record.spec.state == specs::SpecState::Approved {
+        if record.spec.state.is_locked() {
             return Err(StateError::Invalid(format!(
-                "spec {} is approved: nothing to resume",
-                record.spec.name
+                "spec {} is {}: nothing to resume",
+                record.spec.name,
+                record.spec.state.as_str()
             ))
             .into());
         }

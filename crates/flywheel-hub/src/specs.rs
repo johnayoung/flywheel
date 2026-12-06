@@ -225,15 +225,24 @@ pub enum SpecState {
     Writing,
     Ready,
     Approved,
+    /// Approved, then withdrawn: no build, no new draft.
+    Withdrawn,
 }
 
 impl SpecState {
+    /// Approved or withdrawn: the spec takes no more questions, answers,
+    /// or drafts.
+    pub fn is_locked(self) -> bool {
+        matches!(self, Self::Approved | Self::Withdrawn)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Asking => "asking",
             Self::Writing => "writing",
             Self::Ready => "ready",
             Self::Approved => "approved",
+            Self::Withdrawn => "withdrawn",
         }
     }
 
@@ -242,6 +251,7 @@ impl SpecState {
             "asking" => Self::Asking,
             "writing" => Self::Writing,
             "ready" => Self::Ready,
+            "withdrawn" => Self::Withdrawn,
             _ => Self::Approved,
         }
     }
@@ -1249,10 +1259,11 @@ impl SpecStore {
                 .optional()?;
             let created = bound.is_none();
             let spec = match bound {
-                Some(spec) if spec.state == SpecState::Approved => {
+                Some(spec) if spec.state.is_locked() => {
                     return Err(invalid(format!(
-                        "spec {} is approved: nothing more is asked for it",
-                        spec.name
+                        "spec {} is {}: nothing more is asked for it",
+                        spec.name,
+                        spec.state.as_str()
                     )));
                 }
                 Some(spec) => spec,
@@ -1443,10 +1454,11 @@ impl SpecStore {
                          records the request)",
                     )
                 })?;
-            if spec.state == SpecState::Approved {
+            if spec.state.is_locked() {
                 return Err(invalid(format!(
-                    "spec {} is approved: it takes no new draft (a new spec supersedes it)",
-                    spec.name
+                    "spec {} is {}: it takes no new draft (a new spec supersedes it)",
+                    spec.name,
+                    spec.state.as_str()
                 )));
             }
             let version: i64 = tx.query_row(
@@ -1482,8 +1494,12 @@ impl SpecStore {
     pub fn answer(&self, id: &str, qid: &str, answer: &Answer, now: i64) -> Res<()> {
         self.transaction(|tx| {
             let spec = read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))?;
-            if spec.state == SpecState::Approved {
-                return Err(invalid(format!("spec {} is approved", spec.name)));
+            if spec.state.is_locked() {
+                return Err(invalid(format!(
+                    "spec {} is {}",
+                    spec.name,
+                    spec.state.as_str()
+                )));
             }
             let options: String = tx
                 .query_row(
@@ -1535,8 +1551,12 @@ impl SpecStore {
         }
         self.transaction(|tx| {
             let spec = read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))?;
-            if spec.state == SpecState::Approved {
-                return Err(invalid(format!("spec {} is approved", spec.name)));
+            if spec.state.is_locked() {
+                return Err(invalid(format!(
+                    "spec {} is {}",
+                    spec.name,
+                    spec.state.as_str()
+                )));
             }
             let open: Option<i64> = tx
                 .query_row(
@@ -1572,8 +1592,12 @@ impl SpecStore {
     pub fn submit(&self, id: &str, now: i64) -> Res<(Spec, Option<i64>, Vec<Question>)> {
         self.transaction(|tx| {
             let record = read_record(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))?;
-            if record.spec.state == SpecState::Approved {
-                return Err(invalid(format!("spec {} is approved", record.spec.name)));
+            if record.spec.state.is_locked() {
+                return Err(invalid(format!(
+                    "spec {} is {}",
+                    record.spec.name,
+                    record.spec.state.as_str()
+                )));
             }
             let number = if let Some(open) = record.open_batch() {
                 for q in record
@@ -1647,10 +1671,11 @@ impl SpecStore {
     /// no open batch, not approved yet.
     pub fn approvable(&self, id: &str) -> Res<(SpecRecord, StoredDraft)> {
         let record = self.get(id)?;
-        if record.spec.state == SpecState::Approved {
+        if record.spec.state.is_locked() {
             return Err(SpecError::Invalid(format!(
-                "spec {} is approved already",
-                record.spec.name
+                "spec {} is {} already",
+                record.spec.name,
+                record.spec.state.as_str()
             )));
         }
         if let Some(open) = record.open_batch() {
@@ -1682,7 +1707,7 @@ impl SpecStore {
             }
             let changed = tx.execute(
                 "UPDATE specs SET state = 'approved', approved_at = ?2, export_path = ?3, \
-                 export_sha = ?4 WHERE id = ?1 AND state != 'approved'",
+                 export_sha = ?4 WHERE id = ?1 AND state NOT IN ('approved', 'withdrawn')",
                 params![id, now, path.to_string_lossy(), sha],
             )?;
             if changed == 0 {
@@ -1868,6 +1893,18 @@ pub fn start_prompt(request: &str) -> String {
 const RESUME_MESSAGES: usize = 4;
 /// Characters kept of each of them.
 const RESUME_MESSAGE_CHARS: usize = 600;
+
+/// What the spec session is told when the operator reopens its approved
+/// spec: it writes a new draft; the export and tasks are rewritten when the
+/// operator approves it.
+pub fn reopen_prompt(name: &str, version: Option<i64>) -> String {
+    let last = version.map_or_else(String::new, |v| format!(" Its last draft was v{v}."));
+    format!(
+        "From the flywheel hub: the operator reopened spec {name} before any builder started.{last} \
+         Ask what they want changed with spec_ask if you need to, then record the revised spec \
+         with spec_draft; nothing is built until they approve it again."
+    )
+}
 
 /// What a new session for `record` is told: the request, every saved
 /// answer and the latest discussion, the latest draft, and where it stands.

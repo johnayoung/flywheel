@@ -112,25 +112,45 @@ impl Hub {
             let Ok(Some((spec, task))) = self.specs.task_of_start(&key) else {
                 continue;
             };
-            if role == build::BUILDER {
-                self.link_builder(&spec, &task.task_id, &view.record.id);
+            let linked = if role == build::BUILDER {
+                self.link_builder(&spec, &task.task_id, &view.record.id)
             } else {
-                self.link_reviewer(&spec, &task.task_id, &view.record.id);
+                self.link_reviewer(&spec, &task.task_id, &view.record.id)
+            };
+            // The spec was withdrawn (or reopened) while this start was
+            // being made: nothing is left for the session to do.
+            if !linked && self.task_withdrawn(&spec, &task.task_id) {
+                self.stop_session(&view.record.id);
             }
         }
     }
 
-    pub(super) fn link_builder(&self, spec: &str, task: &str, session: &str) {
+    fn task_withdrawn(&self, spec: &str, task: &str) -> bool {
+        self.specs
+            .tasks(spec)
+            .ok()
+            .and_then(|t| t.into_iter().find(|t| t.task_id == task))
+            .is_some_and(|t| t.state == build::WITHDRAWN)
+    }
+
+    /// Hang up a session's agent; its worktree and record stay.
+    fn stop_session(&self, session: &str) {
+        // A session with no process left has nothing to hang up.
+        let _ = self.kill_session(session);
+    }
+
+    /// Link `session` as the builder of `task`: whether it took.
+    pub(super) fn link_builder(&self, spec: &str, task: &str, session: &str) -> bool {
         let now = now_ms();
         let linked =
             self.specs
                 .link_builder(spec, task, &[build::STARTING, build::PENDING], session, now);
         match linked {
             Ok(true) => {}
-            Ok(false) => return,
+            Ok(false) => return false,
             Err(e) => {
                 eprintln!("fw hub: spec {spec}: linking builder of {task}: {e:?}");
-                return;
+                return false;
             }
         }
         if let Err(e) = self
@@ -150,33 +170,26 @@ impl Hub {
             Some(session),
             json!({ "spec": spec, "task": task }),
         );
+        true
     }
 
-    fn link_reviewer(&self, spec: &str, task: &str, session: &str) {
+    /// Link `session` as the reviewer of `task`, in one write that holds
+    /// only while the task is in review: whether it took.
+    fn link_reviewer(&self, spec: &str, task: &str, session: &str) -> bool {
         let now = now_ms();
-        let Ok(tasks) = self.specs.tasks(spec) else {
-            return;
-        };
-        if !tasks
-            .iter()
-            .any(|t| t.task_id == task && t.state == build::REVIEW)
-        {
-            return;
+        match self.specs.link_reviewer(spec, task, session, now) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(e) => {
+                eprintln!("fw hub: spec {spec}: linking reviewer of {task}: {e:?}");
+                return false;
+            }
         }
-        let linked = self
+        if let Err(e) = self
             .specs
-            .set_reviewer(spec, task, Some(session))
-            .and_then(|()| self.specs.set_start(spec, task, None))
-            .and_then(|()| {
-                self.specs
-                    .set_task(spec, task, build::REVIEW, None, None, now)
-            })
-            .and_then(|()| {
-                self.specs
-                    .note_session(spec, task, session, build::REVIEWER, now)
-            });
-        if let Err(e) = linked {
-            eprintln!("fw hub: spec {spec}: linking reviewer of {task}: {e:?}");
+            .note_session(spec, task, session, build::REVIEWER, now)
+        {
+            eprintln!("fw hub: spec {spec}: noting reviewer of {task}: {e:?}");
         }
         self.spec_changed(
             spec,
@@ -184,6 +197,7 @@ impl Hub {
             Some(session),
             json!({ "spec": spec, "task": task }),
         );
+        true
     }
 
     /// The operator declined a start the hub made for a build: its task
@@ -205,10 +219,23 @@ impl Hub {
     /// Stop `task` (from one of `from`) with `reason`: it and the build
     /// wait for Retry or Withdraw. Whether it moved.
     fn stop_task(&self, spec: &str, task: &str, from: &[&str], reason: &str) -> bool {
-        let _ = self.specs.set_start(spec, task, None);
+        self.stop_task_at(spec, task, from, None, reason)
+    }
+
+    /// [`Self::stop_task`], and with `start` only while that is still the
+    /// task's noted start. The start is forgotten with the move, never
+    /// before it: a task that moved on keeps what it has.
+    fn stop_task_at(
+        &self,
+        spec: &str,
+        task: &str,
+        from: &[&str],
+        start: Option<&str>,
+        reason: &str,
+    ) -> bool {
         let moved = matches!(
             self.specs
-                .move_task(spec, task, from, build::STOPPED, Some(reason), now_ms()),
+                .stop_task(spec, task, from, start, reason, now_ms()),
             Ok(true)
         );
         if moved {
@@ -396,11 +423,13 @@ impl Hub {
         match self.start_reviewer(&spec, &task) {
             Ok(Opened::Started(_)) => {}
             Ok(Opened::Waiting { request, .. }) => {
-                let _ = self.specs.set_task(
+                // Only while it is still in review: a withdrawal in between
+                // stands.
+                let _ = self.specs.move_task(
                     &spec_id,
                     &task.task_id,
+                    &[build::REVIEW],
                     build::REVIEW,
-                    None,
                     Some(&format!(
                         "waiting for you to allow the reviewer's start (request {})",
                         request.id
@@ -642,8 +671,12 @@ impl Hub {
             .tasks(spec_id)
             .ok()
             .and_then(|t| t.into_iter().find(|t| t.task_id == task_id));
-        let entered = task.as_ref().map_or(0, |t| t.updated_at);
-        let Some((branch, head)) = task.and_then(|t| Some((t.branch?, t.head?))) else {
+        // The tick's row may be old: only a task landing now lands.
+        let Some(task) = task.filter(|t| t.state == build::LANDING) else {
+            return;
+        };
+        let entered = task.updated_at;
+        let Some((branch, head)) = task.branch.zip(task.head) else {
             return stop("the task has no branch to land".into());
         };
         let folder = &record.spec.folder;
@@ -830,7 +863,7 @@ impl Hub {
             );
             if !matches!(moved, Ok(true)) {
                 return Err(StateError::Conflict(format!(
-                    "task {} is retried already",
+                    "task {} moved on already (retried, or the build was withdrawn)",
                     task.task_id
                 ))
                 .into());
@@ -847,12 +880,26 @@ impl Hub {
         self.spec_view(id)
     }
 
-    /// Withdraw the stopped build of spec `id`: no further task starts and
-    /// the files of its unlanded tasks are removed. (Withdrawing a spec as
-    /// a whole, with a builder running, is a later step.)
+    /// Withdraw approved spec `id`: it and its unlanded tasks read
+    /// withdrawn, nothing further starts, a running builder or reviewer is
+    /// hung up (its worktree and branch kept), a start still waiting is
+    /// dropped, and the unlanded task files are removed.
+    ///
+    /// The state is written first, in one store write, and under the build
+    /// lock: the tick, Retry, a landing, and a start being made each meet
+    /// the build whole, before or after, never half withdrawn. Only then
+    /// the sessions and files are dealt with; nothing the tick reads
+    /// depends on them. Refused while a task is landing.
     pub fn spec_withdraw(self: &Arc<Self>, id: &str) -> Result<Value, HubError> {
         let _one = BUILD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let record = self.specs.get(id).map_err(spec_err)?;
+        if record.spec.state == specs::SpecState::Withdrawn {
+            return Err(StateError::Conflict(format!(
+                "spec {} is withdrawn already",
+                record.spec.name
+            ))
+            .into());
+        }
         if record.spec.state != specs::SpecState::Approved {
             return Err(StateError::Invalid(format!(
                 "spec {} is not approved: it has no build to withdraw",
@@ -860,40 +907,21 @@ impl Hub {
             ))
             .into());
         }
-        let tasks = self.specs.tasks(id).map_err(spec_err)?;
-        let running = [
-            build::BUILDING,
-            build::STARTING,
-            build::REVIEW,
-            build::LANDING,
-        ];
-        if let Some(t) = tasks.iter().find(|t| running.contains(&t.state.as_str())) {
-            return Err(StateError::Conflict(format!(
-                "task {} is {}: only a stopped build is withdrawn",
-                t.task_id, t.state
-            ))
-            .into());
-        }
-        if !tasks.iter().any(|t| t.state == build::STOPPED) {
-            return Err(StateError::Conflict(format!(
-                "spec {} has no stopped build to withdraw",
-                record.spec.name
-            ))
-            .into());
-        }
-        for t in tasks
-            .iter()
-            .filter(|t| t.state == build::STOPPED || t.state == build::PENDING)
-        {
+        let tasks = self
+            .specs
+            .withdraw(id, now_ms())
+            .map_err(spec_err)?
+            .map_err(StateError::Conflict)?;
+        for t in &tasks {
+            // A task in work: its builder and reviewer stop. A stopped
+            // task's session is the operator's to end.
+            if t.state == build::BUILDING || t.state == build::REVIEW {
+                for sid in t.session_id.iter().chain(&t.reviewer_id) {
+                    self.stop_session(sid);
+                }
+            }
+            self.drop_start(t);
             let _ = std::fs::remove_file(&t.path);
-            let _ = self.specs.move_task(
-                id,
-                &t.task_id,
-                &[build::STOPPED, build::PENDING],
-                build::WITHDRAWN,
-                Some("withdrawn by you"),
-                now_ms(),
-            );
         }
         self.spec_changed(
             id,
@@ -901,7 +929,73 @@ impl Hub {
             None,
             json!({ "spec": id, "withdrawn": true }),
         );
+        self.emit(HubEvent::Sessions);
         self.spec_view(id)
+    }
+
+    /// Reopen approved spec `id` for a new draft, until its first builder
+    /// starts: its export and task files are removed, a builder start still
+    /// waiting on the operator is dropped, and its spec session is told to
+    /// write the new draft (approving again rewrites both). Refused once a
+    /// builder has started.
+    ///
+    /// As [`Self::spec_withdraw`]: one store write under the build lock
+    /// first, the files and requests after.
+    pub fn spec_reopen(self: &Arc<Self>, id: &str) -> Result<Value, HubError> {
+        let _one = BUILD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let record = self.specs.get(id).map_err(spec_err)?;
+        if record.spec.state != specs::SpecState::Approved {
+            return Err(StateError::Invalid(format!(
+                "spec {} is {}: only an approved spec is reopened",
+                record.spec.name,
+                record.spec.state.as_str()
+            ))
+            .into());
+        }
+        let (spec, tasks) = self
+            .specs
+            .reopen(id, now_ms())
+            .map_err(spec_err)?
+            .map_err(StateError::Conflict)?;
+        for t in &tasks {
+            self.drop_start(t);
+            let _ = std::fs::remove_file(&t.path);
+        }
+        if let Some(export) = spec.export_path.as_deref() {
+            let _ = std::fs::remove_file(export);
+        }
+        let sent = self.to_spec_session(
+            spec.session_id.as_deref(),
+            &specs::reopen_prompt(&spec.name, record.draft.as_ref().map(|d| d.version)),
+        );
+        self.spec_changed(
+            id,
+            "spec.reopened",
+            spec.session_id.as_deref(),
+            json!({ "spec": id }),
+        );
+        self.emit(HubEvent::Sessions);
+        let mut out = self.spec_view(id)?;
+        out["delivery"] = sent;
+        Ok(out)
+    }
+
+    /// Take back the start request `task` noted, when its holder still has
+    /// it (a start already taken is linked or killed by [`Self::spec_linked`]).
+    fn drop_start(&self, task: &SpecTask) {
+        let Some(start) = task.start_id.as_deref() else {
+            return;
+        };
+        let held = self.store().sessions().iter().find_map(|s| {
+            s.start_requests
+                .iter()
+                .find(|r| start.ends_with(&r.id))
+                .map(|r| (s.id.clone(), r.id.clone()))
+        });
+        if let Some((holder, request)) = held {
+            let _ = self.store().remove_start_request(&holder, &request);
+            self.emit(HubEvent::Sessions);
+        }
     }
 
     /// One hold per spec with a stopped task: its reason, Retry or
@@ -1073,10 +1167,13 @@ impl Hub {
             build::STARTING => {
                 let held = t.start_id.as_deref().is_some_and(|s| self.start_held(s));
                 if !held {
-                    self.stop_task(
+                    // Only the start this row noted: a start linked, replaced,
+                    // or withdrawn since the tick read it is not this one's.
+                    self.stop_task_at(
                         spec,
                         &t.task_id,
                         &[build::STARTING],
+                        t.start_id.as_deref(),
                         "the builder's start request is gone (the session that held it was \
                          removed): Retry starts it again",
                     );
@@ -1125,10 +1222,11 @@ impl Hub {
                 (None, Some(start))
                     if now - t.updated_at > START_GRACE_MS && !self.start_held(start) =>
                 {
-                    self.stop_task(
+                    self.stop_task_at(
                         spec,
                         &t.task_id,
                         &[build::REVIEW],
+                        Some(start),
                         "the reviewer's start request is gone (the session that held it was \
                          removed): Retry starts the build again",
                     );

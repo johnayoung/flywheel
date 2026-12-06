@@ -2206,15 +2206,6 @@ async fn build_stops_withdraw_removes_the_unlanded_task_files_and_starts_nothing
     let (id, builder) = hub.built_spec().await;
     let work = Work::new(hub.dir.path());
     assert_eq!(work.files().len(), 2);
-    // A running build is not withdrawn from here.
-    let (status, said) = hub
-        .call(
-            reqwest::Method::POST,
-            &format!("/api/specs/{id}/withdraw"),
-            None,
-        )
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{said}");
     let (_, _) = hub
         .tool(
             &builder,
@@ -2361,7 +2352,8 @@ async fn build_restart_redrives_a_landing_the_restart_cut_short() {
             &["in_review"],
             "landing",
             None,
-            flywheel_hub::telemetry::now_ms(),
+            // An old landing: a restart cut it short long ago.
+            1,
         )
         .unwrap();
     let hub = hub.restart().await;
@@ -2568,11 +2560,11 @@ async fn build_limits_two_clients_acting_at_once_yield_one_effect_and_one_refusa
     let builder = hub.launched().await;
     assert_eq!(hub.builders().await.len(), 1);
     assert_eq!(Work::new(hub.dir.path()).files().len(), 2);
-    // Approve and withdraw at once: withdraw has no stopped build to take.
+    // Approve and reopen at once: the builder started, so reopen is refused.
     let (status, said) = hub
         .call(
             reqwest::Method::POST,
-            &format!("/api/specs/{id}/withdraw"),
+            &format!("/api/specs/{id}/reopen"),
             None,
         )
         .await;
@@ -2581,7 +2573,7 @@ async fn build_limits_two_clients_acting_at_once_yield_one_effect_and_one_refusa
         said["error"]
             .as_str()
             .unwrap_or_default()
-            .contains("only a stopped build"),
+            .contains("a builder"),
         "{said}"
     );
     // Retry twice at once, on a stopped build.
@@ -2788,7 +2780,8 @@ async fn build_restart_a_landing_that_finished_before_the_restart_reads_landed()
             &["in_review"],
             "landing",
             None,
-            flywheel_hub::telemetry::now_ms(),
+            // An old landing: a restart cut it short long ago.
+            1,
         )
         .unwrap();
     let hub = hub.restart().await;
@@ -3075,4 +3068,505 @@ async fn build_restart_a_reviewer_approved_minutes_later_is_not_stopped_while_it
     assert!(!failed, "{said}");
     hub.wait_task(&id, 0, "landed").await;
     hub.shutdown().await;
+}
+
+// --- withdraw and reopen ---------------------------------------------------
+
+/// Ticks the build as fast as it can until dropped: whatever an operation
+/// leaves between two of its steps, a tick reads it.
+struct Ticker {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Ticker {
+    fn start(hub: &TestHub) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let hub = Arc::clone(&hub.hub);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    hub.spec_build_tick_at(flywheel_hub::telemetry::now_ms());
+                }
+            })
+        };
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl TestHub {
+    /// Every task of spec `id` reads `state`.
+    async fn all_tasks(&self, id: &str, state: &str) {
+        let view = self.view(id).await;
+        let tasks = view["tasks"].as_array().unwrap();
+        assert!(!tasks.is_empty(), "{view}");
+        for t in tasks {
+            assert_eq!(t["state"], state, "{view}");
+        }
+    }
+
+    /// The start request id spec session `session` holds first.
+    async fn first_request(&self, session: &str) -> Option<String> {
+        self.get(&format!("/api/sessions/{session}")).await["start_requests"][0]["id"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    /// No builder or reviewer session of a spec runs (they are hung up
+    /// after the withdrawal returns).
+    async fn nothing_runs(&self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let sessions = self.get("/api/sessions").await;
+            let running: Vec<&Value> = sessions["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| {
+                    let name = s["name"].as_str().unwrap_or_default();
+                    (name.starts_with("build-") || name.starts_with("review-"))
+                        && s["state"] == "running"
+                })
+                .collect();
+            if running.is_empty() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "still running: {}",
+                running
+                    .iter()
+                    .map(|s| s["name"].to_string())
+                    .collect::<String>()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn withdraw_reopen_withdraw_stops_a_running_builder_and_keeps_its_worktree() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let sid = hub.builder_of(&id, 0).await;
+    let cwd = PathBuf::from(
+        hub.get(&format!("/api/sessions/{sid}")).await["cwd"]
+            .as_str()
+            .unwrap(),
+    );
+    let work = Work::new(hub.dir.path());
+    assert_eq!(work.files().len(), 2);
+    let view = {
+        let _ticking = Ticker::start(&hub);
+        hub.post(&format!("/api/specs/{id}/withdraw"), json!({}))
+            .await
+    };
+    // The view and the list read withdrawn; no task was stopped on the way.
+    assert_eq!(view["spec"]["state"], "withdrawn", "{view}");
+    hub.all_tasks(&id, "withdrawn").await;
+    let list = hub.get("/api/specs").await;
+    assert_eq!(list[0]["state"], "withdrawn", "{list}");
+    assert_eq!(hub.get("/api/holds?kind=spec").await["count"], 0);
+    // The builder is told to stop; its worktree is kept; the unlanded
+    // task files are gone.
+    hub.nothing_runs().await;
+    assert!(cwd.exists(), "worktree kept");
+    assert!(work.files().is_empty(), "{:?}", work.files());
+    // Nothing further starts, and what the builder reports now is refused.
+    hub.hub.spec_build_next(&id).unwrap();
+    hub.hub
+        .spec_build_tick_at(flywheel_hub::telemetry::now_ms());
+    assert_eq!(hub.builders().await.len(), 1);
+    hub.all_tasks(&id, "withdrawn").await;
+    let (failed, said) = hub
+        .tool(
+            &builder,
+            "build_report",
+            json!({"status": "done", "summary": "built"}),
+        )
+        .await;
+    assert!(failed, "{said}");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn withdraw_reopen_withdraw_stops_a_reviewer_and_keeps_what_landed() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    // Task 0 lands; task 1 builds, reports, and is in review.
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    hub.fresh();
+    let (_, _) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
+    hub.wait_task(&id, 0, "landed").await;
+    let builder2 = hub.launched().await;
+    let reviewer2 = hub.builder_done(&id, 1, &builder2).await;
+    hub.wait_task(&id, 1, "in_review").await;
+    {
+        let _ticking = Ticker::start(&hub);
+        hub.post(&format!("/api/specs/{id}/withdraw"), json!({}))
+            .await;
+    }
+    let view = hub.view(&id).await;
+    assert_eq!(view["spec"]["state"], "withdrawn", "{view}");
+    assert_eq!(view["tasks"][0]["state"], "landed", "{view}");
+    assert_eq!(view["tasks"][1]["state"], "withdrawn", "{view}");
+    // Its builder and its reviewer are hung up; the landed task's are not touched.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let task = hub.view(&id).await["tasks"][1].clone();
+        if task["session"]["live"] == false && task["reviewer"]["live"] == false {
+            break;
+        }
+        assert!(Instant::now() < deadline, "still running: {task}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Its verdict now changes nothing.
+    let _ = hub.review(&id, 1, &reviewer2, "READY", json!({})).await;
+    hub.all_tasks_at(&id, 1, "withdrawn").await;
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn withdraw_reopen_withdraw_during_a_landing_is_refused_and_the_landing_finishes() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    // A landing that takes a while.
+    hub.lands_with(&format!(
+        "sleep 3; echo \"$@\" > '{}/landed.txt'",
+        hub.dir.path().display()
+    ));
+    let (failed, said) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
+    assert!(!failed, "{said}");
+    hub.wait_task(&id, 0, "landing").await;
+    let (status, said) = hub
+        .call(
+            reqwest::Method::POST,
+            &format!("/api/specs/{id}/withdraw"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    assert!(
+        said["error"].as_str().unwrap().contains("landing"),
+        "{said}"
+    );
+    // Nothing changed: it lands, and the next builder starts.
+    hub.wait_task(&id, 0, "landed").await;
+    hub.wait_task(&id, 1, "building").await;
+    assert_eq!(hub.view(&id).await["spec"]["state"], "approved");
+    assert!(hub.landed().is_some());
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn withdraw_reopen_withdraw_under_ask_drops_the_waiting_start() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, session, _) = hub.ready_spec(staged_draft()).await;
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
+    hub.hub
+        .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
+        .unwrap();
+    hub.all_tasks_at(&id, 0, "starting").await;
+    let pending = hub.first_request(&session).await.expect("a start waits");
+    {
+        let _ticking = Ticker::start(&hub);
+        hub.post(&format!("/api/specs/{id}/withdraw"), json!({}))
+            .await;
+    }
+    // Withdrawn, not stopped by a tick that met the request gone.
+    hub.all_tasks(&id, "withdrawn").await;
+    assert_eq!(hub.first_request(&session).await, None);
+    assert!(
+        hub.hub
+            .approve_start(&session, &pending, None, None)
+            .is_err()
+    );
+    assert!(Work::new(hub.dir.path()).files().is_empty());
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn withdraw_reopen_a_start_made_as_the_spec_is_withdrawn_is_hung_up() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, session, _) = hub.ready_spec(staged_draft()).await;
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
+    hub.hub
+        .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
+        .unwrap();
+    let pending = hub.first_request(&session).await.expect("a start waits");
+    // Approve the start and withdraw at once, a few times over the same
+    // spec cannot repeat, so once, as close together as the threads go.
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let approve = {
+        let (hub, gate, session) = (Arc::clone(&hub.hub), Arc::clone(&gate), session.clone());
+        std::thread::spawn(move || {
+            gate.wait();
+            let _ = hub.approve_start(&session, &pending, None, None);
+        })
+    };
+    let withdraw = {
+        let (hub, gate, id) = (Arc::clone(&hub.hub), Arc::clone(&gate), id.clone());
+        std::thread::spawn(move || {
+            gate.wait();
+            hub.spec_withdraw(&id)
+        })
+    };
+    approve.join().unwrap();
+    withdraw.join().unwrap().unwrap();
+    hub.all_tasks(&id, "withdrawn").await;
+    // Whichever came first, no builder is left running for the spec.
+    hub.nothing_runs().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn withdraw_reopen_withdraw_and_retry_at_once_leave_one_state() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let (_, _) = hub
+        .tool(
+            &builder,
+            "build_report",
+            json!({"status": "blocked", "summary": "no"}),
+        )
+        .await;
+    hub.wait_task(&id, 0, "stopped").await;
+    // The stopped builder's own session is the operator's to end.
+    hub.hub.kill_session(&hub.builder_of(&id, 0).await).unwrap();
+    hub.fresh();
+    let retry = format!("/api/specs/{id}/retry");
+    let withdraw = format!("/api/specs/{id}/withdraw");
+    let (a, b) = tokio::join!(
+        hub.call(reqwest::Method::POST, &retry, Some(json!({}))),
+        hub.call(reqwest::Method::POST, &withdraw, Some(json!({}))),
+    );
+    // Withdraw always takes (a retried builder is stopped, a stopped task
+    // withdrawn); retry only if it came first.
+    assert_eq!(b.0, StatusCode::OK, "{a:?} {b:?}");
+    assert!(
+        a.0 == StatusCode::OK || a.0 == StatusCode::CONFLICT,
+        "{a:?}"
+    );
+    hub.all_tasks(&id, "withdrawn").await;
+    assert_eq!(hub.view(&id).await["spec"]["state"], "withdrawn");
+    hub.nothing_runs().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn withdraw_reopen_a_withdrawn_spec_takes_nothing_more() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, session, agent) = hub.ready_spec(staged_draft()).await;
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
+    hub.hub
+        .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
+        .unwrap();
+    hub.post(&format!("/api/specs/{id}/withdraw"), json!({}))
+        .await;
+    for verb in ["withdraw", "reopen", "resume", "retry", "submit"] {
+        let (status, said) = hub
+            .call(
+                reqwest::Method::POST,
+                &format!("/api/specs/{id}/{verb}"),
+                None,
+            )
+            .await;
+        assert!(status.is_client_error(), "{verb}: {status} {said}");
+    }
+    // Withdrawing twice: one effect, a clear refusal for the other.
+    let (status, said) = hub
+        .call(
+            reqwest::Method::POST,
+            &format!("/api/specs/{id}/withdraw"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    assert!(
+        said["error"].as_str().unwrap().contains("withdrawn"),
+        "{said}"
+    );
+    let (failed, said) = hub
+        .tool(&agent, "spec_draft", json!({ "draft": staged_draft() }))
+        .await;
+    assert!(failed && said.contains("withdrawn"), "{said}");
+    assert!(
+        hub.hub
+            .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
+            .is_err()
+    );
+    assert_eq!(hub.view(&id).await["spec"]["state"], "withdrawn");
+    let _ = session;
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn withdraw_reopen_reopen_returns_to_the_session_and_approving_again_rewrites_both() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, session, agent) = hub.ready_spec(staged_draft()).await;
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
+    let work = Work::new(hub.dir.path());
+    hub.hub.spec_approve(&id, Some(4), &work).unwrap();
+    let export = PathBuf::from(hub.view(&id).await["spec"]["export_path"].as_str().unwrap());
+    assert!(export.exists());
+    assert_eq!(work.files().len(), 4);
+    let pending = hub.first_request(&session).await.expect("a start waits");
+    let view = {
+        let _ticking = Ticker::start(&hub);
+        hub.post(&format!("/api/specs/{id}/reopen"), json!({}))
+            .await
+    };
+    // Back to its session for a new draft; no builder started; nothing
+    // stopped by a tick that met a start gone.
+    assert_eq!(view["spec"]["state"], "writing", "{view}");
+    assert_eq!(view["tasks"], json!([]), "{view}");
+    assert_eq!(view["spec"]["export_path"], Value::Null);
+    assert!(!export.exists(), "the export is removed");
+    assert!(work.files().is_empty(), "{:?}", work.files());
+    assert_eq!(hub.first_request(&session).await, None);
+    assert!(
+        hub.hub
+            .approve_start(&session, &pending, None, None)
+            .is_err()
+    );
+    assert!(hub.builders().await.is_empty());
+    assert!(
+        view["delivery"]["delivered"] == "sent" || view["delivery"]["delivered"] == "queued",
+        "{view}"
+    );
+    hub.told(&session, &["reopened"]).await;
+    // The session writes a new draft; approving again rewrites both.
+    let (failed, said) = hub
+        .tool(&agent, "spec_draft", json!({ "draft": staged_draft() }))
+        .await;
+    assert!(!failed, "{said}");
+    assert_eq!(hub.view(&id).await["spec"]["state"], "ready");
+    let view = hub.hub.spec_approve(&id, Some(4), &work).unwrap();
+    assert_eq!(view["spec"]["state"], "approved", "{view}");
+    assert_eq!(view["tasks"][0]["state"], "starting", "{view}");
+    assert_eq!(work.files().len(), 4);
+    assert!(Path::new(view["spec"]["export_path"].as_str().unwrap()).exists());
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn withdraw_reopen_reopen_is_refused_once_a_builder_started() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let work = Work::new(hub.dir.path());
+    let reopen = format!("/api/specs/{id}/reopen");
+    let (status, said) = hub.call(reqwest::Method::POST, &reopen, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    assert!(
+        said["error"].as_str().unwrap().contains("builder"),
+        "{said}"
+    );
+    // Nothing changed.
+    let view = hub.view(&id).await;
+    assert_eq!(view["spec"]["state"], "approved", "{view}");
+    assert_eq!(view["tasks"][0]["state"], "building", "{view}");
+    assert_eq!(work.files().len(), 2);
+    // Nor once that builder stopped: it did start.
+    let (_, _) = hub
+        .tool(
+            &builder,
+            "build_report",
+            json!({"status": "blocked", "summary": "no"}),
+        )
+        .await;
+    hub.wait_task(&id, 0, "stopped").await;
+    let (status, said) = hub.call(reqwest::Method::POST, &reopen, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    assert_eq!(hub.view(&id).await["spec"]["state"], "approved");
+    assert_eq!(work.files().len(), 2);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn withdraw_reopen_reopen_after_a_refused_start_is_allowed() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, _, _) = hub.ready_spec(staged_draft()).await;
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Off);
+    hub.hub
+        .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
+        .unwrap();
+    hub.all_tasks_at(&id, 0, "stopped").await;
+    // No builder ever started: the operator may still reopen.
+    let view = hub
+        .post(&format!("/api/specs/{id}/reopen"), json!({}))
+        .await;
+    assert_eq!(view["spec"]["state"], "writing", "{view}");
+    assert!(Work::new(hub.dir.path()).files().is_empty());
+    hub.shutdown().await;
+}
+
+#[test]
+fn withdraw_reopen_a_stale_stop_keeps_the_start_of_a_task_that_moved_on() {
+    use flywheel_hub::specs::build::PlannedTask;
+    let dir = tempfile::tempdir().unwrap();
+    let store = SpecStore::new(dir.path());
+    let task = PlannedTask {
+        id: "t1".into(),
+        milestone: "M1".into(),
+        part: None,
+        goal: "g".into(),
+        notes: String::new(),
+        checks: Vec::new(),
+        prerequisites: Vec::new(),
+    };
+    store.set_tasks("s", &[(task, "p".into())], 1).unwrap();
+    store
+        .set_task("s", "t1", "building", None, None, 1)
+        .unwrap();
+    store.set_start("s", "t1", Some("builder:abc")).unwrap();
+    // The tick read the task as starting: it is building now, and keeps
+    // the start it has.
+    assert!(
+        !store
+            .stop_task("s", "t1", &["starting"], None, "gone", 2)
+            .unwrap()
+    );
+    assert!(store.task_of_start("builder:abc").unwrap().is_some());
+    // A different start than the one the tick read: not stopped either.
+    assert!(
+        !store
+            .stop_task("s", "t1", &["building"], Some("builder:zzz"), "gone", 2)
+            .unwrap()
+    );
+    assert!(store.task_of_start("builder:abc").unwrap().is_some());
+    // The start it read: stopped, and the start is forgotten with the move.
+    assert!(
+        store
+            .stop_task("s", "t1", &["building"], Some("builder:abc"), "gone", 2)
+            .unwrap()
+    );
+    assert!(store.task_of_start("builder:abc").unwrap().is_none());
+}
+
+impl TestHub {
+    /// Task `at` of spec `id` reads `state` now.
+    async fn all_tasks_at(&self, id: &str, at: usize, state: &str) {
+        let view = self.view(id).await;
+        assert_eq!(view["tasks"][at]["state"], state, "{view}");
+    }
 }

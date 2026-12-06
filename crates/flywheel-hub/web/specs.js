@@ -151,6 +151,7 @@ window.FwHubSpecs = function (ctx) {
 
   function phase(r) {
     if (r.spec.state === "approved") return "approved";
+    if (r.spec.state === "withdrawn") return "withdrawn";
     if (ui.edit[r.spec.id] || openBatch(r)) return "asking";
     if (r.spec.state === "ready" && r.draft) return "ready";
     return "writing";
@@ -210,13 +211,14 @@ window.FwHubSpecs = function (ctx) {
       key: s.id,
       name: s.name,
       active: ui.active === s.id,
-      dot: needsYou(s) ? "blocked" : s.state === "ready" || s.state === "approved" ? "agent-done" : "working",
+      dot: needsYou(s) ? "blocked" : s.state === "withdrawn" ? "idle" : s.state === "ready" || s.state === "approved" ? "agent-done" : "working",
       meta: needsYou(s) ? `${s.open} open` : s.state === "asking" ? "answered" : s.state === "ready" ? "to approve" : s.built ? "built" : s.state,
     });
     const asking = ui.list.filter(needsYou);
     const drafting = ui.list.filter((s) => !needsYou(s) && (s.state === "asking" || s.state === "writing"));
     const written = ui.list.filter((s) => s.state === "ready");
     const approved = ui.list.filter((s) => s.state === "approved");
+    const withdrawn = ui.list.filter((s) => s.state === "withdrawn");
     const group = (name, n) => `<div class="list-group"><span class="list-group-name">${name}</span><span class="list-group-n">${n}</span></div>`;
     let h = "";
     if (asking.length) {
@@ -231,6 +233,7 @@ window.FwHubSpecs = function (ctx) {
     }
     if (written.length) h += group("Written", written.length) + `<ul class="sessions">${written.map((s) => row(toRow(s))).join("")}</ul>`;
     if (approved.length) h += group("Approved", approved.length) + `<ul class="sessions">${approved.map((s) => row(toRow(s))).join("")}</ul>`;
+    if (withdrawn.length) h += group("Withdrawn", withdrawn.length) + `<ul class="sessions">${withdrawn.map((s) => row(toRow(s))).join("")}</ul>`;
     paint(side, h);
   }
 
@@ -253,8 +256,9 @@ window.FwHubSpecs = function (ctx) {
       writing: ["working", "writing"],
       ready: ["done", "to approve"],
       approved: ["done", r.built ? "built" : "approved"],
+      withdrawn: ["idle", "withdrawn"],
     }[ph];
-    const showDoc = ph === "ready" || ph === "approved" || (ui.pane[id] === "spec" && !!r.draft);
+    const showDoc = ph === "ready" || ph === "approved" || ph === "withdrawn" || (ui.pane[id] === "spec" && !!r.draft);
     const link =
       r.draft && (ph === "asking" || ph === "writing")
         ? showDoc
@@ -295,7 +299,7 @@ window.FwHubSpecs = function (ctx) {
 
   // Session health is invisible while it is fine; one line when it is not.
   function trouble(r, ph) {
-    if (ph === "approved") return "";
+    if (ph === "approved" || ph === "withdrawn") return "";
     const failed = ui.undelivered[r.spec.id];
     if (failed) {
       return `<div class="sp-trouble"><span class="dot blocked"></span><span><b>Not delivered:</b> ${esc(failed)} Answers are saved.</span><button type="button" class="text-btn" data-sp-resume>resume</button></div>`;
@@ -414,7 +418,7 @@ window.FwHubSpecs = function (ctx) {
     const done = questions(r).filter((q) => q.answer && !shown.has(q.qid));
     const settled = ((r.draft && r.draft.body && r.draft.body.decisions) || []).filter((d) => !/^(operator|you)\b/i.test(d.source || ""));
     if (!done.length && !settled.length) return "";
-    const canEdit = phase(r) !== "approved" && !ui.edit[r.spec.id];
+    const canEdit = !["approved", "withdrawn"].includes(phase(r)) && !ui.edit[r.spec.id];
     return `<details class="sp-more"${ui.openFold ? " open" : ""}><summary>Your answers and what the session settled from the code</summary>
       ${
         done.length
@@ -479,7 +483,13 @@ window.FwHubSpecs = function (ctx) {
       })
       .join("");
     const stopped = tasks.some((t) => t.state === "stopped");
-    const actions = `<div class="sp-build-actions"><span class="sp-spacer"></span><button type="button" class="slab ghost" data-sp-withdraw${stopped && !ui.busy ? "" : " disabled"}>Withdraw</button><button type="button" class="slab" data-sp-retry${stopped && !ui.busy ? "" : " disabled"}>Retry</button></div>`;
+    const approved = r.spec.state === "approved";
+    // Withdraw: any unlanded task, but not while one lands (fw land runs to
+    // its end). Reopen: only while no builder has started.
+    const open = approved && !r.built && tasks.some((t) => t.state !== "landed" && t.state !== "withdrawn") && !tasks.some((t) => t.state === "landing");
+    const fresh = approved && tasks.every((t) => ["pending", "starting", "stopped"].includes(t.state) && !t.session);
+    const off = (ok) => (ok && !ui.busy ? "" : " disabled");
+    const actions = `<div class="sp-build-actions"><span class="sp-spacer"></span><button type="button" class="slab ghost" data-sp-reopen${off(fresh)}>Reopen</button><button type="button" class="slab ghost" data-sp-withdraw${off(open)}>Withdraw</button><button type="button" class="slab" data-sp-retry${off(approved && stopped)}>Retry</button></div>`;
     return `<section><h3 class="field-label">Build</h3><ol class="sp-tasks">${rows}</ol>${actions}${builtHtml(r)}</section>`;
   }
 
@@ -512,7 +522,7 @@ window.FwHubSpecs = function (ctx) {
   function specDoc(r, ph) {
     const d = (r.draft && r.draft.body) || {};
     const crit = d.criteria || [];
-    const status = ph === "approved" ? "Approved and locked" : ph === "ready" ? "Written and checked by the hub" : `Draft v${r.draft.version}, revised after your next answers`;
+    const status = ph === "withdrawn" ? "Withdrawn" : ph === "approved" ? "Approved and locked" : ph === "ready" ? "Written and checked by the hub" : `Draft v${r.draft.version}, revised after your next answers`;
     const list = (xs) => `<ul>${(xs || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
     const critRows = crit
       .map((c) => {
@@ -539,7 +549,9 @@ window.FwHubSpecs = function (ctx) {
         ${plan ? `<dl class="sp-crit-dl sp-plan">${plan}</dl>` : ""}
       </details>`;
     let foot;
-    if (ph === "approved") {
+    if (ph === "withdrawn") {
+      foot = `<div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab" disabled>Withdrawn</button></div>`;
+    } else if (ph === "approved") {
       foot = `${r.spec.export_path ? `<p class="sp-note">Exported to <code>${esc(r.spec.export_path)}</code>.</p>` : ""}<div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab" disabled>Approved</button></div>`;
     } else if (ph === "ready") {
       const n = r.build ? r.build.tasks : 0;
@@ -866,11 +878,19 @@ window.FwHubSpecs = function (ctx) {
     } else if ("spWithdraw" in ds) {
       confirm({
         kicker: "withdraw",
-        title: `Withdraw the build of ${r.spec.name}?`,
-        body: "No further task starts and the files of its unlanded tasks are removed. What landed stays.",
+        title: `Withdraw ${r.spec.name}?`,
+        body: "No further task starts, a running builder is stopped (its worktree is kept), and the files of its unlanded tasks are removed. What landed stays.",
         ok: "Withdraw",
         tone: "plain",
-      }).then((yes) => yes && act(r, "withdraw", undefined, () => toast(`${r.spec.name}: build withdrawn.`)));
+      }).then((yes) => yes && act(r, "withdraw", undefined, () => toast(`${r.spec.name}: withdrawn.`)));
+    } else if ("spReopen" in ds) {
+      confirm({
+        kicker: "reopen",
+        title: `Reopen ${r.spec.name}?`,
+        body: "It goes back to its spec session for a new draft, and its exported spec and task files are removed. Approving again writes them again. Possible only until a builder starts.",
+        ok: "Reopen",
+        tone: "plain",
+      }).then((yes) => yes && act(r, "reopen", undefined, () => toast(`${r.spec.name}: reopened, its session writes a new draft.`)));
     } else if ("spResume" in ds) {
       act(r, "resume", undefined, () => {
         toast(`${r.spec.name}: a new session picks up from the saved answers.`);

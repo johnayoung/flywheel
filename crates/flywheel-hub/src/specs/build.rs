@@ -4,7 +4,10 @@
 //! of milestone N-1. [`plan`] is the pure plan; [`SpecStore`] keeps each
 //! task's state; [`brief`] is what a builder session is first told.
 
-use super::{Criterion, Draft, Res, Spec, SpecError, SpecStore, params};
+use super::{
+    Criterion, Draft, Res, Spec, SpecError, SpecState, SpecStore, not_found, params, read_spec,
+    set_state,
+};
 use serde::Serialize;
 use std::fmt::Write as _;
 
@@ -22,7 +25,7 @@ pub const LANDING: &str = "landing";
 pub const LANDED: &str = "landed";
 /// Stopped, with the reason.
 pub const STOPPED: &str = "stopped";
-/// Withdrawn after a stop: never starts, its task file removed.
+/// Withdrawn (or its spec reopened): never starts, its task file removed.
 pub const WITHDRAWN: &str = "withdrawn";
 
 /// The role of a session a build started.
@@ -302,6 +305,13 @@ pub fn brief(spec: &Spec, task: &SpecTask, export: &str) -> String {
     out
 }
 
+fn read_tasks(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Vec<SpecTask>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {TASK_COLUMNS} FROM spec_tasks WHERE spec_id = ?1 ORDER BY ord"
+    ))?;
+    stmt.query_map(params![id], task_row)?.collect()
+}
+
 fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SpecTask> {
     task_row_at(row, 0)
 }
@@ -376,11 +386,144 @@ impl SpecStore {
 
     /// Spec `id`'s tasks, in build order.
     pub fn tasks(&self, id: &str) -> Res<Vec<SpecTask>> {
+        self.with(|c| read_tasks(c, id))
+    }
+
+    /// Withdraw approved spec `id` in one write: every task not landed
+    /// reads withdrawn and the spec reads withdrawn, so nothing that reads
+    /// either sees half of it. The tasks as they were, or why not (a task
+    /// is landing: `fw land` cannot be cut short).
+    pub fn withdraw(&self, id: &str, now: i64) -> Res<Result<Vec<SpecTask>, String>> {
+        self.transaction(|tx| {
+            let spec = read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))?;
+            if spec.state != SpecState::Approved {
+                return Ok(Err(format!(
+                    "spec {} is {}: it has no build to withdraw",
+                    spec.name,
+                    spec.state.as_str()
+                )));
+            }
+            if spec.landed_at.is_some() {
+                return Ok(Err(format!(
+                    "spec {} is built: nothing to withdraw",
+                    spec.name
+                )));
+            }
+            let tasks = read_tasks(tx, id)?;
+            if let Some(t) = tasks.iter().find(|t| t.state == LANDING) {
+                return Ok(Err(format!(
+                    "task {} is landing: fw land cannot be cut short; withdraw once it has landed \
+                     or stopped",
+                    t.task_id
+                )));
+            }
+            let open: Vec<SpecTask> = tasks
+                .into_iter()
+                .filter(|t| t.state != LANDED && t.state != WITHDRAWN)
+                .collect();
+            if open.is_empty() {
+                return Ok(Err(format!("spec {} has no unlanded task", spec.name)));
+            }
+            tx.execute(
+                "UPDATE spec_tasks SET state = ?2, reason = 'withdrawn by you', updated_at = ?3 \
+                 WHERE spec_id = ?1 AND state NOT IN (?4, ?2)",
+                params![id, WITHDRAWN, now, LANDED],
+            )?;
+            set_state(tx, id, SpecState::Withdrawn)?;
+            Ok(Ok(open))
+        })
+    }
+
+    /// Reopen approved spec `id` for a new draft in one write: its tasks
+    /// read withdrawn and the spec reads `writing`, its export forgotten.
+    /// Only before a builder started. The spec as it was and its tasks, or
+    /// why not.
+    pub fn reopen(&self, id: &str, now: i64) -> Res<Result<(Spec, Vec<SpecTask>), String>> {
+        self.transaction(|tx| {
+            let spec = read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))?;
+            if spec.state != SpecState::Approved {
+                return Ok(Err(format!(
+                    "spec {} is {}: only an approved spec is reopened",
+                    spec.name,
+                    spec.state.as_str()
+                )));
+            }
+            let tasks = read_tasks(tx, id)?;
+            let started: i64 = tx.query_row(
+                "SELECT count(*) FROM spec_sessions WHERE spec_id = ?1 AND role = ?2",
+                params![id, BUILDER],
+                |r| r.get(0),
+            )?;
+            if let Some(t) = tasks
+                .iter()
+                .find(|t| ![PENDING, STARTING, STOPPED].contains(&t.state.as_str()))
+            {
+                return Ok(Err(format!(
+                    "task {} is {}: a builder has started, so spec {} cannot be reopened \
+                     (withdraw it and post a new spec)",
+                    t.task_id, t.state, spec.name
+                )));
+            }
+            if started > 0 {
+                return Ok(Err(format!(
+                    "a builder of spec {} has started: it cannot be reopened (withdraw it and \
+                     post a new spec)",
+                    spec.name
+                )));
+            }
+            tx.execute(
+                "UPDATE spec_tasks SET state = ?2, reason = 'reopened', updated_at = ?3 \
+                 WHERE spec_id = ?1",
+                params![id, WITHDRAWN, now],
+            )?;
+            tx.execute(
+                "UPDATE specs SET approved_at = NULL, export_path = NULL, export_sha = NULL \
+                 WHERE id = ?1",
+                params![id],
+            )?;
+            set_state(tx, id, SpecState::Writing)?;
+            Ok(Ok((spec, tasks)))
+        })
+    }
+
+    /// Stop `task` of spec `id` from one of `from` (and, with `start`, only
+    /// while that is its noted start) with `reason`, forgetting its start in
+    /// the same write: whether it moved. A task that moved on keeps its
+    /// start.
+    pub fn stop_task(
+        &self,
+        id: &str,
+        task: &str,
+        from: &[&str],
+        start: Option<&str>,
+        reason: &str,
+        now: i64,
+    ) -> Res<bool> {
+        let changed = self.with(|c| {
+            let mut changed = 0;
+            for f in from {
+                changed += c.execute(
+                    "UPDATE spec_tasks SET state = ?4, reason = ?5, updated_at = ?6, \
+                     start_id = NULL WHERE spec_id = ?1 AND task_id = ?2 AND state = ?3 \
+                     AND (?7 IS NULL OR start_id = ?7)",
+                    params![id, task, f, STOPPED, reason, now, start],
+                )?;
+            }
+            Ok(changed)
+        })?;
+        Ok(changed > 0)
+    }
+
+    /// Make `session` the reviewer of `task` while it is in review, noting
+    /// its start done, in one write: false when the task moved on.
+    pub fn link_reviewer(&self, id: &str, task: &str, session: &str, now: i64) -> Res<bool> {
         self.with(|c| {
-            let mut stmt = c.prepare(&format!(
-                "SELECT {TASK_COLUMNS} FROM spec_tasks WHERE spec_id = ?1 ORDER BY ord"
-            ))?;
-            stmt.query_map(params![id], task_row)?.collect()
+            c.execute(
+                "UPDATE spec_tasks SET reviewer_id = ?3, start_id = NULL, reason = NULL, \
+                 updated_at = ?4 WHERE spec_id = ?1 AND task_id = ?2 AND state = ?5",
+                params![id, task, session, now, REVIEW],
+            )
+            .map(|n| n > 0)
         })
     }
 

@@ -1,6 +1,6 @@
 //! Specs over HTTP (see [`crate::specs`]): `GET|POST /api/specs` (the
 //! list; start a spec session), `GET /api/specs/{id}` (one, whole), and
-//! `POST /api/specs/{id}/{answer|discuss|submit|approve|resume|retry|withdraw}`.
+//! `POST /api/specs/{id}/{answer|discuss|submit|approve|resume|retry|withdraw|reopen}`.
 
 use super::{ApiJson, ApiResult, AppState, blocking};
 use crate::agent::SessionKind;
@@ -78,7 +78,7 @@ pub(super) struct ActBody {
 
 /// `POST /api/specs/{id}/{action}`: `answer` `{qid, choice?|own?}`,
 /// `discuss` `{qid, text}`, `submit`, `approve` `{confirm}`, `resume`, `retry`,
-/// or `withdraw` (no body).
+/// `withdraw`, or `reopen` (no body).
 pub(super) async fn act(
     State(app): State<AppState>,
     Path((id, action)): Path<(String, String)>,
@@ -103,6 +103,7 @@ pub(super) async fn act(
         "resume" => hub.spec_resume(&id),
         "retry" => hub.spec_retry(&id),
         "withdraw" => hub.spec_withdraw(&id),
+        "reopen" => hub.spec_reopen(&id),
         "approve" => {
             hub.spec_approve_check(&id, body.confirm)?;
             let Some(flywheel) = flywheel else {
@@ -119,7 +120,7 @@ pub(super) async fn act(
             )
         }
         other => Err(HubError::from(StateError::NotFound(format!(
-            "spec action {other:?} (answer, discuss, submit, approve, resume, retry, withdraw)"
+            "spec action {other:?} (answer, discuss, submit, approve, resume, retry, withdraw, reopen)"
         )))),
     })
     .await?;

@@ -374,7 +374,7 @@ Manifest: [hub-reference](reference.md#plugintoml).
 | GET | `/api/decisions[?kind=&session=&since=MS&limit=]` | newest first |
 | GET / POST | `/api/specs` | list / start `{"request","folder","kind"?}` -> 201 `session`; poster: credential |
 | GET | `/api/specs/{id}` | `spec` (`posted_by`), `batches`, `questions`, `draft`, `session`, `tasks`, `built` |
-| POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve` `{"confirm":N}`, `resume`, `retry`, `withdraw` (409 unless stopped); not peers |
+| POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve` `{"confirm":N}`, `resume`, `retry`, `withdraw`, `reopen` (409 after a builder); not peers |
 
 ## Prompt queues
 

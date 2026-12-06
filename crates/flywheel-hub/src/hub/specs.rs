@@ -707,6 +707,9 @@ impl Hub {
         let _one = BUILD_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.stopping() {
+            return Ok(());
+        }
         let record = self.specs.get(id).map_err(spec_err)?;
         if record.spec.state != specs::SpecState::Approved {
             return Ok(());

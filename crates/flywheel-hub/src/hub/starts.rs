@@ -634,6 +634,7 @@ impl Hub {
         self.emit(HubEvent::Sessions);
         // A build's start the operator declined stops its task.
         self.spec_start_declined(&removed);
+        drop(_build);
         // Read, then let go of the store: telling it takes it again.
         let from = self.store().session(id).cloned();
         if let Ok(from) = from {

@@ -643,6 +643,9 @@ impl Hub {
     /// Run `fw land` for `task` on its own thread (it runs the project's
     /// gates, which take minutes); one at a time per task.
     fn begin_landing(self: &Arc<Self>, spec: &str, task: &str) {
+        if self.stopping() {
+            return;
+        }
         let key = (spec.to_owned(), task.to_owned());
         if !lock(&self.builds.landing).insert(key.clone()) {
             return;
@@ -987,6 +990,9 @@ impl Hub {
         if let Some(export) = spec.export_path.as_deref() {
             let _ = std::fs::remove_file(export);
         }
+        // The draft it returns to is approvable again: it gets its review
+        // if it has none (the tick starts it once the lock is let go).
+        let _ = self.specs.retry_review(id, now_ms());
         let sent = self.to_spec_session(
             spec.session_id.as_deref(),
             &specs::reopen_prompt(&spec.name, record.draft.as_ref().map(|d| d.version)),
@@ -998,6 +1004,8 @@ impl Hub {
             json!({ "spec": id }),
         );
         self.emit(HubEvent::Sessions);
+        drop(_one);
+        self.draft_reviews_begin(id);
         let mut out = self.spec_view(id)?;
         out["delivery"] = sent;
         Ok(out)
@@ -1111,6 +1119,11 @@ impl Hub {
 
     /// Why session `sid` no longer counts, when it does not: gone from
     /// the hub, or its agent ended.
+    /// Whether the hub is shutting down: nothing new begins.
+    pub(super) fn stopping(&self) -> bool {
+        self.queue_runtime().is_stopped()
+    }
+
     pub(super) fn session_gone(&self, sid: &str) -> Option<String> {
         match self.store().session(sid) {
             Err(_) => Some(format!("session {sid} no longer exists")),
@@ -1131,11 +1144,19 @@ impl Hub {
     /// whose start request is gone; re-drive a landing the restart cut
     /// short; start the next ready task.
     pub fn spec_build_tick_at(self: &Arc<Self>, now: i64) {
+        // A hub that is stopping begins nothing: not here, and each action
+        // below checks again at the point it acts.
+        if self.stopping() {
+            return;
+        }
         self.draft_reviews_tick(now);
         let Ok(ids) = self.specs.live_builds() else {
             return;
         };
         for id in ids {
+            if self.stopping() {
+                return;
+            }
             let Ok(tasks) = self.specs.tasks(&id) else {
                 continue;
             };
@@ -1191,6 +1212,9 @@ impl Hub {
     }
 
     fn look_at(self: &Arc<Self>, spec: &str, t: &SpecTask, now: i64) {
+        if self.stopping() {
+            return;
+        }
         let quiet = format!("quiet for {} minutes without reporting", QUIET_MS / 60_000);
         match t.state.as_str() {
             build::BUILDING => {

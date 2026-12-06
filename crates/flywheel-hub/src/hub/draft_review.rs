@@ -47,6 +47,13 @@ impl Hub {
         let Some(stored) = record.draft.as_ref() else {
             return Err(StateError::Invalid("the spec has no draft".into()).into());
         };
+        if stored.version != row.version {
+            return Err(StateError::Conflict(format!(
+                "a newer draft than v{} arrived: this review is superseded; end your turn",
+                row.version
+            ))
+            .into());
+        }
         let report = review::parse_report(args, &stored.body).map_err(StateError::Invalid)?;
         let done = self
             .specs
@@ -82,6 +89,9 @@ impl Hub {
     /// Take every active review of `spec` one step, under the build lock.
     fn draft_reviews_drive(self: &Arc<Self>, spec: &str, now: i64) {
         let _one = BUILD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.stopping() {
+            return;
+        }
         let Ok(live) = self.specs.live_draft_reviews() else {
             return;
         };
@@ -173,6 +183,9 @@ impl Hub {
 
     /// Start the reviewer of `row` (not yet claimed), under the build lock.
     fn draft_review_start(self: &Arc<Self>, row: &DraftReview, now: i64) {
+        if self.stopping() {
+            return;
+        }
         let Ok(record) = self.specs.get(&row.spec_id) else {
             return;
         };

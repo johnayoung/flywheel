@@ -4300,13 +4300,14 @@ async fn draft_review_survives_a_restart_and_a_lost_request_reads_no_review() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn draft_review_an_approval_and_a_draft_review_start_at_once_leave_one_state() {
+async fn draft_review_an_approval_before_the_claim_ends_the_review_and_a_reopen_gives_it_another() {
     let hub = TestHub::start().await;
     hub.git_repo();
-    let (id, _, agent) = hub.answered_spec("race").await;
+    let (id, _, _) = hub.answered_spec("race").await;
     let store = SpecStore::new(&hub.dir.path().join("state"));
     let bound = store.get(&id).unwrap().spec.session_id.unwrap();
-    // A first draft is ready and its reviewer not started yet.
+    // A first draft is ready and its reviewer not started yet; the
+    // operator approves before the hub looks.
     store
         .draft(
             &bound,
@@ -4314,36 +4315,166 @@ async fn draft_review_an_approval_and_a_draft_review_start_at_once_leave_one_sta
             1,
         )
         .unwrap();
-    let _ = agent;
-    let gate = Arc::new(std::sync::Barrier::new(2));
-    let approve = {
-        let dir = hub.dir.path().to_path_buf();
-        let (hub, gate, id) = (Arc::clone(&hub.hub), Arc::clone(&gate), id.clone());
-        std::thread::spawn(move || {
-            gate.wait();
-            hub.spec_approve(&id, Some(4), &Work::new(&dir)).is_ok()
-        })
-    };
-    let drive = {
-        let (hub, gate) = (Arc::clone(&hub.hub), Arc::clone(&gate));
-        std::thread::spawn(move || {
-            gate.wait();
-            hub.spec_builds_resume();
-        })
-    };
-    assert!(approve.join().unwrap(), "Approve is never blocked");
-    drive.join().unwrap();
+    hub.fresh();
+    // Approved in the same breath (one store call after the draft): the
+    // hub's own look cannot come between them.
+    store
+        .approved(&id, 1, &hub.dir.path().join("a.md"), "sha", 2)
+        .unwrap();
     hub.hub.spec_builds_resume();
-    // The review either started before the approval or never did; it is
-    // not left half started.
-    let review = hub.reviews(&id).await[0].clone();
-    let state = review["state"].as_str().unwrap();
-    assert!(state == "reviewing" || state == "none", "{review}");
-    if state == "none" {
-        assert!(
-            review["reason"].as_str().unwrap().contains("approved"),
-            "{review}"
-        );
-    }
+    let review = hub.wait_review(&id, 1, "none").await;
+    assert!(
+        review["reason"].as_str().unwrap().contains("approved"),
+        "{review}"
+    );
+    // The same before a reopen: the builder's start waits under ask.
+    let (id2, session2, _) = hub.answered_spec("reopened").await;
+    let store = SpecStore::new(&hub.dir.path().join("state"));
+    let bound2 = store.get(&id2).unwrap().spec.session_id.unwrap();
+    assert_eq!(bound2, session2);
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
+    store
+        .draft(
+            &bound2,
+            &flywheel_hub::specs::parse_draft(&staged_draft()).unwrap(),
+            1,
+        )
+        .unwrap();
+    store
+        .approved(&id2, 1, &hub.dir.path().join("b.md"), "sha", 2)
+        .unwrap();
+    hub.hub.spec_builds_resume();
+    hub.wait_review(&id2, 1, "none").await;
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Allowed);
+    hub.fresh();
+    hub.hub.spec_reopen(&id2).unwrap();
+    hub.launched().await;
+    let review = hub.wait_review(&id2, 1, "reviewing").await;
+    assert_eq!(review["superseded"], false, "{review}");
     hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_review_a_reopen_leaves_a_running_review_to_report() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, session, _, reviewer) = hub.ready_reviewed("reopen", staged_draft()).await;
+    let reviewer = reviewer.unwrap();
+    hub.wait_review(&id, 1, "reviewing").await;
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
+    hub.hub
+        .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
+        .unwrap();
+    let _ = session;
+    hub.hub.spec_reopen(&id).unwrap();
+    let review = hub.reviews(&id).await[0].clone();
+    assert_eq!(review["state"], "reviewing", "{review}");
+    let (failed, said) = hub
+        .tool(&reviewer, "spec_review", json!({"verdict": "no_findings"}))
+        .await;
+    assert!(!failed, "{said}");
+    hub.wait_review(&id, 1, "done").await;
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_review_a_withdraw_leaves_a_running_review_to_report() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, _, _, reviewer) = hub.ready_reviewed("withdraw", staged_draft()).await;
+    let reviewer = reviewer.unwrap();
+    hub.wait_review(&id, 1, "reviewing").await;
+    hub.hub
+        .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
+        .unwrap();
+    hub.wait_task(&id, 0, "building").await;
+    hub.hub.spec_withdraw(&id).unwrap();
+    assert_eq!(hub.reviews(&id).await[0]["state"], "reviewing");
+    let (failed, said) = hub
+        .tool(&reviewer, "spec_review", json!({"verdict": "no_findings"}))
+        .await;
+    assert!(!failed, "{said}");
+    hub.wait_review(&id, 1, "done").await;
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_review_a_restart_while_reviewing_goes_on_and_the_relaunched_reviewer_reports() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, _, _, _) = hub.ready_reviewed("restart", staged_draft()).await;
+    let rid = hub.wait_review(&id, 1, "reviewing").await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let hub = hub.restart().await;
+    hub.hub.spec_builds_resume();
+    assert_eq!(hub.reviews(&id).await[0]["state"], "reviewing");
+    hub.fresh();
+    hub.post(&format!("/api/sessions/{rid}/relaunch"), json!({}))
+        .await;
+    let reviewer = hub.launched().await;
+    let (failed, said) = hub
+        .tool(&reviewer, "spec_review", json!({"verdict": "no_findings"}))
+        .await;
+    assert!(!failed, "{said}");
+    hub.wait_review(&id, 1, "done").await;
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_review_the_reviewer_cannot_write_a_draft() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, _, _, reviewer) = hub.ready_reviewed("readonly", staged_draft()).await;
+    let reviewer = reviewer.unwrap();
+    let (failed, said) = hub
+        .tool(&reviewer, "spec_draft", json!({ "draft": staged_draft() }))
+        .await;
+    assert!(failed && said.contains("no spec"), "{said}");
+    let (failed, _) = hub
+        .tool(&reviewer, "spec_ask", json!({"questions": []}))
+        .await;
+    assert!(failed);
+    // The draft is as it was: one version, one review.
+    assert_eq!(hub.view(&id).await["draft"]["version"], 1);
+    assert_eq!(hub.reviews(&id).await.len(), 1);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_review_a_hub_that_is_stopping_begins_nothing() {
+    let hub = TestHub::start().await;
+    let (id, _, _) = hub.answered_spec("stopping").await;
+    let (built, builder) = hub.built_spec().await;
+    let _ = hub.builder_done(&built, 0, &builder).await;
+    // The hub is stopping; then a reviewer is left unstarted and a task
+    // reads landing (written by hand: nothing else acts now): a tick that
+    // meets the stopping hub starts neither.
+    hub.hub.shutdown(Duration::from_secs(5));
+    let store = SpecStore::new(&hub.dir.path().join("state"));
+    let bound = store.get(&id).unwrap().spec.session_id.unwrap();
+    store
+        .draft(
+            &bound,
+            &flywheel_hub::specs::parse_draft(&staged_draft()).unwrap(),
+            1,
+        )
+        .unwrap();
+    store
+        .move_task(&built, "built-m1", &["in_review"], "landing", None, 1)
+        .unwrap();
+    hub.fresh();
+    let now = flywheel_hub::telemetry::now_ms();
+    hub.hub.spec_build_tick_at(now);
+    hub.hub.spec_builds_resume();
+    assert_eq!(hub.landed(), None);
+    assert!(!hub.dir.path().join("claude.args").exists());
+    assert_eq!(store.tasks(&built).unwrap()[0].state, "landing");
+    let reviews = store.draft_reviews(&id).unwrap();
+    assert_eq!(
+        (reviews[0].state.as_str(), reviews[0].session_id.clone()),
+        ("starting", None)
+    );
+    let _ = hub.shutdown().await;
 }

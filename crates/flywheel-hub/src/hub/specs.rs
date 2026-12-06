@@ -343,7 +343,11 @@ impl Hub {
     }
 
     /// `spec_draft` from agent session `session`.
-    pub(crate) fn agent_spec_draft(&self, session: &str, args: &Value) -> Result<String, HubError> {
+    pub(crate) fn agent_spec_draft(
+        self: &Arc<Self>,
+        session: &str,
+        args: &Value,
+    ) -> Result<String, HubError> {
         let draft = specs::parse_draft(args.get("draft").unwrap_or(&Value::Null))
             .map_err(StateError::Invalid)?;
         let (spec, version) = self
@@ -356,6 +360,11 @@ impl Hub {
             Some(session),
             json!({ "spec": spec.id, "version": version }),
         );
+        // A ready draft gets its one read-only review (and supersedes the
+        // older ones); a spec with questions open waits for its answers.
+        if spec.state == specs::SpecState::Ready {
+            self.draft_reviews_begin(&spec.id);
+        }
         Ok(format!(
             "{}\nDraft v{version} recorded; the operator reads it in the Specs view.",
             json!({ "spec": spec.id, "version": version })
@@ -377,7 +386,7 @@ impl Hub {
 
     /// A session of a spec as the view lists it: its name, whether it
     /// runs, and the model it runs on (as it reports, else as launched).
-    fn session_ref(&self, sid: &str) -> Value {
+    pub(super) fn session_ref(&self, sid: &str) -> Value {
         let (name, live, launched) = {
             let store = self.store();
             match store.session(sid) {
@@ -471,6 +480,8 @@ impl Hub {
             "draft": record.draft,
             "session": session,
             "tasks": tasks,
+            "draft_reviews": self
+                .draft_reviews_view(&record.spec.id, record.draft.as_ref().map(|d| d.version)),
             "build": build,
             "built": built,
         })

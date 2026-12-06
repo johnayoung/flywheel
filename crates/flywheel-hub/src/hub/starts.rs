@@ -598,6 +598,9 @@ impl Hub {
             }
         };
         self.spec_posted(&from, &pending, &view);
+        // Linked: what follows touches no build state.
+        drop(_flying);
+        drop(_build);
         self.emit(HubEvent::Sessions);
         let edited = prompt.is_some_and(|p| !p.trim().is_empty()) || trimmed(name).is_some();
         self.record_decision(super::holds::approval_decision(
@@ -623,6 +626,10 @@ impl Hub {
     /// The operator declines session `id`'s pending start `start`; the
     /// asking agent is told.
     pub fn decline_start(&self, id: &str, start: &str) -> Result<(), HubError> {
+        // A build's or a draft review's start holds the build lock while it
+        // is declined, as while it is approved: the periodic tick never
+        // reads a request taken and its review not yet ended.
+        let _build = self.spec_build_guard(start);
         let removed = self.store().remove_start_request(id, start)?;
         self.emit(HubEvent::Sessions);
         // A build's start the operator declined stops its task.

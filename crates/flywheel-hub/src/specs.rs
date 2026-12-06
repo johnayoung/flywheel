@@ -17,12 +17,13 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 pub mod build;
+pub mod review;
 
 /// The spec store's file in the state dir.
 pub const SPECS_FILE: &str = "specs.db";
 /// 3 was the removed build stage's tables; 4 drops them, so a store a hub
 /// with that stage wrote still opens.
-const SCHEMA: i64 = 7;
+const SCHEMA: i64 = 8;
 /// Questions one `spec_ask` call may open.
 pub const MAX_BATCH: usize = 5;
 /// Questions over a spec's life.
@@ -195,6 +196,27 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
                  PRIMARY KEY (spec_id, session_id)
              );
              CREATE INDEX IF NOT EXISTS spec_sessions_session ON spec_sessions (session_id);",
+        )?;
+    }
+    if from < 8 {
+        // One read-only review per ready draft version (see `review`).
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS spec_reviews (
+                 spec_id       TEXT NOT NULL,
+                 version       INTEGER NOT NULL,
+                 state         TEXT NOT NULL,
+                 start_id      TEXT,
+                 session_id    TEXT,
+                 reason        TEXT,
+                 verdict       TEXT,
+                 findings_json TEXT,
+                 summary       TEXT,
+                 created_at    INTEGER NOT NULL,
+                 updated_at    INTEGER NOT NULL,
+                 PRIMARY KEY (spec_id, version)
+             );
+             CREATE INDEX IF NOT EXISTS spec_reviews_session ON spec_reviews (session_id);
+             CREATE INDEX IF NOT EXISTS spec_reviews_start ON spec_reviews (start_id);",
         )?;
     }
     Ok(())
@@ -1484,6 +1506,9 @@ impl SpecStore {
             )?;
             if !open {
                 set_state(tx, &spec.id, SpecState::Ready)?;
+                // The draft is ready: it gets one review, and every older
+                // one is superseded by this very write.
+                review::begin_in(tx, &spec.id, version, now)?;
             }
             Ok((read_spec(tx, &spec.id)?.expect("exists"), version))
         })

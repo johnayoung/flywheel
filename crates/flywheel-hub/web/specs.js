@@ -469,6 +469,29 @@ window.FwHubSpecs = function (ctx) {
     const found = ["critical", "high", "medium", "low", "info"].filter((k) => f[k]).map((k) => `${f[k]} ${k}`).join(", ");
     return `review ${v.verdict}${found ? `: ${found}` : ""}`;
   };
+  // The read-only reviewer of the latest draft, in one line beside Approve
+  // (its findings open in a dialog, so nothing on the view moves).
+  const FINDING_KIND = { already_passes: "already passes", manual_could_be_command: "manual, could be a command", wrong_fact: "wrong fact" };
+  const reviewOf = (r) => (r.draft_reviews || []).filter((x) => !x.superseded).pop();
+  function findingsText(v) {
+    return (v.findings || [])
+      .map((f) => `${FINDING_KIND[f.kind] || f.kind}${f.criterion ? ` (${f.criterion})` : ""}: ${f.text}${f.evidence ? `\n  ${f.evidence}` : ""}`)
+      .join("\n\n");
+  }
+  function draftReviewRow(r) {
+    const v = reviewOf(r);
+    let text = "no review";
+    if (v && v.state === "starting") text = v.reason || "starting the reviewer";
+    else if (v && v.state === "reviewing") text = "reading the draft against the code";
+    else if (v && v.state === "done") text = v.verdict === "no_findings" ? "no findings" : plural((v.findings || []).length, "finding");
+    else if (v && v.state === "none") text = `no review: ${v.reason || "it did not start"}`;
+    const open = v && v.state === "done" && (v.findings || []).length;
+    const line = open
+      ? `<button type="button" class="sp-task-note sp-task-open" data-sp-review title="Read the findings">${esc(text)}</button>`
+      : `<span class="sp-task-note">${esc(text)}</span>`;
+    const sess = v && v.session && v.state !== "none" ? sessionLink(v.session) : "";
+    return `<div class="sp-review"><span class="field-label">Draft review</span>${line}<span class="sp-task-sess">${sess}</span></div>`;
+  }
   function taskRows(r) {
     const tasks = r.tasks || [];
     if (!tasks.length) return "";
@@ -555,7 +578,7 @@ window.FwHubSpecs = function (ctx) {
       foot = `${r.spec.export_path ? `<p class="sp-note">Exported to <code>${esc(r.spec.export_path)}</code>.</p>` : ""}<div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab" disabled>Approved</button></div>`;
     } else if (ph === "ready") {
       const n = r.build ? r.build.tasks : 0;
-      foot = `<p class="sp-note">Approving starts a build: it locks the spec, writes it and ${n} task${n === 1 ? "" : "s"} to the project, and starts the first builder.</p>
+      foot = `${draftReviewRow(r)}<p class="sp-note">Approving starts a build: it locks the spec, writes it and ${n} task${n === 1 ? "" : "s"} to the project, and starts the first builder.</p>
         <div class="sp-actions"><button type="button" class="slab ghost" data-sp-edit>Edit answers</button><span class="sp-spacer"></span><button type="button" class="slab" data-sp-approve${ui.busy ? " disabled" : ""}>Approve spec</button></div>`;
     } else {
       foot = `<div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab" data-sp-pane="interview">Back to the questions</button></div>`;
@@ -870,6 +893,9 @@ window.FwHubSpecs = function (ctx) {
           render();
         });
       });
+    } else if ("spReview" in ds) {
+      const v = reviewOf(r);
+      if (v) confirm({ kicker: "draft review", title: `Draft v${v.version}: ${plural((v.findings || []).length, "finding")}`, body: `${v.summary ? `${v.summary}\n\n` : ""}${findingsText(v)}`, ok: "Close", tone: "plain" });
     } else if (ds.spReason) {
       const t = (r.tasks || []).find((x) => x.task_id === ds.spReason);
       if (t) confirm({ kicker: "stopped", title: `${t.task_id} stopped`, body: t.reason || "", ok: "Close", tone: "plain" });

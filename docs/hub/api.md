@@ -297,7 +297,7 @@ Kinds: `session.started`, `session.continued`, `session.end_requested`, `session
 | `type` | Other fields | When |
 |---|---|---|
 | `snapshot` | `"sessions":{id:status},"workspaces":{id:rollup},"graded":[id],"fanouts":{ws:n},"cursor"` | on connect, a fan-out change |
-| `resumed` / `cursor` | `"cursor"` | a resume or catch-up after falling behind is done / every 2 s at most |
+| `resumed` / `cursor` | `"cursor"` | a resume or catch-up is done / every 2 s at most |
 | `status` | `"session_id","status"\|null,"workspace_id","workspace_status"` | per change, as this client sees it |
 | `sessions` | | sessions, workspaces, viewers changed: re-list (250 ms apart at most) |
 | `usage` | the session's usage | changed |
@@ -310,7 +310,7 @@ Kinds: `session.started`, `session.continued`, `session.end_requested`, `session
 | `plugins` / `plugin_toast` | / `"plugin","message","tone"` | plugins changed / a plugin's toast |
 | `activity` | `"row"` | a journal row was written |
 | `away` | `"since","until"` | back after 10+ min: its digest span |
-| `digest` | `"id"` | a digest was sent (`GET /api/digests/{id}`) |
+| `digest` | `"id"` | a digest was sent |
 | `spec` | `"id"` | a spec changed |
 | `telemetry` | `"session"`: its snapshot | a session's telemetry changed (4/s each at most) |
 
@@ -373,8 +373,8 @@ Manifest: [hub-reference](reference.md#plugintoml).
 | POST | `/api/holds/snooze` | `{"holds","minutes"}` (0 wakes; at most 10080) -> `until`; not peers |
 | GET | `/api/decisions[?kind=&session=&since=MS&limit=]` | newest first |
 | GET / POST | `/api/specs` | list / start `{"request","folder","kind"?}` -> 201 `session`; poster: credential |
-| GET | `/api/specs/{id}` | `spec` (`posted_by`), `batches`, `questions`, `draft`, `session`, `tasks`, `built` |
-| POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve` `{"confirm":N}`, `resume`, `retry`, `withdraw`, `reopen`; not peers |
+| GET | `/api/specs/{id}` | `spec` (`posted_by`), `batches`, `questions`, `draft`, `draft_reviews`, `session`, `tasks`, `built` |
+| POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve` `{"confirm":N}`, `resume`, `retry`, `withdraw`, `reopen` (409 after a builder); not peers |
 
 ## Prompt queues
 

@@ -77,6 +77,8 @@ pub const SPEC_ASK_TOOL: &str = "spec_ask";
 pub const SPEC_DRAFT_TOOL: &str = "spec_draft";
 /// The tool a spec's builder session reports with.
 pub const BUILD_REPORT_TOOL: &str = "build_report";
+/// The tool a spec's draft reviewer reports with.
+pub const SPEC_REVIEW_TOOL: &str = "spec_review";
 
 /// What an agent asks the `lease` tool for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -229,6 +231,10 @@ pub trait Host {
     }
     /// The caller, a spec's builder, reports done or blocked.
     fn build_report(&self, _args: &Value) -> Result<String, String> {
+        Err("this hub keeps no specs".into())
+    }
+    /// The caller, a spec's draft reviewer, reports its findings.
+    fn spec_review(&self, _args: &Value) -> Result<String, String> {
         Err("this hub keeps no specs".into())
     }
     /// Keep a proposed handoff for the operator; what to tell the agent.
@@ -1060,6 +1066,43 @@ fn build_report_tool() -> Value {
     })
 }
 
+fn spec_review_tool() -> Value {
+    json!({
+        "name": SPEC_REVIEW_TOOL,
+        "title": "Report a draft review",
+        "description": "Only for a session the hub started to review a ready spec draft, read \
+                        only: report once what you found reading the draft against the code. \
+                        findings: a command check that already passes on today's code \
+                        (already_passes), a manual check a command could do \
+                        (manual_could_be_command), a statement about the code that is wrong \
+                        (wrong_fact). Nothing found: verdict no_findings. The operator reads it \
+                        beside Approve; it never blocks them. Then end your turn. Refused from \
+                        any other session.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "verdict": { "type": "string", "enum": ["findings", "no_findings"] },
+                "findings": {
+                    "type": "array",
+                    "maxItems": 30,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["already_passes", "manual_could_be_command", "wrong_fact"] },
+                            "criterion": { "type": "string", "description": "The draft's criterion id, when it is about one." },
+                            "text": { "type": "string", "description": "What is wrong, or what to change." },
+                            "evidence": { "type": "string", "description": "The command and its result, or file:line." }
+                        },
+                        "required": ["kind", "text"]
+                    }
+                },
+                "summary": { "type": "string", "description": "One line: what you read and ran." }
+            },
+            "required": ["verdict"]
+        }
+    })
+}
+
 fn spec_draft_tool() -> Value {
     // Built in pieces: one json! of the whole schema overflows the macro
     // recursion limit.
@@ -1278,6 +1321,7 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 spec_ask_tool(),
                 spec_draft_tool(),
                 build_report_tool(),
+                spec_review_tool(),
             ] })),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str);
@@ -1593,6 +1637,11 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 })
             } else if name == Some(BUILD_REPORT_TOOL) {
                 Ok(match host.build_report(args) {
+                    Ok(said) => text_result(said, false),
+                    Err(why) => text_result(format!("Not recorded: {why}"), true),
+                })
+            } else if name == Some(SPEC_REVIEW_TOOL) {
+                Ok(match host.spec_review(args) {
                     Ok(said) => text_result(said, false),
                     Err(why) => text_result(format!("Not recorded: {why}"), true),
                 })
@@ -2010,7 +2059,8 @@ mod tests {
                 SPEC_START_TOOL,
                 SPEC_ASK_TOOL,
                 SPEC_DRAFT_TOOL,
-                BUILD_REPORT_TOOL
+                BUILD_REPORT_TOOL,
+                SPEC_REVIEW_TOOL
             ]
         );
         // A host that keeps no specs says so, as an error.

@@ -107,6 +107,7 @@ impl Hub {
     /// of an id the hub noted on the task links: no label or prompt a
     /// session carries can.
     pub(super) fn spec_linked(&self, pending: &PendingStart, view: &SessionView) {
+        self.draft_review_linked(pending, view);
         for role in [build::BUILDER, build::REVIEWER] {
             let key = format!("{role}:{}", pending.id);
             let Ok(Some((spec, task))) = self.specs.task_of_start(&key) else {
@@ -134,7 +135,7 @@ impl Hub {
     }
 
     /// Hang up a session's agent; its worktree and record stay.
-    fn stop_session(&self, session: &str) {
+    pub(super) fn stop_session(&self, session: &str) {
         // A session with no process left has nothing to hang up.
         let _ = self.kill_session(session);
     }
@@ -203,6 +204,7 @@ impl Hub {
     /// The operator declined a start the hub made for a build: its task
     /// stops.
     pub(super) fn spec_start_declined(&self, removed: &PendingStart) {
+        self.draft_review_declined(removed);
         for (role, what) in [(build::BUILDER, "builder"), (build::REVIEWER, "reviewer")] {
             let key = format!("{role}:{}", removed.id);
             if let Ok(Some((spec, task))) = self.specs.task_of_start(&key) {
@@ -1004,9 +1006,14 @@ impl Hub {
     /// Take back the start request `task` noted, when its holder still has
     /// it (a start already taken is linked or killed by [`Self::spec_linked`]).
     fn drop_start(&self, task: &SpecTask) {
-        let Some(start) = task.start_id.as_deref() else {
-            return;
-        };
+        if let Some(start) = task.start_id.as_deref() {
+            self.drop_start_key(start);
+        }
+    }
+
+    /// Take back the start request noted as `start` (`<role>:<id>`), when
+    /// its holder still has it.
+    pub(super) fn drop_start_key(&self, start: &str) {
         let held = self.store().sessions().iter().find_map(|s| {
             s.start_requests
                 .iter()
@@ -1104,7 +1111,7 @@ impl Hub {
 
     /// Why session `sid` no longer counts, when it does not: gone from
     /// the hub, or its agent ended.
-    fn session_gone(&self, sid: &str) -> Option<String> {
+    pub(super) fn session_gone(&self, sid: &str) -> Option<String> {
         match self.store().session(sid) {
             Err(_) => Some(format!("session {sid} no longer exists")),
             Ok(r) if matches!(r.state, SessionState::Exited { .. }) => {
@@ -1114,7 +1121,7 @@ impl Hub {
         }
     }
 
-    fn quiet_for(&self, sid: &str, since: i64, now: i64) -> i64 {
+    pub(super) fn quiet_for(&self, sid: &str, since: i64, now: i64) -> i64 {
         let seen = self.telemetry().snapshot(sid).map_or(0, |s| s.last_ts);
         now - since.max(seen)
     }
@@ -1124,6 +1131,7 @@ impl Hub {
     /// whose start request is gone; re-drive a landing the restart cut
     /// short; start the next ready task.
     pub fn spec_build_tick_at(self: &Arc<Self>, now: i64) {
+        self.draft_reviews_tick(now);
         let Ok(ids) = self.specs.live_builds() else {
             return;
         };
@@ -1149,7 +1157,8 @@ impl Hub {
                 Ok(Some(_))
             )
         });
-        is_build.then(|| BUILD_LOCK.lock().unwrap_or_else(PoisonError::into_inner))
+        (is_build || self.is_draft_review_start(id))
+            .then(|| BUILD_LOCK.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Whether pending start `start` is being made now.
@@ -1168,7 +1177,7 @@ impl Hub {
         }
     }
 
-    fn start_held(&self, start: &str) -> bool {
+    pub(super) fn start_held(&self, start: &str) -> bool {
         if lock(&self.builds.flying)
             .iter()
             .any(|id| start.ends_with(id.as_str()))

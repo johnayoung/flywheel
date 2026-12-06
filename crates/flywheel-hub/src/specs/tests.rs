@@ -627,3 +627,58 @@ fn a_schema_6_specs_db_opens_and_keeps_its_tasks_with_the_build_columns_added() 
             .unwrap()
     );
 }
+
+#[test]
+fn a_schema_7_specs_db_opens_and_gains_the_draft_review_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SPECS_FILE);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        migrate(&conn, 0).unwrap();
+        // As schema 7 left it: no reviews table.
+        conn.execute_batch(
+            "DROP TABLE spec_reviews;
+             INSERT INTO specs (id, name, request, folder, state, size, created_at)
+             VALUES ('spec-0000ffff', 'seven', 'r', '/tmp', 'ready', 'S', 1);
+             INSERT INTO spec_drafts VALUES ('spec-0000ffff', 1, '{}', 2);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 7).unwrap();
+    }
+    let store = SpecStore::new(dir.path());
+    assert_eq!(store.get("spec-0000ffff").unwrap().spec.name, "seven");
+    assert!(store.draft_reviews("spec-0000ffff").unwrap().is_empty());
+    // The table works: a claim, a link, a report, each from where it stood.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, SCHEMA);
+    conn.execute(
+        "INSERT INTO spec_reviews (spec_id, version, state, created_at, updated_at) \
+         VALUES ('spec-0000ffff', 1, 'starting', 3, 3)",
+        [],
+    )
+    .unwrap();
+    assert!(
+        store
+            .claim_review("spec-0000ffff", 1, "draftreview:a", 4)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .claim_review("spec-0000ffff", 1, "draftreview:b", 5)
+            .unwrap()
+    );
+    let linked = store
+        .link_review("draftreview:a", "s1", 6)
+        .unwrap()
+        .unwrap();
+    assert_eq!((linked.state.as_str(), linked.version), ("reviewing", 1));
+    assert!(
+        store
+            .link_review("draftreview:a", "s2", 7)
+            .unwrap()
+            .is_none()
+    );
+}

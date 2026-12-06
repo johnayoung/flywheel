@@ -487,7 +487,7 @@ window.FwHubSpecs = function (ctx) {
     // Withdraw: any unlanded task, but not while one lands (fw land runs to
     // its end). Reopen: only while no builder has started.
     const open = approved && !r.built && tasks.some((t) => t.state !== "landed" && t.state !== "withdrawn") && !tasks.some((t) => t.state === "landing");
-    const fresh = approved && tasks.every((t) => ["pending", "starting", "stopped"].includes(t.state) && !t.session);
+    const fresh = !!r.reopenable;
     const off = (ok) => (ok && !ui.busy ? "" : " disabled");
     const actions = `<div class="sp-build-actions"><span class="sp-spacer"></span><button type="button" class="slab ghost" data-sp-reopen${off(fresh)}>Reopen</button><button type="button" class="slab ghost" data-sp-withdraw${off(open)}>Withdraw</button><button type="button" class="slab" data-sp-retry${off(approved && stopped)}>Retry</button></div>`;
     return `<section><h3 class="field-label">Build</h3><ol class="sp-tasks">${rows}</ol>${actions}${builtHtml(r)}</section>`;

@@ -446,8 +446,25 @@ impl Hub {
             .size
             .as_deref()
             .and_then(|size| self.specs.history(size).ok());
+        // Whether Reopen would be taken: approved, nothing past a start.
+        let reopenable = record.spec.state == specs::SpecState::Approved
+            && self
+                .specs
+                .tasks(&record.spec.id)
+                .unwrap_or_default()
+                .iter()
+                .all(|t| {
+                    [build::PENDING, build::STARTING, build::STOPPED].contains(&t.state.as_str())
+                })
+            && !self
+                .specs
+                .build_sessions(&record.spec.id)
+                .unwrap_or_default()
+                .iter()
+                .any(|(_, _, role)| role == build::BUILDER);
         json!({
             "spec": record.spec,
+            "reopenable": reopenable,
             "history": history,
             "batches": record.batches,
             "questions": record.questions,

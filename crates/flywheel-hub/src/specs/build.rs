@@ -486,8 +486,9 @@ impl SpecStore {
         })
     }
 
-    /// Stop `task` of spec `id` from one of `from` (and, with `start`, only
-    /// while that is its noted start) with `reason`, forgetting its start in
+    /// Stop `task` of spec `id` from one of `from` (and, with `start` or
+    /// `session`, only while that is its noted start, or its builder or
+    /// reviewer) with `reason`, forgetting its start in
     /// the same write: whether it moved. A task that moved on keeps its
     /// start.
     pub fn stop_task(
@@ -495,7 +496,7 @@ impl SpecStore {
         id: &str,
         task: &str,
         from: &[&str],
-        start: Option<&str>,
+        (start, session): (Option<&str>, Option<&str>),
         reason: &str,
         now: i64,
     ) -> Res<bool> {
@@ -505,8 +506,9 @@ impl SpecStore {
                 changed += c.execute(
                     "UPDATE spec_tasks SET state = ?4, reason = ?5, updated_at = ?6, \
                      start_id = NULL WHERE spec_id = ?1 AND task_id = ?2 AND state = ?3 \
-                     AND (?7 IS NULL OR start_id = ?7)",
-                    params![id, task, f, STOPPED, reason, now, start],
+                     AND (?7 IS NULL OR start_id = ?7) \
+                     AND (?8 IS NULL OR session_id = ?8 OR reviewer_id = ?8)",
+                    params![id, task, f, STOPPED, reason, now, start, session],
                 )?;
             }
             Ok(changed)

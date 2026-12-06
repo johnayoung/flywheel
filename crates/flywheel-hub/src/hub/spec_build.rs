@@ -219,23 +219,23 @@ impl Hub {
     /// Stop `task` (from one of `from`) with `reason`: it and the build
     /// wait for Retry or Withdraw. Whether it moved.
     fn stop_task(&self, spec: &str, task: &str, from: &[&str], reason: &str) -> bool {
-        self.stop_task_at(spec, task, from, None, reason)
+        self.stop_task_at(spec, task, from, (None, None), reason)
     }
 
-    /// [`Self::stop_task`], and with `start` only while that is still the
-    /// task's noted start. The start is forgotten with the move, never
+    /// [`Self::stop_task`], and with `(start, session)` only while those are
+    /// still the task's noted start and its builder or reviewer. The start is forgotten with the move, never
     /// before it: a task that moved on keeps what it has.
     fn stop_task_at(
         &self,
         spec: &str,
         task: &str,
         from: &[&str],
-        start: Option<&str>,
+        (start, session): (Option<&str>, Option<&str>),
         reason: &str,
     ) -> bool {
         let moved = matches!(
             self.specs
-                .stop_task(spec, task, from, start, reason, now_ms()),
+                .stop_task(spec, task, from, (start, session), reason, now_ms()),
             Ok(true)
         );
         if moved {
@@ -425,7 +425,7 @@ impl Hub {
             Ok(Opened::Waiting { request, .. }) => {
                 // Only while it is still in review: a withdrawal in between
                 // stands.
-                let _ = self.specs.move_task(
+                let waiting = self.specs.move_task(
                     &spec_id,
                     &task.task_id,
                     &[build::REVIEW],
@@ -436,6 +436,13 @@ impl Hub {
                     )),
                     now_ms(),
                 );
+                // Withdrawn meanwhile: the request just lodged is for nothing.
+                if !matches!(waiting, Ok(true))
+                    && let Ok(now) = self.specs.tasks(&spec_id)
+                    && let Some(t) = now.iter().find(|t| t.task_id == task.task_id)
+                {
+                    self.drop_start(t);
+                }
             }
             Err(why) => {
                 self.stop_task(
@@ -952,6 +959,20 @@ impl Hub {
             ))
             .into());
         }
+        // A builder's start being made is a builder starting: not reopened
+        // under it (the lock makes this rare, the check makes it certain).
+        let flying = self.specs.tasks(id).map_err(spec_err)?.iter().any(|t| {
+            t.start_id
+                .as_deref()
+                .is_some_and(|s| self.start_flying_now(s))
+        });
+        if flying {
+            return Err(StateError::Conflict(format!(
+                "a builder of spec {} is starting: it cannot be reopened (try again in a moment)",
+                record.spec.name
+            ))
+            .into());
+        }
         let (spec, tasks) = self
             .specs
             .reopen(id, now_ms())
@@ -1119,6 +1140,25 @@ impl Hub {
         }
     }
 
+    /// The build lock, when pending start `id` is a spec build's builder or
+    /// reviewer start: held by the caller until its session is linked.
+    pub(super) fn spec_build_guard(&self, id: &str) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let is_build = [build::BUILDER, build::REVIEWER].iter().any(|role| {
+            matches!(
+                self.specs.task_of_start(&format!("{role}:{id}")),
+                Ok(Some(_))
+            )
+        });
+        is_build.then(|| BUILD_LOCK.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Whether pending start `start` is being made now.
+    fn start_flying_now(&self, start: &str) -> bool {
+        lock(&self.builds.flying)
+            .iter()
+            .any(|id| start.ends_with(id.as_str()))
+    }
+
     /// Count start `id` as in flight until the guard drops.
     pub(crate) fn start_flying(&self, id: &str) -> Flying<'_> {
         lock(&self.builds.flying).insert(id.to_owned());
@@ -1149,17 +1189,19 @@ impl Hub {
                     return;
                 };
                 if let Some(gone) = self.session_gone(sid) {
-                    self.stop_task(
+                    self.stop_task_at(
                         spec,
                         &t.task_id,
                         &[build::BUILDING],
+                        (None, Some(sid)),
                         &format!("the builder's {gone} before it reported"),
                     );
                 } else if self.quiet_for(sid, t.updated_at, now) >= QUIET_MS {
-                    self.stop_task(
+                    self.stop_task_at(
                         spec,
                         &t.task_id,
                         &[build::BUILDING],
+                        (None, Some(sid)),
                         &format!("the builder was {quiet}"),
                     );
                 }
@@ -1173,7 +1215,7 @@ impl Hub {
                         spec,
                         &t.task_id,
                         &[build::STARTING],
-                        t.start_id.as_deref(),
+                        (t.start_id.as_deref(), None),
                         "the builder's start request is gone (the session that held it was \
                          removed): Retry starts it again",
                     );
@@ -1202,17 +1244,19 @@ impl Hub {
             build::REVIEW => match (t.reviewer_id.as_deref(), t.start_id.as_deref()) {
                 (Some(sid), _) if t.review_id.is_none() => {
                     if let Some(gone) = self.session_gone(sid) {
-                        self.stop_task(
+                        self.stop_task_at(
                             spec,
                             &t.task_id,
                             &[build::REVIEW],
+                            (None, Some(sid)),
                             &format!("the reviewer's {gone} before it recorded a verdict"),
                         );
                     } else if self.quiet_for(sid, t.updated_at, now) >= QUIET_MS {
-                        self.stop_task(
+                        self.stop_task_at(
                             spec,
                             &t.task_id,
                             &[build::REVIEW],
+                            (None, Some(sid)),
                             &format!("the reviewer was {quiet}"),
                         );
                     }
@@ -1226,7 +1270,7 @@ impl Hub {
                         spec,
                         &t.task_id,
                         &[build::REVIEW],
-                        Some(start),
+                        (Some(start), None),
                         "the reviewer's start request is gone (the session that held it was \
                          removed): Retry starts the build again",
                     );

@@ -193,11 +193,11 @@ Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`
   Policy (pane menu, `fw hub starts --policy`, `agent_starts.policy`): `ask`, `allowed`, `off`; `[agent_starts]` limits; `fw hub new` in an agent obeys it. Account quota: refused at 95% of a window, noted from 80% (`session_status`).
 - **Agent ends**: `end_session` (`graceful`: `final_prompt` at the turn boundary, then the end; `at_rest`); `replace_session` (successor first; only `model` changes). Never mid-flight; past `wait_minutes` (20; 120 max): off.
 - **Close** (`end_session` `dry_run`/`close`, `fw hub close`, Close dialog) checklist (merged?, dirty, untracked, `target/` size, sharers): `remove` if clean and unshared (branch kept unless merged); `clean` own `target/`, `report` kept; `session` remove (default if yours); rechecked.
-- **Specs** (tools `spec_start` `spec_ask` `spec_draft`, Specs view): `spec_start` `{request, folder?}` follows Agent starts rules; reads `Posted by you`/`Posted by session <name>`. `spec_ask`: 1-5 questions (options, a recommendation; 10 max); answers arrive as prompts; `spec_draft` adds a version.
-- **Approve** asks once, exports `NNNNN-FEATURE-<name>.md`, writes a task per milestone part, starts one builder (a worktree session; one per spec) that ends with `build_report` `{status, summary}`, once.
-- **Build**: a done builder gets one fresh read-only reviewer; READY (or low/info only) runs `fw land BRANCH --task ID`, then the next task; the last reads **built**. A stop (spec, Needs you) offers **Retry** / **Withdraw** (stops builders, keeps worktrees; not while landing). **Reopen** (before a builder starts): to its session.
-- **Adopt** (`adopt_worktree`, `fw hub change`): a plain-git worktree tracked as if started (base: reflog, upstream, or repo branch).
-- **While ending**: its queue is set aside (senders told), then passed to a successor (else dropped); answers name what dies (processes), dirty work (kept).
+- **Specs** (tools `spec_start` `spec_ask` `spec_draft`, Specs view): `spec_start` `{request, folder?}` follows Agent starts rules; reads `Posted by you`/`Posted by session <name>`. `spec_ask`: 1-5 questions (options, a recommendation; 10 max); answers come as prompts. `spec_draft` adds a version.
+- **Approve** asks once, exports `NNNNN-FEATURE-<name>.md`, writes a task per milestone part, starts one builder (a worktree session per spec) that ends with `build_report` `{status, summary}` (once).
+- **Build**: on done a fresh read-only reviewer reads the branch; READY (or low/info only) runs `fw land BRANCH --task ID`, then the next task; the last landing reads **built**. A stop (blocked, not READY, land failed, session gone, quiet 30 min) shows (spec, Needs you): **Retry** / **Withdraw**; **Reopen** before building.
+- **Adopt** (`adopt_worktree`, `fw hub change`): a plain-git worktree tracked as if started (base from its reflog, upstream, or the repo's branch).
+- **While ending**: its queue is set aside (senders told), then passed to a successor (else dropped); answers name what dies (processes) and dirty work (kept).
 - **Who may**: any agent ends, replaces, gives any running agent at once (owner told; a replace under `ask`: **Approve**), not itself; force: `fw hub kill`. `give_session` (`operator`: a root); `queued_messages` / `cancel_message` (own); `message_session` `priority`, `topic`: replaces your unread one (reply quotes it), else `superseded: T`; none: joins it.
 - **Labels**: `key=value`, one per key (`fw hub label`, `label` tool, `--label`); `--if V`/`--if-unset` claim. The hub's: `fw.kind`, `fw.parent` (`_hub`), `fw.change`, `fw.pr`, `fw.verified`, `fw.state` (live). Sidebar: group-by, `label:` filter.
 - **Captured runs** (`fw hub capture install`): `claude -p`/SDK/terminal runs roll up by hub session or `FLYWHEEL_BATCH` (`fw worker`'s); over `_BUDGET`: flagged.
@@ -208,11 +208,11 @@ Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`
 
 ## Digests
 
-Off until `hub.toml` `[digest] times` is set ([hub-reference](reference.md#hubtoml), or Settings > Digest).
+Off until `hub.toml` `[digest] times` is set ([hub-reference](reference.md#hubtoml); or Settings > Digest).
 
-- **Says**, since the last, per workspace: turns done, agents blocked, fan-outs graded (winner / leader), PRs red / green / merged, autopilot decisions and waiting gates, queue stalls, spend today and this week; then the top 3 needs-you.
+- **Says**, since the last, per workspace: turns done, agents blocked, fan-outs graded (winner / leader), PRs red / green / merged, autopilot decisions and waiting gates, queue stalls, spend today and this week; then the top 3 needs-you, linked.
 - **To** `channels`: `push` (notify.toml; names and counts only, the 3 as ntfy buttons), `browser` (a card; with alerts on, a notification), `plugin` (`digest.ready`). Empty: skipped (`quiet_if_empty`). `delivery.channels`: only those that heard it.
-- **Once per slot** per local date (DST-safe), in `digest.json`, locked. Missed while down: sent on start within 2 h, else skipped; a new schedule owes nothing earlier. Claims expire in 5 min.
+- **Once per slot** per local date (DST-safe), in `digest.json` under a lock. Missed while down: sent on start within 2 h, else skipped; a new schedule owes nothing earlier. Claims expire in 5 min.
 
 ## Permissions
 

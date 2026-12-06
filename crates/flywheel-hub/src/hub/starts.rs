@@ -577,6 +577,10 @@ impl Hub {
         if let Some(name) = trimmed(name) {
             pending.name = Some(validate_name(&name)?);
         }
+        // A build's start holds the build lock from here to its link, as a
+        // start the hub makes itself does: Withdraw and Reopen meet it
+        // whole, before it took the request or after it linked.
+        let _build = self.spec_build_guard(&pending.id);
         // Taken before the launch, so two clicks start one session; put
         // back if it does not start.
         // Counted in flight until its session is linked to what it was for.

@@ -2399,9 +2399,10 @@ async fn build_restart_redrives_a_landing_the_restart_cut_short() {
     let (id, builder) = hub.built_spec().await;
     let _ = hub.builder_done(&id, 0, &builder).await;
     let task = hub.view(&id).await["tasks"][0].clone();
-    // The hub died while `fw land` ran: the task reads landing.
-    let state = hub.dir.path().join("state");
-    SpecStore::new(&state)
+    // The hub died while `fw land` ran: the task reads landing. (The hub
+    // is down first: a running one would land it itself on its next look.)
+    let dir = hub.shutdown().await;
+    SpecStore::new(&dir.path().join("state"))
         .move_task(
             &id,
             "built-m1",
@@ -2412,7 +2413,7 @@ async fn build_restart_redrives_a_landing_the_restart_cut_short() {
             1,
         )
         .unwrap();
-    let hub = hub.restart().await;
+    let hub = TestHub::start_in(dir, false).await;
     assert_eq!(hub.landed(), None);
     hub.lands_with(&format!(
         "echo \"$@\" > '{}/landed.txt'",

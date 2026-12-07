@@ -1,70 +1,3 @@
-//! Postgres implementation of every store trait in [`crate::store`].
-//!
-//! The durable, network-addressable backend. Bootstraps the schema by
-//! executing the canonical `persistence-schema-postgres.sql` verbatim
-//! (embedded at compile time from its canonical path, so the DDL is never
-//! re-derived here). Schemas written by the Python `PostgresStore` open
-//! unchanged, and every row this store writes reads back through the Python
-//! store: `*_json` columns are JSONB, timestamps are `TIMESTAMPTZ`, `status`
-//! / `outcome` / `grader_type` are their snake_case wire strings, and
-//! identity-style empty strings are persisted as `NULL`.
-//!
-//! Postgres `TEXT` and `JSONB` cannot hold U+0000, so free-form run data
-//! (agent output, errors, blocked-requires text, agent context, event,
-//! grader and control-command payloads) is written with every NUL replaced
-//! by U+FFFD ([`nul_free_text`], [`nul_free_json`]). Those strings carry
-//! lossily decoded process output; refusing the write would roll back the
-//! append and stall the run. Identity columns are bound verbatim.
-//!
-//! Schema isolation lets multiple flywheel deployments share one database
-//! under separate Postgres schemas. The schema name is validated against an
-//! identifier-safe pattern ([`validate_schema`]) and pinned on the session
-//! via `SET search_path TO <schema>, public`, so the unqualified DDL creates
-//! every table under the requested schema without splicing caller input into
-//! SQL.
-//!
-//! Bootstrap takes a transaction-scoped advisory lock
-//! ([`BOOTSTRAP_LOCK_KEY`]) as its first statement so concurrent first opens
-//! of one fresh schema serialize instead of deadlocking on the shared
-//! catalogs; every later opener then sees a provisioned schema and the
-//! `IF NOT EXISTS` script is a clean no-op. The schema version is checked
-//! before any DDL runs: a fresh schema is created at the current version,
-//! and any other `schema_version` is refused with [`StoreSchemaError`] (a
-//! behind one names `fw db upgrade`, which [`PostgresStore::upgrade`]
-//! implements; there is no implicit migration on open).
-//!
-//! Partitioning: every table carries the opaque `project_id` partition key
-//! ([`PostgresStoreOptions::partition`]); every read and write binds it, so
-//! one database (one DSN) holds many partitions side by side.
-//!
-//! Optimistic concurrency on `lifecycles.version` is a single
-//! `UPDATE ... WHERE project_id = $p AND run_id = $1 AND version = $2` checked by rows affected;
-//! a zero-row result is disambiguated into
-//! [`StoreConflictError::LifecycleNotFound`] or
-//! [`StoreConflictError::OptimisticConcurrency`] by a follow-up read. The
-//! event append path locks the lifecycle row with `SELECT ... FOR UPDATE` so
-//! the version check, projection writes, `MAX(sequence) + 1` allocation and
-//! event-row insert are one serialized transaction per run.
-//!
-//! `grader_results` is append-only: the trait surface exposes no update or
-//! delete verb, and the schema's `BEFORE UPDATE` / `BEFORE DELETE` triggers
-//! reject any raw mutation with SQLSTATE `check_violation`.
-//!
-//! Cross-process reactivity: every committed append issues `pg_notify` on a
-//! schema-derived channel ([`derive_channel`]) with payload
-//! `"<run_id>:<sequence>"`, so a Python or Rust listener on any host is woken.
-//! Opting into `listen` starts a dedicated `LISTEN` connection that bridges
-//! other instances' committed writes into this store's [`RunNotifier`]; the
-//! bridge is best-effort and a consumer degrades to its bounded poll when it
-//! cannot connect.
-//!
-//! Thread-safety: the single connection lives behind a `Mutex`, so the store
-//! is `Send + Sync` and shareable as `Arc<dyn HarnessStore>`; every public
-//! verb is one lock acquisition.
-//!
-//! [`StoreConflictError::LifecycleNotFound`]: crate::store::StoreConflictError::LifecycleNotFound
-//! [`StoreConflictError::OptimisticConcurrency`]: crate::store::StoreConflictError::OptimisticConcurrency
-
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -105,17 +38,8 @@ use crate::store_memory::{
 use crate::store_sqlite::{PARTITIONED_TABLES, Recorded, VERSION_TABLE, too_old_to_upgrade};
 use crate::task::{GraderType, Task};
 
-/// The canonical Postgres DDL, embedded verbatim from its single source of
-/// truth.
 pub const SCHEMA_SQL: &str = include_str!("../schema/persistence-schema-postgres.sql");
 
-/// Indexes for the store's own access patterns that the canonical DDL does
-/// not declare. Postgres does not index foreign-key columns automatically, so
-/// `list_lifecycles(task_id = ...)`, the status filter, and the
-/// `(updated_at DESC, run_id DESC)` ordering every listing uses would
-/// otherwise sequential-scan `lifecycles`. Purely additive and idempotent; a
-/// schema bootstrapped by the Python store gains them on first open here and
-/// loses nothing. Mirrored by the SQLite store's `SUPPLEMENTARY_INDEXES`.
 const SUPPLEMENTARY_INDEXES: &str = "
 CREATE INDEX IF NOT EXISTS idx_lifecycles_task_id ON lifecycles(project_id, task_id);
 CREATE INDEX IF NOT EXISTS idx_lifecycles_updated_at
@@ -123,45 +47,20 @@ CREATE INDEX IF NOT EXISTS idx_lifecycles_updated_at
 CREATE INDEX IF NOT EXISTS idx_lifecycles_status ON lifecycles(project_id, status);
 ";
 
-/// Serializes concurrent first-open bootstraps against a fresh schema.
-///
-/// Two openers racing the `CREATE SCHEMA` / `CREATE TABLE IF NOT EXISTS`
-/// sequence otherwise deadlock on the shared system catalogs (bumping the
-/// server's deadlock counter) or trip a `pg_namespace` unique violation.
-/// Taken as the first statement of the bootstrap transaction and released at
-/// its commit. The same key value the Python store and the orchestrator's
-/// claim store take, so every store initializing one schema concurrently
-/// serializes too. `0x666C7962` == `"flyb"`.
 pub const BOOTSTRAP_LOCK_KEY: i64 = 0x666C_7962;
 
-/// Postgres channel-name limit (`NAMEDATALEN - 1`). `pg_notify` rejects a
-/// longer channel and `LISTEN` silently truncates it, so a schema whose
-/// derived channel would exceed this is refused rather than risking a
-/// mismatch.
 pub const MAX_CHANNEL_BYTES: usize = 63;
 
-/// The schema used when none is configured.
 pub const DEFAULT_SCHEMA: &str = "public";
 
-/// Listener cadence: how long each notification drain blocks before
-/// re-checking the stop flag.
 pub const LISTEN_POLL: Duration = Duration::from_secs(1);
 
-/// Back-off after a transient listener error before the next drain.
 const LISTEN_RETRY_DELAY: Duration = Duration::from_millis(500);
 
-// --- Argument validation ----------------------------------------------------------------
-
-/// A schema name that is not identifier-safe.
-///
-/// Raised before any SQL runs so caller input can never be concatenated into
-/// a statement.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("invalid schema name '{0}': must match [A-Za-z_][A-Za-z0-9_]*")]
 pub struct InvalidSchemaName(pub String);
 
-/// Validate a Postgres schema name: an ASCII letter or underscore, then
-/// letters, digits, or underscores. Anything else is rejected.
 pub fn validate_schema(schema: &str) -> Result<&str, InvalidSchemaName> {
     let mut chars = schema.chars();
     let valid_start = chars
@@ -175,7 +74,6 @@ pub fn validate_schema(schema: &str) -> Result<&str, InvalidSchemaName> {
     }
 }
 
-/// The schema's derived NOTIFY channel would exceed [`MAX_CHANNEL_BYTES`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
     "schema '{schema}' is too long: the derived NOTIFY channel '{channel}' exceeds {MAX_CHANNEL_BYTES} bytes"
@@ -185,8 +83,6 @@ pub struct ChannelTooLong {
     pub channel: String,
 }
 
-/// The schema-qualified NOTIFY channel (`flywheel_run_<schema>`), so
-/// deployments sharing a database under different schemas do not cross-talk.
 pub fn derive_channel(schema: &str) -> Result<String, ChannelTooLong> {
     let channel = format!("flywheel_run_{schema}");
     if channel.len() > MAX_CHANNEL_BYTES {
@@ -198,15 +94,6 @@ pub fn derive_channel(schema: &str) -> Result<String, ChannelTooLong> {
     Ok(channel)
 }
 
-// --- Error helpers ----------------------------------------------------------------------
-
-/// A driver failure, carrying a human-readable message up front.
-///
-/// `postgres::Error`'s own `Display` is a fixed category ("db error", "error
-/// connecting to server"); the server's message and the OS-level cause live
-/// in its source chain. Operators need those, so this wrapper renders the
-/// chain into `message` while keeping the original error as the source for
-/// callers that want to inspect it.
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct PostgresError {
@@ -223,7 +110,6 @@ impl PostgresError {
         }
     }
 
-    /// The SQLSTATE, when the failure came from the server.
     pub fn code(&self) -> Option<&SqlState> {
         self.source.code()
     }
@@ -233,8 +119,6 @@ impl PostgresError {
     }
 }
 
-/// Render a driver error as one line: the server's message (and SQLSTATE)
-/// for a database error, otherwise the category plus its full cause chain.
 pub fn describe_error(err: &postgres::Error) -> String {
     if let Some(db) = err.as_db_error() {
         return format!("{} (SQLSTATE {})", db.message(), db.code().code());
@@ -257,7 +141,6 @@ fn is_unique_violation(err: &postgres::Error) -> bool {
     err.code() == Some(&SqlState::UNIQUE_VIOLATION)
 }
 
-/// A value that does not fit the column's integer width.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("value {value} does not fit the {column} {width} column")]
 pub struct IntegerOutOfRange {
@@ -317,12 +200,10 @@ fn ts(text: &str) -> Result<DateTime<Utc>, StoreError> {
     parse_timestamp(text).map_err(|e| StoreError::EventSerde(EventSerdeError::Timestamp(e)))
 }
 
-/// NULL for an empty string, matching the Python store's `value or None`.
 fn null_if_empty(value: &str) -> Option<&str> {
     (!value.is_empty()).then_some(value)
 }
 
-/// `value` with every U+0000 replaced by U+FFFD; borrowed when it holds none.
 fn nul_free_text(value: &str) -> Cow<'_, str> {
     if value.contains('\0') {
         Cow::Owned(value.replace('\0', "\u{fffd}"))
@@ -331,14 +212,10 @@ fn nul_free_text(value: &str) -> Cow<'_, str> {
     }
 }
 
-/// [`null_if_empty`] for a free-form text column, made storable by
-/// [`nul_free_text`].
 fn free_text_or_null(value: &str) -> Option<Cow<'_, str>> {
     null_if_empty(value).map(nul_free_text)
 }
 
-/// `value` with U+0000 replaced by U+FFFD in every string and object key, so
-/// JSONB accepts it.
 fn nul_free_json(value: Value) -> Value {
     match value {
         Value::String(text) if text.contains('\0') => Value::String(text.replace('\0', "\u{fffd}")),
@@ -363,19 +240,11 @@ fn json_object(value: Value) -> Result<JsonObject, StoreError> {
     }
 }
 
-// --- Options / construction -------------------------------------------------------------
-
-/// Construction options for [`PostgresStore`].
 #[derive(Clone)]
 pub struct PostgresStoreOptions {
-    /// Postgres schema every table, index, and trigger lives under.
     pub schema: String,
-    /// Start the cross-process `LISTEN` bridge.
     pub listen: bool,
-    /// `None` gives the store its own [`RunNotifier`].
     pub notifier: Option<Arc<RunNotifier>>,
-    /// The opaque partition key (`project_id` column) every read and write
-    /// is scoped to. Supplied by whoever opens the store.
     pub partition: String,
 }
 
@@ -401,15 +270,10 @@ impl fmt::Debug for PostgresStoreOptions {
     }
 }
 
-/// Where the `LISTEN` bridge stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListenerState {
-    /// The bridge thread has not yet issued `LISTEN`.
     Starting,
-    /// `LISTEN` is in effect: a NOTIFY issued from now on is observed.
     Listening,
-    /// The bridge could not connect or subscribe; consumers fall back to
-    /// their bounded poll. Carries the sanitized driver message.
     Failed(String),
 }
 
@@ -452,20 +316,13 @@ impl Drop for Listener {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
-            // The loop re-checks the stop flag every LISTEN_POLL, so the
-            // join is bounded; a panicked bridge thread has nothing to add.
             let _ = handle.join();
         }
     }
 }
 
-/// Postgres implementation of every store trait.
-///
-/// Each instance owns one connection in autocommit mode (each statement is
-/// its own transaction unless a verb opens an explicit transaction).
 pub struct PostgresStore {
     client: Mutex<SyncClient>,
-    /// Kept to heal a closed connection; never logged or echoed.
     dsn: String,
     schema: String,
     channel: String,
@@ -486,13 +343,6 @@ impl fmt::Debug for PostgresStore {
 }
 
 impl PostgresStore {
-    /// Connect to `dsn` (a libpq-style URL or `key=value` string), pin
-    /// `schema`, and bootstrap it. The DSN is never logged or echoed.
-    ///
-    /// Fails before any network traffic when `schema` is not identifier-safe
-    /// or its derived NOTIFY channel is too long; connection and
-    /// authentication failures surface unchanged as
-    /// [`StoreError::Backend`] wrapping a [`PostgresError`].
     pub fn connect(dsn: &str, schema: &str) -> Result<Self, StoreError> {
         Self::connect_with(
             dsn,
@@ -503,7 +353,6 @@ impl PostgresStore {
         )
     }
 
-    /// [`connect`](Self::connect) bound to `partition`.
     pub fn connect_partition(dsn: &str, schema: &str, partition: &str) -> Result<Self, StoreError> {
         Self::connect_with(
             dsn,
@@ -515,9 +364,6 @@ impl PostgresStore {
         )
     }
 
-    /// Migrate the core tables of `schema` in place to
-    /// [`CURRENT_SCHEMA_VERSION`], filling the partition column of existing
-    /// rows with `partition`. See [`upgrade_client`].
     pub fn upgrade(dsn: &str, schema: &str, partition: &str) -> Result<SchemaUpgrade, StoreError> {
         let schema = validate_schema(schema).map_err(StoreError::backend)?;
         let (config, tls) = crate::pg_tls::configure(dsn).map_err(StoreError::backend)?;
@@ -529,10 +375,6 @@ impl PostgresStore {
         })
     }
 
-    /// What each sentinel table in `tables` of `schema` records, read
-    /// without creating or altering anything (no bootstrap, no upgrade).
-    /// Fails like [`connect`](Self::connect) when the server cannot be
-    /// reached; the DSN is never echoed.
     pub fn recorded_versions(
         dsn: &str,
         schema: &str,
@@ -563,10 +405,6 @@ impl PostgresStore {
         let (config, tls) = crate::pg_tls::configure(dsn).map_err(StoreError::backend)?;
         let client = off_runtime(|| {
             let mut client = SyncClient::new(config.connect(tls).map_err(db)?);
-            // Pin the search_path for the session so unqualified DDL/DML
-            // resolves under the store's schema without embedding the name
-            // in every statement (the Python store's per-connection
-            // configure).
             client
                 .batch_execute(&search_path_sql(&schema))
                 .map_err(db)?;
@@ -587,54 +425,39 @@ impl PostgresStore {
         })
     }
 
-    /// The partition key every read and write is scoped to.
     pub fn partition(&self) -> &str {
         &self.partition
     }
 
-    /// The schema every table lives under.
     pub fn schema(&self) -> &str {
         &self.schema
     }
 
-    /// The NOTIFY channel this store signals on (and listens to).
     pub fn channel(&self) -> &str {
         &self.channel
     }
 
-    /// The notifier every `append_domain_event` signals after committing.
     pub fn notifier(&self) -> &Arc<RunNotifier> {
         &self.notifier
     }
 
-    /// Block until the `LISTEN` bridge is in effect (or has failed), at most
-    /// `timeout`. `None` when the store was opened without `listen`.
     pub fn wait_listener(&self, timeout: Duration) -> Option<ListenerState> {
         self.listener.as_ref().map(|l| l.wait(timeout))
     }
 
-    /// Whether the bridge thread is still running.
     pub fn listener_alive(&self) -> bool {
         self.listener.as_ref().is_some_and(Listener::is_alive)
     }
 
-    /// Run `f` against the underlying connection under the store's lock.
-    ///
-    /// The escape hatch for consumers that share the database (the
-    /// orchestrator's own tables) and for inspection; the store's own
-    /// invariants are not re-checked on whatever `f` does. Runs off any
-    /// tokio runtime (see [`off_runtime`]).
     pub fn with_client<T: Send>(&self, f: impl FnOnce(&mut Client) -> T + Send) -> T {
         off_runtime(|| {
             let mut client = self.raw_lock();
-            // Best-effort heal; a still-dead connection surfaces through `f`.
             let _ =
                 crate::pg_tls::ensure_open(&mut client, &self.dsn, &search_path_sql(&self.schema));
             f(&mut client)
         })
     }
 
-    /// Stop the listener (if any) and close the connection.
     pub fn close(mut self) -> Result<(), StoreError> {
         self.listener.take();
         let client = self
@@ -650,9 +473,6 @@ impl PostgresStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Run `f` against the connection under the store's lock, reconnected
-    /// first when the previous one was observed closed, off any tokio
-    /// runtime (see [`off_runtime`]).
     fn conn<T: Send>(
         &self,
         f: impl FnOnce(&mut Client) -> Result<T, StoreError> + Send,
@@ -670,13 +490,8 @@ fn search_path_sql(schema: &str) -> String {
     format!("SET search_path TO \"{schema}\", public")
 }
 
-// --- Bootstrap ----------------------------------------------------------------------------
-
 fn bootstrap(client: &mut Client, schema: &str) -> Result<(), StoreError> {
     let mut tx = client.transaction().map_err(db)?;
-    // Serialize the whole bootstrap against every other opener so the
-    // CREATE SCHEMA / CREATE TABLE IF NOT EXISTS sequence cannot race on a
-    // fresh schema. Transaction-scoped: released at the commit below.
     tx.execute("SELECT pg_advisory_xact_lock($1)", &[&BOOTSTRAP_LOCK_KEY])
         .map_err(db)?;
     tx.batch_execute(&format!(
@@ -684,11 +499,6 @@ fn bootstrap(client: &mut Client, schema: &str) -> Result<(), StoreError> {
         search_path_sql(schema)
     ))
     .map_err(db)?;
-    // Version pin BEFORE any DDL: the current DDL indexes the partition
-    // column, which a behind schema does not have yet. A fresh schema (no
-    // core table at all) is created at the current version; anything else
-    // not at the current version is refused untouched (the transaction
-    // drops, rolling back the CREATE SCHEMA no-op).
     match recorded_version(&mut tx, schema, VERSION_TABLE).map_err(db)? {
         Recorded::Missing => {
             if any_table_exists(&mut tx, schema, &PARTITIONED_TABLES).map_err(db)? {
@@ -704,10 +514,6 @@ fn bootstrap(client: &mut Client, schema: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-// --- In-place upgrade ---------------------------------------------------------------------
-
-/// What the sentinel `table` of `schema` records (read by column name, so
-/// either column order reads the same).
 pub fn recorded_version<C: GenericClient>(
     c: &mut C,
     schema: &str,
@@ -727,7 +533,6 @@ pub fn recorded_version<C: GenericClient>(
     ))
 }
 
-/// Whether `schema.table` exists.
 pub fn table_exists<C: GenericClient>(
     c: &mut C,
     schema: &str,
@@ -741,7 +546,6 @@ pub fn table_exists<C: GenericClient>(
     .get(0))
 }
 
-/// Whether any of `tables` exists in `schema`.
 pub fn any_table_exists<C: GenericClient>(
     c: &mut C,
     schema: &str,
@@ -755,7 +559,6 @@ pub fn any_table_exists<C: GenericClient>(
     Ok(false)
 }
 
-/// `schema.table`'s column names in ordinal order.
 pub fn table_columns<C: GenericClient>(
     c: &mut C,
     schema: &str,
@@ -775,8 +578,6 @@ fn qualified(schema: &str, table: &str) -> String {
     format!("\"{schema}\".\"{table}\"")
 }
 
-/// `(name, contype)` of every constraint on `schema.table` of the given
-/// kinds (`'f'`, `'p'`, `'u'`, ...).
 fn constraints_of<C: GenericClient>(
     c: &mut C,
     schema: &str,
@@ -794,10 +595,6 @@ fn constraints_of<C: GenericClient>(
     .collect())
 }
 
-/// Add every column `ddl` declares for `table` that the live table lacks,
-/// except `skip` (the columns the caller adds itself). The legacy additive
-/// convergence (`lifecycles.source`, `task_versions.insertion_seq`, ...):
-/// each declaration carries its own default, so existing rows stay valid.
 pub fn add_missing_columns<C: GenericClient>(
     c: &mut C,
     schema: &str,
@@ -823,15 +620,6 @@ pub fn add_missing_columns<C: GenericClient>(
     Ok(added)
 }
 
-/// Re-key every table of `tables` that exists without the `project_id`
-/// partition column: the column is added (existing rows get `partition`),
-/// every foreign key, the table-level primary key / unique constraints the
-/// DDL redeclares, and every plain index on those tables are dropped, and the
-/// DDL's table-level constraints are re-added (keys first, then foreign
-/// keys, which Postgres validates against the re-keyed rows). The caller
-/// then runs the DDL to re-create the indexes. Returns the re-keyed tables;
-/// tables already keyed or absent are untouched, so a repeated upgrade is a
-/// no-op. Must run inside the caller's transaction.
 pub fn partition_tables<C: GenericClient>(
     c: &mut C,
     schema: &str,
@@ -907,9 +695,6 @@ pub fn partition_tables<C: GenericClient>(
     Ok(migrating.into_iter().map(str::to_owned).collect())
 }
 
-/// Re-create the sentinel `table` from `ddl` when its first column is not
-/// `version` (the pre-v13 `(id, version)` order), keeping its row and the
-/// default constraint names. Returns whether it did.
 pub fn version_column_first<C: GenericClient>(
     c: &mut C,
     schema: &str,
@@ -944,19 +729,6 @@ pub fn version_column_first<C: GenericClient>(
     Ok(true)
 }
 
-/// Migrate the core tables of `schema` in place to [`CURRENT_SCHEMA_VERSION`].
-///
-/// One transaction under the bootstrap advisory lock: legacy additive
-/// columns are added, every core table lacking the `project_id` column is
-/// re-keyed with its rows assigned `partition`
-/// ([`partition_tables`]), the sentinel is re-created version-first, the DDL
-/// re-creates any missing table or index, and the version row is set
-/// current. Each step inspects the live layout rather than trusting the
-/// recorded version, so re-running it (or running it on a schema whose
-/// tables are already keyed but whose version row is behind) succeeds and
-/// only fixes the version. A schema with no core tables is created at the
-/// current version; one newer than this build, or older than
-/// [`OLDEST_UPGRADABLE_SCHEMA_VERSION`], is refused untouched.
 pub fn upgrade_client(
     client: &mut Client,
     schema: &str,
@@ -1014,8 +786,6 @@ pub fn upgrade_client(
     })
 }
 
-// --- LISTEN bridge --------------------------------------------------------------------------
-
 fn start_listener(dsn: &str, channel: &str, notifier: &Arc<RunNotifier>) -> Listener {
     let stop = Arc::new(AtomicBool::new(false));
     let state = Arc::new((Mutex::new(ListenerState::Starting), Condvar::new()));
@@ -1041,18 +811,6 @@ fn start_listener(dsn: &str, channel: &str, notifier: &Arc<RunNotifier>) -> List
     }
 }
 
-/// Bridge committed cross-instance writes into the in-process notifier via
-/// a dedicated `LISTEN` connection.
-///
-/// Runs on its own autocommit connection (`LISTEN` must be outside a
-/// transaction). Re-checks the stop flag every [`LISTEN_POLL`] between
-/// notification drains so dropping the store cancels promptly. Best-effort:
-/// a failure to establish the first subscription is recorded in the
-/// listener state and the consumer degrades to its bounded poll, never
-/// hangs. Once listening, a dropped connection is re-established (and
-/// `LISTEN` re-issued) every [`LISTEN_RETRY_DELAY`] until it succeeds or
-/// the store is dropped; notifications sent while disconnected are covered
-/// by the consumers' bounded poll.
 fn run_listener(
     dsn: &str,
     channel: &str,
@@ -1067,8 +825,6 @@ fn run_listener(
             return;
         }
     };
-    // Signal readiness only after LISTEN is in effect, so a producer that
-    // coordinates on this never issues a NOTIFY the listener would miss.
     Listener::set_state(state, ListenerState::Listening);
     while !stop.load(Ordering::SeqCst) {
         if client.is_closed() {
@@ -1103,8 +859,6 @@ fn run_listener(
     }
 }
 
-/// One connection with `LISTEN` on `channel` in effect, or the sanitized
-/// reason it could not be established.
 fn subscribe(dsn: &str, channel: &str) -> Result<Client, String> {
     let mut client = crate::pg_tls::connect(dsn).map_err(|err| match err {
         crate::pg_tls::ConnectError::Postgres(err) => describe_error(&err),
@@ -1116,8 +870,6 @@ fn subscribe(dsn: &str, channel: &str) -> Result<Client, String> {
     Ok(client)
 }
 
-/// Translate a `"<run_id>:<sequence>"` payload into a notifier signal; a
-/// malformed payload is ignored.
 fn handle_notify(notifier: &RunNotifier, payload: &str) {
     let Some((run_id, sequence)) = payload.rsplit_once(':') else {
         return;
@@ -1126,8 +878,6 @@ fn handle_notify(notifier: &RunNotifier, payload: &str) {
         notifier.notify(run_id, sequence);
     }
 }
-
-// --- lifecycles ---------------------------------------------------------------------------
 
 const LIFECYCLE_COLUMNS: &str = "l.run_id, l.task_id, l.status, l.version, l.retries, l.error, \
      l.agent_output, l.session_id, l.artifacts_dir, l.worker_id, l.timestamps_json, \
@@ -1139,7 +889,6 @@ const ATTEMPT_COLUMNS: &str = "a.number, a.attempt_run_id, a.started_at, a.ended
      a.cache_creation_input_tokens, a.cache_read_input_tokens, a.iterations_completed, \
      a.turns, a.total_cost_usd, a.last_activity_at, a.stop_reason_json";
 
-/// The `lifecycles` row as persisted, before any decoding.
 struct RawLifecycle {
     run_id: String,
     task_id: String,
@@ -1179,7 +928,6 @@ impl RawLifecycle {
         })
     }
 
-    /// The lifecycle row with `attempts` empty; the caller attaches them.
     fn decode(self) -> Result<Lifecycle, StoreError> {
         let mut lifecycle = Lifecycle::new(self.task_id).with_run_id(self.run_id);
         lifecycle.worker_id = self.worker_id.unwrap_or_default();
@@ -1225,9 +973,6 @@ fn deserialize_timestamps(value: Value) -> Result<BTreeMap<Status, DateTime<Utc>
     Ok(out)
 }
 
-/// Create the logical task identity row if absent (idempotent). The FK
-/// anchor for task_versions and lifecycles; `ON CONFLICT DO NOTHING`
-/// preserves the original `first_seen_at`.
 fn ensure_task_identity<C: GenericClient>(
     c: &mut C,
     p: &str,
@@ -1243,8 +988,6 @@ fn ensure_task_identity<C: GenericClient>(
     Ok(())
 }
 
-/// The lifecycle's columns as bound parameters, in the shared order the
-/// insert and update statements use.
 struct LifecycleParams {
     status: &'static str,
     version: i32,
@@ -1275,9 +1018,6 @@ fn insert_lifecycle<C: GenericClient>(
     p: &str,
     lifecycle: &Lifecycle,
 ) -> Result<(), StoreError> {
-    // Auto-register the task identity so lifecycles.task_id -> tasks(id)
-    // always holds, covering callers that seed a lifecycle without a prior
-    // save_task.
     let now = Utc::now();
     ensure_task_identity(c, p, &lifecycle.task_id, now)?;
     let params = LifecycleParams::new(lifecycle)?;
@@ -1366,7 +1106,6 @@ fn update_lifecycle_row<C: GenericClient>(
     if affected == 1 {
         return Ok(());
     }
-    // Zero rows: disambiguate not-found from a version conflict.
     match stored_version(c, p, &lifecycle.run_id, false)? {
         None => Err(StoreError::lifecycle_not_found(&lifecycle.run_id)),
         Some(actual) => Err(StoreError::optimistic_concurrency(
@@ -1377,8 +1116,6 @@ fn update_lifecycle_row<C: GenericClient>(
     }
 }
 
-/// The stored `lifecycles.version`, optionally locking the row for the
-/// surrounding transaction.
 fn stored_version<C: GenericClient>(
     c: &mut C,
     p: &str,
@@ -1398,11 +1135,6 @@ fn stored_version<C: GenericClient>(
     .transpose()
 }
 
-/// Decode `LIFECYCLE_COLUMNS` + `ATTEMPT_COLUMNS` rows from a
-/// `lifecycles LEFT JOIN attempts` query into folded lifecycles, in row
-/// order. Rows for one run are consecutive (the queries order by run first,
-/// then attempt number); a run with no attempts yields one row whose attempt
-/// columns are all NULL.
 fn fold_joined_rows(rows: &[Row]) -> Result<Vec<Lifecycle>, StoreError> {
     let mut lifecycles: Vec<Lifecycle> = Vec::new();
     for row in rows {
@@ -1420,9 +1152,6 @@ fn fold_joined_rows(rows: &[Row]) -> Result<Vec<Lifecycle>, StoreError> {
     Ok(lifecycles)
 }
 
-/// One round trip: the lifecycle row and every attempt of the run, read
-/// under a single statement snapshot. `for_update` locks the lifecycle row
-/// (`FOR UPDATE OF l`) for the surrounding append transaction.
 fn load_lifecycle_row<C: GenericClient>(
     c: &mut C,
     p: &str,
@@ -1443,9 +1172,6 @@ fn load_lifecycle_row<C: GenericClient>(
     Ok(fold_joined_rows(&rows)?.into_iter().next())
 }
 
-/// The SQL filter for `list_lifecycles` (always scoped to the partition,
-/// bound as `$1`); `None` when the filter can match nothing (an empty status
-/// set).
 fn filter_clause(
     p: &str,
     filter: &LifecycleFilter,
@@ -1484,10 +1210,6 @@ fn list_lifecycle_rows<C: GenericClient>(
         return Ok(Vec::new());
     };
     let param_refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| p.as_ref()).collect();
-    // One query regardless of row count: every matched lifecycle with its
-    // attempts joined in, grouped in memory. No per-row follow-up reads. A
-    // limit selects the newest runs first (index-ordered) so only their
-    // attempts are joined; the bound is a `usize`, inlined, never caller text.
     let (source, outer_where) = match filter.limit.and_then(|n| i64::try_from(n).ok()) {
         Some(n) => (
             format!(
@@ -1517,13 +1239,6 @@ fn summarize_spend_rows<C: GenericClient>(
     p: &str,
     window: &SpendWindow,
 ) -> Result<SpendSummary, StoreError> {
-    // SUM over every attempt's four token columns + cost. The window is
-    // half-open [since, until) on last_activity_at, compared natively as
-    // TIMESTAMPTZ; a bounded window also requires last_activity_at IS NOT
-    // NULL so an attempt with an unknown activity instant counts toward the
-    // unbounded grand total but never lands inside a bounded window. SUM of
-    // BIGINT is NUMERIC in Postgres, hence the casts; COALESCE keeps an
-    // empty result at all-zero totals rather than NULL.
     let mut clauses: Vec<String> = vec!["project_id = $1".to_owned()];
     let mut params: Vec<Box<dyn ToSql + Sync>> = vec![Box::new(p.to_owned())];
     if let Some(since) = window.since {
@@ -1567,8 +1282,6 @@ fn summarize_spend_rows<C: GenericClient>(
     })
 }
 
-// --- attempts -------------------------------------------------------------------------------
-
 struct RawAttempt {
     number: i32,
     attempt_run_id: Option<String>,
@@ -1600,7 +1313,6 @@ impl RawAttempt {
         })
     }
 
-    /// `None` when the attempt columns are the NULL side of an outer join.
     fn read_offset(row: &Row, at: usize) -> Result<Option<Self>, StoreError> {
         let Some(number) = col::<Option<i32>>(row, at)? else {
             return Ok(None);
@@ -1660,7 +1372,6 @@ impl RawAttempt {
         attempt.turns = unsigned(self.turns, "attempts.turns")?;
         attempt.total_cost_usd = self.total_cost_usd;
         attempt.last_activity_at = self.last_activity_at;
-        // NULL for attempts recorded before v15: never inferred.
         attempt.stop_reason = self
             .stop_reason_json
             .filter(|value| !value.is_null())
@@ -1676,10 +1387,6 @@ fn upsert_attempt<C: GenericClient>(
     run_id: &str,
     attempt: &Attempt,
 ) -> Result<(), StoreError> {
-    // A true upsert on the (run_id, number) primary key: the existing row is
-    // updated in place rather than deleted and re-inserted, so dependent
-    // grader_results rows and the id are untouched. The harness records
-    // both the start and the finalization of an attempt through this verb.
     let number = int4(attempt.number, "attempts.number")?;
     let outcome = attempt.outcome.map(Outcome::as_str);
     let agent_context = nul_free_json(serde_json::to_value(&attempt.agent_context)?);
@@ -1794,13 +1501,6 @@ fn load_attempt_row<C: GenericClient>(
     row.map(|row| RawAttempt::read(&row)?.decode()).transpose()
 }
 
-// --- events -----------------------------------------------------------------------------------
-
-/// `MAX(sequence) + 1` over the run's rows. Always called inside the append
-/// transaction, where the `FOR UPDATE` lock on the lifecycle row serializes
-/// appenders, so per-run ordering stays strictly monotonic; the
-/// `UNIQUE (project_id, run_id, sequence)` constraint backstops any writer
-/// that bypasses the lock.
 fn next_domain_sequence<C: GenericClient>(
     c: &mut C,
     p: &str,
@@ -1816,9 +1516,6 @@ fn next_domain_sequence<C: GenericClient>(
     col(&row, 0)
 }
 
-/// Append the event row and queue the cross-process NOTIFY on the same
-/// transaction: Postgres holds the notification until commit, so a listener
-/// never observes a watermark for an aborted write.
 fn insert_domain_event<C: GenericClient>(
     c: &mut C,
     p: &str,
@@ -1885,7 +1582,6 @@ fn list_domain_event_rows<C: GenericClient>(
     rows.iter().map(decode_event_row).collect()
 }
 
-/// The run's highest-sequence `kind` row, decoding only that row.
 fn latest_domain_event_row_of_kind<C: GenericClient>(
     c: &mut C,
     p: &str,
@@ -1904,9 +1600,6 @@ fn latest_domain_event_row_of_kind<C: GenericClient>(
     row.as_ref().map(decode_event_row).transpose()
 }
 
-/// Maintain the attempts / grader_results read-model projections inside the
-/// append transaction so they commit atomically with the event row and the
-/// lifecycle row.
 fn project_domain_event<C: GenericClient>(
     c: &mut C,
     p: &str,
@@ -1926,8 +1619,6 @@ fn project_domain_event<C: GenericClient>(
         _ => Ok(()),
     }
 }
-
-// --- grader_results -----------------------------------------------------------------------
 
 fn insert_grader_result<C: GenericClient>(
     c: &mut C,
@@ -2002,8 +1693,6 @@ fn list_grader_result_rows<C: GenericClient>(
         .collect()
 }
 
-// --- control_commands ---------------------------------------------------------------------
-
 fn control_command_from_row(row: &Row) -> Result<ControlCommandRecord, StoreError> {
     Ok(ControlCommandRecord {
         run_id: col(row, 1)?,
@@ -2014,8 +1703,6 @@ fn control_command_from_row(row: &Row) -> Result<ControlCommandRecord, StoreErro
         id: Some(col(row, 0)?),
     })
 }
-
-// --- Trait implementations ------------------------------------------------------------------
 
 impl LifecycleStore for PostgresStore {
     fn create_lifecycle(&self, lifecycle: &Lifecycle) -> Result<(), StoreError> {
@@ -2066,10 +1753,6 @@ impl TaskStore for PostgresStore {
             (column("graders"), column("tags"), column("context"));
         let p = self.partition();
         self.conn(|client| {
-            // One transaction so the identity row and the version row land
-            // together. The version row is immutable (ON CONFLICT DO NOTHING
-            // keeps the original created_at); the whole definition is part of
-            // the content hash.
             let mut tx = client.transaction().map_err(db)?;
             ensure_task_identity(&mut tx, p, &task.id, now)?;
             tx.execute(
@@ -2169,11 +1852,6 @@ impl DomainEventStore for PostgresStore {
     ) -> Result<Lifecycle, StoreError> {
         let p = self.partition();
         let (folded, sequence) = self.conn(|client| {
-            // One transaction: the version check, projection writes and
-            // event-row append are atomic, and SELECT ... FOR UPDATE on the
-            // lifecycle row keeps a concurrent appender from interleaving.
-            // A failure anywhere rolls the whole unit back when the
-            // transaction drops.
             let mut tx = client.transaction().map_err(db)?;
             let folded = match &event.payload {
                 DomainEventPayload::LifecycleInitialized(_) => {
@@ -2201,9 +1879,6 @@ impl DomainEventStore for PostgresStore {
             tx.commit().map_err(db)?;
             Ok((folded, sequence))
         })?;
-        // Signal only after the transaction commits so a woken consumer
-        // never observes a watermark for an uncommitted (or rolled-back)
-        // append.
         self.notifier.notify(&event.run_id, sequence);
         Ok(folded)
     }
@@ -2233,15 +1908,8 @@ impl AttemptStore for PostgresStore {
         let p = self.partition();
         self.conn(|client| {
             let Some(expected) = expected_version else {
-                // Unconditional upsert: a direct caller's write, or the
-                // domain-event projection (already inside the version-checked
-                // append transaction).
                 return upsert_attempt(&mut *client, p, run_id, attempt);
             };
-            // Versioned write (the harness's iteration-boundary aggregate
-            // rollup): verify the lifecycle's optimistic-concurrency key under
-            // FOR UPDATE in the same transaction as the upsert so a stale worker
-            // cannot clobber counters after the run moved on.
             let mut tx = client.transaction().map_err(db)?;
             let actual = stored_version(&mut tx, p, run_id, true)?
                 .ok_or_else(|| StoreError::lifecycle_not_found(run_id))?;
@@ -2291,9 +1959,6 @@ impl ControlCommandStore for PostgresStore {
         payload: JsonObject,
         now: DateTime<Utc>,
     ) -> Result<ControlCommandRecord, StoreError> {
-        // Persist verbatim (NULs aside, see the module docs). claimed_at stays NULL so the row joins the
-        // pending queue immediately; BIGSERIAL assigns id, the per-run
-        // enqueue-order key claim_commands consumes.
         let payload_json = nul_free_json(Value::Object(payload.clone()));
         let p = self.partition();
         let id: i64 = self.conn(|client| {
@@ -2317,12 +1982,6 @@ impl ControlCommandStore for PostgresStore {
         run_id: &str,
         now: DateTime<Utc>,
     ) -> Result<Vec<ControlCommandRecord>, StoreError> {
-        // Claim-once across concurrent workers: the inner SELECT pins each
-        // pending row with FOR UPDATE SKIP LOCKED, so a second worker running
-        // claim_commands at the same time sees no overlap with this caller's
-        // slice. The outer UPDATE then flips claimed_at and returns the row.
-        // RETURNING yields rows in arbitrary order; sort by id afterwards to
-        // honor the enqueue-order contract.
         let p = self.partition();
         let rows = self.conn(|client| {
             client
@@ -2348,9 +2007,6 @@ impl ControlCommandStore for PostgresStore {
     }
 
     fn delete_command(&self, command_id: i64) -> Result<(), StoreError> {
-        // Queue hygiene (spec 00025 FR-10): the consumer deletes an applied
-        // row only after the steering domain event committed. Unknown ids
-        // are a no-op by contract.
         let p = self.partition();
         self.conn(|client| {
             client
@@ -2450,7 +2106,6 @@ impl LedgerStore for PostgresStore {
     fn list_ledger_entries(&self, filter: &LedgerFilter) -> Result<Vec<LedgerEntry>, StoreError> {
         let p = self.partition();
         let prefix = filter.kind_prefix.clone().unwrap_or_default();
-        // NULL: no limit.
         let limit: Option<i64> = filter.newest.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
         self.conn(|client| {
             let rows = client
@@ -2525,8 +2180,6 @@ mod tests {
 
     #[test]
     fn invalid_schema_fails_before_any_connection_attempt() {
-        // An unroutable DSN: a connection attempt would surface a driver
-        // error, so a schema error proves validation ran first.
         let err =
             PostgresStore::connect("postgresql://u:p@127.0.0.1:1/db", "bad-name").unwrap_err();
         let StoreError::Backend(source) = &err else {

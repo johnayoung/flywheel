@@ -1,35 +1,3 @@
-//! Transcript grader runner + hard-limit enforcement.
-//!
-//! A [`TranscriptGrader`] on a [`Task`] carries two responsibilities that
-//! this module covers from a single source of truth:
-//!
-//! 1. **Hard limit enforcement during a run.** When `max_turns`,
-//!    `max_total_tokens`, or `max_wall_seconds` is set on a transcript
-//!    grader, the harness wraps the agent's message stream with
-//!    [`enforce_transcript_limits`] and the stream ends as soon as the first
-//!    limit is breached -- matching `docs/loop.md`'s requirement that
-//!    `max_turns` halts the agent before the grader stage is reached.
-//!
-//! 2. **Validation-time grading.** [`run_transcript_graders`] evaluates
-//!    every transcript grader against the observed totals and persists one
-//!    row per grader to `grader_results` with the documented payload shape:
-//!    `{"observed": {turns, total_tokens, wall_seconds}, "breached": "max_..."}`.
-//!    The runner reads the same grader spec the hard-limit enforcer used, so
-//!    the abort and the grading row agree on the breached field.
-//!
-//! Per `docs/task-schema.md` cost-order, transcript graders only run after
-//! command graders pass -- [`run_transcript_graders`] takes an explicit
-//! `command_passed` flag for the harness to wire that in.
-//!
-//! Messages are the opaque `serde_json::Value` shapes the invoker carries
-//! (`IterationResult::messages`): the serialized SDK message with its
-//! `message_type` discriminator (`"AssistantMessage"` / `"ResultMessage"`),
-//! the agent CLI's stream-json form (`"type": "assistant"` / `"result"`,
-//! usage nested under `message`), or the normalized `flywheel-agents` event
-//! the agents-backed invoker records (`"type": "message.assistant"` /
-//! `"tool.started"` / `"context.usage"` / `"session.finished"`, counters
-//! nested under `payload`).
-
 use crate::invoker::Usage;
 use crate::store::{GraderResultRecord, GraderResultStore, JsonObject, StoreError};
 use crate::task::{Grader, GraderType, Task, TranscriptGrader};
@@ -40,9 +8,6 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-/// The transcript limit a run breached. Serializes as the grader field name
-/// (`max_turns`, `max_total_tokens`, `max_wall_seconds`), which is what the
-/// persisted `breached` payload key carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BreachedField {
@@ -76,19 +41,12 @@ impl fmt::Display for BreachedField {
     }
 }
 
-/// Canonical evaluation order. Both hard-limit enforcement and
-/// validation-time grading evaluate fields in this order so multi-field
-/// graders converge on the same "first breach" verdict regardless of which
-/// path observed it first.
 pub const LIMIT_ORDER: [BreachedField; 3] = [
     BreachedField::MaxTurns,
     BreachedField::MaxTotalTokens,
     BreachedField::MaxWallSeconds,
 ];
 
-/// Usage keys that contribute to billable token totals. Every billed
-/// category -- input, output, cache-creation, cache-read -- counts against
-/// `max_total_tokens`.
 pub const USAGE_TOKEN_KEYS: [&str; 4] = [
     "input_tokens",
     "output_tokens",
@@ -96,11 +54,6 @@ pub const USAGE_TOKEN_KEYS: [&str; 4] = [
     "cache_read_input_tokens",
 ];
 
-/// Sum the documented token fields from a JSON `usage` object.
-///
-/// Missing, non-object, or non-numeric fields contribute zero; a numeric
-/// string is accepted (as Python's `int()` would). The result never goes
-/// below zero.
 pub fn total_tokens_from_usage(usage: Option<&Value>) -> u64 {
     let Some(Value::Object(usage)) = usage else {
         return 0;
@@ -117,7 +70,6 @@ pub fn total_tokens_from_usage(usage: Option<&Value>) -> u64 {
     u64::try_from(total).unwrap_or(0)
 }
 
-/// Sum the documented token fields from an invoker [`Usage`] breakdown.
 pub fn total_tokens_from_usage_map(usage: &Usage) -> u64 {
     USAGE_TOKEN_KEYS
         .iter()
@@ -125,11 +77,6 @@ pub fn total_tokens_from_usage_map(usage: &Usage) -> u64 {
         .sum()
 }
 
-/// One iteration's observed transcript totals.
-///
-/// The harness produces this from the iteration's signals plus a monotonic
-/// wall clock; the grader runner consumes it. `wall_seconds` is monotonic so
-/// a system clock change during a run cannot flip the verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptObservation {
     pub turns: u64,
@@ -137,11 +84,8 @@ pub struct TranscriptObservation {
     pub wall_seconds: f64,
 }
 
-/// A monotonic clock reading seconds, injectable so tests advance wall time
-/// deterministically without sleeping.
 pub type MonotonicClock = Arc<dyn Fn() -> f64 + Send + Sync>;
 
-/// Process-wide monotonic seconds, the analogue of `time.monotonic()`.
 pub fn monotonic_seconds() -> f64 {
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
     ORIGIN.get_or_init(Instant::now).elapsed().as_secs_f64()
@@ -151,17 +95,10 @@ fn default_clock() -> MonotonicClock {
     Arc::new(monotonic_seconds)
 }
 
-/// How a recorded message counts toward the transcript totals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MessageKind {
-    /// One agent turn (an SDK `AssistantMessage`, a stream-json `assistant`
-    /// line, or a normalized `message.assistant` / `tool.started` event).
     Assistant,
-    /// The terminal envelope carrying cumulative totals.
     Result,
-    /// A usage-only reading (`context.usage`): the claude-code normalizer
-    /// reports each assistant line's token counters on this event rather
-    /// than on the block events, so it adds tokens without adding a turn.
     Usage,
     Other,
 }
@@ -195,11 +132,6 @@ fn message_num_turns(msg: &Value) -> Option<u64> {
         .and_then(Value::as_u64)
 }
 
-/// Stateful accumulator that observes agent messages as they stream.
-///
-/// Used by [`enforce_transcript_limits`] to track running totals, and
-/// reusable by the harness to compute the final [`TranscriptObservation`]
-/// once the stream has been drained.
 pub struct TranscriptCounter {
     pub turns: u64,
     pub total_tokens: u64,
@@ -224,12 +156,10 @@ impl Default for TranscriptCounter {
 }
 
 impl TranscriptCounter {
-    /// Start counting now on the process monotonic clock.
     pub fn start() -> Self {
         Self::start_with_clock(default_clock())
     }
 
-    /// Start counting now on an injected monotonic clock.
     pub fn start_with_clock(clock: MonotonicClock) -> Self {
         let started_at_monotonic = clock();
         Self {
@@ -244,12 +174,6 @@ impl TranscriptCounter {
         self.started_at_monotonic
     }
 
-    /// Fold one streamed message into the running totals.
-    ///
-    /// An assistant message counts one turn and adds its usage. A result
-    /// message may report cumulative totals, so its usage and `num_turns`
-    /// are taken as a maximum -- the count is never lost when per-message
-    /// usage was absent but the final result reports the run's totals.
     pub fn observe(&mut self, msg: &Value) {
         match message_kind(msg) {
             MessageKind::Assistant => {
@@ -280,14 +204,6 @@ impl TranscriptCounter {
     }
 }
 
-/// Return the first field of `grader` strictly exceeded by `observed`, or
-/// `None` if every limit is respected.
-///
-/// "First" is canonical order ([`LIMIT_ORDER`]) so hard-limit aborts and
-/// validation-time grading converge on the same breached field even when
-/// multiple limits are set on one grader. Limits are inclusive: a run that
-/// ends exactly at the limit is a pass; only strictly exceeding triggers a
-/// breach.
 pub fn first_breach(
     grader: &TranscriptGrader,
     observed: &TranscriptObservation,
@@ -303,28 +219,12 @@ pub fn first_breach(
     })
 }
 
-/// What [`enforce_transcript_limits`] saw by the time the stream ended.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TranscriptLimitOutcome {
-    /// Totals observed over every forwarded message.
     pub observation: TranscriptObservation,
-    /// The breach that ended the stream early, or `None` when the source
-    /// was drained to completion.
     pub breached: Option<BreachedField>,
 }
 
-/// Forward messages from `next` into `sink` until any grader's first limit
-/// is breached, then stop the stream cleanly.
-///
-/// Each forwarded message updates a [`TranscriptCounter`]; after every
-/// forward the snapshot is compared against every grader's
-/// [`first_breach`]. When the first breach is observed the wrapper returns
-/// -- the consumer sees a clean end-of-stream and proceeds to envelope
-/// parsing. The grader runner, given the same observed totals, will then
-/// record the breach on the persisted row, so the abort and the row agree.
-///
-/// An empty `graders` slice makes this a transparent pass-through. `clock`
-/// defaults to the process monotonic clock when `None`.
 pub async fn enforce_transcript_limits<S, K>(
     mut next: S,
     mut sink: K,
@@ -356,7 +256,6 @@ where
     }
 }
 
-/// Snapshot the grader object as it appeared in the task at run time.
 pub fn grader_spec_snapshot(grader: &TranscriptGrader) -> JsonObject {
     let mut spec = JsonObject::new();
     spec.insert("type".into(), json!("transcript"));
@@ -375,9 +274,6 @@ pub fn grader_spec_snapshot(grader: &TranscriptGrader) -> JsonObject {
     spec
 }
 
-/// Build the documented transcript payload:
-/// `{"observed": {turns, total_tokens, wall_seconds}, "breached"?: "max_..."}`.
-/// `breached` is omitted when the grader passed.
 pub fn transcript_payload(
     observation: &TranscriptObservation,
     breached: Option<BreachedField>,
@@ -397,8 +293,6 @@ pub fn transcript_payload(
     payload
 }
 
-/// Assemble (without persisting) the `grader_type="transcript"` record for
-/// one grader at `ordinal`, grading `observation` against it.
 pub fn build_transcript_result(
     grader: &TranscriptGrader,
     observation: &TranscriptObservation,
@@ -425,19 +319,6 @@ pub fn build_transcript_result(
     }
 }
 
-/// Evaluate every [`TranscriptGrader`] on `task.graders` and persist one
-/// `grader_results` row per execution in list order.
-///
-/// Cost-order is honored at two scales:
-///
-/// * Across types: when `command_passed` is `false` the runner returns an
-///   empty list without persisting any row -- transcript graders are
-///   skipped entirely when an earlier (cheaper) type failed.
-/// * Within type: on the first failing transcript grader, later transcript
-///   graders are not graded.
-///
-/// Non-transcript graders in `task.graders` are ignored without persisting
-/// any row; `ordinal` is each grader's index in `task.graders`.
 pub fn run_transcript_graders<S, F>(
     task: &Task,
     observation: &TranscriptObservation,
@@ -512,7 +393,6 @@ mod tests {
         }
     }
 
-    /// A monotonic clock advancing `step` per read, or manually.
     struct FakeClock {
         value: Mutex<f64>,
         step: f64,
@@ -610,8 +490,6 @@ mod tests {
         run_transcript_graders(task, observation, store, "r1", 1, true, || at(0)).unwrap()
     }
 
-    // --- total_tokens_from_usage ------------------------------------------
-
     #[test]
     fn sums_all_documented_token_fields() {
         let usage = json!({
@@ -661,8 +539,6 @@ mod tests {
         .collect();
         assert_eq!(total_tokens_from_usage_map(&usage), 15);
     }
-
-    // --- first_breach ------------------------------------------------------
 
     #[test]
     fn first_breach_none_when_within_every_limit() {
@@ -715,8 +591,6 @@ mod tests {
         );
     }
 
-    // --- TranscriptCounter -------------------------------------------------
-
     #[test]
     fn observe_increments_turns_per_assistant_message() {
         let mut counter = TranscriptCounter::start_with_clock(Arc::new(|| 0.0));
@@ -752,7 +626,6 @@ mod tests {
         ));
         assert_eq!(counter.total_tokens, 150);
         assert_eq!(counter.turns, 5);
-        // A lower result total never shrinks what was already counted.
         counter.observe(&result(1, Some(json!({"input_tokens": 1}))));
         assert_eq!(counter.total_tokens, 150);
         assert_eq!(counter.turns, 5);
@@ -772,10 +645,6 @@ mod tests {
 
     #[test]
     fn observe_understands_normalized_agent_events() {
-        // The agents-backed invoker records normalized flywheel-agents
-        // events: text blocks and tool calls are turns, the claude-code
-        // normalizer's context.usage carries the line's counters, and the
-        // session.finished payload carries the cumulative totals.
         let mut counter = TranscriptCounter::start_with_clock(Arc::new(|| 0.0));
         counter.observe(&json!({"type": "message.assistant", "payload": {"text": "hi"}}));
         counter.observe(&json!({"type": "context.usage", "payload": {"usage": {"input_tokens": 5, "output_tokens": 1}}}));
@@ -808,8 +677,6 @@ mod tests {
         assert!(monotonic_seconds() >= counter.started_at_monotonic());
     }
 
-    // --- enforce_transcript_limits -----------------------------------------
-
     #[tokio::test]
     async fn passes_through_when_no_graders() {
         let messages = vec![assistant(None), assistant(None), result(2, None)];
@@ -823,7 +690,6 @@ mod tests {
     async fn aborts_stream_when_max_turns_exceeded() {
         let messages: Vec<_> = (0..5).map(|_| assistant(None)).collect();
         let (out, outcome) = drain(messages, &[grader(Some(2), None, None)], None).await;
-        // Turn 1 (1 not > 2), turn 2 (2 not > 2), turn 3 (3 > 2 -> abort).
         assert_eq!(out.len(), 3);
         assert_eq!(outcome.breached, Some(BreachedField::MaxTurns));
         assert_eq!(outcome.observation.turns, 3);
@@ -870,8 +736,6 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(outcome.breached, Some(BreachedField::MaxTurns));
     }
-
-    // --- run_transcript_graders --------------------------------------------
 
     #[test]
     fn passing_grader_persists_observed_without_breached() {
@@ -1013,8 +877,6 @@ mod tests {
         assert_eq!(keys, vec![("r1".to_owned(), 1, 0), ("r1".to_owned(), 1, 2)]);
     }
 
-    // --- Abort and row agree on the breached field -------------------------
-
     #[tokio::test]
     async fn abort_and_persisted_row_agree_for_every_field() {
         let cases: Vec<(TranscriptGrader, Vec<Value>, f64, BreachedField)> = vec![
@@ -1042,8 +904,6 @@ mod tests {
         for (g, source, step, expected) in cases {
             let clock = FakeClock::new(0.0, step);
             let shared = clock.clock();
-            // The harness keeps its own counter over the forwarded messages,
-            // sharing the enforcer's clock.
             let mut counter = TranscriptCounter::start_with_clock(Arc::clone(&shared));
             let mut it = source.into_iter();
             let outcome = enforce_transcript_limits(

@@ -1,20 +1,9 @@
-//! Blocked-`requires` serialization, task-aware validation, and the
-//! round-trip parser for the persisted `blocked_requires_json` column.
-//!
-//! The serialized shape mirrors the envelope parser's input shape (each
-//! predicate as `{type, ...fields}`) so a round trip through the persisted
-//! column reconstructs identical [`BlockedRequirement`] values. This is the
-//! single chokepoint for that shape so the harness, the event payload, and
-//! recheck-time parsing cannot drift.
-
 use crate::envelope::BlockedRequirement;
 use crate::task::{Grader, Task};
 use crate::telemetry_file::{JsonStyle, python_json_dumps};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// Render `requires` as a stable, JSON-ready list of objects (order
-/// preserved).
 pub fn serialize_requires(requires: &[BlockedRequirement]) -> Vec<Value> {
     requires
         .iter()
@@ -30,8 +19,6 @@ pub fn serialize_requires(requires: &[BlockedRequirement]) -> Vec<Value> {
         .collect()
 }
 
-/// The `blocked_requires_json` column text for an already-serialized
-/// predicate list: Python's `json.dumps(list)` byte-for-byte.
 pub fn requires_json(serialized: &[Value]) -> String {
     python_json_dumps(
         &Value::Array(serialized.to_vec()),
@@ -39,7 +26,6 @@ pub fn requires_json(serialized: &[Value]) -> String {
     )
 }
 
-/// The named graders of `task`, keyed by name (unnamed graders are skipped).
 pub fn graders_by_name(task: &Task) -> BTreeMap<&str, &Grader> {
     task.graders
         .iter()
@@ -47,13 +33,6 @@ pub fn graders_by_name(task: &Task) -> BTreeMap<&str, &Grader> {
         .collect()
 }
 
-/// Return an error string when any predicate is unresolvable against
-/// `task`; otherwise `None`.
-///
-/// The envelope parser cannot validate `command_grader` predicates in
-/// isolation (it has no [`Task`]); a predicate that names a grader missing
-/// from `task.graders`, or present but of the wrong type, is a protocol
-/// failure.
 pub fn validate_blocked_requires_against_task(
     requires: &[BlockedRequirement],
     task: &Task,
@@ -99,8 +78,6 @@ fn non_empty_string(entry: &serde_json::Map<String, Value>, key: &str) -> Option
         .map(str::to_owned)
 }
 
-/// Round-trip the persisted `blocked_requires_json` back into typed
-/// predicates, or return an error string describing the corruption.
 pub fn parse_blocked_requires_json(payload: &str) -> Result<Vec<BlockedRequirement>, String> {
     let data: Value = serde_json::from_str(payload)
         .map_err(|err| format!("blocked_requires_json is not valid JSON: {err}"))?;

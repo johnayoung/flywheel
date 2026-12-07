@@ -1,23 +1,3 @@
-//! Docker lifecycle primitives for the container sandbox backend.
-//!
-//! Increment G3 of spec 00044. SDK-free: pure subprocess orchestration of the
-//! `docker` CLI; the agent runs as *its own* CLI inside the image, so nothing
-//! here links a vendor SDK.
-//!
-//! The argv construction is factored into pure [`build_run_argv`] /
-//! [`build_exec_argv`] functions so the flag mapping is unit-testable without
-//! a running daemon; the [`Docker`] client adds the subprocess I/O. Every
-//! *management* call (image/network inspect, network create, container
-//! stop/rm, the exit-time force-remove) runs under a wall-clock ceiling so a
-//! hung `dockerd` surfaces as a distinguishable [`DockerError::Timeout`]
-//! rather than wedging the caller while it holds a lease.
-//!
-//! Patterns adopted from `mattpocock/sandcastle`: a single long-lived
-//! container per sandbox (`docker run -d` against an image whose `ENTRYPOINT`
-//! is `sleep infinity`), `docker exec` per command, line-streamed stdout with
-//! a bounded tail, UID/GID alignment for bind mounts, and a pre-flight
-//! image+UID check.
-
 use flywheel_agents::hosts::{
     DEFAULT_KILL_GRACE, container_group_signal_argv, container_pgid_file, pgid_scoped_command,
     run_signal_blocking,
@@ -32,61 +12,20 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// The agent's home inside the image (`HOME`; `~/.claude` lives under it).
 pub const DEFAULT_AGENT_HOME: &str = "/home/agent";
-/// Where the host worktree is bind-mounted inside the container.
 pub const DEFAULT_WORKDIR: &str = "/home/agent/workspace";
-/// Cap on the retained stdout/stderr tail (characters per stream) so a long
-/// agent run cannot accumulate unbounded output in memory; lines are still
-/// delivered live to the `on_line` observer as they arrive.
 pub const DEFAULT_MAX_TAIL_CHARS: usize = 64 * 1024;
-/// Wall-clock ceiling for `docker run -d` (image pull + container start).
 pub const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(120);
 
-// --- flywheel owner marker --------------------------------------------------
-// Every container this backend creates carries OWNER_LABEL as a Docker label;
-// the orphan-reap scan filters on the SAME identifier via OWNER_LABEL_SELECTOR.
-// Both derive from one constant so the marker written at creation and the
-// selector read by the scan can never drift: the scan matches exactly the
-// containers this backend creates and never an unrelated one. The label rides
-// in `docker ps` / `docker inspect` output, so the reaper keys on it, not on
-// the disposable per-task `--name` (spec 00044 G5). The value is a presence
-// flag; selection is by key, so its content is irrelevant.
-
-/// The label key every flywheel-owned container carries.
 pub const OWNER_LABEL: &str = "flywheel.owner";
-/// The label value (a presence flag; selection is by key).
 pub const OWNER_LABEL_VALUE: &str = "1";
-/// The single `docker ps --filter <...>` argument that selects flywheel-owned
-/// containers. Consumers import this rather than re-deriving the string.
 pub const OWNER_LABEL_SELECTOR: &str = "label=flywheel.owner";
 
-// --- owning-process identity -------------------------------------------------
-// Several flywheel processes may share one Docker daemon (a worker pool, an
-// autopilot, workers for other repos, other hosts on a remote daemon). The
-// startup reap must remove only containers whose owning process is provably
-// dead, so every container also records who started it: the host name, the
-// pid, and (on Linux) the process start time, which guards against a recycled
-// pid. Liveness is only observable inside the owner's pid namespace, so the
-// namespace identity (`/proc/self/ns/pid`) is recorded too: a container from
-// another host, or from another pid namespace on the same host (a sibling
-// WSL2 distro or a containerised worker sharing the daemon and the host
-// name), is never reaped -- its owner's liveness cannot be observed from here. A legacy container carrying the presence
-// marker but no owner identity (started before these labels existed) is
-// reaped as before.
-
-/// Label: the host name of the process that started the container.
 pub const OWNER_HOST_LABEL: &str = "flywheel.owner-host";
-/// Label: the pid of the process that started the container.
 pub const OWNER_PID_LABEL: &str = "flywheel.owner-pid";
-/// Label: the owning process's start time (`/proc/<pid>/stat` field 22, in
-/// clock ticks since boot); absent where `/proc` is unavailable.
 pub const OWNER_START_LABEL: &str = "flywheel.owner-start";
-/// Label: the owning process's pid namespace (`/proc/self/ns/pid` link
-/// target, e.g. `pid:[4026531836]`); absent where `/proc` is unavailable.
 pub const OWNER_PIDNS_LABEL: &str = "flywheel.owner-pidns";
 
-/// Who started a container: host, pid, and (when observable) start time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerIdentity {
     pub host: String,
@@ -96,7 +35,6 @@ pub struct OwnerIdentity {
 }
 
 impl OwnerIdentity {
-    /// This process's identity.
     pub fn current() -> Self {
         let pid = std::process::id();
         Self {
@@ -107,7 +45,6 @@ impl OwnerIdentity {
         }
     }
 
-    /// The owner labels to stamp on a container this identity starts.
     pub fn labels(&self) -> BTreeMap<String, String> {
         let mut labels = BTreeMap::from([
             (OWNER_HOST_LABEL.to_owned(), self.host.clone()),
@@ -123,14 +60,11 @@ impl OwnerIdentity {
     }
 }
 
-/// This host's name (`COMPUTERNAME` on Windows); empty if it cannot be
-/// read.
 #[cfg(windows)]
 pub fn local_hostname() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_default()
 }
 
-/// This host's name (`gethostname(2)`); empty if it cannot be read.
 #[cfg(unix)]
 pub fn local_hostname() -> String {
     let mut buf = [0u8; 256];
@@ -144,29 +78,18 @@ pub fn local_hostname() -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
-/// This process's pid namespace identity (the `/proc/self/ns/pid` link
-/// target); `None` where `/proc` is unavailable (macOS).
 pub fn local_pid_namespace() -> Option<String> {
     std::fs::read_link("/proc/self/ns/pid")
         .ok()
         .map(|target| target.to_string_lossy().into_owned())
 }
 
-/// A process's start time: field 22 of `/proc/<pid>/stat`, read after the
-/// parenthesised command name (which may itself contain spaces or `)`).
-/// `None` when the process is gone or `/proc` is unavailable.
 pub fn process_start_time(pid: u32) -> Option<String> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let after_comm = &stat[stat.rfind(')')? + 1..];
-    // Fields after the command name start at field 3 (state), so field 22
-    // is the 20th whitespace-separated token here.
     after_comm.split_whitespace().nth(19).map(str::to_owned)
 }
 
-/// Whether `pid` names a live process on this host (`kill(pid, 0)`: success
-/// or `EPERM` means it exists) that is not a zombie: an owner that exited
-/// but was never reaped by its parent still answers `kill(pid, 0)` (and
-/// keeps its start time), yet runs nothing -- its container is an orphan.
 #[cfg(unix)]
 pub fn pid_alive(pid: u32) -> bool {
     let Ok(raw) = libc::pid_t::try_from(pid) else {
@@ -183,15 +106,11 @@ pub fn pid_alive(pid: u32) -> bool {
     !is_zombie(pid)
 }
 
-/// Windows: not known to be gone, so an owner is taken to be alive and its
-/// container is never reaped as an orphan from here.
 #[cfg(not(unix))]
 pub fn pid_alive(_pid: u32) -> bool {
     true
 }
 
-/// Whether `/proc/<pid>/stat` names a zombie (`Z`) or dead (`X`) process;
-/// unreadable (no `/proc`, or gone meanwhile): not known to be one.
 #[cfg(unix)]
 fn is_zombie(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
@@ -203,8 +122,6 @@ fn is_zombie(pid: u32) -> bool {
         .is_some_and(|state| state == 'Z' || state == 'X')
 }
 
-/// One flywheel-owned container as `docker ps` reports it, with whatever
-/// owner identity labels it carries (empty when absent).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedContainer {
     pub name: String,
@@ -215,13 +132,6 @@ pub struct OwnedContainer {
 }
 
 impl OwnedContainer {
-    /// Whether the startup reap may remove this container, judged from
-    /// `local_host` / `local_pid_namespace` (empty where unobservable): a
-    /// legacy container without owner labels is reapable; a container from
-    /// another host or another pid namespace never is; otherwise it is reapable
-    /// only when its owner is provably dead -- the pid is not alive, or the
-    /// recorded start time no longer matches the live process (a recycled
-    /// pid). Unparseable owner labels are not proof of death, so they keep.
     pub fn owner_is_dead(
         &self,
         local_host: &str,
@@ -251,54 +161,33 @@ impl OwnedContainer {
     }
 }
 
-/// Poll interval for the deadline-bounded child wait.
 const WAIT_POLL: Duration = Duration::from_millis(10);
 
-/// The default-on wall-clock ceiling for every docker *management* call.
-///
-/// Resolved from the shared deadline config (spec 00066, D-1) so the
-/// magnitude lives in one place and an operator override flows through the
-/// same surface as the other call classes. `None` is the unbounded opt-out;
-/// the default is finite so a hung `dockerd` cannot wedge the caller.
 pub fn default_management_timeout() -> Option<Duration> {
     resolve_deadlines(std::iter::empty()).duration_for_class(DeadlineClass::DockerManagement)
 }
 
-/// A `docker` invocation failed.
-///
-/// [`DockerError::Timeout`] and [`DockerError::ExecTimeout`] are the
-/// distinguishable *timeout* shapes (see [`DockerError::is_timeout`]): the
-/// best-effort callers (`image_exists` / `network_exists` /
-/// `remove_container` / `force_remove_container` / `list_owned_containers`)
-/// swallow ordinary failures but propagate a timeout, because a timeout means
-/// the daemon is wedged, which the caller must learn about rather than
-/// silently treat as "absent" or "already gone".
 #[derive(Debug, thiserror::Error)]
 pub enum DockerError {
-    /// A management call exceeded its wall-clock ceiling.
     #[error("docker {subcommand} timed out after {}s", timeout.as_secs_f64())]
     Timeout {
         subcommand: String,
         timeout: Duration,
     },
-    /// The `docker` binary could not be spawned.
     #[error("docker {subcommand} failed: {source}")]
     Spawn {
         subcommand: String,
         #[source]
         source: std::io::Error,
     },
-    /// A non-zero exit.
     #[error("docker {subcommand} failed (exit {exit_code}): {detail}")]
     Failed {
         subcommand: String,
         exit_code: i32,
         detail: String,
     },
-    /// The pre-flight found no local image.
     #[error("image {image:?} not found locally; build it first")]
     ImageNotFound { image: String },
-    /// The pre-flight found the image's baked UID differs from the host's.
     #[error(
         "UID mismatch: image {image:?} was built with UID {image_uid}, but the host expects \
          {expected_uid}. Rebuild the image with --build-arg AGENT_UID={expected_uid}, or pass \
@@ -309,14 +198,10 @@ pub enum DockerError {
         image_uid: u32,
         expected_uid: u32,
     },
-    /// A `docker exec` exceeded its wall-clock ceiling and was killed.
     #[error("docker exec timed out after {}s", timeout.as_secs_f64())]
     ExecTimeout { timeout: Duration },
-    /// A container env entry cannot be carried in a Docker env file. Names
-    /// the key and the reason only; the value may be a secret.
     #[error("container env {key:?} cannot be passed to docker: {reason}")]
     InvalidEnv { key: String, reason: &'static str },
-    /// The private env file for `docker run` could not be written.
     #[error("could not write the docker env file: {source}")]
     EnvFile {
         #[source]
@@ -325,8 +210,6 @@ pub enum DockerError {
 }
 
 impl DockerError {
-    /// Whether this is a wall-clock timeout (a wedged daemon or a hung exec),
-    /// as opposed to an ordinary failure a best-effort caller may swallow.
     pub fn is_timeout(&self) -> bool {
         matches!(
             self,
@@ -335,16 +218,13 @@ impl DockerError {
     }
 }
 
-/// Outcome of one `docker exec`: bounded tails plus the exit code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecResult {
     pub stdout: String,
     pub stderr: String,
-    /// The exit code, or the negated signal number when signal-terminated.
     pub exit_code: i32,
 }
 
-/// A host-to-container bind mount (`-v host:sandbox[:ro]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeMount {
     pub host_path: String,
@@ -366,14 +246,12 @@ impl VolumeMount {
         self
     }
 
-    /// The `-v` flag value.
     pub fn to_flag(&self) -> String {
         let suffix = if self.readonly { ":ro" } else { "" };
         format!("{}:{}{suffix}", self.host_path, self.sandbox_path)
     }
 }
 
-/// Accumulate text but retain only the last `max_chars` characters.
 struct BoundedTail {
     max_chars: usize,
     sep: &'static str,
@@ -411,10 +289,6 @@ impl BoundedTail {
     }
 }
 
-/// Everything `docker run -d` needs for one sandbox container.
-///
-/// A plain data shape so the argv mapping is pure and assertable; see
-/// [`build_run_argv`] for the flag order.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RunSpec {
     pub name: String,
@@ -428,9 +302,6 @@ pub struct RunSpec {
     pub devices: Vec<String>,
     pub cpus: Option<f64>,
     pub labels: BTreeMap<String, String>,
-    /// An explicit command override appended after the image (e.g. a
-    /// generic base image kept alive with `sleep infinity`); empty relies on
-    /// the image's own `ENTRYPOINT`.
     pub command: Vec<String>,
 }
 
@@ -474,17 +345,6 @@ impl RunSpec {
     }
 }
 
-/// Render `env` as the contents of a Docker `--env-file`. Pure.
-///
-/// One `KEY=VALUE` line per entry; Docker reads each value verbatim after the
-/// first `=`. A key the format cannot carry (empty, containing `=`,
-/// whitespace or a control character, or starting with `#` or a byte-order
-/// mark, which Docker would skip or reject) and a value containing a line
-/// break or NUL are refused, naming only the key, never the value.
-///
-/// # Errors
-///
-/// [`DockerError::InvalidEnv`] for the first entry the format cannot carry.
 pub fn render_env_file(env: &BTreeMap<String, String>) -> Result<String, DockerError> {
     let mut text = String::new();
     for (key, value) in env {
@@ -517,26 +377,6 @@ pub fn render_env_file(env: &BTreeMap<String, String>) -> Result<String, DockerE
     Ok(text)
 }
 
-/// Build the `docker run -d` argv. Pure, no subprocess.
-///
-/// `spec.env` values never appear on the argv: a process command line is
-/// readable by every local user (`ps`, `/proc/<pid>/cmdline`), and the env
-/// carries the agent's credentials. They travel in `env_file`, the path of a
-/// private file holding [`render_env_file`]'s output, passed as
-/// `--env-file`; [`Docker::start_container`] writes and removes it. With
-/// `env_file` `None` no env is passed.
-///
-/// Flag order is deterministic (env file, volumes, workdir, user, network,
-/// groups, devices, cpus, labels) so it is assertable in tests. The
-/// container is detached: it stays alive for subsequent `docker exec` calls
-/// via the image's `sleep infinity` entrypoint (or the explicit `command`
-/// override). It is deliberately not auto-removed: a container whose
-/// process died stays inspectable (`docker inspect` / `docker logs`) for
-/// the post-mortem, and removal is owned by the explicit teardown
-/// ([`Docker::remove_container`]), the exit-time [`CleanupRegistry`], and
-/// the startup orphan reap, which all `docker rm` it. Labels emit `--label key=value`; the flywheel-owner
-/// marker is threaded through here by [`Docker::start_container`] so every
-/// real container carries it. No label is added when `labels` is empty.
 pub fn build_run_argv(spec: &RunSpec, env_file: Option<&Path>) -> Vec<String> {
     let mut argv: Vec<String> = ["docker", "run", "-d", "--name"]
         .into_iter()
@@ -584,13 +424,6 @@ pub fn build_run_argv(spec: &RunSpec, env_file: Option<&Path>) -> Vec<String> {
     argv
 }
 
-/// Build a `docker exec ... sh -c <command>` argv. Pure, no subprocess.
-///
-/// `interactive` adds `-i` so a prompt can be piped on stdin (avoiding the
-/// Linux per-arg `ARG_MAX` limit). `cwd` sets the working directory.
-/// `pgid_file` runs the command under the flywheel-agents process-group
-/// wrapper ([`pgid_scoped_command`]) that records the in-container group id
-/// there, so a timeout can signal the whole in-container tree.
 pub fn build_exec_argv(
     name: &str,
     command: &str,
@@ -615,22 +448,12 @@ pub fn build_exec_argv(
     argv
 }
 
-/// Options for [`Docker::exec_in_container`].
 #[derive(Debug, Clone, Default)]
 pub struct ExecOptions {
-    /// Piped to the command's stdin (adds `-i`); `None` closes stdin.
     pub stdin: Option<String>,
-    /// The in-container working directory (`-w`).
     pub cwd: Option<String>,
-    /// Retained tail per stream; `None` is [`DEFAULT_MAX_TAIL_CHARS`].
     pub max_tail_chars: Option<usize>,
-    /// Wall-clock ceiling for the whole exec; expiry terminates the
-    /// in-container process group (SIGTERM, `kill_grace`, SIGKILL), kills
-    /// the client, and surfaces [`DockerError::ExecTimeout`]. `None` is
-    /// unbounded (the caller passes the resolved `exec_timeout`).
     pub timeout: Option<Duration>,
-    /// SIGTERM-to-SIGKILL grace for the in-container group on a timeout;
-    /// `None` is [`DEFAULT_KILL_GRACE`].
     pub kill_grace: Option<Duration>,
 }
 
@@ -648,8 +471,6 @@ fn status_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(-1)
 }
 
-/// Poll `child` until it exits or `deadline` passes; on expiry kill it and
-/// reap it, returning `None`.
 fn wait_until(child: &Mutex<Child>, deadline: Option<Instant>) -> Option<ExitStatus> {
     loop {
         let mut guard = child
@@ -670,10 +491,6 @@ fn wait_until(child: &Mutex<Child>, deadline: Option<Instant>) -> Option<ExitSta
     }
 }
 
-/// Stop a timed-out `docker exec` and everything it started in the
-/// container: SIGTERM the recorded in-container group, give the client
-/// `grace` to exit with it, SIGKILL-sweep the group (survivors that ignore
-/// SIGTERM; also removes the pgid file), then kill the local client.
 fn terminate_in_container_tree(
     child: &Mutex<Child>,
     term_argv: &[String],
@@ -699,7 +516,6 @@ fn terminate_in_container_tree(
     let _ = guard.kill();
 }
 
-/// Read a pipe to its end on a thread, returning the bytes.
 fn drain_to_end<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut buffer = Vec::new();
@@ -708,13 +524,6 @@ fn drain_to_end<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<V
     })
 }
 
-/// A `docker` CLI client.
-///
-/// `program` is the argv prefix every call is spliced onto, `["docker"]` by
-/// default; tests point it at a script so the deadline and argv contracts
-/// are provable against a real (hanging or recording) child. The same
-/// prefix is handed to the `DockerExecHost` the strategy builds, so the
-/// management calls and the agent exec share one docker binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Docker {
     program: Vec<String>,
@@ -727,16 +536,12 @@ impl Default for Docker {
 }
 
 impl Docker {
-    /// The real `docker` on `PATH`.
     pub fn new() -> Self {
         Self {
             program: vec!["docker".into()],
         }
     }
 
-    /// A client that runs `program` in place of `docker` (first element is
-    /// the executable, the rest leading arguments). Panics on an empty
-    /// prefix: there is nothing to execute.
     pub fn with_program(program: Vec<String>) -> Self {
         assert!(
             !program.is_empty(),
@@ -749,15 +554,12 @@ impl Docker {
         &self.program
     }
 
-    /// Replace the leading `docker` of a built argv with this client's
-    /// program prefix.
     fn rebase(&self, argv: Vec<String>) -> Vec<String> {
         let mut rebased = self.program.clone();
         rebased.extend(argv.into_iter().skip(1));
         rebased
     }
 
-    /// Run a docker subcommand under `timeout`, returning stdout.
     fn run(&self, argv: Vec<String>, timeout: Option<Duration>) -> Result<String, DockerError> {
         let subcommand = argv.get(1).cloned().unwrap_or_default();
         let argv = self.rebase(argv);
@@ -805,8 +607,6 @@ impl Docker {
         Ok(stdout)
     }
 
-    /// Run a management subcommand whose ordinary failure is benign: `Ok(None)`
-    /// on a non-zero exit or spawn error, `Err` only for a timeout.
     fn run_best_effort(
         &self,
         argv: Vec<String>,
@@ -819,7 +619,6 @@ impl Docker {
         }
     }
 
-    /// Whether `image` is present locally. `Err` only on a timeout.
     pub fn image_exists(
         &self,
         image: &str,
@@ -829,13 +628,6 @@ impl Docker {
         Ok(self.run_best_effort(argv, timeout)?.is_some())
     }
 
-    /// Pre-flight: the image must exist and its baked `USER` UID (when
-    /// numeric) must equal `expected_uid`.
-    ///
-    /// Misaligned UIDs are the #1 bind-mount gotcha: files the container
-    /// writes land owned by the wrong host user and the orchestrator cannot
-    /// read them back. A non-numeric or absent `USER` cannot be compared and
-    /// is allowed.
     pub fn check_image_uid(
         &self,
         image: &str,
@@ -877,11 +669,6 @@ impl Docker {
         Ok(())
     }
 
-    /// `docker run -d` a detached container; return its id.
-    ///
-    /// The flywheel-owner marker ([`OWNER_LABEL`]) is always folded in so
-    /// every container this backend starts is selectable by
-    /// [`OWNER_LABEL_SELECTOR`]; caller-supplied labels are merged on top.
     pub fn start_container(
         &self,
         spec: &RunSpec,
@@ -892,19 +679,10 @@ impl Docker {
             .labels
             .entry(OWNER_LABEL.to_owned())
             .or_insert_with(|| OWNER_LABEL_VALUE.to_owned());
-        // The owner identity the startup reap judges liveness by, stamped as
-        // a unit: a caller that supplies any owner label (a supervisor
-        // starting on a child's behalf) keeps its own set untouched, so this
-        // process's start time or namespace is never mixed into another
-        // process's identity.
         let identity = OwnerIdentity::current().labels();
         if !identity.keys().any(|key| labelled.labels.contains_key(key)) {
             labelled.labels.extend(identity);
         }
-        // The env (agent credentials included) goes through a private file
-        // (created 0600 in the temp dir), never the argv. It is removed when
-        // `env_file` drops, after the client has exited: Docker reads it
-        // client-side before contacting the daemon.
         let env_file = if labelled.env.is_empty() {
             None
         } else {
@@ -927,23 +705,6 @@ impl Docker {
         Ok(out.trim().to_owned())
     }
 
-    /// `docker exec` a shell command, streaming stdout line-by-line.
-    ///
-    /// Each stdout line is delivered live to `on_line` (for a stream parser
-    /// or idle watchdog) and only a bounded tail is retained in the returned
-    /// [`ExecResult`]. Stdin is written on a dedicated thread so a large
-    /// prompt cannot deadlock against the child's early output. The whole
-    /// operation is bounded by `options.timeout`, not just the final wait: a
-    /// child that holds stdout open and silent is killed on expiry, which
-    /// closes stdout and ends the read loop.
-    ///
-    /// Killing the local `docker exec` client does not stop the process it
-    /// started in the container, so the command runs under the
-    /// flywheel-agents process-group wrapper (the same mechanism as
-    /// `DockerExecHost`): on expiry the recorded in-container group gets
-    /// SIGTERM through a second `docker exec`, then SIGKILL after
-    /// `options.kill_grace` (which also removes the per-exec `/tmp` file),
-    /// and only then is the client killed. A normal exit removes the file.
     pub fn exec_in_container(
         &self,
         name: &str,
@@ -1004,11 +765,6 @@ impl Docker {
         let stdout = child.stdout.take();
         let child = Arc::new(Mutex::new(child));
 
-        // Watchdog for the whole exec: a child that never closes stdout would
-        // block the line loop forever. On expiry the in-container group is
-        // terminated (TERM, grace, KILL sweep) and the client killed, which
-        // closes stdout. The sender is dropped once the client is reaped to
-        // retire the watchdog.
         let timed_out = Arc::new(AtomicBool::new(false));
         let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
         let watchdog = options.timeout.map(|timeout| {
@@ -1068,7 +824,6 @@ impl Docker {
         })
     }
 
-    /// Whether a Docker network named `name` exists. `Err` only on a timeout.
     pub fn network_exists(
         &self,
         name: &str,
@@ -1078,13 +833,6 @@ impl Docker {
         Ok(self.run_best_effort(argv, timeout)?.is_some())
     }
 
-    /// Create `name` as a Docker `--internal` network if absent (idempotent).
-    ///
-    /// Internal networks have no external connectivity (Docker provisions no
-    /// gateway), so a container attached to one cannot egress. This is the
-    /// real enforcement for `[sandbox.network] policy = "deny"` with no
-    /// `allow_hosts` (spec 00044 G6); fine-grained `allow_hosts` is delegated
-    /// to an operator-provisioned egress-proxy network instead.
     pub fn ensure_internal_network(
         &self,
         name: &str,
@@ -1100,17 +848,6 @@ impl Docker {
         Ok(())
     }
 
-    /// Stop and remove a container, best-effort (ignores "not found").
-    ///
-    /// `timeout` bounds each stop/rm so a hung `dockerd` cannot wedge
-    /// teardown while the worker holds its lease; an ordinary failure (e.g.
-    /// the container is already gone) is swallowed, but
-    /// a timeout propagates so it is not mistaken for a clean removal.
-    ///
-    /// A `stop` that times out leaves the container running, so removal
-    /// falls through to `docker rm -f` (kill + remove in one call) instead of
-    /// abandoning it; only when that also times out does the stop timeout
-    /// propagate.
     pub fn remove_container(
         &self,
         name: &str,
@@ -1126,9 +863,6 @@ impl Docker {
         Ok(())
     }
 
-    /// `docker rm -f` a container, swallowing spawn/exit errors (crash
-    /// cleanup). A timeout still propagates so the wedge is distinguishable;
-    /// [`CleanupRegistry::flush`] catches it so exit-time cleanup completes.
     pub fn force_remove_container(
         &self,
         name: &str,
@@ -1138,14 +872,6 @@ impl Docker {
         Ok(())
     }
 
-    /// Names of every flywheel-owned container (running or exited).
-    ///
-    /// Runs `docker ps -a --filter <OWNER_LABEL_SELECTOR> --format {{.Names}}`,
-    /// selecting on the shared owner label alone, so an unrelated container
-    /// the daemon happens to be running is never returned. Best-effort: an
-    /// ordinary docker failure (e.g. the daemon is absent) yields an empty
-    /// list, but a timeout propagates so a wedged daemon is not silently
-    /// mistaken for "no containers".
     pub fn list_owned_containers(
         &self,
         timeout: Option<Duration>,
@@ -1170,10 +896,6 @@ impl Docker {
             .collect())
     }
 
-    /// Every flywheel-owned container with its owner identity labels.
-    ///
-    /// Same selection and failure contract as
-    /// [`Docker::list_owned_containers`]; a missing label reads as empty.
     pub fn list_owned_container_owners(
         &self,
         timeout: Option<Duration>,
@@ -1210,25 +932,6 @@ impl Docker {
             .collect())
     }
 
-    /// Force-remove every flywheel-owned orphan container; return their names.
-    ///
-    /// The startup backstop for the SIGKILL/OOM case the exit-time registry
-    /// cannot cover: a killed worker's exit hook never ran, so its labelled
-    /// container survives. This scans for flywheel-owned containers
-    /// ([`Docker::list_owned_container_owners`]) and `docker rm -f`s each one
-    /// whose owning process is provably dead on this host (see
-    /// [`OwnedContainer::owner_is_dead`]) and that is not in `active` (the
-    /// containers THIS process still owns; see
-    /// [`CleanupRegistry::active_names`]). A sibling worker's live sandbox,
-    /// and any container started from another host, is left alone. A legacy
-    /// container without owner labels is reaped. Unrelated, non-flywheel
-    /// containers are invisible to the owner-label filter and are never
-    /// touched.
-    ///
-    /// Best-effort per container: an ordinary removal failure is swallowed
-    /// inside [`Docker::force_remove_container`] so one wedged container does
-    /// not block reaping the rest; a timeout propagates so a wedged daemon
-    /// surfaces.
     pub fn reap_orphan_containers(
         &self,
         active: &BTreeSet<String>,
@@ -1242,10 +945,6 @@ impl Docker {
         )
     }
 
-    /// [`Docker::reap_orphan_containers`] judging ownership as host
-    /// `local_host`, pid namespace `local_namespace` (liveness is still read
-    /// from this host's processes). Containers labelled with any other host
-    /// or namespace are foreign and left alone.
     fn reap_orphan_containers_in(
         &self,
         active: &BTreeSet<String>,
@@ -1276,19 +975,6 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| (*item).to_owned()).collect()
 }
 
-// --- crash-safety cleanup registry -----------------------------------------
-// A best-effort backstop to the explicit per-run SandboxHandle teardown (G1):
-// any container still registered at process exit is force-removed. Signal
-// handling is intentionally NOT hijacked here (a library must not fight the
-// worker's own SIGINT/SIGTERM handling); the exit hook covers normal exit and
-// panics that unwind to main; the explicit teardown covers the steady-state
-// path.
-
-/// The set of containers this process still owns, each with the
-/// docker-management ceiling its exit-time force-remove applies.
-///
-/// [`CleanupRegistry::global`] is the process-wide instance flushed at exit;
-/// the strategy accepts any instance so tests can isolate registrations.
 #[derive(Debug, Default)]
 pub struct CleanupRegistry {
     registered: Mutex<BTreeMap<String, Option<Duration>>>,
@@ -1305,8 +991,6 @@ impl CleanupRegistry {
         Self::default()
     }
 
-    /// The process-global registry; the first call installs the exit hook
-    /// that flushes it.
     pub fn global() -> Arc<CleanupRegistry> {
         Arc::clone(GLOBAL_REGISTRY.get_or_init(|| {
             // SAFETY: `atexit` registers a plain `extern "C" fn` with no
@@ -1319,27 +1003,18 @@ impl CleanupRegistry {
         }))
     }
 
-    /// Register `name` for force-removal at process exit under `timeout`.
     pub fn register(&self, name: impl Into<String>, timeout: Option<Duration>) {
         self.lock().insert(name.into(), timeout);
     }
 
-    /// Drop `name` once the container is disposed normally.
     pub fn unregister(&self, name: &str) {
         self.lock().remove(name);
     }
 
-    /// Snapshot of the container names this registry still owns. The
-    /// startup orphan reap excludes them so it targets only genuine orphans
-    /// and never a container still in active use.
     pub fn active_names(&self) -> BTreeSet<String> {
         self.lock().keys().cloned().collect()
     }
 
-    /// Force-remove every registered container via `docker` and clear the
-    /// registry. Returns each name with its removal outcome; failures
-    /// (including timeouts) are reported, never raised, because cleanup is
-    /// strictly best-effort.
     pub fn flush(&self, docker: &Docker) -> Vec<(String, Result<(), DockerError>)> {
         let registered: Vec<(String, Option<Duration>)> =
             std::mem::take(&mut *self.lock()).into_iter().collect();
@@ -1359,12 +1034,10 @@ impl CleanupRegistry {
     }
 }
 
-/// Register `name` on the global registry for force-removal at process exit.
 pub fn register_container_cleanup(name: impl Into<String>, timeout: Option<Duration>) {
     CleanupRegistry::global().register(name, timeout);
 }
 
-/// Snapshot of the container names THIS process registered for cleanup.
 pub fn active_container_names() -> BTreeSet<String> {
     match GLOBAL_REGISTRY.get() {
         Some(registry) => registry.active_names(),
@@ -1372,32 +1045,16 @@ pub fn active_container_names() -> BTreeSet<String> {
     }
 }
 
-/// Flush the global registry against the real `docker` (the exit hook).
 pub fn flush_cleanup_registry() {
     if let Some(registry) = GLOBAL_REGISTRY.get() {
         let _ = registry.flush(&Docker::new());
     }
 }
 
-/// Startup backstop: force-remove flywheel-owned orphan containers a prior
-/// killed worker left behind, the SIGKILL/OOM case the exit-time registry
-/// never covers (spec 00071 #5). Called by the worker at boot.
-///
-/// The scan selects strictly on the shared flywheel-owner label, so
-/// unrelated containers are never touched, and it removes only containers
-/// whose owning process is provably dead on this host (plus legacy ones
-/// without owner labels): a sibling worker's, an autopilot's, or another
-/// host's live sandbox survives, as does anything this process still owns.
-/// Best-effort: a docker error (e.g. the daemon is absent, or wedged) is
-/// logged and swallowed so the worker still starts.
 pub fn reap_container_orphans(log: &dyn Fn(&str)) {
     reap_container_orphans_with(&Docker::new(), log);
 }
 
-/// [`reap_container_orphans`] against an explicit client. A host with no
-/// docker binary or no reachable daemon is silent (the scan's ordinary
-/// failure reads as "no containers"); only a wedged daemon's timeout is
-/// logged.
 fn reap_container_orphans_with(docker: &Docker, log: &dyn Fn(&str)) {
     match docker.reap_orphan_containers(&active_container_names(), default_management_timeout()) {
         Ok(reaped) => {
@@ -1409,16 +1066,6 @@ fn reap_container_orphans_with(docker: &Docker, log: &dyn Fn(&str)) {
     }
 }
 
-/// The startup orphan reap ([`reap_container_orphans`]) running on its own
-/// thread, so boot does not wait out a `docker ps` round-trip before the
-/// first cycle. Dropping the handle joins the thread, so the reap (and any
-/// `docker rm -f` it issued) finishes before the process exits.
-///
-/// Overlapping the reap with the first cycle is safe: it removes only
-/// containers whose owning process is provably dead, and every container
-/// this process starts carries this process's live pid and start time.
-/// Container names carry a random suffix, so a not-yet-reaped orphan never
-/// blocks a fresh `docker run --name`.
 #[must_use = "dropping the handle immediately waits for the reap to finish"]
 pub struct OrphanReap {
     handle: Option<thread::JoinHandle<()>>,
@@ -1443,14 +1090,10 @@ impl Drop for OrphanReap {
     }
 }
 
-/// Start [`reap_container_orphans`] on a background thread; see
-/// [`OrphanReap`]. Keep the returned handle alive for the caller's run.
 pub fn spawn_container_orphan_reap(log: Arc<dyn Fn(&str) + Send + Sync>) -> OrphanReap {
     spawn_container_orphan_reap_with(&Docker::new(), log)
 }
 
-/// [`spawn_container_orphan_reap`] against an explicit client. If the
-/// thread cannot be spawned the reap runs inline, exactly as before.
 fn spawn_container_orphan_reap_with(
     docker: &Docker,
     log: Arc<dyn Fn(&str) + Send + Sync>,
@@ -1472,20 +1115,12 @@ fn spawn_container_orphan_reap_with(
 
 #[cfg(test)]
 pub(crate) mod testing {
-    //! Shared fixtures: a scripted `docker` stand-in that records every argv
-    //! it receives (one line per call) and behaves per subcommand, plus the
-    //! live-daemon gate.
-
     use super::*;
     use std::path::{Path, PathBuf};
 
-    /// A fake `docker` written to `dir`: records `"$*"` to `log` then runs
-    /// `body` (a POSIX `case` over `$1 $2`). Returns the client and log path.
     pub(crate) fn scripted_docker(dir: &Path, body: &str) -> (Docker, PathBuf) {
         let log = dir.join("docker.log");
         let script = dir.join("docker.sh");
-        // Any `--env-file` is copied aside while it still exists: the client
-        // deletes it once `docker run` returns.
         let text = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprev=''\nfor arg in \"$@\"; do\n  \
              if [ \"$prev\" = '--env-file' ]; then cat \"$arg\" >> '{}'; fi\n  prev=\"$arg\"\ndone\n\
@@ -1494,9 +1129,6 @@ pub(crate) mod testing {
             env_file_copy(&log).display()
         );
         std::fs::write(&script, text).unwrap();
-        // Run via `/bin/sh <script>` rather than exec'ing the file: a sibling
-        // test thread forking while this file is still open for writing
-        // would otherwise race into ETXTBSY on exec.
         (
             Docker::with_program(vec![
                 "/bin/sh".to_owned(),
@@ -1506,24 +1138,18 @@ pub(crate) mod testing {
         )
     }
 
-    /// The default happy-path body: images exist with no baked user, networks
-    /// never exist (so an internal one is created), `run` prints an id.
     pub(crate) const HAPPY_BODY: &str = r#"case "$1 $2" in
   "image inspect") echo "" ;;
   "network inspect") exit 1 ;;
   "run -d") echo cid-123 ;;
 esac"#;
 
-    /// A body that hangs on every subcommand (a wedged `dockerd`).
     pub(crate) const HANG_BODY: &str = "exec sleep 30";
 
-    /// Where [`scripted_docker`] copies the contents of every `--env-file`
-    /// it is handed (next to `log`).
     pub(crate) fn env_file_copy(log: &Path) -> PathBuf {
         log.with_extension("envfile")
     }
 
-    /// The `KEY=VALUE` pairs the scripted client read from `--env-file`.
     pub(crate) fn recorded_env(log: &Path) -> BTreeMap<String, String> {
         std::fs::read_to_string(env_file_copy(log))
             .unwrap_or_default()
@@ -1559,9 +1185,6 @@ esac"#;
     }
     pub(crate) use require_docker;
 
-    /// Serialize the live tests: the orphan reap is destructive across the
-    /// whole daemon, so a sibling test's container must never be mid-start
-    /// while another scans and reaps.
     pub(crate) fn live_lock() -> std::sync::MutexGuard<'static, ()> {
         static LIVE_DAEMON: Mutex<()> = Mutex::new(());
         LIVE_DAEMON
@@ -1577,7 +1200,6 @@ esac"#;
     }
 }
 
-// Unix-only: the tests drive scripts, modes, and signals.
 #[cfg(all(test, unix))]
 mod tests {
     use super::testing::{
@@ -1588,11 +1210,7 @@ mod tests {
     use flywheel_core::deadline_config::DEFAULT_DOCKER_MANAGEMENT_SECONDS;
     use std::path::Path;
 
-    /// The ceiling for the hang tests: a hung child must be cut off well
-    /// within the wall budget.
     const TINY: Option<Duration> = Some(Duration::from_millis(200));
-    /// The ceiling for happy-path scripted calls: generous, so a loaded test
-    /// host spawning `sh` never trips it.
     const FAST: Option<Duration> = Some(Duration::from_secs(30));
     const WALL_BUDGET: Duration = Duration::from_secs(5);
     const ALPINE: &str = "alpine:latest";
@@ -1600,8 +1218,6 @@ mod tests {
     fn sv(items: &[&str]) -> Vec<String> {
         strings(items)
     }
-
-    // --- argv builders -----------------------------------------------------
 
     #[test]
     fn build_run_argv_minimal() {
@@ -1729,7 +1345,6 @@ mod tests {
         let log = |line: &str| lines.lock().unwrap().push(line.to_owned());
         let missing = Docker::with_program(sv(&["/nonexistent/flywheel-test/docker"]));
         reap_container_orphans_with(&missing, &log);
-        // A docker CLI whose daemon is unreachable exits non-zero.
         let no_daemon = Docker::with_program(sv(&["/bin/sh", "-c", "exit 1", "docker"]));
         reap_container_orphans_with(&no_daemon, &log);
         assert!(
@@ -1780,8 +1395,6 @@ mod tests {
     #[test]
     fn exec_timeout_signals_the_in_container_group_before_killing_the_client() {
         let dir = tempfile::tempdir().unwrap();
-        // `exec` hangs (a silent in-container command); the signal execs
-        // return at once.
         let body = r#"case "$1" in exec) case "$*" in *flywheel-signal*) ;; *) exec sleep 30 ;; esac ;; esac"#;
         let (docker, log) = scripted_docker(dir.path(), body);
         let started = Instant::now();
@@ -1799,8 +1412,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, DockerError::ExecTimeout { .. }));
         assert!(started.elapsed() < WALL_BUDGET);
-        // The signal script spans several lines, so the log is matched on
-        // each call's first line and its trailing `<pgid file> <signal>`.
         let calls = recorded_calls(&log);
         let execs: Vec<_> = calls.iter().filter(|call| call[0] == "exec").collect();
         assert_eq!(execs.len(), 3, "{calls:?}");
@@ -1830,8 +1441,6 @@ mod tests {
         );
     }
 
-    // --- bounded tail --------------------------------------------------------
-
     #[test]
     fn bounded_tail_retains_only_the_last_chars() {
         let mut tail = BoundedTail::new(5, "");
@@ -1854,8 +1463,6 @@ mod tests {
         tail.push("ab\u{e9}\u{e8}\u{ea}");
         assert_eq!(tail.into_string(), "\u{e9}\u{e8}\u{ea}");
     }
-
-    // --- owner marker --------------------------------------------------------
 
     #[test]
     fn selector_and_marker_share_one_identifier() {
@@ -1882,7 +1489,6 @@ mod tests {
         labels
     }
 
-    /// Faithful model of `docker ps --filter label=KEY[=VALUE]`.
     fn selects(selector: &str, labels: &BTreeMap<String, String>) -> bool {
         let rest = selector.strip_prefix("label=").unwrap();
         match rest.split_once('=') {
@@ -1919,7 +1525,6 @@ mod tests {
             Some(OWNER_LABEL_VALUE)
         );
         assert!(selects(OWNER_LABEL_SELECTOR, &labels));
-        // The owner identity the startup reap judges liveness by.
         let me = OwnerIdentity::current();
         for (key, value) in me.labels() {
             assert_eq!(labels.get(&key), Some(&value), "{key}");
@@ -1943,9 +1548,6 @@ mod tests {
 
     #[test]
     fn start_container_keeps_env_values_off_the_command_line() {
-        // A secret on the `docker run` argv is readable by every local user
-        // (`ps`, /proc/<pid>/cmdline) while the client runs; values must
-        // reach the client through a private env file instead.
         let dir = tempfile::tempdir().unwrap();
         let (docker, log) = scripted_docker(dir.path(), HAPPY_BODY);
         let mut spec = RunSpec::new("flywheel-task-env", "img");
@@ -1993,8 +1595,6 @@ mod tests {
             &labels_from_argv(&build_run_argv(&foreign, None))
         ));
     }
-
-    // --- management deadline (spec 00066 criterion 5) -------------------------
 
     #[test]
     fn default_management_timeout_is_finite_and_matches_core() {
@@ -2069,8 +1669,6 @@ mod tests {
         assert_eq!(DEFAULT_START_TIMEOUT, Duration::from_secs(120));
     }
 
-    // --- check_image_uid -----------------------------------------------------
-
     fn uid_docker(dir: &std::path::Path, user: &str) -> Docker {
         let body = format!("case \"$1 $2\" in \"image inspect\") echo \"{user}\" ;; esac");
         scripted_docker(dir, &body).0
@@ -2128,8 +1726,6 @@ mod tests {
         assert!(!err.is_timeout());
     }
 
-    // --- best-effort callers ---------------------------------------------------
-
     #[test]
     fn list_owned_containers_is_empty_on_ordinary_failure() {
         let dir = tempfile::tempdir().unwrap();
@@ -2137,7 +1733,6 @@ mod tests {
         assert!(docker.list_owned_containers(FAST).unwrap().is_empty());
     }
 
-    /// A pid that is provably dead: a child that has already been reaped.
     fn dead_pid() -> u32 {
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let pid = child.id();
@@ -2199,7 +1794,6 @@ mod tests {
             ),
         )
         .unwrap();
-        // `ps` answers only after a delay, standing in for a slow daemon.
         let body = format!(
             r#"case "$1" in ps) sleep 1; cat '{}' ;; esac"#,
             listing_file.display()
@@ -2241,23 +1835,15 @@ mod tests {
         };
         let alive = |pid: u32| pid == 42;
         let start_of = |pid: u32| (pid == 42).then(|| "1000".to_owned());
-        // Legacy: no owner identity at all.
         assert!(container("", "", "").owner_is_dead("h", "ns", &alive, &start_of));
-        // Another host: never provably dead from here.
         assert!(!container("other", "7", "").owner_is_dead("h", "ns", &alive, &start_of));
-        // Same host, dead pid.
         assert!(container("h", "7", "").owner_is_dead("h", "ns", &alive, &start_of));
-        // Same host, live pid, matching or unrecorded start time.
         assert!(!container("h", "42", "1000").owner_is_dead("h", "ns", &alive, &start_of));
         assert!(!container("h", "42", "").owner_is_dead("h", "ns", &alive, &start_of));
-        // Same host, live pid, different start time: the pid was recycled.
         assert!(container("h", "42", "999").owner_is_dead("h", "ns", &alive, &start_of));
-        // Same host, another pid namespace (sibling WSL2 distro, containerised
-        // worker): never provably dead from here, even with a dead-looking pid.
         let mut foreign_ns = container("h", "7", "");
         foreign_ns.owner_pid_namespace = "other-ns".to_owned();
         assert!(!foreign_ns.owner_is_dead("h", "ns", &alive, &start_of));
-        // Unparseable pid is not proof of death.
         assert!(!container("h", "x", "").owner_is_dead("h", "ns", &alive, &start_of));
     }
 
@@ -2296,9 +1882,6 @@ mod tests {
 
     #[test]
     fn remove_container_force_removes_when_the_stop_times_out() {
-        // A `docker stop` that outlives the management ceiling leaves the
-        // container running; the removal must still be attempted (`rm -f`
-        // kills and removes in one call) rather than abandoning it.
         let dir = tempfile::tempdir().unwrap();
         let (docker, log) =
             scripted_docker(dir.path(), r#"case "$1" in stop) exec sleep 30 ;; esac"#);
@@ -2325,8 +1908,6 @@ mod tests {
             vec![sv(&["stop", "box"]), sv(&["rm", "-f", "box"])]
         );
     }
-
-    // --- cleanup registry ------------------------------------------------------
 
     #[test]
     fn cleanup_registry_flushes_registered_then_clears() {
@@ -2384,10 +1965,6 @@ mod tests {
         assert!(!active_container_names().contains("global-probe"));
     }
 
-    // --- leak and liveness guards (mutation survey, iteration 61) --------------
-
-    /// A scripted body that records `ls -l` of every `--env-file` it is
-    /// handed into `out`, then answers `run` with `run_tail`.
     fn env_file_mode_body(out: &Path, run_tail: &str) -> String {
         format!(
             "prev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--env-file' ]; then \
@@ -2399,9 +1976,6 @@ mod tests {
 
     #[test]
     fn start_container_env_file_is_readable_by_its_owner_only() {
-        // The env file carries the agent credentials; a group- or
-        // world-readable file would hand them to every local user for as
-        // long as `docker run` takes.
         let dir = tempfile::tempdir().unwrap();
         let mode = dir.path().join("mode");
         let (docker, _) = scripted_docker(dir.path(), &env_file_mode_body(&mode, "echo cid-1"));
@@ -2455,8 +2029,6 @@ mod tests {
 
     #[test]
     fn owner_labels_carry_the_start_time_and_namespace_when_observable() {
-        // The start time is what tells a recycled pid from the live owner;
-        // without it the reap cannot tell them apart.
         let me = OwnerIdentity::current();
         let labels = me.labels();
         assert_eq!(labels.get(OWNER_START_LABEL), me.start.as_ref());
@@ -2481,10 +2053,6 @@ mod tests {
     #[test]
     fn process_start_time_reads_past_a_parenthesised_command_name() {
         use std::os::unix::process::CommandExt;
-        // The command name in /proc/<pid>/stat may itself contain `)` and
-        // spaces; misparsing it would read a time-varying field, so a live
-        // owner's recorded start would stop matching and its container be
-        // reaped.
         if !Path::new("/proc/self/stat").exists() {
             return;
         }
@@ -2500,7 +2068,6 @@ mod tests {
             .arg("30")
             .spawn()
             .unwrap();
-        // Wait until the exec has replaced the forked image's command name.
         let deadline = Instant::now() + WALL_BUDGET;
         while !std::fs::read_to_string(format!("/proc/{}/stat", paren.id()))
             .unwrap_or_default()
@@ -2523,17 +2090,11 @@ mod tests {
 
     #[test]
     fn pid_alive_counts_a_process_it_may_not_signal_and_never_pid_zero() {
-        // pid 1 always exists; for an unprivileged caller kill(1, 0) is
-        // EPERM, which still proves it is alive. Treating EPERM as dead would
-        // reap the container of a live owner running as another user.
         assert!(pid_alive(1));
-        // kill(0, 0) probes the caller's own process group; it is no owner.
         assert!(!pid_alive(0));
         assert!(!pid_alive(u32::MAX));
     }
 
-    /// An owner that exited unreaped (a zombie) is dead: `kill(pid, 0)`
-    /// still answers for it, `pid_alive` must not.
     #[cfg(target_os = "linux")]
     #[test]
     fn pid_alive_reads_an_unreaped_zombie_as_dead() {
@@ -2577,10 +2138,8 @@ mod tests {
         };
         let alive = |pid: u32| pid == 42;
         let unreadable = |_pid: u32| None;
-        // Only a container with no host AND no pid is legacy.
         assert!(!container("", "7", "", "").owner_is_dead("h", "", &alive, &unreadable));
         assert!(!container("h", "", "", "ns").owner_is_dead("h", "ns", &alive, &unreadable));
-        // A live pid whose start time cannot be read is not proof of death.
         assert!(!container("h", "42", "1000", "ns").owner_is_dead("h", "ns", &alive, &unreadable));
     }
 
@@ -2611,7 +2170,6 @@ mod tests {
 
     #[test]
     fn ensure_internal_network_surfaces_a_failed_create() {
-        // A deny policy must never proceed as if its isolated network existed.
         let dir = tempfile::tempdir().unwrap();
         let (docker, log) = scripted_docker(
             dir.path(),
@@ -2636,8 +2194,6 @@ esac"#,
 
     #[test]
     fn remove_container_propagates_a_rm_timeout() {
-        // A stopped container whose `docker rm` hung is still on the daemon;
-        // reporting success would drop it from the exit-time registry.
         let dir = tempfile::tempdir().unwrap();
         let (docker, log) =
             scripted_docker(dir.path(), r#"case "$1" in rm) exec sleep 30 ;; esac"#);
@@ -2671,15 +2227,10 @@ esac"#,
         assert_eq!(recorded_calls(&log)[1], sv(&["rm", "-f", "reap-legacy"]));
     }
 
-    /// Set (to a log path) only in the child process
-    /// [`global_registry_is_flushed_at_process_exit`] re-executes.
     const EXIT_FLUSH_CHILD_ENV: &str = "FLYWHEEL_TEST_EXIT_FLUSH_LOG";
 
     #[test]
     fn exit_flush_child_registers_a_container() {
-        // In the re-executed child: register on the global registry and
-        // return; the process exit must force-remove it. A no-op in the
-        // ordinary test run.
         if std::env::var_os(EXIT_FLUSH_CHILD_ENV).is_some() {
             register_container_cleanup("exit-flush-probe", FAST);
         }
@@ -2687,8 +2238,6 @@ esac"#,
 
     #[test]
     fn global_registry_is_flushed_at_process_exit() {
-        // A container still registered when the process exits (a run that
-        // never reached its teardown) is force-removed by the exit hook.
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
@@ -2729,8 +2278,6 @@ esac"#,
             "rm -f exit-flush-probe\n"
         );
     }
-
-    // --- live daemon -------------------------------------------------------------
 
     struct LiveContainer {
         docker: Docker,
@@ -2862,8 +2409,6 @@ esac"#,
         let _daemon = live_lock();
         let container = LiveContainer::alpine();
         let started = Instant::now();
-        // A setup-hook stand-in whose grandchild ignores SIGTERM and holds
-        // stdout open; it records its pid so the probe can find it.
         let err = container
             .docker
             .exec_in_container(
@@ -2882,15 +2427,12 @@ esac"#,
         let grandchild = container.exec("cat /tmp/exec-grandchild.pid", ExecOptions::default());
         let grandchild = grandchild.stdout.trim().to_owned();
         assert!(!grandchild.is_empty());
-        // Killing only the local client would leave the tree running.
         assert!(container_pid_gone(&container, &grandchild));
         let survivors = container.exec(
             "ps -o pid,args | grep -c '[s]leep 300' || true",
             ExecOptions::default(),
         );
         assert_eq!(survivors.stdout.trim(), "0");
-        // The KILL sweep removed the timed-out exec's pgid file; the only
-        // one left is the probe's own (removed when the probe exits).
         let leftover = container.exec(
             "ls /tmp | grep -c '^flywheel-exec-' || true",
             ExecOptions::default(),
@@ -2907,7 +2449,6 @@ esac"#,
             container.exec("exit 4", ExecOptions::default()).exit_code,
             4
         );
-        // Only the probe's own pgid file exists while it runs.
         let leftover = container.exec(
             "ls /tmp | grep -c '^flywheel-exec-' || true",
             ExecOptions::default(),
@@ -2915,8 +2456,6 @@ esac"#,
         assert_eq!(leftover.stdout.trim(), "1");
     }
 
-    /// Whether container pid `pid` is gone (or a zombie: the alpine
-    /// `sleep infinity` pid 1 never reaps).
     fn container_pid_gone(container: &LiveContainer, pid: &str) -> bool {
         let probe = container.exec(
             &format!("cat /proc/{pid}/stat 2>/dev/null || echo GONE"),
@@ -2941,9 +2480,6 @@ esac"#,
         false
     }
 
-    /// An agent tree inside the container whose grandchild ignores SIGTERM
-    /// (an MCP server / Bash tool stand-in); returns the handle and the
-    /// grandchild's in-container pid.
     async fn spawn_container_tree(
         name: &str,
     ) -> (Box<dyn flywheel_agents::RunningProcess>, String) {
@@ -2979,10 +2515,7 @@ esac"#,
         });
         assert!(started.elapsed() < Duration::from_secs(30));
         assert!(exit.returncode.is_some_and(|code| code != 0), "{exit:?}");
-        // Killing only the local `docker exec` client would leave the agent
-        // running in the container.
         assert!(container_pid_gone(&container, &grandchild));
-        // The KILL sweep removed the pgid file.
         let leftover = container.exec(
             "ls /tmp | grep -c '^flywheel-agent-' || true",
             ExecOptions::default(),
@@ -3014,8 +2547,6 @@ esac"#,
             .enable_all()
             .build()
             .unwrap();
-        // A claude-code "agent" that announces itself, records its tree, and
-        // goes silent; the run's own timeout must stop it in the container.
         let script = "printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\"}'; \
                       (trap '' TERM; exec sleep 300) & echo $! > /tmp/agent-grandchild.pid; \
                       sleep 300";
@@ -3083,7 +2614,6 @@ esac"#,
                 .network_exists(&net, default_management_timeout())
                 .unwrap()
         );
-        // Idempotent: a second ensure is a no-op.
         docker
             .ensure_internal_network(&net, default_management_timeout())
             .unwrap();
@@ -3093,8 +2623,6 @@ esac"#,
                     .with_networks(vec![net.clone()])
                     .with_command(sv(&["sleep", "infinity"])),
             );
-            // An --internal network has no gateway, so any egress attempt
-            // fails fast and non-zero regardless of the host's connectivity.
             let result = container.exec(
                 "wget -T 3 -t 1 -q -O /dev/null http://1.1.1.1/ ; echo $?",
                 ExecOptions::default(),
@@ -3115,13 +2643,7 @@ esac"#,
         let docker = Docker::new();
         let timeout = default_management_timeout();
         let host = local_hostname();
-        // This test's owners live in a pid namespace of its own: every
-        // other reaper on this daemon (a concurrent `fw worker` starting up,
-        // another test binary) judges them foreign and leaves them alone,
-        // and this test's reap judges every other container foreign. Their
-        // liveness is still read from this host's real processes.
         let namespace = format!("flywheel-test-pidns:{}", unique_name("reap"));
-        // A live foreign owner: another process on this host.
         let mut sibling = std::process::Command::new("sleep")
             .arg("60")
             .spawn()
@@ -3158,7 +2680,6 @@ esac"#,
         start(&dead_owner, owned_by(dead_pid(), None));
         start(&dead_but_active, owned_by(dead_pid(), None));
         start(&live_self, owned_by(me, process_start_time(me)));
-        // Labelled by start_container itself: this process, its namespace.
         start(&mine, BTreeMap::new());
 
         let owners = docker.list_owned_container_owners(timeout).unwrap();
@@ -3172,9 +2693,6 @@ esac"#,
         let reaped = docker
             .reap_orphan_containers_in(&active, timeout, &host, &namespace)
             .unwrap();
-        // The one provably dead, inactive owner in this namespace (a legacy
-        // container with no owner labels anywhere on the daemon is reaped
-        // too, by design).
         assert!(reaped.contains(&dead_owner), "{reaped:?}");
         let remaining = docker.list_owned_containers(timeout).unwrap();
         for kept in [&live_foreign, &dead_but_active, &live_self, &mine] {
@@ -3188,7 +2706,6 @@ esac"#,
         for name in [&live_foreign, &dead_but_active, &live_self, &mine] {
             docker.remove_container(name, timeout).unwrap();
         }
-        // remove_container on an already-gone container is a clean no-op.
         docker.remove_container(&dead_owner, timeout).unwrap();
     }
 
@@ -3228,8 +2745,6 @@ esac"#,
                 Some(DEFAULT_START_TIMEOUT),
             )
             .unwrap();
-        // The process exits on its own; the container lingers as an exited,
-        // inspectable record of what happened.
         let format = "{{.State.Status}} {{.State.ExitCode}}";
         let deadline = Instant::now() + Duration::from_secs(30);
         let state = loop {

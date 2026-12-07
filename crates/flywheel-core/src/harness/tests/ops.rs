@@ -1,5 +1,3 @@
-//! Blocked-`requires` recheck and the per-run budget ceilings.
-
 use super::support::*;
 use crate::envelope::{BlockedRequirement, Intent};
 use crate::harness::{
@@ -135,7 +133,6 @@ fn cwd_argument_resolves_predicates_against_sandbox() {
         RecheckOptions::default().with_cwd(&sandbox),
     );
     assert!(outcome.applied);
-    // Against the wrong directory the same predicates are unsatisfied.
     let h2 = Harness::new();
     let lc2 = blocked_lifecycle(
         &h2,
@@ -261,7 +258,6 @@ fn command_grader_predicate_runs_named_grader_and_surfaces_exit_code() {
     assert_eq!(predicate["identifier"], "full-suite");
     assert_eq!(predicate["satisfied"], false);
     assert_eq!(predicate["detail"], "exit_code=7");
-    // Recheck never writes a grader_results row.
     assert!(
         h.store
             .list_grader_results("run-runs", 1)
@@ -408,7 +404,6 @@ fn file_exists_present_false_is_unsatisfied_when_path_present() {
         outcome.per_predicate[0]["detail"],
         "observed=present, expected=absent"
     );
-    // Absolute paths ignore the cwd.
     let abs = dir
         .path()
         .join("must-not-exist")
@@ -473,7 +468,6 @@ fn blocked_requires_round_trip_and_structural_errors() {
         r#"[{"type": "command_grader", "name": "x"}, {"type": "file_exists", "path": "p", "present": false}, {"type": "env_var_set", "name": "V"}]"#
     );
     assert_eq!(parse_blocked_requires_json(&text).unwrap(), requires);
-    // `present` defaults to true when omitted.
     assert_eq!(
         parse_blocked_requires_json(r#"[{"type": "file_exists", "path": "p"}]"#).unwrap(),
         vec![BlockedRequirement::FileExists {
@@ -510,8 +504,6 @@ fn blocked_requires_round_trip_and_structural_errors() {
         assert!(err.contains(expected), "{input}: {err}");
     }
 }
-
-// --- Budget ceilings (specs 00039 / 00042) --------------------------------------
 
 fn breaches(h: &Harness, run_id: &str, ceiling: &str) -> Vec<crate::store::TelemetryRecord> {
     h.sink
@@ -572,7 +564,6 @@ async fn cost_breach_is_terminal_and_non_retryable() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].payload["limit"], 0.05);
     assert_eq!(found[0].payload["observed"], 0.1);
-    // The breach pre-empts the grade: no grader rows.
     assert!(
         h.store
             .list_grader_results("run-cost-1", 1)
@@ -709,8 +700,6 @@ async fn wall_clock_breach_is_terminal_and_zero_ceilings_are_unenforced() {
     );
 }
 
-/// A clock that only moves when the agent is invoked: every invocation
-/// advances it by `step_secs`, so run elapsed time is exact.
 fn stepping_invoker(
     results: Vec<IterationResult>,
     step_secs: i64,
@@ -790,8 +779,6 @@ async fn wall_clock_ceiling_is_measured_from_the_first_attempt() {
 
 #[tokio::test]
 async fn a_protocol_failure_attempt_still_hits_the_ceiling() {
-    // A breached budget ends the run even when the envelope was unusable;
-    // it must not be retried as an ordinary protocol failure.
     let h = Harness::new();
     let task = task(vec![ok_command()]);
     let mut lc = lifecycle("run-ceiling-missing");

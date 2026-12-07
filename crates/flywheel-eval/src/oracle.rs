@@ -1,22 +1,3 @@
-//! A set task's held-out oracle, made runnable: its files copied out of the
-//! set into a location of the caller's choosing (the project-home token
-//! replaced by that location), run against a clean tree of a given commit,
-//! out of band -- the same verdict rule as the held-out gate: every command
-//! exits zero, else fail.
-//!
-//! Oracles run hermetic: `FLYWHEEL_HOME` points at an empty directory (so
-//! no oracle reads the live project home), `CARGO_TARGET_DIR` at the
-//! caller's build cache outside the tree (an oracle that ignores it and
-//! looks for `target/debug/...` fails V2, the noise floor's 00083 case),
-//! and the hub-session variables are removed. An oracle may write
-//! per-check scores to `$FLYWHEEL_EVAL_REWARD`
-//! (`{"checks": [{"id", "passed", "note"}]}`).
-//!
-//! An oracle that cannot trust its own run (its isolation was disturbed)
-//! voids it: a failing run whose output has a line starting `ABORT ` is
-//! no verdict on the agent's work ([`Verdict::void`]), and the trial is a
-//! machinery error that `--resume` runs again.
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -27,10 +8,8 @@ use crate::mine::PROJECT_HOME_TOKEN;
 use crate::proc::{self, Locking, Ran, Spec};
 use crate::set::{SetDir, SetError, files_under, io};
 
-/// The variable an oracle may write per-check scores to.
 pub const REWARD_ENV: &str = "FLYWHEEL_EVAL_REWARD";
 
-/// Environment an oracle must not inherit.
 pub const SCRUBBED_ENV: &[&str] = &[
     "FLYWHEEL_HOME",
     "FLYWHEEL_PG_DSN",
@@ -45,11 +24,9 @@ pub const SCRUBBED_ENV: &[&str] = &[
     "CARGO_TARGET_DIR",
 ];
 
-/// A materialized oracle: where its files are and what to run.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct Oracle {
     pub root: PathBuf,
-    /// `(name, command)` in registration order.
     pub commands: Vec<(Option<String>, String)>,
 }
 
@@ -58,10 +35,6 @@ struct Registration {
     graders: Vec<serde_json::Value>,
 }
 
-/// Copy `id`'s oracle out of `set` into `dest` (replaced), substituting the
-/// project-home token with `dest`, and read its command graders. A
-/// registration with a non-command grader is refused (the held-out gate's
-/// rule: command graders only).
 pub fn materialize(set: &SetDir, id: &str, dest: &Path) -> Result<Oracle, SetError> {
     if dest.exists() {
         std::fs::remove_dir_all(dest).map_err(io(dest))?;
@@ -82,7 +55,6 @@ pub fn materialize(set: &SetDir, id: &str, dest: &Path) -> Result<Oracle, SetErr
         }
         let mode = std::fs::metadata(&from).map_err(io(&from))?.permissions();
         std::fs::set_permissions(&to, mode).map_err(io(&to))?;
-        // A frozen set is read-only; the copy must be writable to replace.
         let mut writable = std::fs::metadata(&to).map_err(io(&to))?.permissions();
         #[allow(clippy::permissions_set_readonly_false)]
         writable.set_readonly(false);
@@ -127,7 +99,6 @@ pub fn materialize(set: &SetDir, id: &str, dest: &Path) -> Result<Oracle, SetErr
     })
 }
 
-/// One per-check score an oracle reported.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CheckScore {
     pub id: String,
@@ -136,37 +107,25 @@ pub struct CheckScore {
     pub note: String,
 }
 
-/// An oracle's verdict on one tree.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Verdict {
     pub passed: bool,
-    /// The first failing command's outcome (or the last command's).
     pub ran: Ran,
     pub secs: f64,
-    /// Scores the oracle wrote to `$FLYWHEEL_EVAL_REWARD`.
     pub checks: Vec<CheckScore>,
-    /// `exit 1 (held-out-oracle:x)`.
     pub detail: String,
-    /// The oracle voided its own run (a failing run's `ABORT ` line,
-    /// read from the log): why.
     pub void: Option<String>,
 }
 
-/// How an oracle runs.
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
-    /// The build cache (`CARGO_TARGET_DIR`), outside the tree.
     pub target_dir: Option<PathBuf>,
     pub timeout: Option<Duration>,
     pub locking: Locking,
-    /// The combined output of every command.
     pub log: Option<PathBuf>,
-    /// Extra environment (tests; V5's noise).
     pub env: Vec<(String, String)>,
 }
 
-/// Run `oracle` with `tree` as the working directory. The first failing
-/// command stops the rest.
 pub fn run(oracle: &Oracle, tree: &Path, options: &RunOptions) -> std::io::Result<Verdict> {
     let empty_home = tempfile::tempdir()?;
     let reward = tempfile::NamedTempFile::new()?;
@@ -181,7 +140,6 @@ pub fn run(oracle: &Oracle, tree: &Path, options: &RunOptions) -> std::io::Resul
         env.push(("CARGO_TARGET_DIR".into(), target.display().to_string()));
     }
     env.extend(options.env.iter().cloned());
-    // Only this run's output is read for a void: the log may hold others.
     let log_start = options
         .log
         .as_deref()
@@ -238,7 +196,6 @@ pub fn run(oracle: &Oracle, tree: &Path, options: &RunOptions) -> std::io::Resul
     })
 }
 
-/// The last `ABORT ` line `log` gained past byte `from`, if any.
 fn voided(log: &Path, from: u64) -> Option<String> {
     let bytes = std::fs::read(log).ok()?;
     let start = usize::try_from(from).ok()?.min(bytes.len());
@@ -249,19 +206,14 @@ fn voided(log: &Path, from: u64) -> Option<String> {
         .map(|why| why.trim().to_owned())
 }
 
-/// A reusable clean checkout for grading: a `--no-checkout` local clone of
-/// `repo` (objects hardlinked), moved to any commit, every untracked file
-/// removed but the build cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GradeTree {
     pub path: PathBuf,
     repo: PathBuf,
-    /// The base branch name and the task's base commit it is pinned to.
     base: Option<(String, String)>,
 }
 
 impl GradeTree {
-    /// The tree at `path`, cloned from `repo` on first use.
     pub fn open(repo: &Path, path: &Path) -> Result<Self, SetError> {
         if !path.join(".git").exists() {
             if let Some(parent) = path.parent() {
@@ -287,22 +239,15 @@ impl GradeTree {
         })
     }
 
-    /// After every checkout, `branch` (and `origin/<branch>`) names `base`,
-    /// so an oracle's "fork point with the base branch" is the task's base
-    /// whether the tree came from the operator's repo or a trial's clone.
     pub fn with_base(mut self, branch: &str, base: &str) -> Self {
         self.base = Some((branch.to_owned(), base.to_owned()));
         self
     }
 
-    /// Move to `sha` with nothing left over from the last grading (fetching
-    /// it from the source repo when the clone predates it).
     pub fn checkout(&self, sha: &str) -> Result<(), SetError> {
         self.checkout_from(&self.repo.clone(), sha)
     }
 
-    /// [`Self::checkout`], fetching `sha` from `source` when it is missing
-    /// (a trial's commit lives in the trial's own repository).
     pub fn checkout_from(&self, source: &Path, sha: &str) -> Result<(), SetError> {
         self.fetch_missing(source, sha)?;
         if let Some((_, base)) = &self.base {
@@ -319,13 +264,11 @@ impl GradeTree {
         Ok(())
     }
 
-    /// Fetch `sha` from `source` unless the tree already has it.
     fn fetch_missing(&self, source: &Path, sha: &str) -> Result<(), SetError> {
         if git::rev_parse(&self.path, sha).is_ok() {
             return Ok(());
         }
         let tmp = format!("refs/flywheel/eval-grade/{}", &sha[..sha.len().min(12)]);
-        // A bare sha is fetched through a temporary ref in the source.
         git::update_ref(source, &tmp, sha)?;
         let fetched = git::run(
             &self.path,
@@ -368,7 +311,6 @@ mod tests {
     fn a_tree_from_a_branchless_trial_clone_still_names_the_base_branch() {
         let repo = TempRepo::new();
         let base = repo.commit("base", &[("a.txt", "1")]);
-        // A trial's clone: only its own branch, no `main` anywhere.
         let dir = tempfile::tempdir().unwrap();
         let clone = dir.path().join("clone");
         git::run(
@@ -475,7 +417,6 @@ mod tests {
         let verdict = run(&oracle, &tree.path, &options).unwrap();
         assert!(!verdict.passed);
         assert_eq!(verdict.void.as_deref(), Some("o: isolation disturbed"));
-        // A plain failure is a verdict, whatever an earlier run said.
         let (_evals, set) = set_with_oracle("exit 1\n");
         let oracle = materialize(&set, "t1", &dest.path().join("o2")).unwrap();
         let verdict = run(&oracle, &tree.path, &options).unwrap();

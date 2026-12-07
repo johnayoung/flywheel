@@ -1,22 +1,3 @@
-//! Guided, failsafe Postgres bring-up for `flywheel init`.
-//!
-//! The store's runtime bootstrap is idempotent and correct, but on a managed
-//! Postgres (Supabase, RDS, a PgBouncer/Supavisor pool) the *first worker
-//! run* is a terrible place to discover that the DSN points at a
-//! transaction-mode pooler, that the role cannot create the schema, or that
-//! an existing schema is at a version the store will refuse. Those failures
-//! are silent-until-runtime; this module surfaces them at init time.
-//!
-//! The engine runs an ordered list of checks over one connection and returns
-//! structured [`PreflightCheck`] results. The init workflow prints them and,
-//! when any check is [`CheckStatus::Block`] and the operator did not pass
-//! `--allow-unverified`, aborts init (exit 2) -- so a
-//! misconfigured target never yields a config that looks ready.
-//!
-//! Every check is read-only except the optional provision step
-//! ([`PreflightOptions::provision`]), which constructs a [`PostgresStore`] so
-//! its bootstrap DDL runs during init rather than at the first worker run.
-
 use std::fmt;
 use std::time::Duration;
 
@@ -26,16 +7,8 @@ use flywheel_core::store::{
 use flywheel_core::store_postgres::{PostgresStore, describe_error};
 use postgres::Client;
 
-/// Bounded wait for the preflight's one connection attempt.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Ports that unambiguously mean a transaction-mode pooler. Supabase's
-/// Supavisor splits session (5432) and transaction (6543) onto distinct
-/// ports, so 6543 is a reliable block. A generic PgBouncer port (6432) is
-/// NOT listed: it carries no mode information (it can be session or
-/// transaction mode), so blocking it would false-positive on a valid session
-/// pool. The behavioral probe is the only other signal -- and only in its
-/// failing direction (see [`pooler_mode_verdict`]).
 pub fn transaction_pooler_port_hint(port: u16) -> Option<&'static str> {
     match port {
         6543 => Some("the Supabase Supavisor transaction pooler"),
@@ -49,10 +22,8 @@ const SESSION_REMEDY: &str = "use a session connection: for Supabase the Session
 const CONNECTION_REMEDY: &str = "verify the host, port, and credentials; for Supabase use the \
      Session pooler (port 5432) or the direct connection, never the Transaction pooler (6543)";
 
-/// The value the session-state probe writes and expects to read back.
 const PROBE_VALUE: &str = "session-ok";
 
-/// One check's verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckStatus {
     Ok,
@@ -61,7 +32,6 @@ pub enum CheckStatus {
 }
 
 impl CheckStatus {
-    /// The wire string (`"ok"` / `"warn"` / `"block"`).
     pub fn as_str(self) -> &'static str {
         match self {
             CheckStatus::Ok => "ok",
@@ -85,10 +55,6 @@ impl fmt::Display for CheckStatus {
     }
 }
 
-/// One named readiness check and its verdict.
-///
-/// `remedy` is a copy-pasteable fix (a shell command or SQL) shown beneath a
-/// warn/block line; `None` when nothing to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreflightCheck {
     pub name: String,
@@ -113,7 +79,6 @@ impl PreflightCheck {
     }
 }
 
-/// The ordered check results plus whether provisioning ran and succeeded.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreflightOutcome {
     pub checks: Vec<PreflightCheck>,
@@ -128,33 +93,25 @@ impl PreflightOutcome {
         }
     }
 
-    /// Whether any check blocks.
     pub fn blocked(&self) -> bool {
         self.checks.iter().any(|c| c.status == CheckStatus::Block)
     }
 
-    /// The check named `name`, if it ran.
     pub fn check(&self, name: &str) -> Option<&PreflightCheck> {
         self.checks.iter().find(|c| c.name == name)
     }
 
-    /// The status of the check named `name`, if it ran.
     pub fn status_of(&self, name: &str) -> Option<CheckStatus> {
         self.check(name).map(|c| c.status)
     }
 }
 
-/// Knobs for [`run_postgres_preflight`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PreflightOptions {
-    /// Run the store's bootstrap DDL now, after the checks.
     pub provision: bool,
-    /// Provision even when a check blocked (the operator's override).
     pub allow_unverified: bool,
 }
 
-/// Strip the DSN and its password from a driver error string and collapse
-/// whitespace.
 pub fn sanitize(message: &str, dsn: &str, password: Option<&str>) -> String {
     let mut out = message.replace(dsn, "<dsn>");
     if let Some(password) = password.filter(|p| !p.is_empty()) {
@@ -163,18 +120,12 @@ pub fn sanitize(message: &str, dsn: &str, password: Option<&str>) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The port the DSN resolves to, when it parses: an explicit port, or the
-/// libpq default (5432) that a URL-form DSN implies. `None` for a
-/// `key=value` DSN that names no port, or an unparseable string.
 pub fn dsn_port(dsn: &str) -> Option<u16> {
     flywheel_core::pg_tls::parse_config(dsn)
         .ok()
         .and_then(|config| config.get_ports().first().copied())
 }
 
-/// Where `dsn` points, without its credentials: `host:port/dbname`
-/// (`host` may be a socket directory; absent parts are left out). `None`
-/// for an unparseable string. Safe to show: no user, no password.
 pub fn dsn_target(dsn: &str) -> Option<String> {
     let config = flywheel_core::pg_tls::parse_config(dsn).ok()?;
     let host = config
@@ -197,7 +148,6 @@ pub fn dsn_target(dsn: &str) -> Option<String> {
     Some(out)
 }
 
-/// The password named by `dsn`, when it parses and carries one.
 pub fn dsn_password(dsn: &str) -> Option<String> {
     flywheel_core::pg_tls::parse_config(dsn)
         .ok()
@@ -208,13 +158,6 @@ pub fn dsn_password(dsn: &str) -> Option<String> {
         })
 }
 
-/// Run the ordered Postgres readiness checks against `dsn`.
-///
-/// The connection-dependent checks (pooler mode, privileges, schema version)
-/// share one short-lived connection. A failure that prevents later checks
-/// (unreachable server) short-circuits with a single blocking result.
-/// Provisioning runs last and only when requested and not blocked (unless
-/// `allow_unverified` overrode the block).
 pub fn run_postgres_preflight(
     dsn: &str,
     schema: &str,
@@ -275,42 +218,18 @@ pub fn run_postgres_preflight(
     outcome
 }
 
-/// One autocommit connection with the preflight's bounded connect timeout,
-/// or the rendered driver error.
 fn connect(dsn: &str) -> Result<Client, String> {
     let (mut config, tls) = flywheel_core::pg_tls::configure(dsn).map_err(|err| err.to_string())?;
     config.connect_timeout(CONNECT_TIMEOUT);
     config.connect(tls).map_err(|err| describe_error(&err))
 }
 
-/// What the session-state probe observed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionProbe {
-    /// `current_setting` read back this value in a later statement (`None`
-    /// when the setting was NULL / absent).
     Observed(Option<String>),
-    /// The probe itself failed; carries the sanitized driver message.
     Failed(String),
 }
 
-/// Flag connections that cannot hold session state.
-///
-/// flywheel needs a session connection: the driver issues server-side
-/// prepared statements and the store's reactive layer uses `LISTEN/NOTIFY`
-/// -- both break on a transaction-mode pooler that rebinds backends per
-/// transaction. Detecting that from one client connection is only partly
-/// possible, and this check is deliberately honest about the limit:
-///
-/// * The behavioral probe (set a session GUC, read it back in the next
-///   autocommit statement) is trusted **only when it fails** -- a value that
-///   does not survive proves the pool is transaction-scoped. A lone idle
-///   client often reuses one backend, so a *passing* probe does NOT prove
-///   session mode and is not treated as proof.
-/// * Supabase's Supavisor puts the transaction pooler on a dedicated port
-///   (6543), which is an unambiguous, reliable block.
-///
-/// Anything else is reported OK with a detail that says exactly what was
-/// verified.
 pub fn pooler_mode_verdict(dsn: &str, probe: &SessionProbe) -> PreflightCheck {
     let port = dsn_port(dsn);
     let port_hint = port.and_then(transaction_pooler_port_hint);
@@ -320,7 +239,6 @@ pub fn pooler_mode_verdict(dsn: &str, probe: &SessionProbe) -> PreflightCheck {
         SessionProbe::Failed(message) => (false, Some(message.as_str())),
     };
 
-    // Strongest signal: state demonstrably did not persist.
     if state_lost {
         return PreflightCheck::new(
             "pooler mode",
@@ -331,7 +249,6 @@ pub fn pooler_mode_verdict(dsn: &str, probe: &SessionProbe) -> PreflightCheck {
         .with_remedy(SESSION_REMEDY);
     }
 
-    // Reliable for the realistic dangerous case (Supabase 6543).
     if let (Some(port), Some(hint)) = (port, port_hint) {
         return PreflightCheck::new(
             "pooler mode",
@@ -362,8 +279,6 @@ pub fn pooler_mode_verdict(dsn: &str, probe: &SessionProbe) -> PreflightCheck {
     )
 }
 
-/// Run the session-state probe over `client` (two autocommit statements) and
-/// render the verdict.
 fn check_pooler_mode(client: &mut Client, dsn: &str, password: Option<&str>) -> PreflightCheck {
     let probe = (|| -> Result<Option<String>, postgres::Error> {
         client.execute(
@@ -383,24 +298,12 @@ fn check_pooler_mode(client: &mut Client, dsn: &str, password: Option<&str>) -> 
     pooler_mode_verdict(dsn, &probe)
 }
 
-/// The exact SQL to make `role` able to own objects in `schema`.
-///
-/// Run as a Postgres superuser / privileged role (e.g. `postgres` in
-/// Supabase). `CREATE SCHEMA` is idempotent, and the grant targets the
-/// least-privilege role from the operator's DSN. Identifiers are double-
-/// quoted; the engine only ever passes validated schema names and a role read
-/// back from the live connection, so neither can inject.
 pub fn provisioning_sql(schema: &str, role: &str) -> String {
     format!(
         "CREATE SCHEMA IF NOT EXISTS \"{schema}\";\nGRANT ALL ON SCHEMA \"{schema}\" TO \"{role}\";"
     )
 }
 
-/// Verify the connecting role can create/own the target schema.
-///
-/// If the schema exists, the role needs `CREATE`+`USAGE` on it; if it does
-/// not, the role needs `CREATE` on the database to `CREATE SCHEMA`. The
-/// remedy names the exact `GRANT`.
 fn check_privileges(
     client: &mut Client,
     schema: &str,
@@ -428,9 +331,6 @@ fn privileges_verdict(
     let role: String = identity.try_get(0)?;
     let database: String = identity.try_get(1)?;
 
-    // pg_namespace, not information_schema.schemata: the latter hides every
-    // schema the role holds no privilege on, which would misreport an
-    // existing-but-ungranted schema as absent.
     let schema_exists: bool = client
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1::text)",
@@ -490,13 +390,6 @@ fn privileges_verdict(
     )))
 }
 
-/// Preview whether the store would accept an existing schema.
-///
-/// A fresh target (no schema, or no `schema_version` row) is fine -- the
-/// first worker (or `--provision`) bootstraps it. An existing schema at the
-/// current version is fine; at a migratable version it warns; at any other
-/// version it blocks, because the store refuses such a schema at open time
-/// and the operator should see that before queuing work.
 fn check_schema_version(
     client: &mut Client,
     schema: &str,
@@ -538,8 +431,6 @@ fn schema_version_verdict(
         ));
     }
 
-    // The schema name reached here only through the caller's validation
-    // (an identifier-safe pattern), so quoting it is safe.
     let row = client.query_opt(
         &format!("SELECT version FROM \"{schema}\".schema_version WHERE id = 1"),
         &[],
@@ -550,8 +441,6 @@ fn schema_version_verdict(
     };
     let observed_text = observed.map_or_else(|| "None".to_owned(), |v| v.to_string());
 
-    // Compare in the constants' unsigned domain: a negative stored version
-    // matches nothing instead of wrapping onto a known one.
     let observed_version = observed.and_then(|v| u32::try_from(v).ok());
     if observed_version == Some(CURRENT_SCHEMA_VERSION) {
         return Ok(PreflightCheck::new(
@@ -560,9 +449,6 @@ fn schema_version_verdict(
             format!("schema '{schema}' is at version {observed_text} (current)"),
         ));
     }
-    // A behind-but-upgradable schema is refused on open (there is no
-    // implicit migration); the in-place upgrade verb migrates it, keeping
-    // every row.
     if observed_version
         .is_some_and(|v| (OLDEST_UPGRADABLE_SCHEMA_VERSION..CURRENT_SCHEMA_VERSION).contains(&v))
     {
@@ -592,11 +478,6 @@ fn schema_version_verdict(
     )))
 }
 
-/// Run the store's bootstrap DDL now (create schema + tables).
-///
-/// Constructs a [`PostgresStore`], which runs the idempotent bootstrap, then
-/// closes it. Any failure becomes a blocking result so init does not report
-/// success on a half-provisioned target.
 fn provision(dsn: &str, schema: &str, password: Option<&str>) -> PreflightCheck {
     let result = PostgresStore::connect(dsn, schema).and_then(PostgresStore::close);
     match result {
@@ -616,7 +497,6 @@ fn provision(dsn: &str, schema: &str, password: Option<&str>) -> PreflightCheck 
     }
 }
 
-/// Render the checks as an aligned, human-readable block.
 pub fn format_report(checks: &[PreflightCheck]) -> String {
     let mut lines = vec!["Postgres preflight:".to_owned()];
     for check in checks {
@@ -632,8 +512,6 @@ pub fn format_report(checks: &[PreflightCheck]) -> String {
                 "         fix: {}",
                 remedy_lines.next().unwrap_or("")
             ));
-            // Continuation lines (e.g. a multi-statement SQL block) align
-            // under the first so the block is copy-pasteable.
             for extra in remedy_lines {
                 lines.push(format!("              {extra}"));
             }

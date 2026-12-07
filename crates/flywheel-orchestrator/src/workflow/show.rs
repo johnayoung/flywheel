@@ -1,7 +1,3 @@
-//! The `history` and `show` verbs, including `show`'s commit-provenance
-//! lookup (spec 00078) and the default redaction of decision records (spec
-//! 00073, #10).
-
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,12 +19,8 @@ use super::args::{HistoryArgs, ShowArgs};
 use super::select::git_capture;
 use super::{WorkflowError, py_json_dumps_indent2, repo_root_for_tasks_dir};
 
-/// The provenance trailer key `show` reads off a landed commit to resolve
-/// its producing run (spec 00078, D-3). Mirrors the worktree layer's
-/// stamping engine, which lives one layer up and cannot be imported here.
 pub const TRAILER_KEY_RUN: &str = "Flywheel-Run";
 
-/// List finished runs, one line per task (text) or as the `--json` array.
 pub fn cmd_history(
     args: &HistoryArgs,
     store: &dyn HarnessStore,
@@ -81,20 +73,12 @@ pub fn cmd_history(
     Ok(0)
 }
 
-/// How a `show` argument resolved against git as a commit object.
-///
-/// `is_commit` is true iff the argument names a commit; `run_id` carries the
-/// commit's `Flywheel-Run` trailer value when present, else `None` (an
-/// un-attributed commit). Resolution is git-truth: the run id is read off
-/// the trailer, never guessed from a nearby run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitProvenance {
     pub is_commit: bool,
     pub run_id: Option<String>,
 }
 
-/// The repo the commit lookup resolves a SHA against: an explicit
-/// `--tasks-dir` wins, then the policy's directory source, else the cwd.
 pub fn show_repo_root(tasks_dir: Option<&str>, policy: Option<&WorkPolicy>) -> PathBuf {
     if let Some(dir) = tasks_dir.filter(|d| !d.is_empty()) {
         return repo_root_for_tasks_dir(Path::new(dir));
@@ -111,9 +95,6 @@ pub fn show_repo_root(tasks_dir: Option<&str>, policy: Option<&WorkPolicy>) -> P
     std::env::current_dir().unwrap_or_default()
 }
 
-/// Resolve `reference` to its producing run via its `Flywheel-Run` trailer:
-/// `rev-parse` peels it to a commit (anything else is `is_commit=false`),
-/// then `git show` extracts the trailer with git's own parser.
 pub fn resolve_commit_provenance(repo_root: &Path, reference: &str) -> CommitProvenance {
     let (code, _) = git_capture(
         repo_root,
@@ -157,10 +138,6 @@ pub fn resolve_commit_provenance(repo_root: &Path, reference: &str) -> CommitPro
     }
 }
 
-/// Pass each decision event's payload through `redactor` exactly as the
-/// audit stream does (wrapped in an `EventRecord`, every string leaf
-/// scrubbed) and rebuild the typed event, so the text and JSON views redact
-/// identically.
 fn redact_decisions(detail: &mut RunDetail, redactor: &dyn Redactor) {
     for event in &mut detail.decisions {
         let Ok(payload) = event_payload(&event.payload) else {
@@ -188,9 +165,6 @@ fn redact_decisions(detail: &mut RunDetail, redactor: &dyn Redactor) {
     }
 }
 
-/// Show one run in full (text or `--json`). `ID` is a run id, a task id
-/// (its latest run), or a landed commit whose `Flywheel-Run` trailer names
-/// the run. Decision-record excerpts are redacted unless `--raw`.
 pub fn cmd_show(
     args: &ShowArgs,
     store: &dyn HarnessStore,
@@ -393,11 +367,9 @@ mod tests {
             payload["decisions"][3]["batch"],
             serde_json::json!({"id": "batch-5e0d", "index": 1, "size": 1})
         );
-        // By task id resolves to the latest run.
         let (code, by_task) = show(&store, tmp.path(), "t-decide", true, false);
         assert_eq!(code, 0);
         assert_eq!(by_task, text);
-        // --raw reveals the stored value verbatim.
         let (_, raw) = show(&store, tmp.path(), "run-1", true, true);
         assert!(raw.contains(SECRET) && !raw.contains(REDACTED));
     }

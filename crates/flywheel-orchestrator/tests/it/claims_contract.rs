@@ -1,12 +1,3 @@
-//! Contract suite for the orchestrator's claim store, run against the
-//! in-memory, SQLite, and Postgres backends, plus SQLite-only concurrency and
-//! migration cases.
-//!
-//! The Postgres backend joins every shared case through the throwaway
-//! container in `flywheel-core/tests/support/pg_container.rs` and drops out,
-//! with a message, when Docker is unavailable; its own concurrency and
-//! migration cases live in `claims_postgres.rs`.
-
 use crate::pg_container;
 
 use std::collections::BTreeSet;
@@ -40,12 +31,9 @@ struct Backend {
     name: &'static str,
     store: Box<dyn ClaimStore>,
     _dir: Option<tempfile::TempDir>,
-    /// Keeps the shared container alive for the Postgres backend's lifetime.
     _pg: Option<Postgres>,
 }
 
-/// Every backend the shared cases run against: memory and sqlite always,
-/// and a Postgres store on a fresh schema whenever the container is up.
 fn backends() -> Vec<Backend> {
     let dir = tempfile::tempdir().unwrap();
     let sqlite = SqliteClaimStore::open(dir.path().join("claims.db")).unwrap();
@@ -76,7 +64,6 @@ fn backends() -> Vec<Backend> {
     all
 }
 
-/// Run `case` once per backend, labelling any panic with the backend name.
 fn each(case: impl Fn(&dyn ClaimStore)) {
     for backend in backends() {
         let name = backend.name;
@@ -102,8 +89,6 @@ fn types(store: &dyn ClaimStore, task_id: &str) -> Vec<String> {
         .map(|e| e.event_type)
         .collect()
 }
-
-// --- Lease semantics ----------------------------------------------------------------
 
 #[test]
 fn acquire_claim_on_free_task_succeeds() {
@@ -132,7 +117,6 @@ fn acquire_claim_held_by_live_other_worker_returns_none() {
             .acquire_claim("task-a", "worker-2", t(10), 30.0, &none())
             .unwrap();
         assert!(refused.is_none());
-        // Exactly at expiry (<= now) the lease is lapsed and stealable.
         let at_expiry = store
             .acquire_claim("task-a", "worker-2", t(30), 30.0, &none())
             .unwrap();
@@ -201,7 +185,6 @@ fn renew_extends_lease_bumps_version_and_records_renewed() {
         assert_eq!(timeline[1].version, 2);
         assert_eq!(timeline[1].lease_expires_at, t(50));
         assert_eq!(timeline[1].occurred_at, t(20));
-        // The old token is stale now.
         let stale = store.renew_claim(&claim, t(25), 30.0);
         assert!(matches!(stale, Err(ClaimStoreError::ClaimLost(_))));
     });
@@ -282,7 +265,6 @@ fn release_with_stale_token_is_a_noop_with_no_event() {
         store.release_claim(&a, Some(t(32))).unwrap();
         assert_eq!(store.load_claim("task-a").unwrap(), Some(b.clone()));
         assert_eq!(types(store, "task-a"), vec![EVENT_ACQUIRED, EVENT_STOLEN]);
-        // A double release is also silent.
         store.release_claim(&b, Some(t(33))).unwrap();
         store.release_claim(&b, Some(t(34))).unwrap();
         assert_eq!(
@@ -339,13 +321,10 @@ fn list_claims_enumerates_held_rows_and_drops_released() {
         assert_eq!(listed, vec![a.clone(), b.clone()]);
         store.release_claim(&a, Some(t(1))).unwrap();
         assert_eq!(store.list_claims().unwrap(), vec![b.clone()]);
-        // Expiry is not filtered: a lapsed-but-unstolen lease still lists.
         let listed_late = store.list_claims().unwrap();
         assert_eq!(listed_late, vec![b]);
     });
 }
-
-// --- Conflict keys --------------------------------------------------------------------
 
 #[test]
 fn conflict_key_overlap_with_a_different_live_claim_is_refused_without_event() {
@@ -372,7 +351,6 @@ fn conflict_key_overlap_with_a_different_live_claim_is_refused_without_event() {
         assert!(refused.is_none());
         assert!(store.list_task_events("task-b").unwrap().is_empty());
         assert_eq!(store.load_claim("task-b").unwrap(), None);
-        // Disjoint keys are never refused.
         let disjoint = store
             .acquire_claim(
                 "task-c",
@@ -383,7 +361,6 @@ fn conflict_key_overlap_with_a_different_live_claim_is_refused_without_event() {
             )
             .unwrap();
         assert!(disjoint.is_some());
-        // Empty keys are never refused on a conflict basis.
         let empty = store
             .acquire_claim("task-d", "worker-3", t(5), 30.0, &none())
             .unwrap();
@@ -456,7 +433,6 @@ fn conflict_refusal_clears_once_the_other_lease_lapses() {
                 .unwrap()
                 .is_none()
         );
-        // The lapsed claim row still exists (not swept) but no longer blocks.
         let after = store
             .acquire_claim(
                 "task-b",
@@ -495,8 +471,6 @@ fn conflict_check_excludes_the_tasks_own_row() {
             .unwrap();
         assert!(again.is_some(), "own live row must not self-conflict");
         assert_eq!(again.unwrap().version, own.version + 1);
-        // A different worker stealing the lapsed same-task row is likewise
-        // not blocked by that row's own keys.
         let stolen = store
             .acquire_claim(
                 "task-a",
@@ -509,8 +483,6 @@ fn conflict_check_excludes_the_tasks_own_row() {
         assert!(stolen.is_some());
     });
 }
-
-// --- Liveness sweep ---------------------------------------------------------------
 
 #[test]
 fn sweep_reaps_only_lapsed_claims_and_records_one_expired_each() {
@@ -527,11 +499,8 @@ fn sweep_reaps_only_lapsed_claims_and_records_one_expired_each() {
             .acquire_claim("task-c", "worker-live", t(20), 30.0, &none())
             .unwrap()
             .unwrap();
-        // Nothing has lapsed yet.
         assert!(store.sweep_expired_claims(t(29)).unwrap().is_empty());
         assert_eq!(store.list_claims().unwrap().len(), 3);
-        // At :35 both of the dead worker's leases (30, 35) have lapsed; the
-        // live one (50) has not.
         let reaped = store.sweep_expired_claims(t(35)).unwrap();
         assert_eq!(reaped, vec!["task-a", "task-b"]);
         assert_eq!(store.list_claims().unwrap(), vec![live.clone()]);
@@ -545,7 +514,6 @@ fn sweep_reaps_only_lapsed_claims_and_records_one_expired_each() {
             assert_eq!(expired.occurred_at, t(35));
         }
         assert_eq!(types(store, "task-c"), vec![EVENT_ACQUIRED]);
-        // Reaped tasks are immediately re-acquirable; the live one is not.
         assert!(
             store
                 .acquire_claim("task-a", "worker-new", t(36), 30.0, &none())
@@ -558,7 +526,6 @@ fn sweep_reaps_only_lapsed_claims_and_records_one_expired_each() {
                 .unwrap()
                 .is_none()
         );
-        // A second sweep at the same instant finds nothing: no duplicate rows.
         assert!(store.sweep_expired_claims(t(35)).unwrap().is_empty());
         let _ = live;
     });
@@ -579,8 +546,6 @@ fn sweep_frees_conflict_keys_held_by_lapsed_claims() {
     });
 }
 
-// --- Ledger ---------------------------------------------------------------------------
-
 #[test]
 fn ledger_is_append_only_in_id_order_with_one_row_per_committed_transition() {
     each(|store| {
@@ -593,7 +558,6 @@ fn ledger_is_append_only_in_id_order_with_one_row_per_committed_transition() {
             .unwrap()
             .unwrap();
         let a = store.renew_claim(&a, t(2), 30.0).unwrap();
-        // Refused / no-op operations: none of these write a row.
         assert!(
             store
                 .acquire_claim("task-a", "worker-3", t(3), 30.0, &none())
@@ -623,7 +587,6 @@ fn ledger_is_append_only_in_id_order_with_one_row_per_committed_transition() {
                 ("task-a", EVENT_RELEASED),
             ]
         );
-        // Per-task timelines are the global stream filtered, in the same order.
         let a_ids: Vec<i64> = store
             .list_task_events("task-a")
             .unwrap()
@@ -640,8 +603,6 @@ fn ledger_is_append_only_in_id_order_with_one_row_per_committed_transition() {
         assert_eq!(b_ids, vec![2, 4]);
     });
 }
-
-// --- Stop events, prepare skips, human review ------------------------------------------
 
 #[test]
 fn stop_events_append_to_global_and_subject_streams_without_dedupe() {
@@ -710,15 +671,12 @@ fn record_prepare_skip_releases_the_claim_and_records_the_stop_together() {
         assert_eq!(stops[0].kind, STOP_PREPARE_SKIP);
         assert_eq!(stops[0].detail, "docker daemon unreachable");
         assert_eq!(stops[0].occurred_at, t(3));
-        // A stale token still records the stop, just no release event.
         store.record_prepare_skip(&claim, "again", t(4)).unwrap();
         assert_eq!(types(store, "task-a"), vec![EVENT_ACQUIRED, EVENT_RELEASED]);
         assert_eq!(store.list_subject_stop_events("task-a").unwrap().len(), 2);
     });
 }
 
-/// `stored` is `written` verbatim, or (Postgres, whose TEXT cannot hold
-/// U+0000) with every NUL replaced by U+FFFD -- never refused.
 fn assert_nul_preserved_or_replaced(stored: &str, written: &str) {
     assert!(
         stored == written || stored == written.replace('\0', "\u{fffd}"),
@@ -728,8 +686,6 @@ fn assert_nul_preserved_or_replaced(stored: &str, written: &str) {
 
 #[test]
 fn nul_bytes_in_free_form_stop_and_sync_text_never_refuse_the_write() {
-    // Setup-hook stderr tails and grader excerpts are lossily decoded
-    // process output that keeps NULs; they reach these columns verbatim.
     each(|store| {
         let claim = store
             .acquire_claim("task-a", "worker-1", t(0), 30.0, &none())
@@ -806,7 +762,6 @@ fn human_review_queue_projects_only_review_reasons() {
         assert_eq!(queue[1].run_id, "run-7");
         assert_eq!(queue[2].reason, "uncommitted-work");
         assert_eq!(queue[2].occurred_at, t(3));
-        // Queue ids are the underlying ledger ids.
         assert_eq!(
             queue.iter().map(|e| e.id).collect::<Vec<_>>(),
             vec![2, 3, 4]
@@ -832,27 +787,22 @@ fn human_review_with_free_text_reason_is_refused_and_writes_nothing() {
     });
 }
 
-// --- Session pauses ---------------------------------------------------------------------
-
 #[test]
 fn session_pause_records_clamped_horizon_and_lifts_on_its_own() {
     each(|store| {
         assert_eq!(store.session_pause_until(t(0), "").unwrap(), None);
-        // Within the ceiling: the reset itself.
         assert_eq!(
             store
                 .record_session_pause(t(20), t(0), 60.0, "run-1", "")
                 .unwrap(),
             Some(t(20))
         );
-        // Far-future reset clamps to now + ceiling.
         assert_eq!(
             store
                 .record_session_pause(t(50), t(0), 30.0, "run-2", "")
                 .unwrap(),
             Some(t(30))
         );
-        // Past reset and disabled ceiling record nothing.
         assert_eq!(
             store
                 .record_session_pause(t(0), t(5), 30.0, "", "")
@@ -873,10 +823,8 @@ fn session_pause_records_clamped_horizon_and_lifts_on_its_own() {
         assert_eq!(rows[0].pause_until, t(20));
         assert_eq!(rows[0].recorded_at, t(0));
         assert_eq!(rows[1].pause_until, t(30));
-        // High-water over rows still in the future.
         assert_eq!(store.session_pause_until(t(10), "").unwrap(), Some(t(30)));
         assert_eq!(store.session_pause_until(t(25), "").unwrap(), Some(t(30)));
-        // Lifted once the horizon passes (strictly after now).
         assert_eq!(store.session_pause_until(t(30), "").unwrap(), None);
     });
 }
@@ -912,7 +860,6 @@ fn pause_account_records_carry_their_account_and_match_only_it() {
             store.session_pause_until(t(1), "alice").unwrap(),
             Some(t(30))
         );
-        // "" is the default-credentials account: distinct from every name.
         assert_eq!(store.session_pause_until(t(1), "").unwrap(), Some(t(20)));
         assert_eq!(store.session_pause_until(t(1), "bob").unwrap(), None);
         assert!(rows[0].applies_to("alice") && !rows[0].applies_to("bob"));
@@ -1035,13 +982,11 @@ fn pause_account_clear_of_a_cleared_expired_or_missing_pause_records_nothing() {
             .unwrap();
         let rows = store.list_session_pauses().unwrap();
         let (live, short) = (rows[0].id, rows[1].id);
-        // Expired at `now`: nothing recorded.
         assert!(
             !store
                 .clear_session_pause(short, t(10), PAUSE_CLEAR_VIA_CLI, "late")
                 .unwrap()
         );
-        // Nonexistent.
         assert!(
             !store
                 .clear_session_pause(9999, t(1), PAUSE_CLEAR_VIA_CLI, "ghost")
@@ -1053,7 +998,6 @@ fn pause_account_clear_of_a_cleared_expired_or_missing_pause_records_nothing() {
                 .unwrap()
         );
         let once = store.list_session_pauses().unwrap();
-        // Already cleared: the first record stands, nothing appended.
         assert!(
             !store
                 .clear_session_pause(live, t(2), PAUSE_CLEAR_VIA_HUB, "second")
@@ -1122,8 +1066,6 @@ fn pause_account_repause_after_clear_holds() {
         assert!(rows[0].cleared.is_some() && rows[1].cleared.is_none());
     });
 }
-
-// --- Graph snapshots -----------------------------------------------------------------------
 
 fn item_a() -> GraphSnapshotItem {
     GraphSnapshotItem {
@@ -1218,7 +1160,6 @@ fn snapshot_cursor_tracks_the_event_high_water_mark() {
             store.list_events().unwrap().last().unwrap().id
         );
         assert!(third.last_event_id > second.last_event_id);
-        // The stored header agrees with the returned one.
         assert_eq!(store.latest_graph_snapshot().unwrap(), Some(third));
     });
 }
@@ -1236,7 +1177,6 @@ fn snapshot_stream_is_append_only_and_latest_is_the_last() {
             vec![one.clone(), two.clone()]
         );
         assert_eq!(store.latest_graph_snapshot().unwrap(), Some(two));
-        // Recording a later snapshot never rewrites an earlier one's items.
         assert_eq!(
             store.list_graph_snapshot_items(one.id).unwrap(),
             vec![item_a()]
@@ -1261,13 +1201,10 @@ fn snapshot_with_duplicate_task_is_refused_atomically() {
         assert_eq!(store.list_graph_snapshots().unwrap().len(), before);
         assert_eq!(store.latest_graph_snapshot().unwrap(), None);
         assert!(store.list_graph_snapshot_items(1).unwrap().is_empty());
-        // The next successful snapshot gets id 1: nothing was consumed.
         let ok = store.record_graph_snapshot(&[item_a()], t(1)).unwrap();
         assert_eq!(ok.id, 1);
     });
 }
-
-// --- Work-item catalog and source syncs -----------------------------------------------------
 
 fn observation(task_id: &str, keys: &[&str]) -> WorkItemObservation {
     WorkItemObservation {
@@ -1310,7 +1247,6 @@ fn work_item_upsert_pins_first_seen_advances_last_seen_and_clears_disappeared() 
                 .disappeared_at,
             Some(t(5))
         );
-        // Already-marked items keep their original stamp.
         store.mark_work_items_disappeared(&[], t(6)).unwrap();
         assert_eq!(
             store
@@ -1439,13 +1375,6 @@ fn source_syncs_open_running_and_settle_ok_or_error() {
     });
 }
 
-// --- The (version, worker_id) token, re-acquired keys, lease arithmetic ----------------------
-
-/// Versions restart at 1 once a row is released or reaped, so the version
-/// alone does not identify a lease: a slow worker's stale token can carry the
-/// same version as the claim another worker now holds. Only the worker half
-/// of the token tells them apart; renew and release must both honour it or
-/// the stale holder silently takes over (or frees) the new holder's lease.
 #[test]
 fn a_recycled_version_never_lets_a_stale_holder_renew_or_release_the_new_claim() {
     each(|store| {
@@ -1479,8 +1408,6 @@ fn a_recycled_version_never_lets_a_stale_holder_renew_or_release_the_new_claim()
     });
 }
 
-/// A steal or re-acquire replaces the row's conflict keys with the incoming
-/// set: the old keys stop blocking and the new ones start.
 #[test]
 fn reacquiring_a_task_replaces_its_conflict_keys() {
     each(|store| {
@@ -1501,7 +1428,6 @@ fn reacquiring_a_task_replaces_its_conflict_keys() {
             .unwrap();
         assert!(blocked.is_none(), "the stolen row now holds 'new'");
 
-        // A same-worker re-acquire replaces them too.
         store
             .acquire_claim("task-a", "worker-2", t(33), 30.0, &conflict_keys(["newer"]))
             .unwrap()
@@ -1513,8 +1439,6 @@ fn reacquiring_a_task_replaces_its_conflict_keys() {
     });
 }
 
-/// Lease seconds convert to whole microseconds by rounding, not truncation:
-/// `1.005 * 1e6` is `1004999.999...` in binary floating point.
 #[test]
 fn fractional_lease_seconds_round_to_the_nearest_microsecond() {
     each(|store| {
@@ -1542,7 +1466,6 @@ fn fractional_lease_seconds_round_to_the_nearest_microsecond() {
     });
 }
 
-/// A NaN lease is refused before anything is written, on acquire and renew.
 #[test]
 fn a_nan_lease_is_refused_without_writing_anything() {
     each(|store| {
@@ -1570,8 +1493,6 @@ fn a_nan_lease_is_refused_without_writing_anything() {
     });
 }
 
-// --- SQLite-only: concurrency, persistence, migration ----------------------------------------
-
 #[test]
 fn concurrent_acquire_on_one_file_admits_exactly_one_winner() {
     let dir = tempfile::tempdir().unwrap();
@@ -1583,10 +1504,6 @@ fn concurrent_acquire_on_one_file_admits_exactly_one_winner() {
             let path = path.clone();
             let barrier = barrier.clone();
             thread::spawn(move || {
-                // Each worker bootstraps its own connection concurrently, then
-                // races the acquire from the barrier. The barrier is reached
-                // before a failed open panics, so a failure fails the test
-                // instead of stranding the other workers at the barrier.
                 let store = SqliteClaimStore::open(&path);
                 barrier.wait();
                 let store = store.unwrap();
@@ -1617,9 +1534,6 @@ fn concurrent_acquire_on_one_file_admits_exactly_one_winner() {
     assert_eq!(store.list_claims().unwrap().len(), 2);
 }
 
-/// A transition whose ledger write fails rolls back its claim write too: the
-/// row never outlives the failed transition. A trigger in the same file makes
-/// the ledger insert abort after the claim row was written.
 #[test]
 fn a_failed_ledger_write_rolls_back_the_claim_it_journals() {
     let dir = tempfile::tempdir().unwrap();
@@ -1746,7 +1660,6 @@ fn v3_store_is_refused_then_upgrades_keeping_rows_with_empty_ledgers() {
         let conn = Connection::open(&path).unwrap();
         build_v6_stop_table_without_later_columns(&conn);
     }
-    // No implicit migration: the open names the upgrade and changes nothing.
     let err = SqliteClaimStore::open(&path).unwrap_err();
     assert!(err.is_schema_mismatch(), "{err}");
     assert!(err.to_string().contains("fw db upgrade"), "{err}");
@@ -1761,12 +1674,10 @@ fn v3_store_is_refused_then_upgrades_keeping_rows_with_empty_ledgers() {
     assert!(store.list_events().unwrap().is_empty());
     assert!(store.list_graph_snapshots().unwrap().is_empty());
     assert!(store.list_session_pauses().unwrap().is_empty());
-    // The pre-v7/v9 stop row survives with the added columns at their defaults.
     let stops = store.list_stop_events().unwrap();
     assert_eq!(stops.len(), 1);
     assert_eq!(stops[0].run_id, "");
     assert_eq!(stops[0].attribution, "");
-    // The migrated store is fully functional and its sentinel converged.
     store
         .record_human_review(REASON_AWAITING_APPROVAL, "task-a", t(1), "run-1", "")
         .unwrap();
@@ -1783,9 +1694,6 @@ fn v3_store_is_refused_then_upgrades_keeping_rows_with_empty_ledgers() {
     assert_eq!(version, i64::from(CURRENT_ORCH_SCHEMA_VERSION));
 }
 
-/// Every row of `table` as text, ordered, over the columns the live table
-/// has minus `skip` (the upgrade's added columns), so a pre- and
-/// post-upgrade dump compare row for row.
 fn dump_table(conn: &Connection, table: &str, skip: &[&str]) -> Vec<String> {
     let columns: Vec<String> = conn
         .prepare(&format!(
@@ -1831,7 +1739,6 @@ fn pause_account_sqlite_v10_store_upgrades_in_place_keeping_every_row() {
         before.iter().all(|rows| !rows.is_empty()),
         "every table seeded"
     );
-    // A behind store is refused naming the upgrade, untouched.
     let err = SqliteClaimStore::open_partition(&path, "proj").unwrap_err();
     assert!(err.is_schema_mismatch(), "{err}");
     assert!(err.to_string().contains("fw db upgrade"), "{err}");
@@ -1874,7 +1781,6 @@ fn pause_account_sqlite_v10_store_upgrades_in_place_keeping_every_row() {
     );
     assert_eq!(pauses[1].run_id, "run-limit");
     assert_eq!(pauses[1].pause_until, t(30));
-    // The legacy (NULL) active pause holds back every account.
     for account in ["alice", "bob", DEFAULT_PAUSE_ACCOUNT] {
         assert_eq!(
             store.session_pause_until(t(10), account).unwrap(),
@@ -1882,8 +1788,6 @@ fn pause_account_sqlite_v10_store_upgrades_in_place_keeping_every_row() {
             "{account:?}"
         );
     }
-    // Active NULL + active A: a lookup for B returns the NULL horizon, one
-    // for A the later of the two.
     store
         .record_session_pause(t(50), t(10), 35.0, "run-a", "alice")
         .unwrap();
@@ -1895,7 +1799,6 @@ fn pause_account_sqlite_v10_store_upgrades_in_place_keeping_every_row() {
         store.session_pause_until(t(11), "alice").unwrap(),
         Some(t(45))
     );
-    // A clear of the legacy pause lifts it for everyone without touching it.
     assert!(
         store
             .clear_session_pause(pauses[1].id, t(12), PAUSE_CLEAR_VIA_CLI, "legacy")
@@ -1906,7 +1809,6 @@ fn pause_account_sqlite_v10_store_upgrades_in_place_keeping_every_row() {
         store.session_pause_until(t(13), "alice").unwrap(),
         Some(t(45))
     );
-    // The rest of the migrated store still works.
     assert_eq!(store.load_claim("t1").unwrap().unwrap().version, 2);
     assert_eq!(store.load_work_item_dependencies("t1").unwrap(), vec!["t0"]);
     assert_eq!(store.list_human_review_queue().unwrap().len(), 1);

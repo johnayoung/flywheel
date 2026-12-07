@@ -1,73 +1,18 @@
-//! WorkGraph: an explicit, validated task DAG over [`WorkItem`] values.
-//!
-//! The orchestrator's prerequisite edges ride along on each `WorkItem`
-//! (`WorkItem.prerequisites`). This module lifts those implicit edges into
-//! a first-class, validated object so structural corruption is caught
-//! once, loudly, *before* any scheduling pass, instead of silently
-//! producing a graph that deadlocks or schedules a task that can never
-//! satisfy its own precondition.
-//!
-//! Every defect is *contained, never fatal* (spec 00065 extends the
-//! missing-prerequisite posture of spec 00047 to structural corruption) so
-//! one corrupt definition never poisons the unrelated tasks sharing its
-//! scheduling pass:
-//!
-//! * **Structural corruption** (a duplicate task id, a self-dependency, a
-//!   cycle) isolates the offending task(s). Construction records an
-//!   [`ExcludedTask`] whose `reason` names the offending id(s) (for a
-//!   cycle, every participating member) and builds the graph from the
-//!   survivors. The isolated ids never reach [`WorkGraph::items`], so they
-//!   stay out of [`WorkGraph::ready_set`] while every valid, independent
-//!   task in the same pass remains schedulable.
-//! * **A missing prerequisite** (an edge that resolves to no node). Under
-//!   multi-source aggregation the referenced work may simply not be loaded
-//!   by a sibling source on this pass, so construction records a
-//!   [`GraphValidationIssue`] naming the referencing and missing ids, and
-//!   the referencing task stays out of the ready set. A survivor whose
-//!   prerequisite was *isolated* above keeps a dangling edge of exactly
-//!   this class.
-//!
-//! Callers that want the hard-fail posture (`docs/orchestration.md`'s
-//! `WorkGraphValidationError`) use [`WorkGraph::build_strict`], which turns
-//! any exclusion into that error.
-//!
-//! Authoritative spec: `docs/orchestration.md` (The WorkGraph).
-
 use crate::sources::{WorkItem, WorkSource, WorkSourceError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 
-/// The own-state values that make a task eligible for the ready set:
-/// mirrors the scheduler's `TaskState` (`fresh`, `retryable`,
-/// `interrupted`) without importing it, so this graph-model module stays
-/// decoupled from the scheduler. Callers pass state values as strings (or
-/// any `AsRef<str>`, which a `TaskState` enum implements).
 pub const ELIGIBLE_STATE_VALUES: [&str; 3] = ["fresh", "retryable", "interrupted"];
 
-/// The own-state value that satisfies a dependent's prerequisite edge.
 pub const DONE_STATE_VALUE: &str = "done";
 
-/// A task isolated from a [`WorkGraph`] for structural corruption.
-///
-/// Recorded (never raised) when construction encounters a duplicate task
-/// id, a self-dependency, or a cycle: `task_id` is the isolated task and
-/// `reason` is a human-readable explanation that always names the
-/// offending id(s); for a cycle, every participating member. The isolated
-/// task is absent from [`WorkGraph::items`] and the ready set, while every
-/// valid, independent task in the same pass stays schedulable.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExcludedTask {
     pub task_id: String,
     pub reason: String,
 }
 
-/// A non-fatal defect surfaced while building a [`WorkGraph`].
-///
-/// The only such class today is a dangling prerequisite: `referencing_id`
-/// is the task that declared the edge, `missing_id` the prerequisite id
-/// that resolves to no item in the graph. The issue is recorded (never
-/// raised) and the referencing task stays out of [`WorkGraph::ready_set`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GraphValidationIssue {
     pub referencing_id: String,
@@ -75,12 +20,10 @@ pub struct GraphValidationIssue {
 }
 
 impl GraphValidationIssue {
-    /// Alias for `referencing_id` (the edge's owner).
     pub fn task_id(&self) -> &str {
         &self.referencing_id
     }
 
-    /// Alias for `missing_id` (the unresolved prerequisite).
     pub fn missing_prerequisite(&self) -> &str {
         &self.missing_id
     }
@@ -96,13 +39,6 @@ impl fmt::Display for GraphValidationIssue {
     }
 }
 
-/// A built [`WorkGraph`] together with its recorded defects.
-///
-/// Returned by [`WorkGraph::build`]. `graph` is the validated graph built
-/// from the survivors; `issues` holds the recorded missing-prerequisite
-/// findings (empty when every edge resolved); `excluded` holds the tasks
-/// isolated for structural corruption, each with a reason naming the
-/// offender (empty when the set was structurally sound).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphValidationResult {
     pub graph: WorkGraph,
@@ -110,10 +46,6 @@ pub struct GraphValidationResult {
     pub excluded: Vec<ExcludedTask>,
 }
 
-/// The hard-fail form of structural corruption, for callers that would
-/// rather abort a pass than schedule around an isolated task. Carries
-/// every exclusion the contained build recorded; the message names each
-/// offender.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub struct WorkGraphValidationError {
     pub excluded: Vec<ExcludedTask>,
@@ -136,17 +68,6 @@ impl fmt::Display for WorkGraphValidationError {
     }
 }
 
-/// The caller-side inputs to [`WorkGraph::ready_set`] beyond the state map.
-///
-/// `excluded` drops ids from candidacy for this pass without treating them
-/// as undone (an excluded prerequisite still satisfies its dependents).
-/// `worker_capabilities` is the worker's advertised capability set: an
-/// item is offered only when its `required_capabilities` is a subset, and
-/// an empty requirement matches any worker. `satisfied_prerequisites` is
-/// the set of prerequisite ids the store's authoritative lifecycle record
-/// already resolves to DONE even though no listed node provides them (a
-/// prerequisite whose defining task's phase archived); the graph stays
-/// store-agnostic and takes the result as data.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReadySetQuery {
     pub excluded: HashSet<String>,
@@ -187,15 +108,6 @@ impl ReadySetQuery {
     }
 }
 
-/// A validated prerequisite DAG built from a sequence of [`WorkItem`]s.
-///
-/// Construction validates structure eagerly but *contains* every defect
-/// rather than failing. A duplicate task id, a self-dependency, or a cycle
-/// isolates the offending task(s): the graph is built from the survivors
-/// and each exclusion is recorded as an [`ExcludedTask`] with a reason
-/// naming the offender(s). Missing prerequisites are recorded as
-/// [`GraphValidationIssue`]s. Either way, every valid, independent task in
-/// the same pass stays schedulable.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkGraph {
     items: Vec<WorkItem>,
@@ -212,17 +124,11 @@ impl Default for WorkGraph {
 }
 
 impl WorkGraph {
-    /// Build the graph, isolating structurally corrupt tasks and recording
-    /// missing prerequisites. Never fails.
     pub fn new(items: impl IntoIterator<Item = WorkItem>) -> Self {
         let materialized: Vec<WorkItem> = items.into_iter().collect();
         let mut excluded: Vec<ExcludedTask> = Vec::new();
         let mut excluded_ids: HashSet<String> = HashSet::new();
 
-        // -- duplicate task id (structural corruption) --------------------
-        // An id defined more than once is ambiguous (nothing can say which
-        // definition is authoritative), so every copy is isolated and the
-        // id is named once. First-seen order keeps the record deterministic.
         let mut counts: HashMap<&str, usize> = HashMap::new();
         let mut first_seen: Vec<&str> = Vec::new();
         for item in &materialized {
@@ -245,10 +151,6 @@ impl WorkGraph {
             }
         }
 
-        // -- self-dependency (structural corruption) ----------------------
-        // A task that lists itself as a prerequisite can never satisfy its
-        // own precondition; isolate it. A copy already isolated as a
-        // duplicate is not recorded twice.
         for item in &materialized {
             let task_id = item.id();
             if excluded_ids.contains(task_id) {
@@ -265,10 +167,6 @@ impl WorkGraph {
             }
         }
 
-        // -- cycle detection (structural corruption) ----------------------
-        // Detect cycles over the survivors' resolved edges, then isolate
-        // every participating member, naming the whole cycle in each
-        // member's reason so the corrupt loop is recoverable from any id.
         let survivor_ids: HashSet<&str> = materialized
             .iter()
             .map(WorkItem::id)
@@ -303,14 +201,6 @@ impl WorkGraph {
             }
         }
 
-        // -- build the graph from the survivors ---------------------------
-        // Each item's declared prerequisites stay as authored (used to keep
-        // a task with a dangling edge ineligible); `resolved` keeps only the
-        // edges that point at a surviving node (used for topological order
-        // and the resolved-prerequisite query). A survivor whose
-        // prerequisite was isolated above keeps a dangling edge, recorded
-        // as a GraphValidationIssue exactly like an unresolved cross-source
-        // reference, so it stays out of the ready set.
         let items: Vec<WorkItem> = materialized
             .into_iter()
             .filter(|item| !excluded_ids.contains(item.id()))
@@ -346,21 +236,10 @@ impl WorkGraph {
         }
     }
 
-    // -- builders ------------------------------------------------------------
-
-    /// Construct the graph and return it with its recorded defects.
-    ///
-    /// Never fails: structural corruption isolates the offending task(s)
-    /// and missing prerequisites are recorded.
     pub fn build(items: impl IntoIterator<Item = WorkItem>) -> GraphValidationResult {
         Self::new(items).into_validation()
     }
 
-    /// Construct the graph, failing on any structural corruption.
-    ///
-    /// Missing prerequisites are still recorded on the returned graph's
-    /// `issues`; only duplicate ids, self-dependencies, and cycles are
-    /// fatal here.
     pub fn build_strict(
         items: impl IntoIterator<Item = WorkItem>,
     ) -> Result<WorkGraph, WorkGraphValidationError> {
@@ -374,7 +253,6 @@ impl WorkGraph {
         }
     }
 
-    /// This graph paired with its recorded issues and exclusions.
     pub fn into_validation(self) -> GraphValidationResult {
         let issues = self.issues.clone();
         let excluded = self.excluded.clone();
@@ -385,9 +263,6 @@ impl WorkGraph {
         }
     }
 
-    // -- structure queries ---------------------------------------------------
-
-    /// The graph's items, in construction (walk) order.
     pub fn items(&self) -> &[WorkItem] {
         &self.items
     }
@@ -410,33 +285,20 @@ impl WorkGraph {
             .map(|&position| &self.items[position])
     }
 
-    /// Recorded non-fatal issues (missing prerequisites).
     pub fn issues(&self) -> &[GraphValidationIssue] {
         &self.issues
     }
 
-    /// Tasks isolated for structural corruption, each with a reason.
-    ///
-    /// One [`ExcludedTask`] per task isolated for a duplicate id, a
-    /// self-dependency, or a cycle. Empty when the input set was
-    /// structurally sound. The excluded ids are absent from `items` and
-    /// the ready set.
     pub fn excluded(&self) -> &[ExcludedTask] {
         &self.excluded
     }
 
-    /// Prerequisite ids of `task_id` exactly as authored, dangling edges
-    /// included. Empty for an unknown task.
     pub fn declared_prerequisites(&self, task_id: &str) -> &[String] {
         self.get(task_id)
             .map(|item| item.prerequisites.as_slice())
             .unwrap_or(&[])
     }
 
-    /// Prerequisite ids of `task_id` that resolve to a real node.
-    ///
-    /// Dangling edges are excluded (they appear in `issues`). Empty for a
-    /// prerequisite-free or unknown task.
     pub fn resolved_prerequisites(&self, task_id: &str) -> BTreeSet<String> {
         self.index
             .get(task_id)
@@ -444,12 +306,10 @@ impl WorkGraph {
             .unwrap_or_default()
     }
 
-    /// Alias for [`WorkGraph::resolved_prerequisites`].
     pub fn prerequisites_of(&self, task_id: &str) -> BTreeSet<String> {
         self.resolved_prerequisites(task_id)
     }
 
-    /// Resolved prerequisite edges as `{task_id: {prereq_id, ...}}`.
     pub fn edges(&self) -> BTreeMap<String, BTreeSet<String>> {
         self.items
             .iter()
@@ -458,12 +318,6 @@ impl WorkGraph {
             .collect()
     }
 
-    /// Task ids in a topological order (prerequisites before dependents).
-    ///
-    /// Defined over the resolved edges only; ties break by construction
-    /// order (Kahn's algorithm over a FIFO frontier). The graph is acyclic
-    /// here (every cycle member was isolated), so a total order always
-    /// exists.
     pub fn topological_order(&self) -> Vec<String> {
         let n = self.items.len();
         let mut indegree: Vec<usize> = self.resolved.iter().map(Vec::len).collect();
@@ -487,30 +341,6 @@ impl WorkGraph {
         out
     }
 
-    // -- scheduling query ----------------------------------------------------
-
-    /// Every currently-runnable item, and only those.
-    ///
-    /// An item is runnable when:
-    ///
-    /// * its id is not in `query.excluded`, AND
-    /// * its own state (`states[id]`) is eligible: `fresh`, `retryable`,
-    ///   or `interrupted`, AND
-    /// * every *declared* prerequisite either resolves to a node whose
-    ///   state is `done` or is listed in `query.satisfied_prerequisites`,
-    ///   AND
-    /// * its `required_capabilities` is a subset of
-    ///   `query.worker_capabilities`.
-    ///
-    /// `states` maps task id to its state value; a task with a dangling
-    /// prerequisite, an unknown/ineligible own state, or an excluded id is
-    /// omitted. Returns *all* matches (no early return) so parallel
-    /// children all surface.
-    ///
-    /// The returned items are ordered by descending `priority`, ties broken
-    /// by construction (walk) order via a stable sort (spec 00049, D-1), so
-    /// the caller's first element is the highest-priority runnable item and
-    /// an all-default (priority 0) set keeps pure walk order.
     pub fn ready_set<S: AsRef<str>>(
         &self,
         states: &HashMap<String, S>,
@@ -534,41 +364,15 @@ impl WorkGraph {
                 })
             })
             .collect();
-        // Stable descending-priority sort: equal-priority items keep walk
-        // order, so an all-default set is byte-identical to construction
-        // order.
         runnable.sort_by_key(|item| std::cmp::Reverse(item.priority));
         runnable
     }
 }
 
-/// Aggregates `list_work()` across sources into one validated graph.
-///
-/// The builder is the multi-source seam: it asks each [`WorkSource`] for
-/// its current items, concatenates them into a single combined set, and
-/// only THEN hands that set to [`WorkGraph::build`]. Validation over the
-/// aggregate, never per source, is the load-bearing property (spec 00047,
-/// D-1): a prerequisite declared by an item from one source and satisfied
-/// by an item from another resolves as a real edge, while a reference
-/// unresolved in *every* source becomes a non-fatal
-/// [`GraphValidationIssue`] rather than aborting the build. Structural
-/// corruption in the combined set isolates the offending task(s) as
-/// [`ExcludedTask`] records, exactly as constructing the model directly
-/// would; the surviving items still build a graph.
-///
-/// A single source is just the degenerate aggregation: its graph is
-/// identical in edges and issues to building the model straight from that
-/// source's items.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WorkGraphBuilder;
 
 impl WorkGraphBuilder {
-    /// Aggregate every source's items, then build and validate the graph.
-    ///
-    /// Each source's `list_work` is called once, in argument order, and the
-    /// items are concatenated preserving that order so selection ties still
-    /// break deterministically. A listing failure aborts the build with
-    /// that source's error: a raising source is never read as "no work".
     pub fn build<'a>(
         sources: impl IntoIterator<Item = &'a dyn WorkSource>,
     ) -> Result<GraphValidationResult, WorkSourceError> {
@@ -579,7 +383,6 @@ impl WorkGraphBuilder {
         Ok(WorkGraph::build(items))
     }
 
-    /// [`WorkGraphBuilder::build`] over owned adapters.
     pub fn build_boxed(
         sources: &[Box<dyn WorkSource>],
     ) -> Result<GraphValidationResult, WorkSourceError> {
@@ -587,14 +390,6 @@ impl WorkGraphBuilder {
     }
 }
 
-/// Every node id that participates in a directed cycle.
-///
-/// Edges point from a task to each of its prerequisites. Members are the
-/// union of all strongly-connected components of size > 1 (a 3-node cycle
-/// a->b->c->a yields `{a, b, c}`). Self-loops are handled earlier as
-/// self-dependencies, so only multi-node cycles reach here. Tarjan's SCC
-/// algorithm, iterative to avoid recursion limits on long chains; the
-/// result is sorted so reasons read deterministically.
 fn cycle_members<'a>(resolved: &[(&'a str, Vec<&'a str>)]) -> Vec<&'a str> {
     let n = resolved.len();
     let position: HashMap<&str, usize> = resolved
@@ -619,7 +414,6 @@ fn cycle_members<'a>(resolved: &[(&'a str, Vec<&'a str>)]) -> Vec<&'a str> {
         if index[root] != UNVISITED {
             continue;
         }
-        // Iterative DFS: each work frame is (node, next successor slot).
         let mut work: Vec<(usize, usize)> = vec![(root, 0)];
         index[root] = next_index;
         lowlink[root] = next_index;
@@ -650,7 +444,6 @@ fn cycle_members<'a>(resolved: &[(&'a str, Vec<&'a str>)]) -> Vec<&'a str> {
             if advanced {
                 continue;
             }
-            // All successors explored: close this node's SCC if it is a root.
             if lowlink[node] == index[node] {
                 let mut component = Vec::new();
                 loop {
@@ -744,8 +537,6 @@ mod tests {
         ids.iter().map(|s| s.to_string()).collect()
     }
 
-    // -- duplicate id ---------------------------------------------------------
-
     #[test]
     fn duplicate_id_is_isolated_and_valid_peer_stays_selectable() {
         let result = WorkGraph::build([item("dup", &[]), item("dup", &[]), item("solo", &[])]);
@@ -765,8 +556,6 @@ mod tests {
         assert!(!selectable_ids(graph).contains("dup"));
     }
 
-    // -- self-dependency ------------------------------------------------------
-
     #[test]
     fn self_dependency_is_isolated_and_valid_peer_stays_selectable() {
         let result = WorkGraph::build([item("selfdep", &["selfdep"]), item("solo", &[])]);
@@ -781,8 +570,6 @@ mod tests {
         assert!(!item_ids(graph).contains("selfdep"));
         assert!(!selectable_ids(graph).contains("selfdep"));
     }
-
-    // -- cycle ----------------------------------------------------------------
 
     #[test]
     fn cycle_members_are_isolated_and_valid_peer_stays_selectable() {
@@ -808,8 +595,6 @@ mod tests {
 
     #[test]
     fn three_node_cycle_names_every_member_and_spares_the_tail() {
-        // a -> b -> c -> a, with d depending on a (dangling after isolation)
-        // and e independent.
         let result = WorkGraph::build([
             item("a", &["b"]),
             item("b", &["c"]),
@@ -847,9 +632,6 @@ mod tests {
         assert_eq!(result.graph.len(), n);
         assert_eq!(result.graph.topological_order().len(), n);
 
-        // Close a 1,000-node prefix into one cycle: every member is named in
-        // every member's reason (quadratic in cycle size by design, so the
-        // cycle is kept well below the chain length).
         let k = 1_000;
         let mut items: Vec<WorkItem> = result.graph.items()[..k].to_vec();
         items[0].prerequisites = vec![format!("t{}", k - 1)];
@@ -858,8 +640,6 @@ mod tests {
         assert!(cyclic.graph.is_empty());
         assert!(cyclic.excluded[0].reason.contains("t999"));
     }
-
-    // -- a sound pass records nothing -----------------------------------------
 
     #[test]
     fn structurally_sound_pass_excludes_nothing() {
@@ -909,8 +689,6 @@ mod tests {
         for (task_id, exclusion) in &excluded {
             assert!(exclusion.reason.contains(task_id.as_str()));
         }
-        // Record order is deterministic: duplicates, self-deps, then the
-        // cycle members in sorted order.
         assert_eq!(
             result
                 .excluded
@@ -943,8 +721,6 @@ mod tests {
         assert!(graph.resolved_prerequisites("dependent").is_empty());
     }
 
-    // -- strict build ---------------------------------------------------------
-
     #[test]
     fn build_strict_fails_on_structural_corruption_only() {
         let err = WorkGraph::build_strict([item("a", &["b"]), item("b", &["a"]), item("c", &[])])
@@ -954,7 +730,6 @@ mod tests {
             err.to_string(),
             "work graph is structurally invalid (2 task(s) isolated): dependency cycle among task id(s): a, b"
         );
-        // A dangling edge alone is not fatal in strict mode either.
         let graph = WorkGraph::build_strict([item("b", &["missing"])]).unwrap();
         assert_eq!(graph.issues().len(), 1);
         assert_eq!(
@@ -962,8 +737,6 @@ mod tests {
             "task \"b\" declares missing prerequisite \"missing\""
         );
     }
-
-    // -- ready_set predicates -------------------------------------------------
 
     #[test]
     fn store_done_prereq_makes_unlisted_dependent_runnable() {
@@ -1026,8 +799,6 @@ mod tests {
                 !ready_ids(&graph, &states, &ReadySetQuery::default()).contains(&"B".to_string())
             );
         }
-        // A listed-but-undone prerequisite is not rescued by the satisfied
-        // set naming it: the node is present and authoritative.
         let states = state_map(&[("A", "failed"), ("B", "fresh")]);
         let query = ReadySetQuery::new().with_satisfied_prerequisites(["A"]);
         assert_eq!(ready_ids(&graph, &states, &query), ["B"]);
@@ -1040,7 +811,6 @@ mod tests {
         let query = ReadySetQuery::new().with_excluded(["C"]);
         assert_eq!(ready_ids(&graph, &states, &query), ["B"]);
 
-        // Excluding a still-fresh A hides A but does not mark it done for B.
         let states = state_map(&[("A", "fresh"), ("B", "fresh"), ("C", "fresh")]);
         let query = ReadySetQuery::new().with_excluded(["A"]);
         assert_eq!(ready_ids(&graph, &states, &query), ["C"]);
@@ -1105,8 +875,6 @@ mod tests {
         assert_eq!(ready_ids(&graph, &states, &ReadySetQuery::default()), ["B"]);
     }
 
-    // -- structure queries ----------------------------------------------------
-
     #[test]
     fn edges_and_topological_order_follow_resolved_prerequisites() {
         let graph = WorkGraph::build([
@@ -1130,8 +898,6 @@ mod tests {
         assert!(WorkGraph::default().is_empty());
         assert_eq!(graph.issues().len(), 1);
     }
-
-    // -- multi-source aggregation ---------------------------------------------
 
     struct MemorySource {
         items: Vec<WorkItem>,
@@ -1178,8 +944,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["dependent", "orphan", "base"]
         );
-        // The cross-source edge resolved; only the truly unresolved one is
-        // an issue.
         assert_eq!(result.graph.prerequisites_of("dependent"), set(&["base"]));
         assert_eq!(
             result.issues,
@@ -1190,7 +954,6 @@ mod tests {
         );
         assert!(result.excluded.is_empty());
 
-        // A single source is the degenerate aggregation.
         let boxed: Vec<Box<dyn WorkSource>> = vec![Box::new(MemorySource {
             items: vec![item("base", &[])],
             fail: false,

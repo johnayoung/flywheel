@@ -1,15 +1,3 @@
-//! Best-effort run telemetry and the ledger-mirroring store wrapper.
-//!
-//! [`RunTelemetry`] wraps a [`TelemetrySink`] with the harness's failure
-//! policy (spec 00025 FR-3/FR-4/FR-7): telemetry loss is acceptable, so an
-//! append failure never propagates. The first failure is recorded once on
-//! stderr (plus a best-effort marker line in the sink itself); subsequent
-//! failures for the run are silent. A `None` sink drops every record.
-//!
-//! [`MirroringStore`] wraps the harness store so every ledger append also
-//! lands as a `domain.<kind>` mirror line in the run's telemetry stream,
-//! store row first, so the run file renders a self-contained timeline.
-
 use crate::event_serde::{event_kind, event_payload};
 use crate::events::{DomainEvent, DomainEventKind};
 use crate::invoker_client::Clock;
@@ -26,18 +14,12 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Marker kind appended (best-effort) to the sink itself when its first
-/// append fails.
 pub const TELEMETRY_FAILED_KIND: &str = "harness.telemetry_sink_failed";
 
-/// Prefix discriminating mirrored domain-event lines from harness telemetry
-/// kinds and agent message types inside a run's telemetry stream.
 pub const DOMAIN_MIRROR_KIND_PREFIX: &str = "domain.";
 
-/// A shareable telemetry sink.
 pub type SharedSink = Arc<dyn TelemetrySink + Send + Sync>;
 
-/// Best-effort telemetry emitter for one run.
 pub struct RunTelemetry {
     sink: Option<SharedSink>,
     run_id: String,
@@ -76,7 +58,6 @@ impl RunTelemetry {
         (self.clock)()
     }
 
-    /// Append one harness telemetry record. Never fails.
     pub fn emit(
         &self,
         kind: &str,
@@ -94,11 +75,6 @@ impl RunTelemetry {
         });
     }
 
-    /// Append one agent message the instant it is observed. Never fails.
-    ///
-    /// `kind` is the message's own type discriminator (`message_type` for
-    /// an SDK-shaped message, `type` for a normalized agent event); the
-    /// payload is the verbatim message object.
     pub fn sdk_message(&self, message: &Value, attempt_number: u32, iteration_number: u32) {
         let payload = match message {
             Value::Object(map) => map.clone(),
@@ -126,7 +102,6 @@ impl RunTelemetry {
         });
     }
 
-    /// Mirror one ledger event as a `domain.<kind>` line. Never fails.
     pub fn mirror_domain(&self, event: &DomainEvent) {
         let payload = match event_payload(&event.payload) {
             Ok(payload) => payload,
@@ -154,7 +129,6 @@ impl RunTelemetry {
         }
     }
 
-    /// FR-7: record the first sink failure once, then go silent.
     fn note_failure(&self, error_type: &str, message: &str) {
         if self.failure_reported.swap(true, Ordering::SeqCst) {
             return;
@@ -181,8 +155,6 @@ impl RunTelemetry {
     }
 }
 
-/// A stable error-class label for a [`StoreError`] in crash / failure
-/// payloads.
 pub fn store_error_type(err: &StoreError) -> &'static str {
     use crate::store::StoreConflictError;
     match err {
@@ -204,13 +176,6 @@ pub fn store_error_type(err: &StoreError) -> &'static str {
     }
 }
 
-/// Wrap a [`HarnessStore`] so every ledger append also lands as a
-/// `domain.*` mirror line in the run's telemetry stream.
-///
-/// `append_domain_event` is the harness's single authoritative state-write
-/// seam; mirroring here keeps the store row first -- the mirror fires only
-/// after the append returned -- and covers every transition. All other
-/// store verbs delegate verbatim.
 pub struct MirroringStore {
     wrapped: Arc<dyn HarnessStore>,
     telemetry: Arc<RunTelemetry>,

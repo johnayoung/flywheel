@@ -1,11 +1,3 @@
-//! Bridge from the resolved container sandbox policy (`fw worker --sandbox
-//! container --image IMAGE`) to a strategy (00045).
-//!
-//! Keeps the policy-to-strategy mapping in flywheel-container (which owns
-//! [`ContainerSubmitStrategy`] / [`ClaudeAuth`]), so the worker just hands
-//! over the policy, its resolved model, the process env, and the core invoke
-//! builder, and calls [`maybe_wrap_for_backend`]. SDK-free.
-
 use crate::auth::{API_KEY_ENV, AuthError, ClaudeAuth, OAUTH_TOKEN_ENV};
 use crate::submit::{ContainerConfig, ContainerLog, ContainerSubmitStrategy, HostInvokeBuilder};
 use flywheel_core::deadline_config::DeadlineClass;
@@ -43,17 +35,8 @@ fn default_token_env(mode: &str) -> Option<&'static str> {
     }
 }
 
-/// The default container auth mode: detect the credential at hand.
 pub const AUTO_AUTH: &str = "auto";
 
-/// The auth mode [`AUTO_AUTH`] resolves to, preferring a subscription:
-/// `oauth` when `CLAUDE_CODE_OAUTH_TOKEN` is set, else `session` when
-/// `$HOME/.claude/.credentials.json` exists (an existing `claude login`),
-/// else `api_key` when `ANTHROPIC_API_KEY` is set.
-///
-/// # Errors
-///
-/// None of the three credentials is present.
 pub fn detect_auth_mode(env: &BTreeMap<String, String>) -> Result<&'static str, ConfigError> {
     let set = |name: &str| env.get(name).is_some_and(|v| !v.is_empty());
     if set(OAUTH_TOKEN_ENV) {
@@ -77,13 +60,6 @@ pub fn detect_auth_mode(env: &BTreeMap<String, String>) -> Result<&'static str, 
     Err(ConfigError::NoCredential)
 }
 
-/// Resolve a container auth mode to a [`ClaudeAuth`].
-///
-/// `auto` (the default) detects the mode ([`detect_auth_mode`]).
-/// `oauth`/`api_key` read the token from `env` by name (`token_env` or the
-/// mode's default var); an unset or empty var is a clear error rather than a
-/// silent unauthenticated run. `session` mounts `~/.claude`; `none` injects
-/// nothing (the operator pre-authenticated the image or passes env directly).
 pub fn resolve_auth(
     mode: &str,
     env: &BTreeMap<String, String>,
@@ -118,13 +94,6 @@ pub fn resolve_auth(
     }
 }
 
-/// Build a [`ContainerConfig`] from primitives.
-///
-/// `exec_timeout` of `0` (or negative) means unbounded; an empty
-/// `egress_network` means unset. `management_timeout` is the wall-clock
-/// ceiling for docker *management* calls; `None` is the unbounded opt-out,
-/// and the policy bridge supplies the `[deadlines] docker_management_seconds`
-/// value.
 #[allow(clippy::too_many_arguments)]
 pub fn build_container_config(
     image: &str,
@@ -153,15 +122,6 @@ pub fn build_container_config(
     }
 }
 
-/// Resolve the container backend's config from a loaded policy.
-///
-/// `Ok(None)` when `[sandbox] backend` is not `"container"`. The model is
-/// `[sandbox.container] model`, falling back to `model` (the worker's
-/// resolved agent model); neither set is an error, since the agent CLI is
-/// invoked with `--model` and has no implicit default here. Auth tokens are
-/// read from `env` at resolve time and never from configuration. Docker
-/// management calls run under the policy's `[deadlines]
-/// docker_management_seconds` ceiling, not the crate default.
 pub fn container_config_from_policy(
     policy: &WorkPolicy,
     model: Option<&str>,
@@ -198,14 +158,6 @@ pub fn container_config_from_policy(
     )))
 }
 
-/// Select the run's submit strategy from `[sandbox] backend` (spec 00045).
-///
-/// `backend = "worktree"` (the default, or no policy) returns `inner`
-/// unchanged. `backend = "container"` wraps it in a
-/// [`ContainerSubmitStrategy`] configured from `[sandbox.container]` /
-/// `[sandbox.network]`: the inner backend still provisions and lands; the
-/// agent runs in the container through `invoke_builder` (the worker passes
-/// the core `agents_invoke` builder over the host this strategy provides).
 pub fn maybe_wrap_for_backend(
     inner: Arc<dyn SubmitStrategy>,
     policy: Option<&WorkPolicy>,
@@ -250,8 +202,6 @@ mod tests {
     fn quiet() -> ContainerLog {
         Arc::new(|_line| {})
     }
-
-    // --- resolve_auth ----------------------------------------------------------
 
     #[test]
     fn oauth_reads_default_env() {
@@ -321,8 +271,6 @@ mod tests {
         assert!(err.to_string().starts_with("unknown container auth mode"));
     }
 
-    // --- build_container_config -----------------------------------------------------
-
     #[test]
     fn exec_timeout_zero_is_unbounded_and_empty_egress_is_unset() {
         let cfg = build_container_config(
@@ -356,11 +304,6 @@ mod tests {
         assert_eq!(cfg.management_timeout, Some(Duration::from_secs(3)));
     }
 
-    // --- policy bridge -----------------------------------------------------------------
-
-    /// The container backend as `fw worker --sandbox container --image
-    /// flywheel-agent:latest` selects it, with the internal network and
-    /// deadline parameters set off their defaults to prove they thread.
     fn container_policy() -> WorkPolicy {
         let mut policy = WorkPolicy::default();
         policy.deadlines.docker_management_seconds = Some(7.5);
@@ -520,9 +463,6 @@ mod tests {
 
     #[test]
     fn subscription_auth_with_api_key_in_container_env_is_rejected() {
-        // The bridge never threads the process env into the container, so a
-        // host ANTHROPIC_API_KEY does not conflict; an explicit container env
-        // carrying it does.
         let p = container_policy();
         let host_env = env(&[(OAUTH_TOKEN_ENV, "tok"), (API_KEY_ENV, "sk-host")]);
         let cfg = container_config_from_policy(&p, Some("m"), &host_env)

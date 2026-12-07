@@ -1,6 +1,3 @@
-//! The `validate` verb: static, pre-dispatch checks over the active listing
-//! (spec 00034 + the surface-overlap lint).
-
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -12,17 +9,6 @@ use crate::surface_lint::{build_surface, surface_overlap_defects};
 
 use super::WorkflowError;
 
-/// Statically validate every active task under `tasks_dir`.
-///
-/// Per task, each command grader must shell-parse; pairwise, two tasks'
-/// derived file surfaces must not overlap without a shared `conflict_keys`
-/// entry, an `overlap_ok` marker, or a prerequisite chain. Exits 1 naming
-/// each offending task and its defects (the count goes to stderr); exits 0
-/// with `All N active task(s) valid.` otherwise. Never runs a grader, reads
-/// the store, or tests whether a derived path exists.
-///
-/// `repo_root` anchors the graders' repo-relative paths (see
-/// [`super::repo_root_for`]).
 pub fn cmd_validate(
     tasks_dir: &Path,
     repo_root: &Path,

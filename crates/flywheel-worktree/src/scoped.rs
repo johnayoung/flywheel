@@ -1,13 +1,3 @@
-//! `flywheel worker --task ID [--task ID ...] [--with-prereqs]`: a worker
-//! scoped to named tasks.
-//!
-//! The selection rules live in the orchestrator
-//! ([`flywheel_orchestrator::orchestrate::TaskScope`]); this module is the
-//! worker's wiring around them: the start-up refusal (exit 2, nothing
-//! claimed), the per-cycle "settled?" test that stops the daemon loop
-//! instead of idling, the forwarding of the scope to pool members, and the
-//! one-line summary plus exit code (0 only when every named task verified).
-
 use crate::daemon::WorkerArgs;
 use chrono::{DateTime, DurationRound, SecondsFormat, TimeDelta, Utc};
 use flywheel_core::store::HarnessStore;
@@ -25,11 +15,8 @@ use flywheel_orchestrator::workflow::{default_store_registries, open_stores_for}
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// The internal flag a pool member receives its supervisor's scope start
-/// on (exact-match only, absent from `--help`).
 pub const SCOPE_SINCE_FLAG: &str = "--scope-since";
 
-/// A resolved `--task` scope over the worker's store and task tree.
 pub struct WorkerScope {
     pub plan: ScopePlan,
     pub scope: TaskScope,
@@ -38,9 +25,6 @@ pub struct WorkerScope {
     claims: Arc<dyn ClaimStore>,
     repo_root: PathBuf,
     true_base: String,
-    /// The account whose session-limit pauses hold this worker back, when
-    /// it honors pauses (a positive ceiling): a member the pause keeps
-    /// unclaimed is reported waiting on it.
     pause_account: Option<String>,
 }
 
@@ -53,8 +37,6 @@ impl std::fmt::Debug for WorkerScope {
     }
 }
 
-/// The scope start a fresh scope takes: now, floored to the millisecond so
-/// it survives the RFC 3339 round trip to pool members unchanged.
 fn scope_start() -> DateTime<Utc> {
     let now = Utc::now();
     now.duration_trunc(TimeDelta::milliseconds(1))
@@ -62,8 +44,6 @@ fn scope_start() -> DateTime<Utc> {
 }
 
 impl WorkerScope {
-    /// `None` without `--task`; else the validated scope, or the operator
-    /// message that refuses it (exit 2, nothing claimed).
     pub fn open(
         args: &WorkerArgs,
         policy: Option<&WorkPolicy>,
@@ -95,8 +75,6 @@ impl WorkerScope {
                 .map(|p| p.execution_capabilities.clone())
                 .unwrap_or_default(),
         };
-        // The base a dependent branches from, exactly as the orchestrator's
-        // reachability hold reads it: the configured submit base, else HEAD.
         let true_base = policy
             .and_then(|p| p.submit_base.clone())
             .unwrap_or_else(|| "HEAD".to_owned());
@@ -130,7 +108,6 @@ impl WorkerScope {
         }))
     }
 
-    /// How many tasks the scope may run (named plus pulled-in).
     pub fn len(&self) -> usize {
         self.scope.len()
     }
@@ -139,7 +116,6 @@ impl WorkerScope {
         self.scope.is_empty()
     }
 
-    /// The start-up line: what the worker is scoped to.
     pub fn describe(&self) -> String {
         let mut line = format!("scoped to {}", self.plan.named.join(", "));
         if !self.plan.added.is_empty() {
@@ -151,7 +127,6 @@ impl WorkerScope {
         line
     }
 
-    /// Where every named task stands now.
     pub fn verdict(&self) -> Result<ScopeVerdict, ScopeError> {
         let env = ScopeEnv {
             repo_root: Some(&self.repo_root),
@@ -169,9 +144,6 @@ impl WorkerScope {
         )
     }
 
-    /// The flags that hand this scope to a pool member: the named tasks
-    /// (the `=` spelling, so an id can never read as an option), the
-    /// prerequisite switch, and this scope's start.
     pub fn member_flags(&self, args: &WorkerArgs) -> Vec<String> {
         let mut flags: Vec<String> = args.tasks.iter().map(|t| format!("--task={t}")).collect();
         if args.with_prereqs {
@@ -187,8 +159,6 @@ impl WorkerScope {
     }
 }
 
-/// The exit code a settled (or stopped) scope reports: `loop_code` when
-/// the loop itself failed, else 0 only when every named task verified.
 pub fn exit_code(loop_code: i32, verdict: &ScopeVerdict) -> i32 {
     if loop_code != 0 {
         loop_code
@@ -229,7 +199,6 @@ mod tests {
             failed.summary(),
             "scope: 1/2 verified -- a verified; b failed (grader unit failed)"
         );
-        // Pulled-in prerequisites count in the line, not in the verdict.
         let with_prereqs = ScopeVerdict {
             outcomes: vec![("a".into(), ScopeOutcome::Verified)],
             prerequisites: vec![("p".into(), ScopeOutcome::Verified)],

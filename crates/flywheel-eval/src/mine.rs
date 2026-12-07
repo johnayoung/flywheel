@@ -1,26 +1,3 @@
-//! Mine eval-set candidates from a project's past work, and write them as a
-//! draft set.
-//!
-//! Only tasks with a held-out oracle registration qualify (the oracle is
-//! what judges a trial). Each candidate's source is decided from the
-//! store alone:
-//!
-//! | source | when |
-//! | --- | --- |
-//! | `landed` | a run of the task landed (a `landed` event with a merge sha) |
-//! | `hard-parked` | the held-out gate parked one of its runs, and the work that finally landed came from a later attempt or run (a park the same attempt later re-landed is the oracle or the machine flaking, not hardness) |
-//! | `hard-retried` | the landed run needed more than one attempt, an earlier one failing validation |
-//! | `hard-failed` | no run landed and one failed or was interrupted: its reference is found by bisect at validation |
-//!
-//! Standing-verify parks never make a task hard (the efficiency baseline:
-//! most re-landed with no code change -- flaky suites, not hard work).
-//!
-//! The base of a landed task is the parent of the oldest commit in the
-//! landed commit's first-parent chain carrying the run's `Flywheel-Run`
-//! trailer (the commits the worker made for it), not the attempt's recorded
-//! `base_commit_sha`, which can predate a prerequisite's landing (the noise
-//! floor's first surprise).
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -37,18 +14,13 @@ use crate::set::{
     write_json,
 };
 
-/// The token a set's files carry in place of the project home's absolute
-/// path; a trial or a grading substitutes its own location.
 pub const PROJECT_HOME_TOKEN: &str = "@EVAL_PROJECT_HOME@";
 
-/// Which candidate kinds to mine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MineOptions {
     pub landed: bool,
     pub hard: bool,
-    /// Only runs started at or after this.
     pub since: Option<DateTime<Utc>>,
-    /// At most this many candidates (hard ones first).
     pub max: Option<usize>,
 }
 
@@ -63,17 +35,13 @@ impl Default for MineOptions {
     }
 }
 
-/// A task the miner proposes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
     pub task: SetTask,
-    /// The task definition file it came from.
     pub task_file: PathBuf,
-    /// Why this source.
     pub reason: String,
 }
 
-/// A task the miner passed over, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skipped {
     pub task_id: String,
@@ -90,8 +58,6 @@ pub enum MineError {
     Invalid(String),
 }
 
-/// The definition file of `task_id` under the project's tasks dir
-/// (`active/`, `archive/`, or `staged/`, any phase).
 pub fn find_task_file(tasks_dir: &Path, task_id: &str) -> Option<PathBuf> {
     for bucket in ["active", "archive", "staged"] {
         let Ok(phases) = std::fs::read_dir(tasks_dir.join(bucket)) else {
@@ -109,8 +75,6 @@ pub fn find_task_file(tasks_dir: &Path, task_id: &str) -> Option<PathBuf> {
     None
 }
 
-/// A task file's `prerequisites`, each with the commit it landed as
-/// (empty when it never landed).
 fn prerequisites_of(
     task_file: &Path,
     landed: &BTreeMap<String, String>,
@@ -137,10 +101,6 @@ fn phase_of(task_file: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The commit a landed run's work starts from: the parent of the oldest
-/// commit, on `landed`'s first-parent chain, whose message names `run_id`
-/// in a `Flywheel-Run:` trailer (or `task_id` in `Flywheel-Task:`). `None`
-/// when `landed` itself carries neither.
 pub fn work_base(repo: &Path, landed: &str, run_id: &str, task_id: &str) -> Option<String> {
     let log = git::run(
         repo,
@@ -209,8 +169,6 @@ fn facts(store: &dyn HarnessStore, lifecycle: &Lifecycle) -> Result<RunFacts, Mi
             f.failed_attempts += 1;
         }
     }
-    // Landing events carry no attempt number: each belongs to the latest
-    // attempt started before it.
     let attempt_at = |ts: DateTime<Utc>| {
         attempts
             .iter()
@@ -235,9 +193,6 @@ fn facts(store: &dyn HarnessStore, lifecycle: &Lifecycle) -> Result<RunFacts, Mi
     Ok(f)
 }
 
-/// Mine `store`'s runs into candidates. `paths` is the project home (for
-/// task files and held-out registrations); `repo` the repository the
-/// commits live in.
 pub fn mine(
     store: &dyn HarnessStore,
     paths: &ProjectPaths,
@@ -332,8 +287,6 @@ pub fn mine(
                     }
                 },
             };
-            // Hard: a held-out park whose work did not land as it was (a
-            // later attempt or a later run landed instead).
             let landed_attempt = run.landed_attempt.unwrap_or(run.attempts);
             let parked_then_redone = runs[..=i].iter().enumerate().any(|(j, r)| {
                 r.held_out_parks
@@ -431,7 +384,6 @@ pub fn mine(
             skip(&mut skipped, &task_id, "never landed".into());
         }
     }
-    // Hard ones first, then by id.
     candidates.sort_by(|a, b| {
         b.task
             .source
@@ -445,15 +397,10 @@ pub fn mine(
     Ok((candidates, skipped))
 }
 
-// --- Writing the draft ----------------------------------------------------------------
-
-/// Replace every occurrence of the project home's path with the token.
 fn tokenize(text: &str, home: &str) -> String {
     text.replace(home.trim_end_matches('/'), PROJECT_HOME_TOKEN)
 }
 
-/// Every absolute path under `home` a text mentions (up to a quote,
-/// whitespace, or a closing bracket).
 pub(crate) fn home_paths(text: &str, home: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut rest = text;
@@ -468,13 +415,10 @@ pub(crate) fn home_paths(text: &str, home: &str) -> BTreeSet<String> {
     out
 }
 
-/// The project home prefix every path in it starts with (`.../<id>/`).
 fn home_prefix(paths: &ProjectPaths) -> String {
     format!("{}/", paths.root().display())
 }
 
-/// Copy `rel` (a file under the project home) to `dest_root/rel`; a
-/// directory copies its files (not recursing into `held-out/`).
 fn copy_home_file(home: &Path, rel: &str, dest_root: &Path) -> Result<(), SetError> {
     let from = home.join(rel);
     let to = dest_root.join(rel);
@@ -488,8 +432,6 @@ fn copy_home_file(home: &Path, rel: &str, dest_root: &Path) -> Result<(), SetErr
     Ok(())
 }
 
-/// The task as the set keeps it: `prerequisites` dropped (the base already
-/// contains them), every project-home path tokenized.
 pub fn set_task_json(raw: &str, home: &str) -> Result<String, MineError> {
     let mut value: Value =
         serde_json::from_str(raw).map_err(|e| MineError::Invalid(format!("task json: {e}")))?;
@@ -501,9 +443,6 @@ pub fn set_task_json(raw: &str, home: &str) -> Result<String, MineError> {
     Ok(tokenize(&text, home))
 }
 
-/// Every file under `dir`, symlinks followed (a symlinked node_modules is
-/// part of an oracle's package), as sorted relative paths; at most 64
-/// levels deep, so a symlink cycle ends.
 fn files_following(dir: &Path) -> Result<Vec<PathBuf>, SetError> {
     fn walk(root: &Path, at: &Path, depth: u32, out: &mut Vec<PathBuf>) -> Result<(), SetError> {
         if depth > 64 {
@@ -512,7 +451,7 @@ fn files_following(dir: &Path) -> Result<Vec<PathBuf>, SetError> {
         for entry in std::fs::read_dir(at).map_err(io(at))?.flatten() {
             let path = entry.path();
             let Ok(meta) = std::fs::metadata(&path) else {
-                continue; // a dangling symlink
+                continue;
             };
             if meta.is_dir() {
                 walk(root, &path, depth + 1, out)?;
@@ -532,11 +471,6 @@ fn files_following(dir: &Path) -> Result<Vec<PathBuf>, SetError> {
     Ok(out)
 }
 
-/// Write one candidate's files into the draft: the task (tokenized), the
-/// spec files it names under the project home (not `held-out/` or
-/// `verification/`, which an agent must not see), and the oracle: its
-/// registration and every project-home file the registration's commands
-/// or the oracle files name, copied under `oracles/<id>/home/`.
 pub fn write_candidate(dir: &SetDir, paths: &ProjectPaths, c: &Candidate) -> Result<(), MineError> {
     let home = home_prefix(paths);
     let id = &c.task.id;
@@ -550,11 +484,6 @@ pub fn write_candidate(dir: &SetDir, paths: &ProjectPaths, c: &Candidate) -> Res
     let registration = paths.held_out().join(format!("{id}.json"));
     let reg_text = std::fs::read_to_string(&registration).map_err(io(&registration))?;
     let oracle_home = dir.oracle_dir(id).join("home");
-    // The registration, then every file it reaches: each file a path names
-    // (and every project-home path inside those files), and the whole
-    // directory of each oracle under verification/ -- an oracle's directory
-    // is its package (helpers it imports, its node_modules), symlinks
-    // followed.
     let mut queue: Vec<(String, bool)> = home_paths(&reg_text, &home)
         .into_iter()
         .map(|p| (p, true))
@@ -607,8 +536,6 @@ pub fn write_candidate(dir: &SetDir, paths: &ProjectPaths, c: &Candidate) -> Res
     let reg_out = dir.registration(id);
     std::fs::create_dir_all(dir.oracle_dir(id)).map_err(io(&dir.oracle_dir(id)))?;
     std::fs::write(&reg_out, tokenize(&reg_text, &home)).map_err(io(&reg_out))?;
-    // The files the task names (its spec, the scripts its own graders run),
-    // but never one the oracle is packaged from: those stay held out.
     for path in home_paths(&raw, &home) {
         let rel = path.trim_start_matches(&home);
         if rel.is_empty() || rel.starts_with("held-out") || oracle_home.join(rel).exists() {
@@ -619,8 +546,6 @@ pub fn write_candidate(dir: &SetDir, paths: &ProjectPaths, c: &Candidate) -> Res
     Ok(())
 }
 
-/// Write candidates into `name`'s draft (created, or added to), replacing
-/// any task of the same id. Returns the draft manifest.
 pub fn build_draft(
     evals: &Path,
     name: &str,
@@ -672,6 +597,5 @@ pub fn build_draft(
     Ok(manifest)
 }
 
-// Unix-only: the tests drive scripts, modes, and signals.
 #[cfg(all(test, unix))]
 mod tests;

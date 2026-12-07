@@ -1,37 +1,3 @@
-//! Single-task workflow: run and steer one flywheel task against a real agent.
-//!
-//! This is the core single-task entry point: it owns no execution logic of
-//! its own -- running a task delegates to [`crate::harness::run_task`] with
-//! the production agents-backed invoker, and steering enqueues control
-//! commands. It covers exactly one task at a time; multi-task scheduling
-//! (selection over a prerequisite DAG, phases, the live dashboard) lives in
-//! the orchestrator crate.
-//!
-//! The operator verbs are reachable through [`main`], routed by the product
-//! shell as the hidden `flywheel workflow` verb, with argparse-style usage,
-//! help, and error text:
-//!
-//! ```text
-//! run GOAL_OR_FILE [--check CMD] [--rubric A] [--db PATH] [--sandbox DIR]
-//!     [--model MODEL] [--max-retries N] [--max-turns N] [--json | --quiet]
-//! is-done TASK_FILE [--db PATH]
-//! interrupt RUN_ID [--db PATH]
-//! steer RUN_ID MESSAGE [--db PATH]
-//! set-model RUN_ID MODEL [--db PATH]
-//! approve RUN_ID [--gate ORDINAL] [--attempt N] [--db PATH]
-//! reject RUN_ID [--feedback TEXT] [--gate ORDINAL] [--attempt N] [--db PATH]
-//! ```
-//!
-//! `run` accepts either an inline goal string or a task-file path; an inline
-//! goal with no `--check`/`--rubric` is an unverified run (DONE reflects the
-//! agent's own claim). Events stream to stdout as they fire (readable by
-//! default, NDJSON with `--json`).
-//!
-//! The production invoker is the `flywheel-agents` runtime under a
-//! [`LocalHost`]. The live message stream therefore renders the
-//! normalized agent events ([`flywheel_agents::AgentEvent`]) rather than SDK
-//! message objects.
-
 use crate::agents_invoke::{
     AgentCredential, AgentsInvoker, ColdSession, InvokeFn, MessageObserver,
 };
@@ -66,46 +32,26 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Where the verbs persist when no `--db` reaches core: cwd-relative
-/// `.flywheel/flywheel.sqlite`. Core's standalone default only: `fw` always
-/// passes `--db` (the home project's `flywheel.sqlite` or the operator's).
 pub const DEFAULT_DB_PATH: &str = ".flywheel/flywheel.sqlite";
-/// Default agent turn cap per iteration.
 pub const DEFAULT_MAX_TURNS: u32 = 500;
-/// Default harness retry budget after `failed_validation`.
 pub const DEFAULT_MAX_RETRIES: u32 = 1;
 
-/// Composite store contract a single-task run is driven through.
-///
-/// The union of every store surface [`run_task_object`] touches: the
-/// [`HarnessStore`] the harness writes the run record through (task version,
-/// lifecycle, attempts, domain events, grader results), the
-/// `list_lifecycles` cross-task read stranded recovery needs, and the
-/// [`ControlCommandStore`] the control watcher claims from. Every
-/// `HarnessStore` already carries all three, so the in-memory, SQLite, and
-/// Postgres stores satisfy it automatically and a caller can inject any of
-/// them.
 pub trait RunStore: HarnessStore {}
 
 impl<T: HarnessStore + ?Sized> RunStore for T {}
 
-/// A line printer: the stdout / stderr seam the workflow writes through.
 pub type LineSink = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// The per-record stdout printer the live event stream renders through.
 pub type EventEmitter = Arc<dyn Fn(&TelemetryRecord) + Send + Sync>;
 
-/// A sink that prints each line to stdout.
 pub fn stdout_sink() -> LineSink {
     Arc::new(|line: &str| println!("{line}"))
 }
 
-/// A sink that prints each line to stderr.
 pub fn stderr_sink() -> LineSink {
     Arc::new(|line: &str| eprintln!("{line}"))
 }
 
-/// Every failure the workflow surfaces to its caller.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkflowError {
     #[error(transparent)]
@@ -121,8 +67,6 @@ pub enum WorkflowError {
 }
 
 impl WorkflowError {
-    /// Whether this is the operator-interrupt exit (the lifecycle was parked
-    /// `interrupted` in-band, nothing crashed).
     pub fn is_interrupted(&self) -> bool {
         matches!(self, WorkflowError::Harness(HarnessError::Interrupted))
     }
@@ -135,16 +79,10 @@ pub use lifecycle_queries::{
     STRANDED_STATUSES, has_done_lifecycle, recover_stranded_lifecycles, stranded_run_ids,
 };
 
-// --- Live event / message formatting ---------------------------------------
-
-/// The live stdout stream mode of a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EventsMode {
-    /// Readable one-line-per-record stream.
     Plain,
-    /// NDJSON, one record per line.
     Json,
-    /// Silent.
     #[default]
     None,
 }
@@ -158,7 +96,6 @@ impl EventsMode {
         }
     }
 
-    /// Parse the CLI spelling (`plain` / `json` / `none`).
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "plain" => Some(EventsMode::Plain),
@@ -177,8 +114,6 @@ impl fmt::Display for EventsMode {
 
 const ELLIPSIS: char = '\u{2026}';
 
-/// Collapse newlines and truncate to `limit` characters (Python `_short`):
-/// a longer value keeps `limit - 1` characters plus a single ellipsis.
 pub fn short(value: &str, limit: usize) -> String {
     let text: String = value
         .chars()
@@ -193,9 +128,6 @@ pub fn short(value: &str, limit: usize) -> String {
     out
 }
 
-/// Python `repr()` of a string: single quotes unless the text holds a single
-/// quote and no double quote, backslash escapes for the quote, backslashes,
-/// and control characters, printable non-ASCII kept verbatim.
 fn py_repr_str(s: &str) -> String {
     let quote = if s.contains('\'') && !s.contains('"') {
         '"'
@@ -224,7 +156,6 @@ fn py_repr_str(s: &str) -> String {
     out
 }
 
-/// Python `repr()` of the value a JSON document decodes to.
 fn py_repr(value: &Value) -> String {
     match value {
         Value::String(s) => py_repr_str(s),
@@ -243,8 +174,6 @@ fn py_repr(value: &Value) -> String {
     }
 }
 
-/// Python `str()` of the value a JSON document decodes to (`None`, `True`,
-/// float `repr`, raw strings, list / dict `repr`).
 pub fn py_str(value: &Value) -> String {
     match value {
         Value::Null => "None".to_owned(),
@@ -259,9 +188,6 @@ pub fn py_str(value: &Value) -> String {
     }
 }
 
-/// Render a telemetry event's payload as a compact `k=v` tail: each value
-/// collapsed to one line and capped at 40 characters, the whole tail capped
-/// at `limit`.
 pub fn event_payload_summary(payload: &JsonObject, limit: usize) -> String {
     if payload.is_empty() {
         return String::new();
@@ -279,8 +205,6 @@ pub fn event_payload_summary(payload: &JsonObject, limit: usize) -> String {
     joined
 }
 
-/// One readable line per telemetry record for the default `run` stream:
-/// `[HH:MM:SS] <kind>[ attempt=N][  k=v ...]`.
 pub fn format_event_line(record: &TelemetryRecord) -> String {
     let attempt = record
         .attempt_number
@@ -296,8 +220,6 @@ pub fn format_event_line(record: &TelemetryRecord) -> String {
     format!("[{ts}] {}{attempt}{tail}", record.kind)
 }
 
-/// One NDJSON line per telemetry record for `--json` consumers
-/// (`json.dumps(..., sort_keys=True)`).
 pub fn event_json_line(record: &TelemetryRecord) -> String {
     let value = json!({
         "run_id": record.run_id,
@@ -310,8 +232,6 @@ pub fn event_json_line(record: &TelemetryRecord) -> String {
     python_json_dumps(&value, &JsonStyle::SORTED)
 }
 
-/// Render a tool call as `name(k=v, ...)` (first three inputs) for the live
-/// stream.
 pub fn format_tool_use(name: &str, tool_input: &JsonObject) -> String {
     if tool_input.is_empty() {
         return format!("{name}()");
@@ -335,14 +255,6 @@ fn payload_str<'a>(payload: &'a JsonObject, key: &str) -> Option<&'a str> {
     payload.get(key).and_then(Value::as_str)
 }
 
-/// Map one recorded agent message (a serialized normalized event) to a
-/// `(LABEL, detail)` pair for the live stream.
-///
-/// `message.assistant` and `tool.started` render as `ASSISTANT` (text, or
-/// `Write(file_path=...)`), `tool.finished` / `message.user` as `USER`
-/// (`tool_result(<size>B[ ERR])` or the echoed text), `session.finished` as
-/// `RESULT` (`subtype=... turns=...[ cost=$...]`), `session.started` as
-/// `SYSTEM init`; any other kind is labelled by its upper-cased event type.
 pub fn summarize_live_message(msg: &Value) -> (String, String) {
     let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
     let payload = payload_of(msg);
@@ -410,7 +322,6 @@ pub fn summarize_live_message(msg: &Value) -> (String, String) {
     }
 }
 
-/// One readable line for a live agent message, aligned with event lines.
 pub fn format_live_message(msg: &Value, now: DateTime<Utc>) -> String {
     let (label, detail) = summarize_live_message(msg);
     let ts = now.format("%H:%M:%S");
@@ -422,18 +333,10 @@ pub fn format_live_message(msg: &Value, now: DateTime<Utc>) -> String {
     format!("[{ts}] {label}{tail}")
 }
 
-/// One NDJSON line for a live agent message (the persisted serialization,
-/// keys sorted).
 pub fn message_json_line(msg: &Value) -> String {
     python_json_dumps(msg, &JsonStyle::SORTED)
 }
 
-/// Build the per-message stdout printer that interleaves with events.
-///
-/// `None` for [`EventsMode::None`]; a readable formatter for
-/// [`EventsMode::Plain`]; an NDJSON formatter for [`EventsMode::Json`].
-/// Prints through `out` so messages share the event stream and land in true
-/// arrival order.
 pub fn make_message_observer(events: EventsMode, out: LineSink) -> Option<MessageObserver> {
     match events {
         EventsMode::None => None,
@@ -444,10 +347,6 @@ pub fn make_message_observer(events: EventsMode, out: LineSink) -> Option<Messag
     }
 }
 
-/// Build the per-record stdout printer for [`run_task_object`].
-///
-/// `None` for [`EventsMode::None`] (no wrapping); a readable line-formatter
-/// for [`EventsMode::Plain`]; an NDJSON formatter for [`EventsMode::Json`].
 pub fn make_event_emitter(events: EventsMode, out: LineSink) -> Option<EventEmitter> {
     match events {
         EventsMode::None => None,
@@ -460,15 +359,6 @@ pub fn make_event_emitter(events: EventsMode, out: LineSink) -> Option<EventEmit
     }
 }
 
-/// Wrap a [`TelemetrySink`] and print harness telemetry live.
-///
-/// Every record is appended to `wrapped` first (the durable per-run JSONL
-/// file), then `harness.*` records are additionally handed to `emit` so the
-/// run is observable live on stdout while the agent works. Agent message
-/// records are skipped here -- the live message observer already renders the
-/// agent's turns -- and `domain.*` mirror lines are skipped to keep the
-/// stream's shape unchanged (lifecycle changes still surface via their
-/// `harness.*` companions).
 pub struct StreamingTelemetrySink {
     wrapped: SharedSink,
     emit: EventEmitter,
@@ -497,15 +387,6 @@ impl TelemetrySink for StreamingTelemetrySink {
     }
 }
 
-// --- Inline tasks -------------------------------------------------------------
-
-/// Build an in-memory [`Task`] from a goal string and inline graders.
-///
-/// `checks` become [`CommandGrader`] entries named `check-1..N` (the strict
-/// path); `rubric_assertions` collapse into a single [`RubricGrader`]. With
-/// neither, the task is graderless -- an unverified run that records DONE on
-/// the agent's own claim. No file is read or written: this is the
-/// direct-construction API the CLI uses for an inline goal.
 pub fn build_inline_task(
     goal: &str,
     checks: &[String],
@@ -531,15 +412,6 @@ pub fn build_inline_task(
     Ok(task)
 }
 
-// --- Observers ----------------------------------------------------------------
-
-/// Combine multiple per-message callbacks into a single observer.
-///
-/// Each callback fires independently and is contained so a panicking
-/// renderer cannot break the persistence observer (and vice versa). `None`
-/// entries are filtered. Returns `None` when no observer remains, the single
-/// observer when only one is set (no wrapping overhead), and a composed
-/// observer otherwise.
 pub fn compose_message_observers<I>(observers: I) -> Option<MessageObserver>
 where
     I: IntoIterator<Item = Option<MessageObserver>>,
@@ -556,11 +428,6 @@ where
     }
 }
 
-// --- Agent options ------------------------------------------------------------
-
-/// Claude permission-mode vocabulary -> the generic policy name the
-/// flywheel-agents runtime takes (docs/agent-harness.md section 15.3).
-/// Unknown modes fall back to `supervised` (never silently to bypass).
 pub const PERMISSION_POLICIES: [(&str, &str); 4] = [
     ("bypassPermissions", "auto"),
     ("acceptEdits", "supervised"),
@@ -568,10 +435,8 @@ pub const PERMISSION_POLICIES: [(&str, &str); 4] = [
     ("plan", "plan"),
 ];
 
-/// The default Claude permission mode flywheel drives its agents in.
 pub const DEFAULT_PERMISSION_MODE: &str = "bypassPermissions";
 
-/// Map a Claude permission mode onto the runtime's [`PermissionPolicy`].
 pub fn permission_policy_for(permission_mode: &str) -> PermissionPolicy {
     match permission_mode {
         "bypassPermissions" => PermissionPolicy::Auto,
@@ -580,13 +445,10 @@ pub fn permission_policy_for(permission_mode: &str) -> PermissionPolicy {
     }
 }
 
-/// The skill surface exposed to the task agent.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Skills {
-    /// Every installed skill (the `"all"` sentinel).
     #[default]
     All,
-    /// An explicit allow-list of skill names.
     Named(Vec<String>),
 }
 
@@ -599,18 +461,6 @@ impl Skills {
     }
 }
 
-/// The task-agent construction primitives (the decomposed sandbox policy).
-///
-/// The resolved sandbox policy is decomposed into plain primitives upstream
-/// (the orchestrator -> [`run_task_object`] -> here), exactly as `model`
-/// threads, so core never imports the orchestrator's policy type. Fields are
-/// omitted from the adapter options at their unset sentinel, so the `fast`
-/// primitives reproduce the bare construction: empty tool / MCP lists,
-/// `setting_sources = None` (the adapter derives `user,project` from
-/// `skills = All`), and `mcp_strict = false` leave the options at their
-/// adapter defaults. The always-on exception is the inline `--settings`
-/// layer suppressing the AI co-author git trailer (spec 00063), which the
-/// claude-code adapter injects by default.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentOptions {
     pub model: Option<String>,
@@ -622,26 +472,13 @@ pub struct AgentOptions {
     pub setting_sources: Option<Vec<String>>,
     pub mcp_servers: Vec<String>,
     pub mcp_strict: bool,
-    /// Maps onto the agent's bash-isolation sandbox setting: when enabled the
-    /// settings layer carries `{"enabled": true, "autoAllowBashIfSandboxed":
-    /// exec_auto_allow}`; when disabled (the `fast` default) nothing is set.
     pub exec_enabled: bool,
     pub exec_auto_allow: bool,
-    /// Extra environment injected onto the agent process (additive over the
-    /// inherited environment).
     pub agent_env: BTreeMap<String, String>,
-    /// The adapter transport (`cli`); `None` keeps the adapter default.
     pub transport: Option<String>,
-    /// Replace the agent's launch argv (the test fixture and container seam).
     pub command_override: Option<Vec<String>>,
-    /// The credential every agent spawn of the run (task iterations, the
-    /// rubric judge, the recovery summarizer) authenticates with, read at
-    /// each spawn; `None` leaves the inherited environment's auth as is.
     pub credential: Option<AgentCredential>,
-    /// Text appended to the agent's system prompt (the harness's rules).
     pub append_system_prompt: Option<String>,
-    /// The harness this run's attempts ran under (`v3:1a2b3c4d5e6f`),
-    /// recorded on each attempt's `agent_context` as `harness`.
     pub harness: Option<String>,
 }
 
@@ -669,11 +506,6 @@ impl Default for AgentOptions {
     }
 }
 
-/// Construct the task-agent [`AgentConfiguration`] from the sandbox
-/// primitives.
-///
-/// The working directory is not part of the configuration: the invoker
-/// carries it and the claude-code adapter adds it as `--add-dir` itself.
 pub fn build_agent_configuration(agent_id: &str, options: &AgentOptions) -> AgentConfiguration {
     let mut configuration = AgentConfiguration::new(agent_id);
     configuration.model_id = options.model.clone();
@@ -720,8 +552,6 @@ pub fn build_agent_configuration(agent_id: &str, options: &AgentOptions) -> Agen
     configuration
 }
 
-/// The store-routed control plane of one run: the store the in-run watcher
-/// claims operator commands from plus the run they are addressed to.
 #[derive(Clone)]
 pub struct ControlRoute {
     pub store: Arc<dyn ControlCommandStore + Send + Sync>,
@@ -736,21 +566,6 @@ impl fmt::Debug for ControlRoute {
     }
 }
 
-/// Production invoker: the real agent CLI spawned in `sandbox` through the
-/// flywheel-agents runtime under a [`LocalHost`].
-///
-/// Each iteration runs with the in-process control watcher claiming
-/// operator-issued commands from `control` (interrupt / set_model / say) and
-/// applying them live against the open session. Each applied command lands
-/// as a `harness.control_command_applied` record on `telemetry_sink`
-/// (stamped with the iteration's attempt number); a failed dispatch records
-/// `harness.control_command_failed` and the iteration continues. With no
-/// `control` the watcher stays dormant (callers without a run identity).
-///
-/// `on_message` is the static stdout renderer composed with the per-request
-/// persistence observer the harness threads through the invocation request.
-/// Both fire for every message the instant it arrives, each contained so a
-/// panicking renderer cannot break per-message persistence and vice versa.
 pub fn make_claude_code_invoke(
     sandbox: &Path,
     agent_id: &str,
@@ -769,10 +584,6 @@ pub fn make_claude_code_invoke(
         if let Some(sink) = telemetry_sink {
             let attempt = current_attempt.clone();
             let run_id = route.run_id;
-            // Route control-plane events through the same sink the harness
-            // streams to so the run file carries them and a live operator
-            // sees them exactly like harness.* records. A failing sink never
-            // breaks the run: the watcher's emit is best-effort by contract.
             plane = plane.with_audit_emit(Arc::new(move |kind: &str, payload: &JsonObject| {
                 let mut record = TelemetryRecord::new(run_id.clone(), Utc::now(), kind);
                 record.payload = payload.clone();
@@ -792,15 +603,6 @@ pub fn make_claude_code_invoke(
     })
 }
 
-// --- Run-start helpers -----------------------------------------------------------
-
-/// Resolve the workspace's base commit SHA (spec 00025 FR-11).
-///
-/// Called at run start against the freshly prepared workspace, so `HEAD`
-/// here is the commit the worktree was created from. A sandbox that is not a
-/// git checkout -- direct invocations without a worktree -- yields `None` and
-/// the pin is omitted cleanly rather than fabricated. `git` is given ten
-/// seconds; a hung or missing binary also yields `None`.
 pub async fn resolve_base_commit_sha(sandbox: &Path) -> Option<String> {
     let mut command = tokio::process::Command::new("git");
     command
@@ -822,22 +624,6 @@ pub async fn resolve_base_commit_sha(sandbox: &Path) -> Option<String> {
     (sha.len() == 40).then_some(sha)
 }
 
-/// Route SIGTERM / SIGINT into `signal` for the run's duration.
-///
-/// Production shutdown -- `docker stop`, `kubectl delete pod`, `systemctl
-/// stop` -- sends SIGTERM, whose default disposition terminates the process
-/// without unwinding, so an in-flight [`run_task`] never reaches its
-/// finalizer and its lifecycle is stranded in `running`. Triggering the
-/// harness shutdown signal instead funnels operator shutdown into the same
-/// in-band interrupt path, so a graceful terminate leaves a clean, resumable
-/// `interrupted` lifecycle. SIGINT is routed the same way for uniformity.
-///
-/// Returns the listener task so the caller can abort it after the run; on a
-/// non-unix host (no SIGTERM) nothing is installed. Tokio keeps its own
-/// process-level signal registration alive after the listener is gone, so
-/// a long-lived host that drives many runs should install one
-/// [`ShutdownSignal`] at process start and pass it through
-/// [`RunTaskOptions::shutdown`] instead of relying on this per-run install.
 pub fn install_cancel_on_signal(signal: &ShutdownSignal) -> Option<tokio::task::JoinHandle<()>> {
     #[cfg(unix)]
     {
@@ -859,55 +645,30 @@ pub fn install_cancel_on_signal(signal: &ShutdownSignal) -> Option<tokio::task::
     }
 }
 
-// --- run_task_object --------------------------------------------------------------
-
-/// The keyword surface of [`run_task_object`]; `Default` gives the
-/// library defaults.
 #[derive(Clone, Default)]
 pub struct RunTaskOptions {
-    /// The agent to drive the run on; `None` resolves to
-    /// [`DEFAULT_AGENT_ID`]. The transport rides [`AgentOptions::transport`].
     pub agent_id: Option<String>,
-    /// Model, turn cap, permission mode, skills, tools, MCP, exec isolation,
-    /// and environment of the task agent.
     pub agent: AgentOptions,
-    /// Harness retry budget after `failed_validation`.
     pub max_retries: Option<u32>,
-    /// Full replacement environment for command graders and the judge.
     pub grader_env: Option<BTreeMap<String, String>>,
     pub max_cost_usd: f64,
     pub max_tokens: u64,
     pub wall_clock_seconds: u64,
-    /// Repo-owned wall-clock ceilings; `None` keeps the harness defaults.
     pub deadlines: Option<DeadlineConfig>,
-    /// Repo-owned per-judge turn budget; `None` keeps the harness default.
     pub rubric_judge_max_turns: Option<u32>,
-    /// Inject the iteration transport (tests, alternative agents); `None`
-    /// builds the production invoker.
     pub invoke: Option<InvokeFn>,
-    /// Diagnostics (`[workflow]` lines); `None` prints to stderr.
     pub stream: Option<LineSink>,
-    /// The live event stream destination; `None` prints to stdout.
     pub events_out: Option<LineSink>,
-    /// Resume an existing lifecycle instead of starting a new one.
     pub run_id: Option<String>,
     pub events: EventsMode,
-    /// Provenance label recorded on the lifecycle seed.
     pub source: Option<String>,
-    /// The worker identity recorded on the lifecycle seed.
     pub worker_id: Option<String>,
-    /// Telemetry destination; `None` builds a [`FileTelemetrySink`] under
-    /// `<db dir>/logs`.
     pub sink: Option<SharedSink>,
-    /// Persistence backend; `None` opens the [`SqliteStore`] at `db_path`.
     pub store: Option<Arc<dyn RunStore>>,
-    /// Base directory for per-attempt artifact subdirectories.
     pub artifacts_root: Option<PathBuf>,
     pub landability_gate: Option<LandabilityGate>,
     pub checkpoint_nudge_seconds: Option<f64>,
     pub checkpoint_progress_probe: Option<ProgressProbe>,
-    /// The operator shutdown signal; `None` installs a per-run SIGINT /
-    /// SIGTERM listener.
     pub shutdown: Option<ShutdownSignal>,
 }
 
@@ -1000,15 +761,10 @@ impl RunTaskOptions {
     }
 }
 
-/// The effective `agent_id` of a run.
 fn effective_agent_id(options: &RunTaskOptions) -> &str {
     options.agent_id.as_deref().unwrap_or(DEFAULT_AGENT_ID)
 }
 
-/// The world-state pin recorded on every attempt's `agent_context` (spec
-/// 00025 FR-11): the effective model id (`claude-code-default` when the agent
-/// falls through to its own default), the runtime, the agent id, the sandbox,
-/// and -- when the sandbox is a git checkout -- the base commit SHA.
 pub async fn build_agent_context(
     options: &RunTaskOptions,
     sandbox: &Path,
@@ -1037,12 +793,6 @@ pub async fn build_agent_context(
     context
 }
 
-/// The [`HarnessConfig`] one [`run_task_object`] call drives the harness with.
-///
-/// Repo-owned attempt budgets override the harness defaults only when
-/// supplied: `deadlines` keeps its finite default-on ceilings and
-/// `rubric_judge_max_turns` keeps 32 unless the caller passes them, so a
-/// caller passing neither constructs a config identical to the defaults.
 pub fn harness_config_for(
     options: &RunTaskOptions,
     sandbox: &Path,
@@ -1076,40 +826,6 @@ pub fn harness_config_for(
     }
 }
 
-/// Persist a lifecycle for `task` and drive it via [`run_task`].
-///
-/// The Task-first entry point: callers pass a [`Task`] they built however
-/// they like (loaded from a file, or constructed inline from a goal), so this
-/// owns no input-source assumptions. [`run_task_file`] is the thin
-/// file-loading wrapper over this.
-///
-/// `options.invoke` defaults to the real agents-backed invoker; tests inject
-/// a scripted one -- same seam, different transport. With the default
-/// invoker the rubric judge and the recovery summarizer ride the same runtime
-/// (and transport) as the task agent.
-///
-/// `options.events` selects the live stdout stream: silent, readable lines,
-/// or NDJSON. The stream interleaves harness telemetry with the agent's own
-/// turns as they arrive. When a caller injects its own `invoke`, only events
-/// stream. Diagnostics (`[workflow]` lines) always go to `options.stream`
-/// (stderr by default), kept separate from the event stream.
-///
-/// `options.run_id` selects fresh vs resume: `None` starts a new lifecycle;
-/// an existing `run_id` makes the harness resume that lifecycle (its seed
-/// append is swallowed and the persisted row wins).
-///
-/// `options.store` injects the persistence backend the whole run record is
-/// driven through (spec 00075); `None` opens the [`SqliteStore`] at
-/// `db_path` (creating its parent directory) and closes it on exit. When a
-/// store is supplied this call opens no SqliteStore and creates no sqlite
-/// file at `db_path` at all; the caller owns the store's lifetime.
-/// `options.sink` likewise overrides the telemetry destination; `None`
-/// builds a [`FileTelemetrySink`] rooted at `<db dir>/logs`.
-///
-/// Any prior lifecycle for `task.id` stranded mid-attempt is finalized to
-/// `interrupted` before the new one is created. SIGINT / SIGTERM during the
-/// run park the lifecycle `interrupted` in-band and surface as
-/// [`HarnessError::Interrupted`] (see [`WorkflowError::is_interrupted`]).
 pub async fn run_task_object(
     task: &Task,
     db_path: &Path,
@@ -1117,9 +833,6 @@ pub async fn run_task_object(
     options: RunTaskOptions,
 ) -> Result<HarnessOutcome, WorkflowError> {
     let out = options.stream.clone().unwrap_or_else(stderr_sink);
-    // `source` rides the lifecycle into the LifecycleInitialized seed so the
-    // run's provenance is queryable after the fact. On resume the persisted
-    // row's source wins -- the seed append is swallowed.
     let mut lifecycle = Lifecycle::new(task.id.clone());
     if let Some(run_id) = &options.run_id {
         lifecycle.run_id = run_id.clone();
@@ -1131,9 +844,6 @@ pub async fn run_task_object(
 
     std::fs::create_dir_all(sandbox)?;
 
-    // Store injection (spec 00075): a caller-supplied store owns the entire
-    // run record and this call opens no SqliteStore. Only a store opened
-    // here is ours to close afterwards.
     let db_parent = db_path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut owned_backend: Option<Arc<SqliteStore>> = None;
     let backend: Arc<dyn HarnessStore> = match &options.store {
@@ -1169,9 +879,6 @@ pub async fn run_task_object(
     )
     .await;
 
-    // The run's transcript is final once the run returns: record its body
-    // in the ledger (only a sink built here is a file this call can name;
-    // an injected sink's owner records its own).
     if let Some(file_sink) = &owned_sink {
         file_sink.close();
         if let Ok(path) = file_sink.path_for(&run_id)
@@ -1213,12 +920,6 @@ async fn drive_run(
         Some(emitter) => Arc::new(StreamingTelemetrySink::new(sink, emitter)),
     };
 
-    // The default invoker surfaces the agent's turns live via on_message and
-    // runs the control-command watcher against the open session; an injected
-    // invoke owns its own transport and the watcher is its responsibility.
-    // The two internal LLM calls (rubric judge, recovery summarizer) ride the
-    // same runtime and transport as the task agent on the default path;
-    // `None` keeps the harness field defaults for an injected invoke.
     let agent_id = effective_agent_id(options);
     let mut rubric_judge_invoke: Option<Arc<dyn JudgeInvoke>> = None;
     let mut recovery_summarizer_invoke: Option<Arc<dyn SummarizerInvoke>> = None;
@@ -1261,10 +962,6 @@ async fn drive_run(
         }
     };
 
-    // Recover any prior lifecycle for this task that was killed mid-attempt
-    // before we create a new one. Keeps the audit trail honest (no
-    // lifecycles stuck in `running` forever) and frees the retry budget --
-    // INTERRUPTED is not a retry-source state.
     for stranded_run_id in
         recover_stranded_lifecycles(backend.clone(), Some(&task.id), Some(run_sink.clone()))?
     {
@@ -1284,9 +981,6 @@ async fn drive_run(
     }
     out(&format!("[workflow] run_id  : {}", lifecycle.run_id));
 
-    // Take over SIGTERM/SIGINT for the duration of the run so an
-    // operator-driven shutdown parks the in-flight lifecycle `interrupted`
-    // instead of terminating the process with it stranded in `running`.
     let shutdown = options.shutdown.clone().unwrap_or_default();
     let listener = if options.shutdown.is_none() {
         install_cancel_on_signal(&shutdown)
@@ -1330,10 +1024,6 @@ async fn drive_run(
             Ok(outcome)
         }
         Err(HarnessError::Interrupted) => {
-            // Operator killed the worker mid-attempt (SIGTERM/SIGINT routed
-            // through the shutdown signal). The harness parked the lifecycle
-            // in-band; the sweep below is the belt-and-braces finalizer for
-            // an attempt the park could not close.
             let finalize = FinalizeStrandedOptions::default().with_sink(run_sink);
             finalize_stranded_lifecycle(backend, &lifecycle.run_id, finalize)?;
             out("[workflow] status  : interrupted (worker received signal)");
@@ -1343,12 +1033,6 @@ async fn drive_run(
     }
 }
 
-/// Load `task_file` and drive it via [`run_task_object`].
-///
-/// Thin convenience over the Task-first [`run_task_object`]: all execution
-/// behavior (lifecycle persistence, stranded recovery, event streaming,
-/// signal handling) lives there. The task file's path becomes the run's
-/// `source`.
 pub async fn run_task_file(
     task_file: &Path,
     db_path: &Path,
@@ -1359,8 +1043,6 @@ pub async fn run_task_file(
     options.source = Some(task_file.display().to_string());
     run_task_object(&task, db_path, sandbox, options).await
 }
-
-// --- CLI plumbing -------------------------------------------------------------------
 
 const PROG: &str = "flywheel workflow";
 
@@ -1542,14 +1224,11 @@ const COMMANDS: [&str; 7] = [
     "reject",
 ];
 
-/// The static shape of one subcommand parser.
 struct SubSpec {
     name: &'static str,
     usage: &'static str,
     help: &'static str,
-    /// Positional metavars, in order.
     positionals: &'static [&'static str],
-    /// `(long option, takes a value)`, in declaration order.
     options: &'static [(&'static str, bool)],
 }
 
@@ -1624,9 +1303,6 @@ const REJECT_SPEC: SubSpec = SubSpec {
     ],
 };
 
-/// How a parse ended short of a dispatchable command: argparse's help exit
-/// (`0`, help on stdout) or usage error (`2`, usage plus `prog: error:
-/// message` on stderr).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliExit {
     Help(String),
@@ -1646,7 +1322,6 @@ impl CliExit {
         }
     }
 
-    /// Print per argparse and return the exit code.
     pub fn report(&self) -> i32 {
         match self {
             CliExit::Help(text) => {
@@ -1666,7 +1341,6 @@ impl CliExit {
     }
 }
 
-/// The `run` verb's parsed arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunArgs {
     pub target: String,
@@ -1681,7 +1355,6 @@ pub struct RunArgs {
     pub quiet: bool,
 }
 
-/// One parsed core verb.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Run(RunArgs),
@@ -1716,8 +1389,6 @@ pub enum Command {
     },
 }
 
-/// Whether a token is a negative number (argparse treats those as values,
-/// never as options, when no option looks like a negative number).
 fn looks_like_negative_number(token: &str) -> bool {
     let Some(rest) = token.strip_prefix('-') else {
         return false;
@@ -1729,15 +1400,10 @@ fn looks_like_negative_number(token: &str) -> bool {
             .all(|c| c.is_ascii_digit() || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-')
 }
 
-/// An option-like token: a dash prefix that is not a bare `-` and not a
-/// negative number.
 fn is_option_like(token: &str) -> bool {
     token.starts_with('-') && token.len() > 1 && !looks_like_negative_number(token)
 }
 
-/// Resolve a `--long` token against `longs` the way argparse does: an exact
-/// match wins, else a unique prefix; an ambiguous prefix is an error and no
-/// match at all is `None`.
 fn match_long(
     token: &str,
     longs: &[&'static str],
@@ -1766,15 +1432,12 @@ fn match_long(
     }
 }
 
-/// The raw result of one subcommand parse.
 struct SubParsed {
     positionals: Vec<String>,
-    /// `(long, value)` in argv order; flags carry `None`.
     values: Vec<(&'static str, Option<String>)>,
     extras: Vec<String>,
 }
 
-/// Parse `tokens` (everything after the verb) as argparse's subparser would.
 fn parse_sub(spec: &SubSpec, tokens: &[String]) -> Result<SubParsed, CliExit> {
     let prog = format!("{PROG} {}", spec.name);
     let longs: Vec<&'static str> = std::iter::once("--help")
@@ -1870,7 +1533,6 @@ fn parse_sub(spec: &SubSpec, tokens: &[String]) -> Result<SubParsed, CliExit> {
     Ok(parsed)
 }
 
-/// Python `int()` of an option value (argparse `type=int`).
 fn parse_int(spec: &SubSpec, long: &str, raw: &str) -> Result<u32, CliExit> {
     let text = raw.trim();
     let digits = text.strip_prefix('+').unwrap_or(text);
@@ -1888,7 +1550,6 @@ fn parse_int(spec: &SubSpec, long: &str, raw: &str) -> Result<u32, CliExit> {
     })
 }
 
-/// The optional `--gate` / `--attempt` pin of an `approve` / `reject`.
 fn parse_gate_pin(spec: &SubSpec, parsed: &SubParsed) -> Result<GatePin, CliExit> {
     let int = |long: &str| {
         last_value(parsed, long)
@@ -1922,8 +1583,6 @@ fn all_values(parsed: &SubParsed, long: &str) -> Vec<String> {
 fn parse_run(tokens: &[String]) -> Result<(Command, Vec<String>), CliExit> {
     let parsed = parse_sub(&RUN_SPEC, tokens)?;
     let prog = format!("{PROG} run");
-    // The mutually exclusive --json | --quiet group: argparse rejects the
-    // second member the moment it is seen, naming the first.
     let mut seen_exclusive: Option<&str> = None;
     for (long, _) in &parsed.values {
         if *long == "--json" || *long == "--quiet" {
@@ -1962,8 +1621,6 @@ fn parse_run(tokens: &[String]) -> Result<(Command, Vec<String>), CliExit> {
     Ok((Command::Run(args), parsed.extras))
 }
 
-/// Parse `argv` (without the program name) into one core verb exactly as the
-/// argparse parser would, including help and usage-error exits.
 pub fn parse_args(argv: &[String]) -> Result<Command, CliExit> {
     let mut top_extras: Vec<String> = Vec::new();
     let mut index = 0;
@@ -2087,7 +1744,6 @@ pub fn parse_args(argv: &[String]) -> Result<Command, CliExit> {
     Ok(command)
 }
 
-/// `--db` or the default database path.
 pub fn resolve_db(arg: Option<&str>) -> PathBuf {
     match arg {
         Some(path) if !path.is_empty() => PathBuf::from(path),
@@ -2095,7 +1751,6 @@ pub fn resolve_db(arg: Option<&str>) -> PathBuf {
     }
 }
 
-/// Map `run` output flags to an events mode (default: readable).
 pub fn resolve_events_mode(json: bool, quiet: bool) -> EventsMode {
     if quiet {
         EventsMode::None
@@ -2153,12 +1808,8 @@ fn cmd_run(args: RunArgs, store: Option<Arc<dyn RunStore>>) -> i32 {
     options.agent.max_turns = args.max_turns;
     options.max_retries = Some(args.max_retries);
     options.events = events;
-    // An injected store (the shell's partition- and backend-selected one)
-    // owns the run record; `--db` then only anchors the run logs.
     options.store = store;
 
-    // File vs inline goal: an existing file is loaded as a task (which
-    // carries its own graders); anything else is treated as an inline goal.
     let target = Path::new(&args.target);
     if target.is_file() {
         if inline_graders {
@@ -2185,12 +1836,6 @@ fn cmd_run(args: RunArgs, store: Option<Arc<dyn RunStore>>) -> i32 {
     exit_code_for(result)
 }
 
-/// Let any agent or grader teardown still in flight on `runtime` (SIGTERM,
-/// grace, SIGKILL sweep, reap) finish before the runtime is dropped:
-/// dropping it would cancel those tasks mid-teardown. The harness already
-/// awaits the agent it cancels; this covers a teardown that outlived the
-/// harness's bounded wait. Anything still registered after the window is
-/// SIGKILLed when its handle drops with the runtime.
 fn drain_agent_teardown(runtime: &tokio::runtime::Runtime) {
     runtime.block_on(flywheel_agents::process_groups::wait_released(
         flywheel_agents::hosts::DEFAULT_KILL_GRACE.saturating_mul(2),
@@ -2223,8 +1868,6 @@ fn cmd_is_done(task_file: &str, db: Option<&str>, store: Option<Arc<dyn RunStore
     }
 }
 
-/// Dispatch one parsed verb; `store` injects the backend the producer verbs
-/// (interrupt / steer / set-model / approve / reject) enqueue into.
 pub fn dispatch(command: Command, store: Option<Arc<dyn RunStore>>) -> i32 {
     match command {
         Command::Run(args) => cmd_run(args, store),
@@ -2299,14 +1942,6 @@ pub fn dispatch(command: Command, store: Option<Arc<dyn RunStore>>) -> i32 {
     }
 }
 
-/// Parse `argv` (without the program name) and dispatch one core verb,
-/// returning the process exit code.
-///
-/// `store` injects the persistence backend the producer verbs enqueue their
-/// control command into. `None` (the default, and the only value the bare
-/// command line ever passes) keeps every verb sqlite-pinned; the product
-/// shell passes a policy-selected store so a postgres backend lands the
-/// command in postgres rather than a stray sqlite file.
 pub fn main_with_store(argv: &[String], store: Option<Arc<dyn RunStore>>) -> i32 {
     match parse_args(argv) {
         Ok(command) => dispatch(command, store),
@@ -2314,7 +1949,6 @@ pub fn main_with_store(argv: &[String], store: Option<Arc<dyn RunStore>>) -> i32
     }
 }
 
-/// [`main_with_store`] with the sqlite default.
 pub fn main(argv: &[String]) -> i32 {
     main_with_store(argv, None)
 }
@@ -2338,8 +1972,6 @@ mod tests {
     use serde_json::Map;
     use std::sync::Mutex;
     use std::time::Instant;
-
-    // --- Fixtures ------------------------------------------------------------
 
     #[derive(Default)]
     struct ListSink {
@@ -2421,8 +2053,6 @@ mod tests {
         }
     }
 
-    /// A one-shot invoker returning a `verify` iteration; honors the
-    /// per-message observer contract exactly as the production invoker does.
     fn verify_invoke() -> InvokeFn {
         Arc::new(|request: InvocationRequest| {
             Box::pin(async move {
@@ -2437,8 +2067,6 @@ mod tests {
         })
     }
 
-    /// An invoker that hangs forever, so only a deadline or a shutdown can
-    /// end it.
     fn never_returns() -> InvokeFn {
         Arc::new(|_request: InvocationRequest| {
             Box::pin(async move {
@@ -2510,8 +2138,6 @@ mod tests {
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
     }
-
-    // --- Formatting goldens --------------------------------------------------------
 
     #[test]
     fn short_matches_golden() {
@@ -2794,8 +2420,6 @@ mod tests {
         assert!(lines_of(&lines).is_empty(), "a failed append must not emit");
     }
 
-    // --- Inline tasks and observers ----------------------------------------------
-
     #[test]
     fn build_inline_task_shapes_graders() {
         let task = build_inline_task(
@@ -2861,8 +2485,6 @@ mod tests {
         );
     }
 
-    // --- Agent options -------------------------------------------------------------
-
     #[test]
     fn permission_vocabulary_mapping_never_defaults_to_bypass() {
         let table: BTreeMap<&str, &str> = PERMISSION_POLICIES.into_iter().collect();
@@ -2891,7 +2513,6 @@ mod tests {
         let keys: Vec<&String> = configuration.adapter_options.keys().collect();
         assert_eq!(keys, vec!["skills"]);
         assert_eq!(configuration.adapter_options["skills"], json!("all"));
-        // Spec 00063: the co-author suppression layer is always on.
         let settings =
             flywheel_agents::claude_code::cli::build_settings_value(&configuration).unwrap();
         let settings: Value = serde_json::from_str(&settings.unwrap()).unwrap();
@@ -2944,7 +2565,6 @@ mod tests {
             json!({"enabled": true, "autoAllowBashIfSandboxed": false})
         );
         assert_eq!(adapter["transport"], json!("cli"));
-        // The harness's rules reach the CLI as --append-system-prompt.
         assert_eq!(adapter["append_system_prompt"], json!("Keep diffs small."));
         let settings =
             flywheel_agents::claude_code::cli::build_settings_value(&configuration).unwrap();
@@ -2953,8 +2573,6 @@ mod tests {
             settings["sandbox"]["autoAllowBashIfSandboxed"],
             json!(false)
         );
-        // The configured server names reach the CLI as an inline
-        // --mcp-config selected from the sandbox's project .mcp.json.
         let sandbox = tempfile::tempdir().unwrap();
         std::fs::write(
             sandbox.path().join(".mcp.json"),
@@ -2977,8 +2595,6 @@ mod tests {
         );
         assert!(plan.argv.contains(&"--strict-mcp-config".to_owned()));
     }
-
-    // --- Stranded recovery -----------------------------------------------------------
 
     #[test]
     fn stranded_run_ids_are_filtered_and_oldest_first() {
@@ -3034,8 +2650,6 @@ mod tests {
                 .is_empty()
         );
     }
-
-    // --- run_task_object ----------------------------------------------------------------
 
     #[tokio::test]
     async fn injected_store_holds_complete_run_record() {
@@ -3303,7 +2917,6 @@ mod tests {
             !events.iter().any(|line| line.contains("domain.")),
             "domain mirrors stay off the live stream"
         );
-        // The wrapped sink still carries every record, mirrors included.
         assert!(sink.kinds().iter().any(|k| k.starts_with("domain.")));
     }
 
@@ -3555,7 +3168,6 @@ mod tests {
             "{events:?}"
         );
         assert!(events.iter().any(|l| l.contains("harness.attempt_started")));
-        // The persistence observer still fired alongside the renderer.
         assert!(
             sink.kinds().iter().any(|k| k == "message.assistant"),
             "{:?}",
@@ -3622,8 +3234,6 @@ mod tests {
             None
         );
     }
-
-    // --- CLI ----------------------------------------------------------------------------
 
     fn argv(items: &[&str]) -> Vec<String> {
         strings(items)
@@ -3871,7 +3481,6 @@ mod tests {
                 quiet: true,
             })
         );
-        // `--` ends option parsing; a negative number is a value, not a flag.
         let parsed = parse_args(&argv(&["run", "--", "-dash goal"])).unwrap();
         assert!(
             matches!(parsed, Command::Run(RunArgs { ref target, .. }) if target == "-dash goal")
@@ -3981,7 +3590,6 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.lifecycle.status, Status::Done);
         assert_eq!(main(&argv(&["is-done", &task_arg, "--db", &db_arg])), 0);
-        // A done run is not in-flight: the command is enqueued with the stale note.
         assert_eq!(
             main(&argv(&[
                 "steer",

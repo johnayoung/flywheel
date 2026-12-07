@@ -1,25 +1,3 @@
-//! The git-worktree submit strategy: the reference consumer of the
-//! orchestrator's landing seam (`docs/strategy.md`).
-//!
-//! Each task runs in its own worktree on branch `flywheel/<phase>/<task-id>`;
-//! on `done` the branch is fast-forward-merged into the base and the worktree
-//! removed, otherwise it is parked for forensics. When the base advanced
-//! under a finished task, the branch is rebased once and its command graders
-//! re-run against the rebased tree before the merge -- nothing lands that was
-//! not verified against the exact base it lands on. When the rebase itself
-//! conflicts the merge-fallback recovery rung merges the base into the branch
-//! and re-verifies the merged tree; when that merge conflicts an optional
-//! bounded agent session resolves it (spec 00076). Every leaf of the ladder is
-//! a land or a park-with-reason, witnessed on the run's ledger as a
-//! [`Landed`] or [`LandingParked`] event.
-//!
-//! The worker never commits to the operator's branch: the only commits this
-//! module authors are the merge-fallback merge commit on the *task branch*
-//! (its own landing bookkeeping) and the message-only trailer rewrite
-//! (`crate::trailers`). Git is driven through `std::process::Command("git")`.
-//!
-//! The per-phase integration branch variant lives in `crate::phase`.
-
 use crate::trailers::{TrailerError, provenance_trailers, stamp_commit_messages};
 use chrono::Utc;
 use flywheel_core::events::{
@@ -57,23 +35,11 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Fixed, deterministic commit identity established on every worktree the
-/// worker provisions, so the agent's own in-sandbox `git commit` resolves an
-/// author/committer even on a host with no global or system git identity.
-/// Constant across every worktree in a repo (never random/per-run): the
-/// worker authors no task commit itself; this only lets the agent's commit
-/// succeed.
 pub const WORKTREE_COMMIT_IDENTITY_NAME: &str = "Flywheel Worker";
 pub const WORKTREE_COMMIT_IDENTITY_EMAIL: &str = "worker@flywheel.invalid";
 
-/// The submitter's log seam: one line per message, shared with the
-/// orchestrator's sources.
 pub type Logger = LogSink;
 
-// --- errors ------------------------------------------------------------------------------
-
-/// A git invocation the worker expected to succeed did not, or could not be
-/// spawned at all.
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
     #[error("git {args} failed in {}: {stderr}", cwd.display())]
@@ -91,8 +57,6 @@ pub enum GitError {
     },
 }
 
-/// A task's worktree could not be provisioned. The orchestrator skips that
-/// task for the session (never starving peers).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct PrepareSandboxError(pub String);
@@ -109,9 +73,6 @@ impl From<PrepareSandboxError> for PrepareError {
     }
 }
 
-/// Everything the landing ladder can fail with: contained by
-/// [`GitWorktreeSubmitter::submit`] into a `submit-error` park so a landing
-/// failure never unwinds the orchestrator.
 #[derive(Debug, thiserror::Error)]
 pub enum SubmitError {
     #[error(transparent)]
@@ -127,7 +88,6 @@ pub enum SubmitError {
 }
 
 impl SubmitError {
-    /// The error's kind name, for the park detail (`submit raised <kind>:`).
     pub fn kind(&self) -> &'static str {
         match self {
             SubmitError::Git(_) => "GitError",
@@ -139,10 +99,6 @@ impl SubmitError {
     }
 }
 
-// --- git plumbing ------------------------------------------------------------------------
-
-/// One git invocation's result. Most callers branch on [`ok`](Self::ok): a
-/// non-zero exit is data, not an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitOutput {
     pub code: Option<i32>,
@@ -155,14 +111,11 @@ impl GitOutput {
         self.code == Some(0)
     }
 
-    /// `stdout` with surrounding whitespace trimmed.
     pub fn trimmed(&self) -> &str {
         self.stdout.trim()
     }
 }
 
-/// Run `git -C <cwd> <args>`. A non-zero exit is returned as data; only a
-/// spawn failure (no `git` binary) is an error.
 pub fn git(cwd: &Path, args: &[&str]) -> Result<GitOutput, GitError> {
     let output = Command::new("git")
         .arg("-C")
@@ -182,8 +135,6 @@ pub fn git(cwd: &Path, args: &[&str]) -> Result<GitOutput, GitError> {
     })
 }
 
-/// Run git and treat a non-zero exit as [`GitError::Failed`], for the few
-/// calls whose failure is unexpected.
 pub fn git_checked(cwd: &Path, args: &[&str]) -> Result<GitOutput, GitError> {
     let out = git(cwd, args)?;
     if !out.ok() {
@@ -196,19 +147,8 @@ pub fn git_checked(cwd: &Path, args: &[&str]) -> Result<GitOutput, GitError> {
     Ok(out)
 }
 
-/// The checkpoint-nudge progress probe type: an opaque token source the
-/// harness compares across an iteration.
 pub type ProgressProbe = Arc<dyn Fn() -> Result<String, GitError> + Send + Sync>;
 
-/// Build the checkpoint-nudge progress probe bound to `sandbox`.
-///
-/// Git awareness lives ONLY here (the landability-probe discipline, spec
-/// 00061): the orchestrator and core treat the returned closure as an opaque
-/// token source. The token is the sandbox branch's resolved HEAD revision,
-/// so it changes IFF a new commit lands. The probe FAILS on any git failure
-/// (a deleted worktree, a non-repo dir): the harness contains that failure
-/// and simply skips the nudge, so a broken probe never fires on a false "no
-/// progress" signal.
 pub fn git_progress_probe(sandbox: impl Into<PathBuf>) -> ProgressProbe {
     let sandbox = sandbox.into();
     Arc::new(move || {
@@ -218,8 +158,6 @@ pub fn git_progress_probe(sandbox: impl Into<PathBuf>) -> ProgressProbe {
     })
 }
 
-/// The operator's currently-checked-out branch in `repo_root`, or `None` on
-/// a detached HEAD.
 pub fn checked_out_branch(repo_root: &Path) -> Result<Option<String>, GitError> {
     let out = git(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     let branch = out.trimmed();
@@ -229,16 +167,6 @@ pub fn checked_out_branch(repo_root: &Path) -> Result<Option<String>, GitError> 
     Ok(Some(branch.to_owned()))
 }
 
-// --- merge lock -----------------------------------------------------------------------------
-
-/// Exclusive cross-process lock around base-branch mutations, held until
-/// dropped.
-///
-/// Per-task leases keep two workers off the same task, but two workers
-/// finishing *different* tasks would both fast-forward the one shared base.
-/// This `flock(2)` serializes those merges (and the archive move): peers
-/// still run tasks, only the merge is exclusive. Every worker
-/// sharing a repo takes the same lock, so they exclude each other.
 #[derive(Debug)]
 pub struct MergeLock {
     file: File,
@@ -253,15 +181,10 @@ impl MergeLock {
 
 impl Drop for MergeLock {
     fn drop(&mut self) {
-        // Its failure (the file is closed right after) is not actionable.
         let _ = self.file.unlock();
     }
 }
 
-/// How long a merge waits for the merge lock before it gives up naming
-/// the holder: `FLYWHEEL_MERGE_LOCK_WAIT` seconds, else
-/// [`MERGE_LOCK_WAIT`]. A holder may run the standing verify (a whole test
-/// suite, itself waiting its turn on the machine), so the default is long.
 pub const MERGE_LOCK_WAIT: Duration = Duration::from_secs(6 * 3600);
 
 fn merge_lock_wait() -> Duration {
@@ -271,17 +194,10 @@ fn merge_lock_wait() -> Duration {
         .map_or(MERGE_LOCK_WAIT, Duration::from_secs)
 }
 
-/// Acquire the exclusive merge lock at `lock_path` (created on demand,
-/// parent directories included), waiting for it at most
-/// `FLYWHEEL_MERGE_LOCK_WAIT` (see [`merge_lock_within`]).
 pub fn merge_lock(lock_path: &Path) -> std::io::Result<MergeLock> {
     merge_lock_within(lock_path, merge_lock_wait())
 }
 
-/// [`merge_lock`], waiting at most `wait`. Running out, or asking from
-/// inside a process that holds it (an ancestor: waiting would wait on
-/// itself), is an error naming the lock and its holder. The holder notes
-/// `PID COMMAND` in the file for waiters to name.
 pub fn merge_lock_within(lock_path: &Path, wait: Duration) -> std::io::Result<MergeLock> {
     use std::io::{Seek as _, Write as _};
     if let Some(parent) = lock_path.parent() {
@@ -295,7 +211,6 @@ pub fn merge_lock_within(lock_path: &Path, wait: Duration) -> std::io::Result<Me
         .open(lock_path)?;
     let deadline = Instant::now() + wait;
     loop {
-        // flock(2) on unix, LockFileEx on Windows.
         match file.try_lock() {
             Ok(()) => break,
             Err(fs::TryLockError::WouldBlock) => {}
@@ -336,13 +251,11 @@ pub fn merge_lock_within(lock_path: &Path, wait: Duration) -> std::io::Result<Me
     })
 }
 
-/// Who holds the lock: unknown off unix (no `/proc/locks`).
 #[cfg(not(unix))]
 fn lock_holders(_path: &Path) -> Vec<u32> {
     Vec::new()
 }
 
-/// Live pids `/proc/locks` lists as holding a `flock` on `path` (Linux).
 #[cfg(unix)]
 fn lock_holders(path: &Path) -> Vec<u32> {
     use std::os::unix::fs::MetadataExt;
@@ -368,7 +281,6 @@ fn lock_holders(path: &Path) -> Vec<u32> {
         .collect()
 }
 
-/// `pid`'s ancestors (Linux `/proc/<pid>/stat`), nearest first.
 fn ancestors(pid: u32) -> Vec<u32> {
     let parent = |pid: u32| -> Option<u32> {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -411,8 +323,6 @@ fn describe(pid: u32) -> String {
     }
 }
 
-/// The merge lock's holder in words: a live taker, else what the file
-/// says the last holder was.
 fn holder_text(path: &Path, holders: &[u32]) -> String {
     if let Some(pid) = holders.iter().find(|p| command_of(**p).is_some()) {
         return describe(*pid);
@@ -424,14 +334,6 @@ fn holder_text(path: &Path, holders: &[u32]) -> String {
     }
 }
 
-// --- bounded excerpts and the re-verify recorder --------------------------------------------
-
-/// Combine a deciding check's captured output into one raw tail bounded to
-/// `bound` bytes, mirroring the held-out gate's excerpt builder (spec 00073,
-/// criterion 11): non-empty segments join with newlines, then the combined
-/// text is re-capped as a *tail* so the final content survives when the
-/// check emitted more than the bound. Stored raw -- redaction is a
-/// render-time concern (spec 00074, D-3).
 pub fn bounded_output_excerpt(segments: &[&str], bound: usize) -> String {
     let combined = segments
         .iter()
@@ -445,9 +347,6 @@ pub fn bounded_output_excerpt(segments: &[&str], bound: usize) -> String {
     bounded_tail(combined.as_bytes(), bound).0
 }
 
-/// Bounded output tail for a re-verify command grader's receipt, read from
-/// the same `stdout_tail` / `stderr_tail` / `spawn_error` payload keys the
-/// command runner records (identical to the held-out gate's source).
 pub fn payload_excerpt(payload: &JsonObject) -> String {
     let segments: Vec<&str> = ["stdout_tail", "stderr_tail", "spawn_error"]
         .iter()
@@ -457,12 +356,6 @@ pub fn payload_excerpt(payload: &JsonObject) -> String {
     bounded_output_excerpt(&segments, GATE_EXCERPT_MAX_BYTES)
 }
 
-/// Minimal in-memory [`GraderResultStore`] for submit-time re-verification.
-///
-/// Post-rebase grader runs are a merge gate, not lifecycle history: the
-/// run's authoritative receipts were persisted in-run, and the store's
-/// `(run_id, attempt_number, ordinal)` key has no slot for a re-check.
-/// Outcomes are logged instead.
 #[derive(Debug, Default)]
 pub struct ReverifyRecorder {
     records: Mutex<Vec<GraderResultRecord>>,
@@ -473,7 +366,6 @@ impl ReverifyRecorder {
         Self::default()
     }
 
-    /// Every record appended so far, in append order.
     pub fn records(&self) -> Vec<GraderResultRecord> {
         self.records
             .lock()
@@ -510,16 +402,6 @@ impl GraderResultStore for ReverifyRecorder {
     }
 }
 
-// --- the conflict-resolution seam ------------------------------------------------------------
-
-/// Inputs a bounded conflict-resolution session runs against (spec 00076,
-/// criterion 4).
-///
-/// `prompt` scopes the agent to resolving the in-progress merge's conflict
-/// markers; `worktree` is the conflicted tree it works in (the session's
-/// cwd); `max_turns` / `max_wall_seconds` are the session's hard bounds
-/// (`[submit] recovery_agent_max_turns` / `recovery_agent_max_wall_seconds`);
-/// `model` is the agent model id (`None` => the runtime default).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConflictResolutionRequest {
     pub prompt: String,
@@ -529,41 +411,22 @@ pub struct ConflictResolutionRequest {
     pub model: Option<String>,
 }
 
-/// Usage a bounded conflict-resolution session recorded (spec 00076, D-4).
-///
-/// The driver reports usage only -- never a resolution verdict, since the
-/// agent's claim is untrusted and the worker decides whether the tree is
-/// resolved from git state alone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConflictResolutionReport {
     pub turns: u32,
     pub wall_seconds: f64,
 }
 
-/// A conflict-resolution session crashed (an SDK or runtime error). The
-/// rung contains it into a `merge-conflict` park; it never unwinds `submit`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct ConflictResolutionError(pub String);
 
-/// The injectable conflict-resolution seam: given a request it drives one
-/// bounded agent session inside the conflicted worktree and returns the
-/// recorded usage. The agents-runtime driver is wired by the worker daemon;
-/// tests inject a synchronous closure so the rung is exercised offline.
 pub type ConflictResolver = Arc<
     dyn Fn(&ConflictResolutionRequest) -> Result<ConflictResolutionReport, ConflictResolutionError>
         + Send
         + Sync,
 >;
 
-/// The instruction a bounded conflict-resolution session runs under.
-///
-/// Names the in-progress merge, scopes the agent strictly to resolving the
-/// conflict markers (never re-doing the task or editing beyond the
-/// conflict), and asks it to stage the resolutions. The worker authors the
-/// merge commit and owns every landing gate afterwards, so the prompt does
-/// not ask the agent to commit, verify, or judge -- its claim is untrusted.
-/// Agent-facing: pinned byte for byte by the tests.
 pub fn render_conflict_resolution_prompt(req: &SubmitRequest, branch: &str, base: &str) -> String {
     format!(
         "You are resolving a git merge conflict, nothing more.\n\n\
@@ -585,17 +448,10 @@ pub fn render_conflict_resolution_prompt(req: &SubmitRequest, branch: &str, base
     )
 }
 
-// --- the ledger seam ------------------------------------------------------------------------
-
-/// The store surface the submitter needs to record a landing outcome: read
-/// the run's current version, then append the audit-witness
-/// [`LandingParked`] / [`Landed`] event under optimistic concurrency. Every
-/// core store (`InMemoryStore`, `SqliteStore`, ...) satisfies it.
 pub trait LandingLedger: LifecycleStore + DomainEventStore + Send + Sync {}
 
 impl<T: LifecycleStore + DomainEventStore + Send + Sync + ?Sized> LandingLedger for T {}
 
-/// A ledger append was declined by the preflight or failed in the store.
 #[derive(Debug, thiserror::Error)]
 pub enum LedgerWriteError {
     #[error("ledger write declined: {0}")]
@@ -604,15 +460,6 @@ pub enum LedgerWriteError {
     Store(#[from] StoreError),
 }
 
-/// The disk/inode preflight seam guarding every authoritative ledger write
-/// the submitter makes.
-///
-/// `guard` runs `append` unless the write should be declined (free space or
-/// inodes below threshold), in which case it records its own degraded-space
-/// witness and returns [`LedgerWriteError::Declined`] WITHOUT attempting the
-/// append -- declining the crashing write before it can tear the store row.
-/// `crate::disk_preflight` ships the implementation; a submitter with no
-/// guard wired appends directly.
 pub trait LedgerWriteGuard: Send + Sync {
     fn guard(
         &self,
@@ -622,16 +469,6 @@ pub trait LedgerWriteGuard: Send + Sync {
     ) -> Result<(), LedgerWriteError>;
 }
 
-// --- the landing-base seam ---------------------------------------------------------------------
-
-/// Which ref a task in a phase verifies against and lands onto.
-///
-/// The merge strategy lands onto the single configured base regardless of
-/// phase ([`ConfiguredBase`]); the phase strategy derives a per-phase
-/// integration branch (`crate::phase`). `resolve` is read-only (never
-/// materializes a ref, so a task that parks never creates one);
-/// `materialize` runs at the actual fast-forward, under the merge lock, to
-/// create the ref on a phase's first landing.
 pub trait LandingBase: Send + Sync {
     fn resolve(&self, submitter: &GitWorktreeSubmitter, phase: &str) -> Result<String, GitError>;
 
@@ -643,8 +480,6 @@ pub trait LandingBase: Send + Sync {
     ) -> Result<String, GitError>;
 }
 
-/// The merge/pr landing base: always the configured `phase_base`, which
-/// always exists, so materialization is the identity.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ConfiguredBase;
 
@@ -663,10 +498,6 @@ impl LandingBase for ConfiguredBase {
     }
 }
 
-// --- check verdicts ---------------------------------------------------------------------------
-
-/// One landing check's verdict: pass/fail plus one [`GateGraderReceipt`]
-/// per executed check so a park it decides carries the deciding output.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckVerdict {
     pub passed: bool,
@@ -682,17 +513,12 @@ impl CheckVerdict {
     }
 }
 
-/// A bounded conflict-resolution session's recorded usage, carried onto
-/// whichever outcome (land or park) follows it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AgentUsage {
     pub turns: u32,
     pub wall_seconds: f64,
 }
 
-/// The glob matcher behind `protected_paths`. `**` matches zero or more whole
-/// path segments, `*` and `?` never cross `/`, `[...]` is a character class
-/// (`[!...]` negated). The whole path must match.
 pub fn protected_path_matches(path: &str, pattern: &str) -> bool {
     let path: Vec<&str> = path.split('/').collect();
     let pattern: Vec<&str> = pattern.split('/').collect();
@@ -730,7 +556,6 @@ fn fnmatch(s: &[char], p: &[char]) -> bool {
                 });
                 hit != negated && fnmatch(&s[1..], rest)
             }
-            // An unterminated `[` is a literal bracket, as in fnmatch(3).
             None => s.first() == Some(&'[') && fnmatch(&s[1..], &p[1..]),
         },
         Some(c) => s.first() == Some(c) && fnmatch(&s[1..], &p[1..]),
@@ -742,8 +567,6 @@ enum ClassMember {
     Range(char, char),
 }
 
-/// Parse a `[...]` class at the head of `p`; returns `(negated, members,
-/// remainder)` or `None` when the class is never closed.
 fn parse_class(p: &[char]) -> Option<(bool, Vec<ClassMember>, &[char])> {
     let mut i = 1;
     let negated = matches!(p.get(i), Some('!') | Some('^'));
@@ -770,10 +593,6 @@ fn parse_class(p: &[char]) -> Option<(bool, Vec<ClassMember>, &[char])> {
     None
 }
 
-/// Drive an async grader run to completion from the synchronous landing
-/// ladder, on a dedicated thread with its own runtime so it behaves the
-/// same whether or not the caller already sits inside a tokio runtime
-/// (the orchestrator's drive does; a bare test does not).
 fn block_on_dedicated_thread<T, F, Fut>(make: F) -> Result<T, std::io::Error>
 where
     T: Send,
@@ -793,9 +612,6 @@ where
     })
 }
 
-/// Run `command` through `/bin/sh -c` in `cwd` with an optional replacement
-/// environment, capturing both streams. A spawn failure is folded into a
-/// non-zero exit with the OS error on stderr so every caller sees one shape.
 fn run_shell(command: &str, cwd: &Path, env: Option<&BTreeMap<String, String>>) -> GitOutput {
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
@@ -819,8 +635,6 @@ fn run_shell(command: &str, cwd: &Path, env: Option<&BTreeMap<String, String>>) 
     }
 }
 
-/// A landing's receipts: the standing verify's, after any re-verify
-/// grader that passed only on a rerun (a flake worth keeping on record).
 fn flaked(
     reverify: Vec<GateGraderReceipt>,
     verify: Vec<GateGraderReceipt>,
@@ -832,7 +646,6 @@ fn flaked(
         .collect()
 }
 
-/// A failed command's output tail for the log (stderr, else stdout).
 fn failed_tail(proc: &GitOutput) -> String {
     char_tail(
         if proc.stderr.is_empty() {
@@ -844,15 +657,12 @@ fn failed_tail(proc: &GitOutput) -> String {
     )
 }
 
-/// The last `limit` characters of `text` after trimming.
 fn char_tail(text: &str, limit: usize) -> String {
     let trimmed = text.trim();
     let count = trimmed.chars().count();
     trimmed.chars().skip(count.saturating_sub(limit)).collect()
 }
 
-/// Which merged-tree recovery rung is being verified; selects the rung name
-/// on the `Landed` record and the wording of its park details.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MergedTreeRung {
     MergeFallback,
@@ -889,8 +699,6 @@ impl MergedTreeRung {
     }
 }
 
-/// Everything one landing attempt needs to know about the task it lands,
-/// resolved once per submit so no leaf re-derives it.
 struct Landing<'a> {
     req: &'a SubmitRequest,
     phase: String,
@@ -898,17 +706,9 @@ struct Landing<'a> {
     branch: String,
     base: String,
     commit_count: u64,
-    /// The batch recorded on this landing's `Landed` witness.
     batch: LandedBatch,
 }
 
-// --- the submitter ---------------------------------------------------------------------------
-
-/// Provisions per-task worktrees and merges/parks them on completion.
-///
-/// The reference [`SubmitStrategy`]: [`prepare_sandbox`](SubmitStrategy::prepare_sandbox)
-/// may fail (skips that task); [`submit`](SubmitStrategy::submit) never
-/// fails (records its own park/merge outcome).
 #[derive(Clone)]
 pub struct GitWorktreeSubmitter {
     pub repo_root: PathBuf,
@@ -918,38 +718,17 @@ pub struct GitWorktreeSubmitter {
     pub lock_path: PathBuf,
     pub log: Logger,
     pub protected_paths: Vec<String>,
-    /// Submit-time retention (`[sandbox.retention] on_done`): `destroy`
-    /// (default) removes a landed worktree+branch; `preserve` keeps them.
     pub on_done: String,
-    /// `[sandbox.retention] on_failure`: `park` (default) keeps a non-DONE
-    /// worktree for forensics; `destroy` removes it.
     pub on_failure: String,
-    /// The run ledger the submitter witnesses every park and land on;
-    /// `None` degrades to the log-only park the worktree still preserves.
     pub store: Option<Arc<dyn LandingLedger>>,
-    /// The full environment submit-time re-verification runs command
-    /// graders with (resolved `[sandbox.env]`); `None` inherits the worker's.
     pub grader_env: Option<BTreeMap<String, String>>,
-    /// The standing build invariant (`verify`, spec 00064), re-run
-    /// under the merge lock against the exact tree about to become the base.
     pub verify_command: Option<String>,
-    /// The declared held-out landing gate (spec 00051), re-run against the
-    /// MERGED candidate tree on the merge-fallback recovery rungs (spec
-    /// 00076, D-2); `None` => no gate.
     pub held_out_source: Option<Arc<dyn HeldOutGraderSource>>,
-    /// The disk/inode preflight guarding ledger writes; `None` appends
-    /// directly.
     pub ledger_guard: Option<Arc<dyn LedgerWriteGuard>>,
-    /// Bounded agentic conflict-resolution rung bounds (spec 00076,
-    /// criterion 4). `max_turns == 0` disables the rung: a merge conflict
-    /// parks exactly as merge-fallback does.
     pub recovery_agent_max_turns: u32,
     pub recovery_agent_max_wall_seconds: f64,
     pub recovery_agent_model: Option<String>,
-    /// The session driver the rung escalates to; with none wired the rung
-    /// stays disabled even when `recovery_agent_max_turns > 0`.
     pub resolve_conflict: Option<ConflictResolver>,
-    /// The landing-base seam (configured base vs. phase integration branch).
     pub landing_base: Arc<dyn LandingBase>,
 }
 
@@ -978,8 +757,6 @@ impl fmt::Debug for GitWorktreeSubmitter {
 }
 
 impl GitWorktreeSubmitter {
-    /// A submitter with the required layout; every optional seam unset and
-    /// the retention dispositions at their defaults (`destroy` / `park`).
     pub fn new(
         repo_root: impl Into<PathBuf>,
         tasks_dir: impl Into<PathBuf>,
@@ -1081,19 +858,14 @@ impl GitWorktreeSubmitter {
         (self.log)(message.as_ref());
     }
 
-    // --- naming -------------------------------------------------------------------------
-
-    /// The task branch: `flywheel/<phase>/<task-id>`.
     pub fn branch(&self, task_id: &str, phase: &str) -> String {
         format!("flywheel/{phase}/{task_id}")
     }
 
-    /// The task worktree: `<worktrees_dir>/<task-id>`.
     pub fn worktree(&self, task_id: &str) -> PathBuf {
         self.worktrees_dir.join(task_id)
     }
 
-    /// The phase a task file lives under (`_root` for a file-less source).
     pub fn phase_of(&self, task_file: Option<&Path>) -> String {
         match task_file {
             Some(path) => phase_of_task_file(path, &self.tasks_dir),
@@ -1101,18 +873,13 @@ impl GitWorktreeSubmitter {
         }
     }
 
-    /// The ref a task in `phase` verifies against and lands onto (read-only).
     pub fn landing_base_for(&self, phase: &str) -> Result<String, GitError> {
         Arc::clone(&self.landing_base).resolve(self, phase)
     }
 
-    /// Ensure the ref a passing task fast-forwards onto exists and return
-    /// it, under the caller's merge lock.
     pub fn materialize_landing_base(&self, phase: &str, base: &str) -> Result<String, GitError> {
         Arc::clone(&self.landing_base).materialize(self, phase, base)
     }
-
-    // --- git state probes -----------------------------------------------------------
 
     pub fn branch_exists(&self, branch: &str) -> Result<bool, GitError> {
         Ok(git(
@@ -1143,9 +910,6 @@ impl GitWorktreeSubmitter {
             .any(|r| *r == literal.as_ref() || (!resolved.is_empty() && *r == resolved)))
     }
 
-    /// Clear stale git state a SIGKILL'd run leaves in a reused worktree
-    /// (`index.lock`/`HEAD.lock`, a half-finished rebase/merge/cherry-pick)
-    /// so the retry's first git call doesn't fail confusingly.
     pub fn scrub_worktree_locks(&self, worktree: &Path, branch: &str) -> Result<(), GitError> {
         let res = git(worktree, &["rev-parse", "--git-dir"])?;
         if !res.ok() {
@@ -1194,13 +958,6 @@ impl GitWorktreeSubmitter {
         Ok(())
     }
 
-    /// Rebase a parked branch onto the current base. `true` if up to date
-    /// or rebased cleanly, `false` on conflict (the rebase is aborted).
-    ///
-    /// `--autostash` carries uncommitted edits (an interrupted run's dirty
-    /// tree) across the rebase: without it git refuses to start on a dirty
-    /// worktree, which would read as a conflict and discard the branch's
-    /// committed work even though the rebase itself is clean.
     pub fn rebase_parked_branch(
         &self,
         worktree: &Path,
@@ -1228,9 +985,6 @@ impl GitWorktreeSubmitter {
         Ok(false)
     }
 
-    /// Commits in `range`. An unresolvable range (a renamed or deleted base,
-    /// a missing branch) is an error, never zero: callers read zero as "the
-    /// branch is contained in the base" and force-delete it.
     fn count_commits(&self, range: &str) -> Result<u64, GitError> {
         let args = ["rev-list", "--count", range];
         let res = git_checked(&self.repo_root, &args)?;
@@ -1241,15 +995,10 @@ impl GitWorktreeSubmitter {
         })
     }
 
-    /// Commits on `branch` beyond `base`.
     pub fn commit_count(&self, branch: &str, base: &str) -> Result<u64, GitError> {
         self.count_commits(&format!("{base}..{branch}"))
     }
 
-    /// True when `ancestor` is reachable from `rev` -- a fast-forward of the
-    /// base to `rev` is possible because `rev` already contains `ancestor`.
-    /// Under the merge lock the base cannot move, so this predicts the FF
-    /// outcome exactly.
     pub fn is_ancestor(&self, ancestor: &str, rev: &str) -> Result<bool, GitError> {
         Ok(git(
             &self.repo_root,
@@ -1257,8 +1006,6 @@ impl GitWorktreeSubmitter {
         )?
         .ok())
     }
-
-    // --- provisioning -----------------------------------------------------------------
 
     fn add_worktree(&self, worktree: &Path, args: &[&str]) -> Result<(), PrepareSandboxError> {
         let mut argv = vec!["worktree", "add"];
@@ -1277,9 +1024,6 @@ impl GitWorktreeSubmitter {
         Ok(())
     }
 
-    /// Establish the fixed commit identity on a provisioned worktree so an
-    /// in-sandbox `git commit` succeeds with no global or system git
-    /// identity present. Written to the worktree's repo-local config.
     pub fn set_commit_identity(&self, worktree: &Path) -> Result<(), GitError> {
         git(
             worktree,
@@ -1307,10 +1051,6 @@ impl GitWorktreeSubmitter {
         self.add_worktree(worktree, &["-b", branch, base])
     }
 
-    /// Refuse to discard a parked worktree+branch that belongs to a DONE
-    /// run (spec 00076, D-3): automation never deletes verified work. Such
-    /// a branch carries verified commits pending a landing re-drive, so the
-    /// task is skipped for the session with its branch and worktree intact.
     fn guard_done_branch(
         &self,
         run_id: Option<&str>,
@@ -1332,9 +1072,6 @@ impl GitWorktreeSubmitter {
         )))
     }
 
-    /// Whether the run identified by `run_id` finalized `Done`. Best-effort:
-    /// no store, no run id, or a store error reads as not-done so a status
-    /// read never wedges provisioning.
     pub fn run_is_done(&self, run_id: Option<&str>) -> bool {
         let (Some(store), Some(run_id)) = (&self.store, run_id) else {
             return false;
@@ -1345,11 +1082,6 @@ impl GitWorktreeSubmitter {
         )
     }
 
-    /// Provision (or reuse) the worktree a task runs in; return its path.
-    ///
-    /// Reuses a parked worktree+branch on retry (rebasing onto base first),
-    /// recreates it when only the branch survived a sweep, and refuses to
-    /// clobber half-present operator state.
     pub fn prepare_worktree(&self, req: &SandboxRequest) -> Result<PathBuf, PrepareSandboxError> {
         let task_id = &req.task_id;
         let phase = self.phase_of(req.task_file.as_deref());
@@ -1399,11 +1131,6 @@ impl GitWorktreeSubmitter {
         Ok(worktree)
     }
 
-    // --- landability -----------------------------------------------------------------------
-
-    /// Whether the run produced a committed, non-empty change (spec 00061,
-    /// D-3): the worktree is clean and there is at least one commit with a
-    /// non-empty diff against the branch's base. Strictly read-only.
     pub fn landability(&self, req: &SubmitRequest) -> Result<LandabilityVerdict, GitError> {
         let phase = self.phase_of(req.task_file.as_deref());
         let worktree = self.worktree(&req.task_id);
@@ -1426,8 +1153,6 @@ impl GitWorktreeSubmitter {
         Ok(LandabilityVerdict::landable().with_tree(self.tree_identity(req)?))
     }
 
-    /// What landing `req` would land: `<base tip>..<branch tip>`. The same
-    /// identity on a later probe means nothing it depends on has moved.
     pub fn tree_identity(&self, req: &SubmitRequest) -> Result<String, GitError> {
         let phase = self.phase_of(req.task_file.as_deref());
         let branch = self.branch(&req.task_id, &phase);
@@ -1447,39 +1172,20 @@ impl GitWorktreeSubmitter {
         Ok(format!("{base_tip}..{branch_tip}"))
     }
 
-    // --- the ladder ----------------------------------------------------------------------------
-
-    /// The landing ladder proper. Every leaf returns an outcome; an `Err` is
-    /// the failure that [`SubmitStrategy::submit`] contains.
-    ///
-    /// A DONE request carrying a [`LandingTicket`] (the orchestrator's normal
-    /// landing) enters the machine-local landing queue; every other request
-    /// (`fw reland`, the landing re-driver) lands directly under the merge
-    /// lock. Either way each landing is a size-1 batch with a fresh id.
     pub fn submit_inner(&self, req: &SubmitRequest) -> Result<SubmitOutcome, SubmitError> {
         if req.status != Status::Done {
             let phase = self.phase_of(req.task_file.as_deref());
             let worktree = self.worktree(&req.task_id);
             let branch = self.branch(&req.task_id, &phase);
-            // failed / interrupted / any non-done terminal: park for forensics
-            // (default), or destroy when [sandbox.retention] on_failure asks.
             return Ok(self.teardown_on_failure(&worktree, &branch, req.status)?);
         }
         if let Some(ticket) = req.landing_ticket.as_ref() {
             return self.submit_queued(req, ticket);
         }
-        // All base-branch mutations are serialized across worker processes.
         let _lock = merge_lock(&self.lock_path).map_err(SubmitError::Lock)?;
         self.land_locked(req, LandedBatch::single(fresh_batch_id()))
     }
 
-    /// The queued landing (spec 00089): enqueue `req`, take the merge lock,
-    /// and -- unless the previous lock holder already settled this entry --
-    /// drain every queued entry in `queued_at` order, then return the
-    /// outcome recorded for this entry (D-6), whichever worker landed it.
-    ///
-    /// The owner's lease and conflict keys are untouched here: they stay
-    /// held by the caller until the settlement is returned (D-9).
     fn submit_queued(
         &self,
         req: &SubmitRequest,
@@ -1501,9 +1207,6 @@ impl GitWorktreeSubmitter {
             return Ok(settlement.outcome);
         }
         if queue.contains(&entry)? {
-            // The drain could not read this entry's liveness (a claim-store
-            // error); the owner itself holds its heartbeat-renewed lease, so
-            // it lands its own entry exactly as an unqueued landing would.
             let batch = LandedBatch::single(fresh_batch_id());
             let marked = queue.mark_verifying(&entry, batch.clone())?;
             let outcome = self.land_locked(req, batch);
@@ -1519,9 +1222,6 @@ impl GitWorktreeSubmitter {
         Ok(SubmitOutcome::no_op(reason))
     }
 
-    /// Land one live entry as a size-1 batch and record its settlement. A
-    /// ladder failure or panic is contained into the entry's own
-    /// `submit-error` park, never the lock holder's.
     fn land_entry(
         &self,
         queue: &LandingQueue,
@@ -1540,8 +1240,6 @@ impl GitWorktreeSubmitter {
         Ok(outcome)
     }
 
-    /// The ladder for one DONE request, under the caller's merge lock,
-    /// recording `batch` on its `Landed` witness.
     fn land_locked(
         &self,
         req: &SubmitRequest,
@@ -1550,7 +1248,6 @@ impl GitWorktreeSubmitter {
         let phase = self.phase_of(req.task_file.as_deref());
         let worktree = self.worktree(&req.task_id);
         let branch = self.branch(&req.task_id, &phase);
-        // The ref this task lands onto, resolved per request under the lock.
         let base = self.landing_base_for(&phase)?;
         let porcelain = git(&worktree, &["status", "--porcelain"])?;
         if !porcelain.trimmed().is_empty() {
@@ -1572,9 +1269,6 @@ impl GitWorktreeSubmitter {
 
         let commit_count = self.commit_count(&branch, &base)?;
         if commit_count == 0 {
-            // Legitimate no-op: work already on base, or inspection-only
-            // graders with no diff. The lifecycle row is the source of truth;
-            // just clean up the empty branch+worktree.
             let reason = format!(
                 "{} reached DONE with no commits beyond {base}; nothing to merge",
                 req.task_id
@@ -1615,9 +1309,6 @@ impl GitWorktreeSubmitter {
             ));
         }
 
-        // Clean-FF path: when the branch already contains the current base
-        // its tree IS the tree that will become the base, so the standing
-        // build invariant gates it here, before the FF.
         if self.is_ancestor(&landing.base, &landing.branch)? {
             let verify = self.standing_verify(req, &landing.worktree);
             if !verify.passed {
@@ -1639,11 +1330,6 @@ impl GitWorktreeSubmitter {
                     None,
                 ));
             }
-            // Only now that the tree has passed do we materialize the ref it
-            // lands onto (a no-op for merge/pr; the phase strategy creates the
-            // integration branch on the phase's first landing -- never on a
-            // park). Stamp the exact tree just verified against that ref,
-            // then FF it (spec 00078).
             let land_ref = self.materialize_landing_base(&landing.phase, &landing.base)?;
             self.stamp_trailers(
                 req,
@@ -1667,9 +1353,6 @@ impl GitWorktreeSubmitter {
             }
         }
 
-        // FF failed (base advanced): rebase once, re-verify, retry FF, and
-        // when the rebase itself conflicts fall through to the merge-fallback
-        // recovery rung (spec 00076, D-1) rather than parking here.
         self.log(format!(
             "FF failed for {}; rebasing onto {}",
             landing.branch, landing.base
@@ -1699,8 +1382,6 @@ impl GitWorktreeSubmitter {
                 None,
             ));
         }
-        // The rebased worktree is now the exact post-merge tree: gate it on
-        // the standing build invariant before the FF, same as the clean path.
         let verify = self.standing_verify(req, &landing.worktree);
         if !verify.passed {
             self.log(format!(
@@ -1761,15 +1442,6 @@ impl GitWorktreeSubmitter {
         ))
     }
 
-    /// Merge-fallback recovery rung (spec 00076, D-1/D-2): land a DONE
-    /// branch that can neither fast-forward nor cleanly rebase onto the
-    /// advanced base by merging the base into the branch (`--no-ff`) and
-    /// re-verifying the MERGED candidate tree at rebase parity before the
-    /// fast-forward. Any failure resets the branch to its pre-merge tip
-    /// (base ref byte-identical), records no `Landed`, and parks under a
-    /// queryable kind. When the merge itself conflicts and the bounded
-    /// agentic rung is armed, escalates to it with the conflicted worktree
-    /// left in place; otherwise aborts and parks `merge-conflict`.
     fn merge_fallback(&self, landing: &Landing<'_>) -> Result<SubmitOutcome, SubmitError> {
         let Landing {
             req,
@@ -1782,9 +1454,6 @@ impl GitWorktreeSubmitter {
             "rebase failed for {branch}; attempting merge-fallback of {base} into {branch}"
         ));
         let pre_merge = git(worktree, &["rev-parse", "HEAD"])?.trimmed().to_owned();
-        // The worker authors this merge commit (its own landing bookkeeping,
-        // not a change to the agent's work); a reused parked worktree may
-        // lack a commit identity, so (re)establish the fixed one.
         self.set_commit_identity(worktree)?;
         let merge = git(
             worktree,
@@ -1827,13 +1496,6 @@ impl GitWorktreeSubmitter {
         self.verify_merged_tree_and_land(landing, &pre_merge, MergedTreeRung::MergeFallback, None)
     }
 
-    /// Bounded agentic conflict-resolution rung (spec 00076, criterion 4).
-    /// Reached only when the rung is armed and the merge-fallback merge
-    /// itself conflicted, leaving an in-progress merge with conflict markers
-    /// in the worktree. Drives exactly one bounded session, then treats the
-    /// result exactly like the merge-fallback rung, recording the session's
-    /// usage on whichever outcome results. Never fails: a session crash is
-    /// contained here.
     fn agent_resolve(
         &self,
         landing: &Landing<'_>,
@@ -1867,9 +1529,6 @@ impl GitWorktreeSubmitter {
                 wall_seconds: report.wall_seconds,
             },
             Err(err) => {
-                // A session crash must not unwind submit: abort the merge,
-                // reset to the pre-merge tip (base untouched), and park
-                // preserved with the wall we observed.
                 let wall = started
                     .elapsed()
                     .as_secs_f64()
@@ -1898,8 +1557,6 @@ impl GitWorktreeSubmitter {
             }
         };
 
-        // The agent's claim is untrusted: decide from git state whether the
-        // merge is resolved and, if so, author the merge commit ourselves.
         if !self.complete_agent_merge(worktree)? {
             git(worktree, &["merge", "--abort"])?;
             git(worktree, &["reset", "--hard", pre_merge])?;
@@ -1933,11 +1590,6 @@ impl GitWorktreeSubmitter {
         )
     }
 
-    /// Decide from git state alone whether the bounded session resolved the
-    /// in-progress merge -- and, if so, author the merge commit. A resolved
-    /// merge has no unmerged index entries left; a leftover dirty tree after
-    /// the commit is rejected too, so the tree that is re-verified is
-    /// byte-identical to the tree that lands.
     fn complete_agent_merge(&self, worktree: &Path) -> Result<bool, GitError> {
         if !git(worktree, &["ls-files", "--unmerged"])?
             .trimmed()
@@ -1954,14 +1606,6 @@ impl GitWorktreeSubmitter {
             .is_empty())
     }
 
-    /// The merged-tree landing bar shared by the merge-fallback and
-    /// agent-resolved rungs: the protected-path check on the merged tree,
-    /// then task command graders, then the standing build invariant, then
-    /// the declared held-out gate, then a fast-forward-only advance of the
-    /// base. Any failure resets the branch to `pre_merge`
-    /// (base ref untouched, no `Landed`) and parks with the deciding
-    /// check's receipts; a clean pass fast-forwards and records a `Landed`
-    /// at the rung.
     fn verify_merged_tree_and_land(
         &self,
         landing: &Landing<'_>,
@@ -1983,11 +1627,6 @@ impl GitWorktreeSubmitter {
         let tree = rung.tree_word();
         let wt = worktree.display();
 
-        // The pre-rung check cleared the task's own commits of every
-        // protected path, so any protected path the merged tree changes
-        // relative to the base was introduced by the merge itself -- for the
-        // agent-resolved rung, by an untrusted session. Checked before the
-        // graders run so a rewritten grader script never executes.
         let violations = self.merged_tree_protected_violations(branch, base)?;
         if !violations.is_empty() {
             let joined = violations.join(", ");
@@ -2059,9 +1698,6 @@ impl GitWorktreeSubmitter {
             ));
         }
 
-        // Every rung passed against the merged tree. Materialize the landing
-        // ref, then FF it: the base is an ancestor of the merge commit, so
-        // under the lock the fast-forward is exact.
         let land_ref = self.materialize_landing_base(phase, base)?;
         if !self.ff_merge(branch, &land_ref)? {
             git(worktree, &["reset", "--hard", pre_merge])?;
@@ -2098,7 +1734,6 @@ impl GitWorktreeSubmitter {
         )
     }
 
-    /// Record the landed witness and dispose of the worktree per retention.
     fn land(
         &self,
         landing: &Landing<'_>,
@@ -2126,7 +1761,6 @@ impl GitWorktreeSubmitter {
         Ok(SubmitOutcome::landed(LANDING_STRATEGY_MERGE, landed_ref))
     }
 
-    /// Contain a ladder failure into `request`'s own `submit-error` park.
     fn contain(
         &self,
         request: &SubmitRequest,
@@ -2157,17 +1791,12 @@ impl GitWorktreeSubmitter {
         }
     }
 
-    /// Contain a panic while landing a queued entry into that entry's own
-    /// `submit-error` park (the shape [`flywheel_orchestrator::strategy::submit_guarded`]
-    /// gives a panicking direct landing).
     fn contain_panic(&self, request: &SubmitRequest, message: &str) -> SubmitOutcome {
         let detail = format!("submit strategy panicked: {message}");
         self.log(format!("submit panic for {}: {message}", request.task_id));
         self.park(request, PARK_KIND_SUBMIT_ERROR, detail, Vec::new(), None)
     }
 
-    /// Record the park witness and return the park outcome; the worktree and
-    /// branch are left exactly as they are.
     fn park(
         &self,
         req: &SubmitRequest,
@@ -2190,12 +1819,6 @@ impl GitWorktreeSubmitter {
         SubmitOutcome::parked(park_kind, detail)
     }
 
-    // --- the checks ----------------------------------------------------------------------------
-
-    /// Run the declared held-out landing gate against the merged candidate
-    /// tree (spec 00076, D-2). No source wired => passes with no receipts. A
-    /// blocking verdict (a fail, or a fail-closed evaluation error) returns
-    /// one receipt per executed held-out grader.
     fn held_out_gate(
         &self,
         req: &SubmitRequest,
@@ -2243,20 +1866,10 @@ impl GitWorktreeSubmitter {
         })
     }
 
-    /// Repo-relative paths the branch touches that match a protected
-    /// pattern. The diff is merge-base scoped (`base...branch`) so only the
-    /// branch's own changes count. This is the merge-time half of the
-    /// verification trust boundary: work that rewrites the verification
-    /// surface itself never lands, regardless of what its graders said.
     pub fn protected_violations(&self, branch: &str, base: &str) -> Result<Vec<String>, GitError> {
         self.protected_in_diff(&format!("{base}...{branch}"))
     }
 
-    /// Repo-relative protected paths whose content in the merged `branch`
-    /// tree differs from `base`. A direct tree diff rather than the
-    /// merge-base scoped one: after a merge the branch contains the base, so
-    /// this is exactly what landing would change -- including anything a
-    /// conflict resolution wrote that the task's own commits never touched.
     pub fn merged_tree_protected_violations(
         &self,
         branch: &str,
@@ -2271,7 +1884,6 @@ impl GitWorktreeSubmitter {
         }
         let res = git(&self.repo_root, &["diff", "--name-only", range])?;
         if !res.ok() {
-            // Cannot establish what the branch touches: fail closed.
             return Ok(vec![format!("<diff failed: {}>", res.stderr.trim())]);
         }
         Ok(res
@@ -2287,11 +1899,6 @@ impl GitWorktreeSubmitter {
             .collect())
     }
 
-    /// Re-run the task's command graders against the rebased/merged tree,
-    /// cwd'd to the worktree and still under the merge lock. Transcript /
-    /// rubric / manual graders judge the agent's work, not the tree, and
-    /// stay valid; a task with no command graders has nothing
-    /// tree-dependent to re-check.
     fn reverify(&self, req: &SubmitRequest, worktree: &Path) -> Result<CheckVerdict, SubmitError> {
         let command_count = req
             .task
@@ -2314,16 +1921,12 @@ impl GitWorktreeSubmitter {
         let once = || -> Result<(bool, Vec<GateGraderReceipt>), SubmitError> {
             let recorder = ReverifyRecorder::new();
             let run = block_on_dedicated_thread(|| async {
-                // Merge-gate checks sit outside the lifecycle's attempt numbering;
-                // receipts are logged, not persisted.
                 run_command_graders(&req.task, &recorder, &req.run_id, 0, &options, Utc::now).await
             })
             .map_err(SubmitError::Runtime)?;
             let records = match run {
                 Ok(records) => records,
                 Err(err) => {
-                    // The in-memory recorder never fails and no artifacts dir is
-                    // set, so this is unreachable in practice; fail closed anyway.
                     self.log(format!(
                         "re-verify {}: grader runner errored ({err}); treating as failed",
                         req.task_id
@@ -2360,7 +1963,6 @@ impl GitWorktreeSubmitter {
         if passed {
             return Ok(CheckVerdict { passed, receipts });
         }
-        // A failure is rerun once on the same tree before it parks.
         self.log(format!(
             "re-verify {}: rerunning the command graders on the same tree",
             req.task_id
@@ -2376,11 +1978,6 @@ impl GitWorktreeSubmitter {
         Ok(CheckVerdict { passed, receipts })
     }
 
-    /// Run the policy's standing build invariant (`verify`, spec
-    /// 00064) against the exact tree about to become the base: the
-    /// repo-wide "the trunk must build" gate, independent of the task's own
-    /// graders. Unset => passes with no receipt. Never fails into `submit`:
-    /// a command that cannot even spawn is a non-zero exit, i.e. a park.
     fn standing_verify(&self, req: &SubmitRequest, worktree: &Path) -> CheckVerdict {
         let Some(command) = &self.verify_command else {
             return CheckVerdict::pass_without_receipts();
@@ -2444,14 +2041,6 @@ impl GitWorktreeSubmitter {
         }
     }
 
-    // --- stamping, fast-forward, teardown -------------------------------------------------
-
-    /// Stamp harness-authoritative provenance trailers onto the task
-    /// branch's `base..branch` commits, then advance the branch and
-    /// worktree onto the rewritten tip (spec 00078). Message-only, so the
-    /// tree that just passed verification is byte-identically the tree
-    /// that lands; `reset --hard` onto the tree-identical tip changes no
-    /// file on disk, only the branch ref the FF reads.
     pub fn stamp_trailers(
         &self,
         req: &SubmitRequest,
@@ -2470,18 +2059,10 @@ impl GitWorktreeSubmitter {
         Ok(())
     }
 
-    /// True when `base` is the operator's checked-out branch in
-    /// `repo_root`. A phase integration branch is never checked out, so the
-    /// phase strategy always takes the out-of-tree advance path.
     pub fn base_is_checked_out(&self, base: &str) -> Result<bool, GitError> {
         Ok(checked_out_branch(&self.repo_root)?.as_deref() == Some(base))
     }
 
-    /// Fast-forward `base` to `branch`'s tip. When `base` is the operator's
-    /// checked-out branch, advance it in-tree with `git merge --ff-only`;
-    /// otherwise advance its ref out-of-tree via `git fetch . <branch>:<base>`
-    /// so the operator's working tree, index, and HEAD are never touched.
-    /// Both paths are fast-forward-only: a non-FF advance returns `false`.
     pub fn ff_merge(&self, branch: &str, base: &str) -> Result<bool, GitError> {
         if self.base_is_checked_out(base)? {
             return Ok(git(&self.repo_root, &["merge", "--ff-only", branch])?.ok());
@@ -2493,12 +2074,6 @@ impl GitWorktreeSubmitter {
         .ok())
     }
 
-    /// Remove the worktree and force-delete the branch. Every caller has
-    /// already proven `branch` is contained in the landing base
-    /// (`commit_count == 0`, or a successful FF-merge); `git branch -d`
-    /// checks mergedness against the *checked-out HEAD*, not the landing
-    /// base, so it would refuse and silently leak the ref in the
-    /// out-of-tree layout. `-D` deletes against the established containment.
     pub fn cleanup(&self, worktree: &Path, branch: &str) -> Result<(), GitError> {
         let worktree_str = worktree.to_string_lossy().into_owned();
         git(
@@ -2509,9 +2084,6 @@ impl GitWorktreeSubmitter {
         Ok(())
     }
 
-    /// Dispose a worktree whose branch has just landed in the base, per
-    /// `on_done`. The empty-branch (zero-commit-DONE) case is not routed
-    /// here; it always cleans up.
     fn teardown_on_done(&self, worktree: &Path, branch: &str) -> Result<(), GitError> {
         if self.on_done == "preserve" {
             self.log(format!(
@@ -2523,7 +2095,6 @@ impl GitWorktreeSubmitter {
         self.cleanup(worktree, branch)
     }
 
-    /// Dispose a non-DONE terminal worktree per `on_failure`.
     fn teardown_on_failure(
         &self,
         worktree: &Path,
@@ -2547,14 +2118,6 @@ impl GitWorktreeSubmitter {
         Ok(SubmitOutcome::no_op(reason))
     }
 
-    // --- ledger witnesses ------------------------------------------------------------------
-
-    /// Append a queryable `landing_parked` audit-witness event for a parked
-    /// DONE run. The run already finalized `Done` (terminal); this records
-    /// the park cause on the run's ledger WITHOUT any lifecycle transition
-    /// (`LandingParked` folds to the identity). Best-effort: a missing
-    /// store, a declined preflight, or any store error is logged, never
-    /// raised, so `submit` cannot escape into the orchestrator.
     pub fn record_landing_park(&self, run_id: &str, park: &LandingParked) {
         self.append_witness(
             run_id,
@@ -2563,9 +2126,6 @@ impl GitWorktreeSubmitter {
         );
     }
 
-    /// Append a queryable `landed` audit-witness event for a run whose
-    /// branch actually landed. The caller invokes it only *after* the land
-    /// completed, so an incomplete land leaves no `Landed` record.
     pub fn record_landing(&self, run_id: &str, landed: &Landed) {
         self.append_witness(run_id, DomainEventPayload::Landed(landed.clone()), "landed");
     }
@@ -2597,17 +2157,7 @@ impl GitWorktreeSubmitter {
     }
 }
 
-// --- re-land candidate ---------------------------------------------------------------
-
 impl GitWorktreeSubmitter {
-    /// The tree an operator re-land's held-out gate grades (spec 00086): the
-    /// task branch's current head rebased onto the current landing base,
-    /// checked out detached in a scratch worktree outside the repo. The task
-    /// branch, its worktree, and the base are never touched, so `submit`
-    /// still finds the branch behind the base and takes its own rebase +
-    /// re-verify path. When the rebase conflicts, the candidate is the base
-    /// merged into the head instead -- the tree the merge-fallback rung
-    /// would land. Dropping the returned tree removes the scratch worktree.
     pub fn landing_candidate(&self, req: &SubmitRequest) -> Result<CandidateTree, String> {
         let phase = self.phase_of(req.task_file.as_deref());
         let branch = self.branch(&req.task_id, &phase);
@@ -2697,10 +2247,6 @@ impl SubmitStrategy for GitWorktreeSubmitter {
         Ok(SandboxHandle::new(self.prepare_worktree(request)?))
     }
 
-    /// Merge a DONE task's branch into the base, or park the worktree.
-    /// Never fails (the orchestrator calls this under the task's lease);
-    /// any git failure is logged, witnessed as a `submit-error` park, and
-    /// the worktree left parked for inspection.
     fn submit(&self, request: &SubmitRequest) -> SubmitOutcome {
         let result = self.submit_inner(request);
         self.contain(request, result)
@@ -2717,12 +2263,6 @@ impl SubmitStrategy for GitWorktreeSubmitter {
     }
 }
 
-/// Build the merge backend (the registry's `merge` target) from the shared
-/// builder request: the `verify` standing invariant and the
-/// bounded conflict-resolution rung's bounds/model come off `policy`
-/// (spec 00064 / 00076); everything else is the request's own fields. A
-/// `None` policy leaves the rung disabled, byte-identical to a
-/// merge-conflict park.
 pub fn build_merge_submitter(
     request: &crate::submit_registry::SubmitBuildRequest,
 ) -> GitWorktreeSubmitter {
@@ -2737,10 +2277,6 @@ pub fn build_merge_submitter(
     )
     .with_protected_paths(request.protected_paths.iter().cloned())
     .with_retention(request.on_done.clone(), request.on_failure.clone())
-    // Default-on disk/inode preflight in front of the landing-park ledger
-    // append: a near-full disk yields a queryable degraded-space record
-    // instead of an ENOSPC crash that tears the store row. The default
-    // thresholds never trip on a healthy host.
     .with_ledger_guard(Arc::new(
         crate::disk_preflight::DiskPreflight::new().with_log(Arc::clone(&request.log)),
     ));
@@ -2758,8 +2294,6 @@ pub fn build_merge_submitter(
     submitter
 }
 
-/// The label a grader record is reported under: its name, else its `run`
-/// command.
 fn grader_label(record: &GraderResultRecord) -> String {
     record.grader_name.clone().unwrap_or_else(|| {
         record
@@ -2784,16 +2318,12 @@ fn remove_if_present(path: &Path) {
     if let Err(err) = fs::remove_file(path)
         && err.kind() != std::io::ErrorKind::NotFound
     {
-        // A lock file the process cannot remove is not fatal here: the next
-        // git call reports it with the actual path.
         let _ = err;
     }
 }
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    //! Real-git fixtures shared with the phase-strategy tests.
-
     use super::*;
     use flywheel_core::events::LifecycleInitialized;
     use flywheel_core::store_memory::InMemoryStore;
@@ -2881,7 +2411,6 @@ pub(crate) mod test_support {
         req
     }
 
-    /// A ledger seeded with a lifecycle for `run-1` so witnesses append.
     pub fn ledger() -> Arc<InMemoryStore> {
         let store = InMemoryStore::new();
         let seed = DomainEvent::new(
@@ -2977,9 +2506,6 @@ pub(crate) mod test_support {
             .collect()
     }
 
-    /// Edit `file.txt` then revert it: the branch's net tree leaves the line
-    /// untouched (so an advanced base merges cleanly) while a rebase replays
-    /// the intermediate edit and conflicts.
     pub fn merge_bearing_branch(wt: &Path) -> String {
         commit(wt, "file.txt", "line1-branch\n", "diverge file.txt");
         commit(wt, "file.txt", "line1\n", "revert file.txt")
@@ -2988,7 +2514,6 @@ pub(crate) mod test_support {
 
 mod batch;
 
-// Unix-only: the tests drive scripts, modes, and signals.
 #[cfg(all(test, unix))]
 mod tests {
     use super::test_support::*;
@@ -3017,8 +2542,6 @@ mod tests {
         let wt = s.prepare_worktree(&sandbox_req(&tf, task_id)).unwrap();
         (tf, wt)
     }
-
-    // --- plumbing -------------------------------------------------------------------
 
     #[test]
     fn git_outputs_are_data_and_checked_calls_fail_loudly() {
@@ -3090,7 +2613,6 @@ mod tests {
     fn a_merge_lock_wait_is_bounded_and_names_its_holder() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".merge.lock");
-        // Held by a process beside this one (flock(1) while it sleeps).
         use std::os::unix::process::CommandExt;
         let mut other = std::process::Command::new("flock")
             .arg(&path)
@@ -3188,8 +2710,6 @@ mod tests {
         );
     }
 
-    // --- provisioning -----------------------------------------------------------------
-
     #[test]
     fn fresh_prepare_creates_worktree_on_task_branch_with_identity() {
         let (_dir, repo) = repo();
@@ -3211,7 +2731,6 @@ mod tests {
             WORKTREE_COMMIT_IDENTITY_EMAIL
         );
         assert!(s.is_registered_worktree(&wt).unwrap());
-        // Through the trait: a bare handle with the same path.
         let handle = s
             .prepare_sandbox(&sandbox_req(&repo.join("x.json"), "t2"))
             .unwrap();
@@ -3242,7 +2761,6 @@ mod tests {
         let s = submitter(&repo, ledger());
         let (tf, wt) = prepared(&s, &repo, "01-phase", "t1", "true");
         commit(&wt, "work.txt", "w\n", "agent work");
-        // An interrupted run leaves an uncommitted edit to a tracked file.
         fs::write(wt.join("work.txt"), "w\nuncommitted\n").unwrap();
         commit(&repo, "other.txt", "o", "base advances");
         let again = s.prepare_worktree(&sandbox_req(&tf, "t1")).unwrap();
@@ -3274,7 +2792,6 @@ mod tests {
         let (tf, wt) = prepared(&s, &repo, "01-phase", "t1", "true");
         commit(&wt, "file.txt", "line1-branch\n", "agent edit");
         commit(&repo, "file.txt", "line1-main\n", "base edit");
-        // A non-DONE retry: the conflicting branch is discarded and recreated.
         let fresh = s.prepare_worktree(&sandbox_req(&tf, "t1")).unwrap();
         assert_eq!(fresh, wt);
         assert_eq!(rev(&wt, "HEAD"), rev(&repo, "main"));
@@ -3283,7 +2800,6 @@ mod tests {
             "line1-main\n"
         );
 
-        // A DONE run's branch that cannot rebase is preserved instead.
         commit(&wt, "file.txt", "line1-verified\n", "verified work");
         let verified_tip = rev(&wt, "HEAD");
         commit(&repo, "file.txt", "line1-main-2\n", "base edit 2");
@@ -3355,8 +2871,6 @@ mod tests {
         assert_eq!(git_ok(&wt, &["status", "--porcelain"]), "");
     }
 
-    // --- landability ------------------------------------------------------------------
-
     #[test]
     fn landability_requires_a_clean_tree_with_commits_and_never_mutates() {
         let (_dir, repo) = repo();
@@ -3392,8 +2906,6 @@ mod tests {
         assert_eq!(rev(&repo, "flywheel/01-phase/t1"), branch_before);
         assert!(!repo.join("feature.txt").exists());
     }
-
-    // --- flowchart: non-DONE, uncommitted, empty, protected ----------------------------
 
     #[test]
     fn non_done_parks_by_default_and_destroys_on_request() {
@@ -3469,8 +2981,6 @@ mod tests {
         let s = submitter(&repo, Arc::clone(&store));
         let (tf, wt) = prepared(&s, &repo, "01-phase", "t1", "true");
         let work = commit(&wt, "feature.txt", "x", "work");
-        // The operator renames the configured base mid-run: `main..branch`
-        // no longer resolves, so the commit count is unknown, not zero.
         git_ok(&repo, &["branch", "-m", "main", "trunk"]);
         let outcome = s.submit(&submit_req(&tf, "t1", &wt, Status::Done, &["true"]));
         assert!(
@@ -3512,8 +3022,6 @@ mod tests {
         assert!(parks[0].receipts.is_empty());
         assert!(landed(&store).is_empty());
     }
-
-    // --- flowchart: clean fast-forward ----------------------------------------------------
 
     #[test]
     fn clean_ff_lands_stamps_trailers_and_tears_down() {
@@ -3623,7 +3131,6 @@ mod tests {
             "probe",
         );
         let before = rev(&repo, "main");
-        // Zero command graders: the standing gate is independent of them.
         let outcome = s.submit(&submit_req(&tf, "t1", &wt, Status::Done, &[]));
         assert!(
             matches!(&outcome, SubmitOutcome::Parked { park_kind, .. } if park_kind == PARK_KIND_STANDING_VERIFY)
@@ -3696,8 +3203,6 @@ mod tests {
         assert!(receipt.duration_ms.is_some(), "the landing's verify time");
         assert!(parked(&store).is_empty());
 
-        // Failing the same test twice on the same tree: confirmed, parked
-        // with what it would land.
         let store = ledger();
         let s = submitter(&repo, Arc::clone(&store))
             .with_verify_command("echo 'test t::real ... FAILED'; exit 1");
@@ -3748,8 +3253,6 @@ mod tests {
         assert!(wt.exists());
     }
 
-    // --- flowchart: base advanced, rebase ------------------------------------------------
-
     #[test]
     fn base_advanced_rebases_reverifies_and_lands_at_the_rebase_rung() {
         let (_dir, repo) = repo();
@@ -3791,7 +3294,6 @@ mod tests {
         );
         commit(&repo, "peer.txt", "advanced", "advance base with peer.txt");
         let base_advanced = rev(&repo, "main");
-        // Passes on the branch's original tree; the rebase brings peer.txt in.
         let grader = "cat reverify_output.txt; test ! -f peer.txt";
         let outcome = s.submit(&submit_req(&tf, "t1", &wt, Status::Done, &[grader]));
         assert!(
@@ -3843,8 +3345,6 @@ mod tests {
         );
     }
 
-    // --- re-land candidate ------------------------------------------------------------
-
     fn worktree_listed(repo: &Path, path: &Path) -> bool {
         git_ok(repo, &["worktree", "list", "--porcelain"])
             .lines()
@@ -3872,7 +3372,6 @@ mod tests {
             &base_before,
             &git_ok(&scratch, &["rev-parse", "HEAD"])
         ));
-        // Nothing the landing reads moved: branch, sandbox, and base intact.
         assert_eq!(rev(&repo, &branch), head_before);
         assert_eq!(rev(&repo, "main"), base_before);
         assert!(!wt.join("base.txt").exists());
@@ -3882,7 +3381,6 @@ mod tests {
         assert!(!scratch.exists(), "the scratch tree is removed on drop");
         assert!(!worktree_listed(&repo, &scratch));
 
-        // So submit still rebases and re-runs the task's command graders.
         let outcome = s.submit(&req);
         assert!(outcome.is_landed(), "{outcome:?}");
         assert_eq!(landed(&store)[0].rung, RUNG_REBASE);
@@ -3918,8 +3416,6 @@ mod tests {
             "{err}"
         );
     }
-
-    // --- flowchart: merge-fallback rung --------------------------------------------------
 
     #[test]
     fn merge_fallback_lands_a_rebase_conflicting_branch() {
@@ -4048,15 +3544,12 @@ mod tests {
         );
         assert_eq!(rev(&repo, "flywheel/01-phase/t1"), branch_head);
 
-        // A passing oracle lets the merged tree land through the same rung.
         fs::write(
             root.join("t2.json"),
             r#"[{"type": "command", "run": "test -f file.txt"}]"#,
         )
         .unwrap();
         let (tf2, wt2) = prepared(&s, &repo, "01-phase", "t2", "true");
-        // Edit-then-revert against the CURRENT base content so the net tree
-        // merges cleanly while the rebase still conflicts.
         commit(&wt2, "file.txt", "line1-branch-2\n", "diverge file.txt");
         commit(&wt2, "file.txt", "line1-main\n", "revert file.txt");
         commit(&repo, "file.txt", "line1-main-2\n", "base advances again");
@@ -4093,8 +3586,6 @@ mod tests {
         );
         assert_eq!(git_ok(&wt, &["status", "--porcelain"]), "");
     }
-
-    // --- flowchart: agent-resolved rung --------------------------------------------------
 
     fn resolving_driver(
         turns: u32,
@@ -4334,8 +3825,6 @@ mod tests {
         assert_eq!(git_ok(&wt, &["status", "--porcelain"]), "");
     }
 
-    // --- submit-error containment and the ledger seam -------------------------------------
-
     #[test]
     fn unexpected_failure_is_contained_as_a_submit_error_park() {
         let (_dir, repo) = repo();
@@ -4343,7 +3832,6 @@ mod tests {
         let mut s = submitter(&repo, Arc::clone(&store));
         let (tf, wt) = prepared(&s, &repo, "01-phase", "t1", "true");
         commit(&wt, "feature.txt", "x", "work");
-        // A lock path whose parent is a regular file cannot be created.
         let blocker = repo.join(".flywheel").join("blocker");
         fs::write(&blocker, "file").unwrap();
         s.lock_path = blocker.join(".merge.lock");
@@ -4399,7 +3887,6 @@ mod tests {
         let (tf, wt) = prepared(&s, &repo, "01-phase", "t1", "true");
         commit(&wt, "feature.txt", "x", "work");
         fs::write(wt.join("stray"), "x").unwrap();
-        // No lifecycle for run-1: the park still happens, nothing is appended.
         assert!(
             s.submit(&submit_req(&tf, "t1", &wt, Status::Done, &["true"]))
                 .is_parked()

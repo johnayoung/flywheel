@@ -1,17 +1,3 @@
-//! Harness promotion (vision M8): whether an eval run is evidence enough to
-//! make a candidate variant the project's harness, and the scoped
-//! proposer's brief and answer.
-//!
-//! A promotion needs all of:
-//! - the run's baseline carries the current harness (its rules and env,
-//!   and its model when it pins one);
-//! - the candidate differs from the baseline only in what a harness
-//!   carries (model, rules, env), so the live worker can apply it;
-//! - every graded trial of both ran a `test`-split task (unseen by the
-//!   proposer, which reads `dev` only);
-//! - on the run's primary metrics, none is `worse` and one is `better`
-//!   (a tie is not evidence).
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -25,8 +11,6 @@ use crate::stats::{Metric, Verdict};
 use crate::store::TrialRow;
 use crate::variant::{ResolvedVariant, get_blob};
 
-/// The proposer's brief. Frozen: its hash is written into every proposed
-/// variant file.
 pub const PROPOSER_MD: &str = include_str!("../proposer.md");
 pub const OPEN: &str = "<!-- HARNESS_PROPOSAL -->";
 pub const CLOSE: &str = "<!-- /HARNESS_PROPOSAL -->";
@@ -35,8 +19,6 @@ pub fn proposer_hash() -> String {
     hex::encode(Sha256::digest(PROPOSER_MD.as_bytes()))
 }
 
-/// The harness setup a variant carries: its model and rules. Its `[env]`
-/// is the worker's environment (graders see it too), not a harness's.
 pub fn setup_of(v: &ResolvedVariant, blobs: &Path) -> Result<Setup, String> {
     let rules = match &v.rules_blob {
         Some(blob) => Some(
@@ -52,8 +34,6 @@ pub fn setup_of(v: &ResolvedVariant, blobs: &Path) -> Result<Setup, String> {
     })
 }
 
-/// What differs between `a` and `b` beyond a harness's model and rules
-/// (empty: a harness can carry the change).
 pub fn non_harness_differences(a: &ResolvedVariant, b: &ResolvedVariant) -> Vec<&'static str> {
     let mut out = Vec::new();
     let mut differ = |same: bool, what: &'static str| {
@@ -74,7 +54,6 @@ pub fn non_harness_differences(a: &ResolvedVariant, b: &ResolvedVariant) -> Vec<
     out
 }
 
-/// One comparison as evidence.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Finding {
     pub metric: String,
@@ -87,7 +66,6 @@ pub struct Finding {
     pub tasks: usize,
 }
 
-/// The evidence a decision cites.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Evidence {
     pub run: String,
@@ -97,12 +75,10 @@ pub struct Evidence {
     pub baseline_hash: String,
     pub variant: String,
     pub variant_hash: String,
-    /// Tasks both ran (all `test` split for a promotion).
     pub tasks: Vec<String>,
     pub findings: Vec<Finding>,
 }
 
-/// The evidence of `candidate` against `baseline` in `report`.
 pub fn evidence(
     report: &EvalReport,
     baseline: &str,
@@ -167,10 +143,6 @@ pub fn evidence(
     })
 }
 
-/// Whether `evidence` promotes `candidate` over `baseline` while the
-/// project runs `current` (`None`: the repo's own setup) with
-/// `config_model` (the `model` setting) deciding the model when `current`
-/// pins none: the setup to promote, or why not.
 pub fn decide(
     evidence: &Evidence,
     baseline: &ResolvedVariant,
@@ -264,9 +236,6 @@ pub fn decide(
                 .join(", ")
         ));
     }
-    // A model the candidate shares with the baseline is what workers run
-    // already: a harness that pinned one keeps it, else the `model`
-    // setting keeps deciding. The harness's env carries over unchanged.
     Ok(Setup {
         model: if wanted.model != base.model {
             wanted.model
@@ -278,7 +247,6 @@ pub fn decide(
     })
 }
 
-/// What the proposer may change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     Rules,
@@ -295,7 +263,6 @@ impl Scope {
     }
 }
 
-/// The proposer's answer.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Proposal {
     pub rationale: String,
@@ -305,7 +272,6 @@ pub struct Proposal {
     pub model: Option<String>,
 }
 
-/// Parse the proposer's answer: one envelope, changing only `scope`.
 pub fn parse_proposal(text: &str, scope: Scope) -> Result<Proposal, String> {
     let start = text
         .find(OPEN)
@@ -348,8 +314,6 @@ pub fn parse_proposal(text: &str, scope: Scope) -> Result<Proposal, String> {
     Ok(proposal)
 }
 
-/// The proposer's prompt: the brief, the scope, and where the staged
-/// `dev` results are.
 pub fn proposer_prompt(scope: Scope, current: &Setup, staged: &Path) -> String {
     format!(
         "{PROPOSER_MD}\n\n## This proposal\n\nScope: {}.\nThe current harness model: {}.\n\
@@ -491,7 +455,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("worse on success"), "{err}");
-        // The baseline must be what workers run now.
         let live = Setup {
             rules: Some("old".into()),
             ..Default::default()
@@ -507,7 +470,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("not the current harness"), "{err}");
-        // The baseline's model must be the one workers run.
         let err = decide(
             &better,
             &base,
@@ -519,7 +481,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("workers run sonnet"), "{err}");
-        // Only model and rules.
         let mut other = cand.clone();
         other.permission_mode = "plan".into();
         let err = decide(

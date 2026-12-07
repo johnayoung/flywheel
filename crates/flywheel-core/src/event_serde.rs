@@ -1,21 +1,3 @@
-//! Serialization between domain events and their persisted row shape.
-//!
-//! `crate::events` is pure: it knows nothing about how an event is stored.
-//! This module is the bridge. It projects a [`DomainEventPayload`] into the
-//! JSON text held by the `events.payload_json` column and reconstructs the
-//! typed event from a stored row. The common columns (`run_id`, `ts`,
-//! `attempt_number`, `sequence`, `id`) live on the row, not in the payload;
-//! the `kind` discriminator is its own column and is never written into the
-//! payload text, so rows keep a stable byte format.
-//!
-//! Timestamps are written as RFC 3339 UTC in exactly the form Python's
-//! `datetime.isoformat()` emits for an aware UTC value
-//! (`2026-01-01T00:00:00+00:00`, microseconds only when non-zero) so rows
-//! written by either implementation sort and compare identically. Reads
-//! accept every form either side has ever written: any RFC 3339 offset or
-//! `Z`, any fractional precision, and a naive `2026-01-01T00:00:00` (treated
-//! as UTC).
-
 use chrono::{DateTime, NaiveDateTime, Timelike, Utc};
 use serde::{Deserialize, Deserializer, Serializer};
 use serde_json::{Map, Value};
@@ -23,24 +5,12 @@ use std::fmt;
 
 use crate::events::{DomainEvent, DomainEventKind, DomainEventPayload};
 
-/// The JSON key the tagged payload enum uses for its discriminator. It is
-/// stripped from the persisted payload text and re-injected on read from the
-/// row's `kind` column.
 const KIND_TAG: &str = "kind";
 
-// --- Timestamps -------------------------------------------------------------
-
-/// A persisted timestamp string that no accepted form could parse.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("cannot parse timestamp {0:?}")]
 pub struct TimestampParseError(pub String);
 
-/// Format a UTC instant as the store's canonical timestamp text.
-///
-/// Byte-identical to Python's `datetime.isoformat()` for an aware UTC value:
-/// `YYYY-MM-DDTHH:MM:SS+00:00`, with a six-digit fractional part only when the
-/// microseconds are non-zero. Sub-microsecond precision is truncated so a
-/// round trip through either implementation is stable.
 pub fn format_timestamp(ts: &DateTime<Utc>) -> String {
     let micros = ts.nanosecond() / 1_000;
     if micros == 0 {
@@ -50,20 +20,11 @@ pub fn format_timestamp(ts: &DateTime<Utc>) -> String {
     }
 }
 
-/// Parse a persisted timestamp into a UTC instant.
-///
-/// Accepts RFC 3339 with any offset or `Z` and any fractional precision
-/// (chrono's and Python's aware `isoformat()` output), and a naive
-/// `YYYY-MM-DDTHH:MM:SS[.ffffff]` which is interpreted as UTC (Python's naive
-/// `isoformat()` output). A space separator is accepted in place of `T`.
 pub fn parse_timestamp(text: &str) -> Result<DateTime<Utc>, TimestampParseError> {
     let trimmed = text.trim();
     if let Ok(aware) = DateTime::parse_from_rfc3339(trimmed) {
         return Ok(aware.with_timezone(&Utc));
     }
-    // RFC 3339 requires a `T` (or `t`) separator; Python accepts any single
-    // character, in practice a space. Normalize and retry before the naive
-    // forms.
     let normalized = normalize_separator(trimmed);
     if let Ok(aware) = DateTime::parse_from_rfc3339(&normalized) {
         return Ok(aware.with_timezone(&Utc));
@@ -77,8 +38,6 @@ pub fn parse_timestamp(text: &str) -> Result<DateTime<Utc>, TimestampParseError>
 }
 
 fn normalize_separator(text: &str) -> String {
-    // The date part is exactly ten bytes (`YYYY-MM-DD`); whatever follows it
-    // is the separator. Only a space or lowercase `t` needs normalizing.
     match text.as_bytes().get(10) {
         Some(b' ') | Some(b't') => {
             let mut out = String::with_capacity(text.len());
@@ -91,9 +50,6 @@ fn normalize_separator(text: &str) -> String {
     }
 }
 
-/// `#[serde(with = "crate::event_serde::timestamp")]` for a required
-/// `DateTime<Utc>` field: writes [`format_timestamp`], reads
-/// [`parse_timestamp`].
 pub mod timestamp {
     use super::*;
 
@@ -107,8 +63,6 @@ pub mod timestamp {
     }
 }
 
-/// `#[serde(with = "crate::event_serde::optional_timestamp")]` for an
-/// `Option<DateTime<Utc>>` field: `null` round-trips as `None`.
 pub mod optional_timestamp {
     use super::*;
 
@@ -129,18 +83,10 @@ pub mod optional_timestamp {
     }
 }
 
-// --- Event <-> row --------------------------------------------------------------
-
-/// Raised when a stored row cannot be turned back into a typed event, or an
-/// event cannot be projected into row text.
 #[derive(Debug, thiserror::Error)]
 pub enum EventSerdeError {
-    /// The row's `kind` column is not a member of the closed domain-event
-    /// set: a corrupt or forward-incompatible row, surfaced loudly rather
-    /// than silently dropped.
     #[error("unknown domain event kind {0:?}")]
     UnknownKind(String),
-    /// The payload text is not a JSON object.
     #[error("domain event payload must be a JSON object, got {0}")]
     PayloadNotObject(&'static str),
     #[error("domain event payload: {0}")]
@@ -149,9 +95,6 @@ pub enum EventSerdeError {
     Timestamp(#[from] TimestampParseError),
 }
 
-/// The `events` table row shape, as persisted: timestamps are text, the
-/// payload is JSON text, and the common columns sit beside it. A concrete
-/// store maps its columns onto this struct in both directions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventRow {
     pub id: Option<i64>,
@@ -163,17 +106,10 @@ pub struct EventRow {
     pub sequence: Option<u64>,
 }
 
-/// The stable wire discriminator for `event` (the `events.kind` column).
 pub fn event_kind(event: &DomainEvent) -> &'static str {
     event.payload.kind().as_str()
 }
 
-/// Project the event-specific fields into a JSON object.
-///
-/// Excludes the common columns and the `kind` discriminator, which the store
-/// persists as dedicated columns. Fields at their default (a park's
-/// `receipts`, a land's `rung`, the agent-session usage pair) are omitted,
-/// so a row is byte-identical for the same event.
 pub fn event_payload(payload: &DomainEventPayload) -> Result<Map<String, Value>, EventSerdeError> {
     match serde_json::to_value(payload)? {
         Value::Object(mut map) => {
@@ -184,13 +120,10 @@ pub fn event_payload(payload: &DomainEventPayload) -> Result<Map<String, Value>,
     }
 }
 
-/// [`event_payload`] rendered as the `payload_json` column text.
 pub fn event_payload_json(payload: &DomainEventPayload) -> Result<String, EventSerdeError> {
     Ok(serde_json::to_string(&event_payload(payload)?)?)
 }
 
-/// Reconstruct a typed payload from the `kind` column and a parsed payload
-/// object. Missing optional fields take their defaults.
 pub fn payload_from_value(
     kind: &str,
     payload: Map<String, Value>,
@@ -203,7 +136,6 @@ pub fn payload_from_value(
     Ok(serde_json::from_value(Value::Object(tagged))?)
 }
 
-/// Reconstruct a typed payload from the `kind` and `payload_json` columns.
 pub fn payload_from_json(
     kind: &str,
     payload_json: &str,
@@ -214,8 +146,6 @@ pub fn payload_from_json(
     }
 }
 
-/// Project a typed event into its persisted row shape. `id` and `sequence`
-/// are carried through as-is; the store assigns them on append.
 pub fn event_to_row(event: &DomainEvent) -> Result<EventRow, EventSerdeError> {
     Ok(EventRow {
         id: event.id,
@@ -228,11 +158,6 @@ pub fn event_to_row(event: &DomainEvent) -> Result<EventRow, EventSerdeError> {
     })
 }
 
-/// Reconstruct a typed [`DomainEvent`] from a stored row.
-///
-/// Fails loudly on an unrecognized `kind`, a malformed payload, or an
-/// unparseable timestamp so a corrupt or forward-incompatible row never
-/// silently drops.
 pub fn event_from_row(row: &EventRow) -> Result<DomainEvent, EventSerdeError> {
     Ok(DomainEvent {
         run_id: row.run_id.clone(),
@@ -596,7 +521,6 @@ mod tests {
         let landed: Landed = serde_json::from_value(row.clone()).unwrap();
         assert_eq!(landed.batch, None);
         assert_eq!(landed.rung, "rebase");
-        // Re-encoding a pre-change row omits the absent batch.
         assert_eq!(serde_json::to_value(&landed).unwrap(), row);
         assert_eq!(
             LandedBatch::single("b-1"),
@@ -700,8 +624,6 @@ mod tests {
             Value::Object(event_payload(&event.payload).unwrap()),
             json!({"result": "landed", "park_kind": "held-out-gate", "initiator": "operator"})
         );
-        // An automatic re-drive carries no initiator: the key is absent, so
-        // pre-existing rows and new automatic rows serialize identically.
         let automatic = round_trip(DomainEventPayload::LandingRedriven(LandingRedriven {
             result: REDRIVE_RESULT_REPARKED.into(),
             park_kind: "held-out-gate".into(),
@@ -709,7 +631,6 @@ mod tests {
         }));
         let payload = event_payload(&automatic.payload).unwrap();
         assert!(!payload.contains_key("initiator"));
-        // An old row without the key reads back with an empty initiator.
         let restored = payload_from_json(
             "landing_redriven",
             r#"{"result": "re-parked", "park_kind": "held-out-gate"}"#,
@@ -825,8 +746,6 @@ mod tests {
 
     #[test]
     fn stored_rows_with_isoformat_timestamps_are_readable() {
-        // Payloads in the stored wire format, including
-        // the isoformat timestamps inside attempt events and a null name.
         let started = EventRow {
             id: Some(4),
             run_id: "run-1".into(),

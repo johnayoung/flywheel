@@ -1,38 +1,3 @@
-//! The execute-time held-out landing gate (`docs/held-out-gate.md`).
-//!
-//! Grades an agent's *committed* result with operator-declared command
-//! graders the agent never saw, then blocks landing if they fail. Two
-//! halves live here:
-//!
-//! * The **engine**: [`HeldOutGraderSource`] (per-task-id registrations
-//!   plus standing-invariant oracles), the shipped
-//!   [`FilesystemHeldOutGraderSource`], and [`evaluate_held_out_gate`],
-//!   which runs the registered graders against the committed tree through
-//!   the same command runner the harness uses and computes a
-//!   [`GateVerdict`].
-//! * The **landing integration**: [`evaluate_landing_gate`] (gate only a
-//!   `Done` run, only when a source is wired), the
-//!   [`HeldOutGateEvaluated`] / `held-out-gate` [`LandingParked`] ledger
-//!   witnesses with bounded output excerpts, and [`gate_landing`], the one
-//!   call the per-task drive makes between "run finalized" and
-//!   `strategy.submit` to obtain a [`LandingDecision`].
-//!
-//! Invariants the engine enforces:
-//!
-//! * **Out-of-band, never agent-facing (D-2).** Held-out graders live in a
-//!   source keyed by task id that the orchestrator reads. They are never
-//!   merged into the `Task` handed to the harness nor written into the
-//!   agent's worktree.
-//! * **The verdict is the grader exit code, never the agent's self-report
-//!   (D-4).** The engine is not given the agent's terminal status.
-//! * **Fail closed (D-3).** A registration that cannot be located, parsed,
-//!   or executed yields `Fail`, never a pass or a silent skip. A task with
-//!   *no* registration yields the distinct `NoGate` so it lands unchanged.
-//! * **Command graders only (D-5).** A non-command registration is a
-//!   misconfiguration and fails closed.
-//! * **Graded against the committed result.** The committed tree is the
-//!   `cwd` of every held-out grader.
-
 use crate::strategy::SubmitRequest;
 use chrono::{DateTime, Utc};
 use flywheel_core::events::{
@@ -56,16 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// Subdirectory under the held-out root holding standing-invariant oracles.
 pub const STANDING_SUBDIR: &str = "_standing";
 
-/// A held-out registration exists for a task but cannot be loaded.
-///
-/// Raised by a [`HeldOutGraderSource`] when a registration keyed to the
-/// task (or a standing oracle) cannot be turned into runnable command
-/// graders: unreadable file, malformed JSON, a non-command grader, an empty
-/// grader list, a malformed `match` predicate. The engine maps it to a
-/// fail-closed `Fail` verdict.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct HeldOutGraderError(pub String);
@@ -76,11 +33,6 @@ impl HeldOutGraderError {
     }
 }
 
-/// The three terminal states of a held-out landing gate.
-///
-/// `NoGate` is deliberately distinct from `Fail`: a task that never
-/// registered a held-out grader lands byte-identically to an ungated repo,
-/// whereas a task whose registered grader is unrunnable is blocked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GateOutcome {
@@ -90,7 +42,6 @@ pub enum GateOutcome {
 }
 
 impl GateOutcome {
-    /// The stable wire value, as carried on [`HeldOutGateEvaluated::outcome`].
     pub const fn as_str(self) -> &'static str {
         match self {
             GateOutcome::NoGate => "no_gate",
@@ -115,20 +66,12 @@ impl fmt::Display for GateOutcome {
     }
 }
 
-/// The engine's landing verdict for one task.
-///
-/// `outcome` is authoritative; `reason` is the operator-readable summary
-/// recorded on the ledger. `results` carries the held-out grader receipts
-/// in execution order: empty for `NoGate` and for a load-time fail-closed
-/// where no grader ran.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GateVerdict {
     pub outcome: GateOutcome,
     pub reason: String,
     #[serde(default)]
     pub results: Vec<GraderResultRecord>,
-    /// The first run's records when a grader failed and the gate was run
-    /// again on the same tree (`results` is the rerun's, which decides).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub first_run: Vec<GraderResultRecord>,
 }
@@ -150,19 +93,14 @@ impl GateVerdict {
         )
     }
 
-    /// True only when every registered held-out grader ran and passed.
     pub fn passed(&self) -> bool {
         self.outcome == GateOutcome::Pass
     }
 
-    /// True when the gate must block the land (any fail / fail-closed).
-    /// `NoGate` does not block.
     pub fn blocks_landing(&self) -> bool {
         self.outcome == GateOutcome::Fail
     }
 
-    /// One bounded receipt per executed held-out grader, in execution order.
-    /// A rerun's receipts say which grader flaked ([`crate::flake`]).
     pub fn receipts(&self) -> Vec<GateGraderReceipt> {
         let receipts = record_receipts(&self.results);
         if self.first_run.is_empty() {
@@ -176,12 +114,10 @@ impl GateVerdict {
         .1
     }
 
-    /// True when a grader failed and passed when the gate ran again.
     pub fn flaked(&self) -> bool {
         self.passed() && !self.first_run.is_empty()
     }
 
-    /// The ledger witness for this evaluation (emitted for every outcome).
     pub fn to_event(&self) -> HeldOutGateEvaluated {
         HeldOutGateEvaluated {
             outcome: self.outcome.as_str().to_owned(),
@@ -191,7 +127,6 @@ impl GateVerdict {
     }
 }
 
-/// One bounded receipt per record, with its duration and failed tests.
 fn record_receipts(records: &[GraderResultRecord]) -> Vec<GateGraderReceipt> {
     records
         .iter()
@@ -213,19 +148,6 @@ fn record_receipts(records: &[GraderResultRecord]) -> Vec<GateGraderReceipt> {
         .collect()
 }
 
-// --- Sources ---------------------------------------------------------------------------
-
-/// Operator-owned source of held-out command graders.
-///
-/// `graders_for` returns the per-task-id registration (`None` when the task
-/// never registered: the `NoGate` path) and errors when a registration
-/// exists but cannot be turned into runnable command graders (the
-/// fail-closed path). `standing_graders_for` returns the standing-invariant
-/// oracles that apply to `task` by predicate (its tags), ANDed into the
-/// verdict; a source with no notion of standing oracles keeps the default.
-///
-/// Implementations must never expose held-out graders through the
-/// agent-facing `Task` or write them into the agent's worktree.
 pub trait HeldOutGraderSource: Send + Sync {
     fn graders_for(&self, task_id: &str) -> Result<Option<Vec<CommandGrader>>, HeldOutGraderError>;
 
@@ -235,21 +157,6 @@ pub trait HeldOutGraderSource: Send + Sync {
     }
 }
 
-/// Held-out graders declared on disk under `root`.
-///
-/// Layout: `<root>/<task_id>.json` holds a task's held-out command graders,
-/// either as a bare JSON list of grader entries or as an object with a
-/// `graders` key (the same per-entry shape as a `Task`'s `graders`,
-/// validated through [`load_graders`]). `<root>/_standing/*.json` holds
-/// standing oracles, each `{"match": {...}, "graders": [...]}`. The
-/// directory lives outside every agent worktree.
-///
-/// Fail-closed posture: only a definitely absent entry for the task id
-/// yields `None`; an entry that is unreadable (including a dangling symlink
-/// or a directory), malformed, non-command, or empty errors. A `root` that
-/// is not an existing directory errors for every task ([`Self::check_root`]):
-/// a configured gate whose root is missing (a typo, or a `git clean -X` of
-/// the git-ignored payload) must never read as "nothing registered".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilesystemHeldOutGraderSource {
     pub root: PathBuf,
@@ -260,21 +167,10 @@ impl FilesystemHeldOutGraderSource {
         Self { root: root.into() }
     }
 
-    /// `<root>/<task_id>.json`, or `None` for an id that could escape
-    /// `root` (treated as unregistered rather than read from elsewhere).
     pub fn registration_path(&self, task_id: &str) -> Option<PathBuf> {
         registration_file_name(task_id).map(|name| self.root.join(name))
     }
 
-    /// Errors unless `root` is an existing directory (a symlink to one is
-    /// fine). A configured source whose root is missing or not a directory
-    /// cannot tell an unregistered task from a lost registration, so it
-    /// fails closed instead of degrading to `NoGate`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HeldOutGraderError`] when `root` does not exist, is not a
-    /// directory, or cannot be inspected.
     pub fn check_root(&self) -> Result<(), HeldOutGraderError> {
         match std::fs::metadata(&self.root) {
             Ok(meta) if meta.is_dir() => Ok(()),
@@ -367,11 +263,6 @@ impl HeldOutGraderSource for FilesystemHeldOutGraderSource {
     }
 }
 
-/// The bare filename for a task's registration, or `None` when `task_id`
-/// is not a single path-safe component (empty, a separator, `.`/`..`).
-///
-/// Shared by the source and the writer so the two never disagree about
-/// which ids are registrable.
 pub fn registration_file_name(task_id: &str) -> Option<String> {
     if task_id.is_empty()
         || task_id.contains('/')
@@ -384,11 +275,6 @@ pub fn registration_file_name(task_id: &str) -> Option<String> {
     Some(format!("{task_id}.json"))
 }
 
-/// Whether a directory entry exists at `path`, without following a final
-/// symlink. Only a definite `NotFound` means "nothing registered"; any other
-/// stat failure errors, and an entry that exists but cannot be read as the
-/// expected kind (a dangling symlink, a directory) fails closed at read time
-/// rather than being mistaken for an absent registration.
 fn entry_exists(path: &Path, what: &str) -> Result<bool, HeldOutGraderError> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -409,8 +295,6 @@ fn read_json(path: &Path, what: &str) -> Result<Value, HeldOutGraderError> {
     })
 }
 
-/// Parse `entries` through the core grader loader and insist on a
-/// non-empty, command-only list (D-5).
 fn command_graders_only(
     entries: &Value,
     path: &Path,
@@ -441,13 +325,6 @@ fn command_graders_only(
     Ok(command)
 }
 
-/// Whether a standing oracle's `match` predicate applies to `task`.
-///
-/// Absent / empty `match` applies to every task (a global oracle).
-/// `match.tags` (a list of strings) applies when `task.tags` intersects it.
-/// A non-object `match`, or a non-empty one without a valid `tags` list,
-/// fails closed so a typo'd predicate never silently becomes global or
-/// never-matching.
 pub fn standing_matches(
     predicate: Option<&Value>,
     task: &Task,
@@ -482,21 +359,14 @@ pub fn standing_matches(
     Ok(tags.iter().any(|tag| task.tags.contains(tag)))
 }
 
-// --- Registration writers --------------------------------------------------------------
-
-/// A registration could not be built or written.
 #[derive(Debug, thiserror::Error)]
 pub enum OracleRegistrationError {
-    /// Under `cwd = committed tree` a relative oracle path resolves into
-    /// the agent's worktree, where the oracle does not exist, so the gate
-    /// would fail closed on every run (D-2).
     #[error(
         "held-out oracle path must be absolute, not {0:?}: under cwd = committed tree a relative \
          path resolves into the agent's worktree where the oracle does not exist, failing the \
          gate closed on every run (D-2)"
     )]
     RelativeOraclePath(String),
-    /// The task id or standing name would escape the held-out root.
     #[error(
         "{0:?} does not resolve to a file directly under the held-out root (path traversal refused)"
     )]
@@ -509,9 +379,6 @@ pub enum OracleRegistrationError {
     },
 }
 
-/// Quote `s` for `/bin/sh`, exactly as Python's `shlex.quote` does: safe
-/// words pass through, anything else is single-quoted with embedded quotes
-/// spliced as `'"'"'`.
 pub fn shell_quote(s: &str) -> String {
     if s.is_empty() {
         return "''".to_owned();
@@ -540,16 +407,9 @@ fn oracle_grader(
         Some(interpreter) => format!("{interpreter} {quoted}"),
         None => quoted,
     };
-    // Keys sorted (`sort_keys=True` on disk).
     Ok(json!({"name": name, "run": run, "type": "command"}))
 }
 
-/// Express an admitted held-out oracle as the registration body the gate
-/// loads: one command grader (D-5) invoking the oracle by its **absolute**
-/// operator path. `interpreter` (e.g. `python3`) prefixes the command for
-/// oracles that are not self-executable. The body is round-tripped through
-/// the gate's own loader before it is returned, so a registration this
-/// builds always loads.
 pub fn build_oracle_registration(
     oracle_path: impl AsRef<Path>,
     name: Option<&str>,
@@ -568,8 +428,6 @@ pub fn build_oracle_registration(
     };
     let grader = oracle_grader(oracle_path, name, interpreter)?;
     let registration = json!({"graders": [grader]});
-    // The shape is validated by construction; a loader rejection here would
-    // be a programming error in this module, never a caller's input.
     let loaded = load_graders(&registration["graders"], "<oracle registration>")
         .expect("built oracle registration loads through the gate's loader");
     debug_assert!(loaded.iter().all(|g| matches!(g, Grader::Command(_))));
@@ -589,9 +447,6 @@ fn write_registration(target: &Path, body: &Value) -> Result<(), OracleRegistrat
     std::fs::write(target, text).map_err(io)
 }
 
-/// Write an admitted oracle's registration to `<root>/<task_id>.json`,
-/// creating `root` and overwriting any existing registration. Refuses a
-/// `task_id` the source would not read back (see [`registration_file_name`]).
 pub fn write_oracle_registration(
     root: impl AsRef<Path>,
     task_id: &str,
@@ -607,13 +462,6 @@ pub fn write_oracle_registration(
     Ok(target)
 }
 
-/// Write a standing-invariant oracle to `<root>/_standing/<name>.json`.
-///
-/// Instead of keying the oracle to one task id it carries a `match`
-/// predicate: `tags` scopes it to tasks carrying any of those tags; empty
-/// `tags` writes a GLOBAL oracle gating every landing. The grader shape is
-/// [`build_oracle_registration`]'s, so the file always round-trips through
-/// [`FilesystemHeldOutGraderSource::standing_graders_for`].
 pub fn write_standing_oracle_registration(
     root: impl AsRef<Path>,
     name: &str,
@@ -638,27 +486,12 @@ pub fn write_standing_oracle_registration(
     Ok(target)
 }
 
-// --- The engine ---------------------------------------------------------------------------
-
-/// Runner inputs for a gate evaluation that do not come from the request.
-///
-/// `env`, when set, is the complete environment the held-out graders run
-/// with (the orchestrator's resolved grader env). `per_grader_timeout`
-/// bounds each oracle: pass the policy's command-grader deadline so a hung
-/// oracle cannot hold the task's lease forever.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GateOptions {
     pub env: Option<BTreeMap<String, String>>,
     pub per_grader_timeout: Option<Duration>,
 }
 
-/// In-memory [`GraderResultStore`] for a gate run.
-///
-/// Gate receipts are a landing-decision signal, not lifecycle history: the
-/// run's authoritative receipts were persisted in-run under
-/// `(run_id, attempt_number, ordinal)`, which has no slot for an
-/// out-of-band re-check. The engine returns the receipts in its verdict;
-/// persisting them is the integration layer's choice.
 #[derive(Debug, Default)]
 struct GateGraderRecorder {
     records: Mutex<Vec<GraderResultRecord>>,
@@ -695,19 +528,6 @@ impl GraderResultStore for GateGraderRecorder {
     }
 }
 
-/// Compute the held-out landing verdict for `task`'s committed result.
-///
-/// Loads `task`'s held-out graders (per-task registration plus matching
-/// standing oracles, ANDed) from `source` and runs them with
-/// `committed_tree` as `cwd`, out of the agent's turn, through the core
-/// command-grader runner. The verdict is the out-of-band exit code, never
-/// the agent's reported status (D-4): this function is not given it.
-///
-/// * `NoGate`: nothing registered for the task; land unchanged.
-/// * `Pass`: every registered grader ran and exited zero.
-/// * `Fail`: a grader exited non-zero, timed out, or could not be spawned
-///   (a missing committed tree), OR the registration could not be loaded
-///   (fail closed, D-3).
 pub async fn evaluate_held_out_gate<S, F>(
     task: &Task,
     source: &S,
@@ -749,8 +569,6 @@ where
         per_grader_timeout: options.per_grader_timeout,
         ..CommandGraderOptions::default()
     };
-    // Held-out gate checks sit outside the lifecycle's attempt numbering;
-    // the engine returns receipts, it does not persist lifecycle history.
     let mut now = now;
     let mut run_once = async || {
         let recorder = GateGraderRecorder::default();
@@ -775,8 +593,6 @@ where
             first_run: Vec::new(),
         };
     }
-    // A failure is rerun once on the same tree before it blocks: one that
-    // passes then is a flake ([`crate::flake`]).
     let first_run = records;
     let records = match run_once().await {
         Ok(records) => records,
@@ -807,13 +623,6 @@ where
     }
 }
 
-/// Summarize why a held-out gate blocked the land.
-///
-/// The runner stops at the first failing grader, so the failing grader is
-/// the last record and later registered graders never ran; both facts are
-/// reported so an operator sees the gate caught something rather than a
-/// clean DONE-land. A spawn failure carries its OS error and a timeout its
-/// ceiling, since neither has an exit code worth reading.
 pub fn fail_reason(records: &[GraderResultRecord], expected: usize) -> String {
     let ran = records.len();
     let mut parts = vec![format!(
@@ -863,15 +672,6 @@ pub fn fail_reason(records: &[GraderResultRecord], expected: usize) -> String {
     parts.join("; ")
 }
 
-// --- Ledger witnesses -----------------------------------------------------------------
-
-/// One held-out grader's bounded output tail for a verdict receipt.
-///
-/// Joins the command grader's captured stdout/stderr tails (and the spawn
-/// error, when the subprocess never started) and re-caps the result to
-/// `bound` bytes as a *tail*, so the final content survives when a grader
-/// emitted more than the bound. Stored raw: redaction is a render-time
-/// concern.
 pub fn gate_grader_excerpt(payload: &JsonObject, bound: usize) -> String {
     let combined = ["stdout_tail", "stderr_tail", "spawn_error"]
         .iter()
@@ -885,12 +685,6 @@ pub fn gate_grader_excerpt(payload: &JsonObject, bound: usize) -> String {
     bounded_tail(combined.as_bytes(), bound).0
 }
 
-/// Append a [`HeldOutGateEvaluated`] witness for `verdict` to `run_id`'s
-/// ledger. Emitted for every evaluation (pass, fail, or no-gate) so a
-/// gate-decided park is diagnosable from the store alone. Audit-witness
-/// only: the fold is the identity and the run stays `Done`.
-///
-/// Returns `Ok(false)` when the lifecycle does not exist (nothing to witness).
 pub fn record_held_out_gate_verdict<S>(
     store: &S,
     run_id: &str,
@@ -912,10 +706,6 @@ where
     Ok(true)
 }
 
-/// Append a `held-out-gate` [`LandingParked`] witness to the blocked DONE
-/// run's ledger so an operator can see why the land was suppressed.
-///
-/// Returns `Ok(false)` when the lifecycle does not exist.
 pub fn record_held_out_gate_park<S>(
     store: &S,
     run_id: &str,
@@ -945,14 +735,6 @@ where
     Ok(true)
 }
 
-// --- Landing integration -----------------------------------------------------------------
-
-/// What the drive does with a finalized run after the gate: hand it to the
-/// strategy's `submit`, or suppress the land and leave the sandbox parked.
-///
-/// `verdict` is `None` when the gate did not run (no source wired, or the
-/// run did not reach `Done`), so an ungated land is distinguishable from a
-/// `NoGate` land on the in-process record as well as on the ledger.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LandingDecision {
     Land {
@@ -969,7 +751,6 @@ impl LandingDecision {
         matches!(self, LandingDecision::Land { .. })
     }
 
-    /// The gate outcome, when the gate ran.
     pub fn gate(&self) -> Option<GateOutcome> {
         match self {
             LandingDecision::Land { verdict } => verdict.as_ref().map(|v| v.outcome),
@@ -977,7 +758,6 @@ impl LandingDecision {
         }
     }
 
-    /// The park kind every suppressed land carries.
     pub const fn park_kind(&self) -> Option<&'static str> {
         match self {
             LandingDecision::Land { .. } => None,
@@ -986,12 +766,6 @@ impl LandingDecision {
     }
 }
 
-/// Compute the held-out landing verdict for a finalized run, or `None`.
-///
-/// `None` (the gate did not run) when no source is wired or the run did
-/// not reach the landing status (`Done`): a non-landing terminal is already
-/// parked by `submit`, so there is nothing to gate and behavior is
-/// byte-identical to an ungated repo.
 pub async fn evaluate_landing_gate<F>(
     source: Option<&dyn HeldOutGraderSource>,
     task: &Task,
@@ -1011,17 +785,6 @@ where
     Some(evaluate_held_out_gate(task, source, sandbox, run_id, options, now).await)
 }
 
-/// The one gate call the per-task drive makes between "run finalized" and
-/// `strategy.submit`, while the lease is still held.
-///
-/// Evaluates the gate for `request` (against `request.sandbox`, the
-/// committed tree), records the [`HeldOutGateEvaluated`] witness for every
-/// evaluation, and on a blocked land additionally records the
-/// `held-out-gate` [`LandingParked`] witness. Recording is best-effort: a
-/// store failure is reported through `log` and never changes the decision
-/// or unwinds the drive. The same path serves a first landing and a
-/// landing re-drive, so a park the gate blocked cannot slip in on re-drive
-/// through the strategy's own checks alone.
 pub async fn gate_landing<S, F>(
     store: &S,
     source: Option<&dyn HeldOutGraderSource>,
@@ -1037,8 +800,6 @@ where
     gate_landing_on(store, source, request, options, now, log, String::new).await
 }
 
-/// [`gate_landing`], recording on a park what it would have landed
-/// (`tree`, asked only then: [`crate::strategy::LandabilityVerdict::tree`]).
 pub async fn gate_landing_on<S, F>(
     store: &S,
     source: Option<&dyn HeldOutGraderSource>,
@@ -1106,7 +867,6 @@ where
     }
 }
 
-// Unix-only: the tests drive scripts, modes, and signals.
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1173,8 +933,6 @@ mod tests {
         .await
     }
 
-    // --- registration presence vs absence ------------------------------------------
-
     #[tokio::test]
     async fn no_registration_yields_no_gate() {
         let tmp = TempDir::new().unwrap();
@@ -1192,8 +950,6 @@ mod tests {
         let source = FilesystemHeldOutGraderSource::new(tmp.path());
         assert_eq!(source.graders_for("nobody-home"), Ok(None));
     }
-
-    // --- a configured root that is missing never degrades to NoGate --------------
 
     #[test]
     fn missing_root_fails_closed_for_registrations_and_standing_oracles() {
@@ -1245,8 +1001,6 @@ mod tests {
         );
     }
 
-    // --- pass path ---------------------------------------------------------------
-
     #[tokio::test]
     async fn all_passing_held_out_graders_yield_pass() {
         let tmp = TempDir::new().unwrap();
@@ -1265,8 +1019,6 @@ mod tests {
         assert!(verdict.results.iter().all(|r| r.passed));
         assert!(verdict.reason.contains("all 2 held-out grader(s) passed"));
     }
-
-    // --- fail path ---------------------------------------------------------------
 
     #[tokio::test]
     async fn failing_held_out_grader_blocks_land() {
@@ -1298,8 +1050,6 @@ mod tests {
         assert!(verdict.reason.contains("1 held-out grader(s) did not run"));
     }
 
-    // --- D-4: agent self-report is never authoritative ----------------------------
-
     #[tokio::test]
     async fn verdict_ignores_agent_status() {
         let tmp = TempDir::new().unwrap();
@@ -1317,8 +1067,6 @@ mod tests {
         let verdict = evaluate(&done_looking, &root, &committed, "run-5").await;
         assert_eq!(verdict.outcome, GateOutcome::Fail);
     }
-
-    // --- D-3: fail closed ---------------------------------------------------------
 
     #[tokio::test]
     async fn grader_that_cannot_execute_fails_closed() {
@@ -1421,8 +1169,6 @@ mod tests {
         assert!(verdict.reason.contains("after 0.2s"));
     }
 
-    // --- graded against the committed result ---------------------------------------
-
     #[tokio::test]
     async fn grader_observes_committed_tree() {
         let tmp = TempDir::new().unwrap();
@@ -1474,8 +1220,6 @@ mod tests {
         assert_eq!(verdict.outcome, GateOutcome::Pass, "{}", verdict.reason);
     }
 
-    // --- D-2: held-out graders are absent from the agent's Task --------------------
-
     #[tokio::test]
     async fn held_out_graders_absent_from_agent_task() {
         let tmp = TempDir::new().unwrap();
@@ -1506,7 +1250,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("held_out");
         std::fs::create_dir_all(&root).unwrap();
-        // A registration placed at the traversal target must not be read.
         std::fs::write(tmp.path().join("escape.json"), "[]").unwrap();
         let source = FilesystemHeldOutGraderSource::new(&root);
         assert_eq!(source.graders_for("../escape"), Ok(None));
@@ -1517,8 +1260,6 @@ mod tests {
         assert_eq!(source.graders_for(".."), Ok(None));
         assert_eq!(registration_file_name("task-1"), Some("task-1.json".into()));
     }
-
-    // --- source contract: object form and erroring ---------------------------------
 
     #[test]
     fn source_accepts_object_form() {
@@ -1556,15 +1297,11 @@ mod tests {
         let source = FilesystemHeldOutGraderSource::new(&root);
         let result = source.graders_for("task-alpha");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        // Root can read anything; only assert the fail-closed shape when the
-        // read actually failed.
         if let Err(err) = result {
             assert!(err.to_string().contains("cannot be read"));
         }
     }
 
-    // A registration entry that exists but whose body cannot be located is
-    // not "unregistered": treating it as NoGate would land ungated work.
     #[tokio::test]
     async fn dangling_symlink_registration_fails_closed() {
         let tmp = TempDir::new().unwrap();
@@ -1643,10 +1380,6 @@ mod tests {
         assert_eq!(source.standing_graders_for(&task("x")), Ok(Vec::new()));
     }
 
-    // --- registration shape (spec 00051) ---------------------------------------------
-
-    /// An oracle authored blind: run with the committed tree as cwd, it
-    /// inspects the committed file and asserts a discriminating relation.
     fn write_oracle(dir: &Path) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
         let oracle = dir.join("normalize_oracle.sh");
@@ -1679,7 +1412,6 @@ mod tests {
         let graders = source.graders_for("task-alpha").unwrap().unwrap();
         assert_eq!(graders.len(), 1);
         let grader = &graders[0];
-        // Quoted, because the oracle directory carries a space.
         assert_eq!(grader.run, format!("sh '{}'", oracle.display()));
         assert_eq!(
             grader.name.as_deref(),
@@ -1754,8 +1486,6 @@ mod tests {
     async fn verdict_tracks_committed_tree_not_oracle_directory() {
         let tmp = TempDir::new().unwrap();
         let oracle = write_oracle(&tmp.path().join("oracle_dir"));
-        // A wrong decoy beside the oracle would be read instead of the
-        // committed file if the gate ran with the oracle's directory as cwd.
         std::fs::write(oracle.parent().unwrap().join("solution.txt"), "3 1 2\n").unwrap();
         let root = tmp.path().join("held_out");
         write_oracle_registration(&root, "task-alpha", &oracle, None, Some("sh")).unwrap();
@@ -1763,8 +1493,6 @@ mod tests {
         let verdict = evaluate(&task("task-alpha"), &root, &correct, "run-cwd").await;
         assert_eq!(verdict.outcome, GateOutcome::Pass, "{}", verdict.reason);
     }
-
-    // --- standing-invariant oracles -------------------------------------------------
 
     #[tokio::test]
     async fn standing_oracle_applies_to_a_matching_tagged_task() {
@@ -1833,7 +1561,6 @@ mod tests {
         );
         let verdict = evaluate(&tagged("gh-42", &["netting"]), &root, tmp.path(), "r1").await;
         assert_eq!(verdict.outcome, GateOutcome::Fail);
-        // The per-task oracle ran (and passed) before the standing one failed.
         assert_eq!(verdict.results.len(), 2);
         assert!(verdict.results[0].passed);
         assert!(!verdict.results[1].passed);
@@ -1916,7 +1643,6 @@ mod tests {
                 .is_empty()
         );
 
-        // Empty tags writes a global oracle (no match key).
         let global =
             write_standing_oracle_registration(&root, "suite", &oracle, &[], None).unwrap();
         let body: Value = serde_json::from_str(&std::fs::read_to_string(global).unwrap()).unwrap();
@@ -1972,8 +1698,6 @@ mod tests {
             .collect();
         assert_eq!(names, ["a-first", "b-second"]);
     }
-
-    // --- helpers -----------------------------------------------------------------------
 
     #[test]
     fn shell_quote_matches_shlex() {
@@ -2135,8 +1859,6 @@ mod tests {
         );
     }
 
-    // --- ledger witnesses and the landing decision ---------------------------------
-
     fn seeded_store(run_id: &str, task_id: &str) -> InMemoryStore {
         let store = InMemoryStore::new();
         let seed = DomainEvent::new(
@@ -2272,7 +1994,6 @@ mod tests {
         .await;
         assert!(decision.lands());
         assert_eq!(decision.gate(), Some(GateOutcome::NoGate));
-        // NO_GATE is still a positive fact on the ledger, but is not logged.
         assert_eq!(
             kinds(&store, &request.run_id),
             [
@@ -2359,7 +2080,6 @@ mod tests {
             ]
         );
         assert!(lines[0].contains("alpha: held-out landing gate BLOCKED"));
-        // The sandbox is left in place for forensics.
         assert!(request.sandbox.is_dir());
     }
 
@@ -2370,8 +2090,6 @@ mod tests {
         register(&root, "alpha", json!([cmd("exit 1", "gate-check")]));
         let source = FilesystemHeldOutGraderSource::new(&root);
         let request = submit_request(&tmp, "alpha", Status::Done);
-        // No lifecycle row: the witnesses have nothing to attach to and the
-        // decision must still be the gate's.
         let store = InMemoryStore::new();
         let mut lines = Vec::new();
         let decision = gate_landing(

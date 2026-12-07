@@ -1,26 +1,3 @@
-//! `flywheel triage` entry: one triage pass and (daemon) the polling loop.
-//!
-//! Mirrors `flywheel autopilot`: a neverending label-polling daemon by
-//! default that triages the intake board on an interval, and `--once` for a
-//! single pass. The triage pass itself (list -> author -> grade -> label
-//! with fail-first receipts) lives in [`crate::triage`]; this module is the
-//! thin CLI/runtime shell over it -- argument parsing, policy resolution,
-//! signal handling.
-//!
-//! Load discipline (spec 00082): the policy is resolved and validated BEFORE
-//! the repo root or any GitHub seam is touched, so a bad flag
-//! policy exits 2 having issued no `gh` call and no git command -- the
-//! write-free guarantee an idle or failing pass must honor. An idle pass
-//! (empty backlog) writes nothing and the daemon simply schedules the next
-//! cycle; it never terminates on an idle cycle.
-//!
-//! Every process-level effect sits behind [`TriageHost`] so the shell runs
-//! hermetically in tests: stderr, the `gh` runner, the repo-root lookup, the
-//! pass itself, and signal arming. [`ProductionHost`] is the real one.
-//!
-//! Authoritative specs: `docs/cli.md` (`triage`), `docs/configuration.md`
-//! (where every old setting went), `docs/autopilot.md`.
-
 use crate::autopilot_run::{
     looks_like_negative_number, match_long_option, parse_float_arg, reject_inline, split_flag,
     take_value,
@@ -40,21 +17,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Consecutive whole-cycle failures (a triage pass erroring) before the
-/// daemon gives up so an operator can inspect, rather than hot-looping.
-/// Mirrors the autopilot daemon's cross-cycle backstop: a single failing
-/// cycle is counted and backed off so the loop runs further cycles; a
-/// subsequent success resets the count; on the bounded count the loop stops
-/// by surfacing a give-up signal the caller turns into a non-zero exit
-/// (never a silent exit).
 pub const MAX_CONSECUTIVE_CYCLE_FAILURES: u32 = 5;
-/// Seconds the daemon backs off after a failed cycle before the next one.
 pub const CYCLE_FAILURE_BACKOFF_SECONDS: f64 = 10.0;
 
-/// The prefix every daemon log line carries.
 pub const LOG_PREFIX: &str = "[triage]";
 
-/// The one-line usage argparse prints on a bad argument.
 pub const USAGE: &str =
     "usage: flywheel triage [-h] --repo OWNER/NAME [--label LABEL] [--model MODEL]
                        [--interval INTERVAL] [--once]";
@@ -79,14 +46,9 @@ options:
 const REQUIRES_REPO: &str = "flywheel triage: requires --repo OWNER/NAME (the intake board \
 triage reads and writes)";
 
-// --- Arguments ------------------------------------------------------------------------
-
-/// The parsed `flywheel triage` command line.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TriageArgs {
-    /// `--repo OWNER/NAME`: the intake board's repository.
     pub repo: Option<String>,
-    /// `--label L`: the intake label.
     pub label: Option<String>,
     pub model: Option<String>,
     pub interval: Option<f64>,
@@ -94,7 +56,6 @@ pub struct TriageArgs {
     pub help: bool,
 }
 
-/// The long options `flywheel triage` defines, for unique-prefix matching.
 const LONG_OPTIONS: [&str; 6] = [
     "--help",
     "--repo",
@@ -104,12 +65,6 @@ const LONG_OPTIONS: [&str; 6] = [
     "--once",
 ];
 
-/// Parse `argv` (everything after the verb) as argparse would: `--model M`,
-/// `--interval SECONDS` (a float), `--once`, `-h`/`--help`; every long option
-/// accepts the `--flag=value` spelling and a unique-prefix abbreviation
-/// (`--int 5`, `--on`), a repeated option takes its last value, and every
-/// token no option claims is collected into one `unrecognized arguments: ...`
-/// error. The error is argparse's message for the failure.
 pub fn parse_args(argv: &[String]) -> Result<TriageArgs, String> {
     let mut args = TriageArgs::default();
     let mut unrecognized: Vec<String> = Vec::new();
@@ -156,12 +111,6 @@ pub fn parse_args(argv: &[String]) -> Result<TriageArgs, String> {
     Ok(args)
 }
 
-// --- Logging ---------------------------------------------------------------------------
-
-/// A stderr line sink prefixed with `prefix` (`[triage] <message>`).
-///
-/// A message that already carries the prefix (the engine's own `[triage]`
-/// lines) is emitted once-prefixed rather than doubled.
 pub fn make_logger(prefix: &str, emit: LogSink) -> LogSink {
     let prefixed = format!("{prefix} ");
     Arc::new(move |message: &str| {
@@ -173,8 +122,6 @@ pub fn make_logger(prefix: &str, emit: LogSink) -> LogSink {
     })
 }
 
-/// Python's `repr(float)` for the values an interval takes: an integral
-/// value keeps its `.0`, anything else prints shortest round-trip.
 pub fn py_float_repr(value: f64) -> String {
     if value.is_finite() && value.fract() == 0.0 && value.abs() < 1e16 {
         format!("{value:.1}")
@@ -200,10 +147,6 @@ fn log_result(log: &LogSink, result: &TriagePassResult) {
     }
 }
 
-// --- Policy resolution ------------------------------------------------------------------
-
-/// Resolve the repo root (`git rev-parse --show-toplevel`) of the working
-/// directory. The error is the message to print before exiting 1.
 pub fn resolve_repo_root() -> Result<PathBuf, String> {
     let output = std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
@@ -217,24 +160,14 @@ pub fn resolve_repo_root() -> Result<PathBuf, String> {
     ))
 }
 
-// --- One pass ---------------------------------------------------------------------------
-
-/// Everything one production pass needs beyond its seams.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SinglePassSpec {
     pub repo_root: PathBuf,
     pub board: TriageBoard,
-    /// The policy's `[triage] max_per_pass`, wired verbatim into the
-    /// engine's cap (`None` = uncapped).
     pub per_pass_cap: Option<usize>,
     pub agent: TriageAgentOptions,
 }
 
-/// Drive exactly one triage pass with the real seams.
-///
-/// Resolves the base commit SHA the receipt binds to, builds the production
-/// authoring invoker (a cold agent session rooted in the repo) and grader
-/// executor, and runs the pass with the given `gh` `runner`.
 pub async fn run_single_pass(
     spec: &SinglePassSpec,
     runner: Arc<dyn GhRunner>,
@@ -254,25 +187,14 @@ pub async fn run_single_pass(
     triage.run().await
 }
 
-// --- The neverending daemon loop (mirrors the autopilot daemon) -----------------------------
-
-/// A failed-cycle observer: the error and the consecutive failure count.
 pub type CycleFailureHook<'a> = &'a dyn Fn(&TriageError, u32);
 
-/// The optional observers of [`run_daemon_loop`].
 #[derive(Default, Clone, Copy)]
 pub struct DaemonHooks<'a> {
-    /// Runs before every cycle.
     pub before_cycle: Option<&'a dyn Fn()>,
-    /// Runs after every successful cycle with its result.
     pub on_cycle: Option<&'a dyn Fn(&TriagePassResult)>,
-    /// Runs after every failed cycle with the error and the consecutive
-    /// failure count.
     pub on_cycle_failure: Option<CycleFailureHook<'a>>,
-    /// Runs once when the circuit breaker gives up.
     pub on_give_up: Option<&'a dyn Fn(u32)>,
-    /// A test-only safety bound on attempted cycles; production leaves it
-    /// `None` (truly neverending).
     pub max_cycles: Option<u32>,
 }
 
@@ -288,30 +210,6 @@ impl fmt::Debug for DaemonHooks<'_> {
     }
 }
 
-/// Run triage passes on an interval until an explicit stop signal.
-///
-/// The testable core of `flywheel triage` (no `--once`): each cycle runs
-/// one `run_cycle` pass, then waits `interval_seconds` before the next. It
-/// MUST NOT terminate on an idle (nothing-to-triage) cycle -- an empty pass
-/// writes nothing and the loop continues. The loop exits only when
-/// `should_stop()` is true (an injected flag in tests; a SIGTERM/SIGINT
-/// flag in production), or when the circuit breaker gives up, and at no
-/// other time.
-///
-/// Circuit breaker: a `run_cycle` that errors is contained -- the error is
-/// counted, `on_cycle_failure` is notified, and the loop backs off
-/// [`CYCLE_FAILURE_BACKOFF_SECONDS`] (via the injected, interruptible
-/// `sleep`) before running a further cycle. A subsequent successful cycle
-/// resets the consecutive-failure count. After
-/// [`MAX_CONSECUTIVE_CYCLE_FAILURES`] consecutive failures the loop stops
-/// and calls `on_give_up` so the caller can surface a visible non-zero
-/// signal -- never a silent exit.
-///
-/// Every collaborator is injected so the loop runs with no real wall-clock
-/// waits and no live model: `run_cycle` is the (scripted) pass, `sleep` the
-/// interruptible wait (given the seconds and `should_stop`), `should_stop`
-/// the stop signal. Returns the number of cycles attempted (successful and
-/// failed).
 pub fn run_daemon_loop(
     run_cycle: &mut dyn FnMut() -> Result<TriagePassResult, TriageError>,
     interval_seconds: f64,
@@ -365,13 +263,8 @@ pub fn run_daemon_loop(
     cycles
 }
 
-/// Longest single wait (about 136 years): an unbounded interval waits for
-/// the stop flag alone without overflowing the deadline arithmetic.
 const MAX_WAIT: Duration = Duration::from_secs(u32::MAX as u64);
 
-/// Sleep up to `seconds`, waking immediately when `stop` is set.
-///
-/// Honors fractional seconds exactly.
 pub fn interruptible_sleep(stop: &StopFlag, seconds: f64) {
     if seconds.is_nan() || seconds <= 0.0 {
         return;
@@ -382,30 +275,18 @@ pub fn interruptible_sleep(stop: &StopFlag, seconds: f64) {
     stop.wait(wait);
 }
 
-// --- The host seam -----------------------------------------------------------------------
-
-/// The process-level effects `flywheel triage` performs, behind one seam
-/// so [`run_main`] is hermetic in tests.
 pub trait TriageHost: Send + Sync {
-    /// The policy a run resolves: the working directory's home project
-    /// with its effective config ([`load_effective_policy`]; triage runs no
-    /// repo-file command, so it only reads).
     fn load_policy(&self) -> Result<WorkPolicy, PolicyError> {
         load_effective_policy(crate::config::Access::ReadOnly)?
             .ok_or_else(|| PolicyError::Invalid("no project for this directory".to_owned()))
     }
 
-    /// The raw stderr line sink (no prefix).
     fn stderr(&self) -> LogSink;
 
-    /// The `gh` runner one pass reads and writes through.
     fn gh_runner(&self) -> Arc<dyn GhRunner>;
 
-    /// The repo root a pass runs in; the error is the message to print
-    /// before exiting 1.
     fn repo_root(&self) -> Result<PathBuf, String>;
 
-    /// Run one triage pass.
     fn run_cycle(
         &self,
         spec: &SinglePassSpec,
@@ -413,19 +294,13 @@ pub trait TriageHost: Send + Sync {
         log: LogSink,
     ) -> Result<TriagePassResult, TriageError>;
 
-    /// Arm the daemon's stop signals: SIGTERM/SIGINT set `stop` and log the
-    /// `stop signal <n>; exiting after the current cycle` line.
     fn arm_stop_signals(&self, stop: &StopFlag, log: &LogSink);
 
-    /// Wait between cycles: up to `seconds`, waking as soon as `stop` is
-    /// set ([`interruptible_sleep`] in production; a no-op in tests).
     fn sleep(&self, stop: &StopFlag, seconds: f64) {
         interruptible_sleep(stop, seconds);
     }
 }
 
-/// The real host: stderr, the `gh` binary, `git`, a tokio runtime driving
-/// the pass, and OS signal handlers.
 pub struct ProductionHost {
     runtime: Arc<tokio::runtime::Runtime>,
 }
@@ -437,7 +312,6 @@ impl fmt::Debug for ProductionHost {
 }
 
 impl ProductionHost {
-    /// A host over a fresh multi-thread tokio runtime.
     pub fn new() -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -447,7 +321,6 @@ impl ProductionHost {
         })
     }
 
-    /// A host over an existing runtime.
     pub fn with_runtime(runtime: Arc<tokio::runtime::Runtime>) -> Self {
         Self { runtime }
     }
@@ -484,10 +357,6 @@ impl TriageHost for ProductionHost {
     }
 }
 
-/// Set `stop` on every SIGTERM/SIGINT for the life of the process, logging
-/// each one (the handler stays armed across cycles), and
-/// terminate every live agent process group (each leads a group of its
-/// own, out of reach of a signal aimed at this daemon's group).
 #[cfg(unix)]
 async fn watch_stop_signals(stop: StopFlag, log: LogSink) {
     use tokio::signal::unix::{SignalKind, signal};
@@ -531,9 +400,6 @@ async fn watch_stop_signals(stop: StopFlag, log: LogSink) {
     }
 }
 
-// --- main -------------------------------------------------------------------------------
-
-/// Run `flywheel triage` with the real host; returns the process exit code.
 pub fn main(argv: &[String]) -> i32 {
     match ProductionHost::new() {
         Ok(host) => run_main(argv, &host),
@@ -544,18 +410,6 @@ pub fn main(argv: &[String]) -> i32 {
     }
 }
 
-/// Run `flywheel triage`: a neverending label-polling daemon, or one pass.
-///
-/// Bare `flywheel triage` runs the neverending polling loop on the
-/// configured interval (idling, not exiting, on an empty cycle), stopping
-/// only on SIGTERM/SIGINT. `--once` runs exactly one triage pass and exits
-/// 0 (the testable unit and a manual escape hatch). Mirrors
-/// `flywheel autopilot` (daemon by default, `--once` for a single pass).
-///
-/// The policy is resolved and validated first: a malformed `[triage]` value
-/// prints to stderr and returns 2 having built no engine, resolved no repo
-/// root, and issued no `gh` call. A failing `--once` pass prints its error
-/// and returns 1; a daemon that gives up returns 1.
 pub fn run_main(argv: &[String], host: &dyn TriageHost) -> i32 {
     let stderr = host.stderr();
     let args = match parse_args(argv) {
@@ -572,10 +426,6 @@ pub fn run_main(argv: &[String], host: &dyn TriageHost) -> i32 {
     }
     let log = make_logger(LOG_PREFIX, stderr.clone());
 
-    // Resolve and validate the policy BEFORE touching git or the gh seam: a
-    // bad flag must exit 2 having issued no GitHub write and no git command
-    // (spec 00082, the write-free guarantee). The board is named by
-    // `--repo` (and `--label`); every other knob is a built-in default.
     let Some(repo_flag) = args.repo.clone().filter(|r| !r.is_empty()) else {
         stderr(REQUIRES_REPO);
         return 2;
@@ -718,14 +568,11 @@ mod tests {
         args.iter().map(|a| a.to_string()).collect()
     }
 
-    /// `args` naming the `octo/repo` board.
     fn board(args: &[&str]) -> Vec<String> {
         let mut out = argv(&["--repo", "octo/repo"]);
         out.extend(argv(args));
         out
     }
-
-    // --- argument parsing ------------------------------------------------------------------
 
     #[test]
     fn parse_args_mirrors_argparse() {
@@ -829,8 +676,6 @@ mod tests {
         interruptible_sleep(&stop, f64::INFINITY);
         assert!(started.elapsed() < Duration::from_millis(500));
     }
-
-    // --- the daemon loop -------------------------------------------------------------------
 
     #[test]
     fn idle_cycle_does_not_stop_the_daemon() {
@@ -964,14 +809,6 @@ mod tests {
         assert_eq!(*failures.lock().unwrap(), [1, 1]);
     }
 
-    // --- the entrypoint ------------------------------------------------------------------
-
-    /// A hermetic host: a fixed base policy (or policy error), captured stderr, a forbidden
-    /// `gh` runner, an optional repo root (absent = must not be resolved),
-    /// a scripted pass recording the specs it was handed, and a no-op sleep.
-    /// `armed` holds the daemon's stop flag once signals are armed; with
-    /// `stop_after_cycle` the scripted pass sets it, standing in for a
-    /// signal arriving mid-cycle.
     struct FakeHost {
         policy: Result<WorkPolicy, PolicyError>,
         stderr: Arc<Mutex<Vec<String>>>,
@@ -1054,7 +891,6 @@ mod tests {
         let err = host.err_text();
         assert!(err.contains("policy error: bad config"), "{err}");
         assert!(host.passes.lock().unwrap().is_empty());
-        // A malformed --repo is refused the same way.
         let host = FakeHost::new(Ok(WorkPolicy::default()), None);
         assert_eq!(run_main(&argv(&["--repo", "noslash"]), &host), 2);
         assert!(host.err_text().contains("--repo must be OWNER/NAME"));
@@ -1145,7 +981,6 @@ mod tests {
         let err = host.err_text();
         assert!(err.contains("[triage] pass complete: 1 ready, 1 needs-detail, 2 deferred\n[triage] #3: ready\n[triage] #4: needs_detail"), "{err}");
         drop(passes);
-        // Without --model the config's model flows through.
         assert_eq!(run_main(&board(&["--once"]), &host), 0);
         let passes = host.passes.lock().unwrap();
         assert_eq!(passes[1].agent.model.as_deref(), Some("claude-x"));
@@ -1238,8 +1073,6 @@ mod tests {
             ..WorkPolicy::default()
         };
         let mut host = FakeHost::new(Ok(policy), Some(dir.path().to_path_buf()));
-        // The scripted pass sets the daemon's own stop flag mid-cycle (as a
-        // signal handler would), so the loop exits after exactly one cycle.
         host.stop_after_cycle = true;
         assert_eq!(run_main(&board(&["--interval", "0.25"]), &host), 0);
         assert!(host.armed.lock().unwrap().is_some());
@@ -1262,9 +1095,6 @@ mod tests {
                 .unwrap()
                 .push_back(Err(TriageError::Git("gh unreachable".into())));
         }
-        // The fake host's sleep is a no-op, so the backoff between strikes
-        // costs no wall-clock time; the host never sets the stop flag, so
-        // only the circuit breaker can end the loop.
         assert_eq!(run_main(&board(&[]), &host), 1);
         assert_eq!(
             host.passes.lock().unwrap().len(),

@@ -1,18 +1,3 @@
-//! The operator's direct landing (spec 00097, C7): one landing attempt for
-//! a branch's current head as task `item`, through the same operator
-//! landing function `fw reland` takes ([`operator_landing`]: the task
-//! claim, the held-out gate on the head rebased onto the base, then the
-//! strategy's `submit` with its rebase, command graders, `verify`,
-//! protected paths, merge lock, and harness trailers).
-//!
-//! No prior DONE run or park is needed. The attempt is recorded as a run
-//! of its own, seeded only once the workspace holds the branch: its gate
-//! and landing witnesses plus a `landing_redriven{.., operator}` record,
-//! then `done` when it landed and `failed` (naming the park) otherwise. A
-//! failed attempt is never a DONE run with a park, so `fw status` shows no
-//! strand for it and the landing re-driver never picks it up: the caller
-//! that asked for the landing owns the retry.
-
 use crate::sources::WorkItem;
 use crate::strategy::{SubmitOutcome, SubmitRequest};
 use flywheel_core::events::{
@@ -29,28 +14,25 @@ use super::redrive::{record_landing_redrive, redrive_record};
 use super::reland::{OperatorLanding, RelandContext, operator_landing};
 use super::sweep::emit;
 
-/// What one [`land`] call did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LandOutcome {
-    /// The branch landed as `landed_ref` (the base's new tip).
     Landed {
         run_id: String,
         strategy: String,
         landed_ref: String,
     },
-    /// The attempt parked with the gate's or `submit`'s park kind.
     Parked {
         run_id: String,
         park_kind: String,
         detail: String,
     },
-    /// `submit` neither landed nor parked.
-    NoOp { run_id: String, reason: String },
-    /// The lease was lost before the irreversible step; nothing submitted.
-    LeaseLost { run_id: String },
-    /// Refused before the gate ran (the branch is missing or holds nothing
-    /// beyond the base, the claim is held, the workspace could not be
-    /// provisioned).
+    NoOp {
+        run_id: String,
+        reason: String,
+    },
+    LeaseLost {
+        run_id: String,
+    },
     Refused(String),
 }
 
@@ -60,14 +42,6 @@ impl LandOutcome {
     }
 }
 
-/// One operator-initiated landing of the branch `ctx.workspace` names, as
-/// task `item` (its command graders re-run on the rebase; a task with no
-/// definition carries none), from `sandbox`. `provenance` is the run's
-/// `source` label (e.g. `fw land <branch>`).
-///
-/// The workspace preflight refuses with nothing claimed or recorded; its
-/// `materialize` runs under the task's claim and must leave `sandbox`
-/// holding the branch head. Only then is the attempt's run seeded.
 pub async fn land(
     ctx: &RelandContext<'_>,
     item: &WorkItem,
@@ -178,8 +152,6 @@ pub async fn land(
     })
 }
 
-/// Persist the task definition and seed the attempt's run (PENDING until
-/// the attempt settles).
 fn seed_run(
     control: &dyn HarnessStore,
     request: &SubmitRequest,
@@ -200,8 +172,6 @@ fn seed_run(
     control.append_domain_event(&seed, 0).map(|_| ())
 }
 
-/// Walk the attempt's run to `done` (landed) or `failed` with `error`.
-/// Best-effort like the other landing records: a failure is logged.
 fn finish_run(ctx: &RelandContext<'_>, task_id: &str, run_id: &str, landed: bool, error: &str) {
     let path: &[(Status, &str)] = if landed {
         &[

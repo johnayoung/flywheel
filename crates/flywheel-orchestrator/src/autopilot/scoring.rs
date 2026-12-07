@@ -1,25 +1,9 @@
-//! The autopilot scoring engine: the tier model, findings, and the legible
-//! score breakdown that sequences them (`docs/autopilot.md`).
-//!
-//! Pure: no file I/O, no agent calls, no subprocess, no clock. Weights arrive
-//! as a [`ScoreWeights`] from the policy layer; this module never reads config.
-
 use crate::policy::AutopilotWeights;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-// --- Tier model (docs/autopilot.md) -----------------------------------------------
-
-/// The inclusive upper bound of the preemptive band; tiers `<= 3` preempt.
 pub const PREEMPTIVE_MAX_TIER: u8 = 3;
 
-/// The 11 autopilot tiers, in priority order (1 highest).
-///
-/// Tiers 1-3 are *preemptive interrupts*: while any such finding is `ready`
-/// it floats above everything below. Tiers 4-11 are *scheduled* by weighted
-/// score, never by strict tier order. [`Tier::is_preemptive`] is the single
-/// boundary every layer keys on, so the `<= 3` rule lives in exactly one
-/// place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "u8", into = "u8")]
 pub enum Tier {
@@ -37,7 +21,6 @@ pub enum Tier {
 }
 
 impl Tier {
-    /// Every tier in priority order (1 first).
     pub const ALL: [Tier; 11] = [
         Tier::ProductionDown,
         Tier::ImminentSevereRisk,
@@ -52,33 +35,24 @@ impl Tier {
         Tier::Polish,
     ];
 
-    /// The tier's numeric value (1-11).
     pub const fn value(self) -> u8 {
         self as u8
     }
 
-    /// The tier for a numeric value, `None` outside 1-11.
     pub fn from_value(value: i64) -> Option<Tier> {
         Tier::ALL
             .into_iter()
             .find(|tier| i64::from(tier.value()) == value)
     }
 
-    /// True for tiers 1-3 (the preemptive interrupt band).
     pub const fn is_preemptive(self) -> bool {
         self.value() <= PREEMPTIVE_MAX_TIER
     }
 
-    /// Per-tier base weight (`TierWeight[Tier]` in the docs formula):
-    /// `12 - tier`. A higher tier (lower number) carries more weight; the
-    /// scheduled band uses tiers 4-11 (weights 8..1). Defined for all 11
-    /// tiers so a non-ready preemptive finding still scores under the
-    /// scheduled branch with a sensible weight.
     pub const fn weight(self) -> u32 {
         12 - self.value() as u32
     }
 
-    /// The tier's class name from `docs/autopilot.md`.
     pub const fn name(self) -> &'static str {
         match self {
             Tier::ProductionDown => "Production down / active harm",
@@ -95,8 +69,6 @@ impl Tier {
         }
     }
 
-    /// The tier's one-line remit from `docs/autopilot.md`, handed to its
-    /// relevance agent.
     pub const fn description(self) -> &'static str {
         match self {
             Tier::ProductionDown => {
@@ -158,23 +130,14 @@ impl fmt::Display for Tier {
     }
 }
 
-/// `TierWeight[Tier]` from the docs formula (see [`Tier::weight`]).
 pub fn tier_weight(tier: Tier) -> u32 {
     tier.weight()
 }
 
-/// The tier's remit handed to its relevance agent: the class name and the
-/// one-line description from `docs/autopilot.md`.
 pub fn tier_description(tier: Tier) -> (&'static str, &'static str) {
     (tier.name(), tier.description())
 }
 
-// --- Score weights ------------------------------------------------------------------
-
-/// `INTERRUPT_BASE` from the docs formula -- large enough that any ready
-/// preemptive finding's `INTERRUPT_BASE + Urgency` dominates every possible
-/// scheduled score, so the preemptive override is absolute by arithmetic as
-/// well as by partition.
 pub const INTERRUPT_BASE: f64 = 10_000.0;
 pub const W_TIER: f64 = 10.0;
 pub const W_URGENCY: f64 = 3.0;
@@ -182,29 +145,12 @@ pub const W_IMPORTANCE: f64 = 3.0;
 pub const W_UNBLOCK: f64 = 2.0;
 pub const W_EFFORT: f64 = 1.0;
 
-/// The tunable weights of the `docs/autopilot.md` scheduled-score formula:
-/// the policy's [`AutopilotWeights`] (defined once in [`crate::policy`];
-/// its `Default` is the shipped weights above).
 pub type ScoreWeights = AutopilotWeights;
 
-/// The shipped weights (the module constants).
 pub fn default_weights() -> ScoreWeights {
     ScoreWeights::default()
 }
 
-// --- Findings -----------------------------------------------------------------------
-
-/// One concrete unit of work a tier relevance agent surfaced.
-///
-/// Carries an identity, its tier, the four score axes, and a `ready` status
-/// (the `Status == ready` gate the preemptive override keys on), plus the
-/// descriptive fields the authoring layer compiles a task from
-/// (`title`/`detail`/`evidence`). Downstream layers import this shape and
-/// add no field to it.
-///
-/// `urgency`/`importance`/`blocks`/`effort` are agent-supplied estimates;
-/// the *final score* is computed here from them and is never an
-/// agent-reported number.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     pub id: String,
@@ -231,7 +177,6 @@ fn default_ready() -> bool {
 }
 
 impl Finding {
-    /// A ready finding with every axis at zero and no detail/evidence.
     pub fn new(id: impl Into<String>, tier: Tier, title: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -248,17 +193,6 @@ impl Finding {
     }
 }
 
-// --- Score breakdown (legible, recorded) --------------------------------------------
-
-/// The legible score recorded on every sequenced finding.
-///
-/// Records the five components (`tier_weight`, `urgency`, `importance`,
-/// `blocks`, `effort`) plus the `final_score` so the recommendation is
-/// auditable: a test recomputes the documented formula from the recorded
-/// components and asserts it equals the final. `preemptive` records which
-/// formula branch produced it (the `INTERRUPT_BASE + Urgency` interrupt
-/// branch, or the weighted scheduled branch), so the recompute is
-/// unambiguous.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScoreBreakdown {
     pub tier: Tier,
@@ -272,22 +206,12 @@ pub struct ScoreBreakdown {
     pub preemptive: bool,
 }
 
-/// A [`Finding`] paired with the [`ScoreBreakdown`] it earned.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScoredFinding {
     pub finding: Finding,
     pub breakdown: ScoreBreakdown,
 }
 
-/// Compute the [`ScoreBreakdown`] for one finding.
-///
-/// Implements the `docs/autopilot.md` formula verbatim:
-///
-/// * a ready Tier 1-3 finding scores `INTERRUPT_BASE + Urgency * w_urg`
-///   (preemptive branch -- it floats above everything);
-/// * everything else scores
-///   `TierWeight*w_tier + Urgency*w_urg + Importance*w_imp
-///   + BlocksCount*w_unblock - Effort*w_effort` (scheduled branch).
 pub fn score_finding(finding: &Finding, weights: &ScoreWeights) -> ScoreBreakdown {
     let tier_weight = finding.tier.weight();
     let preemptive = finding.tier.is_preemptive() && finding.ready;
@@ -312,7 +236,6 @@ pub fn score_finding(finding: &Finding, weights: &ScoreWeights) -> ScoreBreakdow
     }
 }
 
-/// The two-branch scoring formula, applied to raw components.
 fn compute_final(
     tier_weight: u32,
     urgency: u32,
@@ -332,12 +255,6 @@ fn compute_final(
         - f64::from(effort) * weights.effort
 }
 
-/// Re-evaluate the documented formula from a breakdown's own components.
-///
-/// The audit primitive behind criterion #3: feeding a recorded breakdown's
-/// five components (and its `preemptive` branch flag) back through the
-/// formula must reproduce its final. A breakdown whose final ignores a
-/// component fails this round-trip.
 pub fn recompute_final(breakdown: &ScoreBreakdown, weights: &ScoreWeights) -> f64 {
     compute_final(
         breakdown.tier_weight,
@@ -350,13 +267,6 @@ pub fn recompute_final(breakdown: &ScoreBreakdown, weights: &ScoreWeights) -> f6
     )
 }
 
-/// Sequence findings by the tier model: preemptive first, then weighted.
-///
-/// Every ready Tier 1-3 finding precedes every Tier 4-11 finding regardless
-/// of the scheduled scores (the absolute preemptive override). Within each
-/// band, order is by descending final score; ties break deterministically
-/// by input order (a stable sort), never randomly. An empty input yields an
-/// empty sequence.
 pub fn sequence_findings(findings: &[Finding], weights: &ScoreWeights) -> Vec<ScoredFinding> {
     let (mut preemptive, mut scheduled): (Vec<ScoredFinding>, Vec<ScoredFinding>) = findings
         .iter()
@@ -377,12 +287,6 @@ pub fn sequence_findings(findings: &[Finding], weights: &ScoreWeights) -> Vec<Sc
     preemptive
 }
 
-/// Select the top `slots` findings in sequenced order (fill-to-depth).
-///
-/// The loop layer computes `slots` as `target_depth - current_depth` and
-/// asks for that many; this returns the highest-priority findings up to
-/// that count (fewer when the input has fewer). A non-positive `slots`
-/// selects nothing.
 pub fn select_findings(
     findings: &[Finding],
     slots: i64,
@@ -399,8 +303,6 @@ pub fn select_findings(
 mod tests {
     use super::*;
     use serde_json::json;
-
-    // --- helpers -------------------------------------------------------------------
 
     struct Axes {
         urgency: u32,
@@ -440,8 +342,6 @@ mod tests {
     fn ids(seq: &[ScoredFinding]) -> Vec<&str> {
         seq.iter().map(|s| s.finding.id.as_str()).collect()
     }
-
-    // --- tier model ----------------------------------------------------------------
 
     #[test]
     fn tier_preemptive_boundary() {
@@ -492,8 +392,6 @@ mod tests {
             )
         );
     }
-
-    // --- criterion #3: legible, recomputable breakdown ------------------------------
 
     #[test]
     fn breakdown_records_all_five_components_and_recomputes() {
@@ -589,8 +487,6 @@ mod tests {
         assert_eq!(recompute_final(&bd, &weights()), bd.final_score);
     }
 
-    // --- criterion #4: absolute preemptive override ---------------------------------
-
     #[test]
     fn ready_tier_1_3_precede_all_scheduled_regardless_of_score() {
         let findings = vec![
@@ -674,8 +570,6 @@ mod tests {
         assert!(!risk.breakdown.preemptive);
     }
 
-    // --- criterion #5: weighted scheduling, not strict tier order -------------------
-
     #[test]
     fn higher_scoring_lower_tier_precedes_lower_scoring_higher_tier() {
         let tier8 = finding(
@@ -705,8 +599,6 @@ mod tests {
             vec!["debt", "feature"]
         );
     }
-
-    // --- selection to depth ---------------------------------------------------------
 
     #[test]
     fn select_findings_fills_to_slots_in_sequence_order() {

@@ -1,13 +1,3 @@
-//! Autopilot emission is idempotent by task id across the whole tasks tree
-//! (docs/autopilot.md: "re-running autopilot never duplicates in-flight
-//! work"). An authored id that another phase already defines -- an
-//! operator's in-flight task under `active/<phase>/`, or a completed task
-//! under `archive/<phase>/` -- must not be written into `active/autopilot/`:
-//! a second copy of a listed id isolates EVERY copy from the scheduling
-//! graph (the operator's in-flight task included), and a copy of an
-//! archived id is satisfied by the earlier task's DONE record and never
-//! runs.
-
 use std::path::Path;
 
 use flywheel_core::task::{CommandGrader, Grader, Task};
@@ -49,7 +39,6 @@ fn breakdown() -> ScoreBreakdown {
     }
 }
 
-/// Write a hand-authored task file whose file name need not match its id.
 fn write_task(dir: &Path, file_name: &str, task_id: &str) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(
@@ -90,7 +79,6 @@ fn an_id_already_listed_in_another_active_phase_is_not_emitted() {
             .join("add-retry.json")
             .exists()
     );
-    // The operator's task stays schedulable: one listed copy, no exclusion.
     let items = DirectoryWorkSource::new(&tasks_dir).list_work().unwrap();
     let result = WorkGraph::build(items);
     assert!(
@@ -107,8 +95,6 @@ fn an_id_already_archived_is_not_re_emitted() {
     let tmp = TempDir::new().unwrap();
     let tasks_dir = tmp.path().join("tasks");
     let archived = tasks_dir.join("archive").join("03-old");
-    // Matched by the archived file's id field and by its file name (the
-    // rule prerequisite resolution uses for `archive/*/<id>.json`).
     write_task(&archived, "07-parser-tests.json", "add-parser-tests");
     write_task(&archived, "lint-fix.json", "lint-fix");
 

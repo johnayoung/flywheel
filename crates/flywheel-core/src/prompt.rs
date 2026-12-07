@@ -1,33 +1,3 @@
-//! Per-iteration prompt builder.
-//!
-//! Composes the agent prompt for a single iteration from a [`Task`], the
-//! current [`Lifecycle`] state, and an [`IterationInputs`] bundle that
-//! carries per-run parameters (the configured retry ceiling, carried-forward
-//! reviewer findings, an optional recovery handoff) that are not on the Task
-//! or Lifecycle themselves.
-//!
-//! Deterministic: the same `(task, lifecycle, iteration_inputs)` triple
-//! produces byte-identical output -- no timestamps, no PIDs, no env-var
-//! injection, no IO. The harness owns timing and delivery; this module owns
-//! shape. The rendered text is hashed into `prompt_template_hash` on the
-//! attempt's agent context, so every template here is pinned byte for byte.
-//!
-//! The prompt surfaces:
-//!
-//! - The task's `goal` and provided `context` fields.
-//! - The task's `graders` -- including non-`command` types so the agent
-//!   knows non-deterministic verification will follow.
-//! - The lifecycle's current status, retry budget, last error, and full
-//!   attempts history so the agent does not re-attempt already-failed
-//!   approaches blindly.
-//! - The iteration envelope contract from `docs/loop.md` -- the closed-enum
-//!   `intent` (`verify`/`blocked`/`continue`/`abort`), the
-//!   `<!-- LOOP_STATUS -->` fencing, and the mandatory `requires` predicate
-//!   array that an `intent=blocked` envelope must carry (with the steer to
-//!   use `abort` for an unsatisfiable/moot task that has nothing to re-check).
-//!
-//! Pure module: no IO, no SDK, no logging, no template-file reads.
-
 use crate::envelope::{CLOSING_FENCE, Intent, OPENING_FENCE};
 use crate::lifecycle::Lifecycle;
 #[cfg(test)]
@@ -35,17 +5,6 @@ use crate::task::Seconds;
 use crate::task::{Grader, Task};
 use serde::{Deserialize, Serialize};
 
-/// A single rubric finding carried forward into the next iteration.
-///
-/// Pure data: produced by the harness (which queries the grader-results
-/// store) and consumed by [`build_iteration_prompt`] to render the
-/// `# Reviewer feedback` section.
-///
-/// `ordinal` mirrors the grader's index in `task.graders` so the renderer
-/// can deterministically interleave rubric and manual findings by
-/// `(attempt_number, ordinal)`. It defaults to `0` so callers that only
-/// build rubric lists in their preferred order keep that order (the sort is
-/// stable).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RubricFindings {
     pub grader_name: String,
@@ -75,18 +34,6 @@ impl RubricFindings {
     }
 }
 
-/// A single manual-grader rejection carried forward into the next
-/// iteration.
-///
-/// Pure data sibling of [`RubricFindings`]: built by the harness from
-/// failing `grader_type='manual'` receipts (operator rejections) and rendered
-/// in the `# Reviewer feedback` section with an operator-distinguishing label
-/// so the agent can tell a human "no" apart from a rubric verdict.
-///
-/// `ordinal` is the grader's index in `task.graders` (matching the manual
-/// gate ordinal the resolver persisted to the receipt) and feeds the
-/// renderer's `(attempt_number, ordinal)` ordering when rubric and manual
-/// findings appear on the same attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManualFinding {
     pub grader_name: String,
@@ -116,18 +63,6 @@ impl ManualFinding {
     }
 }
 
-/// Structured handoff summary from a prior attempt that was terminated by
-/// the harness's context-recovery policy.
-///
-/// Pure data: produced from a fresh-context summarizer call
-/// (`crate::recovery_summarizer`) when the working attempt approaches the
-/// agent's context-window capacity, then consumed by
-/// [`build_iteration_prompt`] to render the `# Recovery handoff` section on
-/// the recovery attempt's prompt so the resuming agent rebuilds situational
-/// context from the summary rather than re-discovering it.
-///
-/// The four fields mirror the structured-handoff shape exactly (work done,
-/// work remaining, key decisions, suggested next step).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RecoveryHandoff {
     pub work_done: String,
@@ -136,11 +71,6 @@ pub struct RecoveryHandoff {
     pub suggested_next_step: String,
 }
 
-/// Per-iteration parameters not carried by the Task or Lifecycle.
-///
-/// Kept as a struct so future fields (grader-result snapshots, prior
-/// envelope intent, harness-supplied tool budgets) can be added without
-/// changing the [`build_iteration_prompt`] signature.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct IterationInputs {
     pub max_retries: u32,
@@ -153,8 +83,6 @@ pub struct IterationInputs {
 }
 
 impl IterationInputs {
-    /// Inputs with only the retry ceiling set: no carried-forward findings
-    /// and no recovery handoff.
     pub fn new(max_retries: u32) -> Self {
         Self {
             max_retries,
@@ -165,12 +93,6 @@ impl IterationInputs {
     }
 }
 
-/// Render the iteration prompt as a single string.
-///
-/// The output is byte-identical for byte-identical inputs. Sections are
-/// emitted in a fixed order, list-typed context fields are walked in
-/// insertion order, and the envelope contract block is built from
-/// [`Intent::ALL`] order rather than any set iteration.
 pub fn build_iteration_prompt(
     task: &Task,
     lifecycle: &Lifecycle,
@@ -244,12 +166,6 @@ fn bulleted(heading: &str, items: &[String]) -> String {
     format!("## {heading}\n\n{bullets}")
 }
 
-/// Render the `# Recovery handoff` section from a structured summary
-/// produced by the harness's context-recovery summarizer.
-///
-/// Field order and headings are fixed for byte-determinism. An empty field
-/// renders as the `"(none recorded)"` placeholder so a missing subsection is
-/// explicit in the prompt instead of collapsing into adjacent text.
 fn section_recovery_handoff(handoff: &RecoveryHandoff) -> String {
     const PLACEHOLDER: &str = "(none recorded)";
     let or_placeholder = |value: &str| -> String {
@@ -276,8 +192,6 @@ fn section_recovery_handoff(handoff: &RecoveryHandoff) -> String {
     )
 }
 
-/// A borrowed view over either finding kind so the reviewer-feedback
-/// renderer can sort rubric and manual findings together.
 #[derive(Clone, Copy)]
 enum FindingRef<'a> {
     Rubric(&'a RubricFindings),
@@ -314,18 +228,6 @@ impl FindingRef<'_> {
     }
 }
 
-/// Render the `# Reviewer feedback` section from rubric and manual findings.
-///
-/// Findings are grouped under `## attempt #N` subheadings in ascending
-/// `attempt_number` order; within each attempt, bullets are emitted in
-/// ascending `ordinal` order. The sort is stable, so two findings sharing a
-/// `(attempt_number, ordinal)` key keep the order in which they were
-/// supplied -- rubric findings before manual findings, each in caller order.
-///
-/// Rubric findings render as ``- rubric `name`: <summary>``; manual findings
-/// render as ``- manual `name` (operator): <feedback>``. An empty summary
-/// substitutes `"(no feedback provided)"` (manual) or
-/// `"(no summary provided)"` (rubric).
 fn section_reviewer_feedback(
     rubric_findings: &[RubricFindings],
     manual_findings: &[ManualFinding],
@@ -537,11 +439,6 @@ mod tests {
     use crate::lifecycle::{Attempt, Outcome, Status};
     use crate::task::{CommandGrader, Context, ManualGrader, RubricGrader, TranscriptGrader};
     use chrono::{DateTime, Utc};
-
-    // Expected renderings of the inputs the fixtures below construct. These
-    // pin byte parity: the prompt is
-    // hashed into `prompt_template_hash`, so any drift here is a real
-    // behavior change, not a cosmetic one.
 
     const EXPECTED_MINIMAL: &str = r##"# Goal
 
@@ -1225,8 +1122,6 @@ Missing, malformed, duplicated, or truncated envelopes are protocol failures and
         }
     }
 
-    // --- byte-parity fixtures (golden expected strings) ------------------
-
     #[test]
     fn parity_minimal_task_first_iteration() {
         let task = minimal_task();
@@ -1313,10 +1208,6 @@ Missing, malformed, duplicated, or truncated envelopes are protocol failures and
 
     #[test]
     fn parity_blocked_requires_resume() {
-        // After a `blocked` envelope the harness finalizes the attempt
-        // `cancelled` with the envelope reason, parks at `interrupted`, and
-        // the recheck sweep applies `interrupted -> ready` (clearing the
-        // requires snapshot). The resume prompt shows the cancelled attempt.
         let task = minimal_task();
         let mut lc = lifecycle(&task, "run-1");
         lc.status = Status::Ready;
@@ -1330,8 +1221,6 @@ Missing, malformed, duplicated, or truncated envelopes are protocol failures and
         let prompt = build_iteration_prompt(&task, &lc, &IterationInputs::new(3));
         assert_eq!(prompt, EXPECTED_BLOCKED_RESUME);
     }
-
-    // --- behavioral tests ------------------------------------------------------
 
     #[test]
     fn builder_is_deterministic_for_identical_inputs() {
@@ -1570,8 +1459,6 @@ Missing, malformed, duplicated, or truncated envelopes are protocol failures and
 
     #[test]
     fn transcript_grader_with_no_caps_renders_empty_cap_list() {
-        // Not constructible through validation, but the renderer must not
-        // panic on a struct built directly.
         let line = grader_line(2, &Grader::Transcript(TranscriptGrader::default()));
         assert_eq!(line, "2. transcript `transcript` (hard run-time caps): ");
     }

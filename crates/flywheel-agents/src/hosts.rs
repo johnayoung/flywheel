@@ -1,17 +1,3 @@
-//! Execution hosts: argv construction and process spawning are separate axes.
-//!
-//! Adapters produce a [`ProcessPlan`]; hosts execute it. This is what lets
-//! one adapter serve both a local worktree ([`LocalHost`]) and a
-//! bind-mounted container worktree ([`DockerExecHost`]) without duplicating
-//! stream logic.
-//!
-//! Commands are always argv arrays, never shell strings. `plan.environment`
-//! is the *extra* environment contributed to the agent process: `LocalHost`
-//! merges it over the parent environment (matching how the vendor SDKs and
-//! the historical CLI paths behave); `DockerExecHost` passes it as
-//! `docker exec -e` flags only, the container image supplying the base
-//! environment.
-
 use crate::BoxFuture;
 use crate::errors::AgentError;
 use crate::models::AgentExit;
@@ -25,23 +11,14 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-/// Stream-json lines carry whole file edits inside tool_use inputs; 64 MiB is
-/// a framing ceiling, not a typical size. Overrun is an `AgentProtocol` error.
 pub const LINE_LIMIT_BYTES: usize = 1 << 26;
-/// Bounded stderr retention, mirroring the container backend's 64 KiB tail.
 pub const STDERR_TAIL_BYTES: usize = 64 * 1024;
-/// SIGTERM-to-SIGKILL grace applied by [`RunningProcess::kill`] callers.
 pub const DEFAULT_KILL_GRACE: Duration = Duration::from_secs(5);
 
-/// How the agent's stdin is wired.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StdinPlan {
-    /// `/dev/null`.
     Closed,
-    /// Write the payload, then close (prompt piped on stdin for ARG_MAX safety).
     Payload(String),
-    /// Keep stdin open; the handle exposes a [`StdinWriter`] for the
-    /// adapter's wire protocol (stream-json user messages, control requests).
     Open,
 }
 
@@ -51,10 +28,6 @@ pub struct ProcessPlan {
     pub cwd: Option<PathBuf>,
     pub environment: BTreeMap<String, String>,
     pub stdin: StdinPlan,
-    /// Variables that must NOT reach the agent (account-only auth policy).
-    /// `LocalHost` removes them from the merged environment. `DockerExecHost`
-    /// cannot unset container-image env; in-container auth hygiene stays
-    /// with the container lifecycle owner.
     pub denied_environment: Vec<String>,
 }
 
@@ -76,8 +49,6 @@ enum StdinCommand {
     Close,
 }
 
-/// Writer side of an [`StdinPlan::Open`] process. Cloneable; writes are
-/// serialized by a dedicated task that owns the pipe.
 #[derive(Debug, Clone)]
 pub struct StdinWriter {
     tx: mpsc::UnboundedSender<StdinCommand>,
@@ -89,42 +60,30 @@ impl StdinWriter {
         (Self { tx }, rx)
     }
 
-    /// Queue bytes for the agent's stdin.
     pub fn write(&self, data: impl Into<String>) -> Result<(), AgentError> {
         self.tx
             .send(StdinCommand::Write(data.into()))
             .map_err(|_| AgentError::AgentProcessExited("agent stdin is closed".into()))
     }
 
-    /// Queue one line (a trailing newline is appended).
     pub fn write_line(&self, line: impl AsRef<str>) -> Result<(), AgentError> {
         let mut data = line.as_ref().to_string();
         data.push('\n');
         self.write(data)
     }
 
-    /// Close stdin after every queued write has been flushed.
     pub fn close(&self) {
         let _ = self.tx.send(StdinCommand::Close);
     }
 }
 
-/// A spawned plan: line-oriented stdout, optional stdin writer, bounded
-/// stderr tail, kill, wait.
 pub trait RunningProcess: Send {
-    /// Next stdout line without its terminator; `None` at EOF. Lines longer
-    /// than [`LINE_LIMIT_BYTES`] are an `AgentProtocol` error.
     fn next_line(&mut self) -> BoxFuture<'_, Result<Option<String>, AgentError>>;
 
-    /// The stdin writer when the plan asked for [`StdinPlan::Open`].
     fn stdin(&self) -> Option<StdinWriter>;
 
-    /// Terminate the whole process tree: SIGTERM the group, SIGKILL after
-    /// `grace`. Idempotent once the process has exited.
     fn kill(&mut self, grace: Duration) -> BoxFuture<'_, ()>;
 
-    /// Reap the process and join the reader/writer tasks. Cancel-safe and
-    /// repeatable: later calls return the cached exit.
     fn wait(&mut self) -> BoxFuture<'_, AgentExit>;
 }
 
@@ -135,13 +94,6 @@ pub trait ExecutionHost: Send + Sync {
     ) -> BoxFuture<'_, Result<Box<dyn RunningProcess>, AgentError>>;
 }
 
-/// Shared [`RunningProcess`] implementation over a tokio child process.
-///
-/// The child leads its own process group, registered in
-/// [`crate::process_groups`] until the leader is reaped. Dropping a handle
-/// whose process was never reaped (a run future dropped mid-flight, an
-/// early return after spawn) SIGKILLs the whole group, so no MCP server or
-/// tool subprocess outlives it.
 pub struct SubprocessHandle {
     group: Option<GroupRegistration>,
     child: Child,
@@ -186,8 +138,6 @@ async fn drive_stdin(mut stdin: ChildStdin, mut rx: mpsc::UnboundedReceiver<Stdi
     while let Some(command) = rx.recv().await {
         match command {
             StdinCommand::Write(data) => {
-                // The agent may exit before consuming its input; wait()
-                // reports that, so a broken pipe is not an error here.
                 if stdin.write_all(data.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
                     break;
                 }
@@ -247,7 +197,6 @@ async fn spawn_plan(
     let pid = child.id().ok_or_else(|| {
         AgentError::AgentStartup(format!("{program:?} exited before it could be tracked"))
     })?;
-    // process_group(0) makes the child its own group leader: pgid == pid.
     let group = if cfg!(unix) {
         i32::try_from(pid).ok().map(GroupRegistration::register)
     } else {
@@ -294,7 +243,6 @@ impl SubprocessHandle {
         self.pid
     }
 
-    /// Record the reaped leader's status and unregister its group.
     fn reaped(&mut self, status: ExitStatus) -> ExitStatus {
         self.status = Some(status);
         if let Some(group) = self.group.as_mut() {
@@ -307,14 +255,10 @@ impl SubprocessHandle {
         if let Some(status) = self.status {
             return status;
         }
-        // `wait` only fails when the child was already reaped out from
-        // under us; report the default status rather than hanging.
         let status = self.child.wait().await.unwrap_or_default();
         self.reaped(status)
     }
 
-    /// Signal the whole group while the leader is still unreaped (its pid
-    /// pins the group id, so no unrelated group can be hit).
     fn signal_own_group(&self, signal: process_groups::Signal) {
         if self.status.is_none()
             && let Some(group) = &self.group
@@ -369,10 +313,6 @@ impl SubprocessHandle {
         #[cfg(not(unix))]
         let _ = self.child.start_kill();
         let exited = tokio::time::timeout(grace, self.child.wait()).await;
-        // Sweep the group with SIGKILL whether or not the leader honored
-        // SIGTERM: a tool child that ignores SIGTERM must not outlive the
-        // run. The leader is reaped at most just now, so its group id
-        // cannot have been recycled yet.
         if let Some(group) = &self.group {
             process_groups::signal_group(group.pgid(), process_groups::Signal::Kill);
         }
@@ -389,9 +329,6 @@ impl SubprocessHandle {
     async fn wait_exit(&mut self) -> AgentExit {
         let status = self.reap().await;
         if let Some(task) = self.stdin_task.as_mut() {
-            // The process is gone: nothing still queued for its stdin can
-            // matter, and a writer handle held elsewhere must not keep the
-            // pipe task (and this wait) alive.
             task.abort();
             let _ = task.await;
             self.stdin_task = None;
@@ -413,8 +350,6 @@ impl SubprocessHandle {
 
 impl Drop for SubprocessHandle {
     fn drop(&mut self) {
-        // Never reaped: the run was abandoned mid-flight. `kill_on_drop`
-        // only reaches the leader; take the whole group down with it.
         self.signal_own_group(process_groups::Signal::Kill);
         if let Some(group) = self.group.as_mut() {
             group.release();
@@ -449,16 +384,10 @@ impl RunningProcess for SubprocessHandle {
     }
 }
 
-/// Spawns the plan as a local process group.
-///
-/// The child environment is the parent environment merged with
-/// `plan.environment` (extras win), minus `plan.denied_environment`. `kill`
-/// signals the whole process group (the child is spawned as its leader).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LocalHost;
 
 impl LocalHost {
-    /// The environment the spawned agent sees for `plan`.
     pub fn child_environment(plan: &ProcessPlan) -> BTreeMap<String, String> {
         let mut env: BTreeMap<String, String> = std::env::vars().collect();
         for (key, value) in &plan.environment {
@@ -484,51 +413,22 @@ impl ExecutionHost for LocalHost {
     }
 }
 
-/// Executes the plan inside an already-running container via `docker exec`.
-///
-/// Container provisioning, teardown, networking, and auth mounts stay owned
-/// by the caller; this host only executes plans.
-///
-/// Killing the local docker client does **not** stop the in-container
-/// process (Docker's documented exec behavior), so the agent is launched
-/// under a `/bin/sh` wrapper that records its own pid in a per-run file
-/// under [`CONTAINER_PGID_DIR`] and then `exec`s the agent argv. `docker
-/// exec` starts every process as a session (and therefore group) leader,
-/// so that pid is the in-container process-group id. `kill` signals that
-/// group through a second `docker exec` (SIGTERM, the grace, then a SIGKILL
-/// sweep that also removes the file) before reaping the local client; a
-/// handle dropped without a kill issues the SIGKILL sweep from a background
-/// thread. The image must provide `/bin/sh` with a `kill` that accepts a
-/// negative pid (POSIX sh, dash, bash, and busybox all do).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DockerExecHost {
     pub container_name: String,
     pub docker_argv: Vec<String>,
-    /// Variables every exec passes in (`-e`) ahead of the plan's own, which
-    /// win on a clash (a build jobserver the container shares).
     pub env: Vec<(String, String)>,
 }
 
-/// In-container directory holding the per-run process-group files.
 pub const CONTAINER_PGID_DIR: &str = "/tmp";
 
-/// Wall-clock ceiling for one in-container signal `docker exec`.
 pub const CONTAINER_SIGNAL_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The agent wrapper: record `$$` (pid == pgid == sid under `docker exec`)
-/// in the file named by `$0`, then become the agent. A file that cannot be
-/// written never blocks the agent; it only loses in-container cancellation.
 const PGID_WRAPPER: &str = r#"{ printf '%s\n' "$$" > "$0"; } 2>/dev/null; exec "$@""#;
 
-/// The scoped wrapper for a one-shot command: record `$$` like
-/// [`PGID_WRAPPER`] but stay resident as the group leader so the file is
-/// removed when the command finishes, preserving its exit status. A command
-/// killed by a signal leaves the file for the KILL sweep to remove.
 const PGID_SCOPED_WRAPPER: &str =
     r#"{ printf '%s\n' "$$" > "$0"; } 2>/dev/null; "$@"; rc=$?; rm -f "$0"; exit "$rc""#;
 
-/// A fresh in-container process-group file path under
-/// [`CONTAINER_PGID_DIR`]; `kind` names the caller (`agent`, `exec`).
 pub fn container_pgid_file(kind: &str) -> String {
     format!(
         "{CONTAINER_PGID_DIR}/flywheel-{kind}-{}.pgid",
@@ -536,10 +436,6 @@ pub fn container_pgid_file(kind: &str) -> String {
     )
 }
 
-/// The in-container argv that runs `command` as the leader of its own
-/// process group with the group id recorded in `pgid_file` (removed again
-/// on a normal exit). Append it after `docker exec [flags] <container>`;
-/// the group is then signalled with [`container_group_signal_argv`].
 pub fn pgid_scoped_command(pgid_file: &str, command: &[String]) -> Vec<String> {
     let mut argv = vec![
         "/bin/sh".to_string(),
@@ -551,9 +447,6 @@ pub fn pgid_scoped_command(pgid_file: &str, command: &[String]) -> Vec<String> {
     argv
 }
 
-/// The `docker exec` argv (`docker_argv` is the docker program prefix) that
-/// sends `signal` (`TERM` / `KILL`) to the process group recorded in
-/// `pgid_file` inside `container`. The KILL form also removes the file.
 pub fn container_group_signal_argv(
     docker_argv: &[String],
     container: &str,
@@ -574,8 +467,6 @@ pub fn container_group_signal_argv(
     argv
 }
 
-/// Signal the recorded group: `$1` is the file, `$2` the signal name. A
-/// missing or malformed file is a no-op; the KILL sweep removes the file.
 const PGID_SIGNAL_SCRIPT: &str = r#"f=$1; s=$2
 [ -r "$f" ] || exit 0
 read -r g < "$f" || [ -n "$g" ] || exit 0
@@ -594,7 +485,6 @@ impl DockerExecHost {
         }
     }
 
-    /// Pass `env` into every exec (before the plan's own variables).
     pub fn with_env(mut self, env: Vec<(String, String)>) -> Self {
         self.env = env;
         self
@@ -605,13 +495,10 @@ impl DockerExecHost {
         self
     }
 
-    /// A fresh in-container process-group file path for one spawn.
     pub fn new_pgid_file() -> String {
         container_pgid_file("agent")
     }
 
-    /// The full `docker exec` argv for `plan`, the agent wrapped so it
-    /// records its process-group id in `pgid_file`.
     pub fn assemble_argv(&self, plan: &ProcessPlan, pgid_file: &str) -> Vec<String> {
         let mut argv = self.docker_argv.clone();
         argv.push("exec".to_string());
@@ -642,8 +529,6 @@ impl DockerExecHost {
         argv
     }
 
-    /// The `docker exec` argv that sends `signal` (`TERM` / `KILL`) to the
-    /// process group recorded in `pgid_file`.
     pub fn signal_argv(&self, pgid_file: &str, signal: &str) -> Vec<String> {
         container_group_signal_argv(&self.docker_argv, &self.container_name, pgid_file, signal)
     }
@@ -662,8 +547,6 @@ impl ExecutionHost for DockerExecHost {
             }
             let pgid_file = Self::new_pgid_file();
             let argv = self.assemble_argv(&plan, &pgid_file);
-            // The docker *client* inherits the parent environment; the plan's
-            // extras travel as -e flags into the container.
             let client = spawn_plan(&argv, None, None, &plan.stdin).await?;
             Ok(Box::new(DockerExecProcess {
                 client,
@@ -675,19 +558,13 @@ impl ExecutionHost for DockerExecHost {
     }
 }
 
-/// A `docker exec` agent: the local client plus the in-container group it
-/// started. See [`DockerExecHost`].
 struct DockerExecProcess {
     client: SubprocessHandle,
     term_argv: Vec<String>,
     kill_argv: Vec<String>,
-    /// The in-container SIGKILL sweep has run.
     swept: bool,
 }
 
-/// Run one in-container signal `docker exec` to completion, bounded by
-/// [`CONTAINER_SIGNAL_TIMEOUT`]. Best effort: a container that is already
-/// gone took the agent with it.
 async fn run_signal(argv: &[String]) {
     let Some((program, rest)) = argv.split_first() else {
         return;
@@ -721,13 +598,10 @@ impl DockerExecProcess {
         }
         if !client_exited {
             run_signal(&self.term_argv).await;
-            // The client exits once the in-container leader does.
             client_exited = tokio::time::timeout(grace, self.client.reap())
                 .await
                 .is_ok();
         }
-        // Sweep survivors that ignored SIGTERM (or outlived a leader that
-        // exited on its own) and drop the pgid file.
         run_signal(&self.kill_argv).await;
         self.swept = true;
         if !client_exited {
@@ -759,10 +633,6 @@ impl Drop for DockerExecProcess {
         if self.swept {
             return;
         }
-        // Dropped without a kill (abandoned mid-run, or finished without
-        // one): SIGKILL whatever is left of the in-container group and
-        // remove its file. Drop cannot await, so the docker call runs on a
-        // detached thread.
         let argv = std::mem::take(&mut self.kill_argv);
         let _ = std::thread::Builder::new()
             .name("flywheel-docker-kill".to_string())
@@ -770,10 +640,6 @@ impl Drop for DockerExecProcess {
     }
 }
 
-/// Run one in-container signal `docker exec` (a
-/// [`container_group_signal_argv`]) to completion from a caller with no
-/// async context (a `Drop`, a synchronous exec watchdog), bounded by
-/// [`CONTAINER_SIGNAL_TIMEOUT`]. Best effort, like the async form.
 pub fn run_signal_blocking(argv: &[String]) {
     let Some((program, rest)) = argv.split_first() else {
         return;
@@ -858,7 +724,6 @@ mod tests {
                 "c"
             ]
         );
-        // None set: the argv is the one without the feature.
         let without = bare.assemble_argv(&plan, "f");
         assert_eq!(without[..5], ["docker", "exec", "-e", "K=V", "c"]);
         assert_eq!(bare.with_env(Vec::new()).assemble_argv(&plan, "f"), without);
@@ -946,7 +811,6 @@ mod tests {
         let mut lines = stdout.lines().map(str::trim);
         let recorded = lines.next().unwrap();
         let group = lines.next().unwrap();
-        // The recorded id is the wrapper's pid, the group the command runs in.
         assert_eq!(recorded, group);
         assert!(!file.exists(), "the scoped wrapper removes its pgid file");
         std::fs::remove_dir_all(&dir).unwrap();

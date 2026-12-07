@@ -1,52 +1,25 @@
-//! Hub sessions as set tasks, where that is sound.
-//!
-//! A recorded agent session becomes a candidate only when **all** hold:
-//!
-//! | rule | why |
-//! | --- | --- |
-//! | its change branch merged into the default branch | a reference exists |
-//! | exactly one operator prompt carries requirements; later ones are approvals or "continue" | otherwise the task is the conversation, and replaying the first prompt measures something else |
-//! | the merged change touches code, not only docs or styles | an oracle needs a test surface |
-//!
-//! The candidate's task is the first prompt as its goal and the files the
-//! session read before its first edit as `context.relevant`. Its oracle
-//! is not derived from the session: it must be blind-authored (`/fw-verify`
-//! against the prompt and the reference) into the draft, then validated
-//! like every other task.
-
 use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-/// What the hub and git say about one session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionFacts {
     pub session_id: String,
-    /// Its change branch (`fw.change`).
     pub branch: String,
-    /// The branch's merge-base with the default branch when the session
-    /// started.
     pub base: String,
-    /// The branch tip that merged (empty when it did not).
     pub merged_tip: String,
-    /// The operator's prompts, in order.
     pub prompts: Vec<String>,
-    /// Files the session read before its first edit, in order.
     pub read_before_edit: Vec<String>,
-    /// Files the merged change touches.
     pub changed_files: Vec<String>,
 }
 
-/// Why a session is or is not a sound task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Soundness {
     pub sound: bool,
     pub reasons: Vec<String>,
 }
 
-/// Whether a later prompt only approves or continues (carries no new
-/// requirement).
 pub fn is_approval(prompt: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
@@ -64,7 +37,6 @@ fn is_code(path: &str) -> bool {
     !doc_like.iter().any(|ext| lower.ends_with(ext))
 }
 
-/// Judge one session against the rules.
 pub fn judge(f: &SessionFacts) -> Soundness {
     let mut reasons = Vec::new();
     if f.merged_tip.is_empty() {
@@ -95,7 +67,6 @@ pub fn judge(f: &SessionFacts) -> Soundness {
     }
 }
 
-/// The task a sound session becomes (`sess-<id8>`).
 pub fn task_json(f: &SessionFacts) -> serde_json::Value {
     let id = format!("sess-{}", &f.session_id[..f.session_id.len().min(8)]);
     serde_json::json!({
@@ -108,10 +79,6 @@ pub fn task_json(f: &SessionFacts) -> serde_json::Value {
     })
 }
 
-/// Git's side of a session's facts: its branch tip, whether that merged
-/// into `default_branch`, the base (the parent of the oldest commit on the
-/// tip's first-parent chain made at or after `started`), and the files the
-/// change touches.
 pub fn git_facts(
     repo: &std::path::Path,
     branch: &str,
@@ -140,7 +107,6 @@ pub fn git_facts(
         let Some(time) = time.and_then(|t| t.trim().parse::<i64>().ok()) else {
             break;
         };
-        // A root commit has no parent: nothing before the session to start from.
         let Some(parent) = parents.split_whitespace().next() else {
             break;
         };
@@ -159,8 +125,6 @@ pub fn git_facts(
     Ok((base, if merged { tip } else { String::new() }, changed))
 }
 
-/// Add a sound session's task to the draft at `set` (no oracle yet: it
-/// must be blind-authored before validation passes).
 pub fn add_to_draft(
     set: &crate::set::SetDir,
     manifest: &mut crate::set::SetManifest,
@@ -202,8 +166,6 @@ pub fn add_to_draft(
     Ok(task)
 }
 
-/// Claude Code's transcript lines of one session -> its operator prompts,
-/// and the files it read before its first edit.
 pub fn from_transcript(text: &str) -> (Vec<String>, Vec<String>) {
     let mut prompts = Vec::new();
     let mut reads = Vec::new();

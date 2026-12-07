@@ -1,22 +1,3 @@
-//! Phase bookkeeping: the per-phase integration-branch landing strategy
-//! (spec 00079), the `refs/flywheel/loop-base/<phase>` base-capture refs,
-//! and the archive sweep that moves a completed `active/<phase>` to
-//! `archive/` once every exit gate passes.
-//!
-//! Invariants:
-//!
-//! * The worker never commits to the operator's branch. Base capture is pure
-//!   ref plumbing; the only commit the sweep authors is the archival move of
-//!   the queue files themselves (bookkeeping, never task work), scoped by
-//!   pathspec to the two moved directories.
-//! * A phase integration branch is created only at an actual fast-forward,
-//!   never on a park, and the true base is never advanced by the phase
-//!   strategy.
-//! * The archive sweep never silently skips: every refusal (an unlanded
-//!   task, an unmerged phase PR, a loop-path signal without its gate, a
-//!   failing phase-verify, a same-named archive already present) is
-//!   reported through the log seam.
-
 use crate::submitter::{Logger, git, merge_lock};
 use chrono::{DateTime, Utc};
 use flywheel_core::events::{DomainEventKind, DomainEventPayload, LANDING_STRAND_KINDS};
@@ -36,24 +17,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The tag a DONE task carries to satisfy the loop-path archive gate.
 pub const IN_LOOP_VERIFICATION_TAG: &str = "in-loop-verification";
 
-/// The legacy committed dotfile recording an archived phase's base SHA.
 pub const LOOP_BASE_FILENAME: &str = ".loop-base";
 
-/// Active phases record their base SHA under this ref namespace rather than
-/// as a committed file: the worker must never create commits on the
-/// operator's branch. Archiving materializes the ref into the phase dir as
-/// the legacy dotfile so audits keep one contract.
 pub const LOOP_BASE_REF_PREFIX: &str = "refs/flywheel/loop-base/";
 
-/// The opt-out artifact a phase carries to clear the loop-path gate.
 pub const LOOP_PATH_OPTOUT_FILENAME: &str = "loop-path-exempt.md";
 
 const LOOP_PATH_OPTOUT_REQUIRED_KEYS: [&str; 3] = ["phase", "author", "reason"];
-
-// --- loop-base refs ----------------------------------------------------------------------
 
 fn dir_name(path: &Path) -> String {
     path.file_name()
@@ -61,16 +33,10 @@ fn dir_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// The git ref recording `phase_dir`'s base SHA while it is active. Keyed by
-/// directory name. A recurring name (autopilot's `active/autopilot`) reuses
-/// the ref across generations safely: archiving materializes it into the
-/// archived dir and drops it, so the next generation records a fresh base.
 pub fn loop_base_ref(phase_dir: &Path) -> String {
     format!("{LOOP_BASE_REF_PREFIX}{}", dir_name(phase_dir))
 }
 
-/// `git -C <repo_root> <args>` as `(ok, stdout)`; stderr is discarded since
-/// failure here is data (the diff degrades to empty), never an error.
 fn git_capture(repo_root: &Path, args: &[&str]) -> (bool, String) {
     match git(repo_root, args) {
         Ok(out) => (out.ok(), out.stdout),
@@ -78,12 +44,6 @@ fn git_capture(repo_root: &Path, args: &[&str]) -> (bool, String) {
     }
 }
 
-/// The SHA recorded as `phase_dir`'s base, or `None`.
-///
-/// The legacy committed `phase_dir/.loop-base` dotfile wins when present
-/// (pre-ref phases, and every archived phase). Otherwise, when `repo_root`
-/// is supplied, the `refs/flywheel/loop-base/<phase>` ref is consulted.
-/// Missing, empty, or unreadable sources all map to `None`.
 pub fn read_phase_base(phase_dir: &Path, repo_root: Option<&Path>) -> Option<String> {
     let base_file = phase_dir.join(LOOP_BASE_FILENAME);
     if base_file.is_file() {
@@ -111,12 +71,6 @@ pub fn read_phase_base(phase_dir: &Path, repo_root: Option<&Path>) -> Option<Str
     (!sha.is_empty()).then(|| sha.to_owned())
 }
 
-/// Record the current `HEAD` SHA as `phase_dir`'s base if absent, as the
-/// `refs/flywheel/loop-base/<phase>` ref -- pure ref plumbing, no
-/// working-tree write and nothing for anyone to commit. Returns `true` when
-/// a fresh base was recorded, `false` when one already existed (the
-/// first-seen SHA is the true base; a re-run must never move it forward),
-/// when `phase_dir` does not exist, or when `HEAD` cannot be resolved.
 pub fn write_phase_base_if_missing(repo_root: &Path, phase_dir: &Path) -> bool {
     if !phase_dir.is_dir() {
         return false;
@@ -135,12 +89,6 @@ pub fn write_phase_base_if_missing(repo_root: &Path, phase_dir: &Path) -> bool {
     git_capture(repo_root, &["update-ref", &loop_base_ref(phase_dir), sha]).0
 }
 
-/// Carry the archived `phase_name`'s loop-base ref into `dest` as the
-/// legacy `.loop-base` dotfile, then drop the ref (so a recurring phase name
-/// records a fresh base for its next generation). `dest` may be a
-/// generation-suffixed `archive/<phase>-<n>`, so the ref is keyed by the
-/// active phase name, not `dest`. A phase that already carries a committed
-/// dotfile is left as-is.
 fn materialize_loop_base(repo_root: &Path, phase_name: &str, dest: &Path) {
     if dest.join(LOOP_BASE_FILENAME).is_file() {
         return;
@@ -151,20 +99,12 @@ fn materialize_loop_base(repo_root: &Path, phase_name: &str, dest: &Path) {
         return;
     }
     let sha = out.trim();
-    if !sha.is_empty() {
-        // A dotfile that cannot be written leaves the ref in place so the
-        // next sweep (or an operator) can retry; the ref is dropped only
-        // once the file carries the SHA.
-        if fs::write(dest.join(LOOP_BASE_FILENAME), format!("{sha}\n")).is_err() {
-            return;
-        }
+    if !sha.is_empty() && fs::write(dest.join(LOOP_BASE_FILENAME), format!("{sha}\n")).is_err() {
+        return;
     }
     git_capture(repo_root, &["update-ref", "-d", &reference]);
 }
 
-/// `git diff <recorded-base> HEAD` for `repo_root` as text; empty when no
-/// base has been recorded for the phase or the diff fails (e.g. the
-/// recorded SHA has been garbage-collected).
 pub fn phase_diff_vs_base(repo_root: &Path, phase_dir: &Path) -> String {
     let Some(base) = read_phase_base(phase_dir, Some(repo_root)) else {
         return String::new();
@@ -173,12 +113,6 @@ pub fn phase_diff_vs_base(repo_root: &Path, phase_dir: &Path) -> String {
     if ok { out } else { String::new() }
 }
 
-/// Capture each active phase's base SHA as a `refs/flywheel/loop-base` ref.
-///
-/// Runs once per cycle, before any task branch is merged. Idempotent: a
-/// phase whose base is already recorded is left untouched. Held under the
-/// merge lock so two workers do not race the check-and-set. Returns the
-/// number of phases whose base was freshly recorded.
 pub fn record_phase_bases(
     repo_root: &Path,
     tasks_dir: &Path,
@@ -204,18 +138,10 @@ pub fn record_phase_bases(
     Ok(recorded)
 }
 
-// --- the loop-path opt-out artifact ------------------------------------------------------------
-
-/// An opt-out artifact exists but its front-matter is invalid. The message
-/// identifies the offending file. Absent files are NOT an error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct LoopPathOptOutError(pub String);
 
-/// One parsed `loop-path-exempt.md` artifact: who opted which phase out,
-/// and why. All three fields are required and non-empty -- a silently-empty
-/// opt-out is rejected at load time so the audit re-check has something
-/// falsifiable to evaluate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoopPathOptOut {
     pub phase: String,
@@ -223,9 +149,6 @@ pub struct LoopPathOptOut {
     pub reason: String,
 }
 
-/// Locate and parse the opt-out artifact for `phase_dir`. `Ok(None)` when
-/// no artifact exists (the common case); `Err` when one exists but its
-/// front-matter is missing, malformed, or lacks a required key.
 pub fn load_loop_path_optout(
     phase_dir: &Path,
 ) -> Result<Option<LoopPathOptOut>, LoopPathOptOutError> {
@@ -255,9 +178,6 @@ pub fn load_loop_path_optout(
     }))
 }
 
-/// Parse a leading `---` ... `---` block into `key: value` fields. Blank
-/// lines and `#` comments inside the block are skipped; anything after the
-/// closing `---` is prose and ignored. Unknown keys are tolerated.
 fn parse_optout_frontmatter(
     text: &str,
     source: &str,
@@ -300,47 +220,24 @@ fn parse_optout_frontmatter(
     Ok(fields)
 }
 
-// --- the archive sweep --------------------------------------------------------------------------
-
-/// The archive sweep's per-task landing verdict (spec 00077, D-1/D-4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LandingState {
-    /// A `Landed` receipt exists on the task's latest run, or the ancestry
-    /// / patch-identity probe confirmed its recorded work reachable from
-    /// the landing base.
     Landed,
-    /// The work resolved to a commit that is NOT reachable (a determinate
-    /// strand).
     NotLanded,
-    /// No receipt and no resolvable head: landing state cannot be
-    /// determined, so it fails closed.
     Indeterminate,
 }
 
-/// The store surface the sweep reads: DONE-ness and the latest run by task
-/// id, plus the run's domain events for the `Landed` receipt fast path.
 pub trait ArchiveStore: LifecycleStore + DomainEventStore {}
 
 impl<T: LifecycleStore + DomainEventStore + ?Sized> ArchiveStore for T {}
 
-/// Everything beyond the tasks dir and store that arms an archive gate.
-/// Every field defaults to unset, which preserves the legacy DONE-only
-/// archival contract.
 #[derive(Clone, Copy, Default)]
 pub struct ArchiveOptions<'a> {
-    /// Enables the loop-path gate, the landed predicate, the phase-verify
-    /// gate, and the archival-move commit.
     pub repo_root: Option<&'a Path>,
     pub log: Option<&'a Logger>,
-    /// The phase-exit integration gate (spec 00035): a shell command run in
-    /// `repo_root` once a phase is eligible; non-zero leaves it active.
     pub phase_verify: Option<&'a str>,
-    /// Arms the per-task landed predicate (spec 00077) with `repo_root`.
     pub landing_base: Option<&'a str>,
-    /// The stop-event ledger: stamps `stop-resolved` markers on archive and
-    /// surfaces indeterminate-landing strands.
     pub claims: Option<&'a dyn ClaimStore>,
-    /// The marker clock; wall-clock UTC when unset.
     pub now: Option<&'a (dyn Fn() -> DateTime<Utc> + 'a)>,
 }
 
@@ -355,8 +252,6 @@ impl std::fmt::Debug for ArchiveOptions<'_> {
     }
 }
 
-/// What stops an archive sweep outright (a refusal is a logged skip, not an
-/// error).
 #[derive(Debug, thiserror::Error)]
 pub enum ArchiveError {
     #[error("{}: {source}", path.display())]
@@ -375,31 +270,6 @@ pub enum ArchiveError {
     Claims(#[from] ClaimStoreError),
 }
 
-/// Move `active/<phase>` dirs to `archive/` when every task is done and
-/// every armed exit gate passes. Returns the moved phase directories
-/// (post-move paths). Idempotent. Gates run in this order per phase:
-///
-/// 1. every task has a DONE lifecycle;
-/// 2. the landed predicate (`repo_root` + `landing_base`): each task has a
-///    `Landed` receipt on its latest run, or its `flywheel/<phase>/<task>`
-///    head is an ancestor of (or patch-absorbed into) `landing_base`; an
-///    operator-resolved strand is skipped; an indeterminate one is surfaced
-///    through `claims` once;
-/// 3. the loop-path gate (`repo_root`): a diff vs the recorded base that
-///    hits a watched signal needs a DONE `in-loop-verification` task or a
-///    valid `loop-path-exempt.md`;
-/// 4. the phase-verify gate (`repo_root` + `phase_verify`);
-/// 5. the destination: `archive/<phase>`, or for a recurring phase name
-///    (autopilot's fixed `active/autopilot`) the next free
-///    `archive/<phase>-<n>`; a phase sharing a task with an archived
-///    generation is a resurrected duplicate and is refused loudly (never a
-///    silent skip: that is how resurrected duplicate phases hid), as is an
-///    `archive/<phase>` that holds no task file.
-///
-/// After the move the loop-base ref is materialized into the archived dir,
-/// the move is committed when the queue was git-tracked, and `claims`
-/// stop rows are superseded with `stop-resolved` markers (landing strands
-/// only when this sweep's own probe confirmed the land).
 pub fn archive_completed_phases(
     tasks_dir: &Path,
     store: &dyn ArchiveStore,
@@ -433,7 +303,6 @@ pub fn archive_completed_phases(
         }
         let phase_name = dir_name(&phase_dir);
 
-        // Landed predicate (spec 00077, D-1/D-4).
         let mut landing_states: BTreeMap<String, LandingState> = BTreeMap::new();
         if let (Some(repo_root), Some(landing_base)) = (options.repo_root, options.landing_base) {
             let mut blocking = false;
@@ -462,7 +331,6 @@ pub fn archive_completed_phases(
             }
         }
 
-        // Loop-path archive gate (FR-2).
         if let Some(repo_root) = options.repo_root {
             let signals = detect_loop_path_signals(&phase_diff_vs_base(repo_root, &phase_dir));
             if !signals.is_empty() && !loop_path_gate_satisfied(&phase_dir, &loaded_tasks, store)? {
@@ -471,7 +339,6 @@ pub fn archive_completed_phases(
             }
         }
 
-        // Phase-exit integration gate (spec 00035).
         if let (Some(repo_root), Some(command)) = (options.repo_root, options.phase_verify) {
             let (code, tail) = run_phase_verify(command, repo_root);
             if code != Some(0) {
@@ -516,9 +383,6 @@ pub fn archive_completed_phases(
     Ok(moved)
 }
 
-/// Task ids an archived phase dir defines: each task file's stem and its
-/// `id` field (the `archive/*/<id>.json` rule the prerequisite resolver and
-/// autopilot's emission dedupe use).
 fn archived_task_ids(dir: &Path) -> Result<BTreeSet<String>, ArchiveError> {
     let mut ids = BTreeSet::new();
     for path in phase_task_files(dir)? {
@@ -536,17 +400,6 @@ fn archived_task_ids(dir: &Path) -> Result<BTreeSet<String>, ArchiveError> {
     Ok(ids)
 }
 
-/// Where the done phase `phase_name` archives, or the refusal to log.
-///
-/// `archive/<phase>` when free. A phase name can recur -- autopilot always
-/// emits into `active/autopilot` -- so when earlier generations already
-/// occupy `archive/<phase>` (and `archive/<phase>-<n>`), the phase archives
-/// to the next free `archive/<phase>-<n>` (`n >= 2`). Refused instead when
-/// the active phase shares a task (file stem or id) with any archived
-/// generation -- an archival whose `active/` deletion was never committed
-/// resurrects exactly those files on the next checkout -- or when
-/// `archive/<phase>` holds no task file, so it cannot be told apart from
-/// such a leftover.
 fn archive_destination(
     archive_root: &Path,
     phase_name: &str,
@@ -615,9 +468,6 @@ fn archive_destination(
     }
 }
 
-/// The worker-side archive sweep: runs [`archive_completed_phases`] with
-/// the policy's phase-exit verify gate armed, and announces each archived
-/// phase.
 pub fn archive_phases(
     tasks_dir: &Path,
     store: &dyn ArchiveStore,
@@ -640,11 +490,9 @@ pub fn archive_phases(
     Ok(moved)
 }
 
-/// The worker-side inputs to [`archive_phases`].
 #[derive(Clone, Copy, Default)]
 pub struct ArchiveSweep<'a> {
     pub repo_root: Option<&'a Path>,
-    /// The worker's resolved submit base (arms the landed predicate).
     pub landing_base: Option<&'a str>,
     pub policy: Option<&'a WorkPolicy>,
 }
@@ -659,8 +507,6 @@ impl std::fmt::Debug for ArchiveSweep<'_> {
     }
 }
 
-// --- sweep helpers ------------------------------------------------------------------------------
-
 fn has_done_lifecycle(store: &dyn ArchiveStore, task_id: &str) -> Result<bool, StoreError> {
     let filter = LifecycleFilter::default()
         .with_statuses([Status::Done])
@@ -668,8 +514,6 @@ fn has_done_lifecycle(store: &dyn ArchiveStore, task_id: &str) -> Result<bool, S
     Ok(!store.list_lifecycles(&filter)?.is_empty())
 }
 
-/// The subset of `tasks` holding a DONE lifecycle, in one store read rather
-/// than one per task.
 fn done_task_ids(store: &dyn ArchiveStore, tasks: &[Task]) -> Result<HashSet<String>, StoreError> {
     let filter = LifecycleFilter::default()
         .with_statuses([Status::Done])
@@ -681,7 +525,6 @@ fn done_task_ids(store: &dyn ArchiveStore, tasks: &[Task]) -> Result<HashSet<Str
         .collect())
 }
 
-/// The most-recently-updated lifecycle's run id for `task_id`.
 fn latest_run_id(store: &dyn ArchiveStore, task_id: &str) -> Result<Option<String>, StoreError> {
     let filter = LifecycleFilter::default().with_task_id(task_id);
     Ok(store
@@ -715,17 +558,10 @@ fn resolve_ref(repo_root: &Path, branch: &str) -> Option<String> {
     (!sha.is_empty()).then(|| sha.to_owned())
 }
 
-/// `git merge-base --is-ancestor`: exit 0 for ancestor; 1 (not) and 128
-/// (unresolvable) both read as "not an ancestor" so an unresolvable landing
-/// base fails closed rather than blessing the work as landed.
 fn is_ancestor(repo_root: &Path, ancestor: &str, rev: &str) -> bool {
     git_capture(repo_root, &["merge-base", "--is-ancestor", ancestor, rev]).0
 }
 
-/// True when every commit unique to `head` has a patch-identical equivalent
-/// already reachable from `landing_base` (`git cherry`: all `-` lines, at
-/// least one). The absorbed-landing case: a sibling's submit-time rebase
-/// carried the task's commits onto the base as rebased copies.
 fn all_patches_absorbed(repo_root: &Path, head: &str, landing_base: &str) -> bool {
     let (ok, out) = git_capture(repo_root, &["cherry", landing_base, head]);
     if !ok {
@@ -735,9 +571,6 @@ fn all_patches_absorbed(repo_root: &Path, head: &str, landing_base: &str) -> boo
     !lines.is_empty() && lines.iter().all(|line| line.starts_with('-'))
 }
 
-/// Decide a DONE task's landing state for the archive sweep (D-1/D-4):
-/// receipt first, then ancestry, then patch identity; an unresolvable head
-/// with no receipt is indeterminate.
 fn probe_task_landing(
     store: &dyn ArchiveStore,
     repo_root: &Path,
@@ -773,9 +606,6 @@ fn format_landing_refusal(phase_name: &str, task_id: &str, state: LandingState) 
     format!("Refusing to archive phase {phase_name}: task {task_id} is not landed -- {cause}")
 }
 
-/// Append one indeterminate-landing marker for `task_id`, idempotently:
-/// skipped when the subject's latest stop row is already an unresolved
-/// indeterminate-landing marker, so repeated sweeps surface the strand once.
 fn record_indeterminate_landing(
     claims: &dyn ClaimStore,
     task_id: &str,
@@ -801,13 +631,6 @@ fn record_indeterminate_landing(
     )
 }
 
-/// True when `task_id`'s latest stop event is an operator resolution (the
-/// `resolve` verb deliberately abandoning a strand) that no landing strand
-/// postdates. Read off the record's own `attribution` column, never parsed
-/// from the detail prose. A landing-strand park on the task's latest DONE run
-/// appended after the resolution (the landing re-driver re-parking the run)
-/// is a fresh strand -- the rule `status` and `resolve` apply -- so the
-/// stale marker no longer exempts the task from the landing probe.
 fn has_operator_resolution(
     claims: &dyn ClaimStore,
     store: &dyn ArchiveStore,
@@ -857,9 +680,6 @@ fn resolve_surfaced_stops(
         let latest_kind = latest.kind.as_str();
         if LANDING_STRAND_KINDS.contains(&latest_kind) || latest_kind == STOP_INDETERMINATE_LANDING
         {
-            // Landing strands are not resolvable by the act of archiving;
-            // this sweep stamps a resolution only when its own probe
-            // confirmed the task landed, attributed to the probe.
             if landing_states.get(&task.id) == Some(&LandingState::Landed) {
                 claims.record_stop_event(
                     STOP_RESOLVED,
@@ -876,8 +696,6 @@ fn resolve_surfaced_stops(
             }
             continue;
         }
-        // Non-landing stops keep the archival supersession marker: archival
-        // IS their verified resolution. No attribution.
         claims.record_stop_event(
             STOP_RESOLVED,
             &task.id,
@@ -892,9 +710,6 @@ fn resolve_surfaced_stops(
     Ok(())
 }
 
-/// The gate is satisfied by a valid opt-out artifact or a DONE task carrying
-/// the `in-loop-verification` tag. A malformed artifact is treated as no
-/// opt-out: the refusal still fires and the operator must fix it.
 fn loop_path_gate_satisfied(
     phase_dir: &Path,
     tasks: &[Task],
@@ -926,8 +741,6 @@ fn format_gate_refusal(phase_name: &str, signals: &BTreeSet<LoopPathSignal>) -> 
     )
 }
 
-/// Run the phase-verify command through `/bin/sh -c` in `repo_root`,
-/// capturing output so the refusal can quote the failure's tail.
 fn run_phase_verify(command: &str, repo_root: &Path) -> (Option<i32>, String) {
     match Command::new("sh")
         .arg("-c")
@@ -971,11 +784,6 @@ fn format_phase_verify_refusal(
     message
 }
 
-/// Commit an archival move so the queue's git truth matches the disk.
-/// Fires only when the active phase was git-tracked before the move; scoped
-/// strictly to the two moved paths via pathspec so unrelated staged operator
-/// state is left untouched. Best-effort: a failure is logged with a
-/// commit-by-hand pointer, never raised.
 fn commit_archive_move(repo_root: &Path, active_dir: &Path, dest: &Path, log: &dyn Fn(String)) {
     let active = active_dir.to_string_lossy().into_owned();
     let archived = dest.to_string_lossy().into_owned();
@@ -1038,8 +846,6 @@ mod tests {
         (log, lines)
     }
 
-    // --- loop-base refs ---------------------------------------------------------------
-
     #[test]
     fn record_phase_bases_captures_once_and_is_idempotent() {
         let (_dir, repo) = repo();
@@ -1082,13 +888,11 @@ mod tests {
             rev(&repo, "refs/flywheel/loop-base/01-phase"),
             head_at_capture
         );
-        // A legacy dotfile wins over the ref.
         fs::write(phase_dir.join(".loop-base"), "deadbeef\n").unwrap();
         assert_eq!(
             read_phase_base(&phase_dir, Some(&repo)).as_deref(),
             Some("deadbeef")
         );
-        // No active dir: nothing to record.
         assert_eq!(
             record_phase_bases(&repo, &repo.join("nope"), &lock_path, &log).unwrap(),
             0
@@ -1098,8 +902,6 @@ mod tests {
             &tasks_dir.join("active").join("absent")
         ));
     }
-
-    // --- the opt-out artifact ---------------------------------------------------------
 
     #[test]
     fn opt_out_parses_valid_front_matter_and_rejects_malformed() {
@@ -1163,8 +965,6 @@ mod tests {
         );
     }
 
-    // --- the archive sweep --------------------------------------------------------------
-
     struct Fixture {
         _dir: tempfile::TempDir,
         repo: PathBuf,
@@ -1178,9 +978,6 @@ mod tests {
             let (dir, repo) = repo();
             let tasks_dir = repo.join(".flywheel").join("tasks");
             fs::create_dir_all(tasks_dir.join("active")).unwrap();
-            // The queue is untracked by default so a checkout in the repo
-            // never sweeps it onto a task branch; the tracked-queue test
-            // opts in explicitly.
             fs::write(repo.join(".gitignore"), "/.flywheel/\n").unwrap();
             git_ok(&repo, &["add", ".gitignore"]);
             git_ok(&repo, &["commit", "-q", "-m", "ignore queue"]);
@@ -1284,10 +1081,7 @@ mod tests {
         assert!(!f.archived("02-phase"));
         assert!(f.tasks_dir.join("active").join("03-empty").is_dir());
         assert!(logged.is_empty());
-        // Idempotent: a second sweep moves nothing.
         assert!(f.sweep(ArchiveOptions::default()).0.is_empty());
-        // Once t3 is done it archives too; a t3 retry that failed does not
-        // mask the earlier DONE run.
         f.done("t3", "run-t3-again");
         assert_eq!(f.sweep(ArchiveOptions::default()).0.len(), 1);
     }
@@ -1310,8 +1104,6 @@ mod tests {
         assert!(logged[0].contains("already exists"));
     }
 
-    /// Emit one autopilot task into the fixed `active/autopilot` phase, mark
-    /// it DONE, and record the phase's loop-base ref at the current HEAD.
     fn emit_autopilot_generation(f: &Fixture, task_id: &str) -> String {
         use flywheel_core::task::{CommandGrader, Grader};
         use flywheel_orchestrator::autopilot::{
@@ -1355,10 +1147,6 @@ mod tests {
 
     #[test]
     fn a_recurring_phase_name_archives_each_generation_to_its_own_destination() {
-        // Autopilot always emits into `active/autopilot`; once the first
-        // generation archives, every later one must archive too (never a
-        // permanent "already exists" refusal) without touching the earlier
-        // archive.
         let f = Fixture::new();
         let armed = ArchiveOptions {
             repo_root: Some(&f.repo),
@@ -1387,8 +1175,6 @@ mod tests {
             assert_eq!(moved, vec![dest.clone()]);
             assert!(!f.tasks_dir.join("active").join("autopilot").exists());
             assert!(dest.join(format!("{task_id}.json")).is_file());
-            // Each generation keeps its own recorded base, and the shared
-            // loop-base ref is dropped so the next generation records afresh.
             assert_eq!(
                 fs::read_to_string(dest.join(LOOP_BASE_FILENAME))
                     .unwrap()
@@ -1409,7 +1195,6 @@ mod tests {
                 .ok()
             );
         }
-        // Earlier generations are untouched.
         assert!(archive.join("autopilot/add-retry.json").is_file());
         assert!(archive.join("autopilot-2/add-parser-tests.json").is_file());
         assert!(!archive.join("autopilot/add-parser-tests.json").exists());
@@ -1417,9 +1202,6 @@ mod tests {
 
     #[test]
     fn a_resurrected_copy_of_any_archived_generation_is_still_refused() {
-        // An archival whose active/ deletion was never committed resurrects
-        // the same task files on the next checkout: that is a duplicate of
-        // the archived generation, not a new one, and stays refused loudly.
         let f = Fixture::new();
         f.task("autopilot", "add-retry", &[]);
         f.done("add-retry", "run-add-retry");
@@ -1457,7 +1239,6 @@ mod tests {
         let f = Fixture::new();
         f.task("01-phase", "t1", &[]);
         f.done("t1", "run-t1");
-        // No branch, no receipt: indeterminate, surfaced exactly once.
         let armed = ArchiveOptions {
             repo_root: Some(&f.repo),
             landing_base: Some("main"),
@@ -1472,7 +1253,6 @@ mod tests {
         assert_eq!(stops.len(), 1);
         assert_eq!(stops[0].kind, STOP_INDETERMINATE_LANDING);
 
-        // A branch that is not an ancestor: a determinate strand.
         git_ok(&f.repo, &["branch", "flywheel/01-phase/t1", "main"]);
         git_ok(&f.repo, &["checkout", "-q", "flywheel/01-phase/t1"]);
         commit(&f.repo, "work.txt", "w", "task work");
@@ -1485,7 +1265,6 @@ mod tests {
             logged[0]
         );
 
-        // Landed by git truth: the probe confirms and the strand resolves.
         git_ok(&f.repo, &["merge", "--ff-only", "flywheel/01-phase/t1"]);
         let (moved, _) = f.sweep(armed);
         assert_eq!(moved.len(), 1);
@@ -1515,7 +1294,6 @@ mod tests {
         assert!(moved.is_empty());
         assert_eq!(logged.len(), 1);
         assert!(logged[0].contains("task t2"), "{}", logged[0]);
-        // The operator abandons t2's strand: it no longer blocks.
         f.claims
             .record_stop_event(
                 STOP_RESOLVED,
@@ -1537,7 +1315,6 @@ mod tests {
         git_ok(&f.repo, &["checkout", "-q", "-b", "flywheel/01-phase/t1"]);
         commit(&f.repo, "work.txt", "w", "task work");
         git_ok(&f.repo, &["checkout", "-q", "main"]);
-        // A sibling's rebase carried the same patch onto main as a new sha.
         commit(&f.repo, "other.txt", "o", "sibling");
         git_ok(&f.repo, &["cherry-pick", "flywheel/01-phase/t1"]);
         assert!(!git_is_ancestor(&f.repo, "flywheel/01-phase/t1", "main"));
@@ -1555,7 +1332,6 @@ mod tests {
         let phase = f.phase("01-phase");
         f.task("01-phase", "t1", &[]);
         f.done("t1", "run-t1");
-        // Record the base, then land a watched schema change past it.
         assert!(write_phase_base_if_missing(&f.repo, &phase));
         fs::create_dir_all(f.repo.join("pkg/schema")).unwrap();
         commit(
@@ -1576,7 +1352,6 @@ mod tests {
             logged[0]
         );
 
-        // A malformed opt-out does not clear the gate.
         fs::write(
             phase.join(LOOP_PATH_OPTOUT_FILENAME),
             "---\nphase: 01-phase\n",
@@ -1590,7 +1365,6 @@ mod tests {
         .unwrap();
         let (moved, _) = f.sweep(armed);
         assert_eq!(moved.len(), 1);
-        // Archiving materialized the ref into the dotfile and dropped the ref.
         let dest = f.tasks_dir.join("archive/01-phase");
         assert!(dest.join(LOOP_BASE_FILENAME).is_file());
         assert!(
@@ -1607,7 +1381,6 @@ mod tests {
             .ok()
         );
 
-        // A DONE in-loop-verification task satisfies the gate too.
         let phase2 = f.phase("02-phase");
         f.task("02-phase", "t2", &[IN_LOOP_VERIFICATION_TAG]);
         f.done("t2", "run-t2");
@@ -1674,7 +1447,6 @@ mod tests {
         );
         assert!(git_ok(&f.repo, &["ls-files", ".flywheel/tasks/active"]).is_empty());
         assert!(!git_ok(&f.repo, &["ls-files", ".flywheel/tasks/archive/01-phase"]).is_empty());
-        // The unrelated staged file was not swept into the commit.
         assert!(git_ok(&f.repo, &["diff", "--cached", "--name-only"]).contains("unrelated.txt"));
     }
 
@@ -1691,7 +1463,6 @@ mod tests {
         f.claims
             .record_stop_event(PARK_KIND_DIVERGENT_BASE, "t2", "parked", Utc::now(), "")
             .unwrap();
-        // Unarmed landed predicate: proves nothing about t2's strand.
         let (moved, _) = f.sweep(ArchiveOptions {
             claims: Some(&f.claims),
             ..ArchiveOptions::default()
@@ -1723,8 +1494,6 @@ mod tests {
         assert!(moved.is_empty());
         assert!(lines.lock().unwrap()[0].contains("phase-verify command"));
     }
-
-    // --- mutation-survey kills (loop-base refs, sweep gates, destinations) -------------
 
     fn write_task_json(path: &Path, task_id: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1800,15 +1569,11 @@ mod tests {
         let dest = f.tasks_dir.join("archive").join("01-phase");
         fs::create_dir_all(&dest).unwrap();
 
-        // The dotfile cannot be written (a directory squats its path): the
-        // ref survives so a later sweep can retry.
         git_ok(&f.repo, &["update-ref", &reference, &head]);
         fs::create_dir(dest.join(LOOP_BASE_FILENAME)).unwrap();
         materialize_loop_base(&f.repo, "01-phase", &dest);
         assert_eq!(rev(&f.repo, &reference), head);
 
-        // Writable again: the dotfile carries the SHA plus a newline and the
-        // ref is dropped.
         fs::remove_dir(dest.join(LOOP_BASE_FILENAME)).unwrap();
         materialize_loop_base(&f.repo, "01-phase", &dest);
         assert_eq!(
@@ -1817,7 +1582,6 @@ mod tests {
         );
         assert!(!branch_or_ref_exists(&f.repo, &reference));
 
-        // A phase that already carries a committed dotfile keeps it verbatim.
         fs::write(dest.join(LOOP_BASE_FILENAME), "legacy-sha\n").unwrap();
         git_ok(&f.repo, &["update-ref", &reference, &head]);
         materialize_loop_base(&f.repo, "01-phase", &dest);
@@ -1874,7 +1638,6 @@ mod tests {
         let first = commit(&f.repo, "a.txt", "a", "first half");
         commit(&f.repo, "b.txt", "b", "second half");
         git_ok(&f.repo, &["checkout", "-q", "main"]);
-        // Diverge first so the pick is a patch-identical copy, not `first`.
         commit(&f.repo, "main.txt", "m", "main moves on");
         git_ok(&f.repo, &["cherry-pick", &first]);
         assert!(!git_is_ancestor(&f.repo, &first, "main"));
@@ -1898,8 +1661,6 @@ mod tests {
 
     #[test]
     fn the_landed_receipt_is_read_from_the_latest_run_only() {
-        // A retry landed: the newest run's receipt counts, the older run
-        // carrying none does not mask it.
         let f = Fixture::new();
         f.task("01-phase", "t1", &[]);
         f.done("t1", "run-a");
@@ -1909,7 +1670,6 @@ mod tests {
         let (moved, logged) = f.sweep(armed_landing(&f, false));
         assert_eq!(moved.len(), 1, "{logged:?}");
 
-        // A domain event that is not a `Landed` receipt proves nothing.
         let f = Fixture::new();
         f.task("01-phase", "t1", &[]);
         f.done("t1", "run-t1");
@@ -1930,8 +1690,6 @@ mod tests {
 
     #[test]
     fn only_the_latest_operator_resolution_skips_the_landing_probe() {
-        // A resolution stamped by archival or the probe is not the operator
-        // abandoning the strand.
         for attribution in ["", RESOLUTION_ATTRIBUTION_PROBE] {
             let f = Fixture::new();
             f.task("01-phase", "t1", &[]);
@@ -1943,8 +1701,6 @@ mod tests {
             assert!(moved.is_empty(), "attribution {attribution:?}");
             assert!(logged[0].contains("cannot be determined"), "{logged:?}");
         }
-        // An operator resolution superseded by a newer strand no longer
-        // applies.
         let f = Fixture::new();
         f.task("01-phase", "t1", &[]);
         f.done("t1", "run-t1");
@@ -1965,7 +1721,6 @@ mod tests {
         assert!(logged[0].contains("cannot be determined"), "{logged:?}");
     }
 
-    /// Append a `LandingParked` of `park_kind` at `ts` to `run_id`'s ledger.
     fn park(f: &Fixture, run_id: &str, park_kind: &str, ts: DateTime<Utc>) {
         let lc = f.store.load_lifecycle(run_id).unwrap().unwrap();
         let parked = DomainEvent::new(
@@ -1981,9 +1736,6 @@ mod tests {
 
     #[test]
     fn an_operator_resolution_older_than_the_latest_landing_park_does_not_skip_the_probe() {
-        // `status` and `resolve` treat a landing park appended after the
-        // operator's resolution (the re-driver re-parking the run) as a fresh
-        // strand; the sweep must not archive the phase on the stale marker.
         let t0 = Utc::now();
         let f = Fixture::new();
         f.task("01-phase", "t1", &[]);
@@ -2008,7 +1760,6 @@ mod tests {
         assert!(moved.is_empty(), "{logged:?}");
         assert!(logged[0].contains("cannot be determined"), "{logged:?}");
 
-        // The operator resolves the fresh strand: the phase archives.
         f.claims
             .record_stop_event(
                 STOP_RESOLVED,
@@ -2021,8 +1772,6 @@ mod tests {
         let (moved, logged) = f.sweep(armed_landing(&f, true));
         assert_eq!(moved.len(), 1, "{logged:?}");
 
-        // A newer park that is not a landing strand (merge conflict) keeps
-        // the plain operator-resolution contract.
         let f = Fixture::new();
         f.task("01-phase", "t1", &[]);
         f.done("t1", "run-t1");
@@ -2044,8 +1793,6 @@ mod tests {
         let (moved, logged) = f.sweep(armed_landing(&f, true));
         assert_eq!(moved.len(), 1, "{logged:?}");
 
-        // Only the latest DONE run's park counts: a superseded run's newer
-        // park does not re-open the strand.
         let f = Fixture::new();
         f.task("01-phase", "t1", &[]);
         f.done("t1", "run-a");
@@ -2103,7 +1850,6 @@ mod tests {
         assert!(moved.is_empty());
         assert!(logged[0].contains("(exit signal)"), "{logged:?}");
 
-        // The refusal quotes the output's tail, not its head.
         let noisy = "printf START; i=0; while [ $i -lt 700 ]; do printf xyz; i=$((i+1)); done; \
                      printf END; exit 3";
         let (moved, logged) = f.sweep(ArchiveOptions {
@@ -2117,7 +1863,6 @@ mod tests {
         assert!(tail.ends_with("xyzEND"), "{tail}");
         assert!(!tail.contains("START"), "{tail}");
 
-        // The command runs against the repo root.
         fs::write(f.repo.join("verify-marker"), "").unwrap();
         let (moved, logged) = f.sweep(ArchiveOptions {
             repo_root: Some(&f.repo),
@@ -2132,7 +1877,6 @@ mod tests {
         let f = Fixture::new();
         let archive = f.tasks_dir.join("archive");
         let active = f.tasks_dir.join("active");
-        // (phase, archived file, archived id, active file, active id)
         let cases = [
             ("p1", "old-name", "t1", "t1", "t1"),
             ("p2", "t2", "renamed", "t2", "t2-new"),

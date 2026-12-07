@@ -143,7 +143,6 @@ fn the_report_counts_contamination_as_failure_and_keeps_dont_act_apart() {
     );
     assert!(text.contains("*success"), "{text}");
     assert!(text.contains("contaminated"), "{text}");
-    // Tier filter and baseline choice.
     let only = Filter {
         tiers: Some([Tier::Regression].into()),
         baseline: Some("rule-off".into()),

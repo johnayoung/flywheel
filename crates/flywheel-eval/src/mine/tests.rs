@@ -35,7 +35,6 @@ impl Fixture {
         format!("{}/", self.home.path().display())
     }
 
-    /// The task file, its held-out registration, and its oracle on disk.
     fn define(&self, id: &str, with_oracle: bool) {
         let home = self.prefix();
         let task = serde_json::json!({
@@ -68,7 +67,6 @@ impl Fixture {
             )
             .unwrap();
             std::fs::write(dir.join("helper.sh"), "true\n").unwrap();
-            // Its package: a symlinked node_modules beside it.
             let modules = self.home.path().join("verification/shared_modules/lib");
             std::fs::create_dir_all(&modules).unwrap();
             std::fs::write(modules.join("index.js"), "module.exports = 1;\n").unwrap();
@@ -89,8 +87,6 @@ impl Fixture {
         }
     }
 
-    /// A run with `attempts` (each `failed` or not), then `events` at
-    /// offsets after the given attempt started.
     fn run(
         &self,
         id: &str,
@@ -262,7 +258,6 @@ fn sources_are_decided_from_the_store_and_bases_from_the_trailers() {
             .iter()
             .any(|s| s.task_id == "no-oracle" && s.reason.contains("held-out"))
     );
-    // Hard ones first.
     assert!(candidates[0].task.source.is_hard());
 
     let only_landed = MineOptions {
@@ -309,7 +304,6 @@ fn the_draft_keeps_the_task_tokenized_its_specs_and_its_oracle_closure() {
     );
     assert!(dir.spec_dir("plain").join("specs/0001-spec.md").is_file());
     assert!(!dir.spec_dir("plain").join("held-out").exists());
-    // The script its own grader runs comes along; the oracle it names does not.
     assert!(
         dir.spec_dir("plain")
             .join("verification/guard.sh")
@@ -320,8 +314,6 @@ fn the_draft_keeps_the_task_tokenized_its_specs_and_its_oracle_closure() {
             .join("verification/0001/oracle-plain.sh")
             .exists()
     );
-    // A top-level verification/ file an oracle names is not a package: the
-    // rest of verification/ (other tasks' oracles, guards) stays out.
     let oracle_files = crate::set::files_under(&dir.oracle_dir("plain")).unwrap();
     assert!(
         !oracle_files
@@ -348,7 +340,6 @@ fn the_draft_keeps_the_task_tokenized_its_specs_and_its_oracle_closure() {
         oracle.contains("@EVAL_PROJECT_HOME@/verification/caps.sh"),
         "{oracle}"
     );
-    // Adding again replaces, never duplicates.
     let again = build_draft(
         evals.path(),
         "core",

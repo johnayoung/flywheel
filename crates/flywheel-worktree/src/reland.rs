@@ -1,17 +1,3 @@
-//! `fw reland TASK_ID [--db PATH]`: one operator-initiated landing attempt
-//! for a parked task's latest DONE run (spec 00086, D-1/D-7).
-//!
-//! The verb assembles the same landing inputs the worker does -- the
-//! policy-selected submit strategy, the held-out gate source, the store --
-//! and hands them to the orchestrator's [`reland`] entry point, which owns
-//! the refusals, the claim, the gate, and the submit. This module only adds
-//! the git workspace seam ([`GitRelandWorkspace`]): a missing task branch
-//! refuses, a pruned worktree is re-materialized from the surviving branch.
-//!
-//! Exit codes: 0 landed (prints the landed ref), 1 attempted and not landed
-//! (prints `park_kind` and detail) or refused (prints why; nothing recorded,
-//! nothing claimed), 2 usage.
-
 use crate::daemon::{
     build_held_out_source, make_agents_resolve_conflict, make_logger, repo_root,
     resolve_landing_base, strategy_name_for, worker_registry,
@@ -39,10 +25,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// The verb name the router dispatches on.
 pub const RELAND_VERB: &str = "reland";
 
-/// `fw reland --help`.
 pub const RELAND_USAGE: &str = "usage: fw reland TASK_ID [--db PATH]
 
 Make one landing attempt for TASK_ID's latest DONE run whose landing
@@ -70,22 +54,18 @@ exit codes:
 
 const PROG: &str = "fw reland";
 
-/// The parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelandArgs {
     pub task_id: String,
     pub db: Option<PathBuf>,
 }
 
-/// What the parser produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelandParsed {
     Args(RelandArgs),
     Help,
 }
 
-/// Parse `fw reland` argv (the verb itself excluded). An `Err` is a usage
-/// error message.
 pub fn parse_args(argv: &[String]) -> Result<RelandParsed, String> {
     let mut task_id: Option<String> = None;
     let mut db: Option<PathBuf> = None;
@@ -132,9 +112,6 @@ fn set_task_id(slot: &mut Option<String>, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The git workspace seam: the run's task branch must still exist, and the
-/// sandbox the strategy lands from (`<worktrees>/<task-id>`) must hold that
-/// branch -- re-materialized from the branch head when retention pruned it.
 pub struct GitRelandWorkspace<'a> {
     pub submitter: &'a GitWorktreeSubmitter,
 }
@@ -183,10 +160,6 @@ impl RelandWorkspace for GitRelandWorkspace<'_> {
             }
             return Ok(());
         }
-        // Retention removed the directory (D-7): drop its stale
-        // registration, then check the surviving branch out where the
-        // strategy lands from. The branch is not rebased here -- submit
-        // takes its own rebase + re-verify path.
         let pruned = git(repo_root, &["worktree", "prune"]).map_err(|err| err.to_string())?;
         if !pruned.ok() {
             return Err(format!(
@@ -215,7 +188,6 @@ impl RelandWorkspace for GitRelandWorkspace<'_> {
     }
 }
 
-/// `fw reland` entry with injected stdout/stderr.
 pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let args = match parse_args(argv) {
         Ok(RelandParsed::Args(args)) => args,
@@ -238,7 +210,6 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
     }
 }
 
-/// Assemble the worker's landing inputs and make the one attempt.
 fn run(args: &RelandArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32, String> {
     let setup = LandingSetup::load(args.db.clone())?;
     let Some(item) = setup
@@ -267,10 +238,6 @@ fn run(args: &RelandArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<i3
     Ok(report(&args.task_id, &outcome, out))
 }
 
-/// The landing inputs an operator's one-shot attempt (`fw reland`, `fw
-/// land`) assembles exactly as the worker does: the `Access::Execute`
-/// policy, the stores, the policy-selected submit strategy, the held-out
-/// gate source, and the git half of the merge strategy.
 pub(crate) struct LandingKit {
     pub(crate) git_side: GitWorktreeSubmitter,
     stores: StoreBundle,
@@ -281,8 +248,6 @@ pub(crate) struct LandingKit {
     clock: Clock,
 }
 
-/// The first half of a [`LandingKit`]: the repo's `Access::Execute` policy
-/// and the project paths, read before anything is opened.
 pub(crate) struct LandingSetup {
     pub(crate) tasks_dir: PathBuf,
     repo_root: PathBuf,
@@ -295,8 +260,6 @@ pub(crate) struct LandingSetup {
 }
 
 impl LandingSetup {
-    /// Load the repo's policy (refusing an untrusted repo file unattended)
-    /// and resolve the landing base and project paths.
     pub(crate) fn load(db: Option<PathBuf>) -> Result<Self, String> {
         let repo_root = repo_root().map_err(|failure| failure.to_string())?;
         let log = make_logger("[fw]");
@@ -324,7 +287,6 @@ impl LandingSetup {
         })
     }
 
-    /// The project's active task definitions.
     pub(crate) fn list_tasks(&self) -> Result<Vec<WorkItem>, String> {
         DirectoryWorkSource::new(&self.tasks_dir)
             .list_work()
@@ -336,7 +298,6 @@ impl LandingSetup {
             })
     }
 
-    /// Open the stores, the strategy, and the held-out gate source.
     pub(crate) fn open(self) -> Result<LandingKit, String> {
         let Self {
             tasks_dir,
@@ -387,8 +348,6 @@ impl LandingSetup {
         let strategy = worker_registry()
             .build(strategy_name_for(Some(&policy)), &build_request)
             .map_err(|failure| failure.to_string())?;
-        // The git half of the landing: the candidate tree the held-out gate
-        // grades and the workspace preflight / re-materialization.
         let git_side = build_merge_submitter(&build_request);
 
         let agent = sandbox_agent_primitives(Some(&policy), &environ);
@@ -412,7 +371,6 @@ impl LandingSetup {
 }
 
 impl LandingKit {
-    /// The landing context one attempt under `worker_id` runs with.
     pub(crate) fn context<'k>(
         &'k self,
         worker_id: &'k str,
@@ -436,7 +394,6 @@ impl LandingKit {
         }
     }
 
-    /// Drive one orchestrator landing entry point to completion.
     pub(crate) fn block_on<T>(
         &self,
         attempt: impl std::future::Future<Output = Result<T, OrchestrateError>>,
@@ -451,7 +408,6 @@ impl LandingKit {
     }
 }
 
-/// The [`SubmitBuildRequest`] the worker builds, from the same policy.
 #[allow(clippy::too_many_arguments)]
 fn landing_build_request(
     policy: &Arc<WorkPolicy>,
@@ -494,7 +450,6 @@ fn landing_build_request(
     request
 }
 
-/// Print the outcome line and return the exit code.
 fn report(task_id: &str, outcome: &RelandOutcome, out: &mut dyn Write) -> i32 {
     match outcome {
         RelandOutcome::Landed {

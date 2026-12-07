@@ -1,54 +1,6 @@
-//! Claude Code skill installation -- `flywheel init`'s optional payload.
-//!
-//! `flywheel init` can drop a set of agent skills into the repo's
-//! `.claude/skills/` so the authoring pipeline (idea -> spec -> tasks ->
-//! held-out oracle -> retro -> proposals) is one slash command away in
-//! Claude Code:
-//!
-//! * `/fw-spec` -- interview an idea into ungameable, end-state success
-//!   criteria
-//! * `/fw-plan` -- compile a spec or request into right-sized tasks, each
-//!   spined on the strongest reward-hack-resistant grader the worker runs
-//!   out-of-band
-//! * `/fw-verify` -- blind-author the discriminating held-out test oracle
-//!   for those tasks before execute, so the agent never writes the test that
-//!   grades it
-//! * `/fw-retro` -- forensic audit of how the loop executed a phase; every
-//!   finding carries a re-runnable CLI pointer and stops at diagnosis
-//! * `/fw-improve` -- turn cited retro findings into ranked, scoped
-//!   proposals, each ending in a handoff (`/fw-spec`, `/fw-plan`, or accept)
-//!
-//! A sixth skill sits beside the authoring pipeline rather than in it:
-//!
-//! * `/flywheel-ops` -- operate the *running* loop: start and drain the
-//!   worker, read run state off grader receipts, and recover parked or
-//!   stranded work. It references only real `fw` verbs and `fw docs` topics
-//!   and points to `fw docs <topic>` for depth instead of duplicating it.
-//!
-//! The markdown lives as greenfield templates with `__FW_*__` placeholder
-//! tokens, embedded into this crate at compile time (see [`template`]) so
-//! the binary is self-contained. Directory tokens render to `fw project
-//! path` shell expressions (`$(fw project path --specs)`, ...), so a skill
-//! never hard-codes a path: specs, tasks, audits, and logs resolve at use
-//! time to the cwd project's dirs under `$FLYWHEEL_HOME/projects/<id>/`.
-//! The one repo-specific binding is `fw-plan`'s work-source kind, so a
-//! GitHub-source repo gets issue-creation instructions instead of
-//! task-file instructions.
-//!
-//! Every generated `SKILL.md` carries [`MANAGED_MARKER`] right after its
-//! frontmatter. Re-running `flywheel init` (e.g. after changing the work
-//! source) regenerates marker-bearing files in place;
-//! a file whose marker was removed is treated as user-owned and left
-//! untouched. Names are `fw-`-prefixed precisely to avoid colliding with
-//! generic command names (`/task`, `/define`) a repo may already have.
-
 use crate::policy::WorkPolicy;
 use std::path::{Path, PathBuf};
 
-/// Installed skill names. The first five are the authoring pipeline, in
-/// pipeline order; `flywheel-ops` is the operability companion (driving the
-/// already-built loop). Each becomes `.claude/skills/<name>/SKILL.md` and is
-/// invoked as `/<name>`.
 pub const SKILL_NAMES: [&str; 6] = [
     "fw-spec",
     "fw-plan",
@@ -58,20 +10,10 @@ pub const SKILL_NAMES: [&str; 6] = [
     "flywheel-ops",
 ];
 
-/// Sentinel line every generated SKILL.md carries (right after the
-/// frontmatter). Its presence is the regeneration contract: re-running
-/// `flywheel init` overwrites marker-bearing files with a fresh render;
-/// deleting the line hands the file to the user permanently.
 pub const MANAGED_MARKER: &str = "<!-- managed-by: flywheel init -->";
 
-/// Default install root, relative to the repo root `init` runs in.
 pub const DEFAULT_SKILLS_ROOT: &str = ".claude/skills";
 
-/// The shell expression a rendered skill uses for each flywheel directory.
-///
-/// Skills never hard-code a path: every directory is resolved at use time
-/// through `fw project path`, so the rendered text is the same for every
-/// repo and always names the cwd project's dirs under `$FLYWHEEL_HOME`.
 pub const SPECS_DIR_EXPR: &str = "$(fw project path --specs)";
 pub const TASKS_DIR_EXPR: &str = "$(fw project path --tasks)";
 pub const LOGS_DIR_EXPR: &str = "$(fw project path --logs)";
@@ -81,18 +23,12 @@ pub const VERIFICATION_DIR_EXPR: &str = "$(fw project path --root)/verification"
 pub const HELD_OUT_DIR_EXPR: &str = "$(fw project path --held-out)";
 pub const WORKTREES_DIR_EXPR: &str = "$(fw project path --worktrees)";
 
-/// The skill templates, embedded at build time from the single canonical
-/// copy under this crate's `skill_templates/` directory.
 macro_rules! skill_template {
     ($file:literal) => {
         include_str!(concat!("../skill_templates/", $file))
     };
 }
 
-/// The raw (unrendered) template for a skill or delivery block, `None` for
-/// an unknown name. Skill templates are keyed by their [`SKILL_NAMES`]
-/// entry; the two `fw-plan` delivery blocks are keyed
-/// `fw-plan-delivery-directory` / `fw-plan-delivery-github`.
 pub fn template(name: &str) -> Option<&'static str> {
     Some(match name {
         "fw-spec" => skill_template!("fw-spec.md"),
@@ -107,11 +43,6 @@ pub fn template(name: &str) -> Option<&'static str> {
     })
 }
 
-/// Failures of the skill render / install sweep.
-///
-/// A leftover `__FW_*__` token after substitution means the template and
-/// the renderer disagree about the placeholder set -- surfaced loudly so a
-/// drifted template can never ship a broken skill.
 #[derive(Debug, thiserror::Error)]
 pub enum SkillError {
     #[error("unknown skill template {0:?}")]
@@ -135,10 +66,6 @@ impl SkillError {
     }
 }
 
-/// The repo-specific values a skill render binds to: the work-source kind
-/// (and, for GitHub, its repo and label), which picks `fw-plan`'s delivery
-/// block. Directories are never bound here -- the rendered text resolves
-/// them through `fw project path` at use time (see [`SPECS_DIR_EXPR`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillRenderSettings {
     pub source_kind: String,
@@ -156,7 +83,6 @@ impl Default for SkillRenderSettings {
     }
 }
 
-/// Bind render settings to the effective policy (or the defaults).
 pub fn settings_from_policy(policy: Option<&WorkPolicy>) -> SkillRenderSettings {
     let Some(policy) = policy else {
         return SkillRenderSettings::default();
@@ -168,12 +94,6 @@ pub fn settings_from_policy(policy: Option<&WorkPolicy>) -> SkillRenderSettings 
     }
 }
 
-/// Outcome of one [`install_skills`] sweep, for operator output.
-///
-/// Paths are the written/skipped `SKILL.md` files. `created` did not exist
-/// before; `updated` carried the managed marker and was regenerated;
-/// `skipped` exists without the marker (user-owned) and was left
-/// byte-identical.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SkillInstallReport {
     pub created: Vec<PathBuf>,
@@ -185,7 +105,6 @@ fn read_template(name: &str) -> Result<&'static str, SkillError> {
     template(name).ok_or_else(|| SkillError::UnknownTemplate(name.to_owned()))
 }
 
-/// The `fw-plan` delivery section for the configured work source.
 fn delivery_block(settings: &SkillRenderSettings) -> Result<String, SkillError> {
     if settings.source_kind == "github"
         && let (Some(repo), Some(label)) = (&settings.github_repo, &settings.github_label)
@@ -202,11 +121,6 @@ fn delivery_block(settings: &SkillRenderSettings) -> Result<String, SkillError> 
         .to_owned())
 }
 
-/// Render one skill's `SKILL.md` content for `settings`.
-///
-/// Fails with [`SkillError::UnknownTemplate`] for a name outside
-/// [`SKILL_NAMES`] and [`SkillError::UnboundPlaceholder`] for a leftover
-/// placeholder token after substitution.
 pub fn render_skill(name: &str, settings: &SkillRenderSettings) -> Result<String, SkillError> {
     if !SKILL_NAMES.contains(&name) {
         return Err(SkillError::UnknownTemplate(name.to_owned()));
@@ -229,8 +143,6 @@ pub fn render_skill(name: &str, settings: &SkillRenderSettings) -> Result<String
         text = text.replace(token, value);
     }
     if let Some(idx) = text.find("__FW_") {
-        // Python: text[idx:].split("__", 2) -> ["", "FW_NAME", rest]; the
-        // first two joined by "__" name the offending token.
         let leftover: Vec<&str> = text[idx..].splitn(3, "__").collect();
         let near = leftover[..leftover.len().min(2)].join("__");
         return Err(SkillError::UnboundPlaceholder {
@@ -241,12 +153,6 @@ pub fn render_skill(name: &str, settings: &SkillRenderSettings) -> Result<String
     Ok(text)
 }
 
-/// Write (or regenerate) the managed skills under `dest_root`.
-///
-/// One sweep serves both the fresh-install and the reconfigure path: a
-/// missing `SKILL.md` is created, a marker-bearing one is regenerated for
-/// the (possibly changed) settings, and a file without the marker is
-/// user-owned and skipped untouched. `names` is normally [`SKILL_NAMES`].
 pub fn install_skills(
     dest_root: impl AsRef<Path>,
     settings: &SkillRenderSettings,
@@ -290,7 +196,6 @@ mod tests {
         }
     }
 
-    /// The repo-tree paths no rendered skill may name.
     const HARD_CODED: [&str; 7] = [
         ".flywheel/specs",
         ".flywheel/tasks",
@@ -300,8 +205,6 @@ mod tests {
         ".flywheel/proposals",
         ".flywheel/logs",
     ];
-
-    // --- rendering ----------------------------------------------------------
 
     #[test]
     fn every_skill_renders_with_default_settings() {
@@ -435,13 +338,10 @@ mod tests {
         };
         assert_eq!(settings_from_policy(Some(&policy)), github_settings());
         assert_eq!(settings_from_policy(None), SkillRenderSettings::default());
-        // A policy's paths never reach the render: dirs resolve at use time.
         let text = render_skill("fw-retro", &settings_from_policy(Some(&policy))).unwrap();
         assert!(!text.contains("custom/tasks"));
         assert!(!text.contains("state/"));
     }
-
-    // --- install / regenerate semantics -------------------------------------
 
     #[test]
     fn install_creates_then_updates_managed_files() {
@@ -461,7 +361,6 @@ mod tests {
         let plan = std::fs::read_to_string(root.join("fw-plan").join("SKILL.md")).unwrap();
         assert!(plan.contains("gh issue create"));
 
-        // A same-settings re-run still reports every managed file as updated.
         let third = install_skills(&root, &github_settings(), &SKILL_NAMES).unwrap();
         assert_eq!(third.updated.len(), SKILL_NAMES.len());
     }

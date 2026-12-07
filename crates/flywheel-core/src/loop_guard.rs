@@ -1,17 +1,3 @@
-//! Pure detector for repeated-failure (STUCK) and thrash (THRASH) loops.
-//!
-//! The harness feeds each iteration's `signals.tool_interactions` into
-//! [`LoopGuard::observe`] in arrival order; a returned [`LoopGuardVerdict`]
-//! tells the harness to abort the attempt and which transition to route to.
-//! The hang watchdog and harness wiring live in the harness; the
-//! `hang_timeout_seconds` knob is carried here as pure data only.
-//!
-//! See `docs/loop.md` for the surrounding design. The module is pure: no
-//! IO, no clock, no async.
-//!
-//! The input digest is `sha256` over [`stable_encode`], a deterministic
-//! structural encoding, so recorded digests stay comparable across runs.
-
 use crate::invoker::ToolInteraction;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -20,11 +6,6 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Write as _;
 
-/// Closed set of detector kinds.
-///
-/// `Stuck` is the repeated-failure block (FR-1) and `Thrash` is the
-/// identical-tuple repetition within a window (FR-2). The hang watchdog is
-/// orthogonal and produced by the harness, not this module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoopGuardVerdictKind {
@@ -47,10 +28,6 @@ impl fmt::Display for LoopGuardVerdictKind {
     }
 }
 
-/// One detector trip.
-///
-/// `tool_name` and `input_digest` identify the offending tuple so the
-/// harness can name it in audit events and operator surfaces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoopGuardVerdict {
     pub kind: LoopGuardVerdictKind,
@@ -59,13 +36,6 @@ pub struct LoopGuardVerdict {
     pub input_digest: String,
 }
 
-/// Threshold knobs. Each is independently disablable via `None` or `0`.
-///
-/// Defaults for the deterministic detectors are conservative on -- they key
-/// on byte-identical input digests, so a false positive requires the agent
-/// to literally repeat itself. `hang_timeout_seconds` ships disabled: no
-/// grounded value exists yet (see `docs/loop.md`), so this module carries
-/// the knob as pure data and the harness watchdog reads it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoopGuardConfig {
@@ -86,14 +56,10 @@ impl Default for LoopGuardConfig {
     }
 }
 
-/// `Some(threshold)` when a knob is enabled (present and positive).
 fn enabled(knob: Option<u32>) -> Option<u32> {
     knob.filter(|v| *v > 0)
 }
 
-/// Python `repr(float)`: shortest round-trip digits, fixed notation for
-/// exponents in `-4..16`, otherwise scientific with a signed, at least
-/// two-digit exponent.
 fn python_float_repr(value: f64) -> String {
     if value.is_nan() {
         return "nan".to_string();
@@ -146,7 +112,6 @@ fn python_float_repr(value: f64) -> String {
 }
 
 fn encode_str_into(out: &mut String, s: &str) {
-    // Length counts code points, not bytes.
     let _ = write!(out, "S:{}:{}", s.chars().count(), s);
 }
 
@@ -183,8 +148,6 @@ fn encode_into(out: &mut String, value: &Value) {
 }
 
 fn encode_map_into(out: &mut String, map: &Map<String, Value>) {
-    // Keys are sorted by their own stable encoding, so key-order noise in
-    // the source mapping never splits a digest.
     let mut items: Vec<(String, String)> = map
         .iter()
         .map(|(k, v)| {
@@ -206,19 +169,12 @@ fn encode_map_into(out: &mut String, map: &Map<String, Value>) {
     out.push('}');
 }
 
-/// Deterministic structural encoding of a tool-input value.
-///
-/// Byte-identical structured inputs collide and key-order noise in mappings
-/// does not split them. The encoding is tagged (`N`, `T`/`F`, `I:`, `X:`,
-/// `S:<len>:`, `L[...]`, `D{k=v,...}`) and is pinned byte-for-byte: string
-/// lengths count code points and floats use Python `repr` formatting.
 pub fn stable_encode(value: &Value) -> String {
     let mut out = String::new();
     encode_into(&mut out, value);
     out
 }
 
-/// [`stable_encode`] for a JSON object (the shape of every tool input).
 pub fn stable_encode_map(map: &Map<String, Value>) -> String {
     let mut out = String::new();
     encode_map_into(&mut out, map);
@@ -229,26 +185,16 @@ fn digest_encoded(encoded: &str) -> String {
     hex::encode(Sha256::digest(encoded.as_bytes()))
 }
 
-/// Lowercase hex sha256 of [`stable_encode`].
 pub fn value_digest(value: &Value) -> String {
     digest_encoded(&stable_encode(value))
 }
 
-/// Lowercase hex sha256 of [`stable_encode_map`] -- the `input_digest` the
-/// harness keys `blocked_implicit` and thrash detection on.
 pub fn tool_input_digest(tool_input: &Map<String, Value>) -> String {
     digest_encoded(&stable_encode_map(tool_input))
 }
 
 type Key = (String, String);
 
-/// Per-attempt accumulator over tool interactions.
-///
-/// Construct one per attempt and feed each iteration's
-/// `signals.tool_interactions` to [`LoopGuard::observe`] in arrival order.
-/// State accumulates across calls so detectors spanning multiple iterations
-/// work correctly; the guard is not designed to be reset or reused across
-/// attempts -- the harness builds a fresh one per attempt.
 #[derive(Debug, Clone)]
 pub struct LoopGuard {
     config: LoopGuardConfig,
@@ -278,13 +224,6 @@ impl LoopGuard {
         &self.config
     }
 
-    /// Feed one iteration's tool interactions in arrival order.
-    ///
-    /// Returns the first verdict produced by walking the sequence; the
-    /// repeated-failure (STUCK) detector is evaluated before the thrash
-    /// (THRASH) detector for the same interaction, so a call that is both
-    /// failing-and-repeating and thrashing returns STUCK (FR-6 precedence).
-    /// Empty sequences are a no-op and never produce a verdict.
     pub fn observe(&mut self, interactions: &[ToolInteraction]) -> Option<LoopGuardVerdict> {
         for interaction in interactions {
             let key: Key = (
@@ -312,8 +251,6 @@ impl LoopGuard {
                 self.consecutive_failures = 1;
             }
         } else {
-            // A non-failure (success, or pending result with no result
-            // block) breaks the consecutive failing streak per FR-1.
             self.last_failing_key = None;
             self.consecutive_failures = 0;
         }
@@ -339,9 +276,6 @@ impl LoopGuard {
         let threshold = enabled(self.config.thrash_repeat_threshold)?;
         let window = enabled(self.config.thrash_window)?;
 
-        // Keep the trailing `window - 1` prior calls, count this call among
-        // them, then append it: the window is this call plus its
-        // predecessors (`window >= 1`, `enabled` filters zero).
         while self.recent.len() >= window as usize {
             self.recent.pop_front();
         }
@@ -416,11 +350,8 @@ mod tests {
         }
     }
 
-    // --- stable encoding goldens ---
-
     #[test]
     fn stable_encode_matches_golden_byte_for_byte() {
-        // Golden encodings and digests for these inputs.
         let cases: Vec<(Value, &str, &str)> = vec![
             (
                 json!({"cmd": "ls"}),
@@ -561,8 +492,6 @@ mod tests {
         }
     }
 
-    // --- FR-1: repeated-failure (STUCK) ---
-
     #[test]
     fn three_consecutive_identical_failures_trip_stuck_at_threshold_three() {
         let mut guard = LoopGuard::new(config(Some(3), None, None));
@@ -639,7 +568,6 @@ mod tests {
                 .observe(&[pending("u1"), pending("u1"), pending("u1")])
                 .is_none()
         );
-        // An explicit `is_error: null` is likewise not a failure.
         let unknown = interaction("u1", ls(), Some(None));
         assert!(
             guard
@@ -659,8 +587,6 @@ mod tests {
         let verdict = guard.observe(&stream).unwrap();
         assert_eq!(verdict.kind, LoopGuardVerdictKind::Stuck);
     }
-
-    // --- FR-2: thrash (THRASH) ---
 
     #[test]
     fn thrash_trips_on_identical_successes_within_window() {
@@ -687,7 +613,6 @@ mod tests {
             succeeding("u3", json!({"cmd": "decoy-a"})),
             succeeding("u4", json!({"cmd": "decoy-b"})),
             succeeding("u5", json!({"cmd": "decoy-c"})),
-            // The trailing 3-call window now holds only decoys.
             succeeding("u6", target),
         ];
         assert!(guard.observe(&stream).is_none());
@@ -697,7 +622,6 @@ mod tests {
     #[test]
     fn thrash_window_counts_the_current_call_and_its_window_minus_one_predecessors() {
         let target = json!({"cmd": "target"});
-        // window 3: target, decoy, target -> both targets share the window.
         let mut guard = LoopGuard::new(config(None, Some(2), Some(3)));
         let verdict = guard
             .observe(&[
@@ -709,7 +633,6 @@ mod tests {
         assert_eq!(verdict.kind, LoopGuardVerdictKind::Thrash);
         assert!(verdict.reason.starts_with("2 repeats of 'Bash'"));
 
-        // window 3: the first target is the 4th-most-recent call -> no trip.
         let mut guard = LoopGuard::new(config(None, Some(2), Some(3)));
         let verdict = guard.observe(&[
             succeeding("u1", target.clone()),
@@ -720,7 +643,6 @@ mod tests {
         assert!(verdict.is_none());
         assert_eq!(guard.recent.len(), 3);
 
-        // window 1 holds only the current call: threshold 1 trips at once.
         let mut guard = LoopGuard::new(config(None, Some(1), Some(1)));
         assert!(guard.observe(&[succeeding("u1", target)]).is_some());
         assert_eq!(guard.recent.len(), 1);
@@ -735,8 +657,6 @@ mod tests {
         assert_eq!(verdict.kind, LoopGuardVerdictKind::Thrash);
     }
 
-    // --- FR-6: precedence ---
-
     #[test]
     fn precedence_stuck_wins_when_both_detectors_would_trip() {
         let mut guard = LoopGuard::new(config(Some(3), Some(3), Some(10)));
@@ -745,8 +665,6 @@ mod tests {
         let verdict = guard.observe(&stream).unwrap();
         assert_eq!(verdict.kind, LoopGuardVerdictKind::Stuck);
     }
-
-    // --- Edge cases ---
 
     #[test]
     fn empty_interactions_is_a_noop() {
@@ -766,8 +684,6 @@ mod tests {
         assert_eq!(partial.thrash_window, Some(0));
         assert_eq!(partial.repeated_tool_failure_threshold, Some(3));
     }
-
-    // --- FR-5: each disabled threshold never trips ---
 
     #[test]
     fn disabled_knobs_never_trip() {
@@ -790,8 +706,6 @@ mod tests {
             assert!(guard.recent.is_empty());
         }
     }
-
-    // --- Config carries the watchdog knob as pure data ---
 
     #[test]
     fn hang_timeout_seconds_is_a_pure_data_field() {

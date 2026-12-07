@@ -1,7 +1,3 @@
-//! `validating`-seat routing for a command grader whose subprocess never
-//! started: a harness crash (`INTERNAL_ERROR`), never a verdict on the
-//! agent's work (`FAILED_VALIDATION`).
-
 use super::support::*;
 use crate::events::DomainEventPayload;
 use crate::harness::HarnessConfig;
@@ -10,8 +6,6 @@ use crate::store::{DomainEventStore, GraderResultStore, LifecycleStore};
 use crate::task::{Grader, GraderType, TranscriptGrader};
 use std::path::PathBuf;
 
-/// A worktree path that does not exist: every command grader's spawn fails
-/// on the missing working directory before the child process starts.
 fn missing_worktree(dir: &tempfile::TempDir) -> PathBuf {
     dir.path().join("worktree-removed-before-grading")
 }
@@ -24,8 +18,6 @@ fn spawn_failure_config(dir: &tempfile::TempDir, max_retries: u32) -> HarnessCon
     }
 }
 
-/// A transcript grader no scripted iteration can breach, placed ahead of a
-/// command grader so the command grader's ordinal is not zero.
 fn lenient_transcript() -> Grader {
     Grader::Transcript(TranscriptGrader {
         max_turns: Some(1_000),
@@ -49,7 +41,6 @@ async fn spawn_failed_command_grader_is_an_internal_error_not_a_validation_failu
         .run(&task, &mut lc, &spawn_failure_config(&dir, 0), invoke)
         .await;
 
-    // Retry budget 0: INTERNAL_ERROR walks straight on to FAILED.
     assert_eq!(outcome.lifecycle.status, Status::Failed);
     assert_eq!(outcome.attempts.len(), 1);
     let attempt = &outcome.attempts[0];
@@ -62,7 +53,6 @@ async fn spawn_failed_command_grader_is_an_internal_error_not_a_validation_failu
         attempt.error
     );
 
-    // The spawn error text recorded on the grader row is carried verbatim.
     let rows = h.store.list_grader_results("run-spawn-fail", 1).unwrap();
     assert_eq!(rows.len(), 1, "the first spawn failure stops the suite");
     let row = &rows[0];
@@ -75,8 +65,6 @@ async fn spawn_failed_command_grader_is_an_internal_error_not_a_validation_failu
         format!("command grader \"build\" failed to start: {spawn_error}")
     );
 
-    // One harness.crash carrying the spawn-failure classification and the
-    // failing grader's identity; never a signal or judge classification.
     let crashes = h.sink.of_kind("run-spawn-fail", "harness.crash");
     assert_eq!(crashes.len(), 1);
     let crash = &crashes[0].payload;
@@ -86,8 +74,6 @@ async fn spawn_failed_command_grader_is_an_internal_error_not_a_validation_failu
     assert_eq!(crash["message"], attempt.error.as_str());
     assert_eq!(crashes[0].attempt_number, Some(1));
 
-    // The ledger walks VALIDATING -> INTERNAL_ERROR -> FAILED, never
-    // through FAILED_VALIDATION.
     let targets: Vec<Status> = h
         .store
         .list_domain_events("run-spawn-fail")

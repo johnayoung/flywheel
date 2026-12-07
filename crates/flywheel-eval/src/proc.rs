@@ -1,9 +1,3 @@
-//! Running a command the way graders run: `/bin/sh -c` in its own process
-//! group, output captured to a log file, a wall-clock bound that kills the
-//! whole group (on Windows, the command itself: no process groups), and optionally under a named lock (a hub lease with a
-//! `flock` fallback, the `scripts/check.sh` convention), so eval's oracle
-//! runs and trials take turns with every other test suite on the machine.
-
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -11,17 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// How much of a log the outcome keeps.
 pub const TAIL_BYTES: usize = 8192;
 
-/// How a command ended.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ran {
-    /// The exit code; `None` when killed by a signal or the timeout.
     pub code: Option<i32>,
     pub timed_out: bool,
     pub secs: f64,
-    /// The last [`TAIL_BYTES`] of its combined output.
     pub tail: String,
 }
 
@@ -30,7 +20,6 @@ impl Ran {
         self.code == Some(0) && !self.timed_out
     }
 
-    /// `exit 1`, `timed out after 30s`, `killed by a signal`.
     pub fn describe(&self) -> String {
         match (self.code, self.timed_out) {
             (_, true) => format!("timed out after {:.0}s", self.secs),
@@ -40,20 +29,14 @@ impl Ran {
     }
 }
 
-/// The turn-taking a command runs under.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", content = "with", rename_all = "snake_case")]
 pub enum Locking {
-    /// Run as is.
     #[default]
     None,
-    /// `flock PATH` (exclusive).
     Flock(PathBuf),
-    /// `fw hub lease run RESOURCE` (waiting up to `wait`), taking `flock`
-    /// too (or instead, when no hub answers): what `scripts/check.sh` does.
     Lease {
         fw: PathBuf,
-        /// `--url` and the like, naming which hub.
         endpoint: Vec<String>,
         resource: String,
         shared: bool,
@@ -62,12 +45,10 @@ pub enum Locking {
         note: String,
         flock: Option<PathBuf>,
     },
-    /// Each in turn, outermost first.
     Chain(Vec<Locking>),
 }
 
 impl Locking {
-    /// The argv prefix that wraps a command in this turn-taking.
     pub fn prefix(&self) -> Vec<String> {
         match self {
             Self::None => Vec::new(),
@@ -111,8 +92,6 @@ impl Locking {
     }
 }
 
-/// An exclusive `flock` on a file, held until dropped (the file is
-/// created).
 pub struct FileLock {
     _file: std::fs::File,
 }
@@ -127,14 +106,11 @@ impl FileLock {
             .truncate(false)
             .write(true)
             .open(path)?;
-        // flock(2) on unix (what `scripts/check.sh`'s `flock` takes),
-        // LockFileEx on Windows.
         file.lock()?;
         Ok(Self { _file: file })
     }
 }
 
-/// What to run.
 #[derive(Debug, Clone, Default)]
 pub struct Spec<'a> {
     pub argv: Vec<String>,
@@ -142,13 +118,11 @@ pub struct Spec<'a> {
     pub env: Vec<(String, String)>,
     pub unset: Vec<String>,
     pub timeout: Option<Duration>,
-    /// Where the combined output goes (else a temporary file).
     pub log: Option<&'a Path>,
     pub locking: Locking,
 }
 
 impl Spec<'_> {
-    /// `/bin/sh -c CMD`.
     pub fn shell(cmd: &str) -> Self {
         Self {
             argv: vec!["/bin/sh".into(), "-c".into(), cmd.into()],
@@ -167,8 +141,6 @@ fn tail_of(path: &Path) -> String {
     String::from_utf8_lossy(&bytes[start..]).into_owned()
 }
 
-/// Run `spec` to completion (or its timeout, which kills its process
-/// group). An `Err` is a failure to start it at all.
 pub fn run(spec: &Spec<'_>) -> std::io::Result<Ran> {
     let mut argv = spec.locking.prefix();
     argv.extend(spec.argv.iter().cloned());
@@ -204,7 +176,6 @@ pub fn run(spec: &Spec<'_>) -> std::io::Result<Ran> {
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
-    // Its own process group, so a timeout reaches every child.
     // SAFETY: setpgid is async-signal-safe and touches only this child.
     #[cfg(unix)]
     unsafe {

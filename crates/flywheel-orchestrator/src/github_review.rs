@@ -1,59 +1,3 @@
-//! GitHub PR review-thread work source: a reviewer's request becomes work.
-//!
-//! A third GitHub adapter, distinct from [`crate::github`] (labeled
-//! issues) and [`crate::github_ci`] (failed CI runs). This one lists a
-//! repo's open pull requests' UNRESOLVED review threads through the same
-//! injectable [`GhRunner`] seam, but via `gh api graphql`, because the
-//! `isResolved` thread state the candidate filter depends on is
-//! GraphQL-only (spec 00053 D-2), and compiles each unresolved thread into
-//! a [`WorkItem`] the orchestrator drives an agent to address. The three
-//! adapters never mix: issues, CI failures, and review threads have
-//! different listing, keying, and write-back, so each lives behind its own
-//! `--source` selector (D-1).
-//!
-//! Thread -> Task compilation:
-//!
-//! * `id` is `prc-<digest(thread_node_id)>`: STABLE for a given review
-//!   thread across polls and across appended replies (D-3), so one thread
-//!   is ONE work item, not a fresh one every time a reviewer comments. It
-//!   is NOT keyed on a comment id or comment count (those advance on every
-//!   reply, which would re-queue the same concern endlessly).
-//! * `graders` come solely from the policy's default graders (the
-//!   `verify` config key), NEVER from the thread's `isResolved` state and
-//!   never compiled from the review comment text (D-4). A review comment is
-//!   subjective and not itself a check, so a thread that resolves to ZERO
-//!   graders is **not runnable**: it is skipped and logged rather than run
-//!   ungated or graded by a fabricated rubric. Resolution status is read
-//!   ONLY to select candidate threads; it is never the verdict.
-//! * `source_version` digests the thread's comment bodies + `isResolved` +
-//!   `isOutdated` + latest comment timestamp, so a new reply changes the
-//!   change-token even though the item id is stable.
-//! * `source_url` locates the thread; `source_kind` marks the review
-//!   provenance; `source_ref` encodes `{repo}#{pr}#{thread_id}` so the
-//!   report path can recover both the PR (to post on) and the thread (to
-//!   reference) (D-6).
-//!
-//! Malformed `gh` output is read at two grains. A broken top-level
-//! envelope (invalid JSON, a non-object payload, a thread missing its node
-//! id so it cannot even be named, or a non-zero `gh` exit) fails the
-//! listing rather than returning an empty list: a parse break or auth
-//! failure must never masquerade as "every thread is resolved". But a
-//! single *identifiable* thread node (its node id is in hand) that fails
-//! to compile (malformed comments substructure, an invalid compiled task)
-//! is dropped one at a time: it is counted and logged by node id, and the
-//! surviving valid threads on the page still return, so one bad node never
-//! blanks the whole listing. If the page listed threads yet *every* one was
-//! dropped, the listing fails with the first dropped node's error instead
-//! of returning an empty list (same rule as the issue and CI sources).
-//!
-//! Outbound: [`GithubReviewWorkSource::report`] posts the run's grader
-//! receipts as a PR comment via `gh pr comment` (the PR parsed back out of
-//! `source_ref`). It issues NO resolve/reply mutation: the harness never
-//! resolves a thread, so the exact state that must stay untrusted cannot
-//! be flipped by the report path (D-5).
-//!
-//! Authoritative spec: `docs/work-sources.md` (`github_review`).
-
 use crate::github::{
     GhRunner, ProcessGhRunner, STOP_SOURCE_TRUNCATION, STOP_ZERO_GRADER_DROP, build_error,
     emit_truncation_warning, format_report_body, py_str, py_truthy, py_type_name, run_gh,
@@ -67,18 +11,12 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Provenance `source_kind` for emitted items and `source_syncs` rows.
 pub const GITHUB_REVIEW_SOURCE_KIND: &str = "github_review";
 
-/// One bounded page per axis. A truncated page is LOGGED (and recorded on
-/// the stop ledger), never read as "no work".
 pub const PR_PAGE: usize = 50;
 pub const THREAD_PAGE: usize = 50;
 pub const COMMENT_PAGE: usize = 50;
 
-/// The single GraphQL query: open PRs and their review threads, with each
-/// thread's comments (body, author, timestamp, url). `pageInfo.hasNextPage`
-/// on every connection lets the adapter detect, and log, truncation.
 pub fn graphql_query() -> String {
     format!(
         "query($owner: String!, $name: String!) {{
@@ -115,20 +53,10 @@ pub fn graphql_query() -> String {
     )
 }
 
-/// Stable item id for a review thread, keyed on its GraphQL node id (D-3).
-///
-/// A digest keeps the id well-formed regardless of the node id's
-/// characters and stable across polls and appended replies, so one thread
-/// is one item.
 pub fn review_item_id(thread_node_id: &str) -> String {
     format!("prc-{}", &sha256_hex(thread_node_id)[..16])
 }
 
-/// Read a value that must be a JSON object or fail with the branded error.
-///
-/// A missing or wrong-typed node in the GraphQL response is malformed
-/// output, not "no work": surfacing it keeps a parse break from reading as
-/// a repo with no unresolved threads.
 fn require_object<'a>(
     value: Option<&'a Value>,
     what: &str,
@@ -142,7 +70,6 @@ fn require_object<'a>(
     }
 }
 
-/// Read a GraphQL connection's `nodes` list or fail with the branded error.
 fn nodes<'a>(
     connection: &'a Map<String, Value>,
     what: &str,
@@ -156,7 +83,6 @@ fn nodes<'a>(
     }
 }
 
-/// Whether a GraphQL connection has an unread next page.
 fn truncated(connection: &Map<String, Value>) -> bool {
     connection
         .get("pageInfo")
@@ -164,7 +90,6 @@ fn truncated(connection: &Map<String, Value>) -> bool {
         .is_some_and(|page| py_truthy(page.get("hasNextPage")))
 }
 
-/// `owner/repo#<pr>#<thread_id>` -> `(repo, pr, thread_id)` (D-6).
 fn parse_review_source_ref(source_ref: &str) -> Result<(&str, &str, &str), WorkSourceError> {
     let parts: Vec<&str> = source_ref.split('#').collect();
     match parts.as_slice() {
@@ -183,14 +108,6 @@ fn parse_review_source_ref(source_ref: &str) -> Result<(&str, &str, &str), WorkS
     }
 }
 
-/// Unresolved PR review threads in one GitHub repo, compiled to tasks.
-///
-/// `runner` is the `gh` subprocess seam: production uses the real CLI,
-/// tests inject a scripted runner returning canned stdout. `log` (when
-/// provided) receives one line per skipped thread (no default grader
-/// policy, or a malformed identifiable node) and one line when a listing
-/// page truncates, so non-runnable threads and dropped work are visible
-/// rather than silently absent.
 pub struct GithubReviewWorkSource {
     repo: String,
     default_graders: Vec<Grader>,
@@ -211,8 +128,6 @@ impl fmt::Debug for GithubReviewWorkSource {
 }
 
 impl GithubReviewWorkSource {
-    /// A source over `repo`'s unresolved review threads, driven by the
-    /// real `gh` binary. `repo` must be a non-empty `owner/repo`.
     pub fn new(repo: impl Into<String>) -> Result<Self, WorkSourceError> {
         let repo = repo.into();
         if repo.is_empty() || !repo.contains('/') {
@@ -230,13 +145,11 @@ impl GithubReviewWorkSource {
         })
     }
 
-    /// The `[[defaults.graders]]` every review item is graded by.
     pub fn with_default_graders(mut self, graders: Vec<Grader>) -> Self {
         self.default_graders = graders;
         self
     }
 
-    /// Replace the `gh` subprocess seam.
     pub fn with_runner(mut self, runner: Arc<dyn GhRunner>) -> Self {
         self.runner = runner;
         self
@@ -260,9 +173,6 @@ impl GithubReviewWorkSource {
         &self.default_graders
     }
 
-    /// Number of identifiable thread nodes the most recent
-    /// [`WorkSource::list_work`] dropped because they could not be
-    /// compiled. Reset by every listing; the no-grader gate is not counted.
     pub fn last_skipped_count(&self) -> usize {
         self.last_skipped_count.load(Ordering::SeqCst)
     }
@@ -279,10 +189,6 @@ impl GithubReviewWorkSource {
         }
     }
 
-    /// Log a one-page truncation and record one durable stop event.
-    ///
-    /// Both are pure side channels: the returned work sequence is
-    /// unchanged whether or not a sink is wired.
     fn note_truncation(&self, what: &str) {
         emit_truncation_warning(self.log.as_ref(), "github_review", what);
         self.stop(
@@ -297,8 +203,6 @@ impl GithubReviewWorkSource {
         node_id: &str,
         pr_number: i64,
     ) -> Result<Option<WorkItem>, WorkSourceError> {
-        // Resolution state is the candidate FILTER only, never the verdict
-        // (D-4): skip resolved threads, but do not derive a grade from it.
         if py_truthy(thread.get("isResolved")) {
             return Ok(None);
         }
@@ -411,7 +315,6 @@ impl WorkSource for GithubReviewWorkSource {
         GITHUB_REVIEW_SOURCE_KIND
     }
 
-    /// The source's locus for `source_syncs` (D-6): the `owner/repo`.
     fn source_name(&self) -> String {
         self.repo.clone()
     }
@@ -468,16 +371,11 @@ impl WorkSource for GithubReviewWorkSource {
                 let node_id = match thread_obj.get("id") {
                     Some(Value::String(id)) if !id.is_empty() => id,
                     _ => {
-                        // No stable id means the node cannot be named or
-                        // keyed: an identity break, not a skippable node.
                         return Err(WorkSourceError::new(format!(
                             "gh api graphql review thread missing string 'id': {thread}"
                         )));
                     }
                 };
-                // Past this point the node is identifiable, so any compile
-                // failure is demoted to a per-node skip naming the thread,
-                // leaving the surviving valid threads intact.
                 match self.compile_identified_thread(thread_obj, node_id, number) {
                     Ok(Some(item)) => items.push(item),
                     Ok(None) => {}
@@ -502,10 +400,6 @@ impl WorkSource for GithubReviewWorkSource {
                 self.repo
             ));
         }
-        // A parse break must never masquerade as "every thread is resolved":
-        // if threads were listed yet nothing compiled because nodes were
-        // dropped, surface the first skip's error rather than an empty list
-        // (an empty list would let the reconciler interrupt every live run).
         if items.is_empty()
             && let Some(exc) = first_skip
         {
@@ -514,13 +408,6 @@ impl WorkSource for GithubReviewWorkSource {
         Ok(items)
     }
 
-    /// Post the run's grader receipts as a PR comment (D-5).
-    ///
-    /// The PR number is parsed back out of the item's `source_ref`
-    /// (`owner/repo#<pr>#<thread_id>`); GraphQL node ids contain no `#`,
-    /// so the delimiter is unambiguous. No resolve/reply mutation is ever
-    /// issued: the harness never flips a thread's resolution state, which
-    /// is the one signal that must stay untrusted.
     fn report(&self, report: &WorkReport) -> Result<(), WorkSourceError> {
         let (repo, pr_number, _) = parse_review_source_ref(&report.source_ref)?;
         let body = format_report_body(report);
@@ -532,8 +419,6 @@ impl WorkSource for GithubReviewWorkSource {
     }
 }
 
-/// The factory behind the `github_review` kind: `[source] repo` is
-/// required; the context's default graders and sinks are wired in.
 pub fn build_github_review_source(
     context: &SourceBuildContext,
 ) -> Result<Box<dyn WorkSource>, SourceRegistryError> {
@@ -634,8 +519,6 @@ mod tests {
     fn ids(items: &[WorkItem]) -> Vec<String> {
         items.iter().map(|i| i.task.id.clone()).collect()
     }
-
-    // --- inbound: list_work ------------------------------------------------
 
     #[test]
     fn list_work_queries_graphql() {
@@ -956,8 +839,6 @@ mod tests {
         assert!(err.contains("missing string 'id'"), "{err}");
     }
 
-    // --- skip-bad-item: one identifiable node is skipped -------------------------
-
     fn bad_thread(node_id: &str) -> Value {
         json!({
             "id": node_id,
@@ -1047,8 +928,6 @@ mod tests {
         assert_eq!(src.last_skipped_count(), 1);
     }
 
-    // --- outbound: report ----------------------------------------------------------
-
     fn report(source_ref: &str) -> WorkReport {
         WorkReport {
             task_id: "prc-x".into(),
@@ -1106,8 +985,6 @@ mod tests {
         assert!(format!("{src:?}").contains("octo/widgets"));
     }
 
-    // --- registry wiring -------------------------------------------------------------
-
     #[test]
     fn github_review_factory_reads_settings() {
         let mut registry = default_registry();
@@ -1138,9 +1015,6 @@ mod tests {
             "cannot build github_review source: [source] repo is required"
         );
     }
-
-    // --- mutation-survey pins (thread url, version seed, compile failures,
-    // report errors) -----------------------------------------------------------
 
     #[test]
     fn thread_url_is_the_first_comment_url() {

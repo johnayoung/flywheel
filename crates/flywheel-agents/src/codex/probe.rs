@@ -1,10 +1,3 @@
-//! Installation and authentication probe for the OpenAI Codex CLI.
-//!
-//! Evidence-based, never definitive about billing: `~/.codex/auth.json` is
-//! a strong indication of account-session auth; `OPENAI_API_KEY` indicates
-//! API-backed auth; both present is mixed (the API key may shadow the
-//! account session). Evidence strings carry names and paths only.
-
 use crate::models::{AgentProbeResult, AssuranceLevel, AuthenticationKind};
 use crate::probe::{ProbeEnvironment, find_executable, read_version};
 

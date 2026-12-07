@@ -1,53 +1,3 @@
-//! The Postgres [`ClaimStore`]: the durable, network-addressable backend for
-//! the orchestrator's leases, ledgers, and WorkGraph catalog. Mirrors
-//! [`flywheel_core::store_postgres::PostgresStore`] operationally -- one
-//! connection behind a mutex, a validated schema pinned on the session
-//! `search_path`, an advisory-locked bootstrap -- but owns only the
-//! orchestrator tables and its own `orchestrator_schema_version` sentinel, so
-//! it can share a database (under the same or a different schema) with the
-//! core store without either touching the other's tables.
-//!
-//! Timestamps are `TIMESTAMPTZ` (compared temporally, never as text), `*_json`
-//! columns are `JSONB`, ids are `BIGSERIAL`. Workers can share one database
-//! and agree on lease expiry, ledger order, and catalog contents.
-//!
-//! Concurrency model: `acquire_claim` takes a transaction-scoped advisory
-//! lock ([`CLAIM_ACQUIRE_LOCK_KEY`], the Postgres analog of SQLite's `BEGIN
-//! IMMEDIATE`) so the conflict-key check and the `ON CONFLICT` upsert are one
-//! serialized check-and-write across every connection on the store; the
-//! upsert's `WHERE` is the optimistic-concurrency guard (a live lease held by
-//! a different worker updates no row and returns `None`). Every ledger row
-//! commits in the same transaction as the `task_claims` change it describes.
-//!
-//! Query behavior worth knowing:
-//!
-//! * conflict-key overlap is decided in SQL with the JSONB `?|` operator
-//!   instead of fetching every live row's keys and intersecting client-side;
-//! * `sweep_expired_claims` reaps and journals in one statement (a
-//!   data-modifying CTE) instead of one `INSERT` round trip per lapsed claim;
-//! * snapshot items and dependency edges are bulk-inserted through `unnest`
-//!   instead of one `INSERT` per row;
-//! * `list_claims` and `list_work_items` are ordered by `task_id`, as the
-//!   trait documents;
-//! * `*_json` set columns read back as [`encode_str_set`] canonical text
-//!   (ASCII-escaped, as the SQLite and in-memory stores return) rather than
-//!   the server's JSONB rendering;
-//! * every table is partitioned by the opaque `project_id` key the opener
-//!   supplies ([`PostgresClaimStore::connect_partition`]); every statement
-//!   binds it, so many projects share one database (one DSN) without seeing
-//!   each other's leases, ledgers, or catalog;
-//! * the schema version is checked before any DDL: a behind schema is
-//!   refused naming `fw db upgrade` ([`PostgresClaimStore::upgrade`]), which
-//!   migrates any of v1..v10 in place -- nothing migrates implicitly on open;
-//! * `idx_orchestrator_stop_events_kind` backs the human-review queue read,
-//!   matching the index the SQLite port declares;
-//! * free-form text -- stop-event `detail` and `source_syncs.error` -- is
-//!   written with every U+0000 replaced by U+FFFD ([`nul_free_text`]), as the
-//!   core Postgres store does for run data: `TEXT` cannot hold NUL, and those
-//!   strings carry lossily decoded process output (setup-hook stderr tails,
-//!   grader excerpts) whose refusal would roll back the claim release the
-//!   stop row commits with. Identity columns are bound verbatim.
-
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -82,27 +32,10 @@ use crate::store_registry::{
     BackendSpec, BuildRequest, ClaimStoreBuilder, CoreStoreBuilder, RegistryError, StoreRegistries,
 };
 
-/// The registry name both families select the Postgres backend by.
 pub const POSTGRES_BACKEND: &str = "postgres";
 
-/// Fixed key serializing every `acquire_claim` transaction on a database.
-///
-/// Under the default `READ COMMITTED` isolation the conflict-key check and
-/// the row upsert are otherwise a check-then-act race: two different
-/// `task_id`s with overlapping conflict keys could each pass the pre-check
-/// before either commits. Taken unconditionally (an empty-key claim must not
-/// slip between a keyed claim's check and its upsert) and released at
-/// commit or rollback. Distinct from [`BOOTSTRAP_LOCK_KEY`] so runtime
-/// claims never wait on a bootstrap. `0x666C7977` == `"flyw"`; every worker
-/// takes the same key, so they serialize against each other.
 pub const CLAIM_ACQUIRE_LOCK_KEY: i64 = 0x666C_7977;
 
-/// The orchestrator DDL (every statement idempotent), the Postgres mirror of
-/// the SQLite store's: every table leads with the opaque `project_id`
-/// partition key, which leads each natural primary key and every hot index
-/// of the surrogate-id ledgers; the sentinel is `(version, id)`, version
-/// first. Table-level constraints sit one per line (the in-place upgrade
-/// re-adds them from these statements).
 pub const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS task_claims (
   project_id         TEXT NOT NULL,
@@ -254,8 +187,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_orchestrator_session_pause_clears_pause
   ON orchestrator_session_pause_clears (project_id, pause_id);
 ";
 
-// --- Error and value helpers ------------------------------------------------------------
-
 fn db(err: postgres::Error) -> ClaimStoreError {
     ClaimStoreError::Backend(Box::new(PostgresError::new(err)))
 }
@@ -264,13 +195,10 @@ fn col<'a, T: FromSql<'a>>(row: &'a Row, idx: usize) -> Result<T, ClaimStoreErro
     row.try_get(idx).map_err(db)
 }
 
-/// A persisted `INTEGER` column read as the trait's `i64`.
 fn col_int4(row: &Row, idx: usize) -> Result<i64, ClaimStoreError> {
     col::<i32>(row, idx).map(i64::from)
 }
 
-/// Narrow a trait `i64` to an `INTEGER` column, refusing values that do not
-/// fit instead of letting the server truncate or reject them opaquely.
 fn int4(value: i64, column: &'static str) -> Result<i32, ClaimStoreError> {
     i32::try_from(value).map_err(|_| {
         ClaimStoreError::Backend(Box::new(IntegerOutOfRange {
@@ -281,8 +209,6 @@ fn int4(value: i64, column: &'static str) -> Result<i32, ClaimStoreError> {
     })
 }
 
-/// Truncate to microsecond precision -- what `TIMESTAMPTZ` carries -- so a
-/// value handed back by a verb equals the one a later read returns.
 fn to_micros(ts: DateTime<Utc>) -> DateTime<Utc> {
     let nanos = ts.nanosecond();
     let trimmed = nanos - nanos % 1_000;
@@ -294,9 +220,6 @@ fn lease_duration(lease_seconds: f64) -> Duration {
     Duration::microseconds(micros as i64)
 }
 
-/// `now + lease_seconds` truncated to micros, or `None` when the seconds are
-/// NaN or the sum leaves the representable timestamp range (mirrors
-/// `claims::lease_expiry`).
 fn lease_expiry(now: DateTime<Utc>, lease_seconds: f64) -> Option<DateTime<Utc>> {
     if lease_seconds.is_nan() {
         return None;
@@ -312,21 +235,16 @@ fn checked_lease_expiry(
     lease_expiry(now, lease_seconds).ok_or(ClaimStoreError::LeaseOutOfRange { lease_seconds, now })
 }
 
-/// `min(reset_at, now + ceiling)` when pausing is enabled and the horizon is
-/// strictly after `now`; `None` otherwise (the same clamp every backend
-/// applies, so the unbounded-pause failure mode is unreachable here too).
 fn clamp_pause(
     reset_at: DateTime<Utc>,
     now: DateTime<Utc>,
     ceiling_seconds: f64,
 ) -> Option<DateTime<Utc>> {
-    // NaN is disabled too, matching the old saturating behavior.
     if ceiling_seconds.is_nan() || ceiling_seconds <= 0.0 {
         return None;
     }
     let reset_at = to_micros(reset_at);
     let now = to_micros(now);
-    // A horizon past the timestamp range cannot bind; the reset wins.
     let pause_until = lease_expiry(now, ceiling_seconds).map_or(reset_at, |c| reset_at.min(c));
     (pause_until > now).then_some(pause_until)
 }
@@ -343,8 +261,6 @@ fn require_review_reason(reason: &str) -> Result<(), ClaimStoreError> {
     })
 }
 
-/// Refuse a snapshot that names one task twice before any row is written,
-/// so a refused snapshot leaves no header behind.
 fn require_unique_snapshot_items(items: &[GraphSnapshotItem]) -> Result<(), ClaimStoreError> {
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for item in items {
@@ -357,14 +273,10 @@ fn require_unique_snapshot_items(items: &[GraphSnapshotItem]) -> Result<(), Clai
     Ok(())
 }
 
-/// A string set as the JSONB array value the column stores (sorted, so the
-/// server's rendering and [`encode_str_set`] agree on element order).
 fn set_value(values: &BTreeSet<String>) -> Value {
     Value::Array(values.iter().cloned().map(Value::String).collect())
 }
 
-/// Re-canonicalize a JSONB set rendered by the server into the
-/// [`encode_str_set`] text every other backend returns.
 fn canonical_set_text(rendered: &str) -> Result<String, ClaimStoreError> {
     Ok(encode_str_set(&decode_str_set(rendered)?))
 }
@@ -372,8 +284,6 @@ fn canonical_set_text(rendered: &str) -> Result<String, ClaimStoreError> {
 fn search_path_sql(schema: &str) -> String {
     format!("SET search_path TO \"{schema}\", public")
 }
-
-// --- Row mappers -------------------------------------------------------------------------
 
 const CLAIM_COLUMNS: &str = "task_id, worker_id, claimed_at, lease_expires_at, version";
 
@@ -427,12 +337,9 @@ fn row_to_review_entry(row: &Row) -> Result<HumanReviewQueueEntry, ClaimStoreErr
     })
 }
 
-/// The pause columns joined with the row's clear record (`p` the pause,
-/// `c` its clear).
 const PAUSE_COLUMNS: &str = "p.id, p.account, p.run_id, p.reset_at, p.pause_until, \
      p.recorded_at, c.cleared_at, c.via, c.reason";
 
-/// The pause table left-joined with its clear record in the same partition.
 const PAUSE_JOIN: &str = "orchestrator_session_pauses p \
      LEFT JOIN orchestrator_session_pause_clears c \
      ON c.project_id = p.project_id AND c.pause_id = p.id";
@@ -468,8 +375,6 @@ fn row_to_snapshot(row: &Row) -> Result<GraphSnapshotRecord, ClaimStoreError> {
     })
 }
 
-/// JSONB set columns are cast to text so the read-back decodes through the
-/// same [`decode_str_set`] the SQLite TEXT columns use.
 const SNAPSHOT_ITEM_COLUMNS: &str = "task_id, source_kind, source_ref, source_url, \
      source_version, priority, required_capabilities_json::text, conflict_keys_json::text, \
      state, ready, claim_holder, resolved_prerequisites_json::text";
@@ -552,7 +457,6 @@ fn query_one<C: GenericClient, T>(
         .transpose()
 }
 
-/// `value` with every U+0000 replaced by U+FFFD; borrowed when it holds none.
 fn nul_free_text(value: &str) -> Cow<'_, str> {
     if value.contains('\0') {
         Cow::Owned(value.replace('\0', "\u{fffd}"))
@@ -561,11 +465,6 @@ fn nul_free_text(value: &str) -> Cow<'_, str> {
     }
 }
 
-// --- Ledger writers (shared by every transition) --------------------------------------------
-
-/// Append one ledger row on the caller's transaction, so the event commits
-/// with the `task_claims` mutation it describes and a rolled-back transition
-/// takes its event with it.
 #[allow(clippy::too_many_arguments)]
 fn append_event<C: GenericClient>(
     c: &mut C,
@@ -595,8 +494,6 @@ fn append_event<C: GenericClient>(
     Ok(())
 }
 
-/// Append one stop row on the caller's transaction. Never dedupes:
-/// recurrence is the signal. `detail` is stored NUL-free ([`nul_free_text`]).
 #[allow(clippy::too_many_arguments)]
 fn insert_stop_event<C: GenericClient>(
     c: &mut C,
@@ -625,8 +522,6 @@ fn insert_stop_event<C: GenericClient>(
     Ok(())
 }
 
-/// Delete the claim row when the `(version, worker_id)` token still owns
-/// it, returning whether it did.
 fn delete_matching<C: GenericClient>(
     c: &mut C,
     p: &str,
@@ -641,8 +536,6 @@ fn delete_matching<C: GenericClient>(
         .map_err(db)?;
     Ok(deleted == 1)
 }
-
-// --- Bootstrap ----------------------------------------------------------------------------
 
 fn schema_error(observed: Option<u32>) -> ClaimStoreError {
     OrchestratorSchemaError {
@@ -659,14 +552,7 @@ fn current_version() -> Result<i32, ClaimStoreError> {
     )
 }
 
-/// Take the bootstrap advisory lock and pin the (created-if-absent) schema
-/// on the transaction's session.
 fn lock_and_pin(tx: &mut Transaction<'_>, schema: &str) -> Result<(), ClaimStoreError> {
-    // Serialize against every other opener (of this store or the core
-    // store) so the CREATE SCHEMA / CREATE TABLE IF NOT EXISTS sequence
-    // cannot race on a fresh schema: two racing openers otherwise deadlock
-    // on the shared catalogs or trip a pg_namespace unique violation.
-    // Released at the transaction's end.
     tx.execute("SELECT pg_advisory_xact_lock($1)", &[&BOOTSTRAP_LOCK_KEY])
         .map_err(db)?;
     tx.batch_execute(&format!(
@@ -676,14 +562,6 @@ fn lock_and_pin(tx: &mut Transaction<'_>, schema: &str) -> Result<(), ClaimStore
     .map_err(db)
 }
 
-/// Check the version, then materialize a fresh schema -- under the bootstrap
-/// advisory lock in one transaction.
-///
-/// The version is read BEFORE any DDL (the current DDL indexes the partition
-/// column, which a behind schema lacks): a fresh schema (no orchestrator
-/// table) is created at the current version, a current one opens, and
-/// anything else is refused untouched -- a behind schema names
-/// `fw db upgrade`; nothing migrates implicitly.
 fn bootstrap(client: &mut Client, schema: &str) -> Result<(), ClaimStoreError> {
     let mut tx = client.transaction().map_err(db)?;
     lock_and_pin(&mut tx, schema)?;
@@ -706,8 +584,6 @@ fn bootstrap(client: &mut Client, schema: &str) -> Result<(), ClaimStoreError> {
     tx.commit().map_err(db)
 }
 
-/// Migrate the orchestrator tables of `schema` in place to
-/// [`CURRENT_ORCH_SCHEMA_VERSION`] (see [`PostgresClaimStore::upgrade`]).
 pub fn upgrade_client(
     client: &mut Client,
     schema: &str,
@@ -729,11 +605,6 @@ pub fn upgrade_client(
         Recorded::Version(Some(v)) => Some(v),
     };
     let ddl = without_pragmas(SCHEMA_SQL);
-    // The legacy additive columns (v3 conflict_keys_json, v7 run_id, v9
-    // attribution) arrive with their declared defaults first, so every row
-    // of any v1..v9 schema survives the re-key; v11's nullable
-    // session-pause `account` arrives the same way, existing rows reading
-    // NULL (never backfilled).
     for table in ORCH_TABLES {
         add_missing_columns(&mut tx, schema, &ddl, table, &["project_id"]).map_err(db)?;
     }
@@ -761,19 +632,8 @@ pub fn upgrade_client(
     })
 }
 
-// --- The store ----------------------------------------------------------------------------
-
-/// Postgres [`ClaimStore`]: one connection behind a mutex, every verb one
-/// lock acquisition, every mutation one transaction.
-///
-/// Safe to point at the schema the core `PostgresStore` uses (each owns only
-/// its own tables and sentinel) or at a schema of its own. Several instances
-/// -- in one process or across processes --
-/// coordinate through the database itself: the acquire advisory lock, row
-/// locks, and the `ON CONFLICT` guard, never through anything in-process.
 pub struct PostgresClaimStore {
     client: Mutex<SyncClient>,
-    /// Kept to heal a closed connection; never logged or echoed.
     dsn: String,
     schema: String,
     partition: String,
@@ -789,21 +649,10 @@ impl fmt::Debug for PostgresClaimStore {
 }
 
 impl PostgresClaimStore {
-    /// Connect to `dsn` (a libpq-style URL or `key=value` string), pin
-    /// `schema` on the session, and bootstrap (or migrate) it. The DSN is
-    /// never logged or echoed.
-    ///
-    /// Fails before any network traffic when `schema` is not
-    /// identifier-safe; connection and authentication failures surface as
-    /// [`ClaimStoreError::Backend`] wrapping a [`PostgresError`]; a schema
-    /// whose sentinel is not this build's (behind, newer, or missing beside
-    /// existing tables) is refused with [`ClaimStoreError::Schema`]. Bound
-    /// to [`DEFAULT_PARTITION`].
     pub fn connect(dsn: &str, schema: &str) -> Result<Self, ClaimStoreError> {
         Self::connect_partition(dsn, schema, DEFAULT_PARTITION)
     }
 
-    /// [`connect`](Self::connect) bound to `partition`.
     pub fn connect_partition(
         dsn: &str,
         schema: &str,
@@ -830,18 +679,6 @@ impl PostgresClaimStore {
         })
     }
 
-    /// Migrate the orchestrator tables of `schema` in place to
-    /// [`CURRENT_ORCH_SCHEMA_VERSION`], filling the partition column of
-    /// existing rows with `partition`.
-    ///
-    /// One transaction under the bootstrap advisory lock: legacy additive
-    /// columns are added, every table lacking `project_id` is re-keyed
-    /// (column added with `partition` for existing rows, keys and indexes
-    /// re-declared from the DDL), the sentinel is re-created version-first,
-    /// missing tables and indexes are created, and the version is set
-    /// current. Each step inspects the live layout, so the upgrade is
-    /// idempotent and also repairs a keyed schema whose version row is
-    /// behind. A newer schema is refused untouched.
     pub fn upgrade(
         dsn: &str,
         schema: &str,
@@ -859,27 +696,20 @@ impl PostgresClaimStore {
         })
     }
 
-    /// The partition key every read and write is scoped to.
     pub fn partition(&self) -> &str {
         &self.partition
     }
 
-    /// The schema every table lives under.
     pub fn schema(&self) -> &str {
         &self.schema
     }
 
-    /// Run `f` against the underlying connection under the store's lock:
-    /// the escape hatch for inspection and for consumers sharing the
-    /// database. The store's invariants are not re-checked on what `f` does.
-    /// Runs off any tokio runtime (see [`off_runtime`]).
     pub fn with_client<T: Send>(&self, f: impl FnOnce(&mut Client) -> T + Send) -> T {
         off_runtime(|| {
             let mut client = self
                 .client
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Best-effort heal; a still-dead connection surfaces through `f`.
             let _ = flywheel_core::pg_tls::ensure_open(
                 &mut client,
                 &self.dsn,
@@ -889,7 +719,6 @@ impl PostgresClaimStore {
         })
     }
 
-    /// Close the connection.
     pub fn close(self) -> Result<(), ClaimStoreError> {
         let client = self
             .client
@@ -898,9 +727,6 @@ impl PostgresClaimStore {
         off_runtime(move || client.into_inner().close().map_err(db))
     }
 
-    /// Run `body` against the connection under the store's lock,
-    /// reconnected first when the previous one was observed closed, off any
-    /// tokio runtime (see [`off_runtime`]).
     fn conn<T: Send>(
         &self,
         body: impl FnOnce(&mut Client) -> Result<T, ClaimStoreError> + Send,
@@ -917,8 +743,6 @@ impl PostgresClaimStore {
         })
     }
 
-    /// Run `body` in one transaction: committed on `Ok`, rolled back on
-    /// `Err` (so a ledger row never outlives a failed transition).
     fn write<T: Send>(
         &self,
         body: impl FnOnce(&mut Transaction<'_>) -> Result<T, ClaimStoreError> + Send,
@@ -954,17 +778,11 @@ impl ClaimStore for PostgresClaimStore {
         let keys: Vec<&str> = conflict_keys.iter().map(String::as_str).collect();
         let p = self.partition.as_str();
         self.write(|tx| {
-            // Serialize the check-then-upsert against every other acquire on
-            // this database; released at commit/rollback.
             tx.execute(
                 "SELECT pg_advisory_xact_lock($1)",
                 &[&CLAIM_ACQUIRE_LOCK_KEY],
             )
             .map_err(db)?;
-            // Refuse on conflict-key overlap with a *different* live claim:
-            // the task's own row is excluded and lapsed claims do not block,
-            // so the refusal clears once the conflicting claim is released
-            // or expires. `?|` is "any of these strings is an element".
             if !keys.is_empty() {
                 let blocked: bool = tx
                     .query_one(
@@ -980,10 +798,6 @@ impl ClaimStore for PostgresClaimStore {
                     return Ok(None);
                 }
             }
-            // `prev` reads the row's pre-statement holder (statement
-            // snapshot: it never sees the upsert's own write); the upsert's
-            // WHERE is the optimistic-concurrency guard. No row back means
-            // a live, different-worker lease refused the update.
             let row = tx
                 .query_opt(
                     "WITH prev AS (\
@@ -1013,9 +827,6 @@ impl ClaimStore for PostgresClaimStore {
             };
             let version = col_int4(&row, 0)?;
             let prev_worker: Option<String> = col(&row, 1)?;
-            // A fresh insert or a same-worker re-acquire is `acquired`;
-            // reclaiming a *different* worker's lapsed lease is `stolen` (the
-            // live-different-worker case returned None above).
             let event_type = match prev_worker.as_deref() {
                 None => EVENT_ACQUIRED,
                 Some(prev) if prev == worker_id => EVENT_ACQUIRED,
@@ -1049,8 +860,6 @@ impl ClaimStore for PostgresClaimStore {
     ) -> Result<TaskClaim, ClaimStoreError> {
         let now = to_micros(now);
         let lease_expires = checked_lease_expiry(now, lease_seconds)?;
-        // The UPDATE and its `renewed` event commit together: a stale token
-        // updates no row, the error rolls the transaction back, no event.
         let p = self.partition.as_str();
         self.write(|tx| {
             let row = tx
@@ -1148,10 +957,6 @@ impl ClaimStore for PostgresClaimStore {
 
     fn sweep_expired_claims(&self, now: DateTime<Utc>) -> Result<Vec<String>, ClaimStoreError> {
         let now = to_micros(now);
-        // One statement: delete every lapsed row (TIMESTAMPTZ comparison,
-        // temporal not lexical) and journal one `expired` event per reaped
-        // claim carrying that claim's holder / version, in task_id order so
-        // the freed ids and the events emit as the SQLite backend does.
         let p = self.partition.as_str();
         self.write(|tx| {
             let rows = tx
@@ -1230,10 +1035,6 @@ impl ClaimStore for PostgresClaimStore {
         now: DateTime<Utc>,
     ) -> Result<(), ClaimStoreError> {
         let now = to_micros(now);
-        // The release (with its `released` event when the token still owns a
-        // row) and the `prepare-skip` stop row commit in one transaction; the
-        // stop row is written unconditionally -- the dead-end happened
-        // whether or not the release found a row to delete.
         let p = self.partition.as_str();
         self.write(|tx| {
             if delete_matching(tx, p, claim)? {
@@ -1326,11 +1127,6 @@ impl ClaimStore for PostgresClaimStore {
         account: &str,
     ) -> Result<Option<DateTime<Utc>>, ClaimStoreError> {
         let now = to_micros(now);
-        // High-water horizon over rows still in the future; each row was
-        // individually clamped so the max never exceeds the latest
-        // min(reset, recorded_at + ceiling). Index-backed on pause_until.
-        // Only this account's pauses and the pre-v11 (NULL, every-account)
-        // ones count; cleared ones never.
         let p = self.partition.as_str();
         self.read(|c| {
             let row = c
@@ -1372,8 +1168,6 @@ impl ClaimStore for PostgresClaimStore {
         require_pause_clear(via, reason)?;
         let now = to_micros(now);
         let p = self.partition.as_str();
-        // The unique (project_id, pause_id) index makes a concurrent second
-        // clear of the same pause a no-op rather than a second record.
         self.write(|tx| {
             let pause = query_one(
                 tx,
@@ -1463,9 +1257,6 @@ impl ClaimStore for PostgresClaimStore {
             .iter()
             .map(|i| encode_str_set(&i.resolved_prerequisites))
             .collect();
-        // Header and every item row commit in one transaction, and
-        // `last_event_id` is the live ledger high-water mark read inside
-        // that transaction (0 on an empty ledger), never caller-supplied.
         let p = self.partition.as_str();
         self.write(|tx| {
             let last_event_id: i64 = tx
@@ -1800,17 +1591,10 @@ impl ClaimStore for PostgresClaimStore {
     }
 }
 
-// --- Registry wiring -------------------------------------------------------------------------
-
-/// The schema a build request selects: `[store] schema` when set, else
-/// Postgres's own default.
 fn requested_schema<'a>(request: &'a BuildRequest<'_>) -> &'a str {
     request.config.schema.as_deref().unwrap_or(DEFAULT_SCHEMA)
 }
 
-/// The DSN a build request resolves to -- the config's own (the effective
-/// `store` setting) else the environment's -- or the fail-fast missing-DSN
-/// error (which names the variables, never a value).
 fn requested_dsn(request: &BuildRequest<'_>) -> Result<String, StoreConfigError> {
     if let Some(dsn) = &request.config.dsn {
         return Ok(dsn.expose().to_owned());
@@ -1820,11 +1604,6 @@ fn requested_dsn(request: &BuildRequest<'_>) -> Result<String, StoreConfigError>
     })
 }
 
-/// Build the Postgres claim store (the registry's `postgres` target): the
-/// DSN comes from the environment (`FLYWHEEL_PG_DSN`, then `DATABASE_URL`),
-/// the schema from `[store] schema`. An unreachable database surfaces as the
-/// store's own connection error -- never a silent sqlite fallback -- and
-/// `db_path` is untouched.
 pub fn build_postgres_claim_store(
     request: &BuildRequest<'_>,
 ) -> Result<Arc<dyn ClaimStore>, StoreConfigError> {
@@ -1837,9 +1616,6 @@ pub fn build_postgres_claim_store(
     Ok(Arc::new(store))
 }
 
-/// Build the Postgres core store (the core registry's `postgres` target)
-/// from the same DSN and schema the claim store uses, so one `[store]`
-/// section routes both families onto one database.
 pub fn build_postgres_core_store(
     request: &BuildRequest<'_>,
 ) -> Result<Arc<dyn HarnessStore>, StoreConfigError> {
@@ -1856,7 +1632,6 @@ fn postgres_spec<B>(build: B) -> BackendSpec<B> {
     BackendSpec::new(POSTGRES_BACKEND, "durable Postgres backend", build)
 }
 
-/// Register `postgres` in the claim-store family; refuses a duplicate.
 pub fn register_postgres_claim_backend(
     registries: &mut StoreRegistries,
 ) -> Result<(), RegistryError> {
@@ -1864,7 +1639,6 @@ pub fn register_postgres_claim_backend(
     registries.claims.register(postgres_spec(builder))
 }
 
-/// Register `postgres` in the core-store family; refuses a duplicate.
 pub fn register_postgres_core_backend(
     registries: &mut StoreRegistries,
 ) -> Result<(), RegistryError> {
@@ -1872,10 +1646,6 @@ pub fn register_postgres_core_backend(
     registries.core.register(postgres_spec(builder))
 }
 
-/// Register `postgres` in both families, so a postgres deployment routes
-/// runs and claims onto one database and no coordination state leaks to
-/// sqlite. Either registration refusing (already present) fails the whole
-/// call, leaving whatever was registered first in place.
 pub fn register_postgres_backends(registries: &mut StoreRegistries) -> Result<(), RegistryError> {
     register_postgres_core_backend(registries)?;
     register_postgres_claim_backend(registries)
@@ -1946,8 +1716,6 @@ mod tests {
         assert!(SCHEMA_SQL.contains("conflict_keys_json JSONB NOT NULL DEFAULT '[]'::jsonb"));
         assert!(!SCHEMA_SQL.contains("DATETIME"));
         assert!(!SCHEMA_SQL.contains("AUTOINCREMENT"));
-        // Lockstep with the SQLite DDL: the same tables, every partitioned
-        // one leading with project_id, the sentinel version-first.
         for table in ORCH_TABLES {
             let columns = flywheel_core::schema_ddl::declared_columns(SCHEMA_SQL, table);
             assert_eq!(columns[0], "project_id", "{table}");
@@ -2102,8 +1870,6 @@ mod tests {
     fn set_columns_round_trip_through_the_servers_jsonb_rendering() {
         let keys: BTreeSet<String> = ["linux", "caf\u{e9}"].map(str::to_owned).into();
         assert_eq!(set_value(&keys), serde_json::json!(["caf\u{e9}", "linux"]));
-        // What `jsonb::text` renders (UTF-8, not ASCII-escaped) comes back as
-        // the canonical encoding every other backend returns.
         assert_eq!(
             canonical_set_text("[\"caf\u{e9}\", \"linux\"]").unwrap(),
             "[\"caf\\u00e9\", \"linux\"]"

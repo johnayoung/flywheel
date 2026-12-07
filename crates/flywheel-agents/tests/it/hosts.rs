@@ -1,8 +1,3 @@
-//! Real-subprocess tests for the execution hosts. `LocalHost` is exercised
-//! with `/bin/sh -c` scripts; `DockerExecHost` without Docker, `/bin/echo`
-//! standing in for the docker client so a real spawn prints the assembled
-//! argv back.
-
 use crate::common;
 
 use common::write_script;
@@ -58,7 +53,6 @@ async fn stderr_tail_captured_and_bounded() {
 
 #[tokio::test]
 async fn environment_merged_and_denied_removed() {
-    // HOME rather than PATH: sh re-seeds an unset PATH with a default.
     let mut plan = sh(
         "echo \"base=${FLYWHEEL_TEST_BASE-unset} extra=${FLYWHEEL_TEST_EXTRA-unset} denied=${HOME-unset}\"",
     );

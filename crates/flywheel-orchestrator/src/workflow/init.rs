@@ -1,17 +1,3 @@
-//! The `init` verb: get a repo ready for flywheel without writing into it.
-//!
-//! `fw init` resolves (creating on first sight) the repo's home project,
-//! creates the user config (`$FLYWHEEL_HOME/config.toml`) when it is
-//! missing, installs the managed fw-* Claude Code skills at USER level
-//! (`$CLAUDE_CONFIG_DIR/skills` or `~/.claude/skills`), runs the postgres
-//! preflight when the effective store is postgres, detects a likely verify
-//! command from the repo's toolchain files, and PRINTS a suggested
-//! `.flywheel.toml` for the operator to commit. The only byte it writes
-//! inside the repo is the project id in `.git/config`.
-//!
-//! Every input goes through an injectable [`InitHost`] (cwd, environment,
-//! home, postgres) so the verb is testable without a terminal.
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -31,13 +17,9 @@ use crate::trust;
 use super::WorkflowError;
 use super::args::InitArgs;
 
-/// The copy-pasteable pointer `init` prints (never writes) for an
-/// operator's CLAUDE.md (spec 00072 D-3).
 pub const INIT_CLAUDEMD_POINTER: &str = "This repository runs on flywheel: load the `flywheel-ops` skill to \
 operate the loop, and run `fw docs <topic>` for authoritative flywheel documentation.";
 
-/// The user config `init` creates when none exists: every key commented
-/// out at its built-in default.
 pub const USER_CONFIG_TEMPLATE: &str = "\
 # flywheel user config. Every key is optional; `fw config` shows the
 # effective value of each and where it came from. Per-project overrides go
@@ -53,16 +35,9 @@ pub const USER_CONFIG_TEMPLATE: &str = "\
 # land = \"merge\"                    # or \"pr\"
 ";
 
-// --- Host seam ---------------------------------------------------------------------
-
-/// The environment `init` runs against. The production host reads the
-/// process cwd, environment, `$FLYWHEEL_HOME`, and postgres; tests script
-/// each.
 pub trait InitHost {
-    /// The working directory (any directory inside the repo).
     fn root(&self) -> PathBuf;
     fn environ(&self) -> Environ;
-    /// The flywheel home.
     fn home(&self) -> Result<Home, ProjectError>;
     fn postgres_preflight(
         &self,
@@ -72,7 +47,6 @@ pub trait InitHost {
     ) -> PreflightOutcome;
 }
 
-/// The real host: the process cwd, environment, home, and postgres.
 #[derive(Debug, Default)]
 pub struct ProductionInitHost;
 
@@ -105,13 +79,9 @@ impl InitHost for ProductionInitHost {
     }
 }
 
-// --- Verify-command detection ----------------------------------------------------------
-
-/// A verify command detected from the repo's toolchain files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedVerify {
     pub command: &'static str,
-    /// The file that gave it away.
     pub evidence: &'static str,
 }
 
@@ -119,7 +89,6 @@ fn read_text(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
-/// npm's placeholder `test` script (`npm init` writes it): not a test.
 const NPM_PLACEHOLDER_TEST: &str = "no test specified";
 
 fn package_json_has_test(root: &Path) -> bool {
@@ -165,10 +134,6 @@ fn makefile_has_test_target(root: &Path) -> bool {
     })
 }
 
-/// The likely verify command for the repo at `root`, first match wins:
-/// `Cargo.toml` -> `cargo test`, a `package.json` with a real `test`
-/// script -> `npm test`, pytest configuration -> `pytest`, `go.mod` ->
-/// `go test ./...`, a Makefile `test` target -> `make test`.
 pub fn detect_verify(root: &Path) -> Option<DetectedVerify> {
     if root.join("Cargo.toml").is_file() {
         return Some(DetectedVerify {
@@ -203,7 +168,6 @@ pub fn detect_verify(root: &Path) -> Option<DetectedVerify> {
     None
 }
 
-/// The `.flywheel.toml` `init` suggests (prints, never writes).
 pub fn render_suggested_repo_file(verify: Option<&DetectedVerify>) -> String {
     let verify_line = match verify {
         Some(found) => format!("verify = \"{}\"\n", found.command),
@@ -215,10 +179,6 @@ pub fn render_suggested_repo_file(verify: Option<&DetectedVerify>) -> String {
     )
 }
 
-// --- Skills ------------------------------------------------------------------------------
-
-/// The user-level skills directory: `$CLAUDE_CONFIG_DIR/skills`, else
-/// `$HOME/.claude/skills`; `None` when neither is set.
 pub fn user_skills_dir(environ: &Environ) -> Option<PathBuf> {
     let non_empty = |key: &str| environ.get(key).filter(|v| !v.is_empty());
     if let Some(dir) = non_empty("CLAUDE_CONFIG_DIR") {
@@ -251,10 +211,6 @@ fn install_user_skills(dest: &Path, out: &mut dyn Write) -> Result<(), WorkflowE
     Ok(())
 }
 
-// --- Agent auth ----------------------------------------------------------------------------
-
-/// Print whether agent credentials are in place: `ANTHROPIC_API_KEY`, else a
-/// `claude login` credential file, else a non-blocking warning.
 pub fn report_agent_auth(environ: &Environ, out: &mut dyn Write) -> std::io::Result<()> {
     if environ
         .get("ANTHROPIC_API_KEY")
@@ -276,9 +232,6 @@ pub fn report_agent_auth(environ: &Environ, out: &mut dyn Write) -> std::io::Res
     )
 }
 
-// --- The verb ------------------------------------------------------------------------------
-
-/// The next-steps epilogue every successful init prints.
 pub fn print_init_next_steps(out: &mut dyn Write, skills_installed: bool) -> std::io::Result<()> {
     writeln!(out, "Next steps:")?;
     writeln!(
@@ -308,8 +261,6 @@ pub fn print_init_next_steps(out: &mut dyn Write, skills_installed: bool) -> std
     writeln!(out, "  {INIT_CLAUDEMD_POINTER}")
 }
 
-/// `fw init`. Exit 0 on success, 2 for a directory outside a git repo or
-/// a blocking postgres preflight.
 pub fn cmd_init(
     args: &InitArgs,
     host: &mut dyn InitHost,
@@ -462,8 +413,6 @@ pub fn cmd_init(
 
 #[cfg(test)]
 pub(crate) mod test_host {
-    //! A scripted [`InitHost`] for the verb tests.
-
     use super::*;
 
     pub struct ScriptedHost {
@@ -475,8 +424,6 @@ pub(crate) mod test_host {
     }
 
     impl Default for ScriptedHost {
-        /// A host whose home is a throwaway path under the temp dir (only
-        /// an actual `init` run would create it).
         fn default() -> Self {
             Self {
                 root: std::env::temp_dir(),
@@ -526,8 +473,6 @@ mod tests {
         assert!(output.status.success(), "git {args:?}");
     }
 
-    /// A temp dir holding a fresh git repo (`repo/`), a home (`home/`), and
-    /// a user home (`user/`).
     fn setup() -> (TempDir, ScriptedHost) {
         let tmp = TempDir::new().unwrap();
         let repo = tmp.path().join("repo");
@@ -588,15 +533,12 @@ mod tests {
         assert!(out.contains("verify:  detected `cargo test` (from Cargo.toml)"));
         assert!(out.contains("  verify = \"cargo test\"\n"));
         assert!(out.contains("then run `fw trust`"));
-        // Skills land at user level, never in the repo.
         let skill = tmp.path().join("user/.claude/skills/fw-spec/SKILL.md");
         assert!(skill.is_file());
         assert!(!host.root.join(".claude").exists());
-        // The project dir exists and the id is in .git/config.
         assert!(out.starts_with("project: "));
         assert!(home::stored_project_id(&host.root).unwrap().is_some());
 
-        // A second run keeps the user config and is still clean.
         std::fs::write(&config, "concurrency = 2\n").unwrap();
         let (code, out, _) = run(InitArgs::default(), &mut host);
         assert_eq!(code, 0);

@@ -1,13 +1,3 @@
-//! Codex CLI transport: headless `codex exec --json`.
-//!
-//! Works under any execution host. The argv shape mirrors the claude-code
-//! text mode: the prompt is piped on stdin (the positional prompt argument
-//! `-` tells `codex exec` to read it from stdin), dodging ARG_MAX.
-//!
-//! Capability honesty: `codex exec` has no turn-cap flag, so
-//! `AgentConfiguration.max_turns` is ignored by [`build_cli_plan`]; the
-//! wall-clock ceiling on the run request is the bound.
-
 use crate::adapter::{AdapterServices, RunningAgent};
 use crate::config::{AuthenticationPolicy, PermissionPolicy};
 use crate::errors::AgentError;
@@ -26,7 +16,6 @@ pub const OPENAI_API_KEY: &str = "OPENAI_API_KEY";
 
 const ITEM_ENVELOPES: [&str; 3] = ["item.started", "item.updated", "item.completed"];
 
-/// Build the headless `codex exec --json` invocation for one run.
 pub fn build_cli_plan(request: &RunRequest) -> Result<ProcessPlan, AgentError> {
     let cfg = &request.configuration;
     let mut argv: Vec<String> = cfg
@@ -38,8 +27,6 @@ pub fn build_cli_plan(request: &RunRequest) -> Result<ProcessPlan, AgentError> {
         argv.extend(["--model".to_string(), model.to_string()]);
     }
     match cfg.permission_policy {
-        // flywheel already isolates the run via worktree/container; AUTO
-        // maps to codex's bypass flag, the exact analog of claude's bypass.
         PermissionPolicy::Auto => {
             argv.push("--dangerously-bypass-approvals-and-sandbox".to_string())
         }
@@ -57,7 +44,6 @@ pub fn build_cli_plan(request: &RunRequest) -> Result<ProcessPlan, AgentError> {
     if cfg.option_bool("skip_git_repo_check", false) {
         argv.push("--skip-git-repo-check".to_string());
     }
-    // The positional prompt "-" tells codex exec to read the prompt on stdin.
     argv.push("-".to_string());
     let mut denied_environment = if cfg.authentication_policy == AuthenticationPolicy::AccountOnly {
         vec![OPENAI_API_KEY.to_string()]
@@ -78,17 +64,6 @@ pub fn build_cli_plan(request: &RunRequest) -> Result<ProcessPlan, AgentError> {
     })
 }
 
-/// Project codex usage onto flywheel's four canonical counters.
-///
-/// `None` when the native usage mapping is absent (the payload then omits
-/// its `usage` key). Codex's `input_tokens` INCLUDES its
-/// `cached_input_tokens` (codex's own `total_tokens` is input + output),
-/// whereas flywheel's canonical counters are disjoint (Claude semantics:
-/// `input_tokens` excludes cache reads, and the four keys sum to the run
-/// total). So `cached_input_tokens` maps to `cache_read_input_tokens` and
-/// `input_tokens` carries only the uncached remainder (saturating at 0).
-/// Codex reports no cache-creation counter, so that key is always 0. Bools
-/// are excluded.
 fn coerce_usage(raw: Option<&Value>) -> Option<Usage> {
     let Some(Value::Object(map)) = raw else {
         return None;
@@ -104,15 +79,6 @@ fn coerce_usage(raw: Option<&Value>) -> Option<Usage> {
     Some(usage)
 }
 
-/// Stateful `codex exec --json` JSONL normalizer.
-///
-/// Stateful because codex splits signals across envelopes: `thread.started`
-/// carries the session id, item envelopes repeat one item id across
-/// started/updated/completed (tool pairing and message dedupe key on it),
-/// and the terminal `turn.completed`/`turn.failed` envelopes carry usage.
-/// `num_turns` counts terminal turn envelopes seen; multiple terminal
-/// envelopes each emit a `session.finished` event and the fold keeps the
-/// last.
 #[derive(Debug, Default)]
 pub struct CodexStreamNormalizer {
     session_id: Option<String>,
@@ -130,10 +96,6 @@ impl CodexStreamNormalizer {
         self.session_id.as_deref()
     }
 
-    /// Normalize one stdout line. Non-JSON, malformed, deeply nested, and
-    /// non-object lines become RAW events (never discarded). Envelopes that
-    /// carry no normalizable signal (e.g. `turn.started`) yield no events;
-    /// the caller raw-records every envelope anyway.
     pub fn feed_line(&mut self, line: &str) -> LineOutcome {
         let obj = match parse_object_line(line) {
             Ok(None) => return LineOutcome::default(),
@@ -182,8 +144,6 @@ impl CodexStreamNormalizer {
         let Some(Value::Object(item)) = obj.get("item") else {
             return raw();
         };
-        // The item's type key drifted across codex releases: accept both
-        // "type" and "item_type" ("type" wins when both are present).
         let item_type = item
             .get("type")
             .and_then(Value::as_str)
@@ -213,11 +173,10 @@ impl CodexStreamNormalizer {
                 if !completed {
                     return Vec::new();
                 }
-                if let Some(id) = &item_id {
-                    // Repeated completed envelope: never re-emit.
-                    if !self.emitted_messages.insert(id.clone()) {
-                        return Vec::new();
-                    }
+                if let Some(id) = &item_id
+                    && !self.emitted_messages.insert(id.clone())
+                {
+                    return Vec::new();
                 }
                 match item.get("text").and_then(Value::as_str) {
                     Some(text) => vec![AgentEvent::with_native(
@@ -324,7 +283,6 @@ impl CodexStreamNormalizer {
                 ]
             }
             "todo_list" => {
-                // Emit on updated AND completed; the fold keeps the latest.
                 if native_type == "item.updated" || native_type == "item.completed" {
                     return vec![AgentEvent::with_native(
                         EventType::PlanUpdated,
@@ -433,7 +391,6 @@ impl LineNormalizer for CodexStreamNormalizer {
     }
 }
 
-/// Spawn `codex exec --json` under the services' host.
 pub async fn start_cli_agent(
     request: &RunRequest,
     services: &AdapterServices,

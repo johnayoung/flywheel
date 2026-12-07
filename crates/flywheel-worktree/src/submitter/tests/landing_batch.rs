@@ -1,14 +1,3 @@
-//! The batched landing (spec 00089, criteria #2-#9, #15): the merge-lock
-//! holder drains up to 4 queued entries as one batch, stacks them in queue
-//! order with each entry's command graders re-run at its stacked position,
-//! runs ONE standing verify on the stacked tip, and fast-forwards the base
-//! through all of them; a failed tip lands every entry one at a time; an
-//! entry that cannot stack settles after the batch.
-//!
-//! The standing verify is a stand-in script that logs `tree PASS|FAIL
-//! markers...` per invocation (markers = the `m-*` files in its cwd) and
-//! fails when every marker named on its command line is present.
-
 use super::*;
 use flywheel_orchestrator::claims::{ClaimStore, InMemoryClaimStore, conflict_keys};
 use flywheel_orchestrator::landing_queue::{LandingQueue, LandingTicket};
@@ -26,7 +15,6 @@ struct Fixture {
     s: GitWorktreeSubmitter,
 }
 
-/// One task of a scenario: its id, its command graders, and its worktree.
 struct Entry {
     id: String,
     tf: PathBuf,
@@ -51,8 +39,6 @@ impl Entry {
     }
 }
 
-/// A repo, a ledger seeded for every task, and a submitter whose standing
-/// verify is the logging stand-in failing when all of `fail_rule` exist.
 fn fixture(tasks: &[&str], fail_rule: &[&str]) -> Fixture {
     let (dir, repo) = repo();
     let store = InMemoryStore::new();
@@ -107,7 +93,6 @@ echo "$t PASS $m" >> "$log"
 }
 
 impl Fixture {
-    /// Prepare `id`'s worktree and commit its marker `m-<id>`.
     fn task(&self, id: &str, graders: &[&str]) -> Entry {
         let tf = task_file(&self.repo, "01-phase", id, "true");
         let wt = self.s.prepare_worktree(&sandbox_req(&tf, id)).unwrap();
@@ -139,9 +124,6 @@ impl Fixture {
         LandingTicket::new(owner, claims, Arc::new(Utc::now))
     }
 
-    /// Queue every entry but the last in order (as other workers did while
-    /// a landing held the lock), then submit the last as its owner: the
-    /// lock holder drains them all in `queued_at` order.
     fn land_all(&self, entries: &[Entry]) -> SubmitOutcome {
         let (last, earlier) = entries.split_last().unwrap();
         let start = Utc::now() - chrono::Duration::seconds(60);
@@ -193,9 +175,6 @@ impl Fixture {
             .collect()
     }
 
-    /// Every standing-verify invocation: (tree, passed, markers).
-    /// Every verify of a distinct tree: a failure's rerun on the same tree
-    /// (flake detection) is folded into it.
     fn verifies(&self) -> Vec<(String, bool, BTreeSet<String>)> {
         let mut out: Vec<(String, bool, BTreeSet<String>)> = Vec::new();
         for run in self.verify_runs() {
@@ -210,7 +189,6 @@ impl Fixture {
         out
     }
 
-    /// Every verify run, reruns included.
     fn verify_runs(&self) -> Vec<(String, bool, BTreeSet<String>)> {
         let raw = fs::read_to_string(self.dir.path().join("verify.log")).unwrap_or_default();
         raw.lines()
@@ -223,7 +201,6 @@ impl Fixture {
             .collect()
     }
 
-    /// The trees the base took from landings (its reflog minus the init).
     fn base_trees(&self) -> Vec<String> {
         let shas = git_ok(&self.repo, &["log", "-g", "--format=%H", "main"]);
         let mut shas: Vec<&str> = shas.lines().collect();
@@ -233,7 +210,6 @@ impl Fixture {
             .collect()
     }
 
-    /// Criterion #2: every tree the base took is a passing verify's tree.
     fn assert_base_trees_verified(&self) {
         let passing: BTreeSet<String> = self
             .verifies()
@@ -255,7 +231,6 @@ impl Fixture {
         !git_ok(&self.repo, &["ls-tree", "--name-only", tree, marker]).is_empty()
     }
 
-    /// The order entries were settled in by the lock holder.
     fn settled_order(&self) -> Vec<String> {
         self.log
             .lock()
@@ -285,14 +260,11 @@ fn landing_batch_six_queued_entries_land_through_two_verifies_in_queued_at_order
         outcome,
         SubmitOutcome::landed(LANDING_STRATEGY_MERGE, after.clone())
     );
-    // Exactly two standing verifies: the 4-stack, then the 2-stack, each
-    // seeing every member's marker (not only its first commit's).
     let verifies = fx.verifies();
     assert_eq!(verifies.len(), 2, "{verifies:?}");
     assert!(verifies.iter().all(|(_, passed, _)| *passed));
     assert_eq!(verifies[0].2, markers(&["a", "b", "c", "d"]));
     assert_eq!(verifies[1].2, markers(&ids));
-    // The 4 earliest by queued_at share one batch; the other 2 another.
     let batches: Vec<LandedBatch> = entries.iter().map(|e| fx.one_landed(e).1).collect();
     for (i, batch) in batches[..4].iter().enumerate() {
         assert_eq!(batch.id, batches[0].id);
@@ -309,14 +281,12 @@ fn landing_batch_six_queued_entries_land_through_two_verifies_in_queued_at_order
         );
     }
     assert_ne!(batches[0].id, batches[4].id);
-    // The first member was already on the base tip; the rest were stacked.
     assert_eq!(fx.one_landed(&entries[0]).0.rung, RUNG_FAST_FORWARD);
     assert!(
         entries[1..]
             .iter()
             .all(|e| fx.one_landed(e).0.rung == RUNG_REBASE)
     );
-    // Two base advances, each to a verified tree, in queue order.
     assert_eq!(fx.base_trees().len(), 2);
     fx.assert_base_trees_verified();
     assert_eq!(
@@ -326,7 +296,6 @@ fn landing_batch_six_queued_entries_land_through_two_verifies_in_queued_at_order
             .collect::<Vec<_>>(),
         ids
     );
-    // Every member is torn down, its witness ref is on the base.
     for (entry, (landed, _)) in entries.iter().map(|e| (e, fx.one_landed(e))) {
         assert!(is_ancestor(&fx.repo, &landed.landed_ref, &after));
         assert!(!entry.wt.exists());
@@ -423,7 +392,6 @@ fn landing_batch_grader_failure_at_a_stacked_position_defers_the_entry_and_the_r
     let (_, bd) = fx.one_landed(&d);
     assert_eq!(ba.id, bd.id);
     assert_eq!((ba.index, ba.size, bd.index, bd.size), (1, 2, 2, 2));
-    // C settled after the batch, parked divergent-base with its receipt.
     assert!(fx.landed(&c).is_empty());
     let parks = fx.parked(&c);
     assert_eq!(parks.len(), 1);
@@ -432,7 +400,6 @@ fn landing_batch_grader_failure_at_a_stacked_position_defers_the_entry_and_the_r
     assert_eq!(parks[0].receipts[0].grader_name.as_deref(), Some(c_grader));
     assert!(!parks[0].receipts[0].passed);
     assert_eq!(fx.settled_order(), ["a", "d", "c"]);
-    // The batch's verify tree has no C marker; C's commit is not on base.
     let verifies = fx.verifies();
     assert_eq!(verifies.len(), 1, "{verifies:?}");
     assert_eq!(verifies[0].2, markers(&["a", "d"]));
@@ -448,10 +415,8 @@ fn landing_batch_failed_tip_lands_the_others_parks_only_the_culprit_with_n_plus_
 
     fx.land_all(&entries);
 
-    // n+1 verifies: the failed tip, then one per entry against the real base.
     let verifies = fx.verifies();
     assert_eq!(verifies.len(), 4, "{verifies:?}");
-    // Each failure was rerun on its own tree before it counted.
     let runs = fx.verify_runs();
     assert_eq!(runs.len(), 6, "{runs:?}");
     assert_eq!((runs[0].0 == runs[1].0, runs[1].1), (true, false));
@@ -493,7 +458,6 @@ fn landing_batch_failed_tip_lands_the_others_parks_only_the_culprit_with_n_plus_
     }
     fx.assert_base_trees_verified();
     assert_eq!(fx.settled_order(), ids);
-    // The culprit's worktree is kept for forensics on its own commits.
     assert!(b.wt.join("m-b").exists());
 }
 
@@ -511,7 +475,6 @@ fn landing_batch_pair_interaction_lands_the_first_and_parks_the_second() {
     let parks = fx.parked(&entries[1]);
     assert_eq!(parks.len(), 1);
     assert_eq!(parks[0].park_kind, PARK_KIND_STANDING_VERIFY);
-    // The tip, then A against the real base, then B stacked on landed A.
     assert_eq!(fx.verifies().len(), 3);
     for tree in fx.base_trees() {
         assert!(
@@ -528,8 +491,6 @@ fn landing_batch_non_rebasable_entry_settles_after_the_batch_through_the_ladder(
     let fx = fixture(&ids, &[]);
     let x = fx.task("x", &["true"]);
     commit(&x.wt, "file.txt", "line1-x\n", "feat: x edits file.txt");
-    // Y edits then reverts file.txt: a rebase onto X conflicts, a merge
-    // (the one-at-a-time ladder's merge-fallback rung) is clean.
     let y = fx.task("y", &["true"]);
     merge_bearing_branch(&y.wt);
     let z = fx.task("z", &["true"]);
@@ -541,8 +502,6 @@ fn landing_batch_non_rebasable_entry_settles_after_the_batch_through_the_ladder(
     let (_, bz) = fx.one_landed(&z);
     assert_eq!(bx.id, bz.id);
     assert_eq!((bx.index, bx.size, bz.index, bz.size), (1, 2, 2, 2));
-    // Y settled after their Landed witnesses, through the serial ladder's
-    // merge-fallback rung, as a size-1 batch of its own.
     assert_eq!(fx.settled_order(), ["x", "z", "y"]);
     let (ly, by) = fx.one_landed(&y);
     assert_eq!(ly.rung, RUNG_MERGE_FALLBACK);
@@ -556,13 +515,11 @@ fn landing_batch_non_rebasable_entry_settles_after_the_batch_through_the_ladder(
 #[test]
 fn landing_batch_every_base_tree_equals_a_passing_verify_tree_across_batches_and_fallbacks() {
     let ids = ["a", "b", "c", "d", "e", "f", "g"];
-    // e poisons any tree it is in: the second batch fails and falls back.
     let fx = fixture(&ids, &["m-e"]);
     let entries: Vec<Entry> = ids.iter().map(|id| fx.task(id, &["true"])).collect();
 
     fx.land_all(&entries);
 
-    // Batch 1 (a-d) lands; batch 2 (e-g) fails its tip, then e, f, g alone.
     assert_eq!(fx.verifies().len(), 1 + 1 + 3);
     for id in ["a", "b", "c", "d", "f", "g"] {
         let entry = entries.iter().find(|e| e.id == id).unwrap();
@@ -589,7 +546,6 @@ fn landing_batch_lone_entry_lands_at_todays_rung_with_one_verify_and_size_1() {
 
     assert!(outcome.is_landed(), "{outcome:?}");
     let (landed, batch) = fx.one_landed(&a);
-    // The base advanced, so today's ladder lands it at the rebase rung.
     assert_eq!(landed.rung, RUNG_REBASE);
     assert_eq!((batch.index, batch.size), (1, 1));
     assert_eq!(fx.verifies().len(), 1);
@@ -604,7 +560,6 @@ fn landing_batch_lone_entry_lands_at_todays_rung_with_one_verify_and_size_1() {
 }
 
 impl Fixture {
-    /// A handle on an already-landed-or-parked task (for its run/owner).
     fn task_ref(&self, id: &str) -> Entry {
         Entry {
             id: id.to_owned(),

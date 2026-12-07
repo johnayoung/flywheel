@@ -1,10 +1,3 @@
-//! Landing invariants pinned by mutation testing: each test here kills a
-//! planted submitter bug that the rest of the suite let through (wrong grader
-//! verdict aggregation, dropped grader env, merge-base scoping of the
-//! protected-path check, fail-closed diff errors, non-FF refusal, park
-//! receipts, agent-session crash/dirty-tree handling, and logged witness
-//! failures).
-
 use super::*;
 
 fn capture_log(s: &mut GitWorktreeSubmitter) -> Arc<Mutex<Vec<String>>> {
@@ -23,7 +16,6 @@ fn post_rebase_reverify_parks_when_any_one_command_grader_fails() {
     commit(&wt, "feature.txt", "x", "work");
     commit(&repo, "peer.txt", "advanced", "advance base with peer.txt");
     let base_advanced = rev(&repo, "main");
-    // The first grader still passes on the rebased tree; the second does not.
     let failing = "test ! -f peer.txt";
     let outcome = s.submit(&submit_req(
         &tf,
@@ -77,7 +69,6 @@ fn protected_paths_changed_only_by_the_advanced_base_do_not_park_the_branch() {
     let s = submitter(&repo, Arc::clone(&store)).with_protected_paths(["conftest.py"]);
     let (tf, wt) = prepared(&s, &repo, "01-phase", "t1", "true");
     commit(&wt, "feature.txt", "x", "work");
-    // The base (not the task) edits the protected file after the branch forked.
     commit(
         &repo,
         "conftest.py",
@@ -111,7 +102,6 @@ fn an_undiffable_branch_fails_the_protected_check_closed() {
         violations[0].starts_with("<diff failed: "),
         "{violations:?}"
     );
-    // No protected patterns configured: nothing to check, nothing to fail.
     let open = submitter(&repo, ledger());
     assert!(
         open.protected_violations("flywheel/01-phase/no-such-task", "main")
@@ -136,7 +126,6 @@ fn out_of_tree_fast_forward_refuses_a_diverged_branch() {
     assert!(!s.ff_merge("side", "main").unwrap());
     assert_eq!(rev(&repo, "main"), main_before);
     assert_eq!(rev(&repo, "HEAD"), operator_before);
-    // A true fast-forward on the same out-of-tree path still advances.
     git_ok(&repo, &["branch", "ahead", "main"]);
     git_ok(&repo, &["checkout", "-q", "ahead"]);
     let ahead = commit(&repo, "ahead.txt", "a", "ahead work");
@@ -246,7 +235,6 @@ fn resolution_leaving_stray_files_is_not_trusted_as_resolved() {
 #[test]
 fn a_park_witness_without_a_lifecycle_is_logged_not_dropped_silently() {
     let (_dir, repo) = repo();
-    // No lifecycle for run-1: the park outcome stands and the gap is logged.
     let store = Arc::new(InMemoryStore::new());
     let mut s = submitter(&repo, Arc::clone(&store));
     let lines = capture_log(&mut s);
@@ -270,7 +258,6 @@ fn a_park_witness_without_a_lifecycle_is_logged_not_dropped_silently() {
 
 #[test]
 fn a_declined_landed_witness_is_logged_not_dropped_silently() {
-    // A declined ledger write: the land stands and the refusal is logged.
     let (_dir, repo) = repo();
     let store = ledger();
     let mut s = submitter(&repo, Arc::clone(&store))

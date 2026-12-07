@@ -70,7 +70,6 @@ fn a_large_run_samples_a_quarter_of_each_cells_passes() {
     trials.push(trial("f", "t0", "va", "fail"));
     let picked = pick(&trials, 3);
     assert!(picked.contains(&"f".to_owned()));
-    // Each (variant, task) cell gives up a quarter of its passes, rounded up.
     let mut cells: std::collections::BTreeMap<(String, String), usize> =
         std::collections::BTreeMap::new();
     for t in trials
@@ -116,9 +115,6 @@ fn only_a_confident_fake_on_a_pass_makes_it_suspect() {
     ));
 }
 
-/// The production reader end to end against a scripted CLI: it runs
-/// read-only (its argv says so) and its envelope is parsed; a reader whose
-/// first answer is malformed is asked once more.
 #[test]
 fn the_agent_reader_runs_read_only_and_is_retried_once() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,26 +1,3 @@
-//! Criterion benches for flywheel-orchestrator hot paths.
-//!
-//! * `dag/*` -- prerequisite-DAG task selection over a layered graph of
-//!   `DAG_TASKS` items: building the validated `WorkGraph` (cycle and
-//!   dangling-edge checks), the scheduler's `ready_set` query, classifying
-//!   every item against a seeded SQLite lifecycle store (`status_rows`, run
-//!   each scheduling pass), and `select_next_task` over the classified rows.
-//! * `claims_sqlite/*` -- claim acquisition against a real temp-file
-//!   `SqliteClaimStore` already holding `HELD_CLAIMS` live peer claims with
-//!   conflict keys: a winning acquire+release round trip and a refused
-//!   acquire on a peer-held task.
-//! * `work_source/*` -- `DirectoryWorkSource::list_work` (every scheduling
-//!   pass's first step) over `SOURCE_PHASES` active phase directories of
-//!   `SOURCE_TASKS_PER_PHASE` task files each.
-//! * `operator_status/*` -- the operator's `status` verb (`cmd_status`, text
-//!   form) over the `DAG_TASKS` listing against a temp-file `SqliteStore`
-//!   holding `STATUS_DONE_RUNS` finished runs, each a full domain-event
-//!   ledger; every `STATUS_PARK_EVERY`-th run carries a landing park and
-//!   every `STATUS_STRAND_EVERY`-th park is a surfaced strand kind.
-//!
-//! Sample sizes and measurement windows are tuned so the whole file runs in
-//! well under a minute; the improvement-loop scorecard reads the medians.
-
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::hint::black_box;
@@ -45,23 +22,14 @@ use flywheel_orchestrator::workflow::StatusArgs;
 use flywheel_orchestrator::workflow::cmd_status;
 use flywheel_orchestrator::workflow::select::{SelectOptions, select_next_task, status_rows};
 
-/// Tasks in the benchmark DAG.
 const DAG_TASKS: usize = 500;
-/// Tasks per layer; each task depends on up to three tasks one layer up.
 const LAYER_WIDTH: usize = 50;
-/// Leading layers whose tasks are already DONE in the store.
 const DONE_LAYERS: usize = 3;
-/// Live peer claims present while measuring claim acquisition.
 const HELD_CLAIMS: usize = 200;
-/// Active phase directories listed by the work-source bench.
 const SOURCE_PHASES: usize = 5;
-/// Task files per active phase directory in the work-source bench.
 const SOURCE_TASKS_PER_PHASE: usize = 100;
-/// Finished runs (one per distinct task) in the operator-status store.
 const STATUS_DONE_RUNS: usize = 1000;
-/// Every n-th finished run carries a landing park.
 const STATUS_PARK_EVERY: usize = 4;
-/// Every n-th parked run's park is a strand kind `status` surfaces.
 const STATUS_STRAND_EVERY: usize = 5;
 
 fn t(second: i64) -> DateTime<Utc> {
@@ -72,8 +40,6 @@ fn task_id(index: usize) -> String {
     format!("task-{index:04}")
 }
 
-/// A layered DAG: task `i` in layer `L > 0` depends on up to three tasks of
-/// layer `L - 1`; priorities vary so the stable sort does real work.
 fn dag_items() -> Vec<WorkItem> {
     (0..DAG_TASKS)
         .map(|index| {
@@ -109,7 +75,6 @@ fn is_done(index: usize) -> bool {
     index / LAYER_WIDTH < DONE_LAYERS
 }
 
-/// Scheduler state values (`fresh` / `done`) keyed by task id.
 fn state_values(items: &[WorkItem]) -> HashMap<String, &'static str> {
     items
         .iter()
@@ -121,7 +86,6 @@ fn state_values(items: &[WorkItem]) -> HashMap<String, &'static str> {
         .collect()
 }
 
-/// A temp-file lifecycle store holding one DONE run per done-layer task.
 fn seeded_lifecycle_store(items: &[WorkItem]) -> (TempDir, SqliteStore) {
     let dir = TempDir::new().expect("tempdir");
     let store = SqliteStore::open(dir.path().join("flywheel.db")).expect("open sqlite store");
@@ -269,9 +233,6 @@ fn bench_work_source(c: &mut Criterion) {
     group.finish();
 }
 
-/// One finished run's full ledger: seed, READY, RUNNING, attempt start,
-/// VALIDATING, a grader receipt, attempt finalize, DONE, then the land-time
-/// witness (a park, or a landing).
 fn finished_run_events(index: usize) -> Vec<DomainEvent> {
     let run_id = format!("status-run-{index:05}");
     let base = i64::try_from(index).expect("small index") * 20;

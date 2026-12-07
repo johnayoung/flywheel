@@ -1,26 +1,3 @@
-//! Manual grader gate-selection and receipt assembly.
-//!
-//! Pure module that supports the human-approval gate (spec
-//! `00016-FEATURE-manual-grader-approval-gate`, in the project's specs dir:
-//! `fw project path --specs`). The
-//! harness/resolver layer drives IO; this module only:
-//!
-//! * Selects the next pending [`ManualGrader`] on a [`Task`] as a small
-//!   [`ManualGate`] snapshot preserving the grader's index in
-//!   `task.graders` as its ordinal.
-//! * Assembles a [`GraderResultRecord`] for an approve or reject decision
-//!   so the resolver can append it via the store contract.
-//!
-//! Manual graders do not run a subprocess and have no live attempt clock of
-//! their own (the attempt is already finalized `SUCCEEDED` by the time the
-//! gate is reached), so `duration_ms` is always `0` on manual receipts.
-//!
-//! The receipt payload is the documented manual shape from the schema
-//! header -- `{operator_id, decision, notes, decided_at}` -- plus the
-//! gate's `instruction` and a `summary` alias of `notes`, so rows written
-//! here read back through the same `summary` key the harness and prompt
-//! renderer consume (`ManualFinding`).
-
 use crate::event_serde::format_timestamp;
 use crate::store::{GraderResultRecord, JsonObject};
 use crate::task::{Grader, GraderType, Task};
@@ -29,19 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
 
-/// The feedback text substituted when a reject carries no operator notes.
 pub const NO_FEEDBACK_PLACEHOLDER: &str = "(no feedback provided)";
 
-/// The notes text recorded for an approve that carries no operator notes.
 pub const APPROVED_NOTES: &str = "approved";
 
-/// A pending manual-approval gate snapshot.
-///
-/// `ordinal` is the gate's index in `task.graders` (preserved across
-/// non-manual neighbors so audits can reconstruct the original list from
-/// receipts alone). `instruction` is the operator-facing instruction text
-/// from the underlying [`ManualGrader`]. `grader_name` is the grader's
-/// optional human label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManualGate {
     pub ordinal: u32,
@@ -50,7 +18,6 @@ pub struct ManualGate {
     pub grader_name: Option<String>,
 }
 
-/// An operator's verdict on a manual gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ManualDecision {
@@ -74,7 +41,6 @@ impl ManualDecision {
         }
     }
 
-    /// The `passed` flag a receipt with this decision carries.
     pub const fn passed(self) -> bool {
         matches!(self, ManualDecision::Approve)
     }
@@ -86,14 +52,6 @@ impl fmt::Display for ManualDecision {
     }
 }
 
-/// Return the first manual gate in `task.graders` strictly after
-/// `after_ordinal`.
-///
-/// When `after_ordinal` is `None` the search returns the first manual gate
-/// at any index. Non-manual graders are skipped while their indices stay
-/// aligned to `task.graders` -- the returned [`ManualGate::ordinal`] is the
-/// grader's literal position in the list, not the count of manual graders
-/// preceding it. Returns `None` when no manual gate remains.
 pub fn next_pending_manual_gate(task: &Task, after_ordinal: Option<u32>) -> Option<ManualGate> {
     task.graders
         .iter()
@@ -116,7 +74,6 @@ pub fn next_pending_manual_gate(task: &Task, after_ordinal: Option<u32>) -> Opti
         })
 }
 
-/// Snapshot the gate's grader as it appeared in the task at gate time.
 pub fn grader_spec_snapshot(gate: &ManualGate) -> JsonObject {
     let mut spec = JsonObject::new();
     spec.insert("type".into(), json!("manual"));
@@ -127,9 +84,6 @@ pub fn grader_spec_snapshot(gate: &ManualGate) -> JsonObject {
     spec
 }
 
-/// Build the documented manual payload
-/// `{operator_id, decision, notes, decided_at}` plus `instruction` and the
-/// `summary` alias of `notes`.
 pub fn manual_payload(
     gate: &ManualGate,
     decision: ManualDecision,
@@ -147,16 +101,6 @@ pub fn manual_payload(
     payload
 }
 
-/// Assemble a `grader_type="manual"` [`GraderResultRecord`].
-///
-/// The record is built but not persisted; the caller (the harness /
-/// resolver) appends it via `GraderResultStore::append_grader_result`.
-/// `passed` follows the decision (approve = `true`, reject = `false`).
-/// `notes` is recorded verbatim -- use [`build_approve_result`] /
-/// [`build_reject_result`] for the documented empty-notes substitutions.
-/// `decided_at` is injected so the receipt's timestamp matches the
-/// lifecycle event's timestamp deterministically; it is both the record
-/// `ts` and the payload's `decided_at`.
 pub fn build_manual_result(
     gate: &ManualGate,
     run_id: &str,
@@ -181,8 +125,6 @@ pub fn build_manual_result(
     }
 }
 
-/// An operator approve receipt. Blank `notes` are recorded as
-/// [`APPROVED_NOTES`].
 pub fn build_approve_result(
     gate: &ManualGate,
     run_id: &str,
@@ -207,9 +149,6 @@ pub fn build_approve_result(
     )
 }
 
-/// An operator reject receipt. Blank `notes` are recorded as
-/// [`NO_FEEDBACK_PLACEHOLDER`], the documented substitution the resolver
-/// applies when the reject payload omits feedback.
 pub fn build_reject_result(
     gate: &ManualGate,
     run_id: &str,
@@ -234,8 +173,6 @@ pub fn build_reject_result(
     )
 }
 
-/// The operator feedback carried by a persisted manual receipt: `notes`,
-/// falling back to the legacy `summary` key. `None` when neither is a string.
 pub fn receipt_notes(payload: &JsonObject) -> Option<&str> {
     payload
         .get("notes")
@@ -243,8 +180,6 @@ pub fn receipt_notes(payload: &JsonObject) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-/// The decision recorded on a persisted manual receipt. Falls back to the
-/// record's `passed` flag for rows without the `decision` key.
 pub fn receipt_decision(record: &GraderResultRecord) -> ManualDecision {
     record
         .payload
@@ -289,8 +224,6 @@ mod tests {
     fn ts(secs: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_714_564_800 + secs, 0).unwrap()
     }
-
-    // --- next_pending_manual_gate ------------------------------------------
 
     #[test]
     fn first_gate_when_after_ordinal_is_none() {
@@ -376,8 +309,6 @@ mod tests {
             })
         );
     }
-
-    // --- build_manual_result -----------------------------------------------
 
     #[test]
     fn approve_receipt_has_documented_payload_and_spec() {

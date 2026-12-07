@@ -1,6 +1,3 @@
-//! Codex adapter contract suite through the real stack plus `build_cli_plan`
-//! flag mapping, and the design-doc section 18 agent-swap acceptance test.
-
 use crate::common;
 
 use common::{ScenarioBuilder, fake_claude, fake_codex};
@@ -247,8 +244,6 @@ async fn unknown_transport_rejected_and_registry_lists_both() {
     );
 }
 
-// --- build_cli_plan flag mapping -------------------------------------------
-
 fn request(configure: impl FnOnce(&mut AgentConfiguration)) -> RunRequest {
     let mut configuration = AgentConfiguration::new("codex");
     configure(&mut configuration);
@@ -342,9 +337,6 @@ fn plan_account_only_and_command_override() {
     );
 }
 
-// --- agent swap (design doc section 18) ------------------------------------
-
-/// Agent-agnostic orchestration: no branching on agent_id anywhere.
 async fn orchestrate(
     agent_id: &str,
     script: &Path,

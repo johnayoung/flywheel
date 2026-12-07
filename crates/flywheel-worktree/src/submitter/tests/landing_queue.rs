@@ -1,8 +1,3 @@
-//! The machine-local landing queue (spec 00089): a queued landing is
-//! drained by whichever worker holds the merge lock, in `queued_at` order,
-//! including entries other workers queued; a dead-lease entry is dropped
-//! unlanded; every `Landed` witness carries a fresh size-1 batch.
-
 use super::*;
 use flywheel_orchestrator::claims::{ClaimStore, InMemoryClaimStore, conflict_keys};
 use flywheel_orchestrator::landing_queue::{LandingQueue, LandingTicket};
@@ -16,7 +11,6 @@ fn capture_log(s: &mut GitWorktreeSubmitter) -> Arc<Mutex<Vec<String>>> {
     lines
 }
 
-/// A ledger with one seeded lifecycle per run so witnesses append.
 fn ledger_for(runs: &[(&str, &str)]) -> Arc<InMemoryStore> {
     let store = InMemoryStore::new();
     for (run, task) in runs {
@@ -112,9 +106,6 @@ fn landing_queue_lone_entry_lands_as_today_with_one_verify_and_a_size_1_batch() 
     let snapshot = dir.path().join("queue-during-verify.json");
     let probe = submitter(&repo, Arc::clone(&store));
     let queue_dir = queue_of(&probe).dir().to_path_buf();
-    // The standing verify records each invocation and snapshots the queue
-    // entry it is landing, so the batch shown while verifying can be
-    // compared with the one later recorded on the witness.
     let verify = format!(
         "echo run >> {log} && cat {q}/*.entry.json > {snap}",
         log = verify_log.display(),
@@ -146,21 +137,16 @@ fn landing_queue_lone_entry_lands_as_today_with_one_verify_and_a_size_1_batch() 
         .expect("every Landed carries a batch");
     assert_eq!((batch.index, batch.size), (1, 1));
     assert!(batch.id.starts_with("batch-"));
-    // Exactly one standing verify for the lone landing.
     assert_eq!(fs::read_to_string(&verify_log).unwrap().lines().count(), 1);
-    // While verifying, the entry carried exactly the witness's batch.
     let seen: QueueEntry = serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
     assert_eq!(seen.task_id, "a");
     assert_eq!(seen.owner, "w1");
     assert_eq!(seen.batch, Some(batch.clone()));
-    // Settled: the queue holds neither the entry nor its settlement.
     let queue = queue_of(&s);
     assert!(queue.entries().unwrap().is_empty());
     assert!(queue.take_settlement("run-a").unwrap().is_none());
-    // The claim is untouched (the caller releases it after settlement).
     assert_eq!(claims.load_claim("a").unwrap().unwrap().worker_id, "w1");
 
-    // A second, separate lone landing gets its own fresh batch id.
     hold(&claims, "b", "w1");
     let (tf_b, wt_b) = prepared(&s, &repo, "01-phase", "b", "true");
     commit(&wt_b, "b.txt", "2", "feat: b");
@@ -182,7 +168,6 @@ fn landing_queue_direct_landing_takes_no_queue_entry_and_a_fresh_batch() {
     commit(&wt, "a.txt", "1", "feat: a");
     let (tf_b, wt_b) = prepared(&s, &repo, "01-phase", "b", "true");
     commit(&wt_b, "b.txt", "2", "feat: b");
-    // fw reland / the re-driver submit with no ticket: a direct landing.
     assert!(s.submit(&request(&tf, "a", "run-a", &wt)).is_landed());
     assert!(s.submit(&request(&tf_b, "b", "run-b", &wt_b)).is_landed());
     assert!(!queue_of(&s).dir().exists(), "no queue entry was written");
@@ -202,7 +187,6 @@ fn landing_queue_lock_holder_lands_the_other_workers_entry_in_queued_at_order() 
     let claims = claims();
     hold(&claims, "a", "w1");
     hold(&claims, "b", "w2");
-    // Two workers' submitters on one repo and one merge lock.
     let mut s1 = submitter(&repo, Arc::clone(&store));
     let mut s2 = submitter(&repo, Arc::clone(&store));
     let log1 = capture_log(&mut s1);
@@ -214,7 +198,6 @@ fn landing_queue_lock_holder_lands_the_other_workers_entry_in_queued_at_order() 
     let before = rev(&repo, "main");
     let queue = queue_of(&s1);
 
-    // A landing in progress holds the merge lock while both enqueue.
     let held = merge_lock(&s1.lock_path).unwrap();
     let req_a = request(&tf_a, "a", "run-a", &wt_a).queued_by(ticket("w1", &claims));
     let first = std::thread::spawn(move || s1.submit(&req_a));
@@ -246,7 +229,6 @@ fn landing_queue_lock_holder_lands_the_other_workers_entry_in_queued_at_order() 
     let outcome_a = first.join().unwrap();
     let outcome_b = second.join().unwrap();
     let after = rev(&repo, "main");
-    // Each owner returns the outcome recorded for its own entry.
     let land_a = landed_for(&store, "run-a");
     let land_b = landed_for(&store, "run-b");
     assert_eq!((land_a.len(), land_b.len()), (1, 1));
@@ -258,7 +240,6 @@ fn landing_queue_lock_holder_lands_the_other_workers_entry_in_queued_at_order() 
         outcome_b,
         SubmitOutcome::landed(LANDING_STRATEGY_MERGE, after.clone())
     );
-    // FIFO: a landed first (fast-forward), b after it (rebased onto a).
     assert_eq!(land_a[0].rung, RUNG_FAST_FORWARD);
     assert_eq!(land_b[0].rung, RUNG_REBASE);
     assert_eq!(
@@ -266,8 +247,6 @@ fn landing_queue_lock_holder_lands_the_other_workers_entry_in_queued_at_order() 
         vec!["a", "b"]
     );
     assert!(is_ancestor(&repo, &land_a[0].landed_ref, &after));
-    // Exactly one worker (whichever took the lock first) drained both
-    // entries, the other's included, in queued_at order.
     let settled = |log: &Arc<Mutex<Vec<String>>>| -> Vec<String> {
         log.lock()
             .unwrap()
@@ -311,8 +290,6 @@ fn landing_queue_dead_lease_entry_is_dropped_and_the_next_lands() {
     let claims = claims();
     let mut s = submitter(&repo, Arc::clone(&store));
     let log = capture_log(&mut s);
-    // x's owner was SIGKILLed: its entry stays queued ahead of b, but no
-    // worker holds x's claim any more.
     let (tf_x, wt_x) = prepared(&s, &repo, "01-phase", "x", "true");
     let x_commit = commit(&wt_x, "x.txt", "dead", "feat: x");
     let queue = queue_of(&s);
@@ -336,7 +313,6 @@ fn landing_queue_dead_lease_entry_is_dropped_and_the_next_lands() {
     assert!(parked_for(&store, "run-x").is_empty());
     assert!(queue.entries().unwrap().is_empty(), "x was dropped");
     assert!(queue.take_settlement("run-x").unwrap().is_none());
-    // x's worktree and branch are left for the existing recovery paths.
     assert!(wt_x.exists());
     assert!(branch_exists(&repo, "flywheel/01-phase/x"));
     assert_eq!(
@@ -358,7 +334,6 @@ fn landing_queue_stolen_lease_entry_is_never_landed() {
     let (_dir, repo) = repo();
     let store = ledger_for(&[("run-a", "a")]);
     let claims = claims();
-    // w1 queued a, but a peer stole the lease mid-wait.
     hold(&claims, "a", "w3");
     let s = submitter(&repo, Arc::clone(&store));
     let (tf, wt) = prepared(&s, &repo, "01-phase", "a", "true");

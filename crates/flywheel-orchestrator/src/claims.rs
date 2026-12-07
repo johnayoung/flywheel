@@ -1,21 +1,3 @@
-//! Per-task lease store for multi-worker mutual exclusion -- the
-//! orchestrator's *own* persistence, independent of flywheel-core's store. A
-//! claim is transient coordination state (a worker holds a lease while running
-//! a task and releases it on completion), not audit history, so it lives here
-//! rather than in the core schema. The store owns only its own tables (plus
-//! its own `orchestrator_schema_version` sentinel) and can be pointed at the
-//! same SQLite file as the core store; each layer manages its own tables and
-//! never references the other's.
-//!
-//! `task_id` is a bare string with no foreign key by design: a claim is taken
-//! before the task definition is recorded and deleted on completion.
-//!
-//! Every timestamp column is written with
-//! [`flywheel_core::event_serde::format_timestamp`] and read with
-//! [`flywheel_core::event_serde::parse_timestamp`], which write aware-UTC
-//! `datetime.isoformat()` text byte for byte, so every worker sharing one
-//! SQLite file agrees on lease expiry.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -39,36 +21,8 @@ use flywheel_core::store_sqlite::{
 };
 use flywheel_core::task::Task;
 
-// --- Schema version -------------------------------------------------------------
-
-/// The orchestrator's persisted schema version. Versioned independently of
-/// flywheel-core's `schema_version` so the two can share one backend without
-/// colliding.
-///
-/// History (v1..v9 and v11 are additive; v10 re-keys every table by
-/// `project_id`). A store behind this version is refused on open naming
-/// `fw db upgrade` ([`SqliteClaimStore::upgrade`]), which migrates any of
-/// v1..v10 in place:
-///
-/// * v1 `task_claims` + `orchestrator_schema_version`
-/// * v2 `work_items`, `work_item_dependencies`, `source_syncs`
-/// * v3 `task_claims.conflict_keys_json`
-/// * v4 `orchestrator_events` ledger
-/// * v5 `graph_snapshots` + `graph_snapshot_items`
-/// * v6 `orchestrator_stop_events` ledger
-/// * v7 `orchestrator_stop_events.run_id`
-/// * v8 `orchestrator_session_pauses` ledger
-/// * v9 `orchestrator_stop_events.attribution`
-/// * v10 every table partitioned by the opaque `project_id` key (leading
-///   each primary key or hot index); the sentinel is `(version, id)`
-/// * v11 the nullable `orchestrator_session_pauses.account` (pre-v11 rows
-///   read back `NULL`, never backfilled) and the append-only
-///   `orchestrator_session_pause_clears` ledger
 pub const CURRENT_ORCH_SCHEMA_VERSION: u32 = 11;
 
-/// The orchestrator tables that predate the v10 `project_id` re-key: the
-/// tables the in-place upgrade partitions when they lack the column.
-/// Tables added later are created keyed and listed only in [`ORCH_TABLES`].
 pub const ORCH_PARTITIONED_TABLES: [&str; 9] = [
     "task_claims",
     "work_items",
@@ -81,11 +35,8 @@ pub const ORCH_PARTITIONED_TABLES: [&str; 9] = [
     "orchestrator_session_pauses",
 ];
 
-/// The append-only ledger of session-pause clears (v11).
 pub const ORCH_PAUSE_CLEARS_TABLE: &str = "orchestrator_session_pause_clears";
 
-/// Every orchestrator table, each partitioned by `project_id`. The sentinel
-/// ([`ORCH_VERSION_TABLE`]) is the one table without it.
 pub const ORCH_TABLES: [&str; 10] = [
     "task_claims",
     "work_items",
@@ -99,25 +50,14 @@ pub const ORCH_TABLES: [&str; 10] = [
     ORCH_PAUSE_CLEARS_TABLE,
 ];
 
-/// The orchestrator's schema-version sentinel table.
 pub const ORCH_VERSION_TABLE: &str = "orchestrator_schema_version";
 
-// --- Session-pause vocabulary ----------------------------------------------------
-
-/// The account of a pause recorded by a worker with no `--account`: the
-/// agent CLI's own login. Distinct from `None` (a pre-v11 row, which applies
-/// to every account).
 pub const DEFAULT_PAUSE_ACCOUNT: &str = "";
 
-/// A pause cleared from the CLI (`fw pauses clear`).
 pub const PAUSE_CLEAR_VIA_CLI: &str = "cli";
-/// A pause cleared from the hub.
 pub const PAUSE_CLEAR_VIA_HUB: &str = "hub";
-/// Every accepted `via` of a pause clear.
 pub const PAUSE_CLEAR_VIAS: [&str; 2] = [PAUSE_CLEAR_VIA_CLI, PAUSE_CLEAR_VIA_HUB];
 
-/// Refuse a clear whose `via` is unknown or whose `reason` is blank, before
-/// anything is read or written (shared by every backend).
 pub(crate) fn require_pause_clear(via: &str, reason: &str) -> Result<(), ClaimStoreError> {
     if !PAUSE_CLEAR_VIAS.contains(&via) {
         return Err(ClaimStoreError::UnknownPauseClearVia {
@@ -131,23 +71,12 @@ pub(crate) fn require_pause_clear(via: &str, reason: &str) -> Result<(), ClaimSt
     Ok(())
 }
 
-// --- Claim-event vocabulary --------------------------------------------------------
-
-/// Fresh claim or same-worker re-acquire.
 pub const EVENT_ACQUIRED: &str = "acquired";
-/// Reclaim over a *different* worker's lapsed lease (deliberately distinct
-/// from `acquired` so a steal is observable).
 pub const EVENT_STOLEN: &str = "stolen";
-/// Lease extended.
 pub const EVENT_RENEWED: &str = "renewed";
-/// Claim explicitly dropped.
 pub const EVENT_RELEASED: &str = "released";
-/// Claim reaped by the liveness sweep.
 pub const EVENT_EXPIRED: &str = "expired";
 
-/// The five event types the ledger records, one per committed `task_claims`
-/// insert/update/delete. There is no `lost` type: a rejected renew commits no
-/// state change.
 pub const ORCHESTRATOR_EVENT_TYPES: [&str; 5] = [
     EVENT_ACQUIRED,
     EVENT_STOLEN,
@@ -156,23 +85,13 @@ pub const ORCHESTRATOR_EVENT_TYPES: [&str; 5] = [
     EVENT_EXPIRED,
 ];
 
-// --- Stop-event vocabulary ---------------------------------------------------------
-
-/// A task whose declared prerequisite resolves to no work item this pass.
 pub const STOP_DANGLING_PREREQUISITE: &str = "dangling-prerequisite";
-/// An autopilot refill cycle that emitted zero tasks.
 pub const STOP_NO_OP_CYCLE: &str = "no-op-cycle";
-/// A cycle in which a unit made no observable progress.
 pub const STOP_NO_PROGRESS: &str = "no-progress-cycle";
-/// A sandbox prepare/preflight failure that released the claim without
-/// minting a run.
 pub const STOP_PREPARE_SKIP: &str = "prepare-skip";
-/// A work-source listing that filled its one-page cap.
 pub const STOP_SOURCE_TRUNCATION: &str = "source-truncation";
-/// A candidate item a source dropped because it resolved to no graders.
 pub const STOP_ZERO_GRADER_DROP: &str = "zero-grader-drop";
 
-/// The closed taxonomy of pre-run dead-ends that produced no run id.
 pub const ORCHESTRATOR_STOP_EVENT_KINDS: [&str; 6] = [
     STOP_DANGLING_PREREQUISITE,
     STOP_NO_OP_CYCLE,
@@ -182,34 +101,20 @@ pub const ORCHESTRATOR_STOP_EVENT_KINDS: [&str; 6] = [
     STOP_ZERO_GRADER_DROP,
 ];
 
-/// The no-progress back-off re-driver's streak delimiter: internal
-/// bookkeeping, neither a pre-run stop nor a queue reason.
 pub const STOP_NO_PROGRESS_RESET: &str = "no-progress-reset";
-/// The retry-escalation re-driver's boundedness marker (one per task).
 pub const STOP_RETRIES_ESCALATED: &str = "retries-escalated";
-/// The stop-surface supersession marker appended when a dead-end is serviced.
 pub const STOP_RESOLVED: &str = "stop-resolved";
-/// The archive sweep's fail-closed marker when landing can be proven neither
-/// way.
 pub const STOP_INDETERMINATE_LANDING: &str = "indeterminate-landing";
 
-/// A `stop-resolved` marker cleared by the archive sweep's landability probe.
 pub const RESOLUTION_ATTRIBUTION_PROBE: &str = "probe";
-/// A `stop-resolved` marker cleared by a deliberate operator decision.
 pub const RESOLUTION_ATTRIBUTION_OPERATOR: &str = "operator";
-/// A `stop-resolved` marker an operator-initiated re-land appended after it
-/// actually landed the task's parked run (spec 00086, D-3): distinct from
-/// `operator`, which abandons the strand without landing.
 pub const RESOLUTION_ATTRIBUTION_RELAND: &str = "reland";
 
-/// The resolution-marker attribution vocabulary.
 pub const RESOLUTION_ATTRIBUTIONS: [&str; 3] = [
     RESOLUTION_ATTRIBUTION_PROBE,
     RESOLUTION_ATTRIBUTION_OPERATOR,
     RESOLUTION_ATTRIBUTION_RELAND,
 ];
-
-// --- Human-review queue vocabulary ---------------------------------------------------
 
 pub const REASON_RETRIES_EXHAUSTED_AFTER_ESCALATION: &str = "retries-exhausted-after-escalation";
 pub const REASON_PREREQUISITE_MISSING: &str = "prerequisite-missing";
@@ -218,11 +123,6 @@ pub const REASON_AWAITING_APPROVAL: &str = "awaiting-approval";
 pub const REASON_ABORTED: &str = "abort";
 pub const REASON_BUDGET_CEILING: &str = "budget-ceiling";
 
-/// The machine-readable reasons a routing layer may queue a unit for human
-/// review with: the six routing tokens plus every landing park kind (a parked
-/// landing is routed with its park cause as the reason). Disjoint from
-/// [`ORCHESTRATOR_STOP_EVENT_KINDS`] so both streams share one table and a
-/// reader tells them apart by membership alone.
 pub const HUMAN_REVIEW_QUEUE_REASONS: [&str; 14] = [
     REASON_RETRIES_EXHAUSTED_AFTER_ESCALATION,
     REASON_PREREQUISITE_MISSING,
@@ -240,7 +140,6 @@ pub const HUMAN_REVIEW_QUEUE_REASONS: [&str; 14] = [
     PARK_KIND_MERGE_CONFLICT,
 ];
 
-/// Whether `reason` is a member of [`HUMAN_REVIEW_QUEUE_REASONS`].
 pub fn is_human_review_reason(reason: &str) -> bool {
     HUMAN_REVIEW_QUEUE_REASONS.contains(&reason)
 }
@@ -258,28 +157,18 @@ fn require_review_reason(reason: &str) -> Result<(), ClaimStoreError> {
     }
 }
 
-// --- Errors -----------------------------------------------------------------------
-
-/// `renew_claim` found the claim is no longer the caller's: the lease lapsed
-/// and another worker stole the task, or the claim was released, so the
-/// `(version, worker_id)` token no longer matches. The caller must stop
-/// acting on the task.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("claim on task {task_id:?} lost")]
 pub struct ClaimLostError {
     pub task_id: String,
 }
 
-/// The orchestrator's on-disk schema version is not this build's: behind
-/// (names `fw db upgrade`, which migrates it in place), newer than this build,
-/// or unreadable. There is no implicit migration on open.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
     "{}",
     schema_version_message("orchestrator store", ORCH_VERSION_TABLE, *.observed, *.expected)
 )]
 pub struct OrchestratorSchemaError {
-    /// `None` when the sentinel row is missing entirely.
     pub observed: Option<u32>,
     pub expected: u32,
 }
@@ -292,38 +181,25 @@ impl OrchestratorSchemaError {
         }
     }
 
-    /// The store is at an older version the in-place upgrade migrates.
     pub fn is_behind(&self) -> bool {
         self.observed.is_some_and(|v| v < self.expected)
     }
 }
 
-/// Every failure a claim store can surface.
 #[derive(Debug, thiserror::Error)]
 pub enum ClaimStoreError {
     #[error(transparent)]
     ClaimLost(#[from] ClaimLostError),
     #[error(transparent)]
     Schema(#[from] OrchestratorSchemaError),
-    /// A human-review routing carried a reason outside
-    /// [`HUMAN_REVIEW_QUEUE_REASONS`].
     #[error("unknown human-review reason {reason:?}; must be one of {known:?}")]
     UnknownReviewReason { reason: String, known: Vec<String> },
-    /// A snapshot named the same `task_id` twice; a snapshot is a
-    /// cross-section keyed by task, so the whole write is refused and nothing
-    /// is recorded.
     #[error("graph snapshot names task {task_id:?} more than once")]
     DuplicateSnapshotItem { task_id: String },
-    /// A session-pause clear named a `via` outside [`PAUSE_CLEAR_VIAS`];
-    /// nothing is recorded.
     #[error("unknown session-pause clear via {via:?}; must be one of {known:?}")]
     UnknownPauseClearVia { via: String, known: Vec<String> },
-    /// A session-pause clear carried an empty (or blank) reason; a clear is
-    /// always attributed, so nothing is recorded.
     #[error("a session-pause clear requires a non-empty reason")]
     EmptyPauseClearReason,
-    /// A lease of `lease_seconds` from `now` lands outside the representable
-    /// timestamp range (or is not a number); nothing is recorded.
     #[error(
         "lease of {lease_seconds} seconds from {now} is outside the representable timestamp range"
     )]
@@ -331,16 +207,12 @@ pub enum ClaimStoreError {
         lease_seconds: f64,
         now: DateTime<Utc>,
     },
-    /// A persisted timestamp column could not be parsed.
     #[error(transparent)]
     Timestamp(#[from] TimestampParseError),
-    /// A persisted `*_json` column could not be decoded.
     #[error("claim store json: {0}")]
     Json(#[from] serde_json::Error),
-    /// The store's connection mutex was poisoned by a panicking holder.
     #[error("claim store lock poisoned")]
     Poisoned,
-    /// A backend-specific failure (database driver, lock, corruption).
     #[error("claim store backend: {0}")]
     Backend(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
 }
@@ -361,15 +233,6 @@ impl ClaimStoreError {
     }
 }
 
-// --- Records ----------------------------------------------------------------------
-
-/// A worker's lease on a task, mirroring one `task_claims` row.
-///
-/// Immutable snapshot: `acquire_claim` / `renew_claim` return a fresh value
-/// with the bumped `version` and extended `lease_expires_at`. `version` and
-/// `worker_id` together are the optimistic-concurrency token for
-/// renew/release -- a stale token (wrong version, or a different worker stole
-/// the task) is rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskClaim {
     pub task_id: String,
@@ -379,12 +242,6 @@ pub struct TaskClaim {
     pub version: i64,
 }
 
-/// A persisted `work_items` row.
-///
-/// `first_seen_at` is stamped once on the first observation and never moves;
-/// `last_seen_at` advances on every observation; `disappeared_at` is set when
-/// a *successful* sync no longer observes the item and cleared the moment it
-/// is observed again. The `*_json` fields are canonical JSON strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkItemRecord {
     pub task_id: String,
@@ -402,11 +259,6 @@ pub struct WorkItemRecord {
     pub metadata_json: String,
 }
 
-/// One observed work item, as handed to [`ClaimStore::upsert_work_item`].
-///
-/// The catalog write-side shape: the sources module is independent of
-/// the store, so the observation carries the digest
-/// itself ([`WorkItemObservation::for_task`] computes it).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct WorkItemObservation {
     pub task_id: String,
@@ -421,9 +273,6 @@ pub struct WorkItemObservation {
 }
 
 impl WorkItemObservation {
-    /// An observation keyed by `task.id` with `task_content_hash =
-    /// task_digest(task)` and every provenance / scheduling field at its
-    /// default; set the rest with struct update syntax.
     pub fn for_task(task: &Task) -> Self {
         Self {
             task_id: task.id.clone(),
@@ -433,10 +282,6 @@ impl WorkItemObservation {
     }
 }
 
-/// A persisted `source_syncs` row: one sync pass over a work source. Written
-/// at pass start (`status = "running"`, `finished_at` NULL) and settled when
-/// the pass completes (`"ok"` with `observed_count`, or `"error"` with a
-/// non-empty `error`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceSyncRecord {
     pub id: i64,
@@ -450,10 +295,6 @@ pub struct SourceSyncRecord {
     pub metadata_json: String,
 }
 
-/// One immutable `orchestrator_events` row -- a committed claim-lease
-/// transition. Written in the same transaction as the `task_claims` change it
-/// describes, never updated or deleted. `id` is the monotonic insertion id so
-/// the global stream and a per-task timeline both read back in `id` order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrchestratorEventRecord {
     pub id: i64,
@@ -465,9 +306,6 @@ pub struct OrchestratorEventRecord {
     pub occurred_at: DateTime<Utc>,
 }
 
-/// One immutable `orchestrator_stop_events` row -- a pre-run dead-end, a
-/// human-review routing, or a bookkeeping marker. Never deduped: recurrence
-/// is the signal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrchestratorStopEventRecord {
     pub id: i64,
@@ -481,16 +319,6 @@ pub struct OrchestratorStopEventRecord {
     pub attribution: String,
 }
 
-/// One immutable `orchestrator_session_pauses` row: an observed
-/// session-limited run whose derived reset was still in the future when seen.
-/// `pause_until` is the clamped horizon (`min(reset_at, recorded_at +
-/// ceiling)`) drivers gate on.
-///
-/// `account` is the account the refused run ran under: a name,
-/// [`DEFAULT_PAUSE_ACCOUNT`] (`""`) for the agent CLI's own login, or `None`
-/// for a row recorded before v11, which holds back every account.
-/// `cleared` joins the row's clear record, if any; the row itself is never
-/// rewritten.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPauseRecord {
     pub id: i64,
@@ -503,21 +331,15 @@ pub struct SessionPauseRecord {
 }
 
 impl SessionPauseRecord {
-    /// Whether the pause still holds at `now`: its horizon is strictly in
-    /// the future and it was not cleared.
     pub fn is_active(&self, now: DateTime<Utc>) -> bool {
         self.cleared.is_none() && self.pause_until > to_micros(now)
     }
 
-    /// Whether the pause holds back a worker under `account`: its own
-    /// account, or every account for a pre-v11 (`None`) row.
     pub fn applies_to(&self, account: &str) -> bool {
         self.account.as_deref().is_none_or(|a| a == account)
     }
 }
 
-/// One appended `orchestrator_session_pause_clears` record: who-how-why a
-/// pause was made inactive. `via` is a member of [`PAUSE_CLEAR_VIAS`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPauseClear {
     pub at: DateTime<Utc>,
@@ -525,9 +347,6 @@ pub struct SessionPauseClear {
     pub reason: String,
 }
 
-/// One entry in the single visible human-review queue: a projection of an
-/// `orchestrator_stop_events` row whose `kind` is a member of
-/// [`HUMAN_REVIEW_QUEUE_REASONS`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HumanReviewQueueEntry {
     pub id: i64,
@@ -538,10 +357,6 @@ pub struct HumanReviewQueueEntry {
     pub occurred_at: DateTime<Utc>,
 }
 
-/// One captured work item inside a WorkGraph snapshot: the full materialized
-/// state of a single item as a scheduling pass saw it. Used both as the input
-/// to [`ClaimStore::record_graph_snapshot`] and as the read-back row, so a
-/// recorded item round-trips to an equal value.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct GraphSnapshotItem {
     pub task_id: String,
@@ -559,8 +374,6 @@ pub struct GraphSnapshotItem {
 }
 
 impl GraphSnapshotItem {
-    /// An item with the three required fields set and everything else at its
-    /// default (no provenance, priority 0, empty sets, unheld).
     pub fn new(task_id: impl Into<String>, state: impl Into<String>, ready: bool) -> Self {
         Self {
             task_id: task_id.into(),
@@ -571,9 +384,6 @@ impl GraphSnapshotItem {
     }
 }
 
-/// One `graph_snapshots` header row. `item_count` equals the number of item
-/// rows; `last_event_id` is the `orchestrator_events` high-water mark read
-/// inside the snapshot's own write transaction (0 on an empty ledger).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphSnapshotRecord {
     pub id: i64,
@@ -582,10 +392,6 @@ pub struct GraphSnapshotRecord {
     pub last_event_id: i64,
 }
 
-// --- Encoding helpers -----------------------------------------------------------------
-
-/// Canonical JSON-array encoding of a string set, byte-identical to
-/// `json.dumps(sorted(values))` (`", "` separator, ASCII-escaped).
 pub fn encode_str_set(values: &BTreeSet<String>) -> String {
     let mut out = String::from("[");
     for (index, value) in values.iter().enumerate() {
@@ -598,14 +404,10 @@ pub fn encode_str_set(values: &BTreeSet<String>) -> String {
     out
 }
 
-/// Inverse of [`encode_str_set`].
 pub fn decode_str_set(value: &str) -> Result<BTreeSet<String>, serde_json::Error> {
     serde_json::from_str(value)
 }
 
-/// Truncate to microsecond precision -- the precision every durable backend
-/// (and Python's `datetime`) carries -- so the in-memory store returns the
-/// same instants the durable stores read back.
 fn to_micros(ts: DateTime<Utc>) -> DateTime<Utc> {
     let nanos = ts.nanosecond();
     let trimmed = nanos - nanos % 1_000;
@@ -617,10 +419,6 @@ fn lease_duration(lease_seconds: f64) -> Duration {
     Duration::microseconds(micros as i64)
 }
 
-/// `now + lease_seconds` truncated to micros, or `None` when the seconds are
-/// NaN or the sum leaves the representable timestamp range. `lease_duration`
-/// saturates out-of-range values to `i64` micros (~292k years), which is
-/// already past chrono's range, so the checked add catches every overflow.
 pub(crate) fn lease_expiry(now: DateTime<Utc>, lease_seconds: f64) -> Option<DateTime<Utc>> {
     if lease_seconds.is_nan() {
         return None;
@@ -629,8 +427,6 @@ pub(crate) fn lease_expiry(now: DateTime<Utc>, lease_seconds: f64) -> Option<Dat
         .map(to_micros)
 }
 
-/// [`lease_expiry`] as a store error, so an out-of-range lease is refused
-/// before anything is written instead of panicking on `DateTime` overflow.
 pub(crate) fn checked_lease_expiry(
     now: DateTime<Utc>,
     lease_seconds: f64,
@@ -650,7 +446,6 @@ where
     values.into_iter().map(Into::into).collect()
 }
 
-/// Build a conflict-key set from any iterable of strings.
 pub fn conflict_keys<I, S>(values: I) -> BTreeSet<String>
 where
     I: IntoIterator<Item = S>,
@@ -659,24 +454,7 @@ where
     sets_from_iter(values)
 }
 
-// --- The contract --------------------------------------------------------------------
-
-/// Per-task lease contract for multi-worker mutual exclusion, plus the
-/// orchestrator's append-only ledgers and the WorkGraph catalog.
-///
-/// At most one live claim exists per `task_id`. `now` is injected everywhere
-/// (never read from a clock) so expiry, pause horizons, and ledger timestamps
-/// are deterministic and testable. Implementations take `&self` so a store
-/// can be shared as `Arc<dyn ClaimStore>`.
 pub trait ClaimStore: Send + Sync {
-    /// Take the lease on `task_id` for `worker_id`.
-    ///
-    /// Returns `Some` when the task is free, the existing lease has expired
-    /// (the new claim *steals* it), or the caller already holds it (idempotent
-    /// re-acquire). Returns `None` when a *live* lease is held by a different
-    /// worker, or when `conflict_keys` overlap those of a *different* live
-    /// claim; the refusal clears once that claim is released or lapses. The
-    /// check-and-write is atomic; a refusal writes no ledger row.
     fn acquire_claim(
         &self,
         task_id: &str,
@@ -686,9 +464,6 @@ pub trait ClaimStore: Send + Sync {
         conflict_keys: &BTreeSet<String>,
     ) -> Result<Option<TaskClaim>, ClaimStoreError>;
 
-    /// Extend the lease and bump `version`. Fails with
-    /// [`ClaimStoreError::ClaimLost`] when the `(version, worker_id)` token
-    /// no longer matches; a failed renew writes no ledger row.
     fn renew_claim(
         &self,
         claim: &TaskClaim,
@@ -696,38 +471,25 @@ pub trait ClaimStore: Send + Sync {
         lease_seconds: f64,
     ) -> Result<TaskClaim, ClaimStoreError>;
 
-    /// Drop the claim when the token still matches; a no-op (and no ledger
-    /// row) if it was already stolen or released. `now` is the ledger's
-    /// `occurred_at`; absent a clock it falls back to the lease's expiry.
     fn release_claim(
         &self,
         claim: &TaskClaim,
         now: Option<DateTime<Utc>>,
     ) -> Result<(), ClaimStoreError>;
 
-    /// The current claim row for a task (expiry is not filtered).
     fn load_claim(&self, task_id: &str) -> Result<Option<TaskClaim>, ClaimStoreError>;
 
-    /// Every held row in `task_id` order; released claims are absent, expiry
-    /// is not filtered.
     fn list_claims(&self) -> Result<Vec<TaskClaim>, ClaimStoreError>;
 
-    /// Batch-release every claim whose lease lapsed at `now`
-    /// (`lease_expires_at <= now`), one `expired` ledger row per reaped
-    /// claim, returning the freed task ids in `task_id` order.
     fn sweep_expired_claims(&self, now: DateTime<Utc>) -> Result<Vec<String>, ClaimStoreError>;
 
-    /// The global claim-event stream in id order.
     fn list_events(&self) -> Result<Vec<OrchestratorEventRecord>, ClaimStoreError>;
 
-    /// One task's claim-event timeline in id order.
     fn list_task_events(
         &self,
         task_id: &str,
     ) -> Result<Vec<OrchestratorEventRecord>, ClaimStoreError>;
 
-    /// Append one stop row naming a pre-run dead-end (or a bookkeeping
-    /// marker) and its cause. Never dedupes.
     fn record_stop_event(
         &self,
         kind: &str,
@@ -737,10 +499,6 @@ pub trait ClaimStore: Send + Sync {
         attribution: &str,
     ) -> Result<(), ClaimStoreError>;
 
-    /// A sandbox prepare/preflight failure: release the claim (with its
-    /// `released` event when the token still owns a row) and append a
-    /// `prepare-skip` stop row, in one transaction. The stop row is written
-    /// unconditionally.
     fn record_prepare_skip(
         &self,
         claim: &TaskClaim,
@@ -748,20 +506,13 @@ pub trait ClaimStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<(), ClaimStoreError>;
 
-    /// The global stop-event stream in id order.
     fn list_stop_events(&self) -> Result<Vec<OrchestratorStopEventRecord>, ClaimStoreError>;
 
-    /// One subject's stop-event timeline in id order.
     fn list_subject_stop_events(
         &self,
         subject: &str,
     ) -> Result<Vec<OrchestratorStopEventRecord>, ClaimStoreError>;
 
-    /// Record a claim pause on `account` for a structural session-limit
-    /// reset. Appends one row with `pause_until = min(reset_at, now +
-    /// ceiling)` and returns that horizon; records nothing and returns
-    /// `None` when `ceiling_seconds <= 0` or the clamped horizon is not
-    /// after `now`. `account` is a name or [`DEFAULT_PAUSE_ACCOUNT`].
     fn record_session_pause(
         &self,
         reset_at: DateTime<Utc>,
@@ -771,25 +522,14 @@ pub trait ClaimStore: Send + Sync {
         account: &str,
     ) -> Result<Option<DateTime<Utc>>, ClaimStoreError>;
 
-    /// The high-water `pause_until` over the pauses that hold back a worker
-    /// under `account` at `now` -- uncleared rows still in the future whose
-    /// account is `account` or `NULL` (pre-v11, every account) -- or `None`
-    /// when none remain.
     fn session_pause_until(
         &self,
         now: DateTime<Utc>,
         account: &str,
     ) -> Result<Option<DateTime<Utc>>, ClaimStoreError>;
 
-    /// Every recorded pause row in id order, each joined with its clear
-    /// record (if any).
     fn list_session_pauses(&self) -> Result<Vec<SessionPauseRecord>, ClaimStoreError>;
 
-    /// Clear pause `pause_id` by appending one attributed clear record
-    /// (`at = now`, `via`, `reason` verbatim); the pause row is untouched.
-    /// Returns whether a record was appended: a pause that does not exist,
-    /// has expired at `now`, or is already cleared records nothing. An
-    /// unknown `via` or a blank `reason` is refused before anything is read.
     fn clear_session_pause(
         &self,
         pause_id: i64,
@@ -798,9 +538,6 @@ pub trait ClaimStore: Send + Sync {
         reason: &str,
     ) -> Result<bool, ClaimStoreError>;
 
-    /// Route one unit into the human-review queue by appending a stop row
-    /// whose `kind` is the machine-readable `reason` (which must be a member
-    /// of [`HUMAN_REVIEW_QUEUE_REASONS`]).
     fn record_human_review(
         &self,
         reason: &str,
@@ -810,43 +547,29 @@ pub trait ClaimStore: Send + Sync {
         detail: &str,
     ) -> Result<(), ClaimStoreError>;
 
-    /// Every routed unit across all reasons, in id order.
     fn list_human_review_queue(&self) -> Result<Vec<HumanReviewQueueEntry>, ClaimStoreError>;
 
-    /// Record one WorkGraph snapshot atomically: the header and every item row
-    /// commit in one transaction, and `last_event_id` is the live
-    /// `orchestrator_events` max id read inside that transaction (0 when the
-    /// ledger is empty). An empty `items` records a valid snapshot with item
-    /// count 0. Append-only.
     fn record_graph_snapshot(
         &self,
         items: &[GraphSnapshotItem],
         captured_at: DateTime<Utc>,
     ) -> Result<GraphSnapshotRecord, ClaimStoreError>;
 
-    /// Every snapshot header in id order.
     fn list_graph_snapshots(&self) -> Result<Vec<GraphSnapshotRecord>, ClaimStoreError>;
 
-    /// One snapshot's item rows in `task_id` order; an unknown id is empty.
     fn list_graph_snapshot_items(
         &self,
         snapshot_id: i64,
     ) -> Result<Vec<GraphSnapshotItem>, ClaimStoreError>;
 
-    /// The most recently recorded snapshot header, or `None`.
     fn latest_graph_snapshot(&self) -> Result<Option<GraphSnapshotRecord>, ClaimStoreError>;
 
-    /// Insert or refresh the `work_items` row for an observed item.
-    /// `first_seen_at` is set only on the initial insert; `last_seen_at` is
-    /// set to `now` on every observation and `disappeared_at` is cleared.
     fn upsert_work_item(
         &self,
         item: &WorkItemObservation,
         now: DateTime<Utc>,
     ) -> Result<(), ClaimStoreError>;
 
-    /// Replace the dependency edge set for `task_id` with the given
-    /// prerequisites; duplicates collapse.
     fn replace_work_item_dependencies(
         &self,
         task_id: &str,
@@ -854,9 +577,6 @@ pub trait ClaimStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<(), ClaimStoreError>;
 
-    /// Stamp `disappeared_at = now` on previously-seen items absent from
-    /// `observed_task_ids`, without deleting any row; items already marked
-    /// keep their original stamp.
     fn mark_work_items_disappeared(
         &self,
         observed_task_ids: &[String],
@@ -865,17 +585,12 @@ pub trait ClaimStore: Send + Sync {
 
     fn load_work_item(&self, task_id: &str) -> Result<Option<WorkItemRecord>, ClaimStoreError>;
 
-    /// Every catalog row in `task_id` order.
     fn list_work_items(&self) -> Result<Vec<WorkItemRecord>, ClaimStoreError>;
 
-    /// One item's prerequisite ids, sorted.
     fn load_work_item_dependencies(&self, task_id: &str) -> Result<Vec<String>, ClaimStoreError>;
 
-    /// Every `(task_id, prerequisite_task_id)` edge, sorted.
     fn list_work_item_dependencies(&self) -> Result<Vec<(String, String)>, ClaimStoreError>;
 
-    /// Open a `source_syncs` row for a pass (`status = "running"`) and return
-    /// its id.
     fn record_source_sync_start(
         &self,
         source_kind: &str,
@@ -883,8 +598,6 @@ pub trait ClaimStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<i64, ClaimStoreError>;
 
-    /// Settle the `source_syncs` row `sync_id`: `status`, `observed_count`,
-    /// `error`, and `finished_at = now`.
     fn record_source_sync_finish(
         &self,
         sync_id: i64,
@@ -896,11 +609,8 @@ pub trait ClaimStore: Send + Sync {
 
     fn load_source_sync(&self, sync_id: i64) -> Result<Option<SourceSyncRecord>, ClaimStoreError>;
 
-    /// Every sync row in id order.
     fn list_source_syncs(&self) -> Result<Vec<SourceSyncRecord>, ClaimStoreError>;
 }
-
-// --- In-memory store ---------------------------------------------------------------------
 
 #[derive(Debug, Default)]
 struct InMemoryState {
@@ -976,7 +686,6 @@ impl InMemoryState {
         })
     }
 
-    /// Delete the row when the token matches, returning whether it did.
     fn delete_matching(&mut self, claim: &TaskClaim) -> bool {
         let matches = self.claims.get(&claim.task_id).is_some_and(|existing| {
             existing.version == claim.version && existing.worker_id == claim.worker_id
@@ -989,9 +698,6 @@ impl InMemoryState {
     }
 }
 
-/// In-memory [`ClaimStore`]. Not durable; the test substrate. Mirrors the
-/// durable backends bit for bit: microsecond timestamps, canonical sets, the
-/// same ledger and catalog semantics.
 #[derive(Debug, Default)]
 pub struct InMemoryClaimStore {
     state: Mutex<InMemoryState>,
@@ -1509,8 +1215,6 @@ impl ClaimStore for InMemoryClaimStore {
     }
 }
 
-/// Refuse a snapshot that names one task twice (both backends, before any
-/// row is written, so a refused snapshot leaves no header behind).
 fn require_unique_snapshot_items(items: &[GraphSnapshotItem]) -> Result<(), ClaimStoreError> {
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for item in items {
@@ -1523,34 +1227,20 @@ fn require_unique_snapshot_items(items: &[GraphSnapshotItem]) -> Result<(), Clai
     Ok(())
 }
 
-/// `min(reset_at, now + ceiling)` when pausing is enabled and the horizon is
-/// strictly after `now`; `None` otherwise. Shared by both backends so the
-/// unbounded-pause failure mode is unreachable on either.
 fn clamp_pause(
     reset_at: DateTime<Utc>,
     now: DateTime<Utc>,
     ceiling_seconds: f64,
 ) -> Option<DateTime<Utc>> {
-    // NaN is disabled too, matching the old saturating behavior.
     if ceiling_seconds.is_nan() || ceiling_seconds <= 0.0 {
         return None;
     }
     let reset_at = to_micros(reset_at);
     let now = to_micros(now);
-    // A horizon past the timestamp range cannot bind; the reset wins.
     let pause_until = lease_expiry(now, ceiling_seconds).map_or(reset_at, |c| reset_at.min(c));
     (pause_until > now).then_some(pause_until)
 }
 
-// --- SQLite store -----------------------------------------------------------------------
-
-/// The orchestrator DDL. Every statement is idempotent (`IF NOT EXISTS`).
-///
-/// Every table leads with the opaque `project_id` partition key: it leads
-/// each natural primary key, and every hot lookup index of the surrogate-id
-/// ledgers. The sentinel is `(version, id)` -- version first. Table-level
-/// constraints sit one per line (the in-place upgrade re-creates tables from
-/// these statements). Mirrors `claims_postgres::SCHEMA_SQL` table for table.
 const SCHEMA_SQL: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
@@ -1705,18 +1395,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_orchestrator_session_pause_clears_pause
   ON orchestrator_session_pause_clears (project_id, pause_id);
 ";
 
-/// SQLite [`ClaimStore`]. Owns the orchestrator tables and their schema
-/// sentinel; safe to point at the same file as the core `SqliteStore` (each
-/// touches only its own tables).
-///
-/// One connection behind a mutex; every mutation runs in a `BEGIN IMMEDIATE`
-/// transaction so concurrent instances on one file (several workers)
-/// serialize their check-and-write through SQLite's own lock with a 5s busy
-/// timeout.
-///
-/// Every read and write is scoped to the store's partition (the opaque
-/// `project_id` its opener supplies), so several partitions share one file
-/// without observing each other's claims, ledgers, or work items.
 #[derive(Debug)]
 pub struct SqliteClaimStore {
     conn: Mutex<Connection>,
@@ -1724,13 +1402,10 @@ pub struct SqliteClaimStore {
 }
 
 impl SqliteClaimStore {
-    /// Open (bootstrapping a fresh file) the store at `path`, bound to
-    /// [`DEFAULT_PARTITION`]. A store at another schema version is refused.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ClaimStoreError> {
         Self::open_partition(path, DEFAULT_PARTITION)
     }
 
-    /// Open the store at `path` bound to `partition`.
     pub fn open_partition(
         path: impl AsRef<Path>,
         partition: &str,
@@ -1743,8 +1418,6 @@ impl SqliteClaimStore {
         })
     }
 
-    /// A private in-memory database (the `":memory:"` path), bound to
-    /// [`DEFAULT_PARTITION`].
     pub fn in_memory() -> Result<Self, ClaimStoreError> {
         let mut conn = Connection::open_in_memory()?;
         bootstrap(&mut conn)?;
@@ -1754,26 +1427,10 @@ impl SqliteClaimStore {
         })
     }
 
-    /// The partition key every read and write is scoped to.
     pub fn partition(&self) -> &str {
         &self.partition
     }
 
-    /// Migrate the orchestrator tables of the database at `path` in place to
-    /// [`CURRENT_ORCH_SCHEMA_VERSION`], filling the partition column of
-    /// existing rows with `partition`.
-    ///
-    /// One `BEGIN IMMEDIATE` transaction (with `foreign_keys` off for its
-    /// duration): every orchestrator table lacking `project_id` is rebuilt
-    /// from the current DDL (columns an older version lacked take their
-    /// declared defaults, so any of v1..v9 converges), columns a keyed table
-    /// lacks are added (v10's pauses gain the nullable `account`, existing
-    /// rows reading `NULL`), the sentinel is
-    /// re-created version-first, missing tables and indexes are created, and
-    /// the version is set current. Each step inspects the live layout, so
-    /// the upgrade is idempotent and also repairs a keyed store whose version
-    /// row is behind. A missing store is created current; a newer one is
-    /// refused untouched.
     pub fn upgrade(
         path: impl AsRef<Path>,
         partition: &str,
@@ -1792,9 +1449,6 @@ impl SqliteClaimStore {
         self.conn.lock().map_err(|_| ClaimStoreError::Poisoned)
     }
 
-    /// Run `body` inside a `BEGIN IMMEDIATE` transaction: committed on `Ok`,
-    /// rolled back on `Err` (so a ledger row never outlives a failed
-    /// transition).
     fn write<T>(
         &self,
         mut body: impl FnMut(&Transaction<'_>) -> Result<T, ClaimStoreError>,
@@ -1809,13 +1463,6 @@ impl SqliteClaimStore {
     }
 }
 
-/// Transient-lock retries past `busy_timeout`, mirroring the core SQLite
-/// store: `SQLITE_BUSY`/`SQLITE_LOCKED` after the busy handler gave up is
-/// retried on the shared backoff schedule. Every claim-store verb is one
-/// atomic unit (an immediate transaction that rolls back on error), so a
-/// locked error surfaces before any row commits and re-running
-/// double-applies nothing. On budget exhaustion the last locked error
-/// propagates, never a fabricated success.
 const MAX_TRANSIENT_RETRIES: u32 = 6;
 
 fn is_locked(err: &ClaimStoreError) -> bool {
@@ -1844,7 +1491,6 @@ fn with_locked_retry<T>(
     }
 }
 
-/// Insert the sentinel row at the current version when absent.
 fn seed_version(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute(
         "INSERT OR IGNORE INTO orchestrator_schema_version (version, id) VALUES (?1, 1)",
@@ -1853,21 +1499,8 @@ fn seed_version(conn: &Connection) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
-/// Check the schema version, then materialize the schema of a fresh store.
-///
-/// The version is read BEFORE any DDL (the current DDL indexes the partition
-/// column, which a behind store lacks): a fresh file (no orchestrator table)
-/// is created at the current version, a current one opens, and anything
-/// else is refused -- a behind store names `fw db upgrade`; nothing is
-/// migrated implicitly.
 fn bootstrap(conn: &mut Connection) -> Result<(), ClaimStoreError> {
-    // busy_timeout FIRST: the schema script is this connection's first
-    // contended write, and N workers bootstrapping one fresh store at once
-    // would otherwise hand every loser an instant "database is locked".
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-    // A store whose sentinel already records the current version was
-    // created whole (see below), so re-running the idempotent DDL takes no
-    // write lock: an open of an existing store never waits on a writer.
     if recorded_version(conn, ORCH_VERSION_TABLE)?
         == Recorded::Version(Some(CURRENT_ORCH_SCHEMA_VERSION))
     {
@@ -1875,13 +1508,7 @@ fn bootstrap(conn: &mut Connection) -> Result<(), ClaimStoreError> {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         return Ok(());
     }
-    // journal_mode cannot change inside a transaction (and is persistent).
     conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-    // Everything else -- a fresh file above all -- runs the version check,
-    // the DDL, and the sentinel seed as ONE immediate transaction:
-    // concurrent openers of a fresh file serialize on the write lock, so
-    // none reads another's half-created schema (tables present, sentinel
-    // row not yet) and refuses it as a foreign store.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match recorded_version(&tx, ORCH_VERSION_TABLE)? {
         Recorded::Missing => {
@@ -1895,7 +1522,6 @@ fn bootstrap(conn: &mut Connection) -> Result<(), ClaimStoreError> {
     tx.execute_batch(&without_pragmas(SCHEMA_SQL))?;
     seed_version(&tx)?;
     tx.commit()?;
-    // A no-op inside a transaction, so it is set once the DDL committed.
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     Ok(())
 }
@@ -1925,8 +1551,6 @@ fn upgrade_in_transaction(
             partitioned.push(table.to_owned());
         }
     }
-    // v11's additive columns (the nullable `orchestrator_session_pauses.account`)
-    // on tables that were already keyed: existing rows read them as NULL.
     for table in ORCH_TABLES {
         add_missing_columns(&tx, &ddl, table)?;
     }
@@ -1999,7 +1623,6 @@ fn insert_stop_event(
     Ok(())
 }
 
-/// Delete the claim row when the token matches, returning whether it did.
 fn delete_matching(
     tx: &Transaction<'_>,
     p: &str,
@@ -2013,12 +1636,6 @@ fn delete_matching(
     Ok(deleted == 1)
 }
 
-/// Whether a *different* live claim (another `task_id` whose lease has not
-/// lapsed at `now`) carries conflict keys overlapping `incoming`.
-///
-/// Expiry is compared on parsed instants rather than on the ISO text in SQL,
-/// so a naive or differently-offset timestamp written by another process can
-/// never make a lapsed lease block (or a live lease pass) on string order.
 fn has_conflicting_live_claim(
     tx: &Transaction<'_>,
     p: &str,
@@ -2161,12 +1778,9 @@ fn row_to_source_sync(row: &rusqlite::Row<'_>) -> Result<SourceSyncRecord, Claim
     })
 }
 
-/// The pause columns joined with the row's clear record (`p` the pause,
-/// `c` its clear).
 const PAUSE_COLUMNS: &str = "p.id, p.account, p.run_id, p.reset_at, p.pause_until, \
      p.recorded_at, c.cleared_at, c.via, c.reason";
 
-/// The pause table left-joined with its clear record in the same partition.
 const PAUSE_JOIN: &str = "orchestrator_session_pauses p \
      LEFT JOIN orchestrator_session_pause_clears c \
      ON c.project_id = p.project_id AND c.pause_id = p.id";
@@ -2191,7 +1805,6 @@ fn row_to_pause(row: &rusqlite::Row<'_>) -> Result<SessionPauseRecord, ClaimStor
     })
 }
 
-/// Collect every row of a prepared query through a fallible mapper.
 fn query_all<T>(
     conn: &Connection,
     sql: &str,
@@ -2257,8 +1870,6 @@ impl ClaimStore for SqliteClaimStore {
             let (version, event_type) = match &existing {
                 None => (1, EVENT_ACQUIRED),
                 Some((holder, _, version)) if holder == worker_id => (version + 1, EVENT_ACQUIRED),
-                // A surviving different-worker row is necessarily lapsed: the
-                // live-different-worker case returned above.
                 Some((_, _, version)) => (version + 1, EVENT_STOLEN),
             };
             if existing.is_none() {
@@ -2320,8 +1931,6 @@ impl ClaimStore for SqliteClaimStore {
         let now = to_micros(now);
         let lease_expires = checked_lease_expiry(now, lease_seconds)?;
         let new_version = claim.version + 1;
-        // The UPDATE and its `renewed` event commit together: a stale token
-        // updates no row, the error rolls the transaction back, no event.
         let p = self.partition();
         self.write(|tx| {
             let updated = tx.execute(
@@ -2411,9 +2020,6 @@ impl ClaimStore for SqliteClaimStore {
 
     fn sweep_expired_claims(&self, now: DateTime<Utc>) -> Result<Vec<String>, ClaimStoreError> {
         let now = to_micros(now);
-        // Select every row, decide lapse on the parsed instant (never on ISO
-        // string order), and delete the lapsed ones by key inside the same
-        // IMMEDIATE transaction -- one `expired` event per reaped claim.
         let p = self.partition();
         self.write(|tx| {
             let mut stmt = tx.prepare(&format!(
@@ -2589,10 +2195,6 @@ impl ClaimStore for SqliteClaimStore {
         account: &str,
     ) -> Result<Option<DateTime<Utc>>, ClaimStoreError> {
         let now = to_micros(now);
-        // Index-friendly prefilter on the date prefix (every persisted format
-        // starts `YYYY-MM-DD`; a day of slack covers any offset), then the
-        // real comparison on parsed instants. Only this account's pauses and
-        // the pre-v11 (NULL, every-account) ones count; cleared ones never.
         let floor = format_timestamp(&(now - Duration::days(1)));
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
@@ -2634,8 +2236,6 @@ impl ClaimStore for SqliteClaimStore {
     ) -> Result<bool, ClaimStoreError> {
         require_pause_clear(via, reason)?;
         let p = self.partition();
-        // Read and append in one immediate transaction, so a concurrent
-        // clear of the same pause serializes and the second records nothing.
         self.write(|tx| {
             let pause = query_one(
                 tx,
@@ -3082,8 +2682,6 @@ mod tests {
 
     #[test]
     fn clamp_pause_with_an_unrepresentable_ceiling_falls_back_to_reset_at() {
-        // A ceiling whose horizon is past the timestamp range cannot bind, so
-        // the reported reset wins; it must never overflow `now + ceiling`.
         assert_eq!(clamp_pause(t(50), t(0), f64::INFINITY), Some(t(50)));
         assert_eq!(clamp_pause(t(50), t(0), 1e30), Some(t(50)));
         assert_eq!(clamp_pause(t(50), t(0), f64::NAN), None);
@@ -3241,9 +2839,6 @@ mod tests {
 
     #[test]
     fn sqlite_expiry_is_decided_on_instants_not_string_order() {
-        // A naive timestamp (Python's naive isoformat) sorts lexically BEFORE
-        // an aware one at the same instant and AFTER a shorter aware one at
-        // an earlier second; both orderings must be decided chronologically.
         let store = SqliteClaimStore::in_memory().unwrap();
         {
             let conn = store.lock().unwrap();
@@ -3255,16 +2850,13 @@ mod tests {
             )
             .unwrap();
         }
-        // Live at :10 -> conflict refusal.
         assert!(
             store
                 .acquire_claim("other", "w2", t(10), 30.0, &conflict_keys(["k"]))
                 .unwrap()
                 .is_none()
         );
-        // Not yet lapsed at :10 -> sweep leaves it.
         assert!(store.sweep_expired_claims(t(10)).unwrap().is_empty());
-        // Lapsed at :30 (<= now) -> sweep reaps it.
         assert_eq!(store.sweep_expired_claims(t(30)).unwrap(), vec!["held"]);
     }
 
@@ -3327,8 +2919,6 @@ mod tests {
         let a = SqliteClaimStore::open_partition(&path, "proj-a").unwrap();
         let b = SqliteClaimStore::open_partition(&path, "proj-b").unwrap();
         let keys = conflict_keys(["k"]);
-        // The same task id (and an overlapping conflict key) is claimable in
-        // both partitions at once.
         let ca = a
             .acquire_claim("t1", "wa", t(0), 30.0, &keys)
             .unwrap()
@@ -3471,14 +3061,12 @@ mod tests {
         assert_eq!(store.list_human_review_queue().unwrap().len(), 1);
         assert!(store.load_work_item("t1").unwrap().is_some());
         assert_eq!(store.load_work_item_dependencies("t1").unwrap(), vec!["t0"]);
-        // The migrated conflict keys still block an overlapping claim.
         assert!(
             store
                 .acquire_claim("t2", "w2", t(10), 30.0, &conflict_keys(["k"]))
                 .unwrap()
                 .is_none()
         );
-        // New ledger rows continue after the migrated ids.
         store
             .acquire_claim("t3", "w3", t(10), 30.0, &BTreeSet::new())
             .unwrap()

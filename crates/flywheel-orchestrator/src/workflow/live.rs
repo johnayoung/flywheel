@@ -1,6 +1,3 @@
-//! The `live` verb: one line per in-flight run, computed from relational
-//! rows only (lifecycles + attempts; spec 00025 FR-6, no telemetry scan).
-
 use std::io::Write;
 
 use chrono::{DateTime, Utc};
@@ -14,23 +11,9 @@ use crate::history::short;
 use super::WorkflowError;
 use super::args::LiveArgs;
 
-/// A run is marked `STALE` once idle longer than this.
 pub const LIVE_STALE_AFTER_SECONDS: i64 = 90;
-/// The last-detail column is clipped to this many characters.
 pub const LIVE_DETAIL_MAX_WIDTH: usize = 120;
 
-/// Per-in-flight-run snapshot used by `live` reporting.
-///
-/// `attempt` / `iteration` form the lifecycle-position breadcrumb;
-/// `last_kind` + `last_detail` describe the run's latest recorded position.
-/// The totals sum the per-attempt rolled-up counters the harness writes at
-/// iteration boundaries; zero iterations completed means "no totals yet".
-/// `last_ts` is the latest attempt's `last_activity_at` (falling back to
-/// its `started_at` before the first completed iteration); `started_at` is
-/// the earliest lifecycle transition stamp. `awaiting_instruction` carries
-/// the pending manual gate's instruction for an AWAITING_APPROVAL run.
-/// `worker_id` is the persisted worker id, `None` when unset (never a
-/// sentinel).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveRunRow {
     pub run_id: String,
@@ -50,10 +33,6 @@ pub struct LiveRunRow {
     pub worker_id: Option<String>,
 }
 
-/// The pending manual gate's instruction for a parked run, resolved from
-/// the task definition pinned to the run; `None` unless the lifecycle is
-/// AWAITING_APPROVAL with an ordinal addressing a manual grader (a pointer
-/// that does not resolve is absorbed silently).
 fn resolve_awaiting_instruction<S: TaskStore + ?Sized>(
     store: &S,
     run_id: &str,
@@ -75,10 +54,6 @@ fn resolve_awaiting_instruction<S: TaskStore + ?Sized>(
     })
 }
 
-/// Snapshot every in-flight run (RUNNING / VALIDATING / AWAITING_APPROVAL)
-/// from relational rows only, sorted by task id (ties by run id). Each
-/// listed lifecycle already carries its attempts in number order, so the
-/// frame is one store read, not one per run.
 pub fn collect_live_rows<S>(store: &S) -> Result<Vec<LiveRunRow>, StoreError>
 where
     S: LifecycleStore + TaskStore + ?Sized,
@@ -166,15 +141,11 @@ fn format_totals(row: &LiveRunRow) -> String {
     )
 }
 
-/// Whole seconds between two instants, clamped at zero.
 fn clamped_seconds(then: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
     let micros = (now - then).num_microseconds().unwrap_or(i64::MAX);
-    // Python truncates toward zero; the clamp makes the sign irrelevant.
     (micros / 1_000_000).max(0)
 }
 
-/// Render one `live` line (plus the indented `awaiting_on:` follow-up for a
-/// parked run).
 pub fn format_live_line(row: &LiveRunRow, now: DateTime<Utc>) -> String {
     let age = row.started_at.map_or_else(
         || "\u{2014}".to_owned(),
@@ -225,9 +196,6 @@ where
     Ok(())
 }
 
-/// Print one snapshot (exit 0), or with `--watch N` clear the screen and
-/// refresh every N seconds until the operator presses Ctrl-C, which exits
-/// cleanly with code 0.
 pub fn cmd_live<S>(args: &LiveArgs, store: &S, out: &mut dyn Write) -> Result<i32, WorkflowError>
 where
     S: LifecycleStore + AttemptStore + TaskStore + ?Sized,
@@ -239,8 +207,6 @@ where
     cmd_live_until(args, store, out, &stop)
 }
 
-/// [`cmd_live`] with an explicit stop signal: the `--watch` loop returns
-/// `Ok(0)` as soon as `stop` is set, waking from its refresh sleep.
 pub fn cmd_live_until<S>(
     args: &LiveArgs,
     store: &S,
@@ -256,7 +222,6 @@ where
         return Ok(0);
     }
     while !stop.is_set() {
-        // ANSI clear+home; falls back to scroll on dumb terminals.
         out.write_all(b"\x1b[2J\x1b[H")?;
         writeln!(
             out,
@@ -271,9 +236,6 @@ where
     Ok(0)
 }
 
-/// Arm a Ctrl-C watcher that trips `flag`, so `--watch` ends with exit 0
-/// instead of dying on SIGINT (exit 130). Best effort: when the watcher
-/// cannot be installed, Ctrl-C keeps its default disposition.
 fn arm_interrupt(flag: StopFlag) {
     let _ = std::thread::Builder::new()
         .name("live-interrupt".to_owned())
@@ -594,7 +556,6 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(cmd_live_until(&args, &store, &mut out, &stop).unwrap(), 0);
         tripper.join().unwrap();
-        // The refresh sleep is interruptible: no waiting out the interval.
         assert!(started.elapsed() < std::time::Duration::from_secs(30));
         let rendered = String::from_utf8(out).unwrap();
         assert!(rendered.contains("Ctrl-C to exit"), "{rendered}");

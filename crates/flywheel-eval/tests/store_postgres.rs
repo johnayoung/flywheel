@@ -1,7 +1,3 @@
-//! The eval store on Postgres: the same rows and claim rules as SQLite.
-//! Runs against the throwaway container from
-//! `flywheel-core/tests/support/pg_container.rs`; skips without Docker.
-
 #[path = "../../flywheel-core/tests/support/pg_container.rs"]
 mod pg_container;
 
@@ -93,6 +89,5 @@ fn postgres_store_round_trips_runs_claims_and_scores() {
         )
         .unwrap();
     assert_eq!(store.checks("r1").unwrap().len(), 1);
-    // Reopening a current schema is a no-op.
     drop(EvalStore::connect_postgres(&pg.dsn(), &schema, "p1").unwrap());
 }

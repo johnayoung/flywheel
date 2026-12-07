@@ -1,18 +1,3 @@
-//! Container (Docker) sandbox backend for flywheel-orchestrator.
-//!
-//! Runs the task agent inside a Docker container against a bind-mounted
-//! worktree (spec 00044). SDK-free: the agent runs as its own CLI inside the
-//! image, so this crate shells out to `docker` and never links a vendor SDK.
-//! The invocation itself rides the flywheel-agents claude-code CLI transport
-//! under [`flywheel_agents::hosts::DockerExecHost`] (`docs/agent-harness.md`
-//! section 15.4).
-//!
-//! Public surface: the Docker lifecycle primitives ([`docker`]), the
-//! [`ClaudeAuth`] auth-mode passthrough ([`auth`]), the network policy
-//! policy resolver ([`network`]), [`ContainerSubmitStrategy`] (which composes
-//! an inner landing strategy, [`submit`]), and the policy-to-strategy bridge
-//! ([`config`]). Activated via `fw worker --sandbox container --image IMAGE`.
-
 pub mod auth;
 pub mod config;
 pub mod docker;

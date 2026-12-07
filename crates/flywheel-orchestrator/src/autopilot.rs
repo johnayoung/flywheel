@@ -1,42 +1,3 @@
-//! Autopilot: the unattended intake half of the loop (spec 00058).
-//!
-//! flywheel already *executes* graded tasks autonomously. Autopilot is the
-//! loop that *authors* them: it discovers what a codebase needs (one
-//! relevance agent per tier), sequences the findings by the
-//! `docs/autopilot.md` tier model, and compiles each selected finding into a
-//! grader-bearing [`Task`](flywheel_core::task::Task) the existing worker then drains and lands.
-//!
-//! This module owns the phase's shared, pure invariants -- the data model
-//! every later layer imports and never redefines or extends:
-//!
-//! * [`Tier`] -- the 11 tiers of `docs/autopilot.md` with the preemptive
-//!   (`<= 3`) vs scheduled (`>= 4`) boundary.
-//! * [`Finding`] -- one concrete unit of work a tier agent surfaced, carrying
-//!   its identity, tier, the four score axes (urgency, importance, blocks,
-//!   effort), a `ready` status (the `Status == ready` gate the preemptive
-//!   override keys on), and the descriptive fields (title/detail/evidence)
-//!   the authoring layer compiles from.
-//! * [`ScoreBreakdown`] -- the legible, recorded score: the five components
-//!   plus the final, so a recommendation is auditable rather than an opaque
-//!   number.
-//!
-//! The scoring engine (the `scoring` submodule) is pure: no file I/O, no
-//! agent calls, no subprocess, no clock. Default weights are
-//! [`AutopilotWeights::default`](crate::policy::AutopilotWeights::default)
-//! (the `[autopilot.weights]` override lands in the policy layer, which
-//! passes a [`ScoreWeights`] into these functions -- this module never reads
-//! config).
-//!
-//! Agent access goes through two injectable seams -- [`AutopilotInvoker`]
-//! (prompt in, text out: the per-tier fan-out, authoring, and `init`) and
-//! [`DiscoverySessionRunner`] (prompt in, drained [`IterationResult`] out:
-//! the single-session tier-subagent discovery) -- with the agents-runtime
-//! implementations [`AgentsRepoInvoker`] and [`AgentsSingleSessionRunner`]
-//! shipped as the production defaults. Both run under the
-//! [`DeadlineClass::AutopilotAgent`] wall-clock ceiling (spec 00066
-//! criterion #6) so a stalled stream is cancelled rather than parking the
-//! daemon.
-
 mod authoring;
 mod scoring;
 mod single_session;
@@ -100,14 +61,6 @@ use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
-// --- Relevance verdict (the per-tier discovery output) ------------------------------
-
-/// One tier's relevance verdict plus the findings it surfaced.
-///
-/// The structured output of the discovery fan-out: each of the 11 tiers
-/// produces exactly one of these. A tier judged not relevant to the codebase
-/// carries `relevant = false`, a `reason`, and zero `findings`; a relevant
-/// tier may still surface zero findings (distinct from not-relevant).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TierVerdict {
     pub tier: Tier,
@@ -115,9 +68,6 @@ pub struct TierVerdict {
     pub reason: String,
     #[serde(default)]
     pub findings: Vec<Finding>,
-    /// True when the verdict is an error fallback (the agent failed, its
-    /// output did not parse, or no result came back) rather than a judgment.
-    /// An errored verdict is never cached, so the next cycle re-asks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub errored: bool,
 }
@@ -133,7 +83,6 @@ impl TierVerdict {
         }
     }
 
-    /// A not-relevant verdict standing in for a failed discovery.
     fn errored(tier: Tier, reason: impl Into<String>) -> Self {
         Self {
             errored: true,
@@ -142,23 +91,12 @@ impl TierVerdict {
     }
 }
 
-// --- The agent seams --------------------------------------------------------------
-
-/// A failure of one autopilot agent call.
-///
-/// The `Display` text leads with the failure class
-/// (`DeadlineExceeded`, `AgentError`, `AgentRunFailure`) so a recorded drop
-/// or error-verdict reason distinguishes a wall-clock timeout from an
-/// ordinary agent failure (`<type name>: <message>`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InvokeError {
-    /// The call outlived its wall-clock ceiling and was cancelled.
     #[error("DeadlineExceeded: {0}")]
     DeadlineExceeded(DeadlineExceeded),
-    /// The agent run could not start (unknown agent, spawn failure, policy).
     #[error("AgentError: {0}")]
     Start(AgentError),
-    /// The agent process or transport failed mid-run.
     #[error("AgentRunFailure: {error_type}: {message}")]
     Run {
         error_type: String,
@@ -166,7 +104,6 @@ pub enum InvokeError {
         exit_code: Option<i32>,
         stderr: Option<String>,
     },
-    /// Any other failure a scripted or foreign invoker reports.
     #[error("{0}")]
     Other(String),
 }
@@ -214,17 +151,9 @@ impl From<&str> for InvokeError {
     }
 }
 
-/// The boxed future an [`AutopilotInvoker`] returns.
 pub type AutopilotInvokeFuture<'a> =
     Pin<Box<dyn Future<Output = Result<String, InvokeError>> + Send + 'a>>;
 
-/// The injectable agent seam: a prompt in, the agent's response text out.
-///
-/// The shipped driver is [`AgentsRepoInvoker`] (a cold session through the
-/// flywheel-agents runtime rooted in the repo); tests inject a scripted one
-/// returning canned per-tier JSON so the fan-out is deterministic and
-/// offline. Any `Fn(String) -> Fut` closure whose future is
-/// `Send + 'static` implements the trait directly.
 pub trait AutopilotInvoker: Send + Sync {
     fn invoke<'a>(&'a self, prompt: &'a str) -> AutopilotInvokeFuture<'a>;
 }
@@ -239,16 +168,9 @@ where
     }
 }
 
-/// The boxed future a [`DiscoverySessionRunner`] returns.
 pub type SessionFuture<'a> =
     Pin<Box<dyn Future<Output = Result<IterationResult, InvokeError>> + Send + 'a>>;
 
-/// The single-session seam: drive one discovery session for `prompt` and
-/// return its drained [`IterationResult`].
-///
-/// The shipped runner is [`AgentsSingleSessionRunner`]; tests inject one
-/// returning a canned result with per-subagent tool-result blocks, so the
-/// collector is exercised with no agent process and no live model.
 pub trait DiscoverySessionRunner: Send + Sync {
     fn run<'a>(&'a self, prompt: &'a str) -> SessionFuture<'a>;
 }
@@ -263,15 +185,6 @@ where
     }
 }
 
-/// Bound `future` by `deadline_seconds` of wall-clock time.
-///
-/// `max_turns` is a turn budget, not a time budget: a stream that streams
-/// forever without ever spending a turn would otherwise run unbounded. The
-/// bound is total elapsed wall-clock; on timeout the future is dropped
-/// (cancelling the run) and [`DeadlineExceeded`] surfaces so the cycle
-/// records a distinguishable timeout outcome rather than parking the
-/// daemon. `None` (the operator per-class opt-out) restores the unbounded
-/// await.
 async fn bounded<F: Future>(
     future: F,
     deadline_seconds: Option<f64>,
@@ -285,23 +198,10 @@ async fn bounded<F: Future>(
     }
 }
 
-/// The runtime's failure marker for a run that hit `RunRequest.timeout_seconds`.
 const RUNTIME_TIMEOUT: &str = "timeout";
 
-/// Slack past an agent call's deadline for the runtime's own cancellation
-/// (SIGTERM to the agent's process group, the kill grace, the SIGKILL
-/// sweep, the reap) before the outer backstop drops the run outright.
 const AGENT_TEARDOWN_SLACK: Duration = DEFAULT_KILL_GRACE.saturating_mul(2);
 
-/// Run an agent call under its wall-clock deadline.
-///
-/// The deadline travels into the run itself (`RunRequest.timeout_seconds`)
-/// so the runtime cancels the agent and waits for its process tree to die;
-/// `call` maps the runtime's own `timeout` failure to
-/// [`DeadlineExceeded`] via `timed_out`. The outer bound is only a backstop
-/// for a teardown that itself wedges, set past the deadline by
-/// [`AGENT_TEARDOWN_SLACK`] so it never preempts the runtime's
-/// cancellation.
 async fn agent_deadline<F, T>(
     call: F,
     deadline_seconds: Option<f64>,
@@ -328,24 +228,17 @@ where
     }
 }
 
-/// Default per-tier turn budget for the agents-backed repo invoker.
 pub const DEFAULT_DISCOVERY_MAX_TURNS: u32 = 60;
 
-/// The agent every autopilot session runs on when the policy names none.
 pub const DEFAULT_AGENT_ID: &str = "claude-code";
 
-/// How [`build_repo_invoker`] configures its cold session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RepoInvokerOptions {
-    /// The `[agent] id`; [`DEFAULT_AGENT_ID`] when the policy names none.
     pub agent_id: String,
-    /// The `[agent] transport` adapter option, when set.
     pub agent_transport: Option<String>,
     pub model: Option<String>,
     pub max_turns: u32,
-    /// Wall-clock ceiling per call; `None` opts out (unbounded).
     pub deadline_seconds: Option<f64>,
-    /// Test-only escape hatch substituting the agent executable.
     pub command_override: Option<Vec<String>>,
 }
 
@@ -363,8 +256,6 @@ impl Default for RepoInvokerOptions {
 }
 
 impl RepoInvokerOptions {
-    /// Options from the policy's `[agent]` opt-in: an unset id falls back
-    /// to [`DEFAULT_AGENT_ID`].
     pub fn from_policy(agent_id: Option<&str>, agent_transport: Option<&str>) -> Self {
         Self {
             agent_id: agent_id.unwrap_or(DEFAULT_AGENT_ID).to_owned(),
@@ -374,8 +265,6 @@ impl RepoInvokerOptions {
     }
 }
 
-/// The agent configuration a repo invoker runs: auto permissions, the
-/// caller's model and turn budget, the transport riding `adapter_options`.
 fn repo_invoker_configuration(options: &RepoInvokerOptions) -> AgentConfiguration {
     let mut configuration = AgentConfiguration::new(options.agent_id.as_str());
     configuration.model_id = options.model.clone();
@@ -390,13 +279,6 @@ fn repo_invoker_configuration(options: &RepoInvokerOptions) -> AgentConfiguratio
     configuration
 }
 
-/// The shipped [`AutopilotInvoker`]: one cold agent session per call,
-/// rooted in the repo, under the autopilot wall-clock ceiling.
-///
-/// The agent gets read access to the repo so it can judge tier relevance,
-/// surface findings, and author tasks. A call that outlives
-/// `deadline_seconds` is cancelled and reports
-/// [`InvokeError::DeadlineExceeded`].
 pub struct AgentsRepoInvoker {
     session: ColdSession,
     repo_root: PathBuf,
@@ -456,11 +338,6 @@ impl AutopilotInvoker for AgentsRepoInvoker {
     }
 }
 
-/// Build the production agent seam: a cold session rooted in `repo_root`.
-///
-/// `options.deadline_seconds` is the wall-clock ceiling the agent call runs
-/// under (spec 00066 criterion #6); it defaults to the resolved-config
-/// autopilot ceiling so the call is bounded by default.
 pub fn build_repo_invoker(
     repo_root: impl Into<PathBuf>,
     options: RepoInvokerOptions,
@@ -473,20 +350,6 @@ pub fn build_repo_invoker(
     }
 }
 
-// --- Discovery: per-tier relevance fan-out ------------------------------------------
-//
-// One agent invocation per tier. Each agent reads the repo, decides whether
-// its tier is even relevant to *this* codebase (D-1: relevance is judged
-// per-repo by an agent, never by coded detectors), and surfaces zero or more
-// concrete findings with evidence.
-
-/// Build the relevance-and-findings prompt for one tier.
-///
-/// The prompt names the tier (so a scripted invoker can route on
-/// `TIER: N`), states its remit, and pins the structured-JSON output
-/// contract the fan-out parses. It explicitly authorizes a *not relevant*
-/// verdict so a tier that does not apply to this repo contributes nothing
-/// rather than inventing work.
 pub fn tier_prompt(tier: Tier, repo_root: &Path) -> String {
     let (name, description) = tier_description(tier);
     format!(
@@ -520,13 +383,6 @@ pub fn tier_prompt(tier: Tier, repo_root: &Path) -> String {
     )
 }
 
-/// Extract the structured JSON object from an agent response.
-///
-/// Prefers a ```` ```json ```` fenced block (the contract in
-/// [`tier_prompt`]); falls back to the outermost `{...}` span so a model
-/// that omitted the fence still parses. Errors when no JSON object is
-/// present so the caller records a parse failure rather than a silent
-/// empty verdict.
 pub fn extract_json_object(text: &str) -> Result<Map<String, Value>, String> {
     const FENCE: &str = "```json";
     if let Some(start) = text.find(FENCE) {
@@ -555,7 +411,6 @@ pub fn extract_json_object(text: &str) -> Result<Map<String, Value>, String> {
     }
 }
 
-/// Coerce an agent-supplied score axis to a non-negative int, default 0.
 fn coerce_axis(value: Option<&Value>) -> u32 {
     match value {
         Some(Value::Number(n)) => {
@@ -575,24 +430,16 @@ fn coerce_axis(value: Option<&Value>) -> u32 {
     }
 }
 
-/// The string at `key` when it is non-blank, verbatim (untrimmed).
 fn non_blank_str<'m>(map: &'m Map<String, Value>, key: &str) -> Option<&'m str> {
     map.get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
 }
 
-/// The non-empty, non-blank string at `key`, trimmed.
 fn trimmed_str(map: &Map<String, Value>, key: &str) -> Option<String> {
     non_blank_str(map, key).map(|s| s.trim().to_owned())
 }
 
-/// Build [`Finding`] values for one tier from the agent's list.
-///
-/// Each finding is stamped with `tier` here -- the agent never assigns its
-/// own tier, so a finding cannot land in a tier its relevance agent was not
-/// asked about. A malformed entry (not an object, or missing a title) is
-/// skipped rather than aborting the tier.
 fn parse_findings(tier: Tier, raw: Option<&Value>) -> Vec<Finding> {
     let Some(Value::Array(entries)) = raw else {
         return Vec::new();
@@ -632,8 +479,6 @@ fn parse_findings(tier: Tier, raw: Option<&Value>) -> Vec<Finding> {
     findings
 }
 
-/// The `str(value)` of a JSON value: strings verbatim, everything
-/// else in its JSON spelling.
 fn value_as_text(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -641,14 +486,6 @@ fn value_as_text(value: &Value) -> String {
     }
 }
 
-/// Parse one tier agent's response into a [`TierVerdict`].
-///
-/// A not-relevant verdict always carries zero findings: even if the agent
-/// contradicts itself and lists findings under `relevant=false`, they are
-/// dropped here so a not-relevant tier can never contribute work
-/// (criterion #2). A response with no parseable JSON yields a not-relevant
-/// verdict with the parse error as its reason -- the fan-out records the
-/// failure rather than crashing.
 pub fn parse_tier_verdict(tier: Tier, text: &str) -> TierVerdict {
     match extract_json_object(text) {
         Ok(data) => verdict_from_data(tier, &data),
@@ -656,12 +493,6 @@ pub fn parse_tier_verdict(tier: Tier, text: &str) -> TierVerdict {
     }
 }
 
-/// Build a [`TierVerdict`] from an already-parsed verdict object.
-///
-/// Shared by [`parse_tier_verdict`] (one tier's own JSON) and the
-/// aggregated-final-message fallback, so the relevance/reason/findings rules
-/// -- a not-relevant verdict always drops any findings the agent listed --
-/// live in exactly one place.
 fn verdict_from_data(tier: Tier, data: &Map<String, Value>) -> TierVerdict {
     let relevant = data.get("relevant").is_some_and(json_truthy);
     let reason = trimmed_str(data, "reason");
@@ -680,7 +511,6 @@ fn verdict_from_data(tier: Tier, data: &Map<String, Value>) -> TierVerdict {
     }
 }
 
-/// Python `bool(value)` over a JSON value.
 fn json_truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -692,13 +522,6 @@ fn json_truthy(value: &Value) -> bool {
     }
 }
 
-/// Run one tier's relevance agent, with the cycle's shared repo digest
-/// appended to the tier prompt ([`prompt_with_digest`]), and parse its verdict.
-///
-/// Any failure of the agent call is contained and returned as a
-/// not-relevant verdict carrying the error reason, so one failing tier never
-/// aborts the fan-out (best-effort, mirroring the orchestrator's report
-/// posture).
 pub async fn discover_tier_with(
     tier: Tier,
     repo_root: &Path,
@@ -712,7 +535,6 @@ pub async fn discover_tier_with(
     }
 }
 
-/// Drive every future to completion concurrently on the current task.
 async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
     let mut pending: Vec<Option<Pin<Box<F>>>> =
         futures.into_iter().map(|f| Some(Box::pin(f))).collect();
@@ -743,31 +565,12 @@ async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
         .collect()
 }
 
-/// Which path [`run_discovery`] drives.
 pub enum DiscoveryDriver<'a> {
-    /// The per-tier fan-out through a (scripted) invoker: one
-    /// [`discover_tier_with`] call per tier, concurrent and best-effort.
     PerTier(&'a dyn AutopilotInvoker),
-    /// The single-session tier-subagent path through an injected runner.
     SingleSession(&'a dyn DiscoverySessionRunner),
-    /// Production: the agents-backed single-session runner built from
-    /// these options.
     Production(SingleSessionOptions),
 }
 
-/// Run discovery and return all 11 verdicts, in tier order.
-///
-/// One observable contract (exactly one verdict per tier, 1-11) over the
-/// paths of [`DiscoveryDriver`]: the per-tier fan-out through a scripted
-/// invoker, or the single-session tier-subagent discovery
-/// ([`run_single_session_discovery`]) -- ONE agent session whose
-/// `agents` option registers all 11 tiers, collapsing the old 11-session
-/// fan-out into one process and one MCP boot (spec 00059).
-///
-/// Every path is best-effort per tier: a tier whose agent fails or returns
-/// malformed output still yields a (not-relevant, error-reason) verdict. The
-/// single-session paths fail as a whole only when the one session itself
-/// cannot run (its deadline fires or it cannot start).
 pub async fn run_discovery(
     repo_root: &Path,
     driver: DiscoveryDriver<'_>,
@@ -775,12 +578,6 @@ pub async fn run_discovery(
     run_discovery_for(repo_root, driver, &Tier::ALL, None).await
 }
 
-/// [`run_discovery`] over a subset of tiers, with the cycle's shared repo
-/// digest injected into every tier prompt.
-///
-/// Returns exactly one verdict per tier in `tiers`, in tier order; tiers
-/// outside `tiers` are never dispatched (the structural pre-filter and the
-/// verdict cache supply them). An empty `tiers` runs no agent at all.
 pub async fn run_discovery_for(
     repo_root: &Path,
     driver: DiscoveryDriver<'_>,
@@ -821,28 +618,10 @@ pub async fn run_discovery_for(
     }
 }
 
-// --- The single refill pass: compose discovery -> score -> author -> emit -------------
-//
-// One pass that fills the work source up to the target queue depth from
-// actionable findings. Structured as a function the daemon invokes in a
-// loop -- no infinite loop here. On a clean repo (no actionable finding) it
-// writes zero tasks and returns cleanly (D-5): the single pass under
-// `--once` exits 0.
-
-/// Default target queue depth when the `[autopilot]` table omits one.
 pub const DEFAULT_TARGET_DEPTH: i64 = DEFAULT_AUTOPILOT_TARGET_DEPTH;
-/// Default landing posture (FF-merge autonomy is the shipped default, D-3).
 pub const DEFAULT_LANDING: &str = DEFAULT_AUTOPILOT_LANDING;
-/// The phase directory autopilot emits authored tasks into.
 pub const AUTOPILOT_PHASE: &str = "autopilot";
 
-/// The recorded outcome of one refill pass, for logs and the daemon.
-///
-/// `emitted_paths` are the task files written into the work source this
-/// pass; `emitted` the corresponding authored tasks; `dropped` the findings
-/// that could not be compiled. `relevant_tiers` / `not_relevant_tiers`
-/// record the per-tier relevance verdicts so a clean repo is auditable.
-/// `reason` summarizes why the pass emitted what it did.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AutopilotPassResult {
     pub emitted_paths: Vec<PathBuf>,
@@ -854,15 +633,9 @@ pub struct AutopilotPassResult {
     pub not_relevant_tiers: Vec<Tier>,
     pub landing: String,
     pub reason: String,
-    /// Tiers the structural pre-filter skipped before discovery, each with
-    /// its reason (also counted in `not_relevant_tiers`).
     pub prefiltered: Vec<TierPrefilterSkip>,
-    /// How discovery used the durable verdict cache this pass.
     pub discovery_cache: DiscoveryCacheStatus,
-    /// Finding ids skipped because an earlier cycle already authored them
-    /// at this same repo state.
     pub already_authored: Vec<String>,
-    /// Non-fatal operational notes (e.g. a cache write failure).
     pub notes: Vec<String>,
 }
 
@@ -892,16 +665,6 @@ impl AutopilotPassResult {
     }
 }
 
-/// Claim-time conflict keys for an emitted task: the repo source files it
-/// contends for, so two autopilot tasks scoped to the same file serialize
-/// at claim time instead of racing -- the dedupe-swarm failure mode (spec
-/// 00061 Gap 3, spec 00064 P2).
-///
-/// Derived deterministically from `grader_target` (the file the task's
-/// authoritative check resolves to) and `creates_files`, never from an
-/// agent-reported value. Coarse targets (build manifests, directories) are
-/// dropped so unrelated work that merely shares a manifest is not
-/// over-serialized. Empty when neither yields a specific source file.
 pub fn conflict_keys_for(emitted: &EmittedTask) -> Vec<String> {
     let mut keys = BTreeSet::new();
     if let Some(key) = conflict_key_for_path(&emitted.grader_target) {
@@ -915,16 +678,6 @@ pub fn conflict_keys_for(emitted: &EmittedTask) -> Vec<String> {
     keys.into_iter().collect()
 }
 
-/// Serialize an emitted task to the directory work source's file shape.
-///
-/// The body is the core task ([`serialize_task`]) plus the
-/// orchestration-layer keys the directory source reads from top-level JSON:
-/// `priority` (derived from the recorded final score so the scheduler
-/// orders autopilot work), `prerequisites`, and `conflict_keys` (the source
-/// files the task contends for -- omitted when empty). The full
-/// [`ScoreBreakdown`] is recorded under an `autopilot` key (ignored by the
-/// core loader) so the recommendation stays inspectable after the run --
-/// the legible-score requirement (#3) persisted.
 pub fn emitted_task_file(emitted: &EmittedTask, breakdown: &ScoreBreakdown) -> Value {
     let mut body = match serialize_task(&emitted.task) {
         Value::Object(map) => map,
@@ -966,14 +719,6 @@ pub fn emitted_task_file(emitted: &EmittedTask, breakdown: &ScoreBreakdown) -> V
     Value::Object(body)
 }
 
-/// Write one emitted task into the directory work source; return its path.
-///
-/// Lands the file under `<tasks_dir>/active/<phase>/<task_id>.json` so the
-/// existing worker drains it (the directory adapter lists it on its next
-/// pass). Returns `Ok(None)` without writing when any active or archived
-/// task file already defines that task id ([`task_id_defined`]): a second
-/// listed copy would isolate every copy from scheduling, and a copy of an
-/// archived id would be satisfied by the earlier DONE record and never run.
 pub fn emit_emitted_task(
     emitted: &EmittedTask,
     breakdown: &ScoreBreakdown,
@@ -995,58 +740,32 @@ pub fn emit_emitted_task(
     Ok(Some(target))
 }
 
-/// A queue-depth probe: the current work-source depth for `tasks_dir`.
 pub type QueueDepthFn<'a> = dyn Fn(&Path) -> Result<usize, WorkSourceError> + Send + Sync + 'a;
 
-/// A clock the no-op-cycle ledger stamps `occurred_at` from.
 pub type ClockFn<'a> = dyn Fn() -> DateTime<Utc> + Send + Sync + 'a;
 
-/// Everything one refill pass needs. The agent seams default to the
-/// agents-backed invokers rooted at `repo_root`; tests inject scripted
-/// ones.
 pub struct RefillPassOptions<'a> {
     pub tasks_dir: PathBuf,
     pub repo_root: PathBuf,
     pub target_depth: i64,
-    /// A scripted per-tier discovery invoker; `None` drives the
-    /// single-session tier-subagent path.
     pub discovery_invoker: Option<&'a dyn AutopilotInvoker>,
-    /// An injected single-session runner for the production discovery
-    /// route; `None` builds the agents-backed runner.
     pub discovery_session_runner: Option<&'a dyn DiscoverySessionRunner>,
-    /// A scripted authoring invoker; `None` builds the agents-backed one.
     pub authoring_invoker: Option<&'a dyn AutopilotInvoker>,
     pub weights: ScoreWeights,
     pub landing: String,
     pub model: Option<String>,
-    /// Measures the current work-source depth; defaults to the directory
-    /// adapter's listing count ([`directory_queue_depth`]).
     pub queue_depth: Option<&'a QueueDepthFn<'a>>,
-    /// The resolved `[deadlines]`; `None` keeps the built-in ceilings.
     pub deadlines: Option<DeadlineConfig>,
-    /// The append-only stop ledger a no-op cycle is witnessed on.
     pub control: Option<&'a dyn ClaimStore>,
     pub now: Option<&'a ClockFn<'a>>,
-    /// The policy's `[agent]` opt-in, forwarded to the default invoker
-    /// constructions (an injected invoker is unaffected).
     pub agent_id: Option<String>,
     pub agent_transport: Option<String>,
-    /// Authoring sessions run at once (`[autopilot] authoring_concurrency`);
-    /// 1 is the serial loop. Emission order and the write cap are
-    /// independent of it.
     pub authoring_concurrency: usize,
-    /// The durable discovery-verdict cache file; `None` disables caching
-    /// (the digest and pre-filter still run, uncached).
     pub discovery_cache: Option<PathBuf>,
-    /// Cached-verdict lifetime (`[autopilot] discovery_cache_ttl_seconds`);
-    /// `0` disables caching.
     pub discovery_cache_ttl_seconds: f64,
 }
 
 impl<'a> RefillPassOptions<'a> {
-    /// Defaults for `tasks_dir`/`repo_root`: target depth
-    /// [`DEFAULT_TARGET_DEPTH`], landing [`DEFAULT_LANDING`], shipped
-    /// weights, every seam at its production default.
     pub fn new(tasks_dir: impl Into<PathBuf>, repo_root: impl Into<PathBuf>) -> Self {
         Self {
             tasks_dir: tasks_dir.into(),
@@ -1072,40 +791,22 @@ impl<'a> RefillPassOptions<'a> {
     }
 }
 
-/// A refill pass could not complete.
 #[derive(Debug, thiserror::Error)]
 pub enum RefillError {
-    /// The queue-depth probe failed.
     #[error("queue depth: {0}")]
     QueueDepth(#[from] WorkSourceError),
-    /// The single discovery session itself could not run.
     #[error("discovery: {0}")]
     Discovery(#[from] InvokeError),
-    /// Writing an emitted task file failed.
     #[error("emit {}: {source}", path.display())]
     Emit {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    /// Witnessing the no-op cycle on the stop ledger failed.
     #[error("stop ledger: {0}")]
     StopLedger(#[from] ClaimStoreError),
 }
 
-/// Run one refill pass: discovery -> score/select -> author -> emit.
-///
-/// While the live queue depth is below `target_depth` and actionable
-/// findings remain, emits authored tasks until the target is met or the
-/// actionable findings are exhausted. When discovery yields nothing
-/// actionable the pass writes ZERO tasks and returns cleanly -- never
-/// emitting filler (D-5). It does not loop on an interval; the daemon calls
-/// this once per cycle.
-///
-/// The discovery and authoring agent calls run under the policy's
-/// [`DeadlineClass::AutopilotAgent`] ceiling (spec 00066 criterion #6):
-/// resolved once and fed to both so a stalled stream is cancelled rather
-/// than parking the daemon.
 pub async fn run_refill_pass(
     options: RefillPassOptions<'_>,
 ) -> Result<AutopilotPassResult, RefillError> {
@@ -1119,14 +820,6 @@ pub async fn run_refill_pass(
     let target_depth = options.target_depth;
     let slots = target_depth - i64::try_from(current).unwrap_or(i64::MAX);
 
-    // Witness a no-op cycle on the append-only stop ledger (D-2): a cycle
-    // that did discovery work yet emitted zero tasks. Audit-only -- the
-    // pass still returns its zero-emit result unchanged. The subject is the
-    // queue's tasks_dir; the detail names the reason plus the observed and
-    // target queue depths. Never deduped: an idle cycle recurring across
-    // daemon ticks is a recurring stop, and the recurrence is the signal.
-    // The queue-already-at-target short-circuit below is deliberately NOT
-    // recorded -- a full queue is healthy backpressure, not a dead-end.
     let record_no_op = |reason: &str| -> Result<(), ClaimStoreError> {
         let Some(control) = options.control else {
             return Ok(());
@@ -1174,10 +867,6 @@ pub async fn run_refill_pass(
         }
     };
 
-    // Discovery routes itself: a scripted `discovery_invoker` (tests)
-    // drives the per-tier fan-out; `None` (production) drives the
-    // single-session tier-subagent path. Either way `run_discovery_for`
-    // returns exactly one verdict per dispatched tier.
     let (driver, driver_label) = match (options.discovery_invoker, options.discovery_session_runner)
     {
         (Some(invoker), _) => (DiscoveryDriver::PerTier(invoker), "per_tier"),
@@ -1192,10 +881,6 @@ pub async fn run_refill_pass(
         ),
     };
 
-    // The cycle context (P2/P5): the repo state keys a durable cache of the
-    // shared digest, the structural pre-filter decisions, and every tier
-    // verdict, so an unchanged repo reuses all three across cycles and
-    // daemon restarts.
     let now_epoch = epoch_seconds(options.now.map_or_else(Utc::now, |clock| clock()));
     let mut notes = Vec::new();
     let state = RepoState::probe(&options.repo_root);
@@ -1299,9 +984,6 @@ pub async fn run_refill_pass(
         .filter(|v| !v.relevant)
         .map(|v| v.tier)
         .collect();
-    // A finding already authored at this repo state (emitted or dropped by
-    // an earlier cycle reusing the same cached verdict) is never authored
-    // again: re-authoring it could only duplicate queued work.
     let mut already_authored = Vec::new();
     let mut findings: Vec<Finding> = Vec::new();
     for finding in verdicts
@@ -1352,16 +1034,6 @@ pub async fn run_refill_pass(
     let slots = usize::try_from(slots).unwrap_or(usize::MAX);
     let limit = options.authoring_concurrency.max(1);
 
-    // Author the top-sequenced findings until the queue reaches the target
-    // or the actionable findings run out; only enough to fill the
-    // depth-to-target. Up to `limit` authoring sessions run at once, never
-    // more than the slots still open, and results are emitted strictly in
-    // sequence order regardless of which session finishes first -- so the
-    // emitted set and the write cap match the serial loop exactly (limit 1
-    // IS the serial loop). Leaving the loop drops every in-flight session,
-    // which cancels it and kills its process group. Each emitted task
-    // carries the breakdown of the finding it was authored from (never a
-    // lookup by finding id, which two same-slug findings could collide on).
     {
         let mut window: VecDeque<InFlight<_>> = VecDeque::new();
         let mut next = 0usize;
@@ -1444,13 +1116,10 @@ pub async fn run_refill_pass(
     })
 }
 
-/// Epoch seconds (millisecond precision) of a UTC instant.
 fn epoch_seconds(at: DateTime<Utc>) -> f64 {
     at.timestamp_millis() as f64 / 1000.0
 }
 
-/// Everything besides the rendered prompt that changes a tier verdict: the
-/// discovery route and the agent configuration it runs under.
 fn discovery_config_fingerprint(options: &RefillPassOptions<'_>, driver: &str) -> String {
     json!({
         "driver": driver,
@@ -1465,8 +1134,6 @@ fn discovery_config_fingerprint(options: &RefillPassOptions<'_>, driver: &str) -
     .to_string()
 }
 
-/// Upsert `entry` and write the cache; a write failure is a recorded note,
-/// never a failed cycle.
 fn persist_cache(
     cache: &mut Result<DiscoveryCache, String>,
     entry: &DiscoveryCacheEntry,
@@ -1483,8 +1150,6 @@ fn persist_cache(
     }
 }
 
-/// One authoring session in the ordered fan-out window: its sequence
-/// index, the running future, and its output once ready.
 struct InFlight<F: Future> {
     index: usize,
     future: Option<Pin<Box<F>>>,
@@ -1501,9 +1166,6 @@ impl<F: Future> InFlight<F> {
     }
 }
 
-/// Drive every in-flight future until the OLDEST one is done, then hand
-/// back its `(index, output)`; later futures that finish first keep their
-/// output buffered for their turn. `None` when the window is empty.
 async fn next_in_order<F: Future>(
     window: &mut VecDeque<InFlight<F>>,
 ) -> Option<(usize, F::Output)> {
@@ -1530,32 +1192,12 @@ async fn next_in_order<F: Future>(
     Some((head.index, head.output?))
 }
 
-/// Current work-source depth: the directory adapter's active-item count.
 pub fn directory_queue_depth(tasks_dir: &Path) -> Result<usize, WorkSourceError> {
     Ok(DirectoryWorkSource::new(tasks_dir).list_work()?.len())
 }
 
-/// The lifecycle statuses that mean a task is finished work, not queued
-/// work (the two states with no outgoing transition).
 pub const TERMINAL_STATUSES: [Status; 2] = [Status::Done, Status::Failed];
 
-/// Active task files whose task has no terminal lifecycle (spec 00062).
-///
-/// The refill decision needs *actionable* depth -- work the worker can
-/// still drive -- not the raw active-file count [`directory_queue_depth`]
-/// returns. A finished task's JSON lingers under `active/<phase>/` until
-/// its WHOLE phase archives (archival is all-or-nothing per phase, gated on
-/// every task reaching `DONE`), so counting terminal tasks pins depth at
-/// target and suppresses refill; worse, a single terminally-`FAILED` task
-/// never archives and would wedge intake permanently. Excluding
-/// `DONE`/`FAILED` tasks decouples "is the queue full?" from "is the phase
-/// fully archived?".
-///
-/// Resilient by construction: one store read lists the terminal lifecycles
-/// of the active tasks only (never the whole run history); if it fails
-/// every task counts as actionable (conservative -- never under-reports
-/// depth) so a transient store hiccup can never crash a daemon cycle or
-/// spuriously over-emit.
 pub fn actionable_queue_depth(
     tasks_dir: &Path,
     store: &dyn LifecycleStore,
@@ -1596,8 +1238,6 @@ mod tests {
     use std::time::Instant;
     use tempfile::TempDir;
 
-    // --- helpers -------------------------------------------------------------------
-
     fn sha256(text: &str) -> String {
         hex::encode(Sha256::digest(text.as_bytes()))
     }
@@ -1606,7 +1246,6 @@ mod tests {
         PathBuf::from("/repo")
     }
 
-    /// A scripted invoker returning `response` for every prompt.
     fn scripted(response: impl Into<String>) -> impl AutopilotInvoker {
         let response = response.into();
         move |_prompt: String| {
@@ -1619,7 +1258,6 @@ mod tests {
         format!("```json\n{body}\n```")
     }
 
-    /// The `TIER: N` marker a tier prompt carries.
     fn tier_in_prompt(prompt: &str) -> u8 {
         let rest = &prompt[prompt.find("TIER: ").expect("prompt names its tier") + 6..];
         rest.chars()
@@ -1631,8 +1269,6 @@ mod tests {
 
     const NOT_RELEVANT_TIERS: [u8; 4] = [1, 2, 3, 4];
 
-    /// Canned per-tier JSON for a pure-library repo: tiers 1-4 not relevant,
-    /// the rest surface one finding.
     fn library_response(tier_value: u8) -> String {
         let body = if NOT_RELEVANT_TIERS.contains(&tier_value) {
             json!({
@@ -1660,8 +1296,6 @@ mod tests {
         format!("Here is my assessment.\n{}\n", fenced(&body))
     }
 
-    /// A scripted per-tier invoker routing on the prompt's tier marker,
-    /// recording every tier it saw.
     fn library_invoker(seen: Arc<Mutex<Vec<u8>>>) -> impl AutopilotInvoker {
         move |prompt: String| {
             let seen = seen.clone();
@@ -1838,11 +1472,8 @@ mod tests {
         assert_eq!(value["tier"], json!(6));
     }
 
-    // --- prompts: byte-identical to the goldens --------------------------------------
-
     const GOLDEN_TIER1_PROMPT: &str = "You are the relevance agent for autopilot TIER: 1 (Production down / active harm).\n\nTier remit: Outages, in-progress data loss, active breach, payments failing. Nothing below advances while open.\n\nRead the repository at /repo and decide whether THIS tier is relevant to THIS codebase. Relevance is per-codebase: e.g. \"production down\" is meaningless for a pure library. If the tier does not apply, say so -- do not invent work to fill it.\n\nIf the tier is relevant, surface zero or more concrete findings, each backed by evidence you actually observed in the repo. For each finding estimate, on a 0-10 scale: urgency (how fast cost grows if untouched), importance (value/risk-reduction if done), blocks (how many other efforts it unblocks), effort (cost to do). Set ready=true when the work can start now.\n\nRespond with exactly one fenced JSON block:\n```json\n{\n  \"relevant\": true,\n  \"reason\": \"one sentence on why this tier does or does not apply\",\n  \"findings\": [\n    {\"id\": \"short-slug\", \"title\": \"...\", \"detail\": \"...\", \"evidence\": [\"path:line or observation\"], \"urgency\": 0, \"importance\": 0, \"blocks\": 0, \"effort\": 0, \"ready\": true}\n  ]\n}\n```\nA not-relevant verdict carries relevant=false, a reason, and an empty findings list.";
 
-    /// sha256 of `tier_prompt(tier, Path("/repo"))` for every tier.
     const GOLDEN_TIER_PROMPT_HASHES: [&str; 11] = [
         "613b11fa0086476ab46f435c2ddb4f50ce28940e2770471df0b7f19501e48eeb",
         "6ffaa4c9270c1a2f38f565dd621c71486613fe55a028dbc8745cd087a000e6ae",
@@ -1891,8 +1522,6 @@ mod tests {
         assert!(prompt.contains("Detail: \nEvidence:\n  (none)\n"));
     }
 
-    // --- JSON extraction ------------------------------------------------------------
-
     #[test]
     fn extract_json_object_prefers_the_fence_then_falls_back_to_braces() {
         let fenced_text = "prose {\"decoy\": 1}\n```json\n{\"a\": 1}\n```\ntrailing";
@@ -1901,7 +1530,6 @@ mod tests {
             extract_json_object("no fence {\"b\": [1, {\"c\": 2}]} tail").unwrap()["b"][1]["c"],
             json!(2)
         );
-        // An unclosed fence falls through to the brace span.
         assert_eq!(
             extract_json_object("```json\n{\"d\": 3}").unwrap()["d"],
             json!(3)
@@ -1913,7 +1541,6 @@ mod tests {
                 .contains("not an object")
         );
         assert!(extract_json_object("} {").is_err());
-        // Malformed fenced JSON is a parse error, never silently re-tried.
         assert!(extract_json_object("```json\n{bad}\n```\n{\"ok\": 1}").is_err());
     }
 
@@ -1926,8 +1553,6 @@ mod tests {
         assert_eq!(coerce_axis(None), 0);
         assert_eq!(coerce_axis(Some(&json!(6))), 6);
     }
-
-    // --- discovery: per-tier fan-out --------------------------------------------------
 
     #[tokio::test]
     async fn exactly_one_verdict_per_tier() {
@@ -2049,8 +1674,6 @@ mod tests {
         assert!(!f.ready);
         assert_eq!(f.id, "t6-slug");
         assert_eq!(f.evidence, vec!["a".to_owned(), "2".to_owned()]);
-        // A missing id falls back to the entry's index; a non-string detail
-        // reads as empty.
         assert_eq!(verdict.findings[1].id, "t6-3");
         assert_eq!(verdict.findings[1].detail, "");
     }
@@ -2079,8 +1702,6 @@ mod tests {
             Tier::ALL.to_vec()
         );
     }
-
-    // --- single-session collector ----------------------------------------------------
 
     #[test]
     fn collects_eleven_verdicts_from_tool_results_in_tier_order() {
@@ -2211,7 +1832,6 @@ mod tests {
         }
         assert!(!by_tier[&10].relevant);
         assert!(by_tier[&10].reason.contains("unparseable"));
-        // Present-but-bad results are still tool-result sourced.
         assert_eq!(collection.source, CollectSource::ToolResult);
     }
 
@@ -2339,8 +1959,6 @@ mod tests {
         assert_eq!(err, InvokeError::Other("session died".to_owned()));
     }
 
-    // --- structural shape of the single session --------------------------------------
-
     #[test]
     fn tier_agents_declare_no_mcp_servers_and_a_turn_budget() {
         let agents = build_tier_agents(
@@ -2393,11 +2011,8 @@ mod tests {
         let expected: BTreeSet<String> = Tier::ALL.iter().map(|t| tier_agent_key(*t)).collect();
         assert_eq!(agents.keys().cloned().collect::<BTreeSet<_>>(), expected);
         assert_eq!(agents["tier-1"]["model"], json!("claude-fake-1"));
-        // No transport is pinned, so the adapter's cli default applies.
         assert!(configuration.option("transport").is_none());
     }
-
-    // --- authoring -------------------------------------------------------------------
 
     #[tokio::test]
     async fn emitted_task_loads_and_carries_grader() {
@@ -2424,7 +2039,6 @@ mod tests {
         assert_eq!(emitted.held_out_oracle_path, None);
         assert_eq!(emitted.task.tags, vec!["autopilot"]);
 
-        // Round-trip through the authoritative validator.
         let reloaded = load_task_data(&serialize_task(&emitted.task), "round-trip").unwrap();
         assert!(!reloaded.graders.is_empty());
         assert_eq!(reloaded.id, "test-parser");
@@ -2505,8 +2119,6 @@ mod tests {
         assert!(result.emitted.is_empty());
         assert!(result.dropped[0].reason.contains("self-attestation"));
 
-        // The target-equals-created guard, with a grader that does not name
-        // the file verbatim.
         let mut entry = authored_entry("test-parser", "make check", "tests/test_self.py");
         entry["creates_files"] = json!(["tests/test_self.py"]);
         let response = fenced(&json!({"tasks": [entry], "dropped": ""}));
@@ -2534,7 +2146,6 @@ mod tests {
         assert_eq!(result.emitted[0].grader_source, GraderSource::HeldOutOracle);
         assert_eq!(result.emitted[0].held_out_oracle_path, Some(oracle.clone()));
 
-        // A relative or missing oracle path is rejected.
         let mut entry = authored_entry("test-parser", "python3 oracle.py", "oracle.py");
         entry["grader_source"] = json!(GRADER_SOURCE_HELD_OUT);
         let response = fenced(&json!({"tasks": [entry], "dropped": ""}));
@@ -2715,8 +2326,6 @@ mod tests {
         assert_eq!(result.dropped[0].reason, "nothing to grade");
     }
 
-    // --- conflict keys ----------------------------------------------------------------
-
     #[test]
     fn keys_derive_from_grader_target_and_creates_files() {
         assert_eq!(
@@ -2821,9 +2430,7 @@ mod tests {
         assert_eq!(raw["autopilot"]["grader_source"], json!("repo_command"));
         assert_eq!(raw["autopilot"]["assumptions"], json!(["assume x"]));
         assert_eq!(raw["autopilot"]["preemptive"], json!(false));
-        // The core loader ignores the orchestration keys.
         assert_eq!(load_task_data(&raw, "emitted").unwrap().id, "t1");
-        // Re-emitting the same task id never overwrites.
         std::fs::write(&path, "sentinel").unwrap();
         assert_eq!(
             emit_emitted_task(&e, &bd, &tasks_dir, AUTOPILOT_PHASE).unwrap(),
@@ -2834,10 +2441,6 @@ mod tests {
         assert_eq!(items.len(), 0, "the sentinel is not a loadable task");
     }
 
-    // --- the refill pass ---------------------------------------------------------------
-
-    /// An authoring invoker that compiles every finding into one task named
-    /// after the finding's tier, graded by the seeded repo check.
     fn tier_task_author() -> impl AutopilotInvoker {
         |prompt: String| async move {
             let start = prompt.find("Finding (Tier ").unwrap() + "Finding (Tier ".len();
@@ -2904,8 +2507,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, 2, 3, 4]
         );
-        // The three highest-scoring findings (equal axes, so highest tier
-        // weight first) were authored, in sequence order.
         assert_eq!(
             task_ids_in(&tasks_dir),
             vec!["task-t5", "task-t6", "task-t7"]
@@ -2913,8 +2514,6 @@ mod tests {
         assert!(result.emitted_paths.iter().all(|p| p.is_file()));
         assert!(control.list_stop_events().unwrap().is_empty());
 
-        // A second pass sees depth 3 at target 3 and short-circuits without
-        // touching the agents.
         let panicking = |_prompt: String| async move { panic!("must not be invoked") };
         let again = run_refill_pass(RefillPassOptions {
             target_depth: 3,
@@ -3001,7 +2600,6 @@ mod tests {
         .unwrap();
         assert_eq!(result.emitted_count(), 0);
         assert_eq!(result.queue_depth_before, 2);
-        // Every actionable finding was tried (7 relevant tiers) and dropped.
         assert_eq!(result.dropped.len(), 7);
         assert!(result.dropped.iter().all(|d| d.reason == "ungradeable"));
         assert_eq!(
@@ -3036,8 +2634,6 @@ mod tests {
         })
         .await
         .unwrap();
-        // The top finding's task id is archived: skipped, recorded as a drop
-        // with its reason, and the open slot goes to the next finding.
         assert_eq!(task_ids_in(&tasks_dir), vec!["task-t6"]);
         assert_eq!(result.dropped.len(), 1);
         assert_eq!(result.dropped[0].finding.tier.value(), 5);
@@ -3071,8 +2667,6 @@ mod tests {
             RefillError::Discovery(InvokeError::DeadlineExceeded(d)) if d.ceiling_seconds() == 0.05
         ));
     }
-
-    // --- actionable queue depth ---------------------------------------------------------
 
     fn write_task(phase: &Path, task_id: &str) {
         std::fs::create_dir_all(phase).unwrap();
@@ -3170,8 +2764,6 @@ mod tests {
         assert_eq!(actionable_queue_depth(tmp.path(), &BrokenStore).unwrap(), 2);
     }
 
-    // --- the agents-backed seams under the wall-clock deadline --------------------------
-
     const FAKE_PRELUDE: &str = r#"#!/bin/sh
 IFS= read -r FIRST_LINE || true
 emit() { printf '%s\n' "$1"; }
@@ -3180,7 +2772,6 @@ text() { emit '{"type":"assistant","message":{"content":[{"type":"text","text":"
 result() { emit '{"type":"result","subtype":"success","is_error":false,"result":"'"$1"'","num_turns":'"$2"',"total_cost_usd":0.01,"usage":{"input_tokens":7,"output_tokens":2}}'; }
 "#;
 
-    /// A fake claude-code CLI: reads the prompt line, then runs `body`.
     fn fake_agent(dir: &Path, name: &str, body: &str) -> Vec<String> {
         let path = dir.join(name);
         std::fs::write(&path, format!("{FAKE_PRELUDE}{body}\n")).unwrap();
@@ -3194,8 +2785,6 @@ result "scripted agent text" 1"#;
     const SLEEPING_BODY: &str = r#"init
 sleep 60"#;
 
-    /// Records a graceful SIGTERM, and leaves a grandchild that ignores
-    /// SIGTERM (an MCP server / Bash tool child stand-in).
     #[cfg(target_os = "linux")]
     const PROCESS_TREE_BODY: &str = r#"init
 trap 'echo graceful > terminated.marker; exit 143' TERM
@@ -3204,7 +2793,6 @@ echo $! > grandchild.pid
 sleep 60 &
 wait $!"#;
 
-    /// Gone, or a zombie awaiting its reaper (Linux `/proc`).
     #[cfg(target_os = "linux")]
     fn process_gone(pid: &str) -> bool {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
@@ -3216,9 +2804,6 @@ wait $!"#;
         }
     }
 
-    /// The deadline reached the agent through the runtime (a graceful
-    /// SIGTERM the fake recorded, not a bare drop) and the whole tree,
-    /// SIGTERM-ignoring grandchild included, is dead.
     #[cfg(target_os = "linux")]
     async fn assert_tree_terminated(dir: &Path) {
         assert!(
@@ -3435,8 +3020,6 @@ while true; do text "still streaming"; sleep 0.01; done"#;
         let result = runner.run("prompt").await.unwrap();
         assert_eq!(result.transcript, "scripted agent text");
         assert_eq!(result.signals.session_id.as_deref(), Some("sess-auto"));
-        // Collected over a session with no subagent dispatch: 11 error
-        // verdicts, never a crash.
         let verdicts = run_single_session_discovery(
             tmp.path(),
             Some(&runner),
@@ -3471,8 +3054,6 @@ while true; do text "still streaming"; sleep 0.01; done"#;
         assert_eq!(err.ceiling_seconds(), 0.01);
     }
 
-    // --- cycle cost controls: pre-filter, digest, verdict cache, fan-out --------------
-
     fn git(repo: &Path, args: &[&str]) {
         let output = std::process::Command::new("git")
             .arg("-C")
@@ -3491,7 +3072,6 @@ while true; do text "still streaming"; sleep 0.01; done"#;
         );
     }
 
-    /// `seed_repo` committed to a fresh git repository.
     fn git_seed_repo(tmp: &TempDir) -> PathBuf {
         let repo = seed_repo(tmp);
         git(&repo, &["init", "-q", "-b", "main"]);
@@ -3611,8 +3191,6 @@ while true; do text "still streaming"; sleep 0.01; done"#;
     #[tokio::test]
     async fn refill_pass_prefilters_structurally_absent_tiers_and_records_why() {
         let tmp = TempDir::new().unwrap();
-        // Only a Python test file: no deployment config, no build manifest
-        // or CI -- tiers 1 and 3 cannot apply.
         let repo = seed_repo(&tmp);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let discovery = library_invoker(seen.clone());
@@ -3706,7 +3284,6 @@ while true; do text "still streaming"; sleep 0.01; done"#;
         let author = tier_task_author();
         let empty_queue = |_: &Path| Ok(0usize);
 
-        // Cycle 1: a cold cache discovers every dispatchable tier.
         let seen = Arc::new(Mutex::new(Vec::new()));
         let discovery = library_invoker(seen.clone());
         let first = run_refill_pass(RefillPassOptions {
@@ -3724,9 +3301,6 @@ while true; do text "still streaming"; sleep 0.01; done"#;
         assert_eq!(task_ids_in(&tasks_dir), vec!["task-t5"]);
         assert!(cache_path.is_file());
 
-        // Cycle 2 (a fresh pass, as after a daemon restart): same HEAD, so
-        // no discovery agent runs, and the finding cycle 1 already authored
-        // is skipped rather than re-authored into a duplicate.
         let panicking = |_prompt: String| async move { panic!("cache hit must not rediscover") };
         let second = run_refill_pass(RefillPassOptions {
             target_depth: 1,
@@ -3751,7 +3325,6 @@ while true; do text "still streaming"; sleep 0.01; done"#;
         );
         assert_eq!(task_ids_in(&tasks_dir), vec!["task-t5", "task-t6"]);
 
-        // Emitting into .flywheel/ inside the repo does not invalidate it.
         let in_repo_tasks = repo.join(".flywheel").join("tasks");
         let third = run_refill_pass(RefillPassOptions {
             target_depth: 1,
@@ -3766,7 +3339,6 @@ while true; do text "still streaming"; sleep 0.01; done"#;
         assert_eq!(third.discovery_cache, DiscoveryCacheStatus::Hit);
         assert_eq!(third.already_authored, vec!["t5-f1", "t6-f1"]);
 
-        // A commit moves HEAD: the cache misses and discovery runs again.
         std::fs::write(
             repo.join("tests/test_more.py"),
             "def test_more():\n    pass\n",
@@ -3848,8 +3420,6 @@ while true; do text "still streaming"; sleep 0.01; done"#;
             }
         );
         assert!(second.relevant_tiers.contains(&Tier::CoreFeatureWork));
-        // Dropped findings count as authored: tiers 6-11 were all tried in
-        // cycle 1 and are not re-authored; only tier 5's new finding is.
         assert_eq!(second.dropped.len(), 1);
         assert_eq!(second.dropped[0].finding.id, "t5-f1");
     }
@@ -3893,9 +3463,6 @@ while true; do text "still streaming"; sleep 0.01; done"#;
         );
     }
 
-    /// An authoring invoker that tracks how many sessions are in flight,
-    /// records completion order, and finishes EARLIER tiers LATER so a
-    /// fan-out completes out of sequence order.
     fn timed_author(
         in_flight: Arc<std::sync::atomic::AtomicUsize>,
         peak: Arc<std::sync::atomic::AtomicUsize>,
@@ -3964,9 +3531,7 @@ while true; do text "still streaming"; sleep 0.01; done"#;
     async fn authoring_fans_out_but_emits_in_sequence_order() {
         let (result, peak, finished) = fan_out_pass(3, 3).await;
         assert_eq!(peak, 3);
-        // Sessions finished out of order (tier 7 first) ...
         assert_eq!(finished, vec![7, 6, 5]);
-        // ... yet emission follows the score sequence exactly.
         assert_eq!(emitted_ids(&result), vec!["task-t5", "task-t6", "task-t7"]);
         assert!(result.emitted_paths[0].ends_with("task-t5.json"));
     }

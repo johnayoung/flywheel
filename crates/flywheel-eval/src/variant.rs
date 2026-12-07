@@ -1,35 +1,3 @@
-//! Variants: a declared agent setup, resolved into content and hashed, so
-//! every trial records exactly what its agent saw.
-//!
-//! ```toml
-//! # evals/variants/rule-off.toml
-//! agent = "claude"                     # claude | codex
-//! model = "opus"
-//! fw = "current"                       # current | /path/to/fw
-//! permission_mode = "bypassPermissions"
-//! setting_sources = ["project", "local"]   # never "user": user layers come in below
-//! settings = "settings/strict.json"    # becomes .claude/settings.local.json (hooks, env, permissions)
-//! [env]                                # set on the worker (the agent inherits it)
-//! MAX_THINKING_TOKENS = "8000"
-//! [[repo]]                             # applied to each task's base as one overlay commit
-//! path = "CLAUDE.md"
-//! op = "strip"                         # replace | append | ensure | strip | delete | replace_dir
-//! pattern = '(?ms)^\*\*Exception: flywheel worker runs\*\*.*?\n\n'
-//! [user]                               # what of the user's own setup comes along
-//! claude_md = "inherit"                # none | inherit | PATH  -> CLAUDE.local.md
-//! skills = ["fw-plan"]                 # "none" | "inherit" | [names] | PATH  -> .claude/skills/
-//! mcp_servers = ["context7"]           # from ~/.claude.json -> .mcp.json (strict)
-//! ```
-//!
-//! Claude trials never load a user-level layer: the worker runs with
-//! `--setting-sources project,local` and the user's own CLAUDE.md, skills,
-//! and MCP servers come in only as the overlay files the variant names.
-//! Credentials are untouched (Claude Code keeps refreshing them where they
-//! are). [`canary`] proves, before a replay, that this build of Claude Code
-//! still honors the flag. Codex has no such switch: a Codex variant (v1)
-//! may set model, env, and repo overlays only, and its user files
-//! are hashed so a change shows.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -40,30 +8,20 @@ use sha2::{Digest, Sha256};
 use crate::git;
 use crate::set::{SetError, files_under, io, validate_name};
 
-/// The file a variant's settings become in the overlay.
 pub const SETTINGS_LOCAL: &str = ".claude/settings.local.json";
-/// The file the user's CLAUDE.md becomes in the overlay.
 pub const CLAUDE_LOCAL_MD: &str = "CLAUDE.local.md";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpKind {
-    /// The file becomes `from`'s content.
     Replace,
-    /// `from`'s content is appended.
     Append,
-    /// `from`'s content is appended unless `pattern` (or the content
-    /// itself) is already there.
     Ensure,
-    /// Every match of `pattern` (or `from`'s exact content) is removed.
     Strip,
-    /// The file is removed.
     Delete,
-    /// The directory becomes `from`'s directory.
     ReplaceDir,
 }
 
-/// One `[[repo]]` entry as written.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepoOpSpec {
@@ -75,7 +33,6 @@ pub struct RepoOpSpec {
     pub pattern: Option<String>,
 }
 
-/// `none`, `inherit`, or a path.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Layer {
     #[default]
@@ -95,7 +52,6 @@ impl<'de> Deserialize<'de> for Layer {
     }
 }
 
-/// `"none"`, `"inherit"`, a list of skill names, or a skills directory.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SkillsSpec {
     #[default]
@@ -133,7 +89,6 @@ pub struct UserSpec {
     pub mcp_servers: Vec<String>,
 }
 
-/// A variant file as written.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VariantFile {
@@ -157,8 +112,6 @@ pub struct VariantFile {
     pub repo: Vec<RepoOpSpec>,
     #[serde(default)]
     pub user: UserSpec,
-    /// A file of rules appended to the agent's system prompt: what a
-    /// promoted harness version carries (`fw harness`; Claude only).
     #[serde(default)]
     pub rules: Option<PathBuf>,
 }
@@ -167,56 +120,38 @@ fn default_agent() -> String {
     "claude".to_owned()
 }
 
-/// One resolved repo op: its content pinned by blob digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoOp {
     pub path: String,
     pub op: OpKind,
-    /// The content blob (`replace`, `append`, `ensure`, `strip` without a
-    /// pattern).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob: Option<String>,
-    /// A directory's files, each relative path to its blob (`replace_dir`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tree: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
 }
 
-/// A variant with every file it names read, pinned, and hashed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedVariant {
     pub name: String,
-    /// `claude-code` or `codex` (the worker's `--agent`).
     pub agent: String,
     pub model: Option<String>,
-    /// The `fw` binary trials run, and its digest and version.
     pub fw_path: PathBuf,
     pub fw_sha256: String,
     pub fw_version: String,
-    /// `claude --version` (or `codex --version`) when resolved.
     pub agent_cli_version: String,
     pub permission_mode: String,
-    /// The worker's `--setting-sources` (Claude only).
     pub setting_sources: Vec<String>,
     pub env: BTreeMap<String, String>,
-    /// The `.claude/settings.local.json` content blob (Claude only).
     pub settings_blob: Option<String>,
     pub repo: Vec<RepoOp>,
-    /// The user's CLAUDE.md, as `CLAUDE.local.md` (blob).
     pub claude_md_blob: Option<String>,
-    /// Skill name -> its files (relative path -> blob).
     pub skills: BTreeMap<String, BTreeMap<String, String>>,
-    /// MCP server name -> its config.
     pub mcp_servers: BTreeMap<String, serde_json::Value>,
-    /// Digests of user files a Codex agent reads that the variant cannot
-    /// leave out (so a change between runs shows).
     pub unisolated: BTreeMap<String, String>,
-    /// The rules appended to the agent's system prompt (blob); a trial
-    /// applies them through the harness manifest, as a worker does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules_blob: Option<String>,
-    /// The content hash: everything above but `name`.
     pub hash: String,
 }
 
@@ -230,25 +165,17 @@ impl ResolvedVariant {
     }
 }
 
-/// Where a variant resolves against.
 #[derive(Debug, Clone)]
 pub struct ResolveEnv {
-    /// The variant file's directory (relative paths resolve here).
     pub base_dir: PathBuf,
-    /// The Claude Code config dir (`$CLAUDE_CONFIG_DIR`, default `~/.claude`).
     pub claude_dir: PathBuf,
-    /// The user's `~/.claude.json` (MCP servers).
     pub claude_json: PathBuf,
-    /// `$CODEX_HOME` (default `~/.codex`).
     pub codex_home: PathBuf,
-    /// The running `fw`, for `fw = "current"`.
     pub current_fw: PathBuf,
-    /// Where pinned contents are kept (`evals/blobs`).
     pub blobs: PathBuf,
 }
 
 impl ResolveEnv {
-    /// The user's real config locations.
     pub fn from_process(base_dir: &Path, blobs: &Path) -> Result<Self, String> {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -274,7 +201,6 @@ impl ResolveEnv {
     }
 }
 
-/// Keep `bytes` in the blob store; its digest.
 pub fn put_blob(blobs: &Path, bytes: &[u8]) -> Result<String, SetError> {
     let digest = hex::encode(Sha256::digest(bytes));
     let path = blobs.join(&digest[..2]).join(&digest);
@@ -287,7 +213,6 @@ pub fn put_blob(blobs: &Path, bytes: &[u8]) -> Result<String, SetError> {
     Ok(digest)
 }
 
-/// A blob's bytes.
 pub fn get_blob(blobs: &Path, digest: &str) -> Result<Vec<u8>, SetError> {
     let path = blobs.join(&digest[..2.min(digest.len())]).join(digest);
     std::fs::read(&path).map_err(io(&path))
@@ -342,8 +267,6 @@ fn command_version(program: &Path, arg: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Resolve `file` (named `name`) against `env`. `agent_cli` is the agent
-/// CLI to read the version of (`claude`/`codex` on PATH by default).
 pub fn resolve(
     name: &str,
     file: &VariantFile,
@@ -612,8 +535,6 @@ pub fn resolve(
     Ok(resolved)
 }
 
-/// The content hash of a resolved variant (its name and the binary's path
-/// excluded: two names for one setup are one variant).
 pub fn variant_hash(v: &ResolvedVariant) -> String {
     let mut value = serde_json::to_value(v).expect("a resolved variant serializes");
     if let Some(obj) = value.as_object_mut() {
@@ -625,30 +546,21 @@ pub fn variant_hash(v: &ResolvedVariant) -> String {
     hex::encode(Sha256::digest(canonical.as_bytes()))
 }
 
-/// Parse a variant file.
 pub fn load_file(path: &Path) -> Result<VariantFile, SetError> {
     let text = std::fs::read_to_string(path).map_err(io(path))?;
     toml::from_str(&text).map_err(|e| SetError::Invalid(format!("{}: {e}", path.display())))
 }
 
-// --- Applying a variant to a trial's repository ---------------------------------------
-
-/// What one op did to one task's base.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpEffect {
     pub path: String,
     pub op: OpKind,
-    /// `changed`, `unchanged` (already as asked), or `absent` (nothing
-    /// to strip).
     pub effect: String,
 }
 
-/// The overlay a variant made on one base.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Overlay {
-    /// The overlay commit (the trial's starting point).
     pub commit: String,
-    /// Its tree id: the content the agent starts from.
     pub tree: String,
     pub effects: Vec<OpEffect>,
 }
@@ -665,10 +577,6 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), SetError> {
     std::fs::write(path, bytes).map_err(io(path))
 }
 
-/// Apply `variant` to the repository at `repo` (checked out at its base)
-/// as one commit, merging `extra_settings` (the trial's capture hooks)
-/// into `.claude/settings.local.json`. Author and date are fixed, so one
-/// variant on one base always makes the same tree.
 pub fn apply_overlay(
     variant: &ResolvedVariant,
     blobs: &Path,
@@ -853,8 +761,6 @@ pub fn apply_overlay(
     })
 }
 
-/// Merge `extra` into `settings`: hook lists are concatenated per event,
-/// every other key of `extra` wins.
 pub fn merge_settings(settings: &mut serde_json::Value, extra: &serde_json::Value) {
     let (Some(target), Some(extra)) = (settings.as_object_mut(), extra.as_object()) else {
         return;

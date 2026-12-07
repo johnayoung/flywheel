@@ -1,13 +1,3 @@
-//! Iteration envelope parser.
-//!
-//! Extracts and validates the `<!-- LOOP_STATUS -->` envelope emitted at the
-//! end of every agent iteration (see `docs/loop.md`). The envelope is
-//! untrusted protocol input: malformed JSON, missing fences, duplicate
-//! envelopes, truncation, and unknown intents are first-class outcomes,
-//! never silent fallbacks.
-//!
-//! Pure module: string in, typed result out. No IO, no SDK, no logging.
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -22,8 +12,6 @@ pub enum Intent {
     Blocked,
     Continue,
     Abort,
-    /// The goal already holds on the base before any change. Recorded as an
-    /// agent claim, never as success: it does not verify the task.
     AlreadySatisfied,
 }
 
@@ -57,7 +45,6 @@ impl fmt::Display for Intent {
     }
 }
 
-/// Valid intent strings, sorted (for error messages).
 pub const VALID_INTENTS: [&str; 5] = [
     "abort",
     "already_satisfied",
@@ -65,24 +52,22 @@ pub const VALID_INTENTS: [&str; 5] = [
     "continue",
     "verify",
 ];
-/// Valid `requires` predicate types, sorted (for error messages).
 pub const VALID_REQUIREMENT_TYPES: [&str; 3] = ["command_grader", "env_var_set", "file_exists"];
 
-/// A predicate describing what would unblock a `blocked` lifecycle. Exactly
-/// three shapes are recognized in v1.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BlockedRequirement {
-    /// A named command grader on the task must pass at recheck time.
-    CommandGrader { name: String },
-    /// A path must exist (`present=true`) or be absent (`present=false`).
+    CommandGrader {
+        name: String,
+    },
     FileExists {
         path: String,
         #[serde(default = "default_present")]
         present: bool,
     },
-    /// An environment variable must be set to a non-empty value.
-    EnvVarSet { name: String },
+    EnvVarSet {
+        name: String,
+    },
 }
 
 fn default_present() -> bool {
@@ -99,7 +84,6 @@ impl BlockedRequirement {
     }
 }
 
-/// A well-formed envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidEnvelope {
     pub intent: Intent,
@@ -108,7 +92,6 @@ pub struct ValidEnvelope {
     pub requires: Vec<BlockedRequirement>,
 }
 
-/// The closed set of parse outcomes: every input maps to exactly one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EnvelopeResult {
@@ -318,11 +301,6 @@ fn parse_requires(
         .collect()
 }
 
-/// Parse the loop-status envelope out of an agent iteration's output.
-///
-/// The contract is closed: every input maps to exactly one variant of
-/// [`EnvelopeResult`]. Unknown intents, embedded fences, and partial fences
-/// are all distinguishable failure modes rather than coerced into a default.
 pub fn parse_envelope(output: &str) -> EnvelopeResult {
     let open_positions = all_occurrences(output, OPENING_FENCE);
     let close_positions = all_occurrences(output, CLOSING_FENCE);
@@ -362,8 +340,6 @@ pub fn parse_envelope(output: &str) -> EnvelopeResult {
     }
     let inner = &output[open_pos + OPENING_FENCE.len()..close_pos];
 
-    // serde_json bounds recursion depth, so deeply nested untrusted output
-    // surfaces as an ordinary decode error instead of a stack overflow.
     let data: Value = match serde_json::from_str(inner) {
         Ok(v) => v,
         Err(e) => {
@@ -580,7 +556,6 @@ mod tests {
                 },
             ]
         );
-        // Requirements round-trip through JSON with the same tagged shape.
         let json = serde_json::to_string(&v.requires).unwrap();
         let back: Vec<BlockedRequirement> = serde_json::from_str(&json).unwrap();
         assert_eq!(back, v.requires);

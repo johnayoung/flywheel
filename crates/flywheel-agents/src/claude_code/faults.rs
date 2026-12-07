@@ -1,14 +1,3 @@
-//! Claude-specific fault recognition.
-//!
-//! Two recognized forms of the session-limit refusal:
-//!
-//! - `"Claude AI usage limit reached|<epoch>"`: carries the absolute reset
-//!   instant (epoch seconds, UTC) on `resets_at_epoch`.
-//! - Any other `"usage limit reached"` text (e.g. the human `"resets 6pm"`
-//!   variant): reported without `resets_at_epoch`; the wall-clock form is
-//!   relative to the observer's timezone, so the caller derives the absolute
-//!   reset with its own clock.
-
 use crate::models::{AgentFault, FaultEvidence};
 use regex::Regex;
 use std::sync::OnceLock;

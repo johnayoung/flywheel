@@ -1,8 +1,3 @@
--- FROZEN FIXTURE: the orchestrator_schema_version 9 layout (before project_id
--- partitioning), kept verbatim so the in-place upgrade tests migrate a real
--- legacy store. Never edit; the live DDL is SCHEMA_SQL in
--- crates/flywheel-orchestrator/src/claims.rs (and claims_postgres.rs).
-
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 

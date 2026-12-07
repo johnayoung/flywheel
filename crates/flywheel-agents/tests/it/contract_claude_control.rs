@@ -1,10 +1,3 @@
-//! Control-protocol and process-lifetime edges of the claude-code CLI
-//! transport, end to end through `AgentRuntime` + `LocalHost` + the fake
-//! vendor CLI: what the host writes back on stdin (approval answers,
-//! unsupported-request errors, the permission-mode switch), when stdin is
-//! closed, and how the configured timeouts bound a run. Pinned by a
-//! mutation survey of the adapter.
-
 use crate::common;
 
 use common::{ScenarioBuilder, fake_claude};

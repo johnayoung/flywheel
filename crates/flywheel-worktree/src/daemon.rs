@@ -1,29 +1,3 @@
-//! The reference worker daemon: the `flywheel worker` entry point.
-//!
-//! The submit strategies live in [`crate::submitter`] / [`crate::phase`] /
-//! [`crate::pr`] / [`crate::tiering`]; the multi-worker process pool in
-//! [`crate::pool`]. The daemon owns the concerns flywheel deliberately does
-//! not:
-//!
-//! * **the cycle** -- [`run_once`] records phase base refs, drains every
-//!   eligible task to quiescence through the git-submit seam (one
-//!   `orchestrate` session with the policy-selected landing strategy), and
-//!   archives completed phases under the merge lock;
-//! * **the loop** -- [`run_daemon_loop`] re-invokes the cycle on a poll
-//!   cadence with a cross-cycle circuit breaker (transient strikes vs. a
-//!   permanent stop), stopping on SIGTERM/SIGINT/SIGHUP (or the pool supervisor's lifeline
-//!   closing) after the current cycle;
-//! * **the wiring** -- the [`RunTask`] binding onto the core workflow
-//!   ([`CoreRunTask`]), the agents-backed conflict resolver the submitter's
-//!   recovery rung escalates to ([`make_agents_resolve_conflict`]), the
-//!   operator heartbeat ([`Heartbeat`]), the container-backend wrap, and the
-//!   `flywheel worker` flag surface ([`parse_args`] / [`main`]).
-//!
-//! The worker never commits to the operator's branch: landing is the
-//! `SubmitStrategy`'s job. Authoritative specs: `docs/cli.md` (the `worker`
-//! verb), `docs/strategy.md`, `docs/sandbox.md`, `docs/orchestration.md`,
-//! `docs/configuration.md` (verb flags), `docs/container-backend.md`.
-
 use crate::phase::{ArchiveError, ArchiveSweep, archive_phases, record_phase_bases};
 use crate::pr::register_pr_strategy;
 use crate::retention::{
@@ -96,42 +70,18 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
-// --- Constants ----------------------------------------------------------------------------
-
-/// Per-in-flight-task heartbeat cadence (seconds); `0` disables.
 pub const DEFAULT_HEARTBEAT_SECONDS: i64 = 10;
-/// Idle wait between drain cycles (seconds).
 pub const DEFAULT_POLL_INTERVAL_SECONDS: i64 = 5;
-/// Consecutive whole-cycle failures (a cycle failing unexpectedly) before
-/// the daemon gives up so an operator can inspect, rather than hot-looping.
-/// The per-task starvation guard lives in orchestrate (`attempted_fresh`);
-/// this is the cross-cycle backstop.
 pub const MAX_CONSECUTIVE_CYCLE_FAILURES: u32 = 5;
-/// Backoff between failed cycles (seconds).
 pub const CYCLE_FAILURE_BACKOFF_SECONDS: f64 = 10.0;
-/// Distinct exit code for a permanent stop: a cycle fault that can never
-/// succeed on retry (a schema-version mismatch reopening the store every
-/// cycle). Separate from the transient give-up exit (1) so an operator can
-/// tell "wrong on-disk schema" from "five flaky cycles".
 pub const PERMANENT_STOP_EXIT_CODE: i32 = 2;
-/// Hard ceiling on the rendered heartbeat action so a runaway tool-call
-/// payload can never wrap the single-line heartbeat unboundedly.
 pub const HEARTBEAT_DETAIL_MAX_WIDTH: usize = 100;
-/// The setting named by every concurrency diagnostic.
 pub const CONCURRENCY_SETTING: &str = "--concurrency / the concurrency config key";
 
-// --- Logging ------------------------------------------------------------------------------
-
-/// The one centralized log line format: `<UTC timestamp> <prefix> <message>`.
 pub fn format_log_line(prefix: &str, message: &str, now: DateTime<Utc>) -> String {
     format!("{} {prefix} {message}", now.format("%Y-%m-%dT%H:%M:%SZ"))
 }
 
-/// Build the stderr logger every worker/pool/heartbeat line goes through.
-///
-/// The timestamp is stamped here -- the single construction seam -- so pool
-/// member logs, supervisor lines, and heartbeats are all correlatable
-/// against each other and against store timestamps.
 pub fn make_logger(prefix: &str) -> Logger {
     let prefix = prefix.to_owned();
     Arc::new(move |message: &str| {
@@ -143,8 +93,6 @@ pub fn make_logger(prefix: &str) -> Logger {
     })
 }
 
-// --- Heartbeat ----------------------------------------------------------------------------
-
 fn truncate(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_owned();
@@ -155,10 +103,6 @@ fn truncate(text: &str, limit: usize) -> String {
     out
 }
 
-/// Single-line per-in-flight-run progress: lifecycle-position breadcrumb
-/// (`attempt=N iter=K`), running tokens/cost/turns rolled up from the run's
-/// `harness.iteration_completed` events, age of the latest activity, and
-/// the current agent action. Pinned byte for byte by the tests.
 pub fn format_heartbeat(row: &LiveRunRow, now: DateTime<Utc>) -> String {
     let age = match row.last_ts {
         None => "\u{2014}".to_owned(),
@@ -170,10 +114,6 @@ pub fn format_heartbeat(row: &LiveRunRow, now: DateTime<Utc>) -> String {
     let iter_str = row
         .iteration
         .map_or_else(|| "iter=?".to_owned(), |i| format!("iter={i}"));
-    // No iteration has completed yet, so the per-iteration rollup has no
-    // data: render that honestly and say WHEN numbers will appear -- a
-    // single long iteration keeps this placeholder for its whole duration,
-    // which reads as a stall unless the line says so.
     let totals = if row.iterations_completed == 0 {
         "working (iteration 1 in progress; totals land at iteration boundaries)".to_owned()
     } else {
@@ -191,8 +131,6 @@ pub fn format_heartbeat(row: &LiveRunRow, now: DateTime<Utc>) -> String {
     )
 }
 
-/// One heartbeat tick: open the policy-selected core store on `db_path`,
-/// snapshot the in-flight runs, and render one line per run.
 pub fn heartbeat_lines(
     db_path: &Path,
     policy: Option<&WorkPolicy>,
@@ -205,9 +143,6 @@ pub fn heartbeat_lines(
     Ok(rows.iter().map(|row| format_heartbeat(row, now)).collect())
 }
 
-/// Background thread printing per-in-flight-run progress lines so a
-/// watcher can tell the agent is still moving. Quiet when nothing is in
-/// flight; a transient store read failure is retried on the next tick.
 pub struct Heartbeat {
     db_path: PathBuf,
     interval: i64,
@@ -244,7 +179,6 @@ impl Heartbeat {
         }
     }
 
-    /// Start the thread (a non-positive interval starts nothing).
     pub fn start(mut self) -> Self {
         if self.interval > 0 && self.thread.is_none() {
             let db_path = self.db_path.clone();
@@ -256,8 +190,6 @@ impl Heartbeat {
                 .name("worker-heartbeat".to_owned())
                 .spawn(move || {
                     while !stop.wait(interval) {
-                        // Rebuilt every tick through the store factory; a
-                        // failed read is retried next tick.
                         let Ok(lines) = heartbeat_lines(&db_path, policy.as_deref(), Utc::now())
                         else {
                             continue;
@@ -272,7 +204,6 @@ impl Heartbeat {
         self
     }
 
-    /// Stop the thread and wait for it to exit; idempotent.
     pub fn stop(&mut self) {
         self.stop.set();
         if let Some(thread) = self.thread.take() {
@@ -287,16 +218,6 @@ impl Drop for Heartbeat {
     }
 }
 
-// --- The agents-backed conflict resolver ------------------------------------------------
-
-/// Drive `future` to completion from synchronous code, inside or outside a
-/// tokio runtime.
-///
-/// The submit chain is synchronous by contract but executes ON orchestrate's
-/// runtime thread, where `block_on` would panic ("cannot start a runtime from
-/// within a runtime"). A dedicated thread with its own current-thread runtime
-/// behaves identically in both contexts; the caller blocks for the result
-/// exactly as the rest of the landing ladder blocks on graders and git.
 pub fn run_session_blocking<T, F>(future: F) -> Result<T, ConflictResolutionError>
 where
     T: Send,
@@ -327,20 +248,6 @@ where
     })
 }
 
-/// Build the agents-runtime conflict resolver (docs/agent-harness.md
-/// section 15.2): a synchronous callable that drives one bounded session
-/// rooted in the conflicted worktree -- a turn budget via the
-/// configuration's `max_turns` and a wall-clock ceiling via the runtime's
-/// `timeout_seconds` -- and reports usage only.
-///
-/// A wall-clock timeout folds into a run failure with
-/// `error_type == "timeout"` and is reported AT the bounds (the true turn
-/// count is unavailable after cancellation), so a slow session parks within
-/// its bounds rather than failing. A session that cannot start is an error
-/// the submitter contains into a `merge-conflict` park. One runtime per
-/// factory: the submitter builds the resolver once and every escalation
-/// reuses it. `command_override` substitutes the agent executable (a
-/// scripted stream-json binary in tests).
 pub fn make_agents_resolve_conflict(
     agent_id: &str,
     transport: Option<&str>,
@@ -349,9 +256,6 @@ pub fn make_agents_resolve_conflict(
     make_agents_resolve_conflict_with_credential(agent_id, transport, command_override, None)
 }
 
-/// [`make_agents_resolve_conflict`] whose sessions authenticate with
-/// `credential` (`fw worker --account`), its token file read at every
-/// session start; `None` keeps the inherited agent auth.
 pub fn make_agents_resolve_conflict_with_credential(
     agent_id: &str,
     transport: Option<&str>,
@@ -414,19 +318,14 @@ pub fn make_agents_resolve_conflict_with_credential(
     })
 }
 
-// --- Git helpers -------------------------------------------------------------------------
-
-/// The worker was started outside a git repository.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("ERROR: not inside a git repository.")]
 pub struct NotARepository;
 
-/// The toplevel of the repository the working directory is inside.
 pub fn repo_root() -> Result<PathBuf, NotARepository> {
     repo_root_at(Path::new("."))
 }
 
-/// The toplevel of the repository `dir` is inside.
 pub fn repo_root_at(dir: &Path) -> Result<PathBuf, NotARepository> {
     let output = Command::new("git")
         .arg("-C")
@@ -442,15 +341,6 @@ pub fn repo_root_at(dir: &Path) -> Result<PathBuf, NotARepository> {
     }
 }
 
-/// Best-effort fresh fetch of the configured base ref from its remote so a
-/// landing targets the up-to-date base, not a stale local ref.
-///
-/// The remote is `branch.<base>.remote` when configured, else `origin`;
-/// when neither exists the fetch is a no-op (a purely local repo). The
-/// fetch FF-updates the local base ref (`<base>:<base>`); a base that then
-/// cannot fast-forward becomes the divergent-base park, never a failure
-/// here. The caller guarantees the base is not the operator's checked-out
-/// branch, so the refspec fetch into `refs/heads/<base>` is not refused.
 pub fn fetch_base_fresh(
     repo_root: &Path,
     base: &str,
@@ -491,13 +381,6 @@ pub fn fetch_base_fresh(
     Ok(())
 }
 
-/// Resolve the merge-strategy landing base, fetching it fresh.
-///
-/// The base is the policy's `submit_base` when a directly constructed
-/// policy sets one (no config key does); otherwise the operator's
-/// currently-checked-out branch. A configured base equal to the checked-out
-/// branch is refused (never land into the working checkout), as is a
-/// detached `HEAD` with no base configured.
 pub fn resolve_landing_base(
     repo_root: &Path,
     policy: Option<&WorkPolicy>,
@@ -541,12 +424,6 @@ pub fn resolve_landing_base(
     })
 }
 
-// --- Flag / policy resolution ------------------------------------------------------------
-
-/// `policy` with the project's current harness version bound (read from
-/// `project_dir`'s manifest, falling back as [`harness::load_active`]
-/// does). Says so in the log when the version changes or a fallback is
-/// taken.
 fn with_harness(
     policy: Option<&Arc<WorkPolicy>>,
     project_dir: &Path,
@@ -554,9 +431,6 @@ fn with_harness(
     log: &dyn Fn(&str),
 ) -> Option<Arc<WorkPolicy>> {
     let policy = policy?;
-    // Rules reach only Claude Code's own invocation: a codex agent or the
-    // container backend (its own agent call) would record a version it
-    // never ran, so neither runs one.
     let agent = policy.agent_id.as_deref().unwrap_or(DEFAULT_AGENT_ID);
     let unsupported = if agent != DEFAULT_AGENT_ID {
         Some(format!("agent {agent}"))
@@ -592,8 +466,6 @@ fn with_harness(
     Some(Arc::new(bound))
 }
 
-/// The agent model id: an explicit `--model` wins, else the promoted
-/// harness's, else the `model` key, else `None` (the agent's own default).
 pub fn resolve_model(flag: Option<&str>, policy: Option<&WorkPolicy>) -> Option<String> {
     if let Some(model) = flag.filter(|m| !m.is_empty()) {
         return Some(model.to_owned());
@@ -606,8 +478,6 @@ pub fn resolve_model(flag: Option<&str>, policy: Option<&WorkPolicy>) -> Option<
     })
 }
 
-/// Python `int()` over a flag value: surrounding whitespace, an optional
-/// sign, and single underscores between digits are accepted.
 fn parse_py_int(raw: &str) -> Option<i64> {
     let text = raw.trim();
     let (negative, digits) = match text.strip_prefix('-') {
@@ -627,10 +497,6 @@ fn parse_py_int(raw: &str) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
-/// The worker pool size: an explicit `--concurrency` wins, else `[worker]
-/// concurrency` (default 1). A resolved value below 1 -- or a flag that is
-/// not an integer -- is a hard error naming the setting, raised BEFORE any
-/// store opens or task is claimed; a silent clamp would hide the mistake.
 pub fn resolve_concurrency(
     flag: Option<&str>,
     policy: Option<&WorkPolicy>,
@@ -652,12 +518,6 @@ pub fn resolve_concurrency(
     Ok(u32::try_from(value).unwrap_or(u32::MAX))
 }
 
-/// The execute-time held-out grader source: the project's fixed
-/// `held-out/` dir (`$FLYWHEEL_HOME/projects/<id>/held-out`), built only
-/// once that directory holds registrations -- the gate activates by
-/// `/fw-verify` registering an oracle, never by configuration. `repo_root`
-/// is unused for the location (the root never lives in the repo tree) and
-/// kept for the callers' signature.
 pub fn build_held_out_source(
     policy: Option<&WorkPolicy>,
     _repo_root: &Path,
@@ -666,16 +526,10 @@ pub fn build_held_out_source(
     holds_registrations(&root).then(|| FilesystemHeldOutGraderSource::new(root))
 }
 
-/// Whether `root` is a directory with at least one entry.
 pub fn holds_registrations(root: &Path) -> bool {
     std::fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_some())
 }
 
-// --- The RunTask binding ---------------------------------------------------------------
-
-/// Map the policy's skill surface onto the core agent options: the `"all"`
-/// sentinel is the full surface, `"none"` an empty allow-list, any other
-/// single name a one-entry allow-list, and a list is passed through.
 pub fn core_skills(skills: &PolicySkills) -> CoreSkills {
     match skills {
         PolicySkills::Named(name) if name == "all" => CoreSkills::All,
@@ -685,14 +539,8 @@ pub fn core_skills(skills: &PolicySkills) -> CoreSkills {
     }
 }
 
-/// The variable a launcher names its batch of agent runs with: a hub
-/// capturing runs (`fw hub capture install`) counts a worker's runs
-/// together.
 pub const BATCH_ENV: &str = "FLYWHEEL_BATCH";
 
-/// `agent_env` with the worker's runs named as one batch, `fw worker:
-/// <folder>` (the folder the worker runs in), unless `[sandbox.env]` or
-/// the worker's own environment already names one.
 fn with_batch(agent_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut env = agent_env.clone();
     if env.contains_key(BATCH_ENV) || std::env::var_os(BATCH_ENV).is_some() {
@@ -709,10 +557,6 @@ fn with_batch(agent_env: &BTreeMap<String, String>) -> BTreeMap<String, String> 
     env
 }
 
-/// The [`RunTaskOptions`] one [`RunTaskRequest`] maps onto: every primitive
-/// the loop decomposed (agent options, budgets, deadlines, the bound
-/// landability gate and checkpoint probe, the seed's run id / worker id /
-/// source, the injected store, sink, invoke, and shutdown signal).
 pub fn run_task_options_for(
     request: &RunTaskRequest,
     stream: Option<LineSink>,
@@ -766,10 +610,6 @@ pub fn run_task_options_for(
     }
 }
 
-/// The production [`RunTask`]: hands each request to the core workflow's
-/// [`run_task_object`] with every field mapped by [`run_task_options_for`].
-/// `db_path` is the store path the workflow derives its telemetry root
-/// from when no sink is injected (the loop always injects one).
 pub struct CoreRunTask {
     db_path: PathBuf,
     stream: Option<LineSink>,
@@ -795,7 +635,6 @@ impl CoreRunTask {
         }
     }
 
-    /// Diagnostics destination (`[workflow]` lines); stderr when unset.
     pub fn with_stream(mut self, stream: LineSink) -> Self {
         self.stream = Some(stream);
         self
@@ -827,11 +666,6 @@ impl RunTask for CoreRunTask {
     }
 }
 
-// --- Container backend -----------------------------------------------------------------
-
-/// The agent configuration one in-container invocation runs with: the
-/// strategy's resolved model and permission policy on the `claude-code`
-/// adapter.
 pub fn container_agent_configuration(spec: &ContainerInvokeSpec) -> AgentConfiguration {
     let mut configuration = AgentConfiguration::new(&spec.agent_id);
     configuration.model_id = Some(spec.model.clone());
@@ -844,9 +678,6 @@ pub fn container_agent_configuration(spec: &ContainerInvokeSpec) -> AgentConfigu
     configuration
 }
 
-/// The host-to-invoke builder the container strategy calls per run: the core
-/// agents invoker over the `DockerExecHost` the strategy provides, under the
-/// strategy's exec timeout.
 pub fn host_invoke_builder() -> HostInvokeBuilder {
     Arc::new(|host: Arc<dyn ExecutionHost>, spec: &ContainerInvokeSpec| {
         AgentsInvoker::new(
@@ -859,10 +690,6 @@ pub fn host_invoke_builder() -> HostInvokeBuilder {
     })
 }
 
-/// Select the run's submit strategy from `[sandbox] backend` (spec 00045):
-/// `worktree` (the default) returns `inner` unchanged; `container` wraps it
-/// so the worktree backend still provisions and lands while the agent runs
-/// in the container through [`host_invoke_builder`].
 pub fn wrap_for_backend(
     inner: Arc<dyn SubmitStrategy>,
     policy: Option<&WorkPolicy>,
@@ -880,19 +707,12 @@ pub fn wrap_for_backend(
     )
 }
 
-// --- The strategy registry the worker assembles -----------------------------------------
-
-/// The full landing-strategy table: the built-ins (`merge`, `phase`) plus
-/// the `pr` strategy and the tier router, registered from their own modules.
 pub fn worker_registry() -> SubmitStrategyRegistry {
     let mut registry = builtin_registry();
     register_pr_strategy(&mut registry).expect("fresh registry has no pr entry");
     registry
 }
 
-/// The registry name the policy selects: the tier router when
-/// `[[submit.tiers]]` rules are configured (the route is per-diff, not
-/// repo-global), else the `land` key, else `merge`.
 pub fn strategy_name_for(policy: Option<&WorkPolicy>) -> &str {
     match policy {
         Some(p) => p.submit_strategy.as_str(),
@@ -900,11 +720,6 @@ pub fn strategy_name_for(policy: Option<&WorkPolicy>) -> &str {
     }
 }
 
-// --- The cycle ---------------------------------------------------------------------------
-
-/// The landing layout a cycle's bookkeeping runs against: the repo, the
-/// merge lock, the resolved landing base, and the log sink -- the fields
-/// the cycle reads off its `GitWorktreeSubmitter`.
 #[derive(Clone)]
 pub struct LandingLayout {
     pub repo_root: PathBuf,
@@ -924,7 +739,6 @@ impl fmt::Debug for LandingLayout {
 }
 
 impl LandingLayout {
-    /// The layout a worktree submitter was built for.
     pub fn of(submitter: &GitWorktreeSubmitter) -> Self {
         Self {
             repo_root: submitter.repo_root.clone(),
@@ -935,9 +749,6 @@ impl LandingLayout {
     }
 }
 
-/// Everything one [`run_once`] cycle needs. `new` fills the
-/// defaults; the seams (`invoke`, `run_task`, `gh`, `environ`, `runtime`)
-/// are test injection points.
 #[derive(Clone)]
 pub struct RunOnceRequest {
     pub strategy: Arc<dyn SubmitStrategy>,
@@ -961,7 +772,6 @@ pub struct RunOnceRequest {
     pub run_task: Option<Arc<dyn RunTask>>,
     pub environ: Option<BTreeMap<String, String>>,
     pub runtime: Option<Arc<Runtime>>,
-    /// Restrict the cycle to these tasks (`--task`); `None` drains the queue.
     pub scope: Option<TaskScope>,
 }
 
@@ -987,7 +797,6 @@ impl fmt::Debug for RunOnceRequest {
 }
 
 impl RunOnceRequest {
-    /// A request over an already-built strategy with the defaults.
     pub fn new(
         strategy: Arc<dyn SubmitStrategy>,
         layout: LandingLayout,
@@ -1021,8 +830,6 @@ impl RunOnceRequest {
         }
     }
 
-    /// A request driving `submitter` itself as the strategy (the worktree
-    /// backend, unwrapped).
     pub fn for_submitter(
         submitter: &GitWorktreeSubmitter,
         tasks_dir: impl Into<PathBuf>,
@@ -1039,11 +846,8 @@ impl RunOnceRequest {
     }
 }
 
-/// Why a cycle did not complete normally.
 #[derive(Debug, thiserror::Error)]
 pub enum RunOnceError {
-    /// The worker was shut down mid-session; the report carries the runs
-    /// so far and the phase sweep already ran.
     #[error("orchestrate interrupted after {} run(s)", .0.runs.len())]
     Interrupted(OrchestratorReport),
     #[error("{0}")]
@@ -1057,8 +861,6 @@ pub enum RunOnceError {
 }
 
 impl RunOnceError {
-    /// The exception-class name the failure corresponds to, for log lines
-    /// that name the fault type.
     pub fn kind(&self) -> &'static str {
         match self {
             RunOnceError::Interrupted(_) => "KeyboardInterrupt",
@@ -1069,7 +871,6 @@ impl RunOnceError {
         }
     }
 
-    /// The breaker's bucket for this failure (see [`classify_cycle_error`]).
     pub fn fault_class(&self) -> Option<FaultClass> {
         match self {
             RunOnceError::Interrupted(_) => None,
@@ -1097,8 +898,6 @@ impl RunOnceError {
     }
 }
 
-/// A claim-store schema-version mismatch is as permanent as a core one;
-/// anything else classifies by its source chain.
 fn classify_claims_error(err: &ClaimStoreError) -> Option<FaultClass> {
     if err.is_schema_mismatch() {
         return Some(FaultClass::Permanent);
@@ -1106,11 +905,6 @@ fn classify_claims_error(err: &ClaimStoreError) -> Option<FaultClass> {
     classify_error(err)
 }
 
-/// Bucket a cycle failure for the breaker. A [`RunOnceError`] is unwrapped
-/// variant by variant: the store errors it carries are `transparent`
-/// wrappers whose `source()` skips the typed `StoreError` level, so the
-/// generic source-chain walk alone would miss a schema mismatch and burn
-/// every strike on a fault that can never clear.
 pub fn classify_cycle_error(err: &CycleError) -> Option<FaultClass> {
     if let Some(run_once) = err.downcast_ref::<RunOnceError>() {
         return run_once.fault_class();
@@ -1126,21 +920,6 @@ fn git_probe_factory() -> ProgressProbeFactory {
     })
 }
 
-/// One cycle: record phase bases, drain every eligible task to quiescence
-/// through the git-submit seam, archive completed phases.
-///
-/// The stores are opened through the orchestrator's store factory (the
-/// policy selects the backend); the git checkpoint-nudge probe factory is
-/// always handed to `orchestrate`, which binds it per-run over each task's
-/// sandbox. The archive sweep runs under the same merge lock the FF-merge
-/// path uses: pool members share one repo and lock, so two members
-/// finishing the last task of one phase would otherwise both pass the
-/// unlocked `dest.exists()` check and race the move. Under the phase
-/// strategy (or tier routing) the sweep hands a completed phase to the
-/// phase PR publisher instead of archiving it.
-///
-/// Per-run forensics are the telemetry JSONL files the harness's sink
-/// writes under `<db dir>/logs/runs/`; the worker renders no `.log` file.
 pub fn run_once(request: RunOnceRequest) -> Result<OrchestratorReport, RunOnceError> {
     let layout = request.layout.clone();
     let log = Arc::clone(&layout.log);
@@ -1155,8 +934,6 @@ pub fn run_once(request: RunOnceRequest) -> Result<OrchestratorReport, RunOnceEr
     let registries = default_store_registries();
     let policy = request.policy.clone();
     let stores = open_stores_for(policy.as_deref(), &request.db_path, &registries, &environ)?;
-    // The live tripwire on a promoted harness (vision M8): a rollback it
-    // makes applies from the next cycle, when the manifest is read again.
     if let Some(project) = policy.as_deref().and_then(|p| p.project.as_ref())
         && policy.as_deref().is_some_and(|p| p.harness.is_some())
     {
@@ -1223,8 +1000,6 @@ pub fn run_once(request: RunOnceRequest) -> Result<OrchestratorReport, RunOnceEr
         telemetry_root: Some(logs_root),
         sink: None,
         shutdown: request.shutdown.clone(),
-        // A long-lived daemon idling over an unchanged queue must not
-        // accumulate duplicate graph snapshots.
         snapshot_policy: GraphSnapshotPolicy::SkipUnchanged,
         environ: Some(environ),
         scope: request.scope.clone(),
@@ -1256,37 +1031,24 @@ pub fn run_once(request: RunOnceRequest) -> Result<OrchestratorReport, RunOnceEr
     Ok(report)
 }
 
-// --- The daemon loop ----------------------------------------------------------------------
-
-/// How one cycle ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CycleOutcome {
     Completed,
-    /// The operator interrupted the cycle; the loop stops cleanly.
     Interrupted,
-    /// A scoped worker's tasks all settled: the loop stops cleanly
-    /// instead of idling.
     Settled,
 }
 
-/// A cycle failure the breaker classifies.
 pub type CycleError = Box<dyn std::error::Error + Send + Sync + 'static>;
-/// Observes a counted strike: the failure and the consecutive-failure count.
 pub type CycleFailureHook<'a> = &'a dyn Fn(&CycleError, u32);
-/// Observes the permanent-stop verdict with the fault that caused it.
 pub type PermanentStopHook<'a> = &'a dyn Fn(&CycleError);
 
-/// The loop's observer hooks and the test-only cycle bound.
 #[derive(Default)]
 pub struct LoopHooks<'a> {
-    /// Runs before every cycle (unused by the production loop, which arms
-    /// signal handlers once).
     pub before_cycle: Option<&'a dyn Fn()>,
     pub on_cycle_failure: Option<CycleFailureHook<'a>>,
     pub on_give_up: Option<&'a dyn Fn(u32)>,
     pub on_permanent_stop: Option<PermanentStopHook<'a>>,
     pub on_interrupt: Option<&'a dyn Fn()>,
-    /// A test-only safety bound on the number of cycles.
     pub max_cycles: Option<u32>,
 }
 
@@ -1298,21 +1060,6 @@ impl fmt::Debug for LoopHooks<'_> {
     }
 }
 
-/// The worker daemon's cross-cycle circuit breaker.
-///
-/// Each pass runs one cycle, then waits `poll_interval` before the next;
-/// `once` stops after the first successful pass. The loop exits only on
-/// `should_stop` (a SIGTERM/SIGINT/SIGHUP flag in production) or a breaker
-/// verdict. The breaker sits ABOVE the store's own bounded transient retry:
-/// a fault that clears within that budget never reaches here. A cycle that
-/// does fail counts a strike (`on_cycle_failure`); after
-/// [`MAX_CONSECUTIVE_CYCLE_FAILURES`] consecutive strikes the loop gives up
-/// (`on_give_up`, returns 1). A successful cycle resets the count. A
-/// PERMANENT-classified fault (a schema-version mismatch reopening the
-/// store every cycle) can never succeed on retry, so it is not counted as a
-/// strike: the loop signals `on_permanent_stop` and returns
-/// [`PERMANENT_STOP_EXIT_CODE`] after exactly one cycle. An interrupted
-/// cycle signals `on_interrupt` and stops the loop (0).
 pub fn run_daemon_loop(
     run_cycle: &mut dyn FnMut() -> Result<CycleOutcome, CycleError>,
     once: bool,
@@ -1380,8 +1127,6 @@ pub fn run_daemon_loop(
     0
 }
 
-/// Sleep up to `seconds` (whole seconds), waking
-/// each second to re-check `should_stop`.
 pub fn interruptible_sleep(seconds: f64, should_stop: &dyn Fn() -> bool) {
     let whole = if seconds.is_finite() {
         (seconds as i64).max(0)
@@ -1396,19 +1141,6 @@ pub fn interruptible_sleep(seconds: f64, should_stop: &dyn Fn() -> bool) {
     }
 }
 
-/// Arm the daemon's shutdown signals for the life of the process: every
-/// SIGTERM/SIGINT/SIGHUP sets `stop` (the loop ends after the current
-/// cycle), triggers `shutdown` (the in-flight run parks `interrupted`
-/// in-band), terminates every live agent / grader process group (each runs
-/// in a group of their own, out of reach of a signal aimed at this daemon's
-/// group), and logs the request. SIGHUP is what a closing terminal or PTY
-/// sends its foreground job, so it is an orderly stop too, never the
-/// default instant death that would strand the claim and orphan the
-/// agents -- unless SIGHUP was inherited ignored (`nohup`), which is left
-/// alone. The handlers are installed before this returns -- a signal that
-/// lands the instant after (while the first cycle claims a task) is caught,
-/// never the default action that would strand the claim -- and the watcher
-/// that acts on them runs on `runtime`. A no-op off unix.
 pub fn arm_signals(runtime: &Runtime, stop: StopFlag, shutdown: ShutdownSignal, log: Logger) {
     let streams = {
         let _context = runtime.enter();
@@ -1419,9 +1151,6 @@ pub fn arm_signals(runtime: &Runtime, stop: StopFlag, shutdown: ShutdownSignal, 
     }
 }
 
-/// The orderly-shutdown request every stop trigger funnels into (a signal,
-/// or the pool supervisor's lifeline closing). Idempotent; must run inside
-/// `runtime`'s context (the group sweep is spawned onto it).
 fn begin_shutdown(stop: &StopFlag, shutdown: &ShutdownSignal, log: &Logger, why: &str) {
     stop.set();
     shutdown.trigger();
@@ -1431,21 +1160,16 @@ fn begin_shutdown(stop: &StopFlag, shutdown: &ShutdownSignal, log: &Logger, why:
     ));
 }
 
-/// The installed SIGTERM/SIGINT(/SIGHUP) handlers [`watch_signals`] waits on.
 #[cfg(unix)]
 struct SignalStreams {
     term: tokio::signal::unix::Signal,
     int: tokio::signal::unix::Signal,
-    /// `None` when SIGHUP was inherited ignored.
     hup: Option<tokio::signal::unix::Signal>,
 }
 
 #[cfg(not(unix))]
 struct SignalStreams;
 
-/// Install the shutdown signal handlers (tokio registers the process-wide
-/// handler synchronously, inside the caller's runtime context). `None`,
-/// logged, if one could not be installed.
 #[cfg(unix)]
 fn install_signal_streams(log: &Logger) -> Option<SignalStreams> {
     use tokio::signal::unix::{SignalKind, signal};
@@ -1458,9 +1182,6 @@ fn install_signal_streams(log: &Logger) -> Option<SignalStreams> {
     };
     let term = install("SIGTERM", SignalKind::terminate())?;
     let int = install("SIGINT", SignalKind::interrupt())?;
-    // An inherited SIG_IGN (`nohup`, or a pool supervisor started that way)
-    // stays: installing a handler would turn a terminal closing into the
-    // very shutdown the operator opted out of.
     let hup = if crate::pool::hangup_ignored() {
         None
     } else {
@@ -1512,12 +1233,6 @@ async fn watch_signals(
 ) {
 }
 
-/// Watch the pool supervisor's lifeline (the read end of a pipe whose only
-/// write end the supervisor holds; see [`crate::pool`]): end-of-file means
-/// the supervisor is gone -- however it died, SIGKILL included -- so this
-/// member stops exactly as on SIGTERM instead of running on as an orphan.
-/// A dedicated thread blocks on the read; the shutdown itself runs on
-/// `runtime`.
 pub fn arm_supervisor_lifeline(
     runtime: &Runtime,
     lifeline: std::fs::File,
@@ -1548,13 +1263,8 @@ pub fn arm_supervisor_lifeline(
     }
 }
 
-// --- The `flywheel worker` command line ---------------------------------------------------
-
-/// The parsed `flywheel worker` flags, with argparse's defaults.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkerArgs {
-    /// `--source/--repo/--label/--require-triage-receipt/--sandbox/--image/
-    /// --agent`: the work source, sandbox backend, and agent adapter.
     pub run: RunFlags,
     pub tasks_dir: Option<String>,
     pub db: Option<String>,
@@ -1567,25 +1277,13 @@ pub struct WorkerArgs {
     pub heartbeat: i64,
     pub poll_interval: i64,
     pub worker_id: Option<String>,
-    /// Validated later by [`resolve_concurrency`], so the
-    /// parser leaves it a string.
     pub concurrency: Option<String>,
     pub lease_seconds: f64,
     pub reconcile_seconds: f64,
     pub once: bool,
-    /// Internal (hidden from `--help`): the inherited descriptor of the pool
-    /// supervisor's lifeline pipe, passed only by [`crate::pool`] to the
-    /// members it spawns. See [`arm_supervisor_lifeline`].
     pub supervisor_fd: Option<i32>,
-    /// `--task ID` (repeatable): run only these tasks, then exit once every
-    /// one is settled (see [`crate::scoped`]).
     pub tasks: Vec<String>,
-    /// `--with-prereqs`: pull the named tasks' not-done prerequisites into
-    /// the scope instead of refusing.
     pub with_prereqs: bool,
-    /// Internal (hidden): the instant the pool supervisor's scope began,
-    /// passed to its members so they share one "attempted under this
-    /// scope" bar. See [`crate::scoped::SCOPE_SINCE_FLAG`].
     pub scope_since: Option<String>,
 }
 
@@ -1616,8 +1314,6 @@ impl Default for WorkerArgs {
     }
 }
 
-/// The outcome of parsing: the flags, or the help text to print.
-// Built once per process and matched at once: boxing buys nothing.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Parsed {
@@ -1625,8 +1321,6 @@ pub enum Parsed {
     Help(String),
 }
 
-/// An argparse usage error: rendered as the usage block plus the
-/// `flywheel worker: error: <message>` line, exit 2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArgError {
     pub message: String,
@@ -1639,7 +1333,6 @@ impl ArgError {
         }
     }
 
-    /// The exact stderr text argparse prints.
     pub fn render(&self) -> String {
         format!("{USAGE}flywheel worker: error: {}\n", self.message)
     }
@@ -1653,7 +1346,6 @@ impl fmt::Display for ArgError {
 
 impl std::error::Error for ArgError {}
 
-/// The argparse usage block (`COLUMNS=80`).
 pub const USAGE: &str = "usage: flywheel worker [-h] [--tasks-dir TASKS_DIR] [--db DB]
                        [--sandbox-root SANDBOX_ROOT] [--model MODEL]
                        [--max-turns MAX_TURNS] [--max-retries MAX_RETRIES]
@@ -1671,7 +1363,6 @@ pub const USAGE: &str = "usage: flywheel worker [-h] [--tasks-dir TASKS_DIR] [--
                        [--permission-mode MODE]
 ";
 
-/// The argparse `-h` text (`COLUMNS=80`).
 pub const HELP: &str = "usage: flywheel worker [-h] [--tasks-dir TASKS_DIR] [--db DB]
                        [--sandbox-root SANDBOX_ROOT] [--model MODEL]
                        [--max-turns MAX_TURNS] [--max-retries MAX_RETRIES]
@@ -1768,18 +1459,14 @@ options:
                         (default), plan, or default.
 ";
 
-/// The internal flag a pool member receives its supervisor lifeline on
-/// (deliberately absent from [`USAGE`] / [`HELP`]: operators never pass it).
 pub const SUPERVISOR_FD_FLAG: &str = "--supervisor-fd";
 
-/// Whether an option takes a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Arity {
     Flag,
     One,
 }
 
-/// The option table in declaration order (argparse's prefix-match order).
 const OPTIONS: [(&str, Arity); 32] = [
     ("-h", Arity::Flag),
     ("--help", Arity::Flag),
@@ -1841,9 +1528,6 @@ fn looks_like_option(token: &str) -> bool {
     token.starts_with('-') && token.len() > 1 && !is_negative_number(token)
 }
 
-/// Resolve `token` against the option table: an exact match, else a unique
-/// long-option prefix (an ambiguous prefix is an error, an unknown one is
-/// an unrecognized argument).
 fn resolve_option(token: &str) -> Result<Option<(&'static str, Arity)>, ArgError> {
     if let Some(spec) = OPTIONS.iter().find(|(name, _)| *name == token) {
         return Ok(Some(*spec));
@@ -1853,8 +1537,6 @@ fn resolve_option(token: &str) -> Result<Option<(&'static str, Arity)>, ArgError
     }
     let matches: Vec<(&'static str, Arity)> = OPTIONS
         .iter()
-        // The internal flags match only exactly, so they never make an
-        // operator abbreviation (`--s` for --sandbox-root) ambiguous.
         .filter(|(name, _)| {
             name.starts_with("--")
                 && name.starts_with(token)
@@ -1894,11 +1576,6 @@ fn parse_float_flag(name: &str, raw: &str) -> Result<f64, ArgError> {
         .map_err(|_| ArgError::new(format!("argument {name}: invalid float value: '{raw}'")))
 }
 
-/// Parse the `flywheel worker` argv (everything after the verb) with
-/// argparse-identical usage, help, and error text: long options accept any
-/// unambiguous prefix and the `--flag=value` spelling, a repeated scalar
-/// option takes its last value, and leftover tokens (an unknown option or a
-/// positional) are `unrecognized arguments`.
 pub fn parse_args(argv: &[String]) -> Result<Parsed, ArgError> {
     let mut args = WorkerArgs::default();
     let mut extras: Vec<String> = Vec::new();
@@ -2012,8 +1689,6 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, ArgError> {
     Ok(Parsed::Args(args))
 }
 
-// --- The entry point ----------------------------------------------------------------------
-
 fn clamp_u32(value: i64) -> u32 {
     u32::try_from(value.max(0)).unwrap_or(u32::MAX)
 }
@@ -2033,16 +1708,7 @@ fn describe_cycle_error(err: &CycleError) -> String {
     }
 }
 
-/// `flywheel worker` against the real stdio; returns the exit code.
-///
-/// The sinks are the unlocked handles, locked per write: the worker runs
-/// for its whole life inside [`main_with`], and holding the process-wide
-/// stderr lock on this thread across it would block every other thread's
-/// log line forever -- the heartbeat thread and the signal watcher (whose
-/// runtime worker then never parks, so the runtime drop at exit hangs).
 pub fn main(argv: &[String]) -> i32 {
-    // Before anything else: a stop signal from here on is recorded, never
-    // the default action (see `arm_stop_signals`).
     crate::pool::arm_stop_signals();
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();
@@ -2052,18 +1718,6 @@ pub fn main(argv: &[String]) -> i32 {
     code
 }
 
-/// `flywheel worker` with injected stdout/stderr sinks for the parser and
-/// startup diagnostics (the worker's own log lines go to the process stderr
-/// through [`make_logger`]).
-///
-/// Resolution order: policy, landing base, pool
-/// size, and worktree root resolve BEFORE any store opens (a policy error
-/// exits 2 having claimed nothing); a resolved concurrency above 1 makes
-/// this invocation the pool supervisor ([`crate::pool::run_pool`]); the
-/// single-worker path builds the policy-selected landing strategy (wrapped
-/// for the container backend when configured), reaps orphan containers,
-/// starts the heartbeat, arms the shutdown signals, and drives
-/// [`run_daemon_loop`] over [`run_once`].
 pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let args = match parse_args(argv) {
         Ok(Parsed::Args(args)) => args,
@@ -2076,8 +1730,6 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
             return 2;
         }
     };
-    // Adopted before anything is spawned (even `git`), so no child of this
-    // member ever inherits the supervisor's lifeline.
     let lifeline = match args
         .supervisor_fd
         .map(crate::pool::adopt_supervisor_lifeline)
@@ -2098,11 +1750,6 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
     };
     let log = make_logger("[worker]");
 
-    // Loaded once: the same policy resolves the agent model, the landing
-    // base, and the store backend for every store this process constructs.
-    // Base resolution reads the policy, so it runs AFTER the policy
-    // loads; the pool size and the worktree root resolve before any store
-    // opens so an operator mistake fails fast with nothing claimed.
     let resolved: Result<_, PolicyError> = (|| {
         let mut policy = load_effective_policy(Access::Execute)?
             .filter(|p| p.project.is_some())
@@ -2149,8 +1796,6 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
     }
     let model = resolve_model(args.model.as_deref(), policy.as_deref());
 
-    // Every default lives under $FLYWHEEL_HOME/projects/<id>/ (the policy
-    // above is always bound to the home project).
     let Some(project) = policy.as_deref().and_then(|p| p.project.clone()) else {
         let _ = writeln!(err, "flywheel worker: no home project for this repo");
         return 2;
@@ -2180,9 +1825,6 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
         return 1;
     }
 
-    // `--task`: validated before anything is claimed (a refusal exits 2).
-    // A pool never outnumbers its scope: members past the scope's size
-    // would only idle.
     let scope = match WorkerScope::open(&args, policy.as_deref(), &tasks_dir, &db_path, &repo_root)
     {
         Ok(scope) => scope,
@@ -2204,13 +1846,8 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
         }
         None => concurrency,
     };
-    // A pool member reports its scope's outcome through the supervisor:
-    // it exits 0 once the scope settles, whatever the outcome.
     let scoped_member = scope.is_some() && args.supervisor_fd.is_some();
 
-    // A resolved concurrency > 1 makes this invocation the pool supervisor,
-    // not a worker: it spawns N single-task members (each re-invoking this
-    // verb at --concurrency 1) against the one shared store.
     if concurrency > 1 {
         let program = match crate::pool::member_program() {
             Ok(program) => program,
@@ -2228,8 +1865,6 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
             &args,
             &member_flags,
             concurrency,
-            // Only a --model flag: members resolve the harness and config
-            // model themselves, every cycle.
             args.model.as_deref().filter(|m| !m.is_empty()),
             &db_path,
             args.worker_id.as_deref(),
@@ -2255,14 +1890,9 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
             )
         },
     );
-    // Resolved [sandbox.env] for submit-time re-verification, matching the
-    // env the in-run command graders (and the agent) saw.
     let grader_env = policy
         .as_deref()
         .and_then(|p| resolve_grader_env(&p.sandbox.env, Some(&environ)));
-    // The submitter's own store handle: it records a queryable
-    // LANDING_PARKED / LANDED event on the run ledger. Same backing store
-    // (policy-selected) as the run's lifecycle, opened on db_path.
     let registries = default_store_registries();
     let submit_store = match build_store(
         &registries,
@@ -2348,8 +1978,6 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
         log: Arc::clone(&log),
     };
 
-    // The run transcripts' dir: a home project's transcripts/, else the
-    // explicit `--db` dir's logs/runs (the same resolution the sink writes by).
     let run_logs_dir = runs_dir_for_logs_root(&db_parent.join("logs"));
     log(&format!(
         "started pid={} base={phase_base} db={} concurrency={concurrency}",
@@ -2362,19 +1990,12 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
         worktrees_dir.display(),
         run_logs_dir.display()
     ));
-    // Transcript retention: a home project's bodies older than the
-    // effective `transcript_retention_days` are deleted at worker start
-    // (their ledger rows stay).
     if let Some(policy) = policy.as_deref()
         && policy.project.is_some()
     {
         sweep_transcript_retention(&run_logs_dir, policy.transcript_retention_days, &*log);
     }
 
-    // Reap any flywheel-owned container a prior killed worker left
-    // orphaned (the SIGKILL/OOM case the exit-time registry cannot cover).
-    // The reap runs alongside the first cycle; the handle joins it when
-    // this function returns.
     let _orphan_reap = spawn_container_orphan_reap(Arc::clone(&log));
     let mut heartbeat = Heartbeat::new(
         &db_path,
@@ -2397,8 +2018,6 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
     let stop = StopFlag::new();
     let shutdown = ShutdownSignal::new();
     arm_signals(&runtime, stop.clone(), shutdown.clone(), Arc::clone(&log));
-    // A signal that landed while the worker was starting (recorded by
-    // `main`'s startup handler) stops it now, before the first claim.
     if let Some(signum) = crate::pool::take_stop_signal() {
         let _context = runtime.enter();
         begin_shutdown(
@@ -2421,15 +2040,9 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
     let cycle_log = Arc::clone(&log);
     let retention_days = clamp_u64(args.worktree_retention_days);
     let run_log_retention = clamp_usize(args.run_log_retention);
-    // A scoped run that is not settled says why it is waiting (a peer's
-    // claim, a sandbox that will not prepare, a running member), once per
-    // change, so a pane never looks frozen.
     let mut last_waiting: Option<String> = None;
     let mut last_harness: Option<String> = None;
     let mut run_cycle = || -> Result<CycleOutcome, CycleError> {
-        // Default-on run-log retention: hold the project's logs/runs/ at or
-        // under the configured bound before draining. Worktree retention runs
-        // every cycle, not once at boot, with the clock read fresh each tick.
         sweep_run_logs(&run_logs_dir, run_log_retention, &*cycle_log);
         retention_cadence_tick(
             &repo_root,
@@ -2445,7 +2058,6 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
             &db_path,
             &worktrees_dir,
         );
-        // The promoted harness, read fresh each cycle (vision M8).
         let cycle_policy = with_harness(
             policy.as_ref(),
             &project.dir,
@@ -2535,9 +2147,6 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
     code
 }
 
-/// Print a scoped run's one-line summary to stdout and return its exit
-/// code (see [`crate::scoped::exit_code`]); a store that cannot be read
-/// at the end is reported and exits 1.
 fn report_scope(scope: &WorkerScope, loop_code: i32, out: &mut dyn Write, log: &Logger) -> i32 {
     match scope.verdict() {
         Ok(verdict) => {
@@ -2606,7 +2215,6 @@ mod tests {
         let claude = Arc::new(policy());
         let bound = with_harness(Some(&claude), dir.path(), &mut last, &log).unwrap();
         assert!(bound.harness.is_some());
-        // Logged once per change, not every cycle.
         with_harness(Some(&claude), dir.path(), &mut last, &log);
         assert_eq!(lines.lock().unwrap().len(), 1);
 
@@ -2678,8 +2286,6 @@ mod tests {
             worker_id: None,
         }
     }
-
-    // --- logging / heartbeat rendering ------------------------------------------------
 
     #[test]
     fn log_line_is_stamped_prefixed_and_spaced() {
@@ -2756,8 +2362,6 @@ mod tests {
         assert!(idle.thread.is_none());
     }
 
-    // --- model / concurrency / held-out resolution ---------------------------------------
-
     #[test]
     fn resolve_model_precedence() {
         let p = WorkPolicy {
@@ -2829,7 +2433,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let repo_root = tmp.path().join("repo");
         assert!(build_held_out_source(None, &repo_root).is_none());
-        // A policy bound to no project has no held-out dir.
         assert!(build_held_out_source(Some(&policy()), &repo_root).is_none());
         let project = tmp.path().join("home/projects/p1");
         let bound = WorkPolicy {
@@ -2841,11 +2444,9 @@ mod tests {
             ..policy()
         };
         let held_out = project.join("held-out");
-        // Missing, then empty: the gate stays off.
         assert!(build_held_out_source(Some(&bound), &repo_root).is_none());
         fs::create_dir_all(&held_out).unwrap();
         assert!(build_held_out_source(Some(&bound), &repo_root).is_none());
-        // A registration turns it on, at the fixed project location.
         fs::create_dir_all(held_out.join("t1")).unwrap();
         assert_eq!(
             build_held_out_source(Some(&bound), &repo_root)
@@ -2854,8 +2455,6 @@ mod tests {
             held_out
         );
     }
-
-    // --- landing base ------------------------------------------------------------------
 
     #[test]
     fn landing_base_falls_back_to_the_checked_out_branch() {
@@ -2969,14 +2568,12 @@ mod tests {
         );
         assert_eq!(rev(&repo, "main"), advanced);
         assert!(lines.lock().unwrap().is_empty());
-        // A base the remote does not have logs the failure and keeps the local ref.
         fetch_base_fresh(&repo, "nope", Some(&log)).unwrap();
         let logged = lines.lock().unwrap().join("\n");
         assert!(
             logged.contains("fresh fetch of base 'nope' from 'origin' failed"),
             "{logged}"
         );
-        // No remotes at all: a no-op.
         fetch_base_fresh(&upstream, "main", Some(&log)).unwrap();
     }
 
@@ -2989,8 +2586,6 @@ mod tests {
             "ERROR: not inside a git repository."
         );
     }
-
-    // --- the RunTask binding -------------------------------------------------------------
 
     #[test]
     fn run_task_options_map_every_request_field() {
@@ -3101,8 +2696,6 @@ mod tests {
         assert!(format!("{:?}", CoreRunTask::new("/db")).contains("CoreRunTask"));
     }
 
-    // --- container backend wiring ------------------------------------------------------
-
     #[test]
     fn worktree_backend_returns_the_strategy_unchanged() {
         let inner: Arc<dyn SubmitStrategy> = Arc::new(PlainDirectoryStrategy::new("/tmp/x"));
@@ -3188,8 +2781,6 @@ mod tests {
         assert_eq!(strategy_name_for(Some(&pr)), "pr");
     }
 
-    // --- the agents-backed conflict resolver ---------------------------------------------
-
     const RESOLVER_FAKE: &str = r#"#!/bin/sh
 IFS= read -r FIRST_LINE || true
 emit() { printf '%s\n' "$1"; }
@@ -3258,8 +2849,6 @@ esac
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
-    /// A resolver stand-in that records the credential it was handed (the
-    /// token and whether either outranking variable reached it).
     const ACCOUNT_RESOLVER_FAKE: &str = r#"#!/bin/sh
 IFS= read -r FIRST_LINE || true
 printf '%s|%s|%s\n' "${CLAUDE_CODE_OAUTH_TOKEN-unset}" "${ANTHROPIC_API_KEY+set}" \
@@ -3342,8 +2931,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
         };
         let options = run_task_options_for(&request, None, EventsMode::Json);
         assert_eq!(options.agent.credential, Some(credential));
-        // The credential is not in the environment; the worker's batch
-        // name is all that is added there.
         assert!(
             options.agent.agent_env.keys().all(|k| k == BATCH_ENV),
             "{:?}",
@@ -3363,7 +2950,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
         );
         assert_eq!(args(&[]).run.account, None);
         assert!(HELP.contains("--account ACCOUNT") && USAGE.contains("[--account ACCOUNT]"));
-        // `--ag` still reaches --agent alone.
         assert_eq!(args(&["--ag", "codex"]).run.agent.as_deref(), Some("codex"));
     }
 
@@ -3389,8 +2975,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
         let inner = runtime.block_on(async { run_session_blocking(async { "resolved" }).unwrap() });
         assert_eq!(inner, "resolved");
     }
-
-    // --- run_once ------------------------------------------------------------------------
 
     fn verify_result(messages: Vec<Value>) -> IterationResult {
         IterationResult {
@@ -3428,8 +3012,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
         ]
     }
 
-    /// Plays the agent: commits work in the prepared worktree, then claims
-    /// completion so the harness verifies (grader `true` passes) -> DONE.
     fn committing_invoke(worktree: PathBuf) -> InvokeFn {
         Arc::new(move |_request| {
             let worktree = worktree.clone();
@@ -3476,8 +3058,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, Status::Done);
-        // Spec 00025 FR-9: the run's telemetry JSONL is the only artifact; no
-        // .log re-render anywhere in the repo.
         let run_file = db_path
             .parent()
             .unwrap()
@@ -3506,10 +3086,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
 
     #[test]
     fn real_loop_routes_telemetry_aggregates_and_steering() {
-        // Spec 00025 (data taxonomy): telemetry lands in the per-run JSONL,
-        // token/iteration aggregates on the relational attempt row, a
-        // steering command round-trips into the ledger, and the attempt
-        // carries the world-state pin.
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         init_repo(&repo);
@@ -3525,10 +3101,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
             let db_path = invoke_db.clone();
             Box::pin(async move {
                 commit(&worktree, "work.txt", "agent output", "agent work");
-                // Play the operator mid-iteration: enqueue a steering command
-                // through the real store producer path (a separate
-                // connection), then play the live watcher: claim it and feed
-                // it through the harness's on_command_applied seam.
                 let producer = SqliteStore::open(&db_path).unwrap();
                 let run_id = producer
                     .list_lifecycles(&LifecycleFilter::default().with_task_id("t1"))
@@ -3690,8 +3262,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
         task_file(&repo, "01-phase", "t1", "true");
         let tasks_dir = repo.join(".flywheel").join("tasks");
         let db_path = repo.join(".flywheel").join("flywheel.sqlite");
-        // The submitter's ledger records the Landed receipt the archive
-        // sweep's landed predicate reads (main always wires one).
         let ledger: Arc<dyn LandingLedger> = Arc::new(SqliteStore::open(&db_path).unwrap());
         let s = submitter(&repo).with_store(ledger);
         let head = rev(&repo, "main");
@@ -3708,8 +3278,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
         ));
         request.stream = Some(Arc::new(|_line: &str| {}));
         run_once(request).unwrap();
-        // The phase archived: its loop-base ref (captured at HEAD before the
-        // task landed) was materialized into the archived dir's dotfile.
         assert!(!tasks_dir.join("active").join("01-phase").exists());
         let archived = tasks_dir.join("archive").join("01-phase");
         assert!(archived.join("t1.json").is_file());
@@ -3721,8 +3289,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
         );
         assert_ne!(rev(&repo, "main"), head);
     }
-
-    // --- the daemon loop ------------------------------------------------------------------
 
     fn no_sleep(_seconds: f64, _stop: &dyn Fn() -> bool) {}
 
@@ -3766,8 +3332,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
         assert_eq!(strikes.lock().unwrap().as_slice(), [1]);
         assert!(gave_up.lock().unwrap().is_empty());
 
-        // Five consecutive strikes give up with exit 1; a success in between
-        // resets the counter.
         strikes.lock().unwrap().clear();
         let mut calls = 0;
         let mut flaky = || -> Result<CycleOutcome, CycleError> {
@@ -3850,7 +3414,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
             0
         );
         assert_eq!(*interrupted.lock().unwrap(), 1);
-        // The stop flag checked before the first cycle: nothing runs.
         let mut never = || -> Result<CycleOutcome, CycleError> { panic!("must not run") };
         assert_eq!(
             run_daemon_loop(
@@ -3863,8 +3426,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
             ),
             0
         );
-        // The poll sleep is handed the stop predicate; a stop set during it
-        // ends the loop after the cycle.
         let stop = StopFlag::new();
         let sleep_stop = stop.clone();
         let sleep = move |_seconds: f64, _stop: &dyn Fn() -> bool| sleep_stop.set();
@@ -3889,8 +3450,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
         interruptible_sleep(f64::NAN, &|| false);
         interruptible_sleep(5.0, &|| true);
     }
-
-    // --- argv parsing ----------------------------------------------------------------------
 
     #[test]
     fn parse_defaults_match_argparse() {
@@ -3968,7 +3527,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
             (parsed.lease_seconds, parsed.reconcile_seconds, parsed.once),
             (120.0, 0.0, true)
         );
-        // Unambiguous prefixes resolve; the last of a repeated option wins.
         let prefixed = args(&["--max-t", "4", "--heart", "7", "--once", "--max-t", "6"]);
         assert_eq!(
             (prefixed.max_turns, prefixed.heartbeat, prefixed.once),
@@ -4037,7 +3595,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
         assert_eq!(args(&[]).supervisor_fd, None);
         assert_eq!(args(&["--supervisor-fd", "7"]).supervisor_fd, Some(7));
         assert_eq!(args(&["--supervisor-fd=9"]).supervisor_fd, Some(9));
-        // No abbreviation reaches it, and it never makes one ambiguous.
         assert_eq!(
             arg_error(&["--su", "7"]),
             format!("{USAGE}flywheel worker: error: unrecognized arguments: --su 7\n")
@@ -4047,8 +3604,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
             Some("/x")
         );
         assert!(!HELP.contains(SUPERVISOR_FD_FLAG));
-        // A bad descriptor fails before anything runs (exit 2, no repo
-        // lookup, no store).
         let argv: Vec<String> = vec![SUPERVISOR_FD_FLAG.into(), "1".into()];
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(main_with(&argv, &mut out, &mut err), 2);
@@ -4070,7 +3625,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
             arg_error(&["--with-prereqs"]),
             format!("{USAGE}flywheel worker: error: argument --with-prereqs: requires --task\n")
         );
-        // `--task` is exact; `--tas` could be either task flag.
         assert_eq!(
             arg_error(&["--tas", "x"]),
             format!(
@@ -4091,8 +3645,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
         assert!(!HELP.contains(crate::scoped::SCOPE_SINCE_FLAG));
         assert!(HELP.contains("--task TASK") && HELP.contains("--with-prereqs"));
     }
-
-    // --- main ------------------------------------------------------------------------------
 
     fn run_main(argv: &[&str]) -> (i32, String, String) {
         let argv: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();

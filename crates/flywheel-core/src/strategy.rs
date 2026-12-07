@@ -1,23 +1,13 @@
-//! The `Strategy` seam: how a finished task's work leaves the sandbox.
-//!
-//! Core owns only the contract and the do-nothing default. Real landing
-//! strategies (git worktree merge, pull request, container) live in
-//! consumer crates. This module is pure: no subprocess, git, filesystem, or
-//! network access -- [`NoOpStrategy`] performs no side effects at all.
-
 use crate::task::Task;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-/// Per-task state a strategy threads from `setup` through `submit` and
-/// `cleanup`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StrategyContext {
     pub task_id: String,
-    /// The branch / ref the strategy is working on (empty when none).
     #[serde(rename = "ref")]
     pub reference: String,
     pub metadata: BTreeMap<String, String>,
@@ -32,9 +22,6 @@ impl StrategyContext {
     }
 }
 
-/// What `submit` produced: the ref the work landed on (or was proposed
-/// from), whether anything was actually submitted, and strategy-specific
-/// metadata (PR URLs, merge commits, ...).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StrategyResult {
@@ -44,8 +31,6 @@ pub struct StrategyResult {
     pub metadata: BTreeMap<String, String>,
 }
 
-/// A strategy step failed. `message` is operator-facing; `source` carries
-/// the underlying cause when one exists.
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct StrategyError {
@@ -79,18 +64,12 @@ impl From<std::io::Error> for StrategyError {
     }
 }
 
-/// The landing contract. Implementations may hold state behind interior
-/// mutability; every method takes `&self` so a strategy can be shared.
 pub trait Strategy: Send + Sync {
-    /// Prepare whatever `task` needs to run in (a worktree, a branch, ...).
     fn setup(&self, task: &Task) -> Result<StrategyContext, StrategyError>;
-    /// Land or propose the finished work described by `ctx`.
     fn submit(&self, ctx: &StrategyContext) -> Result<StrategyResult, StrategyError>;
-    /// Release whatever `setup` acquired. Must be safe to call repeatedly.
     fn cleanup(&self, ctx: &StrategyContext) -> Result<(), StrategyError>;
 }
 
-/// Default [`Strategy`] that performs no git, filesystem, or network work.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NoOpStrategy;
 
@@ -111,16 +90,11 @@ impl Strategy for NoOpStrategy {
     }
 }
 
-/// The slug [`derive_slug`] yields for unusable input.
 pub const SLUG_FALLBACK: &str = "task";
 
 static CONVENTIONAL_PREFIX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z]+(?:\([^)]+\))?!?:\s*").expect("static regex"));
 
-/// Extract a branch-name slug from a (conventional) commit message.
-///
-/// Total: empty, whitespace-only, or otherwise unparsable input yields
-/// [`SLUG_FALLBACK`] rather than failing.
 pub fn derive_slug(commit: &str) -> String {
     let text = commit.trim();
     if text.is_empty() {

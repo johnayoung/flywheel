@@ -1,31 +1,3 @@
-//! In-memory implementation of every store trait in [`crate::store`].
-//!
-//! The test substrate: a single [`InMemoryStore`] backed by plain maps and
-//! vectors behind one `Mutex`, so it is `Send + Sync` and usable as
-//! `Arc<dyn HarnessStore>`. It is not durable and performs no file, SQLite,
-//! or network IO; durable persistence lives in [`crate::store_sqlite`].
-//!
-//! Storage follows the table boundaries in
-//! `crates/flywheel-core/schema/persistence-schema.sql`:
-//!
-//! * `lifecycles` is keyed by `run_id` and holds the row state with no
-//!   attempts attached; `attempts` are populated on read by joining the
-//!   attempts table.
-//! * `attempts` is keyed by `(run_id, number)`.
-//! * `events` is the per-run domain-event ledger (domain rows only;
-//!   telemetry flows to a [`crate::store::TelemetrySink`], never the store)
-//!   and `grader_results` is an append-only list with monotonic ids.
-//! * tasks are content-addressed: a logical identity per `id` and immutable
-//!   versions keyed `(id, content_hash)` where the hash is
-//!   [`crate::loaders::task_digest`].
-//!
-//! Every mutation runs under the single lock, so a domain-event append
-//! (version check, projection write, event row) is atomic with respect to
-//! every other caller exactly as the SQLite store's `BEGIN IMMEDIATE`
-//! transaction makes it. It is also all-or-nothing: every fallible step
-//! (fold, version check, projection build) runs before the first write, so a
-//! rejected append leaves no partial state, matching the durable rollback.
-
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -44,60 +16,34 @@ use crate::store::{
 };
 use crate::task::{GraderType, Task};
 
-/// The definition keys a content-addressed task version stores, mirroring
-/// the `task_versions` columns (`goal`, `graders_json`, `tags_json`,
-/// `context_json`).
 const DEFINITION_KEYS: [&str; 4] = ["goal", "graders", "tags", "context"];
 
-/// One immutable, content-addressed task version.
 struct TaskVersion {
     definition: Map<String, Value>,
     created_at: DateTime<Utc>,
-    /// Insertion order, the tie-break for "latest" when two versions share
-    /// a `created_at` (a fixed or injected clock).
     seq: u64,
 }
 
 #[derive(Default)]
 struct Inner {
-    /// Row state only: `attempts` is always empty here (see module docs).
     lifecycles: HashMap<String, Lifecycle>,
-    /// Write-time ordering surrogate for `list_lifecycles`' `(updated_at
-    /// DESC, run_id DESC)` contract. `updated_at` is not a `Lifecycle`
-    /// field, so every create/update stamps a strictly monotonic write
-    /// sequence; a later write sorts ahead of an earlier one exactly as the
-    /// durable stores' server-set `updated_at` column does.
     lifecycle_write_seq: u64,
     lifecycle_updated: HashMap<String, u64>,
-    /// `run_id -> number -> attempt`; the inner map keeps `number` order.
     attempts: HashMap<String, BTreeMap<u32, Attempt>>,
-    /// `run_id -> events in ascending sequence`; each stored event carries
-    /// its `sequence` and `id`.
     events: HashMap<String, Vec<DomainEvent>>,
     event_id_seq: i64,
     grader_results: Vec<GraderResultRecord>,
     grader_result_seq: i64,
-    /// Logical task id -> first_seen_at: the FK anchor a run references.
     task_identities: HashMap<String, DateTime<Utc>>,
-    /// `task_id -> content_hash -> version`.
     task_versions: HashMap<String, HashMap<String, TaskVersion>>,
     task_seq: u64,
-    /// Kept in enqueue order with a monotonic `id`, so a claim surfaces rows
-    /// in ascending id order without a separate index.
     control_commands: Vec<ControlCommandRecord>,
     control_command_seq: i64,
-    /// The append-only audit ledger, in append order.
     transcripts: Vec<TranscriptRecord>,
     ledger: Vec<LedgerEntry>,
     ledger_seq: i64,
 }
 
-/// In-memory implementation of every store trait.
-///
-/// Records returned to callers are owned copies, so caller mutations never
-/// reach the stored rows and vice versa. Construct with [`InMemoryStore::new`]
-/// or [`InMemoryStore::with_notifier`] to share a [`RunNotifier`] with an
-/// in-process consumer.
 pub struct InMemoryStore {
     notifier: Arc<RunNotifier>,
     inner: Mutex<Inner>,
@@ -125,16 +71,10 @@ impl std::fmt::Debug for InMemoryStore {
 }
 
 impl InMemoryStore {
-    /// An empty store with its own [`RunNotifier`].
     pub fn new() -> Self {
         Self::with_notifier(Arc::new(RunNotifier::new()))
     }
 
-    /// An empty store that signals domain-event appends on `notifier`.
-    ///
-    /// Default-on in-process reactivity: a consumer sharing this store (the
-    /// common single-host case) gets push wakeups; separate instances fall
-    /// back to the audit follower's poll.
     pub fn with_notifier(notifier: Arc<RunNotifier>) -> Self {
         Self {
             notifier,
@@ -142,14 +82,10 @@ impl InMemoryStore {
         }
     }
 
-    /// The notifier every `append_domain_event` signals after committing.
     pub fn notifier(&self) -> &Arc<RunNotifier> {
         &self.notifier
     }
 
-    /// Lock the state, tolerating a poisoned lock: every mutation below is
-    /// applied only after its checks pass, so a panicking caller cannot leave
-    /// a half-written row behind.
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner
             .lock()
@@ -157,30 +93,20 @@ impl InMemoryStore {
     }
 }
 
-// --- Shared helpers ---------------------------------------------------------------
-
-/// The lifecycle as a row: attempts stripped, so the attempts table stays the
-/// single source of truth.
 fn lifecycle_row(lifecycle: &Lifecycle) -> Lifecycle {
     let mut row = lifecycle.clone();
     row.attempts.clear();
     row
 }
 
-/// Parse a persisted enum wire string (`GraderType`, ...) through serde so an
-/// unknown value surfaces as the same [`StoreError::Json`] a corrupt JSON
-/// column would.
 pub(crate) fn parse_wire_enum<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, StoreError> {
     Ok(serde_json::from_value(Value::String(text.to_owned()))?)
 }
 
-/// The `grader_results` row a `GraderEvaluated` event projects.
 pub(crate) fn grader_result_from_event(
     event: &DomainEvent,
     evaluated: &crate::events::GraderEvaluated,
 ) -> Result<GraderResultRecord, StoreError> {
-    // The attempt coordinate rides on the event row, not the payload; a
-    // grader receipt without one cannot be keyed and is a malformed event.
     let attempt_number = event.attempt_number.ok_or_else(|| {
         StoreError::Json(<serde_json::Error as serde::de::Error>::custom(
             "grader_evaluated event carries no attempt_number",
@@ -202,8 +128,6 @@ pub(crate) fn grader_result_from_event(
     })
 }
 
-/// The attempt a folded lifecycle holds for `number`; the fold already
-/// guaranteed it exists, so its absence is a corrupt-ledger signal.
 pub(crate) fn projected_attempt(folded: &Lifecycle, number: u32) -> Result<&Attempt, StoreError> {
     folded
         .attempts
@@ -214,8 +138,6 @@ pub(crate) fn projected_attempt(folded: &Lifecycle, number: u32) -> Result<&Atte
         }))
 }
 
-/// The hashed definition columns of a task (`goal`, `graders`, `tags`,
-/// `context`) as JSON values, in the shape the `task_versions` row stores.
 pub(crate) fn task_definition(task: &Task) -> Result<Map<String, Value>, StoreError> {
     let serialized: Map<String, Value> = serde_json::from_value(serialize_task(task))?;
     let mut definition = Map::new();
@@ -226,7 +148,6 @@ pub(crate) fn task_definition(task: &Task) -> Result<Map<String, Value>, StoreEr
     Ok(definition)
 }
 
-/// Reassemble a task from its identity and stored definition columns.
 pub(crate) fn assemble_task(
     task_id: &str,
     definition: &Map<String, Value>,
@@ -239,8 +160,6 @@ pub(crate) fn assemble_task(
     }
     deserialize_task(&Value::Object(data)).map_err(StoreError::backend)
 }
-
-// --- Inner (lock-held) operations ------------------------------------------------
 
 impl Inner {
     fn stamp_updated(&mut self, run_id: &str) {
@@ -257,9 +176,6 @@ impl Inner {
         if self.lifecycles.contains_key(&lifecycle.run_id) {
             return Err(StoreError::lifecycle_already_exists(&lifecycle.run_id));
         }
-        // Auto-register the task identity so a run always references a
-        // catalogued task (mirrors the lifecycles.task_id -> tasks(id) FK
-        // the durable stores enforce). Idempotent: save_task usually did it.
         self.task_identities
             .entry(lifecycle.task_id.clone())
             .or_insert(now);
@@ -318,9 +234,6 @@ impl Inner {
         stored
     }
 
-    /// `MAX(sequence) + 1` over the run's ledger: strictly monotonic per run
-    /// without a shared cross-table counter. The per-run vector is kept in
-    /// append order, so the last row holds the maximum.
     fn next_domain_sequence(&self, run_id: &str) -> u64 {
         self.events
             .get(run_id)
@@ -343,9 +256,6 @@ impl Inner {
         sequence
     }
 
-    /// Apply a prepared read-model projection, under the same lock as the
-    /// lifecycle row write. Infallible: every check ran in
-    /// [`Projection::for_event`] before any state changed.
     fn apply_projection(&mut self, run_id: &str, projection: Projection) {
         match projection {
             Projection::Attempt(attempt) => self.upsert_attempt(run_id, &attempt),
@@ -357,9 +267,6 @@ impl Inner {
     }
 }
 
-/// The attempts / grader_results read-model write a non-seed event implies.
-/// Built before the lifecycle row changes so a projection that cannot be
-/// built rejects the whole append, matching the durable backends' rollback.
 enum Projection {
     Attempt(Attempt),
     GraderResult(GraderResultRecord),
@@ -382,8 +289,6 @@ impl Projection {
         })
     }
 }
-
-// --- LifecycleStore -----------------------------------------------------------------
 
 impl LifecycleStore for InMemoryStore {
     fn create_lifecycle(&self, lifecycle: &Lifecycle) -> Result<(), StoreError> {
@@ -417,8 +322,6 @@ impl LifecycleStore for InMemoryStore {
                 (stamp, lc.run_id.as_str())
             })
             .collect();
-        // (updated_at DESC, run_id DESC): newest write first, ties (none
-        // under a strictly monotonic write seq) broken by greater run_id.
         matched.sort_by(|a, b| b.cmp(a));
         if let Some(limit) = filter.limit {
             matched.truncate(limit);
@@ -441,8 +344,6 @@ impl LifecycleStore for InMemoryStore {
     }
 }
 
-// --- TaskStore ------------------------------------------------------------------------
-
 impl TaskStore for InMemoryStore {
     fn save_task(&self, task: &Task, now: DateTime<Utc>) -> Result<String, StoreError> {
         let content_hash = task_digest(task);
@@ -454,8 +355,6 @@ impl TaskStore for InMemoryStore {
             .get(&task.id)
             .is_some_and(|versions| versions.contains_key(&content_hash));
         if !already_stored {
-            // Immutable and deduplicated: the first save of a definition
-            // fixes its created_at; a re-save of the same hash is a no-op.
             inner.task_seq += 1;
             let version = TaskVersion {
                 definition,
@@ -482,7 +381,6 @@ impl TaskStore for InMemoryStore {
         };
         let version = match content_hash {
             Some(hash) => versions.get(hash),
-            // Most recent by created_at, breaking ties on insertion order.
             None => versions.values().max_by_key(|v| (v.created_at, v.seq)),
         };
         version
@@ -503,8 +401,6 @@ impl TaskStore for InMemoryStore {
     }
 }
 
-// --- DomainEventStore -------------------------------------------------------------
-
 impl DomainEventStore for InMemoryStore {
     fn append_domain_event(
         &self,
@@ -516,8 +412,6 @@ impl DomainEventStore for InMemoryStore {
             let folded = match &event.payload {
                 DomainEventPayload::LifecycleInitialized(_) => {
                     let seeded = apply(None, event)?;
-                    // Fails with LifecycleAlreadyExists on a duplicate seed;
-                    // the seed's expected_version is ignored by contract.
                     inner.create_lifecycle(&seeded, event.ts)?;
                     seeded
                 }
@@ -542,8 +436,6 @@ impl DomainEventStore for InMemoryStore {
             let sequence = inner.append_event_row(event);
             (folded, sequence)
         };
-        // Signal only after the lock is released so a woken consumer can
-        // read the committed append without contending for it.
         self.notifier.notify(&event.run_id, sequence);
         Ok(folded)
     }
@@ -552,8 +444,6 @@ impl DomainEventStore for InMemoryStore {
         Ok(self.lock().events.get(run_id).cloned().unwrap_or_default())
     }
 }
-
-// --- AttemptStore -----------------------------------------------------------------------
 
 impl AttemptStore for InMemoryStore {
     fn save_attempt(
@@ -564,10 +454,6 @@ impl AttemptStore for InMemoryStore {
     ) -> Result<(), StoreError> {
         let mut inner = self.lock();
         if let Some(expected) = expected_version {
-            // Versioned write (the harness's iteration-boundary aggregate
-            // rollup): verify the lifecycle's optimistic-concurrency key
-            // before the upsert so a stale worker cannot clobber counters
-            // after the run moved on.
             let stored = inner
                 .lifecycles
                 .get(run_id)
@@ -598,8 +484,6 @@ impl AttemptStore for InMemoryStore {
     }
 }
 
-// --- GraderResultStore ----------------------------------------------------------------
-
 impl GraderResultStore for InMemoryStore {
     fn append_grader_result(
         &self,
@@ -625,9 +509,6 @@ impl GraderResultStore for InMemoryStore {
     }
 }
 
-// --- LedgerStore ----------------------------------------------------------------------
-
-/// Oldest first by timestamp, then store id (the durable stores' order).
 fn sort_ledger<T>(rows: &mut [T], key: impl Fn(&T) -> (DateTime<Utc>, Option<i64>)) {
     rows.sort_by_key(|row| key(row));
 }
@@ -670,8 +551,6 @@ impl LedgerStore for InMemoryStore {
     }
 }
 
-// --- ControlCommandStore ------------------------------------------------------------
-
 impl ControlCommandStore for InMemoryStore {
     fn enqueue_command(
         &self,
@@ -693,10 +572,6 @@ impl ControlCommandStore for InMemoryStore {
         run_id: &str,
         now: DateTime<Utc>,
     ) -> Result<Vec<ControlCommandRecord>, StoreError> {
-        // Claim-once: every still-pending row for run_id flips to
-        // claimed_at = now in this single locked pass, so a second call
-        // (or a concurrent caller) finds nothing left to take. The vector is
-        // in enqueue order already, which is ascending id order.
         let mut inner = self.lock();
         let claimed: Vec<ControlCommandRecord> = inner
             .control_commands
@@ -711,7 +586,6 @@ impl ControlCommandStore for InMemoryStore {
     }
 
     fn delete_command(&self, command_id: i64) -> Result<(), StoreError> {
-        // Queue hygiene (spec 00025 FR-10); unknown ids are a no-op.
         self.lock()
             .control_commands
             .retain(|c| c.id != Some(command_id));

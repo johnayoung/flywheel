@@ -1,19 +1,3 @@
-//! Postgres-specific behaviour of
-//! `flywheel_orchestrator::claims_postgres::PostgresClaimStore`.
-//!
-//! The shared trait contract lives in
-//! `claims_contract.rs`, where the Postgres backend joins every case. The
-//! cases here pin what only makes sense for this backend: contention across
-//! separate connections (row contention and the advisory lock), the v3 -> v9
-//! in-place migration and the newer-sentinel refusal, concurrent first-open
-//! bootstrap safety (`pg_stat_database.deadlocks` must not move), schema
-//! isolation and coexistence with the core store, TIMESTAMPTZ / JSONB column
-//! typing with temporal expiry, and the factory routing.
-//!
-//! Every case runs against the throwaway container from
-//! `flywheel-core/tests/support/pg_container.rs` and skips, with a message,
-//! when Docker is unavailable.
-
 use crate::pg_container;
 
 use std::collections::BTreeSet;
@@ -66,8 +50,6 @@ where
     client.query_one(sql, &[]).unwrap().get(0)
 }
 
-// --- Contention across connections ---------------------------------------------------------
-
 #[test]
 fn concurrent_acquire_across_connections_admits_exactly_one_winner() {
     let Some(pg) = Postgres::acquire() else {
@@ -82,10 +64,6 @@ fn concurrent_acquire_across_connections_admits_exactly_one_winner() {
             let schema = schema.clone();
             let barrier = Arc::clone(&barrier);
             thread::spawn(move || {
-                // Each worker opens (and bootstraps) its own connection
-                // concurrently, then races the acquire from the barrier. The
-                // barrier is reached before a failed open panics, so a
-                // failure fails the test instead of stranding the others.
                 let store = PostgresClaimStore::connect(&dsn, &schema);
                 barrier.wait();
                 let store = store.unwrap();
@@ -93,8 +71,6 @@ fn concurrent_acquire_across_connections_admits_exactly_one_winner() {
                     .acquire_claim("task-hot", &format!("worker-{i}"), t(0), 30.0, &none())
                     .unwrap()
                     .is_some();
-                // Distinct tasks sharing one conflict key: the advisory lock
-                // serializes the check-then-upsert so only one passes.
                 let keyed = store
                     .acquire_claim(
                         &format!("task-{i}"),
@@ -156,8 +132,6 @@ fn two_claimants_through_the_factory_split_every_task_exactly_once() {
     let schema = pg.fresh_schema("fw_baton");
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("flywheel.sqlite");
-    // Production construction point: a postgres config routes both
-    // instances onto postgres and creates no sqlite file.
     let mut registries = sqlite_registries();
     register_postgres_claim_backend(&mut registries).unwrap();
     let environ: Environ = [(PG_DSN_ENV.to_owned(), pg.dsn())].into_iter().collect();
@@ -172,8 +146,6 @@ fn two_claimants_through_the_factory_split_every_task_exactly_once() {
     let store_b = build_claim_store(&registries, &config, &environ).unwrap();
     assert!(!db_path.exists());
 
-    // Alternating first mover per task: the first mover must win and the
-    // peer, contending the just-granted live lease, must be refused.
     let task_ids: Vec<String> = (0..6).map(|i| format!("t{i}")).collect();
     let mut won_a = BTreeSet::new();
     let mut won_b = BTreeSet::new();
@@ -215,8 +187,6 @@ fn acquire_blocks_while_another_session_holds_the_acquire_lock() {
     };
     let schema = pg.fresh_schema("fw_lock");
     let store = Arc::new(open(&pg, &schema));
-    // Hold the shared acquire lock in a live transaction on a separate
-    // session; the store's acquire path must block on it.
     let mut holder = pg.admin();
     let mut held = holder.transaction().unwrap();
     held.execute(
@@ -240,7 +210,6 @@ fn acquire_blocks_while_another_session_holds_the_acquire_lock() {
         "acquire_claim returned while the advisory lock was held; the acquire path is not \
          serialized on Postgres"
     );
-    // Release the lock; acquire must now complete and succeed.
     held.commit().unwrap();
     let claim = receiver
         .recv_timeout(Duration::from_secs(10))
@@ -294,11 +263,6 @@ fn sweep_journals_reaped_claims_in_task_id_order_in_one_statement() {
     );
 }
 
-// --- Schema: migration, sentinel guard, bootstrap concurrency ------------------------------
-
-/// Materialize a schema-v3 orchestrator store (pre-ledger) plus a v6
-/// stop-events table that predates the `run_id` / `attribution` columns,
-/// seeded with rows.
 fn build_v3_schema(pg: &Postgres, schema: &str) {
     let mut client = pg.admin();
     client
@@ -357,7 +321,6 @@ fn v3_schema_is_refused_then_upgrades_keeping_rows_with_empty_ledgers() {
     };
     let schema = pg.fresh_schema("fw_v3");
     build_v3_schema(&pg, &schema);
-    // No implicit migration: the open names the upgrade and changes nothing.
     let err = PostgresClaimStore::connect(&pg.dsn(), &schema).unwrap_err();
     assert!(err.to_string().contains("fw db upgrade"), "{err}");
     let upgrade = PostgresClaimStore::upgrade(&pg.dsn(), &schema, "proj").unwrap();
@@ -374,13 +337,10 @@ fn v3_schema_is_refused_then_upgrades_keeping_rows_with_empty_ledgers() {
     assert!(store.list_events().unwrap().is_empty());
     assert!(store.list_graph_snapshots().unwrap().is_empty());
     assert!(store.list_session_pauses().unwrap().is_empty());
-    // The pre-v7/v9 stop row survives with the added columns at their
-    // defaults.
     let stops = store.list_stop_events().unwrap();
     assert_eq!(stops.len(), 1);
     assert_eq!(stops[0].run_id, "");
     assert_eq!(stops[0].attribution, "");
-    // The migrated store is fully functional and its sentinel converged.
     store
         .record_human_review(REASON_AWAITING_APPROVAL, "task-a", t(1), "run-1", "")
         .unwrap();
@@ -391,7 +351,6 @@ fn v3_schema_is_refused_then_upgrades_keeping_rows_with_empty_ledgers() {
         "SELECT version FROM orchestrator_schema_version WHERE id = 1",
     );
     assert_eq!(version, CURRENT_ORCH_SCHEMA_VERSION as i32);
-    // A second upgrade is a clean no-op on the converged schema.
     drop(store);
     assert!(
         PostgresClaimStore::upgrade(&pg.dsn(), &schema, "proj")
@@ -456,13 +415,10 @@ fn a_v9_schema_upgrades_in_place_keyed_by_the_partition() {
          WHERE conrelid = 'task_claims'::regclass AND contype = 'p'",
     );
     assert_eq!(pk, "PRIMARY KEY (project_id, task_id)");
-    // Another partition sees none of the migrated rows.
     let other = PostgresClaimStore::connect_partition(&pg.dsn(), &schema, "other").unwrap();
     assert!(other.load_claim("t1").unwrap().is_none());
 }
 
-/// Every row of `table` as JSON text minus `skip` (the upgrade's added
-/// columns), sorted, so pre- and post-upgrade dumps compare row for row.
 fn dump_pg_table(client: &mut Client, table: &str, skip: &[&str]) -> Vec<String> {
     let minus: String = skip.iter().map(|c| format!(" - '{c}'")).collect();
     client
@@ -555,7 +511,6 @@ fn pause_account_postgres_v10_schema_upgrades_in_place_keeping_every_row() {
             .unwrap()
     );
     assert_eq!(store.session_pause_until(t(13), "bob").unwrap(), None);
-    // The cleared legacy row is untouched.
     let after = store.list_session_pauses().unwrap();
     assert_eq!(
         (
@@ -732,9 +687,6 @@ fn concurrent_fresh_schema_opens_provision_once_without_deadlocking() {
     for handle in handles {
         handle.join().unwrap().unwrap();
     }
-    // The server's cumulative counter moves even when a client swallows a
-    // deadlock and retries, so asserting it defeats catch-and-retry masking.
-    // pg_stat views lag a little behind commit; settle before reading.
     thread::sleep(Duration::from_millis(500));
     let after: i64 = scalar(&mut admin, deadlocks_sql);
     assert_eq!(after, before, "concurrent bootstrap deadlocked");
@@ -746,8 +698,6 @@ fn concurrent_fresh_schema_opens_provision_once_without_deadlocking() {
             .is_some()
     );
 }
-
-// --- Isolation, coexistence, column typing ---------------------------------------------------
 
 #[test]
 fn schemas_are_isolated_and_the_claim_store_coexists_with_the_core_store() {
@@ -765,7 +715,6 @@ fn schemas_are_isolated_and_the_claim_store_coexists_with_the_core_store() {
         .acquire_claim("task-a", "worker-1", t(0), 30.0, &conflict_keys(["k"]))
         .unwrap()
         .unwrap();
-    // The other schema sees neither the claim nor its conflict key.
     assert_eq!(claims_b.load_claim("task-a").unwrap(), None);
     assert!(
         claims_b
@@ -773,8 +722,6 @@ fn schemas_are_isolated_and_the_claim_store_coexists_with_the_core_store() {
             .unwrap()
             .is_some()
     );
-    // The core store's rows and sentinel are untouched by the claim store's
-    // bootstrap in the same schema, and vice versa.
     assert!(core.load_lifecycle("run-1").unwrap().is_some());
     let mut admin = pg.admin_in(&schema_a);
     let core_version: i32 = scalar(
@@ -851,9 +798,6 @@ fn expiry_is_decided_temporally_across_offsets() {
     };
     let schema = pg.fresh_schema("fw_temporal");
     let store = open(&pg, &schema);
-    // A row written with a +02:00 offset by another client: 14:00:30+02 is
-    // 12:00:30Z, so it must block a conflicting acquire at :10 and be reaped
-    // at :30 -- decisions no text comparison of the literals would reach.
     pg.admin_in(&schema)
         .batch_execute(
             "INSERT INTO task_claims (project_id, task_id, worker_id, claimed_at, \
@@ -914,7 +858,6 @@ fn non_ascii_set_columns_read_back_as_the_canonical_encoding() {
         from_sqlite.required_capabilities_json
     );
     assert_eq!(from_pg.conflict_keys_json, from_sqlite.conflict_keys_json);
-    // The live conflict check decodes the same key on the way back in.
     store
         .acquire_claim(
             "task-a",
@@ -950,8 +893,6 @@ fn non_ascii_set_columns_read_back_as_the_canonical_encoding() {
 
 #[test]
 fn nul_bytes_in_free_form_text_are_stored_as_replacement_characters() {
-    // TEXT cannot hold U+0000; the store substitutes U+FFFD in free-form
-    // detail/error text instead of refusing (and rolling back) the write.
     let Some(pg) = Postgres::acquire() else {
         return;
     };
@@ -1003,8 +944,6 @@ fn nul_bytes_in_free_form_text_are_stored_as_replacement_characters() {
     );
 }
 
-// --- Factory routing ---------------------------------------------------------------------------
-
 fn sqlite_registries() -> StoreRegistries {
     let opener: SqliteCoreOpener = Arc::new(|path: &std::path::Path, partition: &str| {
         flywheel_core::store_sqlite::SqliteStore::open_partition(path, partition)
@@ -1043,13 +982,11 @@ fn open_stores_routes_both_families_onto_one_postgres_schema() {
         .unwrap()
         .unwrap();
     assert_eq!(claim.version, 1);
-    // Both landed in the one schema; nothing touched sqlite.
     let mut admin = pg.admin_in(&schema);
     let runs: i64 = scalar(&mut admin, "SELECT COUNT(*) FROM lifecycles");
     let claims: i64 = scalar(&mut admin, "SELECT COUNT(*) FROM task_claims");
     assert_eq!((runs, claims), (1, 1));
     assert!(!db_path.exists());
-    // Without a DSN the same config fails fast, naming the variables only.
     let err = preflight_store(&registries, &config, &Environ::new()).unwrap_err();
     assert!(matches!(err, StoreConfigError::MissingDsn { .. }), "{err}");
 }
@@ -1068,7 +1005,6 @@ fn claim_store_heals_a_terminated_connection() {
         .unwrap()
         .get(0);
     assert!(killed);
-    // The call that meets the dead socket may fail; the next must succeed.
     if store.list_claims().is_err() {
         store.list_claims().unwrap();
     }
@@ -1076,8 +1012,6 @@ fn claim_store_heals_a_terminated_connection() {
     assert_ne!(fresh, pid, "a fresh backend serves the claim store");
 }
 
-/// The orchestrate loop drives the claim store from async code; the
-/// blocking driver must not panic there on connect, verbs, close, or drop.
 #[test]
 fn claim_store_is_usable_and_droppable_inside_a_tokio_runtime() {
     let Some(pg) = Postgres::acquire() else {

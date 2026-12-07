@@ -1,32 +1,3 @@
-//! Claude Code CLI transport: headless `--print --output-format stream-json`.
-//!
-//! Works under any [`ExecutionHost`](crate::hosts::ExecutionHost): a local
-//! process group or `docker exec` against a bind-mounted worktree.
-//!
-//! Two input modes, selected by adapter option `input_mode`:
-//!
-//! - `"stream-json"` (default): `--input-format stream-json`. The prompt is
-//!   written as a `user` message, stdin stays open for the control protocol
-//!   (interrupt, set_model, set_permission_mode, user-message injection,
-//!   get_context_usage, inbound `can_use_tool` approvals), and stdin is
-//!   closed once the terminal `result` envelope arrives so the CLI exits.
-//! - `"text"`: the historical container command: prompt piped as plain text
-//!   (`-p -`), stdin closed immediately. No mid-turn control.
-//!
-//! Adapter options consumed by the plan builder (all optional):
-//! `suppress_coauthor` (bool, default true), `settings` (object or
-//! file-path/JSON string), `sandbox_exec` (object), `hooks` (object, the
-//! settings-file hook schema), `skills` (`"all"` default | list | null),
-//! `allowed_tools`, `disallowed_tools`, `tools`, `setting_sources`,
-//! `add_dirs`, `mcp_servers` (object, string, or a list of server names
-//! selected from the working directory's `.mcp.json`), `mcp_strict`, `agents`
-//! (object), `resume`, `session_id`, `fork_session`,
-//! `continue_conversation`, `fallback_model`, `max_budget_usd`, `effort`,
-//! `max_thinking_tokens`, `system_prompt`, `append_system_prompt`,
-//! `include_partial_messages`, `include_hook_events`, `extra_cli_args`,
-//! `control_timeout_seconds`, `approval_timeout_seconds`,
-//! `exit_grace_seconds`.
-
 use crate::adapter::{AdapterServices, RunningAgent};
 use crate::claude_code::common::{coerce_usage, normalize_stop};
 use crate::claude_code::control::{ClaudeControl, permission_mode_for};
@@ -73,19 +44,8 @@ fn option_duration(cfg: &AgentConfiguration, key: &str, default: Duration) -> Du
         .unwrap_or(default)
 }
 
-/// The project MCP config file the CLI auto-loads from the working directory.
 pub const PROJECT_MCP_CONFIG: &str = ".mcp.json";
 
-/// Resolve `mcp_servers` given as a list of server *names* (the
-/// `[sandbox.capabilities.mcp] servers` shape) against the project's
-/// `.mcp.json` in `working_directory`, returning the selected
-/// `mcpServers` entries keyed by name.
-///
-/// The selection is passed to the CLI inline via `--mcp-config`, so under
-/// `mcp_strict` (`--strict-mcp-config`) exactly the named servers load. A
-/// name the project file does not declare, a missing or malformed file, or
-/// a non-string entry is a configuration error: an explicitly requested
-/// server must never be dropped silently.
 pub fn select_project_mcp_servers(
     working_directory: &std::path::Path,
     names: &[Value],
@@ -135,11 +95,8 @@ pub fn select_project_mcp_servers(
     Ok(selected)
 }
 
-/// The CLI's `--permission-prompt-tool` value that delivers permission
-/// prompts to the host as `can_use_tool` control requests.
 pub const PERMISSION_PROMPT_TOOL_STDIO: &str = "stdio";
 
-/// Build the headless stream-json invocation for one run.
 pub fn build_cli_plan(request: &RunRequest) -> Result<ProcessPlan, AgentError> {
     let cfg = &request.configuration;
     let input_mode = InputMode::from_configuration(cfg)?;
@@ -161,8 +118,6 @@ pub fn build_cli_plan(request: &RunRequest) -> Result<ProcessPlan, AgentError> {
     if let Some(budget) = cfg.option("max_budget_usd").and_then(number_as_f64) {
         argv.extend(["--max-budget-usd".to_string(), budget.to_string()]);
     }
-    // Headless --print has no TTY to approve tool use; AUTO maps to the
-    // CLI's bypass mode. SUPERVISED is the CLI default, so no flag.
     match cfg.permission_policy {
         PermissionPolicy::Supervised => {}
         policy => {
@@ -170,13 +125,6 @@ pub fn build_cli_plan(request: &RunRequest) -> Result<ProcessPlan, AgentError> {
             argv.extend(["--permission-mode".to_string(), mode.to_string()]);
         }
     }
-    // Route permission prompts over the stream-json control protocol as
-    // inbound `can_use_tool` requests, answered by the run's approval
-    // resolver (the caller's, else the default deny-all). Without this flag
-    // the CLI never sends `can_use_tool` and decides prompts itself, so the
-    // resolver would be inert. The agent SDK sets the same value whenever
-    // its `can_use_tool` callback is installed. Text input closes stdin, so
-    // there is no channel to answer on and the CLI keeps its own default.
     if input_mode == InputMode::StreamJson {
         argv.extend([
             "--permission-prompt-tool".to_string(),
@@ -237,8 +185,6 @@ pub fn build_cli_plan(request: &RunRequest) -> Result<ProcessPlan, AgentError> {
     if let Some(agents @ Value::Object(_)) = cfg.option("agents") {
         argv.extend(["--agents".to_string(), agents.to_string()]);
     }
-    // Equals form: the CLI declares --resume with an optional value, so a
-    // dash-leading value in two-token form would parse as a separate flag.
     if let Some(resume) = cfg.option_str("resume").filter(|r| !r.is_empty()) {
         argv.push(format!("--resume={resume}"));
     }
@@ -305,8 +251,6 @@ pub fn build_cli_plan(request: &RunRequest) -> Result<ProcessPlan, AgentError> {
     })
 }
 
-/// The `--settings` value: the caller's settings merged with co-author
-/// suppression, `sandbox_exec`, and `hooks`.
 pub fn build_settings_value(cfg: &AgentConfiguration) -> Result<Option<String>, AgentError> {
     let suppress = cfg.option_bool("suppress_coauthor", true);
     let sandbox = cfg
@@ -376,8 +320,6 @@ fn load_settings_string(raw: &str) -> Result<Map<String, Value>, AgentError> {
     }
 }
 
-/// Skill names become `Skill(name)` permission rules; the rule syntax
-/// cannot carry parentheses, commas, or whitespace.
 fn validate_skill_name(name: &str) -> Result<(), AgentError> {
     if name.is_empty()
         || name
@@ -391,10 +333,6 @@ fn validate_skill_name(name: &str) -> Result<(), AgentError> {
     Ok(())
 }
 
-/// Effective allowed tools and setting sources for skills: `"all"` (the
-/// default) injects the bare `Skill` tool; a list injects `Skill(name)` per
-/// entry; `null`/`false` disables. Either enabled form defaults
-/// `setting_sources` to `user,project` so the CLI discovers installed skills.
 fn apply_skills_defaults(
     cfg: &AgentConfiguration,
     allowed_tools: &mut Vec<String>,
@@ -432,12 +370,6 @@ fn apply_skills_defaults(
     Ok(())
 }
 
-/// Stateful stream-json line normalizer.
-///
-/// Stateful because the CLI splits signals across envelopes: assistant
-/// messages carry `stop_reason`/`usage` while the terminal `result`
-/// envelope carries turns/cost/subtype; the `session.finished` payload
-/// reunites them.
 #[derive(Debug, Default)]
 pub struct ClaudeStreamNormalizer {
     session_id: Option<String>,
@@ -453,8 +385,6 @@ impl ClaudeStreamNormalizer {
         self.session_id.as_deref()
     }
 
-    /// Normalize one stdout line. Non-JSON and malformed lines become RAW
-    /// events (never discarded).
     pub fn feed_line(&mut self, line: &str) -> LineOutcome {
         let obj = match parse_object_line(line) {
             Ok(None) => return LineOutcome::default(),
@@ -641,11 +571,6 @@ impl ClaudeStreamNormalizer {
             .get("is_error")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        // The terminal envelope's own stop reason describes how the session
-        // ended; the last non-null assistant value is only a fallback for
-        // CLIs that omit it. Assistant values are sticky across turns, so a
-        // first turn's `tool_use` would otherwise outlive later `null`
-        // frames and misreport an `end_turn` session.
         let native_stop = obj
             .get("stop_reason")
             .and_then(Value::as_str)
@@ -806,7 +731,6 @@ impl LineNormalizer for ClaudeStreamNormalizer {
     }
 }
 
-/// Spawn the CLI under the services' host and return the running agent.
 pub async fn start_cli_agent(
     request: &RunRequest,
     services: &AdapterServices,

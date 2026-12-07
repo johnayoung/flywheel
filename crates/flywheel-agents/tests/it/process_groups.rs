@@ -1,7 +1,3 @@
-//! The process-group registry's shutdown sweeps, against real process
-//! trees. A dedicated test binary holding a single test: `terminate_all`
-//! signals every group registered in the process, so nothing else may run
-//! alongside it.
 #![cfg(unix)]
 
 use crate::common;
@@ -12,8 +8,6 @@ use flywheel_agents::{ExecutionHost, LocalHost, ProcessPlan};
 use std::os::unix::process::CommandExt;
 use std::time::Duration;
 
-/// A foreign (non-agent) process tree in its own group, the way a command
-/// grader runs: returns the leader and its grandchild's pid.
 async fn spawn_foreign_tree(dir: &std::path::Path) -> (std::process::Child, i32) {
     let pid_file = dir.join(format!("{}.pid", uuid_like()));
     let leader = std::process::Command::new("/bin/sh")
@@ -41,8 +35,6 @@ fn uuid_like() -> String {
 async fn shutdown_sweeps_reach_every_registered_group() {
     let dir = tempfile::tempdir().unwrap();
 
-    // A spawned agent registers its group; the async sweep reaches its
-    // grandchild even though it ignores SIGTERM.
     let mut agent = LocalHost
         .spawn(ProcessPlan::new(vec![
             "/bin/sh".into(),
@@ -69,8 +61,6 @@ async fn shutdown_sweeps_reach_every_registered_group() {
     assert!(process_groups::live_groups().is_empty());
     assert!(process_groups::wait_released(Duration::ZERO).await);
 
-    // A foreign group registered by hand is swept by the blocking variant
-    // the product entry point runs on its way out.
     let (mut grader, grader_grandchild) = spawn_foreign_tree(dir.path()).await;
     let mut registration = GroupRegistration::register(grader.id() as i32);
     assert!(!process_dead(grader_grandchild));
@@ -82,7 +72,6 @@ async fn shutdown_sweeps_reach_every_registered_group() {
     registration.release();
     assert!(wait_dead(grader_grandchild, Duration::from_secs(5)).await);
 
-    // A registration dropped without a release kills its group.
     let (mut abandoned, abandoned_grandchild) = spawn_foreign_tree(dir.path()).await;
     drop(GroupRegistration::register(abandoned.id() as i32));
     abandoned.wait().unwrap();

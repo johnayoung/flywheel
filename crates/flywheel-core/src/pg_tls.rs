@@ -1,34 +1,3 @@
-//! TLS for every Postgres connection flywheel opens.
-//!
-//! The Rust driver (`postgres` / `tokio-postgres`) understands only
-//! `sslmode=disable|prefer|require` and has no notion of root or client
-//! certificates, while operators write libpq DSNs. This module is the single
-//! place that bridges the two: [`configure`] strips the libpq TLS keywords out of
-//! the DSN, resolves them the way libpq does, and returns the driver
-//! [`Config`] plus a rustls connector whose certificate verification
-//! matches the requested mode.
-//!
-//! libpq semantics reproduced here:
-//!
-//! - `sslmode` defaults to `prefer`; `allow` is treated as `prefer` (the
-//!   driver cannot try plaintext first, and TLS-when-offered is strictly
-//!   safer than the libpq ordering).
-//! - `disable` / `allow` / `prefer` / `require` verify the server chain
-//!   (verify-ca) only when a root certificate file exists -- `sslrootcert`
-//!   or the default `~/.postgresql/root.crt` -- and otherwise encrypt
-//!   without verification.
-//! - `verify-ca` checks the chain against the roots; `verify-full` also
-//!   checks the server name. Both refuse to start without a root file.
-//! - `sslrootcert=system` uses the platform trust store and forces
-//!   `verify-full`; any weaker explicit `sslmode` is rejected.
-//! - `sslcert` / `sslkey` (default `~/.postgresql/postgresql.crt` /
-//!   `.key`) present a client certificate when the certificate file exists.
-//! - Unset DSN keywords fall back to `PGSSLMODE`, `PGSSLROOTCERT`,
-//!   `PGSSLCERT`, `PGSSLKEY`.
-//!
-//! Both DSN syntaxes are accepted: `postgresql://...?sslmode=...` URLs and
-//! `key=value` connection strings.
-
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,7 +15,6 @@ use rustls::{
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-/// The libpq `sslmode` values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SslMode {
     Disable,
@@ -95,19 +63,13 @@ impl SslMode {
     }
 }
 
-/// How the server certificate is checked once TLS is negotiated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verification {
-    /// Encrypt only; any certificate is accepted (handshake signatures are
-    /// still checked).
     None,
-    /// The chain must lead to a trusted root; the name is not checked.
     Chain,
-    /// Chain and server name (libpq `verify-full`).
     Full,
 }
 
-/// A DSN or certificate problem found before any network traffic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgTlsError(String);
 
@@ -119,7 +81,6 @@ impl fmt::Display for PgTlsError {
 
 impl std::error::Error for PgTlsError {}
 
-/// The libpq TLS keywords pulled out of a DSN.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TlsKeywords {
     sslmode: Option<String>,
@@ -129,8 +90,6 @@ struct TlsKeywords {
 }
 
 impl TlsKeywords {
-    /// Claim `key`/`value` when it is one of ours; `false` leaves it to the
-    /// driver.
     fn take(&mut self, key: &str, value: String) -> bool {
         let slot = match key {
             "sslmode" => &mut self.sslmode,
@@ -144,26 +103,19 @@ impl TlsKeywords {
     }
 }
 
-/// The resolved TLS plan for one DSN; exposed for diagnostics and tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsPlan {
     pub mode: SslMode,
     pub verification: Verification,
-    /// Where trusted roots come from: a PEM file, or `None` with
-    /// [`TlsPlan::system_roots`] for the platform store.
     pub root_cert: Option<PathBuf>,
     pub system_roots: bool,
-    /// Client certificate and key, when one is presented.
     pub client_cert: Option<(PathBuf, PathBuf)>,
 }
 
-/// Parse `dsn`, resolve its TLS settings against the process environment,
-/// and return the driver config with a matching rustls connector.
 pub fn configure(dsn: &str) -> Result<(Config, MakeRustlsConnect), PgTlsError> {
     configure_with(dsn, &|name| std::env::var(name).ok())
 }
 
-/// [`configure`] with an injected environment lookup.
 pub fn configure_with(
     dsn: &str,
     env: &dyn Fn(&str) -> Option<String>,
@@ -179,22 +131,12 @@ pub fn configure_with(
     Ok((config, tls))
 }
 
-/// Bound on one TCP connect attempt when the DSN sets no
-/// `connect_timeout` (the driver's own default is to wait forever).
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Keepalive schedule when the DSN tunes none: a server that vanished
-/// without closing the socket (host down, network gone) surfaces as an
-/// error after about idle + interval * retries instead of a read that
-/// never returns.
 pub const DEFAULT_KEEPALIVES_IDLE: Duration = Duration::from_secs(30);
 pub const DEFAULT_KEEPALIVES_INTERVAL: Duration = Duration::from_secs(10);
 pub const DEFAULT_KEEPALIVES_RETRIES: u32 = 3;
-/// The driver's own idle default, i.e. "the DSN did not set it".
 const DRIVER_KEEPALIVES_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
 
-/// Fill the connect timeout and keepalive schedule the DSN left at the
-/// driver's unbounded defaults; anything the DSN sets is kept, and
-/// `keepalives=0` stays off.
 fn apply_default_bounds(config: &mut Config) {
     if config.get_connect_timeout().is_none() {
         config.connect_timeout(DEFAULT_CONNECT_TIMEOUT);
@@ -210,8 +152,6 @@ fn apply_default_bounds(config: &mut Config) {
     }
 }
 
-/// The driver config for `dsn` with the libpq TLS keywords stripped, for
-/// callers that only inspect it (host, port, password); no TLS resolution.
 pub fn parse_config(dsn: &str) -> Result<Config, PgTlsError> {
     let (driver_dsn, _) = split_dsn(dsn)?;
     driver_dsn
@@ -219,24 +159,16 @@ pub fn parse_config(dsn: &str) -> Result<Config, PgTlsError> {
         .map_err(|err: postgres::Error| PgTlsError(format!("invalid connection string: {err}")))
 }
 
-/// Resolve the TLS plan for `dsn` without building a connector.
 pub fn plan_for(dsn: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<TlsPlan, PgTlsError> {
     let (_, keywords) = split_dsn(dsn)?;
     plan(&keywords, env)
 }
 
-/// Open one blocking client for `dsn` with TLS per its `sslmode`.
 pub fn connect(dsn: &str) -> Result<Client, ConnectError> {
     let (config, tls) = configure(dsn).map_err(ConnectError::Tls)?;
     config.connect(tls).map_err(ConnectError::Postgres)
 }
 
-/// Replace `client` with a fresh connection when the driver has observed it
-/// closed (server restart, failover, a dropped idle socket), running
-/// `session_sql` (e.g. the `search_path` pin) on the new session first.
-///
-/// The call that hit the dead socket has already failed; this heals the
-/// next one, the same contract as a pool discarding a broken connection.
 pub fn ensure_open(client: &mut Client, dsn: &str, session_sql: &str) -> Result<(), ConnectError> {
     if !client.is_closed() {
         return Ok(());
@@ -249,13 +181,6 @@ pub fn ensure_open(client: &mut Client, dsn: &str, session_sql: &str) -> Result<
     Ok(())
 }
 
-/// Run `f` where the blocking `postgres` client is allowed to block.
-///
-/// The blocking client drives every call -- and its own drop -- through a
-/// private runtime's `block_on`, which panics on a thread already driving
-/// async tasks. Store verbs are synchronous yet called from async code (the
-/// orchestrate loop, the hub), so when a tokio runtime is current `f` runs
-/// on a scoped helper thread; otherwise it runs inline.
 pub fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     if tokio::runtime::Handle::try_current().is_err() {
         return f();
@@ -266,8 +191,6 @@ pub fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     })
 }
 
-/// A blocking [`Client`] whose drop also runs [`off_runtime`], so a store
-/// released inside async code does not panic tearing down its connection.
 pub struct SyncClient(Option<Client>);
 
 impl SyncClient {
@@ -275,7 +198,6 @@ impl SyncClient {
         Self(Some(client))
     }
 
-    /// Take the connection back (e.g. to close it explicitly).
     pub fn into_inner(mut self) -> Client {
         self.0
             .take()
@@ -309,7 +231,6 @@ impl Drop for SyncClient {
     }
 }
 
-/// Why [`connect`] failed.
 #[derive(Debug)]
 pub enum ConnectError {
     Tls(PgTlsError),
@@ -407,9 +328,6 @@ fn plan(
     })
 }
 
-/// The client certificate pair, when the certificate file exists (libpq
-/// silently skips a missing certificate but refuses a certificate without
-/// its key).
 fn client_cert(
     cert: Option<PathBuf>,
     key: Option<PathBuf>,
@@ -472,8 +390,6 @@ fn client_config(plan: &TlsPlan) -> Result<ClientConfig, PgTlsError> {
         }
         None => builder.with_no_client_auth(),
     };
-    // libpq 17+ always offers the "postgresql" ALPN protocol; servers that
-    // predate it ignore the extension, and direct TLS negotiation needs it.
     config.alpn_protocols = vec![b"postgresql".to_vec()];
     Ok(config)
 }
@@ -523,9 +439,6 @@ fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, PgTlsError> {
     Ok(certs)
 }
 
-/// libpq `sslmode=require` without a root file: encrypt, trust any
-/// certificate, but still verify the handshake signatures so the session
-/// is bound to the presented key.
 #[derive(Debug)]
 struct AcceptAnyCertificate {
     algorithms: WebPkiSupportedAlgorithms,
@@ -566,8 +479,6 @@ impl ServerCertVerifier for AcceptAnyCertificate {
     }
 }
 
-/// libpq `verify-ca`: the full webpki chain check, with a name mismatch
-/// (reported only after the chain validated) forgiven.
 #[derive(Debug)]
 struct ChainOnly {
     inner: Arc<WebPkiServerVerifier>,
@@ -619,7 +530,6 @@ impl ServerCertVerifier for ChainOnly {
     }
 }
 
-/// Split `dsn` into the driver-parsable remainder and our TLS keywords.
 fn split_dsn(dsn: &str) -> Result<(String, TlsKeywords), PgTlsError> {
     let trimmed = dsn.trim();
     if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
@@ -677,8 +587,6 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
-/// Parse a libpq `key = value` connection string, claiming our keywords
-/// and re-serializing the rest with every value single-quoted.
 fn split_key_value(dsn: &str) -> Result<(String, TlsKeywords), PgTlsError> {
     let mut keywords = TlsKeywords::default();
     let mut kept: Vec<String> = Vec::new();
@@ -776,10 +684,6 @@ mod tests {
         assert_eq!(config.get_connect_timeout(), Some(&DEFAULT_CONNECT_TIMEOUT));
     }
 
-    /// A server that never answers the SYN (TEST-NET-1 is unroutable: the
-    /// packets are dropped, or the network is reported unreachable at
-    /// once) is an error within the default connect timeout, not the
-    /// minutes of kernel SYN retries an unbounded connect would wait.
     #[test]
     fn an_unanswered_connect_fails_within_the_default_timeout() {
         let started = std::time::Instant::now();

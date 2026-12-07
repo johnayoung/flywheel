@@ -1,24 +1,3 @@
-//! Scoped runs: a worker restricted to named tasks (`fw worker --task ID`).
-//!
-//! A [`TaskScope`] narrows every action an [`super::orchestrate`] session
-//! takes -- stranded recovery, reactive resume and approval, landing
-//! re-drive, the pre-run stop ledger, and fresh selection -- to its member
-//! ids, while the pass still reads the WHOLE listing so a DONE prerequisite
-//! outside the scope still promotes a member. Claims are untouched: a
-//! member another worker holds is skipped exactly as an unscoped worker
-//! skips it, never stolen.
-//!
-//! [`plan_scope`] is the start-up gate: it refuses an unknown id, an
-//! unrunnable task, (unless prerequisites are pulled in) a named task
-//! whose prerequisites are not done, one behind a done prerequisite whose
-//! landing parked unresolved or is still in flight, and one held behind a
-//! done prerequisite whose phase has not reached the base. [`evaluate_scope`]
-//! is the exit test: once every named task is settled -- verified, failed
-//! after the scope started, parked (including a sandbox that would not
-//! prepare [`PREPARE_SKIPS_TO_SETTLE`] times, a reachability hold, or a
-//! definition that went invalid), or blocked behind a member that settled
-//! unverified -- the scoped worker stops instead of idling.
-
 use super::prereqs::{
     UnlandedPrerequisite, reachability_held_prerequisites, unlanded_prerequisites_of,
 };
@@ -38,9 +17,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::Path;
 
-/// The task ids a scoped session may act on, and the instant the scope
-/// began (a member whose latest lifecycle failed at or after it was
-/// attempted under this scope and is not run again).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskScope {
     ids: BTreeSet<String>,
@@ -76,42 +52,21 @@ impl TaskScope {
     }
 }
 
-/// `true` when `scope` is unset or holds `task_id`.
 pub(crate) fn in_scope(scope: Option<&TaskScope>, task_id: &str) -> bool {
     scope.is_none_or(|scope| scope.contains(task_id))
 }
 
-/// Consecutive prepare/preflight skips (with no run in between) under one
-/// scope after which a member counts as parked: the sandbox will not come
-/// up, and retrying every poll would idle forever.
 pub const PREPARE_SKIPS_TO_SETTLE: usize = 3;
 
-/// What the scope gate and exit test may consult beyond the listing and the
-/// core store. Every field is optional; an absent one skips its check.
 #[derive(Clone, Copy, Default)]
 pub struct ScopeEnv<'a> {
-    /// The repository root: the static task validation and the phase
-    /// reachability probe run against it.
     pub repo_root: Option<&'a Path>,
-    /// The base a dependent branches from (the configured submit base, else
-    /// `HEAD`), for the phase-prerequisite reachability hold.
     pub true_base: Option<&'a str>,
-    /// The orchestrator store: prepare skips, resolution markers, and the
-    /// claims a peer holds.
     pub claims: Option<&'a dyn ClaimStore>,
-    /// The account whose session-limit pauses hold this worker back
-    /// ([`crate::policy::WorkPolicy::pause_account`]), when the worker
-    /// honors pauses: a member the pause keeps unclaimed reports it as a
-    /// waiting reason (it expires or is cleared; never a park). Read from
-    /// `claims`; `None` skips the check.
     pub pause_account: Option<&'a str>,
-    /// The instant pauses are judged active at; the wall clock when `None`.
     pub now: Option<DateTime<Utc>>,
 }
 
-/// Whether the member's latest lifecycle failed at or after the scope
-/// began: it was attempted under this scope (by this worker or a peer
-/// sharing it) and must not be run again.
 pub(crate) fn failed_under_scope(
     control: &dyn HarnessStore,
     row: &TaskStatusRow,
@@ -132,30 +87,20 @@ pub(crate) fn failed_under_scope(
         .is_some_and(|at| *at >= scope.since))
 }
 
-/// What a scoped run was asked for.
 #[derive(Debug, Clone, Default)]
 pub struct ScopeRequest {
-    /// The named task ids, in the operator's order (duplicates collapse).
     pub tasks: Vec<String>,
-    /// Pull every not-done prerequisite (transitively) into the scope
-    /// instead of refusing.
     pub with_prerequisites: bool,
-    /// The worker's `[execution] capabilities`.
     pub worker_capabilities: BTreeSet<String>,
 }
 
-/// A named task's prerequisite that is not done.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnmetPrerequisite {
     pub task_id: String,
     pub prerequisite: String,
-    /// The prerequisite's state (`pending` for one never run, `retryable`,
-    /// ...), or `unlisted` for one no work source lists and the store never
-    /// finished.
     pub state: String,
 }
 
-/// Why a scope cannot be run.
 #[derive(Debug, thiserror::Error)]
 pub enum ScopeError {
     #[error("no task given")]
@@ -168,9 +113,6 @@ pub enum ScopeError {
     Unrunnable(Vec<(String, String)>),
     #[error("{}", render_held(.0))]
     Held(Vec<(String, String)>),
-    /// A member waits on a DONE prerequisite whose landing parked
-    /// unresolved or is still in flight (spec 00086, D-4): selection would
-    /// never pick it until that prerequisite lands or is resolved.
     #[error("{}", render_unlanded(.0))]
     UnlandedPrerequisites(Vec<(String, Vec<UnlandedPrerequisite>)>),
     #[error("reading the store: {0}")]
@@ -236,29 +178,22 @@ fn render_unrunnable(tasks: &[(String, String)]) -> String {
         .join("; ")
 }
 
-/// A validated scope: the named tasks plus any prerequisites pulled in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopePlan {
-    /// The named tasks, in the operator's order.
     pub named: Vec<String>,
-    /// Prerequisites pulled in by `with_prerequisites`, in listing order.
     pub added: Vec<String>,
 }
 
 impl ScopePlan {
-    /// Every member id (named plus added).
     pub fn members(&self) -> BTreeSet<String> {
         self.named.iter().chain(&self.added).cloned().collect()
     }
 
-    /// The session scope for this plan, starting at `since`.
     pub fn scope(&self, since: DateTime<Utc>) -> TaskScope {
         TaskScope::new(self.members(), since)
     }
 }
 
-/// One listing pass's view: items, rows, and the store-done ids the
-/// listing does not carry.
 struct Listing {
     items: HashMap<String, WorkItem>,
     order: Vec<String>,
@@ -288,14 +223,10 @@ impl Listing {
         })
     }
 
-    /// `Some(state)` for a listed task; `None` for an unlisted one.
     fn state(&self, task_id: &str) -> Option<TaskState> {
         self.rows.get(task_id).map(|r| r.state)
     }
 
-    /// Dependents fresh selection withholds because a done cross-phase
-    /// prerequisite's phase has not reached the base, with the operator
-    /// sentence naming why.
     fn reachability_holds(&self, env: &ScopeEnv<'_>) -> HashMap<String, String> {
         let base = env.true_base.unwrap_or("HEAD");
         reachability_held_prerequisites(&self.row_list, env.repo_root, env.true_base)
@@ -313,23 +244,10 @@ impl Listing {
     }
 }
 
-/// Done in the authoritative store (an archived task the listing no
-/// longer carries still satisfies its dependents).
 fn store_done(control: &dyn HarnessStore, task_id: &str) -> Result<bool, StoreError> {
     Ok(task_state(control, task_id)?.state == TaskState::Done)
 }
 
-/// Validate `request` against the current listing and store.
-///
-/// Refuses (nothing run) an empty request, an id neither listed nor done
-/// in the store, a member the graph isolates (duplicate id, cycle),
-/// whose capabilities the worker lacks, or whose graders are statically
-/// broken, and -- without `with_prerequisites` -- a named task with a
-/// prerequisite that is not done. With it, every not-done prerequisite is
-/// added (transitively); one no source lists is still refused. A member
-/// held behind a done prerequisite whose phase has not reached the base
-/// (see [`ScopeEnv::true_base`]) is refused too: selection would never pick
-/// it until that phase merges.
 pub fn plan_scope(
     source: &dyn WorkSource,
     control: &dyn HarnessStore,
@@ -362,7 +280,7 @@ pub fn plan_scope(
     let mut frontier: Vec<String> = named.clone();
     while let Some(id) = frontier.pop() {
         let Some(item) = listing.items.get(&id) else {
-            continue; // done in the store: nothing to run, nothing below it
+            continue;
         };
         if listing.state(&id) == Some(TaskState::Done) {
             continue;
@@ -397,10 +315,6 @@ pub fn plan_scope(
         return Err(ScopeError::UnmetPrerequisites(unmet));
     }
 
-    // Landed-only satisfaction (spec 00086, D-4): a DONE prerequisite whose
-    // landing parked unresolved, or is still in flight, does not admit its
-    // dependent -- with or without `with_prerequisites`, since there is
-    // nothing to pull in. Checked before the phase hold (D-5).
     if let Some(claims) = env.claims {
         let now = Utc::now();
         let mut unlanded: Vec<(String, Vec<UnlandedPrerequisite>)> = Vec::new();
@@ -484,20 +398,12 @@ pub fn plan_scope(
     })
 }
 
-/// Where one scope member stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScopeOutcome {
-    /// Done, and its landing (if the strategy records one) not parked.
     Verified,
-    /// Its latest lifecycle failed after the scope began (retries spent).
     Failed { reason: String },
-    /// Done but its landing parked, awaiting approval, blocked on a
-    /// predicate, or dropped from the listing: needs an operator.
     Parked { reason: String },
-    /// Waits on a scope member that settled without being verified.
     Blocked { prerequisite: String },
-    /// Not settled yet: `detail` says why (empty for never run; running,
-    /// interrupted and resumable, claimed by a peer, ...).
     Pending { detail: String },
 }
 
@@ -537,20 +443,13 @@ impl fmt::Display for ScopeOutcome {
     }
 }
 
-/// Every named task's outcome, in the plan's order, and every pulled-in
-/// prerequisite's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeVerdict {
     pub outcomes: Vec<(String, ScopeOutcome)>,
-    /// The prerequisites `with_prerequisites` pulled in, in listing order:
-    /// counted in [`Self::summary`]; the named tasks alone decide
-    /// [`Self::settled`] and [`Self::all_verified`] (a named task verifies
-    /// only after its prerequisites did).
     pub prerequisites: Vec<(String, ScopeOutcome)>,
 }
 
 impl ScopeVerdict {
-    /// Every named task settled: the scoped worker may stop.
     pub fn settled(&self) -> bool {
         self.outcomes.iter().all(|(_, o)| o.is_settled())
     }
@@ -561,16 +460,11 @@ impl ScopeVerdict {
             .all(|(_, o)| *o == ScopeOutcome::Verified)
     }
 
-    /// Every member's outcome: the named tasks, then the prerequisites
-    /// (`true`).
     fn members(&self) -> impl Iterator<Item = (&String, &ScopeOutcome, bool)> {
         let named = self.outcomes.iter().map(|(id, o)| (id, o, false));
         named.chain(self.prerequisites.iter().map(|(id, o)| (id, o, true)))
     }
 
-    /// The one-line summary over every member, pulled-in prerequisites
-    /// included: `scope: 1/3 verified -- a verified; b failed (...);
-    /// prerequisite p pending`.
     pub fn summary(&self) -> String {
         let verified = self
             .members()
@@ -585,15 +479,12 @@ impl ScopeVerdict {
     }
 }
 
-/// One member in a summary line: `a verified`, `prerequisite p failed (...)`.
 fn member_part((id, outcome, prerequisite): (&String, &ScopeOutcome, bool)) -> String {
     let lead = if prerequisite { "prerequisite " } else { "" };
     format!("{lead}{id} {}", one_line(&outcome.to_string()))
 }
 
 impl ScopeVerdict {
-    /// The line a scoped worker logs while it waits: the members not yet
-    /// settled and why (`waiting -- b pending (claimed by w2 until ...)`).
     pub fn waiting_line(&self) -> String {
         let parts: Vec<String> = self
             .members()
@@ -604,8 +495,6 @@ impl ScopeVerdict {
     }
 }
 
-/// Collapse whitespace runs (an error message's newlines) and cap the
-/// length so the summary stays one readable line.
 fn one_line(text: &str) -> String {
     const LIMIT: usize = 160;
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -616,10 +505,6 @@ fn one_line(text: &str) -> String {
     format!("{cut}...")
 }
 
-/// The latest attributed `stop-resolved` marker for `task_id`: its instant
-/// and attribution (`probe` = the archive probe confirmed it landed;
-/// `operator` = `fw resolve` abandoned the strand; `reland` = an operator
-/// re-land merged it).
 fn latest_resolution(
     claims: Option<&dyn ClaimStore>,
     task_id: &str,
@@ -638,19 +523,10 @@ fn latest_resolution(
         .next_back())
 }
 
-/// True when a resolution marker's attribution records that the work landed
-/// (the archive probe confirmed it, or an operator re-land merged it) rather
-/// than an operator abandoning the strand.
 fn landed_resolution(attribution: &str) -> bool {
     attribution == RESOLUTION_ATTRIBUTION_PROBE || attribution == RESOLUTION_ATTRIBUTION_RELAND
 }
 
-/// The landing verdict of a DONE task's latest DONE run: parked when its
-/// most recent landing record is a park with no later `Landed` and no
-/// attributed resolution marker at least as recent (the rule `fw status`
-/// and the landing re-drive apply). A probe resolution means the work
-/// landed; an operator one abandoned the strand, which stays parked with
-/// that reason.
 fn landing_park(
     control: &dyn HarnessStore,
     claims: Option<&dyn ClaimStore>,
@@ -694,7 +570,6 @@ fn landing_park(
     })
 }
 
-/// The latest instant `run_id`'s lifecycle moved (its newest transition).
 fn last_transition(
     control: &dyn HarnessStore,
     run_id: Option<&String>,
@@ -707,8 +582,6 @@ fn last_transition(
         .and_then(|lifecycle| lifecycle.timestamps.values().max().copied()))
 }
 
-/// The prepare/preflight skips recorded for `row` under `scope` since its
-/// latest run last moved, newest last.
 fn prepare_skips(
     control: &dyn HarnessStore,
     claims: Option<&dyn ClaimStore>,
@@ -730,17 +603,12 @@ fn prepare_skips(
         .collect())
 }
 
-/// Why a member still pending is not running, for the summary.
 fn pending_detail(env: &ScopeEnv<'_>, row: &TaskStatusRow) -> Result<String, ClaimStoreError> {
     if let Some(claims) = env.claims
         && let Some(claim) = claims.load_claim(&row.task_id)?
     {
-        // No lease instant: a live peer's heartbeat moves it every few
-        // seconds, and the waiting line is logged once per change.
         return Ok(format!("claimed by {}", claim.worker_id));
     }
-    // An unclaimed member this worker's account is paused from claiming
-    // waits the pause out: it expires, or an operator clears it.
     if row.state != TaskState::InProgress
         && let (Some(claims), Some(account)) = (env.claims, env.pause_account)
         && let Some(until) =
@@ -795,10 +663,6 @@ fn own_outcome(
     })
 }
 
-/// A member selection could still pick -- unless its sandbox keeps failing
-/// to prepare, its done prerequisite's phase has not reached the base, or
-/// its definition went invalid since start-up: each of those parks it
-/// (selection would skip it every poll, so waiting would idle forever).
 fn pending_outcome(
     control: &dyn HarnessStore,
     listing: &Listing,
@@ -845,11 +709,6 @@ fn pending_outcome(
     Ok(ScopeOutcome::Pending { detail })
 }
 
-/// Where every named task of `plan` stands under `scope`.
-///
-/// A named task still pending whose in-scope prerequisite (transitively)
-/// settled without verifying can never become runnable: it is reported
-/// `Blocked` on that prerequisite, so the scope settles instead of idling.
 pub fn evaluate_scope(
     source: &dyn WorkSource,
     control: &dyn HarnessStore,

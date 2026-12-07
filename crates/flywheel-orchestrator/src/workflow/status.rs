@@ -1,7 +1,3 @@
-//! The `status` verb: one line per active task plus the stranded surface
-//! (parked landings, pre-run stops, store-backed landing strands), the
-//! `--json` projection, and the `--rollup` evidence-derived view.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
@@ -28,7 +24,6 @@ use super::pauses::{active_pauses, session_pause_line};
 use super::select::{StatusRow, reachability_held_prerequisites, snapshots, status_rows};
 use super::{WorkflowError, py_json_dumps_indent2, python_path_str};
 
-/// A `LandingParked` event with its ledger timestamp.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Park {
     pub ts: DateTime<Utc>,
@@ -46,8 +41,6 @@ impl Park {
     }
 }
 
-/// Decode `blocked_requires_json` into its predicate objects; `None` when
-/// absent or not a JSON list (non-object entries are dropped).
 pub fn parse_blocked_requires(payload: Option<&str>) -> Option<Vec<Map<String, Value>>> {
     let payload = payload?;
     let data: Value = serde_json::from_str(payload).ok()?;
@@ -65,9 +58,6 @@ pub fn parse_blocked_requires(payload: Option<&str>) -> Option<Vec<Map<String, V
     )
 }
 
-/// The persisted predicate's primary identifier (`name` for
-/// `command_grader` / `env_var_set`, `path` for `file_exists`), `?` when
-/// absent or of an unknown type.
 fn predicate_identifier(predicate: &Map<String, Value>) -> String {
     let key = match predicate.get("type").and_then(Value::as_str) {
         Some("command_grader") | Some("env_var_set") => "name",
@@ -87,7 +77,6 @@ fn type_label(predicate: &Map<String, Value>) -> String {
     }
 }
 
-/// Render the persisted requires list as `type=identifier, ...`.
 pub fn format_blocked_on(predicates: &[Map<String, Value>]) -> String {
     predicates
         .iter()
@@ -96,8 +85,6 @@ pub fn format_blocked_on(predicates: &[Map<String, Value>]) -> String {
         .join(", ")
 }
 
-/// The pending manual gate's instruction for a row parked on
-/// AWAITING_APPROVAL whose ordinal addresses a manual grader.
 pub fn awaiting_instruction_for_row(row: &StatusRow) -> Option<&str> {
     if row.status.latest_status != Some(Status::AwaitingApproval) {
         return None;
@@ -109,11 +96,6 @@ pub fn awaiting_instruction_for_row(row: &StatusRow) -> Option<&str> {
     }
 }
 
-/// The most recent `LandingParked` on `run_id` that no later landing of the
-/// same run superseded, or `None`. A re-drive or `reland` that lands the run
-/// after a park appends a `Landed` witness at or after the park's timestamp
-/// (the rule `reland` applies to refuse an already-landed run); that park is
-/// history, not a strand.
 fn landing_park_for_run(
     store: &dyn HarnessStore,
     run_id: &str,
@@ -133,10 +115,6 @@ fn landing_park_for_run(
     Ok((!landed_after).then_some(park))
 }
 
-/// The landing strand `task_id` still surfaces on: the park on its latest
-/// DONE run when that park is a strand kind and no attributed resolution
-/// marker postdates it -- the same rule `status` applies, so `resolve` can
-/// clear exactly what `status` shows.
 pub(crate) fn unresolved_landing_strand(
     store: &dyn HarnessStore,
     stop_events: &[OrchestratorStopEventRecord],
@@ -161,11 +139,6 @@ pub(crate) fn unresolved_landing_strand(
         .then_some(park))
 }
 
-/// The pre-run stop ledger folded two ways in one pass: the latest
-/// unresolved stop per subject (a `stop-resolved` row of ANY attribution
-/// clears the subject; only a later stop re-surfaces it), and the latest
-/// *attributed* resolution instant per subject (the only markers that clear
-/// a landing strand).
 fn fold_stop_events(
     events: &[OrchestratorStopEventRecord],
 ) -> (
@@ -187,8 +160,6 @@ fn fold_stop_events(
     (latest, resolved_at)
 }
 
-/// Persisted worker ids of the in-flight runs (RUNNING / VALIDATING /
-/// AWAITING_APPROVAL), keyed by run id; an unset id is `None`.
 fn live_worker_ids(
     store: &dyn HarnessStore,
 ) -> Result<BTreeMap<String, Option<String>>, StoreError> {
@@ -207,8 +178,6 @@ fn live_worker_ids(
         .collect())
 }
 
-/// The `landing` object of a queued task's `--json` entry:
-/// `{state, position, queued_at, batch: null|{id, index, size}}`.
 fn landing_json(view: &LandingView) -> Value {
     json!({
         "state": view.state.as_str(),
@@ -222,8 +191,6 @@ fn landing_json(view: &LandingView) -> Value {
     })
 }
 
-/// The text form's `landing:` value: `queued #<position>` while waiting,
-/// `batch <id> <index>/<size>` while its batch is under the standing verify.
 fn landing_text(view: &LandingView) -> String {
     match (view.state, &view.batch) {
         (LandingState::Verifying, Some(batch)) => {
@@ -249,8 +216,6 @@ fn detail_suffix(detail: &str) -> String {
     }
 }
 
-/// The phase label a row renders under: the task file's directory, else the
-/// source ref, else `external`.
 fn phase_label(row: &StatusRow) -> String {
     let dir_name = row
         .task_file()
@@ -267,9 +232,6 @@ fn phase_label(row: &StatusRow) -> String {
     "external".to_owned()
 }
 
-/// Every not-done listed task held behind unlanded prerequisites, keyed by
-/// the dependent, each with those prerequisite ids in prerequisite order --
-/// the landed-only predicate selection applies (spec 00086, D-4).
 pub(crate) fn waiting_on_landing(
     rows: &[StatusRow],
     store: &dyn HarnessStore,
@@ -310,17 +272,6 @@ fn cmd_status_rollup(
     Ok(0)
 }
 
-/// Print the state of every active task (text or `--json`), unioned with
-/// the stranded surface: a parked DONE run renders `stranded:`, a pre-run
-/// stop keyed to a task renders `stopped:`, and subjects with no active row
-/// (source-level stops, strands whose task file left the listing) render as
-/// their own `[no active row]` entries. An attributed resolution marker
-/// clears a strand; a park appended after it is a fresh recurrence. The
-/// text form leads with one `session-pause:` line per active pause; the
-/// `--json` array is unchanged. A task with a live entry in
-/// `landing_queue` (spec 00089) carries `landing: queued #<position>` /
-/// `landing: batch <id> <index>/<size>` and the `--json` `landing` object;
-/// every other task carries neither.
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_status(
     args: &StatusArgs,
@@ -354,8 +305,6 @@ pub fn cmd_status(
         None => BTreeMap::new(),
     };
 
-    // One ledger read per DONE run, shared by the per-row annotation and
-    // the store-backed strand surface.
     let mut park_by_run: BTreeMap<String, Option<Park>> = BTreeMap::new();
     let mut park_for = |run_id: &str| -> Result<Option<Park>, StoreError> {
         if let Some(cached) = park_by_run.get(run_id) {
@@ -374,8 +323,6 @@ pub fn cmd_status(
             parked_landings.insert(run_id.clone(), park);
         }
     }
-    // The latest DONE run per task across the whole store, so a strand
-    // outlives the active listing (spec 00077, criterion 6).
     let mut landing_strands: BTreeMap<String, Park> = BTreeMap::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let done = store.list_lifecycles(&LifecycleFilter::default().with_statuses([Status::Done]))?;
@@ -487,8 +434,6 @@ pub fn cmd_status(
         return Ok(0);
     }
 
-    // Account-scoped session pauses lead the listing: one line per pause
-    // still holding workers back; expired and cleared ones print nothing.
     for pause in active_pauses(claims, Utc::now())? {
         writeln!(out, "{}", session_pause_line(&pause))?;
     }
@@ -669,9 +614,6 @@ mod tests {
         serde_json::from_str(&run_status(tmp, store, claims, true, false)).unwrap()
     }
 
-    /// The seeded scenario the goldens render (see the embedded
-    /// expectations below): seven listed tasks across two phases plus
-    /// rowless stops and a rowless strand.
     fn scenario() -> (TempDir, InMemoryStore, InMemoryClaimStore) {
         let tmp = TempDir::new().unwrap();
         let ph1 = tmp.path().join("active").join("01-phase");
@@ -1022,8 +964,6 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("active")).unwrap();
         let store = InMemoryStore::new();
         let claims = InMemoryClaimStore::new();
-        // A parked DONE run whose task left the listing and that never
-        // wrote a stop row: status surfaces it, so resolve must clear it.
         let lc = seed_done(&store, "zz");
         park(
             &store,
@@ -1066,8 +1006,6 @@ mod tests {
         let (code, _, err) = resolve("again", later);
         assert_eq!(code, 1);
         assert!(err.contains("(already resolved)"), "{err}");
-        // A park after the marker is a fresh recurrence: surfaced and
-        // resolvable again.
         park(
             &store,
             &lc.run_id,
@@ -1090,7 +1028,6 @@ mod tests {
     fn a_park_the_same_run_later_landed_past_is_not_a_strand() {
         let later = t0() + chrono::Duration::seconds(30);
         for kind in [PARK_KIND_HELD_OUT_GATE, PARK_KIND_STANDING_VERIFY] {
-            // Listed row: re-drive landed the run after its park.
             let tmp = TempDir::new().unwrap();
             write_task(&tmp.path().join("active/01/a.json"), "a", &[]);
             let store = InMemoryStore::new();
@@ -1104,7 +1041,6 @@ mod tests {
                     .get("stranded")
                     .is_none()
             );
-            // A park after that landing is a fresh strand again.
             park(
                 &store,
                 &lc.run_id,
@@ -1117,8 +1053,6 @@ mod tests {
                     .contains(&format!("stranded: {kind} -- red again"))
             );
         }
-        // Rowless strand (task file left the listing): same rule, and
-        // resolve has nothing to abandon once the run landed.
         let tmp = TempDir::new().unwrap();
         let store = InMemoryStore::new();
         let lc = seed_done(&store, "zz");
@@ -1289,7 +1223,6 @@ mod tests {
             run_status(&tmp, &store, &claims, false, false),
             "  a [no active row]  stranded: divergent-base -- cannot fast-forward\n"
         );
-        // Attributed resolutions clear it; a plain archival marker does not.
         for attribution in [
             RESOLUTION_ATTRIBUTION_PROBE,
             RESOLUTION_ATTRIBUTION_OPERATOR,
@@ -1305,7 +1238,6 @@ mod tests {
         let (tmp, store, claims) = strand(false, PARK_KIND_DIVERGENT_BASE);
         resolution(&claims, "a", "", t0() + Duration::hours(1));
         assert_eq!(status_json(&tmp, &store, &claims).len(), 1);
-        // A park after the resolution is a fresh recurrence.
         resolution(
             &claims,
             "a",
@@ -1325,11 +1257,8 @@ mod tests {
             payload[0]["stranded"]["detail"],
             json!("re-parked after resolution")
         );
-        // Non-strand parks keep the active-listing-only behavior.
         let (tmp, store, claims) = strand(false, PARK_KIND_HELD_OUT_GATE);
         assert!(status_json(&tmp, &store, &claims).is_empty());
-        // A listed strand renders on its row, never duplicated, and honors
-        // resolutions on the row too.
         let (tmp, store, claims) = strand(true, PARK_KIND_DIVERGENT_BASE);
         let payload = status_json(&tmp, &store, &claims);
         assert_eq!(payload.len(), 1);
@@ -1397,7 +1326,6 @@ mod tests {
                 "landing re-drive exhausted",
             )
             .unwrap();
-        // A re-land that parks appends no resolution: stop and strand stay.
         park(
             &store,
             "run-a",
@@ -1408,7 +1336,6 @@ mod tests {
         let entry = &status_json(&tmp, &store, &claims)[0];
         assert_eq!(entry["stopped"]["kind"], json!(PARK_KIND_STANDING_VERIFY));
         assert_eq!(entry["stranded"]["detail"], json!("re-land parked"));
-        // A landed re-land's `reland` resolution clears both.
         resolution(
             &claims,
             "a",
@@ -1457,10 +1384,6 @@ mod tests {
         assert!(parse_blocked_requires(Some("nope")).is_none());
     }
 
-    // --- landing queue (spec 00089) ---------------------------------------
-
-    /// `fw status` over a listing of DONE tasks `a`, `b`, `c` with the
-    /// landing queue at `queue`.
     fn landing_status(
         tmp: &TempDir,
         store: &InMemoryStore,
@@ -1503,7 +1426,6 @@ mod tests {
         (tmp, store, InMemoryClaimStore::new(), queue)
     }
 
-    /// Hold `task_id`'s claim as `worker` with a lease well past now.
     fn hold_claim(claims: &InMemoryClaimStore, task_id: &str, worker: &str) {
         claims
             .acquire_claim(
@@ -1517,7 +1439,6 @@ mod tests {
             .expect("claim acquired");
     }
 
-    /// Enqueue `task_id`'s DONE run as owned by `owner`, `secs` after `t0()`.
     fn enqueue(
         queue: &LandingQueue,
         task_id: &str,
@@ -1553,7 +1474,6 @@ mod tests {
         let (tmp, store, claims, queue) = landing_scenario();
         hold_claim(&claims, "a", "w1");
         hold_claim(&claims, "b", "w2");
-        // b queued first: it is #1 even though a sorts first by id.
         enqueue(&queue, "a", "w1", 20);
         enqueue(&queue, "b", "w2", 10);
 
@@ -1593,7 +1513,6 @@ mod tests {
                 "batch": null,
             })
         );
-        // Every pre-existing key is still carried.
         let a = entry_for(&payload, "a");
         for key in [
             "task_id",
@@ -1661,7 +1580,6 @@ mod tests {
     #[test]
     fn landing_status_is_omitted_when_not_queued() {
         let (tmp, store, claims, queue) = landing_scenario();
-        // An empty (absent) queue: every DONE task carries no landing.
         let text = landing_status(&tmp, &store, &claims, &queue, false);
         assert!(!text.contains("landing:"), "{text}");
         let payload: Vec<Value> =
@@ -1671,7 +1589,6 @@ mod tests {
             "{payload:?}"
         );
 
-        // Only the queued one gains it; the landed ones without an entry don't.
         hold_claim(&claims, "b", "w2");
         enqueue(&queue, "b", "w2", 10);
         let payload: Vec<Value> =
@@ -1684,7 +1601,6 @@ mod tests {
     #[test]
     fn landing_status_drops_a_dead_owner_entry() {
         let (tmp, store, claims, queue) = landing_scenario();
-        // a's owner holds no claim; c's claim is held by another worker.
         enqueue(&queue, "a", "w-dead", 10);
         hold_claim(&claims, "c", "w-other");
         enqueue(&queue, "c", "w3", 15);
@@ -1704,9 +1620,6 @@ mod tests {
         assert_eq!(entry_for(&payload, "b")["landing"]["position"], json!(1));
     }
 
-    /// Two parked DONE prerequisites (`p2` listed before `p1` in `dep`'s
-    /// prerequisites), one landed-clean DONE prerequisite `q` with its own
-    /// dependent `free`.
     fn waiting_on_landing_scenario() -> (TempDir, InMemoryStore, InMemoryClaimStore) {
         let tmp = TempDir::new().unwrap();
         let ph = tmp.path().join("active").join("01-phase");
@@ -1724,8 +1637,6 @@ mod tests {
             park(&store, &lc.run_id, kind, "parked", t0());
         }
         seed_done(&store, "q");
-        // A held-out-gate park is routed to the human-review queue, which
-        // records its stop row (the strand `resolve` abandons).
         let claims = InMemoryClaimStore::new();
         claims
             .record_human_review(
@@ -1815,7 +1726,6 @@ mod tests {
         let store = InMemoryStore::new();
         seed_done(&store, "p");
         let claims = InMemoryClaimStore::new();
-        // DONE, never parked, claim still held by a live worker: mid-landing.
         let claim = claims
             .acquire_claim("p", "worker-1", Utc::now(), 3600.0, &BTreeSet::new())
             .unwrap()
@@ -1861,7 +1771,6 @@ mod tests {
             (code, String::from_utf8(out).unwrap())
         };
 
-        // p2 resolved: dep is still held on p1, so nothing is released.
         let (code, out) = resolve("p2", t0() + Duration::minutes(1));
         assert_eq!(code, 0);
         assert_eq!(
@@ -1875,7 +1784,6 @@ mod tests {
             .unwrap();
         assert_eq!(dep["unlanded_prerequisites"], json!(["p1"]));
 
-        // p1 resolved: both of its waiting dependents are freed, in status listing order.
         let (code, out) = resolve("p1", t0() + Duration::minutes(2));
         assert_eq!(code, 0);
         assert_eq!(
@@ -1885,11 +1793,9 @@ mod tests {
         let text = run_status(&tmp, &store, &claims, false, false);
         assert!(!text.contains("waiting_on_landing"), "{text}");
 
-        // A refused resolve prints nothing on stdout, like the plain verb.
         let (code, out) = resolve("p1", t0() + Duration::minutes(3));
         assert_eq!((code, out.as_str()), (1, ""));
 
-        // A resolve releasing nobody is byte-identical to the plain verb.
         let lone = seed_done(&store, "lone");
         park(&store, &lone.run_id, PARK_KIND_STANDING_VERIFY, "x", t0());
         let (_, wrapped) = resolve("lone", t0() + Duration::minutes(4));
@@ -1908,7 +1814,6 @@ mod tests {
         );
     }
 
-    /// `fw status` (text or `--json`) over `claims` with an empty listing.
     fn pause_status(claims: &dyn ClaimStore, json: bool) -> String {
         let args = StatusArgs {
             json,
@@ -1930,7 +1835,6 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
-    /// Record an active pause on `account` for `run_id`, `hours` out.
     fn active_pause(claims: &dyn ClaimStore, account: &str, run_id: &str, hours: i64) -> String {
         let now = Utc::now();
         let until = claims
@@ -1940,8 +1844,6 @@ mod tests {
         format_pause_time(until)
     }
 
-    /// A SQLite claim store plus a pre-account (`NULL`) row for `run_id`,
-    /// written the way a pre-v11 store reads back.
     fn store_with_legacy_pause(dir: &TempDir, run_id: &str) -> (SqliteClaimStore, String) {
         let db = dir.path().join("claims.sqlite");
         let claims = SqliteClaimStore::open(&db).unwrap();

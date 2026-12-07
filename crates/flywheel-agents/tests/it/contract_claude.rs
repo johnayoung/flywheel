@@ -1,8 +1,3 @@
-//! Adapter contract suite (design doc section 17) through the real stack:
-//! `AgentRuntime` + `LocalHost` + the claude-code CLI adapter drive the
-//! fake vendor CLI end to end (real subprocess, real stream-json parsing,
-//! real fold, real control protocol). No vendor CLI required.
-
 use crate::common;
 
 use common::{ScenarioBuilder, fake_claude, read_pid_file, wait_dead};
@@ -90,7 +85,6 @@ async fn happy_path_sequences_and_sources() {
     assert_eq!(merged, (1..=merged.len() as u64).collect::<Vec<_>>());
     assert!(events.iter().all(|e| e.source == "claude-code"));
     assert!(raw.iter().all(|e| e.adapter_id == "claude-code"));
-    // The prompt itself is recorded raw on the stdin stream before any stdout.
     assert_eq!(raw[0].stream, "stdin");
     assert_eq!(raw[0].native_type.as_deref(), Some("user"));
     assert!(raw[1..].iter().all(|e| e.stream == "stdout"));
@@ -189,7 +183,6 @@ async fn timeout_terminates_the_whole_agent_process_tree() {
     .await;
     assert_eq!(run.failure.as_ref().unwrap().error_type, "timeout");
     let grandchild = read_pid_file(&dir.path().join("grandchild.pid"), Duration::ZERO).await;
-    // The grandchild ignores SIGTERM: only the group SIGKILL sweep stops it.
     assert!(wait_dead(grandchild, Duration::from_secs(5)).await);
 }
 
@@ -212,7 +205,6 @@ async fn dropping_a_run_future_mid_flight_kills_the_process_tree() {
             _ = &mut run => panic!("the hanging run cannot finish"),
             pid = read_pid_file(&pid_file, Duration::from_secs(10)) => pid,
         }
-        // `run` is dropped here without the runtime ever cancelling it.
     };
     assert!(wait_dead(grandchild, Duration::from_secs(5)).await);
 }
@@ -257,8 +249,6 @@ async fn working_directory_respected() {
 #[tokio::test]
 async fn environment_marker_passes_through_and_account_only_strips_key() {
     let dir = tempfile::tempdir().unwrap();
-    // The extras travel through the plan environment (not the test process
-    // env), so both cases are exercised without mutating global state.
     let (run, _) = drive(
         ScenarioBuilder::claude(fake_claude(dir.path()), "env", dir.path().to_path_buf())
             .env("TEST_MARKER", "marker-123")

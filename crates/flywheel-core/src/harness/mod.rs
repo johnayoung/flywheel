@@ -1,29 +1,3 @@
-//! Harness: the single-task orchestration loop.
-//!
-//! Wires the invoker, the envelope parser, the prompt builder, and the
-//! grader runners into one driver: given a [`Task`] and a [`Lifecycle`], [`run_task`] carries the
-//! lifecycle to a terminal status (`done` / `failed`) or pauses it
-//! (`interrupted` / `awaiting_approval`) using a single owned state machine.
-//!
-//! The harness is the **sole owner of lifecycle transitions**: graders
-//! persist receipts, the invoker captures agent signals, the envelope parser
-//! classifies the iteration outcome -- but only this module appends the
-//! `TransitionedTo` events that move a lifecycle. Every transition goes
-//! through the domain-event ledger ([`state::Run::append`]); the in-memory
-//! lifecycle is the fold of that log.
-//!
-//! Per `docs/loop.md`'s detection map this module dispatches on the envelope
-//! `intent` (`verify` / `blocked` / `continue` / `abort`), transcript budget
-//! breaches, malformed / missing / duplicate / truncated envelopes (protocol
-//! failures, never coerced to `continue`), invoker crashes, transient rate
-//! limits, the repeated-failure (STUCK) and tuple-repetition (THRASH) loop
-//! guards, the inter-message hang watchdog, the wall-clock iteration
-//! deadline, the context-recovery policy (boundary and mid-turn), per-run
-//! budget ceilings, the manual-approval gate, and the landability gate.
-//!
-//! What `docs/loop.md` still leaves open is explicitly deferred (see
-//! [`DEFERRED_LOOP_SUBSYSTEMS`]) and not papered over with heuristics.
-
 mod attempt;
 mod iterate;
 mod ops;
@@ -79,11 +53,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
-/// `docs/loop.md` subsystems still open after the safety-net work. They are
-/// intentionally not implemented here so the "not silently faked" assertion
-/// holds; the mechanical detectors that did ship (repeated-failure STUCK,
-/// tuple-repetition THRASH, the hang watchdog mechanism) are deliberately
-/// not in this list.
 pub const DEFERRED_LOOP_SUBSYSTEMS: [&str; 5] = [
     "thrash net-diff detection (sub-problem b)",
     "thrash input-novelty score (sub-problem c)",
@@ -92,53 +61,16 @@ pub const DEFERRED_LOOP_SUBSYSTEMS: [&str; 5] = [
     "blocked_implicit same-question-re-asked detection",
 ];
 
-/// The stable prefix every per-run budget-ceiling breach error carries
-/// (specs 00039/00042): the durable discriminator a work re-driver uses to
-/// tell a budget kill from an `intent=abort`.
 pub const BUDGET_CEILING_ERROR_PREFIX: &str = "budget ceiling breached:";
 
-/// The default agent id the harness builds its cold-session judge and
-/// summarizer for when no injected seam is configured.
 pub const DEFAULT_AGENT_ID: &str = "claude-code";
 
-/// The default turn cap for the recovery summarizer's cold session.
 pub const DEFAULT_SUMMARIZER_MAX_TURNS: u32 = 8;
 
-/// The awaitable sleep seam the transient rate-limit retry waits on.
 pub type SleepFn = Arc<dyn Fn(f64) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
-/// The git-free landability hook (spec 00061): `None` when the finished
-/// change is landable, a non-empty reason when it is not.
 pub type LandabilityGate = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
-/// Per-run harness knobs.
-///
-/// * `max_retries` -- the validation retry budget consumed by
-///   [`Lifecycle::is_retry_eligible`].
-/// * `max_cost_usd` / `max_tokens` / `wall_clock_seconds` -- PER-RUN
-///   cumulative ceilings checked after the per-iteration rollup but before
-///   grading; a breach ends the run terminal `FAILED` (non-retryable) with a
-///   `harness.budget_ceiling_breached` event. `0` disables each.
-/// * `max_iterations_per_attempt` -- caps the inner `intent=continue` loop.
-/// * `max_transient_retries` / `transient_backoff` / `transient_sleep` --
-///   the SEPARATE bounded budget for re-invoking a rate-limited iteration.
-/// * `artifacts_root` -- base directory for per-attempt `attempt-NNN`
-///   subdirectories (falls back to the lifecycle's `artifacts_dir`).
-/// * `agent_context` -- the immutable snapshot persisted on every attempt.
-/// * `worktree` / `grader_env` -- the command graders' and judge's working
-///   directory and full replacement environment.
-/// * `rubric_judge_model` / `rubric_judge_max_turns` / `rubric_judge_retries`
-///   / `rubric_judge_invoke` -- the rubric judge knobs and test seam.
-/// * `loop_guard` -- STUCK / THRASH thresholds plus `hang_timeout_seconds`.
-/// * `deadlines` -- the default-on wall-clock ceilings per call class.
-/// * `context_window_tokens` / `context_recovery_trigger_ratio` /
-///   `max_context_recoveries` / `recovery_summarizer_invoke` -- the
-///   context-recovery policy (disabled while the capacity is `None`).
-/// * `landability_gate` -- consulted at the verify-passed `-> DONE` edge.
-/// * `checkpoint_nudge_seconds` / `checkpoint_progress_probe` -- threaded
-///   onto every invocation request for the live checkpoint nudge.
-/// * `agent_id` / `recovery_summarizer_max_turns` -- the cold-session agent
-///   the default judge / summarizer run on.
 #[derive(Clone)]
 pub struct HarnessConfig {
     pub max_retries: u32,
@@ -247,14 +179,11 @@ impl fmt::Debug for HarnessConfig {
     }
 }
 
-/// An out-of-range [`HarnessConfig`] knob, rejected at `run_task` entry
-/// rather than silently clamped.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct HarnessConfigError(pub String);
 
 impl HarnessConfig {
-    /// Validate the knobs.
     pub fn validate(&self) -> Result<(), HarnessConfigError> {
         let ratio = self.context_recovery_trigger_ratio;
         if !ratio.is_finite() || ratio <= 0.0 || ratio > 1.0 {
@@ -273,12 +202,6 @@ impl HarnessConfig {
     }
 }
 
-/// Final return value of [`run_task`].
-///
-/// `lifecycle` is the lifecycle in its terminal-or-paused state;
-/// `attempts` is the full attempt history as persisted (in `number`
-/// order); `session_limit_reset` carries the derived session-limit reset
-/// instant when the run fast-aborted on a future reset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HarnessOutcome {
     pub lifecycle: Lifecycle,
@@ -286,13 +209,6 @@ pub struct HarnessOutcome {
     pub session_limit_reset: Option<DateTime<Utc>>,
 }
 
-/// Every failure [`run_task`] can surface to its caller.
-///
-/// Every variant except [`HarnessError::Interrupted`] is the "entry crash"
-/// class: the harness records one `harness.crash` event, walks the
-/// lifecycle to `FAILED`, and returns the error. `Interrupted` is the
-/// re-raised operator shutdown: the open attempt was finalized in-band and
-/// the lifecycle parked `INTERRUPTED`.
 #[derive(Debug, thiserror::Error)]
 pub enum HarnessError {
     #[error("harness config: {0}")]
@@ -310,7 +226,6 @@ pub enum HarnessError {
 }
 
 impl HarnessError {
-    /// A stable error-class label.
     pub fn error_type(&self) -> &'static str {
         match self {
             HarnessError::Config(_) => "HarnessConfigError",
@@ -326,8 +241,6 @@ impl HarnessError {
     }
 }
 
-/// The injectable seams of one [`run_task`] call: the telemetry sink, the
-/// wall and monotonic clocks, and the shutdown signal.
 #[derive(Clone, Default)]
 pub struct RunOptions {
     pub sink: Option<SharedSink>,
@@ -377,11 +290,6 @@ pub(crate) fn default_monotonic() -> MonotonicClock {
     Arc::new(monotonic_seconds)
 }
 
-/// Mutable per-`run_task` recovery accounting (spec 00018 FR-4).
-///
-/// `recoveries_used` is shared with the mid-turn threshold checker so the
-/// boundary and mid-turn paths decrement the same budget; `pending_handoff`
-/// is consumed exactly once by the next attempt's first iteration prompt.
 pub(crate) struct RecoveryState {
     pub recoveries_used: Arc<AtomicU32>,
     pub pending_handoff: Option<RecoveryHandoff>,
@@ -396,33 +304,11 @@ impl RecoveryState {
     }
 }
 
-/// Mutable per-`run_task` holder for a derived session-limit reset.
 #[derive(Default)]
 pub(crate) struct SessionLimitState {
     pub reset_at: Option<DateTime<Utc>>,
 }
 
-/// Drive `task` against `lifecycle` to a terminal or paused status.
-///
-/// The flow per `docs/loop.md`:
-///
-/// 1. Persist the task definition and seed the lifecycle by appending the
-///    `LifecycleInitialized` event (the resume case -- the row already exists
-///    -- is swallowed and the persisted row then wins over the caller's
-///    in-memory fields). Bring `pending` / `interrupted` to `ready`.
-/// 2. While not terminal / parked: `ready -> running`, start an attempt,
-///    drive iterations, classify the terminal iteration (see
-///    `attempt::run_attempt_body`), and on `failed_validation` /
-///    `internal_error` consult [`Lifecycle::is_retry_eligible`] -- `ready`
-///    with `harness.retry_scheduled` when retries remain, else `failed`.
-/// 3. Return the lifecycle and the full attempt history.
-///
-/// `lifecycle` is mutated in place so the caller's handle reflects the same
-/// state the outcome carries, on every exit path. `store` failures and
-/// other infrastructure faults are recorded as one `harness.crash`
-/// (`classification='entry_error'`) with the lifecycle walked to `FAILED`,
-/// then returned; an operator shutdown returns
-/// [`HarnessError::Interrupted`] after the in-band `INTERRUPTED` park.
 pub async fn run_task(
     task: &Task,
     lifecycle: &mut Lifecycle,
@@ -441,9 +327,6 @@ pub async fn run_task(
     ));
     let store = Arc::new(MirroringStore::new(store, telemetry.clone()));
 
-    // Persist the task definition before seeding the lifecycle so every run
-    // records the exact task it executed; the digest pins this run to its
-    // task version via LifecycleInitialized -> Lifecycle.task_content_hash.
     let task_content_hash = store.save_task(task, clock())?;
     lifecycle.task_content_hash = task_content_hash.clone();
 
@@ -469,9 +352,6 @@ pub async fn run_task(
     );
     match seed {
         Ok(()) => {}
-        // Resume: the row was persisted by a prior run_task call. Fall
-        // through to the load so the canonical state replaces any stale
-        // fields the caller may be holding.
         Err(StoreError::Conflict(StoreConflictError::LifecycleAlreadyExists { .. })) => {}
         Err(err) => {
             *lifecycle = run.snapshot();
@@ -502,15 +382,10 @@ pub async fn run_task(
     let outcome = match outcome {
         Ok((attempts, session_limit_reset)) => Ok((attempts, session_limit_reset)),
         Err(HarnessError::Interrupted) => Err(HarnessError::Interrupted),
-        Err(err) => {
-            // Everything else is internal failure: record one harness.crash
-            // and walk the lifecycle to FAILED before surfacing the error so
-            // the worker still exits non-zero with the original fault.
-            match record_entry_crash(&run, &err) {
-                Ok(()) => Err(err),
-                Err(secondary) => Err(secondary.into()),
-            }
-        }
+        Err(err) => match record_entry_crash(&run, &err) {
+            Ok(()) => Err(err),
+            Err(secondary) => Err(secondary.into()),
+        },
     };
 
     *lifecycle = run.snapshot();
@@ -530,7 +405,6 @@ async fn drive(
     let mut recovery_state = RecoveryState::new();
     let mut session_state = SessionLimitState::default();
 
-    // Entry-time normalization: bring resumable states to `ready`.
     match run.status() {
         Status::Pending | Status::Interrupted => run.transition(Status::Ready, "")?,
         _ => {}
@@ -585,9 +459,6 @@ async fn drive(
     Ok(session_state)
 }
 
-/// Per-status walk from an entry-crash detection point to `FAILED`. Statuses
-/// absent from this table (DONE, FAILED, INTERRUPTED, AWAITING_APPROVAL) are
-/// terminal or quiescent -- no walk is attempted.
 fn entry_crash_path(status: Status) -> &'static [Status] {
     match status {
         Status::Pending => &[Status::Ready, Status::Running, Status::Failed],
@@ -599,11 +470,6 @@ fn entry_crash_path(status: Status) -> &'static [Status] {
     }
 }
 
-/// Emit one `harness.crash` (`classification='entry_error'`) and walk the
-/// lifecycle to `FAILED` along the legal edge set from its current status.
-/// A transition failure (an optimistic-concurrency loser racing another
-/// worker on the same run) propagates so the caller learns its lifecycle is
-/// owned elsewhere.
 fn record_entry_crash(run: &Run, err: &HarnessError) -> Result<(), StoreError> {
     let error = format!("harness entry crash: {}: {err}", err.error_type());
     run.emit(

@@ -1,13 +1,3 @@
-//! Autopilot decisions as audit-ledger rows.
-//!
-//! Every autopilot pass records one [`KIND_CYCLE`] row (its outcome, tier
-//! verdicts, counts, and -- for a failed pass -- the error) plus one
-//! [`KIND_DECISION`] row per finding it emitted or dropped (with the
-//! reason). An approve / deny of a gate autopilot's work waits on records
-//! [`KIND_APPROVE`] / [`KIND_DENY`]. Rows go to the core store's
-//! append-only `audit_log` ([`LedgerStore`]); the daemon's activity file
-//! stays the liveness record only.
-
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 
@@ -18,18 +8,12 @@ use crate::autopilot_activity::{
     CycleSummary, DISCOVERY_NOT_CONSULTED, DroppedSummary, EmittedSummary,
 };
 
-/// One pass: outcome, tier verdicts, counts.
 pub const KIND_CYCLE: &str = "autopilot.cycle";
-/// One finding emitted as a task or dropped, with the reason.
 pub const KIND_DECISION: &str = "autopilot.decision";
-/// An autopilot gate approved.
 pub const KIND_APPROVE: &str = "autopilot.approve";
-/// An autopilot gate denied.
 pub const KIND_DENY: &str = "autopilot.deny";
-/// The prefix every autopilot ledger kind shares.
 pub const KIND_PREFIX: &str = "autopilot.";
 
-/// How the pass was driven (`--once`, or a daemon cycle).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassMode {
     Once,
@@ -52,7 +36,6 @@ fn object(value: Value) -> JsonObject {
     }
 }
 
-/// The `autopilot.cycle` payload of a completed pass.
 pub fn cycle_payload(cycle: i64, mode: PassMode, result: &AutopilotPassResult) -> JsonObject {
     let tiers = |tiers: &[crate::autopilot::Tier]| -> Vec<u8> {
         tiers.iter().map(|t| u8::from(*t)).collect()
@@ -89,8 +72,6 @@ pub fn cycle_payload(cycle: i64, mode: PassMode, result: &AutopilotPassResult) -
     }))
 }
 
-/// Every row one completed pass records: the cycle row, then one decision
-/// row per emitted task and per dropped finding.
 pub fn pass_entries(
     cycle: i64,
     mode: PassMode,
@@ -137,7 +118,6 @@ pub fn pass_entries(
     entries
 }
 
-/// The `autopilot.cycle` row of a pass that failed.
 pub fn failed_cycle_entry(
     cycle: i64,
     mode: PassMode,
@@ -160,7 +140,6 @@ pub fn failed_cycle_entry(
     )
 }
 
-/// Append a completed pass's rows; returns how many were written.
 pub fn record_pass(
     store: &dyn LedgerStore,
     cycle: i64,
@@ -175,7 +154,6 @@ pub fn record_pass(
     Ok(entries.len())
 }
 
-/// Append a failed pass's cycle row.
 pub fn record_failed_pass(
     store: &dyn LedgerStore,
     cycle: i64,
@@ -189,10 +167,6 @@ pub fn record_failed_pass(
         .map(|_| ())
 }
 
-/// The [`CycleSummary`] an `autopilot.cycle` row describes (the shape the
-/// activity record and the hub's view share), or `None` for any other
-/// kind. A failed pass reads as a cycle that decided nothing, its reason
-/// naming the error.
 pub fn cycle_summary(entry: &LedgerEntry) -> Option<CycleSummary> {
     if entry.kind != KIND_CYCLE {
         return None;
@@ -260,7 +234,6 @@ pub fn cycle_summary(entry: &LedgerEntry) -> Option<CycleSummary> {
     })
 }
 
-/// One gate decision on autopilot's work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateDecisionRecord<'a> {
     pub approve: bool,
@@ -269,13 +242,10 @@ pub struct GateDecisionRecord<'a> {
     pub gate: u32,
     pub attempt: u32,
     pub command_id: i64,
-    /// Who decided (`hub`, `cli`, ...).
     pub actor: &'a str,
     pub with_feedback: bool,
 }
 
-/// The `autopilot.approve` / `autopilot.deny` row of `decision` (the
-/// feedback text itself is not copied: it rides the control command).
 pub fn gate_decision_entry(decision: &GateDecisionRecord<'_>, at: DateTime<Utc>) -> LedgerEntry {
     let kind = if decision.approve {
         KIND_APPROVE
@@ -297,7 +267,6 @@ pub fn gate_decision_entry(decision: &GateDecisionRecord<'_>, at: DateTime<Utc>)
     .with_run_id(decision.run_id)
 }
 
-/// Append the row of one gate decision.
 pub fn record_gate_decision(
     store: &dyn LedgerStore,
     decision: &GateDecisionRecord<'_>,

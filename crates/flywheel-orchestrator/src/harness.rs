@@ -1,23 +1,3 @@
-//! The harness manifest (vision M8): which agent setup a project's workers
-//! run, as numbered versions an operator promotes on eval evidence.
-//!
-//! A version is a [`Setup`]: the model, rules appended to the agent's
-//! system prompt, and agent env. Each is live-appliable by the worker with
-//! nothing written into the repo, so an eval trial applies a candidate the
-//! same way a worker applies the promoted one (the trial's home carries a
-//! one-version manifest). The worker reads the manifest every cycle and
-//! records the version it ran under on every attempt (`agent_context`
-//! `harness = v3:1a2b3c4d5e6f`).
-//!
-//! Fallback is automatic:
-//! - an unreadable manifest falls back to the last good copy
-//!   (`harness.json.prev`, kept on each write), else to no harness;
-//! - a promoted version whose live first attempts pass clearly less often
-//!   than its predecessor's is rolled back by [`guard`] (an event says
-//!   why), and the operator decides again.
-//!
-//! The manifest lives at `$FLYWHEEL_HOME/projects/<id>/harness.json`.
-
 use chrono::{DateTime, Utc};
 use flywheel_core::lifecycle::Outcome;
 use flywheel_core::store::{AttemptStore, LifecycleFilter, LifecycleStore};
@@ -28,24 +8,16 @@ use std::path::{Path, PathBuf};
 
 pub const FILE: &str = "harness.json";
 pub const SCHEMA: u32 = 1;
-/// The most rules text a version carries.
 pub const MAX_RULES_BYTES: usize = 8 * 1024;
-/// The `agent_context` key an attempt's harness is pinned under.
 pub const CONTEXT_KEY: &str = "harness";
-/// Finished first attempts each side needs before [`guard`] judges.
 pub const GUARD_MIN_ATTEMPTS: usize = 6;
-/// How much lower a promoted version's first-attempt pass rate may be
-/// than its predecessor's before [`guard`] rolls it back.
 pub const GUARD_DROP: f64 = 0.25;
-/// The predecessor's newest first attempts [`guard`] compares against.
 pub const GUARD_WINDOW: usize = 30;
 
-/// What a harness version changes about the agent, all live-appliable.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Setup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Appended to the agent's system prompt (Claude Code).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -74,7 +46,6 @@ impl Setup {
         Ok(())
     }
 
-    /// SHA-256 of the canonical JSON (hex).
     pub fn hash(&self) -> String {
         let canonical = serde_json::to_vec(self).unwrap_or_default();
         hex::encode(Sha256::digest(canonical))
@@ -85,28 +56,23 @@ impl Setup {
     }
 }
 
-/// One promoted setup.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Version {
     pub n: u32,
     pub setup: Setup,
     pub hash: String,
-    /// The eval variant it was promoted from, and that variant's hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant_hash: Option<String>,
     pub promoted_at: DateTime<Utc>,
-    /// The version it replaced (`None`: the repo's own setup).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced: Option<u32>,
-    /// The eval evidence it was promoted on (run, baseline, verdicts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<serde_json::Value>,
 }
 
 impl Version {
-    /// `v3:1a2b3c4d5e6f`: what an attempt records.
     pub fn label(&self) -> String {
         format!("v{}:{}", self.n, &self.hash[..12.min(self.hash.len())])
     }
@@ -118,7 +84,6 @@ pub enum EventKind {
     Promoted,
     Rejected,
     RolledBack,
-    /// Rolled back by [`guard`], not by the operator.
     FellBack,
 }
 
@@ -133,13 +98,10 @@ impl EventKind {
     }
 }
 
-/// The manifest's ledger: every decision, newest last.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     pub at: DateTime<Utc>,
     pub kind: EventKind,
-    /// The version it made current (promote, rollback; `None`: the repo's
-    /// own setup), or the rejected variant's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub n: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -152,7 +114,6 @@ pub struct Event {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub schema: u32,
-    /// The version workers run (`None`: the repo's own setup).
     #[serde(default)]
     pub current: Option<u32>,
     #[serde(default)]
@@ -172,7 +133,6 @@ impl Default for Manifest {
     }
 }
 
-/// The manifest's path in a project dir.
 pub fn path_in(project_dir: &Path) -> PathBuf {
     project_dir.join(FILE)
 }
@@ -192,7 +152,6 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 impl Manifest {
-    /// A one-version manifest (an eval trial's home): `setup` as v1.
     pub fn single(setup: Setup, variant: Option<String>, variant_hash: Option<String>) -> Self {
         let hash = setup.hash();
         Self {
@@ -212,7 +171,6 @@ impl Manifest {
         }
     }
 
-    /// `Ok(None)` when there is none.
     pub fn load(path: &Path) -> Result<Option<Self>, String> {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
@@ -248,8 +206,6 @@ impl Manifest {
         Ok(Some(manifest))
     }
 
-    /// The manifest, else the last good copy when it is unreadable; the
-    /// second value says why it fell back.
     pub fn load_or_last_good(path: &Path) -> Result<(Option<Self>, Option<String>), String> {
         match Self::load(path) {
             Ok(m) => Ok((m, None)),
@@ -260,8 +216,6 @@ impl Manifest {
         }
     }
 
-    /// Write it whole (a temp file renamed over it), then the same bytes
-    /// as the last good copy.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -271,10 +225,6 @@ impl Manifest {
         write_atomically(&prev_path(path), &text)
     }
 
-    /// Load (or the last good copy), change, and save under an exclusive
-    /// lock, so a worker's rollback and an operator's promote never drop
-    /// each other's write. `f` sees `None` when there is no manifest; it
-    /// is saved only when `f` returns `Ok` and `changed` is set.
     pub fn update<T>(
         path: &Path,
         f: impl FnOnce(&mut Option<Self>) -> Result<(T, bool), String>,
@@ -307,7 +257,6 @@ impl Manifest {
         self.current.and_then(|n| self.version(n))
     }
 
-    /// Make `setup` the current version.
     pub fn promote(
         &mut self,
         setup: Setup,
@@ -342,7 +291,6 @@ impl Manifest {
         Ok(self.versions.last().expect("just pushed"))
     }
 
-    /// Record a candidate left unpromoted, with its evidence.
     pub fn reject(&mut self, variant: &str, why: &str, evidence: Option<serde_json::Value>) {
         self.events.push(Event {
             at: Utc::now(),
@@ -354,8 +302,6 @@ impl Manifest {
         });
     }
 
-    /// Return to what the current version replaced; the version it lands
-    /// on (`None`: the repo's own setup).
     pub fn roll_back(&mut self, kind: EventKind, why: &str) -> Result<Option<u32>, String> {
         let active = self
             .active()
@@ -374,8 +320,6 @@ impl Manifest {
     }
 }
 
-/// The version a worker runs now. An unreadable manifest falls back to the
-/// last good copy, else to none; the second value says why.
 pub fn load_active(project_dir: &Path) -> (Option<Version>, Option<String>) {
     match Manifest::load_or_last_good(&path_in(project_dir)) {
         Ok((manifest, why)) => (manifest.and_then(|m| m.active().cloned()), why),
@@ -383,11 +327,8 @@ pub fn load_active(project_dir: &Path) -> (Option<Version>, Option<String>) {
     }
 }
 
-/// The newest runs [`guard`] reads.
 const GUARD_RUNS: usize = 300;
 
-/// Whether each run's first attempt passed, per harness label, newest
-/// first (the newest [`GUARD_RUNS`] runs).
 fn first_attempts<S: LifecycleStore + AttemptStore + ?Sized>(
     store: &S,
 ) -> Result<BTreeMap<String, Vec<bool>>, String> {
@@ -432,12 +373,6 @@ fn rate(rows: &[bool]) -> f64 {
     rows.iter().filter(|ok| **ok).count() as f64 / rows.len() as f64
 }
 
-/// The live tripwire: why the current version should be rolled back, if
-/// it should. Its first attempts (at least [`GUARD_MIN_ATTEMPTS`]) pass
-/// at a rate more than [`GUARD_DROP`] below its predecessor's newest
-/// [`GUARD_WINDOW`] (the repo's own setup: attempts pinned to no
-/// harness). Coarse by design: the eval is the gate; this catches a
-/// promotion that breaks live work.
 pub fn guard<S: LifecycleStore + AttemptStore + ?Sized>(
     store: &S,
     manifest: &Manifest,
@@ -477,8 +412,6 @@ pub fn guard<S: LifecycleStore + AttemptStore + ?Sized>(
     Ok(None)
 }
 
-/// Run [`guard`] and, when it trips, roll back and save; the reason when
-/// it did.
 pub fn guard_and_fall_back<S: LifecycleStore + AttemptStore + ?Sized>(
     store: &S,
     project_dir: &Path,
@@ -552,8 +485,6 @@ mod tests {
         m.promote(setup("b"), None, None, None, "second").unwrap();
         m.save(&path_in(dir.path())).unwrap();
         assert_eq!(load_active(dir.path()).0.unwrap().n, 2);
-        // A rollback through the locked update is what the copy keeps: a
-        // broken file never brings back the version rolled back from.
         let to = Manifest::update(&path_in(dir.path()), |m| {
             let m = m.as_mut().unwrap();
             Ok((m.roll_back(EventKind::FellBack, "worse")?, true))
@@ -568,7 +499,6 @@ mod tests {
             "the last write, not the one before it"
         );
         assert!(why.unwrap().contains("last good copy"));
-        // An edit that breaks a version's hash is unreadable, not run.
         let text = std::fs::read_to_string(prev_path(&path_in(dir.path()))).unwrap();
         std::fs::write(path_in(dir.path()), text.replacen("\"a\"", "\"edited\"", 1)).unwrap();
         assert!(

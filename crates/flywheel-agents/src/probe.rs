@@ -1,7 +1,3 @@
-//! Shared installation-probe helpers: executable lookup on `PATH`, the
-//! `--version` read with a timeout, and an explicit environment snapshot so
-//! probes are testable without touching the real process environment.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -10,7 +6,6 @@ use tokio::process::Command;
 
 pub const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The slice of the environment a probe inspects.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProbeEnvironment {
     pub path: Option<String>,
@@ -19,7 +14,6 @@ pub struct ProbeEnvironment {
 }
 
 impl ProbeEnvironment {
-    /// Snapshot the current process environment.
     pub fn from_process() -> Self {
         Self {
             path: std::env::var("PATH").ok(),
@@ -28,7 +22,6 @@ impl ProbeEnvironment {
         }
     }
 
-    /// A variable's value when set to something non-empty.
     pub fn var(&self, name: &str) -> Option<&str> {
         self.vars
             .get(name)
@@ -50,7 +43,6 @@ fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
-/// First `PATH` entry holding an executable named `name`.
 pub fn find_executable(name: &str, path: Option<&str>) -> Option<PathBuf> {
     let path = path?;
     std::env::split_paths(path)
@@ -59,8 +51,6 @@ pub fn find_executable(name: &str, path: Option<&str>) -> Option<PathBuf> {
         .find(|candidate| is_executable(candidate))
 }
 
-/// `<executable> --version`, trimmed stdout; `None` on spawn failure,
-/// timeout, non-zero exit, or empty output.
 pub async fn read_version(executable: &Path) -> Option<String> {
     let child = Command::new(executable)
         .arg("--version")

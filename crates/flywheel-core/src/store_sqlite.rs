@@ -1,52 +1,3 @@
-//! SQLite implementation of every store trait in [`crate::store`].
-//!
-//! The durable backend. Bootstraps the schema by executing the canonical
-//! `persistence-schema.sql` verbatim (embedded at compile time from its
-//! canonical path, so the DDL is never re-derived here), including its
-//! `PRAGMA journal_mode = WAL` and `PRAGMA foreign_keys = ON` directives.
-//! Wire format: timestamps use [`crate::event_serde::format_timestamp`], JSON columns use the same
-//! key names, `status` / `outcome` / `grader_type` are their snake_case
-//! wire strings, and `passed` is `0` / `1`.
-//!
-//! Per-connection invariants enforced on every open:
-//!
-//! * `PRAGMA busy_timeout` is set first, so the schema script (this
-//!   connection's first contended write) waits for a competing writer
-//!   instead of failing instantly.
-//! * `PRAGMA foreign_keys = ON` is re-asserted after the schema script so a
-//!   later schema-file edit cannot silently drop the guarantee.
-//! * WAL mode is sticky at the database level for file-backed databases and
-//!   falls back to `memory` for `:memory:` databases per SQLite semantics.
-//!
-//! Partitioning: every table carries the opaque `project_id` partition key
-//! ([`SqliteStoreOptions::partition`], default
-//! [`DEFAULT_PARTITION`](crate::store::DEFAULT_PARTITION)); every read and
-//! write binds it, so one file can hold many partitions without any of them
-//! observing another's rows. The schema version is checked before any DDL
-//! runs: a fresh file is created at the current version, a behind one is
-//! refused naming `fw db upgrade` ([`SqliteStore::upgrade`]), and a newer
-//! one is refused outright.
-//!
-//! Optimistic concurrency on `lifecycles.version` is a single
-//! `UPDATE ... WHERE project_id = ? AND run_id = ? AND version = ?` checked by rows affected; a
-//! zero-row result is disambiguated into
-//! [`StoreConflictError::LifecycleNotFound`] or
-//! [`StoreConflictError::OptimisticConcurrency`] by a follow-up read.
-//!
-//! `grader_results` is append-only: the trait surface exposes no update or
-//! delete verb, and `BEFORE UPDATE` / `BEFORE DELETE` triggers reject any raw
-//! mutation so the table matches the schema header even when a caller
-//! bypasses the store.
-//!
-//! Thread-safety: the single connection lives behind a `Mutex`, so the store
-//! is `Send + Sync` and shareable as `Arc<dyn HarnessStore>`; every public
-//! verb is one lock acquisition. A write that stays locked past
-//! `busy_timeout` (another process holding the file) is retried with a
-//! capped exponential backoff before the still-locked error surfaces.
-//!
-//! [`StoreConflictError::LifecycleNotFound`]: crate::store::StoreConflictError::LifecycleNotFound
-//! [`StoreConflictError::OptimisticConcurrency`]: crate::store::StoreConflictError::OptimisticConcurrency
-
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
@@ -78,16 +29,8 @@ use crate::store_memory::{
 };
 use crate::task::{GraderType, Task};
 
-/// The canonical DDL, embedded verbatim from its single source of truth.
 pub const SCHEMA_SQL: &str = include_str!("../schema/persistence-schema.sql");
 
-/// Indexes for the store's own access patterns that the canonical DDL does
-/// not declare: `list_lifecycles` filters on `task_id` (one task or a task
-/// set) and `status`, and every listing orders by `(updated_at DESC, run_id
-/// DESC)`; without these each read scans `lifecycles`. Applied
-/// post-bootstrap like the triggers below, so the canonical schema file is
-/// unchanged and an existing database gains them on its next open. Mirrors
-/// the Postgres store's `SUPPLEMENTARY_INDEXES`.
 const SUPPLEMENTARY_INDEXES: &str = "
 CREATE INDEX IF NOT EXISTS idx_lifecycles_task_id ON lifecycles(project_id, task_id);
 CREATE INDEX IF NOT EXISTS idx_lifecycles_updated_at
@@ -95,9 +38,6 @@ CREATE INDEX IF NOT EXISTS idx_lifecycles_updated_at
 CREATE INDEX IF NOT EXISTS idx_lifecycles_status ON lifecycles(project_id, status);
 ";
 
-/// The partitioned core tables, parents before children (the order an
-/// in-place upgrade re-keys them in). `schema_version` is the one table
-/// without a partition column.
 pub const PARTITIONED_TABLES: [&str; 9] = [
     "tasks",
     "task_versions",
@@ -110,17 +50,10 @@ pub const PARTITIONED_TABLES: [&str; 9] = [
     "audit_log",
 ];
 
-/// The audit-ledger tables (schema_version 14), a subset of
-/// [`PARTITIONED_TABLES`].
 pub const LEDGER_TABLES: [&str; 2] = ["transcripts", "audit_log"];
 
-/// The core schema-version sentinel table.
 pub const VERSION_TABLE: &str = "schema_version";
 
-/// Append-only enforcement on `grader_results` and the audit ledger
-/// (`transcripts`, `audit_log`). Applied post-bootstrap so
-/// the canonical schema file is unchanged; `IF NOT EXISTS` makes the
-/// triggers idempotent across reopens of the same file.
 const APPEND_ONLY_TRIGGERS: &str = "
 CREATE TRIGGER IF NOT EXISTS grader_results_no_update
 BEFORE UPDATE ON grader_results
@@ -159,37 +92,23 @@ BEGIN
 END;
 ";
 
-/// Default per-connection wait before SQLite reports `database is locked`.
 pub const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
-/// Bounded retry budget for the locked-past-`busy_timeout` path (the same
-/// budget convention as the harness's transient retries).
 pub const DEFAULT_MAX_TRANSIENT_RETRIES: u32 = 6;
-/// Capped exponential backoff defaults:
-/// `base * factor^attempt`, held at `cap`.
 pub const DEFAULT_BACKOFF_BASE: Duration = Duration::from_millis(500);
 pub const DEFAULT_BACKOFF_FACTOR: f64 = 2.0;
 pub const DEFAULT_BACKOFF_CAP: Duration = Duration::from_secs(30);
 
-/// An injectable sleep for the transient-retry backoff (tests capture the
-/// waits deterministically instead of blocking on a real clock).
 pub type SleepFn = Arc<dyn Fn(Duration) + Send + Sync>;
 
-/// Construction options for [`SqliteStore`].
 #[derive(Clone)]
 pub struct SqliteStoreOptions {
-    /// Per-connection `PRAGMA busy_timeout`.
     pub busy_timeout: Duration,
-    /// Retries after a write stays locked past `busy_timeout`.
     pub max_transient_retries: u32,
     pub backoff_base: Duration,
     pub backoff_factor: f64,
     pub backoff_cap: Duration,
-    /// `None` sleeps on the real clock.
     pub transient_sleep: Option<SleepFn>,
-    /// `None` gives the store its own [`RunNotifier`].
     pub notifier: Option<Arc<RunNotifier>>,
-    /// The opaque partition key (`project_id` column) every read and write
-    /// is scoped to. Supplied by whoever opens the store.
     pub partition: String,
 }
 
@@ -224,10 +143,7 @@ impl fmt::Debug for SqliteStoreOptions {
 }
 
 impl SqliteStoreOptions {
-    /// The capped wait for 0-based retry `attempt`.
     pub fn delay_for(&self, attempt: u32) -> Duration {
-        // An exponent past i32::MAX saturates (the result is capped below);
-        // a wrapping cast would turn it negative and collapse the delay.
         let exponent = i32::try_from(attempt).unwrap_or(i32::MAX);
         let scaled = self.backoff_base.as_secs_f64() * self.backoff_factor.powi(exponent);
         let capped = scaled.min(self.backoff_cap.as_secs_f64()).max(0.0);
@@ -235,12 +151,6 @@ impl SqliteStoreOptions {
     }
 }
 
-/// SQLite implementation of every store trait.
-///
-/// Each instance owns one connection in autocommit mode (each statement is
-/// its own transaction unless a verb opens an explicit `BEGIN IMMEDIATE`).
-/// WAL mode gives concurrent readers visibility while a writer is active.
-/// Per-connection prepared-statement cache size (see `from_connection`).
 const STATEMENT_CACHE_CAPACITY: usize = 64;
 
 pub struct SqliteStore {
@@ -258,13 +168,10 @@ impl fmt::Debug for SqliteStore {
 }
 
 impl SqliteStore {
-    /// Open (creating if absent) and bootstrap the database at `path`, bound
-    /// to [`DEFAULT_PARTITION`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::open_with(path, SqliteStoreOptions::default())
     }
 
-    /// Open the database at `path` bound to `partition`.
     pub fn open_partition(path: impl AsRef<Path>, partition: &str) -> Result<Self, StoreError> {
         Self::open_with(
             path,
@@ -275,9 +182,6 @@ impl SqliteStore {
         )
     }
 
-    /// Migrate the core tables of the database at `path` in place to
-    /// [`CURRENT_SCHEMA_VERSION`], filling the partition column of existing
-    /// rows with `partition`. See [`upgrade_connection`].
     pub fn upgrade(path: impl AsRef<Path>, partition: &str) -> Result<SchemaUpgrade, StoreError> {
         let mut conn = Connection::open(path).map_err(db)?;
         upgrade_connection(&mut conn, partition)
@@ -291,7 +195,6 @@ impl SqliteStore {
         Self::from_connection(conn, options)
     }
 
-    /// An ephemeral in-process database.
     pub fn in_memory() -> Result<Self, StoreError> {
         Self::in_memory_with(SqliteStoreOptions::default())
     }
@@ -306,26 +209,17 @@ impl SqliteStore {
             .notifier
             .clone()
             .unwrap_or_else(|| Arc::new(RunNotifier::new()));
-        // Hot reads and writes go through `prepare_cached`; size the
-        // per-connection statement cache so the distinct shapes (the
-        // filter-dependent `list_lifecycles` pair included) stay resident
-        // instead of evicting each other at rusqlite's default of 16.
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         let store = Self {
             conn: Mutex::new(conn),
             notifier,
             options,
         };
-        // Bootstrap under the same transient-retry envelope as every other
-        // write: N workers opening one fresh file race the schema DDL, and a
-        // loser that stays locked past busy_timeout must back off and re-run
-        // (the script is idempotent) rather than fail the open.
         let busy_timeout = store.options.busy_timeout;
         store.with_retry(|conn| bootstrap(conn, busy_timeout))?;
         Ok(store)
     }
 
-    /// The notifier every `append_domain_event` signals after committing.
     pub fn notifier(&self) -> &Arc<RunNotifier> {
         &self.notifier
     }
@@ -334,22 +228,15 @@ impl SqliteStore {
         &self.options
     }
 
-    /// The partition key every read and write is scoped to.
     pub fn partition(&self) -> &str {
         &self.options.partition
     }
 
-    /// Run `f` against the underlying connection under the store's lock.
-    ///
-    /// The escape hatch for consumers that share the database file (the
-    /// orchestrator's own tables) and for inspection; the store's own
-    /// invariants are not re-checked on whatever `f` does.
     pub fn with_connection<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
         let conn = self.lock();
         f(&conn)
     }
 
-    /// Close the connection, surfacing any failure to flush.
     pub fn close(self) -> Result<(), StoreError> {
         let conn = self
             .conn
@@ -364,15 +251,6 @@ impl SqliteStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Run `op`, retrying a write that stayed locked past `busy_timeout`.
-    ///
-    /// Every store verb is one atomic unit (an autocommit statement, or an
-    /// explicit immediate transaction that rolls back on error), so a
-    /// locked error is raised before any row commits and re-running
-    /// double-applies nothing. Non-transient failures (schema mismatch,
-    /// version conflict, corrupt row) surface immediately. On budget
-    /// exhaustion the last locked error propagates, never a fabricated
-    /// success.
     fn with_retry<T>(
         &self,
         mut op: impl FnMut(&mut Connection) -> Result<T, StoreError>,
@@ -396,13 +274,8 @@ impl SqliteStore {
     }
 }
 
-// --- Bootstrap ------------------------------------------------------------------------
-
 fn bootstrap(conn: &mut Connection, busy_timeout: Duration) -> Result<(), StoreError> {
     conn.busy_timeout(busy_timeout).map_err(db)?;
-    // A store whose sentinel already records the current version was
-    // created whole (see below), so re-running the idempotent DDL takes no
-    // write lock: an open of an existing store never waits on a writer.
     if recorded_version(conn, VERSION_TABLE).map_err(db)?
         == Recorded::Version(Some(CURRENT_SCHEMA_VERSION))
     {
@@ -413,23 +286,11 @@ fn bootstrap(conn: &mut Connection, busy_timeout: Duration) -> Result<(), StoreE
         conn.execute_batch(SUPPLEMENTARY_INDEXES).map_err(db)?;
         return Ok(());
     }
-    // journal_mode cannot change inside a transaction; it is persistent, so
-    // setting it first (outside the bootstrap transaction) is idempotent.
     conn.execute_batch("PRAGMA journal_mode = WAL;")
         .map_err(db)?;
-    // Everything else -- a fresh file above all -- runs the version check
-    // and the DDL as ONE immediate transaction: concurrent openers of a
-    // fresh file serialize on the write lock, so none can read the
-    // half-created schema another is writing (partitioned tables present,
-    // sentinel not yet) and misread it as a foreign store.
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db)?;
-    // Version pin BEFORE any DDL: the current DDL indexes the partition
-    // column, which a behind store does not have yet. A fresh file (no core
-    // table at all) is created at the current version; anything not at the
-    // current version is refused (a behind store names the in-place
-    // upgrade; there is no implicit migration on open).
     match recorded_version(&tx, VERSION_TABLE).map_err(db)? {
         Recorded::Missing => {
             if any_table_exists(&tx, &PARTITIONED_TABLES).map_err(db)? {
@@ -443,27 +304,17 @@ fn bootstrap(conn: &mut Connection, busy_timeout: Duration) -> Result<(), StoreE
     tx.execute_batch(APPEND_ONLY_TRIGGERS).map_err(db)?;
     tx.execute_batch(SUPPLEMENTARY_INDEXES).map_err(db)?;
     tx.commit().map_err(db)?;
-    // A no-op inside a transaction, so it is set once the DDL committed.
     conn.execute_batch("PRAGMA foreign_keys = ON;")
         .map_err(db)?;
     Ok(())
 }
 
-// --- In-place upgrade -----------------------------------------------------------------
-
-/// What a schema-version sentinel table holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recorded {
-    /// The sentinel table does not exist.
     Missing,
-    /// The table exists; `None` when its `id = 1` row is missing or its
-    /// version is not a non-negative integer.
     Version(Option<u32>),
 }
 
-/// The version recorded in the sentinel `table` (a `(version, id)` table
-/// with one row at `id = 1`), read by column name so either column order
-/// reads the same.
 pub fn recorded_version(conn: &Connection, table: &str) -> rusqlite::Result<Recorded> {
     if !table_exists(conn, table)? {
         return Ok(Recorded::Missing);
@@ -480,7 +331,6 @@ pub fn recorded_version(conn: &Connection, table: &str) -> rusqlite::Result<Reco
     ))
 }
 
-/// Whether `table` exists in the main database.
 pub fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
@@ -489,7 +339,6 @@ pub fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     )
 }
 
-/// Whether any of `tables` exists.
 pub fn any_table_exists(conn: &Connection, tables: &[&str]) -> rusqlite::Result<bool> {
     for table in tables {
         if table_exists(conn, table)? {
@@ -499,7 +348,6 @@ pub fn any_table_exists(conn: &Connection, tables: &[&str]) -> rusqlite::Result<
     Ok(false)
 }
 
-/// `table`'s column names in declaration order.
 pub fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
@@ -515,12 +363,6 @@ fn missing_ddl(table: &str) -> rusqlite::Error {
     )
 }
 
-/// Re-create `table` from its statement in `ddl` (SQLite cannot change a
-/// primary key in place): create a shadow table with the current layout,
-/// copy every column both layouts share (plus `extra` = `(column, value)`
-/// when given), drop the old table, and rename the shadow into place.
-/// Columns the old layout lacks take their declared defaults. Must run with
-/// `foreign_keys` off (the caller's transaction re-checks them).
 fn rebuild_table(
     conn: &Connection,
     ddl: &str,
@@ -563,10 +405,6 @@ fn rebuild_table(
     Ok(())
 }
 
-/// Re-key `table` by the `project_id` partition column when it exists
-/// without one: rebuilt from `ddl` with every existing row assigned
-/// `partition`. Returns whether it rebuilt (absent or already-keyed tables
-/// are left alone, so a repeated upgrade is a no-op).
 pub fn partition_table(
     conn: &Connection,
     ddl: &str,
@@ -584,12 +422,6 @@ pub fn partition_table(
     Ok(true)
 }
 
-/// Add every column `ddl` declares for `table` that the live table lacks
-/// (v14 -> v15: the nullable `attempts.stop_reason_json`). Each declaration
-/// is nullable or carries its own default, so existing rows are kept as-is
-/// and read the new column as NULL or its default; nothing is backfilled.
-/// Returns the added column names; an absent table, or one already
-/// current, is left alone, so a repeated upgrade is a no-op.
 pub fn add_missing_columns(
     conn: &Connection,
     ddl: &str,
@@ -610,8 +442,6 @@ pub fn add_missing_columns(
     Ok(added)
 }
 
-/// Re-create the sentinel `table` from `ddl` when its first column is not
-/// `version` (the pre-v13 `(id, version)` order). Returns whether it did.
 pub fn version_column_first(conn: &Connection, ddl: &str, table: &str) -> rusqlite::Result<bool> {
     if !table_exists(conn, table)?
         || table_columns(conn, table)?.first().map(String::as_str) == Some("version")
@@ -622,7 +452,6 @@ pub fn version_column_first(conn: &Connection, ddl: &str, table: &str) -> rusqli
     Ok(true)
 }
 
-/// Fail when any of `tables` holds a row violating a foreign key.
 pub fn check_foreign_keys(conn: &Connection, tables: &[&str]) -> Result<(), StoreError> {
     for table in tables {
         if !table_exists(conn, table).map_err(db)? {
@@ -643,7 +472,6 @@ pub fn check_foreign_keys(conn: &Connection, tables: &[&str]) -> Result<(), Stor
     Ok(())
 }
 
-/// The refusal for a store older than any version the upgrade migrates.
 pub fn too_old_to_upgrade(label: &str, table: &str, observed: u32, oldest: u32) -> StoreError {
     StoreError::backend(std::io::Error::other(format!(
         "{label} is at {table}={observed}, older than the oldest version the in-place upgrade \
@@ -651,20 +479,6 @@ pub fn too_old_to_upgrade(label: &str, table: &str, observed: u32, oldest: u32) 
     )))
 }
 
-/// Migrate the core tables on `conn` in place to [`CURRENT_SCHEMA_VERSION`].
-///
-/// One `BEGIN IMMEDIATE` transaction (with `foreign_keys` off for the
-/// duration, re-checked before commit): every core table that lacks the
-/// `project_id` column is re-keyed with its rows assigned `partition`, every
-/// column the DDL declares that a table lacks is added (existing rows read
-/// it as NULL), the sentinel is re-created version-first, any missing table
-/// or index is created from the current DDL, and the version row is set
-/// current. Each step inspects the actual layout rather than trusting the
-/// recorded version, so the upgrade is idempotent: re-running it, or running
-/// it on a store whose tables are already keyed but whose version row is
-/// behind, succeeds and only fixes the version. A store with no core tables is
-/// created at the current version. A store newer than this build, or older
-/// than [`OLDEST_UPGRADABLE_SCHEMA_VERSION`], is refused untouched.
 pub fn upgrade_connection(
     conn: &mut Connection,
     partition: &str,
@@ -713,7 +527,6 @@ fn upgrade_in_transaction(
         if partition_table(&tx, &ddl, table, partition).map_err(db)? {
             partitioned.push(table.to_owned());
         }
-        // After any re-key (a rebuild already takes the current layout).
         add_missing_columns(&tx, &ddl, table).map_err(db)?;
     }
     version_column_first(&tx, &ddl, VERSION_TABLE).map_err(db)?;
@@ -734,14 +547,10 @@ fn upgrade_in_transaction(
     })
 }
 
-// --- Error helpers --------------------------------------------------------------------
-
 fn db(err: rusqlite::Error) -> StoreError {
     StoreError::backend(err)
 }
 
-/// Whether `err` is SQLite reporting the file still locked after
-/// `busy_timeout` elapsed (the transient class the retry wrapper covers).
 fn is_locked(err: &StoreError) -> bool {
     let StoreError::Backend(source) = err else {
         return false;
@@ -753,7 +562,6 @@ fn is_locked(err: &StoreError) -> bool {
     )
 }
 
-/// Whether an insert failed on the `lifecycles.run_id` primary key.
 fn is_duplicate_run(err: &rusqlite::Error) -> bool {
     match err {
         rusqlite::Error::SqliteFailure(ffi, message) => {
@@ -782,19 +590,14 @@ fn json_object(text: &str) -> Result<JsonObject, StoreError> {
     Ok(serde_json::from_str(text)?)
 }
 
-/// NULL for an empty identity-style string (`task_content_hash`, `source`),
-/// (`value or None`).
 fn null_if_empty(value: &str) -> Option<&str> {
     (!value.is_empty()).then_some(value)
 }
-
-// --- lifecycles -------------------------------------------------------------------------
 
 const LIFECYCLE_COLUMNS: &str = "run_id, task_id, status, version, retries, error, agent_output, \
      session_id, artifacts_dir, worker_id, timestamps_json, blocked_requires_json, \
      task_content_hash, awaiting_manual_ordinal, source";
 
-/// The `lifecycles` row as persisted, before any decoding.
 struct RawLifecycle {
     run_id: String,
     task_id: String,
@@ -834,7 +637,6 @@ impl RawLifecycle {
         })
     }
 
-    /// The lifecycle row with `attempts` empty; the caller attaches them.
     fn decode(self) -> Result<Lifecycle, StoreError> {
         let mut lifecycle = Lifecycle::new(self.task_id).with_run_id(self.run_id);
         lifecycle.worker_id = self.worker_id.unwrap_or_default();
@@ -886,8 +688,6 @@ fn ensure_task_identity(
     task_id: &str,
     now_iso: &str,
 ) -> Result<(), StoreError> {
-    // INSERT OR IGNORE preserves the original first_seen_at; the FK anchor
-    // exists after this call so versions and lifecycles can reference it.
     conn.execute(
         "INSERT OR IGNORE INTO tasks (project_id, id, first_seen_at, updated_at) \
          VALUES (?1, ?2, ?3, ?4)",
@@ -898,9 +698,6 @@ fn ensure_task_identity(
 }
 
 fn insert_lifecycle(conn: &Connection, p: &str, lifecycle: &Lifecycle) -> Result<(), StoreError> {
-    // Auto-register the task identity so lifecycles.task_id -> tasks(id)
-    // always holds, covering callers that seed a lifecycle without a prior
-    // save_task.
     let now_iso = format_timestamp(&Utc::now());
     ensure_task_identity(conn, p, &lifecycle.task_id, &now_iso)?;
     let result = conn.execute(
@@ -978,7 +775,6 @@ fn update_lifecycle_row(
     if affected == 1 {
         return Ok(());
     }
-    // Zero rows: disambiguate not-found from a version conflict.
     match stored_version(conn, p, &lifecycle.run_id)? {
         None => Err(StoreError::lifecycle_not_found(&lifecycle.run_id)),
         Some(actual) => Err(StoreError::optimistic_concurrency(
@@ -1016,9 +812,6 @@ fn load_lifecycle_row(
     Ok(Some(lifecycle))
 }
 
-/// The SQL filter for `list_lifecycles` (always scoped to the partition,
-/// bound as `?1`); `None` when the filter can match nothing (an empty status
-/// set).
 fn filter_clause(p: &str, filter: &LifecycleFilter) -> Option<(String, Vec<Box<dyn ToSql>>)> {
     let mut clauses: Vec<String> = vec!["l.project_id = ?1".to_owned()];
     let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(p.to_owned())];
@@ -1042,8 +835,6 @@ fn filter_clause(p: &str, filter: &LifecycleFilter) -> Option<(String, Vec<Box<d
         if task_ids.is_empty() {
             return None;
         }
-        // One JSON-array parameter rather than one placeholder per id, so the
-        // set size is not bounded by SQLITE_MAX_VARIABLE_NUMBER.
         clauses.push(format!(
             "l.task_id IN (SELECT value FROM json_each(?{}))",
             params.len() + 1
@@ -1054,9 +845,6 @@ fn filter_clause(p: &str, filter: &LifecycleFilter) -> Option<(String, Vec<Box<d
     Some((where_clause, params))
 }
 
-/// The `LIMIT` suffix for a [`LifecycleFilter::limit`]; empty when unbounded.
-/// The bound is inlined (it is a `usize`, never caller text) so each limit
-/// shape is one cached statement; a bound past `i64::MAX` is unbounded.
 fn limit_clause(limit: Option<usize>) -> String {
     match limit.and_then(|n| i64::try_from(n).ok()) {
         Some(n) => format!("LIMIT {n}"),
@@ -1074,10 +862,6 @@ fn list_lifecycle_rows(
     };
     let param_refs: Vec<&dyn ToSql> = params.iter().map(|p| p.as_ref()).collect();
     let limit_clause = limit_clause(filter.limit);
-    // Two queries regardless of row count: the ordered lifecycle rows, then
-    // every attempt of a selected run in one pass (joined on the same
-    // filtered, ordered, limited run set), grouped in memory. No per-row
-    // follow-up reads.
     let mut lifecycles: Vec<Lifecycle> = {
         let mut stmt = conn
             .prepare_cached(&format!(
@@ -1135,7 +919,6 @@ fn summarize_spend_rows(
     window: &SpendWindow,
 ) -> Result<SpendSummary, StoreError> {
     if window.is_unbounded() {
-        // The grand total is a single aggregate query.
         return conn
             .query_row(
                 "SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
@@ -1156,11 +939,6 @@ fn summarize_spend_rows(
             )
             .map_err(db);
     }
-    // A bounded window applies the half-open predicate against parsed
-    // instants, never a raw text compare, so rows written with any
-    // timestamp offset place identically across backends. Rows with no
-    // activity instant are excluded from every bounded window by contract
-    // and are filtered out in SQL.
     let mut stmt = conn
         .prepare_cached(
             "SELECT input_tokens, output_tokens, cache_creation_input_tokens,
@@ -1195,8 +973,6 @@ fn summarize_spend_rows(
     }
     Ok(summary)
 }
-
-// --- attempts -----------------------------------------------------------------------------
 
 const ATTEMPT_COLUMNS: &str = "a.number, a.attempt_run_id, a.started_at, a.ended_at, a.outcome, \
      a.agent_output, a.error, a.agent_context_json, a.input_tokens, a.output_tokens, \
@@ -1277,7 +1053,6 @@ impl RawAttempt {
         attempt.turns = self.turns;
         attempt.total_cost_usd = self.total_cost_usd;
         attempt.last_activity_at = opt_ts(self.last_activity_at.as_deref())?;
-        // NULL for attempts recorded before v15: never inferred.
         attempt.stop_reason = self
             .stop_reason_json
             .as_deref()
@@ -1293,10 +1068,6 @@ fn upsert_attempt(
     run_id: &str,
     attempt: &Attempt,
 ) -> Result<(), StoreError> {
-    // A true upsert on the (run_id, number) primary key: the existing row is
-    // updated in place rather than deleted and re-inserted, so dependent
-    // grader_results rows and the rowid are untouched. The harness records
-    // both the start and the finalization of an attempt through this verb.
     conn.execute(
         "INSERT INTO attempts (
             run_id, number, attempt_run_id, started_at, ended_at, outcome,
@@ -1385,12 +1156,6 @@ fn load_attempt_row(
     .transpose()
 }
 
-// --- events ---------------------------------------------------------------------------------
-
-/// `MAX(sequence) + 1` over the run's rows. Always called inside the append
-/// transaction (`BEGIN IMMEDIATE` serializes writers) so per-run ordering
-/// stays strictly monotonic; the `UNIQUE (project_id, run_id, sequence)`
-/// constraint backstops any writer that bypasses it.
 fn next_domain_sequence(conn: &Connection, p: &str, run_id: &str) -> Result<u64, StoreError> {
     conn.prepare_cached(
         "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE project_id = ?1 AND run_id = ?2",
@@ -1456,9 +1221,6 @@ fn list_domain_event_rows(
         .collect()
 }
 
-/// The run's highest-sequence `kind` row, walking the
-/// `(project_id, run_id, sequence)` unique index backwards and decoding only
-/// the matching row.
 fn latest_domain_event_row_of_kind(
     conn: &Connection,
     p: &str,
@@ -1480,9 +1242,6 @@ fn latest_domain_event_row_of_kind(
         .transpose()
 }
 
-/// Maintain the attempts / grader_results read-model projections inside the
-/// append transaction so they commit atomically with the event row and the
-/// lifecycle row.
 fn project_domain_event(
     conn: &Connection,
     p: &str,
@@ -1508,8 +1267,6 @@ fn project_domain_event(
         _ => Ok(()),
     }
 }
-
-// --- grader_results -------------------------------------------------------------------
 
 struct RawGraderResult {
     id: i64,
@@ -1611,8 +1368,6 @@ fn list_grader_result_rows(
     raws.into_iter().map(RawGraderResult::decode).collect()
 }
 
-// --- control_commands ------------------------------------------------------------------
-
 struct RawControlCommand {
     id: i64,
     run_id: String,
@@ -1645,8 +1400,6 @@ impl RawControlCommand {
         })
     }
 }
-
-// --- Trait implementations ----------------------------------------------------------------
 
 impl LifecycleStore for SqliteStore {
     fn create_lifecycle(&self, lifecycle: &Lifecycle) -> Result<(), StoreError> {
@@ -1700,10 +1453,6 @@ impl TaskStore for SqliteStore {
             (column("graders"), column("tags"), column("context"));
         let p = self.partition();
         self.with_retry(|conn| {
-            // One transaction so the identity row and the version row land
-            // together. The version row is immutable (INSERT OR IGNORE keeps
-            // the original created_at); the whole definition is part of the
-            // content hash.
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(db)?;
@@ -1813,10 +1562,6 @@ impl DomainEventStore for SqliteStore {
     ) -> Result<Lifecycle, StoreError> {
         let p = self.partition();
         let (folded, sequence) = self.with_retry(|conn| {
-            // BEGIN IMMEDIATE acquires the write lock up front so a
-            // concurrent appender cannot interleave between the version
-            // check and the write; a failure anywhere rolls the whole unit
-            // back when the transaction drops.
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(db)?;
@@ -1846,9 +1591,6 @@ impl DomainEventStore for SqliteStore {
             tx.commit().map_err(db)?;
             Ok((folded, sequence))
         })?;
-        // Signal only after the transaction commits so a woken consumer
-        // never observes a watermark for an uncommitted (or rolled-back)
-        // append.
         self.notifier.notify(&event.run_id, sequence);
         Ok(folded)
     }
@@ -1878,15 +1620,8 @@ impl AttemptStore for SqliteStore {
         let p = self.partition();
         self.with_retry(|conn| {
             let Some(expected) = expected_version else {
-                // Unconditional upsert: a direct caller's write, or the
-                // domain-event projection (already inside the
-                // version-checked append transaction).
                 return upsert_attempt(conn, p, run_id, attempt);
             };
-            // Versioned write (the harness's iteration-boundary aggregate
-            // rollup): verify the lifecycle's optimistic-concurrency key in
-            // the same transaction as the upsert so a stale worker cannot
-            // clobber counters after the run moved on.
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(db)?;
@@ -1938,9 +1673,6 @@ impl ControlCommandStore for SqliteStore {
         payload: JsonObject,
         now: DateTime<Utc>,
     ) -> Result<ControlCommandRecord, StoreError> {
-        // Persist verbatim. claimed_at is left NULL so the row joins the
-        // pending queue immediately; id is assigned by AUTOINCREMENT and is
-        // the enqueue-order key claim_commands consumes.
         let payload_json = Value::Object(payload.clone()).to_string();
         let enqueued_at = format_timestamp(&now);
         let p = self.partition();
@@ -1964,11 +1696,6 @@ impl ControlCommandStore for SqliteStore {
         run_id: &str,
         now: DateTime<Utc>,
     ) -> Result<Vec<ControlCommandRecord>, StoreError> {
-        // Claim-once is one atomic UPDATE: every still-pending row for the
-        // run flips to claimed_at = now in a single statement, so a racing
-        // claim (another worker, a watcher restart) finds no rows to take.
-        // RETURNING yields rows in arbitrary order; sort by id afterwards to
-        // honor the enqueue-order contract.
         let claimed_at = format_timestamp(&now);
         let p = self.partition();
         let mut records = self.with_retry(|conn| {
@@ -1998,9 +1725,6 @@ impl ControlCommandStore for SqliteStore {
     }
 
     fn delete_command(&self, command_id: i64) -> Result<(), StoreError> {
-        // Queue hygiene (spec 00025 FR-10): the consumer deletes an applied
-        // row only after the steering domain event committed. Unknown ids
-        // are a no-op by contract.
         let p = self.partition();
         self.with_retry(|conn| {
             conn.execute(
@@ -2126,7 +1850,6 @@ impl LedgerStore for SqliteStore {
             .newest
             .map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
         self.with_retry(|conn| {
-            // The newest `limit` matches (-1: all), re-read oldest first.
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT id, kind, at, run_id, payload_json FROM (
@@ -2250,9 +1973,6 @@ mod tests {
         assert_eq!(table_names(&store), expected);
     }
 
-    /// Openers racing on one fresh file (a daemon creating its store while
-    /// the hub's monitor opens it) all bootstrap it: none reads another's
-    /// half-created schema as a foreign store.
     #[test]
     fn concurrent_openers_of_a_fresh_file_all_bootstrap_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -2333,7 +2053,6 @@ mod tests {
         let path = dir.path().join("indexes.db");
         let store = SqliteStore::open(&path).unwrap();
         assert_eq!(lifecycle_indexes(&store), expected);
-        // A database bootstrapped before the indexes existed.
         store.with_connection(|conn| {
             conn.execute_batch(
                 "DROP INDEX idx_lifecycles_status; \
@@ -2509,7 +2228,6 @@ mod tests {
         };
         assert_eq!(schema.observed_version, Some(CURRENT_SCHEMA_VERSION + 99));
         assert_eq!(schema.expected_version, CURRENT_SCHEMA_VERSION);
-        // The upgrade refuses it too, and leaves the version alone.
         let err = SqliteStore::upgrade(&path, "p").unwrap_err();
         assert!(err.to_string().contains("newer flywheel"), "{err}");
         assert_eq!(
@@ -2541,7 +2259,6 @@ mod tests {
         assert!(err.is_schema_mismatch());
         assert!(err.to_string().contains("fw db upgrade"), "{err}");
 
-        // Tables are already keyed: the upgrade only fixes the version row.
         let upgrade = SqliteStore::upgrade(&path, "proj-a").unwrap();
         assert_eq!(upgrade.from, Some(CURRENT_SCHEMA_VERSION - 1));
         assert_eq!(upgrade.to, CURRENT_SCHEMA_VERSION);
@@ -2552,9 +2269,6 @@ mod tests {
         assert!(reopened.load_lifecycle("r1").unwrap().is_some());
     }
 
-    /// A real v12 database (the frozen pre-partition DDL) holding one run
-    /// with an attempt, an event, a grader receipt, a pending command, and
-    /// a saved task.
     fn seed_v12(path: &Path) {
         let raw = Connection::open(path).unwrap();
         raw.execute_batch(include_str!("../tests/fixtures/persistence-schema-v12.sql"))
@@ -2595,13 +2309,11 @@ mod tests {
         seed_v12(&path);
         let err = SqliteStore::open_partition(&path, "proj-x").unwrap_err();
         assert!(err.to_string().contains("fw db upgrade"), "{err}");
-        // The refused open changed nothing.
         assert_eq!(recorded(&path), Recorded::Version(Some(12)));
 
         let upgrade = SqliteStore::upgrade(&path, "proj-x").unwrap();
         assert_eq!(upgrade.from, Some(12));
         assert_eq!(upgrade.to, CURRENT_SCHEMA_VERSION);
-        // Every v12 table is re-keyed; the v14 ledger tables are created.
         assert_eq!(
             upgrade.partitioned,
             PARTITIONED_TABLES
@@ -2625,15 +2337,12 @@ mod tests {
             store.load_task_for_run("run-old").unwrap().unwrap().id,
             "t1"
         );
-        // New ledger rows continue after the migrated ids.
         let receipt = store.list_grader_results("run-old", 1).unwrap().remove(0);
         let appended = store.append_grader_result(&receipt).unwrap();
         assert!(appended.id > receipt.id);
-        // Another partition sees none of it.
         let other = SqliteStore::open_partition(&path, "proj-y").unwrap();
         assert!(other.load_lifecycle("run-old").unwrap().is_none());
         assert!(other.load_task("t1", None).unwrap().is_none());
-        // The append-only triggers and lifecycle indexes were re-created.
         assert_eq!(lifecycle_indexes(&store).len(), 3);
         let err = store
             .with_connection(|conn| conn.execute("DELETE FROM grader_results", []).unwrap_err());
@@ -2649,11 +2358,9 @@ mod tests {
         });
         store.close().unwrap();
         other.close().unwrap();
-        // Idempotent: a second upgrade re-keys nothing.
         assert!(SqliteStore::upgrade(&path, "proj-x").unwrap().is_noop());
     }
 
-    /// A real v13 database (the frozen pre-ledger DDL) holding one run.
     fn seed_v13(path: &Path) {
         let raw = Connection::open(path).unwrap();
         raw.execute_batch(include_str!("../tests/fixtures/persistence-schema-v13.sql"))
@@ -2695,7 +2402,6 @@ mod tests {
         let upgrade = SqliteStore::upgrade(&path, "proj-x").unwrap();
         assert_eq!(upgrade.from, Some(13));
         assert_eq!(upgrade.to, CURRENT_SCHEMA_VERSION);
-        // Nothing to re-key: v13 tables are already partitioned.
         assert!(upgrade.partitioned.is_empty());
         assert_eq!(
             recorded(&path),
@@ -2705,7 +2411,6 @@ mod tests {
         let store = SqliteStore::open_partition(&path, "proj-x").unwrap();
         let lifecycle = store.load_lifecycle("run-13").unwrap().unwrap();
         assert_eq!(lifecycle.version, 5);
-        // The pre-existing attempt reads back with no stop reason.
         assert_eq!(lifecycle.attempts.len(), 1);
         assert_eq!(lifecycle.attempts[0].stop_reason, None);
         let row = store
@@ -2730,7 +2435,6 @@ mod tests {
             store.list_ledger_entries(&LedgerFilter::default()).unwrap(),
             vec![entry]
         );
-        // The ledger is append-only at the database layer too.
         for statement in [
             "DELETE FROM transcripts",
             "UPDATE transcripts SET bytes = 0",
@@ -2744,13 +2448,9 @@ mod tests {
             );
         }
         store.close().unwrap();
-        // Idempotent.
         assert!(SqliteStore::upgrade(&path, "proj-x").unwrap().is_noop());
     }
 
-    /// A real v14 database (the frozen pre-stop-reason DDL) holding a run
-    /// with a finalized and an open attempt, its ledger, a grader receipt,
-    /// a pending command, a saved task, and audit-ledger rows.
     fn seed_v14(path: &Path) {
         let raw = Connection::open(path).unwrap();
         raw.execute_batch(include_str!("../tests/fixtures/persistence-schema-v14.sql"))
@@ -2798,7 +2498,6 @@ mod tests {
         raw.close().unwrap();
     }
 
-    /// Every row of `table`, restricted to `columns`, in rowid order.
     fn table_rows(
         conn: &Connection,
         table: &str,
@@ -2856,11 +2555,9 @@ mod tests {
         );
         {
             let raw = Connection::open(&path).unwrap();
-            // Every pre-existing row is kept verbatim, in place.
             for (table, (columns, rows)) in PARTITIONED_TABLES.iter().zip(&before) {
                 assert_eq!(&table_rows(&raw, table, columns), rows, "{table}");
             }
-            // The new column exists and nothing was backfilled into it.
             let reasons: Vec<Option<String>> = raw
                 .prepare("SELECT stop_reason_json FROM attempts ORDER BY rowid")
                 .unwrap()
@@ -2881,7 +2578,6 @@ mod tests {
         assert!(lifecycle.attempts.iter().all(|a| a.stop_reason.is_none()));
         let listed = store.list_lifecycles(&LifecycleFilter::default()).unwrap();
         assert!(listed[0].attempts.iter().all(|a| a.stop_reason.is_none()));
-        // New attempts record a reason alongside the old reasonless rows.
         let mut open = store.load_attempt("run-14", 2).unwrap().unwrap();
         open.stop_reason = Some(StopReason::Crash);
         store.save_attempt("run-14", &open, None).unwrap();
@@ -2895,7 +2591,6 @@ mod tests {
             None
         );
         store.close().unwrap();
-        // Idempotent.
         assert!(SqliteStore::upgrade(&path, "proj-x").unwrap().is_noop());
     }
 
@@ -2986,7 +2681,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("orphan.db");
         seed_v12(&path);
-        // An orphaned attempt (its run row is gone) fails the FK re-check.
         let raw = Connection::open(&path).unwrap();
         raw.execute_batch(
             "PRAGMA foreign_keys = OFF;
@@ -3018,7 +2712,6 @@ mod tests {
         let a = SqliteStore::open_partition(&path, "proj-a").unwrap();
         let b = SqliteStore::open_partition(&path, "proj-b").unwrap();
         assert_eq!(a.partition(), "proj-a");
-        // The same run and task ids exist independently in each partition.
         for store in [&a, &b] {
             store
                 .create_lifecycle(&Lifecycle::new("t").with_run_id("r1"))
@@ -3124,15 +2817,12 @@ mod tests {
         let release = {
             let holder = Arc::clone(&holder);
             Arc::new(move |_delay: Duration| {
-                // The first backoff releases the competing writer, so the
-                // next retry acquires the write lock and completes for real.
                 if let Some(blocker) = holder.lock().unwrap().take() {
                     blocker.execute_batch("ROLLBACK").unwrap();
                     blocker.close().unwrap();
                 }
             }) as SleepFn
         };
-        // Construct before the lock is taken so the bootstrap is uncontended.
         let store = SqliteStore::open_with(
             &path,
             SqliteStoreOptions {
@@ -3188,7 +2878,6 @@ mod tests {
         assert!(is_locked(&err), "{err}");
         assert!(err.to_string().to_lowercase().contains("locked"));
         assert_eq!(waits.lock().unwrap().len(), 2);
-        // WAL lets this read see the last committed snapshot: nothing leaked.
         assert!(store.load_lifecycle("r1").unwrap().is_none());
         blocker.execute_batch("ROLLBACK").unwrap();
     }
@@ -3244,8 +2933,6 @@ mod tests {
                 .create_lifecycle(&Lifecycle::new("t").with_run_id(run_id))
                 .unwrap();
         }
-        // Writes inside one microsecond share an updated_at; the documented
-        // order then falls back to the greater run_id first.
         store.with_connection(|conn| {
             conn.execute(
                 "UPDATE lifecycles SET updated_at = '2026-05-28T12:00:00.000000+00:00'",

@@ -1,14 +1,3 @@
-//! Run transcript bodies and their ledger rows.
-//!
-//! A run's transcript body is its per-run JSONL file (written by
-//! [`crate::telemetry_file::FileTelemetrySink`]). When the run finalizes,
-//! [`finalize_transcript`] records one [`TranscriptRecord`] in the store:
-//! the body's `file://` URI, the SHA-256 of its bytes at that moment, their
-//! count, the run id, and the time. Rows are append-only and kept forever;
-//! the bodies are not: [`sweep_expired`] deletes bodies older than a
-//! retention window and [`purge_bodies`] deletes all of them, and neither
-//! touches a row.
-
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,13 +8,10 @@ use sha2::{Digest, Sha256};
 
 use crate::store::{LedgerStore, StoreError, TranscriptRecord};
 
-/// The URI scheme prefix every transcript row carries.
 pub const FILE_URI_PREFIX: &str = "file://";
 
-/// Seconds in one retention day.
 const SECONDS_PER_DAY: u64 = 86_400;
 
-/// Recording a transcript row failed.
 #[derive(Debug, thiserror::Error)]
 pub enum TranscriptError {
     #[error("reading transcript {path}: {source}")]
@@ -38,9 +24,6 @@ pub enum TranscriptError {
     Store(#[from] StoreError),
 }
 
-/// `file://` + the absolute form of `path` (canonical when it exists;
-/// relative paths are anchored at the working directory). Not
-/// percent-encoded: the URI names the path byte-for-byte.
 pub fn file_uri(path: &Path) -> String {
     let absolute = path.canonicalize().unwrap_or_else(|_| {
         if path.is_absolute() {
@@ -52,12 +35,10 @@ pub fn file_uri(path: &Path) -> String {
     format!("{FILE_URI_PREFIX}{}", absolute.to_string_lossy())
 }
 
-/// The path a `file://` URI names, or `None` for any other scheme.
 pub fn uri_path(uri: &str) -> Option<PathBuf> {
     uri.strip_prefix(FILE_URI_PREFIX).map(PathBuf::from)
 }
 
-/// Lowercase hex SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
@@ -67,12 +48,6 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Record the transcript body at `path` for `run_id` in `store`.
-///
-/// Reads the file's bytes once, hashes exactly those bytes, and appends a
-/// row (`uri`, `sha256`, `bytes`, `run_id`, `created_at = now`). A run that
-/// wrote no transcript (the file does not exist) records nothing and
-/// returns `Ok(None)`.
 pub fn finalize_transcript(
     store: &dyn LedgerStore,
     path: &Path,
@@ -100,8 +75,6 @@ pub fn finalize_transcript(
     Ok(Some(store.append_transcript(&record)?))
 }
 
-/// Every regular file under `dir` (recursively), or none when `dir` does
-/// not exist.
 fn body_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let entries = match fs::read_dir(dir) {
@@ -122,9 +95,6 @@ fn body_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Delete every transcript body under `dir` last modified more than
-/// `retention_days` days before `now`; `0` keeps every body forever.
-/// Returns the deleted paths. Ledger rows are untouched.
 pub fn sweep_expired(dir: &Path, retention_days: u64, now: SystemTime) -> io::Result<Vec<PathBuf>> {
     if retention_days == 0 {
         return Ok(Vec::new());
@@ -147,8 +117,6 @@ pub fn sweep_expired(dir: &Path, retention_days: u64, now: SystemTime) -> io::Re
     Ok(deleted)
 }
 
-/// Delete every transcript body under `dir` now. Returns the deleted
-/// paths. Ledger rows are untouched.
 pub fn purge_bodies(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut deleted = Vec::new();
     for path in body_files(dir)? {
@@ -163,7 +131,6 @@ fn remove(path: &Path, deleted: &mut Vec<PathBuf>) -> io::Result<()> {
             deleted.push(path.to_path_buf());
             Ok(())
         }
-        // A concurrent sweep got there first.
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }

@@ -1,29 +1,5 @@
-//! The sandbox network policy to Docker network resolution (spec 00044 G6).
-//!
-//! The honest network model: the orchestrator owns *attachment*, the
-//! operator owns the *proxy*. Network policy is mapped to a Docker
-//! `--network` choice rather than a bespoke iptables/netns firewall:
-//!
-//! - `allow` (default): the default bridge; full egress.
-//! - `deny` with no `allow_hosts`: a Docker `--internal` network, which has
-//!   no external route at all. Real, verifiable enforcement.
-//! - `deny` with `allow_hosts`: an operator-provisioned egress-proxy network
-//!   (named via config). flywheel provides the attachment point; the
-//!   allowlisting proxy is the operator's. Without one configured this is an
-//!   error, never a silent full-egress fallback.
-//!
-//! Pure: takes the policy as primitives so the crate stays decoupled from
-//! the orchestrator's `SandboxNetwork`; the side effect (creating the
-//! internal network) lives in [`crate::docker`].
-
-/// The `--internal` network created for `deny` with no `allow_hosts`.
 pub const DEFAULT_INTERNAL_NETWORK: &str = "flywheel-internal";
 
-/// The Docker network choice for a run.
-///
-/// `name` is the `docker run --network` value (`None` = the default
-/// bridge). `ensure_internal` is true when `name` must first be created as a
-/// `--internal` network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedNetwork {
     pub name: Option<String>,
@@ -42,9 +18,6 @@ pub enum NetworkError {
     EgressNetworkRequired,
 }
 
-/// Resolve `[sandbox.network]` to a Docker network choice. Pure.
-///
-/// An empty `egress_network` counts as unset.
 pub fn resolve_network(
     policy: &str,
     allow_hosts: &[String],
@@ -63,7 +36,6 @@ pub fn resolve_network(
             }),
             _ => Err(NetworkError::EgressNetworkRequired),
         },
-        // deny + no allow_hosts: fully isolated, no egress.
         "deny" => Ok(ResolvedNetwork {
             name: Some(internal_network.to_owned()),
             ensure_internal: true,
@@ -113,7 +85,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, NetworkError::EgressNetworkRequired);
         assert!(err.to_string().contains("egress_network"));
-        // An empty name is "unset", never a silent fallback.
         assert_eq!(
             resolve_network("deny", &hosts(&["h"]), Some(""), DEFAULT_INTERNAL_NETWORK)
                 .unwrap_err(),

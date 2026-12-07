@@ -1,24 +1,3 @@
-//! Cross-task orchestrator -- the consumer-side scheduler.
-//!
-//! `docs/strategy.md` is explicit that *strategy lives in the consumer, not
-//! the loop*: the harness owns a single task's lifecycle; deciding **which**
-//! task runs next is this layer. It only *reads* authoritative lifecycle
-//! state and *decides what to run next*; it never transitions a lifecycle
-//! itself and holds no harness privilege.
-//!
-//! Scheduling: a fresh/retryable task runs only once every prerequisite has
-//! a DONE lifecycle (or is DONE in the authoritative store); a
-//! blocked-interrupted lifecycle is re-evaluated via `recheck_blocked_lifecycle`
-//! and resumed on its own run id; a parked approval gate is resolved in
-//! place. Several orchestrators may share one store: a worker acquires a
-//! task's lease before running it, a heartbeat renews it while the run is in
-//! flight, and a task held by a live lease is skipped. Termination is
-//! guaranteed by two per-session guards -- at most one fresh run per task id
-//! and at most one resume per run id.
-//!
-//! Authoritative specs: `docs/orchestration.md`, `docs/strategy.md`,
-//! `docs/held-out-gate.md`, `docs/work-sources.md`, `docs/task-lifecycle.md`.
-
 mod drive;
 mod heartbeat;
 mod land;
@@ -102,51 +81,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use sweep::emit;
 
-// --- Constants ---------------------------------------------------------------------
-
-/// Default lease window. Generous so a normal run finishes well within it;
-/// the heartbeat renews at roughly a third of it, so a crashed worker's
-/// lease lapses within about one window of its death.
-///
-/// Lease expiry is compared against a wall clock and the `now` each worker
-/// injects is its own host clock -- there is no shared or monotonic time
-/// source across hosts. `lease_seconds` must comfortably exceed (max
-/// cross-host clock skew + the longest a healthy worker can go between
-/// renewals); see [`OrchestrateRequest::steal_grace_seconds`] for the
-/// loop-side margin that raises the tolerated skew to a full window.
 pub const DEFAULT_LEASE_SECONDS: f64 = 300.0;
 
-/// How often the source reconciler (the steering bridge) re-lists the work
-/// source while runs are in flight.
 pub const DEFAULT_RECONCILE_SECONDS: f64 = 15.0;
 
-/// How often the in-loop expired-lease sweep runs while the loop drives
-/// (spec 00069).
 pub const DEFAULT_SWEEP_SECONDS: f64 = 15.0;
 
-/// Default pool-wide session-pause ceiling (`[worker]
-/// session_pause_ceiling_seconds`, 6h); `0` disables pausing.
 pub const DEFAULT_SESSION_PAUSE_CEILING_SECONDS: f64 =
     crate::policy::DEFAULT_SESSION_PAUSE_CEILING_SECONDS;
 
-/// Default the `concurrency` key.
 pub const DEFAULT_WORKER_CONCURRENCY: i64 = crate::policy::DEFAULT_WORKER_CONCURRENCY;
 
-/// How long the reactive approval sweep suppresses a re-resolve of a parked
-/// AWAITING_APPROVAL run whose sweep found NO pending command. The mark
-/// EXPIRES (measured against the injected clock) so an approve / reject
-/// enqueued mid-session is consumed by the same still-running session once
-/// the deadline passes; it re-arms so an idle gate never tight-loops.
 pub const APPROVAL_SWEEP_MARK_TTL_SECONDS: f64 = 30.0;
 
-// --- Report ------------------------------------------------------------------------
-
-/// One task execution the orchestrator drove, in launch order.
-///
-/// `gate` is the held-out landing gate's verdict: `None` when the gate did
-/// not run, `NoGate`/`Pass` when the task landed, `Fail` when the gate
-/// blocked the land -- so only a gate-blocked land carries `status == Done`
-/// with `gate == Some(Fail)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRecord {
     pub task_id: String,
@@ -159,9 +106,6 @@ pub struct RunRecord {
     pub gate_reason: String,
 }
 
-/// Outcome of an [`orchestrate`] session: `recovered` lists run ids
-/// finalized from a stranded state at entry; `runs` lists every task
-/// execution this worker launched, in order.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct OrchestratorReport {
     pub worker_id: String,
@@ -169,13 +113,6 @@ pub struct OrchestratorReport {
     pub runs: Vec<RunRecord>,
 }
 
-/// How the per-pass graph snapshot is recorded.
-///
-/// `EveryPass` is the spec's contract (exactly one snapshot per scheduling
-/// pass, including the terminal and empty-source passes). `SkipUnchanged`
-/// is the daemon's opt-in bound: a pass whose cross-section is identical to
-/// the store's latest snapshot records nothing, so a long-lived daemon
-/// idling over an unchanged queue does not accumulate duplicate snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GraphSnapshotPolicy {
     #[default]
@@ -183,11 +120,8 @@ pub enum GraphSnapshotPolicy {
     SkipUnchanged,
 }
 
-/// Every failure [`orchestrate`] can surface.
 #[derive(Debug, thiserror::Error)]
 pub enum OrchestrateError {
-    /// The worker was shut down (SIGINT/SIGTERM or the injected signal);
-    /// every claim was released and `report` carries the runs so far.
     #[error("orchestrate interrupted after {} run(s)", report.runs.len())]
     Interrupted { report: OrchestratorReport },
     #[error(transparent)]
@@ -202,15 +136,6 @@ pub enum OrchestrateError {
     Io(#[from] std::io::Error),
 }
 
-// --- Request -----------------------------------------------------------------------
-
-/// Everything one [`orchestrate`] session needs.
-///
-/// Stores are injected (the product daemon opens them through the store
-/// factory); `run_task` is the [`RunTask`] seam the daemon binds to the
-/// core workflow. `strategy` is the consumer landing seam; `None` runs each
-/// task in `sandbox_root/<task-id>` and lands nothing, exactly the plain
-/// library default. Every other knob takes its default from `new`.
 #[derive(Clone)]
 pub struct OrchestrateRequest {
     pub source: Arc<dyn WorkSource>,
@@ -225,12 +150,6 @@ pub struct OrchestrateRequest {
     pub max_retries: u32,
     pub worker_id: Option<String>,
     pub lease_seconds: f64,
-    /// Loop-side margin before stealing a *different* worker's lapsed lease:
-    /// a row that lapsed less than this many seconds ago is treated as held.
-    /// Raises the tolerated cross-host clock skew from two thirds of a window
-    /// to a full window at the cost of that much extra reclaim latency for a
-    /// genuinely dead worker. `None` resolves to the heartbeat interval
-    /// (`lease_seconds / 3`); `Some(0.0)` disables it.
     pub steal_grace_seconds: Option<f64>,
     pub log: Option<LogSink>,
     pub now: Option<Clock>,
@@ -243,17 +162,11 @@ pub struct OrchestrateRequest {
     pub repo_root: Option<PathBuf>,
     pub held_out_source: Option<Arc<dyn HeldOutGraderSource>>,
     pub progress_probe_factory: Option<ProgressProbeFactory>,
-    /// Logs root for control-plane telemetry (the per-run JSONL files the
-    /// harness writes); `None` records no telemetry unless `sink` is set.
     pub telemetry_root: Option<PathBuf>,
     pub sink: Option<SharedSink>,
     pub shutdown: Option<ShutdownSignal>,
     pub snapshot_policy: GraphSnapshotPolicy,
-    /// The environment `[sandbox.env]` resolves against; the process
-    /// environment when `None`.
     pub environ: Option<BTreeMap<String, String>>,
-    /// Restrict every action of the session to these tasks (`fw worker
-    /// --task`); `None` drives the whole listing. See [`TaskScope`].
     pub scope: Option<TaskScope>,
 }
 
@@ -280,7 +193,6 @@ impl fmt::Debug for OrchestrateRequest {
 }
 
 impl OrchestrateRequest {
-    /// A request with the library defaults for every optional knob.
     pub fn new(
         source: Arc<dyn WorkSource>,
         control: Arc<dyn HarnessStore>,
@@ -323,12 +235,6 @@ impl OrchestrateRequest {
     }
 }
 
-// --- Claim helpers ------------------------------------------------------------------
-
-/// `acquire_claim` with the loop-side steal grace: a different worker's
-/// lease that lapsed less than `steal_grace_seconds` ago is treated as
-/// still held (`None`) rather than stolen. The same worker's own row and a
-/// row lapsed past the grace go straight to the store's atomic acquire.
 pub(crate) fn acquire_with_grace(
     claims: &dyn ClaimStore,
     task_id: &str,
@@ -351,9 +257,6 @@ pub(crate) fn acquire_with_grace(
     claims.acquire_claim(task_id, worker_id, now, lease_seconds, conflict_keys)
 }
 
-/// A lifecycle parked on a structured block (vs a bare SIGINT pause): only
-/// these route through reactive recheck/resume and are kept out of fresh
-/// selection.
 fn is_blocked_interrupted(row: &TaskStatusRow) -> bool {
     row.latest_status == Some(Status::Interrupted) && row.blocked_requires.is_some()
 }
@@ -376,7 +279,6 @@ fn is_optimistic_conflict(err: &StoreError) -> bool {
     )
 }
 
-/// Abort a background tokio task when the session ends on any path.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -385,18 +287,6 @@ impl Drop for AbortOnDrop {
     }
 }
 
-// --- The loop ----------------------------------------------------------------------
-
-/// Drive every eligible task from the work source to quiescence.
-///
-/// Returns once this worker can make no further progress: no blocked
-/// lifecycle it can claim unblocks, no parked approval it can claim
-/// resolves, no parked landing it re-drives lands, and no fresh task is both
-/// eligible and claimable. Safe to run as several concurrent workers against
-/// one store -- per-task leases keep them from double-running a task.
-///
-/// See [`OrchestrateRequest`] for every knob, with the stores and the runner
-/// injected instead of opened from `db_path`.
 pub async fn orchestrate(
     request: OrchestrateRequest,
 ) -> Result<OrchestratorReport, OrchestrateError> {
@@ -491,7 +381,6 @@ pub async fn orchestrate(
         log: log.clone(),
     };
 
-    // Entry-time backstop: finalize stranded lifecycles no live worker owns.
     let recovered = recover_claimable_stranded(
         &control,
         claims.as_ref(),
@@ -516,10 +405,6 @@ pub async fn orchestrate(
                 scope.cloned(),
             )))
         });
-    // The in-loop sweeper claims under a DISTINCT worker id: acquire_claim
-    // lets the same worker re-take its own live lease, so a sweeper sharing
-    // `wid` would reclaim a task this worker is actively running and wrongly
-    // finalize it mid-run.
     let _sweeper = request.sweep_seconds.filter(|s| *s > 0.0).map(|interval| {
         AbortOnDrop(tokio::spawn(sweep::lease_sweep_loop(
             control.clone(),
@@ -541,8 +426,6 @@ pub async fn orchestrate(
     let mut attempted_approve: HashMap<String, DateTime<Utc>> = HashMap::new();
     let mut never_parked: BTreeSet<String> = BTreeSet::new();
     let mut routed_gates: BTreeSet<(String, String, String)> = BTreeSet::new();
-    // Base for the phase-prerequisite reachability hold: the configured
-    // submit base, else HEAD; `None` without a repo_root (no git probe).
     let scheduling_true_base: Option<String> = request.repo_root.as_ref().map(|_| {
         policy
             .and_then(|p| p.submit_base.clone())
@@ -560,8 +443,6 @@ pub async fn orchestrate(
                 report: report(&wid, &recovered, &runs),
             });
         }
-        // Source-listing containment: a failing list_work() degrades this
-        // pass and ends the session gracefully, never crashing the driver.
         let items: Vec<WorkItem> = match source.list_work() {
             Ok(items) => items,
             Err(err) => {
@@ -575,11 +456,6 @@ pub async fn orchestrate(
             }
         };
         let rows = status_rows_for_items(&items, control.as_ref())?;
-        // Build (and structurally validate) the WorkGraph from the same
-        // items the rows derive from. A structural defect (duplicate id,
-        // self-dependency, cycle) isolates the offending task(s) -- logged
-        // here, never dispatched -- while every valid, independent task
-        // stays schedulable; a missing prerequisite is a recorded issue.
         let validation = WorkGraph::build(items.iter().cloned());
         for excluded in &validation.excluded {
             emit(
@@ -599,10 +475,6 @@ pub async fn orchestrate(
         )
         .into_keys()
         .collect();
-        // Landed-only satisfaction (spec 00086, D-4), complemented -- not
-        // replaced -- by the phase hold above (D-5): a dependent of a DONE
-        // prerequisite whose landing parked unresolved, or is still in
-        // flight in a live worker, is withheld from fresh selection.
         let landing_held =
             unlanded_prerequisite_holds(control.as_ref(), claims.as_ref(), &rows, clock())?;
         for (dependent, unlanded) in &landing_held {
@@ -673,12 +545,6 @@ pub async fn orchestrate(
             .map(|r| r.task_id.clone())
             .collect();
 
-        // Graph snapshot (spec 00055): one immutable cross-section at the
-        // top of the pass, after graph/states/readiness are known and
-        // BEFORE any dispatch. A pure read-and-record side channel.
-        // Assembled from the graph's surviving items: an isolated task
-        // (duplicate id, self-dependency, cycle) is not part of the graph
-        // this pass built, and a snapshot is keyed by task id.
         let snapshot_items = assemble_graph_snapshot_items(
             graph.items(),
             graph,
@@ -702,9 +568,6 @@ pub async fn orchestrate(
             claims.record_graph_snapshot(&snapshot_items, clock())?;
         }
 
-        // Session-limit-driven pool-wide claim pause: while the horizon is
-        // in the future every driver declines fresh and resume claims;
-        // bookkeeping is deliberately not gated.
         let mut claim_pause_until: Option<DateTime<Utc>> = None;
         if request.session_pause_ceiling_seconds > 0.0 {
             claim_pause_until = claims.session_pause_until(clock(), &pause_account)?;
@@ -720,9 +583,6 @@ pub async fn orchestrate(
             }
         }
 
-        // 1. Reactive unblock + resume, claim-gated. The first that unblocks
-        //    is resumed on its own run_id; then restart so the changed state
-        //    is re-read.
         let mut progressed = false;
         for row in &rows {
             if claim_pause_until.is_some() {
@@ -748,13 +608,8 @@ pub async fn orchestrate(
                 steal_grace,
             )?
             else {
-                continue; // another worker owns this task right now
+                continue;
             };
-            // Provision the sandbox before recheck so the blocked predicates
-            // are evaluated in the same (consumer-prepared) tree the resumed
-            // run will use. A failing provider skips this task for the
-            // session; the claim release and the prepare-skip witness commit
-            // together.
             let handle = match prepare_sandbox_guarded(
                 strategy.as_ref(),
                 &SandboxRequest::resume(item, run_id.clone()),
@@ -786,15 +641,13 @@ pub async fn orchestrate(
             );
             let applied = match recheck {
                 Ok(outcome) => outcome.applied,
-                Err(err) if is_optimistic_conflict(&err) => false, // a peer got there first
+                Err(err) if is_optimistic_conflict(&err) => false,
                 Err(err) => {
                     release_after_prepare(&claims, &claim, &handle, &clock, log.as_ref());
                     return Err(err.into());
                 }
             };
             if !applied {
-                // Still blocked (or lost the race): dispose the sandbox
-                // provisioned for the recheck and let go of the claim.
                 release_after_prepare(&claims, &claim, &handle, &clock, log.as_ref());
                 continue;
             }
@@ -815,12 +668,6 @@ pub async fn orchestrate(
             continue;
         }
 
-        // 1b. Reactive resolve of AWAITING_APPROVAL gates, claim-gated. An
-        //     `approved_done` lands the parked branch inline through the
-        //     same held-out-gate + submit ladder a first-attempt DONE lands
-        //     through; with no pending command the run is marked with an
-        //     expiring deadline so the no-op resolve is not re-run every
-        //     pass.
         for row in &rows {
             if !is_awaiting_approval(row) || !in_scope(scope, &row.task_id) {
                 continue;
@@ -867,7 +714,7 @@ pub async fn orchestrate(
                 Ok(outcome) => outcome,
                 Err(err) if is_optimistic_conflict(&err) => {
                     claims.release_claim(&claim, Some(clock()))?;
-                    continue; // another worker resolved it first
+                    continue;
                 }
                 Err(err) => {
                     claims.release_claim(&claim, Some(clock()))?;
@@ -880,9 +727,6 @@ pub async fn orchestrate(
                 continue;
             }
             if outcome.reason == "approved_done" && has_strategy {
-                // Land the parked branch under the claim we already hold,
-                // heartbeat-renewed so a long rebase/re-verify cannot outlive
-                // the lease, through the standard gate + submit ladder.
                 let heartbeat = match ClaimHeartbeat::start(
                     claims.clone(),
                     claim.clone(),
@@ -933,11 +777,6 @@ pub async fn orchestrate(
             continue;
         }
 
-        // 1b'. Resume a READY run nobody drives: a gate reject resolved
-        //     above (or by a worker that exited before driving it) routes
-        //     the lifecycle `-> ready` for its retry on the same run id, and
-        //     fresh selection never picks an in-progress row. A live peer's
-        //     READY run (between attempts) is skipped: its claim holds.
         for row in &rows {
             if claim_pause_until.is_some() {
                 break;
@@ -966,7 +805,6 @@ pub async fn orchestrate(
             else {
                 continue;
             };
-            // Re-read under the claim: the row may be stale by now.
             if control.load_lifecycle(&run_id)?.map(|lc| lc.status) != Some(Status::Ready) {
                 claims.release_claim(&claim, Some(clock()))?;
                 continue;
@@ -1009,9 +847,6 @@ pub async fn orchestrate(
             continue;
         }
 
-        // 1c. Bounded re-drive of parked landings (spec 00069), opt-in and
-        //     strategy-gated. A re-attempt that lands advanced the base and
-        //     may promote dependents, so state is re-read on the next pass.
         if let Some(bound) = request.landing_redrive_bound.filter(|b| *b > 0)
             && has_strategy
         {
@@ -1054,16 +889,8 @@ pub async fn orchestrate(
             }
         }
 
-        // 2. Fresh selection over the prerequisite graph. Exclude
-        //    still-blocked lifecycles and tasks already run this session
-        //    from candidacy while keeping the full row set so a DONE
-        //    dependency still promotes its dependents. Skip -- but do not
-        //    consume -- tasks a peer worker currently holds.
         let mut held: HashSet<String> = HashSet::new();
         let mut ran_fresh = false;
-        // A scoped session never selects outside its scope, nor re-runs a
-        // member that already failed under it (a peer sharing the scope
-        // may have run it since this worker last looked).
         let mut out_of_scope: HashSet<String> = HashSet::new();
         if let Some(scope) = scope {
             for row in &rows {
@@ -1097,8 +924,6 @@ pub async fn orchestrate(
                 worker_capabilities: worker_capabilities.clone(),
                 satisfied_prerequisites: satisfied_prereqs.iter().cloned().collect(),
             };
-            // Highest-priority-first over the validated graph; taking the
-            // first preserves the deterministic selection.
             let pick_id = graph
                 .ready_set(&state_values(&states), &query)
                 .first()
@@ -1108,8 +933,6 @@ pub async fn orchestrate(
             };
             let pick = row_by_id[&pick_id];
             let item = item_by_id[&pick_id];
-            // Schedule-time static-validation gate (spec 00034): a task
-            // whose graders are statically broken is skipped for the session.
             if let Some(repo_root) = &request.repo_root {
                 let defects = validate_task(&item.task, repo_root);
                 if !defects.is_empty() {
@@ -1139,21 +962,12 @@ pub async fn orchestrate(
                 held.insert(pick_id);
                 continue;
             };
-            // Post-claim terminal-state recheck (closes the stale-snapshot
-            // TOCTOU): `states` was read at the top of this pass; a peer may
-            // have driven this task to DONE and released its claim before we
-            // acquired ours. Refresh just the picked task's state under our
-            // claim and re-test readiness with the exact predicate the
-            // scheduler used; if a peer finished it, drop the claim and
-            // exclude it rather than minting a second run.
             let refreshed = task_state(control.as_ref(), &pick_id)?;
             states.insert(pick_id.clone(), refreshed.state);
             let still_ready = graph
                 .ready_set(&state_values(&states), &query)
                 .iter()
                 .any(|i| i.task.id == pick_id);
-            // A peer sharing the scope may have run and failed it since
-            // the pass-top read: the same "attempted under this scope" bar.
             let failed_meanwhile = match scope {
                 Some(scope) => failed_under_scope(control.as_ref(), &refreshed, scope)?,
                 None => false,
@@ -1164,9 +978,6 @@ pub async fn orchestrate(
                 continue;
             }
             attempted_fresh.insert(pick_id.clone());
-            // A bare-interrupted lifecycle must RESUME on its own run_id so
-            // the entry-time INTERRUPTED -> READY normalization fires and the
-            // paused work continues.
             let resume_run_id = if refreshed.state == TaskState::Interrupted {
                 refreshed
                     .latest_run_id
@@ -1208,15 +1019,12 @@ pub async fn orchestrate(
             continue;
         }
 
-        // Nothing to resume and nothing fresh we could claim: done.
         break;
     }
 
     Ok(report(&wid, &recovered, &runs))
 }
 
-/// Dispose a sandbox provisioned for a recheck that did not resume, then
-/// release the claim. The teardown is best-effort and never unwinds.
 fn release_after_prepare(
     claims: &Arc<dyn ClaimStore>,
     claim: &TaskClaim,

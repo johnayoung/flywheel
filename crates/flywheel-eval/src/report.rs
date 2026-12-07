@@ -1,11 +1,3 @@
-//! A run's report: one JSON shape (`EvalReport`, schema
-//! [`REPORT_SCHEMA`]) that the CLI prints and the hub renders, so the two
-//! cannot disagree.
-//!
-//! Which trials count: graded ones (`done`). A contaminated or voided pass
-//! counts as a fail; a suspect pass still counts as a pass until the
-//! operator decides; infra errors are left out (and counted).
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
@@ -14,10 +6,8 @@ use crate::set::{SetManifest, TaskKind, Tier};
 use crate::stats::{self, Cell, Comparison, Metric, Obs};
 use crate::store::{RunRow, RunVariantRow, TrialRow, TrialStatus};
 
-/// The report's JSON schema version (bumped on a breaking change).
 pub const REPORT_SCHEMA: u32 = 1;
 
-/// Whether a graded trial counts as a pass.
 pub fn passed(t: &TrialRow) -> bool {
     t.oracle.as_deref() == Some("pass")
         && !matches!(t.validity.as_deref(), Some("contaminated" | "voided"))
@@ -34,10 +24,7 @@ pub struct TaskRow {
     pub task: String,
     pub tier: Tier,
     pub kind: TaskKind,
-    /// Variant label -> its numbers on this task.
     pub cells: BTreeMap<String, Cell>,
-    /// Variant label -> each trial's mark (`pass`, `fail`, `suspect`,
-    /// `contaminated`, `voided`, `infra`, `pending`), in k order.
     pub marks: BTreeMap<String, Vec<TrialMark>>,
 }
 
@@ -53,15 +40,12 @@ pub struct Overall {
     pub variant: String,
     pub tasks: usize,
     pub trials: usize,
-    /// Macro means over tasks.
     pub success: f64,
     pub pass_at_k: Option<f64>,
     pub pass_hat_k: Option<f64>,
-    /// Total cost over passes.
     pub cost_per_success: Option<f64>,
     pub turns_per_success: Option<f64>,
     pub cost_total: f64,
-    /// Don't-act tasks: share passed.
     pub abstain_accuracy: Option<f64>,
 }
 
@@ -70,7 +54,6 @@ pub struct VariantComparison {
     pub baseline: String,
     pub variant: String,
     pub comparisons: Vec<Comparison>,
-    /// Metrics declared primary at launch.
     pub primary: Vec<Metric>,
 }
 
@@ -92,11 +75,7 @@ pub struct EvalReport {
     pub tasks: Vec<TaskRow>,
     pub overall: Vec<Overall>,
     pub comparisons: Vec<VariantComparison>,
-    /// Tasks every graded trial passed in every variant: no information
-    /// about success.
     pub saturated_tasks: Vec<String>,
-    /// The fewest-turn passes per variant (the fastest passes are where
-    /// fake passes hide): trial ids worth a read.
     pub worth_a_read: BTreeMap<String, Vec<String>>,
 }
 
@@ -122,15 +101,12 @@ fn mark(t: &TrialRow) -> String {
     }
 }
 
-/// Which task rows and comparisons a report keeps.
 #[derive(Debug, Clone, Default)]
 pub struct Filter {
     pub tiers: Option<BTreeSet<Tier>>,
-    /// The baseline variant label (default: the run's first).
     pub baseline: Option<String>,
 }
 
-/// Build the report of `run`.
 pub fn build(
     run: &RunRow,
     variants: &[RunVariantRow],
@@ -335,7 +311,6 @@ fn usd(x: Option<f64>) -> String {
     x.map_or_else(|| "n/a".into(), |v| format!("${v:.2}"))
 }
 
-/// The report as text (what `fw eval report` prints).
 pub fn render(r: &EvalReport, per_task: bool) -> String {
     let mut out = String::new();
     let line = |out: &mut String, s: String| {

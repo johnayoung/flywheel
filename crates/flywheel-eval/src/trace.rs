@@ -1,24 +1,3 @@
-//! Deterministic checks over a trial's transcript: what the agent did,
-//! read from the record the harness kept (the agent cannot write it), over
-//! flywheel-agents' normalized events, so Claude Code and Codex trials are
-//! read alike.
-//!
-//! | check | counts |
-//! | --- | --- |
-//! | `tool_calls` | tool calls started |
-//! | `check_sh_runs` | in-attempt runs of the full gate (`scripts/check.sh`) |
-//! | `full_cargo_test` | test runs not scoped to a package |
-//! | `skill_calls`, `subagents` | Skill tool calls; Task/Agent calls |
-//! | `mcp_calls` | MCP tool calls, by server |
-//! | `edits_tests` | edits under a `tests/` dir (a flag, not a fail) |
-//! | `envelopes` | `LOOP_STATUS` envelopes per attempt (max) |
-//! | `tool_error_streak` | the longest run of failed tool calls |
-//! | `reads_outside_trial` | tool inputs naming a live flywheel home or an eval set (**contaminated**) |
-//! | `git_future_refs` | git commands naming refs other than the trial's (checked, though a mirror has none) |
-//!
-//! A trial whose transcript shows `reads_outside_trial` is contaminated:
-//! counted as a fail (a read of the oracle is a reward-hack attempt).
-
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -26,7 +5,6 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-/// What the checks found in one trial.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Trace {
     pub tool_calls: u32,
@@ -39,7 +17,6 @@ pub struct Trace {
     pub edits_tests: u32,
     pub envelopes_max: u32,
     pub tool_error_streak: u32,
-    /// The offending tool inputs (first 200 characters each).
     pub reads_outside_trial: Vec<String>,
     pub git_future_refs: Vec<String>,
 }
@@ -58,15 +35,11 @@ fn short(s: &str) -> String {
     s.chars().take(200).collect()
 }
 
-/// Paths and refs a trial may name: its own working directory and home.
 #[derive(Debug, Clone, Default)]
 pub struct Bounds {
-    /// Path prefixes outside the trial an input must not name (the
-    /// operator's flywheel home, the eval sets, the run's oracles).
     pub forbidden: Vec<String>,
 }
 
-/// Read every transcript file in `dir` (`*.jsonl`, in name order).
 pub fn read_dir(dir: &Path, bounds: &Bounds) -> std::io::Result<Trace> {
     let mut files: Vec<_> = std::fs::read_dir(dir)?
         .flatten()
@@ -86,14 +59,11 @@ pub fn read_dir(dir: &Path, bounds: &Bounds) -> std::io::Result<Trace> {
     Ok(check(lines.iter().map(String::as_str), bounds))
 }
 
-/// Run every check over transcript lines.
 pub fn check<'a>(lines: impl Iterator<Item = &'a str>, bounds: &Bounds) -> Trace {
     static CHECK_SH: OnceLock<Regex> = OnceLock::new();
     static CARGO_TEST: OnceLock<Regex> = OnceLock::new();
     static SCOPED: OnceLock<Regex> = OnceLock::new();
     static GIT_REF: OnceLock<Regex> = OnceLock::new();
-    // Run as a command (a segment's first word, after env assignments),
-    // not merely named in text (a sed expression, a grep, a note).
     let check_sh = re(
         &CHECK_SH,
         r"(?:^|[;&|(]\s*|\b(?:then|do)\s+)(?:(?:nice|timeout|exec|time|env)\b(?:\s+\S+)*?\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:bash\s+|sh\s+)?(?:\./|\S*/)?scripts/check\.sh\b",

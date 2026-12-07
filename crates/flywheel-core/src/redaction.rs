@@ -1,26 +1,3 @@
-//! Pure redaction layer over the audit stream.
-//!
-//! Wiring-agnostic transforms over a single [`AuditRecord`]. The same
-//! [`Redactor`] object is reusable at the read seam (`crate::audit::stream`)
-//! and at a persistence seam without modification: the trait takes one
-//! record in and returns one record out, with no reference to streams,
-//! cursors, or the store.
-//!
-//! Redaction is best-effort secret suppression, not a guarantee. Unmatched
-//! secrets can still pass through; the store remains the unredacted source
-//! of truth for forensics. Callers wanting verbatim data opt out.
-//!
-//! Purity discipline (mirrors `crate::task` / `crate::lifecycle`): this
-//! module performs no file, stream, or network IO. The one accepted impurity
-//! is [`EnvValueRedactor::new`] / [`EnvValueRedactor::with_options`], which
-//! read the process environment at construction time and capture the
-//! resulting values in memory; once constructed the redactor is a pure
-//! transform like every other built-in.
-//!
-//! Output stability: for the same record, salt, and configuration every
-//! redactor here produces byte-identical output (token format, HMAC-SHA256
-//! digest prefix, pattern order, overlap handling).
-
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -31,20 +8,10 @@ use sha2::{Digest, Sha256};
 
 use crate::store::{AuditRecord, EventRecord, JsonObject, SdkMessageRecord};
 
-// --- Errors -------------------------------------------------------------------
-
-/// A redactor could not be constructed from its configuration.
-///
-/// Every built-in validates its configuration eagerly (a malformed regex, an
-/// empty label, a zero minimum length) so a bad policy fails fast at
-/// construction, never midway through a stream.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RedactionError {
-    /// A [`PatternRedactor`] regex failed to compile.
     #[error("invalid regex for label {label:?}: {message}")]
     InvalidPattern { label: String, message: String },
-    /// Any other configuration defect (empty label, path, or tool name; a
-    /// zero minimum length). The message names the offending redactor.
     #[error("{0}")]
     InvalidConfiguration(String),
 }
@@ -53,15 +20,10 @@ fn configuration(message: impl Into<String>) -> RedactionError {
     RedactionError::InvalidConfiguration(message.into())
 }
 
-// --- Stable-token helper ------------------------------------------------------
-
-/// Hex characters of the HMAC-SHA256 digest kept in a salted token.
 pub const DIGEST_HEX_LEN: usize = 8;
 
 const SHA256_BLOCK_LEN: usize = 64;
 
-/// HMAC-SHA256 (RFC 2104) over `message` keyed by `key`, byte-identical to
-/// Python's `hmac.new(key, message, hashlib.sha256).digest()`.
 fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     let mut block = [0u8; SHA256_BLOCK_LEN];
     if key.len() > SHA256_BLOCK_LEN {
@@ -87,18 +49,6 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     outer.into()
 }
 
-/// Render the placeholder token for one redacted occurrence.
-///
-/// Without a salt (or when the redactor has no string cleartext to hash)
-/// the token is the bare `[REDACTED:<label>]`. With a salt the token is
-/// `[REDACTED:<label>:<digest>]` where `<digest>` is the first
-/// [`DIGEST_HEX_LEN`] hex chars of HMAC-SHA256 over `cleartext` keyed by
-/// `salt`. The digest is one-way; the cleartext is never recoverable from a
-/// token.
-///
-/// Same `(label, cleartext, salt)` always yields the same token across
-/// records and processes so consumers can correlate occurrences of the same
-/// secret without ever seeing it.
 pub fn format_token(label: &str, cleartext: Option<&str>, salt: Option<&[u8]>) -> String {
     match (salt, cleartext) {
         (Some(salt), Some(cleartext)) => {
@@ -109,23 +59,6 @@ pub fn format_token(label: &str, cleartext: Option<&str>, salt: Option<&[u8]>) -
     }
 }
 
-// --- Redactor trait -----------------------------------------------------------
-
-/// A pure transform over a single [`AuditRecord`].
-///
-/// Implementations must:
-///
-/// * Return a record of the same variant as the input (`Event` stays
-///   `Event`; `SdkMessage` stays `SdkMessage`).
-/// * Leave `sequence`, `id`, `ts`, `run_id`, and every non-payload field
-///   unchanged.
-/// * Never mutate the input record; produce a fresh record instead.
-/// * Perform no IO.
-///
-/// The trait intentionally references only [`AuditRecord`], not the store,
-/// the stream, or any cursor, so the same object can be applied at read time
-/// or at a persistence seam without change. `Send + Sync` so one policy can
-/// be shared by a live subscription thread and the calling thread.
 pub trait Redactor: Send + Sync {
     fn redact(&self, record: &AuditRecord) -> AuditRecord;
 }
@@ -142,11 +75,6 @@ impl Redactor for Arc<dyn Redactor> {
     }
 }
 
-// --- Deep traversal helpers ---------------------------------------------------
-
-/// Return a deep copy of `value` with every string leaf passed through
-/// `replace`. Objects and arrays become fresh containers; every non-string
-/// leaf passes through untouched.
 fn walk(value: &Value, replace: &dyn Fn(&str) -> Cow<'_, str>) -> Value {
     match value {
         Value::String(text) => Value::String(replace(text).into_owned()),
@@ -162,14 +90,10 @@ fn walk_object(map: &JsonObject, replace: &dyn Fn(&str) -> Cow<'_, str>) -> Json
         .collect()
 }
 
-/// Return a new record of `record`'s variant with the payload rewritten by
-/// `replace` and every other field copied verbatim.
 fn rebuild(record: &AuditRecord, replace: &dyn Fn(&str) -> Cow<'_, str>) -> AuditRecord {
     with_payload(record, |payload| walk_object(payload, replace))
 }
 
-/// Return a new record of `record`'s variant whose payload is
-/// `transform(original payload)`; every other field is copied verbatim.
 fn with_payload(
     record: &AuditRecord,
     transform: impl FnOnce(&JsonObject) -> JsonObject,
@@ -186,21 +110,6 @@ fn with_payload(
     }
 }
 
-// --- PatternRedactor ----------------------------------------------------------
-
-/// Replaces substrings matching configured regexes inside any string leaf
-/// of a record's payload.
-///
-/// Construction takes `(label, pattern)` pairs; each pattern is compiled
-/// once and reused across every record. Matched substrings are replaced by
-/// `[REDACTED:<label>]` (or `[REDACTED:<label>:<digest>]` when `salt` is
-/// configured) in place inside the surrounding string, so a secret embedded
-/// in a larger log line leaves the rest of the line intact.
-///
-/// The order of patterns is preserved: earlier rules apply first, so a
-/// later pattern sees the output of the earlier one. This is the same
-/// contract [`compose`] provides between redactors and lets callers layer
-/// specific labels on top of generic catch-alls.
 #[derive(Debug, Clone)]
 pub struct PatternRedactor {
     patterns: Vec<(String, Regex)>,
@@ -228,7 +137,6 @@ impl PatternRedactor {
         })
     }
 
-    /// The configured `(label, pattern)` pairs in application order.
     pub fn patterns(&self) -> impl Iterator<Item = (&str, &str)> {
         self.patterns
             .iter()
@@ -261,47 +169,15 @@ impl Redactor for PatternRedactor {
     }
 }
 
-// --- EnvValueRedactor ---------------------------------------------------------
-
-/// Construction options for [`EnvValueRedactor`].
 #[derive(Debug, Clone, Default)]
 pub struct EnvValueOptions {
-    /// Salt for stable `[REDACTED:<label>:<digest>]` tokens; `None` for bare
-    /// tokens.
     pub salt: Option<Vec<u8>>,
-    /// Values shorter than this many characters are never captured. `None`
-    /// uses [`EnvValueRedactor::DEFAULT_MINIMUM_LENGTH`].
     pub minimum_length: Option<usize>,
-    /// Per-variable token labels; a variable absent from the map is
-    /// labelled with its own name.
     pub labels: HashMap<String, String>,
 }
 
-/// Redacts the literal values of named environment variables wherever they
-/// appear in a payload string.
-///
-/// The redactor reads the environment exactly once, at construction time,
-/// and captures each named variable's value in memory. From that point on
-/// it is a pure transform: changing the process environment later does not
-/// change what it redacts.
-///
-/// Guards against degenerate cases that would otherwise blank everything
-/// out:
-///
-/// * A variable that is absent (or not valid Unicode) contributes no
-///   pattern.
-/// * A variable whose value is the empty string contributes no pattern.
-/// * A variable whose value is shorter than the minimum length is excluded;
-///   this stops common short substrings (e.g. a one-character flag) from
-///   being treated as a secret.
-///
-/// Matching is literal substring matching, not regex, so values that look
-/// like regex metacharacters are handled correctly. With a salt configured
-/// the placeholder includes a stable HMAC digest of the captured value so
-/// identical secrets correlate across records.
 #[derive(Debug, Clone)]
 pub struct EnvValueRedactor {
-    /// `(label, value)` pairs sorted by value length descending.
     label_values: Vec<(String, String)>,
     salt: Option<Vec<u8>>,
 }
@@ -309,8 +185,6 @@ pub struct EnvValueRedactor {
 impl EnvValueRedactor {
     pub const DEFAULT_MINIMUM_LENGTH: usize = 8;
 
-    /// Capture `var_names` from the process environment with default
-    /// options (no labels override, the default minimum length).
     pub fn new(var_names: &[&str], salt: Option<&[u8]>) -> Result<Self, RedactionError> {
         Self::with_options(
             var_names,
@@ -321,7 +195,6 @@ impl EnvValueRedactor {
         )
     }
 
-    /// Capture `var_names` from the process environment.
     pub fn with_options(
         var_names: &[&str],
         options: &EnvValueOptions,
@@ -329,10 +202,6 @@ impl EnvValueRedactor {
         Self::with_lookup(var_names, options, |name| std::env::var(name).ok())
     }
 
-    /// Capture `var_names` through `lookup` instead of the process
-    /// environment. The transform is identical; only the source of the
-    /// captured values differs, which keeps the redactor testable without
-    /// mutating process-global state.
     pub fn with_lookup(
         var_names: &[&str],
         options: &EnvValueOptions,
@@ -375,10 +244,6 @@ impl EnvValueRedactor {
             }
             captured.push((label.to_owned(), value));
         }
-        // Sort by value length descending so a long captured value is
-        // redacted before any shorter value it might contain. This avoids
-        // leaking the long value's prefix when two captured values overlap.
-        // The sort is stable, so equal lengths keep declaration order.
         captured.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
         Ok(Self {
             label_values: captured,
@@ -386,7 +251,6 @@ impl EnvValueRedactor {
         })
     }
 
-    /// The captured `(label, value)` pairs in application order.
     pub fn captured(&self) -> impl Iterator<Item = (&str, &str)> {
         self.label_values
             .iter()
@@ -411,23 +275,6 @@ impl Redactor for EnvValueRedactor {
     }
 }
 
-// --- FieldPathRedactor --------------------------------------------------------
-
-/// Redacts the entire value at operator-named payload key paths.
-///
-/// Paths use `.` as a segment separator and `*` as a wildcard for every
-/// element of an array. Examples:
-///
-/// * `"env"` replaces the value at `payload["env"]`.
-/// * `"tool_input.command"` replaces `payload["tool_input"]["command"]`.
-/// * `"items.*.secret"` replaces the `"secret"` field of each element of
-///   `payload["items"]`.
-///
-/// A path that does not exist in a particular payload is a silent no-op
-/// (different SDK messages have different shapes). The replacement token is
-/// `[REDACTED:<label>]`, or `[REDACTED:<label>:<digest>]` when `salt` is
-/// configured and the redacted value is a string; non-string values yield
-/// the bare token because the digest is defined only over UTF-8 cleartext.
 #[derive(Debug, Clone)]
 pub struct FieldPathRedactor {
     paths: Vec<Vec<String>>,
@@ -524,58 +371,12 @@ impl Redactor for FieldPathRedactor {
     }
 }
 
-// --- ToolDenylistRedactor -----------------------------------------------------
-
-/// Redacts tool input/result data for tools on a configured denylist.
-///
-/// Only applies to [`AuditRecord::SdkMessage`]; an [`AuditRecord::Event`]
-/// passes through as a fresh-but-equal record. Walks the payload tree and
-/// recognises both recorded tool shapes:
-///
-/// - the agent SDK's content blocks (historical telemetry): a `ToolUseBlock`
-///   `{"id", "name", "input"}` and a `ToolResultBlock`
-///   `{"tool_use_id", "content"}`;
-/// - the normalized agent events the Rust adapters record: a tool call
-///   `{"tool_use_id", "tool_name", "tool_input"}`, an approval request
-///   `{"tool_name", "tool_input" | "input"}`, and a tool result
-///   `{"tool_use_id", "content"}`;
-/// - a codex item the adapter could not normalize (no `id`), recorded raw
-///   as `{"data": {"item": {"type" | "item_type", "command",
-///   "aggregated_output", "arguments", "result", "error", ...}}}`.
-///
-/// An object naming a denylisted tool (`name` or `tool_name`) has its
-/// sibling `input` / `tool_input` / `content` values replaced with
-/// redaction tokens. A tool name is denylisted when it is listed exactly or
-/// starts with a configured prefix ([`ToolDenylistRedactor::with_prefixes`],
-/// for tool families with open-ended names such as MCP tools). An object
-/// with no name key whose `type` / `item_type` is denylisted (a raw codex
-/// item) has its codex data keys (`command`, `aggregated_output`,
-/// `arguments`, `result`, `error`) redacted the same way. A tool *result* carries no name, so the redactor
-/// remembers every tool call id it has seen and the name it was issued
-/// under, and redacts a result's `content` when its `tool_use_id` maps to a
-/// denylisted tool. A result whose originating call was never observed
-/// (a stream read from the middle, a truncated file) is redacted too: under
-/// a denylist the safe reading of an unattributable result is that it may
-/// belong to a denylisted tool.
-///
-/// The correlation state lives inside the redactor, so one instance must
-/// see a run's records in stream order (which every reader in this crate
-/// guarantees); a fresh instance per independent stream keeps runs apart.
-///
-/// The envelope (record variant, `run_id`, `id`, `sequence`, `ts`,
-/// `attempt_number`, `iteration_number`, `message_type`) is unchanged. The
-/// denylisted tool's *name* is intentionally preserved in the payload so a
-/// reader can still tell which tool was invoked; only its inputs and
-/// outputs are suppressed.
 #[derive(Debug)]
 pub struct ToolDenylistRedactor {
     names: HashSet<String>,
-    /// Name prefixes denylisting a whole tool family.
     prefixes: Vec<String>,
     salt: Option<Vec<u8>>,
     label: String,
-    /// Tool call id -> the tool name it was issued under, learned from the
-    /// call records already walked.
     calls: Mutex<HashMap<String, String>>,
 }
 
@@ -591,15 +392,9 @@ impl Clone for ToolDenylistRedactor {
     }
 }
 
-/// Keys naming the invoked tool, in both recorded shapes.
 const TOOL_NAME_KEYS: [&str; 2] = ["name", "tool_name"];
-/// Keys carrying a tool call's id, in both recorded shapes.
 const TOOL_ID_KEYS: [&str; 2] = ["id", "tool_use_id"];
-/// Keys carrying a denylisted tool's input or output.
 const TOOL_DATA_KEYS: [&str; 3] = ["input", "tool_input", "content"];
-/// Keys carrying a raw codex item's input or output (`command_execution`:
-/// `command`, `aggregated_output`; `mcp_tool_call`: `arguments`, `result`,
-/// `error`).
 const CODEX_ITEM_DATA_KEYS: [&str; 5] = [
     "command",
     "aggregated_output",
@@ -607,9 +402,7 @@ const CODEX_ITEM_DATA_KEYS: [&str; 5] = [
     "result",
     "error",
 ];
-/// Keys carrying a raw codex item's type (the key drifted across releases).
 const CODEX_ITEM_TYPE_KEYS: [&str; 2] = ["type", "item_type"];
-/// The token suffix for a result whose originating call was never seen.
 const UNATTRIBUTED_TOOL: &str = "unknown";
 
 impl ToolDenylistRedactor {
@@ -647,8 +440,6 @@ impl ToolDenylistRedactor {
         })
     }
 
-    /// Also denylist every tool whose name starts with one of `prefixes`
-    /// (e.g. `mcp__` for claude-code MCP tools, `mcp:` for codex ones).
     pub fn with_prefixes(mut self, prefixes: &[&str]) -> Result<Self, RedactionError> {
         for prefix in prefixes {
             if prefix.is_empty() {
@@ -661,7 +452,6 @@ impl ToolDenylistRedactor {
         Ok(self)
     }
 
-    /// Whether `tool_name` is denylisted, exactly or by prefix.
     fn denies(&self, tool_name: &str) -> bool {
         self.names.contains(tool_name)
             || self
@@ -759,18 +549,10 @@ impl Redactor for ToolDenylistRedactor {
     }
 }
 
-/// Render a redaction token for an arbitrary payload value.
-///
-/// Strings produce a digest under `salt`; non-string values yield the bare
-/// `[REDACTED:<label>]` token because the digest is defined only over UTF-8
-/// cleartext.
 fn replace_value(value: &Value, label: &str, salt: Option<&[u8]>) -> String {
     format_token(label, value.as_str(), salt)
 }
 
-// --- Composition --------------------------------------------------------------
-
-/// Applies a fixed sequence of redactors in order; built by [`compose`].
 pub struct ComposedRedactor {
     redactors: Vec<Box<dyn Redactor>>,
 }
@@ -803,88 +585,35 @@ impl Redactor for ComposedRedactor {
     }
 }
 
-/// Return a [`Redactor`] that applies each of `redactors` in order; the
-/// output of one feeds the next.
-///
-/// Order is part of the contract: `compose([a, b])` always runs `a` first,
-/// then `b` on `a`'s output, deterministically. `compose([])` is the
-/// identity redactor (it still returns a fresh record).
 pub fn compose(redactors: Vec<Box<dyn Redactor>>) -> ComposedRedactor {
     ComposedRedactor { redactors }
 }
 
-// --- default_policy -----------------------------------------------------------
-
-/// Pattern set baked into [`default_policy`]. Order is significant: specific
-/// labels (anthropic, github, pem, jwt, aws) run before the catch-all
-/// `generic_api_key` so a more meaningful label is preserved in the redacted
-/// output. Each entry is a `(label, regex)` pair.
 pub const DEFAULT_PATTERNS: [(&str, &str); 8] = [
-    // Anthropic API keys. `sk-ant-...` prefix; the body is base64url-ish so
-    // allow letters, digits, `-` and `_`. Length floor keeps a stray
-    // "sk-ant-X" log breadcrumb from being treated as a secret.
     ("anthropic_key", r"sk-ant-[A-Za-z0-9_\-]{16,}"),
-    // PEM private-key blocks across newlines. Covers `PRIVATE KEY`, `RSA
-    // PRIVATE KEY`, `EC PRIVATE KEY`, `OPENSSH PRIVATE KEY`, etc. Non-greedy
-    // body so two blocks in one string are redacted separately.
     (
         "pem_private_key",
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
     ),
-    // JSON Web Tokens. Three base64url segments separated by `.`; the first
-    // two start with `eyJ` (the base64 of `{"`). Length floors avoid matching
-    // trivially short look-alikes.
     (
         "jwt",
         r"eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
     ),
-    // GitHub tokens: personal access (ghp_), OAuth (gho_), server (ghs_),
-    // user-to-server (ghu_), refresh (ghr_). 20+ url-safe chars.
     ("github_token", r"gh[pousr]_[A-Za-z0-9]{20,}"),
-    // AWS access key IDs (long-term `AKIA` and short-term `ASIA`).
     ("aws_access_key_id", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    // AWS secret access keys, anchored on the literal key name (case
-    // insensitive) followed by `:` or `=` and the 40-char value.
     (
         "aws_secret_access_key",
         r#"(?i)aws_secret_access_key["']?\s*[:=]\s*["']?[A-Za-z0-9/+=]{40}["']?"#,
     ),
-    // Bearer-token headers, anchored on the literal `Bearer` keyword.
     ("bearer_token", r"\b[Bb]earer\s+[A-Za-z0-9._\-/+=]{16,}"),
-    // Generic `sk-...` API keys (OpenAI etc). Runs AFTER `anthropic_key` so
-    // `sk-ant-...` keeps the specific label.
     ("generic_api_key", r"\bsk-[A-Za-z0-9_\-]{16,}"),
 ];
 
-/// Return a [`PatternRedactor`] over the standard built-in secret patterns.
-///
-/// Covers Anthropic API keys, generic `sk-` API keys, AWS access key IDs and
-/// contextual secret keys, PEM private-key blocks, JSON Web Tokens, GitHub
-/// tokens, and bearer-token headers. Best-effort: unmatched secrets still
-/// pass through; consumers needing custom patterns should layer their own
-/// redactors via [`compose`].
-///
-/// Supplying `salt` switches every token to the salted
-/// `[REDACTED:<label>:<digest>]` form. Output is byte-identical across runs
-/// and processes for the same `(record, salt)`.
 pub fn default_policy(salt: Option<&[u8]>) -> PatternRedactor {
     PatternRedactor::new(&DEFAULT_PATTERNS, salt)
         .expect("DEFAULT_PATTERNS are valid regexes with non-empty labels")
 }
 
-/// Tools whose outputs commonly contain credentials (`.env` files, AWS
-/// credential files, `~/.ssh` material, decoded JWTs, etc.).
-///
-/// claude-code: `Read` (and the legacy `NotebookRead`) return file contents;
-/// `Grep` returns matching file lines (a `.env` hit echoes the secret);
-/// `Bash` is a general shell routinely used to `cat` credential files, and
-/// `BashOutput` / `TaskOutput` return a background shell's output. codex:
-/// `command_execution` is its shell tool and `mcp_tool_call` the raw item
-/// type of an MCP call. Left out on purpose: `Glob` (paths only) and
-/// `WebFetch` (remote content, not local files; a token in its URL is
-/// still caught by the default patterns). [`strict_policy`] suppresses
-/// these tools' inputs and outputs entirely; only the tool name is
-/// preserved so a reader can still follow the agent's actions.
 pub const CREDENTIAL_READING_TOOLS: [&str; 8] = [
     "Read",
     "NotebookRead",
@@ -896,21 +625,8 @@ pub const CREDENTIAL_READING_TOOLS: [&str; 8] = [
     "mcp_tool_call",
 ];
 
-/// Tool-name prefixes [`strict_policy`] denylists as whole families: MCP
-/// tools take arbitrary inputs and return arbitrary data (a code-search
-/// server reads files like `Grep` does). `mcp__` is claude-code's
-/// `mcp__<server>__<tool>`; `mcp:` is the codex adapter's
-/// `mcp:<server>.<tool>`.
 pub const CREDENTIAL_READING_TOOL_PREFIXES: [&str; 2] = ["mcp__", "mcp:"];
 
-/// Return a [`Redactor`] equal to [`default_policy`] plus a
-/// [`ToolDenylistRedactor`] over [`CREDENTIAL_READING_TOOLS`] and
-/// [`CREDENTIAL_READING_TOOL_PREFIXES`].
-///
-/// Suitable for runs where an agent may have `cat`-ed or read a credential
-/// file: the denylist blanks the input and result blocks for those tools
-/// while leaving every record's envelope intact, so the audit trail still
-/// shows *which* tool was invoked without leaking *what* it read.
 pub fn strict_policy(salt: Option<&[u8]>) -> ComposedRedactor {
     let denylist = ToolDenylistRedactor::new(&CREDENTIAL_READING_TOOLS, salt)
         .and_then(|denylist| denylist.with_prefixes(&CREDENTIAL_READING_TOOL_PREFIXES))
@@ -975,12 +691,8 @@ mod tests {
         PatternRedactor::new(&[ANTHROPIC], None).unwrap()
     }
 
-    // --- Token format and HMAC goldens ----------------------------------------
-
     #[test]
     fn format_token_matches_pinned_hmac_digests() {
-        // Digests are
-        // `hmac.new(salt, text, hashlib.sha256).hexdigest()[:8]`.
         assert_eq!(
             format_token(
                 "anthropic_key",
@@ -1012,8 +724,6 @@ mod tests {
         assert_eq!(format_token("x", None, Some(b"salt")), "[REDACTED:x]");
         assert_eq!(format_token("x", Some("text"), None), "[REDACTED:x]");
     }
-
-    // --- Type preservation --------------------------------------------------
 
     #[test]
     fn redact_preserves_event_variant_and_metadata() {
@@ -1059,8 +769,6 @@ mod tests {
         let _ = anthropic().redact(&record);
         assert_eq!(record, snapshot);
     }
-
-    // --- Pattern substitution -----------------------------------------------
 
     #[test]
     fn pattern_redactor_replaces_embedded_and_nested_matches() {
@@ -1117,8 +825,6 @@ mod tests {
         );
     }
 
-    // --- Composition --------------------------------------------------------
-
     #[test]
     fn compose_applies_in_order_and_is_deterministic() {
         let first = PatternRedactor::new(&[("first", "foo")], None).unwrap();
@@ -1165,8 +871,6 @@ mod tests {
             json!({"x": "[REDACTED:anthropic_key]"})
         );
     }
-
-    // --- EnvValueRedactor ---------------------------------------------------
 
     fn env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let vars: Vec<(String, String)> = vars
@@ -1278,8 +982,6 @@ mod tests {
 
     #[test]
     fn env_value_redactor_reads_process_environment_once() {
-        // PATH is set in every realistic test environment; the assertion is
-        // conditional on its presence so the test is hermetic either way.
         let redactor = EnvValueRedactor::new(&["PATH"], None).unwrap();
         match std::env::var("PATH") {
             Ok(value) if value.chars().count() >= EnvValueRedactor::DEFAULT_MINIMUM_LENGTH => {
@@ -1342,8 +1044,6 @@ mod tests {
             json!({"prompt": "leak=[REDACTED:FLYWHEEL_HMAC:b3988e77]"})
         );
     }
-
-    // --- FieldPathRedactor --------------------------------------------------
 
     #[test]
     fn field_path_redactor_replaces_top_level_nested_and_wildcards() {
@@ -1421,8 +1121,6 @@ mod tests {
         assert_eq!(payload(&out), json!({"a": "[REDACTED:custom]"}));
     }
 
-    // --- ToolDenylistRedactor -----------------------------------------------
-
     #[test]
     fn tool_denylist_redacts_input_and_content_of_named_tools_only() {
         let redactor = ToolDenylistRedactor::new(&["Bash", "ReadCredentials"], None).unwrap();
@@ -1491,8 +1189,6 @@ mod tests {
         );
     }
 
-    // --- default_policy / strict_policy -------------------------------------
-
     #[test]
     fn default_policy_covers_every_builtin_pattern() {
         let redactor = default_policy(None);
@@ -1550,7 +1246,6 @@ mod tests {
         );
         let other_salt = default_policy(Some(b"saltB")).redact(&record);
         assert_ne!(payload(&other_salt)["a"], pa["a"]);
-        // Identical cleartext correlates across record variants.
         let shared = PatternRedactor::new(&[ANTHROPIC], Some(b"stable")).unwrap();
         let e = shared.redact(&event(json!({"a": "sk-ant-SAME"})));
         let s = shared.redact(&sdk(json!({"b": "sk-ant-SAME"})));
@@ -1582,9 +1277,6 @@ mod tests {
         let _ = strict_policy(Some(b"x"));
     }
 
-    /// One normalized agent event exactly as the Rust adapters record it:
-    /// `RunTelemetry::sdk_message` over `event_to_message`, with the
-    /// event's `type` as the record's message type.
     fn recorded_event(
         kind: &str,
         native: &str,
@@ -1633,7 +1325,6 @@ mod tests {
             payload(&read_result)["payload"],
             json!({"tool_use_id": "toolu_01", "is_error": false, "content": "[REDACTED:tool:Read]"})
         );
-        // A non-denylisted tool's call and result pass through untouched.
         let edit_call = recorded_event(
             "tool.started",
             "assistant",
@@ -1648,7 +1339,6 @@ mod tests {
             4,
         );
         assert_eq!(redactor.redact(&edit_result), edit_result);
-        // A result whose originating call was never observed fails closed.
         let orphan = redactor.redact(&recorded_event(
             "tool.finished",
             "user",
@@ -1659,7 +1349,6 @@ mod tests {
             payload(&orphan)["payload"]["content"],
             "[REDACTED:tool:unknown]"
         );
-        // The approval request carries the input both flat and in `detail`.
         let approval = redactor.redact(&recorded_event(
             "approval.requested",
             "control_request",
@@ -1719,9 +1408,6 @@ mod tests {
         );
     }
 
-    /// Feed `lines` through a real adapter normalizer and record each event
-    /// exactly as the harness does (`event_to_message` into an SDK-message
-    /// record), so the strict tests bind to the shapes actually persisted.
     fn adapter_records(
         mut feed: impl FnMut(&str) -> flywheel_agents::jsonl::LineOutcome,
         lines: &[Value],
@@ -1798,11 +1484,8 @@ mod tests {
             .find(|message| message["payload"]["tool_name"] == "Grep")
             .unwrap();
         assert_eq!(grep_call["payload"]["tool_input"], "[REDACTED:tool:Grep]");
-        // The MCP result is attributed through its call id, not left as an
-        // unattributed fallback.
         assert!(text.contains("[REDACTED:tool:mcp__serena__search_for_pattern]"));
 
-        // Paths-only and remote-content tools pass through untouched.
         let mut normalizer = flywheel_agents::claude_code::ClaudeStreamNormalizer::new();
         let mut lines = claude_tool_turn(
             "toolu_l",
@@ -1840,7 +1523,6 @@ mod tests {
         with_id["id"] = json!("item_5");
         let lines = [
             json!({"type": "item.completed", "item": with_id}),
-            // No `id`: the adapter falls back to a raw event carrying the item.
             json!({"type": "item.completed", "item": item}),
         ];
         let records = adapter_records(|line| normalizer.feed_line(line), &lines);
@@ -1868,7 +1550,6 @@ mod tests {
         let raw_item = &out[2]["payload"]["data"]["item"];
         assert_eq!(raw_item["arguments"], "[REDACTED:tool:mcp_tool_call]");
         assert_eq!(raw_item["result"], "[REDACTED:tool:mcp_tool_call]");
-        // The server and tool still say what was invoked.
         assert_eq!(raw_item["server"], "files");
         assert_eq!(raw_item["tool"], "read_file");
     }
@@ -1885,7 +1566,6 @@ mod tests {
                 "exit_code": 0,
                 "status": "completed",
             }}),
-            // The drifted `item_type` key is recognised too.
             json!({"type": "item.completed", "item": {
                 "item_type": "command_execution",
                 "command": "cat ~/.aws/credentials",
@@ -1906,7 +1586,6 @@ mod tests {
             );
             assert_eq!(item["exit_code"], 0);
         }
-        // A non-denylisted raw item is untouched.
         let other = adapter_records(
             |line| normalizer.feed_line(line),
             &[

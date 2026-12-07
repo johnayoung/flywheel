@@ -1,9 +1,3 @@
-//! The worker's SIGTERM path reaches agent process groups. Agents run in
-//! groups of their own, so the supervisor's signal to the worker's group
-//! never touches them; the worker's own signal handler must sweep them.
-//!
-//! A dedicated test binary holding a single test: it signals its own
-//! process, and the sweep reaches every group registered in it.
 #![cfg(target_os = "linux")]
 
 use flywheel_agents::{ExecutionHost, LocalHost, ProcessPlan};
@@ -13,7 +7,6 @@ use flywheel_worktree::daemon::arm_signals;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Gone, or a zombie awaiting its reaper.
 fn process_gone(pid: i32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat
@@ -41,7 +34,6 @@ fn worker_sigterm_terminates_agent_process_groups() {
         Arc::new(|_: &str| {}),
     );
 
-    // An agent with an MCP-server stand-in that ignores SIGTERM.
     let (mut agent, grandchild) = runtime.block_on(async {
         let mut agent = LocalHost
             .spawn(ProcessPlan::new(vec![
@@ -63,13 +55,10 @@ fn worker_sigterm_terminates_agent_process_groups() {
     });
     assert!(!process_gone(grandchild));
 
-    // `arm_signals` installed the handler before returning, so one SIGTERM
-    // is caught (tests/signal_arming.rs pins that).
     // SAFETY: signalling our own pid with a handled signal.
     unsafe {
         libc::kill(libc::getpid(), libc::SIGTERM);
     }
-    // The watcher sets `stop`, then triggers `shutdown`: wait on the last.
     let seen = runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(60), shutdown.triggered()).await
     });

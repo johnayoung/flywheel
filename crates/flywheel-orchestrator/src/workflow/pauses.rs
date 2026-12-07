@@ -1,13 +1,3 @@
-//! `fw pauses` / `fw pauses clear`: the session-limit pause surface.
-//!
-//! The reads here are the single pause reader every surface shares:
-//! [`pause_entries`] (every pause, newest first), [`active_pauses`] (the
-//! subset that still holds workers back), and [`pause_label`] (the
-//! `@<name>` / `cli login` / `all accounts` rule). `fw status`, the
-//! operator console, and the hub call these, never reimplement them.
-//! [`clear_session_pauses`] is the one clear path; it appends an attributed
-//! clear record per pause and never rewrites or deletes a pause row.
-
 use std::io::Write;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -21,14 +11,9 @@ use crate::claims::{
 use super::args::{PausesAction, PausesArgs};
 use super::{WorkflowError, py_json_dumps_indent2};
 
-/// The label of a pause recorded by a worker with no `--account`.
 pub const DEFAULT_ACCOUNT_LABEL: &str = "cli login";
-/// The label of a pre-account (`NULL`) pause, which holds back every account.
 pub const ALL_ACCOUNTS_LABEL: &str = "all accounts";
 
-/// The operator-facing label of a pause's account: `@<name>` for a named
-/// account, `cli login` for [`DEFAULT_PAUSE_ACCOUNT`], `all accounts` for a
-/// pre-account (`None`) row.
 pub fn pause_label(account: Option<&str>) -> String {
     match account {
         None => ALL_ACCOUNTS_LABEL.to_owned(),
@@ -37,13 +22,10 @@ pub fn pause_label(account: Option<&str>) -> String {
     }
 }
 
-/// A pause timestamp as every surface prints it: RFC 3339, UTC `Z`.
 pub fn format_pause_time(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
-/// One pause as the pause surfaces report it: the stored row, its clear
-/// record, and whether it is active at the read's `now`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PauseEntry {
     pub id: i64,
@@ -71,14 +53,10 @@ impl PauseEntry {
         }
     }
 
-    /// This entry's [`pause_label`].
     pub fn label(&self) -> String {
         pause_label(self.account.as_deref())
     }
 
-    /// The `fw pauses --json` object: exactly `{id, account, run_id,
-    /// reset_at, pause_until, recorded_at, active, cleared}`, `cleared`
-    /// being `null` or `{at, via, reason}`.
     pub fn to_json(&self) -> Value {
         let cleared = match &self.cleared {
             None => Value::Null,
@@ -101,8 +79,6 @@ impl PauseEntry {
     }
 }
 
-/// The one-line form of an active pause every status surface prints:
-/// `session-pause: <label> until <pause_until RFC 3339> (run <run_id>)`.
 pub fn session_pause_line(entry: &PauseEntry) -> String {
     format!(
         "session-pause: {} until {} (run {})",
@@ -112,8 +88,6 @@ pub fn session_pause_line(entry: &PauseEntry) -> String {
     )
 }
 
-/// Every recorded pause, newest first (by `recorded_at`, then id), each
-/// marked active or not at `now`.
 pub fn pause_entries(
     claims: &dyn ClaimStore,
     now: DateTime<Utc>,
@@ -131,8 +105,6 @@ pub fn pause_entries(
     Ok(entries)
 }
 
-/// The pauses holding workers back at `now` (unexpired and uncleared),
-/// newest first: the one active-pauses read every surface shares.
 pub fn active_pauses(
     claims: &dyn ClaimStore,
     now: DateTime<Utc>,
@@ -143,21 +115,14 @@ pub fn active_pauses(
         .collect())
 }
 
-/// Which active pauses a clear targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PauseSelector {
-    /// These pause ids (each cleared only if active).
     Ids(Vec<i64>),
-    /// Pauses recorded under exactly this account; [`DEFAULT_PAUSE_ACCOUNT`]
-    /// (`""`) is the worker's default login (`--default`). Never matches a
-    /// pre-account (`None`) row.
     Account(String),
-    /// Every active pause, pre-account rows included.
     All,
 }
 
 impl PauseSelector {
-    /// Whether `entry` is in this selector's scope (activity aside).
     pub fn matches(&self, entry: &PauseEntry) -> bool {
         match self {
             PauseSelector::Ids(ids) => ids.contains(&entry.id),
@@ -166,7 +131,6 @@ impl PauseSelector {
         }
     }
 
-    /// How the selector reads in a "nothing matched" message.
     pub fn describe(&self) -> String {
         match self {
             PauseSelector::Ids(ids) => {
@@ -181,11 +145,6 @@ impl PauseSelector {
     }
 }
 
-/// Clear every active pause `selector` matches at `now`, appending one
-/// clear record each (`via`, `reason` verbatim). Returns the cleared ids in
-/// ascending order (empty when nothing active matched; nothing is then
-/// recorded). An unknown `via` or blank `reason` is refused before any
-/// read.
 pub fn clear_session_pauses(
     claims: &dyn ClaimStore,
     selector: &PauseSelector,
@@ -209,7 +168,6 @@ pub fn clear_session_pauses(
     Ok(cleared)
 }
 
-/// One `fw pauses` text line.
 fn format_entry_line(entry: &PauseEntry) -> String {
     let state = match (&entry.cleared, entry.active) {
         (Some(clear), _) => format!(
@@ -230,12 +188,6 @@ fn format_entry_line(entry: &PauseEntry) -> String {
     )
 }
 
-/// Run `fw pauses [--json]` or `fw pauses clear SELECTOR --reason TEXT`.
-///
-/// List: one line per pause (or the `--json` array), newest first; exit 0.
-/// Clear: one `cleared <id>` line per cleared pause, attributed `cli`;
-/// exit 2 on a blank reason and exit 1 when no active pause matches, both
-/// recording nothing.
 pub fn cmd_pauses(
     args: &PausesArgs,
     claims: &dyn ClaimStore,
@@ -290,8 +242,6 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 11, 10, 12, 0, 0).unwrap()
     }
 
-    /// Pauses: 1 on A (active), 2 on B (active), 3 on default (active),
-    /// 4 on A (expired by `t0() + 2h`).
     fn seeded() -> InMemoryClaimStore {
         let store = InMemoryClaimStore::new();
         let rec = |reset_h: i64, at_min: i64, run: &str, account: &str| {
@@ -408,7 +358,6 @@ mod tests {
         assert_eq!(clear.at, now());
         assert!(by_id(2).active && by_id(3).active);
         assert!(by_id(4).cleared.is_none(), "expired pause is not cleared");
-        // The pause row itself is untouched.
         assert_eq!(a.run_id, "run-a");
         assert_eq!(a.pause_until, t0() + Duration::hours(5));
         assert_eq!(a.recorded_at, t0());

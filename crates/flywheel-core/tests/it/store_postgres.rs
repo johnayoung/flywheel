@@ -1,17 +1,3 @@
-//! Postgres-specific behaviour of `flywheel_core::store_postgres::PostgresStore`.
-//!
-//! The shared trait contract lives in
-//! `store_contract.rs`. The cases here pin properties that only make sense
-//! for the Postgres backend: JSONB and TIMESTAMPTZ column typing, raw-SQL
-//! append-only enforcement, foreign keys, schema isolation, the version pin
-//! the project_id partitioning, the behind-schema refusal and the in-place
-//! `upgrade` (from a real v12 layout), the LISTEN/NOTIFY bridge, concurrent
-//! first-open bootstrap safety, and the fail-loud connection path.
-//!
-//! Every database-backed case runs against the throwaway container from
-//! `support/pg_container.rs` and skips, with a message, when Docker is
-//! unavailable.
-
 use crate::pg_container;
 
 use std::collections::BTreeSet;
@@ -90,8 +76,6 @@ fn schema_version(pg: &Postgres, schema: &str) -> i32 {
         .unwrap()
         .get(0)
 }
-
-// --- Bootstrap ----------------------------------------------------------------------------------
 
 #[test]
 fn bootstrap_creates_every_table_with_jsonb_and_timestamptz_columns() {
@@ -174,7 +158,6 @@ fn bootstrap_creates_every_table_with_jsonb_and_timestamptz_columns() {
             "{table}.{column}"
         );
     }
-    // blocked_requires_json is deliberately TEXT (an opaque serialized blob).
     assert_eq!(type_of("lifecycles", "blocked_requires_json"), "text");
     assert_eq!(type_of("task_versions", "insertion_seq"), "bigint");
     assert_eq!(type_of("transcripts", "bytes"), "bigint");
@@ -252,8 +235,6 @@ fn mismatched_schema_version_is_refused() {
     assert_eq!(schema_err.expected_version, CURRENT_SCHEMA_VERSION);
 }
 
-/// A real v12 schema (the frozen pre-partition DDL) holding one run with an
-/// attempt, an event, a grader receipt, a pending command, and a task.
 fn seed_v12(pg: &Postgres, schema: &str) {
     pg.admin()
         .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
@@ -317,7 +298,6 @@ fn a_v12_schema_is_refused_then_upgraded_in_place_with_its_rows_keyed() {
     let upgrade = PostgresStore::upgrade(&pg.dsn(), &schema, "proj-x").unwrap();
     assert_eq!(upgrade.from, Some(12));
     assert_eq!(upgrade.to, CURRENT_SCHEMA_VERSION);
-    // The seven v12 tables are re-keyed; the v14 ledger tables are created.
     assert_eq!(upgrade.partitioned.len(), 7, "{:?}", upgrade.partitioned);
     assert_eq!(schema_version(&pg, &schema), CURRENT_SCHEMA_VERSION as i32);
     assert_eq!(first_column(&pg, &schema, "schema_version"), "version");
@@ -335,7 +315,6 @@ fn a_v12_schema_is_refused_then_upgraded_in_place_with_its_rows_keyed() {
         store.load_task_for_run("run-old").unwrap().unwrap().id,
         "t1"
     );
-    // Ledger ids continue past the migrated rows; the triggers survive.
     let receipt = store.list_grader_results("run-old", 1).unwrap().remove(0);
     assert!(store.append_grader_result(&receipt).unwrap().id > receipt.id);
     let raw = store.with_client(|client| {
@@ -344,7 +323,6 @@ fn a_v12_schema_is_refused_then_upgraded_in_place_with_its_rows_keyed() {
             .unwrap_err()
     });
     assert_eq!(sqlstate(&raw), Some(SqlState::CHECK_VIOLATION));
-    // A composite FK now rejects a cross-project reference.
     let cross = store.with_client(|client| {
         client
             .execute(
@@ -359,7 +337,6 @@ fn a_v12_schema_is_refused_then_upgraded_in_place_with_its_rows_keyed() {
     assert!(other.load_lifecycle("run-old").unwrap().is_none());
     store.close().unwrap();
     other.close().unwrap();
-    // Idempotent: the second upgrade re-keys nothing.
     assert!(
         PostgresStore::upgrade(&pg.dsn(), &schema, "proj-x")
             .unwrap()
@@ -367,7 +344,6 @@ fn a_v12_schema_is_refused_then_upgraded_in_place_with_its_rows_keyed() {
     );
 }
 
-/// A real v13 schema (the frozen pre-ledger DDL) holding one run.
 fn seed_v13(pg: &Postgres, schema: &str) {
     pg.admin()
         .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
@@ -411,7 +387,6 @@ fn a_v13_schema_is_refused_then_upgraded_with_the_ledger_tables() {
     let store = PostgresStore::connect_partition(&pg.dsn(), &schema, "proj-x").unwrap();
     let lifecycle = store.load_lifecycle("run-13").unwrap().unwrap();
     assert_eq!(lifecycle.version, 5);
-    // The pre-existing attempt reads back with no stop reason.
     assert_eq!(lifecycle.attempts.len(), 1);
     assert_eq!(lifecycle.attempts[0].stop_reason, None);
     let row = store
@@ -449,7 +424,6 @@ fn a_v13_schema_is_refused_then_upgraded_with_the_ledger_tables() {
         ["autopilot.cycle", "autopilot.decision", "hub.merge"]
     );
     assert_eq!(all[0].run_id.as_deref(), Some("run-13"));
-    // Append-only at the database layer.
     for statement in [
         "DELETE FROM transcripts",
         "UPDATE transcripts SET bytes = 0",
@@ -463,7 +437,6 @@ fn a_v13_schema_is_refused_then_upgraded_with_the_ledger_tables() {
             "{statement}"
         );
     }
-    // Another partition sees none of it.
     let other = PostgresStore::connect_partition(&pg.dsn(), &schema, "proj-y").unwrap();
     assert!(other.list_transcripts().unwrap().is_empty());
     assert!(
@@ -481,9 +454,6 @@ fn a_v13_schema_is_refused_then_upgraded_with_the_ledger_tables() {
     );
 }
 
-/// A real v14 schema (the frozen pre-stop-reason DDL) holding a run with a
-/// finalized and an open attempt, its ledger, a grader receipt, a pending
-/// command, a saved task, and audit-ledger rows.
 fn seed_v14(pg: &Postgres, schema: &str) {
     pg.admin()
         .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
@@ -535,7 +505,6 @@ fn seed_v14(pg: &Postgres, schema: &str) {
         .unwrap();
 }
 
-/// Every row of `table` as sorted JSON text, minus the `without` key.
 fn row_snapshot(pg: &Postgres, schema: &str, table: &str, without: &str) -> Vec<String> {
     pg.admin_in(schema)
         .query(
@@ -583,7 +552,6 @@ fn a_v14_schema_upgrades_keeping_every_row_with_a_null_stop_reason() {
     assert_eq!(upgrade.to, CURRENT_SCHEMA_VERSION);
     assert!(upgrade.partitioned.is_empty(), "{:?}", upgrade.partitioned);
     assert_eq!(schema_version(&pg, &schema), CURRENT_SCHEMA_VERSION as i32);
-    // Every pre-existing row is kept verbatim.
     for (table, rows) in tables.iter().zip(&before) {
         assert_eq!(
             &row_snapshot(&pg, &schema, table, "stop_reason_json"),
@@ -591,7 +559,6 @@ fn a_v14_schema_upgrades_keeping_every_row_with_a_null_stop_reason() {
             "{table}"
         );
     }
-    // The new column exists and nothing was backfilled into it.
     let unset: i64 = pg
         .admin_in(&schema)
         .query_one(
@@ -611,7 +578,6 @@ fn a_v14_schema_upgrades_keeping_every_row_with_a_null_stop_reason() {
     assert!(lifecycle.attempts.iter().all(|a| a.stop_reason.is_none()));
     let listed = store.list_lifecycles(&LifecycleFilter::default()).unwrap();
     assert!(listed[0].attempts.iter().all(|a| a.stop_reason.is_none()));
-    // New attempts record a reason alongside the old reasonless rows.
     let mut open = store.load_attempt("run-14", 2).unwrap().unwrap();
     open.stop_reason = Some(StopReason::Crash);
     store.save_attempt("run-14", &open, None).unwrap();
@@ -650,7 +616,6 @@ fn a_v11_schema_upgrades_through_to_current() {
     assert_eq!(upgrade.from, Some(11));
     let store = PostgresStore::connect_partition(&pg.dsn(), &schema, "p").unwrap();
     assert_eq!(store.load_lifecycle("run-old").unwrap().unwrap().source, "");
-    // insertion_seq was restored: the latest-version tie-break works.
     let first = command_task("t", "First saved.");
     let second = command_task("t", "Second saved.");
     store.save_task(&first, at(0)).unwrap();
@@ -722,9 +687,6 @@ fn partitions_sharing_one_schema_never_see_each_other() {
 
 #[test]
 fn latest_task_version_survives_reindex() {
-    // Two versions saved at the SAME created_at must resolve "latest" to the
-    // most-recently-saved one even after a REINDEX re-lays out the equal
-    // created_at tuples; insertion_seq is the stable tie-break.
     let Some(pg) = Postgres::acquire() else {
         return;
     };
@@ -748,8 +710,6 @@ fn latest_task_version_survives_reindex() {
         "newer-saved"
     );
 }
-
-// --- Database-level invariants ----------------------------------------------------------------
 
 #[test]
 fn grader_result_triggers_are_installed_and_reject_raw_mutation() {
@@ -904,8 +864,6 @@ fn empty_identity_strings_persist_as_null() {
 
 #[test]
 fn nul_bytes_in_free_form_columns_are_stored_as_replacement_characters() {
-    // TEXT and JSONB cannot hold U+0000; the store substitutes U+FFFD in
-    // free-form run data instead of refusing (and rolling back) the write.
     let Some(pg) = Postgres::acquire() else {
         return;
     };
@@ -967,8 +925,6 @@ fn nul_bytes_in_free_form_columns_are_stored_as_replacement_characters() {
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].payload, obj(json!({"text": "hi\u{fffd}"})));
 }
-
-// --- Isolation and concurrency -------------------------------------------------------------------
 
 #[test]
 fn schema_isolation_between_two_stores_on_one_database() {
@@ -1060,9 +1016,6 @@ fn claim_commands_is_claim_once_across_concurrent_stores() {
 
 #[test]
 fn concurrent_fresh_bootstrap_never_deadlocks_or_fails() {
-    // Eight simultaneous first opens of one fresh schema must all succeed,
-    // and the server's own cumulative deadlock counter must not move: the
-    // advisory lock serializes the CREATE SCHEMA / CREATE TABLE sequence.
     let Some(pg) = Postgres::acquire() else {
         return;
     };
@@ -1111,7 +1064,6 @@ fn concurrent_fresh_bootstrap_never_deadlocks_or_fails() {
     );
     assert_eq!(deadlocks(), before, "server deadlock counter moved");
     assert_eq!(schema_version(&pg, &schema), CURRENT_SCHEMA_VERSION as i32);
-    // Every opener is fully usable against the same rows.
     stores[0]
         .create_lifecycle(&Lifecycle::new("t").with_run_id("r-shared"))
         .unwrap();
@@ -1150,15 +1102,12 @@ fn is_usable_as_shared_harness_store_across_threads() {
     );
 }
 
-// --- LISTEN / NOTIFY bridge ---------------------------------------------------------------------
-
 #[test]
 fn listen_notify_bridges_cross_instance_writes() {
     let Some(pg) = Postgres::acquire() else {
         return;
     };
     let schema = pg.fresh_schema("fw_listen");
-    // The writer does not listen; the consumer listens on the same channel.
     let writer = open(&pg, &schema);
     assert!(writer.wait_listener(Duration::from_millis(10)).is_none());
     let consumer = PostgresStore::connect_with(
@@ -1171,7 +1120,6 @@ fn listen_notify_bridges_cross_instance_writes() {
         },
     )
     .unwrap();
-    // Wait until LISTEN is in effect so the NOTIFY below cannot precede it.
     assert_eq!(
         consumer.wait_listener(Duration::from_secs(5)),
         Some(ListenerState::Listening)
@@ -1186,13 +1134,10 @@ fn listen_notify_bridges_cross_instance_writes() {
         }),
     );
     writer.append_domain_event(&seed, 0).unwrap();
-    // The consumer never wrote anything, yet its notifier watermark advances
-    // through the bridge translating the writer's committed NOTIFY.
     let watermark = consumer
         .notifier()
         .wait("run-pg-listen", 0, Duration::from_secs(5));
     assert!(watermark >= 1, "watermark {watermark}");
-    // Second write: the bridge keeps draining after the first notification.
     writer
         .append_domain_event(
             &DomainEvent::new(
@@ -1226,9 +1171,6 @@ fn listener_reports_failure_when_it_cannot_subscribe() {
         return;
     };
     let schema = pg.fresh_schema("fw_listen_fail");
-    // Prove the store opened on a good DSN, then point a second listener at a
-    // dead port through the same code path: the bridge records the failure
-    // and the store stays usable (consumers degrade to poll).
     let store = open(&pg, &schema);
     store
         .create_lifecycle(&Lifecycle::new("t").with_run_id("r1"))
@@ -1256,14 +1198,8 @@ fn listener_reports_failure_when_it_cannot_subscribe() {
     assert!(!err.to_string().contains("fw-test"), "{err}");
 }
 
-// --- Fail loud -----------------------------------------------------------------------------------
-
 #[test]
 fn connect_to_an_unreachable_server_fails_without_fallback_or_password_leak() {
-    // A closed local port: refused fast, no live server needed. There is no
-    // sqlite fallback to assert against here; the point is that the store
-    // surfaces a typed backend error naming the connection failure and never
-    // echoes the credentials.
     let dsn = "postgresql://flywheel:hunter2@127.0.0.1:1/flywheel?connect_timeout=1";
     let err = PostgresStore::connect(dsn, "flywheel").unwrap_err();
     let text = err.to_string();
@@ -1339,8 +1275,6 @@ fn store_heals_a_terminated_connection() {
         .unwrap();
     let before = backend_pid(&store);
     terminate(&pg, before);
-    // The call that meets the dead socket may fail (as with a pool); the
-    // store must be usable again by the next one, search_path re-pinned.
     let first = store.load_lifecycle("r1");
     let healed = match first {
         Ok(found) => found,
@@ -1388,8 +1322,6 @@ fn listener_resubscribes_after_its_connection_is_terminated() {
         .collect();
     assert_eq!(listener_pids.len(), 1, "one listener backend");
     terminate(&pg, listener_pids[0]);
-    // Keep writing (a fresh run per probe) until the re-established LISTEN
-    // observes a NOTIFY.
     let deadline = Instant::now() + Duration::from_secs(20);
     for probe in 0.. {
         let run_id = format!("run-pg-heal-{probe}");
@@ -1429,8 +1361,6 @@ fn list_breaks_updated_at_ties_by_descending_run_id() {
             .create_lifecycle(&Lifecycle::new("t").with_run_id(run_id))
             .unwrap();
     }
-    // Writes inside one microsecond share an updated_at; the documented
-    // order then falls back to the greater run_id first.
     pg.admin_in(&schema)
         .execute(
             "UPDATE lifecycles SET updated_at = '2026-05-28T12:00:00Z'",
@@ -1456,7 +1386,6 @@ fn versioned_save_attempt_waits_for_an_in_flight_lifecycle_write() {
     store
         .create_lifecycle(&Lifecycle::new("t").with_run_id("r1"))
         .unwrap();
-    // Another writer advances the run and has not committed yet.
     let mut writer = pg.admin_in(&schema);
     let mut tx = writer.transaction().unwrap();
     tx.execute(
@@ -1472,8 +1401,6 @@ fn versioned_save_attempt_waits_for_an_in_flight_lifecycle_write() {
             store.save_attempt("r1", &rolled, Some(1))
         })
     };
-    // The versioned write must block on the row rather than check the
-    // pre-commit snapshot and land a stale rollup.
     std::thread::sleep(Duration::from_millis(500));
     tx.commit().unwrap();
     let err = saver.join().unwrap().unwrap_err();
@@ -1518,7 +1445,6 @@ fn listen_bridge_watermark_is_the_exact_committed_sequence() {
         }),
     );
     writer.append_domain_event(&seed, 0).unwrap();
-    // A watermark past the ledger would let a consumer skip a real row.
     assert_eq!(
         consumer
             .notifier()
@@ -1548,10 +1474,6 @@ fn listen_bridge_watermark_is_the_exact_committed_sequence() {
     consumer.close().unwrap();
 }
 
-/// The blocking driver runs each call (and its teardown) through a private
-/// runtime's `block_on`; the orchestrate loop calls store verbs from async
-/// code. Connecting, every verb, closing, and dropping inside a runtime --
-/// multi- and current-thread -- must neither panic nor abort.
 #[test]
 fn store_is_usable_and_droppable_inside_a_tokio_runtime() {
     let Some(pg) = Postgres::acquire() else {
@@ -1592,10 +1514,6 @@ fn store_is_usable_and_droppable_inside_a_tokio_runtime() {
     }
 }
 
-/// The fixture's own connections are bounded end to end: a peer that
-/// accepts the socket and then never answers the startup handshake (the
-/// case a TCP-level connect timeout cannot catch) is an error on time,
-/// not a test binary parked in a futex wait. No Docker needed.
 #[test]
 fn the_fixture_connect_to_a_silent_server_fails_within_its_bound() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1608,11 +1526,9 @@ fn the_fixture_connect_to_a_silent_server_fails_within_its_bound() {
     let took = started.elapsed();
     assert!(took < Duration::from_secs(10), "took {took:?}");
     assert!(err.contains("no answer from the server"), "{err}");
-    // Dropping the listener resets the abandoned attempt's socket.
     drop(listener);
 }
 
-/// A closed port is refused at once with the driver's error.
 #[test]
 fn the_fixture_connect_to_a_closed_port_fails_at_once() {
     let port = std::net::TcpListener::bind("127.0.0.1:0")

@@ -1,24 +1,3 @@
-//! Validation: every set task proves, before it is frozen, that it can
-//! judge a trial. Each check is a receipt in the task's [`Proof`].
-//!
-//! | check | what | failure it catches |
-//! | --- | --- | --- |
-//! | V1 | the oracle fails at the base, twice | a vacuous oracle |
-//! | V2 | the oracle passes at the reference, twice, with `CARGO_TARGET_DIR` outside the tree and an empty `FLYWHEEL_HOME` | a broken oracle; one that looks for `target/debug` (00083) |
-//! | V3 | every prerequisite's landed commit is in the base (else the base moves to the reference's parent when that holds them, and V1/V2 run there) | a base that predates a prerequisite |
-//! | V4 | a mirror of the base holds no commit past it | an agent reading the answer from history |
-//! | V5 | two copies at the reference pass at once; one passes while `fw` processes start and exit beside it (else `parallel_safe = false`, graded alone) | oracles that abort on other `fw` processes (00088-00090) |
-//! | V6 | no oracle file names a live flywheel home | oracles that depend on live state |
-//! | V7 | the task parses, has no prerequisites, names no live home path | agents reading the real project home |
-//!
-//! A hard-failed task has no reference yet: the first commit on the source
-//! repo's first-parent history after the base that the oracle passes on is
-//! found by bisection (the oracle must fail on the commit before it).
-//!
-//! Validation runs oracles with no turn-taking of its own: the
-//! `fw eval set validate` verb holds the machine's test-suite lease for the
-//! whole run, like `scripts/check.sh`.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,20 +11,12 @@ use crate::mirror;
 use crate::oracle::{self, GradeTree, Oracle, RunOptions, Verdict};
 use crate::set::{Proof, ProofCheck, SetDir, SetError, SetManifest, files_digest, files_under};
 
-/// How validation runs.
 #[derive(Debug, Clone)]
 pub struct ValidateOptions {
-    /// Scratch space: grading clones, mirrors, materialized oracles.
     pub work: PathBuf,
-    /// The build cache oracles share (`CARGO_TARGET_DIR`).
     pub target_dir: PathBuf,
-    /// One oracle run's bound.
     pub timeout: Duration,
-    /// A command to start and stop beside the oracle in V5 (`fw --version`);
-    /// `None` skips that probe (and `parallel_safe` rests on the
-    /// concurrent-copies probe alone).
     pub noise: Option<Vec<String>>,
-    /// The source repo's ref a hard-failed task's reference is searched on.
     pub search_head: String,
 }
 
@@ -57,9 +28,6 @@ fn check(name: &str, passed: bool, detail: impl Into<String>) -> ProofCheck {
     }
 }
 
-/// Whether prerequisite `id` is in the history of `at`: its landed commit
-/// is an ancestor, or -- when the store recorded no landing (it landed out
-/// of band) -- a commit carrying its `Flywheel-Task: <id>` trailer is.
 fn prerequisite_in(repo: &Path, id: &str, landed: &str, at: &str) -> bool {
     if !landed.is_empty() {
         return git::is_ancestor(repo, landed, at);
@@ -72,16 +40,10 @@ fn short(sha: &str) -> &str {
     &sha[..12.min(sha.len())]
 }
 
-/// Strings that name a live flywheel project's files. A bare mention of
-/// `~/.flywheel` (a comment saying a test keeps out of it) is not one; the
-/// oracle runs with an empty `FLYWHEEL_HOME` either way.
 fn names_live_home(text: &str) -> bool {
     text.contains("/.flywheel/projects/") || text.contains("~/.flywheel/projects")
 }
 
-/// The project-home files a task's own graders run that the set does not
-/// carry (a trial's fresh home would not have them, so every in-loop grade
-/// would fail on a missing file).
 fn grader_files_missing(set: &SetDir, id: &str, raw: &str) -> Vec<String> {
     let runs: Vec<String> = serde_json::from_str::<serde_json::Value>(raw)
         .ok()
@@ -128,8 +90,6 @@ impl Grader<'_> {
     }
 }
 
-/// The first commit on `head`'s first-parent history after `base` where
-/// the oracle passes, with the oracle failing on its predecessor.
 fn bisect_reference(g: &Grader<'_>, base: &str, head: &str) -> Result<Option<String>, SetError> {
     let list = git::run(
         g.repo,
@@ -147,7 +107,6 @@ fn bisect_reference(g: &Grader<'_>, base: &str, head: &str) -> Result<Option<Str
     if !g.at(last)?.passed {
         return Ok(None);
     }
-    // Invariant: fails at lo (the base, index -1), passes at hi.
     let (mut lo, mut hi) = (-1_i64, (commits.len() - 1) as i64);
     while hi - lo > 1 {
         let mid = (lo + hi) / 2;
@@ -160,9 +119,6 @@ fn bisect_reference(g: &Grader<'_>, base: &str, head: &str) -> Result<Option<Str
     Ok(Some(commits[hi as usize].to_owned()))
 }
 
-/// Validate one task of `set`, updating its base or reference in
-/// `manifest` when V3 or the bisection settles them. The proof is saved
-/// beside the set's other proofs and returned.
 pub fn validate_task(
     set: &SetDir,
     manifest: &mut SetManifest,
@@ -178,7 +134,6 @@ pub fn validate_task(
     let repo = manifest.repo.clone();
     let mut checks = Vec::new();
 
-    // V7: the task file.
     let task_path = set.task_file(id);
     let raw = std::fs::read_to_string(&task_path).map_err(crate::set::io(&task_path))?;
     let substituted = raw.replace(PROJECT_HOME_TOKEN, "/eval/project");
@@ -208,7 +163,6 @@ pub fn validate_task(
         };
     checks.push(v7);
 
-    // V6: the oracle files.
     let mut live = Vec::new();
     for rel in files_under(&set.oracle_dir(id))? {
         let path = set.oracle_dir(id).join(&rel);
@@ -244,8 +198,6 @@ pub fn validate_task(
     let log = work.join("oracle.log");
     let _ = std::fs::remove_file(&log);
     let run_options = RunOptions {
-        // A cache per task: see `trial`'s grading for why trees at
-        // different commits must not share one.
         target_dir: Some(options.target_dir.join(id)),
         timeout: Some(options.timeout),
         log: Some(log.clone()),
@@ -261,7 +213,6 @@ pub fn validate_task(
         log,
     };
 
-    // The reference of a hard-failed task.
     if manifest.tasks[index].reference.is_empty() {
         let base = manifest.tasks[index].base.clone();
         match bisect_reference(&grader, &base, &options.search_head)? {
@@ -283,7 +234,6 @@ pub fn validate_task(
         }
     }
 
-    // V3: prerequisites in the base.
     let task = manifest.tasks[index].clone();
     let missing: Vec<String> = task
         .prerequisites
@@ -327,13 +277,9 @@ pub fn validate_task(
         }
     }
     let task = manifest.tasks[index].clone();
-    // The base may have moved to cover a prerequisite.
     grader.tree = grader.tree.clone().with_base(&branch, &task.base);
 
     let (v2, oracle_secs) = if task.kind == crate::set::TaskKind::DontAct {
-        // A don't-act task is inverted: the work is done at the base, so the
-        // oracle passes there (V1) and fails once anything is committed on
-        // top of it (V2).
         let (a, b) = grader.twice(&task.base)?;
         let v1 = a.passed && b.passed;
         checks.push(check(
@@ -374,7 +320,6 @@ pub fn validate_task(
         ));
         (v1 && v2, (a.secs + b.secs) / 2.0)
     } else {
-        // V1: fails at the base, twice.
         let (a, b) = grader.twice(&task.base)?;
         let v1 = !a.passed && !b.passed && !a.ran.timed_out && !b.ran.timed_out;
         checks.push(check(
@@ -382,7 +327,6 @@ pub fn validate_task(
             v1,
             format!("at base {}: {}, {}", short(&task.base), a.detail, b.detail),
         ));
-        // V2: passes at the reference, twice.
         let (a, b) = grader.twice(&task.reference)?;
         let v2 = a.passed && b.passed;
         let oracle_secs = (a.secs + b.secs) / 2.0;
@@ -404,7 +348,6 @@ pub fn validate_task(
         (v2, oracle_secs)
     };
 
-    // V4: a mirror of the base holds nothing past it.
     let mirror_dir = work.join("mirror");
     let v4 = mirror::base_mirror(&repo, &task.base, None, &mirror_dir)
         .and_then(|()| mirror::future_free(&mirror_dir, &task.base));
@@ -414,7 +357,6 @@ pub fn validate_task(
         Err(e) => check("V4", false, e.to_string()),
     });
 
-    // V5: concurrent copies, then fw processes coming and going beside it.
     let mut parallel_safe = false;
     if v2 {
         let tree_b = GradeTree::open(&repo, &work.join("tree-b"))?.with_base(&branch, &task.base);
@@ -517,8 +459,6 @@ fn finish(
     Ok(proof)
 }
 
-/// Validate every task of the draft at `set` (or only `only`), calling
-/// `progress` with each finished proof.
 pub fn validate_set(
     set: &SetDir,
     only: Option<&str>,

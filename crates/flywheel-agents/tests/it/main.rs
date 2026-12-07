@@ -1,6 +1,3 @@
-//! The flywheel-agents integration tests, one binary: each module is a former
-//! `tests/<name>.rs` file. Shared helpers are wired once here.
-
 #[path = "../common/mod.rs"]
 mod common;
 

@@ -1,11 +1,3 @@
-//! The adapter contract: lifecycle and capability translation per agent.
-//!
-//! Adapters translate; the runtime orchestrates. An adapter uses an
-//! execution host plus a wire transport; the runtime sees only
-//! [`RunningAgent`]. Mid-turn control and approvals are capability-gated
-//! surfaces: a transport that cannot provide them returns `None` from
-//! [`RunningAgent::control`] and never emits approval events.
-
 use crate::BoxFuture;
 use crate::config::PermissionPolicy;
 use crate::errors::AgentError;
@@ -48,7 +40,6 @@ pub struct AgentModeOption {
     pub is_default: bool,
 }
 
-/// Discovered options. Static fallback lists must say so in `warnings`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentOptions {
     #[serde(default)]
@@ -59,7 +50,6 @@ pub struct AgentOptions {
     pub warnings: Vec<String>,
 }
 
-/// A tool-permission request surfaced by the agent mid-run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalRequest {
     pub request_id: String,
@@ -67,7 +57,6 @@ pub struct ApprovalRequest {
     pub tool_input: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_use_id: Option<String>,
-    /// The vendor's full request envelope.
     pub detail: Value,
 }
 
@@ -85,12 +74,9 @@ pub enum ApprovalDecision {
     },
 }
 
-/// Auto-resolving approval policy. flywheel runs unattended: the resolver
-/// must decide without a human, and the default denies.
 pub type ApprovalResolver =
     Arc<dyn Fn(ApprovalRequest) -> BoxFuture<'static, ApprovalDecision> + Send + Sync>;
 
-/// The default policy: deny every request with a stable message.
 pub fn deny_all_resolver() -> ApprovalResolver {
     Arc::new(|request: ApprovalRequest| {
         Box::pin(async move {
@@ -105,7 +91,6 @@ pub fn deny_all_resolver() -> ApprovalResolver {
     })
 }
 
-/// What the runtime lends an adapter for one run.
 #[derive(Clone)]
 pub struct AdapterServices {
     pub host: Arc<dyn ExecutionHost>,
@@ -128,36 +113,24 @@ impl AdapterServices {
     }
 }
 
-/// Mid-turn control over a live run. Available only when the running agent
-/// reports it from [`RunningAgent::control`].
 pub trait AgentControl: Send + Sync {
-    /// Interrupt the current turn (the agent keeps the session open).
     fn interrupt(&self) -> BoxFuture<'_, Result<(), AgentError>>;
-    /// Switch the model for subsequent turns; `None` restores the default.
     fn set_model(&self, model: Option<String>) -> BoxFuture<'_, Result<(), AgentError>>;
-    /// Switch the permission policy for subsequent tool calls.
     fn set_permission_policy(
         &self,
         policy: PermissionPolicy,
     ) -> BoxFuture<'_, Result<(), AgentError>>;
-    /// Queue a user message onto the live conversation.
     fn inject_message(&self, text: String) -> BoxFuture<'_, Result<(), AgentError>>;
-    /// The agent's own context-window usage breakdown.
     fn context_usage(&self) -> BoxFuture<'_, Result<Value, AgentError>>;
 }
 
-/// A live agent run. `next_event` is single-consumer.
 pub trait RunningAgent: Send {
     fn native_session_id(&self) -> Option<String>;
 
-    /// The next normalized event, `None` when the stream has ended. Errors
-    /// are transport failures; the runtime folds them into a `RunFailure`.
     fn next_event(&mut self) -> BoxFuture<'_, Result<Option<AgentEvent>, AgentError>>;
 
-    /// Mid-turn control, when the transport supports it.
     fn control(&self) -> Option<Arc<dyn AgentControl>>;
 
-    /// Terminate the run and its process tree.
     fn cancel(&mut self) -> BoxFuture<'_, ()>;
 
     fn wait(&mut self) -> BoxFuture<'_, AgentExit>;
@@ -176,13 +149,11 @@ pub trait AgentAdapter: Send + Sync {
         services: AdapterServices,
     ) -> BoxFuture<'_, Result<Box<dyn RunningAgent>, AgentError>>;
 
-    /// Recognize vendor-specific fault strings. Default: no opinion.
     fn classify_fault(&self, _evidence: &FaultEvidence) -> Option<AgentFault> {
         None
     }
 }
 
-/// A third-party adapter that failed to load. Never fatal to the runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginLoadFailure {
     pub name: String,

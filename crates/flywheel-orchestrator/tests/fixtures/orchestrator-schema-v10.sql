@@ -1,9 +1,3 @@
--- FROZEN FIXTURE: the SQLite orchestrator_schema_version 10 layout (project_id
--- partitioned, before session-pause accounts and clear records), with seeded
--- rows in every orchestrator table including an active session pause (run
--- 'run-limit', pause_until 2026-05-28T12:00:30Z) and an expired one. Kept
--- verbatim so the in-place upgrade tests migrate a real v10 store. Never
--- edit; the live DDL is SCHEMA_SQL in crates/flywheel-orchestrator/src/claims.rs.
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 

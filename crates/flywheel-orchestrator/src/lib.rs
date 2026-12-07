@@ -1,14 +1,3 @@
-//! flywheel orchestrator: drives **many** tasks on top of `flywheel-core`.
-//!
-//! Selection over a prerequisite DAG, work sources, claims and leases,
-//! multi-worker coordination, phases, the autopilot intake daemon. Owns its
-//! own store tables (`task_claims`, ledgers, snapshots). Cross-task concepts
-//! live here and never leak into core.
-//!
-//! Authoritative specs: `docs/orchestration.md`, `docs/work-sources.md`,
-//! `docs/strategy.md`, `docs/held-out-gate.md`, `docs/configuration.md`,
-//! `docs/autopilot.md`.
-
 pub mod account;
 pub mod autopilot;
 pub mod autopilot_activity;

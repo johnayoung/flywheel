@@ -1,6 +1,3 @@
-//! Fixture-driven tests for `ClaudeStreamNormalizer`: JSONL strings in,
-//! normalized events out. No subprocesses.
-
 use flywheel_agents::claude_code::ClaudeStreamNormalizer;
 use flywheel_agents::jsonl::ControlFrame;
 use flywheel_agents::{AgentEvent, AgentExit, EventFolder, EventType, StopReason};
@@ -453,8 +450,6 @@ fn control_request_frames_distinguish_approvals() {
 
 #[test]
 fn sdk_shaped_exchange_folds_to_completed_run() {
-    // A logical SDK-shaped exchange, as the stream-json lines the SDK
-    // consumes underneath.
     let lines = [
         json!({"type": "system", "subtype": "init", "session_id": "sess-1", "model": "claude-opus-4"}).to_string(),
         json!({"type": "assistant", "message": {"content": [
@@ -503,7 +498,6 @@ fn sdk_shaped_exchange_folds_to_completed_run() {
 
 #[test]
 fn rejected_rate_limit_event_folds_status_and_limit_type() {
-    // Native line as the CLI emitted it in a recorded session-limit run.
     let line = json!({
         "type": "rate_limit_event",
         "rate_limit_info": {

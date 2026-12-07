@@ -1,17 +1,3 @@
-//! Normalized and raw event models plus the sink seam.
-//!
-//! The normalization guarantee: every native event becomes either a known
-//! normalized [`AgentEvent`] or an [`EventType::Raw`] event, never silently
-//! discarded. Raw envelopes are delivered to the sink *before* the normalized
-//! events derived from them.
-//!
-//! This crate persists nothing. Durable storage belongs to the caller via
-//! [`EventSink`].
-//!
-//! `sequence` is runtime-assigned: one monotonic counter per run covering raw
-//! and normalized events together. Adapters leave the default `0`; the
-//! runtime re-stamps every event it forwards.
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -108,10 +94,8 @@ impl fmt::Display for EventType {
     }
 }
 
-/// Event payload: event-type-specific keys, documented on each normalizer.
 pub type Payload = Map<String, Value>;
 
-/// Coerce a JSON value into a payload map; non-objects become an empty map.
 pub fn payload_from(value: Value) -> Payload {
     match value {
         Value::Object(map) => map,
@@ -119,11 +103,6 @@ pub fn payload_from(value: Value) -> Payload {
     }
 }
 
-/// One normalized event.
-///
-/// `payload` keys are event-type specific. `native_type` preserves the
-/// vendor's own event name so a consumer can always trace an event back to
-/// its raw envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentEvent {
     #[serde(rename = "type")]
@@ -157,19 +136,15 @@ impl AgentEvent {
         event
     }
 
-    /// Payload accessor for a string-valued key.
     pub fn str_field(&self, key: &str) -> Option<&str> {
         self.payload.get(key).and_then(Value::as_str)
     }
 }
 
-/// One native envelope, retained verbatim before normalization.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RawAgentEvent {
     pub adapter_id: String,
-    /// `"jsonl"` for every shipped transport.
     pub protocol: String,
-    /// `"stdout"`, `"stderr"`, `"stdin"`, or `"adapter"`.
     pub stream: String,
     pub data: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -179,8 +154,6 @@ pub struct RawAgentEvent {
     pub timestamp: DateTime<Utc>,
 }
 
-/// Stamps one shared monotonic sequence across raw and normalized events
-/// for a single run and forwards both to the sink.
 pub struct RunRecorder {
     sink: Arc<dyn EventSink>,
     adapter_id: String,
@@ -215,8 +188,6 @@ impl RunRecorder {
             + 1
     }
 
-    /// Record one native envelope. Adapters call this once per envelope,
-    /// *before* yielding the normalized events derived from it.
     pub fn emit_raw(&self, protocol: &str, stream: &str, data: Value, native_type: Option<&str>) {
         let event = RawAgentEvent {
             adapter_id: self.adapter_id.clone(),
@@ -230,8 +201,6 @@ impl RunRecorder {
         self.sink.on_raw(&event);
     }
 
-    /// Assign the next sequence and source, forward to the sink, return the
-    /// stamped event.
     pub fn stamp(&self, mut event: AgentEvent) -> AgentEvent {
         event.sequence = self.next_sequence();
         event.source = self.adapter_id.clone();
@@ -240,13 +209,11 @@ impl RunRecorder {
     }
 }
 
-/// Caller-supplied event receiver. Implementations must not panic.
 pub trait EventSink: Send + Sync {
     fn on_raw(&self, event: &RawAgentEvent);
     fn on_event(&self, event: &AgentEvent);
 }
 
-/// Discards everything. The default when no sink is supplied.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NullSink;
 
@@ -255,8 +222,6 @@ impl EventSink for NullSink {
     fn on_event(&self, _event: &AgentEvent) {}
 }
 
-/// Accumulates events in memory. Cloneable so a test keeps a handle while the
-/// runtime owns another; intended for tests and fixtures.
 #[derive(Debug, Default, Clone)]
 pub struct MemorySink {
     raw: Arc<Mutex<Vec<RawAgentEvent>>>,

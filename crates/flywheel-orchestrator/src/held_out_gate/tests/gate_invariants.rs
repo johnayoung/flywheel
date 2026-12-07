@@ -1,7 +1,3 @@
-//! Held-out gate invariants the original suite left unpinned: fail-closed
-//! stat errors, registrable-id rules, standing-oracle predicate semantics and
-//! load order, and logged (not silent) witness-recording failures.
-
 use super::*;
 use flywheel_core::lifecycle::Lifecycle;
 use flywheel_core::store::{LifecycleFilter, SpendSummary, SpendWindow};
@@ -32,16 +28,11 @@ fn empty_and_backslash_task_ids_are_not_registrable() {
     assert!(!root.join("a\\b.json").exists());
     assert!(!root.join(STANDING_SUBDIR).join(".json").exists());
 
-    // A file that happens to sit at the would-be path is never read for an
-    // unregistrable id.
     register(&root, "", json!([cmd("false", "stray")]));
     let source = FilesystemHeldOutGraderSource::new(&root);
     assert_eq!(source.graders_for(""), Ok(None));
 }
 
-/// Run `probe` with `dir` stripped of search permission, restoring it after.
-/// Returns `None` when the process can stat through the directory anyway
-/// (running as root), where the fail-closed branch is unreachable.
 fn without_search_permission<T>(dir: &Path, probe: impl FnOnce() -> T) -> Option<T> {
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o600)).unwrap();
     let blocked = std::fs::symlink_metadata(dir.join("probe"))
@@ -51,8 +42,6 @@ fn without_search_permission<T>(dir: &Path, probe: impl FnOnce() -> T) -> Option
     out
 }
 
-// The root itself stats fine (its parent is searchable) but nothing under it
-// can be inspected: that is not "nothing registered", it must fail closed.
 #[tokio::test]
 async fn an_uninspectable_registration_fails_closed_instead_of_reading_as_unregistered() {
     let tmp = TempDir::new().unwrap();
@@ -122,8 +111,6 @@ async fn a_standing_match_with_a_non_string_tag_fails_closed() {
 fn standing_oracles_load_in_file_name_order_not_directory_order() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("held-out");
-    // Created in neither sorted nor reverse-sorted order, and enough entries
-    // that a hashed directory listing coming back sorted is not plausible.
     let created: Vec<String> = "qwertyuiopasdfghjklzxcvbnm"
         .chars()
         .map(|c| format!("{c}-oracle"))
@@ -143,8 +130,6 @@ fn standing_oracles_load_in_file_name_order_not_directory_order() {
     assert_eq!(names, sorted);
 }
 
-/// Lifecycle reads delegate to an in-memory store; every event append is
-/// refused, as a store outage at gate time would.
 struct RefusingAppendStore(InMemoryStore);
 
 impl LifecycleStore for RefusingAppendStore {

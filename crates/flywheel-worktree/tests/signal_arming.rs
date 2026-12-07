@@ -1,14 +1,3 @@
-//! `arm_signals` installs the worker's shutdown handlers before it returns.
-//!
-//! The worker claims a task right after arming; a SIGTERM/SIGINT landing in
-//! that instant must be an orderly stop, never the default action (instant
-//! death holding the claim). The runtime here is a current-thread runtime
-//! that is not driven until after the signals are raised, so nothing
-//! spawned onto it has run yet: only handlers installed synchronously by
-//! `arm_signals` itself can catch them.
-//!
-//! A dedicated test binary holding a single test: it signals its own
-//! process.
 #![cfg(target_os = "linux")]
 
 use flywheel_core::audit::StopFlag;
@@ -38,7 +27,6 @@ fn signals_raised_right_after_arming_are_an_orderly_stop() {
         // the handler under test or (the defect) kills the test binary.
         assert_eq!(unsafe { libc::raise(sig) }, 0);
     }
-    // Still alive: the handlers were in place. Now let the watcher run.
     let observed = runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(60), shutdown.triggered()).await
     });

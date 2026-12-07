@@ -38,7 +38,6 @@ fn paired(pairs: &[(&[Obs], &[Obs])]) -> BTreeMap<String, (Vec<Obs>, Vec<Obs>)> 
 
 #[test]
 fn a_clear_cost_cut_is_better_and_noise_is_a_tie() {
-    // B costs 20% less on every task, with 3% noise: better.
     let mut tasks = Vec::new();
     for t in 0..10 {
         let base = 1.0 + f64::from(t);
@@ -63,13 +62,11 @@ fn a_clear_cost_cut_is_better_and_noise_is_a_tie() {
     assert_eq!(cost.verdict, Verdict::Better, "{cost:?}");
     assert!((cost.delta + 20.0).abs() < 1.0, "{cost:?}");
     assert!(cost.ci_high < 0.0);
-    // Success saturated in both arms: nothing could have moved.
     assert_eq!(
         compare(Metric::Success, &by, 1).verdict,
         Verdict::NoInformation
     );
 
-    // Differences that flip sign from task to task: a tie.
     let by = paired(&[
         (&[obs(true, 1.0)], &[obs(true, 1.1)]),
         (&[obs(true, 1.0)], &[obs(true, 0.9)]),
@@ -96,8 +93,6 @@ fn success_differences_are_points_and_a_drop_is_worse() {
     assert!((s.delta + 100.0).abs() < 1e-9);
 }
 
-/// The noise floor's 30 trials (tmp/noise-floor/results.json): the same
-/// per-task cost per success, within-task CVs, and planned MDEs.
 #[test]
 fn the_noise_floor_numbers_come_out_the_same() {
     let fixture: serde_json::Value =

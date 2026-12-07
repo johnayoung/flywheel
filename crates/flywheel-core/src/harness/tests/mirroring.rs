@@ -1,9 +1,3 @@
-//! `MirroringStore` delegation contract. Every harness run writes through
-//! this wrapper, so each non-append verb must reach the wrapped store with
-//! its arguments intact (writes land there; reads and typed errors come back
-//! unchanged) and must never touch the telemetry stream. A ledger append
-//! mirrors exactly one `domain.*` line, and only once the store accepted it.
-
 use super::support::{ListSink, fail_command, fixed_clock, ok_command, utc};
 use crate::events::{
     DomainEvent, DomainEventKind, DomainEventPayload, LifecycleInitialized, TransitionedTo,
@@ -90,8 +84,6 @@ fn ledger_appends_mirror_once_and_only_after_the_store_accepts_them() {
         Some(ready.clone())
     );
 
-    // A stale append is rejected with the wrapped store's typed conflict
-    // and leaves no mirror line behind.
     let stale = store
         .append_domain_event(&transition(3, Status::Running), seeded.version)
         .unwrap_err();
@@ -132,7 +124,6 @@ fn ledger_appends_mirror_once_and_only_after_the_store_accepts_them() {
 fn task_and_lifecycle_verbs_delegate_verbatim_without_telemetry() {
     let (inner, store, sink) = wrapped();
 
-    // Tasks: two versions of one id; a pinned read must honour the pin.
     let v1 = Task::new("first goal", vec![ok_command()]).with_id("tsk");
     let v2 = Task::new("second goal", vec![ok_command(), fail_command()]).with_id("tsk");
     let h1 = store.save_task(&v1, at(1)).unwrap();
@@ -143,7 +134,6 @@ fn task_and_lifecycle_verbs_delegate_verbatim_without_telemetry() {
     assert_eq!(store.load_task("tsk", None).unwrap(), Some(v2.clone()));
     assert_eq!(store.load_task("missing", None).unwrap(), None);
 
-    // Lifecycles: created through the wrapper, pinned to the older task.
     let mut plain = Lifecycle::new("tsk").with_run_id(PLAIN_RUN);
     plain.task_content_hash = h1.clone();
     store.create_lifecycle(&plain).unwrap();
@@ -179,7 +169,6 @@ fn task_and_lifecycle_verbs_delegate_verbatim_without_telemetry() {
         inner.load_lifecycle(PLAIN_RUN).unwrap().unwrap().status,
         Status::Ready
     );
-    // A stale writer (expected `prev`, carrying a newer row) is refused.
     let mut stale = advanced.clone();
     stale.version = prev + 2;
     assert_eq!(
@@ -205,7 +194,6 @@ fn task_and_lifecycle_verbs_delegate_verbatim_without_telemetry() {
     assert!(sink.all().is_empty(), "non-append verbs emitted telemetry");
 }
 
-/// A wrapper holding one plain (non-ledger) lifecycle at `PLAIN_RUN`.
 fn wrapped_with_plain_run() -> (Arc<InMemoryStore>, MirroringStore, Arc<ListSink>, u64) {
     let (inner, store, sink) = wrapped();
     let plain = Lifecycle::new("tsk").with_run_id(PLAIN_RUN);
@@ -218,7 +206,6 @@ fn wrapped_with_plain_run() -> (Arc<InMemoryStore>, MirroringStore, Arc<ListSink
 fn attempt_and_spend_verbs_delegate_verbatim_without_telemetry() {
     let (inner, store, sink, version) = wrapped_with_plain_run();
 
-    // The versioned write keeps its optimistic-concurrency key.
     let mut first = Attempt::new(1, at(4), PLAIN_RUN);
     first.input_tokens = 100;
     first.total_cost_usd = 0.25;
@@ -260,7 +247,6 @@ fn attempt_and_spend_verbs_delegate_verbatim_without_telemetry() {
 fn grader_and_control_command_verbs_delegate_verbatim_without_telemetry() {
     let (inner, store, sink, _) = wrapped_with_plain_run();
 
-    // Grader receipts: the store assigns the id; reads are per attempt.
     let receipt = |attempt_number: u32, passed: bool| GraderResultRecord {
         run_id: PLAIN_RUN.into(),
         attempt_number,
@@ -283,7 +269,6 @@ fn grader_and_control_command_verbs_delegate_verbatim_without_telemetry() {
         inner.list_grader_results(PLAIN_RUN, 2).unwrap()
     );
 
-    // Control commands: enqueue, delete, claim-once.
     let say = store
         .enqueue_command(PLAIN_RUN, "say", object(&json!({"message": "hi"})), at(7))
         .unwrap();

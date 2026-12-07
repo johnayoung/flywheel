@@ -1,25 +1,9 @@
-//! Base mirrors: a repository holding a commit and its ancestors only, so a
-//! trial cut from it cannot read the answer from history that came after
-//! (the noise floor's eval clone carried `main`, with every landed answer).
-//!
-//! A mirror is a fresh `git init` that fetches exactly one ref from the
-//! source repo (no tags), which brings the base and its ancestry and
-//! nothing else; [`future_free`] proves it (V4). Trials clone their own
-//! working repository from the mirror (`git clone --local`, objects
-//! hardlinked), so trials of one task never share branch names.
-
 use std::path::Path;
 
 use crate::git::{self, GitError};
 
-/// The branch the mirror's base sits on.
 pub const MIRROR_BRANCH: &str = "eval/base";
 
-/// Build (or reuse) a mirror of `base` from `repo` at `dest`. `pin` is a
-/// ref in `repo` pointing at `base` (a frozen set's pinned ref); without
-/// one, a temporary ref is made for the fetch and removed after. Holds
-/// `<dest>.lock` throughout: parallel trials of one task share a mirror,
-/// and one must never rebuild it under another's fetch.
 pub fn base_mirror(
     repo: &Path,
     base: &str,
@@ -58,8 +42,6 @@ fn build_mirror(repo: &Path, base: &str, pin: Option<&str>, dest: &Path) -> Resu
         dir: dest.display().to_string(),
         detail: e.to_string(),
     })?;
-    // Initial branch other than the one fetched into: git refuses to fetch
-    // into the checked-out branch.
     git::run(dest, &["init", "--quiet", "-b", "eval/init"])?;
     let temp = format!("refs/flywheel/eval-fetch/{}", &base[..base.len().min(12)]);
     let source_ref = match pin {
@@ -87,15 +69,11 @@ fn build_mirror(repo: &Path, base: &str, pin: Option<&str>, dest: &Path) -> Resu
     Ok(())
 }
 
-/// Whether every commit the repository at `dir` can reach is `base` or an
-/// ancestor of it (V4: no future history).
 pub fn future_free(dir: &Path, base: &str) -> Result<bool, GitError> {
     let beyond = git::run(dir, &["rev-list", "--all", "--not", base])?;
     Ok(beyond.trim().is_empty())
 }
 
-/// A trial's own working repository, cloned from `mirror`, with no remote
-/// (nothing it does can reach the mirror or the source repo).
 pub fn trial_clone(mirror: &Path, dest: &Path) -> Result<(), GitError> {
     if dest.exists() {
         let _ = std::fs::remove_dir_all(dest);
@@ -149,14 +127,12 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        // Reuse is a no-op; a clone has no remote and starts at the base.
         base_mirror(repo.path(), &base, None, &mirror).unwrap();
         let trial = dir.path().join("trial");
         trial_clone(&mirror, &trial).unwrap();
         assert_eq!(git::rev_parse(&trial, "HEAD").unwrap(), base);
         assert!(git::run(&trial, &["remote"]).unwrap().is_empty());
         assert!(future_free(&trial, &base).unwrap());
-        // A repository that can see past the base is caught.
         assert!(!future_free(repo.path(), &base).unwrap());
     }
 

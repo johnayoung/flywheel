@@ -1,23 +1,3 @@
-//! One agent iteration: its structured result, the entry point that drives
-//! it, and the envelope-salvage helpers over it.
-//!
-//! The data shapes project every agent signal enumerated in `docs/loop.md`'s
-//! state-detection map so the harness never re-parses raw messages. Opaque
-//! agent payloads (recorded messages, rate-limit and hook events, permission
-//! denials) are carried as `serde_json::Value`.
-//!
-//! [`invoke_iteration`] is the harness's single entry point for one agent
-//! turn. The Rust implementation has no vendor SDK: every agent runs through
-//! the `flywheel-agents` crate (adapters, normalized events, execution
-//! hosts), so the function delegates to [`crate::agents_invoke`] -- one
-//! [`AgentsInvoker`] drives the run, streams each normalized event to the
-//! per-message observer, enforces transcript hard limits, hosts the in-run
-//! control watcher, and folds the completed run into an [`IterationResult`].
-//! The invoker owns nothing else: no retry policy, no lifecycle mutation, no
-//! graders, no prompt construction.
-//!
-//! Envelope extraction delegates entirely to [`crate::envelope`].
-
 use crate::agents_invoke::{AgentsInvoker, InvocationRequest};
 use crate::envelope::EnvelopeResult;
 use serde::{Deserialize, Serialize};
@@ -25,10 +5,8 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::ops::Add;
 
-/// The agent stop reason that marks a clean end of turn.
 pub const END_TURN_STOP_REASON: &str = "end_turn";
 
-/// Content of a tool result block: plain text or a list of content blocks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ToolResultContent {
@@ -36,10 +14,6 @@ pub enum ToolResultContent {
     Blocks(Vec<Map<String, Value>>),
 }
 
-/// One tool result block observed in the stream.
-///
-/// Surfaced raw because the `blocked_implicit` counter in `docs/loop.md`
-/// keys on `is_error == true` repeats.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolResultObservation {
     pub tool_use_id: String,
@@ -49,12 +23,6 @@ pub struct ToolResultObservation {
     pub content: Option<ToolResultContent>,
 }
 
-/// A tool-use block paired with its matching result block.
-///
-/// The harness keys `blocked_implicit` on `(tool_name, sha256(input))` and
-/// feeds thrash detection the same `(tool, input)` tuple -- both need
-/// name + input + outcome together, which this struct surfaces directly.
-/// `result` is `None` when no result block arrived (a pending call).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolInteraction {
     pub tool_use_id: String,
@@ -66,8 +34,6 @@ pub struct ToolInteraction {
 }
 
 impl ToolInteraction {
-    /// True when a matching result block was observed and it flagged an
-    /// error. A pending call (no result) is not a failure.
     pub fn is_failure(&self) -> bool {
         self.result
             .as_ref()
@@ -75,10 +41,6 @@ impl ToolInteraction {
     }
 }
 
-/// Iterator / subprocess failure captured without classification.
-///
-/// The harness -- not the invoker -- decides whether a given failure is
-/// infrastructure, task, or protocol. This carries the raw evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvocationFailure {
     pub error_type: String,
@@ -89,13 +51,6 @@ pub struct InvocationFailure {
     pub stderr: Option<String>,
 }
 
-/// Structured projection of one iteration's agent signals.
-///
-/// Every surface listed in the `docs/loop.md` detection map is reachable
-/// from here: stop reason, tool interactions and raw result blocks, the
-/// result message's error flag / subtype / API status, turn and cost
-/// counters, rate-limit and hook events, permission denials, and whether a
-/// tool call was still pending when the stream stopped.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InvocationSignals {
@@ -114,21 +69,8 @@ pub struct InvocationSignals {
     pub pending_tool_use_at_stop: bool,
 }
 
-/// Token breakdown keyed by counter name (`input_tokens`, `output_tokens`,
-/// `cache_creation_input_tokens`, `cache_read_input_tokens`).
 pub type Usage = BTreeMap<String, u64>;
 
-/// One iteration's transcript, envelope verdict, and structured signals.
-///
-/// `failure` is set when the agent transport raised -- non-zero exit,
-/// stream error, cancellation surfaced as an error. Even on failure the
-/// other fields reflect whatever was observed before it, including an
-/// envelope verdict (typically `Missing` or `Truncated`).
-///
-/// `usage` is the iteration's token breakdown for invokers that produce no
-/// per-message usage (a container backend driving the agent CLI in
-/// stream-json mode). When `None` the harness derives the breakdown from
-/// `messages`; when set, the harness uses it verbatim.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IterationResult {
     pub transcript: String,
@@ -143,18 +85,6 @@ pub struct IterationResult {
     pub usage: Option<Usage>,
 }
 
-/// Drive exactly one agent iteration and return its structured result.
-///
-/// `invoker` is the configured agents-backed transport (agent, working
-/// directory, host, control plane); `request` carries the prompt, the
-/// transcript graders enforced as hard limits mid-run, the session to
-/// resume, and the per-iteration observers (`on_message` is called with
-/// each recorded message the instant it arrives, before the result is
-/// assembled; a panicking observer is contained so a faulty live renderer
-/// can never break the run). Never fails at the type level: a run that
-/// could not start, crashed, timed out, or was cancelled reports through
-/// [`IterationResult::failure`]. Multi-iteration orchestration belongs to
-/// the harness.
 pub async fn invoke_iteration(
     invoker: &AgentsInvoker,
     request: InvocationRequest,
@@ -162,17 +92,6 @@ pub async fn invoke_iteration(
     invoker.invoke(request).await
 }
 
-/// True when an iteration finished cleanly but lost its envelope tail.
-///
-/// Only `missing` (no envelope at all -- the signature of an auto-compaction
-/// dropping the protocol instruction after a long iteration) and
-/// `truncated` (an opening fence with no close -- the final message was cut
-/// off) are salvageable: both are a lost tail on otherwise-complete work,
-/// recoverable by asking the still-live session to re-emit just the
-/// envelope. `malformed` and `duplicate` are structural agent errors (the
-/// agent emitted something wrong, not nothing) and are deliberately not
-/// salvaged. A crash, a mid-tool-call stop, or any non-`end_turn` stop
-/// reason routes to its existing handling unchanged.
 pub fn iteration_envelope_is_salvageable(result: &IterationResult) -> bool {
     if result.failure.is_some() {
         return false;
@@ -190,10 +109,6 @@ pub fn iteration_envelope_is_salvageable(result: &IterationResult) -> bool {
     signals.stop_reason.as_deref() == Some(END_TURN_STOP_REASON)
 }
 
-/// Add two optional numeric signals, treating a missing side as absent.
-///
-/// Returns `None` only when both are `None` (nothing observed on either
-/// invocation); otherwise the present values sum (a missing side is zero).
 pub fn sum_optional<T: Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
     match (a, b) {
         (None, None) => None,
@@ -203,12 +118,6 @@ pub fn sum_optional<T: Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T>
     }
 }
 
-/// Sum two optional usage mappings key-wise.
-///
-/// `None` on both sides stays `None` (the harness derives usage from the
-/// merged `messages` instead). When either side carries an explicit
-/// mapping, the per-key totals add so the salvage turn's tokens are not
-/// lost.
 pub fn merge_usage(a: Option<&Usage>, b: Option<&Usage>) -> Option<Usage> {
     if a.is_none() && b.is_none() {
         return None;
@@ -225,18 +134,6 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|s| !s.is_empty())
 }
 
-/// Fold a successful envelope-salvage re-invocation into the base result.
-///
-/// The salvage re-prompt continues the SAME live session, so its messages,
-/// turns, and usage are a genuine continuation of `base`. The merged result
-/// carries the salvaged envelope verbatim (not re-parsed from the
-/// concatenated transcript, so a leftover truncated fence in `base` cannot
-/// turn the merged text into a spurious duplicate/malformed verdict); both
-/// transcripts joined by a newline; both message lists concatenated; summed
-/// cost/turns; the salvage's terminal stop signals; and the work-describing
-/// signals (tool interactions, rate-limit / hook events, permission
-/// denials) unioned base-then-salvage so nothing the base observed is
-/// dropped.
 pub fn merge_salvaged_iteration(
     base: IterationResult,
     salvage: IterationResult,
@@ -412,7 +309,6 @@ mod tests {
         assert_eq!(merged.messages, [base_messages, salvage_messages].concat());
         assert!((merged.signals.total_cost_usd.unwrap() - 3.55).abs() < 1e-9);
         assert_eq!(merged.signals.num_turns, Some(41));
-        // An empty salvage session id falls back to the base's.
         assert_eq!(merged.signals.session_id.as_deref(), Some("sess-1"));
         assert_eq!(merged.signals.api_error_status, Some(529));
         assert_eq!(merged.signals.result_subtype.as_deref(), Some("success"));
@@ -522,7 +418,6 @@ mod tests {
         let json = serde_json::to_string(&result).unwrap();
         let back: IterationResult = serde_json::from_str(&json).unwrap();
         assert_eq!(back, result);
-        // Minimal payloads deserialize with defaults for the optional fields.
         let minimal: IterationResult =
             serde_json::from_value(json!({"transcript": "", "envelope": {"kind": "missing"}}))
                 .unwrap();

@@ -1,9 +1,3 @@
-//! Core run scenarios: success, retry policy, protocol failures, blocked /
-//! abort, crash, transcript budget, the continue loop, entry normalization,
-//! rate limits, session limits, iteration telemetry, the attempt rollup,
-//! operator interruption, stranded finalization, entry crashes, the
-//! telemetry stream, and config defaults.
-
 use super::support::*;
 use crate::envelope::{BlockedRequirement, EnvelopeResult, Intent, ValidEnvelope};
 use crate::events::{DomainEventKind, replay};
@@ -36,8 +30,6 @@ fn transcript_grader(max_turns: Option<u64>, max_total_tokens: Option<u64>, name
     })
 }
 
-// --- Successful run -------------------------------------------------------
-
 #[tokio::test]
 async fn verify_then_all_graders_pass_reaches_done() {
     let h = Harness::new();
@@ -60,7 +52,6 @@ async fn verify_then_all_graders_pass_reaches_done() {
     let types: Vec<_> = rows.iter().map(|r| r.grader_type.as_str()).collect();
     assert_eq!(types, ["command", "transcript"]);
     assert!(rows.iter().all(|r| r.passed));
-    // The caller's handle reflects the same terminal state.
     assert_eq!(lc.status, Status::Done);
 }
 
@@ -91,7 +82,6 @@ async fn agent_context_persisted_on_attempt() {
 
 #[tokio::test]
 async fn command_grader_runs_in_worktree() {
-    // A relative-path check passes only if the grader's CWD is the sandbox.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("sentinel.flag"), "ok").unwrap();
     let h = Harness::new();
@@ -126,11 +116,8 @@ async fn per_attempt_artifact_directory_created() {
     assert!(produced.iter().any(|n| n.starts_with("grader-000")));
 }
 
-// --- Retry policy ---------------------------------------------------------
-
 #[tokio::test]
 async fn validation_failure_retries_when_budget_remains() {
-    // Grader passes only on the second invocation (marker file).
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new();
     let task = task(vec![command(
@@ -180,8 +167,6 @@ async fn validation_failure_terminates_when_retries_exhausted() {
     );
 }
 
-// --- Envelope protocol failures -------------------------------------------
-
 #[tokio::test]
 async fn protocol_failure_routes_to_failed_validation() {
     let cases: Vec<(EnvelopeResult, &str)> = vec![
@@ -215,7 +200,6 @@ async fn protocol_failure_routes_to_failed_validation() {
         let attempt = &outcome.attempts[0];
         assert_eq!(attempt.outcome, Some(Outcome::AgentError));
         assert!(attempt.error.contains(expected), "{}", attempt.error);
-        // No command grader rows: validation did not progress.
         assert!(h.store.list_grader_results(&run_id, 1).unwrap().is_empty());
         let proto = h.sink.of_kind(&run_id, "harness.protocol_failure");
         assert_eq!(proto.len(), 1);
@@ -237,8 +221,6 @@ async fn protocol_failure_does_not_silently_coerce_to_continue() {
     assert_eq!(outcome.lifecycle.status, Status::Failed);
     assert_eq!(call_count(&calls), 1);
 }
-
-// --- Blocked / abort ------------------------------------------------------
 
 #[tokio::test]
 async fn blocked_transitions_to_interrupted_and_preserves_retries() {
@@ -278,7 +260,6 @@ async fn blocked_transitions_to_interrupted_and_preserves_retries() {
         {"type": "command_grader", "name": "full-suite"},
         {"type": "env_var_set", "name": "MISSING_KEY"},
     ]);
-    // Python json.dumps spacing on the persisted column.
     assert_eq!(
         outcome.lifecycle.blocked_requires_json.as_deref(),
         Some(
@@ -335,7 +316,6 @@ async fn abort_transitions_to_failed() {
     assert!(outcome.lifecycle.error.contains("cannot proceed"));
     assert_eq!(outcome.lifecycle.retries, 0);
     assert_eq!(outcome.attempts[0].outcome, Some(Outcome::AgentError));
-    // Abort never enters VALIDATING.
     assert!(
         !outcome
             .lifecycle
@@ -343,8 +323,6 @@ async fn abort_transitions_to_failed() {
             .contains_key(&Status::Validating)
     );
 }
-
-// --- Crash ----------------------------------------------------------------
 
 #[tokio::test]
 async fn invoker_failure_transitions_to_failed() {
@@ -371,8 +349,6 @@ async fn invoker_failure_transitions_to_failed() {
     assert_eq!(crashes[0].payload["classification"], "deferred");
     assert_eq!(crashes[0].payload["exit_code"], 137);
 }
-
-// --- Transcript budget breach ---------------------------------------------
 
 #[tokio::test]
 async fn max_turns_breach_routes_to_failed_validation() {
@@ -419,8 +395,6 @@ async fn budget_event_emitted_with_observed_totals() {
     assert_eq!(events[0].payload["breached"], "max_total_tokens");
     assert_eq!(events[0].payload["observed"]["total_tokens"], 50);
 }
-
-// --- Continue loop --------------------------------------------------------
 
 #[tokio::test]
 async fn continue_loops_within_cap_then_verifies() {
@@ -497,8 +471,6 @@ async fn zero_iteration_cap_is_a_protocol_class_agent_error() {
     assert_eq!(outcome.attempts[0].error, "no iterations were invoked");
 }
 
-// --- Entry normalization --------------------------------------------------
-
 #[tokio::test]
 async fn pending_lifecycle_is_brought_to_ready() {
     let h = Harness::new();
@@ -544,7 +516,6 @@ async fn resume_from_interrupted_runs_a_new_attempt() {
         .run(&task, &mut lc, &HarnessConfig::default(), second)
         .await;
     assert_eq!(outcome.lifecycle.status, Status::Done);
-    // The resume drain (INTERRUPTED -> READY) clears the snapshot.
     assert_eq!(outcome.lifecycle.blocked_requires_json, None);
     assert_eq!(outcome.attempts.len(), 2);
 }
@@ -565,7 +536,6 @@ async fn stale_caller_lifecycle_is_reconciled_from_the_persisted_row() {
     let persisted = h.store.load_lifecycle("run-resume-clean").unwrap().unwrap();
     assert!(persisted.version > 1);
 
-    // A stale in-memory lifecycle for the same run_id (PENDING, version 1).
     let mut stale = lifecycle("run-resume-clean");
     let (second, _) = scripted_invoker(vec![verify_iteration()]);
     let outcome = h
@@ -579,10 +549,6 @@ async fn stale_caller_lifecycle_is_reconciled_from_the_persisted_row() {
     );
 }
 
-// --- Rate limits ----------------------------------------------------------
-
-/// A rate-limit event as the agents bridge carries it: a serialized
-/// `flywheel_agents::RateLimitInfo`.
 fn rate_limit_event(status: &str, resets_at: i64) -> Value {
     #[allow(clippy::cast_precision_loss)]
     let resets_at_epoch = Some(resets_at as f64);
@@ -727,8 +693,6 @@ async fn transient_rate_limit_exhausted_is_bounded_and_transient_classified() {
     assert_eq!(exhausted[0].payload["invocations"], budget + 1);
 }
 
-// --- Session-limit fast-abort ---------------------------------------------
-
 fn session_now() -> chrono::DateTime<Utc> {
     utc(2026, 7, 9, 12, 0)
 }
@@ -791,15 +755,6 @@ async fn session_limit_rejected_event_future_reset_fast_aborts() {
     );
 }
 
-/// One Claude Code session-limit iteration, driven through the real
-/// claude-code stream normalizer, the agents fold, and the bridge fold
-/// (`completed_run_to_iteration_result`) -- the exact path a live
-/// invocation takes. The native lines are the ones the CLI emitted in a
-/// recorded run (`run-928e21003adf49fe9be85ff2fbf88e3e`, 2026-07-09): a
-/// `rejected` five-hour `rate_limit_event` resetting at 1783620000
-/// (2026-07-09T18:00:00Z), the synthetic refusal text, and the error result.
-/// `api_error_status` is omitted from the result line when `with_429` is
-/// false, leaving the rate-limit event as the only transient signal.
 fn recorded_claude_session_limit_iteration(with_429: bool, refusal: &str) -> IterationResult {
     use flywheel_agents::claude_code::ClaudeStreamNormalizer;
     use flywheel_agents::{AgentExit, EventFolder};
@@ -866,8 +821,6 @@ async fn session_limit_fast_abort_uses_a_recorded_claude_rejected_event() {
         transient_sleep: Some(no_sleep()),
         ..HarnessConfig::default()
     };
-    // The recorded refusal arrived at 16:42:29Z; 2pm America/New_York that
-    // day is 18:00Z, exactly the event's resetsAt.
     let now = utc(2026, 7, 9, 16, 42);
     let outcome = h
         .run_with(
@@ -894,10 +847,6 @@ async fn recorded_claude_rejected_event_alone_drives_the_transient_retry() {
     let h = Harness::new();
     let task = passing_task();
     let mut lc = lifecycle("run-rl-recorded");
-    // No api_error_status and no parseable refusal text: the rejected
-    // rate-limit event is the only transient signal. The clock is past its
-    // reset, so the session-limit fast-abort stands down and the transient
-    // retry budget applies.
     let (invoke, calls) = scripted_invoker(vec![
         recorded_claude_session_limit_iteration(false, "rate limited"),
         verify_iteration(),
@@ -1082,8 +1031,6 @@ async fn session_limit_valid_envelope_with_future_reset_not_aborted() {
     );
 }
 
-// --- Iteration-completed telemetry ---------------------------------------
-
 fn completed_payloads(h: &Harness, run_id: &str) -> Vec<serde_json::Map<String, Value>> {
     h.sink
         .of_kind(run_id, "harness.iteration_completed")
@@ -1121,7 +1068,6 @@ async fn usage_breakdown_attached_to_payload() {
             "total_tokens": 122,
         })
     );
-    // Python key order on the usage object.
     let keys: Vec<_> = payloads[0]["usage"]
         .as_object()
         .unwrap()
@@ -1291,7 +1237,6 @@ fn result_message_breakdown_wins_when_larger() {
 
 #[test]
 fn normalized_agent_events_feed_the_breakdown() {
-    // The claude-code normalizer reports usage on context.usage events.
     let messages = vec![
         json!({"type": "message.assistant", "payload": {"text": "hi"}}),
         json!({"type": "context.usage", "payload": {"usage": {"input_tokens": 7, "output_tokens": 2}}}),
@@ -1300,8 +1245,6 @@ fn normalized_agent_events_feed_the_breakdown() {
     assert_eq!(breakdown["input_tokens"], 7);
     assert_eq!(build_observation(&messages, 0.0).total_tokens, 9);
 }
-
-// --- Attempt aggregate rollup ---------------------------------------------
 
 #[tokio::test]
 async fn attempt_row_carries_cumulative_aggregates_after_run() {
@@ -1347,7 +1290,6 @@ async fn attempt_row_carries_cumulative_aggregates_after_run() {
     assert_eq!(attempt.turns, 5);
     assert!((attempt.total_cost_usd - 0.15).abs() < 1e-9);
     assert!(attempt.last_activity_at.is_some());
-    // Finalization preserved the rollups alongside the outcome.
     assert_eq!(attempt.outcome, Some(Outcome::Succeeded));
     assert_eq!(outcome.attempts[0].total_tokens(), 77);
 }
@@ -1370,8 +1312,6 @@ async fn none_turns_and_cost_roll_up_as_zero() {
     assert_eq!(attempt.total_cost_usd, 0.0);
     assert!(attempt.last_activity_at.is_some());
 }
-
-// --- Operator interruption: signal-killed command graders ----------------
 
 fn signal_killed_task(signal: &str) -> Task {
     task(vec![command(
@@ -1432,10 +1372,6 @@ async fn non_operator_signal_still_routes_to_failed_validation() {
     assert_eq!(outcome.attempts[0].outcome, Some(Outcome::ValidationFailed));
 }
 
-// --- Operator shutdown mid-iteration -------------------------------------
-
-/// An invoker that pumps `pre_messages`, triggers the shutdown signal, then
-/// stalls: the harness must observe the signal at its cancellation point.
 fn cancelling_invoker(
     shutdown: ShutdownSignal,
     pre_messages: Vec<Value>,
@@ -1489,17 +1425,14 @@ async fn cancelled_mid_stream_finalizes_interrupted() {
     assert_eq!(reloaded.status, Status::Interrupted);
     assert_eq!(reloaded.retries, 0);
     assert_eq!(lc.status, Status::Interrupted);
-    // The attempt is closed INTERNAL_ERROR, never stranded.
     let attempts = h.store.list_attempts("run-interrupt-mid").unwrap();
     assert_eq!(attempts.len(), 1);
     assert!(attempts[0].ended_at.is_some());
     assert_eq!(attempts[0].outcome, Some(Outcome::InternalError));
     assert!(attempts[0].error.contains("operator interrupted"));
-    // Pre-interrupt messages were persisted immediately.
     let rows = h.sink.messages("run-interrupt-mid");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].kind, "AssistantMessage");
-    // The observability event records the exogenous stop.
     let interrupted = h.sink.of_kind("run-interrupt-mid", "harness.interrupted");
     assert_eq!(interrupted.len(), 1);
     assert_eq!(
@@ -1512,7 +1445,6 @@ async fn cancelled_mid_stream_finalizes_interrupted() {
     assert!(kinds.contains(&"harness.attempt_started".to_string()));
     assert!(kinds.contains(&"harness.attempt_finalized".to_string()));
     assert!(!kinds.contains(&"harness.crash".to_string()));
-    // The in-band finalizer left nothing for the stranded backstop.
     let swept = finalize_stranded_lifecycle(
         h.store.clone(),
         "run-interrupt-mid",
@@ -1530,7 +1462,6 @@ async fn interrupted_lifecycle_is_resumable() {
     run_interrupted(&h, &task, &mut lc, vec![assistant()]).await;
     assert_eq!(h.sink.messages("run-interrupt-resume").len(), 1);
 
-    // Resume on the same run_id with a stale in-memory copy.
     let mut resume = lifecycle("run-interrupt-resume");
     let (invoke, _) = scripted_invoker(vec![verify_iteration()]);
     let outcome = h
@@ -1546,8 +1477,6 @@ async fn interrupted_lifecycle_is_resumable() {
 
 #[tokio::test]
 async fn operator_interrupt_command_routes_through_the_interrupt_path() {
-    // The store-routed `interrupt` surfaces as FAILURE_OPERATOR_INTERRUPT on
-    // the iteration result: the twin of SIGINT/SIGTERM.
     let h = Harness::new();
     let task = task(vec![]);
     let mut lc = lifecycle("run-interrupt-command");
@@ -1669,7 +1598,6 @@ async fn interrupt_transition_failure_is_observable() {
 
 #[tokio::test]
 async fn interrupt_during_validating_finalizes_interrupted() {
-    // The rubric judge's await is the cancellation point inside validating.
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new();
     let shutdown = ShutdownSignal::new();
@@ -1725,8 +1653,6 @@ async fn interrupt_during_validating_finalizes_interrupted() {
     assert_eq!(interrupted[0].payload["from_status"], "validating");
 }
 
-// --- Stranded finalization --------------------------------------------------
-
 fn seed_open(store: &InMemoryStore, run_id: &str, status: Status) -> Lifecycle {
     let now = Utc::now();
     let mut lc = lifecycle(run_id);
@@ -1764,7 +1690,6 @@ fn finalize_running_transitions_to_interrupted() {
     assert_eq!(crash[0].payload["classification"], "worker_interrupted");
     assert_eq!(crash[0].payload["from_status"], "running");
     assert_eq!(crash[0].attempt_number, Some(1));
-    // Emission order: attempt_finalized before crash; mirrors follow the rows.
     assert_eq!(
         h.sink.kinds("run-strand-r"),
         ["harness.attempt_finalized", "harness.crash"]
@@ -1886,8 +1811,6 @@ fn finalize_awaiting_approval_lifecycle_is_noop() {
     );
 }
 
-// --- Entry-time crash recording ------------------------------------------
-
 #[tokio::test]
 async fn store_failure_mid_attempt_writes_crash_event_and_walks_to_failed() {
     let sink = ListSink::new();
@@ -1908,7 +1831,6 @@ async fn store_failure_mid_attempt_writes_crash_event_and_walks_to_failed() {
     .expect_err("the store failure propagates");
     assert!(matches!(err, HarnessError::Store(_)), "{err:?}");
     assert!(err.to_string().contains("simulated rollup write failure"));
-    // The lifecycle row exists and walked RUNNING -> FAILED.
     let reloaded = failing
         .inner
         .load_lifecycle("run-entry-crash")
@@ -1918,7 +1840,6 @@ async fn store_failure_mid_attempt_writes_crash_event_and_walks_to_failed() {
     assert!(reloaded.error.contains("StoreBackendError"));
     assert!(reloaded.error.contains("simulated rollup write failure"));
     assert_eq!(lc.status, Status::Failed);
-    // Exactly one harness.crash with the entry_error classification.
     let crashes = sink.of_kind("run-entry-crash", "harness.crash");
     assert_eq!(crashes.len(), 1);
     assert_eq!(crashes[0].payload["classification"], "entry_error");
@@ -1927,7 +1848,6 @@ async fn store_failure_mid_attempt_writes_crash_event_and_walks_to_failed() {
         sink.kinds("run-entry-crash")
             .contains(&"harness.attempt_started".to_string())
     );
-    // The open attempt was finalized, never stranded under a terminal row.
     let attempts = failing.inner.list_attempts("run-entry-crash").unwrap();
     assert_eq!(attempts.len(), 1);
     assert!(attempts[0].ended_at.is_some());
@@ -2003,8 +1923,6 @@ async fn invalid_config_is_rejected_at_entry() {
         .is_ok()
     );
 }
-
-// --- SDK message persistence and stream ordering -------------------------
 
 #[tokio::test]
 async fn each_iteration_persists_its_message_batch() {
@@ -2103,7 +2021,6 @@ async fn run_stream_interleaves_messages_telemetry_and_domain_mirrors() {
         .collect();
     assert_eq!(message_indices.len(), messages.len());
     assert!(message_indices.iter().all(|i| *i < completed_idx));
-    // Every ledger append is mirrored, store row first; the kinds agree.
     let rows = h.store.list_domain_events("run-interleaved").unwrap();
     let mirrors: Vec<String> = h
         .sink
@@ -2116,7 +2033,6 @@ async fn run_stream_interleaves_messages_telemetry_and_domain_mirrors() {
         .map(|e| format!("domain.{}", e.kind().as_str()))
         .collect();
     assert_eq!(mirrors, expected);
-    // The full telemetry sequence of a happy path.
     assert_eq!(
         h.sink.kinds("run-interleaved"),
         [
@@ -2156,13 +2072,10 @@ async fn harness_domain_log_replays_to_the_stored_lifecycle() {
     strip_attempt_aggregates(&mut folded);
     assert_eq!(loaded, folded);
     assert_eq!(loaded.version, events.len() as u64);
-    // The returned lifecycle agrees with the persisted row too.
     let mut returned = outcome.lifecycle.clone();
     strip_attempt_aggregates(&mut returned);
     assert_eq!(returned, loaded);
 }
-
-// --- Telemetry failure semantics -----------------------------------------
 
 #[tokio::test]
 async fn sink_failure_never_aborts_the_run() {
@@ -2217,8 +2130,6 @@ async fn first_failure_drops_marker_line_when_sink_recovers() {
     assert_eq!(markers[0].payload["error_type"], "StoreBackendError");
 }
 
-// --- Deferred subsystems and defaults -----------------------------------------
-
 #[test]
 fn deferred_subsystems_are_listed_and_not_silently_implemented() {
     let expected = [
@@ -2260,8 +2171,6 @@ fn harness_config_defaults_are_pinned() {
     assert!(ceiling > 0.0 && ceiling.is_finite());
 }
 
-// --- Task persistence -------------------------------------------------------
-
 #[tokio::test]
 async fn run_persists_task_and_pins_content_hash() {
     let h = Harness::new();
@@ -2288,7 +2197,6 @@ async fn run_persists_task_and_pins_content_hash() {
 
 #[tokio::test]
 async fn wall_clock_elapsed_uses_the_injected_clock() {
-    // The wall-clock budget reads the injected clock, not the OS clock.
     let h = Harness::new();
     let task = passing_task();
     let mut lc = lifecycle("run-clock-inject");
@@ -2316,8 +2224,6 @@ async fn wall_clock_elapsed_uses_the_injected_clock() {
             .starts_with("budget ceiling breached: wall_clock_seconds")
     );
 }
-
-// --- Attempt routing pins (mutation survey, iteration 53) -----------------
 
 #[tokio::test]
 async fn abort_with_an_empty_reason_fails_with_the_default_reason() {
@@ -2391,8 +2297,6 @@ async fn invalid_blocked_requires_is_a_retryable_validation_failure() {
 
 #[tokio::test]
 async fn a_crash_wins_over_a_valid_verify_envelope() {
-    // The agent's verify claim is untrusted: a crashed invocation never
-    // reaches the graders, whatever envelope it carried.
     let h = Harness::new();
     let task = task(vec![ok_command()]);
     let mut lc = lifecycle("run-crash-verify");

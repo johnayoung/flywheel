@@ -1,53 +1,3 @@
-//! GitHub Issues work source: a tracker-backed [`WorkSource`].
-//!
-//! Maps labeled GitHub issues to flywheel tasks through the `gh` CLI (no
-//! extra dependencies; auth is whatever `gh auth` already holds). The board
-//! is the inbound control plane; flywheel's store stays the authoritative
-//! execution record, and outcomes are projected back as issue comments.
-//!
-//! Issue -> Task compilation:
-//!
-//! * `id` is `gh-<number>` (stable, referenceable from other issues'
-//!   `prerequisites`).
-//! * `goal` is the issue title, unless overridden by a spec block.
-//! * An issue MAY embed a fenced spec block whose info string is exactly
-//!   `flywheel`:
-//!
-//!   ````text
-//!   ```flywheel
-//!   {
-//!     "goal": "One-sentence diff test.",
-//!     "graders": [{"type": "command", "run": "uv run pytest"}],
-//!     "context": {"relevant": ["src/thing.py"]},
-//!     "tags": ["loop"],
-//!     "prerequisites": ["gh-12"]
-//!   }
-//!   ```
-//!   ````
-//!
-//!   Every key is optional. `graders` falls back to the repo policy's
-//!   default graders; an issue with no graders from either source is **not
-//!   runnable** and is skipped, so the readiness gate stays mechanical
-//!   without forcing every ticket author to write graders.
-//! * The issue body is carried in `context.notes` (unless the spec block
-//!   sets its own) and the issue URL in `context.references`, so the agent
-//!   sees the full ticket text.
-//!
-//! Outbound: [`GithubWorkSource::report`] posts a comment with the run id,
-//! terminal status, and the final attempt's grader receipts. When the run
-//! reached `Done` and the policy says `done_action = "close"`, the issue is
-//! closed with that comment instead. Ticket writes go through the harness's
-//! reporting path, never through the agent, so "agent claims are untrusted"
-//! extends to ticket transitions.
-//!
-//! This module also hosts the seam the two sibling GitHub adapters share:
-//! the [`GhRunner`] subprocess boundary (with [`ProcessGhRunner`] as the
-//! real implementation), [`run_gh`], [`format_report_body`],
-//! [`emit_truncation_warning`], and [`register_github_sources`], which
-//! binds all three `--source` kinds into a [`SourceRegistry`].
-//!
-//! Authoritative spec: `docs/work-sources.md` (`github`).
-
 use crate::github_ci::build_github_ci_source;
 use crate::github_review::build_github_review_source;
 use crate::source_registry::{
@@ -67,30 +17,15 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
-/// Provenance `source_kind` for emitted items and `source_syncs` rows.
-/// (The registry kind is `github`; the provenance tag is `github_issue`.)
 pub const GITHUB_ISSUE_SOURCE_KIND: &str = "github_issue";
 
-/// Stop-event kind recorded when a one-page listing fills its cap.
-/// Mirrors the orchestrator's `STOP_SOURCE_TRUNCATION` ledger kind.
 pub const STOP_SOURCE_TRUNCATION: &str = "source-truncation";
-/// Stop-event kind recorded when an item is dropped for having no graders.
-/// Mirrors the orchestrator's `STOP_ZERO_GRADER_DROP` ledger kind.
 pub const STOP_ZERO_GRADER_DROP: &str = "zero-grader-drop";
 
-/// The `gh issue list --json` fields the adapter reads.
 pub const ISSUE_LIST_FIELDS: &str = "number,title,body,url";
 
-/// gh defaults to 30; one page of 200 keeps a realistic board in one call.
-/// Shared with the CI adapter (`gh run list` defaults to 20).
 pub const LIST_LIMIT: usize = 200;
 
-// --- The gh subprocess seam ---------------------------------------------------
-
-/// What one `gh` invocation produced.
-///
-/// `exit_code` is `None` when the process was terminated by a signal
-/// rather than exiting.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GhOutput {
     pub stdout: String,
@@ -99,7 +34,6 @@ pub struct GhOutput {
 }
 
 impl GhOutput {
-    /// A successful invocation that printed `stdout`.
     pub fn ok(stdout: impl Into<String>) -> Self {
         Self {
             stdout: stdout.into(),
@@ -109,20 +43,10 @@ impl GhOutput {
     }
 }
 
-/// The `gh` subprocess boundary: run `gh <argv>` and report what it did.
-///
-/// Production uses [`ProcessGhRunner`]; tests drive the sources with a
-/// scripted runner returning canned output. `argv` is everything after the
-/// `gh` executable. An `Err` means the process could not be run at all
-/// (binary missing, spawn failure); a non-zero exit is reported through
-/// [`GhOutput::exit_code`] and turned into the branded [`WorkSourceError`]
-/// by [`run_gh`].
 pub trait GhRunner: Send + Sync {
     fn run_gh(&self, argv: &[String]) -> Result<GhOutput, WorkSourceError>;
 }
 
-/// The real runner: spawns the `gh` binary on `PATH` and captures its
-/// output.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcessGhRunner;
 
@@ -142,9 +66,6 @@ impl GhRunner for ProcessGhRunner {
     }
 }
 
-/// Run `gh <argv>` through `runner` and return stdout; fail closed on any
-/// non-zero exit with the branded `gh <argv> failed (exit N): <detail>`
-/// message (stderr, else stdout, else `(no output)`).
 pub fn run_gh(runner: &dyn GhRunner, argv: &[&str]) -> Result<String, WorkSourceError> {
     let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
     let output = runner.run_gh(&argv)?;
@@ -170,15 +91,6 @@ pub fn run_gh(runner: &dyn GhRunner, argv: &[&str]) -> Result<String, WorkSource
     )))
 }
 
-// --- Shared helpers for every GitHub adapter -----------------------------------
-
-/// Emit the uniform one-page truncation warning through `log`.
-///
-/// The shared seam for every GitHub source: a bounded single-page listing
-/// that fills its cap signals dropped items rather than silently
-/// truncating. `source` names the source tag (e.g. `github`), `what` names
-/// the listed unit. A side channel only: a `None` log is a no-op and the
-/// returned work sequence is never affected.
 pub fn emit_truncation_warning(log: Option<&LogSink>, source: &str, what: &str) {
     if let Some(log) = log {
         log(&format!(
@@ -187,9 +99,6 @@ pub fn emit_truncation_warning(log: Option<&LogSink>, source: &str, what: &str) 
     }
 }
 
-/// Render the comment body every GitHub adapter posts back: the run id and
-/// terminal status, the error (when any), and a markdown table of the
-/// grader receipts.
 pub fn format_report_body(report: &WorkReport) -> String {
     let mut lines = vec![format!(
         "flywheel: run `{}` for task `{}` finished with status `{}`.",
@@ -218,8 +127,6 @@ pub fn format_report_body(report: &WorkReport) -> String {
     lines.join("\n")
 }
 
-/// Python's `type(x).__name__` for the value a JSON value decodes to, so
-/// payload-shape errors name the decoded type.
 pub(crate) fn py_type_name(value: &Value) -> &'static str {
     match value {
         Value::Null => "NoneType",
@@ -232,7 +139,6 @@ pub(crate) fn py_type_name(value: &Value) -> &'static str {
     }
 }
 
-/// Python truthiness of a JSON value (`x or ""` semantics).
 pub(crate) fn py_truthy(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => false,
@@ -244,7 +150,6 @@ pub(crate) fn py_truthy(value: Option<&Value>) -> bool {
     }
 }
 
-/// Python's `str(x)` for a JSON scalar; containers render as compact JSON.
 pub(crate) fn py_str(value: &Value) -> String {
     match value {
         Value::Null => "None".to_string(),
@@ -256,8 +161,6 @@ pub(crate) fn py_str(value: &Value) -> String {
     }
 }
 
-/// `str(obj.get(key) or "")`: the field as text, empty for a missing or
-/// falsy value.
 pub(crate) fn str_or_empty(obj: &Map<String, Value>, key: &str) -> String {
     match obj.get(key) {
         Some(value) if py_truthy(Some(value)) => py_str(value),
@@ -265,8 +168,6 @@ pub(crate) fn str_or_empty(obj: &Map<String, Value>, key: &str) -> String {
     }
 }
 
-/// Decode a `gh ... list` page: empty stdout is an empty page, anything
-/// but a JSON array is a hard error naming the command.
 pub(crate) fn parse_list_payload(
     stdout: &str,
     command: &str,
@@ -287,20 +188,10 @@ pub(crate) fn parse_list_payload(
     }
 }
 
-/// `sha256(text)` as lowercase hex.
 pub(crate) fn sha256_hex(text: &str) -> String {
     hex::encode(Sha256::digest(text.as_bytes()))
 }
 
-// --- The issue spec block ------------------------------------------------------
-
-/// Parse the issue body's ```` ```flywheel ```` fenced block, if any.
-///
-/// Returns `None` when no block is present. A present-but-invalid block is
-/// an error: a ticket author who wrote a spec block meant it, so silent
-/// fallback to defaults would mask their error. A block nested past the
-/// JSON parser's recursion limit (an attacker-authored body) is reported
-/// as an invalid block rather than escaping the per-item guard.
 pub fn extract_spec_block(
     body: &str,
     source: &str,
@@ -339,15 +230,6 @@ pub fn extract_spec_block(
     )))
 }
 
-/// Why the trust rule skips this issue, or `None` when it may schedule.
-///
-/// The drain-side triage-trust gate (the *policy*; the receipt schema and
-/// content-hash *definition* live in [`crate::triage_receipt`]). Returns a
-/// human-readable reason for every failure mode (no spec block, no receipt
-/// in the block, a malformed or passing receipt, or a receipt whose
-/// `content_hash` no longer matches the issue's current human content) and
-/// `None` only when the block carries a fail-first receipt matching the
-/// current content hash.
 pub fn triage_skip_reason(
     spec: Option<&Map<String, Value>>,
     title: &str,
@@ -390,9 +272,6 @@ pub fn triage_skip_reason(
     None
 }
 
-/// A spec-block list field as strings: absent/null is empty, a list is
-/// stringified entry by entry, a bare string is one entry, anything else
-/// is a shape error naming the field.
 fn spec_str_list(
     obj: &Map<String, Value>,
     key: &str,
@@ -433,7 +312,6 @@ fn context_from_spec(spec: &Map<String, Value>, source: &str) -> Result<Context,
     })
 }
 
-/// `owner/repo#123` -> `123` (the shape this source itself emits).
 fn issue_number_from_ref(source_ref: &str) -> Result<&str, WorkSourceError> {
     let number = source_ref.split_once('#').map(|(_, number)| number);
     match number {
@@ -446,22 +324,14 @@ fn issue_number_from_ref(source_ref: &str) -> Result<&str, WorkSourceError> {
     }
 }
 
-/// Sort key by issue number, tolerant of malformed payloads: an issue with
-/// a missing or non-integer `number` (which compilation rejects and skips)
-/// sorts as `0` rather than crashing the ordering.
 fn issue_sort_key(issue: &Map<String, Value>) -> i64 {
     issue.get("number").and_then(Value::as_i64).unwrap_or(0)
 }
 
-// --- done_action -------------------------------------------------------------
-
-/// What `report` does to an issue whose run reached `Done`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DoneAction {
-    /// Post the outcome as a comment (the default).
     #[default]
     Comment,
-    /// Close the issue with the outcome as the closing comment.
     Close,
 }
 
@@ -493,30 +363,6 @@ impl FromStr for DoneAction {
     }
 }
 
-// --- The source ----------------------------------------------------------------
-
-/// Labeled open issues in one GitHub repo, compiled to flywheel tasks.
-///
-/// `runner` is the `gh` subprocess seam: production uses the real CLI,
-/// tests inject a scripted runner returning canned stdout. `log` (when
-/// provided) receives one line per skipped issue so non-runnable tickets
-/// are visible rather than silently absent.
-///
-/// `require_triage_receipt` is the opt-in trust rule (default off, so the
-/// source behaves identically when absent). When on, an issue is scheduled
-/// only when its `flywheel` spec block carries a triage receipt (see
-/// [`crate::triage_receipt`]) whose `content_hash` matches the issue's
-/// current human content and whose `exit_code` is fail-first (non-zero).
-/// Every issue that fails that gate (no block, no receipt, a malformed or
-/// passing receipt, or a hash gone stale after a title/body edit) is
-/// skipped loudly through `log` and produces no [`WorkItem`], and the
-/// `[[defaults.graders]]` fallback deliberately does NOT rescue it.
-///
-/// One uncompilable payload never aborts the whole board: the bad ticket
-/// is logged (the line carries its `source_ref`/payload so it is
-/// recoverable) and every other issue still returns. A listing that
-/// produced no compilable item yet hit malformed payloads is a hard error,
-/// not "no work", so a fully broken board never silently reads as empty.
 pub struct GithubWorkSource {
     repo: String,
     label: String,
@@ -540,8 +386,6 @@ impl fmt::Debug for GithubWorkSource {
     }
 }
 
-/// Reject an empty `owner/repo` at construction so a misconfigured source
-/// fails at build time rather than on its first `gh` call.
 pub(crate) fn require_repo(repo: &str) -> Result<(), WorkSourceError> {
     if repo.is_empty() {
         return Err(WorkSourceError::new(
@@ -552,9 +396,6 @@ pub(crate) fn require_repo(repo: &str) -> Result<(), WorkSourceError> {
 }
 
 impl GithubWorkSource {
-    /// A source over `repo`'s open issues carrying `label`, driven by the
-    /// real `gh` binary, with comment-only reporting and the trust rule
-    /// off.
     pub fn new(repo: impl Into<String>, label: impl Into<String>) -> Result<Self, WorkSourceError> {
         let repo = repo.into();
         let label = label.into();
@@ -574,8 +415,6 @@ impl GithubWorkSource {
         })
     }
 
-    /// The `[[defaults.graders]]` fallback for issues whose spec block
-    /// declares none.
     pub fn with_default_graders(mut self, graders: Vec<Grader>) -> Self {
         self.default_graders = graders;
         self
@@ -586,13 +425,11 @@ impl GithubWorkSource {
         self
     }
 
-    /// Turn the triage-trust rule on or off.
     pub fn with_require_triage_receipt(mut self, require: bool) -> Self {
         self.require_triage_receipt = require;
         self
     }
 
-    /// Replace the `gh` subprocess seam.
     pub fn with_runner(mut self, runner: Arc<dyn GhRunner>) -> Self {
         self.runner = runner;
         self
@@ -655,15 +492,11 @@ impl GithubWorkSource {
         let body = str_or_empty(issue, "body");
         let url = str_or_empty(issue, "url");
 
-        // A present-but-invalid block still fails here, even in trust mode:
-        // an author who wrote a block meant it.
         let spec_block = extract_spec_block(&body, &source_ref)?;
 
         if self.require_triage_receipt
             && let Some(reason) = triage_skip_reason(spec_block.as_ref(), &title, &body)
         {
-            // Loud skip: surfaced through the log seam, no WorkItem, and the
-            // [[defaults.graders]] fallback deliberately does not fire.
             self.log(&format!("[github] skipping {source_ref}: {reason}"));
             return Ok(None);
         }
@@ -732,7 +565,6 @@ impl WorkSource for GithubWorkSource {
         GITHUB_ISSUE_SOURCE_KIND
     }
 
-    /// The source's locus for `source_syncs`: the `owner/repo`.
     fn source_name(&self) -> String {
         self.repo.clone()
     }
@@ -778,9 +610,6 @@ impl WorkSource for GithubWorkSource {
                 Ok(Some(item)) => items.push(item),
                 Ok(None) => {}
                 Err(exc) => {
-                    // One uncompilable payload must not abort the whole
-                    // board: log the bad ticket (the message carries its
-                    // source_ref / payload so it is recoverable) and go on.
                     self.log(&format!("[github] skipping malformed issue: {exc}"));
                     if first_skip.is_none() {
                         first_skip = Some(exc);
@@ -788,9 +617,6 @@ impl WorkSource for GithubWorkSource {
                 }
             }
         }
-        // A listing that produced no compilable item yet hit malformed
-        // payloads is a hard error, not "no work": a fully broken board
-        // never silently reads as empty.
         if items.is_empty()
             && let Some(exc) = first_skip
         {
@@ -829,9 +655,6 @@ impl WorkSource for GithubWorkSource {
     }
 }
 
-// --- Registry wiring -------------------------------------------------------------
-
-/// A `[source]` boolean that defaults to `false` and rejects non-booleans.
 pub(crate) fn optional_bool(
     context: &SourceBuildContext,
     kind: &str,
@@ -847,7 +670,6 @@ pub(crate) fn optional_bool(
     }
 }
 
-/// A `[source]` string with a default, rejecting non-strings.
 pub(crate) fn optional_string<'a>(
     context: &'a SourceBuildContext,
     kind: &str,
@@ -871,22 +693,12 @@ pub(crate) fn build_error(kind: &str, source: WorkSourceError) -> SourceRegistry
     }
 }
 
-/// The factory behind the `github` kind: `[source] repo` and `label` are
-/// required, `done_action` defaults to `comment`, `require_triage_receipt`
-/// to `false`; the context's default graders and sinks are wired in.
 pub fn build_github_source(
     context: &SourceBuildContext,
 ) -> Result<Box<dyn WorkSource>, SourceRegistryError> {
     Ok(Box::new(github_source_from_context(context)?))
 }
 
-/// The concrete source [`build_github_source`] boxes, so the parsed
-/// `[source]` knobs stay observable.
-///
-/// # Errors
-///
-/// A missing or mistyped `[source]` key, or a source that fails
-/// construction.
 pub(crate) fn github_source_from_context(
     context: &SourceBuildContext,
 ) -> Result<GithubWorkSource, SourceRegistryError> {
@@ -913,10 +725,6 @@ pub(crate) fn github_source_from_context(
     Ok(source)
 }
 
-/// Register the three GitHub kinds (`github`, `github_ci`,
-/// `github_review`) into `registry` with the shared [`crate::source_registry::SourceFactory`]
-/// signature. Re-registering replaces in place, so calling this on the
-/// default registry is idempotent.
 pub fn register_github_sources(registry: &mut SourceRegistry) {
     registry.register(
         GITHUB_KIND,
@@ -937,15 +745,11 @@ pub fn register_github_sources(registry: &mut SourceRegistry) {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    //! The scripted `gh` runner the three adapters' tests share.
-
     use super::{GhOutput, GhRunner};
     use crate::sources::{GraderReceipt, LogSink, StopEventSink, WorkSourceError};
     use flywheel_core::task::{CommandGrader, Grader, GraderType};
     use std::sync::{Arc, Mutex};
 
-    /// Records every argv and answers with canned output (or a scripted
-    /// failure) so the real `gh` binary is never invoked.
     pub struct FakeGh {
         pub stdout: String,
         pub exit_code: Option<i32>,
@@ -963,7 +767,6 @@ pub(crate) mod test_support {
             })
         }
 
-        /// A runner whose every call exits non-zero with `stderr`.
         pub fn failing(stderr: impl Into<String>) -> Arc<Self> {
             Arc::new(Self {
                 stdout: String::new(),
@@ -977,7 +780,6 @@ pub(crate) mod test_support {
             self.calls.lock().unwrap().clone()
         }
 
-        /// The single recorded argv.
         pub fn only_call(&self) -> Vec<String> {
             let calls = self.calls();
             assert_eq!(calls.len(), 1, "expected exactly one gh call: {calls:?}");
@@ -996,7 +798,6 @@ pub(crate) mod test_support {
         }
     }
 
-    /// The value following `flag` in `argv`.
     pub fn arg_after<'a>(argv: &'a [String], flag: &str) -> &'a str {
         let idx = argv
             .iter()
@@ -1126,8 +927,6 @@ More prose after the block.
             .collect();
         Value::Array(issues).to_string()
     }
-
-    // --- inbound: list_work ------------------------------------------------
 
     #[test]
     fn list_work_queries_open_labeled_issues() {
@@ -1384,8 +1183,6 @@ More prose after the block.
         assert_eq!(run_gh(&Quiet(Some(0), "fine"), &["x"]).unwrap(), "fine");
     }
 
-    // --- skip-bad-item: one malformed payload never aborts the board ---------
-
     const BAD_JSON_BODY: &str = "```flywheel\n{not valid json}\n```";
 
     #[test]
@@ -1498,7 +1295,6 @@ More prose after the block.
         assert_eq!(items[0].task.tags, ["1", "True"]);
         assert_eq!(items[0].prerequisites, ["gh-2"]);
         assert_eq!(items[0].task.context.notes, "own notes");
-        // The URL is not appended twice when the spec already lists it.
         assert_eq!(items[0].task.context.references.len(), 1);
     }
 
@@ -1509,8 +1305,6 @@ More prose after the block.
         let err = with_defaults(&gh).list_work().unwrap_err().to_string();
         assert!(err.starts_with("octo/widgets#1: goal"), "{err}");
     }
-
-    // --- trust rule OFF: unchanged ------------------------------------------
 
     fn block(spec: Value) -> String {
         format!("```flywheel\n{spec}\n```")
@@ -1557,8 +1351,6 @@ More prose after the block.
             "uv run pytest tests/widget"
         );
     }
-
-    // --- trust rule ON ------------------------------------------------------
 
     #[test]
     fn valid_block_and_matching_receipt_yields_workitem() {
@@ -1715,8 +1507,6 @@ More prose after the block.
         assert!(lines[0].contains("octo/widgets#11"));
     }
 
-    // --- outbound: report ---------------------------------------------------
-
     #[test]
     fn report_comments_with_receipts() {
         let gh = FakeGh::new("");
@@ -1830,8 +1620,6 @@ More prose after the block.
         assert!(format!("{src:?}").contains("octo/widgets"));
     }
 
-    // --- registry wiring ----------------------------------------------------
-
     fn settings(pairs: &[(&str, toml::Value)]) -> toml::Table {
         let mut table = toml::Table::new();
         for (key, value) in pairs {
@@ -1852,7 +1640,6 @@ More prose after the block.
             registry.names(),
             ["directory", "github", "github_ci", "github_review"]
         );
-        // Idempotent: a second registration replaces in place.
         register_github_sources(&mut registry);
         assert_eq!(registry.names().len(), 4);
     }
@@ -1873,7 +1660,6 @@ More prose after the block.
         assert_eq!(built.source_kind(), "github_issue");
         assert_eq!(built.source_name(), "octo/widgets");
 
-        // The concrete builder exposes the parsed knobs.
         let concrete = build_github_source_concrete(&ctx);
         assert_eq!(concrete.done_action(), DoneAction::Close);
         assert!(concrete.require_triage_receipt());
@@ -1968,8 +1754,6 @@ More prose after the block.
         ]))
         .with_log(log)
         .with_stop_sink(sink);
-        // Build through the factory, then swap the runner on a concrete
-        // source built the same way to exercise the sinks end to end.
         assert!(build_github_source(&ctx).is_ok());
         let gh = FakeGh::new(json!([issue(4, "Vague wish", "")]).to_string());
         let src = GithubWorkSource::new("octo/widgets", "flywheel")
@@ -1984,9 +1768,6 @@ More prose after the block.
 
     #[test]
     fn process_runner_reports_a_missing_binary_as_an_error() {
-        // Exercise the real runner's spawn-failure path without needing
-        // gh: an argv is passed through verbatim and a missing executable
-        // surfaces as a WorkSourceError rather than a panic.
         struct MissingBinary;
         impl GhRunner for MissingBinary {
             fn run_gh(&self, argv: &[String]) -> Result<GhOutput, WorkSourceError> {
@@ -2006,12 +1787,8 @@ More prose after the block.
             .unwrap_err()
             .to_string();
         assert!(err.starts_with("gh issue list failed to start"), "{err}");
-        // The shipped runner is a unit value that can be constructed freely.
         let _runner: Arc<dyn GhRunner> = Arc::new(ProcessGhRunner);
     }
-
-    // --- mutation-survey pins (graders fallback, goal shape, close errors,
-    // factory wiring) -------------------------------------------------------
 
     #[test]
     fn null_spec_graders_fall_back_to_the_default_policy() {

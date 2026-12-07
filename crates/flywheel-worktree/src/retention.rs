@@ -1,48 +1,16 @@
-//! Worker housekeeping: parked-worktree retention and run-log retention.
-//!
-//! Both sweeps are bounded, best-effort, and
-//! never fail: housekeeping cannot escape into the run loop, so every
-//! unremovable file or directory is skipped, not raised.
-//!
-//! * [`sweep_run_logs`] holds the project's `logs/runs/` at or under a cap by
-//!   reclaiming the oldest per-run telemetry files (`docs/cli.md`,
-//!   `--run-log-retention`).
-//! * [`retention_sweep`] removes parked worktrees older than the window and
-//!   their `flywheel/<phase>/<task-id>` branches (`docs/sandbox.md`,
-//!   `--worktree-retention-days`).
-//!   [`retention_cadence_tick`] runs it once per daemon cycle against a fresh
-//!   clock reading.
-//!
-//! The daemon (`crate::daemon`) drives these; nothing here knows about
-//! policies or the store.
-
 use crate::submitter::git;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Default parked-worktree retention window in days
-/// (`--worktree-retention-days`).
 pub const DEFAULT_RETENTION_DAYS: u64 = 7;
 
-/// Default cap on per-run telemetry JSONL files kept under
-/// the project's `logs/runs/` (`--run-log-retention`). The harness's sink writes
-/// one `<run_id>.jsonl` per run and never rotates them, so without an active
-/// bound the directory grows without limit. The worker reclaims the oldest
-/// files past this cap each cycle; the most-recent runs (including the one
-/// in flight) always survive. Magnitude is a default, not a contract.
 pub const DEFAULT_RUN_LOG_RETENTION: usize = 500;
 
-// The run-log cap is default-on: a zero default would silently disable
-// retention for every operator who never set `--run-log-retention`.
 const _: () = assert!(DEFAULT_RUN_LOG_RETENTION > 0);
 
 const SECONDS_PER_DAY: f64 = 86_400.0;
 
-/// Delete the transcript bodies in `transcripts_dir` older than
-/// `retention_days` days (0: keep forever) and log what was deleted. Their
-/// ledger rows stay. A failure is logged, never raised: retention must not
-/// keep a worker from starting.
 pub fn sweep_transcript_retention(transcripts_dir: &Path, retention_days: u64, log: &dyn Fn(&str)) {
     match flywheel_core::transcripts::sweep_expired(
         transcripts_dir,
@@ -63,17 +31,6 @@ pub fn sweep_transcript_retention(transcripts_dir: &Path, retention_days: u64, l
     }
 }
 
-/// Hold `runs_dir` at or under `max_run_files` per-run JSONL files by
-/// deleting the oldest (by mtime) and preserving the most-recent
-/// `max_run_files`.
-///
-/// Default-on companion to [`retention_sweep`] for the telemetry stream: the
-/// newest file -- the run in flight -- is always in the surviving set, so an
-/// active run is never reclaimed. A no-op when the directory is absent,
-/// `max_run_files` is zero (retention disabled), or there are already at or
-/// fewer than `max_run_files` files. Only `*.jsonl` regular files are
-/// candidates; an operator's note beside them is never touched. Reclaim
-/// failures on individual files are skipped, never raised.
 pub fn sweep_run_logs(runs_dir: &Path, max_run_files: usize, log: &dyn Fn(&str)) {
     if max_run_files == 0 || !runs_dir.is_dir() {
         return;
@@ -99,9 +56,6 @@ pub fn sweep_run_logs(runs_dir: &Path, max_run_files: usize, log: &dyn Fn(&str))
     if entries.len() <= max_run_files {
         return;
     }
-    // Newest first: (mtime, name) descending keeps exactly the most-recent
-    // files and breaks mtime ties deterministically by name. Everything past
-    // the bound is the oldest tail, which is what we reclaim.
     entries.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     let reclaimed = entries
         .iter()
@@ -116,15 +70,6 @@ pub fn sweep_run_logs(runs_dir: &Path, max_run_files: usize, log: &dyn Fn(&str))
     }
 }
 
-/// Remove parked worktrees under `worktrees_dir` older than the window and
-/// their `flywheel/<phase>/<task-id>` branches. Prunes dangling worktree
-/// entries first so hand-removed dirs stop blocking new adds.
-///
-/// `now_ts` is the clock reading (seconds since the Unix epoch) the window
-/// is measured from; a worktree whose directory mtime is at or after
-/// `now_ts - retention_days * 86400` survives. A worktree git refuses to
-/// remove is deleted from disk directly (its registration is pruned on the
-/// next pass).
 pub fn retention_sweep(
     repo_root: &Path,
     worktrees_dir: &Path,
@@ -132,8 +77,6 @@ pub fn retention_sweep(
     now_ts: f64,
     log: &dyn Fn(&str),
 ) {
-    // Spawn failures are not actionable here: the sweep is housekeeping and
-    // must never escape into the daemon loop.
     let _ = git(repo_root, &["worktree", "prune"]);
     if !worktrees_dir.is_dir() {
         return;
@@ -189,15 +132,6 @@ pub fn retention_sweep(
     }
 }
 
-/// Run one [`retention_sweep`] pass, reading the clock fresh.
-///
-/// The daemon invokes this once per cycle -- not once at boot -- so a parked
-/// worktree that ages past the retention window is reclaimed mid-run without
-/// a restart, while a within-window worktree survives. Reading `now` on each
-/// tick is what advances the cutoff between cycles; it is injectable so a
-/// test can drive the cadence without wall-clock time. A single pass has
-/// exactly [`retention_sweep`]'s removal semantics -- this controls only
-/// *when* the sweep runs, never *what* one sweep removes.
 pub fn retention_cadence_tick(
     repo_root: &Path,
     worktrees_dir: &Path,
@@ -208,14 +142,10 @@ pub fn retention_cadence_tick(
     retention_sweep(repo_root, worktrees_dir, retention_days, now(), log);
 }
 
-/// The wall-clock reading [`retention_cadence_tick`] uses in production:
-/// seconds since the Unix epoch, as `time.time()` reports.
 pub fn wall_clock_seconds() -> f64 {
     system_time_seconds(SystemTime::now())
 }
 
-/// A path's modification time in seconds since the Unix epoch, `None` when
-/// it cannot be stat'ed (the entry vanished under the sweep).
 fn mtime_seconds(path: &Path) -> Option<f64> {
     fs::metadata(path)
         .and_then(|m| m.modified())
@@ -274,9 +204,6 @@ mod tests {
         d
     }
 
-    /// Register a real git worktree at `worktrees_dir/<task_id>` on the
-    /// `flywheel/_root/<task_id>` branch `retention_sweep` matches and
-    /// deletes.
     fn add_worktree(repo: &Path, worktrees_dir: &Path, task_id: &str) -> PathBuf {
         let wt = worktrees_dir.join(task_id);
         git_ok(
@@ -312,13 +239,10 @@ mod tests {
         (dir, path)
     }
 
-    // --- run-log retention --------------------------------------------------------------
-
     #[test]
     fn reclaims_oldest_and_pins_survivors() {
         let tmp = tempfile::tempdir().unwrap();
         let runs = tmp.path().join("logs").join("runs");
-        // Six runs, strictly increasing mtimes: run-0 oldest ... run-5 newest.
         let files: Vec<PathBuf> = (0..6)
             .map(|i| make_run_file(&runs, &format!("run-{i}"), 1000.0 + i as f64))
             .collect();
@@ -359,8 +283,6 @@ mod tests {
     fn newest_run_is_never_reclaimed() {
         let tmp = tempfile::tempdir().unwrap();
         let runs = tmp.path().join("logs").join("runs");
-        // The in-flight run is the newest; even at bound=1 it must survive
-        // and the older run must be the one deleted.
         make_run_file(&runs, "run-old", 1000.0);
         let newest = make_run_file(&runs, "run-inflight", 2000.0);
         sweep_run_logs(&runs, 1, &quiet);
@@ -403,9 +325,6 @@ mod tests {
         make_run_file(&runs, "run-0", 1000.0);
         make_run_file(&runs, "run-1", 1001.0);
         make_run_file(&runs, "run-2", 1002.0);
-        // An older non-JSONL sibling (an operator note) is left untouched
-        // even though it predates the reclaimed run files; so is a
-        // subdirectory that happens to carry the suffix.
         let other = runs.join("NOTES.txt");
         fs::write(&other, "keep me\n").unwrap();
         set_mtime(&other, 500.0);
@@ -439,8 +358,6 @@ mod tests {
         assert!(wall_clock_seconds() > 1_600_000_000.0);
     }
 
-    // --- worktree retention ---------------------------------------------------------------
-
     #[test]
     fn sweep_tick_reclaims_aged() {
         let (_dir, repo) = repo();
@@ -467,7 +384,6 @@ mod tests {
                 wt.display()
             )]
         );
-        // The registration is gone too: a fresh add at the same path works.
         git_ok(
             &repo,
             &["worktree", "add", "--detach", wt.to_str().unwrap(), "main"],
@@ -501,8 +417,6 @@ mod tests {
 
     #[test]
     fn cadence_recurs_and_reclaims_mid_run() {
-        // `aging` is within the window at boot but crosses it as the clock
-        // advances; `survivor` is touched every cycle so it never ages out.
         let (_dir, repo) = repo();
         let worktrees = worktrees_dir(&repo);
         let aging = add_worktree(&repo, &worktrees, "aging");
@@ -519,7 +433,6 @@ mod tests {
             *clock.lock().unwrap() += 3.0 * DAY;
         };
 
-        // Control: a single boot-only tick reclaims a within-window tree never.
         cycle();
         assert!(aging.exists());
 
@@ -538,8 +451,6 @@ mod tests {
         let worktrees = worktrees_dir(&repo);
         let wt = add_worktree(&repo, &worktrees, "gone");
         fs::remove_dir_all(&wt).unwrap();
-        // The dangling registration is pruned; a missing dir has no mtime to
-        // age, so its branch stays (it is reclaimed only with a directory).
         retention_sweep(&repo, &worktrees, RETENTION_DAYS, 1_000_000_000.0, &quiet);
         assert!(!git_ok(&repo, &["worktree", "list", "--porcelain"]).contains("gone"));
         assert!(branch_exists(&repo, "flywheel/_root/gone"));
@@ -547,8 +458,6 @@ mod tests {
 
     #[test]
     fn unregistered_aged_directory_is_removed_from_disk() {
-        // A directory git does not know about (an operator's stray copy)
-        // cannot be `worktree remove`d; the sweep deletes it directly.
         let (_dir, repo) = repo();
         let worktrees = worktrees_dir(&repo);
         let stray = worktrees.join("stray");

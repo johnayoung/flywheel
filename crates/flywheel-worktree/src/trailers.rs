@@ -1,61 +1,22 @@
-//! Commit provenance trailers (spec 00078).
-//!
-//! The shared vocabulary and mechanism for stamping harness-authoritative
-//! git trailers onto the commits a landing introduces into the base.
-//! Consumed by the merge submit strategy (`crate::submitter`), the pr
-//! strategy, and the `fw show` commit lookup -- the trailer key names and the
-//! value derivation live here so those surfaces agree on one vocabulary.
-//!
-//! Stamping is message-only: [`stamp_commit_messages`] recreates every commit
-//! in `base..branch` with an *identical tree object* and *identical
-//! author/committer identity*, changing only the message to carry the
-//! authoritative trailers. The agent is untrusted (`docs/vision.md`): any
-//! agent-authored `Flywheel-*` trailer is stripped and replaced with the
-//! harness-derived value (spec 00078, D-2), so a forged provenance value
-//! cannot survive on the landed commit.
-//!
-//! Each rewritten commit's parents, tree, message, and identity are read
-//! through one `git log -1` call, so a stamp costs three git invocations per
-//! commit.
-
 use regex::Regex;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
-/// The task-id provenance trailer key.
 pub const TRAILER_KEY_TASK: &str = "Flywheel-Task";
-/// The run-id provenance trailer key. `fw show` reads this back off a landed
-/// commit to resolve its run.
 pub const TRAILER_KEY_RUN: &str = "Flywheel-Run";
-/// The phase-directory provenance trailer key.
 pub const TRAILER_KEY_PHASE: &str = "Flywheel-Phase";
 
-/// All provenance keys, in the order they are stamped onto a commit.
 pub const PROVENANCE_TRAILER_KEYS: [&str; 3] =
     [TRAILER_KEY_TASK, TRAILER_KEY_RUN, TRAILER_KEY_PHASE];
 
-/// Any trailer whose token is `Flywheel-<word>` is harness-owned provenance:
-/// stamping strips every one the agent may have authored before writing the
-/// authoritative set, so a forged value (`Flywheel-Run: forged-123`) cannot
-/// survive on the landed commit (spec 00078, D-2). Anchored at line start
-/// (after optional leading whitespace) and case-insensitive, since git
-/// trailer tokens match case-blind.
 static FLYWHEEL_TRAILER_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\s*Flywheel-[A-Za-z0-9-]+\s*:").expect("static regex"));
 
-/// NUL is not a legal byte in a git ident name/email or in a commit message
-/// (git rejects it), so it is a safe field separator for reading a commit's
-/// parents, tree, identity, and body in one call. The format string carries
-/// git's `%x00` token (git emits a real NUL there); the argument itself holds
-/// no NUL, since an embedded NUL is illegal in argv.
 const FIELD_SEP: char = '\0';
 const COMMIT_FORMAT: &str = "%P%x00%T%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%B";
 
-/// A git invocation the stamp expected to succeed did not, or could not be
-/// spawned. The submit path swallows it into a park (the land is suppressed,
-/// never a broken land).
 #[derive(Debug, thiserror::Error)]
 pub enum TrailerError {
     #[error("git {args} failed in {repo} (exit {code}): {stderr}")]
@@ -80,13 +41,6 @@ pub enum TrailerError {
     },
 }
 
-/// The authoritative `(key, value)` trailers for a landed commit.
-///
-/// The value derivation every stamping surface shares: the landing task's
-/// id, its run id, and the phase directory name the task lives under.
-/// Ordered to match [`PROVENANCE_TRAILER_KEYS`]; the pr strategy and
-/// `fw show` consume this same derivation so the record is uniform across
-/// land paths.
 pub fn provenance_trailers(task_id: &str, run_id: &str, phase: &str) -> Vec<(String, String)> {
     vec![
         (TRAILER_KEY_TASK.to_owned(), task_id.to_owned()),
@@ -95,19 +49,6 @@ pub fn provenance_trailers(task_id: &str, run_id: &str, phase: &str) -> Vec<(Str
     ]
 }
 
-/// Rewrite every commit in `base..branch` to carry `trailers`.
-///
-/// Message-only: each commit is recreated with `git commit-tree` over the
-/// *original commit's exact tree object* and its original author/committer
-/// identity, so the ordered tree list of the rewritten range is
-/// byte-identical to the original (spec 00078, criterion 4). Any
-/// agent-authored `Flywheel-*` trailer is stripped before the authoritative
-/// trailers are appended (D-2), and each key ends up exactly once.
-///
-/// Returns the rewritten branch-tip sha (equal to the current tip when the
-/// range is empty). Does not move any ref -- the caller advances the branch
-/// and worktree onto the returned sha. Runs against `repo`'s shared object
-/// DB, so the new objects are visible from every linked worktree.
 pub fn stamp_commit_messages(
     repo: &Path,
     base: &str,
@@ -117,14 +58,6 @@ pub fn stamp_commit_messages(
     stamp_commit_messages_chained(repo, base, branch, trailers, &mut Default::default())
 }
 
-/// [`stamp_commit_messages`] over one link of a stacked chain (spec 00089).
-///
-/// `remap` maps every already-rewritten commit (old sha -> new sha) of the
-/// links stamped before this one: a parent found there is replaced by its
-/// rewritten sha, so the next task's commits chain onto the previous task's
-/// stamped tip instead of its unstamped one. This link's rewrites are added
-/// to `remap` for the link after it. Message-only, exactly as the single
-/// form: each tree object is kept.
 pub fn stamp_commit_messages_chained(
     repo: &Path,
     base: &str,
@@ -148,9 +81,6 @@ pub fn stamp_commit_messages_chained(
         let record = read_commit(repo, sha)?;
         let message = stamped_message(repo, &record.body, trailers)?;
         let mut args: Vec<String> = vec!["commit-tree".to_owned(), record.tree.clone()];
-        // Parents inside the rewritten range are remapped to their new shas;
-        // the base (and any parent outside the range) is left as-is, so
-        // `base` stays the root ancestor and the fast-forward holds.
         for parent in &record.parents {
             args.push("-p".to_owned());
             args.push(remap.get(parent).cloned().unwrap_or_else(|| parent.clone()));
@@ -165,7 +95,6 @@ pub fn stamp_commit_messages_chained(
         .unwrap_or_else(|| old_tip.clone()))
 }
 
-/// One commit's rewrite inputs, read in a single `git log -1` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CommitRecord {
     parents: Vec<String>,
@@ -176,15 +105,10 @@ struct CommitRecord {
     committer_name: String,
     committer_email: String,
     committer_date: String,
-    /// The raw `%B` body exactly as git printed it (trailing newline kept).
     body: String,
 }
 
 impl CommitRecord {
-    /// The environment that reproduces the commit's author and committer
-    /// identity (name, email, and date, timezone included) for
-    /// `git commit-tree`, layered over the current process env so git still
-    /// resolves `PATH` etc.
     fn identity_env(&self) -> Vec<(&'static str, String)> {
         vec![
             ("GIT_AUTHOR_NAME", self.author_name.clone()),
@@ -222,12 +146,6 @@ fn read_commit(repo: &Path, sha: &str) -> Result<CommitRecord, TrailerError> {
     })
 }
 
-/// The commit's message with agent `Flywheel-*` trailers stripped and the
-/// authoritative `trailers` appended as a well-formed trailer block.
-///
-/// `raw_body` is the `%B` render of the message. Lines are split and
-/// re-joined with `\n` (dropping the render's trailing newline), then
-/// handed to `git interpret-trailers`.
 fn stamped_message(
     repo: &Path,
     raw_body: &str,
@@ -253,8 +171,6 @@ fn stamped_message(
     run_raw(repo, &arg_refs, Some(&stripped), &[])
 }
 
-/// Run a git command and return its stdout stripped of trailing whitespace
-/// (the common case: a sha, a field list, a rev range).
 fn run(
     repo: &Path,
     args: &[&str],
@@ -264,10 +180,6 @@ fn run(
     Ok(run_raw(repo, args, input, env)?.trim().to_owned())
 }
 
-/// Run `git -C <repo> <args>` and return raw stdout. A non-zero exit is an
-/// error: a failure here is unexpected (the caller holds the merge lock and
-/// has already validated the branch), so it surfaces rather than silently
-/// mis-stamping.
 fn run_raw(
     repo: &Path,
     args: &[&str],
@@ -440,7 +352,6 @@ mod tests {
 
         let tip = stamp_commit_messages(&repo, "main", "work", &trailers()).unwrap();
         assert_ne!(tip, pre[2]);
-        // The branch ref is NOT moved by the stamp; the caller does that.
         assert_eq!(git_ok(&repo, &["rev-parse", "work"]), pre[2]);
 
         let post = range_shas(&repo, &format!("{base}..{tip}"));
@@ -457,7 +368,6 @@ mod tests {
             git_ok(&repo, &["show", "-s", "--format=%s", &post[0]]),
             "feat: a"
         );
-        // The base stays the root ancestor so a fast-forward holds.
         assert!(
             Command::new("git")
                 .args([
@@ -552,9 +462,6 @@ mod tests {
 
     #[test]
     fn stamped_message_matches_golden() {
-        // `%B` render -> splitlines -> join("\n") ->
-        // interpret-trailers. For a plain subject the result is the subject,
-        // a blank line, and the three trailer lines.
         let (_dir, repo) = repo();
         let message = stamped_message(&repo, "feat: a\n\n", &trailers()).unwrap();
         assert_eq!(

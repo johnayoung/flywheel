@@ -1,52 +1,3 @@
-//! Command grader runner.
-//!
-//! Executes the `command` graders declared on a [`Task`] in list order,
-//! persisting one row per execution to a [`GraderResultStore`] in the
-//! documented append-only shape.
-//!
-//! Contract surface (see `docs/task-schema.md` and the schema header in
-//! `persistence-schema.sql`):
-//!
-//! * Graders run in the order they appear on `task.graders`. On the first
-//!   failure, later command graders are skipped (the cost-order contract).
-//!   Non-`command` graders are never executed; their ordinals are still
-//!   preserved so audits can reconstruct the original list from
-//!   `grader_results.ordinal` alone.
-//! * Pass is strictly `exit_code == 0`. Non-zero exit, signal termination,
-//!   timeout, and a subprocess that never started are all failures and are
-//!   distinguishable in `payload` via the [`Termination`] discriminator
-//!   (`exited` | `signal` | `timeout` | `spawn_failure`). A `spawn_failure`
-//!   is an infra failure, not the code under test asserting false; the
-//!   harness routes it to the retryable internal-error class. A grader
-//!   killed by SIGINT/SIGTERM ([`is_operator_signal`]) is operator-induced
-//!   interruption, which the harness classifies as `grader_signaled`.
-//! * `grader_spec` snapshots the input grader verbatim at run time so later
-//!   edits to the task definition do not rewrite historical truth.
-//! * stdout/stderr capture is bounded (tail-only) with a deterministic byte
-//!   boundary. Full streams may optionally be written to `artifacts_dir`;
-//!   when written, their paths are surfaced via `stdout_path` /
-//!   `stderr_path` in the payload.
-//!
-//! The payload is a documented superset of
-//! `{run, exit_code, stdout_tail, stderr_tail, stdout_path?, stderr_path?}`:
-//! it also carries `stdout_truncated`, `stderr_truncated`, `termination`,
-//! and the per-termination detail (`signal`, `timeout_seconds`,
-//! `spawn_error`).
-//!
-//! Trust boundary: `grader.run` is executed under `/bin/sh -c` with the
-//! caller-supplied `cwd` / `env` (the harness passes the task sandbox as
-//! `cwd`). A task file is therefore arbitrary code run as the worker, and
-//! the captured stdout/stderr are persisted verbatim. The runner does not
-//! sandbox or redact; that is a deployment concern.
-//!
-//! Each grader is spawned in its own process group (`setsid`-equivalent).
-//! On a wall-clock timeout the *whole group* is SIGKILLed, not just the
-//! `/bin/sh` wrapper, so grandchildren (the actual command behind the
-//! shell) do not survive and hold the output pipes open. While the shell is
-//! unreaped the group is registered in
-//! [`flywheel_agents::process_groups`]: a daemon's shutdown sweep reaches
-//! it, and a grading future dropped mid-run SIGKILLs it.
-
 use crate::deadline::Deadline;
 use crate::store::{GraderResultRecord, GraderResultStore, JsonObject, StoreError};
 use crate::task::{CommandGrader, Grader, GraderType, Task};
@@ -63,36 +14,21 @@ use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
-/// Default byte cap for each captured stdout/stderr tail.
 pub const DEFAULT_TAIL_BYTES: usize = 8192;
 
-/// Signal numbers that mark operator-induced interruption of a grader:
-/// SIGINT (2) and SIGTERM (15). The harness routes a grader killed by one
-/// of these to `INTERRUPTED` (classification `grader_signaled`) so the retry
-/// budget is preserved, instead of treating it as a validation failure.
 pub const OPERATOR_SIGNALS: [i32; 2] = [2, 15];
 
-/// The shell every `command` grader runs under.
 pub const SHELL: &str = "/bin/sh";
 
 const SIGKILL: i32 = 9;
 const READ_CHUNK_BYTES: usize = 8192;
 
-/// How a command grader's subprocess ended. Persisted as the payload's
-/// `termination` key; audits must be able to tell the four classes apart
-/// from the payload alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Termination {
-    /// The process ran to completion and returned an exit code.
     Exited,
-    /// The process was terminated by a signal (not by the runner's timeout).
     Signal,
-    /// The runner's wall-clock ceiling fired and the process group was
-    /// SIGKILLed.
     Timeout,
-    /// The subprocess never started (bad cwd, exec failure, resource
-    /// exhaustion). An infra failure, retryable.
     SpawnFailure,
 }
 
@@ -123,26 +59,13 @@ impl fmt::Display for Termination {
     }
 }
 
-/// Runner inputs that do not vary per grader.
-///
-/// `env`, when set, is the *complete* environment the grader runs with --
-/// it replaces the inherited environment (the orchestrator resolves ambient
-/// env plus `[sandbox.env]` overrides into one mapping). `None` inherits the
-/// worker process environment unchanged, so a run with no overrides is
-/// identical to running the command by hand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandGraderOptions {
-    /// Working directory for every grader; `None` inherits the worker's.
     pub cwd: Option<PathBuf>,
-    /// Full replacement environment; `None` inherits the worker's.
     pub env: Option<BTreeMap<String, String>>,
-    /// Wall-clock ceiling per grader; `None` waits unbounded.
     pub per_grader_timeout: Option<Duration>,
     pub stdout_tail_bytes: usize,
     pub stderr_tail_bytes: usize,
-    /// When set, the full stdout/stderr of every grader is written under
-    /// this directory as `grader-NNN-<label>.stdout` / `.stderr` and the
-    /// paths are surfaced in the payload.
     pub artifacts_dir: Option<PathBuf>,
 }
 
@@ -159,10 +82,6 @@ impl Default for CommandGraderOptions {
     }
 }
 
-/// Failures the runner itself cannot absorb into a grader row.
-///
-/// A grader that fails to *run* is recorded (as `spawn_failure`), never
-/// raised. Only persistence and artifact-file failures surface here.
 #[derive(Debug, thiserror::Error)]
 pub enum CommandGraderError {
     #[error(transparent)]
@@ -175,12 +94,6 @@ pub enum CommandGraderError {
     },
 }
 
-/// Return the last `max_bytes` of `data` decoded as UTF-8 (lossily) plus a
-/// truncation flag.
-///
-/// The boundary is byte-deterministic: identical input bytes produce an
-/// identical tail string regardless of locale or process state. Multi-byte
-/// characters cut by the boundary are replaced with U+FFFD.
 pub fn bounded_tail(data: &[u8], max_bytes: usize) -> (String, bool) {
     if max_bytes == 0 || data.is_empty() {
         return (String::new(), !data.is_empty());
@@ -192,15 +105,10 @@ pub fn bounded_tail(data: &[u8], max_bytes: usize) -> (String, bool) {
     (String::from_utf8_lossy(tail).into_owned(), true)
 }
 
-/// True when `signal` is one of the operator-interruption signals
-/// ([`OPERATOR_SIGNALS`]).
 pub fn is_operator_signal(signal: i32) -> bool {
     OPERATOR_SIGNALS.contains(&signal)
 }
 
-/// Read the `termination` discriminator back out of a persisted command
-/// payload. A row written before the discriminator existed reads as
-/// `Exited`, matching the harness's `payload.get("termination", "exited")`.
 pub fn payload_termination(payload: &JsonObject) -> Termination {
     payload
         .get("termination")
@@ -209,7 +117,6 @@ pub fn payload_termination(payload: &JsonObject) -> Termination {
         .unwrap_or(Termination::Exited)
 }
 
-/// The `signal` number from a persisted command payload, if present.
 pub fn payload_signal(payload: &JsonObject) -> Option<i32> {
     payload
         .get("signal")
@@ -217,8 +124,6 @@ pub fn payload_signal(payload: &JsonObject) -> Option<i32> {
         .and_then(|n| i32::try_from(n).ok())
 }
 
-/// True when `record` is a failed command grader killed by an operator
-/// signal (SIGINT/SIGTERM) -- the harness's `grader_signaled` class.
 pub fn is_operator_signaled(record: &GraderResultRecord) -> bool {
     !record.passed
         && record.grader_type == GraderType::Command
@@ -226,15 +131,12 @@ pub fn is_operator_signaled(record: &GraderResultRecord) -> bool {
         && payload_signal(&record.payload).is_some_and(is_operator_signal)
 }
 
-/// True when `record` is a failed command grader whose subprocess never
-/// started -- the harness's `grader_spawn_failure` class.
 pub fn is_spawn_failed(record: &GraderResultRecord) -> bool {
     !record.passed
         && record.grader_type == GraderType::Command
         && payload_termination(&record.payload) == Termination::SpawnFailure
 }
 
-/// Snapshot the grader object as it appeared in the task at run time.
 pub fn grader_spec_snapshot(grader: &CommandGrader) -> JsonObject {
     let mut spec = JsonObject::new();
     spec.insert("type".into(), json!("command"));
@@ -258,9 +160,6 @@ fn safe_label(label: &str) -> String {
         .collect()
 }
 
-/// One captured output stream: the retained bytes plus the total number of
-/// bytes the process actually wrote. When the capture was capped, `data`
-/// holds only the last `cap` bytes; otherwise it holds everything.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct CapturedStream {
     data: Vec<u8>,
@@ -274,9 +173,6 @@ impl CapturedStream {
     }
 }
 
-/// Drain `reader` to EOF, retaining at most `cap` trailing bytes when a cap
-/// is given. A read error ends the capture with whatever was collected: the
-/// grader's verdict comes from its exit status, not from a pipe failure.
 async fn capture_stream<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     cap: Option<usize>,
@@ -316,11 +212,6 @@ unsafe extern "C" {
     fn killpg(pgrp: i32, sig: i32) -> i32;
 }
 
-/// SIGKILL the grader's whole process group, falling back to the direct
-/// child when the group is already gone. `pgid` is captured at spawn time
-/// because `Child::id()` is `None` once the shell has been reaped -- and a
-/// reaped shell with a live grandchild holding the pipes is exactly the
-/// case the group kill exists for.
 async fn kill_process_group(child: &mut Child, pgid: Option<i32>) {
     #[cfg(unix)]
     if let Some(pgid) = pgid {
@@ -335,13 +226,9 @@ async fn kill_process_group(child: &mut Child, pgid: Option<i32>) {
     }
     #[cfg(not(unix))]
     let _ = pgid;
-    // Best effort: a kill on an already-reaped child reports an error we
-    // cannot act on; the subsequent wait() observes the real status.
     let _ = child.kill().await;
 }
 
-/// `exit_code` as `Popen.returncode` reports it: the exit status, or the negated
-/// signal number when the process was signal-terminated.
 fn python_exit_code(status: &std::process::ExitStatus) -> Option<i32> {
     if let Some(code) = status.code() {
         return Some(code);
@@ -386,8 +273,6 @@ struct Execution {
 
 type CaptureSlot = Arc<Mutex<Option<CapturedStream>>>;
 
-/// Drain one pipe on its own task, depositing the capture into `slot` so
-/// the result survives however many times the supervisor polls the handle.
 fn spawn_capture<R>(pipe: Option<R>, cap: Option<usize>) -> (JoinHandle<()>, CaptureSlot)
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -411,15 +296,8 @@ fn take_capture(slot: &CaptureSlot) -> CapturedStream {
         .unwrap_or_default()
 }
 
-/// Drive a spawned child to completion under the wall-clock ceiling,
-/// draining both pipes concurrently. "Completion" means the shell has
-/// exited *and* both pipes have reached EOF, so a detached grandchild that
-/// keeps a pipe open times out and the whole group is killed.
 async fn supervise(mut child: Child, deadline: &Deadline, capture_cap: Option<usize>) -> Execution {
     let pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
-    // Registered for the life of the unreaped shell so a daemon shutdown
-    // sweep reaches the grader's own process group, and so a supervise
-    // future dropped mid-run SIGKILLs the group rather than orphaning it.
     let mut group = pgid
         .filter(|_| cfg!(unix))
         .map(flywheel_agents::process_groups::GroupRegistration::register);
@@ -440,8 +318,6 @@ async fn supervise(mut child: Child, deadline: &Deadline, capture_cap: Option<us
         Err(_) => {
             kill_process_group(&mut child, pgid).await;
             let status = child.wait().await;
-            // A handle already driven to completion above must not be
-            // polled again; its capture is in the slot either way.
             if !stdout_task.is_finished() {
                 stdout_task.await.ok();
             }
@@ -491,8 +367,6 @@ fn base_payload(
     payload
 }
 
-/// The identity of one grader row: everything a receipt carries that is
-/// fixed before the grader runs.
 struct RowScope<'a> {
     run_id: &'a str,
     attempt_number: u32,
@@ -519,27 +393,6 @@ impl RowScope<'_> {
     }
 }
 
-/// Run every `command` grader on `task.graders` in list order.
-///
-/// For each command grader:
-///
-/// 1. Spawn `/bin/sh -c <run>` in its own process group with the supplied
-///    `cwd` / `env`.
-/// 2. Wait for completion (shell exit plus pipe EOF), enforcing
-///    `per_grader_timeout` if set; on timeout SIGKILL the whole group.
-/// 3. Capture bounded tails of stdout/stderr. If `artifacts_dir` is set,
-///    also persist the full streams alongside their tail in the payload.
-/// 4. Append one [`GraderResultRecord`] to `store` whose `grader_spec`
-///    snapshots the grader, `payload` matches the documented command shape,
-///    and `ordinal` is the grader's index in `task.graders`.
-///
-/// On the first failing command grader (including a spawn failure), later
-/// command graders are not executed. Non-command graders are skipped
-/// without persisting any row.
-///
-/// `now` is the receipt clock, injected so a test can pin timestamps.
-/// Returns the persisted records in execution order with store-assigned
-/// `id`s.
 pub async fn run_command_graders<S, F>(
     task: &Task,
     store: &S,
@@ -552,8 +405,6 @@ where
     S: GraderResultStore + ?Sized,
     F: FnMut() -> DateTime<Utc>,
 {
-    // Without an artifacts dir only the tails are ever read, so there is no
-    // reason to hold a chatty grader's whole output in memory.
     let capture_cap = match options.artifacts_dir {
         Some(_) => None,
         None => Some(options.stdout_tail_bytes.max(options.stderr_tail_bytes)),
@@ -646,7 +497,6 @@ mod tests {
     use crate::task::{ManualGrader, RubricGrader, TranscriptGrader};
     use std::sync::Mutex;
 
-    /// A real, minimal append-only grader-result store.
     #[derive(Default)]
     struct RecordingStore {
         rows: Mutex<Vec<GraderResultRecord>>,
@@ -715,8 +565,6 @@ mod tests {
         row.payload[key].as_str().unwrap()
     }
 
-    // --- Pass / order ------------------------------------------------------
-
     #[tokio::test]
     async fn passing_grader_records_exit_zero_and_exited_termination() {
         let store = RecordingStore::default();
@@ -774,8 +622,6 @@ mod tests {
         assert_eq!(outs, vec!["first", "second", "third"]);
     }
 
-    // --- Abort after first failure -----------------------------------------
-
     #[tokio::test]
     async fn first_failure_aborts_later_command_graders() {
         let store = RecordingStore::default();
@@ -799,8 +645,6 @@ mod tests {
         let listed = store.list_grader_results("r1", 1).unwrap();
         assert_eq!(listed.len(), 2);
     }
-
-    // --- Non-command graders are skipped, ordinals preserved ---------------
 
     #[tokio::test]
     async fn skips_non_command_graders_and_preserves_ordinals() {
@@ -839,8 +683,6 @@ mod tests {
         assert!(rows.is_empty());
         assert!(store.list_grader_results("r1", 1).unwrap().is_empty());
     }
-
-    // --- Failure modes are distinguishable ---------------------------------
 
     #[tokio::test]
     async fn non_zero_exit_recorded_as_failure_with_exit_code() {
@@ -904,14 +746,10 @@ mod tests {
         assert_eq!(row.payload["exit_code"], -9);
     }
 
-    /// Reads `/proc/<pid>/stat` and reports whether the process is still a
-    /// live (non-zombie) process.
     #[cfg(target_os = "linux")]
     fn is_alive(pid: &str) -> bool {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => {
-                // "<pid> (<comm>) <state> ..." -- comm may contain spaces, so
-                // take the state after the closing paren.
                 let state = stat
                     .rsplit_once(')')
                     .map(|(_, rest)| rest.trim_start().chars().next())
@@ -927,9 +765,6 @@ mod tests {
     async fn timed_out_grader_grandchild_is_killed_with_the_group() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("grandchild.pid");
-        // `sleep` runs as a child of the shell, i.e. a grandchild of this
-        // process. Without a group kill it would be reparented to init and
-        // keep stdout open after the shell dies.
         let script = format!("sleep 30 & echo $! > {}; wait", pid_file.to_string_lossy());
         let store = RecordingStore::default();
         let t = task(vec![cmd(&script, Some("hang"))]);
@@ -984,7 +819,6 @@ mod tests {
                 _ = &mut grading => panic!("the grader cannot finish on its own"),
                 pid = wait_pid => pid,
             }
-            // The grading future (e.g. a harness shutdown) drops here.
         };
         let mut dead = false;
         for _ in 0..40 {
@@ -999,8 +833,6 @@ mod tests {
 
     #[tokio::test]
     async fn detached_grandchild_holding_the_pipe_is_bounded_by_the_ceiling() {
-        // The shell exits immediately but its background child keeps stdout
-        // open; completion must still be bounded and the group killed.
         let store = RecordingStore::default();
         let t = task(vec![cmd("sleep 30 &", Some("leaky"))]);
         let options = CommandGraderOptions {
@@ -1066,8 +898,6 @@ mod tests {
         );
     }
 
-    // --- Spawn failure -----------------------------------------------------
-
     #[tokio::test]
     async fn spawn_failure_records_distinct_termination_and_aborts() {
         let store = RecordingStore::default();
@@ -1090,8 +920,6 @@ mod tests {
         assert!(is_spawn_failed(row));
         assert!(!is_operator_signaled(row));
     }
-
-    // --- Bounded stdout/stderr tail ----------------------------------------
 
     #[tokio::test]
     async fn stdout_tail_is_bounded_by_configured_byte_cap() {
@@ -1144,18 +972,12 @@ mod tests {
         assert_eq!(bounded_tail(b"abc", 0), (String::new(), true));
         assert_eq!(bounded_tail(b"abc", 3), ("abc".into(), false));
         assert_eq!(bounded_tail(b"abcdef", 3), ("def".into(), true));
-        // Cutting inside a 2-byte UTF-8 sequence replaces the orphan byte.
         let data = "xé".as_bytes();
         let (text, truncated) = bounded_tail(data, 1);
         assert!(truncated);
         assert_eq!(text, "\u{FFFD}");
     }
 
-    // --- Environment and cwd -----------------------------------------------
-
-    // `CARGO_PKG_NAME` is set by cargo for every test binary and never
-    // synthesized by a shell (unlike `PATH`, which /bin/sh defaults when
-    // absent), so it cleanly distinguishes inherit from replace.
     #[tokio::test]
     async fn inherits_worker_environment_when_env_is_none() {
         let store = RecordingStore::default();
@@ -1199,8 +1021,6 @@ mod tests {
         );
     }
 
-    // --- grader_spec snapshotting ------------------------------------------
-
     #[tokio::test]
     async fn grader_spec_snapshots_input_verbatim() {
         let store = RecordingStore::default();
@@ -1211,8 +1031,6 @@ mod tests {
             json!({"type": "command", "run": "uv run pytest tests/http", "name": "tests"})
         );
     }
-
-    // --- Persistence shape -------------------------------------------------
 
     #[tokio::test]
     async fn payload_contains_documented_command_shape() {

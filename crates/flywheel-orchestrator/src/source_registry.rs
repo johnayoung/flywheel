@@ -1,36 +1,16 @@
-//! The registry of work-source backends.
-//!
-//! Names the work-source kinds an operator can select with `fw worker --source`
-//! and binds each to a factory that builds the adapter from a
-//! [`SourceBuildContext`] (the source settings table plus the operator's
-//! default graders and the optional stop/log sinks). The registry depends
-//! only on the [`WorkSource`] seam, so adapters register themselves without
-//! this module importing them: [`default_registry`] registers the always
-//! available `directory` kind, and each GitHub module adds its kind through
-//! [`SourceRegistry::register`] with the same [`SourceFactory`] signature.
-//!
-//! Authoritative spec: `docs/work-sources.md` (Registry and extensibility).
-
 use crate::sources::{DirectoryWorkSource, LogSink, StopEventSink, WorkSource, WorkSourceError};
 use flywheel_core::task::Grader;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// The singular family noun used in registry error messages.
 pub const SOURCE_FAMILY: &str = "work source";
 
-/// `[source] kind` of the directory adapter (the default kind).
 pub const DIRECTORY_KIND: &str = "directory";
-/// `[source] kind` of the labeled-GitHub-issues adapter.
 pub const GITHUB_KIND: &str = "github";
-/// `[source] kind` of the failed-GitHub-CI-runs adapter.
 pub const GITHUB_CI_KIND: &str = "github_ci";
-/// `[source] kind` of the unresolved-PR-review-threads adapter.
 pub const GITHUB_REVIEW_KIND: &str = "github_review";
 
-/// Every kind flywheel ships, in registry order. A policy loader can
-/// validate `[source] kind` against this list before any adapter is built.
 pub const BUILTIN_SOURCE_KINDS: [&str; 4] = [
     DIRECTORY_KIND,
     GITHUB_KIND,
@@ -38,21 +18,8 @@ pub const BUILTIN_SOURCE_KINDS: [&str; 4] = [
     GITHUB_REVIEW_KIND,
 ];
 
-/// The `tasks_dir` source setting when a direct caller gives none
-/// (cwd-relative; every `fw` policy names the home project's tasks dir).
 pub const DEFAULT_TASKS_DIR: &str = ".flywheel/tasks";
 
-/// Everything a source factory may read to construct its adapter.
-///
-/// `settings` is the source settings table the policy re-materializes
-/// (`crate::workflow::source_settings_from_policy`; including
-/// `kind`); each factory reads the keys its adapter needs (`tasks_dir`,
-/// `repo`, `label`, ...) and fails with [`SourceRegistryError::Config`]
-/// when a required one is missing or mistyped. `default_graders` is the
-/// operator's `[[defaults.graders]]` fallback for tracker kinds; the
-/// directory kind ignores it because directory tasks always carry their
-/// own graders. `stop_sink`/`log` are the optional durable stop-event
-/// witness and diagnostic line sinks an adapter wires in when present.
 #[derive(Clone, Default)]
 pub struct SourceBuildContext {
     pub settings: toml::Table,
@@ -73,7 +40,6 @@ impl fmt::Debug for SourceBuildContext {
 }
 
 impl SourceBuildContext {
-    /// A context over the given `[source]` table and nothing else.
     pub fn new(settings: toml::Table) -> Self {
         Self {
             settings,
@@ -81,7 +47,6 @@ impl SourceBuildContext {
         }
     }
 
-    /// A context for the directory kind rooted at `tasks_dir`.
     pub fn for_directory(tasks_dir: impl Into<PathBuf>) -> Self {
         let mut settings = toml::Table::new();
         settings.insert("kind".into(), toml::Value::String(DIRECTORY_KIND.into()));
@@ -107,22 +72,18 @@ impl SourceBuildContext {
         self
     }
 
-    /// The `[source] kind` the context names, if any.
     pub fn kind(&self) -> Option<&str> {
         self.string("kind")
     }
 
-    /// A string-valued setting; `None` when absent or not a string.
     pub fn string(&self, key: &str) -> Option<&str> {
         self.settings.get(key).and_then(toml::Value::as_str)
     }
 
-    /// A boolean-valued setting; `None` when absent or not a boolean.
     pub fn boolean(&self, key: &str) -> Option<bool> {
         self.settings.get(key).and_then(toml::Value::as_bool)
     }
 
-    /// A string setting that the named kind requires.
     pub fn required_string(&self, kind: &str, key: &str) -> Result<&str, SourceRegistryError> {
         match self.settings.get(key) {
             Some(toml::Value::String(value)) => Ok(value),
@@ -137,29 +98,21 @@ impl SourceBuildContext {
         }
     }
 
-    /// The `[source] tasks_dir` setting as a path, when present.
     pub fn tasks_dir(&self) -> Option<PathBuf> {
         self.string("tasks_dir").map(PathBuf::from)
     }
 }
 
-/// Why a named source could not be selected or built.
 #[derive(Debug, thiserror::Error)]
 pub enum SourceRegistryError {
-    /// A name was requested that no registered backend answers to. The
-    /// message lists the registered names so the operator reading a config
-    /// error sees the valid choices immediately.
     #[error("unknown {family} {name:?}; registered: {}", format_known(known))]
     Unknown {
         family: &'static str,
         name: String,
         known: Vec<String>,
     },
-    /// The context lacks (or mistypes) a setting the kind requires.
     #[error("cannot build {kind} source: {detail}")]
     Config { kind: String, detail: String },
-    /// The adapter's own constructor failed (a transport probe, a bad
-    /// default grader).
     #[error("cannot build {kind} source: {source}")]
     Build {
         kind: String,
@@ -179,20 +132,13 @@ fn format_known(known: &[String]) -> String {
         .join(", ")
 }
 
-/// Builds one kind of adapter from a [`SourceBuildContext`].
-///
-/// This is the signature every future module registers with: a
-/// `Send + Sync` closure (or fn pointer) from the context to a boxed
-/// [`WorkSource`], failing with a [`SourceRegistryError`].
 pub type SourceFactory = Arc<
     dyn Fn(&SourceBuildContext) -> Result<Box<dyn WorkSource>, SourceRegistryError> + Send + Sync,
 >;
 
-/// One named backend in the family.
 #[derive(Clone)]
 pub struct SourceSpec {
     pub name: String,
-    /// A short human label for `list`/diagnostics.
     pub summary: String,
     pub factory: SourceFactory,
 }
@@ -206,23 +152,16 @@ impl fmt::Debug for SourceSpec {
     }
 }
 
-/// A name -> [`SourceSpec`] table for the work-source family.
-///
-/// Registration order is preserved (so `names()` lists built-ins in the
-/// order they were added); re-registering a name replaces its spec in
-/// place.
 #[derive(Debug, Clone, Default)]
 pub struct SourceRegistry {
     specs: Vec<SourceSpec>,
 }
 
 impl SourceRegistry {
-    /// An empty registry; see [`default_registry`] for the shipped one.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Add (or replace) a backend under `name`.
     pub fn register(
         &mut self,
         name: impl Into<String>,
@@ -240,9 +179,6 @@ impl SourceRegistry {
         }
     }
 
-    /// Add `name` only if no backend already answers to it; returns
-    /// whether it was added. Built-ins win a name collision, so a plugin
-    /// can extend the choices but never shadow a shipped kind.
     pub fn register_if_absent(
         &mut self,
         name: impl Into<String>,
@@ -261,17 +197,14 @@ impl SourceRegistry {
         self.specs.iter().any(|s| s.name == name)
     }
 
-    /// The registered names in registration order.
     pub fn names(&self) -> Vec<&str> {
         self.specs.iter().map(|s| s.name.as_str()).collect()
     }
 
-    /// The registered specs in registration order, for diagnostics.
     pub fn specs(&self) -> &[SourceSpec] {
         &self.specs
     }
 
-    /// The spec `name` selects, or the branded unknown-name error.
     pub fn resolve(&self, name: &str) -> Result<&SourceSpec, SourceRegistryError> {
         self.specs
             .iter()
@@ -283,7 +216,6 @@ impl SourceRegistry {
             })
     }
 
-    /// Build the adapter `name` selects from `context`.
     pub fn build(
         &self,
         name: &str,
@@ -292,8 +224,6 @@ impl SourceRegistry {
         (self.resolve(name)?.factory)(context)
     }
 
-    /// Build the adapter the context's own `[source] kind` selects
-    /// (defaulting to `directory` when the key is absent).
     pub fn build_from_context(
         &self,
         context: &SourceBuildContext,
@@ -302,12 +232,6 @@ impl SourceRegistry {
     }
 }
 
-/// The factory behind the `directory` kind.
-///
-/// Reads the `tasks_dir` setting (falling back to [`DEFAULT_TASKS_DIR`]) and
-/// wires the context's `log` sink in; `default_graders` and `stop_sink`
-/// are ignored because directory tasks always carry their own graders and
-/// an unloadable file is skipped and counted by the source itself.
 pub fn build_directory_source(
     context: &SourceBuildContext,
 ) -> Result<Box<dyn WorkSource>, SourceRegistryError> {
@@ -331,9 +255,6 @@ pub fn build_directory_source(
     Ok(Box::new(source))
 }
 
-/// The shipped registry: the `directory` kind is registered here; the
-/// GitHub kinds register themselves from their own modules with the same
-/// [`SourceFactory`] signature.
 pub fn default_registry() -> SourceRegistry {
     let mut registry = SourceRegistry::new();
     registry.register(

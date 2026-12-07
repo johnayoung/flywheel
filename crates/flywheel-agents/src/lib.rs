@@ -1,24 +1,6 @@
-//! flywheel agents: the multi-agent execution layer.
-//!
-//! Bottom of the stack, below core: adapters, normalized events, execution
-//! hosts. Imports nothing from any other flywheel crate. Design doc:
-//! `docs/agent-harness.md`.
-//!
-//! One consistent way to run coding-agent harnesses. Adapters translate
-//! vendor protocols into normalized events; the runtime folds each run into
-//! a [`CompletedRun`]. Two adapters ship: `claude-code` (headless
-//! `claude --output-format stream-json`, driven over `--input-format
-//! stream-json` so interrupt, model switching, prompt injection, context
-//! usage, and tool-permission approvals all work without a vendor SDK) and
-//! `codex` (headless `codex exec --json`). Both run under any
-//! [`ExecutionHost`]: a local process group or `docker exec` against a
-//! bind-mounted worktree.
-
 use std::future::Future;
 use std::pin::Pin;
 
-/// Boxed, sendable future: the return type of every async trait method in
-/// this crate (keeps the adapter/host traits object-safe).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub mod adapter;

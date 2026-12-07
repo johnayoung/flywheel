@@ -1,23 +1,3 @@
-//! A replay: every task of a frozen set, under every variant, k times,
-//! run with bounded parallelism, paired, resumable, and capped by a
-//! budget.
-//!
-//! * **Order.** Cells are interleaved: tasks in a seeded order, then for
-//!   each task its k rounds, each round every variant (in a seeded order
-//!   per round). A run stopped early is still paired task by task.
-//! * **Parallelism.** `parallel` runners claim cells from the store (a
-//!   lease each, so a runner that dies leaves its cell to the next) and run
-//!   each as its own process (`fw eval trial --plan`), optionally under a
-//!   hub lease (`eval:slot:<i>`, visible on the board).
-//! * **Alone.** A task whose oracle fails beside other `fw` processes
-//!   (`parallel_safe = false`, V5) runs with no other cell in flight: its
-//!   in-trial gate and its grading see a quiet machine.
-//! * **Budget.** Before a cell starts: spent (finished cells) + the priors
-//!   of the cells in flight + this cell's prior must stay within the cap,
-//!   else no further cell starts and the run pauses (`fw eval replay
-//!   --resume RUN --budget USD` continues). A running trial is never cut.
-//! * **Infra errors** are re-queued once; a second is recorded.
-
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -29,7 +9,6 @@ use crate::set::SetManifest;
 use crate::store::{EvalStore, EvalStoreError, RunStatus, TrialRow, TrialStatus};
 use crate::trial::TrialOutcome;
 
-/// The order of `ids` a seed gives (sha256 of seed and id).
 fn seeded<T: Clone>(items: &[T], key: impl Fn(&T) -> String, seed: u64) -> Vec<T> {
     let mut keyed: Vec<(String, T)> = items
         .iter()
@@ -44,13 +23,10 @@ fn seeded<T: Clone>(items: &[T], key: impl Fn(&T) -> String, seed: u64) -> Vec<T
     keyed.into_iter().map(|(_, i)| i).collect()
 }
 
-/// The trial id of a cell.
 pub fn trial_id(task: &str, variant_hash: &str, k: u32) -> String {
     format!("{task}-{}-k{k}", &variant_hash[..variant_hash.len().min(8)])
 }
 
-/// Every cell of `tasks` x `variants` x `k`, interleaved (see the module
-/// doc), as planned trial rows.
 pub fn plan_cells(tasks: &[String], variants: &[String], k: u32, seed: u64) -> Vec<TrialRow> {
     let mut out = Vec::new();
     let mut ordinal = 0;
@@ -72,27 +48,21 @@ pub fn plan_cells(tasks: &[String], variants: &[String], k: u32, seed: u64) -> V
     out
 }
 
-/// Runs one cell; the production one spawns `fw eval trial --plan`.
 pub trait CellRunner: Send + Sync {
     fn run(&self, trial: &TrialRow) -> Result<TrialOutcome, String>;
 }
 
-/// Why a drive stopped.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stopped {
-    /// Every cell ran.
     Done,
-    /// The next cell would pass the budget.
     Budget {
         spent: f64,
         next_prior: f64,
         remaining: usize,
     },
-    /// The caller asked to stop (quota, an operator).
     Halted(String),
 }
 
-/// One finished cell, as the drive reports it.
 #[derive(Debug, Clone)]
 pub struct Progress {
     pub row: TrialRow,
@@ -101,7 +71,6 @@ pub struct Progress {
     pub spent: f64,
 }
 
-/// What the drive needs.
 pub struct Drive<'a> {
     pub store: &'a EvalStore,
     pub run_id: &'a str,
@@ -109,10 +78,8 @@ pub struct Drive<'a> {
     pub priors: &'a BTreeMap<(String, String), Prior>,
     pub parallel: u32,
     pub budget_usd: Option<f64>,
-    /// The runner name in claims (`host:pid`).
     pub worker: &'a str,
     pub runner: Arc<dyn CellRunner>,
-    /// Asked before each cell: `Some(reason)` stops launching.
     pub halt: &'a (dyn Fn() -> Option<String> + Sync),
     pub progress: &'a (dyn Fn(&Progress) + Sync),
     pub now: &'a (dyn Fn() -> DateTime<Utc> + Sync),
@@ -127,8 +94,6 @@ struct Gate {
     stopped: Option<Stopped>,
 }
 
-/// Cells that must run alone wait for the machine to empty, and nothing
-/// starts while one waits or runs.
 struct Floor {
     state: Mutex<Gate>,
     changed: Condvar,
@@ -184,8 +149,6 @@ fn spent(store: &EvalStore, run_id: &str) -> Result<f64, EvalStoreError> {
         .sum())
 }
 
-/// Run the run's remaining cells. Returns why it stopped; the run's status
-/// is set to match.
 pub fn drive(d: &Drive<'_>) -> Result<Stopped, EvalStoreError> {
     let alone: BTreeMap<String, bool> = d
         .manifest
@@ -205,8 +168,6 @@ pub fn drive(d: &Drive<'_>) -> Result<Stopped, EvalStoreError> {
         for _ in 0..d.parallel.max(1) {
             scope.spawn(|| {
                 loop {
-                    // Claim under the floor's lock, so the budget check and
-                    // the in-flight sum move together.
                     let claimed = {
                         let mut g = floor.lock();
                         if g.stopped.is_some() {
@@ -267,7 +228,6 @@ pub fn drive(d: &Drive<'_>) -> Result<Stopped, EvalStoreError> {
                                 g.in_flight_prior += prior;
                                 (t, prior)
                             }
-                            // Taken by another runner meanwhile: look again.
                             Ok(None) => continue,
                             Err(e) => {
                                 *failure.lock().expect("lock") = Some(e);

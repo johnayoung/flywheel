@@ -1,28 +1,8 @@
-//! Git metadata mounts for a linked-worktree sandbox.
-//!
-//! The landing strategy provisions the sandbox as a `git worktree`, whose
-//! `.git` is a *file* (`gitdir: <repo>/.git/worktrees/<name>`) naming the
-//! per-worktree git dir on the host, which in turn names the repository's
-//! common git dir (`commondir`, usually `../..`). Bind-mounting only the
-//! worktree leaves both paths dangling inside the container, so every
-//! in-container `git` command fails with `not a git repository` and the
-//! agent cannot commit its work (an uncommitted tree parks as
-//! `uncommitted-work` instead of landing).
-//!
-//! [`git_metadata_mounts`] resolves those paths and returns the extra bind
-//! mounts that make them resolve inside the container at the path the
-//! `.git` file names: the common git dir read-write (a commit writes
-//! objects, the branch ref, and the per-worktree index/HEAD), with the
-//! repository `config` and `hooks/` overlaid read-only so the agent cannot
-//! plant configuration or hooks that host-side git (the operator's checkout,
-//! graders, landing) would later execute.
-
 use crate::docker::VolumeMount;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-/// Why the worktree's git metadata could not be resolved.
 #[derive(Debug, thiserror::Error)]
 pub enum GitDirError {
     #[error("cannot read {path}: {source}")]
@@ -45,17 +25,6 @@ pub enum GitDirError {
     },
 }
 
-/// The bind mounts that make `worktree`'s git metadata reachable when the
-/// worktree itself is mounted at `workdir` inside the container.
-///
-/// Empty when the worktree has no `.git` (a plain directory sandbox) or a
-/// `.git` directory (a self-contained repository already inside the mount).
-///
-/// # Errors
-///
-/// [`GitDirError`] when the `.git` file or `commondir` is unreadable or
-/// malformed, the named git dir is missing, a relative path climbs above the
-/// container root, or the missing `hooks/` dir cannot be created.
 pub fn git_metadata_mounts(
     worktree: &Path,
     workdir: &Path,
@@ -89,8 +58,6 @@ pub fn git_metadata_mounts(
         return Err(GitDirError::MissingGitDir { path: host_gitdir });
     }
 
-    // A linked worktree's git dir names the shared common dir; a gitfile
-    // without `commondir` (`--separate-git-dir`) is itself the whole repo.
     let commondir_file = host_gitdir.join("commondir");
     let (host_common, sandbox_common) = if commondir_file.is_file() {
         let common = read(&commondir_file)?;
@@ -123,8 +90,6 @@ pub fn git_metadata_mounts(
             .readonly(),
         );
     }
-    // Mounted even when absent (created empty, as `git init` would): an
-    // agent-created `hooks/` in a read-write common dir would run host-side.
     let hooks = host_common.join("hooks");
     if !hooks.is_dir() {
         fs::create_dir_all(&hooks).map_err(|source| GitDirError::CreateHooks {
@@ -153,9 +118,6 @@ fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// `path` as-is when absolute, else lexically joined onto `base` (git
-/// resolves gitdir/commondir relative to the file's directory without
-/// following symlinks in the relative part).
 fn resolve(base: &Path, path: &Path) -> Result<PathBuf, GitDirError> {
     if path.is_absolute() {
         return Ok(normalize(path).unwrap_or_else(|| path.to_path_buf()));
@@ -166,7 +128,6 @@ fn resolve(base: &Path, path: &Path) -> Result<PathBuf, GitDirError> {
     })
 }
 
-/// Lexically fold `.` and `..`; `None` when `..` climbs above the root.
 fn normalize(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for component in path.components() {

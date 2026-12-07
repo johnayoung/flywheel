@@ -1,8 +1,3 @@
-//! Out-of-loop operations on a persisted lifecycle: the stranded-run
-//! backstop, the blocked-`requires` recheck, and the manual-approval
-//! resolver. Each builds the same telemetry session and mirroring store the
-//! loop uses so its ledger appends land in the run's stream.
-
 use super::iterate::SteeringRun;
 use super::requires::{graders_by_name, parse_blocked_requires_json};
 use super::state::{Run, object};
@@ -30,12 +25,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Knobs for [`finalize_stranded_lifecycle`].
 #[derive(Clone)]
 pub struct FinalizeStrandedOptions {
     pub reason: String,
     pub classification: String,
-    /// The stop reason recorded on each open attempt it closes.
     pub stop_reason: StopReason,
     pub sink: Option<SharedSink>,
     pub now: Option<Clock>,
@@ -88,14 +81,6 @@ fn session(
     (store, telemetry, clock)
 }
 
-/// Drain a lifecycle stranded in `RUNNING` or `VALIDATING` to `INTERRUPTED`.
-///
-/// The SIGKILL / OOM / reboot backstop: closes any open attempt as
-/// `INTERNAL_ERROR`, emits a single `harness.crash`, and transitions the
-/// lifecycle to `INTERRUPTED` so the retry budget is preserved. Returns
-/// `false` (a no-op) when the lifecycle is missing or in any other status
-/// -- `AWAITING_APPROVAL` is a durable park whose attempt was already
-/// finalized at gate entry and is left untouched.
 pub fn finalize_stranded_lifecycle(
     store: Arc<dyn HarnessStore>,
     run_id: &str,
@@ -153,13 +138,6 @@ pub fn finalize_stranded_lifecycle(
     Ok(true)
 }
 
-/// Return value of [`recheck_blocked_lifecycle`].
-///
-/// `applied` is `true` only when `INTERRUPTED -> READY` actually landed.
-/// `reason` is a short stable token (`not_blocked`, `dry_run`,
-/// `unsatisfied`, `unblocked`, or `parse_error: ...`). `per_predicate`
-/// mirrors the `harness.recheck_attempted` payload entries: one object per
-/// persisted predicate with `type`, `identifier`, `satisfied`, `detail`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecheckOutcome {
     pub applied: bool,
@@ -177,17 +155,10 @@ impl RecheckOutcome {
     }
 }
 
-/// Knobs for [`recheck_blocked_lifecycle`].
 #[derive(Clone)]
 pub struct RecheckOptions {
     pub dry_run: bool,
-    /// The task's sandbox the predicates are evaluated against; the
-    /// process working directory when `None`.
     pub cwd: Option<PathBuf>,
-    /// Wall-clock ceiling for each `command_grader` predicate's subprocess
-    /// (the `command_grader` deadline-class default); `None` waits
-    /// unbounded. A predicate that outlives it is killed and reported
-    /// unsatisfied.
     pub command_timeout: Option<Duration>,
     pub sink: Option<SharedSink>,
     pub now: Option<Clock>,
@@ -253,17 +224,6 @@ fn predicate_entry(kind: &str, identifier: Value, satisfied: bool, detail: &str)
     }))
 }
 
-/// Evaluate one persisted predicate against `cwd` / the environment and the
-/// task's named graders. Never fails: OS errors surface in `detail` with
-/// `satisfied=false`.
-///
-/// `command_grader` predicates run the named grader's `run` string through
-/// `/bin/sh -c` in `cwd` (the process working directory when `None`),
-/// inheriting the environment; exit code `0` is satisfied. Only the exit
-/// code is consulted, so the subprocess's output is discarded rather than
-/// buffered, and a predicate that outlives `timeout` is killed and reported
-/// unsatisfied. No `grader_results` row is written: recheck is a
-/// control-plane operation whose audit surface is the event payload.
 pub fn evaluate_blocked_predicate(
     req: &BlockedRequirement,
     task: &Task,
@@ -317,8 +277,6 @@ pub fn evaluate_blocked_predicate(
     }
 }
 
-/// Run one predicate command to completion (bounded by `timeout`) and
-/// return its exit code, or a human-readable failure detail.
 fn run_predicate_command(
     run: &str,
     cwd: Option<&Path>,
@@ -363,7 +321,6 @@ fn run_predicate_command(
     }
 }
 
-/// Python's `Popen.returncode`: the exit code, or `-signal` when killed.
 fn exit_code_of(status: &std::process::ExitStatus) -> i32 {
     if let Some(code) = status.code() {
         return code;
@@ -378,16 +335,6 @@ fn exit_code_of(status: &std::process::ExitStatus) -> i32 {
     -1
 }
 
-/// Re-evaluate a blocked lifecycle's persisted `requires` predicates and,
-/// when all are satisfied and not `dry_run`, transition
-/// `INTERRUPTED -> READY` (which clears `blocked_requires_json`).
-///
-/// A lifecycle that is missing, not `INTERRUPTED`, or carries no snapshot
-/// is a silent no-op (`not_blocked`). Every evaluated recheck emits
-/// `harness.recheck_attempted` (per-predicate detail, `all_satisfied`,
-/// `dry_run`); only an applied promotion emits `harness.unblocked`. An
-/// unparseable snapshot is data corruption: surfaced as `parse_error: ...`
-/// with one `parse_error` predicate entry, never a panic.
 pub fn recheck_blocked_lifecycle(
     store: Arc<dyn HarnessStore>,
     run_id: &str,
@@ -482,13 +429,6 @@ pub fn recheck_blocked_lifecycle(
     })
 }
 
-/// Return value of [`resolve_manual_approval`].
-///
-/// `applied` is `true` only when an `approve` / `reject` command was
-/// claimed for the parked gate and an effect landed. `reason` is one of
-/// `not_awaiting`, `missing_gate`, `no_attempt`, `no_pending_command`,
-/// `approved_done`, `approved_next_gate`, `rejected_retry`,
-/// `rejected_failed`. `command_id` is the applied command's id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolveApprovalOutcome {
     pub applied: bool,
@@ -506,7 +446,6 @@ impl ResolveApprovalOutcome {
     }
 }
 
-/// Knobs for [`resolve_manual_approval`].
 #[derive(Clone, Default)]
 pub struct ResolveApprovalOptions {
     pub max_retries: u32,
@@ -540,7 +479,6 @@ impl ResolveApprovalOptions {
     }
 }
 
-/// Coerce a `reject` payload's optional `feedback` for the receipt summary.
 fn reject_feedback_text(payload: &JsonObject) -> &str {
     match payload.get("feedback").and_then(Value::as_str) {
         Some(feedback) if !feedback.is_empty() => feedback,
@@ -548,7 +486,6 @@ fn reject_feedback_text(payload: &JsonObject) -> &str {
     }
 }
 
-/// Record the resolver's claim via `harness.control_command_applied`.
 fn emit_control_applied(run: &Run, command: &ControlCommandRecord, attempt_number: Option<u32>) {
     run.emit(
         crate::invoker_client::EVENT_CONTROL_APPLIED,
@@ -561,8 +498,6 @@ fn emit_control_applied(run: &Run, command: &ControlCommandRecord, attempt_numbe
     );
 }
 
-/// Record a claimed command the resolver did not apply via
-/// `harness.control_command_not_applicable`, with the reason.
 fn emit_control_not_applicable(
     run: &Run,
     command: &ControlCommandRecord,
@@ -581,30 +516,6 @@ fn emit_control_not_applicable(
     );
 }
 
-/// Apply the oldest pending `approve` / `reject` command bound to the gate
-/// a lifecycle is parked on at `AWAITING_APPROVAL`.
-///
-/// A decision applies only to the park it was issued against: its payload
-/// must carry the pending gate's `awaiting_ordinal` and the current
-/// `attempt_number` (see [`crate::invoker_client::enqueue_gate_decision`]).
-/// Every other claimed row -- an unbound or differently-bound decision, a
-/// second decision after the applied one, a `say` / `set_model` -- is
-/// recorded as `harness.control_command_not_applicable` with a `reason`.
-///
-/// * approve: a `passed=true` manual receipt keyed to the finalized
-///   `SUCCEEDED` attempt; re-park on the next gate (with a fresh
-///   `harness.awaiting_approval`) or transition `-> DONE`. Emits
-///   `harness.manual_approved`.
-/// * reject: a `passed=false` receipt carrying the operator feedback (or
-///   the documented `(no feedback provided)` substitution); `-> FAILED_VALIDATION` with
-///   `manual grader '<name>' rejected by operator`, then the same retry arm
-///   `run_task` drives (`-> READY` consuming one retry with
-///   `harness.retry_scheduled`, or `-> FAILED`). Emits
-///   `harness.manual_rejected`.
-///
-/// The applied command is ledgered as a `CommandApplied` event and its
-/// queue row deleted. `lifecycle` is mutated in place so the caller's view
-/// stays aligned with the persisted projection.
 pub fn resolve_manual_approval(
     lifecycle: &mut Lifecycle,
     store: Arc<dyn HarnessStore>,
@@ -648,7 +559,6 @@ fn resolve_on_run(
     max_retries: u32,
 ) -> Result<ResolveApprovalOutcome, StoreError> {
     let ordinal = gate.ordinal;
-    // The receipt is keyed to the attempt finalized SUCCEEDED at gate entry.
     let attempts = store.list_attempts(&run.run_id)?;
     let Some(attempt_number) = attempts.last().map(|a| a.number) else {
         return Ok(ResolveApprovalOutcome::skipped("no_attempt"));
@@ -658,11 +568,6 @@ fn resolve_on_run(
         attempt_number,
     };
 
-    // Claim every pending row; apply the first approve/reject bound to this
-    // exact park, in id order. Every other claimed row is recorded as not
-    // applicable, never dropped silently: a say/set_model has no live
-    // session to reach while parked, and a decision issued against another
-    // gate (or carrying no binding) was not made about this one.
     let claimed = store.claim_commands(&run.run_id, run.now())?;
     let mut target = None;
     for command in claimed {
@@ -744,7 +649,6 @@ fn resolve_on_run(
         });
     }
 
-    // Reject path.
     let feedback_text = reject_feedback_text(&target.payload).to_owned();
     store.append_grader_result(&build_reject_result(
         gate,
@@ -776,7 +680,6 @@ fn resolve_on_run(
         Some(attempt_number),
     );
 
-    // The same retry arm run_task drives.
     let (eligible, retries) =
         run.with_lifecycle(|lc| (lc.is_retry_eligible(max_retries), lc.retries));
     if eligible {

@@ -1,10 +1,3 @@
-//! Run configuration: the generic knobs plus a per-adapter escape hatch.
-//!
-//! `adapter_options` carries what the generic fields cannot honestly
-//! represent (for claude-code: skills, tool allow/deny lists, setting
-//! sources, MCP servers, session resume, ...). Adapters reject unknown
-//! permission policies rather than silently approximating them.
-
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -12,7 +5,6 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionPolicy {
-    /// flywheel's mode: translated to the agent's native bypass.
     Auto,
     #[default]
     Supervised,
@@ -62,7 +54,6 @@ impl fmt::Display for AuthenticationPolicy {
     }
 }
 
-/// Per-adapter escape hatch: JSON-shaped options keyed by name.
 pub type AdapterOptions = BTreeMap<String, serde_json::Value>;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -84,9 +75,6 @@ pub struct AgentConfiguration {
     pub command_override: Option<Vec<String>>,
     #[serde(default)]
     pub environment: BTreeMap<String, String>,
-    /// Variables removed from the agent process's environment (after
-    /// `environment` is merged over the inherited one): a caller handing the
-    /// agent one credential removes the ones that would outrank it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub denied_environment: Vec<String>,
     #[serde(default)]
@@ -94,7 +82,6 @@ pub struct AgentConfiguration {
 }
 
 impl AgentConfiguration {
-    /// A configuration with every optional field at its default.
     pub fn new(agent_id: impl Into<String>) -> Self {
         Self {
             agent_id: agent_id.into(),
@@ -111,12 +98,10 @@ impl AgentConfiguration {
         }
     }
 
-    /// Look up one adapter option by key.
     pub fn option(&self, key: &str) -> Option<&serde_json::Value> {
         self.adapter_options.get(key)
     }
 
-    /// A boolean adapter option, with `default` when absent or not a bool.
     pub fn option_bool(&self, key: &str, default: bool) -> bool {
         match self.option(key) {
             Some(serde_json::Value::Bool(b)) => *b,
@@ -124,13 +109,10 @@ impl AgentConfiguration {
         }
     }
 
-    /// A string adapter option, `None` when absent or not a string.
     pub fn option_str(&self, key: &str) -> Option<&str> {
         self.option(key).and_then(serde_json::Value::as_str)
     }
 
-    /// A list-of-strings adapter option; non-string items are rendered with
-    /// their JSON form. `None` when absent or not an array.
     pub fn option_string_list(&self, key: &str) -> Option<Vec<String>> {
         let items = self.option(key)?.as_array()?;
         Some(

@@ -1,8 +1,3 @@
-//! `EventFolder` token accounting and stop evidence pinned by a mutation
-//! survey of the claude-code path: which usage mapping is authoritative,
-//! when a mapping is replaced, and the pending-tool-use flag on a finished
-//! run (the harness refuses envelope salvage on a mid-tool-call stop).
-
 use flywheel_agents::fold::number_as_i64;
 use flywheel_agents::{AgentEvent, AgentExit, EventFolder, EventType};
 use serde_json::{Value, json};

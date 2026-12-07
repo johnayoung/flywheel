@@ -1,13 +1,3 @@
--- flywheel-eval store (SQLite). The eval layer's own tables beside the core
--- and orchestrator tables in the project store; each layer touches only its
--- own. Every table but the sentinel is partitioned by the opaque project_id
--- the opener supplies. Timestamps are fixed-width UTC text
--- (YYYY-MM-DDTHH:MM:SS.ffffffZ), so text order is time order in SQL on both
--- backends. The Postgres mirror is eval-schema-postgres.sql; the two must
--- declare the same tables and columns (pinned by a test).
-
--- One frozen eval set version: the files live under the set dir; this row is
--- the index the runs and the report join on.
 CREATE TABLE IF NOT EXISTS eval_sets (
   project_id  TEXT NOT NULL,
   name        TEXT NOT NULL,
@@ -19,7 +9,6 @@ CREATE TABLE IF NOT EXISTS eval_sets (
   PRIMARY KEY (project_id, name, version)
 );
 
--- A resolved variant manifest, content-addressed by its hash.
 CREATE TABLE IF NOT EXISTS eval_variants (
   project_id     TEXT NOT NULL,
   hash           TEXT NOT NULL,
@@ -29,7 +18,6 @@ CREATE TABLE IF NOT EXISTS eval_variants (
   PRIMARY KEY (project_id, hash)
 );
 
--- One replay: a frozen set, its variants, k, and how it was run.
 CREATE TABLE IF NOT EXISTS eval_runs (
   project_id        TEXT NOT NULL,
   run_id            TEXT NOT NULL,
@@ -59,9 +47,6 @@ CREATE TABLE IF NOT EXISTS eval_run_variants (
   PRIMARY KEY (project_id, run_id, ordinal)
 );
 
--- One cell of variants x tasks x k. ordinal is the launch order (interleaved
--- so a stopped run stays paired); version is the optimistic-concurrency
--- counter every write bumps.
 CREATE TABLE IF NOT EXISTS eval_trials (
   project_id        TEXT NOT NULL,
   run_id            TEXT NOT NULL,
@@ -99,7 +84,6 @@ CREATE TABLE IF NOT EXISTS eval_trials (
 CREATE INDEX IF NOT EXISTS idx_eval_trials_order
   ON eval_trials (project_id, run_id, status, ordinal);
 
--- Per-constraint scores: an oracle's checks or a rubric's assertions.
 CREATE TABLE IF NOT EXISTS eval_trial_checks (
   project_id  TEXT NOT NULL,
   run_id      TEXT NOT NULL,
@@ -111,7 +95,6 @@ CREATE TABLE IF NOT EXISTS eval_trial_checks (
   PRIMARY KEY (project_id, run_id, trial_id, source, check_id)
 );
 
--- A transcript reader's verdict, and the operator's decision on a suspect.
 CREATE TABLE IF NOT EXISTS eval_trial_reviews (
   project_id         TEXT NOT NULL,
   run_id             TEXT NOT NULL,
@@ -127,7 +110,6 @@ CREATE TABLE IF NOT EXISTS eval_trial_reviews (
   PRIMARY KEY (project_id, run_id, trial_id)
 );
 
--- Each kept trial file and its digest (the transcripts-ledger pattern).
 CREATE TABLE IF NOT EXISTS eval_trial_artifacts (
   project_id  TEXT NOT NULL,
   run_id      TEXT NOT NULL,

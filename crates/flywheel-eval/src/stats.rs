@@ -1,25 +1,10 @@
-//! The numbers a report states, and how sure it may be of them.
-//!
-//! Per task and variant: success, unbiased pass@k and pass^k, cost and
-//! turns per success. Across tasks: macro means (each task weighs the
-//! same: an overall average hides a bad task). Between two variants:
-//! paired by task -- the per-task difference of means (log ratio for
-//! cost, turns, and time), a 95% interval from a paired bootstrap over
-//! tasks (trials resampled within each task), the minimal detectable
-//! difference from this run's own spread, and a verdict: `better`,
-//! `worse`, `tie` (the interval holds zero), or `no information` (every
-//! task saturated for the metric: nothing could have moved).
-
 use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-/// z for two-sided alpha 0.05 plus z for power 0.80.
 pub const Z_MDE: f64 = 1.959_964 + 0.841_621;
-/// Bootstrap resamples.
 pub const RESAMPLES: usize = 10_000;
 
-/// One graded trial, as statistics see it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Obs {
     pub passed: bool,
@@ -28,7 +13,6 @@ pub struct Obs {
     pub agent_secs: f64,
 }
 
-/// `n choose k` as a float.
 fn choose(n: u64, k: u64) -> f64 {
     if k > n {
         return 0.0;
@@ -37,13 +21,10 @@ fn choose(n: u64, k: u64) -> f64 {
     (0..k).fold(1.0, |acc, i| acc * (n - i) as f64 / (i + 1) as f64)
 }
 
-/// Unbiased pass@k from `c` passes in `n` trials (Chen et al. 2021):
-/// `1 - C(n-c, k) / C(n, k)`; `None` when k > n.
 pub fn pass_at_k(n: u64, c: u64, k: u64) -> Option<f64> {
     (k >= 1 && k <= n).then(|| 1.0 - choose(n - c, k) / choose(n, k))
 }
 
-/// Unbiased pass^k (every one of k trials passes): `C(c, k) / C(n, k)`.
 pub fn pass_hat_k(n: u64, c: u64, k: u64) -> Option<f64> {
     (k >= 1 && k <= n).then(|| choose(c, k) / choose(n, k))
 }
@@ -64,7 +45,6 @@ fn sd(xs: &[f64]) -> f64 {
     (xs.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (xs.len() - 1) as f64).sqrt()
 }
 
-/// One task under one variant.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Cell {
     pub n: u64,
@@ -81,7 +61,6 @@ pub struct Cell {
     pub agent_secs_mean: f64,
 }
 
-/// A cell's numbers, `k` being the report's k.
 pub fn cell(obs: &[Obs], k: u64) -> Cell {
     let n = obs.len() as u64;
     let passes = obs.iter().filter(|o| o.passed).count() as u64;
@@ -109,17 +88,12 @@ pub fn cell(obs: &[Obs], k: u64) -> Cell {
     }
 }
 
-/// A metric two variants are compared on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Metric {
-    /// Share of trials passing (difference in points).
     Success,
-    /// Cost per trial (log ratio).
     Cost,
-    /// Turns per trial (log ratio).
     Turns,
-    /// Agent time per trial (log ratio).
     Time,
 }
 
@@ -151,7 +125,6 @@ impl Metric {
         }
     }
 
-    /// Whether a larger value is better.
     fn higher_is_better(self) -> bool {
         matches!(self, Self::Success)
     }
@@ -161,7 +134,6 @@ impl Metric {
     }
 }
 
-/// The verdict on one metric.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
@@ -182,25 +154,19 @@ impl Verdict {
     }
 }
 
-/// B against A on one metric.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Comparison {
     pub metric: Metric,
-    /// Tasks both variants have trials on.
     pub tasks: usize,
-    /// Macro means of the per-trial metric.
     pub a: f64,
     pub b: f64,
-    /// The paired effect: points for success, percent for the rest.
     pub delta: f64,
     pub ci_low: f64,
     pub ci_high: f64,
-    /// The smallest effect this run could detect (same unit as `delta`).
     pub mde: f64,
     pub verdict: Verdict,
 }
 
-/// splitmix64: a small seeded generator (the bootstrap must replay).
 struct Rng(u64);
 
 impl Rng {
@@ -222,8 +188,6 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
     sorted[idx]
 }
 
-/// The per-task effect of B over A for `metric` (log ratio of means for
-/// ratio metrics, a difference otherwise).
 fn effect(metric: Metric, a: &[f64], b: &[f64]) -> Option<f64> {
     let (ma, mb) = (mean(a), mean(b));
     if metric.is_ratio() {
@@ -241,8 +205,6 @@ fn unit(metric: Metric, x: f64) -> f64 {
     }
 }
 
-/// Compare B with A on `metric`, paired by task. `by_task` maps each task
-/// to (A's trials, B's trials); tasks missing either side are left out.
 pub fn compare(
     metric: Metric,
     by_task: &BTreeMap<String, (Vec<Obs>, Vec<Obs>)>,
@@ -279,7 +241,6 @@ pub fn compare(
     if t == 0 {
         return empty;
     }
-    // Saturated: every task all-pass or all-fail in both arms alike.
     if metric == Metric::Success
         && pairs.iter().all(|(a, b)| {
             let (ma, mb) = (mean(a), mean(b));
@@ -344,8 +305,6 @@ pub fn compare(
     }
 }
 
-/// The mean within-task coefficient of variation of `value` (tasks with
-/// two or more trials and a positive mean).
 pub fn within_task_cv(
     by_task: &BTreeMap<String, Vec<Obs>>,
     value: impl Fn(&Obs) -> f64,
@@ -362,9 +321,6 @@ pub fn within_task_cv(
     (!cvs.is_empty()).then(|| mean(&cvs))
 }
 
-/// The effect (percent) two variants run `k` times each on `tasks` tasks
-/// can be told apart by, for a metric with within-task CV `cv` (paired
-/// by task; the noise floor's planning formula).
 pub fn planned_mde_pct(cv: f64, tasks: usize, k: u32) -> f64 {
     100.0 * Z_MDE * 2f64.sqrt() * cv / ((tasks as f64) * f64::from(k)).sqrt()
 }

@@ -110,7 +110,6 @@ fn a_discriminating_oracle_passes_every_check() {
     for name in ["V1", "V2", "V3", "V4", "V5", "V6", "V7"] {
         assert!(get(&proof, name).passed, "{name}: {proof:#?}");
     }
-    // Saved as returned (a float may come back one ulp off through JSON).
     let mut saved = f.set.proof("good").unwrap().unwrap();
     assert!((saved.oracle_secs - proof.oracle_secs).abs() < 1e-9);
     saved.oracle_secs = proof.oracle_secs;
@@ -166,8 +165,6 @@ fn a_base_missing_a_prerequisite_moves_to_the_references_parent() {
     assert_eq!(f.manifest.tasks[0].base, prereq);
     assert!(get(&proof, "V3").detail.contains("p-task"));
 
-    // One the store never saw land counts when a commit with its trailer
-    // is in the base.
     f.manifest.tasks[0]
         .prerequisites
         .insert("out-of-band".into(), String::new());
@@ -187,7 +184,6 @@ fn a_base_missing_a_prerequisite_moves_to_the_references_parent() {
     f.manifest.tasks[0].base = prereq.clone();
     f.set.save(&f.manifest).unwrap();
 
-    // A prerequisite that never landed cannot be satisfied.
     f.manifest.tasks[0]
         .prerequisites
         .insert("ghost".into(), String::new());
@@ -230,7 +226,6 @@ fn live_home_paths_fail_v6_and_v7() {
     .unwrap();
     let proof = f.validate("leaky", None);
     assert!(!proof.passed);
-    // A comment naming ~/.flywheel is prose, not a dependency.
     assert!(!names_live_home(
         "// nothing reaches the real ~/.flywheel, ~/.claude"
     ));
@@ -259,7 +254,6 @@ fn a_dont_act_twin_validates_inverted() {
     assert!(proof.passed, "{proof:#?}");
     assert!(get(&proof, "V1").detail.contains("the work is done"));
     assert!(get(&proof, "V2").detail.contains("a commit on top"));
-    // Only a validated task gets a twin, and never a twin's twin.
     f.add("raw", Source::Landed, &base, &reference, GOOD);
     assert!(
         crate::dont_act::generate(&f.set, &mut f.manifest, "raw")
@@ -275,7 +269,6 @@ fn the_oracle_sees_the_base_branch_at_the_tasks_base() {
     let mut f = Fixture::new();
     let base = f.repo.commit("base", &[("a.txt", "1")]);
     let reference = f.repo.commit("ref", &[("a.txt", "2")]);
-    // `main` has moved on; a fork-point check must still find the base.
     f.repo.commit("later", &[("a.txt", "2"), ("b", "x")]);
     let oracle = format!(
         "test \"$(cat a.txt)\" = 2 || exit 1\n\

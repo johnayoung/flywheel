@@ -1,49 +1,3 @@
-//! GitHub CI-failure work source: a red build becomes a graded task.
-//!
-//! A second GitHub adapter, distinct from [`crate::github`] (labeled
-//! issues). This one lists a repo's FAILED continuous-integration runs
-//! through the `gh` CLI (reusing the same injectable [`GhRunner`] seam) and
-//! compiles each into a [`WorkItem`] the orchestrator drives to green. The
-//! two adapters never mix: issues and CI failures have different listing,
-//! keying, and write-back, so they live behind separate `--source`
-//! selectors (spec 00052 decision D-1).
-//!
-//! Run -> Task compilation:
-//!
-//! * `id` is `ci-<digest(workflow, branch)>`: STABLE for a given
-//!   (workflow, branch) pair across polls, so a persistently-broken branch
-//!   is ONE work item, not a new one every poll/push (D-3). It is NOT keyed
-//!   on the per-run `databaseId` (that advances as the head moves, which
-//!   would queue an unbounded stream of duplicates).
-//! * `graders` come solely from the policy's default graders (the `verify` config key).
-//!   A CI run carries no embedded spec block, so a run that resolves to
-//!   ZERO graders is **not runnable**: it is skipped and logged rather than
-//!   run ungated or graded by a fabricated check the operator never
-//!   declared (D-4). The authoritative "fixed" signal is the harness
-//!   running those default graders out-of-band, never the GitHub check
-//!   status, never a re-run (D-2).
-//! * `source_version` tracks the failing head sha + conclusion, so a
-//!   failure that moves to a new commit is detected even though the item
-//!   id is stable.
-//! * `source_url` locates the run; `source_kind` marks the CI provenance.
-//!
-//! A single malformed run row (a non-object entry, a missing identity
-//! string, a definition that fails validation) is **skipped, counted, and
-//! logged** rather than aborting the whole listing: one uncompilable run
-//! must not hide every other failing run. The skip is recorded in
-//! [`GithubCiWorkSource::last_skipped_count`] and one `log` line names the
-//! offending run. But a parse break must never masquerade as "CI is
-//! green": if the page held rows yet *nothing* compiled because rows were
-//! dropped, `list_work` fails with the first skip's error instead of
-//! returning an empty list.
-//!
-//! Outbound: [`GithubCiWorkSource::report`] posts the run's grader receipts
-//! back as a comment on the failing commit (never an issue mutation, never
-//! a check-status flip), so a terminal outcome leaves an audit trail on
-//! GitHub (D-5).
-//!
-//! Authoritative spec: `docs/work-sources.md` (`github_ci`).
-
 use crate::github::{
     GhRunner, LIST_LIMIT, ProcessGhRunner, STOP_SOURCE_TRUNCATION, STOP_ZERO_GRADER_DROP,
     build_error, emit_truncation_warning, format_report_body, optional_string, parse_list_payload,
@@ -58,35 +12,18 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Provenance `source_kind` for emitted items and `source_syncs` rows.
 pub const GITHUB_CI_SOURCE_KIND: &str = "github_ci";
 
-/// The `gh run list --json` fields the adapter reads. `workflowName` +
-/// `headBranch` form the stable key; `headSha` + `conclusion` form
-/// `source_version`; `createdAt` orders runs so dedup keeps the most
-/// recent per key.
 pub const RUN_LIST_FIELDS: &str =
     "databaseId,workflowName,headBranch,headSha,conclusion,url,displayTitle,event,createdAt";
 
-/// The default failure filter: gh's `--status failure` selects runs whose
-/// conclusion is a hard failure. Operators may widen it (e.g. `timed_out`).
 pub const DEFAULT_FAILURE_FILTER: &str = "failure";
 
-/// Stable item id for a (workflow, branch) pair (D-3).
-///
-/// A digest keeps the id well-formed regardless of the characters a
-/// workflow name or branch ref carries, and stable across polls so a
-/// persistent failure is one item, not a new id each pass.
 pub fn ci_item_id(workflow: &str, branch: &str) -> String {
     let digest = sha256_hex(&format!("{workflow}\u{0}{branch}"));
     format!("ci-{}", &digest[..16])
 }
 
-/// Read a required non-empty string field or fail with the branded error.
-///
-/// A run row missing the identity fields the adapter keys on is malformed
-/// output, not "no work": surfacing it keeps a parse break from reading as
-/// a green repo.
 fn required_str(run: &Map<String, Value>, key: &str) -> Result<String, WorkSourceError> {
     match run.get(key) {
         Some(Value::String(value)) if !value.is_empty() => Ok(value.clone()),
@@ -97,21 +34,6 @@ fn required_str(run: &Map<String, Value>, key: &str) -> Result<String, WorkSourc
     }
 }
 
-/// Failed CI runs in one GitHub repo, compiled to flywheel tasks.
-///
-/// `runner` is the `gh` subprocess seam: production uses the real CLI,
-/// tests inject a scripted runner returning canned stdout.
-/// `failure_filter` is the `gh run list --status` value (default
-/// `"failure"`); an operator may widen it to capture other failing
-/// conclusions. `log` (when provided) receives one line per skipped run so
-/// non-runnable failures are visible.
-///
-/// A run row that cannot be compiled into a valid [`WorkItem`] is skipped
-/// rather than aborting the listing: it is counted in
-/// [`GithubCiWorkSource::last_skipped_count`] and named in one `log` line,
-/// mirroring [`crate::sources::DirectoryWorkSource`]. The count is what
-/// lets a reconciler tell a dropped item ("investigate it") from an empty
-/// source ("no work"); the two must never look alike.
 pub struct GithubCiWorkSource {
     repo: String,
     default_graders: Vec<Grader>,
@@ -134,8 +56,6 @@ impl fmt::Debug for GithubCiWorkSource {
 }
 
 impl GithubCiWorkSource {
-    /// A source over `repo`'s failed runs (filter `failure`), driven by the
-    /// real `gh` binary.
     pub fn new(repo: impl Into<String>) -> Result<Self, WorkSourceError> {
         let repo = repo.into();
         require_repo(&repo)?;
@@ -150,13 +70,11 @@ impl GithubCiWorkSource {
         })
     }
 
-    /// The `[[defaults.graders]]` every CI item is graded by.
     pub fn with_default_graders(mut self, graders: Vec<Grader>) -> Self {
         self.default_graders = graders;
         self
     }
 
-    /// The `gh run list --status` value; must be non-empty.
     pub fn with_failure_filter(
         mut self,
         failure_filter: impl Into<String>,
@@ -171,7 +89,6 @@ impl GithubCiWorkSource {
         Ok(self)
     }
 
-    /// Replace the `gh` subprocess seam.
     pub fn with_runner(mut self, runner: Arc<dyn GhRunner>) -> Self {
         self.runner = runner;
         self
@@ -199,12 +116,6 @@ impl GithubCiWorkSource {
         &self.default_graders
     }
 
-    /// Number of run rows the most recent [`WorkSource::list_work`]
-    /// skipped because they could not be compiled into a valid item
-    /// (malformed output, missing identity field, failed validation). The
-    /// no-grader readiness gate (D-4) is a policy decision, not a parse
-    /// break, so it is logged but not counted here. Reset by every
-    /// listing.
     pub fn last_skipped_count(&self) -> usize {
         self.last_skipped_count.load(Ordering::SeqCst)
     }
@@ -299,9 +210,6 @@ impl GithubCiWorkSource {
     }
 }
 
-/// Tracks the rows a listing dropped: the count feeds
-/// `last_skipped_count`; the first error is held so an all-dropped page
-/// re-raises rather than reading as "CI is green".
 struct Skips {
     count: usize,
     first: Option<WorkSourceError>,
@@ -322,7 +230,6 @@ impl WorkSource for GithubCiWorkSource {
         GITHUB_CI_SOURCE_KIND
     }
 
-    /// The source's locus for `source_syncs` (D-6): the `owner/repo`.
     fn source_name(&self) -> String {
         self.repo.clone()
     }
@@ -346,10 +253,6 @@ impl WorkSource for GithubCiWorkSource {
         )?;
         let runs = parse_list_payload(&stdout, "gh run list")?;
 
-        // A page filled to the cap may have dropped overflow runs: gh's
-        // REST `run list` exposes no `hasNextPage`, so a full page is the
-        // only available truncation evidence. Measured on the raw page,
-        // before the (workflow, branch) dedup collapses it.
         if runs.len() == LIST_LIMIT {
             emit_truncation_warning(self.log.as_ref(), "github_ci", "run");
             self.stop(
@@ -366,10 +269,6 @@ impl WorkSource for GithubCiWorkSource {
             first: None,
         };
 
-        // Dedup to one item per (workflow, branch), keeping the most recent
-        // run (D-3): multiple failed runs of the same workflow on the same
-        // branch are one persistent failure, not several work items. The
-        // ordered map yields items sorted by (workflow, branch).
         let mut latest: BTreeMap<(String, String), &Map<String, Value>> = BTreeMap::new();
         for run in &runs {
             let Some(obj) = run.as_object() else {
@@ -415,9 +314,6 @@ impl WorkSource for GithubCiWorkSource {
 
         self.last_skipped_count.store(skips.count, Ordering::SeqCst);
 
-        // A parse break must never masquerade as "CI is green": if the page
-        // held rows yet nothing compiled because rows were dropped, surface
-        // the first skip's error rather than returning an empty list.
         if items.is_empty()
             && let Some(first) = skips.first
         {
@@ -426,13 +322,6 @@ impl WorkSource for GithubCiWorkSource {
         Ok(items)
     }
 
-    /// Post the run's grader receipts as a comment on the failing commit.
-    ///
-    /// A CI run is not an issue to close (D-5): the audit trail goes onto
-    /// the commit the failure was listed against, parsed back out of the
-    /// item's `source_ref` (`owner/repo@<sha>`). No issue is mutated and no
-    /// check status is flipped; the grade stays the harness's out-of-band
-    /// graders.
     fn report(&self, report: &WorkReport) -> Result<(), WorkSourceError> {
         let (repo, head_sha) = match report.source_ref.rsplit_once('@') {
             Some((repo, sha)) if !repo.is_empty() && !sha.is_empty() => (repo, sha),
@@ -459,21 +348,12 @@ impl WorkSource for GithubCiWorkSource {
     }
 }
 
-/// The factory behind the `github_ci` kind: `[source] repo` is required,
-/// `failure_filter` defaults to `failure`; the context's default graders
-/// and sinks are wired in.
 pub fn build_github_ci_source(
     context: &SourceBuildContext,
 ) -> Result<Box<dyn WorkSource>, SourceRegistryError> {
     Ok(Box::new(github_ci_source_from_context(context)?))
 }
 
-/// The concrete source [`build_github_ci_source`] boxes, so the parsed
-/// `[source]` knobs stay observable.
-///
-/// # Errors
-///
-/// A missing or mistyped `[source]` key, or an empty `failure_filter`.
 pub(crate) fn github_ci_source_from_context(
     context: &SourceBuildContext,
 ) -> Result<GithubCiWorkSource, SourceRegistryError> {
@@ -569,8 +449,6 @@ mod tests {
     fn goals(items: &[WorkItem]) -> Vec<&str> {
         items.iter().map(|i| i.task.goal.as_str()).collect()
     }
-
-    // --- inbound: list_work ------------------------------------------------
 
     #[test]
     fn list_work_queries_failed_runs() {
@@ -680,7 +558,6 @@ mod tests {
         let items = source(&gh).list_work().unwrap();
         assert_eq!(items.len(), 2);
         assert_ne!(items[0].task.id, items[1].task.id);
-        // Sorted by (workflow, branch): dev before main.
         assert_eq!(items[0].source_ref, items[1].source_ref);
         assert!(items[0].task.goal.contains("'dev'"));
     }
@@ -837,8 +714,6 @@ mod tests {
         );
     }
 
-    // --- skip-bad-item -------------------------------------------------------
-
     #[test]
     fn one_bad_row_is_skipped_and_the_valid_runs_still_surface() {
         let bad = without(run_on("Broken", "main"), "headSha");
@@ -908,8 +783,6 @@ mod tests {
         assert_eq!(src.last_skipped_count(), 0);
     }
 
-    // --- outbound: report ------------------------------------------------------
-
     fn report(source_ref: &str) -> WorkReport {
         WorkReport {
             task_id: "ci-x".into(),
@@ -963,8 +836,6 @@ mod tests {
         assert!(format!("{src:?}").contains("failure"));
     }
 
-    // --- registry wiring ---------------------------------------------------------
-
     #[test]
     fn github_ci_factory_reads_settings() {
         let mut registry = default_registry();
@@ -1016,9 +887,6 @@ mod tests {
                 .contains("failure_filter must be a non-empty")
         );
     }
-
-    // --- mutation-survey pins (identity keying, dedup order, compile
-    // failures, report errors, factory wiring) --------------------------------
 
     #[test]
     fn id_digest_separates_workflow_from_branch() {

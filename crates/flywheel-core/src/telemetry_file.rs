@@ -1,34 +1,3 @@
-//! File implementation of the [`TelemetrySink`] contract from `crate::store`.
-//!
-//! Writes one append-only JSONL file per run -- the run's transcript -- at
-//! `<runs dir>/<run_id>.jsonl` (see [`runs_dir_for_logs_root`]: the
-//! project's `transcripts/` dir for a logs root inside a flywheel-home
-//! project dir, else `<logs_root>/runs`; default logs root
-//! [`DEFAULT_LOGS_ROOT`]): one JSON object per line, in emission order.
-//! File write order is the canonical observability ordering for the run;
-//! the sink never rewrites, reorders, or truncates a file it has appended
-//! to.
-//!
-//! Durability semantics: each append is a single `write_all` of the whole
-//! line on an unbuffered handle, so a line reaches the OS as soon as
-//! `append_telemetry` returns. No fsync: telemetry loss on power failure is
-//! acceptable per the data taxonomy; the relational ledger remains the
-//! source of truth for state.
-//!
-//! Concurrency: distinct runs write disjoint files keyed by `run_id`, so
-//! concurrent runs never contend. Creating the `runs/` directory is
-//! idempotent and safe when multiple sinks race on first append. Within one
-//! sink instance a lock serializes appends so interleaved callers cannot
-//! split a line.
-//!
-//! Wire format: every line uses `json.dumps(obj, ensure_ascii=False)`
-//! separators, a fixed key order, Python float `repr`, and aware UTC
-//! `isoformat()` timestamps. The encoder is exposed as [`python_json_dumps`]
-//! for the read-side renderers that share the format.
-//!
-//! Like the run database, run files are verbatim and sensitive by default;
-//! redaction is read-time (see `crate::redaction`).
-
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
@@ -43,29 +12,14 @@ use crate::event_serde::format_timestamp;
 use crate::store::{JsonObject, StoreError, TelemetryRecord, TelemetrySink};
 use crate::task::python_float_repr;
 
-/// Core's standalone logs root, relative to the working directory. Under
-/// `fw` the logs root is derived from the home project's store path
-/// (`$FLYWHEEL_HOME/projects/<id>/`); this default applies only when core
-/// runs with no project.
 pub const DEFAULT_LOGS_ROOT: &str = ".flywheel/logs";
 
-/// Subdirectory of the logs root holding the per-run JSONL files.
 pub const RUNS_DIRNAME: &str = "runs";
 
-/// A flywheel-home project dir's transcript dir (sibling of its `logs/`).
 pub const TRANSCRIPTS_DIRNAME: &str = "transcripts";
 
-/// The file marking a flywheel-home project dir (`projects/<id>/meta.json`).
 pub const PROJECT_MARKER_FILENAME: &str = "meta.json";
 
-/// The directory holding the per-run JSONL files for `logs_root`.
-///
-/// A logs root inside a flywheel-home project dir (its parent holds
-/// [`PROJECT_MARKER_FILENAME`]) keeps run transcripts in the sibling
-/// [`TRANSCRIPTS_DIRNAME`] dir (`projects/<id>/transcripts/`); any other
-/// logs root (an explicit `--db` outside a project dir, an explicit `--logs-root`) keeps
-/// them in `<logs_root>/runs`. Writer and readers both resolve through
-/// here, so they always agree.
 pub fn runs_dir_for_logs_root(logs_root: &Path) -> PathBuf {
     if let Some(project_dir) = logs_root.parent()
         && logs_root.file_name().is_some_and(|name| name == "logs")
@@ -76,13 +30,10 @@ pub fn runs_dir_for_logs_root(logs_root: &Path) -> PathBuf {
     logs_root.join(RUNS_DIRNAME)
 }
 
-/// A `run_id` that cannot form a safe single-segment filename.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("run_id {0:?} is not a valid file key")]
 pub struct InvalidRunId(pub String);
 
-/// Reject run ids that cannot form a safe single-segment filename: empty,
-/// `.`/`..`, or containing a path separator of either flavor.
 pub fn validate_run_id(run_id: &str) -> Result<(), InvalidRunId> {
     if run_id.is_empty()
         || run_id.contains('/')
@@ -95,16 +46,6 @@ pub fn validate_run_id(run_id: &str) -> Result<(), InvalidRunId> {
     Ok(())
 }
 
-/// JSONL-file [`TelemetrySink`].
-///
-/// One instance serves any number of runs: appends are routed to
-/// `<runs dir>/<record.run_id>.jsonl` ([`runs_dir_for_logs_root`]) and the file handle is cached
-/// per run for the lifetime of the sink (or until [`close`](Self::close)).
-/// Files are opened in append mode, so a second sink, or a sink re-created
-/// after `close`, continues the same file without rewriting prior lines.
-///
-/// `close()` releases every cached handle and is idempotent; dropping the
-/// sink closes it.
 #[derive(Debug)]
 pub struct FileTelemetrySink {
     runs_dir: PathBuf,
@@ -125,18 +66,15 @@ impl FileTelemetrySink {
         }
     }
 
-    /// Directory holding the per-run JSONL files.
     pub fn runs_dir(&self) -> &Path {
         &self.runs_dir
     }
 
-    /// Return the JSONL path for `run_id` without creating it.
     pub fn path_for(&self, run_id: &str) -> Result<PathBuf, InvalidRunId> {
         validate_run_id(run_id)?;
         Ok(self.runs_dir.join(format!("{run_id}.jsonl")))
     }
 
-    /// Release every cached file handle. Idempotent.
     pub fn close(&self) {
         let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
         handles.clear();
@@ -160,11 +98,6 @@ impl FileTelemetrySink {
 }
 
 impl TelemetrySink for FileTelemetrySink {
-    /// Append `record` as one JSON line to the run's file.
-    ///
-    /// The whole line (including the trailing newline) is handed to the OS
-    /// in one write before returning; appends are strictly ordered per run
-    /// within this sink instance.
     fn append_telemetry(&self, record: &TelemetryRecord) -> Result<(), StoreError> {
         let mut line = telemetry_line(record);
         line.push('\n');
@@ -178,12 +111,6 @@ impl Drop for FileTelemetrySink {
     }
 }
 
-/// Project a [`TelemetryRecord`] onto its JSONL line shape.
-///
-/// Timestamps become ISO-8601 strings; the payload object is persisted
-/// verbatim. `run_id` is included so each line is self-contained even when
-/// the file is moved or concatenated by external tooling. Key order is fixed:
-/// `kind`, `ts`, `run_id`, `attempt_number`, `iteration_number`, `payload`.
 pub fn telemetry_record_to_json(record: &TelemetryRecord) -> JsonObject {
     let mut obj = Map::with_capacity(6);
     obj.insert("kind".to_owned(), Value::String(record.kind.clone()));
@@ -201,12 +128,6 @@ pub fn telemetry_record_to_json(record: &TelemetryRecord) -> JsonObject {
     obj
 }
 
-/// The exact line (without the trailing newline) the sink appends for
-/// `record`: Python's `json.dumps(obj, ensure_ascii=False)`.
-///
-/// Written field by field, byte-identical to dumping
-/// [`telemetry_record_to_json`], without copying the payload into an
-/// intermediate object first (this runs once per agent event).
 pub fn telemetry_line(record: &TelemetryRecord) -> String {
     let style = &JsonStyle::SINK_LINE;
     let mut out = String::new();
@@ -241,25 +162,15 @@ pub fn telemetry_line(record: &TelemetryRecord) -> String {
     out
 }
 
-// --- Python json.dumps parity ---------------------------------------------------
-
-/// The knobs of Python's `json.dumps` that flywheel's on-disk and
-/// operator-facing JSON surfaces vary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JsonStyle {
-    /// Text between array items and object members (`", "` by default).
     pub item_separator: &'static str,
-    /// Text between an object key and its value (`": "` by default).
     pub key_separator: &'static str,
-    /// Escape every non-ASCII character as `\uXXXX` (Python's default).
     pub ensure_ascii: bool,
-    /// Emit object members in code-point key order instead of insertion
-    /// order.
     pub sort_keys: bool,
 }
 
 impl JsonStyle {
-    /// `json.dumps(obj)` with every default.
     pub const PYTHON_DEFAULT: JsonStyle = JsonStyle {
         item_separator: ", ",
         key_separator: ": ",
@@ -267,20 +178,16 @@ impl JsonStyle {
         sort_keys: false,
     };
 
-    /// `json.dumps(obj, ensure_ascii=False)`: the sink's line format.
     pub const SINK_LINE: JsonStyle = JsonStyle {
         ensure_ascii: false,
         ..JsonStyle::PYTHON_DEFAULT
     };
 
-    /// `json.dumps(obj, sort_keys=True)`: the audit CLI's NDJSON format.
     pub const SORTED: JsonStyle = JsonStyle {
         sort_keys: true,
         ..JsonStyle::PYTHON_DEFAULT
     };
 
-    /// `json.dumps(obj, sort_keys=True, separators=(",", ":"))`: the
-    /// canonical compact form (also `crate::loaders::canonical_json`).
     pub const COMPACT_SORTED: JsonStyle = JsonStyle {
         item_separator: ",",
         key_separator: ":",
@@ -295,13 +202,6 @@ impl Default for JsonStyle {
     }
 }
 
-/// Serialize `value` exactly as Python's `json.dumps` would under `style`.
-///
-/// Integers print verbatim, floats use Python's `repr` (`1e+16`, `1e-05`,
-/// `100.0`), strings use Python's escaping rules (`\n`, `\u00XX` for other
-/// control characters, `\uXXXX` with surrogate pairs for non-ASCII when
-/// `ensure_ascii` is set), and object keys keep insertion order unless
-/// `sort_keys` is set.
 pub fn python_json_dumps(value: &Value, style: &JsonStyle) -> String {
     let mut out = String::new();
     write_value(value, style, &mut out);
@@ -359,11 +259,6 @@ fn write_object(obj: &Map<String, Value>, style: &JsonStyle, out: &mut String) {
     out.push('}');
 }
 
-/// Python `json.dumps` string encoding (`py_encode_basestring` or its
-/// `_ascii` variant).
-///
-/// Runs of characters that print verbatim are copied as whole slices; only
-/// the characters Python escapes are handled one at a time.
 fn write_python_string(s: &str, ensure_ascii: bool, out: &mut String) {
     out.push('"');
     let bytes = s.as_bytes();
@@ -374,8 +269,6 @@ fn write_python_string(s: &str, ensure_ascii: bool, out: &mut String) {
         let verbatim = match b {
             b'"' | b'\\' | 0x00..=0x1f => false,
             0x20..=0x7e => true,
-            // DEL and every non-ASCII character print verbatim unless
-            // `ensure_ascii` asks for `\uXXXX` escapes.
             _ => !ensure_ascii,
         };
         if verbatim {
@@ -383,8 +276,6 @@ fn write_python_string(s: &str, ensure_ascii: bool, out: &mut String) {
             continue;
         }
         out.push_str(&s[start..i]);
-        // Every byte before `i` is ASCII or part of a complete character
-        // already copied, so `i` is a character boundary.
         let Some(ch) = s[i..].chars().next() else {
             break;
         };
@@ -442,9 +333,6 @@ mod tests {
             .collect()
     }
 
-    // --- Byte parity with the goldens -----------------------------------------
-
-    /// The exact bytes the sink writes for three records.
     const GOLDEN_LINE_1: &str = r#"{"kind": "message_turn", "ts": "2026-06-11T12:00:00+00:00", "run_id": "run-1", "attempt_number": 1, "iteration_number": 1, "payload": {"text": "hello"}}"#;
     const GOLDEN_LINE_2: &str = "{\"kind\": \"harness.iteration_start\", \"ts\": \"2026-06-11T12:00:01.123456+00:00\", \"run_id\": \"run-1\", \"attempt_number\": null, \"iteration_number\": null, \"payload\": {\"u\": \"\u{e9}\u{1F600} \\u0001\\t\\\"q\\\"\\\\ /\", \"f\": [1e+16, 1e-05, 2.5, 100.0, -0.0, 0.30000000000000004], \"i\": [0, -7, 9007199254740993], \"n\": null, \"b\": [true, false], \"nested\": {\"z\": {\"y\": []}, \"a\": {}}}}";
     const GOLDEN_LINE_3: &str = r#"{"kind": "domain.landed", "ts": "2026-06-11T12:00:00+00:00", "run_id": "run-1", "attempt_number": 2, "iteration_number": null, "payload": {"strategy": "merge"}}"#;
@@ -529,8 +417,6 @@ mod tests {
 
     #[test]
     fn python_json_dumps_escapes_at_string_edges_and_between_verbatim_runs() {
-        // Escapes first, last, adjacent, and between verbatim runs of
-        // ASCII and multi-byte characters; expected strings from CPython.
         let value = json!({
             "s": "\"\"start\\\u{7f}\u{e9}\u{1F600}\u{0}\u{1f} end\n tail\u{1F600}",
             "e": "",
@@ -567,8 +453,6 @@ mod tests {
             );
         }
     }
-
-    // --- File layout --------------------------------------------------------
 
     #[test]
     fn default_logs_root_and_path_for() {
@@ -645,8 +529,6 @@ mod tests {
         );
     }
 
-    // --- Concurrency --------------------------------------------------------
-
     #[test]
     fn concurrent_runs_write_disjoint_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -699,8 +581,6 @@ mod tests {
         assert!(dir.path().join("runs/run-a.jsonl").is_file());
         assert!(dir.path().join("runs/run-b.jsonl").is_file());
     }
-
-    // --- Run-id safety ------------------------------------------------------
 
     #[test]
     fn unsafe_run_ids_are_rejected() {

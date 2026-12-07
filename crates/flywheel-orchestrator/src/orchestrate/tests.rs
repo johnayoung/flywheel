@@ -1,7 +1,3 @@
-//! Scenario tests for the orchestrate loop, driven by a scripted `RunTask`
-//! runner, real tempdir sandboxes, a scripted `SubmitStrategy`, and the
-//! in-memory (and, for the double-claim race, SQLite) stores.
-
 use super::*;
 use crate::claims::{
     EVENT_ACQUIRED, EVENT_RELEASED, EVENT_RENEWED, InMemoryClaimStore,
@@ -36,8 +32,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
-
-// --- fixtures ------------------------------------------------------------------------
 
 fn t0() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
@@ -121,8 +115,6 @@ impl Log {
     }
 }
 
-// --- memory work source ---------------------------------------------------------------
-
 type ListHook = Box<dyn Fn(usize) + Send + Sync>;
 
 #[derive(Default)]
@@ -181,48 +173,40 @@ impl WorkSource for MemorySource {
     }
 }
 
-// --- scripted runner ------------------------------------------------------------------
-
 #[derive(Clone)]
 enum Scripted {
-    /// Walk the lifecycle to `status`, optionally waiting on a flag and/or
-    /// sleeping first, then return the outcome.
     Finish {
         status: Status,
         error: String,
         wait: Option<Flag>,
         sleep_ms: u64,
     },
-    /// Park `INTERRUPTED` with a persisted `blocked_requires` snapshot.
-    Blocked { requires_json: String },
-    /// Park `AWAITING_APPROVAL` on the manual gate at `ordinal`.
-    Await { ordinal: u32 },
-    /// Park `INTERRUPTED` and re-raise as the harness does on an in-band
-    /// `interrupt` control command.
+    Blocked {
+        requires_json: String,
+    },
+    Await {
+        ordinal: u32,
+    },
     InBandInterrupt,
-    /// Wait for the shutdown signal, park `INTERRUPTED`, re-raise.
-    WaitShutdown { started: Flag },
-    /// Sleep forever (for cancellation tests); `started` fires first.
-    Hang { started: Flag },
-    /// Fail the run and surface a derived session-limit reset.
-    SessionLimit { reset_at: DateTime<Utc> },
-    /// Record `RUNNING`, then poll control commands until an `interrupt`
-    /// arrives; park `INTERRUPTED` and re-raise.
+    WaitShutdown {
+        started: Flag,
+    },
+    Hang {
+        started: Flag,
+    },
+    SessionLimit {
+        reset_at: DateTime<Utc>,
+    },
     PollInterrupt,
-    /// Consult the landability gate the drive wired into the harness config
-    /// (as the harness does at the VALIDATING -> DONE edge), record its
-    /// verdict, then finish DONE.
-    ConsultGate { seen: GateVerdicts },
-    /// Run an arbitrary hook mid-run (after recording RUNNING), then finish
-    /// DONE.
+    ConsultGate {
+        seen: GateVerdicts,
+    },
     Hook {
         hook: Arc<dyn Fn() + Send + Sync>,
         sleep_ms: u64,
     },
 }
 
-/// Per task: `None` when no gate was wired, else the gate's answer
-/// (`Some(None)` landable, `Some(Some(reason))` refused).
 type GateVerdicts = Arc<Mutex<Vec<(String, Option<Option<String>>)>>>;
 
 fn done() -> Scripted {
@@ -357,8 +341,6 @@ fn path_to(target: Status, error: &str) -> Vec<(Status, String)> {
     }
 }
 
-/// Seed (fresh) or advance (resume) the request's lifecycle to `target`
-/// in the store, mirroring the harness's own writes.
 fn finalize(
     req: &RunTaskRequest,
     target: Status,
@@ -377,11 +359,9 @@ fn finalize(
     let prev = lc.version;
     let mut path = path_to(target, error);
     if lc.status == Status::Interrupted {
-        // Entry-time normalization: interrupted -> ready.
         path.retain(|(s, _)| *s != Status::Ready);
         lc.transition_to(Status::Ready, "", Some(now)).unwrap();
     } else if lc.status == Status::Ready {
-        // The recheck already drove interrupted -> ready.
         path.retain(|(s, _)| *s != Status::Ready);
     } else if lc.status == Status::Running {
         path.retain(|(s, _)| !matches!(s, Status::Ready | Status::Running));
@@ -550,8 +530,6 @@ impl RunTask for ScriptedRunner {
     }
 }
 
-// --- scripted strategy ----------------------------------------------------------------
-
 #[derive(Clone, Debug)]
 struct SubmitSeen {
     task_id: String,
@@ -568,23 +546,13 @@ struct ScriptedStrategy {
     prepares: Mutex<Vec<(String, SandboxMode)>>,
     submits: Mutex<Vec<SubmitSeen>>,
     teardowns: Arc<AtomicUsize>,
-    /// Per task: the park kinds successive submits should record (`None`
-    /// lands).
     parks: Mutex<HashMap<String, VecDeque<Option<String>>>>,
     landable: Mutex<HashMap<String, bool>>,
-    /// Tasks whose parks after the first return `Parked` without appending
-    /// a `LandingParked` event (a swallowed witness write).
     unrecorded_reparks: Mutex<HashSet<String>>,
-    /// Tasks whose read-only landability probe panics.
     panicking_probes: Mutex<HashSet<String>>,
-    /// Tasks whose probe refuses with an empty reason.
     blank_refusals: Mutex<HashSet<String>>,
-    /// Tasks whose sandbox teardown panics (after counting).
     panicking_teardowns: Mutex<HashSet<String>>,
-    /// Per task: what a landing would land; its parks are failures a
-    /// rerun confirmed, on that tree.
     trees: Mutex<HashMap<String, String>>,
-    /// Per task: the tree it moves to once its first park is recorded.
     moves: Mutex<HashMap<String, String>>,
 }
 
@@ -609,7 +577,6 @@ impl ScriptedStrategy {
         })
     }
 
-    /// Script `task_id`'s parks as confirmed failures on `tree`.
     fn confirmed_on(self: &Arc<Self>, task_id: &str, tree: &str) -> Arc<Self> {
         self.trees
             .lock()
@@ -618,7 +585,6 @@ impl ScriptedStrategy {
         self.clone()
     }
 
-    /// After `task_id`'s next park, what it lands on moves to `tree`.
     fn moves_to(self: &Arc<Self>, task_id: &str, tree: &str) -> Arc<Self> {
         self.moves
             .lock()
@@ -672,7 +638,6 @@ impl ScriptedStrategy {
         self.clone()
     }
 
-    /// Drop the task's park script: later submits are `NoOp`.
     fn clear_park_sequence(&self, task_id: &str) {
         self.parks.lock().unwrap().remove(task_id);
     }
@@ -817,9 +782,6 @@ impl SubmitStrategy for ScriptedStrategy {
                         ..Default::default()
                     }),
                 );
-                // A landed branch has no commits beyond the base any more:
-                // the probe reports it not landable from here on, exactly as
-                // a git strategy does once the merge is in.
                 self.landable
                     .lock()
                     .unwrap()
@@ -861,8 +823,6 @@ impl SubmitStrategy for ScriptedStrategy {
         }
     }
 }
-
-// --- harness ------------------------------------------------------------------------
 
 struct Fixture {
     dir: TempDir,
@@ -941,8 +901,6 @@ fn blocked_requires(path: &Path, present: bool) -> String {
     }]))
 }
 
-// --- dispatch order, prerequisites, capabilities ---------------------------------
-
 #[tokio::test]
 async fn dispatch_order_follows_priority_then_walk_order_and_capabilities() {
     let f = Fixture::new();
@@ -963,7 +921,6 @@ async fn dispatch_order_follows_priority_then_walk_order_and_capabilities() {
             .iter()
             .all(|r| r.status == Status::Done && r.mode == RunMode::Fresh)
     );
-    // A worker advertising the capability runs the withheld item.
     let f2 = Fixture::new();
     let mut needs_gpu = item("gpu");
     needs_gpu.required_capabilities = BTreeSet::from(["gpu".to_owned()]);
@@ -1007,7 +964,6 @@ async fn store_done_unlisted_prerequisite_dispatches_dependent_without_witness()
     let report = run(f.request(source)).await;
     assert_eq!(ids(&report), ["child"]);
     assert!(f.claims.list_stop_events().unwrap().is_empty());
-    // Only DONE satisfies: a FAILED unlisted prerequisite still dangles.
     let g = Fixture::new();
     g.seed("broken", "run-broken", Status::Failed, "x");
     let report = run(g.request(MemorySource::new(vec![
@@ -1049,7 +1005,6 @@ async fn dangling_prerequisite_never_runs_and_routes_once_after_bound() {
         f.log
             .contains("prerequisite \"ghost\" missing past 2 cycle(s)")
     );
-    // The prerequisite appearing resolves the edge and the task is driven.
     source.items.lock().unwrap().push(item("ghost"));
     let report = run(req).await;
     assert_eq!(ids(&report), ["ghost", "orphan"]);
@@ -1076,8 +1031,6 @@ async fn structurally_corrupt_tasks_are_isolated_and_peers_still_run() {
     );
 }
 
-// --- snapshots --------------------------------------------------------------------
-
 #[tokio::test]
 async fn each_scheduling_pass_records_exactly_one_snapshot() {
     let f = Fixture::new();
@@ -1085,7 +1038,6 @@ async fn each_scheduling_pass_records_exactly_one_snapshot() {
     let report = run(f.request(source)).await;
     assert_eq!(ids(&report), ["a", "b"]);
     let snapshots = f.claims.list_graph_snapshots().unwrap();
-    // Two driven passes plus the terminal no-progress pass.
     assert_eq!(snapshots.len(), 3);
     assert!(snapshots.iter().all(|s| s.captured_at == t0()));
     let first = f.claims.list_graph_snapshot_items(snapshots[0].id).unwrap();
@@ -1126,14 +1078,12 @@ async fn empty_source_records_a_terminal_snapshot_and_skip_unchanged_dedupes() {
     );
 }
 
-// --- claims, leases, conflict keys ----------------------------------------------
-
 #[tokio::test]
 async fn lease_is_acquired_renewed_and_released_around_a_run() {
     let f = Fixture::new();
     f.runner.script("solo", vec![done_slow(80)]);
     let mut req = f.request(MemorySource::new(vec![item("solo")]));
-    req.lease_seconds = 0.03; // heartbeat every 10ms
+    req.lease_seconds = 0.03;
     req.now = Some(Arc::new(Utc::now));
     let report = run(req).await;
     assert_eq!(ids(&report), ["solo"]);
@@ -1219,25 +1169,21 @@ fn acquire_with_grace_defers_a_recent_foreign_lapse_but_not_own_or_old() {
         .unwrap()
         .unwrap();
     let lapsed = t0() + ChronoDuration::seconds(12);
-    // Lapsed 2s ago, grace 5s: treated as held.
     assert!(
         acquire_with_grace(&claims, "t", "w", lapsed, 10.0, &keys, 5.0)
             .unwrap()
             .is_none()
     );
-    // The owner re-acquires its own row regardless.
     assert!(
         acquire_with_grace(&claims, "t", "dead", lapsed, 10.0, &keys, 5.0)
             .unwrap()
             .is_some()
     );
-    // Past the grace a different worker steals.
     let old = t0() + ChronoDuration::seconds(40);
     let stolen = acquire_with_grace(&claims, "t", "w", old, 10.0, &keys, 5.0)
         .unwrap()
         .unwrap();
     assert_eq!(stolen.worker_id, "w");
-    // Grace 0 is the plain store steal.
     claims
         .acquire_claim("u", "dead", t0(), 10.0, &keys)
         .unwrap()
@@ -1249,12 +1195,6 @@ fn acquire_with_grace_defers_a_recent_foreign_lapse_but_not_own_or_old() {
     );
 }
 
-// --- the two-worker double-claim race -------------------------------------------
-
-/// Worker B snapshots while every task is fresh, then parks between its
-/// snapshot and its first claim until worker A has driven and released the
-/// whole set. `release_claim` deletes the row, so B re-acquires each freed
-/// claim off its stale snapshot; the post-claim recheck must decline.
 fn two_worker_race(
     control_a: Arc<dyn HarnessStore>,
     claims_a: Arc<dyn ClaimStore>,
@@ -1385,8 +1325,6 @@ fn fresh_selection_rechecks_terminal_state_under_claim_sqlite() {
     );
 }
 
-// --- sandbox, submit, teardown -----------------------------------------------------
-
 #[tokio::test]
 async fn prepare_failure_skips_task_for_session_and_witnesses_it() {
     let f = Fixture::new();
@@ -1438,8 +1376,6 @@ async fn submit_runs_under_the_lease_and_teardown_always_runs() {
     assert_eq!(submits[1].status, Status::Failed);
     assert_eq!(strategy.teardowns(), 2);
     assert!(f.claims.list_claims().unwrap().is_empty());
-    // The handle's env contribution reached the runner, and the report
-    // reached the source after submit.
     let calls = f.runner.calls();
     assert_eq!(calls[0].task_id, "ok");
     assert_eq!(calls[0].run_id, report.runs[0].run_id);
@@ -1572,7 +1508,6 @@ async fn drive_wires_the_landability_probe_into_the_harness_gate() {
         ]
     );
 
-    // Without a wired strategy the harness's DONE edge stays ungated.
     let g = Fixture::new();
     let seen: GateVerdicts = Arc::default();
     g.runner.script(
@@ -1625,8 +1560,6 @@ async fn statically_invalid_task_is_skipped_and_peer_runs() {
     assert!(f.claims.load_claim("bad").unwrap().is_none());
 }
 
-// --- held-out gate ----------------------------------------------------------------
-
 #[tokio::test]
 async fn failing_held_out_gate_parks_and_suppresses_submit() {
     let f = Fixture::new();
@@ -1664,8 +1597,6 @@ async fn failing_held_out_gate_parks_and_suppresses_submit() {
     assert_eq!(strategy.teardowns(), 2);
 }
 
-// --- stranded recovery, blocked resume, bare interrupt -----------------------------
-
 #[tokio::test]
 async fn stranded_lifecycle_is_recovered_then_task_runs() {
     let f = Fixture::new();
@@ -1673,7 +1604,6 @@ async fn stranded_lifecycle_is_recovered_then_task_runs() {
     let report = run(f.request(MemorySource::new(vec![item("strand")]))).await;
     assert_eq!(report.recovered, ["run-strand"]);
     assert_eq!(ids(&report), ["strand"]);
-    // The finalized strand is a bare INTERRUPTED, resumed on its own run id.
     assert_eq!(report.runs[0].mode, RunMode::Resume);
     assert_eq!(report.runs[0].run_id, "run-strand");
     assert_eq!(f.lifecycle("run-strand").status, Status::Done);
@@ -1746,7 +1676,6 @@ async fn still_blocked_task_is_not_rerun_and_its_recheck_sandbox_is_torn_down() 
     let report = run(req).await;
     assert_eq!(report.runs.len(), 1);
     assert_eq!(report.runs[0].status, Status::Interrupted);
-    // One run prepare, one recheck prepare; both torn down; claim released.
     assert_eq!(strategy.prepares().len(), 2);
     assert_eq!(strategy.teardowns(), 2);
     assert!(f.claims.load_claim("stuck").unwrap().is_none());
@@ -1773,8 +1702,6 @@ async fn perpetually_failing_task_runs_once_and_stops() {
     assert_eq!(report.runs[0].status, Status::Failed);
 }
 
-// --- approval resolve -----------------------------------------------------------
-
 #[tokio::test]
 async fn pending_approve_resolves_in_place_and_lands_through_the_strategy() {
     let f = Fixture::new();
@@ -1789,15 +1716,12 @@ async fn pending_approve_resolves_in_place_and_lands_through_the_strategy() {
     assert_eq!(first.runs.len(), 1);
     assert_eq!(first.runs[0].status, Status::AwaitingApproval);
     let run_id = first.runs[0].run_id.clone();
-    // A parked gate is surfaced to the human-review queue once, untouched.
     let queue = f.claims.list_human_review_queue().unwrap();
     assert_eq!(queue.len(), 1);
     assert_eq!(queue[0].reason, "awaiting-approval");
-    // Submit for the non-landing park status only.
     assert_eq!(strategy.submits().len(), 1);
     assert_eq!(strategy.submits()[0].status, Status::AwaitingApproval);
 
-    // The operator's approve, bound to the gate parked now.
     flywheel_core::invoker_client::enqueue_approve(f.control.as_ref(), &run_id, t0()).unwrap();
     let second = run(req.clone()).await;
     assert!(
@@ -1872,8 +1796,6 @@ async fn pending_reject_drives_the_retry_on_the_same_run() {
 
 #[tokio::test]
 async fn a_ready_run_nobody_drives_is_resumed() {
-    // A reject resolved by a worker that exited before driving the retry
-    // leaves the run at READY with no claim: the next worker resumes it.
     let f = Fixture::new();
     let mut gated = item("gated");
     gated.task = gated_task("gated");
@@ -1969,12 +1891,9 @@ async fn empty_approval_mark_expires_and_is_reswept_in_the_same_session() {
     assert_eq!(lc.awaiting_manual_ordinal, None);
 }
 
-// --- landing re-drive --------------------------------------------------------------
-
 #[tokio::test]
 async fn landing_redrive_is_bounded_and_routes_to_the_queue_once() {
     let f = Fixture::new();
-    // The first land parks; the re-drives park again; never lands.
     let strategy = f
         .strategy()
         .park_sequence("parked", vec![Some(PARK_KIND_DIVERGENT_BASE)]);
@@ -1983,14 +1902,12 @@ async fn landing_redrive_is_bounded_and_routes_to_the_queue_once() {
     req.landing_redrive_bound = Some(2);
     let report = run(req.clone()).await;
     let run_id = report.runs[0].run_id.clone();
-    // 1 original park + 2 re-attempts.
     assert_eq!(landing_parks(f.control.as_ref(), &run_id).unwrap().len(), 3);
     let queue = f.claims.list_human_review_queue().unwrap();
     assert_eq!(queue.len(), 1);
     assert_eq!(queue[0].reason, PARK_KIND_DIVERGENT_BASE);
     assert_eq!(queue[0].run_id, run_id);
     assert!(queue[0].detail.contains("exhausted 2 re-attempt(s)"));
-    // Submits: first land + 2 re-drives, every one under the lease.
     let submits = strategy.submits();
     assert_eq!(submits.len(), 3);
     assert!(
@@ -2003,7 +1920,6 @@ async fn landing_redrive_is_bounded_and_routes_to_the_queue_once() {
             "parked: parked landing routed to the human-review queue after 2 re-attempt(s)"
         )
     );
-    // Paired audit records: two re-parked, one routed.
     let redriven: Vec<String> = f
         .control
         .list_domain_events(&run_id)
@@ -2015,7 +1931,6 @@ async fn landing_redrive_is_bounded_and_routes_to_the_queue_once() {
         })
         .collect();
     assert_eq!(redriven, ["re-parked", "re-parked", "routed"]);
-    // A later session makes no further attempt and does not re-queue.
     run(req).await;
     assert_eq!(strategy.submits().len(), 3);
     assert_eq!(f.claims.list_human_review_queue().unwrap().len(), 1);
@@ -2036,7 +1951,6 @@ async fn a_failure_a_rerun_confirmed_is_not_redriven_until_what_it_lands_on_move
     req.landing_redrive_bound = Some(3);
     let report = run(req.clone()).await;
     let run_id = report.runs[0].run_id.clone();
-    // Only the first land: the same tree would fail the same check.
     assert_eq!(strategy.submits().len(), 1);
     let queue = f.claims.list_human_review_queue().unwrap();
     assert_eq!(queue.len(), 1);
@@ -2064,7 +1978,6 @@ async fn a_failure_a_rerun_confirmed_is_not_redriven_until_what_it_lands_on_move
         .collect();
     assert_eq!(redriven, ["routed"]);
 
-    // The base moved: the same park is re-driven, and lands.
     let f = Fixture::new();
     let strategy = f
         .strategy()
@@ -2118,7 +2031,6 @@ async fn landing_redrive_lands_when_the_cause_clears_and_skips_unparked_runs() {
         f.log
             .contains("parked: re-drove parked landing to a merge after 1 re-attempt(s)")
     );
-    // "clean" never parked: exactly one submit, no redrive record.
     assert_eq!(
         strategy
             .submits()
@@ -2132,8 +2044,6 @@ async fn landing_redrive_lands_when_the_cause_clears_and_skips_unparked_runs() {
 #[tokio::test]
 async fn landing_redrive_terminates_when_reparks_are_never_recorded() {
     let f = Fixture::new();
-    // The first land records its park; every re-attempt then parks without
-    // writing one, so the ledger's park count never advances.
     let strategy = f
         .strategy()
         .park_sequence("parked", vec![Some(PARK_KIND_DIVERGENT_BASE)])
@@ -2146,7 +2056,6 @@ async fn landing_redrive_terminates_when_reparks_are_never_recorded() {
         .expect("the re-drive loop must terminate within its bound");
     let run_id = report.runs[0].run_id.clone();
     assert_eq!(landing_parks(f.control.as_ref(), &run_id).unwrap().len(), 1);
-    // First land + exactly `bound` re-attempts, never more.
     assert_eq!(strategy.submits().len(), 3);
     let events = f.control.list_domain_events(&run_id).unwrap();
     assert!(
@@ -2173,7 +2082,6 @@ async fn landing_redrive_terminates_when_reparks_are_never_recorded() {
     );
     assert!(f.log.contains("no landing-parked event was recorded"));
     assert!(!f.log.contains("re-drove parked landing to a merge"));
-    // A later session sees the queue entry and makes no further attempt.
     run(req).await;
     assert_eq!(strategy.submits().len(), 3);
 }
@@ -2237,9 +2145,6 @@ async fn landing_redrive_skips_a_run_the_probe_reports_not_landable() {
     let mut req = f.request(MemorySource::new(vec![item("parked")]));
     req.strategy = Some(strategy.clone());
     req.landing_redrive_bound = Some(3);
-    // Not landable at the harness gate: the run is re-driven to FAILED by
-    // the harness in production; the scripted runner still reports DONE, so
-    // the first submit parks and the re-driver's probe then skips it.
     let report = run(req).await;
     let run_id = report.runs[0].run_id.clone();
     assert_eq!(landing_parks(f.control.as_ref(), &run_id).unwrap().len(), 1);
@@ -2251,8 +2156,6 @@ async fn landing_redrive_skips_a_run_the_probe_reports_not_landable() {
     assert!(f.claims.list_human_review_queue().unwrap().is_empty());
 }
 
-/// Run [`redrive_parked_landings`] once for the DONE run of `task_id` on a
-/// fixed clock, logging into the fixture's log.
 async fn redrive_directly(
     f: &Fixture,
     strategy: &ScriptedStrategy,
@@ -2306,7 +2209,6 @@ fn redriven_results(f: &Fixture, run_id: &str) -> Vec<String> {
         .collect()
 }
 
-/// Park the first land of `parked` and return its run id; no re-drive yet.
 async fn parked_run(f: &Fixture, strategy: &Arc<ScriptedStrategy>) -> String {
     let mut req = f.request(MemorySource::new(vec![item("parked")]));
     req.strategy = Some(strategy.clone());
@@ -2345,7 +2247,6 @@ async fn landing_redrive_defers_a_peer_claimed_run_without_attempting_it() {
         "the peer's claim is left untouched"
     );
 
-    // Deferred, not dropped: once the peer lets go the bound is spent.
     f.claims.release_claim(&peer, Some(t0())).unwrap();
     let outcomes = redrive_directly(&f, &strategy, "parked", &run_id, 2).await;
     assert_eq!(outcomes[0].result, RedriveResult::Queued);
@@ -2387,7 +2288,6 @@ async fn landing_redrive_records_nothing_for_a_no_op_reattempt() {
         .strategy()
         .park_sequence("parked", vec![Some(PARK_KIND_DIVERGENT_BASE)]);
     let run_id = parked_run(&f, &strategy).await;
-    // The re-attempt neither lands nor parks.
     strategy.clear_park_sequence("parked");
 
     let outcomes = redrive_directly(&f, &strategy, "parked", &run_id, 3).await;
@@ -2414,12 +2314,10 @@ async fn landing_redrive_records_nothing_for_a_no_op_reattempt() {
 #[tokio::test]
 async fn landing_redrive_never_lands_a_strand_the_operator_resolved_after_its_park() {
     let f = Fixture::new();
-    // First land parks; any re-attempt would land.
     let strategy = f
         .strategy()
         .park_sequence("parked", vec![Some(PARK_KIND_DIVERGENT_BASE), None]);
     let run_id = parked_run(&f, &strategy).await;
-    // A stale marker (older than the park) does not stop the re-driver ...
     f.claims
         .record_stop_event(
             STOP_RESOLVED,
@@ -2429,7 +2327,6 @@ async fn landing_redrive_never_lands_a_strand_the_operator_resolved_after_its_pa
             RESOLUTION_ATTRIBUTION_OPERATOR,
         )
         .unwrap();
-    // ... but `fw resolve` after the park abandons it.
     f.claims
         .record_stop_event(
             STOP_RESOLVED,
@@ -2458,7 +2355,6 @@ async fn landing_redrive_never_lands_a_strand_the_operator_resolved_after_its_pa
             .contains("parked: parked landing was resolved after its latest park; not re-driving")
     );
 
-    // A park appended after the marker is a fresh strand: re-driven again.
     std::thread::sleep(Duration::from_millis(5));
     strategy.append(
         &run_id,
@@ -2475,11 +2371,6 @@ async fn landing_redrive_never_lands_a_strand_the_operator_resolved_after_its_pa
     assert_eq!(redriven_results(&f, &run_id), ["landed"]);
 }
 
-// --- operator re-land ---------------------------------------------------------------
-
-/// Stands in for the git candidate builder: each build is a fresh scratch
-/// directory (holding `marker` when set, the stand-in for content only the
-/// rebased tree carries), removed again when the tree drops.
 #[derive(Default)]
 struct ScratchCandidate {
     root: PathBuf,
@@ -2525,8 +2416,6 @@ impl LandingCandidate for ScratchCandidate {
     }
 }
 
-/// A workspace seam that records its calls (and who held the claim during
-/// `materialize`), optionally refusing the preflight.
 #[derive(Default)]
 struct RecordingWorkspace {
     claims: Option<Arc<dyn ClaimStore>>,
@@ -2561,8 +2450,6 @@ impl RelandWorkspace for RecordingWorkspace {
     }
 }
 
-/// Register a held-out oracle for `parked` that passes only when `marker`
-/// exists in the tree it grades.
 fn reland_oracle(f: &Fixture, marker: &str) -> FilesystemHeldOutGraderSource {
     let root = f.dir.path().join("held-out");
     std::fs::create_dir_all(&root).unwrap();
@@ -2574,8 +2461,6 @@ fn reland_oracle(f: &Fixture, marker: &str) -> FilesystemHeldOutGraderSource {
     FilesystemHeldOutGraderSource::new(root)
 }
 
-/// Run one operator re-land of `parked` on the wall clock (so its records
-/// postdate the scripted parks) as `operator-1`.
 async fn reland_directly(
     f: &Fixture,
     strategy: &ScriptedStrategy,
@@ -2651,7 +2536,6 @@ fn reland_resolutions(f: &Fixture) -> usize {
         .count()
 }
 
-/// Every row a refused re-land must leave untouched.
 fn reland_ledger_snapshot(f: &Fixture, run_id: &str, strategy: &ScriptedStrategy) -> [usize; 5] {
     [
         f.control.list_domain_events(run_id).unwrap().len(),
@@ -2662,8 +2546,6 @@ fn reland_ledger_snapshot(f: &Fixture, run_id: &str, strategy: &ScriptedStrategy
     ]
 }
 
-/// Park `parked` and route it to the human-review queue, as the bounded
-/// re-driver leaves a run it gave up on.
 async fn routed_parked_run(f: &Fixture, strategy: &Arc<ScriptedStrategy>, kind: &str) -> String {
     let run_id = parked_run(f, strategy).await;
     f.claims
@@ -2675,13 +2557,10 @@ async fn routed_parked_run(f: &Fixture, strategy: &Arc<ScriptedStrategy>, kind: 
 #[tokio::test]
 async fn reland_lands_after_the_gate_grades_the_candidate_tree_and_resolves_with_reland() {
     let f = Fixture::new();
-    // The first land parks; the re-land's submit lands.
     let strategy = f
         .strategy()
         .park_sequence("parked", vec![Some(PARK_KIND_HELD_OUT_GATE), None]);
     let run_id = routed_parked_run(&f, &strategy, PARK_KIND_HELD_OUT_GATE).await;
-    // The oracle passes only on the candidate (rebased) tree: the run's own
-    // sandbox lacks the marker.
     let source = reland_oracle(&f, "REBASED_MARKER");
     let candidate = ScratchCandidate::new(&f, Some("REBASED_MARKER"));
     let workspace = RecordingWorkspace {
@@ -2698,9 +2577,6 @@ async fn reland_lands_after_the_gate_grades_the_candidate_tree_and_resolves_with
             landed_ref: "abc123".into(),
         }
     );
-    // Exactly one gate on the candidate tree, then one submit from the
-    // run's sandbox (so submit's own rebase path still runs) under the
-    // operator's claim.
     assert_eq!(candidate.builds().len(), 1);
     assert_eq!(
         candidate.dropped.load(Ordering::SeqCst),
@@ -2756,8 +2632,6 @@ async fn reland_lands_after_the_gate_grades_the_candidate_tree_and_resolves_with
     assert_eq!(last_stop.kind, STOP_RESOLVED);
     assert_eq!(last_stop.attribution, RESOLUTION_ATTRIBUTION_RELAND);
     assert!(f.claims.list_claims().unwrap().is_empty(), "claim released");
-    // The routed entry stays a queue record; the re-driver's bound is never
-    // re-armed and it makes no further attempt for the landed run.
     let outcomes = redrive_directly(&f, &strategy, "parked", &run_id, 3).await;
     assert_eq!(outcomes[0].result, RedriveResult::Queued);
     assert_eq!(outcomes[0].attempts, 0);
@@ -2771,12 +2645,10 @@ async fn reland_landed_run_gets_no_further_attempt_from_later_worker_passes() {
     let strategy = f
         .strategy()
         .park_sequence("parked", vec![Some(PARK_KIND_DIVERGENT_BASE), None]);
-    // Parked once, never routed: the re-driver would still re-drive it.
     let run_id = parked_run(&f, &strategy).await;
     let candidate = ScratchCandidate::new(&f, None);
     let outcome = reland_directly(&f, &strategy, &candidate, None, None).await;
     assert!(outcome.is_landed());
-    // No held-out source: the gate never grades a tree, so none is built.
     assert!(candidate.builds().is_empty());
     let before = decision_kinds(&f, &run_id);
     assert_eq!(before.last(), Some(&"landing_redriven"));
@@ -2807,7 +2679,6 @@ async fn reland_gate_failure_reparks_held_out_gate_and_never_resolves() {
         .park_sequence("parked", vec![Some(PARK_KIND_HELD_OUT_GATE), None]);
     let run_id = routed_parked_run(&f, &strategy, PARK_KIND_HELD_OUT_GATE).await;
     let source = reland_oracle(&f, "REBASED_MARKER");
-    // The candidate lacks what the oracle requires: the gate fails.
     let candidate = ScratchCandidate::new(&f, None);
     let stops_before = f.claims.list_stop_events().unwrap().len();
 
@@ -2848,7 +2719,6 @@ async fn reland_gate_failure_reparks_held_out_gate_and_never_resolves() {
     assert_eq!(f.claims.list_stop_events().unwrap().len(), stops_before);
     assert_eq!(reland_resolutions(&f), 0);
     assert!(f.claims.list_claims().unwrap().is_empty());
-    // Still routed: the re-driver stays disarmed.
     let outcomes = redrive_directly(&f, &strategy, "parked", &run_id, 3).await;
     assert_eq!(outcomes[0].result, RedriveResult::Queued);
     assert_eq!(strategy.submits().len(), 1);
@@ -2938,7 +2808,6 @@ async fn reland_automatic_redrives_carry_no_initiator_and_the_operator_attempt_d
 
 #[tokio::test]
 async fn reland_refuses_without_recording_or_claiming_when_nothing_is_relandable() {
-    // No DONE run at all.
     let f = Fixture::new();
     let strategy = f.strategy();
     f.seed("parked", "run-failed", Status::Failed, "boom");
@@ -2953,7 +2822,6 @@ async fn reland_refuses_without_recording_or_claiming_when_nothing_is_relandable
     );
     assert_eq!(reland_ledger_snapshot(&f, "run-failed", &strategy), before);
 
-    // A DONE run that never parked.
     let f = Fixture::new();
     let strategy = f.strategy();
     f.seed("parked", "run-clean", Status::Done, "");
@@ -2967,7 +2835,6 @@ async fn reland_refuses_without_recording_or_claiming_when_nothing_is_relandable
     );
     assert_eq!(reland_ledger_snapshot(&f, "run-clean", &strategy), before);
 
-    // Already landed after its latest park.
     let f = Fixture::new();
     let strategy = f
         .strategy()
@@ -2992,7 +2859,6 @@ async fn reland_refuses_without_recording_or_claiming_when_nothing_is_relandable
     );
     assert_eq!(reland_ledger_snapshot(&f, &run_id, &strategy), before);
 
-    // Resolved (abandoned) after its latest park.
     let f = Fixture::new();
     let strategy = f
         .strategy()
@@ -3017,7 +2883,6 @@ async fn reland_refuses_without_recording_or_claiming_when_nothing_is_relandable
     );
     assert_eq!(reland_ledger_snapshot(&f, &run_id, &strategy), before);
 
-    // The workspace preflight refuses (the CLI's missing-branch check).
     let f = Fixture::new();
     let strategy = f
         .strategy()
@@ -3116,8 +2981,6 @@ async fn reland_candidate_failure_aborts_before_the_gate_with_nothing_recorded()
     assert!(f.claims.list_claims().unwrap().is_empty(), "claim released");
 }
 
-// --- session pause ------------------------------------------------------------------
-
 #[tokio::test]
 async fn session_pause_blocks_peers_pool_wide_until_the_clamped_horizon() {
     let f = Fixture::new();
@@ -3178,8 +3041,6 @@ async fn session_pause_ceiling_zero_never_pauses() {
     let b = run(req_b).await;
     assert_eq!(ids(&b), ["work"]);
 }
-
-// --- shutdown, cancellation, claim loss, in-band interrupt ------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_signal_releases_claims_tears_down_and_returns_the_partial_report() {
@@ -3264,8 +3125,6 @@ async fn claim_lost_mid_run_relinquishes_without_landing_or_killing_the_worker()
     let strategy = f.strategy();
     let claims = f.claims.clone();
     let thief: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        // A peer steals the lease (its clock is far ahead); the next renew
-        // observes the loss.
         claims
             .acquire_claim(
                 "solo",
@@ -3366,9 +3225,6 @@ async fn in_band_interrupt_is_contained_to_one_task() {
 
 #[tokio::test]
 async fn lease_stolen_between_heartbeat_ticks_is_never_landed_or_reported() {
-    // The heartbeat interval (lease / 3 = 20 minutes) never elapses during
-    // the run, so its `lost` flag cannot observe the steal: only a
-    // synchronous ownership check before landing can.
     let f = Fixture::new();
     let strategy = f.strategy();
     let claims = f.claims.clone();
@@ -3417,9 +3273,6 @@ async fn lease_stolen_between_heartbeat_ticks_is_never_landed_or_reported() {
     );
 }
 
-/// A held-out source that, when consulted for `victim`, lets a peer steal
-/// that task's lease (as a gate long enough to outlive the lease would),
-/// then reports no held-out graders so the gate itself would land.
 struct StealingHeldOutSource {
     claims: Arc<InMemoryClaimStore>,
     victim: &'static str,
@@ -3450,9 +3303,6 @@ impl HeldOutGraderSource for StealingHeldOutSource {
 
 #[tokio::test]
 async fn lease_stolen_during_the_held_out_gate_is_never_landed_or_reported() {
-    // The run finishes with the lease held (the first ownership check
-    // passes); the steal happens inside the held-out gate, so only the
-    // re-confirm right before the irreversible land can observe it.
     let f = Fixture::new();
     let strategy = f.strategy();
     let held_out = Arc::new(StealingHeldOutSource {
@@ -3505,7 +3355,6 @@ async fn lease_stolen_during_the_held_out_gate_is_never_landed_or_reported() {
 #[test]
 fn heartbeat_confirm_renews_a_held_lease_and_reports_a_stolen_one() {
     let store: Arc<dyn ClaimStore> = Arc::new(InMemoryClaimStore::new());
-    // Whole seconds: the store keeps microsecond precision.
     let start = Utc.timestamp_opt(1_800_000_000, 0).unwrap();
     let claim = store
         .acquire_claim("t", "w", start, 10.0, &BTreeSet::new())
@@ -3566,8 +3415,6 @@ async fn heartbeat_renews_the_lease_and_signals_a_stolen_lease() {
     assert!(latest.version > claim.version);
     assert!(store.load_claim("t").unwrap().unwrap().version >= 2);
 
-    // A peer steals the lapsed lease: renewal against the stale token must
-    // flag the loss.
     let claim = store.load_claim("t").unwrap().unwrap();
     let stolen = store
         .acquire_claim(
@@ -3596,9 +3443,6 @@ async fn heartbeat_renews_the_lease_and_signals_a_stolen_lease() {
     heartbeat.stop();
 }
 
-/// A clock that reads `DateTime::MAX_UTC` for its first `failing` calls (so
-/// the store refuses the renewal with a non-loss `LeaseOutOfRange` error, a
-/// real store-side failure that is not `ClaimLost`) and `then` afterwards.
 fn clock_failing_renewals_first(
     failing: usize,
     then: chrono::DateTime<Utc>,
@@ -3663,7 +3507,6 @@ fn heartbeat_confirm_surfaces_a_non_loss_renew_error_without_flagging_loss() {
         .acquire_claim("t", "w", start, 10.0, &BTreeSet::new())
         .unwrap()
         .unwrap();
-    // The timer never fires during the test: only `confirm` renews.
     let (clock, _) = clock_failing_renewals_first(1, start + ChronoDuration::seconds(5));
     let heartbeat =
         ClaimHeartbeat::start(store.clone(), claim.clone(), 10.0, 3600.0, clock).unwrap();
@@ -3685,7 +3528,6 @@ fn heartbeat_confirm_surfaces_a_non_loss_renew_error_without_flagging_loss() {
     );
     assert_eq!(heartbeat.latest(), claim, "the held token is unchanged");
 
-    // The next confirm, once the store accepts the renewal, proves ownership.
     assert!(heartbeat.confirm().unwrap());
     assert_eq!(heartbeat.latest().version, claim.version + 1);
     heartbeat.stop();
@@ -3708,8 +3550,6 @@ fn heartbeat_debug_names_the_task_and_loss_state() {
     );
     heartbeat.stop();
 }
-
-// --- steering reconciler and lease sweep -----------------------------------------
 
 #[test]
 fn reconcile_live_runs_interrupts_vanished_runs_once_and_leaves_parked_gates() {
@@ -3751,12 +3591,8 @@ async fn reconciler_interrupts_a_vanished_item_end_to_end() {
     let src = source.clone();
     *source.on_list.lock().unwrap() = Some(Box::new(move |call| {
         if call == 1 {
-            // Pulled from the source the moment the loop first lists it;
-            // the reconciler's later listings no longer see it.
             let items = src.items.lock().unwrap().clone();
-            if items.iter().any(|i| i.task.id == "vanishing") {
-                // Keep it for this first listing; drop it afterwards.
-            }
+            if items.iter().any(|i| i.task.id == "vanishing") {}
         }
     }));
     let mut req = f.request(source.clone());
@@ -3790,9 +3626,6 @@ async fn review_listing_whose_every_thread_fails_to_parse_never_interrupts_a_liv
     use crate::github_review::{GithubReviewWorkSource, review_item_id};
 
     let f = Fixture::new();
-    // A review-sourced task is mid-run when GitHub changes the GraphQL
-    // `comments` shape: the thread is still open and still listed, but its
-    // node no longer compiles.
     let task_id = review_item_id("RT_live");
     f.seed(&task_id, "run-review", Status::Running, "");
     let listing = serde_json::json!({
@@ -3828,7 +3661,6 @@ async fn review_listing_whose_every_thread_fails_to_parse_never_interrupts_a_liv
         Some(f.log.sink()),
         None,
     ));
-    // Wait until the reconciler has observed the broken listing a few times.
     while gh.calls.lock().unwrap().len() < 3 {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -3851,16 +3683,13 @@ fn sweep_finalizes_claimable_strands_and_reaps_orphans_but_never_a_live_claim() 
     let f = Fixture::new();
     let now = t0() + ChronoDuration::seconds(1000);
     let clock = fixed(now);
-    // A dead worker's strand with a lapsed lease.
     f.seed("dead", "run-dead", Status::Running, "");
     f.claims
         .acquire_claim("dead", "w-dead", t0(), 10.0, &BTreeSet::new())
         .unwrap();
-    // An orphan lapsed lease with no lifecycle behind it.
     f.claims
         .acquire_claim("orphan", "w-dead", t0(), 10.0, &BTreeSet::new())
         .unwrap();
-    // A live peer's run.
     f.seed("live", "run-live", Status::Validating, "");
     f.claims
         .acquire_claim("live", "w-live", now, 3600.0, &BTreeSet::new())
@@ -3895,8 +3724,6 @@ async fn in_loop_lease_sweep_finalizes_a_strand_mid_drive() {
     let control = f.control.clone();
     let claims = f.claims.clone();
     let strand: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        // A peer dies mid-run while this worker drives "long": its lifecycle
-        // is stranded RUNNING behind a lease that lapsed long ago.
         let mut lc = Lifecycle::new("strand").with_run_id("run-strand");
         walk(
             &mut lc,
@@ -3989,8 +3816,6 @@ fn sync_work_source_marks_nothing_disappeared_on_a_failed_listing() {
     );
 }
 
-// --- re-drivers (unit) --------------------------------------------------------------
-
 #[test]
 fn no_progress_redriver_is_bounded_resets_on_progress_and_queues_once() {
     let f = Fixture::new();
@@ -4010,7 +3835,6 @@ fn no_progress_redriver_is_bounded_resets_on_progress_and_queues_once() {
         out.iter()
             .all(|o| o.result == NoProgressResult::Waiting && o.cycles == 1)
     );
-    // Progress resets phase-2's streak with a delimiter; phase-1 keeps counting.
     let out = redrive_no_progress(
         f.claims.as_ref(),
         &[idle("phase-1"), busy("phase-2")],
@@ -4025,13 +3849,11 @@ fn no_progress_redriver_is_bounded_resets_on_progress_and_queues_once() {
         (NoProgressResult::Progressed, 0)
     );
     assert_eq!(no_progress_streak(f.claims.as_ref(), "phase-2").unwrap(), 0);
-    // A perpetually progressing unit never grows the ledger.
     redrive_no_progress(f.claims.as_ref(), &[busy("phase-2")], 3, &clock, None).unwrap();
     assert_eq!(
         f.claims.list_subject_stop_events("phase-2").unwrap().len(),
         2
     );
-    // phase-1 hits the bound: backed off and queued exactly once.
     let out =
         redrive_no_progress(f.claims.as_ref(), &[idle("phase-1")], 3, &clock, Some(&log)).unwrap();
     assert_eq!(
@@ -4087,8 +3909,6 @@ fn missing_prerequisite_redriver_bounds_each_edge_independently() {
         (PrereqRedriveResult::Queued, 3)
     );
     assert_eq!(f.claims.list_human_review_queue().unwrap().len(), 1);
-    // "x" is terminal (no further witness, no re-queue); "y" reaches its own
-    // third witness on this pass and is routed independently.
     let out = redrive_missing_prerequisites(
         f.claims.as_ref(),
         &[issue("x"), issue("y")],
@@ -4179,7 +3999,6 @@ async fn retry_escalation_escalates_once_then_queues() {
         ("hard".to_owned(), Some("opus".to_owned()))
     );
     assert!(f.claims.load_claim("hard").unwrap().is_none());
-    // The escalated run also exhausts: routed to the queue, never re-escalated.
     let out = redrive_exhausted_retries(&ctx, std::slice::from_ref(&request))
         .await
         .unwrap();
@@ -4263,8 +4082,6 @@ fn human_gate_redriver_classifies_and_queues_each_stop_once() {
         "never resolved"
     );
 }
-
-// --- workflow shims --------------------------------------------------------------
 
 #[test]
 fn latest_lifecycle_row_and_stranded_run_ids() {
@@ -4373,7 +4190,6 @@ fn reachability_hold_withholds_a_cross_phase_dependent_until_the_phase_merges() 
     std::fs::write(root.join("base.txt"), "base").unwrap();
     git(root, &["add", "."]);
     git(root, &["commit", "-q", "-m", "base"]);
-    // No phase branches: a total no-op.
     let mut a = TaskStatusRow::fresh("a");
     a.task_file = Some(root.join("tasks/active/02-b/a.json"));
     a.state = TaskState::Done;
@@ -4382,7 +4198,6 @@ fn reachability_hold_withholds_a_cross_phase_dependent_until_the_phase_merges() 
     c.prerequisites = vec!["a".into()];
     let rows = vec![a, c];
     assert!(reachability_held_prerequisites(&rows, Some(root), Some("HEAD")).is_empty());
-    // Phase 02-b landed its work on an unmerged integration branch.
     git(root, &["checkout", "-q", "-b", "flywheel/phase/02-b"]);
     std::fs::write(root.join("a.txt"), "a").unwrap();
     git(root, &["add", "."]);
@@ -4393,7 +4208,6 @@ fn reachability_hold_withholds_a_cross_phase_dependent_until_the_phase_merges() 
     assert_eq!(holds["c"].blocking_phase, "02-b");
     assert_eq!(holds["c"].held_by, ["a"]);
     assert!(reachability_held_prerequisites(&rows, None, Some("HEAD")).is_empty());
-    // The phase merges: the hold clears with no operator action.
     git(root, &["merge", "-q", "flywheel/phase/02-b"]);
     assert!(reachability_held_prerequisites(&rows, Some(root), Some("HEAD")).is_empty());
 }
@@ -4441,8 +4255,6 @@ async fn lease_past_the_timestamp_range_is_a_config_error_not_a_panic() {
     );
     assert!(f.claims.load_claim("solo").unwrap().is_none());
 }
-
-// --- scoped sessions (`fw worker --task`) ------------------------------------------
 
 fn scope_request(tasks: &[&str], with_prerequisites: bool) -> ScopeRequest {
     ScopeRequest {
@@ -4523,7 +4335,6 @@ async fn unmet_prerequisites_refuse_unless_pulled_in_and_then_run_first() {
     req.scope = Some(plan.scope(t0()));
     assert_eq!(ids(&run(req).await), ["grand", "parent", "child"]);
     assert!(lifecycles_of(&f, "bystander").is_empty());
-    // Once the prerequisites are done, the plain form is accepted.
     let plain = plan_scope(
         source.as_ref(),
         f.control.as_ref(),
@@ -4566,7 +4377,6 @@ async fn unknown_and_unrunnable_tasks_are_refused_by_name() {
             .contains("task gpu cannot run here: it requires capabilities this worker lacks (gpu"),
         "{err}"
     );
-    // A prerequisite no source lists cannot be pulled in either.
     let err = plan_scope(
         source.as_ref(),
         f.control.as_ref(),
@@ -4587,7 +4397,6 @@ async fn unknown_and_unrunnable_tasks_are_refused_by_name() {
         ),
         Err(ScopeError::Empty)
     ));
-    // An archived (store-done, unlisted) task is a valid, already-verified member.
     f.seed("archived", "run-archived", Status::Done, "");
     let plan = plan_scope(
         source.as_ref(),
@@ -4662,7 +4471,6 @@ async fn a_scoped_session_never_steals_a_peer_claim() {
 #[tokio::test]
 async fn a_member_failed_before_the_scope_reruns_and_one_failed_under_it_does_not() {
     let f = Fixture::new();
-    // Failed an hour before the scope began: the scope re-runs it.
     let mut old = Lifecycle::new("flaky").with_run_id("run-old");
     let path = path_to(Status::Failed, "earlier failure");
     let owned: Vec<(Status, &str)> = path.iter().map(|(s, e)| (*s, e.as_str())).collect();
@@ -4679,7 +4487,6 @@ async fn a_member_failed_before_the_scope_reruns_and_one_failed_under_it_does_no
         &scope_request(&["flaky", "child"], false),
         &ScopeEnv::default(),
     );
-    // child waits on flaky (retryable): refused without pulling it in.
     assert!(plan.is_err());
     let plan = plan_scope(
         source.as_ref(),
@@ -4692,7 +4499,6 @@ async fn a_member_failed_before_the_scope_reruns_and_one_failed_under_it_does_no
     let mut req = f.request(source.clone());
     req.scope = Some(scope.clone());
     assert_eq!(ids(&run(req.clone()).await), ["flaky"]);
-    // A second session under the same scope does not run it again.
     assert!(run(req).await.runs.is_empty());
     assert_eq!(lifecycles_of(&f, "flaky").len(), 2);
     let verdict = evaluate_scope(
@@ -4800,8 +4606,6 @@ async fn parked_landings_and_approval_gates_settle_as_parked() {
         "{}",
         verdict.summary()
     );
-    // The same failure seen by a scope that began after it is not settled:
-    // the scoped worker will run it.
     let later = plan.scope(t0() + ChronoDuration::seconds(1));
     let verdict = evaluate_scope(
         source.as_ref(),
@@ -4864,7 +4668,6 @@ async fn a_sandbox_that_keeps_failing_to_prepare_settles_the_member_as_parked() 
         let verdict =
             evaluate_scope(source.as_ref(), f.control.as_ref(), &plan, &scope, &env).unwrap();
         if attempt < PREPARE_SKIPS_TO_SETTLE {
-            // Still pending, but the waiting line says why.
             assert!(!verdict.settled(), "{}", verdict.summary());
             assert!(
                 verdict
@@ -4883,7 +4686,6 @@ async fn a_sandbox_that_keeps_failing_to_prepare_settles_the_member_as_parked() 
         }
     }
     assert!(lifecycles_of(&f, "fine").is_empty());
-    // Skips recorded before the scope began do not count against it.
     let later = plan.scope(t0() + ChronoDuration::seconds(1));
     let verdict = evaluate_scope(source.as_ref(), f.control.as_ref(), &plan, &later, &env).unwrap();
     assert_eq!(
@@ -4927,7 +4729,6 @@ async fn an_attributed_resolution_clears_a_landing_park_the_way_status_does() {
             RESOLUTION_ATTRIBUTION_OPERATOR,
         )
         .unwrap();
-    // A marker older than the park does not clear it.
     f.claims
         .record_stop_event(
             STOP_RESOLVED,
@@ -4962,7 +4763,6 @@ async fn an_attributed_resolution_clears_a_landing_park_the_way_status_does() {
          resolved by the operator without landing); reparked parked (landing parked: \
          divergent-base -- base moved)"
     );
-    // Without the orchestrator store the park is all the scope can see.
     let blind = evaluate_scope(
         source.as_ref(),
         f.control.as_ref(),
@@ -4992,8 +4792,6 @@ async fn reland_resolution_reads_as_landed_in_scope_not_abandoned() {
             lc.version,
         )
         .unwrap();
-    // A re-land writes its resolution only after landing; even read alone
-    // (no `Landed` witness in view) it means landed, never abandoned.
     f.claims
         .record_stop_event(
             STOP_RESOLVED,
@@ -5059,9 +4857,6 @@ async fn pending_members_say_why_they_wait() {
     );
 }
 
-// --- landed-only prerequisite satisfaction (spec 00086, D-4) ----------------------
-
-/// Append `payload` to `run_id`'s ledger at `ts`.
 fn unlanded_prereq_append(
     f: &Fixture,
     run_id: &str,
@@ -5112,16 +4907,13 @@ fn unlanded_prereq_verdict(
 fn unlanded_prereq_predicate_covers_park_resolution_landed_and_in_flight() {
     let f = Fixture::new();
     let now = t0();
-    // No DONE run at all: not this predicate's concern.
     assert_eq!(unlanded_prereq_verdict(&f, "absent", now), None);
     f.seed("failing", "run-failing", Status::Failed, "boom");
     assert_eq!(unlanded_prereq_verdict(&f, "failing", now), None);
 
-    // DONE, never parked, no claim: satisfied as before.
     f.seed("clean", "run-clean", Status::Done, "");
     assert_eq!(unlanded_prereq_verdict(&f, "clean", now), None);
 
-    // DONE with an unresolved park: unsatisfied, naming the park kind.
     f.seed("parked", "run-parked", Status::Done, "");
     unlanded_prereq_append(
         &f,
@@ -5139,7 +4931,6 @@ fn unlanded_prereq_predicate_covers_park_resolution_landed_and_in_flight() {
         format!("parked (park kind {PARK_KIND_HELD_OUT_GATE}; run `fw reland parked`)")
     );
 
-    // A resolution older than the park does not release it.
     unlanded_prereq_resolve(
         &f,
         "parked",
@@ -5147,7 +4938,6 @@ fn unlanded_prereq_predicate_covers_park_resolution_landed_and_in_flight() {
         RESOLUTION_ATTRIBUTION_OPERATOR,
     );
     assert!(unlanded_prereq_verdict(&f, "parked", now).is_some());
-    // One at least as recent as the park does (probe, operator, or reland).
     unlanded_prereq_resolve(
         &f,
         "parked",
@@ -5155,7 +4945,6 @@ fn unlanded_prereq_predicate_covers_park_resolution_landed_and_in_flight() {
         crate::claims::RESOLUTION_ATTRIBUTION_PROBE,
     );
     assert_eq!(unlanded_prereq_verdict(&f, "parked", now), None);
-    // A park newer than the resolution holds again.
     unlanded_prereq_append(
         &f,
         "run-parked",
@@ -5174,7 +4963,6 @@ fn unlanded_prereq_predicate_covers_park_resolution_landed_and_in_flight() {
     );
     assert_eq!(unlanded_prereq_verdict(&f, "parked", now), None);
 
-    // A Landed witness (Landed{pr} included, D-8) satisfies even after a park.
     f.seed("relanded", "run-relanded", Status::Done, "");
     unlanded_prereq_append(
         &f,
@@ -5190,7 +4978,6 @@ fn unlanded_prereq_predicate_covers_park_resolution_landed_and_in_flight() {
     );
     assert_eq!(unlanded_prereq_verdict(&f, "relanded", now), None);
 
-    // DONE, no witness yet, its claim live in another worker: mid-landing.
     f.seed("landing", "run-landing", Status::Done, "");
     f.claims
         .acquire_claim("landing", "worker-b", now, 60.0, &BTreeSet::new())
@@ -5199,12 +4986,10 @@ fn unlanded_prereq_predicate_covers_park_resolution_landed_and_in_flight() {
     let hold = unlanded_prereq_verdict(&f, "landing", now).unwrap();
     assert!(hold.in_flight());
     assert_eq!(hold.describe(), "landing (landing in progress)");
-    // A lapsed lease is no live worker: satisfied.
     assert_eq!(
         unlanded_prereq_verdict(&f, "landing", now + ChronoDuration::seconds(61)),
         None
     );
-    // ... and a landed one is satisfied while its claim is still held.
     unlanded_prereq_append(&f, "run-landing", now, unlanded_prereq_landed());
     assert_eq!(unlanded_prereq_verdict(&f, "landing", now), None);
 }
@@ -5279,7 +5064,6 @@ async fn unlanded_prereq_parked_prerequisite_never_selects_its_dependent() {
         "child: waits on unlanded prerequisite parent (park kind {PARK_KIND_HELD_OUT_GATE}; run `fw reland parent`)"
     )));
 
-    // `fw resolve` (an operator stop-resolved after the park) releases it.
     unlanded_prereq_resolve(&f, "parent", Utc::now(), RESOLUTION_ATTRIBUTION_OPERATOR);
     assert_eq!(ids(&run(req.clone()).await), ["child"]);
 }
@@ -5300,7 +5084,6 @@ async fn unlanded_prereq_probe_resolution_releases_the_dependent() {
     ]);
     assert!(run(f.request(source.clone())).await.runs.is_empty());
     assert!(lifecycles_of(&f, "child").is_empty());
-    // The archive probe confirmed a hand merge.
     unlanded_prereq_resolve(
         &f,
         "parent",
@@ -5344,7 +5127,6 @@ async fn unlanded_prereq_in_flight_landing_in_another_worker_holds_the_dependent
         f.log
             .contains("child: waits on unlanded prerequisite parent (landing in progress)")
     );
-    // The peer lands and releases: the dependent runs.
     unlanded_prereq_append(&f, "run-parent", t0(), unlanded_prereq_landed());
     f.claims.release_claim(&peer, Some(t0())).unwrap();
     assert_eq!(ids(&run(f.request(source)).await), ["child"]);
@@ -5400,7 +5182,6 @@ fn unlanded_prereq_scope_refuses_named_dependent_with_and_without_with_prereqs()
     }
     assert!(lifecycles_of(&f, "child").is_empty());
     assert!(f.claims.list_claims().unwrap().is_empty());
-    // Resolved: admitted.
     unlanded_prereq_resolve(&f, "parent", Utc::now(), RESOLUTION_ATTRIBUTION_OPERATOR);
     let plan = plan_scope(
         source.as_ref(),
@@ -5446,7 +5227,6 @@ fn unlanded_prereq_next_withholds_the_dependent() {
 #[test]
 fn worker_account_credential_flows_into_agent_primitives_and_nothing_else() {
     let environ = BTreeMap::from([("ANTHROPIC_API_KEY".to_owned(), "decoy".to_owned())]);
-    // No account: today's primitives exactly.
     let plain = sandbox_agent_primitives(Some(&WorkPolicy::default()), &environ);
     assert_eq!(plain.credential, None);
     assert_eq!(plain, sandbox_agent_primitives(None, &environ));
@@ -5466,8 +5246,6 @@ fn worker_account_credential_flows_into_agent_primitives_and_nothing_else() {
     };
     let agent = sandbox_agent_primitives(Some(&policy), &environ);
     assert_eq!(agent.credential, Some(credential));
-    // The token reaches the agent only through the credential, never as
-    // a static agent_env entry resolved at startup.
     assert!(agent.agent_env.is_empty());
     assert_eq!(
         AgentPrimitives {
@@ -5478,9 +5256,6 @@ fn worker_account_credential_flows_into_agent_primitives_and_nothing_else() {
     );
 }
 
-// --- account-keyed session pauses --------------------------------------------------
-
-/// A policy for a worker under `account` (`None`: the default credentials).
 fn account_policy(account: Option<&str>) -> WorkPolicy {
     WorkPolicy {
         account: account.map(str::to_owned),
@@ -5488,8 +5263,6 @@ fn account_policy(account: Option<&str>) -> WorkPolicy {
     }
 }
 
-/// A request for a worker `worker_id` under `account`, honoring pauses
-/// with a 100s ceiling, judged at `t0() + at_seconds`.
 fn account_request(
     f: &Fixture,
     source: Arc<MemorySource>,
@@ -5505,8 +5278,6 @@ fn account_request(
     req
 }
 
-/// Drive a session-limit refusal of task `limit` under `account` at
-/// `t0() + at_seconds`; returns the refused run's id.
 async fn refuse_under(f: &Fixture, account: Option<&str>, at_seconds: i64) -> String {
     f.runner.script(
         "limit",
@@ -5528,8 +5299,6 @@ async fn refuse_under(f: &Fixture, account: Option<&str>, at_seconds: i64) -> St
 
 #[tokio::test]
 async fn account_pause_gate_records_the_refused_workers_account() {
-    // Named account: the pause carries exactly the --account name, never
-    // the worker id or a constant.
     let f = Fixture::new();
     let run_id = refuse_under(&f, Some("acct-7f3a"), 0).await;
     let pauses = f.claims.list_session_pauses().unwrap();
@@ -5538,7 +5307,6 @@ async fn account_pause_gate_records_the_refused_workers_account() {
     assert_ne!(pauses[0].account.as_deref(), Some("worker-refused"));
     assert_eq!(pauses[0].run_id, run_id);
 
-    // No --account: the pause carries "".
     let g = Fixture::new();
     refuse_under(&g, None, 0).await;
     let pauses = g.claims.list_session_pauses().unwrap();
@@ -5588,7 +5356,6 @@ async fn account_pause_gate_a_paused_holds_a_but_not_b_or_default() {
     assert_eq!(ids(&default), ["work-default"]);
     assert_eq!(default.runs[0].status, Status::Done);
 
-    // A default-credentials refusal holds the default worker, not A.
     let g = Fixture::new();
     refuse_under(&g, None, 0).await;
     let plain = run(account_request(
@@ -5619,7 +5386,6 @@ async fn account_pause_gate_null_pause_holds_every_account() {
     let f = Fixture::new();
     let path = f.dir.path().join("claims.db");
     let claims = Arc::new(SqliteClaimStore::open_partition(&path, "proj").unwrap());
-    // A pre-account (v10) pause row: account NULL.
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute(
@@ -5652,7 +5418,6 @@ async fn account_pause_gate_null_pause_holds_every_account() {
         assert!(report.runs.is_empty(), "{account:?} held by the null pause");
     }
     assert!(lifecycles_of(&f, "work").is_empty());
-    // Expired: every worker claims again.
     let mut req = account_request(
         &f,
         MemorySource::new(vec![item("work")]),
@@ -5699,7 +5464,6 @@ async fn account_pause_gate_scoped_waits_then_claims_after_clear() {
             crate::workflow::format_pause_time(pause.pause_until)
         )
     );
-    // Another account's view of the same store reports no pause.
     let other = ScopeEnv {
         pause_account: Some("acct-b"),
         ..env
@@ -5748,7 +5512,6 @@ async fn account_pause_gate_re_pause_after_clear_holds_again() {
     .await;
     assert_eq!(ids(&cleared), ["between"], "the clear lifts A's pause");
 
-    // A second refusal under A records a new pause that holds A again.
     refuse_under(&f, Some("acct-a"), 20).await;
     let pauses = f.claims.list_session_pauses().unwrap();
     assert_eq!(pauses.len(), 2);

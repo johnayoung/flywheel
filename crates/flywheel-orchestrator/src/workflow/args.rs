@@ -1,28 +1,12 @@
-//! The `flywheel` orchestrator command line, parsed by hand with
-//! argparse-identical usage, help, and error text.
-//!
-//! argparse attributes an error to the parser that detected it: a missing
-//! option value, a bad int/float/choice, or a missing positional is reported
-//! by the *sub*parser (its own usage line, `flywheel <verb>: error:`), while
-//! leftover tokens -- an unknown option or a surplus positional -- bubble up
-//! to the *top-level* parser (`flywheel: error: unrecognized arguments:`).
-//! Long options accept any unambiguous prefix and the `--flag=value`
-//! spelling; a repeated scalar option takes its last value.
-
 use std::fmt;
 
 use super::pauses::PauseSelector;
 
-/// Default `--max-turns` (mirrors `flywheel_core.workflow.DEFAULT_MAX_TURNS`).
 pub const DEFAULT_MAX_TURNS: i64 = 500;
-/// Default `--max-retries` (mirrors `flywheel_core.workflow.DEFAULT_MAX_RETRIES`).
 pub const DEFAULT_MAX_RETRIES: i64 = 1;
-/// Default `--lease-seconds`.
 pub const DEFAULT_LEASE_SECONDS: f64 = 300.0;
-/// Default `--reconcile-seconds`.
 pub const DEFAULT_RECONCILE_SECONDS: f64 = 15.0;
 
-/// The verb names in declaration order (the `{...}` choice list).
 pub const COMMANDS: [&str; 13] = [
     "init",
     "next",
@@ -39,12 +23,8 @@ pub const COMMANDS: [&str; 13] = [
     "pauses",
 ];
 
-/// `--status` choices for `history`.
 pub const HISTORY_STATUS_CHOICES: [&str; 3] = ["done", "failed", "failed_validation"];
 
-// --- Parsed shapes ----------------------------------------------------------------
-
-/// The three resolution inputs every delegated verb shares.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CommonArgs {
     pub tasks_dir: Option<String>,
@@ -53,11 +33,8 @@ pub struct CommonArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InitArgs {
-    /// `--no-skills`: skip installing the user-level fw-* skills.
     pub no_skills: bool,
-    /// `--provision`: create the postgres tables now (postgres store only).
     pub provision: bool,
-    /// `--allow-unverified`: downgrade a blocking postgres preflight.
     pub allow_unverified: bool,
 }
 
@@ -108,7 +85,6 @@ pub struct HistoryArgs {
     pub phase: Option<String>,
     pub limit: i64,
     pub json: bool,
-    /// List the flakes the landing edge caught instead of runs.
     pub flakes: bool,
 }
 
@@ -140,13 +116,11 @@ pub struct ResolveArgs {
     pub db: Option<String>,
 }
 
-/// What a `pauses` invocation does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PausesAction {
-    /// `fw pauses [--json]`: list every pause, newest first.
-    List { json: bool },
-    /// `fw pauses clear (ID... | --account NAME | --default | --all)
-    /// --reason TEXT`.
+    List {
+        json: bool,
+    },
     Clear {
         selector: PauseSelector,
         reason: String,
@@ -159,7 +133,6 @@ pub struct PausesArgs {
     pub db: Option<String>,
 }
 
-/// One parsed verb invocation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Init(InitArgs),
@@ -178,7 +151,6 @@ pub enum Command {
 }
 
 impl Command {
-    /// The verb token the command was parsed from.
     pub fn verb(&self) -> &'static str {
         match self {
             Command::Init(_) => "init",
@@ -198,17 +170,12 @@ impl Command {
     }
 }
 
-/// What `parse_args` produced: a command to run, or a help text to print
-/// (exit 0).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Parsed {
     Command(Command),
-    /// `-h`/`--help`: the full help text to print on stdout.
     Help(String),
 }
 
-/// An argparse usage error: the usage block plus the `error:` line, both
-/// printed to stderr before exiting 2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArgError {
     pub usage: String,
@@ -233,7 +200,6 @@ impl ArgError {
         }
     }
 
-    /// The exact stderr text argparse prints: usage, then `prog: error: msg`.
     pub fn render(&self) -> String {
         format!("{}{}: error: {}\n", self.usage, self.prog, self.message)
     }
@@ -247,14 +213,9 @@ impl fmt::Display for ArgError {
 
 impl std::error::Error for ArgError {}
 
-// --- Option tables ----------------------------------------------------------------
-
-/// How an option consumes the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Arity {
-    /// A `store_true` / `BooleanOptionalAction` flag: no value.
     Flag,
-    /// Exactly one value.
     One,
 }
 
@@ -340,7 +301,6 @@ fn options_for(verb: &str) -> Vec<OptSpec> {
     opts
 }
 
-/// A raw option occurrence after prefix resolution and `=` splitting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
     Opt {
@@ -348,12 +308,9 @@ enum Token {
         value: Option<String>,
     },
     Positional(String),
-    /// An unknown option, bubbled to the top-level parser as an extra.
     Unknown(String),
 }
 
-/// Whether a token looks like a negative number (argparse lets those stand
-/// as option values because no option here looks like one).
 fn is_negative_number(token: &str) -> bool {
     let Some(rest) = token.strip_prefix('-') else {
         return false;
@@ -376,13 +333,10 @@ fn is_negative_number(token: &str) -> bool {
     }
 }
 
-/// Whether a token is an option flag rather than a value/positional.
 fn looks_like_option(token: &str) -> bool {
     token.starts_with('-') && token.len() > 1 && !is_negative_number(token)
 }
 
-/// Resolve `token` (already known to start with `-`) against `opts`:
-/// exact match, else a unique long-option prefix.
 fn resolve_option(verb: &str, token: &str, opts: &[OptSpec]) -> Result<Option<OptSpec>, ArgError> {
     if let Some(spec) = opts.iter().find(|o| o.name == token) {
         return Ok(Some(*spec));
@@ -408,7 +362,6 @@ fn resolve_option(verb: &str, token: &str, opts: &[OptSpec]) -> Result<Option<Op
     }
 }
 
-/// Tokenize the subcommand's argv against its option table.
 fn tokenize(verb: &str, argv: &[String]) -> Result<Vec<Token>, ArgError> {
     let opts = options_for(verb);
     let mut tokens = Vec::new();
@@ -519,7 +472,6 @@ fn check_choice(verb: &str, name: &str, value: &str, choices: &[&str]) -> Result
     ))
 }
 
-/// The per-verb state the token walk fills in.
 #[derive(Default)]
 struct Collected {
     common: CommonArgs,
@@ -595,9 +547,7 @@ fn collect(verb: &str, tokens: Vec<Token>) -> Result<Collected, ArgError> {
     Ok(c)
 }
 
-/// Parse the full orchestrator argv (verb first).
 pub fn parse_args(argv: &[String]) -> Result<Parsed, ArgError> {
-    // Top level: the first token that is not an option is the command.
     let mut extras: Vec<String> = Vec::new();
     let mut command_index: Option<usize> = None;
     for (i, arg) in argv.iter().enumerate() {
@@ -707,9 +657,6 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, ArgError> {
         "pauses" => Command::Pauses(parse_pauses(verb, &c, &mut positionals)?),
         _ => unreachable!("verb membership checked above"),
     };
-    // Surplus positionals and unknown options bubble to the top-level
-    // parser, in command-line order: argparse reports the extras it saw
-    // before the command first.
     let mut leftovers = extras;
     leftovers.extend(c.extras.iter().cloned());
     leftovers.extend(positionals);
@@ -722,8 +669,6 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, ArgError> {
     Ok(Parsed::Command(command))
 }
 
-/// The `pauses` verb: bare (list) or `clear` with exactly one selector and
-/// a required `--reason`. Every positional after `clear` is a pause id.
 fn parse_pauses(
     verb: &str,
     c: &Collected,
@@ -807,8 +752,6 @@ fn parse_pauses(
         db,
     })
 }
-
-// --- Usage and help text ----------------------------------------------------------
 
 pub const TOP_USAGE: &str = "usage: flywheel [-h]
                 {init,next,orchestrate,status,live,history,show,archive,validate,recheck-blocked,recover,resolve,pauses} ...
@@ -1078,7 +1021,6 @@ options:
   -h, --help            show this help message and exit
 ";
 
-/// The usage block (with trailing newline) argparse prints for `verb`.
 pub fn usage_for(verb: &str) -> &'static str {
     match verb {
         "init" => INIT_USAGE,
@@ -1098,7 +1040,6 @@ pub fn usage_for(verb: &str) -> &'static str {
     }
 }
 
-/// The full `--help` text (with trailing newline) for `verb`.
 pub fn help_for(verb: &str) -> String {
     match verb {
         "init" => format!("{INIT_USAGE}{INIT_OPTIONS}"),

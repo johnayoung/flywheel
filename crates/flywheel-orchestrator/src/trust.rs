@@ -1,13 +1,3 @@
-//! Repo-file trust: `$FLYWHEEL_HOME/trust.json`.
-//!
-//! A committed `.flywheel.toml` can name a command (`verify`) flywheel will
-//! run, so it is honored only after the operator approves those exact
-//! bytes. An approval is keyed by (LOCAL project id, sha256 of the file):
-//! editing the file changes the hash and so revokes trust, and the repo file
-//! cannot choose its own key (its `project_id` only picks the shared project
-//! dir). `fw trust` records an approval, `fw trust --revoke` drops every
-//! approval of a project.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -17,10 +7,8 @@ use sha2::{Digest, Sha256};
 
 use crate::home::Home;
 
-/// The trust.json format version.
 pub const TRUST_VERSION: u32 = 1;
 
-/// trust.json could not be read or written.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{}: {message}", path.display())]
 pub struct TrustError {
@@ -28,19 +16,14 @@ pub struct TrustError {
     pub message: String,
 }
 
-/// One approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approval {
-    /// The local project id (from the repo's `.git/config`).
     pub project_id: String,
-    /// sha256 of the approved file's bytes, lowercase hex.
     pub sha256: String,
-    /// The file approved (informational).
     pub file: PathBuf,
     pub approved_at: String,
 }
 
-/// The whole of trust.json.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustFile {
     pub version: u32,
@@ -57,12 +40,10 @@ impl Default for TrustFile {
     }
 }
 
-/// Lowercase hex sha256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// Read trust.json (empty when absent).
 pub fn read(home: &Home) -> Result<TrustFile, TrustError> {
     let path = home.trust_file();
     let bytes = match fs::read(&path) {
@@ -83,7 +64,6 @@ pub fn read(home: &Home) -> Result<TrustFile, TrustError> {
     })
 }
 
-/// Write trust.json atomically (temp file + rename), creating the home.
 pub fn write(home: &Home, file: &TrustFile) -> Result<(), TrustError> {
     let path = home.trust_file();
     let fail = |path: &Path, err: &dyn std::fmt::Display| TrustError {
@@ -103,7 +83,6 @@ pub fn write(home: &Home, file: &TrustFile) -> Result<(), TrustError> {
     })
 }
 
-/// Whether (`project_id`, `sha256`) is approved.
 pub fn is_trusted(home: &Home, project_id: &str, sha256: &str) -> Result<bool, TrustError> {
     Ok(read(home)?
         .approvals
@@ -111,9 +90,6 @@ pub fn is_trusted(home: &Home, project_id: &str, sha256: &str) -> Result<bool, T
         .any(|a| a.project_id == project_id && a.sha256 == sha256))
 }
 
-/// Record approval of `file` (whose bytes hash to `sha256`) for
-/// `project_id`. Idempotent: re-approving the same bytes refreshes the
-/// record.
 pub fn approve(
     home: &Home,
     project_id: &str,
@@ -136,7 +112,6 @@ pub fn approve(
     Ok(approval)
 }
 
-/// Drop every approval of `project_id`; returns how many were removed.
 pub fn revoke(home: &Home, project_id: &str) -> Result<usize, TrustError> {
     let mut trust = read(home)?;
     let before = trust.approvals.len();
@@ -166,7 +141,6 @@ mod tests {
         approve(&home, "p1", &a, Path::new("/r/.flywheel.toml")).unwrap();
         approve(&home, "p1", &a, Path::new("/r/.flywheel.toml")).unwrap();
         assert!(is_trusted(&home, "p1", &a).unwrap());
-        // The key is (project, hash): another hash or project is not trusted.
         assert!(!is_trusted(&home, "p1", &b).unwrap());
         assert!(!is_trusted(&home, "p2", &a).unwrap());
         assert_eq!(read(&home).unwrap().approvals.len(), 1);

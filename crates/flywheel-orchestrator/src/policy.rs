@@ -1,16 +1,3 @@
-//! The work policy: the resolved, in-memory parameters every verb runs on.
-//!
-//! There is no policy file. A [`WorkPolicy`] is synthesized for the home
-//! project ([`crate::workflow::policy_for_project`]), the eight-key
-//! effective config is applied ([`crate::config::EffectiveConfig::apply_to_policy`]),
-//! and a few verb flags fill in the rest (`fw worker --source/--repo/--label`,
-//! `--sandbox container --image`, `--agent`; `fw triage --repo`). Every other
-//! field is a built-in default defined here. Authoritative reference:
-//! `docs/configuration.md` (the table of removed knobs and their fates).
-//!
-//! Direct construction is a first-class API: tests and embedders build a
-//! policy with struct-update syntax over [`WorkPolicy::default`].
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -19,90 +6,55 @@ use flywheel_core::deadline_config::DeadlineConfig;
 use flywheel_core::task::Grader;
 use serde::{Deserialize, Serialize};
 
-/// The legacy policy file name. Never read: a repo still carrying one gets
-/// a one-line "ignored" notice ([`crate::workflow::legacy_layout_notice`]).
 pub const LEGACY_POLICY_FILENAME: &str = "flywheel.toml";
 
-/// The work-source kinds `fw worker --source` accepts; mirrors the source
-/// registry.
 pub const SOURCE_KINDS: [&str; 4] = ["directory", "github", "github_ci", "github_review"];
 
-/// The github source's default intake label (`fw worker --label` overrides).
 pub const DEFAULT_GITHUB_LABEL: &str = "flywheel";
 
-/// Autopilot cycle interval (seconds); `fw autopilot --interval` overrides.
 pub const DEFAULT_AUTOPILOT_INTERVAL_SECONDS: f64 = 300.0;
 
-/// Queue depth autopilot fills to.
 pub const DEFAULT_AUTOPILOT_TARGET_DEPTH: i64 = 5;
 
-/// Default landing posture for autopilot-authored work when the effective
-/// config does not say (`land` is applied over it).
 pub const DEFAULT_AUTOPILOT_LANDING: &str = "merge";
 
-/// Autopilot authoring sessions run concurrently per refill pass.
 pub const DEFAULT_AUTOPILOT_AUTHORING_CONCURRENCY: i64 = 3;
 
-/// Lifetime (seconds) of a cached autopilot discovery verdict.
 pub const DEFAULT_AUTOPILOT_DISCOVERY_CACHE_TTL_SECONDS: f64 = 21_600.0;
 
-/// Landing postures autopilot work can take.
 pub const AUTOPILOT_LANDINGS: [&str; 2] = ["merge", "pr"];
 
-/// Triage board labels and cadence. The intake label matches the github
-/// source's default label so the board the drain reads is the board triage
-/// writes.
 pub const DEFAULT_TRIAGE_INTAKE_LABEL: &str = "flywheel";
 pub const DEFAULT_TRIAGE_READY_LABEL: &str = "flywheel:ready";
 pub const DEFAULT_TRIAGE_NEEDS_DETAIL_LABEL: &str = "flywheel:needs-detail";
 pub const DEFAULT_TRIAGE_INTERVAL_SECONDS: f64 = 300.0;
 
-/// Worker pool size when neither `--concurrency` nor the `concurrency`
-/// config key says otherwise (single serial worker).
 pub const DEFAULT_WORKER_CONCURRENCY: i64 = 1;
 
-/// Checkpoint-nudge threshold (seconds).
 pub const DEFAULT_CHECKPOINT_NUDGE_SECONDS: f64 = 300.0;
 
-/// Ceiling (seconds) clamping a session-limit-driven pool-wide claim pause
-/// (6h).
 pub const DEFAULT_SESSION_PAUSE_CEILING_SECONDS: f64 = 21600.0;
 
-/// Turn ceiling for the merge strategy's bounded conflict-resolution
-/// session.
 pub const DEFAULT_RECOVERY_AGENT_MAX_TURNS: i64 = 30;
 
-/// Wall-clock ceiling (seconds) for that session.
 pub const DEFAULT_RECOVERY_AGENT_MAX_WALL_SECONDS: f64 = 900.0;
 
-/// The landing strategies (`land` config key).
 pub const SUBMIT_STRATEGIES: [&str; 2] = ["merge", "pr"];
 
-/// The `fw worker --sandbox` vocabulary.
 pub const SANDBOX_BACKENDS: [&str; 2] = ["worktree", "container"];
 
-/// Raised when the policy for an invocation cannot be built.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PolicyError {
-    /// A path the policy needs could not be read or resolved.
     #[error("{}: {message}", path.display())]
     Read { path: PathBuf, message: String },
-    /// A flag or derived value failed validation.
     #[error("{0}")]
     Invalid(String),
-    /// The home project for the working directory could not be resolved
-    /// (not a git repo, unusable home, ...).
     #[error("{0}")]
     Project(#[from] crate::home::ProjectError),
-    /// The effective config (user / repo / personal files, trust) could
-    /// not be loaded, or an untrusted repo file was refused.
     #[error("{0}")]
     Config(#[from] crate::config::ConfigError),
 }
 
-/// `[sandbox.exec]` -- bash command isolation (SDK `sandbox` option).
-///
-/// `fast`/`balanced` disable it and `hardened` enables it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxExec {
     pub enabled: bool,
@@ -118,8 +70,6 @@ impl Default for SandboxExec {
     }
 }
 
-/// `[sandbox.capabilities] skills`: `"all"`/`"none"` (or any single name) or
-/// an explicit list of skill names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Skills {
@@ -133,11 +83,6 @@ impl Default for Skills {
     }
 }
 
-/// `[sandbox.capabilities]` (+ `.mcp`) -- skills/tools/MCP surface.
-///
-/// `setting_sources` uses an omit-on-unset `None` sentinel: the `fast`
-/// baseline sets nothing so the SDK keeps deriving `["user", "project"]`
-/// from `skills = "all"`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SandboxCapabilities {
     pub skills: Skills,
@@ -148,10 +93,6 @@ pub struct SandboxCapabilities {
     pub mcp_strict: bool,
 }
 
-/// `[sandbox.network]` -- network policy.
-///
-/// Advisory under the worktree backend (enforces nothing); has real teeth
-/// only under `[sandbox] backend = "container"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxNetwork {
     pub policy: String,
@@ -169,15 +110,6 @@ impl Default for SandboxNetwork {
     }
 }
 
-/// `[sandbox.env]` -- credential/secret name allowlist (declaration half).
-///
-/// `passthrough` mirrors the `pass` name allowlist; `set_values` mirrors the
-/// inline `set` literals. The `fast` baseline inherits the operator's full
-/// ambient environment (`inherit_home` true, no explicit scoping). Resolved
-/// into the agent environment by [`resolve_agent_env`] and into the
-/// command-grader environment by [`resolve_grader_env`], so the agent and
-/// the graders that verify its work share one environment (e.g. a build
-/// cache).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxEnv {
     pub passthrough: Vec<String>,
@@ -195,13 +127,6 @@ impl Default for SandboxEnv {
     }
 }
 
-/// `[sandbox.limits]` -- resource/budget ceilings.
-///
-/// `max_cost_usd`/`max_tokens`/`wall_clock_seconds` are enforced per-run
-/// cumulatively by the harness (`0` = unenforced). `max_turns`/
-/// `max_retries`/`lease_seconds` mirror the historical hardcoded values and
-/// keep their CLI/default path. `rubric_judge_max_turns` is the per-judge
-/// turn budget; `None` (an absent key) keeps the harness default (32).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SandboxLimits {
     pub max_turns: i64,
@@ -227,10 +152,6 @@ impl Default for SandboxLimits {
     }
 }
 
-/// `[sandbox.retention]` -- teardown/disposal policy.
-///
-/// `on_done`/`on_failure` are threaded through the worktree submitter (done
-/// destroy, fail park by default). `sweep_days` stays on the CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxRetention {
     pub on_done: String,
@@ -248,14 +169,6 @@ impl Default for SandboxRetention {
     }
 }
 
-/// The container backend's parameters (spec 00045).
-///
-/// Inert unless the backend is `container` (`fw worker --sandbox
-/// container`), at which point `image` (`--image`) is required. `auth`
-/// declares a MODE (default `auto`: detect the credential at hand) and
-/// `auth_env` the env var NAME a token is read from at run time -- the value
-/// never lives in configuration. `model` falls back to the worker's
-/// resolved agent model when empty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxContainer {
     pub image: String,
@@ -279,11 +192,6 @@ impl Default for SandboxContainer {
     }
 }
 
-/// The agent execution environment a run gets.
-///
-/// Not user-configurable: every field is a built-in default except
-/// `backend` and `container.image`, which `fw worker --sandbox container
-/// --image IMAGE` set. Holds only primitives -- no SDK types.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SandboxPolicy {
     pub backend: String,
@@ -313,8 +221,6 @@ impl Default for SandboxPolicy {
     }
 }
 
-/// The tunable weights of the `docs/autopilot.md` scheduled-score formula
-/// (`[autopilot.weights]`). Defaults are the shipped weights.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutopilotWeights {
     pub tier: f64,
@@ -338,30 +244,6 @@ impl Default for AutopilotWeights {
     }
 }
 
-/// The resolved parameters a verb runs on.
-///
-/// Field groups and where each value comes from:
-///
-/// * **source** -- `source_kind` (`directory` unless `fw worker --source`),
-///   `tasks_dir` (the project's central `tasks/`), the github-kind keys
-///   (`--repo`, `--label`, `--require-triage-receipt`; `done_action`
-///   `comment`, CI `failure_filter` `failure`). `default_graders` is the
-///   `verify` command as one command grader (the graders a tracker item
-///   that carries none is verified by).
-/// * **paths** -- `db_path` / `sandbox_root` under the project dir.
-/// * **agent** -- `model` (config), `agent_id` (`--agent`; `None` is the
-///   claude-code adapter), `account` / `agent_credential` (`--account`;
-///   `None` keeps the inherited agent auth).
-/// * **store** -- `store_backend` / `store_dsn` (config `store`). A
-///   postgres store is what enables cross-machine claims
-///   ([`WorkPolicy::distributed`]).
-/// * **worker** -- `worker_concurrency` (config `concurrency`), the nudge
-///   and pause ceilings (defaults).
-/// * **submit** -- `protected_paths`, `submit_strategy` (`land`),
-///   `submit_verify` (`verify`), remote/base defaults.
-/// * **phase** -- `phase_verify` (the same `verify` command).
-/// * **sandbox / deadlines / autopilot / triage** -- built-in defaults
-///   (the sandbox backend from `fw worker --sandbox`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkPolicy {
     pub source_kind: String,
@@ -378,11 +260,7 @@ pub struct WorkPolicy {
     pub sandbox_root: Option<PathBuf>,
     pub model: Option<String>,
     pub agent_id: Option<String>,
-    /// `fw worker --account NAME`: the Claude account the agents run under
-    /// (validated by [`RunFlags::apply`]); `None` is the inherited auth.
     pub account: Option<String>,
-    /// The account's credential, bound by [`WorkPolicy::bind_account`]
-    /// (the token file path, read at every agent spawn; never the token).
     pub agent_credential: Option<flywheel_core::agents_invoke::AgentCredential>,
     pub store_backend: String,
     pub execution_capabilities: BTreeSet<String>,
@@ -399,9 +277,6 @@ pub struct WorkPolicy {
     pub submit_recovery_agent_max_wall_seconds: f64,
     pub phase_verify: Option<String>,
     pub sandbox: SandboxPolicy,
-    /// The project's current harness version (vision M8), read by the
-    /// worker each cycle ([`crate::harness::load_active`]); `None`: the
-    /// repo's own setup.
     pub harness: Option<crate::harness::Version>,
     pub deadlines: DeadlineConfig,
     pub autopilot_target_depth: i64,
@@ -415,18 +290,8 @@ pub struct WorkPolicy {
     pub triage_needs_detail_label: String,
     pub triage_interval_seconds: f64,
     pub triage_max_per_pass: Option<i64>,
-    /// The home project this policy is bound to: every runtime artifact
-    /// lives under `$FLYWHEEL_HOME/projects/<id>/`. `None` only for a
-    /// directly constructed policy (tests, embedders).
     pub project: Option<ProjectBinding>,
-    /// The postgres DSN the effective config selected (`store =
-    /// "postgres://..."`, or `FLYWHEEL_PG_DSN`); `None` lets a postgres
-    /// backend resolve its DSN from the environment. Its `Debug` form is
-    /// redacted.
     pub store_dsn: Option<crate::store_registry::Dsn>,
-    /// Transcript bodies older than this many days are deleted by the
-    /// retention sweep (0: kept forever); their ledger rows stay. Set from
-    /// the effective config (`transcript_retention_days`).
     pub transcript_retention_days: u64,
 }
 
@@ -435,46 +300,31 @@ fn default_transcript_retention_days() -> u64 {
 }
 
 impl WorkPolicy {
-    /// Whether claims must span machines: a postgres store is shared, so
-    /// several machines may drain one project (the old `[execution] mode`
-    /// knob is gone -- choosing postgres is what enables it).
     pub fn distributed(&self) -> bool {
         self.store_backend == "postgres"
     }
 
-    /// The held-out oracle root: fixed at the project's `held-out/` (the
-    /// gate activates once that directory holds registrations). `None` for
-    /// a policy bound to no project.
     pub fn held_out_root(&self) -> Option<PathBuf> {
         self.project.as_ref().map(|p| p.paths().held_out())
     }
 }
 
-/// The home project a policy is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectBinding {
     pub id: String,
-    /// `$FLYWHEEL_HOME/projects/<id>`.
     pub dir: PathBuf,
-    /// The current worktree's top-level directory (the invocation's repo
-    /// root; graders and git operations anchor here).
     pub repo_root: PathBuf,
 }
 
 impl ProjectBinding {
-    /// Every path under the bound project dir.
     pub fn paths(&self) -> crate::home::ProjectPaths {
         crate::home::ProjectPaths::at(&self.dir)
     }
 }
 
-/// The claude-code adapter id (`--agent`'s default).
 pub const CLAUDE_CODE_AGENT: &str = "claude-code";
 
 impl WorkPolicy {
-    /// Bind [`WorkPolicy::account`] to its token file under `home`,
-    /// refusing an account with no usable token now (the file is re-read at
-    /// every agent spawn). A policy with no account is left unchanged.
     pub fn bind_account(&mut self, home: &crate::home::Home) -> Result<(), PolicyError> {
         self.agent_credential = match &self.account {
             Some(name) => {
@@ -485,9 +335,6 @@ impl WorkPolicy {
         Ok(())
     }
 
-    /// The account a session-limit pause this worker records carries, and
-    /// the one whose pauses hold it back: the `--account` name, or
-    /// [`crate::claims::DEFAULT_PAUSE_ACCOUNT`] (`""`) without one.
     pub fn pause_account(&self) -> &str {
         self.account
             .as_deref()
@@ -495,8 +342,6 @@ impl WorkPolicy {
     }
 }
 
-/// [`WorkPolicy::pause_account`] for an optional policy (no policy is the
-/// default credentials).
 pub fn pause_account_of(policy: Option<&WorkPolicy>) -> &str {
     policy.map_or(
         crate::claims::DEFAULT_PAUSE_ACCOUNT,
@@ -505,8 +350,6 @@ pub fn pause_account_of(policy: Option<&WorkPolicy>) -> &str {
 }
 
 impl Default for WorkPolicy {
-    /// Every built-in default, with a `directory` source whose `tasks_dir`
-    /// is unset.
     fn default() -> Self {
         Self {
             source_kind: "directory".to_string(),
@@ -560,51 +403,22 @@ impl Default for WorkPolicy {
     }
 }
 
-// --- Verb flags ------------------------------------------------------------------
-
-/// The work-source and sandbox flags `fw worker` (and, for the github
-/// source, `fw triage`) maps onto a policy. Every field is optional; an
-/// unset field leaves the policy's default.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunFlags {
-    /// `--source KIND`: one of [`SOURCE_KINDS`].
     pub source: Option<String>,
-    /// `--repo OWNER/NAME`: the GitHub repository a github* source reads.
     pub repo: Option<String>,
-    /// `--label L`: the github source's intake label.
     pub label: Option<String>,
-    /// `--require-triage-receipt`: the github source admits only issues a
-    /// triage pass marked ready (team mode).
     pub require_triage_receipt: bool,
-    /// `--sandbox BACKEND`: one of [`SANDBOX_BACKENDS`].
     pub sandbox: Option<String>,
-    /// `--image IMAGE`: the container backend's image.
     pub image: Option<String>,
-    /// `--agent ID`: the agent adapter (`claude-code` default, `codex`).
     pub agent: Option<String>,
-    /// `--account NAME`: the Claude account the agents authenticate with
-    /// (the token file under `$FLYWHEEL_HOME/hub/claude-accounts/`). Only
-    /// for the worktree backend and the claude-code adapter.
     pub account: Option<String>,
-    /// `--base BRANCH`: the local branch tasks are cut from and land onto,
-    /// instead of the checked-out branch (sets [`WorkPolicy::submit_base`]).
-    /// A branch created at a past commit replays a task at that commit
-    /// without touching the operator's branch.
     pub base: Option<String>,
-    /// `--setting-sources user,project,local`: which Claude Code settings
-    /// layers the task agent loads (sets
-    /// [`SandboxCapabilities::setting_sources`]). `project,local` leaves out
-    /// every user-level layer (CLAUDE.md, skills, plugins, MCP, settings):
-    /// how `fw eval` pins an agent setup without touching the user's.
     pub setting_sources: Option<Vec<String>>,
-    /// `--permission-mode MODE`: the task agent's permission mode
-    /// (`bypassPermissions`, the default; `plan`; `default`).
     pub permission_mode: Option<String>,
 }
 
-/// The Claude Code settings layers `--setting-sources` may name.
 pub const SETTING_SOURCES: [&str; 3] = ["user", "project", "local"];
-/// The permission modes `--permission-mode` may name.
 pub const PERMISSION_MODES: [&str; 3] = ["bypassPermissions", "plan", "default"];
 
 fn valid_repo(repo: &str) -> bool {
@@ -616,11 +430,6 @@ fn valid_repo(repo: &str) -> bool {
 }
 
 impl RunFlags {
-    /// Apply the flags to `policy`, validating them together: a github*
-    /// source needs `--repo OWNER/NAME`; `--label` and
-    /// `--require-triage-receipt` only mean something for `github`;
-    /// `--image` needs `--sandbox container` and the container backend
-    /// needs an image.
     pub fn apply(&self, policy: &mut WorkPolicy) -> Result<(), PolicyError> {
         let invalid = |m: String| Err(PolicyError::Invalid(m));
         let kind = self.source.as_deref().unwrap_or("directory");
@@ -736,8 +545,6 @@ impl RunFlags {
         Ok(())
     }
 
-    /// The argv that reproduces these flags (a pool supervisor hands them
-    /// to its members).
     pub fn to_argv(&self) -> Vec<String> {
         let mut argv = Vec::new();
         let mut one = |flag: &str, value: &Option<String>| {
@@ -765,16 +572,6 @@ impl RunFlags {
     }
 }
 
-// --- Environment resolution ---------------------------------------------------
-
-/// Resolve `[sandbox.env]` into the agent-side *overrides* the host runtime
-/// merges over the inherited environment: the declared `pass` names
-/// forwarded from `base_environ` (present-only) plus the inline `set`
-/// literals, which win on collision. The agent-side companion of
-/// [`resolve_grader_env`]; both must see the same values so an agent build
-/// and the command grader verifying it share, e.g., a build cache.
-///
-/// `base_environ` defaults to the process environment when `None`.
 pub fn resolve_agent_env(
     env: &SandboxEnv,
     base_environ: Option<&BTreeMap<String, String>>,
@@ -796,18 +593,6 @@ pub fn resolve_agent_env(
     overrides
 }
 
-/// Resolve `[sandbox.env]` into the full environment graders run with.
-///
-/// Command graders run via a subprocess whose environment REPLACES the
-/// inherited one, so this returns the FULL env (not just the overrides): the
-/// declared `pass` names forwarded from `base_environ` (present-only) plus
-/// the inline `set` literals (which win on collision), laid over the ambient
-/// environment when `inherit_home` is true, or scoped to only those values
-/// when it is false.
-///
-/// Returns `None` when there is nothing to change (no overrides AND
-/// `inherit_home`), so callers pass no env and graders inherit exactly as
-/// before. `base_environ` defaults to the process environment when `None`.
 pub fn resolve_grader_env(
     env: &SandboxEnv,
     base_environ: Option<&BTreeMap<String, String>>,
@@ -836,13 +621,6 @@ fn process_environ() -> BTreeMap<String, String> {
     std::env::vars().collect()
 }
 
-// --- Sandbox root resolution ----------------------------------------------------
-
-/// Resolve `fw worker --sandbox-root PATH` to the absolute worktree root.
-///
-/// `None` keeps `default` (the project's `worktrees/` under
-/// `$FLYWHEEL_HOME`). A relative path anchors at `repo_root` -- never the
-/// process cwd; an absolute path is used verbatim.
 pub fn resolve_sandbox_root(
     configured: Option<&Path>,
     repo_root: &Path,
@@ -855,10 +633,6 @@ pub fn resolve_sandbox_root(
     }
 }
 
-/// Make `path` absolute and resolve symlinks without requiring it to exist
-/// (the twin of Python's non-strict `Path.resolve()`): the longest existing
-/// prefix is canonicalized and the remaining components are appended
-/// lexically, with `.` dropped and `..` popping the preceding component.
 fn resolve_nonstrict(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -890,8 +664,6 @@ fn resolve_nonstrict(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // --- env resolution ------------------------------------------------------------
 
     fn environ(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -959,8 +731,6 @@ mod tests {
         );
     }
 
-    // --- sandbox root --------------------------------------------------------------
-
     #[test]
     fn sandbox_root_default_relative_and_absolute() {
         let dir = tempfile::tempdir().unwrap();
@@ -979,8 +749,6 @@ mod tests {
             PathBuf::from("/abs/root")
         );
     }
-
-    // --- run flags -----------------------------------------------------------------
 
     fn applied(flags: RunFlags) -> Result<WorkPolicy, String> {
         let mut policy = WorkPolicy::default();
@@ -1219,7 +987,6 @@ mod tests {
         }
         let err = refusal(flags("work", Some("container"), None));
         assert!(err.contains("--sandbox container"), "{err}");
-        // Refused for the account, not for the missing image.
         let err = refusal(RunFlags {
             account: Some("work".into()),
             sandbox: Some("container".into()),
@@ -1229,7 +996,6 @@ mod tests {
         let err = refusal(flags("work", None, Some("codex")));
         assert!(err.contains("--agent codex"), "{err}");
 
-        // No flag, no account: the policy keeps the inherited auth.
         let mut policy = WorkPolicy::default();
         RunFlags::default().apply(&mut policy).unwrap();
         assert_eq!(policy.account, None);

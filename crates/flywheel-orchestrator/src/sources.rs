@@ -1,28 +1,3 @@
-//! Work sources: where the orchestrator's work items come from.
-//!
-//! The orchestrator schedules [`WorkItem`] values; it does not care where
-//! they live. A [`WorkSource`] is the inbound/outbound boundary with
-//! whatever system owns the work: a directory of task JSON files, an issue
-//! tracker, a queue. Everything tool-specific stays in the adapter.
-//!
-//! * **Inbound**: [`WorkSource::list_work`] enumerates the items that are
-//!   candidates right now, each already compiled to a validated core
-//!   [`Task`] plus the orchestration-layer `prerequisites` edges. Items
-//!   that cannot compile to a runnable task are the adapter's problem to
-//!   skip or surface; they never reach the scheduler.
-//! * **Outbound**: [`WorkSource::report`] receives a [`WorkReport`] every
-//!   time the orchestrator finishes driving a run for one of the source's
-//!   items. The store remains flywheel's authoritative record; the report
-//!   is a projection of it for the system that owns the work. Reports are
-//!   best-effort: a failing `report` is contained by the orchestrator and
-//!   never unwinds the scheduling loop.
-//!
-//! [`DirectoryWorkSource`] is the reference adapter: the historical
-//! `<tasks_dir>/active/<phase>/<task>.json` layout. Its `report` is a no-op
-//! because the local store *is* the record.
-//!
-//! Authoritative spec: `docs/work-sources.md`.
-
 use flywheel_core::lifecycle::Status;
 use flywheel_core::loaders::{TaskLoadError, load_task_data, task_digest};
 use flywheel_core::task::{GraderType, Task};
@@ -37,40 +12,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Provenance tag stamped on every item a [`DirectoryWorkSource`] emits.
 pub const DIRECTORY_SOURCE_KIND: &str = "directory";
 
-/// The phase name of a task file sitting directly under `active/`.
 pub const ROOT_PHASE: &str = "_root";
 
-/// A source's stop-event sink: `sink(kind, subject, detail)` appends one
-/// durable stop record to the orchestrator's append-only ledger without
-/// changing what the source lists. `kind` is one of the orchestrator's stop
-/// event kinds (`source-truncation` / `zero-grader-drop` for a source),
-/// `subject` is the source name (its repo or tasks_dir path), and `detail`
-/// names the cause. A source given no sink behaves byte-for-byte as before;
-/// the record is an audit witness, never a scheduling input.
 pub type StopEventSink = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 
-/// A source's diagnostic line sink: one human-readable line per skipped
-/// item or truncation warning.
 pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// Raised when a work source cannot enumerate or compile its items.
-///
-/// The message always identifies the offending source/item so callers see
-/// actionable errors. Adapter-internal transport failures (a tracker API
-/// error, an unreadable directory) surface as this type so the CLI can
-/// render them uniformly.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkSourceError {
-    /// An adapter-level failure (transport, compile) naming its source.
     #[error("{0}")]
     Source(String),
-    /// A task definition that failed to load; the message names the file.
     #[error(transparent)]
     TaskLoad(#[from] TaskLoadError),
-    /// A filesystem failure while enumerating a file-backed source.
     #[error("{path}: {source}")]
     Io {
         path: PathBuf,
@@ -80,7 +35,6 @@ pub enum WorkSourceError {
 }
 
 impl WorkSourceError {
-    /// An adapter-level error with a message naming the source/item.
     pub fn new(message: impl Into<String>) -> Self {
         Self::Source(message.into())
     }
@@ -93,28 +47,6 @@ impl WorkSourceError {
     }
 }
 
-/// One schedulable unit handed to the orchestrator by a work source.
-///
-/// `task` is the compiled, validated core [`Task`], the only thing that
-/// crosses into flywheel. `prerequisites` carries the orchestration-layer
-/// dependency edges (task ids that must reach DONE first); the core task
-/// deliberately has no such field. `source_ref` is the adapter's opaque
-/// handle for the item (a file path, `owner/repo#123`); it round-trips
-/// into [`WorkReport`] and is persisted as the lifecycle's `source` label.
-/// `local_path` is set only by file-backed sources; `phase` is the
-/// directory a file-backed item lives in under `active/` (see
-/// [`phase_of_task_file`]) and `None` for non-file sources.
-///
-/// `source_kind`/`source_version`/`source_url` carry the item's provenance
-/// for persistence: where it came from (`"directory"`, `"github_issue"`), a
-/// stable content hash that changes when the operator edits the underlying
-/// definition, and a locator (a file path, an issue URL).
-///
-/// `priority`/`required_capabilities`/`conflict_keys` are the
-/// orchestration-layer scheduling metadata (spec 00049). They are not part
-/// of the core single-task definition; file-backed sources read them from
-/// the task file's top-level JSON. Every optional field defaults so direct
-/// construction via [`WorkItem::new`] still compiles.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkItem {
     pub task: Task,
@@ -140,8 +72,6 @@ pub struct WorkItem {
 }
 
 impl WorkItem {
-    /// An item with the two required fields and every optional field at
-    /// its default (no edges, no provenance, priority 0, empty sets).
     pub fn new(task: Task, source_ref: impl Into<String>) -> Self {
         Self {
             task,
@@ -190,17 +120,11 @@ impl WorkItem {
         self
     }
 
-    /// The task id, the key every graph and store operation uses.
     pub fn id(&self) -> &str {
         &self.task.id
     }
 }
 
-/// One grader execution receipt projected into a [`WorkReport`].
-///
-/// A flattened view of the store's grader result record carrying only what
-/// an external system needs to render "how done was decided": position,
-/// type, optional name, and the verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraderReceipt {
     pub ordinal: u32,
@@ -210,14 +134,6 @@ pub struct GraderReceipt {
     pub passed: bool,
 }
 
-/// Terminal outcome of one orchestrator-driven run, for the work owner.
-///
-/// `status` is the lifecycle status the run ended this drive at: `Done` on
-/// verified completion, `Failed`/`FailedValidation` on exhausted budgets,
-/// `Interrupted`/`AwaitingApproval` when parked. `graders` holds the final
-/// attempt's receipts (empty when the run never reached grading). The
-/// evidence is a projection of the store; the store row, not this report,
-/// is the authoritative record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkReport {
     pub task_id: String,
@@ -230,44 +146,16 @@ pub struct WorkReport {
     pub graders: Vec<GraderReceipt>,
 }
 
-/// The orchestrator's boundary with the system that owns the work.
-///
-/// `source_kind` and `source_name` are required members here because
-/// `sync_work_source` stamps both onto the `source_syncs` row: an adapter
-/// that forgot either would fail at sync time rather than at compile time.
 pub trait WorkSource: Send + Sync {
-    /// The provenance tag stamped on every emitted item (`"directory"`,
-    /// `"github_issue"`, `"github_ci"`, `"github_review"`).
     fn source_kind(&self) -> &str;
 
-    /// The source's locus for `source_syncs`: a tasks_dir path or
-    /// `owner/repo`.
     fn source_name(&self) -> String;
 
-    /// Enumerate the current candidate items, compiled and validated.
-    ///
-    /// Called once per scheduling pass, so implementations should be
-    /// cheap-ish and deterministic in order (ties in selection break by
-    /// enumeration order). A parse or transport break must return an error,
-    /// never an empty list: an empty list reads downstream as "all that
-    /// work disappeared".
     fn list_work(&self) -> Result<Vec<WorkItem>, WorkSourceError>;
 
-    /// Receive the outcome of one driven run (best-effort delivery).
-    ///
-    /// The orchestrator calls this after the consumer `submit` step, while
-    /// the task's lease is still held. Errors are contained by the caller:
-    /// a failing report costs the notification, never the schedule.
     fn report(&self, report: &WorkReport) -> Result<(), WorkSourceError>;
 }
 
-// --- Top-level task-file keys ------------------------------------------------
-
-/// Render one entry of a top-level string list as a string.
-///
-/// Strings pass through verbatim; any other JSON scalar or container is
-/// rendered as its compact JSON text so a hand-written `"prerequisites":
-/// [12]` still yields `"12"` rather than vanishing.
 fn json_entry_as_string(entry: &Value) -> String {
     match entry {
         Value::String(s) => s.clone(),
@@ -275,8 +163,6 @@ fn json_entry_as_string(entry: &Value) -> String {
     }
 }
 
-/// Coerce a top-level JSON list into a list of strings; absent or
-/// non-list yields the empty list.
 fn read_str_list(data: &Value, key: &str) -> Vec<String> {
     match data.get(key) {
         Some(Value::Array(entries)) => entries.iter().map(json_entry_as_string).collect(),
@@ -284,30 +170,18 @@ fn read_str_list(data: &Value, key: &str) -> Vec<String> {
     }
 }
 
-/// Coerce a top-level JSON list into a string set; absent or non-list
-/// yields the empty set.
 fn read_str_set(data: &Value, key: &str) -> BTreeSet<String> {
     read_str_list(data, key).into_iter().collect()
 }
 
-/// A task file's `prerequisites` edges, read from an already-decoded
-/// task object (the orchestration DAG; core flywheel ignores the key).
 pub fn prerequisites_from_value(data: &Value) -> Vec<String> {
     read_str_list(data, "prerequisites")
 }
 
-/// A task file's `overlap_ok` allow-list, read from an already-decoded
-/// task object.
-///
-/// `overlap_ok` is a validate-time-only key consumed solely by the
-/// authoring-time surface-overlap lint: each entry is a repo-relative path
-/// exempt from that pairwise check. It never rides on a [`WorkItem`] and
-/// plays no role at claim time.
 pub fn overlap_ok_from_value(data: &Value) -> Vec<String> {
     read_str_list(data, "overlap_ok")
 }
 
-/// The orchestration scheduling metadata a task file carries (spec 00049).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SchedulingMetadata {
     pub priority: i64,
@@ -315,13 +189,6 @@ pub struct SchedulingMetadata {
     pub conflict_keys: BTreeSet<String>,
 }
 
-/// A task file's scheduling metadata, read from an already-decoded task
-/// object.
-///
-/// `priority` (integer, default 0), `required_capabilities` and
-/// `conflict_keys` (string sets, default empty) are orchestration-layer
-/// keys core flywheel ignores. An absent or malformed key yields its
-/// default; a JSON boolean or non-integral number is never a priority.
 pub fn scheduling_metadata_from_value(data: &Value) -> SchedulingMetadata {
     if !data.is_object() {
         return SchedulingMetadata::default();
@@ -337,61 +204,37 @@ pub fn scheduling_metadata_from_value(data: &Value) -> SchedulingMetadata {
     }
 }
 
-/// Decode a task file as a JSON value; unreadable or malformed yields
-/// `None` (the file-reading twin of the `*_from_value` readers).
 fn read_task_value(path: &Path) -> Option<Value> {
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
 }
 
-/// Read a task file's `prerequisites` edges; unreadable or malformed
-/// yields the empty list.
 pub fn read_prerequisites(path: impl AsRef<Path>) -> Vec<String> {
     read_task_value(path.as_ref())
         .map(|data| prerequisites_from_value(&data))
         .unwrap_or_default()
 }
 
-/// Read a task file's `overlap_ok` allow-list; unreadable or malformed
-/// yields the empty list.
 pub fn read_overlap_ok(path: impl AsRef<Path>) -> Vec<String> {
     read_task_value(path.as_ref())
         .map(|data| overlap_ok_from_value(&data))
         .unwrap_or_default()
 }
 
-/// Read a task file's scheduling metadata; unreadable or malformed yields
-/// the defaults.
 pub fn read_scheduling_metadata(path: impl AsRef<Path>) -> SchedulingMetadata {
     read_task_value(path.as_ref())
         .map(|data| scheduling_metadata_from_value(&data))
         .unwrap_or_default()
 }
 
-// --- The active/<phase>/<task>.json walk --------------------------------------
-
-/// One directory entry of the walk: its path, whether it is (after
-/// following symlinks, exactly like [`Path::is_file`] / [`Path::is_dir`]) a
-/// regular file or a directory, and whether the listing proved the entry
-/// itself is not a symlink.
 struct WalkEntry {
     name: OsString,
     path: PathBuf,
     kind: Option<FileType>,
-    /// The entry's own (unfollowed) type was read and is not a symlink.
-    /// `false` when it is a symlink or its type could not be read.
     not_symlink: bool,
 }
 
 impl WalkEntry {
-    /// Classify one listing entry.
-    ///
-    /// `DirEntry::file_type` comes from the directory listing itself on
-    /// most filesystems, so a non-symlink entry costs no `stat`; only a
-    /// symlink (or a filesystem that reports no type) pays the
-    /// path-following `metadata` call `Path::is_file` would have made.
-    /// `kind` is `None` when the followed type cannot be determined (the
-    /// `Path::is_*` predicates read that as "neither").
     fn from_dir_entry(entry: &std::fs::DirEntry) -> Self {
         let path = entry.path();
         let (kind, not_symlink) = match entry.file_type() {
@@ -430,14 +273,6 @@ fn sorted_entries(dir: &Path) -> Result<Vec<WalkEntry>, WorkSourceError> {
     Ok(entries)
 }
 
-/// The `active/<phase>` subdirectories of `tasks_dir` in deterministic
-/// (name-sorted) order. Hidden directories are skipped; a missing
-/// `active/` yields the empty list.
-///
-/// # Errors
-///
-/// [`WorkSourceError::Io`] when `active/` cannot be listed or one of its
-/// entries cannot be read.
 pub fn iter_active_phase_dirs(
     tasks_dir: impl AsRef<Path>,
 ) -> Result<Vec<PathBuf>, WorkSourceError> {
@@ -452,21 +287,12 @@ pub fn iter_active_phase_dirs(
         .collect())
 }
 
-/// The task files directly inside one phase directory, name-sorted: regular
-/// files (symlinks followed) named `*.json` whose name does not start with
-/// `_` or `.`.
-///
-/// # Errors
-///
-/// [`WorkSourceError::Io`] when `phase_dir` cannot be listed or one of its
-/// entries cannot be read.
 pub fn phase_task_files(phase_dir: impl AsRef<Path>) -> Result<Vec<PathBuf>, WorkSourceError> {
     Ok(phase_task_entries(phase_dir.as_ref())?
         .map(|entry| entry.path)
         .collect())
 }
 
-/// [`phase_task_files`] keeping each file's walk classification.
 fn phase_task_entries(
     phase_dir: &Path,
 ) -> Result<impl Iterator<Item = WalkEntry>, WorkSourceError> {
@@ -479,14 +305,6 @@ fn phase_task_entries(
     }))
 }
 
-/// Every `active/<phase>/<task>.json` under `tasks_dir` in deterministic
-/// (phase-sorted, then name-sorted) walk order. Files whose name starts
-/// with `_` or `.`, and non-`.json` entries, are skipped.
-///
-/// # Errors
-///
-/// [`WorkSourceError::Io`] when `active/` or a phase directory cannot be
-/// listed or one of their entries cannot be read.
 pub fn iter_active_task_files(
     tasks_dir: impl AsRef<Path>,
 ) -> Result<Vec<PathBuf>, WorkSourceError> {
@@ -496,7 +314,6 @@ pub fn iter_active_task_files(
         .collect())
 }
 
-/// [`iter_active_task_files`] keeping each file's walk classification.
 fn active_task_entries(tasks_dir: &Path) -> Result<Vec<WalkEntry>, WorkSourceError> {
     let mut files = Vec::new();
     for phase in iter_active_phase_dirs(tasks_dir)? {
@@ -505,16 +322,6 @@ fn active_task_entries(tasks_dir: &Path) -> Result<Vec<WalkEntry>, WorkSourceErr
     Ok(files)
 }
 
-/// Whether a task file under `tasks_dir` already defines `task_id`: any
-/// `active/<phase>/*.json` the listing walks, or any `archive/<phase>/*.json`
-/// of a completed phase. A file defines the id its `id` field names, and
-/// also its file stem (the `archive/*/<id>.json` rule prerequisite
-/// resolution uses; it also covers a file whose JSON cannot be read).
-///
-/// # Errors
-///
-/// [`WorkSourceError::Io`] when `active/`, `archive/`, or a phase directory
-/// cannot be listed.
 pub fn task_id_defined(
     tasks_dir: impl AsRef<Path>,
     task_id: &str,
@@ -538,10 +345,6 @@ pub fn task_id_defined(
     }))
 }
 
-/// Load every active task; fail on the first bad file.
-///
-/// The list is in deterministic walk order so selection ties break by
-/// filename.
 pub fn load_active_tasks(
     tasks_dir: impl AsRef<Path>,
 ) -> Result<Vec<(PathBuf, Task)>, WorkSourceError> {
@@ -553,10 +356,6 @@ pub fn load_active_tasks(
     Ok(out)
 }
 
-/// Phase of a task file: the directory under `active/` it lives in
-/// ([`ROOT_PHASE`] when directly under `active/`, or when the file is not
-/// under `active/` at all). Drives the `flywheel/<phase>/<task-id>` branch
-/// name.
 pub fn phase_of_task_file(task_file: impl AsRef<Path>, tasks_dir: impl AsRef<Path>) -> String {
     let task_file = task_file.as_ref();
     let active_root = tasks_dir.as_ref().join("active");
@@ -568,9 +367,6 @@ pub fn phase_of_task_file(task_file: impl AsRef<Path>, tasks_dir: impl AsRef<Pat
     )
 }
 
-/// The [`phase_of_task_file`] rule over already-resolved paths: strip the
-/// canonical active root from the canonical file when both resolved, else
-/// fall back to the lexical strip.
 fn phase_from_resolved(
     task_file: &Path,
     active_root: &Path,
@@ -590,13 +386,6 @@ fn phase_from_resolved(
     }
 }
 
-/// [`phase_of_task_file`] for every file of one listing, without its two
-/// full `canonicalize` calls per file: the active root is resolved once per
-/// listing and each phase directory once per run of its files. A file that
-/// is not itself a symlink canonicalizes to its canonical parent joined
-/// with its name (realpath only rewrites symlink components), so the result
-/// is identical; a symlinked file, or any path this shortcut cannot
-/// resolve, takes the full `canonicalize`.
 struct PhaseResolver {
     active_root: PathBuf,
     canonical_root: io::Result<PathBuf>,
@@ -614,9 +403,6 @@ impl PhaseResolver {
         }
     }
 
-    /// The phase of a walked task file. The walk already read the entry's
-    /// own type from the directory listing, so a non-symlink file needs no
-    /// further `lstat` here.
     fn phase_of(&mut self, task_file: &WalkEntry) -> String {
         let canonical_file = self.canonical_file(&task_file.path, task_file.not_symlink);
         let task_file = &task_file.path;
@@ -648,39 +434,16 @@ impl PhaseResolver {
     }
 }
 
-/// Read and decode a task file exactly once, returning the validated task
-/// and the raw top-level object so the orchestration keys can be read
-/// without a second pass over the file.
 fn load_task_file_once(path: &Path) -> Result<(Task, Value), TaskLoadError> {
     let source = path.display().to_string();
     let text = std::fs::read_to_string(path)
         .map_err(|e| TaskLoadError(format!("{source}: cannot read file: {e}")))?;
-    // Branded exactly as the core loader brands a syntax error, so the
-    // skip line reads the same whichever entry point loaded the file.
     let data = serde_json::from_str::<Value>(&text)
         .map_err(|err| TaskLoadError(format!("{source}: invalid JSON: {err}")))?;
     let task = load_task_data(&data, &source)?;
     Ok((task, data))
 }
 
-/// The reference [`WorkSource`]: a directory of task JSON files.
-///
-/// Wraps the historical `<tasks_dir>/active/<phase>/<task>.json` layout.
-/// `source_ref` is the file path string (exactly what the lifecycle's
-/// `source` label persists), `local_path` is the same path, `phase` is the
-/// enclosing directory name.
-///
-/// `report` is intentionally a no-op: for local files the store is already
-/// the durable record and phase archiving is a separate directory-shaped
-/// flow driven by the worker.
-///
-/// One unloadable task file (malformed JSON, a definition that fails
-/// validation) is **skipped, not fatal**: `list_work` counts it in
-/// [`DirectoryWorkSource::last_skipped_count`] and emits one `log` line
-/// naming the file, then returns every other valid item in deterministic
-/// walk order. The count is what lets a downstream reconciler tell a skip
-/// ("one item was dropped, investigate it") from an empty source ("there
-/// is simply no work"); the two must never look alike.
 pub struct DirectoryWorkSource {
     tasks_dir: PathBuf,
     log: Option<LogSink>,
@@ -705,7 +468,6 @@ impl DirectoryWorkSource {
         }
     }
 
-    /// Attach a diagnostic sink that receives one line per skipped file.
     pub fn with_log(mut self, log: LogSink) -> Self {
         self.log = Some(log);
         self
@@ -715,9 +477,6 @@ impl DirectoryWorkSource {
         &self.tasks_dir
     }
 
-    /// Number of task files the most recent [`WorkSource::list_work`]
-    /// skipped because they could not be loaded. Zero before the first
-    /// listing; reset by every listing.
     pub fn last_skipped_count(&self) -> usize {
         self.last_skipped_count.load(Ordering::SeqCst)
     }
@@ -1122,7 +881,6 @@ mod tests {
         let tasks_dir = tmp.path().join("tasks");
         let nested = write_task(&tasks_dir.join("active/03-deep"), "deep", json!({}));
         assert_eq!(phase_of_task_file(&nested, &tasks_dir), "03-deep");
-        // Directly under active/ and outside active/ both map to the root phase.
         assert_eq!(
             phase_of_task_file(tasks_dir.join("active/loose.json"), &tasks_dir),
             ROOT_PHASE
@@ -1131,7 +889,6 @@ mod tests {
             phase_of_task_file(tmp.path().join("elsewhere/x.json"), &tasks_dir),
             ROOT_PHASE
         );
-        // Lexical fallback when neither path exists yet.
         assert_eq!(
             phase_of_task_file("/virtual/tasks/active/09-x/t.json", "/virtual/tasks"),
             "09-x"
@@ -1147,11 +904,9 @@ mod tests {
         let active = tasks_dir.join("active");
         write_task(&active.join("01-plain"), "plain-a", json!({}));
         write_task(&active.join("01-plain"), "plain-b", json!({}));
-        // A phase directory that is a symlink to a tree outside active/.
         let outside = tmp.path().join("outside-phase");
         write_task(&outside, "via-dir-link", json!({}));
         symlink(&outside, active.join("02-linked-dir")).unwrap();
-        // A task file that is a symlink, both into active/ and out of it.
         let elsewhere = write_task(&tmp.path().join("elsewhere"), "via-file-link", json!({}));
         std::fs::create_dir_all(active.join("03-file-links")).unwrap();
         symlink(
@@ -1162,7 +917,6 @@ mod tests {
         let inner = write_task(&active.join("04-target"), "inner-target", json!({}));
         std::fs::create_dir_all(active.join("05-inner-link")).unwrap();
         symlink(&inner, active.join("05-inner-link").join("inner-link.json")).unwrap();
-        // The tasks dir itself reached through a symlinked ancestor.
         let linked_root = tmp.path().join("linked-root");
         symlink(tmp.path(), &linked_root).unwrap();
 
@@ -1179,8 +933,6 @@ mod tests {
                 );
             }
             let phases: Vec<&str> = items.iter().filter_map(|i| i.phase.as_deref()).collect();
-            // Links resolving outside active/ fall to the root phase; the
-            // in-tree file link takes its target's phase.
             assert_eq!(
                 phases,
                 [

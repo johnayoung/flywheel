@@ -1,7 +1,3 @@
-//! Mid-turn control for a claude-code run over the stream-json control
-//! protocol: the same `control_request` frames the vendor SDKs write to the
-//! CLI's stdin.
-
 use crate::BoxFuture;
 use crate::adapter::AgentControl;
 use crate::config::PermissionPolicy;
@@ -10,9 +6,6 @@ use crate::jsonl::ControlChannel;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// The CLI's own permission-mode vocabulary for one policy, as accepted by
-/// `--permission-mode` and the `set_permission_mode` control request.
-/// `Supervised` maps to the CLI's default (`"default"`).
 pub fn permission_mode_for(policy: PermissionPolicy) -> Result<&'static str, AgentError> {
     match policy {
         PermissionPolicy::Auto => Ok("bypassPermissions"),

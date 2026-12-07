@@ -1,13 +1,3 @@
-//! The two SQL backends the eval store runs on, behind one small seam.
-//!
-//! The eval tables use only portable SQL (`?N` placeholders rewritten to
-//! `$N` for Postgres, `INSERT .. ON CONFLICT`, fixed-width text timestamps,
-//! integer/real/text columns), so the store's queries are written once and
-//! both backends run them. Concurrency is optimistic: every contended write
-//! is an `UPDATE .. WHERE version = ?` whose row count says who won, so no
-//! cross-statement transaction is needed except [`Db::batch`], which runs a
-//! list of statements atomically.
-
 use std::sync::OnceLock;
 
 use flywheel_core::pg_tls::{SyncClient, off_runtime};
@@ -19,8 +9,6 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::store::EvalStoreError;
 
-/// A bound parameter or a read column. Nulls are typed so Postgres can bind
-/// them to the column's type.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Text(Option<String>),
@@ -46,7 +34,6 @@ impl Value {
     }
 }
 
-/// One result row.
 #[derive(Debug, Clone)]
 pub struct Row(pub Vec<Value>);
 
@@ -105,7 +92,6 @@ impl Row {
     }
 }
 
-/// A backend: run one statement, run a query, or run statements atomically.
 pub trait Db: Send {
     fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64, EvalStoreError>;
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, EvalStoreError>;
@@ -116,9 +102,6 @@ fn backend<E: std::error::Error + Send + Sync + 'static>(e: E) -> EvalStoreError
     EvalStoreError::Backend(Box::new(e))
 }
 
-// --- SQLite ---------------------------------------------------------------------------
-
-/// SQLite backend: one connection, a 5 s busy timeout, WAL.
 pub struct SqliteDb {
     conn: Connection,
 }
@@ -138,14 +121,11 @@ fn bind_sqlite(params: &[Value]) -> Vec<rusqlite::types::Value> {
 }
 
 impl SqliteDb {
-    /// Open the store file at `path`, creating the eval tables in a fresh
-    /// store and refusing one at another eval schema version.
     pub fn open(path: &std::path::Path) -> Result<Self, EvalStoreError> {
         let conn = Connection::open(path).map_err(backend)?;
         Self::bootstrap(conn)
     }
 
-    /// A private in-memory store (tests).
     pub fn in_memory() -> Result<Self, EvalStoreError> {
         Self::bootstrap(Connection::open_in_memory().map_err(backend)?)
     }
@@ -232,13 +212,8 @@ impl Db for SqliteDb {
     }
 }
 
-// --- Postgres -------------------------------------------------------------------------
-
-/// The advisory lock the eval bootstrap takes (distinct from the core and
-/// orchestrator stores' key, so their bootstraps never wait on this one).
 pub const EVAL_BOOTSTRAP_LOCK_KEY: i64 = 0x666C_7965;
 
-/// Postgres backend: one connection pinned to `schema`.
 pub struct PostgresDb {
     client: SyncClient,
 }
@@ -285,9 +260,6 @@ fn read_pg(row: &postgres::Row) -> Result<Row, EvalStoreError> {
 }
 
 impl PostgresDb {
-    /// Connect to `dsn` under `schema`, creating the eval tables in a fresh
-    /// schema (under the eval bootstrap advisory lock) and refusing one at
-    /// another eval schema version.
     pub fn connect(dsn: &str, schema: &str) -> Result<Self, EvalStoreError> {
         let schema = pg::validate_schema(schema).map_err(backend)?.to_owned();
         let (config, tls) = flywheel_core::pg_tls::configure(dsn).map_err(backend)?;

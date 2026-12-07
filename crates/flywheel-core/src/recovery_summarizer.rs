@@ -1,32 +1,3 @@
-//! Recovery summarizer runner -- fresh-session structured handoff.
-//!
-//! When the harness's context-recovery policy fires, the loop needs a
-//! structured handoff that lets a fresh attempt resume without re-running
-//! the prior attempt's discovery. This module produces that handoff via a
-//! separate, fresh-context summarizer call -- exactly mirroring how the
-//! rubric judge runs: the summarizer is never the working-agent invoker
-//! (which is near capacity and degraded) and is fully driven by an injected
-//! seam ([`SummarizerInvoke`]).
-//!
-//! Layered surface:
-//!
-//! * [`parse_handoff`] is pure -- no IO, no agent calls. The result taxonomy
-//!   ([`HandoffResult`]) is closed so every input maps to exactly one
-//!   variant (missing / truncated / duplicate / malformed / valid).
-//! * [`build_summarizer_prompt`] renders the summarizer prompt; its text is
-//!   pinned byte for byte.
-//! * [`run_recovery_summarizer`] is the public async runner over the
-//!   [`SummarizerInvoke`] seam; [`AgentsSummarizerInvoke`] is the shipped
-//!   production invoker (a cold agent session through the `flywheel-agents`
-//!   runtime with cwd set to the worktree, the full skill surface, auto
-//!   permissions, and a turn cap -- no session inheritance). Tests inject a
-//!   scripted one.
-//!
-//! Error contract: any failure to produce a parseable handoff -- an invoke
-//! that fails, an empty/missing envelope, malformed JSON, missing fields --
-//! is a [`RecoverySummarizerError`]. The runner never silently returns an
-//! empty handoff; the harness routes the error through `internal_error`.
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::future::Future;
@@ -36,8 +7,6 @@ use std::pin::Pin;
 use crate::agents_invoke::ColdSession;
 pub use crate::prompt::RecoveryHandoff;
 use crate::task::Task;
-
-// --- Handoff envelope -------------------------------------------------------
 
 pub const OPENING_FENCE: &str = "<!-- RECOVERY_HANDOFF -->";
 pub const CLOSING_FENCE: &str = "<!-- /RECOVERY_HANDOFF -->";
@@ -49,7 +18,6 @@ const REQUIRED_FIELDS: [&str; 4] = [
     "suggested_next_step",
 ];
 
-/// The closed set of parse outcomes: every input maps to exactly one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HandoffResult {
@@ -87,8 +55,6 @@ impl HandoffResult {
         }
     }
 
-    /// The operator-facing reason for a non-valid result; `None` for
-    /// [`HandoffResult::Valid`].
     pub fn failure_reason(&self) -> Option<String> {
         match self {
             HandoffResult::Valid { .. } => None,
@@ -140,12 +106,6 @@ fn malformed(reason: impl Into<String>, inner: &str) -> HandoffResult {
     }
 }
 
-/// Parse the recovery-handoff envelope out of a summarizer response.
-///
-/// The contract is closed: every input maps to exactly one variant of
-/// [`HandoffResult`]. Missing fences, duplicate fences, truncation, JSON
-/// decode failure, missing fields, and any field-level shape violation are
-/// all distinguishable failure modes rather than coerced into a default.
 pub fn parse_handoff(text: &str) -> HandoffResult {
     let open_positions = all_occurrences(text, OPENING_FENCE);
     let close_positions = all_occurrences(text, CLOSING_FENCE);
@@ -174,10 +134,6 @@ pub fn parse_handoff(text: &str) -> HandoffResult {
 
     let inner = &text[open_pos + OPENING_FENCE.len()..close_pos];
 
-    // serde_json bounds recursion depth (128 levels), so deeply nested
-    // untrusted summarizer output surfaces as a decode error instead of a
-    // stack overflow. Report it with a fixed
-    // recursion-limit reason so operators see one message.
     let data: Value = match serde_json::from_str(inner) {
         Ok(v) => v,
         Err(e) if e.to_string().starts_with("recursion limit exceeded") => {
@@ -228,16 +184,6 @@ pub fn parse_handoff(text: &str) -> HandoffResult {
     }
 }
 
-// --- Runner -----------------------------------------------------------------
-
-/// Raised when the recovery summarizer cannot produce a parseable handoff.
-///
-/// Carries `reason` so the harness can render
-/// `recovery summarizer failed: <reason>` without re-introspecting the
-/// error. Invoker failures are wrapped into this type; parse failures
-/// (missing / malformed / duplicate / truncated) are also surfaced through
-/// it. The harness routes this error through `internal_error` -- no
-/// recovery is attempted with an empty handoff.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("recovery summarizer failed: {reason}")]
 pub struct RecoverySummarizerError {
@@ -252,22 +198,11 @@ impl RecoverySummarizerError {
     }
 }
 
-/// Any failure an invoker can report. A [`RecoverySummarizerError`] inside
-/// the box is re-raised verbatim by the runner; anything else is wrapped
-/// with its `Display` text as the reason.
 pub type SummarizerInvokeError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-/// The boxed future a [`SummarizerInvoke`] returns.
 pub type SummarizerFuture<'a> =
     Pin<Box<dyn Future<Output = Result<String, SummarizerInvokeError>> + Send + 'a>>;
 
-/// The summarizer seam: given the rendered prompt and the worktree the
-/// summarizer should run in, produce the agent's full text response.
-///
-/// The production implementation starts a cold agent session (no session
-/// inheritance from the working agent) with cwd set to `worktree`. Tests
-/// supply a scripted implementation. Any `Fn(String, PathBuf) -> Fut`
-/// closure whose future is `Send + 'static` implements the trait directly.
 pub trait SummarizerInvoke: Send + Sync {
     fn invoke<'a>(&'a self, prompt: &'a str, worktree: &'a Path) -> SummarizerFuture<'a>;
 }
@@ -282,7 +217,6 @@ where
     }
 }
 
-/// The envelope contract appended to every summarizer prompt.
 pub const HANDOFF_CONTRACT: &str = "# Handoff envelope
 
 End your response with exactly one fenced JSON block of the form:
@@ -302,8 +236,6 @@ truncated envelopes are treated as summarizer-infrastructure failures
 and abort recovery.
 ";
 
-/// Render the summarizer prompt from the task goal, the cumulative
-/// diff/artifacts, and the recent transcript tail. Byte-deterministic.
 pub fn build_summarizer_prompt(
     task: &Task,
     cumulative_diff: &str,
@@ -324,18 +256,6 @@ pub fn build_summarizer_prompt(
     )
 }
 
-/// Produce a structured recovery handoff from the prior attempt's state.
-///
-/// Assembles the summarizer prompt from the task goal, the cumulative
-/// diff/artifacts, and the recent transcript tail; runs `summarizer_invoke`
-/// against `worktree`; parses the response with [`parse_handoff`] and
-/// returns the structured handoff.
-///
-/// A missing or empty `worktree`, an invoker failure, or any non-valid parse
-/// result is a [`RecoverySummarizerError`] -- the runner never silently
-/// returns an empty handoff. An invoker that fails with a
-/// [`RecoverySummarizerError`] of its own has it re-raised verbatim rather
-/// than wrapped a second time.
 pub async fn run_recovery_summarizer(
     task: &Task,
     transcript_tail: &str,
@@ -370,15 +290,6 @@ pub async fn run_recovery_summarizer(
     }
 }
 
-/// The shipped summarizer: a cold session through the `flywheel-agents`
-/// runtime.
-///
-/// Every call starts fresh (no session inheritance from the working agent)
-/// in the supplied worktree with the full skill surface, auto permissions,
-/// and the session's turn cap; `summarizer_model` of `None` falls through to
-/// the agent's own default. A failed run (crash, timeout, policy) is a
-/// summarizer-infrastructure failure routed through
-/// [`RecoverySummarizerError`] by the runner.
 pub struct AgentsSummarizerInvoke {
     session: ColdSession,
 }
@@ -392,8 +303,6 @@ impl std::fmt::Debug for AgentsSummarizerInvoke {
 }
 
 impl AgentsSummarizerInvoke {
-    /// A summarizer for `agent_id` on `summarizer_model`, capped at
-    /// `summarizer_max_turns`.
     pub fn new(agent_id: &str, summarizer_model: Option<&str>, summarizer_max_turns: u32) -> Self {
         Self::with_session(ColdSession::new(
             agent_id,
@@ -402,7 +311,6 @@ impl AgentsSummarizerInvoke {
         ))
     }
 
-    /// A summarizer over an explicitly configured [`ColdSession`].
     pub fn with_session(session: ColdSession) -> Self {
         Self { session }
     }
@@ -426,9 +334,6 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::Mutex;
-
-    // Expected summarizer prompt for the inputs `parity_summarizer_prompt`
-    // passes.
 
     const EXPECTED_SUMMARIZER_PROMPT: &str = r##"# Role
 
@@ -493,8 +398,6 @@ and abort recovery.
         Task::new(goal, vec![])
     }
 
-    /// Scripted invoker: returns canned responses in order and records
-    /// every `(prompt, worktree)` it was handed.
     struct Scripted {
         responses: Mutex<VecDeque<String>>,
         calls: Mutex<Vec<(String, PathBuf)>>,
@@ -529,7 +432,6 @@ and abort recovery.
         }
     }
 
-    /// Invoker that always fails with the supplied error.
     struct Raising(Mutex<Option<SummarizerInvokeError>>);
 
     impl SummarizerInvoke for Raising {
@@ -551,8 +453,6 @@ and abort recovery.
         run_recovery_summarizer(&task("Implement feature foo."), "t", "d", worktree, invoker).await
     }
 
-    // --- parse_handoff: well-formed ----------------------------------------
-
     #[test]
     fn parse_well_formed() {
         let result = parse_handoff(&wrap(&well_formed()));
@@ -567,8 +467,6 @@ and abort recovery.
 
     #[test]
     fn parse_accepts_empty_string_fields() {
-        // Structurally valid; the prompt renderer substitutes
-        // "(none recorded)" downstream.
         let result = parse_handoff(&wrap(&payload("", "", "", "")));
         assert_eq!(result.as_valid().unwrap(), &RecoveryHandoff::default());
     }
@@ -587,14 +485,10 @@ and abort recovery.
         assert_eq!(parse_handoff(&text).kind(), "valid");
     }
 
-    // --- parse_handoff: failure modes --------------------------------------
-
     #[test]
     fn parse_missing_variants() {
         assert_eq!(parse_handoff(""), HandoffResult::Missing);
         assert_eq!(parse_handoff("just chatter"), HandoffResult::Missing);
-        // Unlike the loop-status envelope, a closing fence on its own is
-        // "missing" here: the summarizer never opened an envelope.
         let closing_only = format!("{}\n{CLOSING_FENCE}", well_formed());
         assert_eq!(parse_handoff(&closing_only), HandoffResult::Missing);
     }
@@ -696,8 +590,6 @@ and abort recovery.
         );
     }
 
-    // --- build_summarizer_prompt -------------------------------------------
-
     #[test]
     fn parity_summarizer_prompt() {
         let prompt = build_summarizer_prompt(
@@ -707,8 +599,6 @@ and abort recovery.
         );
         assert_eq!(prompt, EXPECTED_SUMMARIZER_PROMPT);
     }
-
-    // --- run_recovery_summarizer: happy path -------------------------------
 
     #[tokio::test]
     async fn runner_returns_structured_handoff() {
@@ -780,8 +670,6 @@ and abort recovery.
         assert_eq!(handoff.suggested_next_step, "run pytest");
     }
 
-    // --- run_recovery_summarizer: failures wrap into the typed error -------
-
     #[tokio::test]
     async fn runner_wraps_invoker_failure() {
         let raising = Raising(Mutex::new(Some("network down".into())));
@@ -825,8 +713,6 @@ and abort recovery.
             assert!(err.reason.contains(expect), "{response:?}: {}", err.reason);
         }
     }
-
-    // --- the shipped summarizer through the real runtime + fake CLI -------
 
     fn agents_summarizer(
         dir: &Path,

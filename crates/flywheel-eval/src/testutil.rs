@@ -1,5 +1,3 @@
-//! Test fixtures: a throwaway git repo with scripted commits.
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -39,7 +37,6 @@ impl TempRepo {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
-    /// Write `files` and commit them; the new commit's sha.
     pub fn commit(&self, message: &str, files: &[(&str, &str)]) -> String {
         for (rel, body) in files {
             let path: PathBuf = self.path().join(rel);

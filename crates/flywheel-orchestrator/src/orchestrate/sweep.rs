@@ -1,7 +1,3 @@
-//! The loop's background and bookkeeping passes: the steering reconciler,
-//! the expired-lease sweep, the entry-time stranded recovery, the
-//! `source_syncs` catalog pass, and the per-pass graph-snapshot assembly.
-
 use crate::claims::{
     ClaimStore, ClaimStoreError, GraphSnapshotItem, SourceSyncRecord, WorkItemObservation,
 };
@@ -21,20 +17,12 @@ use super::OrchestrateError;
 use super::prereqs::stranded_run_ids;
 use super::scope::{TaskScope, in_scope};
 
-/// Emit one line to the optional log.
 pub(super) fn emit(log: Option<&LogSink>, line: impl AsRef<str>) {
     if let Some(log) = log {
         log(line.as_ref());
     }
 }
 
-/// `(run_id, task_id)` for every lifecycle currently in flight, sorted by
-/// run id.
-///
-/// Only `running` / `validating` qualify: those have a live worker session
-/// an `interrupt` command can reach. `AWAITING_APPROVAL` is deliberately
-/// excluded -- a parked gate has no session to interrupt and its
-/// disposition belongs to the approve / reject resolver.
 fn live_run_rows(control: &dyn HarnessStore) -> Result<Vec<(String, String)>, StoreError> {
     let filter = LifecycleFilter::default().with_statuses([Status::Running, Status::Validating]);
     let mut rows: Vec<(String, String)> = control
@@ -46,15 +34,6 @@ fn live_run_rows(control: &dyn HarnessStore) -> Result<Vec<(String, String)>, St
     Ok(rows)
 }
 
-/// Enqueue `interrupt` for live runs whose item the source dropped.
-///
-/// `wanted_task_ids` is the current listing; any in-flight run whose task id
-/// is absent gets one `interrupt` control command (the store-routed path:
-/// the run's own watcher applies it, so this works for peer workers' runs
-/// too). `already_signaled` is the caller-owned dedup set: a run is signaled
-/// at most once per session even though it stays `running` until the
-/// watcher acts. A scoped session (`scope`) only ever signals its own
-/// members' runs. Returns the run ids newly signaled.
 pub fn reconcile_live_runs(
     control: &dyn HarnessStore,
     wanted_task_ids: &BTreeSet<String>,
@@ -85,13 +64,6 @@ pub fn reconcile_live_runs(
     Ok(signaled)
 }
 
-/// Tick [`reconcile_live_runs`] every `interval` seconds (the steering
-/// bridge). Runs as a sibling tokio task while the loop awaits drives.
-///
-/// Failure posture: a listing failure NEVER interrupts anything -- a
-/// tracker hiccup must not be read as "all work vanished" -- and a store
-/// error skips the tick. Both are logged and retried next tick; the task
-/// only exits by abort.
 pub(super) async fn source_reconcile_loop(
     source: Arc<dyn WorkSource>,
     control: Arc<dyn HarnessStore>,
@@ -103,9 +75,6 @@ pub(super) async fn source_reconcile_loop(
     let mut already_signaled: HashSet<String> = HashSet::new();
     loop {
         tokio::time::sleep(std::time::Duration::from_secs_f64(interval)).await;
-        // The wanted set is every id the source lists this tick -- a listed
-        // item is never interrupted, even one the graph would isolate for a
-        // structural defect (it is still listed work).
         let wanted: BTreeSet<String> = match source.list_work() {
             Ok(items) => items.into_iter().map(|item| item.task.id).collect(),
             Err(err) => {
@@ -148,13 +117,6 @@ pub(super) async fn source_reconcile_loop(
     }
 }
 
-/// Run one `list_work()` pass and persist it as a `source_syncs` run.
-///
-/// On success it upserts every observed item, replaces each item's
-/// dependency edges, marks previously-seen-but-now-absent items disappeared,
-/// and finishes `status = "ok"`. On a failed listing it finishes `"error"`
-/// with a non-empty error and marks NOTHING disappeared -- a tracker hiccup
-/// is never read as task disappearance.
 pub fn sync_work_source(
     source: &dyn WorkSource,
     store: &dyn ClaimStore,
@@ -202,13 +164,6 @@ fn observation_for(item: &WorkItem) -> WorkItemObservation {
     }
 }
 
-/// Materialize each pass work item's full cross-section for one snapshot.
-///
-/// A pure read: provenance and scheduling metadata off the pass's items,
-/// lifecycle `state` and `ready` membership off the same `states` and
-/// `ready_set` the scheduler grades eligibility from, `claim_holder` off the
-/// live claim store, `resolved_prerequisites` off the validated graph. It
-/// observes the scheduler's inputs and never mutates them.
 pub fn assemble_graph_snapshot_items(
     items: &[WorkItem],
     graph: &WorkGraph,
@@ -259,15 +214,6 @@ pub fn assemble_graph_snapshot_items(
         .collect())
 }
 
-/// Finalize stranded lifecycles whose task has no live owner.
-///
-/// A lifecycle stuck in `running` / `validating` is stranded only if no
-/// worker is actually running it; with peers, a peer's live run looks
-/// identical. The claim is the liveness signal: acquiring a task's claim
-/// proves no live worker holds it, so its stranded lifecycle is safe to
-/// finalize. A task a peer actively runs cannot be claimed and is left
-/// untouched. Keyless acquires (bookkeeping never queues behind a shared
-/// file key). A scoped session (`scope`) only recovers its own members.
 #[allow(clippy::too_many_arguments)]
 pub fn recover_claimable_stranded(
     control: &Arc<dyn HarnessStore>,
@@ -297,7 +243,6 @@ pub fn recover_claimable_stranded(
             steal_grace_seconds,
         )?
         else {
-            // A live peer owns this task; its run is not stranded.
             continue;
         };
         let options = FinalizeStrandedOptions {
@@ -314,12 +259,6 @@ pub fn recover_claimable_stranded(
     Ok(recovered)
 }
 
-/// One expired-lease sweep: finalize claimable stranded lifecycles, then
-/// reap any remaining lapsed claim rows (spec 00069, criteria #1/#2).
-///
-/// Returns `(recovered_run_ids, released_task_ids)`. A scoped session
-/// (`scope`) finalizes only its own members' strands; reaping a lapsed
-/// claim row (no live owner, no lifecycle change) stays fleet-wide.
 #[allow(clippy::too_many_arguments)]
 pub fn sweep_expired_leases(
     control: &Arc<dyn HarnessStore>,
@@ -345,9 +284,6 @@ pub fn sweep_expired_leases(
     Ok((recovered, released))
 }
 
-/// Tick [`sweep_expired_leases`] every `interval` seconds while the loop
-/// drives. A store error skips the tick and is retried; the task only
-/// exits by abort.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn lease_sweep_loop(
     control: Arc<dyn HarnessStore>,

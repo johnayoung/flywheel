@@ -1,29 +1,3 @@
-//! Fold a normalized event stream into a [`CompletedRun`].
-//!
-//! Adapters own vendor semantics by shaping event payloads; the folder only
-//! aggregates. Payload keys the folder reads:
-//!
-//! - `session.started`: `session_id`
-//! - `message.assistant`: `text`, `usage` (turn-cumulative token mapping)
-//! - `context.usage`: `usage` (same shape; lets adapters report usage on
-//!   assistant messages that carry no text block, e.g. tool-use-only turns)
-//! - `tool.started`: `tool_use_id`, `tool_name`, `tool_input`
-//! - `tool.finished`: `tool_use_id`, `is_error`, `content`
-//! - `permission.denied`: `tool_name` (rest kept as detail)
-//! - `rate.limited`: `resets_at_epoch` (rest kept as detail)
-//! - `session.finished`: `normalized_stop` (a [`StopReason`] string,
-//!   adapter-computed), `stop_reason` (native), `subtype`, `is_error`,
-//!   `num_turns`, `total_cost_usd`, `usage` (authoritative when present),
-//!   `result_text` (transcript fallback), `session_id`
-//!
-//! One process can finish more than once: Claude Code re-enters the same
-//! session when a background task it started ends after the turn did, and
-//! each re-entry ends with its own `session.finished`. `num_turns` and
-//! `usage` there count that segment only, so they are summed;
-//! `total_cost_usd` is session-cumulative, so the last one stands. The
-//! text of the last segment that said anything is kept apart
-//! ([`CompletedRun::last_segment_text`]): it is the agent's latest answer.
-
 use crate::events::{AgentEvent, EventType, Payload};
 use crate::models::{
     AgentExit, AgentFault, CompletedRun, PermissionDenial, RateLimitInfo, RunFailure, StopInfo,
@@ -32,8 +6,6 @@ use crate::models::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Project a JSON object of numeric counters onto a [`Usage`] map. Bools and
-/// non-numbers are skipped; floats are truncated.
 pub fn usage_from(payload: &Payload, key: &str) -> Usage {
     let mut out = Usage::new();
     if let Some(Value::Object(raw)) = payload.get(key) {
@@ -46,7 +18,6 @@ pub fn usage_from(payload: &Payload, key: &str) -> Usage {
     out
 }
 
-/// Integer view of a JSON number (floats truncate); `None` for anything else.
 pub fn number_as_i64(value: &Value) -> Option<i64> {
     match value {
         Value::Number(n) => n
@@ -57,7 +28,6 @@ pub fn number_as_i64(value: &Value) -> Option<i64> {
     }
 }
 
-/// Float view of a JSON number; `None` for anything else (bools included).
 pub fn number_as_f64(value: &Value) -> Option<f64> {
     match value {
         Value::Number(n) => n.as_f64(),
@@ -65,7 +35,6 @@ pub fn number_as_f64(value: &Value) -> Option<f64> {
     }
 }
 
-/// Accumulates one run's events. Single-threaded; feed in arrival order.
 #[derive(Debug, Default)]
 pub struct EventFolder {
     texts: Vec<String>,
@@ -77,10 +46,8 @@ pub struct EventFolder {
     rate_limits: Vec<RateLimitInfo>,
     assistant_usage: Usage,
     finished: Option<Payload>,
-    /// Summed over every `session.finished` (each counts its segment).
     finished_turns: Option<i64>,
     finished_usage: Usage,
-    /// Where each segment's text begins in `texts` (after the first).
     segment_starts: Vec<usize>,
     event_count: u64,
 }
@@ -199,8 +166,6 @@ impl EventFolder {
             .unwrap_or_default()
     }
 
-    /// The text of the last segment that has any (the whole text when the
-    /// run never re-entered).
     fn last_segment_text(&self) -> String {
         let mut end = self.texts.len();
         for &start in self.segment_starts.iter().rev().chain(std::iter::once(&0)) {
@@ -411,8 +376,6 @@ mod tests {
         assert_eq!(got["output_tokens"], 44);
     }
 
-    /// reland-verb-t1 (noise floor, 2026-11-19): background check.sh runs
-    /// re-entered one process three times; the store kept 3 turns of 68.
     #[test]
     fn turns_and_usage_sum_over_re_entered_segments() {
         let mut folder = EventFolder::new();
@@ -442,7 +405,6 @@ mod tests {
         folder.feed(&event(EventType::AssistantMessage, json!({"text": "one "})));
         folder.feed(&event(EventType::AssistantMessage, json!({"text": "A"})));
         folder.feed(&finished(json!({"num_turns": 2})));
-        // A re-entry that said nothing, then one that did.
         folder.feed(&finished(json!({"num_turns": 0})));
         folder.feed(&event(EventType::AssistantMessage, json!({"text": "B"})));
         folder.feed(&finished(json!({"num_turns": 1})));
@@ -451,18 +413,15 @@ mod tests {
         assert_eq!(run.final_text, "one AB");
         assert_eq!(run.last_segment_text, "B");
 
-        // Never re-entered: the whole text.
         let mut single = EventFolder::new();
         single.feed(&event(EventType::AssistantMessage, json!({"text": "x"})));
         single.feed(&event(EventType::AssistantMessage, json!({"text": "y"})));
         single.feed(&finished(json!({})));
         assert_eq!(single.completed(exit(), None, None).last_segment_text, "xy");
 
-        // Cut off mid-segment: the unfinished tail is the latest.
         folder.feed(&event(EventType::AssistantMessage, json!({"text": "C"})));
         assert_eq!(folder.completed(exit(), None, None).last_segment_text, "C");
 
-        // No text blocks at all: the result text.
         let mut bare = EventFolder::new();
         bare.feed(&finished(json!({"result_text": "only"})));
         assert_eq!(bare.completed(exit(), None, None).last_segment_text, "only");

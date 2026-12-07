@@ -1,27 +1,9 @@
-//! The setting-sources canary: proof, before any trial runs, that this
-//! build of Claude Code still leaves out every user-level layer when told
-//! `--setting-sources project,local`.
-//!
-//! A scratch config dir is given a canary skill, a canary MCP server, a
-//! canary `SessionStart` hook, and a canary CLAUDE.md, and Claude Code is
-//! started twice with no credentials at all (it reports its session setup
-//! before any API call, so nothing is spent and no account is touched):
-//!
-//! * the **control** run includes `user`: the canary skill and MCP server
-//!   must be listed and the hook must fire (else the canary cannot see
-//!   anything and proves nothing);
-//! * the **trial** run uses the variant's sources: none of them may appear.
-//!
-//! Either failing stops the replay, naming what leaked.
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// The canary's name: its skill, MCP server, and marker.
 pub const CANARY: &str = "fw-eval-canary";
 
-/// What one canary run saw.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Seen {
     pub skill: bool,
@@ -149,9 +131,6 @@ fn run_once(
     })
 }
 
-/// Prove `claude` leaves out user-level layers under `sources`
-/// (comma-joined), in `scratch` (created), with `env` set the way the
-/// trial's worker sets it (a variant's `PATH`). `Err` names what failed.
 pub fn check(
     claude: &Path,
     sources: &[String],
@@ -187,14 +166,11 @@ pub fn check(
     Ok(())
 }
 
-// Unix-only: the tests drive scripts, modes, and signals.
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// A stand-in CLI: lists the canary and fires the hook when `user` is
-    /// among the sources (`honors`), or always (`!honors`).
     fn fake_claude(dir: &Path, honors: bool) -> PathBuf {
         let path = dir.join(if honors { "claude-good" } else { "claude-bad" });
         let gate = if honors {
@@ -246,8 +222,6 @@ mod tests {
         assert!(err.contains("inconclusive"), "{err}");
     }
 
-    /// The real Claude Code on this machine, when there is one (no
-    /// credentials are used and nothing is spent).
     #[test]
     fn the_installed_claude_code_honors_setting_sources() {
         let installed = Command::new("claude")

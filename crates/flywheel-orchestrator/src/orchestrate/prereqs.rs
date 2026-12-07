@@ -1,8 +1,3 @@
-//! The workflow pieces the loop depends on: the latest-lifecycle read, the stranded-run query, the
-//! retry / turn defaults, the landed-only prerequisite predicate (spec
-//! 00086, D-4), and the git-backed phase-prerequisite reachability hold
-//! (spec 00079, #7).
-
 use crate::claims::{ClaimStore, ClaimStoreError, RESOLUTION_ATTRIBUTIONS, STOP_RESOLVED};
 use crate::rollup::{PrerequisiteReachabilityHold, TaskState, TaskStatusRow};
 use chrono::{DateTime, Utc};
@@ -13,15 +8,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::process::Command;
 
-/// Default agent turn cap per iteration (`flywheel_core.workflow`).
 pub const DEFAULT_MAX_TURNS: u32 = 500;
-/// Default harness retry budget after `failed_validation`.
 pub const DEFAULT_MAX_RETRIES: u32 = 1;
 
-/// The statuses a lifecycle is stranded in when no worker owns it.
 pub const STRANDED_STATUSES: [Status; 2] = [Status::Running, Status::Validating];
 
-/// The most recent lifecycle for a task, as the pull-based CLI reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LatestLifecycleRow {
     pub run_id: String,
@@ -31,12 +22,6 @@ pub struct LatestLifecycleRow {
     pub awaiting_manual_ordinal: Option<u32>,
 }
 
-/// `(run_id, status, error, blocked_requires_json, awaiting_manual_ordinal)`
-/// of the most recent lifecycle for `task_id`, or `None`.
-///
-/// The by-task-id lookup goes through the public `list_lifecycles` surface:
-/// the most-recently-updated lifecycle is the first element of the
-/// `(updated_at DESC, run_id DESC)` ordered result on every backend.
 pub fn latest_lifecycle_row<S: LifecycleStore + ?Sized>(
     store: &S,
     task_id: &str,
@@ -51,13 +36,6 @@ pub fn latest_lifecycle_row<S: LifecycleStore + ?Sized>(
     }))
 }
 
-/// Run ids whose lifecycle is mid-attempt (`running` / `validating`) with
-/// no live worker, oldest-updated first (the historical contract), optionally
-/// filtered to one task.
-///
-/// There is no process-level liveness check here: the caller uses this only
-/// at boundaries where it knows which runs it owns (the claim is the
-/// liveness signal the orchestrate loop uses).
 pub fn stranded_run_ids<S: LifecycleStore + ?Sized>(
     store: &S,
     task_id: Option<&str>,
@@ -70,9 +48,6 @@ pub fn stranded_run_ids<S: LifecycleStore + ?Sized>(
     Ok(lifecycles.into_iter().rev().map(|lc| lc.run_id).collect())
 }
 
-// --- Landed-only prerequisite satisfaction (spec 00086, D-4) -------------------------
-
-/// A failed read of the records the landed-only predicate consults.
 #[derive(Debug, thiserror::Error)]
 pub enum LandingRecordError {
     #[error("{0}")]
@@ -108,28 +83,18 @@ impl From<LandingRecordError> for crate::workflow::WorkflowError {
     }
 }
 
-/// A DONE prerequisite whose work has not landed, so it does not satisfy
-/// its dependents yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnlandedPrerequisite {
-    /// The prerequisite's task id.
     pub task_id: String,
-    /// Its latest DONE run.
     pub run_id: String,
-    /// The latest unresolved landing park's kind; empty while the landing
-    /// is still in flight in a live worker.
     pub park_kind: String,
 }
 
 impl UnlandedPrerequisite {
-    /// True while the prerequisite's landing is still in progress (no park
-    /// yet, its claim held by a live worker).
     pub fn in_flight(&self) -> bool {
         self.park_kind.is_empty()
     }
 
-    /// The operator-facing hold reason: the park kind and the `fw reland`
-    /// hint, or that the landing is still in progress.
     pub fn describe(&self) -> String {
         if self.in_flight() {
             format!("{} (landing in progress)", self.task_id)
@@ -142,11 +107,6 @@ impl UnlandedPrerequisite {
     }
 }
 
-/// True when an attributed `stop-resolved` marker for `task_id` (the
-/// operator's `resolve`, the archive probe, or `reland`) is at least as
-/// recent as `run_id`'s latest landing park -- the recency rule the
-/// re-driver, `status`, and `resolve` apply. A park appended after the
-/// marker is a fresh strand.
 pub fn resolved_since_latest_park(
     control: &dyn HarnessStore,
     claims: &dyn ClaimStore,
@@ -170,18 +130,6 @@ pub fn resolved_since_latest_park(
         .is_some_and(|park| park.ts <= resolved_at))
 }
 
-/// The ONE landed-only prerequisite predicate: `Some` when `task_id`'s
-/// latest DONE run does not (yet) satisfy its dependents.
-///
-/// Unsatisfied when that run has no `Landed` witness and either its latest
-/// landing park has no attributed resolution at least as recent as it, or
-/// it never parked and the task's claim is still held by a live worker
-/// (the DONE-before-landed window between harness completion and submit).
-/// `None` -- satisfied exactly as before -- when the run landed (including
-/// `Landed{pr}` under the PR strategy, D-8), never parked and is not
-/// mid-landing, or its park was resolved; also `None` when the task has no
-/// DONE run at all (that is ordinary not-done, not this predicate's
-/// concern).
 pub fn unlanded_prerequisite(
     control: &dyn HarnessStore,
     claims: &dyn ClaimStore,
@@ -234,11 +182,6 @@ pub fn unlanded_prerequisite(
     }))
 }
 
-/// The unlanded prerequisites of `prerequisites`, in the given order.
-///
-/// Only a prerequisite `rows` lists as DONE is consulted: a not-done one
-/// is already unsatisfied, and an unlisted (archived) one stays satisfied
-/// -- a phase archives only after its landed predicate passed.
 pub fn unlanded_prerequisites_of(
     control: &dyn HarnessStore,
     claims: &dyn ClaimStore,
@@ -261,11 +204,6 @@ pub fn unlanded_prerequisites_of(
     Ok(unlanded)
 }
 
-/// Every not-done listed task held behind at least one unlanded
-/// prerequisite, keyed by the dependent, each with its unlanded
-/// prerequisites in its prerequisite order. The row-level form status,
-/// rollup and the hub render; selection and scope admission apply the
-/// same predicate.
 pub fn unlanded_prerequisite_holds(
     control: &dyn HarnessStore,
     claims: &dyn ClaimStore,
@@ -306,9 +244,6 @@ pub fn unlanded_prerequisite_holds(
     Ok(holds)
 }
 
-/// Run `git -C <repo_root> <args>` and return `(exit_code, stdout)`.
-/// Failure here is data (the probe degrades to "not reachable") rather than
-/// an operator-actionable error, so stderr is discarded.
 fn git_capture(repo_root: &Path, args: &[&str]) -> (i32, String) {
     match Command::new("git")
         .arg("-C")
@@ -324,11 +259,6 @@ fn git_capture(repo_root: &Path, args: &[&str]) -> (i32, String) {
     }
 }
 
-/// The phase directory name a file-backed row belongs to, or `""`.
-///
-/// Mirrors the phase key the archive sweep derives from `active/<phase>`:
-/// the task file's parent directory name; a pathless row (external source)
-/// has no phase directory, so the reachability hold does not apply.
 fn phase_of_row(row: &TaskStatusRow) -> String {
     row.task_file
         .as_deref()
@@ -338,7 +268,6 @@ fn phase_of_row(row: &TaskStatusRow) -> String {
         .unwrap_or_default()
 }
 
-/// True when any `flywheel/phase/<phase>` integration branch exists.
 fn phase_branches_present(repo_root: &Path) -> bool {
     let (rc, out) = git_capture(
         repo_root,
@@ -351,8 +280,6 @@ fn phase_branches_present(repo_root: &Path) -> bool {
     rc == 0 && !out.trim().is_empty()
 }
 
-/// Resolve the phase integration branch tip commit, or `None` when the ref
-/// does not exist.
 fn resolve_phase_branch_tip(repo_root: &Path, phase_branch: &str) -> Option<String> {
     let reference = format!("refs/heads/{phase_branch}");
     let (rc, out) = git_capture(repo_root, &["rev-parse", "--verify", "--quiet", &reference]);
@@ -363,31 +290,11 @@ fn resolve_phase_branch_tip(repo_root: &Path, phase_branch: &str) -> Option<Stri
     (!tip.is_empty()).then(|| tip.to_owned())
 }
 
-/// True when `ancestor` is reachable from `rev`. Non-zero (including an
-/// unresolvable revision) reads as "not an ancestor" so an unresolvable base
-/// fails closed.
 fn is_ancestor(repo_root: &Path, ancestor: &str, rev: &str) -> bool {
     let (rc, _) = git_capture(repo_root, &["merge-base", "--is-ancestor", ancestor, rev]);
     rc == 0
 }
 
-/// Dependents to withhold because a DONE cross-phase prerequisite's landed
-/// work is not yet reachable from the base they would branch from.
-///
-/// The subtractive complement of `satisfied_prerequisites_from_store`: that
-/// extends satisfaction to unlisted store-DONE ids; this removes it from a
-/// listed prerequisite that is DONE but whose phase has not merged. Under
-/// the phase strategy each phase lands onto `flywheel/phase/<phase>` and a
-/// dependent in another phase branches from the true base, which cannot see
-/// that work until the phase PR merges -- so the dependent is held (never
-/// parked/failed) until reachability holds.
-///
-/// Returns an empty map (a total no-op) when `repo_root`/`true_base` is
-/// absent or no `flywheel/phase/*` branch exists. A hold is recorded only
-/// for a listed prerequisite in a *different* phase than the dependent,
-/// classified DONE, whose phase branch tip is not an ancestor of
-/// `true_base`. A prerequisite whose phase branch no longer resolves is
-/// reachable and never holds; so is an unlisted one.
 pub fn reachability_held_prerequisites(
     rows: &[TaskStatusRow],
     repo_root: Option<&Path>,

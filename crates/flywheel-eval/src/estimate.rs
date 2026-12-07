@@ -1,41 +1,19 @@
-//! What a replay will cost before it runs, from what trials cost before.
-//!
-//! Each cell's prior is the first of:
-//!
-//! 1. the median cost of this task under this variant in earlier trials;
-//! 2. the median cost of this task under any variant;
-//! 3. the task's original run cost (recorded in the set at mining);
-//! 4. the median of the cells that have one.
-//!
-//! The spread: each cell's cost is taken to vary with the measured
-//! run-to-run coefficient of variation (the noise floor's 10% unless the
-//! history says otherwise), independently, so the total's P90 is
-//! `mean + 1.2816 * sqrt(sum of variances)`. Wall time is the median
-//! trial duration times the cells over the parallelism.
-
 use std::collections::BTreeMap;
 
 use crate::set::SetManifest;
 use crate::store::{TrialRow, TrialStatus};
 
-/// The run-to-run cost CV the noise floor measured (2026-11-20).
 pub const NOISE_FLOOR_COST_CV: f64 = 0.10;
-/// The noise floor's median trial wall time (seconds), the fallback when
-/// no trial has a duration.
 pub const NOISE_FLOOR_TRIAL_SECS: f64 = 21.0 * 60.0;
-/// z for a one-sided 90th percentile.
 const Z90: f64 = 1.281_551_6;
 
-/// One cell's prior and where it came from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prior {
     pub cost_usd: f64,
     pub secs: f64,
-    /// `this variant`, `any variant`, `original run`, or `set median`.
     pub source: &'static str,
 }
 
-/// The median of `xs` (`None` when empty).
 pub fn median(xs: &[f64]) -> Option<f64> {
     if xs.is_empty() {
         return None;
@@ -50,7 +28,6 @@ pub fn median(xs: &[f64]) -> Option<f64> {
     })
 }
 
-/// Earlier finished trials, by task and by (task, variant).
 #[derive(Debug, Default)]
 pub struct History {
     by_cell: BTreeMap<(String, String), Vec<(f64, f64)>>,
@@ -58,7 +35,6 @@ pub struct History {
 }
 
 impl History {
-    /// Index every graded trial (done, with a cost).
     pub fn from_trials<'a>(trials: impl IntoIterator<Item = &'a TrialRow>) -> Self {
         let mut h = Self::default();
         for t in trials {
@@ -75,8 +51,6 @@ impl History {
         h
     }
 
-    /// The run-to-run cost CV within (task, variant) cells that have two
-    /// or more trials, pooled; `None` without such cells.
     pub fn cost_cv(&self) -> Option<f64> {
         let mut cvs = Vec::new();
         for points in self.by_cell.values().filter(|p| p.len() >= 2) {
@@ -92,7 +66,6 @@ impl History {
     }
 }
 
-/// The prior of every (task, variant) cell.
 pub fn priors(
     manifest: &SetManifest,
     variants: &[String],
@@ -159,20 +132,16 @@ pub fn priors(
     out
 }
 
-/// A replay's estimate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Estimate {
     pub cells: usize,
     pub mean_usd: f64,
     pub p90_usd: f64,
-    /// Wall hours at the given parallelism.
     pub wall_hours: f64,
     pub cost_cv: f64,
-    /// Cells per prior source.
     pub sources: BTreeMap<&'static str, usize>,
 }
 
-/// Estimate `k` trials of every task under every variant at `parallel`.
 pub fn estimate(
     manifest: &SetManifest,
     variants: &[String],
@@ -293,7 +262,6 @@ mod tests {
         assert!((e.p90_usd - (36.0 + Z90 * var.sqrt())).abs() < 1e-9);
         assert!((e.wall_hours - 12.0 * NOISE_FLOOR_TRIAL_SECS / 3.0 / 3600.0).abs() < 1e-9);
         assert_eq!(e.sources["original run"], 4);
-        // A measured CV replaces the default.
         let trials = [done("t1", "va", 2.0, 60.0), done("t1", "va", 3.0, 60.0)];
         let cv = History::from_trials(&trials).cost_cv().unwrap();
         assert!((cv - (0.5f64.sqrt() / 2.5)).abs() < 1e-9);

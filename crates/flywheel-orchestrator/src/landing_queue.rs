@@ -1,29 +1,3 @@
-//! The machine-local landing queue (spec 00089, D-1/D-5/D-7).
-//!
-//! A merge-strategy landing enters a FIFO queue of files beside the
-//! project's merge lock ([`queue_dir_beside`] of
-//! [`crate::home::ProjectPaths::merge_lock`], i.e.
-//! [`crate::home::ProjectPaths::landing_queue`]). It is scoped exactly like
-//! the `flock` it sits beside: one queue per machine, never a store table.
-//!
-//! * An **entry** (`<queued_at>-<run>.entry.json`) is written when the
-//!   owning worker reaches the landing (run DONE, held-out gate
-//!   `pass`/`no_gate`, lease re-confirmed). It carries the task, run, owner
-//!   worker, `queued_at`, and the full [`SubmitRequest`] so whichever worker
-//!   holds the merge lock can land it.
-//! * A **settlement** (`<run>.settled.json`) is written by the lock holder
-//!   once the entry's landing settled (landed, parked, or no-op); the owner
-//!   takes it and returns that exact [`SubmitOutcome`] (D-6).
-//! * **Liveness** is the one predicate [`owner_is_live`]: the entry's task
-//!   claim is held by its owner with an unexpired lease. A dead entry is
-//!   dropped, never landed (D-7), and the same predicate filters what
-//!   readers report, so a SIGKILLed owner's entry vanishes within one lease
-//!   window.
-//!
-//! The owner keeps its claim, lease, and conflict keys from the held-out
-//! gate through the queue wait to the settlement (D-9): nothing here
-//! touches the claim.
-
 use crate::claims::{ClaimStore, ClaimStoreError};
 use crate::strategy::{SubmitOutcome, SubmitRequest};
 use chrono::{DateTime, Utc};
@@ -37,14 +11,11 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// The queue directory's name, beside the project's `.merge.lock`.
 pub const LANDING_QUEUE_DIR: &str = ".landing-queue";
 
 const ENTRY_SUFFIX: &str = ".entry.json";
 const SETTLED_SUFFIX: &str = ".settled.json";
 
-/// The queue directory beside `lock_path` (the merge lock). For a project
-/// this equals [`crate::home::ProjectPaths::landing_queue`].
 pub fn queue_dir_beside(lock_path: &Path) -> PathBuf {
     lock_path
         .parent()
@@ -52,14 +23,10 @@ pub fn queue_dir_beside(lock_path: &Path) -> PathBuf {
         .join(LANDING_QUEUE_DIR)
 }
 
-/// A fresh, never-reused batch id (a lone landing gets its own).
 pub fn fresh_batch_id() -> String {
     format!("batch-{}", uuid::Uuid::new_v4().simple())
 }
 
-// --- errors -------------------------------------------------------------------
-
-/// A queue file could not be read, written, or decoded.
 #[derive(Debug, thiserror::Error)]
 pub enum LandingQueueError {
     #[error("landing queue I/O at {}: {source}", path.display())]
@@ -85,14 +52,6 @@ fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> LandingQueueError + '_ 
     }
 }
 
-// --- the ticket ----------------------------------------------------------------
-
-/// What a landing needs to enter the queue: the owning worker and the claim
-/// store + clock the liveness predicate reads.
-///
-/// Only the orchestrator's normal landing (`DriveContext`) stamps one on its
-/// [`SubmitRequest`]; `fw reland`, the landing re-driver, and every other
-/// caller leave it unset and land directly under the merge lock.
 #[derive(Clone)]
 pub struct LandingTicket {
     pub owner: String,
@@ -109,7 +68,6 @@ impl LandingTicket {
         }
     }
 
-    /// [`owner_is_live`] for `entry` at this ticket's clock.
     pub fn entry_is_live(&self, entry: &QueueEntry) -> Result<bool, ClaimStoreError> {
         owner_is_live(
             self.claims.as_ref(),
@@ -128,16 +86,12 @@ impl fmt::Debug for LandingTicket {
     }
 }
 
-/// Tickets compare by owner: the store and clock handles are not data.
 impl PartialEq for LandingTicket {
     fn eq(&self, other: &Self) -> bool {
         self.owner == other.owner
     }
 }
 
-/// The one liveness predicate: `task_id`'s claim is held by `owner` with a
-/// lease that has not lapsed at `now` (a lease expiring at `now` is lapsed,
-/// matching the claim sweep's `lease_expires_at <= now`).
 pub fn owner_is_live(
     claims: &dyn ClaimStore,
     task_id: &str,
@@ -149,13 +103,6 @@ pub fn owner_is_live(
         .is_some_and(|claim| claim.worker_id == owner && claim.lease_expires_at > now))
 }
 
-// --- records -------------------------------------------------------------------
-
-/// One queued landing.
-///
-/// `batch` is unset while the entry waits and set by the merge-lock holder
-/// the moment it starts landing the entry: it is exactly the batch recorded
-/// on the entry's `Landed` witness.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueueEntry {
     pub task_id: String,
@@ -173,13 +120,11 @@ impl QueueEntry {
         format!("{nanos:020}-{}{ENTRY_SUFFIX}", file_safe(&self.run_id))
     }
 
-    /// Whether the lock holder is landing this entry right now.
     pub fn is_verifying(&self) -> bool {
         self.batch.is_some()
     }
 }
 
-/// The settled outcome of one entry, left for its owner.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settlement {
     pub task_id: String,
@@ -200,12 +145,6 @@ fn file_safe(raw: &str) -> String {
         .collect()
 }
 
-// --- the queue -----------------------------------------------------------------
-
-/// The queue directory and its file operations. Every mutation is a
-/// temp-file write + rename, so a reader never sees a torn record. Callers
-/// serialize mutations other than [`LandingQueue::enqueue`] under the merge
-/// lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandingQueue {
     dir: PathBuf,
@@ -216,7 +155,6 @@ impl LandingQueue {
         Self { dir: dir.into() }
     }
 
-    /// The queue beside the merge lock at `lock_path`.
     pub fn beside_lock(lock_path: &Path) -> Self {
         Self::at(queue_dir_beside(lock_path))
     }
@@ -269,8 +207,6 @@ impl LandingQueue {
         Ok(paths)
     }
 
-    /// Append `request` to the queue as owned by `owner`, stamped
-    /// `queued_at`. The request's ticket is not persisted.
     pub fn enqueue(
         &self,
         request: &SubmitRequest,
@@ -287,7 +223,6 @@ impl LandingQueue {
             batch: None,
             request: stored,
         };
-        // A re-enqueue of the same run (a retried submit) replaces its entry.
         self.remove_run_entries(&entry.run_id)?;
         self.write_json(&entry.file_name(), &entry)?;
         Ok(entry)
@@ -302,8 +237,6 @@ impl LandingQueue {
         Ok(())
     }
 
-    /// Every decodable entry, live or not. An entry file that cannot be
-    /// read or decoded (a foreign or torn file) is skipped.
     fn raw_entries(&self) -> Result<Vec<QueueEntry>, LandingQueueError> {
         let mut entries: Vec<QueueEntry> = self
             .list(ENTRY_SUFFIX)?
@@ -319,14 +252,10 @@ impl LandingQueue {
         Ok(entries)
     }
 
-    /// Every entry in FIFO (`queued_at`) order, liveness unfiltered: the
-    /// drain order the merge-lock holder walks.
     pub fn entries(&self) -> Result<Vec<QueueEntry>, LandingQueueError> {
         self.raw_entries()
     }
 
-    /// The entries whose owner is live at `now`, in FIFO order: what every
-    /// reader reports.
     pub fn live_entries(
         &self,
         claims: &dyn ClaimStore,
@@ -341,12 +270,10 @@ impl LandingQueue {
         Ok(live)
     }
 
-    /// Whether `entry` (by run) is still queued.
     pub fn contains(&self, entry: &QueueEntry) -> Result<bool, LandingQueueError> {
         Ok(self.dir.join(entry.file_name()).is_file())
     }
 
-    /// Mark `entry` as being landed through `batch` (state `verifying`).
     pub fn mark_verifying(
         &self,
         entry: &QueueEntry,
@@ -360,9 +287,6 @@ impl LandingQueue {
         Ok(marked)
     }
 
-    /// Return a verifying `entry` to the waiting state (state `queued`):
-    /// its batch's stacked tip failed or could not land, so the entry no
-    /// longer belongs to that batch and waits for its one-at-a-time turn.
     pub fn unmark(&self, entry: &QueueEntry) -> Result<QueueEntry, LandingQueueError> {
         let waiting = QueueEntry {
             batch: None,
@@ -372,13 +296,10 @@ impl LandingQueue {
         Ok(waiting)
     }
 
-    /// Drop `entry` unlanded (its owner is not live).
     pub fn drop_entry(&self, entry: &QueueEntry) -> Result<(), LandingQueueError> {
         self.remove(&entry.file_name())
     }
 
-    /// Record `entry`'s settled `outcome` for its owner, then remove the
-    /// entry: the settlement exists before the entry vanishes.
     pub fn settle(
         &self,
         entry: &QueueEntry,
@@ -394,7 +315,6 @@ impl LandingQueue {
         self.remove(&entry.file_name())
     }
 
-    /// Take (read and remove) the settlement recorded for `run_id`.
     pub fn take_settlement(&self, run_id: &str) -> Result<Option<Settlement>, LandingQueueError> {
         let name = settlement_name(run_id);
         let path = self.dir.join(&name);
@@ -407,8 +327,6 @@ impl LandingQueue {
         Ok(serde_json::from_slice(&bytes).ok())
     }
 
-    /// Remove every settlement whose owner is no longer live (it died after
-    /// another worker landed its entry), so they never accumulate.
     pub fn prune_settlements(
         &self,
         claims: &dyn ClaimStore,
@@ -430,7 +348,6 @@ impl LandingQueue {
         Ok(pruned)
     }
 
-    /// The landing view of every live entry, keyed by task id.
     pub fn landing_views(
         &self,
         claims: &dyn ClaimStore,
@@ -444,15 +361,10 @@ fn settlement_name(run_id: &str) -> String {
     format!("{}{SETTLED_SUFFIX}", file_safe(run_id))
 }
 
-// --- the landing view ------------------------------------------------------------
-
-/// Where a queued task stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LandingState {
-    /// Waiting for the merge-lock holder.
     Queued,
-    /// Being landed (its batch is under the standing verify).
     Verifying,
 }
 
@@ -465,8 +377,6 @@ impl LandingState {
     }
 }
 
-/// The `landing` object every surface reports for a queued task:
-/// `{state, position, queued_at, batch: null|{id, index, size}}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandingView {
     pub state: LandingState,
@@ -475,9 +385,6 @@ pub struct LandingView {
     pub batch: Option<LandedBatch>,
 }
 
-/// Positions over `entries` (already liveness-filtered, any order): 1-based,
-/// entries being landed first, then the waiting ones in FIFO order of
-/// `queued_at`. Keyed by task id.
 pub fn landing_views(entries: &[QueueEntry]) -> BTreeMap<String, LandingView> {
     let mut ordered: Vec<&QueueEntry> = entries.iter().collect();
     ordered.sort_by(|a, b| {
@@ -552,7 +459,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let queue = LandingQueue::at(tmp.path().join("q"));
         assert!(queue.entries().unwrap().is_empty(), "absent dir is empty");
-        // Written out of order by two owners.
         queue.enqueue(&request("c", "run-c"), "w2", at(30)).unwrap();
         queue.enqueue(&request("a", "run-a"), "w1", at(10)).unwrap();
         queue.enqueue(&request("b", "run-b"), "w2", at(20)).unwrap();
@@ -603,8 +509,6 @@ mod tests {
         assert!(views.values().all(|v| v.state == LandingState::Queued));
         assert!(views.values().all(|v| v.batch.is_none()));
 
-        // c is being landed (e.g. a and b's owners are mid-recovery): it
-        // counts first, the waiting ones keep their FIFO order behind it.
         let batch = LandedBatch::single("batch-x");
         let marked = queue.mark_verifying(&c, batch.clone()).unwrap();
         assert!(queue.contains(&marked).unwrap());
@@ -637,13 +541,10 @@ mod tests {
     #[test]
     fn landing_queue_liveness_requires_the_owner_holding_an_unexpired_lease() {
         let claims = InMemoryClaimStore::new();
-        // No claim at all.
         assert!(!owner_is_live(&claims, "a", "w1", at(0)).unwrap());
         claim(&claims, "a", "w1", at(0));
         assert!(owner_is_live(&claims, "a", "w1", at(1)).unwrap());
-        // Held by someone else (a stolen lease) is not live for w1.
         assert!(!owner_is_live(&claims, "a", "w2", at(1)).unwrap());
-        // Lapsed at exactly the expiry instant, and after.
         assert!(!owner_is_live(&claims, "a", "w1", at(60)).unwrap());
         assert!(!owner_is_live(&claims, "a", "w1", at(61)).unwrap());
     }
@@ -657,15 +558,12 @@ mod tests {
         claim(&claims, "b", "w2", at(0));
         queue.enqueue(&request("a", "run-a"), "w1", at(1)).unwrap();
         queue.enqueue(&request("b", "run-b"), "w2", at(2)).unwrap();
-        // Owner w9 holds nothing (its worker was killed and swept).
         queue.enqueue(&request("z", "run-z"), "w9", at(0)).unwrap();
 
         let views = queue.landing_views(&claims, at(5)).unwrap();
         assert_eq!(views.keys().cloned().collect::<Vec<_>>(), vec!["a", "b"]);
         assert_eq!(views["a"].position, 1, "the dead entry takes no position");
         assert_eq!(views["b"].position, 2);
-        // The dead entry is still on disk (only the drainer drops it) but
-        // past every lease window nothing is reported.
         assert_eq!(queue.entries().unwrap().len(), 3);
         assert!(queue.landing_views(&claims, at(120)).unwrap().is_empty());
 
@@ -718,7 +616,6 @@ mod tests {
         queue.drop_entry(&entry).unwrap();
         assert!(!queue.contains(&entry).unwrap());
         assert!(queue.take_settlement("run-a").unwrap().is_none());
-        // Dropping twice is idempotent.
         queue.drop_entry(&entry).unwrap();
     }
 

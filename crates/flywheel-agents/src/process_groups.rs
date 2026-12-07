@@ -1,27 +1,8 @@
-//! Process-wide registry of live child process groups.
-//!
-//! Agents ([`crate::hosts`]) and command graders (flywheel core) each run in
-//! a process group of their own, so a signal aimed at the owning daemon's
-//! group never reaches them. Every such group is registered here for as
-//! long as its leader is unreaped; a daemon's shutdown path calls
-//! [`terminate_all`] (or [`terminate_all_blocking`] on the way out of
-//! `main`) to bring every one of them down instead of orphaning them.
-//!
-//! A [`GroupRegistration`] is the RAII handle: [`GroupRegistration::release`]
-//! once the leader has been reaped; dropping a registration that was never
-//! released SIGKILLs the group, so a dropped run future anywhere cannot
-//! leave its process tree running.
-//!
-//! The registry is global to the process. Signalling it from a test binary
-//! reaches every group any concurrently running test registered, so
-//! [`terminate_all`] is exercised from a dedicated test binary.
-
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// How often the termination sweeps re-probe for surviving groups.
 const SWEEP_POLL: Duration = Duration::from_millis(50);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -33,7 +14,6 @@ fn registry() -> std::sync::MutexGuard<'static, BTreeMap<u64, i32>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// A registered live process group. See the module docs.
 #[derive(Debug)]
 pub struct GroupRegistration {
     id: u64,
@@ -42,7 +22,6 @@ pub struct GroupRegistration {
 }
 
 impl GroupRegistration {
-    /// Register `pgid` (the pid of a child spawned as its own group leader).
     pub fn register(pgid: i32) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         registry().insert(id, pgid);
@@ -57,13 +36,10 @@ impl GroupRegistration {
         self.pgid
     }
 
-    /// Whether the group is still registered (not yet released).
     pub fn is_active(&self) -> bool {
         self.active
     }
 
-    /// Unregister without signalling: the owner reaped the leader.
-    /// Idempotent.
     pub fn release(&mut self) {
         if self.active {
             self.active = false;
@@ -75,23 +51,18 @@ impl GroupRegistration {
 impl Drop for GroupRegistration {
     fn drop(&mut self) {
         if self.active {
-            // The leader was never reaped, so its pid still pins the group
-            // id: no unrelated group can be targeted.
             signal_group(self.pgid, Signal::Kill);
             self.release();
         }
     }
 }
 
-/// The signals the sweeps send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signal {
     Term,
     Kill,
 }
 
-/// Send `signal` to process group `pgid`; `false` when no member is left
-/// (or the platform has no process groups).
 #[cfg(unix)]
 pub fn signal_group(pgid: i32, signal: Signal) -> bool {
     if pgid <= 1 {
@@ -111,8 +82,6 @@ pub fn signal_group(_pgid: i32, _signal: Signal) -> bool {
     false
 }
 
-/// Whether any member of group `pgid` still exists (an unreaped zombie
-/// leader counts).
 #[cfg(unix)]
 pub fn group_alive(pgid: i32) -> bool {
     if pgid <= 1 {
@@ -127,7 +96,6 @@ pub fn group_alive(_pgid: i32) -> bool {
     false
 }
 
-/// Every currently registered process group id.
 pub fn live_groups() -> Vec<i32> {
     let mut groups: Vec<i32> = registry().values().copied().collect();
     groups.sort_unstable();
@@ -141,7 +109,6 @@ fn signal_all(groups: &[i32], signal: Signal) {
     }
 }
 
-/// Registered groups that still have a member.
 fn survivors() -> Vec<i32> {
     live_groups()
         .into_iter()
@@ -149,9 +116,6 @@ fn survivors() -> Vec<i32> {
         .collect()
 }
 
-/// SIGTERM every registered group, give them `grace` to exit, then
-/// SIGKILL whatever is still registered. Returns the number of groups that
-/// were signalled.
 pub async fn terminate_all(grace: Duration) -> usize {
     let groups = live_groups();
     if groups.is_empty() {
@@ -166,8 +130,6 @@ pub async fn terminate_all(grace: Duration) -> usize {
     groups.len()
 }
 
-/// [`terminate_all`] for a caller with no async runtime (the end of
-/// `main`).
 pub fn terminate_all_blocking(grace: Duration) -> usize {
     let groups = live_groups();
     if groups.is_empty() {
@@ -182,18 +144,10 @@ pub fn terminate_all_blocking(grace: Duration) -> usize {
     groups.len()
 }
 
-/// Start [`terminate_all`] with the agent kill grace on the current tokio
-/// runtime and return at once: what a daemon's SIGTERM/SIGINT handler
-/// calls so its agents and graders, each in a group of their own, stop
-/// with it instead of being orphaned when the daemon exits.
 pub fn spawn_shutdown_sweep() -> tokio::task::JoinHandle<usize> {
     tokio::spawn(terminate_all(crate::hosts::DEFAULT_KILL_GRACE))
 }
 
-/// Wait until every registered group has been released by its owner, up to
-/// `timeout`, without signalling anything. `true` when the registry
-/// drained. Lets a caller about to drop its async runtime give in-flight
-/// teardowns (SIGTERM, grace, SIGKILL, reap) the chance to finish.
 pub async fn wait_released(timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
@@ -213,7 +167,6 @@ mod tests {
 
     #[test]
     fn release_unregisters_without_signalling() {
-        // pgid 1 is never signalled (guarded), so this is hermetic.
         let mut registration = GroupRegistration::register(1);
         assert!(registration.is_active());
         assert!(registry().values().any(|pgid| *pgid == 1));

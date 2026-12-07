@@ -1,6 +1,3 @@
-//! `build_cli_plan` flag mapping for the claude-code adapter: the CLI
-//! transport must carry every agent option.
-
 use flywheel_agents::claude_code::{build_cli_plan, cli::build_settings_value};
 use flywheel_agents::{
     AgentConfiguration, AuthenticationPolicy, PermissionPolicy, RunRequest, StdinPlan,
@@ -312,14 +309,10 @@ fn stream_json_routes_permission_prompts_over_stdio() {
         value_after(&argv, "--permission-prompt-tool").as_deref(),
         Some("stdio")
     );
-    // Text input closes stdin: there is no control channel to answer on.
     let text = self::argv(&options(&[("input_mode", json!("text"))]));
     assert!(!text.iter().any(|a| a == "--permission-prompt-tool"));
 }
 
-/// The real `claude` CLI (when installed) accepts the flag pair the plan
-/// emits. Empty stream-json input makes it exit before any API call, so
-/// this spends no credits; an unknown option is rejected up front.
 #[test]
 fn real_cli_accepts_permission_prompt_tool_stdio() {
     let Ok(output) = std::process::Command::new("claude")

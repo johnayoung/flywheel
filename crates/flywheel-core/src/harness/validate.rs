@@ -1,6 +1,3 @@
-//! The `validating` seat: command -> transcript -> rubric graders in cost
-//! order, then the manual gate, the landability gate, and `DONE`.
-
 use super::state::{AttemptError, Run, object, wait_shutdown};
 use super::{HarnessConfig, HarnessError};
 use crate::deadline_config::DeadlineClass;
@@ -27,7 +24,6 @@ fn all_passed(results: &[GraderResultRecord]) -> bool {
     results.iter().all(|r| r.passed)
 }
 
-/// The grader name a result is reported under (its type when unnamed).
 fn grader_label(record: &GraderResultRecord) -> String {
     record
         .grader_name
@@ -49,7 +45,6 @@ fn grader_failure_error(results: &[GraderResultRecord]) -> String {
         .unwrap_or_else(|| "grader failure".to_owned())
 }
 
-/// `checks_failed{check}` naming the first failing grader in `results`.
 fn checks_failed(results: &[GraderResultRecord]) -> StopReason {
     StopReason::ChecksFailed {
         check: results
@@ -60,8 +55,6 @@ fn checks_failed(results: &[GraderResultRecord]) -> StopReason {
     }
 }
 
-/// Finalize `attempt` with `outcome` / `stop_reason` / `error` and
-/// transition `target`.
 fn finalize_and_transition(
     run: &Run,
     attempt: &mut Attempt,
@@ -76,19 +69,6 @@ fn finalize_and_transition(
     Ok(())
 }
 
-/// Run command, transcript, then rubric graders and route the outcome.
-///
-/// - All pass -> manual gate park when the task declares one, else the
-///   landability gate, else `DONE`.
-/// - Command / transcript fail -> `FAILED_VALIDATION`.
-/// - Operator-signal-killed command grader -> `INTERRUPTED`
-///   (`harness.crash` / `grader_signaled`).
-/// - Command grader whose subprocess failed to start -> `INTERNAL_ERROR`
-///   (`harness.crash` / `grader_spawn_failure`).
-/// - Rubric fail with `retry_on_fail` -> `FAILED_VALIDATION`, else
-///   `INTERRUPTED`.
-/// - Judge infrastructure failure -> `INTERNAL_ERROR` (`harness.crash` /
-///   `rubric_judge_error`).
 pub(super) async fn validate(
     task: &Task,
     run: &Run,
@@ -133,7 +113,6 @@ pub(super) async fn validate(
     )?;
     let transcript_passed = all_passed(&transcript_results);
 
-    // Rubric graders only run when command + transcript both passed.
     let mut rubric_results: Vec<GraderResultRecord> = Vec::new();
     let mut rubric_passed = true;
     if command_passed && transcript_passed {
@@ -164,8 +143,6 @@ pub(super) async fn validate(
             )
             .with_judge_retries(config.rubric_judge_retries)
             .with_on_judge_retry(Arc::new(move |grader_name, judge_attempt, reason| {
-                // A judge-infra failure absorbed by the in-place retry
-                // envelope: the judge alone re-runs, the attempt survives.
                 telemetry.emit(
                     "harness.rubric_judge_retry",
                     object(json!({
@@ -225,8 +202,6 @@ pub(super) async fn validate(
     }
 
     if command_passed && transcript_passed && rubric_passed {
-        // A declared ManualGrader: the attempt passed every automated grader
-        // but still owes a human decision -- finalize SUCCEEDED and park.
         if let Some(first_gate) = next_pending_manual_gate(task, None) {
             run.finalize_attempt(
                 attempt,
@@ -238,8 +213,6 @@ pub(super) async fn validate(
             enter_manual_gate(run, attempt, &first_gate, attempt_dir)?;
             return Ok(());
         }
-        // Landability gate (spec 00061): consulted first on the would-be
-        // DONE path; a reason means the change must not land as a success.
         let landability_reason = config
             .landability_gate
             .as_ref()
@@ -335,7 +308,6 @@ pub(super) async fn validate(
                 run,
                 attempt,
                 Outcome::InternalError,
-                // A grader that never ran has no vocabulary name.
                 StopReason::Crash,
                 &error,
                 agent_output,
@@ -367,8 +339,6 @@ pub(super) async fn validate(
         );
     }
 
-    // Rubric failure: the first failing rubric record's grader controls the
-    // retry-on-fail policy.
     let (error, target) = match route_rubric_failure(task, &rubric_results) {
         Some(routing) => (routing.error, routing.status),
         None => (
@@ -387,9 +357,6 @@ pub(super) async fn validate(
     Ok(())
 }
 
-/// Park a lifecycle on a manual-grader gate after automated graders pass:
-/// append `AwaitingApproval`, transition `VALIDATING -> AWAITING_APPROVAL`,
-/// emit `harness.awaiting_approval`.
 pub(super) fn enter_manual_gate(
     run: &Run,
     attempt: &Attempt,
@@ -431,8 +398,6 @@ pub(super) fn awaiting_approval_payload(
     }))
 }
 
-/// Emit `harness.rubric_invoked` / `harness.rubric_verdict` (and
-/// `harness.rubric_unknown` when applicable) for one persisted record.
 fn emit_rubric_events(run: &Run, attempt_number: u32, record: &GraderResultRecord) {
     let summary = record
         .payload

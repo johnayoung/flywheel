@@ -1,6 +1,3 @@
-//! Context recovery (boundary and mid-turn), the mid-turn threshold
-//! observe tiers, and the steering ledger.
-
 use super::support::*;
 use crate::envelope::Intent;
 use crate::events::{DomainEventPayload, replay};
@@ -71,8 +68,6 @@ fn index_of(kinds: &[String], kind: &str, nth: usize) -> usize {
         .unwrap()
 }
 
-// --- Boundary recovery (spec 00018) -----------------------------------------
-
 #[tokio::test]
 async fn over_ratio_continue_triggers_recovery_and_fresh_attempt() {
     let dir = tempfile::tempdir().unwrap();
@@ -125,12 +120,10 @@ async fn over_ratio_continue_triggers_recovery_and_fresh_attempt() {
         payload["summary_digest"]["suggested_next_step_length"],
         handoff.suggested_next_step.len()
     );
-    // The recovery event precedes the recovery attempt's start.
     let kinds = h.sink.kinds("run-recover-happy");
     let recovery_idx = index_of(&kinds, "harness.context_recovery", 0);
     let started_idx = index_of(&kinds, "harness.attempt_started", 1);
     assert!(recovery_idx < started_idx);
-    // Legal edge walk: running -> interrupted -> ready, then attempt 2.
     assert!(
         outcome
             .lifecycle
@@ -147,11 +140,9 @@ async fn over_ratio_continue_triggers_recovery_and_fresh_attempt() {
     assert_eq!(worktree, dir.path());
     assert!(summarizer_prompt.contains("iteration-one transcript"));
     assert!(summarizer_prompt.contains(&task.goal));
-    // The recovery attempt resumes with attempt 2 / iteration 1.
     let requests = calls.lock().unwrap();
     assert_eq!(requests[1].attempt_number, 2);
     assert_eq!(requests[1].iteration_number, 1);
-    // Ledger replay still folds to the stored lifecycle.
     let folded = replay(&h.store.list_domain_events("run-recover-happy").unwrap()).unwrap();
     assert_eq!(folded.status, Status::Done);
     assert_eq!(folded.version, outcome.lifecycle.version);
@@ -342,8 +333,6 @@ async fn missing_worktree_fails_the_summarizer_not_the_run_silently() {
     assert_eq!(summarizer.call_count(), 0);
 }
 
-// --- Mid-turn observe (spec 00019 FR-1..FR-3) ---------------------------------
-
 fn crossings(h: &Harness, run_id: &str) -> Vec<crate::store::TelemetryRecord> {
     h.sink.of_kind(run_id, "harness.context_threshold_crossed")
 }
@@ -485,8 +474,6 @@ async fn emitted_tiers_reset_per_iteration() {
     assert_eq!(by_iter(2), [0.5, 0.75, 0.9]);
 }
 
-/// An invoker that pumps SDK context readings through `context_observer`
-/// before the iteration's messages.
 fn invoker_with_readings(result: IterationResult, readings: Vec<Value>) -> InvokeFn {
     Arc::new(move |request| {
         let result = result.clone();
@@ -546,13 +533,6 @@ async fn sdk_reading_alone_provides_capacity_without_operator_knob() {
     assert_eq!(crossed[0].payload["occupancy_tokens"], 60);
 }
 
-// --- Mid-turn act (spec 00019 FR-4..FR-7) -------------------------------------
-
-/// An invoker honoring the recovery signal mid-stream: on the first call
-/// it pumps `pre_messages` one at a time and, once the harness arms the
-/// signal, returns the FAILURE_HARNESS_RECOVERY result the agents invoker
-/// produces for a harness-initiated interrupt. Later calls return
-/// `after_resume`.
 fn midturn_invoker(pre_messages: Vec<Value>, after_resume: IterationResult) -> (InvokeFn, Calls) {
     let calls: Calls = Arc::new(Mutex::new(Vec::new()));
     let recorded = calls.clone();
@@ -654,8 +634,6 @@ async fn over_ratio_midturn_triggers_recovery_with_trigger_marker() {
         index_of(&kinds, "harness.context_recovery", 0)
             < index_of(&kinds, "harness.attempt_started", 1)
     );
-    // The interrupted iteration never emits iteration_completed; only the
-    // recovery attempt's verify iteration does.
     let completed = h
         .sink
         .of_kind("run-midturn-happy", "harness.iteration_completed");
@@ -666,7 +644,6 @@ async fn over_ratio_midturn_triggers_recovery_with_trigger_marker() {
     assert!(recovery_prompt.contains(&handoff.work_done));
     assert!(!prompt_of(&calls, 0).contains("# Recovery handoff"));
     assert_eq!(summarizer.call_count(), 1);
-    // The summarizer saw the streamed work-so-far, not a returned transcript.
     let (summarizer_prompt, _) = summarizer.calls.lock().unwrap()[0].clone();
     assert!(summarizer_prompt.contains("early-work "));
     assert!(summarizer_prompt.contains("late-work-before-interrupt"));
@@ -808,8 +785,6 @@ async fn midturn_summarizer_failure_routes_to_internal_error() {
 
 #[tokio::test]
 async fn plain_path_invoker_degrades_to_observe_only() {
-    // The plain scripted invoker never polls the recovery signal, so the
-    // boundary check covers the over-ratio tail.
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new();
     let task = task(vec![]);
@@ -834,10 +809,6 @@ async fn plain_path_invoker_degrades_to_observe_only() {
     assert_eq!(recoveries[0].payload["trigger"], "boundary");
 }
 
-// --- Steering ledger (spec 00025 FR-10) ----------------------------------------
-
-/// An invoker standing in for the live watcher: claims the run's pending
-/// commands and feeds each through the harness's `on_command_applied` seam.
 fn steering_invoker(store: Arc<crate::store_memory::InMemoryStore>, run_id: &str) -> InvokeFn {
     let run_id = run_id.to_owned();
     Arc::new(move |request| {
@@ -905,7 +876,6 @@ async fn applied_command_lands_in_ledger_and_clears_queue() {
     assert_eq!(steering[0].command_kind, "say");
     assert_eq!(steering[0].command_payload["text"], "focus on graders");
     assert!(steering[0].command_id.is_some());
-    // The applied queue row was deleted after the event committed.
     assert!(
         h.store
             .claim_commands("run-steer", Utc::now())
@@ -1009,7 +979,6 @@ async fn append_failure_retains_queue_row() {
     .unwrap();
     assert_eq!(outcome.lifecycle.status, Status::Done);
     assert!(steering_events(&failing.inner, "run-steer-fail").is_empty());
-    // The claimed row is retained as the visible trace (claimed, not deleted).
     assert!(
         failing
             .inner

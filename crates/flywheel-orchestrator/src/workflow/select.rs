@@ -1,7 +1,3 @@
-//! Status rows carrying their work item, next-task selection over the
-//! prerequisite DAG, the phase-prerequisite reachability hold, and the
-//! `next` verb.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
@@ -23,12 +19,6 @@ pub use crate::orchestrate::{
     LatestLifecycleRow, latest_lifecycle_row, reachability_held_prerequisites,
 };
 
-/// A status row paired with the work item it classifies.
-///
-/// `crate::rollup::TaskStatusRow` carries the lifecycle-derived snapshot
-/// keyed by task id; the verbs also need the item's `Task` (manual-gate
-/// instructions, grader counts) and its scheduling metadata (`priority`,
-/// `required_capabilities`), so the two travel together.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusRow {
     pub item: WorkItem,
@@ -44,14 +34,11 @@ impl StatusRow {
         self.status.state
     }
 
-    /// The on-disk path for file-backed items, `None` otherwise.
     pub fn task_file(&self) -> Option<&Path> {
         self.status.task_file.as_deref()
     }
 }
 
-/// Classify each work item against `store`, in item order, keeping the
-/// item alongside its snapshot.
 pub fn status_rows<S: LifecycleStore + ?Sized>(
     items: &[WorkItem],
     store: &S,
@@ -65,8 +52,6 @@ pub fn status_rows<S: LifecycleStore + ?Sized>(
         .collect())
 }
 
-/// Walk the active tasks under `tasks_dir` and classify them, in walk
-/// order (the directory-source form of [`status_rows`]).
 pub fn build_status_rows<S: LifecycleStore + ?Sized>(
     tasks_dir: &Path,
     store: &S,
@@ -75,40 +60,21 @@ pub fn build_status_rows<S: LifecycleStore + ?Sized>(
     Ok(status_rows(&items, store)?)
 }
 
-/// The plain snapshots of `rows`, for the consumers keyed on
-/// [`TaskStatusRow`] (the rollup, the reachability hold).
 pub fn snapshots(rows: &[StatusRow]) -> Vec<TaskStatusRow> {
     rows.iter().map(|row| row.status.clone()).collect()
 }
 
-/// The caller-supplied inputs to [`select_next_task`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SelectOptions {
-    /// Tasks removed from candidacy (but still resolving as prerequisites).
     pub exclude_ids: BTreeSet<String>,
-    /// This worker's advertised capability set.
     pub worker_capabilities: BTreeSet<String>,
-    /// Prerequisite ids the store already resolves to DONE even though no
-    /// listed row provides them.
     pub satisfied_prerequisites: BTreeSet<String>,
 }
 
-/// Pick the highest-priority eligible task from `rows`.
-///
-/// A task is eligible when its id is not excluded, its state is FRESH,
-/// RETRYABLE, or INTERRUPTED, every prerequisite is satisfied (a listed
-/// DONE row or an id in `satisfied_prerequisites`), and its
-/// `required_capabilities` is a subset of `worker_capabilities`. Among the
-/// candidates the offer order is descending priority with ties broken by
-/// walk order (a stable sort), so an all-default set returns the first
-/// eligible candidate in walk order. A task whose prerequisite is missing
-/// from the listing (and not in `satisfied_prerequisites`) is never
-/// selected.
 pub fn select_next_task<'a>(
     rows: &'a [StatusRow],
     options: &SelectOptions,
 ) -> Option<&'a StatusRow> {
-    // Last listing wins for a duplicated id, as a dict comprehension does.
     let mut by_id: BTreeMap<&str, &StatusRow> = BTreeMap::new();
     let mut order: Vec<&str> = Vec::new();
     for row in rows {
@@ -150,10 +116,6 @@ pub fn select_next_task<'a>(
     candidates.into_iter().next()
 }
 
-// --- Reachability hold ---------------------------------------------------------------
-
-/// Run `git -C <repo_root> <args>` and return `(exit code, stdout)`;
-/// stderr is discarded (failure here is data, not an operator error).
 pub fn git_capture(repo_root: &Path, args: &[&str]) -> (i32, String) {
     match Command::new("git")
         .arg("-C")
@@ -169,14 +131,6 @@ pub fn git_capture(repo_root: &Path, args: &[&str]) -> (i32, String) {
     }
 }
 
-/// Print the next eligible task's path (or source ref) and return 0; return
-/// 1 when nothing is eligible.
-///
-/// Prerequisites absent from the listing but DONE in the store are
-/// satisfied off the authoritative record, and a dependent held by the
-/// phase-prerequisite reachability hold is withheld exactly as the worker
-/// would refuse to claim it. This form has no orchestrator store, so it
-/// cannot apply the landed-only rule; [`cmd_next_landed`] does.
 pub fn cmd_next<S: LifecycleStore + ?Sized>(
     items: &[WorkItem],
     store: &S,
@@ -197,9 +151,6 @@ pub fn cmd_next<S: LifecycleStore + ?Sized>(
     )
 }
 
-/// [`cmd_next`] with the landed-only prerequisite rule the worker applies
-/// (spec 00086, D-4): a dependent of a DONE prerequisite whose landing
-/// parked unresolved, or is still in flight in a live worker, is withheld.
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_next_landed(
     items: &[WorkItem],
@@ -503,9 +454,7 @@ mod tests {
                 held_by: vec!["a".into()],
             })
         );
-        // Same-phase chains share one integration branch and never hold.
         assert!(!holds.contains_key("c"));
-        // Once the phase branch is reachable from the base, the hold lifts.
         git(&["merge", "-q", "--ff-only", "flywheel/phase/01"]);
         assert!(reachability_held_prerequisites(&rows, Some(repo), Some("main")).is_empty());
     }

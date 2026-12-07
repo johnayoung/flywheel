@@ -1,5 +1,3 @@
-//! Shared fixtures for the harness tests.
-
 use crate::agents_invoke::{InvocationRequest, InvokeFn};
 use crate::envelope::{CLOSING_FENCE, EnvelopeResult, Intent, OPENING_FENCE, ValidEnvelope};
 use crate::events::{DomainEvent, DomainEventKind};
@@ -27,9 +25,6 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-// --- Telemetry sinks ------------------------------------------------------
-
-/// In-memory sink capturing records in emission order.
 #[derive(Default)]
 pub struct ListSink {
     pub records: Mutex<Vec<TelemetryRecord>>,
@@ -44,7 +39,6 @@ impl ListSink {
         self.records.lock().unwrap().clone()
     }
 
-    /// Harness telemetry records.
     pub fn events(&self, run_id: &str) -> Vec<TelemetryRecord> {
         self.all()
             .into_iter()
@@ -63,7 +57,6 @@ impl ListSink {
             .collect()
     }
 
-    /// Agent message records.
     pub fn messages(&self, run_id: &str) -> Vec<TelemetryRecord> {
         self.all()
             .into_iter()
@@ -75,7 +68,6 @@ impl ListSink {
             .collect()
     }
 
-    /// `domain.*` ledger mirror lines, in emission order.
     pub fn domain_mirrors(&self, run_id: &str) -> Vec<TelemetryRecord> {
         self.all()
             .into_iter()
@@ -91,7 +83,6 @@ impl TelemetrySink for ListSink {
     }
 }
 
-/// A sink that fails on every append (or only the first `fail_first`).
 pub struct RaisingSink {
     pub attempts: Mutex<u32>,
     pub fail_first: Option<u32>,
@@ -126,10 +117,6 @@ impl TelemetrySink for RaisingSink {
     }
 }
 
-// --- Failure-injecting store -----------------------------------------------
-
-/// An in-memory store with injectable failures on the ledger append (by
-/// event kind) and on the attempt rollup write.
 pub struct FailingStore {
     pub inner: InMemoryStore,
     pub fail_event_kind: Option<DomainEventKind>,
@@ -300,8 +287,6 @@ impl ControlCommandStore for FailingStore {
     }
 }
 
-// --- Messages and iterations ----------------------------------------------
-
 pub fn signals() -> InvocationSignals {
     InvocationSignals {
         stop_reason: Some("end_turn".into()),
@@ -324,7 +309,6 @@ pub fn usage_dict(input_tokens: u64) -> Value {
     })
 }
 
-/// An SDK-shaped assistant message.
 pub fn assistant_with(text: &str, usage: Option<Value>) -> Value {
     json!({
         "message_type": "AssistantMessage",
@@ -344,7 +328,6 @@ pub fn assistant_usage(usage: Value) -> Value {
     assistant_with("ok", Some(usage))
 }
 
-/// An SDK-shaped result message.
 pub fn result_msg_with(num_turns: u64, usage: Option<Value>) -> Value {
     json!({
         "message_type": "ResultMessage",
@@ -407,7 +390,6 @@ pub fn failure(error_type: &str, message: &str) -> InvocationFailure {
     }
 }
 
-/// One tool interaction for a loop-guard stream.
 pub fn tool_call(id: &str, is_error: bool) -> ToolInteraction {
     let mut input = Map::new();
     input.insert("command".into(), json!("ls"));
@@ -429,8 +411,6 @@ pub fn signals_with_tools(interactions: Vec<ToolInteraction>) -> InvocationSigna
         ..signals()
     }
 }
-
-// --- Graders --------------------------------------------------------------
 
 pub fn command(run: &str, name: Option<&str>) -> Grader {
     Grader::Command(CommandGrader {
@@ -455,8 +435,6 @@ pub fn lifecycle(run_id: &str) -> Lifecycle {
     Lifecycle::new("t1").with_run_id(run_id)
 }
 
-/// Zero the boundary-rolled aggregate counters (OLTP rollups replay cannot
-/// reproduce) so oracle comparisons stay on the ledger-folded fields.
 pub fn strip_attempt_aggregates(lifecycle: &mut Lifecycle) {
     for attempt in &mut lifecycle.attempts {
         attempt.input_tokens = 0;
@@ -470,12 +448,8 @@ pub fn strip_attempt_aggregates(lifecycle: &mut Lifecycle) {
     }
 }
 
-// --- Invokers -------------------------------------------------------------
-
 pub type Calls = Arc<Mutex<Vec<InvocationRequest>>>;
 
-/// An invoker returning `results` in order, recording every request and
-/// honoring the per-message observer contract.
 pub fn scripted_invoker(results: Vec<IterationResult>) -> (InvokeFn, Calls) {
     let queue = Arc::new(Mutex::new(VecDeque::from(results)));
     let calls: Calls = Arc::new(Mutex::new(Vec::new()));
@@ -508,8 +482,6 @@ pub fn call_count(calls: &Calls) -> usize {
 pub fn prompt_of(calls: &Calls, index: usize) -> String {
     calls.lock().unwrap()[index].prompt.clone()
 }
-
-// --- Running --------------------------------------------------------------
 
 pub struct Harness {
     pub store: Arc<InMemoryStore>,
@@ -566,8 +538,6 @@ pub fn worktree_config(dir: &tempfile::TempDir) -> HarnessConfig {
     }
 }
 
-// --- Rubric judge and summarizer seams --------------------------------------
-
 pub fn rubric_wrap(payload: &str) -> String {
     format!(
         "{}\n{payload}\n{}",
@@ -576,7 +546,6 @@ pub fn rubric_wrap(payload: &str) -> String {
     )
 }
 
-/// A scripted judge: each call pops the next response (text or error).
 pub struct ScriptedJudge {
     responses: Mutex<VecDeque<Result<String, RubricJudgeError>>>,
     pub calls: Mutex<Vec<(String, PathBuf)>>,
@@ -627,7 +596,6 @@ impl JudgeInvoke for ScriptedJudge {
     }
 }
 
-/// A scripted summarizer returning one handoff envelope (or failing).
 pub struct ScriptedSummarizer {
     handoff: Result<RecoveryHandoff, String>,
     pub calls: Mutex<Vec<(String, PathBuf)>>,

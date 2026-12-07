@@ -1,12 +1,3 @@
-//! Decomposition of the resolved [`WorkPolicy`] into the plain primitives
-//! the runner consumes (specs 00037/00039/00066 and the checkpoint-nudge
-//! wiring).
-//!
-//! Keeps the policy-type boundary intact: the orchestrator owns the policy
-//! type, only primitives cross the [`RunTask`](super::run_task::RunTask)
-//! seam. A `None` policy (library callers) decomposes the `fast` defaults so
-//! the construction is identical to the historical hardcoded one.
-
 use super::run_task::AgentPrimitives;
 use crate::policy::{
     DEFAULT_CHECKPOINT_NUDGE_SECONDS, SandboxPolicy, WorkPolicy, resolve_agent_env,
@@ -16,13 +7,6 @@ use flywheel_core::deadline_config::DeadlineConfig;
 use flywheel_core::harness::HarnessConfig;
 use std::collections::BTreeMap;
 
-/// Decompose the resolved `[sandbox]` policy into agent-side primitives.
-///
-/// `[sandbox.env]` resolves as declared `pass` names forwarded from
-/// `environ` (present-only -- an absent name is dropped, never
-/// blank-substituted) merged with the inline `set` literals, which win on
-/// key collision. Both empty (the fast default and a `None` policy)
-/// resolves to an empty env.
 pub fn sandbox_agent_primitives(
     policy: Option<&WorkPolicy>,
     environ: &BTreeMap<String, String>,
@@ -51,7 +35,6 @@ pub fn sandbox_agent_primitives(
         exec_auto_allow: sandbox.exec.auto_allow,
         agent_env: {
             let mut env = resolve_agent_env(&sandbox.env, Some(environ));
-            // The promoted harness's env wins over the sandbox's.
             if let Some(harness) = harness {
                 env.extend(harness.setup.env.clone());
             }
@@ -64,8 +47,6 @@ pub fn sandbox_agent_primitives(
     }
 }
 
-/// The per-run cumulative ceilings from `[sandbox.limits]` (`0` =
-/// unenforced). A `None` policy decomposes the `fast` default.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SandboxLimitPrimitives {
     pub max_cost_usd: f64,
@@ -89,9 +70,6 @@ pub fn sandbox_limit_primitives(policy: Option<&WorkPolicy>) -> SandboxLimitPrim
     }
 }
 
-/// The repo-owned attempt budgets (spec 00066): the `[deadlines]` table and
-/// `[sandbox.limits] rubric_judge_max_turns` (`None` keeps the harness
-/// default).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AttemptBudgetPrimitives {
     pub deadlines: DeadlineConfig,
@@ -112,17 +90,12 @@ pub fn attempt_budget_primitives(policy: Option<&WorkPolicy>) -> AttemptBudgetPr
     }
 }
 
-/// The `[worker] checkpoint_nudge_seconds` threshold; the default-on
-/// [`DEFAULT_CHECKPOINT_NUDGE_SECONDS`] for a `None` policy, and a policy
-/// `0` (disabled) reaches the harness as-is.
 pub fn checkpoint_nudge_seconds(policy: Option<&WorkPolicy>) -> f64 {
     policy.map_or(DEFAULT_CHECKPOINT_NUDGE_SECONDS, |p| {
         p.worker_checkpoint_nudge_seconds
     })
 }
 
-/// The policy-derived [`HarnessConfig`] every run starts from (the
-/// per-run landability gate and progress probe are bound by the drive).
 pub fn harness_config_from_policy(
     policy: Option<&WorkPolicy>,
     max_retries: u32,

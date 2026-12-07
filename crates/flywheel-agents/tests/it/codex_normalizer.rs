@@ -1,6 +1,3 @@
-//! Fixture-driven tests for `CodexStreamNormalizer`: `codex exec --json`
-//! JSONL strings in, normalized events out. No subprocesses.
-
 use flywheel_agents::codex::CodexStreamNormalizer;
 use flywheel_agents::{AgentEvent, EventType};
 use serde_json::{Value, json};
@@ -351,11 +348,6 @@ fn turn_failed_emits_error_then_finished() {
     assert!(outcome.finished);
 }
 
-/// Codex's `input_tokens` includes `cached_input_tokens` (its own
-/// `total_tokens` is input + output; record shape taken from a real codex
-/// session log). Flywheel's four canonical counters are disjoint and are
-/// summed for token totals and the `max_tokens` budget, so the projection
-/// must not count cached input twice.
 #[test]
 fn turn_completed_usage_counts_cached_input_once() {
     let native = json!({
@@ -382,8 +374,6 @@ fn turn_completed_usage_counts_cached_input_once() {
     .sum();
     assert_eq!(canonical_sum, 87260, "must equal codex's own total_tokens");
 
-    // A malformed record whose cached count exceeds input saturates the
-    // uncached remainder at zero rather than going negative.
     let skewed = CodexStreamNormalizer::new().feed_line(&turn_completed_line(Some(
         json!({"input_tokens": 3, "cached_input_tokens": 5, "output_tokens": 1}),
     )));

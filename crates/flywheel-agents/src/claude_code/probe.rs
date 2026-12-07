@@ -1,12 +1,3 @@
-//! Installation and authentication probe for Claude Code.
-//!
-//! Evidence-based, never definitive about billing: an OAuth token or
-//! credentials file is a strong indication of account-session auth; an API
-//! key indicates API-backed auth; both present is mixed (the CLI's own
-//! precedence prefers the API key, which is exactly the silent-subscription
-//! strand the container backend's auth guard exists to catch). Evidence
-//! strings carry names and paths only, never secret values.
-
 use crate::models::{AgentProbeResult, AssuranceLevel, AuthenticationKind};
 use crate::probe::{ProbeEnvironment, find_executable, read_version};
 

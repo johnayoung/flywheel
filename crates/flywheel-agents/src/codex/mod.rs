@@ -1,16 +1,3 @@
-//! The codex adapter: identity, probe, headless `codex exec --json`
-//! transport, faults.
-//!
-//! One transport (`cli`) under any execution host. Requesting any other
-//! transport fails explicitly rather than approximating.
-//!
-//! Capability notes: the normalizer emits `plan.updated` events from
-//! `todo_list` items regardless of declaration (the capability set has no
-//! plan-event flag). `max_turns` is ignored by the CLI plan (`codex exec`
-//! has no turn-cap flag); the run's wall-clock ceiling is the bound. The
-//! headless exec protocol is one-way, so no mid-turn control surface exists
-//! (the JSON-RPC app server is the future home of that).
-
 pub mod cli;
 pub mod probe;
 
@@ -105,9 +92,6 @@ impl AgentAdapter for CodexAdapter {
         })
     }
 
-    /// No vetted codex fault strings yet: deliberately returns `None`.
-    /// Recognizing vendor refusal text requires observed evidence; guessing
-    /// strings would misclassify runs.
     fn classify_fault(&self, _evidence: &FaultEvidence) -> Option<AgentFault> {
         None
     }

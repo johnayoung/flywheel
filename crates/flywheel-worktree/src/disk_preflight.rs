@@ -1,29 +1,3 @@
-//! Disk/inode preflight for authoritative store writes (spec: phase 07).
-//!
-//! An authoritative store write that runs out of bytes or inodes mid-flush
-//! hard-crashes on `ENOSPC` and can leave the store row half-written. This
-//! module gives the worker a cheap, guarded probe it runs *ahead* of such a
-//! write: when free space or free inodes are below the configured threshold
-//! it records a queryable [`DegradedSpaceRecord`] and declines the write,
-//! rather than attempting it and catching the crash after (which is what
-//! would leave torn state).
-//!
-//! The probe (`statvfs(3)` for both bytes and inodes) lives here, in the
-//! worker layer -- never in `flywheel_core::task` / `::lifecycle`, which stay
-//! pure. The record type it produces is the pure data shape defined in
-//! `flywheel_core::store` so the decline surfaces on the same
-//! status/telemetry surface every other store record does.
-//!
-//! Fail-open by construction: if the probe itself cannot run (an unstattable
-//! path), the guard proceeds with the write -- inability to *measure* free
-//! space must never be mistaken for *lack* of it and silently drop an
-//! authoritative write.
-//!
-//! One `statvfs` per probe carries both dimensions. [`DiskPreflight`]
-//! implements the submitter's [`LedgerWriteGuard`] seam, which is how the
-//! merge, phase, pr, and tier-routing strategies wire it in front of every
-//! ledger append.
-
 use crate::submitter::{LedgerWriteError, LedgerWriteGuard, Logger};
 use chrono::{DateTime, Utc};
 use flywheel_core::store::{
@@ -38,39 +12,19 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// Default free-byte floor. Deliberately modest -- magnitude is not
-/// load-bearing, only the below/above split is. On any healthy host there are
-/// orders of magnitude more than 32 MiB and 1024 inodes free, so a default-on
-/// preflight never blocks normal operation; the values only trip when a disk
-/// is genuinely near-full.
 pub const DEFAULT_MIN_FREE_BYTES: u64 = 32 * 1024 * 1024;
-/// Default free-inode floor.
 pub const DEFAULT_MIN_FREE_INODES: u64 = 1024;
 
-/// Telemetry kind emitted (best-effort) when the preflight declines a write,
-/// so the decline also appears in a run's telemetry stream when a sink is
-/// wired.
 pub const DEGRADED_SPACE_KIND: &str = "worker.disk_space_degraded";
 
-/// The free-inode count reported for a filesystem with no inode concept
-/// (`f_files == 0`), so the inode dimension never trips there rather than
-/// spuriously degrading.
 pub const UNLIMITED_INODES: u64 = u64::MAX;
 
-/// Observed free capacity on a filesystem: bytes and inodes.
-///
-/// `free_inodes` is [`UNLIMITED_INODES`] on filesystems that report no inode
-/// total, so the inode dimension simply never trips there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpaceProbe {
     pub free_bytes: u64,
     pub free_inodes: u64,
 }
 
-/// Configurable floor below which a filesystem is considered degraded.
-///
-/// A write is declined when free bytes fall below `min_free_bytes` OR free
-/// inodes fall below `min_free_inodes` -- either dimension is sufficient.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskThreshold {
     pub min_free_bytes: u64,
@@ -86,15 +40,6 @@ impl Default for DiskThreshold {
     }
 }
 
-/// Probe free bytes and free inodes for the filesystem backing `path` with
-/// one `statvfs(3)` call.
-///
-/// Free bytes are `f_bavail * f_frsize` (the space available to an
-/// unprivileged caller, exactly what Python's `shutil.disk_usage().free`
-/// reports). Inode reporting degrades gracefully: a filesystem that reports
-/// no inode total (`f_files == 0`) yields [`UNLIMITED_INODES`], disabling the
-/// inode dimension rather than tripping it. An unstattable path is an
-/// `Err`; callers that must fail open catch it.
 #[cfg(unix)]
 pub fn probe_path(path: &Path) -> std::io::Result<SpaceProbe> {
     let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
@@ -127,8 +72,6 @@ pub fn probe_path(path: &Path) -> std::io::Result<SpaceProbe> {
     })
 }
 
-/// Windows: no `statvfs`; an `Unsupported` error, which callers that must
-/// fail open already treat as "unknown, proceed".
 #[cfg(not(unix))]
 pub fn probe_path(path: &Path) -> std::io::Result<SpaceProbe> {
     Err(std::io::Error::new(
@@ -137,16 +80,11 @@ pub fn probe_path(path: &Path) -> std::io::Result<SpaceProbe> {
     ))
 }
 
-/// A `statvfs` field as `u64`. The field types vary by libc target
-/// (`u64`, `u32`, or a signed word), so the widening goes through `TryFrom`
-/// and a negative or oversized value reads as zero free capacity.
 #[cfg(unix)]
 fn widen<T: TryInto<u64>>(value: T) -> u64 {
     value.try_into().unwrap_or(0)
 }
 
-/// Return a [`DegradedSpaceRecord`] when `probe` is below either dimension
-/// of `threshold`, else `None` (healthy -- proceed with the write).
 pub fn classify(
     probe: SpaceProbe,
     threshold: DiskThreshold,
@@ -172,22 +110,10 @@ pub fn classify(
     })
 }
 
-/// The injectable probe: a path to its observed free capacity.
 pub type SpaceProber = Arc<dyn Fn(&Path) -> std::io::Result<SpaceProbe> + Send + Sync>;
 
-/// The injectable clock the degraded-space witness is stamped with.
 pub type PreflightClock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 
-/// Guards an authoritative store write behind a disk/inode probe.
-///
-/// Default-on and configurable: constructed with [`DiskPreflight::new`] it
-/// uses [`DiskThreshold`]'s defaults and the real [`probe_path`]. Tests (and
-/// callers wanting a different floor) inject a threshold and/or a probe.
-///
-/// The declined records accumulate on [`records`](Self::records) -- the
-/// queryable status surface a caller reads back -- and are mirrored to the
-/// wired [`TelemetrySink`] as a [`TelemetryRecord`] when one is set, so the
-/// decline also lands in the run's telemetry stream.
 pub struct DiskPreflight {
     pub threshold: DiskThreshold,
     probe: SpaceProber,
@@ -215,8 +141,6 @@ impl fmt::Debug for DiskPreflight {
 }
 
 impl DiskPreflight {
-    /// The default-on preflight: default thresholds, the real probe, the
-    /// wall clock, no sink, no log.
     pub fn new() -> Self {
         Self {
             threshold: DiskThreshold::default(),
@@ -253,8 +177,6 @@ impl DiskPreflight {
         self
     }
 
-    /// Every degraded-space witness this preflight has recorded, oldest
-    /// first.
     pub fn records(&self) -> Vec<DegradedSpaceRecord> {
         self.records
             .lock()
@@ -268,12 +190,6 @@ impl DiskPreflight {
         }
     }
 
-    /// Probe `path` and, if degraded, record + return the witness; otherwise
-    /// return `None`.
-    ///
-    /// Fail-open: a probe that fails (an unstattable path) is treated as
-    /// "cannot measure, so do not block" and returns `None` -- the write
-    /// proceeds.
     pub fn check(&self, path: &Path, run_id: Option<&str>) -> Option<DegradedSpaceRecord> {
         let probe = match (self.probe)(path) {
             Ok(probe) => probe,
@@ -291,11 +207,6 @@ impl DiskPreflight {
         Some(record)
     }
 
-    /// Run `do_write` only when `path` has adequate free space/inodes.
-    ///
-    /// Returns `Some(do_write())` when healthy. When degraded it records the
-    /// witness, skips `do_write` entirely (so no torn store row is possible),
-    /// and returns `None`.
     pub fn guard_write<T>(
         &self,
         path: &Path,
@@ -342,8 +253,6 @@ impl DiskPreflight {
 }
 
 impl LedgerWriteGuard for DiskPreflight {
-    /// Decline the append when `repo_root`'s filesystem is degraded,
-    /// recording the witness and never invoking `append`; otherwise run it.
     fn guard(
         &self,
         repo_root: &Path,
@@ -373,9 +282,6 @@ impl LedgerWriteGuard for DiskPreflight {
     }
 }
 
-/// The telemetry mirror of a degraded-space witness: the same fields under
-/// [`DEGRADED_SPACE_KIND`], keyed by the declined write's run (empty when the
-/// write was not run-scoped).
 pub fn telemetry_record(record: &DegradedSpaceRecord) -> TelemetryRecord {
     let mut payload = JsonObject::new();
     payload.insert("path".into(), Value::String(record.path.clone()));
@@ -397,10 +303,6 @@ pub fn telemetry_record(record: &DegradedSpaceRecord) -> TelemetryRecord {
     telemetry
 }
 
-/// Python's `repr()` of a `str`, for the preflight's log lines:
-/// single-quoted unless the text contains a single quote and no double
-/// quote, with backslashes, the chosen quote, and control characters
-/// escaped.
 fn py_repr(text: &str) -> String {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
@@ -426,8 +328,6 @@ fn py_repr(text: &str) -> String {
     out
 }
 
-/// The Python exception-class name for an I/O error of this kind, used in
-/// log lines.
 fn os_error_name(err: &std::io::Error) -> &'static str {
     match err.kind() {
         std::io::ErrorKind::NotFound => "FileNotFoundError",
@@ -448,12 +348,9 @@ mod tests {
     use flywheel_core::store_memory::InMemoryStore;
     use std::path::PathBuf;
 
-    /// Comfortably-above-threshold capacity used by the "healthy" probes.
     const AMPLE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
     const AMPLE_INODES: u64 = 10_000_000;
 
-    /// A probe that ignores the path and reports fixed free capacity, so a
-    /// test can simulate a near-full disk without actually filling one.
     fn fixed_probe(free_bytes: u64, free_inodes: u64) -> SpaceProber {
         Arc::new(move |_path: &Path| {
             Ok(SpaceProbe {
@@ -470,7 +367,6 @@ mod tests {
         (log, lines)
     }
 
-    /// A ledger seeded with a lifecycle for `run_id` so a witness can append.
     fn ledger(run_id: &str) -> Arc<InMemoryStore> {
         let store = InMemoryStore::new();
         let seed = DomainEvent::new(
@@ -497,9 +393,6 @@ mod tests {
             .collect()
     }
 
-    /// A submitter wired to a ledger and an injected preflight.
-    /// `record_landing_park` touches only the store, the guard, `repo_root`,
-    /// and the log -- no git -- so bare temp paths suffice.
     fn submitter(
         root: &Path,
         store: Arc<InMemoryStore>,
@@ -525,8 +418,6 @@ mod tests {
         }
     }
 
-    // --- graded cases --------------------------------------------------------------
-
     #[test]
     fn below_threshold_degrades_and_skips_store() {
         let tmp = tempfile::tempdir().unwrap();
@@ -537,10 +428,8 @@ mod tests {
 
         s.record_landing_park("run-below", &park("divergent-base"));
 
-        // The crashing write was declined BEFORE it was attempted.
         assert!(parked(&store, "run-below").is_empty());
         assert_eq!(store.list_domain_events("run-below").unwrap().len(), 1);
-        // ... and the decline is queryable on the worker's status surface.
         let records = preflight.records();
         assert_eq!(records.len(), 1);
         assert!(records[0].below_bytes);
@@ -564,8 +453,6 @@ mod tests {
         assert_eq!(parks[0].park_kind, "divergent-base");
         assert!(preflight.records().is_empty());
     }
-
-    // --- classifier edges: either dimension trips ----------------------------------
 
     #[test]
     fn inode_exhaustion_with_bytes_free_degrades() {
@@ -618,7 +505,6 @@ mod tests {
             )
             .is_none()
         );
-        // Exactly at threshold is healthy: the comparison is strictly below.
         assert!(
             classify(
                 SpaceProbe {
@@ -633,8 +519,6 @@ mod tests {
             .is_none()
         );
     }
-
-    // --- direct guard contract -------------------------------------------------------
 
     #[test]
     fn guard_skips_write_below_threshold() {
@@ -687,7 +571,6 @@ mod tests {
                  {DEFAULT_MIN_FREE_INODES})"
             )
         );
-        // Healthy: the append runs and its own error passes through.
         let healthy = DiskPreflight::new().with_probe(fixed_probe(AMPLE_BYTES, AMPLE_INODES));
         let mut appended = false;
         LedgerWriteGuard::guard(&healthy, Path::new("/x"), "run-1", &mut || {
@@ -733,8 +616,6 @@ mod tests {
         );
     }
 
-    // --- telemetry mirror + real probe -------------------------------------------------
-
     #[test]
     fn degraded_record_mirrors_to_telemetry_sink() {
         struct Sink(Mutex<Vec<TelemetryRecord>>);
@@ -769,7 +650,6 @@ mod tests {
             emitted[0].payload["min_free_inodes"],
             Value::from(DEFAULT_MIN_FREE_INODES)
         );
-        // A write not tied to a run mirrors with an empty run id.
         assert_eq!(telemetry_record(&classify_fixed(None)).run_id, "");
     }
 
@@ -793,7 +673,6 @@ mod tests {
         let probe = probe_path(tmp.path()).unwrap();
         assert!(probe.free_bytes > 0);
         assert!(probe.free_inodes > 0);
-        // The real probe on a live tmp dir never trips the default floor.
         let preflight = DiskPreflight::new();
         assert!(preflight.check(tmp.path(), None).is_none());
     }

@@ -1,16 +1,3 @@
-//! The runtime: orchestrates one run over any adapter.
-//!
-//! [`AgentRuntime::run`] is the supported product contract: start the
-//! agent, stamp and fan out every event (raw and normalized share one
-//! monotonic sequence), fold to a [`CompletedRun`], classify vendor faults,
-//! and always terminate the process tree. [`AgentRuntime::start`] is the
-//! streaming form: the same drive loop on a background task, events
-//! forwarded over a channel, plus handles to cancel and to steer mid-turn.
-//!
-//! Hang policing is deliberately not here: flywheel's harness owns
-//! watchdogs and resets them on every event the sink observes.
-//! `RunRequest.timeout_seconds` is a hard wall-clock ceiling.
-
 use crate::adapter::{
     AdapterServices, AgentAdapter, AgentControl, AgentOptions, ApprovalResolver, DiscoveryContext,
     RunningAgent,
@@ -29,7 +16,6 @@ use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
-/// Per-run overrides. Everything is optional; the runtime defaults apply.
 #[derive(Clone, Default)]
 pub struct RunOptions {
     pub sink: Option<Arc<dyn EventSink>>,
@@ -54,7 +40,6 @@ impl RunOptions {
     }
 }
 
-/// Cooperative cancellation for a run started with [`AgentRuntime::start`].
 #[derive(Debug, Clone, Default)]
 pub struct CancelHandle {
     notify: Arc<Notify>,
@@ -66,7 +51,6 @@ impl CancelHandle {
         Self::default()
     }
 
-    /// Request cancellation. Idempotent.
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::SeqCst);
         self.notify.notify_one();
@@ -84,10 +68,6 @@ impl CancelHandle {
     }
 }
 
-/// A run in flight: a live event stream plus handles to steer and stop it.
-///
-/// Dropping an `ActiveRun` cancels the run; call [`ActiveRun::finish`] to
-/// wait for the folded [`CompletedRun`] instead.
 pub struct ActiveRun {
     pub events: mpsc::UnboundedReceiver<AgentEvent>,
     pub control: Option<Arc<dyn AgentControl>>,
@@ -96,8 +76,6 @@ pub struct ActiveRun {
 }
 
 impl ActiveRun {
-    /// Wait for the run to drain and fold. Events not yet received are
-    /// discarded; drain `events` first to observe them all.
     pub async fn finish(mut self) -> CompletedRun {
         let completion = &mut self.completion;
         match completion.await {
@@ -155,7 +133,6 @@ impl std::fmt::Debug for AgentRuntime {
 }
 
 impl AgentRuntime {
-    /// The default registry under a [`LocalHost`].
     pub fn new() -> Self {
         Self {
             registry: Arc::new(default_registry()),
@@ -215,7 +192,6 @@ impl AgentRuntime {
         Ok((adapter, services))
     }
 
-    /// Run to completion: the supported product contract.
     pub async fn run(
         &self,
         request: RunRequest,
@@ -236,9 +212,6 @@ impl AgentRuntime {
         .await)
     }
 
-    /// Start a run and stream its events; the drive loop runs on a
-    /// background task so mid-turn control requests are answered while the
-    /// caller consumes events at its own pace.
     pub async fn start(
         &self,
         request: RunRequest,
@@ -260,8 +233,6 @@ impl AgentRuntime {
                 timeout,
                 driver_cancel,
                 move |event| {
-                    // A dropped receiver only means the caller stopped
-                    // listening; the run still folds to completion.
                     let _ = tx.send(event);
                 },
             )
@@ -341,8 +312,6 @@ async fn drive(
             exit_code: exit.returncode,
             stderr: exit.stderr_tail.clone(),
         }),
-        // Transport failures fold into a structured RunFailure: raw
-        // evidence, no classification.
         Halt::Failed(err) => Some(RunFailure {
             error_type: err.code().into(),
             message: err.to_string(),
@@ -407,7 +376,6 @@ mod tests {
         assert_eq!(timeout_of(&request(None)), None);
         assert_eq!(timeout_of(&request(Some(-1.0))), None);
         assert_eq!(timeout_of(&request(Some(f64::NAN))), None);
-        // Finite but past the Duration range: no ceiling, never a panic.
         assert_eq!(timeout_of(&request(Some(1e20))), None);
         assert_eq!(
             timeout_of(&request(Some(2.5))),
@@ -426,28 +394,23 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(handle.is_cancelled());
-        // Already-cancelled handles resolve immediately.
         tokio::time::timeout(Duration::from_millis(100), handle.cancelled())
             .await
             .unwrap();
     }
 
-    /// One scripted step of a [`ScriptedAgent`] stream.
     enum Step {
         Emit(AgentEvent),
         Fail(AgentError),
         Panic,
     }
 
-    /// What a scripted run observed: how often the runtime terminated the
-    /// agent and the evidence it handed the fault classifier.
     #[derive(Default)]
     struct Observed {
         cancels: AtomicUsize,
         evidence: Mutex<Vec<FaultEvidence>>,
     }
 
-    /// An adapter whose single run replays `steps` and exits with `exit`.
     struct ScriptedAdapter {
         descriptor: AgentDescriptor,
         steps: Mutex<Option<Vec<Step>>>,
@@ -612,13 +575,10 @@ mod tests {
                 stderr: Some("killed".into()),
             })
         );
-        // A failed stream is not a clean EOF: the process tree is torn down.
         assert_eq!(observed.cancels.load(Ordering::SeqCst), 1);
-        // Events before the failure are folded and forwarded; nothing after.
         assert_eq!(run.final_text, "partial work");
         assert_eq!(run.event_count, 1);
         assert_eq!(sink.events().len(), 1);
-        // An unfinished transport failure is not relabelled as a cancel.
         assert_eq!(run.stop.reason, StopReason::Unknown);
         assert!(!run.stop.finished);
         assert_eq!(observed.evidence.lock().unwrap().len(), 1);
@@ -732,7 +692,6 @@ mod tests {
         assert_eq!(run.event_count, 0);
         assert_eq!(run.final_text, "");
         assert_eq!(run.fault, None);
-        // The driver died before classification: no evidence was taken.
         assert!(observed.evidence.lock().unwrap().is_empty());
     }
 

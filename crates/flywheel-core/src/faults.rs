@@ -1,25 +1,3 @@
-//! Shared fault taxonomy and bounded-backoff helper for retry sites.
-//!
-//! One classifier and one backoff policy that every downstream retry site
-//! (agent invocation, SQLite/Postgres store, connection pool, worker loop)
-//! reuses, so the TRANSIENT/PERMANENT buckets and the wait schedule never
-//! fork into per-site copies.
-//!
-//! * [`classify_fault`] buckets an in-scope fault as
-//!   [`FaultClass::Transient`] (worth retrying after a backoff) or
-//!   [`FaultClass::Permanent`] (retrying cannot help), returning `None` for
-//!   anything out of scope. An optimistic-concurrency version conflict is
-//!   out of scope on purpose: the harness already loop-retries it, so it
-//!   must never be treated as a transient fault here.
-//! * [`BackoffPolicy`] / [`wait_backoff`] produce a monotonic-non-decreasing,
-//!   cap-bounded wait schedule with an injectable sleep, so the waits are
-//!   captured deterministically in tests instead of blocking on a clock.
-//! * [`derive_session_limit_reset`] reads the agent's session-limit reset
-//!   instant off a rejected rate-limit event or a refusal in the transcript.
-//!
-//! Lives beside the invoker seam, not in the pure `task`/`lifecycle`
-//! modules.
-
 use crate::store::{StoreConflictError, StoreError, StoreSchemaError};
 use chrono::{DateTime, Days, FixedOffset, Timelike, Utc};
 use flywheel_agents::RateLimitInfo;
@@ -31,7 +9,6 @@ use std::fmt;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-/// The two retry buckets a classified fault can fall into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FaultClass {
@@ -54,13 +31,8 @@ impl fmt::Display for FaultClass {
     }
 }
 
-/// HTTP-status codes that mark a retryable rate-limit / overload condition,
-/// matching what the invoker surfaces as `InvocationSignals::api_error_status`:
-/// 429 rate-limited, 529 overloaded, plus the transient 5xx gateway set.
 pub const TRANSIENT_STATUSES: [u16; 6] = [429, 500, 502, 503, 504, 529];
 
-/// A fault handed to [`classify_fault`]: either an HTTP-ish status code (the
-/// invoker's `api_error_status`) or an error value.
 #[derive(Clone, Copy)]
 pub enum Fault<'a> {
     Status(u16),
@@ -94,11 +66,6 @@ impl<'a> From<&'a StoreError> for Fault<'a> {
     }
 }
 
-/// Bucket `fault` as TRANSIENT/PERMANENT, or `None` when out of scope.
-///
-/// Anything the classifier does not recognize returns `None` -- notably an
-/// optimistic-concurrency version conflict, which the harness already
-/// loop-retries and must never be retried here as if it were transient.
 pub fn classify_fault(fault: Fault<'_>) -> Option<FaultClass> {
     match fault {
         Fault::Status(status) => classify_status(status),
@@ -106,25 +73,12 @@ pub fn classify_fault(fault: Fault<'_>) -> Option<FaultClass> {
     }
 }
 
-/// TRANSIENT for the rate-limit / overload statuses, `None` otherwise.
 pub fn classify_status(status: u16) -> Option<FaultClass> {
     TRANSIENT_STATUSES
         .contains(&status)
         .then_some(FaultClass::Transient)
 }
 
-/// Classify an error by walking it and its `source()` chain.
-///
-/// * PERMANENT: a schema-version mismatch ([`StoreSchemaError`]). Retrying
-///   cannot reconcile an incompatible on-disk schema.
-/// * Out of scope (`None`): any typed store conflict -- an
-///   optimistic-concurrency conflict is already loop-retried by the harness.
-/// * TRANSIENT: SQLite still busy/locked after its `busy_timeout` elapsed;
-///   a dropped connection or checkout timeout surfacing as an I/O error of a
-///   connection-lifecycle kind.
-///
-/// A wrapper that merely carries one of these (e.g. [`StoreError::Backend`]
-/// around a `rusqlite::Error`) classifies as its innermost recognized cause.
 pub fn classify_error(err: &(dyn Error + 'static)) -> Option<FaultClass> {
     let mut current: Option<&(dyn Error + 'static)> = Some(err);
     while let Some(err) = current {
@@ -136,9 +90,6 @@ pub fn classify_error(err: &(dyn Error + 'static)) -> Option<FaultClass> {
     None
 }
 
-/// `Some(verdict)` when `err` itself is a recognized fault (where `verdict`
-/// may be `None` for a recognized-but-out-of-scope fault), `None` to keep
-/// walking the source chain.
 fn classify_one(err: &(dyn Error + 'static)) -> Option<Option<FaultClass>> {
     if err.downcast_ref::<StoreSchemaError>().is_some() {
         return Some(Some(FaultClass::Permanent));
@@ -162,7 +113,6 @@ fn classify_one(err: &(dyn Error + 'static)) -> Option<Option<FaultClass>> {
     None
 }
 
-/// True when `err` is SQLite reporting the database busy or locked.
 pub fn is_sqlite_locked(err: &rusqlite::Error) -> bool {
     use rusqlite::ErrorCode;
     match err {
@@ -178,8 +128,6 @@ pub fn is_sqlite_locked(err: &rusqlite::Error) -> bool {
     }
 }
 
-/// True for the I/O error kinds a dropped connection or a checkout timeout
-/// surfaces as -- the Rust-side analogue of a Postgres operational error.
 pub fn is_connection_io_error(err: &std::io::Error) -> bool {
     use std::io::ErrorKind;
     matches!(
@@ -199,18 +147,10 @@ pub const DEFAULT_BASE_SECONDS: f64 = 0.5;
 pub const DEFAULT_FACTOR: f64 = 2.0;
 pub const DEFAULT_CAP_SECONDS: f64 = 30.0;
 
-/// An invalid [`BackoffPolicy`] parameter set.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct BackoffPolicyError(String);
 
-/// A capped exponential backoff schedule.
-///
-/// `delay_for(attempt)` (0-based) grows as `base_seconds * factor^attempt`
-/// until it reaches `cap_seconds` and then holds there, so the schedule is
-/// monotonic-non-decreasing and every wait is `<= cap_seconds`. `factor > 1`
-/// makes the pre-cap region strictly grow; a `factor == 1` policy is a
-/// constant delay, not backoff.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BackoffPolicy {
     base_seconds: f64,
@@ -224,7 +164,6 @@ impl Default for BackoffPolicy {
     }
 }
 
-/// The shared default schedule: 0.5s doubling, capped at 30s.
 pub const DEFAULT_BACKOFF: BackoffPolicy = BackoffPolicy {
     base_seconds: DEFAULT_BASE_SECONDS,
     factor: DEFAULT_FACTOR,
@@ -237,7 +176,6 @@ impl BackoffPolicy {
         factor: f64,
         cap_seconds: f64,
     ) -> Result<Self, BackoffPolicyError> {
-        // Written to reject NaN as well as non-positive values.
         if base_seconds.is_nan() || base_seconds <= 0.0 {
             return Err(BackoffPolicyError("base_seconds must be > 0".into()));
         }
@@ -268,8 +206,6 @@ impl BackoffPolicy {
         self.cap_seconds
     }
 
-    /// The (capped) wait in seconds for 0-based retry `attempt`. An
-    /// exponent large enough to overflow lands on the cap.
     pub fn delay_for(&self, attempt: u32) -> f64 {
         let raw = self.base_seconds * self.factor.powf(f64::from(attempt));
         if raw.is_nan() {
@@ -278,40 +214,28 @@ impl BackoffPolicy {
         raw.min(self.cap_seconds)
     }
 
-    /// [`delay_for`](Self::delay_for) as a [`Duration`].
     pub fn delay_duration_for(&self, attempt: u32) -> Duration {
         Duration::from_secs_f64(self.delay_for(attempt))
     }
 }
 
-/// Sleep for the backoff delay of 0-based retry `attempt` via the injected
-/// `sleep`; return the delay in seconds.
-///
-/// `sleep` is injectable so tests capture the waits deterministically (push
-/// into a `Vec`) instead of blocking on a real clock.
 pub fn wait_backoff<F: FnMut(f64)>(attempt: u32, policy: &BackoffPolicy, mut sleep: F) -> f64 {
     let delay = policy.delay_for(attempt);
     sleep(delay);
     delay
 }
 
-/// Asynchronously sleep for the backoff delay of 0-based retry `attempt`;
-/// return the delay in seconds.
 pub async fn sleep_backoff(attempt: u32, policy: &BackoffPolicy) -> f64 {
     let delay = policy.delay_for(attempt);
     tokio::time::sleep(Duration::from_secs_f64(delay)).await;
     delay
 }
 
-/// Which surface answered a session-limit reset derivation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResetSource {
-    /// A rejected rate-limit event's `resets_at`.
     RateLimitEvent,
-    /// The `...usage limit reached|<epoch>` refusal.
     RefusalPipeEpoch,
-    /// A `resets 6pm` human refusal.
     RefusalClockTime,
 }
 
@@ -331,7 +255,6 @@ impl fmt::Display for ResetSource {
     }
 }
 
-/// A derived session-limit reset instant and the ladder rung it came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionLimitReset {
     pub reset_at: DateTime<Utc>,
@@ -350,25 +273,6 @@ fn clock_time_re() -> &'static Regex {
     })
 }
 
-/// Derive a session-limit reset instant, strongest source first.
-///
-/// The ladder, in order:
-///
-/// 1. A `rejected` rate-limit event's `resets_at_epoch` (epoch seconds,
-///    UTC). Events are the serialized `flywheel_agents::RateLimitInfo`
-///    values the invoker carries in `InvocationSignals::rate_limit_events`
-///    (see [`rejected_rate_limit`]); an `allowed_warning` event is ignored
-///    on purpose.
-/// 2. A parseable refusal in `transcript`: the pipe-epoch form
-///    (`...usage limit reached|<epoch>`) or the human clock-time form
-///    (`resets 6pm`). The clock time is read in `now`'s offset with
-///    next-occurrence semantics, so a time already past today resolves to
-///    tomorrow rather than a negative interval.
-/// 3. Neither derivable -> `None`.
-///
-/// The function is total: a malformed, garbage, or unrecognized refusal
-/// yields `None`. Whether a derived reset is actually in the future is the
-/// caller's policy decision -- a past epoch is returned verbatim.
 pub fn derive_session_limit_reset(
     rate_limit_events: &[Value],
     transcript: &str,
@@ -378,13 +282,6 @@ pub fn derive_session_limit_reset(
         .or_else(|| reset_from_refusal_text(transcript, now))
 }
 
-/// The normalized rate-limit info in `event` when it is a hard `rejected`
-/// block, else `None`.
-///
-/// `event` is one entry of `InvocationSignals::rate_limit_events`: the
-/// serialized `flywheel_agents::RateLimitInfo` the agents bridge emits
-/// (`status`, `limit_type`, `resets_at_epoch`, native `detail`). Any other
-/// shape, and every `allowed`/`allowed_warning` event, yields `None`.
 #[must_use]
 pub fn rejected_rate_limit(event: &Value) -> Option<RateLimitInfo> {
     RateLimitInfo::deserialize(event)
@@ -394,8 +291,6 @@ pub fn rejected_rate_limit(event: &Value) -> Option<RateLimitInfo> {
 
 fn reset_from_rate_limit_events(events: &[Value]) -> Option<SessionLimitReset> {
     events.iter().find_map(|event| {
-        // Only a hard `rejected` block names a reset worth acting on; an
-        // `allowed_warning` must never drive the fast-abort.
         let resets_at = rejected_rate_limit(event)?.resets_at_epoch?;
         epoch_to_utc(resets_at).map(|reset_at| SessionLimitReset {
             reset_at,
@@ -461,7 +356,6 @@ fn next_clock_occurrence(
     Some(candidate.with_timezone(&Utc))
 }
 
-/// Convenience for callers holding a UTC `now`.
 pub fn derive_session_limit_reset_utc(
     rate_limit_events: &[Value],
     transcript: &str,
@@ -483,8 +377,6 @@ mod tests {
             Some("database is locked".into()),
         )
     }
-
-    // --- classification matrix ---------------------------------------------
 
     #[test]
     fn transient_statuses_classify_transient_and_others_are_out_of_scope() {
@@ -584,8 +476,6 @@ mod tests {
         assert_eq!(format!("{:?}", Fault::Status(429)), "Status(429)");
     }
 
-    // --- session-limit reset derivation ------------------------------------
-
     fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
     }
@@ -594,9 +484,6 @@ mod tests {
         utc(2026, 7, 9, 12, 0).fixed_offset()
     }
 
-    /// A rejected event in the agents bridge's serialized
-    /// `flywheel_agents::RateLimitInfo` shape (`resets_at` may be any JSON
-    /// value so malformed resets can be exercised).
     fn rejected_event(resets_at: Value) -> Value {
         json!({
             "resets_at_epoch": resets_at,
@@ -645,7 +532,6 @@ mod tests {
                 None
             );
         }
-        // A later well-formed event still answers.
         let events = [
             rejected_event(Value::Null),
             rejected_event(json!(1_800_000_000.5)),
@@ -686,8 +572,6 @@ mod tests {
         let minus_five = FixedOffset::west_opt(5 * 3600).unwrap();
         let now = minus_five.with_ymd_and_hms(2026, 7, 9, 19, 0, 0).unwrap();
         let result = derive_session_limit_reset(&[], "resets 6pm", now).unwrap();
-        // 6pm today at UTC-5 already passed (it is 7pm), so tomorrow 6pm
-        // UTC-5 == 2026-07-10 23:00 UTC.
         assert_eq!(result.reset_at, utc(2026, 7, 10, 23, 0));
     }
 
@@ -722,8 +606,6 @@ mod tests {
             );
         }
     }
-
-    // --- backoff -----------------------------------------------------------
 
     #[test]
     fn backoff_bounded() {

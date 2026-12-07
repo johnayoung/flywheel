@@ -1,6 +1,3 @@
-//! One task execution under its lease: run (or resume), gate the land,
-//! submit, report to the source, tear down the sandbox, release the lease.
-
 use crate::claims::{ClaimStore, TaskClaim};
 use crate::held_out_gate::{GateOptions, GateOutcome, HeldOutGraderSource, gate_landing_on};
 use crate::landing_queue::LandingTicket;
@@ -23,29 +20,20 @@ use super::{OrchestrateError, RunRecord};
 use flywheel_core::audit::run_file_path;
 use flywheel_core::transcripts::finalize_transcript;
 
-/// The consumer's git-free progress-probe factory: given a run's sandbox it
-/// returns the opaque closure the harness's checkpoint nudge consults.
 pub type ProgressProbeFactory = Arc<dyn Fn(&Path) -> ProgressProbe + Send + Sync>;
 
-/// What one drive settled to.
 #[derive(Debug)]
 pub(super) enum DriveDisposition {
-    /// The run finished (or was contained as an in-band interrupt).
     Recorded(RunRecord),
-    /// A peer took the claim mid-run; nothing recorded, re-evaluate.
     Relinquished,
-    /// The worker itself is being torn down; stop draining.
     Shutdown,
 }
 
-/// The per-session inputs every drive shares.
 pub(super) struct DriveContext {
     pub control: Arc<dyn HarnessStore>,
     pub claims: Arc<dyn ClaimStore>,
     pub run_task: Arc<dyn RunTask>,
     pub strategy: Arc<dyn SubmitStrategy>,
-    /// `Some` only when the caller wired a strategy (arms the landability
-    /// gate); `None` keeps the harness's DONE edge ungated.
     pub landability_probe: Option<Arc<dyn SubmitStrategy>>,
     pub source: Arc<dyn WorkSource>,
     pub held_out_source: Option<Arc<dyn HeldOutGraderSource>>,
@@ -61,8 +49,6 @@ pub(super) struct DriveContext {
     pub lease_seconds: f64,
     pub heartbeat_interval: f64,
     pub session_pause_ceiling_seconds: f64,
-    /// The account a session-limit refusal's pause is recorded on
-    /// ([`crate::policy::WorkPolicy::pause_account`]).
     pub pause_account: String,
     pub telemetry_root: Option<PathBuf>,
     pub sink: Option<SharedSink>,
@@ -71,7 +57,6 @@ pub(super) struct DriveContext {
     pub log: Option<LogSink>,
 }
 
-/// Why a drive did not produce a [`RunRecord`].
 #[derive(Debug, thiserror::Error)]
 pub(super) enum DriveError {
     #[error("claim on task {0:?} lost")]
@@ -94,10 +79,6 @@ impl From<crate::claims::ClaimStoreError> for DriveError {
     }
 }
 
-/// Holds the run's sandbox handle and heartbeat-renewed lease; `finish`
-/// (or `Drop`, on cancellation) tears the sandbox down, stops renewing, and
-/// releases the lease -- on EVERY exit path, so a container is never leaked
-/// and a lease never wedges a task's conflict keys.
 struct RunGuard {
     claims: Arc<dyn ClaimStore>,
     handle: SandboxHandle,
@@ -108,8 +89,6 @@ struct RunGuard {
 }
 
 impl RunGuard {
-    /// Synchronously confirm the lease is still ours (see
-    /// [`ClaimHeartbeat::confirm`]); a settled guard holds no lease.
     fn confirm(&self) -> Result<bool, crate::claims::ClaimStoreError> {
         match &self.heartbeat {
             Some(heartbeat) => heartbeat.confirm(),
@@ -153,8 +132,6 @@ impl Drop for RunGuard {
     }
 }
 
-/// Project the final attempt's grader receipts for a work report. A run
-/// that never reached grading yields an empty list.
 pub fn final_grader_receipts(
     control: &dyn HarnessStore,
     run_id: &str,
@@ -184,9 +161,6 @@ fn submit_request_for(
     SubmitRequest::new(item.task.clone(), run_id, status, sandbox).with_item(item)
 }
 
-/// Run (or resume) one task while a heartbeat holds its lease, gate and
-/// hand the terminal status to `submit`, report it to the work source, then
-/// tear down and release.
 pub(super) async fn drive_under_lease(
     ctx: &DriveContext,
     claim: TaskClaim,
@@ -202,9 +176,6 @@ pub(super) async fn drive_under_lease(
         RunMode::Fresh
     };
 
-    // Landable-change gate (spec 00061): a git-free closure the harness
-    // consults at the verify-passed VALIDATING -> DONE boundary. A probe
-    // panic fails open (landable): a buggy predicate must never block.
     let landability_gate: Option<LandabilityGate> = ctx.landability_probe.as_ref().map(|probe| {
         let probe = Arc::clone(probe);
         let item = item.clone();
@@ -263,8 +234,6 @@ pub(super) async fn drive_under_lease(
     ) {
         Ok(heartbeat) => heartbeat,
         Err(err) => {
-            // No renewal thread means no RunGuard: tear the sandbox down and
-            // release the lease here so neither leaks.
             if let Err(teardown) = handle.run_teardown() {
                 emit(
                     ctx.log.as_ref(),
@@ -317,8 +286,6 @@ pub(super) async fn drive_under_lease(
         }
     };
 
-    // Session-limit-driven pool-wide claim pause: recorded before the
-    // claim-loss check so the pool-wide fact survives a stolen lease.
     if let Some(reset_at) = outcome.session_limit_reset {
         let paused_until = ctx.claims.record_session_pause(
             reset_at,
@@ -344,9 +311,6 @@ pub(super) async fn drive_under_lease(
             }
         }
     }
-    // Confirm ownership synchronously: the heartbeat's flag only reflects
-    // its last tick, so a lease stolen since then would otherwise go
-    // unnoticed and the gate below would record against a peer's task.
     if !guard.confirm()? {
         guard.finish();
         return Err(DriveError::ClaimLost(task_id));
@@ -367,9 +331,6 @@ pub(super) async fn drive_under_lease(
         }
     };
 
-    // Execute-time held-out landing gate (spec 00050): while the lease is
-    // held and BEFORE submit, grade the committed sandbox out of band. A
-    // blocked gate suppresses submit; the verdict and park are recorded.
     let submit_request =
         submit_request_for(item, &run_id, status, &sandbox).with_receipts(receipts.clone());
     let mut log_line = |line: &str| emit(ctx.log.as_ref(), line);
@@ -401,16 +362,11 @@ pub(super) async fn drive_under_lease(
             (Some(verdict.outcome), verdict.reason.clone())
         }
     };
-    // Landing is irreversible: re-confirm the lease right before it (the
-    // held-out gate can run long enough for the lease to be stolen).
     if !guard.confirm()? {
         guard.finish();
         return Err(DriveError::ClaimLost(task_id));
     }
     if decision.lands() {
-        // The normal landing enters the machine-local landing queue (spec
-        // 00089): the lease (heartbeat-renewed) and conflict keys stay held
-        // through the queue wait until the landing settles.
         let queued = submit_request.clone().queued_by(LandingTicket::new(
             ctx.worker_id.clone(),
             Arc::clone(&ctx.claims),
@@ -446,17 +402,6 @@ pub(super) async fn drive_under_lease(
     })
 }
 
-/// Drive one task, containing a mid-run claim loss and an in-band interrupt
-/// to that one task.
-///
-/// A peer stealing the lease (the worker stalled past the window, or clock
-/// skew) can finalize the lifecycle out from under us; the losing run then
-/// hits the optimistic-concurrency check or its heartbeat reports the loss.
-/// Either is contained here as a re-evaluation. An in-band `interrupt`
-/// control command surfaces as the harness's re-raised `Interrupted`; the
-/// discriminator is two-sided: the worker itself must NOT be shutting down
-/// (that propagates so the worker actually stops) AND the store must show
-/// this task's lifecycle finalized `INTERRUPTED`.
 pub(super) async fn drive_or_relinquish(
     ctx: &DriveContext,
     claim: TaskClaim,
@@ -523,10 +468,6 @@ pub(super) async fn drive_or_relinquish(
     }
 }
 
-/// Record the run's transcript body (its run file under the telemetry
-/// root) in the ledger once the runner returned: the body is final. Best
-/// effort: a failure is logged, never fatal to the run. No telemetry root,
-/// no file this loop can name.
 fn record_transcript(ctx: &DriveContext, run_id: &str) {
     let Some(root) = &ctx.telemetry_root else {
         return;

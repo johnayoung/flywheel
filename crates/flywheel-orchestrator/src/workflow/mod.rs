@@ -1,20 +1,3 @@
-//! The orchestrator's operator verbs (`next`, `status`, `live`, `history`,
-//! `show`, `validate`, `recheck-blocked`, `recover`, `resolve`, `pauses`,
-//! `init`) and the argparse-identical entry point the product shell calls in-process.
-//!
-//! Every verb is a library function taking parsed arguments, already-open
-//! stores, and the two output sinks, and returning the process exit code.
-//! [`main`] / [`run`] wire them to the command line: resolve the effective
-//! policy (the home project's built-in defaults plus the effective config),
-//! build the work
-//! source through the source registry, open the policy-selected stores,
-//! then dispatch. The two verbs whose bodies live elsewhere -- the
-//! `orchestrate` loop and the `archive` sweep (which belongs to the worktree
-//! layer, above this crate) -- are injected through [`Verbs`] by the shell.
-//!
-//! Authoritative specs: `docs/cli.md`, `docs/orchestration.md`,
-//! `docs/configuration.md`.
-
 pub mod args;
 pub mod init;
 pub mod live;
@@ -83,23 +66,9 @@ pub use show::{
 pub use status::cmd_status;
 pub use validate::cmd_validate;
 
-/// The cwd-relative tasks root a direct library caller with neither a flag
-/// nor a policy falls back to. Never reached through `fw`: every verb binds
-/// the home project (`$FLYWHEEL_HOME/projects/<id>/tasks`) or takes explicit
-/// flags.
 pub const DEFAULT_TASKS_DIR: &str = ".flywheel/tasks";
-/// The cwd-relative SQLite store a direct library caller with neither a
-/// flag nor a policy falls back to (core's standalone
-/// `flywheel_core::workflow::DEFAULT_DB_PATH`). Never reached through `fw`,
-/// which uses `$FLYWHEEL_HOME/projects/<id>/flywheel.sqlite` or `--db`.
 pub const DEFAULT_DB_PATH: &str = flywheel_core::workflow::DEFAULT_DB_PATH;
 
-// --- Errors ------------------------------------------------------------------------
-
-/// Anything a verb can fail with. [`run`] maps the input-side variants
-/// (policy, work source, task file, missing file) to the `error: ...` /
-/// exit 2 surface; store-side failures exit
-/// 1 with the same prefix.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkflowError {
     #[error("{0}")]
@@ -123,7 +92,6 @@ pub enum WorkflowError {
 }
 
 impl WorkflowError {
-    /// The exit code [`run`] returns for this failure.
     pub fn exit_code(&self) -> i32 {
         match self {
             WorkflowError::Policy(_)
@@ -136,23 +104,10 @@ impl WorkflowError {
     }
 }
 
-// --- Policy, source, and store resolution -----------------------------------------
-
-/// Load the policy the orchestrator verbs honor for an invocation: the
-/// working directory's home project ([`home_project_policy`]). Every
-/// default (store, tasks, worktrees, logs) lives under
-/// `$FLYWHEEL_HOME/projects/<id>/`, the effective config
-/// ([`crate::config`]) is applied, and a directory outside any git repo is
-/// refused. `access` says whether this verb runs repo-file commands (an
-/// untrusted `.flywheel.toml` is then refused or prompted for) or only
-/// reads (it is then warned about and ignored). On success the result is
-/// always `Some`; the `Option` keeps the signature callers match on.
 pub fn load_effective_policy(access: Access) -> Result<Option<WorkPolicy>, PolicyError> {
     home_project_policy(access).map(Some)
 }
 
-/// Print `line` on stderr once per process (repeated policy loads in one
-/// invocation must not repeat a notice).
 pub fn notice_once(line: &str) {
     static SHOWN: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
     let mut shown = SHOWN
@@ -163,9 +118,6 @@ pub fn notice_once(line: &str) {
     }
 }
 
-/// The one-line notice for a repo still carrying the old layout
-/// (`flywheel.toml`, `.flywheel/`), or `None`. The flywheel home itself is
-/// never mistaken for the old `.flywheel/` (a home-dir repo holds it).
 pub fn legacy_layout_notice(repo_root: &Path, home: &home::Home) -> Option<String> {
     let mut found = Vec::new();
     if repo_root.join(LEGACY_POLICY_FILENAME).is_file() {
@@ -195,16 +147,12 @@ pub fn legacy_layout_notice(repo_root: &Path, home: &home::Home) -> Option<Strin
     ))
 }
 
-/// Print [`legacy_layout_notice`] for `repo_root`, once.
 pub fn notice_legacy_layout(repo_root: &Path, home: &home::Home) {
     if let Some(line) = legacy_layout_notice(repo_root, home) {
         notice_once(&line);
     }
 }
 
-/// Load the effective config for `project` at `repo_root`, prompting on the
-/// terminal when `access` executes repo-file commands and stdin is a TTY
-/// (unattended otherwise). Warnings are printed once on stderr.
 pub fn load_project_config(
     home: &home::Home,
     project: &home::Project,
@@ -247,17 +195,6 @@ pub fn load_project_config(
     Ok(loaded.config)
 }
 
-/// The policy for the working directory's home project.
-///
-/// Resolves (creating on first sight) the project of the git repo holding
-/// the working directory, RE-ANCHORS the process at the current worktree's
-/// top level (so a subdirectory invocation behaves like a repo-root one),
-/// notes an ignored legacy layout, loads the effective config, binds the
-/// project dir its `project_id` names (the local id unless a config file
-/// overrides it), creates the tasks dir, and returns the default policy
-/// with the store, tasks dir, and worktree root under that project dir and
-/// the config applied. Nothing is written into the repo tree except the
-/// `.git/config` id.
 pub fn home_project_policy(access: Access) -> Result<WorkPolicy, PolicyError> {
     let home = home::Home::from_env()?;
     let cwd = std::env::current_dir().map_err(|err| PolicyError::Read {
@@ -274,10 +211,6 @@ pub fn home_project_policy(access: Access) -> Result<WorkPolicy, PolicyError> {
     Ok(policy)
 }
 
-/// [`home_project_policy`] for the git repo holding `dir`, without moving
-/// the process: returns the worktree top level the caller re-anchors at,
-/// and the policy. Notices and the trust prompt behave as in
-/// [`home_project_policy`].
 pub fn home_project_policy_in(
     home: &home::Home,
     dir: &Path,
@@ -293,11 +226,6 @@ pub fn home_project_policy_in(
     Ok((repo_root, policy))
 }
 
-/// Whether `folder` belongs to a project flywheel already knows, without
-/// minting an id or writing anything: its git repo carries a project id
-/// (`.git/config`, or a `project_id` in its `.flywheel.toml`) whose
-/// project dir exists under `home`. The hub's Flywheel panel shows exactly
-/// these folders.
 pub fn known_project(home: &home::Home, folder: &Path) -> Option<String> {
     let declared = home::worktree_toplevel(folder)
         .ok()
@@ -309,12 +237,6 @@ pub fn known_project(home: &home::Home, folder: &Path) -> Option<String> {
         .find(|id| home.project(id).root().is_dir())
 }
 
-/// The policy for the project of the git repo holding `folder`, resolved
-/// without touching the process (no cwd change, no prompt, no stderr):
-/// the cwd-free twin of [`home_project_policy`] for a long-lived process
-/// serving many repos (the hub). The repo file is read with `access`
-/// (an untrusted one is ignored for [`Access::ReadOnly`]); config
-/// warnings are returned, not printed.
 pub fn project_policy_at(
     home: &home::Home,
     folder: &Path,
@@ -337,7 +259,6 @@ pub fn project_policy_at(
     Ok((policy, loaded.warnings))
 }
 
-/// The default policy bound to `project`, its tasks dir created.
 pub fn policy_for_project(
     project: &home::Project,
     repo_root: PathBuf,
@@ -362,15 +283,12 @@ pub fn policy_for_project(
     })
 }
 
-/// The shipped source registry: `directory` plus the three GitHub kinds.
 pub fn default_source_registry() -> SourceRegistry {
     let mut registry = crate::source_registry::default_registry();
     register_github_sources(&mut registry);
     registry
 }
 
-/// The source settings table a policy describes, in the shape the
-/// registry factories read (`kind` plus the per-kind keys).
 pub fn source_settings_from_policy(policy: &WorkPolicy) -> toml::Table {
     let mut settings = toml::Table::new();
     let s = |v: &str| toml::Value::String(v.to_owned());
@@ -405,16 +323,11 @@ pub fn source_settings_from_policy(policy: &WorkPolicy) -> toml::Table {
                 settings.insert("tasks_dir".into(), s(&tasks_dir.to_string_lossy()));
             }
         }
-        // Any other kind carries only `kind`: the registry rejects a name it
-        // does not know, so an unknown kind can never be built as a
-        // directory source.
         _ => {}
     }
     settings
 }
 
-/// Construct the [`WorkSource`] a policy describes, routed through
-/// `registry` by `policy.source_kind`.
 pub fn build_work_source(
     policy: &WorkPolicy,
     registry: &SourceRegistry,
@@ -425,12 +338,6 @@ pub fn build_work_source(
     registry.build(&policy.source_kind, &context)
 }
 
-/// Resolve the work source for a CLI invocation.
-///
-/// Precedence: an explicit `--tasks-dir` always selects the directory
-/// source; otherwise the policy (the home project's) decides; with neither
-/// the invocation fails LOUD instead of rendering an empty queue
-/// indistinguishable from a caught-up repo. No repo-tree layout is probed.
 pub fn resolve_work_source(
     tasks_dir: Option<&str>,
     policy: Option<&WorkPolicy>,
@@ -450,9 +357,6 @@ pub fn resolve_work_source(
     .into())
 }
 
-/// The landing lock every worker of a store serializes on: the policy's
-/// project merge lock, else (an explicit `--db`/`--tasks-dir` run, no
-/// project) a `.merge.lock` beside the store at `db_path`.
 pub fn resolve_merge_lock_path(policy: Option<&WorkPolicy>, db_path: &Path) -> PathBuf {
     policy.and_then(|p| p.project.as_ref()).map_or_else(
         || {
@@ -465,10 +369,6 @@ pub fn resolve_merge_lock_path(policy: Option<&WorkPolicy>, db_path: &Path) -> P
     )
 }
 
-/// Resolve the SQLite store path with orchestrate's precedence: the
-/// explicit `--db` flag, else the policy's store (the home project's
-/// `flywheel.sqlite`), else [`DEFAULT_DB_PATH`] (direct library callers
-/// only). An empty `db` counts as "not specified".
 pub fn resolve_db_path(db: Option<&str>, policy: Option<&WorkPolicy>) -> PathBuf {
     if let Some(db) = db.filter(|d| !d.is_empty()) {
         return PathBuf::from(db);
@@ -479,10 +379,6 @@ pub fn resolve_db_path(db: Option<&str>, policy: Option<&WorkPolicy>) -> PathBuf
     PathBuf::from(DEFAULT_DB_PATH)
 }
 
-/// The tasks dir a directory-only verb (`validate`, `archive`) operates on:
-/// the flag, else a directory policy's `tasks_dir` (the home project's); a
-/// tracker policy is refused with `<verb> applies to directory work sources
-/// only`, and no flag and no policy is refused naming `--tasks-dir`.
 pub fn resolve_directory_tasks_dir(
     verb: &str,
     tasks_dir: Option<&str>,
@@ -507,8 +403,6 @@ pub fn resolve_directory_tasks_dir(
     }
 }
 
-/// Absolutize and lexically normalize `path` without requiring it to
-/// exist (Python's non-strict `Path.resolve`).
 fn resolve_nonstrict(path: &Path) -> PathBuf {
     if let Ok(real) = path.canonicalize() {
         return real;
@@ -531,13 +425,6 @@ fn resolve_nonstrict(path: &Path) -> PathBuf {
     out
 }
 
-/// Resolve the repo root a grader's `run` path tokens are relative to, for
-/// an explicit `--tasks-dir` with no home project to answer it.
-///
-/// A tasks dir inside a `<repo>/.flywheel/` tree (the pre-home layout an
-/// operator may still point `--tasks-dir` at) answers `<repo>`; any other
-/// dir falls back to the current working directory. Home-project tasks go
-/// through [`repo_root_for`], which answers the project's recorded root.
 pub fn repo_root_for_tasks_dir(tasks_dir: &Path) -> PathBuf {
     let resolved = resolve_nonstrict(tasks_dir);
     for parent in resolved.ancestors().skip(1) {
@@ -550,9 +437,6 @@ pub fn repo_root_for_tasks_dir(tasks_dir: &Path) -> PathBuf {
     std::env::current_dir().unwrap_or_default()
 }
 
-/// The repo root for `tasks_dir`: a home project's tasks live outside the
-/// repo, so a home-bound policy answers with its recorded repo root;
-/// otherwise [`repo_root_for_tasks_dir`].
 pub fn repo_root_for(tasks_dir: &Path, policy: Option<&WorkPolicy>) -> PathBuf {
     if let Some(project) = policy.and_then(|p| p.project.as_ref())
         && policy.and_then(|p| p.tasks_dir.as_deref()) == Some(tasks_dir)
@@ -562,9 +446,6 @@ pub fn repo_root_for(tasks_dir: &Path, policy: Option<&WorkPolicy>) -> PathBuf {
     repo_root_for_tasks_dir(tasks_dir)
 }
 
-/// `(repo_root, true_base)` for the phase-prerequisite reachability hold:
-/// the configured submit base else `HEAD`, and the repo root of the
-/// resolved tasks dir ([`repo_root_for`]; the cwd when there is none).
 pub fn reachability_context(
     tasks_dir: Option<&str>,
     policy: Option<&WorkPolicy>,
@@ -584,9 +465,6 @@ pub fn reachability_context(
     (repo_root, true_base)
 }
 
-/// Task-id -> phase fallback for runs recorded before schema v12: the
-/// on-disk scan of a directory layout. Tracker sources have no layout to
-/// scan and yield an empty map (those runs render ungrouped).
 pub fn resolve_fallback_phases(
     tasks_dir: Option<&str>,
     policy: Option<&WorkPolicy>,
@@ -604,22 +482,15 @@ pub fn resolve_fallback_phases(
     }
 }
 
-/// The shipped store registries: sqlite (core + claims) and postgres.
 pub fn default_store_registries() -> StoreRegistries {
     let mut registries = StoreRegistries::with_sqlite(Arc::new(|path: &Path, partition: &str| {
         SqliteStore::open_partition(path, partition)
             .map(|store| Arc::new(store) as Arc<dyn HarnessStore>)
     }));
-    // The fresh registries cannot already hold the postgres name.
     let _ = register_postgres_backends(&mut registries);
     registries
 }
 
-/// The partition key (`project_id` column) the stores of `policy` are
-/// opened with: the bound home project's id (the config `project_id`
-/// override, else the repo's `.git/config` id) when the invocation resolved
-/// one, else [`DEFAULT_PARTITION`] -- a `--db` + `--tasks-dir` pair that
-/// skips project resolution.
 pub fn store_partition(policy: Option<&WorkPolicy>) -> String {
     policy.and_then(|p| p.project.as_ref()).map_or_else(
         || DEFAULT_PARTITION.to_owned(),
@@ -627,7 +498,6 @@ pub fn store_partition(policy: Option<&WorkPolicy>) -> String {
     )
 }
 
-/// The [`StoreConfig`] a policy selects for `db_path`.
 pub fn store_config_for(policy: Option<&WorkPolicy>, db_path: &Path) -> StoreConfig {
     StoreConfig {
         backend: policy
@@ -640,8 +510,6 @@ pub fn store_config_for(policy: Option<&WorkPolicy>, db_path: &Path) -> StoreCon
     }
 }
 
-/// Open the core store and the claim store the policy selects, bound to
-/// `db_path` for the sqlite backend.
 pub fn open_stores_for(
     policy: Option<&WorkPolicy>,
     db_path: &Path,
@@ -651,11 +519,6 @@ pub fn open_stores_for(
     open_stores(registries, &store_config_for(policy, db_path), environ)
 }
 
-// --- Rendering helpers -------------------------------------------------------------
-
-/// `json.dumps(value, indent=2)` exactly as Python renders it: two-space
-/// nesting, `", "`-free line breaks, empty containers as `[]` / `{}`, and
-/// every scalar in Python's default (`ensure_ascii`) spelling.
 pub fn py_json_dumps_indent2(value: &Value) -> String {
     let mut out = String::new();
     write_indented(value, 0, &mut out);
@@ -701,8 +564,6 @@ fn write_indented(value: &Value, depth: usize, out: &mut String) {
     }
 }
 
-/// Render a path the way `str(pathlib.Path(p))` does: `.` components
-/// dropped, repeated separators collapsed, an empty path as `.`.
 pub fn python_path_str(path: &Path) -> String {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -717,11 +578,6 @@ pub fn python_path_str(path: &Path) -> String {
     }
 }
 
-// --- Injected verbs ----------------------------------------------------------------
-
-/// Everything the `orchestrate` verb resolves before handing off to the
-/// loop: the parsed flags, the effective policy, the built work source, the
-/// resolved store path, and the sandbox root.
 pub struct OrchestrateRequest<'a> {
     pub args: &'a OrchestrateArgs,
     pub policy: Option<&'a WorkPolicy>,
@@ -741,14 +597,9 @@ impl std::fmt::Debug for OrchestrateRequest<'_> {
     }
 }
 
-/// The `orchestrate` loop runner the shell binds: drives the loop over the
-/// request and prints its report, returning the exit code.
 pub type OrchestrateRunner =
     Arc<dyn Fn(OrchestrateRequest<'_>, &mut dyn Write, &mut dyn Write) -> i32 + Send + Sync>;
 
-/// Everything the `archive` verb resolves before handing off to the sweep:
-/// the tasks dir, the repo root, the landing (and true) base, the configured
-/// phase-exit gate, the open stores, and the effective policy.
 pub struct ArchiveRequest<'a> {
     pub tasks_dir: PathBuf,
     pub repo_root: PathBuf,
@@ -771,15 +622,9 @@ impl std::fmt::Debug for ArchiveRequest<'_> {
     }
 }
 
-/// The `archive` sweep runner the shell binds: runs the sweep (logging
-/// refusals to the given sink, which the verb points at stderr) and returns
-/// the archive destinations it moved, or a message to print as `error:`.
 pub type ArchiveRunner =
     Arc<dyn Fn(ArchiveRequest<'_>, &mut dyn Write) -> Result<Vec<PathBuf>, String> + Send + Sync>;
 
-/// The two verbs whose implementations live outside this module, bound by
-/// the product shell. A verb left unbound prints a deterministic
-/// `error: <verb> is not available in this build` and exits 2.
 #[derive(Clone, Default)]
 pub struct Verbs {
     pub orchestrate: Option<OrchestrateRunner>,
@@ -795,10 +640,6 @@ impl std::fmt::Debug for Verbs {
     }
 }
 
-// --- Entry point -------------------------------------------------------------------
-
-/// Run the orchestrator command line against the real stdio and the
-/// process environment; returns the exit code.
 pub fn main(argv: &[String], verbs: &Verbs) -> i32 {
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
@@ -811,9 +652,6 @@ pub fn main(argv: &[String], verbs: &Verbs) -> i32 {
     code
 }
 
-/// Run the orchestrator command line with injected output sinks and init
-/// host; returns the exit code. Parse errors print argparse's usage block
-/// and exit 2; `-h` prints help and exits 0.
 pub fn run(
     argv: &[String],
     verbs: &Verbs,
@@ -848,7 +686,6 @@ fn ensure_db_parent(db_path: &Path) -> Result<(), WorkflowError> {
     Ok(())
 }
 
-/// Resolve policy, open the stores, and run one parsed command.
 pub fn dispatch(
     command: Command,
     verbs: &Verbs,
@@ -859,12 +696,7 @@ pub fn dispatch(
     let registries = default_store_registries();
     let sources = default_source_registry();
     let environ: Environ = environ_from_process();
-    // Explicit flags that cover every path a verb reads skip the home
-    // project, so `--db` / `--tasks-dir` keep working outside a git repo.
     let given = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.is_empty());
-    // Verbs that run repo-file commands (the orchestrate loop, the archive
-    // sweep's phase-exit verify) need a trusted `.flywheel.toml`; the rest
-    // only read.
     let access = match &command {
         Command::Orchestrate(_) | Command::Archive(_) => Access::Execute,
         _ => Access::ReadOnly,
@@ -1068,10 +900,6 @@ pub fn dispatch(
             let db_path = resolve_db_path(args.db.as_deref(), policy.as_ref());
             ensure_db_parent(&db_path)?;
             let stores = open_stores_for(policy.as_ref(), &db_path, &registries, &environ)?;
-            // The dependents `releases:` names come from the home project's
-            // listing; an explicit `--db` still reads it when one resolves.
-            // The listing is informational only: when no project or source
-            // resolves, resolve proceeds and simply names no dependents.
             let listing_policy = match policy {
                 Some(policy) => Some(policy),
                 None => load_effective_policy(access).ok().flatten(),
@@ -1091,8 +919,6 @@ pub fn dispatch(
             )
         }
         Command::Pauses(args) => {
-            // A blank reason is refused before the store is opened, so it
-            // never touches pause data.
             if let PausesAction::Clear { reason, .. } = &args.action
                 && reason.trim().is_empty()
             {
@@ -1110,9 +936,6 @@ pub fn dispatch(
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    //! Shared fixtures for the verb tests: seeded in-memory stores and task
-    //! files laid out the way the directory source expects.
-
     use super::*;
     use chrono::{DateTime, TimeZone, Utc};
     use flywheel_core::lifecycle::{Lifecycle, Status};
@@ -1357,7 +1180,6 @@ mod tests {
 
     #[test]
     fn unknown_source_kind_is_an_error_never_a_directory_fallback() {
-        // `fw worker --source` rejects it outright...
         let err = crate::policy::RunFlags {
             source: Some("jira".into()),
             ..crate::policy::RunFlags::default()
@@ -1366,7 +1188,6 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("--source must be one of"), "{err}");
-        // ...and a directly constructed policy fails at the registry.
         let policy = WorkPolicy {
             source_kind: "jira".into(),
             tasks_dir: Some(PathBuf::from("tasks")),
@@ -1431,9 +1252,6 @@ mod tests {
         )
     }
 
-    /// The explicit flags `verb` accepts that pin it to `tasks_dir` and a
-    /// sqlite store at `db` (explicit paths skip the home project, so the
-    /// verbs never touch a real `$FLYWHEEL_HOME`).
     fn pinned(verb: &str, tasks_dir: &Path, db: &Path) -> Vec<String> {
         let mut argv = vec![verb.to_owned()];
         if matches!(verb, "next" | "status" | "history" | "show" | "validate") {
@@ -1513,12 +1331,6 @@ mod tests {
         );
     }
 
-    /// `recover` is the operator's verb for a run whose worker died or lost
-    /// its lease. A running lifecycle whose task claim is still held by a
-    /// live worker is that worker's in-flight run, not a strand: recover
-    /// must leave it alone (and say so) rather than finalize it out from
-    /// under the worker. A lapsed lease is recovered, and recover's own
-    /// bookkeeping claim is released afterwards.
     #[test]
     fn recover_skips_a_run_whose_task_claim_a_live_worker_holds() {
         let tmp = TempDir::new().unwrap();
@@ -1595,7 +1407,6 @@ mod tests {
             "[source]\nkind = \"directory\"\ntasks_dir = \".flywheel/tasks\"\n",
         )
         .unwrap();
-        // The removed --policy flag is an unrecognized argument.
         let (code, _, err) = run_capture(&argv(&[
             "status".to_owned(),
             "--policy".to_owned(),
@@ -1604,10 +1415,6 @@ mod tests {
         assert_eq!(code, 2);
         assert!(err.contains("unrecognized arguments: --policy"), "{err}");
 
-        // A flywheel.toml is never auto-detected (here or in a parent): the
-        // directory is not a git repo, so the home project refuses -- and
-        // nothing is written to the home. The directory is passed
-        // explicitly: tests never move the process working directory.
         let home = home::Home::at(tmp.path().join("home"));
         for dir in [root.clone(), root.join("src").join("deep")] {
             std::fs::create_dir_all(&dir).unwrap();
@@ -1656,7 +1463,6 @@ mod tests {
         assert_eq!(policy.held_out_root(), Some(paths.held_out()));
         assert!(paths.tasks().join("active").is_dir());
 
-        // A project id another clone declared is known once its dir exists.
         let other = tmp.path().join("other");
         git_repo(&other);
         std::fs::write(

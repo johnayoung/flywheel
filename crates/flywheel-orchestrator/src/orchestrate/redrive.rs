@@ -1,8 +1,3 @@
-//! The bounded re-drivers (spec 00069): parked landings, exhausted retries,
-//! dangling prerequisites, no-progress units, and human gates. Each only
-//! reads authoritative lifecycle state, re-attempts through a sanctioned
-//! seam, and appends ledger rows; none forges a transition or an envelope.
-
 use crate::claims::{
     ClaimStore, ClaimStoreError, REASON_ABORTED, REASON_AWAITING_APPROVAL, REASON_BUDGET_CEILING,
     REASON_NO_PROGRESS, REASON_PREREQUISITE_MISSING, REASON_RETRIES_EXHAUSTED_AFTER_ESCALATION,
@@ -36,21 +31,11 @@ use super::OrchestrateError;
 use super::heartbeat::ClaimHeartbeat;
 use super::sweep::emit;
 
-/// How many automatic land re-attempts the landing re-driver makes for one
-/// parked run before routing it to the human-review queue.
 pub const DEFAULT_LANDING_REDRIVE_BOUND: u32 = 3;
-/// How many sanctioned escalations the retry-escalation re-driver spends
-/// before routing a task to the human-review queue: exactly one.
 pub const DEFAULT_ESCALATION_BOUND: u32 = 1;
-/// How many consecutive scheduling cycles a declared prerequisite may stay
-/// missing before the referencing task is routed to the queue.
 pub const DEFAULT_PREREQ_REDRIVE_BOUND: u32 = 3;
-/// How many consecutive cycles a unit may make no observable progress
-/// before it is backed off and routed to the queue.
 pub const DEFAULT_NO_PROGRESS_BOUND: u32 = 3;
 
-/// Ask the strategy's read-only landability predicate, containing a panic.
-/// `None` (no bundled strategy) is always landable.
 pub fn probe_landability(
     strategy: Option<&dyn SubmitStrategy>,
     request: &SubmitRequest,
@@ -62,21 +47,11 @@ pub fn probe_landability(
         .map_err(|payload| panic_message(payload.as_ref()))
 }
 
-// --- Landing re-drive ------------------------------------------------------------
-
-/// What the landing re-driver did with one parked run in a pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedriveResult {
-    /// A re-attempt merged the branch; the strand cleared.
     Landed,
-    /// The run exhausted its bound (or was already routed) and sits in the
-    /// human-review queue; no further attempt is made.
     Queued,
-    /// A re-attempt was made but the run neither landed nor hit the bound
-    /// (a peer held the claim); left for a later pass.
     InProgress,
-    /// No longer a landable parked change, or the strand was resolved after
-    /// its latest park; neither re-driven nor queued.
     Skipped,
 }
 
@@ -96,16 +71,10 @@ pub struct RedriveOutcome {
     pub run_id: String,
     pub task_id: String,
     pub result: RedriveResult,
-    /// Sanctioned land re-attempts this call made for the run.
     pub attempts: u32,
-    /// The last observed park cause (empty for `Landed`).
     pub park_kind: String,
 }
 
-/// The tree a re-attempt would land, when it is the one `park` failed on
-/// and a rerun confirmed that failure (a check failed twice there): `None`
-/// when anything moved, the strategy has no tree notion, or the park was
-/// not confirmed (a flake passes its rerun and never parks).
 fn unchanged_since_confirmed(
     strategy: &dyn SubmitStrategy,
     request: &SubmitRequest,
@@ -119,7 +88,6 @@ fn unchanged_since_confirmed(
     (now.landable && now.tree == park.tree).then_some(now.tree)
 }
 
-/// Every `LandingParked` event on `run_id`, in ledger order.
 pub fn landing_parks(
     control: &dyn HarnessStore,
     run_id: &str,
@@ -134,7 +102,6 @@ pub fn landing_parks(
         .collect())
 }
 
-/// True once this run's parked landing has been routed to the queue.
 fn landing_already_queued(
     claims: &dyn ClaimStore,
     task_id: &str,
@@ -146,11 +113,6 @@ fn landing_already_queued(
         .any(|event| event.run_id == run_id && LANDING_PARK_KINDS.contains(&event.kind.as_str())))
 }
 
-/// True when an attributed `stop-resolved` marker for `task_id` (the
-/// operator's `resolve` abandoning the strand, or the archive probe
-/// confirming it landed) is at least as recent as the run's latest landing
-/// park -- the recency rule `status` and `resolve` apply. A park appended
-/// after the marker is a fresh strand and is re-driven as usual.
 pub(super) fn resolved_since_latest_park(
     control: &dyn HarnessStore,
     claims: &dyn ClaimStore,
@@ -162,12 +124,8 @@ pub(super) fn resolved_since_latest_park(
     )?)
 }
 
-/// The `initiator` an automatic re-drive's `LandingRedriven` record carries:
-/// none, so the field is omitted from the payload.
 const AUTOMATIC_REDRIVE: &str = "";
 
-/// A `LandingRedriven` record: one disposition, the park cause it was
-/// clearing, and who asked for the attempt.
 pub(super) fn redrive_record(result: &str, park_kind: &str, initiator: &str) -> LandingRedriven {
     LandingRedriven {
         result: result.to_owned(),
@@ -176,9 +134,6 @@ pub(super) fn redrive_record(result: &str, park_kind: &str, initiator: &str) -> 
     }
 }
 
-/// Append a `LandingRedriven` record pairing one re-drive disposition with
-/// the outcome witness it just produced. Best-effort: any failure is logged
-/// and swallowed so the re-drive loop never unwinds on a recording failure.
 pub(super) fn record_landing_redrive(
     control: &dyn HarnessStore,
     run_id: &str,
@@ -204,9 +159,6 @@ pub(super) fn record_landing_redrive(
     }
 }
 
-/// The stores, strategy, and gate wiring one sanctioned landing attempt
-/// runs through -- shared by the automatic re-driver and an operator's
-/// one-shot re-land so both take exactly one path.
 pub(super) struct LandingPath<'a> {
     pub control: &'a Arc<dyn HarnessStore>,
     pub claims: &'a Arc<dyn ClaimStore>,
@@ -219,26 +171,12 @@ pub(super) struct LandingPath<'a> {
     pub log: Option<&'a LogSink>,
 }
 
-/// What one [`land_once`] call did.
 pub(super) enum LandingAttempt<E> {
-    /// The gate ran and `submit` (or the gate's own park) produced this
-    /// outcome; the claim is released.
     Submitted(SubmitOutcome),
-    /// The lease was lost before the irreversible step; nothing was
-    /// submitted and the claim is released.
     LeaseLost,
-    /// `prepare` failed under the claim; no gate ran, nothing was recorded,
-    /// and the claim is released.
     Unprepared(E),
 }
 
-/// One sanctioned landing attempt under `claim` (already acquired): renew
-/// it on a heartbeat, run `prepare`, clear a FRESH held-out landing gate
-/// (spec 00074) against the tree `prepare` returned (or the run's sandbox
-/// when it returns `None`), confirm the lease synchronously, then hand a
-/// passing run to `submit_guarded`. A gate FAIL becomes a `held-out-gate`
-/// park (the gate records its own witness). The claim is always released
-/// before returning `Ok`.
 pub(super) async fn land_once<E>(
     path: &LandingPath<'_>,
     claim: TaskClaim,
@@ -286,8 +224,6 @@ pub(super) async fn land_once<E>(
     )
     .await;
     drop(candidate);
-    // Landing is irreversible: confirm the lease synchronously first (the
-    // heartbeat flag only reflects its last tick).
     match heartbeat.confirm() {
         Ok(true) => {}
         Ok(false) => {
@@ -312,7 +248,6 @@ pub(super) async fn land_once<E>(
     Ok(LandingAttempt::Submitted(outcome))
 }
 
-/// Inputs shared by every call of [`redrive_parked_landings`].
 pub struct LandingRedriveContext<'a> {
     pub control: &'a Arc<dyn HarnessStore>,
     pub claims: &'a Arc<dyn ClaimStore>,
@@ -344,21 +279,6 @@ impl LandingRedriveContext<'_> {
     }
 }
 
-/// Bounded re-drive of runs parked unlanded (spec 00069, criteria #3/#4).
-///
-/// For each request describing a DONE run: skips one that never parked,
-/// short-circuits one already routed, leaves alone one whose strand was
-/// resolved (`fw resolve`) after its latest park, confirms it is still a landable
-/// parked change via the strategy's read-only probe, then re-attempts the
-/// land up to `bound` times under a freshly acquired (heartbeat-renewed,
-/// keyless) claim. Each re-attempt first clears a FRESH held-out landing
-/// gate against the content it would land (spec 00074); a pass lets
-/// `submit` run, a FAIL appends a fresh park. On the bound the run is routed
-/// to the human-review queue with its park kind as the reason.
-///
-/// `never_parked` is a session-scoped cache of DONE runs observed with no
-/// park: a landed run can never gain a park later, so re-reading its ledger
-/// every pass is wasted store traffic.
 pub async fn redrive_parked_landings(
     ctx: &LandingRedriveContext<'_>,
     requests: &[SubmitRequest],
@@ -439,15 +359,8 @@ pub async fn redrive_parked_landings(
         let mut attempts = 0u32;
         let mut landed = false;
         let mut no_op = false;
-        // The cause of the latest re-attempt's park when its own
-        // `LandingParked` write never reached the ledger (a swallowed witness
-        // write, a logged-only gate park, a panic converted by
-        // `submit_guarded`); `None` while the ledger's last park is current.
         let mut unrecorded: Option<(String, String)> = None;
         let mut unrecorded_count = 0u32;
-        // Set when the latest park's failure was confirmed by a rerun on
-        // the very tree a re-attempt would land again: it would rerun the
-        // same check on the same input, so it is routed instead.
         let mut confirmed: Option<String> = None;
         while made < ctx.bound {
             if unrecorded.is_none()
@@ -467,7 +380,7 @@ pub async fn redrive_parked_landings(
                 ctx.steal_grace_seconds,
             )?
             else {
-                break; // a peer holds the claim; retry on a later pass
+                break;
             };
             let submit_outcome = match land_once(&ctx.landing_path(), claim, request, || {
                 Ok::<_, Infallible>(None)
@@ -475,8 +388,6 @@ pub async fn redrive_parked_landings(
             .await?
             {
                 LandingAttempt::Submitted(outcome) => outcome,
-                // A peer that stole the lease owns the task now; retry on a
-                // later pass.
                 LandingAttempt::LeaseLost => break,
                 LandingAttempt::Unprepared(never) => match never {},
             };
@@ -502,9 +413,6 @@ pub async fn redrive_parked_landings(
                     break;
                 }
                 SubmitOutcome::NoOp { reason } => {
-                    // Nothing landed and nothing parked: there is no witness
-                    // to pair a redrive record with, so record nothing and
-                    // leave the run for the probe to classify next pass.
                     emit(
                         ctx.log,
                         format!(
@@ -529,10 +437,6 @@ pub async fn redrive_parked_landings(
                         unrecorded_count += 1;
                         unrecorded = Some((park_kind, detail));
                     }
-                    // Every re-attempt spends the bound whether or not its
-                    // park reached the ledger: deriving `made` from the
-                    // ledger alone would never advance past an unrecorded
-                    // park and the loop would spin without sleeping.
                     made = saturating_count(parks.len() - 1).max(baseline.saturating_add(attempts));
                     let kind = match &unrecorded {
                         Some((kind, _)) => kind.clone(),
@@ -638,13 +542,8 @@ pub async fn redrive_parked_landings(
     Ok(outcomes)
 }
 
-// --- Retry escalation ---------------------------------------------------------------
-
-/// The outcomes that mark a terminal FAILED lifecycle as reached by *retry
-/// exhaustion* rather than an abort.
 const RETRY_EXHAUSTION_OUTCOMES: [Outcome; 2] = [Outcome::ValidationFailed, Outcome::InternalError];
 
-/// A candidate the retry-escalation re-driver may escalate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EscalationRequest {
     pub task_id: String,
@@ -674,13 +573,10 @@ pub struct EscalationOutcome {
     pub run_id: String,
     pub task_id: String,
     pub result: EscalationResult,
-    /// Sanctioned escalations spent on this task after the call.
     pub escalations: u32,
-    /// The run minted by the escalation (empty unless `Escalated`).
     pub escalated_run_id: String,
 }
 
-/// True when `lifecycle` reached a terminal FAILED by retry exhaustion.
 pub fn is_retry_exhausted(lifecycle: &Lifecycle, max_retries: u32) -> bool {
     if lifecycle.status != Status::Failed || lifecycle.retries < max_retries {
         return false;
@@ -692,8 +588,6 @@ pub fn is_retry_exhausted(lifecycle: &Lifecycle, max_retries: u32) -> bool {
         .is_some_and(|outcome| RETRY_EXHAUSTION_OUTCOMES.contains(&outcome))
 }
 
-/// A collection length as the `u32` the ledgers count in; a length past
-/// `u32::MAX` saturates rather than wrapping to a small count.
 fn saturating_count(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
@@ -717,9 +611,6 @@ fn already_queued_after_escalation(
         .any(|event| event.kind == REASON_RETRIES_EXHAUSTED_AFTER_ESCALATION))
 }
 
-/// The sanctioned re-drive seam: given the candidate and the escalation
-/// model, mint and drive a fresh run, returning its run id (`None` when it
-/// could not run this pass).
 pub type EscalationDriver = Arc<
     dyn Fn(
             EscalationRequest,
@@ -729,7 +620,6 @@ pub type EscalationDriver = Arc<
         + Sync,
 >;
 
-/// Inputs shared by every call of [`redrive_exhausted_retries`].
 pub struct EscalationContext<'a> {
     pub control: &'a dyn HarnessStore,
     pub claims: &'a dyn ClaimStore,
@@ -744,12 +634,6 @@ pub struct EscalationContext<'a> {
     pub log: Option<&'a LogSink>,
 }
 
-/// Bounded escalate-once-then-queue re-drive of exhausted retries (spec
-/// 00069, criteria #5/#6; D-A/D-C). On the FIRST exhaustion escalates
-/// exactly once through `drive` under a freshly acquired keyless claim and
-/// records a `retries-escalated` marker; on the NEXT exhaustion routes the
-/// task to the human-review queue with
-/// `retries-exhausted-after-escalation` and never re-escalates.
 pub async fn redrive_exhausted_retries(
     ctx: &EscalationContext<'_>,
     requests: &[EscalationRequest],
@@ -855,8 +739,6 @@ pub async fn redrive_exhausted_retries(
     Ok(outcomes)
 }
 
-// --- Dangling prerequisites ---------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrereqRedriveResult {
     Waiting,
@@ -868,12 +750,9 @@ pub struct PrereqRedriveOutcome {
     pub referencing_id: String,
     pub missing_id: String,
     pub result: PrereqRedriveResult,
-    /// Consecutive cycles the prerequisite has been observed missing.
     pub cycles: u32,
 }
 
-/// The `repr(missing_id)` needle the witness detail carries so two distinct
-/// dangling prerequisites on one task bound independently.
 fn needle(missing_id: &str) -> String {
     format!("{missing_id:?}")
 }
@@ -904,11 +783,6 @@ fn prereq_already_queued(
         .any(|event| event.kind == REASON_PREREQUISITE_MISSING && event.detail.contains(&needle)))
 }
 
-/// Bounded re-drive of tasks blocked on a missing prerequisite (spec 00069,
-/// criteria #7/#8/#13). Appends one `dangling-prerequisite` witness per
-/// pass the edge stays missing and, on the bound, routes the referencing
-/// task ONCE to the queue with `prerequisite-missing` naming the missing id.
-/// Never claims or transitions anything.
 pub fn redrive_missing_prerequisites(
     claims: &dyn ClaimStore,
     issues: &[GraphValidationIssue],
@@ -974,15 +848,11 @@ pub fn redrive_missing_prerequisites(
     Ok(outcomes)
 }
 
-// --- No-progress back-off ----------------------------------------------------------
-
-/// One unit's observed progress for a single scheduling cycle.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NoProgressObservation {
     pub unit_id: String,
     pub progressed: bool,
     pub detail: String,
-    /// The review subject the queue entry carries; defaults to `unit_id`.
     pub task_id: String,
 }
 
@@ -1007,12 +877,9 @@ pub enum NoProgressResult {
 pub struct NoProgressOutcome {
     pub unit_id: String,
     pub result: NoProgressResult,
-    /// Length of the unit's current consecutive no-progress streak.
     pub cycles: u32,
 }
 
-/// Length of `unit_id`'s current consecutive no-progress streak: the
-/// `no-progress-cycle` witnesses after its most recent `no-progress-reset`.
 pub fn no_progress_streak(claims: &dyn ClaimStore, unit_id: &str) -> Result<u32, ClaimStoreError> {
     let mut streak = 0u32;
     for event in claims.list_subject_stop_events(unit_id)? {
@@ -1035,10 +902,6 @@ fn no_progress_already_queued(
         .any(|event| event.kind == REASON_NO_PROGRESS))
 }
 
-/// Bounded no-progress back-off of units the loop cannot advance (spec
-/// 00069, criteria #9/#13; D-C). Progress appends a reset marker (only when
-/// a streak is outstanding); a fruitless cycle appends one witness and, on
-/// the bound, routes the unit ONCE with `no-progress`.
 pub fn redrive_no_progress(
     claims: &dyn ClaimStore,
     observations: &[NoProgressObservation],
@@ -1115,8 +978,6 @@ pub fn redrive_no_progress(
     Ok(outcomes)
 }
 
-// --- Human gates ----------------------------------------------------------------
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HumanGateRequest {
     pub task_id: String,
@@ -1135,15 +996,9 @@ pub struct HumanGateOutcome {
     pub run_id: String,
     pub task_id: String,
     pub result: HumanGateResult,
-    /// The machine-readable stop cause (empty for `Skipped`).
     pub reason: String,
 }
 
-/// The human-review reason for `lifecycle`'s intentional stop, or `None`:
-/// `AWAITING_APPROVAL` -> `awaiting-approval`; a terminal FAILED whose final
-/// attempt is `AGENT_ERROR` -> `budget-ceiling` when its error carries the
-/// budget-ceiling prefix, else `abort`. Every other state (live, DONE, a
-/// retry-exhausted FAILED) is not a human gate.
 pub fn classify_human_gate(lifecycle: &Lifecycle) -> Option<&'static str> {
     if lifecycle.status == Status::AwaitingApproval {
         return Some(REASON_AWAITING_APPROVAL);
@@ -1193,11 +1048,6 @@ fn human_gate_already_queued(
         .any(|event| event.run_id == run_id && event.kind == reason))
 }
 
-/// Surface intentional human stops into the queue, never bypass them (spec
-/// 00069, criteria #10/#11; D-E). Records ONE entry per run naming the
-/// cause; never transitions a lifecycle. `routed` is a session-scoped cache
-/// of `(task_id, run_id, reason)` triples already surfaced, so an unresolved
-/// gate costs one ledger read per session rather than one per pass.
 pub fn redrive_human_gates(
     control: &dyn HarnessStore,
     claims: &dyn ClaimStore,

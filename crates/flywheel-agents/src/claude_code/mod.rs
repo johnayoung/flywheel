@@ -1,17 +1,3 @@
-//! The claude-code adapter: identity, probe, CLI stream-json transport,
-//! faults.
-//!
-//! One transport, two input modes. The default drives the headless CLI
-//! exactly as the vendor SDKs do (`--input-format stream-json`): the prompt
-//! travels as a user message on stdin, the stream stays bidirectional, and
-//! interrupt / model switch / permission switch / prompt injection /
-//! context-usage queries ride the `control_request` protocol. The
-//! `input_mode = "text"` opt-out reproduces the historical container
-//! command (prompt piped as plain text, stdin closed), which cannot steer.
-//!
-//! Requesting any other transport fails explicitly: the vendor SDKs wrap
-//! this exact wire protocol, so the CLI is the only transport.
-
 pub mod cli;
 pub mod common;
 pub mod control;
@@ -51,10 +37,6 @@ fn capabilities() -> AgentCapabilities {
         thought_events: true,
         context_usage: true,
         rate_limit_events: true,
-        // Hook lifecycle frames are forwarded RAW (opt-in via
-        // include_hook_events); SDK-style in-process hook callbacks have no
-        // CLI equivalent. Settings-file command hooks ride adapter option
-        // `hooks`.
         hook_events: false,
         subagents: true,
         mcp_configuration: true,
@@ -101,8 +83,6 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 
     fn discover_options(&self, _context: DiscoveryContext) -> BoxFuture<'_, AgentOptions> {
-        // No native discovery surface is wired; model_id passes through
-        // verbatim (the CLI validates it), so an empty list is honest.
         Box::pin(async {
             AgentOptions {
                 warnings: vec![

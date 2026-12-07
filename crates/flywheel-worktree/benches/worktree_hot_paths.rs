@@ -1,15 +1,3 @@
-//! Criterion benches for flywheel-worktree hot paths.
-//!
-//! * `archive_sweep_sqlite/*` -- the worker's phase archive sweep
-//!   (`archive_completed_phases`, run after every worker pass) over one
-//!   active phase of `PHASE_TASKS` task files against a seeded temp-file
-//!   `SQLite` lifecycle store. Every task but the last is DONE, so each sweep
-//!   classifies the whole phase and then leaves it active: the steady state
-//!   of a nearly finished phase.
-//!
-//! Sample sizes and measurement windows are tuned so the whole file runs in
-//! well under a minute; the improvement-loop scorecard reads the medians.
-
 use std::fs;
 use std::hint::black_box;
 use std::path::Path;
@@ -24,7 +12,6 @@ use flywheel_core::store::LifecycleStore;
 use flywheel_core::store_sqlite::SqliteStore;
 use flywheel_worktree::phase::{ArchiveOptions, archive_completed_phases};
 
-/// Task files in the benchmark phase.
 const PHASE_TASKS: usize = 100;
 
 fn t(second: i64) -> DateTime<Utc> {
@@ -44,7 +31,6 @@ fn write_task_file(phase_dir: &Path, id: &str) {
     fs::write(phase_dir.join(format!("{id}.json")), body.to_string()).expect("write task file");
 }
 
-/// Walk a fresh lifecycle for `id` through `path`, persisting every step.
 fn seed_lifecycle(store: &SqliteStore, id: &str, run_id: &str, offset: i64, path: &[Status]) {
     let mut lc = Lifecycle::new(id).with_run_id(run_id);
     store.create_lifecycle(&lc).expect("create lifecycle");

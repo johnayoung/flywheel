@@ -1,62 +1,15 @@
-//! Static task-definition validation (spec 00034).
-//!
-//! A grader is the spine of a task; an un-runnable grader is a silent hole
-//! in the verification surface that masquerades as "not done yet." This
-//! module flags a `command` grader the harness could not even *run* -- an
-//! empty or unparseable shell command -- *before* a worker burns a cycle on
-//! it.
-//!
-//! The check is STATIC (D-1): it never executes a grader. Shell
-//! parseability is checked with `bash -n` (parse only, no run). It lives
-//! here, not in the purity-enforced `crate::task`, because the shell check
-//! spawns a process -- IO belongs where IO is allowed.
-//!
-//! It deliberately does NOT judge a grader that parses and runs but is
-//! semantically wrong for its tool (e.g. a bad CLI flag): that is
-//! undecidable statically and is named out of scope by the spec.
-//!
-//! TABLED -- the missing-path check (spec 00034 "check #3"). An earlier
-//! version also flagged a `command` grader referencing a repo-relative path
-//! that did not exist under `repo_root`. It ran *pre-execution* and so could
-//! not tell an INPUT path (`pytest tests/typo.py` -- a real defect) from an
-//! OUTPUT path the task is about to create (`test -f ci.yml` for a
-//! "generate ci.yml and verify it" task -- a legitimate postcondition). The
-//! asymmetry favors not blocking: a false positive silently strands a valid
-//! task forever, while a genuinely un-runnable path-grader merely wastes one
-//! self-correcting cycle. `repo_root` is retained on [`validate_task`] for a
-//! future revival that discriminates input from output.
-
 use crate::loaders::py_str_repr;
 use crate::task::{Grader, Task};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// A single static defect found in a task's definition.
-///
-/// `task_id` names the owning task; `detail` is a human-readable
-/// description naming the specific problem (the empty or unparseable
-/// command). The verb and the orchestrator render this one shape.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TaskDefect {
     pub task_id: String,
     pub detail: String,
 }
 
-/// Return the static defects in `task`'s graders (empty if none).
-///
-/// Only `command` graders gain these checks; transcript/rubric/manual
-/// graders are validated solely by their existing schema rules. For each
-/// command grader, in order:
-///
-/// * an empty (or whitespace-only) `run` is a defect;
-/// * a `run` that `bash -n` cannot parse is a defect;
-/// * a host where `bash` cannot be spawned at all is reported as a defect
-///   too, since such a grader could never run there either.
-///
-/// Never executes a grader (D-1). `repo_root` is currently unused -- it is
-/// retained for the tabled missing-path check (see the module docs) so a
-/// future revival re-wires without churning callers.
 pub fn validate_task(task: &Task, repo_root: &Path) -> Vec<TaskDefect> {
     let _ = repo_root;
     let mut defects = Vec::new();
@@ -92,8 +45,6 @@ pub fn validate_task(task: &Task, repo_root: &Path) -> Vec<TaskDefect> {
     defects
 }
 
-/// `Ok(true)` when `bash -n` accepts `run` (parse, never run); `Err` only
-/// when `bash` itself could not be spawned.
 fn parses_as_shell(run: &str) -> std::io::Result<bool> {
     let status = Command::new("bash")
         .args(["-n", "-c", run])

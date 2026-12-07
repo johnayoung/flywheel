@@ -1,29 +1,3 @@
-//! Headless supervised autopilot: run the daemon under the shared policy.
-//!
-//! `flywheel autopilot` ([`crate::autopilot_run`]) is the neverending daemon
-//! with no supervisor -- a crash simply ends it. This module is the headless
-//! supervised entrypoint (spec 00070, criterion #5): it runs that same
-//! daemon as a child under the SAME shared crash-loop budget
-//! ([`SupervisionPolicy`]) and the SAME liveness-record adoption
-//! (`read_live_activity`) the console autopilot supervisor enforces, so a
-//! crashed headless daemon is restarted inside its window and an
-//! already-live daemon is adopted rather than duplicated.
-//!
-//! It is a RUN path, not a cold-start default: nothing here auto-starts
-//! autopilot where it was manual-start-only (the unattended-base-branch
-//! safety default is unchanged). Invoke it explicitly.
-//!
-//! The spawned child is the neverending daemon (NO `--once`), placed in its
-//! own process group so a Ctrl+C on the launching terminal never races it;
-//! a SIGTERM/SIGINT to this supervisor is forwarded to the child's whole
-//! group so the daemon shuts down gracefully. Agent sessions run in process
-//! groups of their own; the daemon's stop-signal handler terminates every
-//! one registered in `flywheel_agents::process_groups`, so no agent/MCP
-//! grandchild is orphaned on stop.
-//!
-//! Every process-level effect sits behind [`SupervisedHost`] so the shell
-//! runs hermetically in tests; [`ProductionHost`] is the real one.
-
 use crate::autopilot_activity::{AutopilotActivity, read_live_activity};
 use crate::autopilot_run::{
     SIGTERM, SignalHandler, looks_like_negative_number, make_logger, match_long_option,
@@ -39,25 +13,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The same default crash-loop budget the console supervisors enforce: a
-/// handful of respawns inside a rolling window so a transient death
-/// self-heals while a persistent boot-loop is contained -- for autopilot,
-/// that caps unattended writes to the base branch.
 pub const DEFAULT_MAX_RESPAWNS: i64 = 5;
 pub const DEFAULT_WINDOW_SECONDS: f64 = 300.0;
 
-/// How long a graceful SIGTERM is given before escalating the child group
-/// to SIGKILL, mirroring the console supervisor's stop window so a daemon
-/// blocked mid-cycle is still brought down rather than orphaned.
 pub const DEFAULT_STOP_TIMEOUT_SECONDS: f64 = 10.0;
 
-/// The prefix every supervisor log line carries.
 pub const LOG_PREFIX: &str = "[autopilot-supervised]";
 
-/// The program name the usage/error surface reports.
 pub const PROG: &str = "flywheel autopilot-supervised";
 
-/// The usage block argparse prints on a bad argument (80-column wrap).
 pub const USAGE: &str = "usage: flywheel autopilot-supervised [-h] [--tasks-dir TASKS_DIR]
                                      [--model MODEL]
                                      [--activity-file ACTIVITY_FILE]
@@ -88,7 +52,6 @@ options:
   --window-seconds WINDOW_SECONDS
                         Rolling crash-loop window in seconds.";
 
-/// The long options in argparse declaration order.
 const LONG_OPTIONS: [&str; 6] = [
     "--help",
     "--tasks-dir",
@@ -98,12 +61,8 @@ const LONG_OPTIONS: [&str; 6] = [
     "--window-seconds",
 ];
 
-/// SIGKILL's number on every unix.
 const SIGKILL: i32 = 9;
 
-// --- Arguments ------------------------------------------------------------------------
-
-/// The parsed `flywheel autopilot-supervised` command line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SupervisedArgs {
     pub tasks_dir: Option<String>,
@@ -144,9 +103,6 @@ fn take_value(
     }
 }
 
-/// Parse `argv` as argparse would (see `autopilot_run::parse_args` for the
-/// shared rules: `--flag=value`, unique-prefix abbreviations, last value
-/// wins, unrecognized tokens collected into one error).
 pub fn parse_args(argv: &[String]) -> Result<SupervisedArgs, String> {
     let mut args = SupervisedArgs::default();
     let mut unrecognized: Vec<String> = Vec::new();
@@ -202,14 +158,6 @@ pub fn parse_args(argv: &[String]) -> Result<SupervisedArgs, String> {
     Ok(args)
 }
 
-// --- The daemon child -------------------------------------------------------------------
-
-/// Compose the daemon child's argv from `program` (the command that runs
-/// the daemon: the product binary's `autopilot` verb) and the flags.
-///
-/// Carries NO `--once` so the child is the neverending loop, and pins the
-/// `--activity-file` so the daemon and this supervisor agree on the one
-/// liveness record (the same contract the console supervisor uses).
 pub fn build_daemon_argv(
     program: &[String],
     tasks_dir: Option<&str>,
@@ -230,8 +178,6 @@ pub fn build_daemon_argv(
     argv
 }
 
-/// The command that runs the daemon child in production: this executable's
-/// `autopilot` verb.
 pub fn default_daemon_program() -> Result<Vec<String>, String> {
     let exe = std::env::current_exe()
         .map_err(|err| format!("cannot resolve the running executable: {err}"))?;
@@ -241,18 +187,6 @@ pub fn default_daemon_program() -> Result<Vec<String>, String> {
     ])
 }
 
-/// One spawned autopilot daemon the headless supervisor waits on.
-///
-/// A thin handle over the running daemon so [`run_supervised`] is agnostic
-/// to how it was launched: `wait` blocks until the child exits and returns
-/// its exit code (a crash OR a forwarded-signal graceful shutdown; a
-/// signal-killed child reports the negated signal number),
-/// and `terminate` brings the child and everything it spawned down
-/// orphan-free (SIGTERM the process group, escalate to SIGKILL). Both are
-/// safe to call from any thread: the stop-signal handler terminates the
-/// child while the main thread is blocked in `wait`. Tests inject scripted
-/// closures so respawn is deterministic; production wraps a real process
-/// ([`spawn_daemon`]).
 pub struct SupervisedChild {
     pid: i64,
     wait: Box<dyn Fn() -> i32 + Send + Sync>,
@@ -268,7 +202,6 @@ impl fmt::Debug for SupervisedChild {
 }
 
 impl SupervisedChild {
-    /// A child needing no orphan cleanup (`terminate` is a no-op).
     pub fn new(pid: i64, wait: impl Fn() -> i32 + Send + Sync + 'static) -> Self {
         Self {
             pid,
@@ -277,7 +210,6 @@ impl SupervisedChild {
         }
     }
 
-    /// Attach the orphan-free `terminate`.
     pub fn with_terminate(mut self, terminate: impl Fn() + Send + Sync + 'static) -> Self {
         self.terminate = Box::new(terminate);
         self
@@ -287,12 +219,10 @@ impl SupervisedChild {
         self.pid
     }
 
-    /// Block until the child exits; its exit code.
     pub fn wait(&self) -> i32 {
         (self.wait)()
     }
 
-    /// Bring the child and its whole group down.
     pub fn terminate(&self) {
         (self.terminate)()
     }
@@ -303,12 +233,6 @@ unsafe extern "C" {
     fn killpg(pgrp: i32, sig: i32) -> i32;
 }
 
-/// Signal the child's whole process group, ignoring an already-gone group.
-///
-/// The daemon is spawned as its own process-group leader, so its pgid
-/// equals its pid and the signal reaches every descendant still in its
-/// group. Agent sessions lead groups of their own; the daemon's
-/// stop-signal handler sweeps those (`flywheel_agents::process_groups`).
 #[cfg(unix)]
 fn signal_group(pid: i32, sig: i32) {
     // SAFETY: killpg(2) takes two plain integers and touches no memory. The
@@ -318,8 +242,6 @@ fn signal_group(pid: i32, sig: i32) {
     let _ = unsafe { killpg(pid, sig) };
 }
 
-/// Python's `Popen.returncode`: the exit code, or the negated signal number
-/// for a signal-killed child.
 #[cfg(unix)]
 fn python_exit_code(status: std::process::ExitStatus) -> i32 {
     use std::os::unix::process::ExitStatusExt;
@@ -334,8 +256,6 @@ fn python_exit_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
-/// A real daemon process: a reaping `wait` and a group-killing `terminate`
-/// that may run concurrently on different threads.
 struct ProcessChild {
     pid: i32,
     child: Mutex<std::process::Child>,
@@ -356,8 +276,6 @@ impl ProcessChild {
         *self.exit_code.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Block until the child exits (reaping it), or return the recorded
-    /// code if another thread already reaped it.
     fn wait(&self) -> i32 {
         if let Some(code) = self.recorded() {
             return code;
@@ -369,16 +287,12 @@ impl ProcessChild {
         match child.wait() {
             Ok(status) => self.record_exit(status),
             Err(_) => {
-                // Reaped out from under us: report whatever was recorded.
                 self.exited.set();
                 self.recorded().unwrap_or(1)
             }
         }
     }
 
-    /// Wait up to `timeout` for the child to exit: reap it here when no
-    /// thread holds the process (nobody is blocked in `wait`), otherwise
-    /// watch the exit flag that thread sets.
     fn await_exit(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
@@ -408,8 +322,6 @@ impl ProcessChild {
         }
     }
 
-    /// SIGTERM the group, escalate to SIGKILL after the stop window; a
-    /// no-op once the child has exited.
     fn terminate(&self) {
         if self.exited.is_set() {
             return;
@@ -432,8 +344,6 @@ impl ProcessChild {
     }
 }
 
-/// Open the per-spawn daemon log (`autopilot-supervised-<UTC stamp>.log`)
-/// under `log_dir`, creating the directory as needed.
 fn open_log(log_dir: &Path) -> std::io::Result<std::fs::File> {
     std::fs::create_dir_all(log_dir)?;
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S");
@@ -443,14 +353,6 @@ fn open_log(log_dir: &Path) -> std::io::Result<std::fs::File> {
         .open(log_dir.join(format!("autopilot-supervised-{stamp}.log")))
 }
 
-/// Spawn one daemon child and wrap it as an orphan-safe [`SupervisedChild`].
-///
-/// The child is placed in its own process group so a Ctrl+C on the
-/// launching terminal never reaches it and only an explicit stop signals
-/// it; its stdout and stderr land in a fresh per-spawn log. `wait` blocks
-/// on the child; `terminate` brings the whole group down (SIGTERM, then
-/// SIGKILL after `stop_timeout` seconds) so a daemon blocked mid-cycle is
-/// never left orphaned. The error is the message to print before exiting.
 pub fn spawn_daemon(
     daemon_argv: &[String],
     log_dir: &Path,
@@ -499,17 +401,6 @@ pub fn spawn_daemon(
     ))
 }
 
-// --- The supervised run ---------------------------------------------------------------------
-
-/// How a headless supervised run ended.
-///
-/// `Adopted` -- a live daemon already held a fresh liveness record at
-/// startup, so the entrypoint adopted it and spawned nothing (spawn count
-/// 0). `Stopped` -- an external stop signal ended the run after a graceful
-/// child shutdown. `DeadAfterBudget` -- the daemon kept dying and exhausted
-/// the shared windowed crash-loop budget, so the entrypoint stopped
-/// respawning and latched this loud terminal state instead of
-/// crash-looping forever (the unattended-base-branch interlock).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupervisedOutcome {
     Adopted,
@@ -518,7 +409,6 @@ pub enum SupervisedOutcome {
 }
 
 impl SupervisedOutcome {
-    /// The wire spelling (`"adopted"` / `"stopped"` / `"dead_after_budget"`).
     pub const fn as_str(self) -> &'static str {
         match self {
             SupervisedOutcome::Adopted => "adopted",
@@ -534,13 +424,6 @@ impl fmt::Display for SupervisedOutcome {
     }
 }
 
-/// The terminal snapshot of a [`run_supervised`] call.
-///
-/// `spawn_count` is the number of daemon children actually launched (0 on
-/// adoption); `deaths` counts children that died on their own (a
-/// forwarded-signal shutdown is not a death); `adopted_pid` names the
-/// foreign daemon on `Adopted`; `last_pid` is the most recently spawned
-/// child.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupervisedRunResult {
     pub outcome: SupervisedOutcome,
@@ -550,17 +433,13 @@ pub struct SupervisedRunResult {
     pub last_pid: Option<i64>,
 }
 
-/// Launches one daemon child; the error is the message to print.
 pub type SpawnFn<'a> = &'a dyn Fn() -> Result<Arc<SupervisedChild>, String>;
 
-/// The optional observers of [`run_supervised`].
 #[derive(Default, Clone, Copy)]
 pub struct SupervisedHooks<'a> {
     pub on_spawn: Option<&'a dyn Fn(&SupervisedChild)>,
     pub on_death: Option<&'a dyn Fn(i32, RespawnDecision)>,
     pub on_adopt: Option<&'a dyn Fn(&AutopilotActivity)>,
-    /// A test-only safety bound (mirroring the daemon loop's
-    /// `max_cycles`); production leaves it `None`.
     pub max_spawns: Option<u32>,
 }
 
@@ -575,23 +454,6 @@ impl fmt::Debug for SupervisedHooks<'_> {
     }
 }
 
-/// Run the autopilot daemon headless under the shared crash-loop policy.
-///
-/// Adoption first (criterion #6): if `read_liveness` returns a live record
-/// at startup -- a console-detached or peer daemon already running -- the
-/// entrypoint adopts it and returns `Adopted` with `spawn_count == 0`,
-/// spawning no duplicate. A stale record reads back as `None` and does not
-/// block a spawn.
-///
-/// Otherwise it spawns the daemon and waits. When a child dies on its own
-/// it charges the death against the shared policy: `Respawn` while inside
-/// budget launches a fresh child and the loop continues (criterion #5);
-/// `Exhausted` once the windowed budget is spent stops respawning and
-/// returns `DeadAfterBudget`. A child that exits after `should_stop`
-/// flipped (a forwarded graceful shutdown) is not counted as a death and
-/// is not respawned, and a still-held child is terminated on the way out
-/// so the wrapper never leaves an orphan on stop. A spawn failure is
-/// returned as `Err` after the same cleanup.
 pub fn run_supervised(
     spawn: SpawnFn<'_>,
     policy: &mut SupervisionPolicy,
@@ -635,8 +497,6 @@ pub fn run_supervised(
         }
         let exit_code = next.wait();
         if should_stop() {
-            // A forwarded stop signal brought the child down gracefully:
-            // not a crash, so do not charge the budget and do not respawn.
             break Ok(SupervisedOutcome::Stopped);
         }
         deaths += 1;
@@ -647,8 +507,6 @@ pub fn run_supervised(
         if decision == RespawnDecision::Exhausted {
             break Ok(SupervisedOutcome::DeadAfterBudget);
         }
-        // Respawn: the dead child was reaped by its own wait(); drop the
-        // handle so the orphan-free cleanup never re-signals a dead group.
         child = None;
     };
     if let Some(child) = child {
@@ -663,23 +521,15 @@ pub fn run_supervised(
     })
 }
 
-// --- The host seam -----------------------------------------------------------------------------
-
-/// The process-level effects the headless supervisor performs, behind one
-/// seam so [`run_main`] is hermetic in tests.
 pub trait SupervisedHost: Send + Sync {
-    /// The raw stderr line sink (no prefix).
     fn stderr(&self) -> LogSink;
 
-    /// The repo root; the error is the message to print before exiting 1.
     fn repo_root(&self) -> Result<PathBuf, String>;
 
-    /// The command (program plus leading args) that runs the daemon child.
     fn daemon_program(&self) -> Result<Vec<String>, String> {
         default_daemon_program()
     }
 
-    /// Launch one daemon child.
     fn spawn(
         &self,
         daemon_argv: &[String],
@@ -687,22 +537,17 @@ pub trait SupervisedHost: Send + Sync {
         stop_timeout: f64,
     ) -> Result<Arc<SupervisedChild>, String>;
 
-    /// The liveness record at `activity_path`, only if it reads live now.
     fn read_liveness(&self, activity_path: &Path) -> Option<AutopilotActivity> {
         read_live_activity(Some(activity_path), None)
     }
 
-    /// The policy enforcing `budget` (a deterministic clock in tests).
     fn supervision_policy(&self, budget: SupervisionBudget) -> SupervisionPolicy {
         SupervisionPolicy::new(budget)
     }
 
-    /// Arm SIGTERM/SIGINT to call `on_signal(signum)`.
     fn arm_stop_signals(&self, on_signal: SignalHandler, log: &LogSink);
 }
 
-/// The real host: stderr, `git`, real daemon processes, and OS signal
-/// handlers driven by a tokio runtime.
 pub struct ProductionHost {
     runtime: Arc<tokio::runtime::Runtime>,
 }
@@ -714,7 +559,6 @@ impl fmt::Debug for ProductionHost {
 }
 
 impl ProductionHost {
-    /// A host over a fresh multi-thread tokio runtime.
     pub fn new() -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -724,7 +568,6 @@ impl ProductionHost {
         })
     }
 
-    /// A host over an existing runtime.
     pub fn with_runtime(runtime: Arc<tokio::runtime::Runtime>) -> Self {
         Self { runtime }
     }
@@ -755,9 +598,6 @@ impl SupervisedHost for ProductionHost {
     }
 }
 
-// --- main -------------------------------------------------------------------------------------
-
-/// Run the headless supervisor with the real host; returns the exit code.
 pub fn main(argv: &[String]) -> i32 {
     match ProductionHost::new() {
         Ok(host) => run_main(argv, &host),
@@ -768,12 +608,6 @@ pub fn main(argv: &[String]) -> i32 {
     }
 }
 
-/// Run the autopilot daemon headless under the shared supervision policy.
-///
-/// Returns 0 on a clean stop or an adoption, 1 when the daemon exhausted
-/// the crash-loop budget (the loud DEAD-after-budget terminal state) or
-/// the repo root / daemon could not be resolved or spawned, and 2 on a bad
-/// argument or budget value.
 pub fn run_main(argv: &[String], host: &dyn SupervisedHost) -> i32 {
     let stderr = host.stderr();
     let args = match parse_args(argv) {
@@ -950,7 +784,6 @@ mod tests {
         SupervisionBudget::new(max_respawns, INTERVAL).unwrap()
     }
 
-    /// A policy on a scripted clock that advances one second per death.
     fn ticking_policy(max_respawns: i64) -> SupervisionPolicy {
         let tick = AtomicU32::new(0);
         SupervisionPolicy::with_clock(
@@ -965,8 +798,6 @@ mod tests {
             ..AutopilotActivity::new(pid, PHASE_IDLE, 2, 1000.0, INTERVAL)
         }
     }
-
-    // --- argument parsing ------------------------------------------------------------------
 
     #[test]
     fn parse_args_defaults_and_flags() {
@@ -1055,8 +886,6 @@ mod tests {
         assert!(!full.iter().any(|a| a == "--once"));
     }
 
-    // --- headless supervised run ---------------------------------------------------------------
-
     #[test]
     fn respawn_restarts_a_daemon_that_dies_once() {
         let mut policy = ticking_policy(5);
@@ -1072,11 +901,8 @@ mod tests {
                 let stop = stop.clone();
                 Ok(Arc::new(SupervisedChild::new(pid, move || {
                     if idx == 0 {
-                        // The first daemon crashes inside the window.
                         return 1;
                     }
-                    // The restarted daemon ends the run the way a forwarded
-                    // SIGTERM would -- a graceful stop, not a crash.
                     stop.set();
                     0
                 })))
@@ -1184,7 +1010,6 @@ mod tests {
             },
         )
         .unwrap();
-        // budget max_respawns=2: deaths 1 and 2 respawn, the 3rd exhausts.
         assert_eq!(result.outcome, SupervisedOutcome::DeadAfterBudget);
         assert_eq!(result.deaths, 3);
         assert_eq!(result.spawn_count, 3);
@@ -1225,9 +1050,6 @@ mod tests {
             let terminated = terminated.clone();
             Ok(Arc::new(
                 SupervisedChild::new(4242, move || {
-                    // The child is still "alive" when the operator asks the
-                    // wrapper to stop; wait returns because the stop was
-                    // forwarded to it.
                     stop.set();
                     0
                 })
@@ -1264,12 +1086,6 @@ mod tests {
         assert_eq!(err, "cannot spawn the autopilot daemon (x): missing");
     }
 
-    // --- the entrypoint ------------------------------------------------------------------------
-
-    /// A hermetic host: captured stderr, a repo root, scripted child exit
-    /// codes (each spawn pops one; an empty script stops the run as a
-    /// forwarded signal would), a scripted liveness record, a ticking
-    /// supervision clock, and the armed signal handler.
     struct FakeHost {
         stderr: Arc<Mutex<Vec<String>>>,
         root: PathBuf,
@@ -1429,8 +1245,6 @@ mod tests {
     fn adoption_spawns_nothing_and_exits_0() {
         let dir = TempDir::new().unwrap();
         let host = FakeHost::new(dir.path()).live(live_record(9999));
-        // An explicit activity file: the default resolves the cwd's home
-        // project, which a unit test must never touch.
         let activity = dir.path().join("activity.json");
         assert_eq!(
             run_main(
@@ -1468,8 +1282,6 @@ mod tests {
     fn crash_loop_exhausts_the_budget_and_exits_1() {
         let dir = TempDir::new().unwrap();
         let host = FakeHost::new(dir.path()).exits(&[1, 1, 1]);
-        // An explicit activity file: the default resolves the cwd's home
-        // project, which a unit test must never touch.
         let expected_activity = dir
             .path()
             .join(".flywheel")
@@ -1525,8 +1337,6 @@ mod tests {
         );
         assert_eq!(spawns[0].1, expected_activity.parent().unwrap());
         assert_eq!(spawns[0].2, DEFAULT_STOP_TIMEOUT_SECONDS);
-        // The exhausted child was reaped by its own wait; the cleanup
-        // terminate on the dead handle is harmless.
         assert_eq!(*host.terminated.lock().unwrap(), vec![5003]);
     }
 
@@ -1553,13 +1363,9 @@ mod tests {
             lines.last().unwrap(),
             "[autopilot-supervised] stopped after 2 spawn(s)."
         );
-        // The handler terminated the live child, and the cleanup
-        // terminated the (now dead) handle again on the way out.
         assert_eq!(*host.terminated.lock().unwrap(), vec![5002, 5002]);
         assert_eq!(host.spawns.lock().unwrap()[0].1, dir.path());
     }
-
-    // --- real processes ---------------------------------------------------------------------
 
     #[cfg(unix)]
     #[test]
@@ -1569,7 +1375,6 @@ mod tests {
         let child = spawn_daemon(&argv(&["sh", "-c", "echo hi; exit 3"]), &log_dir, 1.0).unwrap();
         assert!(child.pid() > 0);
         assert_eq!(child.wait(), 3);
-        // A second wait returns the recorded code without re-reaping.
         assert_eq!(child.wait(), 3);
         child.terminate();
         let logs: Vec<_> = std::fs::read_dir(&log_dir)
@@ -1595,7 +1400,6 @@ mod tests {
         let code = handle.join().unwrap();
         assert_eq!(code, -SIGTERM);
         assert!(started.elapsed() < Duration::from_secs(5));
-        // Idempotent once the child is gone.
         child.terminate();
     }
 

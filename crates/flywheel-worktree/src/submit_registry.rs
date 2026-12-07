@@ -1,29 +1,3 @@
-//! The registry of submit (landing) strategies.
-//!
-//! Names the landing strategies the `land` config key selects (`merge`,
-//! `pr`) and binds each to a factory beside its implementation:
-//! [`crate::submitter::build_merge_submitter`] ships here as the built-in;
-//! the `pr` strategy (`crate::pr`) registers itself against the same
-//! registry through [`SubmitStrategyRegistry::register`] without this module
-//! naming it, so adding a strategy never edits this file.
-//!
-//! A spec carries its factory closure directly.
-//!
-//! # The factory signature
-//!
-//! Every strategy is built through one [`SubmitFactory`]:
-//!
-//! ```text
-//! Fn(&SubmitStrategyRegistry, &SubmitBuildRequest)
-//!     -> Result<Arc<dyn SubmitStrategy>, SubmitRegistryError>
-//! ```
-//!
-//! The registry is passed so a composite strategy can build its delegates
-//! through the same table it was resolved from. [`SubmitBuildRequest`] is the shared
-//! argument set every factory accepts, so the worker dispatches by name with
-//! no per-strategy branch; a factory reads its own knobs (remote, PR base,
-//! `verify`, the recovery-agent bounds) off `request.policy`.
-
 use crate::submitter::{ConflictResolver, LandingLedger};
 use flywheel_orchestrator::held_out_gate::HeldOutGraderSource;
 use flywheel_orchestrator::policy::WorkPolicy;
@@ -34,22 +8,11 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// The family label used in registry error messages.
 pub const SUBMIT_FAMILY: &str = "submit strategy";
 
-/// The fast-forward merge strategy (the default).
 pub const MERGE_STRATEGY: &str = "merge";
-/// The pull-request strategy (registered by `crate::pr`).
 pub const PR_STRATEGY: &str = "pr";
 
-/// The shared construction inputs every submit-strategy factory accepts.
-///
-/// The repo layout, the resolved landing base, the merge lock, the log sink,
-/// the `protected_paths` config key, the retention dispositions, and the
-/// optional seams (run ledger, resolved grader env, held-out gate source,
-/// conflict resolver). `policy` is the invocation's resolved policy, `None`
-/// for a bare construction; a factory that needs a required policy field
-/// reports [`SubmitRegistryError::Build`].
 #[derive(Clone)]
 pub struct SubmitBuildRequest {
     pub policy: Option<Arc<WorkPolicy>>,
@@ -69,9 +32,6 @@ pub struct SubmitBuildRequest {
 }
 
 impl SubmitBuildRequest {
-    /// A request with the required layout fields; every optional seam is
-    /// unset and the retention dispositions take their defaults
-    /// (`on_done = "destroy"`, `on_failure = "park"`).
     pub fn new(
         repo_root: impl Into<PathBuf>,
         tasks_dir: impl Into<PathBuf>,
@@ -163,8 +123,6 @@ impl fmt::Debug for SubmitBuildRequest {
     }
 }
 
-/// Builds one named strategy from the shared request. See the module docs
-/// for the contract.
 pub type SubmitFactory = Arc<
     dyn Fn(
             &SubmitStrategyRegistry,
@@ -174,8 +132,6 @@ pub type SubmitFactory = Arc<
         + Sync,
 >;
 
-/// One named landing strategy: its name, a short human label for
-/// diagnostics, and the factory that builds it.
 #[derive(Clone)]
 pub struct SubmitStrategySpec {
     pub name: String,
@@ -206,9 +162,6 @@ impl fmt::Debug for SubmitStrategySpec {
     }
 }
 
-/// The two kinds of registry failure, branded in exactly one place: an
-/// unknown name lists the names that *are* registered; a factory that
-/// cannot build (a missing required policy field) names the strategy.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SubmitRegistryError {
     #[error("unknown {family} {name:?}; registered: {}", render_known(.known))]
@@ -228,7 +181,6 @@ pub enum SubmitRegistryError {
 }
 
 impl SubmitRegistryError {
-    /// A build failure for `name`.
     pub fn build(name: impl Into<String>, detail: impl Into<String>) -> Self {
         Self::Build {
             family: SUBMIT_FAMILY.to_owned(),
@@ -249,22 +201,16 @@ fn render_known(known: &[String]) -> String {
         .join(", ")
 }
 
-/// The name -> factory table. Insertion-ordered so `names()` is stable for
-/// diagnostics; a name registers at most once (built-ins win a collision
-/// through [`register_if_absent`](Self::register_if_absent)).
 #[derive(Debug, Clone, Default)]
 pub struct SubmitStrategyRegistry {
     specs: Vec<SubmitStrategySpec>,
 }
 
 impl SubmitStrategyRegistry {
-    /// An empty registry.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Register `spec`; a second registration of the same name is a
-    /// [`SubmitRegistryError::Duplicate`].
     pub fn register(&mut self, spec: SubmitStrategySpec) -> Result<(), SubmitRegistryError> {
         if self.contains(&spec.name) {
             return Err(SubmitRegistryError::Duplicate {
@@ -276,8 +222,6 @@ impl SubmitStrategyRegistry {
         Ok(())
     }
 
-    /// Register `spec` unless its name is already taken; returns whether it
-    /// was added. The discovery-style path: a built-in keeps its slot.
     pub fn register_if_absent(&mut self, spec: SubmitStrategySpec) -> bool {
         if self.contains(&spec.name) {
             return false;
@@ -290,7 +234,6 @@ impl SubmitStrategyRegistry {
         self.specs.iter().any(|s| s.name == name)
     }
 
-    /// Registered names in registration order.
     pub fn names(&self) -> Vec<&str> {
         self.specs.iter().map(|s| s.name.as_str()).collect()
     }
@@ -299,7 +242,6 @@ impl SubmitStrategyRegistry {
         &self.specs
     }
 
-    /// The spec registered under `name`.
     pub fn resolve(&self, name: &str) -> Result<&SubmitStrategySpec, SubmitRegistryError> {
         self.specs
             .iter()
@@ -311,7 +253,6 @@ impl SubmitStrategyRegistry {
             })
     }
 
-    /// Resolve `name` and build it from `request`.
     pub fn build(
         &self,
         name: &str,
@@ -322,10 +263,6 @@ impl SubmitStrategyRegistry {
     }
 }
 
-/// The registry with the strategies this crate's landing core ships:
-/// `merge`. The `pr` strategy adds
-/// itself through [`SubmitStrategyRegistry::register`] from their own
-/// modules; the worker daemon assembles the full table.
 pub fn builtin_registry() -> SubmitStrategyRegistry {
     let mut registry = SubmitStrategyRegistry::new();
     registry
@@ -408,9 +345,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (req, _lines) = request(tmp.path());
         let strategy = builtin_registry().build(MERGE_STRATEGY, &req).unwrap();
-        // The merge backend is a GitWorktreeSubmitter whose landability
-        // default is the git probe, not the always-landable trait default:
-        // a request against a non-repo sandbox is reported not landable.
         let sub = crate::submitter::build_merge_submitter(&req);
         assert_eq!(sub.repo_root, req.repo_root);
         assert_eq!(sub.tasks_dir, req.tasks_dir);
@@ -420,8 +354,6 @@ mod tests {
         assert_eq!(sub.protected_paths, vec!["conftest.py", ".github/**"]);
         assert!(sub.verify_command.is_none());
         assert_eq!(sub.recovery_agent_max_turns, 0);
-        // The disk/inode preflight is default-on in front of the ledger
-        // append by default.
         assert!(sub.ledger_guard.is_some());
         drop(strategy);
     }
@@ -453,8 +385,6 @@ mod tests {
                 PR_STRATEGY,
                 "push the branch and open a pull request",
                 Arc::new(|registry, _req| {
-                    // A composite may resolve its delegates through the
-                    // registry it was handed.
                     assert!(registry.contains(MERGE_STRATEGY));
                     Ok(Arc::new(Nothing) as Arc<dyn SubmitStrategy>)
                 }),
@@ -473,7 +403,6 @@ mod tests {
             )),
             SubmitOutcome::NoOp { .. }
         ));
-        // A duplicate name is refused; register_if_absent keeps the built-in.
         let dup = registry.register(SubmitStrategySpec::new(
             MERGE_STRATEGY,
             "shadow",

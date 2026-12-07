@@ -1,22 +1,3 @@
-//! Criterion benches for flywheel-core hot paths.
-//!
-//! * `envelope_parse/*` -- `parse_envelope` over a realistic agent iteration
-//!   transcript (several KB of prose and code before the trailing
-//!   `<!-- LOOP_STATUS -->` fence), once per harness iteration.
-//! * `core_store_sqlite/*` -- the file-backed `SqliteStore` read/write calls
-//!   the harness makes per transition, against a temp database pre-populated
-//!   with `STORE_RUNS` runs (three attempts each) so index and page-cache
-//!   behaviour resembles a working store rather than an empty one.
-//! * `agent_ingest/*` -- the per-agent-event persistence path of a live
-//!   run: each normalized `AgentEvent` serialized to its recorded message
-//!   (`event_to_message`) and appended to the run's JSONL telemetry stream
-//!   (`RunTelemetry::sdk_message` -> `FileTelemetrySink`), for a realistic
-//!   mix of assistant text, tool calls, usage readings and multi-KB tool
-//!   results.
-//!
-//! Sample sizes and measurement windows are tuned so the whole file runs in
-//! well under a minute; the improvement-loop scorecard reads the medians.
-
 use std::fmt::Write as _;
 use std::hint::black_box;
 use std::time::Duration;
@@ -38,19 +19,14 @@ use flywheel_core::store::{AttemptStore, LifecycleFilter, LifecycleStore, TaskSt
 use flywheel_core::store_sqlite::SqliteStore;
 use flywheel_core::task::{CommandGrader, Grader, Task};
 
-/// Distinct runs seeded into the store before measuring.
 const STORE_RUNS: usize = 500;
-/// Runs per task id (retries / re-runs share a task id).
 const RUNS_PER_TASK: usize = 2;
-/// Attempts recorded per seeded run.
 const ATTEMPTS_PER_RUN: u32 = 3;
 
 fn t(second: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(1_779_969_600 + second, 0).expect("in-range timestamp")
 }
 
-/// A transcript shaped like a real agent iteration: narrative prose, a
-/// fenced diff, tool-output excerpts, then the envelope at the end.
 fn agent_transcript(envelope_payload: Option<&str>) -> String {
     let mut out = String::with_capacity(16 * 1024);
     for step in 0..24 {
@@ -123,7 +99,6 @@ fn task_id_for(run: usize) -> String {
     format!("task-{:04}", run / RUNS_PER_TASK)
 }
 
-/// A seeded store: `STORE_RUNS` runs driven to DONE, each with attempts.
 fn seeded_store() -> (TempDir, SqliteStore) {
     let dir = TempDir::new().expect("tempdir");
     let store = SqliteStore::open(dir.path().join("flywheel.db")).expect("open sqlite store");
@@ -199,8 +174,6 @@ fn bench_store(c: &mut Criterion) {
         });
     });
 
-    // Versioned update of one live run: the per-transition write the
-    // harness makes (the row's own version bumped, checked against prior).
     let hot_task = "task-hot";
     store
         .save_task(&command_task(hot_task), t(0))
@@ -217,7 +190,6 @@ fn bench_store(c: &mut Criterion) {
         });
     });
 
-    // Seed write: a brand-new run row (create) for an existing task.
     let mut next_run: u64 = 0;
     group.bench_function("create_lifecycle", |b| {
         b.iter(|| {
@@ -229,11 +201,8 @@ fn bench_store(c: &mut Criterion) {
     group.finish();
 }
 
-/// Agent events ingested per measured iteration (a long multi-iteration run).
 const INGEST_EVENTS: usize = 2000;
 
-/// A realistic normalized event stream: per agent turn an assistant text
-/// block, a tool call, a usage reading, and the tool's multi-KB result.
 fn agent_event_stream(count: usize) -> Vec<AgentEvent> {
     let prose = "Inspected the module and ran the focused tests; the change keeps the \
                  public signature stable and threads the new field through the loader. "
@@ -301,8 +270,6 @@ fn bench_agent_ingest(c: &mut Criterion) {
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(5));
 
-    // One fresh run file per measured iteration: the append-mode JSONL
-    // stream a live run writes as each event arrives.
     group.bench_function("telemetry_file_2000_events", |b| {
         b.iter_batched(
             || {

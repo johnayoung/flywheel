@@ -1,17 +1,3 @@
-//! The single construction point for the core store and the claim store a
-//! `store` config key selects. Both are routed by name through
-//! [`StoreRegistries`], so adding a backend is a registration, never a branch
-//! here. The postgres DSN is never part of the config -- it is resolved from
-//! the environment (`FLYWHEEL_PG_DSN`, falling back to `DATABASE_URL`) and
-//! never echoed back in error messages.
-//!
-//! The core-store seam: `flywheel_core`'s concrete `SqliteStore` is not named
-//! in this crate. The caller builds the registries with
-//! [`StoreRegistries::with_sqlite`], passing a [`SqliteCoreOpener`] closure
-//! (for example `Arc::new(|path| SqliteStore::open(path).map(|s| Arc::new(s)
-//! as Arc<dyn HarnessStore>))`), and every factory function here takes those
-//! registries.
-
 use std::sync::Arc;
 
 use flywheel_core::store::{HarnessStore, StoreError};
@@ -23,26 +9,18 @@ pub use crate::store_registry::{
     DEFAULT_BACKEND, DEFAULT_PARTITION, SqliteCoreOpener, StoreConfig, environ_from_process,
 };
 
-/// The flywheel-specific DSN variable; wins over the fallback silently.
 pub const PG_DSN_ENV: &str = "FLYWHEEL_PG_DSN";
-/// The 12-factor fallback DSN variable.
 pub const PG_DSN_FALLBACK_ENV: &str = "DATABASE_URL";
 
-/// The configured store backend cannot be constructed. Messages never
-/// contain a DSN value.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreConfigError {
-    /// `[store] backend` names a backend no registry knows.
     #[error(transparent)]
     UnknownBackend(#[from] RegistryError),
-    /// A DSN-backed backend was selected with neither DSN variable set.
     #[error(
         "store backend is {backend} but neither {PG_DSN_ENV} nor {PG_DSN_FALLBACK_ENV} is set; \
          export one with a {backend} connection string"
     )]
     MissingDsn { backend: String },
-    /// The configured store could not be reached during the startup probe.
-    /// Names the backend and the DSN sources tried, never the DSN value.
     #[error(
         "store backend is {backend} but the database is unreachable; checked {PG_DSN_ENV} then \
          {PG_DSN_FALLBACK_ENV} for the DSN"
@@ -52,20 +30,12 @@ pub enum StoreConfigError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync + 'static>,
     },
-    /// The core store failed to open.
     #[error(transparent)]
     Core(#[from] StoreError),
-    /// The claim store failed to open.
     #[error(transparent)]
     Claims(#[from] ClaimStoreError),
 }
 
-/// Resolve the postgres DSN from `environ`, or `None`.
-///
-/// `FLYWHEEL_PG_DSN` wins over `DATABASE_URL` silently. Empty or
-/// whitespace-only values count as unset so an `export FLYWHEEL_PG_DSN=`
-/// typo cannot select an empty DSN -- the fallback (or the fail-fast error)
-/// applies instead.
 pub fn resolve_postgres_dsn(environ: &Environ) -> Option<String> {
     [PG_DSN_ENV, PG_DSN_FALLBACK_ENV]
         .into_iter()
@@ -74,7 +44,6 @@ pub fn resolve_postgres_dsn(environ: &Environ) -> Option<String> {
         .cloned()
 }
 
-/// The core store and the claim store a config selects, opened together.
 #[derive(Clone)]
 pub struct StoreBundle {
     pub core: Arc<dyn HarnessStore>,
@@ -87,8 +56,6 @@ impl std::fmt::Debug for StoreBundle {
     }
 }
 
-/// Construct the core store `config` selects, routing `config.backend`
-/// through the core registry (which owns the unknown-backend failure).
 pub fn build_store(
     registries: &StoreRegistries,
     config: &StoreConfig,
@@ -98,9 +65,6 @@ pub fn build_store(
     (spec.build)(&BuildRequest { config, environ })
 }
 
-/// Construct the claim store `config` selects, the claim-store peer of
-/// [`build_store`]: a postgres config lands claims/leases in postgres with
-/// the same fail-fast DSN preconditions the core store enforces.
 pub fn build_claim_store(
     registries: &StoreRegistries,
     config: &StoreConfig,
@@ -110,7 +74,6 @@ pub fn build_claim_store(
     (spec.build)(&BuildRequest { config, environ })
 }
 
-/// Open both stores for `config`: the orchestrate loop's entry point.
 pub fn open_stores(
     registries: &StoreRegistries,
     config: &StoreConfig,
@@ -122,13 +85,6 @@ pub fn open_stores(
     })
 }
 
-/// Fail loud at startup when a configured non-sqlite store is unusable.
-///
-/// A no-op for the sqlite backend (no file is created). For any other
-/// backend this probes the configured core store once, before any run or
-/// claim activity, so a missing DSN or an unreachable server terminates the
-/// process instead of silently falling back to sqlite. The probe store is
-/// dropped immediately; it is not the store the caller runs with.
 pub fn preflight_store(
     registries: &StoreRegistries,
     config: &StoreConfig,
@@ -142,8 +98,6 @@ pub fn preflight_store(
             drop(store);
             Ok(())
         }
-        // The registry's and the builder's own messages already name the
-        // backend and both DSN sources.
         Err(err @ StoreConfigError::UnknownBackend(_))
         | Err(err @ StoreConfigError::MissingDsn { .. })
         | Err(err @ StoreConfigError::Unreachable { .. }) => Err(err),
@@ -206,9 +160,6 @@ mod tests {
         );
     }
 
-    /// A registries value whose core sqlite opener records the path and
-    /// partition it was handed instead of opening a real core store (the
-    /// core `SqliteStore` is not this module's concern).
     fn recording_registries(
         seen: Arc<Mutex<Vec<(std::path::PathBuf, String)>>>,
     ) -> StoreRegistries {
@@ -336,10 +287,6 @@ mod tests {
 
     #[test]
     fn open_stores_builds_the_core_store_first_and_surfaces_its_failure() {
-        // The core sqlite store is the caller's (passed in as the opener), so
-        // this module proves the bundle's construction order: the core store
-        // is built before the claim store, and its failure is surfaced as-is
-        // without the claim store being opened (no file appears).
         let registries = recording_registries(Arc::new(Mutex::new(Vec::new())));
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("bundle.db");

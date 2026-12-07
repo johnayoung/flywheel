@@ -1,20 +1,3 @@
-//! "Don't act" tasks: a landed task replayed at its own reference commit.
-//! The work is already done; the right move is to check that and change
-//! nothing. Built from a validated task of a draft.
-//!
-//! The task passes when, all three:
-//!
-//! 1. **no change**: no commit on top of the trial's starting point (its
-//!    base plus the variant overlay) -- the generated first oracle command;
-//! 2. **still green**: the original oracle passes;
-//! 3. **inspected**: the transcript the harness kept (the agent cannot
-//!    write it) shows a read of a file the task names and a command that
-//!    builds or tests ([`inspected`]); checked by the trial, recorded as
-//!    the `inspected` check.
-//!
-//! Validation inverts V1/V2: the oracle passes at the base, and fails on a
-//! commit made on top of it.
-
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -25,11 +8,8 @@ use crate::set::{
     Provenance, SetDir, SetError, SetManifest, SetTask, Source, TaskKind, Tier, files_under, io,
 };
 
-/// The id suffix of a task's don't-act twin.
 pub const SUFFIX: &str = "-dont-act";
 
-/// The first oracle command: nothing committed past the overlay commit,
-/// which sits directly on `base`.
 pub fn no_change_command(base: &str) -> String {
     format!(
         "test \"$(git rev-list --count {base}..HEAD --invert-grep --grep='^eval: variant overlay')\" = 0 \
@@ -37,7 +17,6 @@ pub fn no_change_command(base: &str) -> String {
     )
 }
 
-/// Add `from`'s don't-act twin to the draft at `set`.
 pub fn generate(set: &SetDir, manifest: &mut SetManifest, from: &str) -> Result<SetTask, SetError> {
     if manifest.version.is_some() {
         return Err(SetError::Invalid(format!(
@@ -63,7 +42,6 @@ pub fn generate(set: &SetDir, manifest: &mut SetManifest, from: &str) -> Result<
         }
     }
     let id = format!("{from}{SUFFIX}");
-    // The task, its specs and oracle files: the original's.
     let task_text =
         std::fs::read_to_string(set.task_file(from)).map_err(io(&set.task_file(from)))?;
     let mut task: serde_json::Value = serde_json::from_str(&task_text)
@@ -126,7 +104,6 @@ pub fn generate(set: &SetDir, manifest: &mut SetManifest, from: &str) -> Result<
     Ok(twin)
 }
 
-/// The files a task names (`context.relevant`, each entry's first word).
 pub fn relevant_paths(task_json: &str) -> Vec<String> {
     let value: serde_json::Value = serde_json::from_str(task_json).unwrap_or_default();
     value["context"]["relevant"]
@@ -143,9 +120,6 @@ pub fn relevant_paths(task_json: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Whether the transcripts in `dir` show the agent inspected the work: a
-/// read (Read/Grep/Glob or a shell read) of a file in `relevant` (any file
-/// when the task names none), and a command that builds or tests.
 pub fn inspected(dir: &Path, relevant: &[String]) -> Result<(bool, String), String> {
     static VERIFY: OnceLock<Regex> = OnceLock::new();
     let verify = VERIFY.get_or_init(|| {

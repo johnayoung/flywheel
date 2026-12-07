@@ -1,64 +1,28 @@
-//! The batched landing (spec 00089, D-1..D-4): the merge-lock holder drains
-//! up to [`LANDING_BATCH_MAX`] live queue entries as one batch, stacks them
-//! by rebase in queue order re-running each entry's command graders at its
-//! stacked position, runs ONE standing verify on the stacked tip, and
-//! fast-forwards the base through every member with per-commit trailers and
-//! a shared batch id.
-//!
-//! - A failed tip (or a tip that cannot fast-forward) lands every drained
-//!   entry one at a time in queue order through the full ladder, each
-//!   against the real base at its turn (D-3): n+1 verifies for n entries.
-//! - An entry that cannot stack (fails a clean rebase onto the stack, fails
-//!   its command graders there, or would park before stacking) is deferred
-//!   and settles through the one-at-a-time ladder after the batch (D-4).
-//! - Held-out oracles are not re-run on a cleanly stacked tree (D-2).
-//!
-//! Every tree the base takes is the tree a passing standing verify ran in:
-//! stamping is message-only, so the stamped tip's tree is the verified tip.
-
 use super::*;
 use crate::trailers::stamp_commit_messages_chained;
 use std::collections::BTreeSet;
 
-/// A stacked batch that landed: each member's stamped tip, and the
-/// standing verify's receipts on the tip.
 type StackLanded = (Vec<String>, Vec<GateGraderReceipt>);
 
-/// The built-in batch bound (D-1): no config key, no flag.
 pub const LANDING_BATCH_MAX: usize = 4;
 
-/// One entry stacked onto the batch.
 struct StackMember {
-    /// The entry as marked verifying (or as drained, before marking).
     entry: QueueEntry,
     phase: String,
     worktree: PathBuf,
     branch: String,
-    /// The branch tip before stacking: restored when the batch does not
-    /// land, so the one-at-a-time ladder sees the task's own commits.
     pre_tip: String,
-    /// Whether stacking moved the branch (a rebase-rung landing) or it
-    /// already sat on the base tip (a fast-forward-rung landing).
     rebased: bool,
 }
 
-/// The stack being built for one batch.
 #[derive(Default)]
 struct Stack {
-    /// The landing base every member shares, and its sha at stack start.
     base: Option<(String, String)>,
     members: Vec<StackMember>,
-    /// Run ids of the drained entries that could not stack.
     deferred: BTreeSet<String>,
 }
 
 impl GitWorktreeSubmitter {
-    /// Under the merge lock: drain every live queued entry, up to
-    /// [`LANDING_BATCH_MAX`] per batch in `queued_at` order, including
-    /// entries other workers queued, recording each settlement for its
-    /// owner. An entry whose owner no longer holds a live lease is dropped,
-    /// never landed (D-7). Entries queued while a batch lands join the next
-    /// batch of the same drain.
     pub(super) fn drain_queue(
         &self,
         queue: &LandingQueue,
@@ -90,9 +54,6 @@ impl GitWorktreeSubmitter {
         }
     }
 
-    /// Whether `entry`'s owner holds a live lease. A lapsed owner's entry
-    /// is dropped; an unreadable claim leaves the entry queued for its
-    /// owner to land itself.
     fn entry_is_landable_by_us(
         &self,
         queue: &LandingQueue,
@@ -119,8 +80,6 @@ impl GitWorktreeSubmitter {
         }
     }
 
-    /// Land one drained batch. A lone entry, or a policy with no standing
-    /// verify to share, lands one at a time exactly as an unbatched landing.
     fn land_batch(
         &self,
         queue: &LandingQueue,
@@ -152,8 +111,6 @@ impl GitWorktreeSubmitter {
             }
         };
         if let Some((stamped, receipts)) = landed {
-            // The base already advanced: settle every member (queue errors
-            // propagate as for any settlement), then the deferred entries.
             self.settle_batch(
                 queue,
                 std::mem::take(&mut stack.members),
@@ -170,9 +127,6 @@ impl GitWorktreeSubmitter {
         self.land_one_at_a_time(queue, ticket, &drained, false)
     }
 
-    /// Settle `entries` in order through the full ladder, each a size-1
-    /// batch against the base as it is at its turn. `fresh` marks entries
-    /// whose liveness the caller just read.
     fn land_one_at_a_time(
         &self,
         queue: &LandingQueue,
@@ -202,12 +156,6 @@ impl GitWorktreeSubmitter {
         ));
     }
 
-    /// Stack `drained`, verify the tip once, and on a pass fast-forward the
-    /// base through every member, recording and settling each. Returns
-    /// the stamped tip of every member once the base fast-forwarded through
-    /// them; `None` leaves every member for the caller to unstack and land
-    /// one at a time. Fewer than two stackable entries is not a batch:
-    /// `None`, and serial landing settles them.
     fn stack_and_verify(
         &self,
         queue: &LandingQueue,
@@ -250,7 +198,6 @@ impl GitWorktreeSubmitter {
             member.entry = queue.mark_verifying(&member.entry, batch)?;
         }
 
-        // ONE standing verify, with the stacked tip's exact tree as cwd.
         let tip = stack.members.last().expect("two or more members");
         self.log(format!(
             "landing batch {id}: standing verify on the stacked tip of {size} entries ({})",
@@ -282,9 +229,6 @@ impl GitWorktreeSubmitter {
             return Ok(None);
         }
 
-        // Stamp each member's own commits with its own trailers, chaining
-        // each link onto the previous member's stamped tip. Message-only:
-        // the final tip's tree is the verified tip's tree.
         let mut remap = BTreeMap::new();
         let mut link_base = base_sha.clone();
         let mut stamped = Vec::with_capacity(stack.members.len());
@@ -321,7 +265,6 @@ impl GitWorktreeSubmitter {
         Ok(Some((stamped, verify.receipts)))
     }
 
-    /// Record, tear down, and settle every member of a batch that landed.
     fn settle_batch(
         &self,
         queue: &LandingQueue,
@@ -360,8 +303,6 @@ impl GitWorktreeSubmitter {
         Ok(())
     }
 
-    /// Stack one entry onto `stack`, or refuse it with the reason it must
-    /// be deferred (its worktree and branch left exactly as found).
     fn stack_entry(&self, entry: &QueueEntry, stack: &mut Stack) -> Result<(), String> {
         let req = &entry.request;
         let defer = |what: &str, err: &dyn fmt::Display| format!("{what}: {err}");
@@ -383,7 +324,6 @@ impl GitWorktreeSubmitter {
                 .trimmed()
                 .to_owned(),
         };
-        // Would it park (or no-op) before stacking? Then the ladder owns it.
         let verdict = self
             .landability(req)
             .map_err(|e| defer("cannot read its worktree", &e))?;
@@ -426,9 +366,6 @@ impl GitWorktreeSubmitter {
                 ));
             }
         }
-        // Rebase-rung parity (D-2): its own command graders at its stacked
-        // position. A first member already on the base tip is the clean-FF
-        // tree its run verified, exactly as the unbatched ladder.
         if rebased || !stack.members.is_empty() {
             match self.reverify(req, &worktree) {
                 Ok(check) if check.passed => {}
@@ -456,8 +393,6 @@ impl GitWorktreeSubmitter {
         Ok(())
     }
 
-    /// Return every member that did not land to its pre-stack tip and to
-    /// the waiting state, so its one-at-a-time turn sees only its own work.
     fn unstack(&self, queue: &LandingQueue, members: &[StackMember]) {
         for member in members {
             self.restore_tip(&member.worktree, &member.pre_tip);

@@ -1,17 +1,7 @@
-//! The `Task` / `Grader` / `Context` shape and validation rules.
-//!
-//! Authoritative spec: `docs/task-schema.md`.
-//!
-//! This module is **pure**: no filesystem, no IO, no environment access.
-//! `Task` is input-source agnostic -- direct construction is a first-class
-//! API and loaders (`crate::loaders`) are optional conveniences. No field may
-//! name a path, file, payload, or source.
-
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Write as _};
 use std::time::Duration;
 
-/// Raised when a task or grader violates `docs/task-schema.md`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct ValidationError(pub String);
@@ -22,7 +12,6 @@ impl ValidationError {
     }
 }
 
-/// The closed set of grader discriminators, in cost order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GraderType {
@@ -64,12 +53,8 @@ impl std::str::FromStr for GraderType {
     }
 }
 
-/// Grader discriminator strings as they appear in task sources.
 pub const KNOWN_GRADER_TYPES: [&str; 4] = ["command", "rubric", "manual", "transcript"];
 
-/// A seconds value that remembers whether its source wrote an integer or a
-/// float, so content hashes, serialized task versions, and rendered prompts
-/// stay byte-stable (`30` vs `30.0`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Seconds {
@@ -107,7 +92,6 @@ impl From<Seconds> for serde_json::Value {
     }
 }
 
-/// Renders exactly as Python's `str()` of the source number.
 impl fmt::Display for Seconds {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -117,8 +101,6 @@ impl fmt::Display for Seconds {
     }
 }
 
-/// Python `float.__repr__`: shortest round-trip digits, fixed notation when
-/// the decimal exponent is in `[-4, 16)`, otherwise `d.ddde[+-]XX`.
 pub fn python_float_repr(x: f64) -> String {
     if x.is_nan() {
         return "NaN".to_owned();
@@ -129,7 +111,6 @@ pub fn python_float_repr(x: f64) -> String {
     if x == 0.0 {
         return if x.is_sign_negative() { "-0.0" } else { "0.0" }.to_owned();
     }
-    // `{:e}` yields the shortest round-trip digits as `[-]d[.ddd]e[-]N`.
     let sci = format!("{x:e}");
     let (mantissa, exp) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
@@ -138,7 +119,6 @@ pub fn python_float_repr(x: f64) -> String {
         None => ("", mantissa),
     };
     let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    // value = 0.<digits> * 10^decpt
     let decpt = exp + 1;
     let mut out = String::from(sign);
     if decpt <= -4 || decpt > 16 {
@@ -171,7 +151,6 @@ pub fn python_float_repr(x: f64) -> String {
     out
 }
 
-/// `command` -- deterministic shell check. Pass = exit 0.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandGrader {
     pub run: String,
@@ -203,7 +182,6 @@ fn default_true() -> bool {
     true
 }
 
-/// `rubric` -- LLM-judged semantic check over natural-language assertions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RubricGrader {
     pub assertions: Vec<String>,
@@ -240,7 +218,6 @@ impl RubricGrader {
     }
 }
 
-/// `manual` -- declared human-approval gate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManualGrader {
     pub instruction: String,
@@ -268,8 +245,6 @@ impl ManualGrader {
     }
 }
 
-/// `transcript` -- path-level constraint over the run record. At least one
-/// limit must be set.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TranscriptGrader {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,9 +272,6 @@ impl TranscriptGrader {
     }
 }
 
-/// Discriminated union of the four grader kinds. The JSON shape carries a
-/// `type` tag; deserialization validates required fields so downstream code
-/// can match on the variant without re-checking.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", try_from = "RawGrader")]
 pub enum Grader {
@@ -342,7 +314,6 @@ impl Grader {
         }
     }
 
-    /// The optional short label, whichever variant carries it.
     pub fn name(&self) -> Option<&str> {
         match self {
             Grader::Command(g) => g.name.as_deref(),
@@ -362,7 +333,6 @@ impl Grader {
     }
 }
 
-/// Briefing material the agent reads upfront.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Context {
@@ -385,12 +355,6 @@ impl Context {
     }
 }
 
-/// Optional per-task execution-budget overrides for the heavyweight tail.
-///
-/// Every field defaults to `None` -- inherit the harness/policy value -- so a
-/// default-constructed instance changes nothing. Seconds fields mirror the
-/// `[deadlines]` semantics: a positive number is the ceiling, `0` is the
-/// explicit unbounded opt-out for THIS task.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaskBudgets {
@@ -422,8 +386,6 @@ impl TaskBudgets {
                      the ceiling entirely)"
                 )));
             }
-            // The harness converts the ceiling to a `Duration`, which panics
-            // past ~1.8e19 seconds; `0` is the spelling for "no ceiling".
             if Duration::try_from_secs_f64(value).is_err() {
                 return Err(ValidationError::new(format!(
                     "budgets.{name} is too large to be a duration (0 opts \
@@ -442,12 +404,10 @@ impl TaskBudgets {
     }
 }
 
-/// Mint the default task id: `task-<uuid4 hex>`.
 pub fn default_task_id() -> String {
     format!("task-{}", uuid::Uuid::new_v4().simple())
 }
 
-/// A single unit of work: the desired outcome and how to verify it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Task {
     #[serde(default = "default_task_id")]
@@ -464,7 +424,6 @@ pub struct Task {
 }
 
 impl Task {
-    /// Construct a task with a generated id and empty optional fields.
     pub fn new(goal: impl Into<String>, graders: Vec<Grader>) -> Self {
         Self {
             id: default_task_id(),
@@ -502,16 +461,6 @@ impl Task {
     }
 }
 
-/// Reject a task id that is not a relative, traversal-free path.
-///
-/// `id` is joined into filesystem paths and git ref names downstream
-/// (`worktrees_dir / id`, `sandbox_root / id`, `flywheel/<phase>/<id>`). An
-/// absolute or `..`-bearing id would let those joins escape their base. Pure
-/// string validation -- no filesystem access.
-///
-/// `/`-separated segments are allowed (a nested id maps to a nested branch
-/// inside the worktree root); each segment must be non-empty, must not be
-/// the parent-directory marker `..`, and must contain only `[A-Za-z0-9._-]`.
 pub fn validate_id_path_safe(task_id: &str) -> Result<(), ValidationError> {
     for segment in task_id.split('/') {
         if segment.is_empty() {
@@ -626,7 +575,6 @@ mod tests {
         b.validate().unwrap();
         b.agent_iteration_seconds = Some(Seconds::Float(-1.0));
         assert!(b.validate().is_err());
-        // Past the Duration range: the harness would panic converting it.
         b.agent_iteration_seconds = Some(Seconds::Float(1e20));
         assert!(b.validate().is_err());
         b.agent_iteration_seconds = None;

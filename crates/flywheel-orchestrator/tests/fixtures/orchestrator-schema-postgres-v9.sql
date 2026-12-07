@@ -1,8 +1,3 @@
--- FROZEN FIXTURE: the Postgres orchestrator_schema_version 9 layout (before
--- project_id partitioning), kept verbatim so the in-place upgrade tests
--- migrate a real legacy schema. Never edit; the live DDL is SCHEMA_SQL in
--- crates/flywheel-orchestrator/src/claims_postgres.rs.
-
 CREATE TABLE IF NOT EXISTS task_claims (
   task_id            TEXT PRIMARY KEY,
   worker_id          TEXT NOT NULL,

@@ -1,50 +1,3 @@
-//! The per-run observability stream: reader, live follower, and CLI surface.
-//!
-//! Since spec 00025 the durable telemetry destination is the per-run JSONL
-//! file written by [`crate::telemetry_file::FileTelemetrySink`] at
-//! `<logs_root>/runs/<run_id>.jsonl`, not the store. This module is the
-//! canonical reader for that stream. It tails the file (the cursor is a byte
-//! offset plus a line count) and reconstructs the [`AuditRecord`] shapes
-//! consumers receive, so the record contract, the [`Redactor`], and every
-//! renderer are unchanged by the destination move.
-//!
-//! Three consumers are served:
-//!
-//! * [`stream`]: a lazy iterator. Replay (`follow = false`) drains every
-//!   complete line currently in the file and stops; a missing file reads as
-//!   empty. Live tail (`follow = true`) drains, then polls the file until the
-//!   lifecycle reaches a terminal status. The store is the terminal oracle
-//!   (`load_lifecycle` decides when the run is over; the file decides what
-//!   happened). The follow loop drains once more *after* observing the
-//!   terminal status so the final write is never dropped, and a partial
-//!   trailing line (crash mid-write) is withheld until complete or discarded
-//!   on that final pass. After the file is exhausted the run's landing-stage
-//!   ledger records (held-out gate verdict, landing-parked witness, landed
-//!   record) are projected from the store at the tail, numbered strictly
-//!   after the last file record.
-//! * [`subscribe`] / [`attach_logger`]: a background thread that follows the
-//!   stream and hands each record to an [`EventHandler`] / [`AuditLogger`],
-//!   with per-record error isolation. The returned handle stops and joins
-//!   the thread.
-//! * [`run_audit`]: the `flywheel audit` verb as a library function. It
-//!   renders text and NDJSON modes (redaction on by default with the stderr
-//!   notice, `--dry-run` coverage report, `--follow`) against an already-open
-//!   store and a caller-supplied `Write`; the product shell owns argument
-//!   parsing and store opening.
-//!
-//! Line classification mirrors the merged stream's surface: SDK message
-//! lines become [`SdkMessageRecord`], `harness.*` telemetry lines become
-//! [`EventRecord`], and `domain.*` ledger mirrors are skipped (ledger state
-//! was never part of the audit stream's record surface; consumers read it
-//! from the store). A malformed but complete line is skipped rather than
-//! raised so one corrupt write cannot wedge a live tail. Skipped lines still
-//! advance the cursor and consume a sequence number, so sequences are stable
-//! regardless of which reader assigned them.
-//!
-//! Every read path here is line-at-a-time over a buffered handle: the
-//! reader never materializes a whole run file, so a multi-gigabyte log tails
-//! in constant memory.
-
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
@@ -71,10 +24,6 @@ use crate::telemetry_file::{
     DEFAULT_LOGS_ROOT, JsonStyle, python_json_dumps, runs_dir_for_logs_root,
 };
 
-// --- Errors ---------------------------------------------------------------------
-
-/// Every failure the audit readers and CLI can surface. Skipped lines are
-/// not errors; only the store and the filesystem can fail a read.
 #[derive(Debug, thiserror::Error)]
 pub enum AuditError {
     #[error(transparent)]
@@ -83,48 +32,20 @@ pub enum AuditError {
     Io(#[from] io::Error),
 }
 
-// --- File reader ----------------------------------------------------------------
-
-/// Kind prefix the in-run mirror stamps onto a ledger event it writes into
-/// the run file. Lines with this prefix are skipped by the reader; the same
-/// prefix labels the landing-stage records projected from the store so the
-/// renderers see one shape regardless of the source.
 pub const DOMAIN_MIRROR_PREFIX: &str = "domain.";
 
-/// Kind prefix of harness telemetry events; such lines become
-/// [`EventRecord`]s, every other kind becomes an [`SdkMessageRecord`].
 pub const TELEMETRY_EVENT_PREFIX: &str = "harness.";
 
-/// Read position inside a run's telemetry JSONL file.
-///
-/// `offset` is the byte position of the first unconsumed byte; `line` is
-/// the count of complete lines consumed so far (the sequence source for
-/// reconstructed records). Immutable so callers can hold the previous
-/// cursor for retry / comparison.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct FileCursor {
     pub offset: u64,
     pub line: u64,
 }
 
-/// Return the JSONL path for `run_id` under `logs_root`.
-///
-/// Mirrors [`crate::telemetry_file::FileTelemetrySink::path_for`] so writer
-/// and readers agree on the layout without sharing an instance. Performs no
-/// validation: a reader that is handed an unsafe `run_id` simply finds no
-/// file.
 pub fn run_file_path(logs_root: &Path, run_id: &str) -> PathBuf {
     runs_dir_for_logs_root(logs_root).join(format!("{run_id}.jsonl"))
 }
 
-/// Line-at-a-time tailer over one run file.
-///
-/// Holds the file open across reads so a follower does not reopen the file
-/// on every poll, reads one line per call so memory is bounded by the
-/// longest line rather than the file, and withholds a partial trailing line
-/// until the writer completes it (or discards it when told the file is
-/// final). A file that does not exist yet reads as empty; the reader keeps
-/// retrying the open on later calls.
 #[derive(Debug)]
 pub struct RunFileReader {
     path: PathBuf,
@@ -134,7 +55,6 @@ pub struct RunFileReader {
 }
 
 impl RunFileReader {
-    /// Position a reader at `cursor` inside `path`.
     pub fn new(path: impl Into<PathBuf>, cursor: FileCursor) -> Self {
         Self {
             path: path.into(),
@@ -148,12 +68,10 @@ impl RunFileReader {
         &self.path
     }
 
-    /// The position after the last complete line consumed.
     pub fn cursor(&self) -> FileCursor {
         self.cursor
     }
 
-    /// `Ok(false)` when the file does not exist (yet).
     fn ensure_open(&mut self) -> io::Result<bool> {
         if self.file.is_some() {
             return Ok(true);
@@ -168,11 +86,6 @@ impl RunFileReader {
         Ok(true)
     }
 
-    /// Read the next complete line (without its newline) past the cursor.
-    ///
-    /// Returns `None` at end of file, when the file is missing, or when only
-    /// a partial line remains. With `eof_final` a trailing partial line is
-    /// discarded (the cursor advances past it) instead of being withheld.
     pub fn next_line(&mut self, eof_final: bool) -> io::Result<Option<Vec<u8>>> {
         if !self.ensure_open()? {
             return Ok(None);
@@ -189,16 +102,12 @@ impl RunFileReader {
             return Ok(Some(line));
         }
         if eof_final && !self.pending.is_empty() {
-            // Crash mid-write: the trailing bytes will never be completed.
-            // Discard them so a re-read of a finished run is idempotent.
             self.cursor.offset += self.pending.len() as u64;
             self.pending.clear();
         }
         Ok(None)
     }
 
-    /// Read lines until one reconstructs into a record (skipping domain
-    /// mirrors and malformed lines) or the file is exhausted.
     pub fn next_record(&mut self, eof_final: bool) -> io::Result<Option<AuditRecord>> {
         while let Some(line) = self.next_line(eof_final)? {
             if let Some(record) = record_from_line(&line, self.cursor.line) {
@@ -209,13 +118,6 @@ impl RunFileReader {
     }
 }
 
-/// Read every complete line past `cursor` and reconstruct records.
-///
-/// Returns the parsed records (skipped lines still advance the cursor) and
-/// the new cursor. A missing file returns `([], cursor)`. See the module
-/// docs for partial-line and classification rules. One page per call; use
-/// [`RunFileReader`] directly to read incrementally without materializing a
-/// page.
 pub fn read_records_since(
     path: &Path,
     cursor: FileCursor,
@@ -229,10 +131,6 @@ pub fn read_records_since(
     Ok((records, reader.cursor()))
 }
 
-/// Reconstruct one [`AuditRecord`] from a JSONL line.
-///
-/// Returns `None` for domain mirrors and for malformed lines (both advance
-/// the cursor at the call site; neither reaches consumers).
 pub fn record_from_line(raw: &[u8], sequence: u64) -> Option<AuditRecord> {
     let Value::Object(obj) = serde_json::from_slice::<Value>(raw).ok()? else {
         return None;
@@ -276,17 +174,10 @@ pub fn record_from_line(raw: &[u8], sequence: u64) -> Option<AuditRecord> {
     }))
 }
 
-/// An integer coordinate (`attempt_number` / `iteration_number`); booleans
-/// and non-integers are not coordinates.
 fn coordinate(value: &Value) -> Option<u32> {
     value.as_u64().and_then(|n| u32::try_from(n).ok())
 }
 
-/// Parse the line's ISO-8601 timestamp, defensively.
-///
-/// A missing or malformed `ts` falls back to the epoch rather than raising;
-/// the timestamp is presentation metadata, ordering comes from the file
-/// position.
 fn parse_ts(value: Option<&Value>) -> DateTime<Utc> {
     value
         .and_then(Value::as_str)
@@ -294,11 +185,6 @@ fn parse_ts(value: Option<&Value>) -> DateTime<Utc> {
         .unwrap_or(DateTime::UNIX_EPOCH)
 }
 
-// --- Landing-stage tail ---------------------------------------------------------
-
-/// Terminal lifecycle statuses for the follow loop's exit predicate. The
-/// follow loop stops when the lifecycle is in one of these and a subsequent
-/// page yielded no new records.
 pub const TERMINAL_STATUSES: [Status; 4] = [
     Status::Done,
     Status::Failed,
@@ -306,31 +192,12 @@ pub const TERMINAL_STATUSES: [Status; 4] = [
     Status::Interrupted,
 ];
 
-/// Landing-stage ledger kinds the stream projects at the tail, after every
-/// file record (i.e. after attempt finalization). These decisions are
-/// appended to the store *after* the run finalized, so the harness's in-run
-/// mirror never wrote them to the run file; they live only in the store.
 pub const LANDING_STAGE_KINDS: [DomainEventKind; 3] = [
     DomainEventKind::HeldOutGateEvaluated,
     DomainEventKind::LandingParked,
     DomainEventKind::Landed,
 ];
 
-/// Project the run's landing-stage ledger events as tail records.
-///
-/// Reads the authoritative domain-event ledger and reconstructs each
-/// landing-stage event as an [`EventRecord`] carrying the same
-/// `domain.<kind>` label and payload projection the in-run mirror uses.
-/// Records keep ledger order and are numbered strictly after
-/// `start_sequence` (the last file record's sequence) so the stream's
-/// ascending-sequence contract holds across the file/ledger seam.
-///
-/// Best-effort and read-only: a ledger read or projection that fails yields
-/// no tail records (the ledger is authoritative and the stream is a
-/// disposable projection, so a lookup failure must never break the live
-/// file tail). Returns an empty vector when the run has no landing
-/// decision, which keeps a non-landing run identical to the pre-projection
-/// stream.
 pub fn landing_stage_records<S: DomainEventStore + ?Sized>(
     store: &S,
     run_id: &str,
@@ -363,13 +230,6 @@ pub fn landing_stage_records<S: DomainEventStore + ?Sized>(
     records
 }
 
-// --- Stop flag ------------------------------------------------------------------
-
-/// A cooperative, clonable cancellation signal with an interruptible wait.
-///
-/// Used by subscriptions to stop their background thread promptly and by
-/// the CLI to turn an operator interrupt into a clean exit; a follower
-/// sleeping between polls wakes as soon as the flag is set.
 #[derive(Debug, Clone, Default)]
 pub struct StopFlag {
     inner: Arc<(Mutex<bool>, Condvar)>,
@@ -390,8 +250,6 @@ impl StopFlag {
         *self.inner.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Block for up to `timeout` or until the flag is set; returns whether
-    /// the flag is set.
     pub fn wait(&self, timeout: Duration) -> bool {
         let (lock, cvar) = &*self.inner;
         let mut set = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -410,23 +268,13 @@ impl StopFlag {
     }
 }
 
-// --- stream ---------------------------------------------------------------------
-
-/// Default cadence of the follow loop and of `--poll-interval`.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Options for [`stream`] and the subscription constructors.
 #[derive(Clone)]
 pub struct StreamOptions {
-    /// Logs root holding `runs/<run_id>.jsonl`; `None` is
-    /// [`DEFAULT_LOGS_ROOT`].
     pub logs_root: Option<PathBuf>,
-    /// Tail the file until the lifecycle is terminal. Subscriptions always
-    /// follow and ignore this field.
     pub follow: bool,
     pub poll_interval: Duration,
-    /// Applied to every record at the single yield seam, after the cursor
-    /// math consumed the line; `None` is verbatim.
     pub redactor: Option<Arc<dyn Redactor>>,
 }
 
@@ -456,16 +304,6 @@ fn resolve_logs_root(logs_root: Option<&Path>) -> PathBuf {
     logs_root.map_or_else(|| PathBuf::from(DEFAULT_LOGS_ROOT), Path::to_path_buf)
 }
 
-/// Yield the run's observability records in file order.
-///
-/// Records come from `<logs_root>/runs/<run_id>.jsonl`; `store` supplies
-/// only the lifecycle row for the unknown-run guard and the terminal-status
-/// exit, plus the landing-stage ledger for the tail. See the module docs
-/// for replay versus follow semantics. The iterator is lazy: nothing is
-/// read until it is advanced, and a page is never materialized.
-///
-/// Items are `Err` only for store or filesystem failures; the iterator
-/// finishes after yielding an error.
 pub fn stream<'a, S>(run_id: &str, store: &'a S, options: &StreamOptions) -> AuditStream<'a, S>
 where
     S: LifecycleStore + DomainEventStore + ?Sized,
@@ -473,38 +311,21 @@ where
     AuditStream::new(run_id, store, options, true)
 }
 
-/// The quiescence window the follow loop waits out after observing a
-/// terminal status before its final pass. Independent of the poll interval
-/// so a long poll never delays the exit of an already-finished run. A writer that records its last line just after the terminal
-/// transition -- or is descheduled between the two under load -- lands that
-/// line inside the window instead of after the stream has exited.
 pub const FOLLOW_SETTLE_WINDOW: Duration = Duration::from_millis(250);
 
-/// The hard ceiling on the post-terminal settle: a writer that keeps
-/// appending after the terminal status cannot hold the follow open past
-/// this, so the stream always ends.
 pub const FOLLOW_SETTLE_CAP: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Drain,
     FollowCheck,
-    /// A non-terminal poll: read every complete line, then re-check status.
     FollowPage,
-    /// Terminal observed: keep draining complete lines; on an empty read,
-    /// wait one quiescence window (`idle_waited` records that) and read
-    /// again, so a write racing the terminal transition is not dropped.
-    Settle {
-        idle_waited: bool,
-    },
-    /// The quiescent final pass: drain what remains and discard a partial
-    /// trailing line (a crash mid-write that will never complete).
+    Settle { idle_waited: bool },
     FinalPage,
     Tail,
     Finished,
 }
 
-/// The lazy iterator returned by [`stream`].
 pub struct AuditStream<'a, S: ?Sized> {
     run_id: String,
     store: &'a S,
@@ -547,8 +368,6 @@ where
         }
     }
 
-    /// Make the follow loop cooperatively cancellable: once `stop` is set
-    /// the iterator stops polling (its sleep is interrupted) and finishes.
     pub fn with_stop(mut self, stop: StopFlag) -> Self {
         self.stop = Some(stop);
         self
@@ -558,7 +377,6 @@ where
         &self.run_id
     }
 
-    /// The reader's position after the last complete line consumed.
     pub fn cursor(&self) -> FileCursor {
         self.reader.cursor()
     }
@@ -606,7 +424,6 @@ where
         }
     }
 
-    /// Whether one more quiescence wait fits under [`FOLLOW_SETTLE_CAP`].
     fn may_settle(&mut self) -> bool {
         let started = *self.settle_started.get_or_insert_with(Instant::now);
         !self.stopped() && started.elapsed() < FOLLOW_SETTLE_CAP
@@ -628,11 +445,6 @@ where
                     Ok(None) if !self.follow => self.enter_tail(),
                     Ok(None) => match self.store.load_lifecycle(&self.run_id) {
                         Err(err) => return self.fail(err.into()),
-                        // Spec error-handling table: an unknown run_id
-                        // yields nothing and returns even under follow.
-                        // Without this guard the follow loop would spin
-                        // forever waiting on a lifecycle that will never
-                        // exist.
                         Ok(None) => self.phase = Phase::Finished,
                         Ok(Some(_)) => self.phase = Phase::FollowCheck,
                     },
@@ -662,11 +474,6 @@ where
                     Ok(Some(record)) => return Some(Ok(self.emit(record))),
                     Ok(None) => self.phase = Phase::FollowCheck,
                 },
-                // A terminal lifecycle does not end the follow on the first
-                // empty read: the line written alongside (or just after) the
-                // terminal transition may not have landed yet. Drain until a
-                // read comes back empty after a full quiescence window, then
-                // run the final pass.
                 Phase::Settle { idle_waited } => match self.reader.next_record(false) {
                     Err(err) => return self.fail(err.into()),
                     Ok(Some(record)) => {
@@ -694,25 +501,11 @@ where
     }
 }
 
-// --- Subscriptions ----------------------------------------------------------------
-
-/// The error a subscriber reports for one record.
 pub type HandlerError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-/// A read-only subscriber to the per-run observability stream.
-///
-/// Handlers receive each [`AuditRecord`] in file order. They observe only
-/// committed lines and are handed no store or lifecycle handle, so a
-/// subscriber cannot mutate authoritative state; the harness remains the
-/// sole owner of transitions. A handler that fails (or panics) is isolated:
-/// [`on_error`](Self::on_error) is reported and the dispatcher continues to
-/// the next record, so a faulty subscriber never breaks the follow loop.
 pub trait EventHandler: Send {
     fn on_record(&mut self, record: &AuditRecord) -> Result<(), HandlerError>;
 
-    /// Called when [`on_record`](Self::on_record) or the subscription's
-    /// redactor failed for `record`. The default writes a one-line warning
-    /// to stderr.
     fn on_error(&mut self, run_id: &str, record: &AuditRecord, error: &HandlerError) {
         eprintln!(
             "audit subscriber for run={run_id} raised on seq={}: {error}",
@@ -720,9 +513,6 @@ pub trait EventHandler: Send {
         );
     }
 
-    /// Called when the underlying stream failed (a store or filesystem
-    /// error); the subscription ends afterwards. The default writes a
-    /// one-line warning to stderr.
     fn on_stream_error(&mut self, run_id: &str, error: &AuditError) {
         eprintln!("audit subscription for run={run_id} failed: {error}");
     }
@@ -737,15 +527,6 @@ where
     }
 }
 
-/// A background follower that dispatches each record to a handler.
-///
-/// Spawns one thread that drains the run file's backlog, then follows the
-/// live stream. Each record is handed to the handler in file order. The
-/// thread exits on its own when the lifecycle reaches a terminal status
-/// (and the final drain is empty) or when the `run_id` is unknown;
-/// [`unsubscribe`](Self::unsubscribe) stops it early and joins with a short
-/// timeout so a slow handler cannot block the caller indefinitely. Dropping
-/// the subscription signals the thread to stop without joining.
 #[derive(Debug)]
 pub struct Subscription {
     run_id: String,
@@ -760,12 +541,6 @@ impl Subscription {
         &self.run_id
     }
 
-    /// Stop the background dispatcher and join its thread.
-    ///
-    /// Idempotent: calling it after the thread has exited is a no-op. The
-    /// join waits at most [`JOIN_TIMEOUT`](Self::JOIN_TIMEOUT); the stop flag
-    /// also interrupts the poll sleep so exit is prompt regardless of the
-    /// poll interval.
     pub fn unsubscribe(&mut self) {
         self.stop.set();
         let Some(handle) = self.thread.take() else {
@@ -782,7 +557,6 @@ impl Subscription {
         }
     }
 
-    /// Whether the background thread is still running.
     pub fn is_alive(&self) -> bool {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
@@ -820,26 +594,11 @@ fn dispatch<H: EventHandler + ?Sized>(
         Ok(Err(error)) => error,
         Err(panic) => panic_message(panic),
     };
-    // Never let a failing error reporter take the dispatcher down.
     let _ = catch_unwind(AssertUnwindSafe(|| {
         handler.on_error(run_id, record, &error)
     }));
 }
 
-/// Subscribe `handler` to `run_id`'s observability stream.
-///
-/// The subscriber runs on its own thread, observes records in file order,
-/// and is isolated: a failing handler is reported and the stream continues.
-/// When `options.redactor` is set, every record passes through it before
-/// the handler sees it, inside the same per-record isolation. Returns a
-/// [`Subscription`] whose `unsubscribe()` stops and joins the thread.
-///
-/// Plugins register here without touching the harness and cannot corrupt
-/// lifecycle state: they only read committed lines.
-///
-/// # Errors
-///
-/// Returns the OS error when the dispatcher thread cannot be spawned.
 pub fn subscribe<S, H>(
     handler: H,
     run_id: &str,
@@ -853,9 +612,6 @@ where
     let stop = StopFlag::new();
     let thread_stop = stop.clone();
     let thread_run_id = run_id.to_owned();
-    // The redactor is applied inside the per-record isolation below, not at
-    // the stream's yield seam, so a failing redactor is reported like a
-    // failing handler and the stream continues.
     let redactor = options.redactor.clone();
     let options = StreamOptions {
         follow: true,
@@ -892,21 +648,16 @@ where
     })
 }
 
-/// One emission of [`attach_logger`]: a short human-readable `message` of
-/// the form `audit run=<id> seq=<n> kind=<k>` plus the structured record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditLogEntry<'a> {
     pub run_id: &'a str,
     pub sequence: u64,
-    /// `event:<kind>` or `sdk:<message_type>`.
     pub kind: String,
     pub message: String,
     pub record: &'a AuditRecord,
 }
 
 impl AuditLogEntry<'_> {
-    /// The record as a plain JSON object (the structured `extra` field a
-    /// JSON log sink would route).
     pub fn record_as_json(&self) -> Value {
         match self.record {
             AuditRecord::Event(event) => serde_json::to_value(event),
@@ -916,7 +667,6 @@ impl AuditLogEntry<'_> {
     }
 }
 
-/// Destination of [`attach_logger`]: receives one entry per audit record.
 pub trait AuditLogger: Send {
     fn log(&mut self, entry: &AuditLogEntry<'_>);
 }
@@ -951,16 +701,12 @@ impl<L: AuditLogger> EventHandler for LoggerHandler<L> {
     }
 }
 
-/// Handle returned by [`attach_logger`]: a [`Subscription`] whose
-/// [`detach`](Self::detach) stops emission and joins the thread.
 #[derive(Debug)]
 pub struct AuditLoggerHandle {
     subscription: Subscription,
 }
 
 impl AuditLoggerHandle {
-    /// Stop the background emitter and join the thread (alias for
-    /// [`Subscription::unsubscribe`]). Idempotent.
     pub fn detach(&mut self) {
         self.subscription.unsubscribe();
     }
@@ -974,17 +720,6 @@ impl AuditLoggerHandle {
     }
 }
 
-/// Emit every observability record for `run_id` through `logger`.
-///
-/// A convenience subscriber: spawns a thread that follows the run's stream
-/// and calls `logger.log(entry)` for each record. There are no global side
-/// effects: calling `attach_logger` twice returns distinct handles, each
-/// owning its own thread. Equivalent to [`subscribe`] with a logging
-/// handler.
-///
-/// # Errors
-///
-/// Returns the OS error when the emitter thread cannot be spawned.
 pub fn attach_logger<S, L>(
     logger: L,
     run_id: &str,
@@ -1004,8 +739,6 @@ where
     })
 }
 
-/// The `kind=<k>` label shared by the logger emitter and the CLI's text
-/// mode: `event:<kind>` for events, `sdk:<message_type>` for SDK messages.
 pub fn record_kind_label(record: &AuditRecord) -> String {
     match record {
         AuditRecord::Event(event) => format!("event:{}", event.kind),
@@ -1013,64 +746,31 @@ pub fn record_kind_label(record: &AuditRecord) -> String {
     }
 }
 
-// --- CLI surface ----------------------------------------------------------------
-
-/// Default store path used when neither `--db` nor `$FLYWHEEL_DB` is set.
-/// Matches the spec's `./flywheel.db` fallback: the audit CLI is a debugging
-/// tool that may run outside any flywheel project (`fw audit` always passes
-/// the home project's `--db`).
 pub const DEFAULT_DB_PATH: &str = "flywheel.db";
 
-/// Total preview budget for the text mode. Fixed (not terminal-width
-/// derived) so output is reproducible across pipes and tests.
 pub const PREVIEW_MAX_CHARS: usize = 80;
 
-/// Truncation hint appended when the preview body would exceed
-/// [`PREVIEW_MAX_CHARS`]. The hint occupies part of the budget so the final
-/// line never exceeds it.
 pub const TRUNCATION_HINT: &str = "... (use --json for full payload)";
 
-/// Environment variables whose ambient values the CLI seeds into an
-/// [`EnvValueRedactor`] when building a named built-in policy. The redactor
-/// silently drops absent or too-short values, so this is safe to extend.
 pub const CLI_ENV_SEEDS: [&str; 1] = ["ANTHROPIC_API_KEY"];
 
-/// Names of the built-in policies addressable via `--redact-policy`.
 pub const BUILTIN_POLICY_NAMES: [&str; 2] = ["default", "strict"];
 
-/// A registered custom `--redact-policy` constructor: receives the
-/// `--redact-salt` bytes (if any) and returns the policy, or a message that
-/// is reported verbatim as the resolution failure.
 pub type PolicyFactory =
     Arc<dyn Fn(Option<&[u8]>) -> Result<Box<dyn Redactor>, String> + Send + Sync>;
 
-/// The `flywheel audit` verb's options, one per CLI flag. The product shell
-/// parses the command line into this.
 #[derive(Clone)]
 pub struct AuditArgs {
-    /// The run whose audit stream to read.
     pub run_id: String,
-    /// `--json`: NDJSON, one object per record, instead of the text view.
     pub json: bool,
-    /// `--follow`: tail until the lifecycle reaches a terminal status.
     pub follow: bool,
-    /// `--poll-interval`: cadence of the follow loop.
     pub poll_interval: Duration,
-    /// `--redact`: explicit opt-in (already the default).
     pub redact: bool,
-    /// `--redact-policy`: `default`, `strict`, or a name registered in
-    /// [`custom_policies`](Self::custom_policies). `None` is `default`.
     pub redact_policy: Option<String>,
-    /// `--raw`: verbatim output; disables redaction and its notice.
     pub raw: bool,
-    /// `--dry-run`: coverage report only; no payload content is printed.
     pub dry_run: bool,
-    /// `--redact-salt`: stable `[REDACTED:label:digest]` tokens.
     pub redact_salt: Option<String>,
-    /// Custom policies addressable by name through `--redact-policy`.
     pub custom_policies: Vec<(String, PolicyFactory)>,
-    /// Set by the shell's interrupt handler (Ctrl-C under `--follow`):
-    /// streaming stops promptly and the verb exits 130.
     pub interrupt: Option<StopFlag>,
 }
 
@@ -1117,11 +817,6 @@ impl std::fmt::Debug for AuditArgs {
     }
 }
 
-/// Resolve the `--db` argument with `$FLYWHEEL_DB` fallback.
-///
-/// Precedence: explicit `--db` > `$FLYWHEEL_DB` > [`DEFAULT_DB_PATH`]. An
-/// empty value is treated as unset so a stray `FLYWHEEL_DB=` does not
-/// silently shadow the default.
 pub fn resolve_db_path(arg: Option<&str>) -> PathBuf {
     if let Some(arg) = arg.filter(|a| !a.is_empty()) {
         return PathBuf::from(arg);
@@ -1132,8 +827,6 @@ pub fn resolve_db_path(arg: Option<&str>) -> PathBuf {
     }
 }
 
-/// The logs root the CLI uses when `--logs-root` is absent: the `logs`
-/// directory next to the database.
 pub fn logs_root_for_db(db_path: &Path) -> PathBuf {
     db_path
         .parent()
@@ -1141,11 +834,6 @@ pub fn logs_root_for_db(db_path: &Path) -> PathBuf {
         .join("logs")
 }
 
-/// Return a human-readable error for any disallowed flag combination.
-///
-/// `--raw` is the only mutually-exclusive flag: combining it with any
-/// redaction-shaping flag is operator confusion. All other combinations are
-/// valid.
 pub fn validate_flag_combinations(args: &AuditArgs) -> Option<String> {
     if !args.raw {
         return None;
@@ -1172,12 +860,10 @@ pub fn validate_flag_combinations(args: &AuditArgs) -> Option<String> {
     ))
 }
 
-/// `--redact-policy` resolution failed; reported before any record streams.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct PolicyError(pub String);
 
-/// `repr(text)` for a Python string, for operator-facing messages.
 fn py_repr(text: &str) -> String {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
@@ -1203,10 +889,6 @@ fn py_repr(text: &str) -> String {
     out
 }
 
-/// Build one of the built-in named policies, composed with an
-/// [`EnvValueRedactor`] seeded from the ambient [`CLI_ENV_SEEDS`] so the
-/// operator's own API keys are redacted even when they appear verbatim in
-/// agent output (the most common leak vector).
 fn build_named_policy(name: &str, salt: Option<&[u8]>) -> Option<Box<dyn Redactor>> {
     let base: Box<dyn Redactor> = match name {
         "default" => Box::new(default_policy(salt)),
@@ -1218,13 +900,6 @@ fn build_named_policy(name: &str, salt: Option<&[u8]>) -> Option<Box<dyn Redacto
     Some(Box::new(compose(vec![base, Box::new(env_redactor)])))
 }
 
-/// Resolve the requested `--redact-policy` into `(redactor, display label)`.
-///
-/// `None` is `default`; `default` / `strict` are the built-ins; any other
-/// name must be registered in `args.custom_policies`, whose factory
-/// receives the salt and owns its own configuration. Resolution failures
-/// are [`PolicyError`]s so [`run_audit`] can translate them into a single
-/// exit-2 message before any record is streamed.
 pub fn resolve_policy(args: &AuditArgs) -> Result<(Box<dyn Redactor>, String), PolicyError> {
     let salt_bytes: Option<Vec<u8>> = args.redact_salt.as_ref().map(|s| s.as_bytes().to_vec());
     let salt = salt_bytes.as_deref();
@@ -1281,12 +956,6 @@ fn record_payload(record: &AuditRecord) -> &JsonObject {
     }
 }
 
-/// A single-line truncated payload preview.
-///
-/// The payload is rendered as compact JSON (sorted keys for determinism),
-/// embedded newlines flattened to spaces. If the result is longer than
-/// [`PREVIEW_MAX_CHARS`] the tail is replaced by [`TRUNCATION_HINT`] so the
-/// total stays within budget.
 pub fn payload_preview(record: &AuditRecord) -> String {
     let body =
         canonical_json(&Value::Object(record_payload(record).clone())).replace(['\n', '\r'], " ");
@@ -1299,9 +968,6 @@ pub fn payload_preview(record: &AuditRecord) -> String {
     out
 }
 
-/// Format one record as a text-mode line:
-/// `<iso-ts> seq=<n> attempt=<a> iter=<i> kind=<k> | <preview>`.
-/// Sequence renders as `?` if absent.
 pub fn render_default(record: &AuditRecord) -> String {
     let sequence = record
         .sequence()
@@ -1316,12 +982,6 @@ pub fn render_default(record: &AuditRecord) -> String {
     )
 }
 
-/// Format one record as an NDJSON object.
-///
-/// The schema is fixed so downstream consumers can rely on the field set
-/// without sniffing the record type: `iteration_number` is `null` for
-/// events, `kind_or_message_type` carries the per-type discriminator
-/// without a prefix.
 pub fn render_json(record: &AuditRecord) -> String {
     let mut obj = Map::with_capacity(7);
     obj.insert(
@@ -1361,10 +1021,6 @@ pub fn render_json(record: &AuditRecord) -> String {
     python_json_dumps(&Value::Object(obj), &JsonStyle::SORTED)
 }
 
-/// Strip the trailing `:<digest>` suffix from a token label when salt is in
-/// use. Labels may legitimately contain colons (`tool:Read`), so only the
-/// last segment is stripped and only when it is exactly
-/// [`crate::redaction::DIGEST_HEX_LEN`] lowercase hex chars.
 fn strip_digest(label: &str, salt_in_use: bool) -> &str {
     if !salt_in_use {
         return label;
@@ -1382,8 +1038,6 @@ fn strip_digest(label: &str, salt_in_use: bool) -> &str {
     head
 }
 
-/// Count every `[REDACTED:label[:digest]]` token in `value` by stripped
-/// label; returns the total.
 fn count_tokens(
     value: &Value,
     token_re: &Regex,
@@ -1412,13 +1066,10 @@ fn count_tokens(
     }
 }
 
-/// Regex used by `--dry-run` to discover `[REDACTED:<label>[:<digest>]]`
-/// tokens inside the redacted payload tree.
 fn redaction_token_regex() -> Regex {
     Regex::new(r"\[REDACTED:([^\[\]]+)\]").expect("static token regex")
 }
 
-/// Aggregate `--dry-run` coverage counters.
 #[derive(Debug, Default)]
 struct DryRunReport {
     records_scanned: usize,
@@ -1428,9 +1079,6 @@ struct DryRunReport {
 }
 
 impl DryRunReport {
-    /// Print the coverage report. Intentionally emits no payload content:
-    /// only aggregate counts and per-label hit totals, sorted by `(count
-    /// desc, label asc)` so output is byte-deterministic.
     fn write(&self, out: &mut dyn Write, policy_label: &str) -> io::Result<()> {
         writeln!(out, "dry-run coverage report")?;
         writeln!(out, "policy: {policy_label}")?;
@@ -1450,9 +1098,6 @@ impl DryRunReport {
     }
 }
 
-/// The redact-by-default stderr notice: the policy line plus the
-/// best-effort caveat so the operator can never mistake "redacted" for
-/// "safe".
 fn emit_redaction_notice(err: &mut dyn Write, policy_label: &str) -> io::Result<()> {
     writeln!(
         err,
@@ -1465,27 +1110,8 @@ fn emit_redaction_notice(err: &mut dyn Write, policy_label: &str) -> io::Result<
     )
 }
 
-/// Exit code reported when the operator interrupted a stream.
 pub const EXIT_INTERRUPTED: i32 = 130;
 
-/// Run the `flywheel audit` verb against an already-open store.
-///
-/// Writes the verb's output to `out` / `err` and returns its exit code:
-///
-/// * `2` with an `error: ...` line for a disallowed flag combination or an
-///   unresolvable `--redact-policy` (both decided before any record
-///   streams).
-/// * `0` with `no records for run_id <id>` on `err` for an unknown run; no
-///   redaction notice is emitted on this path.
-/// * `0` after streaming; redaction is on by default and announces itself
-///   on `err` (suppressed by `--raw`). `--dry-run` prints the coverage
-///   report instead of records.
-/// * [`EXIT_INTERRUPTED`] when `args.interrupt` was set mid-stream.
-///
-/// The caller resolves the store path (see [`resolve_db_path`]) and the
-/// logs root (see [`logs_root_for_db`]); a missing store file is the
-/// caller's error to report, since opening it would silently bootstrap an
-/// empty database. Store and filesystem failures are returned as `Err`.
 pub fn run_audit<S>(
     args: &AuditArgs,
     store: &S,
@@ -1500,9 +1126,6 @@ where
         writeln!(err, "error: {message}")?;
         return Ok(2);
     }
-    // Resolve the policy *before* touching the store so a malformed policy
-    // fails fast with a clean exit, not midway through a stream. `--raw`
-    // skips this entirely and streams verbatim.
     let (redactor, policy_label): (Option<Box<dyn Redactor>>, String) = if args.raw {
         (None, "raw".to_owned())
     } else {
@@ -1514,10 +1137,6 @@ where
             }
         }
     };
-    // Spec error-handling table: unknown run_id yields nothing and exits 0
-    // with a clear stderr message. Checked *before* draining so the message
-    // fires whether or not any records exist (an orphaned file without a
-    // lifecycle row is a store-integrity bug, not a user-facing error).
     if store.load_lifecycle(&args.run_id)?.is_none() {
         writeln!(err, "no records for run_id {}", args.run_id)?;
         return Ok(0);
@@ -1538,10 +1157,6 @@ where
     let interrupted = |args: &AuditArgs| args.interrupt.as_ref().is_some_and(StopFlag::is_set);
 
     if args.dry_run {
-        // Dry-run uses the redactor but suppresses payload output entirely.
-        // The redactor is present because --dry-run cannot combine with
-        // --raw (validate_flag_combinations); fall back to verbatim counting
-        // (which finds no tokens) rather than failing if it ever were.
         let token_re = redaction_token_regex();
         let salt_in_use = args.redact_salt.is_some();
         let mut report = DryRunReport::default();
@@ -1605,8 +1220,6 @@ mod tests {
     use crate::telemetry_file::FileTelemetrySink;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    // --- A minimal real store: just the two sub-traits the readers use -----
 
     #[derive(Default)]
     struct TestStore {
@@ -1731,8 +1344,6 @@ mod tests {
         }
     }
 
-    // --- Fixtures -----------------------------------------------------------
-
     fn ts(text: &str) -> DateTime<Utc> {
         parse_timestamp(text).unwrap()
     }
@@ -1801,9 +1412,6 @@ mod tests {
         }
     }
 
-    /// The `run-cli` fixture the CLI goldens were captured against: three
-    /// sink records, a mirrored domain line, a line with no coordinates, a
-    /// hand-written line, a malformed line, and a partial trailing line.
     const SECRET: &str = "sk-ant-abcdef0123456789ABCDEF";
     const ENV_SECRET: &str = "unusual-test-shaped-key-value-1234";
 
@@ -1870,8 +1478,6 @@ mod tests {
         }
     }
 
-    /// Golden output for the fixture above (default text mode, redaction on,
-    /// ANTHROPIC_API_KEY seeded).
     const GOLDEN_TEXT: &str = "2026-06-11T12:00:00+00:00 seq=1 attempt=1 iter=- kind=event:harness.iteration_start | {\"attempt\":1,\"iteration\":1}\n2026-06-11T12:00:01.123456+00:00 seq=2 attempt=1 iter=1 kind=sdk:assistant | {\"big\":\"XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX... (use --json for full payload)\n2026-06-11T12:00:00+00:00 seq=4 attempt=1 iter=- kind=event:harness.iteration_end | {\"attempt\":1,\"cost\":0.0123,\"iteration\":1}\n2026-06-11T12:00:00+00:00 seq=5 attempt=0 iter=0 kind=sdk:result | {\"message_type\":\"result\",\"ok\":true}\n2026-06-11T12:00:00+00:00 seq=6 attempt=1 iter=2 kind=sdk:assistant | {\"text\":\"env [REDACTED:ANTHROPIC_API_KEY] here\"}\n";
     const GOLDEN_NOTICE: &str = "redaction: default policy applied (use --raw for verbatim)\nnote: redaction is best-effort; unmatched secrets may pass through; the store remains the unredacted source of truth\n";
     const GOLDEN_JSON_LINE_2_STRICT: &str = "{\"attempt_number\": 1, \"iteration_number\": 1, \"kind_or_message_type\": \"assistant\", \"payload\": {\"big\": \"XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\", \"content\": [{\"input\": \"[REDACTED:tool:Read]\", \"name\": \"Read\", \"type\": \"tool_use\"}], \"message_type\": \"assistant\", \"text\": \"key is [REDACTED:anthropic_key] \\u00e9\", \"tool_input\": {\"command\": \"echo [REDACTED:anthropic_key]\"}}, \"run_id\": \"run-cli\", \"sequence\": 2, \"ts\": \"2026-06-11T12:00:01.123456+00:00\"}";
@@ -1879,10 +1485,6 @@ mod tests {
     const GOLDEN_JSON_LINE_5: &str = "{\"attempt_number\": 0, \"iteration_number\": 0, \"kind_or_message_type\": \"result\", \"payload\": {\"message_type\": \"result\", \"ok\": true}, \"run_id\": \"run-cli\", \"sequence\": 5, \"ts\": \"2026-06-11T12:00:00+00:00\"}";
     const GOLDEN_DRY_RUN_STRICT_SALTED: &str = "dry-run coverage report\npolicy: strict\nrecords scanned: 5\nrecords redacted: 2\ntotal redactions: 4\nhits by label:\n  anthropic_key: 2\n  ANTHROPIC_API_KEY: 1\n  tool:Read: 1\n";
 
-    /// `run_audit` with the CLI's `ANTHROPIC_API_KEY` seed supplied through
-    /// a registered policy instead of the process environment, so the test
-    /// is hermetic. The policy is the exact composition `build_named_policy`
-    /// produces when the variable is set.
     fn seeded_policy(name: &'static str) -> PolicyFactory {
         Arc::new(move |salt: Option<&[u8]>| {
             let base: Box<dyn Redactor> = match name {
@@ -1919,8 +1521,6 @@ mod tests {
         args.custom_policies = vec![(format!("seeded-{policy}"), seeded_policy(policy))];
         args
     }
-
-    // --- File reader --------------------------------------------------------
 
     #[test]
     fn reader_withholds_partial_trailing_line_until_completed() {
@@ -1966,7 +1566,6 @@ mod tests {
         let (again, cursor2) = read_records_since(&path, cursor, true).unwrap();
         assert!(again.is_empty());
         assert_eq!(cursor2, cursor);
-        // Missing ts falls back to the epoch.
         assert_eq!(records[0].ts(), DateTime::UNIX_EPOCH);
     }
 
@@ -2044,8 +1643,6 @@ mod tests {
         assert_eq!(record_from_line(b"not json", 1), None);
         assert_eq!(record_from_line(b"\xff\xfe", 1), None);
     }
-
-    // --- stream: replay -----------------------------------------------------
 
     #[test]
     fn stream_drains_mixed_records_in_sequence_order() {
@@ -2196,7 +1793,6 @@ mod tests {
         );
         assert_eq!(landed.id, None);
 
-        // A ledger read failure yields no tail and does not break the stream.
         *store.fail_reads.lock().unwrap() = true;
         let tail = landing_stage_records(&*store, "r1", 2);
         assert!(tail.is_empty());
@@ -2215,8 +1811,6 @@ mod tests {
         assert_eq!(err.to_string(), "store backend: db locked");
         assert!(lazy.next().is_none());
     }
-
-    // --- stream: follow -----------------------------------------------------
 
     #[test]
     fn stream_follow_observes_concurrent_writes_and_exits_on_terminal() {
@@ -2272,7 +1866,6 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         store.set_status("r1", Status::Interrupted);
         append_event(&sink, "r1", "harness.last");
-        // A partial trailing line is discarded on the final pass.
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(run_file_path(dir.path(), "r1"))
@@ -2284,9 +1877,6 @@ mod tests {
 
     #[test]
     fn stream_follow_keeps_a_write_landing_just_after_terminal() {
-        // The writer is descheduled between the terminal transition and its
-        // last append (simulated by a delay shorter than the settle window):
-        // the follow must still deliver that append.
         let dir = tempfile::tempdir().unwrap();
         let store = TestStore::with_running("r1");
         let sink = FileTelemetrySink::new(dir.path());
@@ -2349,8 +1939,6 @@ mod tests {
         assert!(stop.wait(Duration::from_millis(1)));
         assert!(!StopFlag::new().wait(Duration::from_millis(1)));
     }
-
-    // --- subscribe / attach_logger ------------------------------------------
 
     fn wait_until(deadline: Duration, condition: impl Fn() -> bool) {
         let start = Instant::now();
@@ -2593,7 +2181,6 @@ mod tests {
             *stream_errors.lock().unwrap(),
             vec!["store backend: db locked"]
         );
-        // Dropping a live subscription signals stop without blocking.
         *store.fail_reads.lock().unwrap() = false;
         let live = subscribe(
             |_: &AuditRecord| Ok(()),
@@ -2606,8 +2193,6 @@ mod tests {
         drop(live);
         assert!(flag.is_set());
     }
-
-    // --- CLI: byte parity with the goldens -----------------------------------
 
     #[test]
     fn cli_text_mode_matches_golden_with_redaction_notice() {
@@ -2814,7 +2399,6 @@ mod tests {
             "error: unknown built-in policy 'other'; expected one of ['default', 'strict', \"it's:broken\"] or a registered custom policy\n"
         );
 
-        // A dotted-path name is just an unknown policy.
         let mut dotted = AuditArgs::new("run-cli");
         dotted.redact_policy = Some("mypkg.redact:build".to_owned());
         let (code, out, err) = cli(&dotted, &store, dir.path());
@@ -2825,7 +2409,6 @@ mod tests {
             "error: unknown built-in policy 'mypkg.redact:build'; expected one of ['default', 'strict'] or a registered custom policy\n"
         );
 
-        // Built-in names resolve even when custom policies are registered.
         let mut args = AuditArgs::new("run-cli");
         args.redact_policy = Some("strict".to_owned());
         let (redactor, label) = resolve_policy(&args).unwrap();

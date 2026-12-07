@@ -1,60 +1,3 @@
-//! Triage pass: compile intake-labeled issues to ready or needs-detail.
-//!
-//! A triage pass reads every open issue carrying the intake label and ends
-//! each one in exactly one terminal state:
-//!
-//! * **ready** -- the issue body gains an appended `flywheel` spec block
-//!   whose authoritative grader was *executed against the current base and
-//!   observed to fail* (non-zero exit). The block carries a
-//!   [`TriageReceipt`] recording that command, the observed exit code, the
-//!   base SHA, and the content hash of the issue's human text, so the
-//!   drain-side trust rule ([`crate::github::GithubWorkSource`] built with
-//!   `require_triage_receipt`) can schedule it. The ready label is added
-//!   and the intake label removed.
-//! * **needs-detail** -- the issue gains the needs-detail label and exactly
-//!   one comment naming the specific missing information. No spec block is
-//!   appended and no receipt is minted. This is the outcome when the
-//!   authoring agent cannot derive an authoritative grader from the issue's
-//!   stated intent, or when the candidate grader it derives exits 0 against
-//!   the base (a vacuous check that proves nothing).
-//!
-//! Every external effect is an injectable seam so a pass runs hermetically
-//! in tests -- no network, no agent, no real subprocess:
-//!
-//! * the `gh` subprocess seam ([`GhRunner`]), reused for the issue reads and
-//!   every label / body / comment write;
-//! * the authoring-agent seam ([`TriageInvoke`]: prompt in, text out), whose
-//!   production implementation is the autopilot repo invoker
-//!   ([`crate::autopilot::AgentsRepoInvoker`]): a cold flywheel-agents
-//!   session rooted in the repo;
-//! * the grader-command seam ([`TriageGraderExecutor`]): given the
-//!   authoritative command, run it against the current base and return its
-//!   observed exit code. The ready flip is ordered strictly after this call
-//!   and records the exit code the executor observed, never one the agent
-//!   reported -- agent claims are untrusted, so the receipt is unforgeable
-//!   by construction.
-//!
-//! The pass writes only where issue state demands it. Its backlog is the
-//! intake issues (always first-time candidates) merged with the *ready*
-//! issues whose receipt drifted from their current content
-//! ([`ready_needs_retriage`]); a settled ready issue -- one still carrying a
-//! fail-first receipt matching its content -- is not a candidate, so a pass
-//! over unchanged state records zero GitHub writes. Re-triage of a drifted
-//! ready issue rewrites its body so no stale receipt survives -- refreshed
-//! in place when it stays ready, block-stripped when it demotes to
-//! needs-detail. Each pass processes at most `per_pass_cap` candidates in
-//! issue-number order and surfaces the deferred remainder through the log
-//! seam and [`TriagePassResult::deferred`].
-//!
-//! The pass records no stop events: its only side channel is the log seam
-//! (the per-pass cap line and the skipped-issue lines). There is no CLI
-//! verb, no daemon loop, and no policy binding here -- those live
-//! in [`crate::triage_run`]; the repo, labels, base SHA, and cap arrive as
-//! explicit constructor arguments.
-//!
-//! Authoritative specs: `docs/autopilot.md` (triage), `docs/work-sources.md`
-//! (the triage trust rule).
-
 use crate::autopilot::{
     AgentsRepoInvoker, AutopilotInvoker, RepoInvokerOptions, build_repo_invoker,
 };
@@ -74,61 +17,35 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-/// Default turn budget for the production authoring invoker (mirrors the
-/// autopilot authoring budget).
 pub const DEFAULT_TRIAGE_MAX_TURNS: u32 = 120;
 
-/// The agent the production authoring invoker drives when the policy names
-/// none (`[agent] id` unset).
 pub use crate::autopilot::DEFAULT_AGENT_ID as DEFAULT_TRIAGE_AGENT_ID;
 
-/// The `--limit` the issue listing passes to `gh` (one page of
-/// [`LIST_LIMIT`]).
 const LIST_LIMIT_ARG: &str = "200";
 
 const _: () = assert!(LIST_LIMIT == 200);
 
-// --- Errors ------------------------------------------------------------------------
-
-/// A triage pass could not complete.
-///
-/// A board read error aborts the pass (the daemon counts it as one failed
-/// cycle). An error while triaging one candidate is contained to that
-/// candidate (see [`TriagePass::run`]) and fails the pass only when no
-/// candidate succeeded; a partially written board is re-read on the next
-/// pass, where the write discipline makes the remaining work idempotent.
 #[derive(Debug, thiserror::Error)]
 pub enum TriageError {
-    /// `gh issue list` printed something that is not JSON.
     #[error("gh issue list returned invalid JSON: {0}")]
     InvalidListJson(String),
-    /// `gh issue list` printed JSON that is not a list; carries the
-    /// type name of what it was (`dict`, `str`, ...).
     #[error("gh issue list returned {0}, expected a list")]
     ListNotAList(String),
-    /// A `gh` invocation failed (non-zero exit or spawn failure).
     #[error(transparent)]
     Gh(#[from] WorkSourceError),
-    /// The authoring agent failed before producing a response.
     #[error("authoring agent failed: {0}")]
     Invoke(String),
-    /// The grader executor could not run the authoritative command at all.
     #[error("grader executor failed: {0}")]
     Execute(String),
-    /// `git` could not resolve the base commit.
     #[error("{0}")]
     Git(String),
-    /// `base_sha` was empty at construction.
     #[error("base_sha must be a non-empty commit SHA")]
     EmptyBaseSha,
-    /// `per_pass_cap` was zero at construction.
     #[error("per_pass_cap must be a positive integer or None")]
     InvalidPerPassCap,
 }
 
 impl TriageError {
-    /// A short class name for the `cycle failed (<kind>: <message>)` log
-    /// line, standing in for Python's `type(exc).__name__`.
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::InvalidListJson(_) | Self::ListNotAList(_) => "TriageError",
@@ -141,34 +58,17 @@ impl TriageError {
     }
 }
 
-// --- Seams -------------------------------------------------------------------------
-
-/// The future a [`TriageInvoke`] returns: the agent's response text.
 pub type TriageInvokeFuture<'a> =
     Pin<Box<dyn Future<Output = Result<String, TriageError>> + Send + 'a>>;
 
-/// The authoring-agent seam: a prompt in, the agent's response text out.
-///
-/// Structurally the same shape as the autopilot's invoker seam; the
-/// production implementation is [`crate::autopilot::AgentsRepoInvoker`]. Tests script it.
 pub trait TriageInvoke: Send + Sync {
     fn invoke<'a>(&'a self, prompt: &'a str) -> TriageInvokeFuture<'a>;
 }
 
-/// The grader-command seam: given the authoritative command string, run it
-/// against the current base and return its observed exit code.
-///
-/// This is the sole authority for the fail-first proof -- the ready flip
-/// reads its return value, never an agent-reported status. A process killed
-/// by a signal reports the negated signal number (non-zero), as Python's
-/// `subprocess` does.
 pub trait TriageGraderExecutor: Send + Sync {
     fn execute(&self, command: &str) -> Result<i32, TriageError>;
 }
 
-// --- Decisions and outcomes -------------------------------------------------------------
-
-/// Terminal triage decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
@@ -177,7 +77,6 @@ pub enum Decision {
 }
 
 impl Decision {
-    /// The wire / log spelling (`ready`, `needs_detail`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ready => "ready",
@@ -192,12 +91,6 @@ impl fmt::Display for Decision {
     }
 }
 
-/// A compilable triage plan the authoring agent derived from an issue.
-///
-/// `authoritative_grader` is the single fail-first command; `graders` are
-/// the grader objects to embed in the spec block (the authoritative command
-/// is guaranteed to appear among them when embedded). `goal` / `context` /
-/// `tags` / `prerequisites` are optional spec-block fields carried verbatim.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TriagePlan {
     pub authoritative_grader: String,
@@ -208,23 +101,17 @@ pub struct TriagePlan {
     pub prerequisites: Vec<String>,
 }
 
-/// The authoring agent could not derive an authoritative grader.
-///
-/// `missing_information` names the specific facts the issue would need to
-/// become compilable -- one entry per gap, phrased for THIS issue.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CannotCompile {
     pub missing_information: Vec<String>,
 }
 
-/// What [`parse_authoring_response`] made of the agent's text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthoringResponse {
     Plan(TriagePlan),
     CannotCompile(CannotCompile),
 }
 
-/// The terminal triage decision for one issue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriageOutcome {
     pub number: i64,
@@ -237,23 +124,13 @@ pub struct TriageOutcome {
     pub missing_information: Vec<String>,
 }
 
-/// A candidate whose triage errored this pass: it reached no terminal
-/// decision and stays on the board for a later pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriageFailure {
     pub number: i64,
-    /// [`TriageError::kind_name`] of the error.
     pub kind: &'static str,
-    /// The error's display text.
     pub message: String,
 }
 
-/// The outcomes of one triage pass, in board order.
-///
-/// `deferred` counts the work candidates cut past this pass's
-/// `per_pass_cap` -- issues left untouched this pass (0 when uncapped or
-/// within the cap). `failed` lists the candidates whose triage errored, in
-/// board order.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TriagePassResult {
     pub outcomes: Vec<TriageOutcome>,
@@ -262,12 +139,10 @@ pub struct TriagePassResult {
 }
 
 impl TriagePassResult {
-    /// The outcomes that ended ready, in board order.
     pub fn ready(&self) -> Vec<&TriageOutcome> {
         self.by_decision(Decision::Ready)
     }
 
-    /// The outcomes that ended needs-detail, in board order.
     pub fn needs_detail(&self) -> Vec<&TriageOutcome> {
         self.by_decision(Decision::NeedsDetail)
     }
@@ -279,8 +154,6 @@ impl TriagePassResult {
             .collect()
     }
 }
-
-// --- The authoring prompt and the comments -------------------------------------------------
 
 const PROMPT_HEAD: &str = "You are flywheel's issue-triage authoring agent. A human filed the \
 GitHub issue below. Decide whether its stated intent can be turned into a single, concrete, \
@@ -316,15 +189,6 @@ const PROMPT_RULES: &str = concat!(
     "when the issue cannot be compiled; otherwise leave \"missing_information\" empty.",
 );
 
-/// Build the headless triage-authoring prompt for one issue.
-///
-/// The prompt instructs the agent to derive the authoritative grader from
-/// the intent the human states in the issue -- a command that fails today
-/// *because* that stated outcome does not yet hold -- not merely any check
-/// that happens to fail on the current base. When the issue lacks the
-/// information to write such a grader, the agent must name the specific
-/// gaps for THIS issue rather than emit a vague check. Pinned by
-/// golden hashes.
 pub fn triage_authoring_prompt(title: &str, body: &str) -> String {
     let stripped = strip_spec_block(body);
     let human = if stripped.is_empty() {
@@ -353,11 +217,6 @@ const DEFAULT_GAPS: [&str; 3] = [
     "the signal that proves the work is done (a test or command)",
 ];
 
-/// The needs-detail comment naming the specific missing facts.
-///
-/// Enumerates the gaps the authoring agent named for THIS issue. When the
-/// agent signalled cannot-compile without naming any gap, the load-bearing
-/// facts every issue needs are requested instead of an empty ask.
 pub fn needs_detail_comment(missing_information: &[String]) -> String {
     let mut gaps: Vec<&str> = missing_information
         .iter()
@@ -371,11 +230,6 @@ pub fn needs_detail_comment(missing_information: &[String]) -> String {
     format!("{NEEDS_DETAIL_PREAMBLE}\n\n{}", bullets.join("\n"))
 }
 
-/// The needs-detail comment for a candidate grader that passes on the base.
-///
-/// Names the exact command triage derived and explains that, because it is
-/// already green against the current base, it is a vacuous check that
-/// proves nothing is broken -- so there is no fail-first work to schedule.
 pub fn vacuity_comment(command: &str) -> String {
     format!(
         "flywheel triage derived the check below from this issue, but it already passes \
@@ -387,16 +241,6 @@ pub fn vacuity_comment(command: &str) -> String {
     )
 }
 
-// --- Parsing the agent's response -----------------------------------------------------------
-
-/// Extract the structured JSON object from an agent response.
-///
-/// Prefers a ```` ```json ```` fenced block (the contract in
-/// [`triage_authoring_prompt`]); falls back to the outermost `{...}` span so
-/// a model that omitted the fence still parses. `None` when no JSON object
-/// is present (a closed fence holding invalid JSON is also `None`: the
-/// agent meant that block, so a brace-span fallback would parse the wrong
-/// thing).
 fn extract_json_object(text: &str) -> Option<Map<String, Value>> {
     const FENCE: &str = "```json";
     if let Some(start) = text.find(FENCE) {
@@ -420,7 +264,6 @@ fn extract_json_object(text: &str) -> Option<Map<String, Value>> {
     }
 }
 
-/// Python's `str(value)` for the scalar shapes a spec list can carry.
 fn py_str(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -431,12 +274,6 @@ fn py_str(value: &Value) -> String {
     }
 }
 
-/// Parse the authoring agent's response into a plan or a cannot-compile.
-///
-/// A response whose `authoritative_grader` is absent or empty is a
-/// cannot-compile (its `missing_information` names the gaps). An
-/// unparseable response is treated as cannot-compile with no named gaps --
-/// the pass still routes the issue to needs-detail rather than stranding it.
 pub fn parse_authoring_response(text: &str) -> AuthoringResponse {
     let Some(data) = extract_json_object(text) else {
         return AuthoringResponse::CannotCompile(CannotCompile::default());
@@ -490,13 +327,6 @@ pub fn parse_authoring_response(text: &str) -> AuthoringResponse {
     })
 }
 
-// --- The spec block -----------------------------------------------------------------------
-
-/// The spec-block grader list, guaranteed to carry the authoritative run.
-///
-/// The authoritative command must be a command grader on the resulting task
-/// so the drain schedules a run that executes it. If the agent's grader
-/// list already includes it, it is used verbatim; otherwise it is prepended.
 fn ensure_authoritative_grader(plan: &TriagePlan) -> Vec<Map<String, Value>> {
     let mut graders = plan.graders.clone();
     let present = graders.iter().any(|g| {
@@ -512,9 +342,6 @@ fn ensure_authoritative_grader(plan: &TriagePlan) -> Vec<Map<String, Value>> {
     graders
 }
 
-/// `json.dumps(value, indent=2)` as Python prints it: two-space pretty
-/// output with every non-ASCII character written as a `\u` escape (`ensure_ascii`),
-/// so the embedded block is stable byte for byte.
 fn py_json_dumps_indent2(value: &Value) -> String {
     let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string());
     let mut out = String::with_capacity(pretty.len());
@@ -531,13 +358,6 @@ fn py_json_dumps_indent2(value: &Value) -> String {
     out
 }
 
-/// Append the machine spec block, preserving the human text verbatim.
-///
-/// Any pre-existing `flywheel` block is stripped so the drain reads exactly
-/// one block -- the fresh one carrying this pass's receipt. The human prose
-/// is preserved (only its boundary whitespace is normalized, matching how
-/// [`content_hash`] reads it), so the appended body hashes identically to
-/// the receipt's `content_hash`.
 pub fn embed_spec_block(body: &str, plan: &TriagePlan, receipt: &TriageReceipt) -> String {
     let human = strip_spec_block(body);
     let mut spec = Map::new();
@@ -582,14 +402,6 @@ pub fn embed_spec_block(body: &str, plan: &TriagePlan, receipt: &TriageReceipt) 
     }
 }
 
-/// The issue body's `flywheel` spec block as an object, or `None`.
-///
-/// A tolerant reader for the triage side: unlike the drain's strict
-/// [`crate::github::extract_spec_block`] (which errors on a malformed block
-/// an author meant), a missing, unterminated, non-JSON, or non-object block
-/// all yield `None`. The re-triage caller treats every "no trustworthy
-/// block" case uniformly as drift, so an error here would be wrong -- the
-/// point is to *fix* such an issue.
 pub fn spec_block_of(body: &str) -> Option<Map<String, Value>> {
     let lines = py_splitlines(body);
     let open_idx = lines.iter().position(|l| l.trim() == SPEC_FENCE_OPEN)?;
@@ -607,16 +419,6 @@ pub fn spec_block_of(body: &str) -> Option<Map<String, Value>> {
     None
 }
 
-/// Whether a ready-labeled issue must be re-triaged this pass.
-///
-/// A ready issue is *settled* -- left untouched, so an idempotent pass
-/// writes nothing -- exactly when its spec block carries a fail-first triage
-/// receipt whose `content_hash` still matches the issue's current human
-/// content. Drift (a human edited the title/body after triage), a missing or
-/// malformed receipt, or a non-fail-first receipt all mean the receipt no
-/// longer attests the current content, so the issue is re-triaged. The
-/// receipt schema and the content-hash definition come from
-/// [`crate::triage_receipt`], never redefined here.
 pub fn ready_needs_retriage(title: &str, body: &str) -> bool {
     let receipt = spec_block_of(body)
         .and_then(|spec| spec.get(RECEIPT_KEY).cloned())
@@ -629,10 +431,6 @@ pub fn ready_needs_retriage(title: &str, body: &str) -> bool {
     }
 }
 
-// --- Issue payload helpers -----------------------------------------------------------
-
-/// Python's `str(issue.get(key) or "")`: a falsy value is the empty string,
-/// anything else is stringified.
 fn py_text(value: Option<&Value>) -> String {
     match value {
         None | Some(Value::Null) | Some(Value::Bool(false)) => String::new(),
@@ -645,7 +443,6 @@ fn py_text(value: Option<&Value>) -> String {
     }
 }
 
-/// Python's `type(value).__name__` for a decoded JSON value.
 fn py_type_name(value: &Value) -> &'static str {
     match value {
         Value::Null => "NoneType",
@@ -658,9 +455,6 @@ fn py_type_name(value: &Value) -> &'static str {
     }
 }
 
-// --- The pass ----------------------------------------------------------------------
-
-/// The board a pass reads and writes: the repo and its three labels.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriageBoard {
     pub repo: String,
@@ -669,7 +463,6 @@ pub struct TriageBoard {
     pub needs_detail_label: String,
 }
 
-/// The three injectable seams a pass runs through.
 #[derive(Clone)]
 pub struct TriageSeams {
     pub invoker: Arc<dyn TriageInvoke>,
@@ -677,15 +470,12 @@ pub struct TriageSeams {
     pub runner: Arc<dyn GhRunner>,
 }
 
-/// Why a candidate is on the backlog: a first-time intake issue, or a ready
-/// issue whose receipt drifted. Both consume a per-pass cap slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CandidateKind {
     Intake,
     ReadyDrift,
 }
 
-/// One backlog entry: the issue fields the pass reads, already validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Candidate {
     kind: CandidateKind,
@@ -694,12 +484,6 @@ struct Candidate {
     body: String,
 }
 
-/// One triage pass over a repo's open intake-labeled issues.
-///
-/// `base_sha` is the commit the receipt binds to. `per_pass_cap` bounds how
-/// many work candidates a single pass processes (`None` is unbounded); the
-/// remainder is deferred untouched and surfaced through the log seam and
-/// [`TriagePassResult::deferred`].
 pub struct TriagePass {
     board: TriageBoard,
     base_sha: String,
@@ -719,8 +503,6 @@ impl fmt::Debug for TriagePass {
 }
 
 impl TriagePass {
-    /// A pass over `board` binding receipts to `base_sha`, driven through
-    /// `seams`. Errors when `base_sha` is empty.
     pub fn new(
         board: TriageBoard,
         base_sha: impl Into<String>,
@@ -739,7 +521,6 @@ impl TriagePass {
         })
     }
 
-    /// Bound the candidates processed per pass; `Some(0)` is an error.
     pub fn with_per_pass_cap(mut self, cap: Option<usize>) -> Result<Self, TriageError> {
         if cap == Some(0) {
             return Err(TriageError::InvalidPerPassCap);
@@ -765,21 +546,6 @@ impl TriagePass {
         self.per_pass_cap
     }
 
-    /// Triage the board with write discipline; return the terminal outcomes.
-    ///
-    /// The backlog is the intake issues (first-time candidates) merged with
-    /// the drifted ready issues, deduplicated and ordered by issue number.
-    /// Settled ready issues are not candidates, so a pass over unchanged
-    /// state writes nothing. Candidates are processed up to `per_pass_cap`;
-    /// the remainder is deferred untouched, counted, and logged.
-    ///
-    /// A candidate whose triage errors (agent, executor, or board write) is
-    /// logged, recorded in [`TriagePassResult::failed`], and skipped, so a
-    /// permanently failing issue cannot starve the issues after it in board
-    /// order. The pass itself errors -- with the first candidate error --
-    /// only when candidates were attempted and every one failed, which keeps
-    /// a systemic fault (agent CLI missing, `gh` auth lost) visible to the
-    /// daemon's circuit breaker.
     pub async fn run(&self) -> Result<TriagePassResult, TriageError> {
         let intake = self.list_issues(&self.board.intake_label)?;
         let ready = self.list_issues(&self.board.ready_label)?;
@@ -827,14 +593,6 @@ impl TriagePass {
         }
     }
 
-    /// The ordered work backlog: intake issues plus drifted ready issues.
-    ///
-    /// Every intake issue is a first-time candidate; a ready issue enters
-    /// only when [`ready_needs_retriage`] holds. A number is admitted at most
-    /// once -- intake and ready are disjoint labels in reality, and the
-    /// guard also keeps a runner that conflates the two honest. The backlog
-    /// is sorted by issue number so a drifted ready issue mid-board still
-    /// consumes a per-pass cap slot.
     fn backlog(
         &self,
         intake: Vec<Map<String, Value>>,
@@ -874,8 +632,6 @@ impl TriagePass {
         items
     }
 
-    /// `gh issue list` for one label: the open issues as objects (non-object
-    /// entries dropped), unordered.
     fn list_issues(&self, label: &str) -> Result<Vec<Map<String, Value>>, TriageError> {
         let stdout = run_gh(
             self.seams.runner.as_ref(),
@@ -899,9 +655,6 @@ impl TriagePass {
             .map_err(|err| TriageError::InvalidListJson(err.to_string()))?;
         match issues {
             Value::Array(items) => {
-                // `gh issue list` reports no `hasNextPage`; a page filled to
-                // the cap is the only truncation evidence, measured on the
-                // raw page before non-object entries are dropped.
                 if items.len() == LIST_LIMIT {
                     emit_truncation_warning(self.log.as_ref(), "triage", &format!("{label} issue"));
                 }
@@ -917,13 +670,6 @@ impl TriagePass {
         }
     }
 
-    /// Triage one candidate to its terminal state and write it to the board.
-    ///
-    /// Intake and drifted-ready candidates share the decision path; only the
-    /// writes differ (see [`Self::write_needs_detail`] / the ready branch).
-    /// The ready flip is gated on the executor's observed exit code, read
-    /// BEFORE any GitHub write -- the receipt can only record what the
-    /// executor saw, never what the agent claimed.
     async fn triage_candidate(&self, candidate: &Candidate) -> Result<TriageOutcome, TriageError> {
         let number = candidate.number;
         let source_ref = format!("{}#{number}", self.board.repo);
@@ -986,9 +732,6 @@ impl TriagePass {
         })
     }
 
-    /// Route a candidate to needs-detail: an intake issue keeps its body
-    /// ([`Self::apply_needs_detail`]); a drifted ready issue has its stale
-    /// block stripped ([`Self::demote_to_needs_detail`]).
     fn write_needs_detail(&self, candidate: &Candidate, comment: &str) -> Result<(), TriageError> {
         match candidate.kind {
             CandidateKind::Intake => self.apply_needs_detail(candidate.number, comment),
@@ -1003,8 +746,6 @@ impl TriagePass {
         Ok(())
     }
 
-    /// Flip an intake issue to ready: the reminted body, ready added, intake
-    /// removed.
     fn apply_ready(&self, number: i64, new_body: &str) -> Result<(), TriageError> {
         let number = number.to_string();
         self.gh(&[
@@ -1022,13 +763,6 @@ impl TriagePass {
         ])
     }
 
-    /// Refresh a still-ready issue's body with the fresh spec block/receipt.
-    ///
-    /// [`embed_spec_block`] strips the drifted block before appending the
-    /// new one, so no stale receipt survives. The issue is already
-    /// ready-labeled; re-adding the label keeps the write idempotent and
-    /// touches no other label (unlike [`Self::apply_ready`], there is no
-    /// intake label to remove).
     fn refresh_ready(&self, number: i64, new_body: &str) -> Result<(), TriageError> {
         let number = number.to_string();
         self.gh(&[
@@ -1044,16 +778,6 @@ impl TriagePass {
         ])
     }
 
-    /// Demote a drifted ready issue to needs-detail, stripping the stale
-    /// block.
-    ///
-    /// The body is rewritten with its `flywheel` spec block removed so the
-    /// stale receipt does not survive the demotion; the ready label is
-    /// dropped, the needs-detail label added, and exactly one comment left.
-    ///
-    /// The comment is posted BEFORE the label flip (see
-    /// [`Self::apply_needs_detail`]): a refused comment leaves the issue
-    /// ready and drifted, so the next pass re-triages it.
     fn demote_to_needs_detail(
         &self,
         number: i64,
@@ -1077,15 +801,6 @@ impl TriagePass {
         ])
     }
 
-    /// Route an intake issue to needs-detail: one comment plus label flip,
-    /// body untouched.
-    ///
-    /// The comment is posted BEFORE the label flip. No pass lists the
-    /// needs-detail label, so a flip whose comment then failed would strand
-    /// the issue labeled needs-detail with no explanation, forever. In this
-    /// order a refused comment leaves the issue on intake for the next pass,
-    /// and a refused flip after a posted comment at worst re-posts the
-    /// explanation on the retry.
     fn apply_needs_detail(&self, number: i64, comment: &str) -> Result<(), TriageError> {
         let number = number.to_string();
         self.comment(&number, comment)?;
@@ -1121,20 +836,12 @@ impl TriagePass {
     }
 }
 
-// --- Production seams -------------------------------------------------------------------
-
-/// How the production authoring invoker drives its agent.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TriageAgentOptions {
-    /// The flywheel-agents adapter id (`[agent] id`).
     pub agent_id: String,
-    /// The adapter transport (`[agent] transport`), when the policy sets one.
     pub agent_transport: Option<String>,
-    /// The model (`--model`, else `[policy] model`); `None` is the agent's
-    /// default.
     pub model: Option<String>,
     pub max_turns: u32,
-    /// The wall-clock ceiling of one authoring call; `None` is unbounded.
     pub deadline_seconds: Option<f64>,
 }
 
@@ -1151,7 +858,6 @@ impl Default for TriageAgentOptions {
 }
 
 impl TriageAgentOptions {
-    /// The repo-invoker options this authoring seam resolves to.
     pub fn repo_invoker_options(&self) -> RepoInvokerOptions {
         RepoInvokerOptions {
             agent_id: self.agent_id.clone(),
@@ -1164,9 +870,6 @@ impl TriageAgentOptions {
     }
 }
 
-/// The autopilot repo invoker is the production authoring seam: one cold
-/// session per prompt, rooted in the repo, under the configured turn
-/// budget and wall-clock ceiling. Only the agent's text crosses the seam.
 impl TriageInvoke for AgentsRepoInvoker {
     fn invoke<'a>(&'a self, prompt: &'a str) -> TriageInvokeFuture<'a> {
         Box::pin(async move {
@@ -1177,8 +880,6 @@ impl TriageInvoke for AgentsRepoInvoker {
     }
 }
 
-/// The production authoring seam for `repo_root` under `options`: the same
-/// repo invoker autopilot authors tasks with.
 pub fn build_triage_authoring_invoker(
     repo_root: impl Into<PathBuf>,
     options: &TriageAgentOptions,
@@ -1189,9 +890,6 @@ pub fn build_triage_authoring_invoker(
     ))
 }
 
-/// The production grader-command seam: run the command through the POSIX
-/// shell rooted in `repo_root` (the checkout at the current base),
-/// mirroring how command graders run, and return the observed exit code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellGraderExecutor {
     repo_root: PathBuf,
@@ -1226,8 +924,6 @@ impl TriageGraderExecutor for ShellGraderExecutor {
     }
 }
 
-/// The exit code Python's `subprocess` would report: the code, or the
-/// negated signal number for a signal-terminated process.
 fn exit_code_of(status: &std::process::ExitStatus) -> i32 {
     if let Some(code) = status.code() {
         return code;
@@ -1242,12 +938,10 @@ fn exit_code_of(status: &std::process::ExitStatus) -> i32 {
     -1
 }
 
-/// The production grader-command seam for `repo_root`.
 pub fn build_grader_executor(repo_root: impl Into<PathBuf>) -> Arc<dyn TriageGraderExecutor> {
     Arc::new(ShellGraderExecutor::new(repo_root))
 }
 
-/// Resolve the current base commit SHA of `repo_root` for the receipt.
 pub fn resolve_base_sha(repo_root: &Path) -> Result<String, TriageError> {
     let output = std::process::Command::new("git")
         .args(["rev-parse", "HEAD"])
@@ -1267,10 +961,6 @@ pub fn resolve_base_sha(repo_root: &Path) -> Result<String, TriageError> {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    //! Scripted seams shared with the daemon tests: a label-aware `gh`
-    //! runner that records its write-set, a scripted authoring invoker, and
-    //! a scripted grader executor.
-
     use super::{
         TriageBoard, TriageError, TriageGraderExecutor, TriageInvoke, TriageInvokeFuture,
         TriagePass, TriageSeams,
@@ -1284,11 +974,8 @@ pub(crate) mod test_support {
     pub const REPO: &str = "octo/widgets";
     pub const BASE_SHA: &str = "basesha0000000000000000000000000000000000";
 
-    /// An ordered trace of seam calls: `("invoke" | "exec" | "gh", detail)`.
     pub type Events = Arc<Mutex<Vec<(String, String)>>>;
 
-    /// Scripted `gh`: a distinct issue list per label (an unlisted label is
-    /// an empty board; `any` answers every label), every argv recorded.
     pub struct ScriptedGh {
         by_label: HashMap<String, String>,
         any: Option<String>,
@@ -1297,7 +984,6 @@ pub(crate) mod test_support {
     }
 
     impl ScriptedGh {
-        /// The same issue list for every label query.
         pub fn all(issues: Vec<Value>) -> Arc<Self> {
             Arc::new(Self {
                 by_label: HashMap::new(),
@@ -1316,7 +1002,6 @@ pub(crate) mod test_support {
             })
         }
 
-        /// A distinct issue list per label.
         pub fn by_label(lists: Vec<(&str, Vec<Value>)>) -> Arc<Self> {
             Arc::new(Self {
                 by_label: lists
@@ -1378,7 +1063,6 @@ pub(crate) mod test_support {
         }
     }
 
-    /// A `gh` runner that must never be reached.
     pub struct ForbiddenGh;
 
     impl GhRunner for ForbiddenGh {
@@ -1387,8 +1071,6 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Scripted authoring agent: a fixed response, or a response routed by a
-    /// needle found in the prompt; `Boom` must never be reached.
     pub enum ScriptedInvoke {
         Fixed(String, Option<Events>),
         Routing(Vec<(String, String)>),
@@ -1444,8 +1126,6 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Scripted grader executor: records commands, returns a fixed exit
-    /// code; `Boom` must never be reached.
     pub struct ScriptedExecutor {
         exit_code: Option<i32>,
         pub commands: Mutex<Vec<String>>,
@@ -1629,11 +1309,8 @@ mod tests {
         )
     }
 
-    // --- byte-identity with the goldens ---------------------------------------------
-
     #[test]
     fn authoring_prompt_matches_golden() {
-        // SHA-256 of the pinned `triage_authoring_prompt` output.
         assert_eq!(
             sha256_hex(&triage_authoring_prompt("TITLE_X", "BODY_X")),
             "8a7dc3fa63af0fd6262b8d0fd9b15199285344961fc8e6d7dbcef5857f36d197"
@@ -1706,7 +1383,6 @@ mod tests {
             sha256_hex(&body),
             "a62b66bd62408ba0244d53129a4253b3d7e72a92d4f37391f1c0b77f954ee0a9"
         );
-        // An empty body and an empty context: block only, `context` omitted.
         let bare = TriagePlan {
             authoritative_grader: "c".into(),
             context: Some(Map::new()),
@@ -1732,8 +1408,6 @@ mod tests {
             "{\n  \"a\": [],\n  \"b\": {}\n}"
         );
     }
-
-    // --- ready: the fail-first happy path ------------------------------------------------
 
     #[test]
     fn fail_first_grader_flips_issue_to_ready() {
@@ -1761,7 +1435,6 @@ mod tests {
 
         assert_eq!(ex.commands(), ["uv run pytest tests/widget"]);
 
-        // Two reads (intake, ready), one edit, no comment.
         let lists: Vec<Vec<String>> = gh.calls().into_iter().filter(|a| a[1] == "list").collect();
         assert_eq!(lists.len(), 2);
         assert_eq!(
@@ -1851,8 +1524,6 @@ mod tests {
         assert_eq!(block[RECEIPT_KEY]["exit_code"], 7);
     }
 
-    // --- needs-detail: vacuous check -------------------------------------------------
-
     #[test]
     fn grader_passing_on_base_routes_to_needs_detail_as_vacuous() {
         let gh = ScriptedGh::all(vec![issue(9, "Fix the widget", "Widget drops retries.")]);
@@ -1894,8 +1565,6 @@ mod tests {
         assert!(text.contains("    true\n"));
         assert_eq!(nd[0].comment.as_deref(), Some(text));
     }
-
-    // --- needs-detail: cannot compile -----------------------------------------------
 
     #[test]
     fn cannot_compile_routes_to_needs_detail_naming_the_specific_gaps() {
@@ -1952,8 +1621,6 @@ mod tests {
         assert!(source.list_work().unwrap().is_empty());
     }
 
-    // --- pre-existing spec block still requires the fail-first proof ----------------------
-
     #[test]
     fn human_block_does_not_short_circuit_when_grader_passes_on_base() {
         let (title, prose) = ("Fix the widget", "Widget drops retries.");
@@ -2007,8 +1674,6 @@ mod tests {
         assert_eq!(block[RECEIPT_KEY]["command"], "uv run pytest tests/widget");
     }
 
-    // --- end to end: a ready issue is schedulable by the drain -------------------------------
-
     #[test]
     fn ready_issue_is_scheduled_by_the_drain_trust_rule() {
         let (title, prose) = ("Fix the widget", "Widget drops retries under load.");
@@ -2036,8 +1701,6 @@ mod tests {
         }
     }
 
-    // --- a whole pass partitions the board ------------------------------------------------
-
     #[test]
     fn pass_partitions_ready_and_needs_detail_across_the_board() {
         let ready = fenced(json!({
@@ -2063,8 +1726,6 @@ mod tests {
         assert_eq!(gh.edits().len(), 2);
     }
 
-    // --- the authoring prompt and response parser (unit) ---------------------------------
-
     #[test]
     fn authoring_prompt_targets_stated_intent_and_asks_for_specific_gaps() {
         let prompt = triage_authoring_prompt("Fix the widget", "Widget drops retries under load.");
@@ -2075,7 +1736,6 @@ mod tests {
         assert!(low.contains("unrelated"));
         assert!(low.contains("fails today"));
         assert!(low.contains("specific"));
-        // The human text is read with the spec block stripped.
         let with_block =
             triage_authoring_prompt("T", "Prose.\n\n```flywheel\n{\"goal\": \"x\"}\n```");
         assert!(with_block.contains("Issue body (human-authored):\nProse.\n\nHARD RULES"));
@@ -2108,7 +1768,6 @@ mod tests {
             parse_authoring_response("not json at all"),
             AuthoringResponse::CannotCompile(CannotCompile::default())
         );
-        // No fence: the outermost brace span still parses.
         match parse_authoring_response(
             "Sure: {\"authoritative_grader\": \" cmd \", \"tags\": [\"x\", 1]} done",
         ) {
@@ -2118,12 +1777,10 @@ mod tests {
             }
             other => panic!("expected a plan, got {other:?}"),
         }
-        // A closed fence holding invalid JSON is cannot-compile, not a brace-span fallback.
         assert_eq!(
             parse_authoring_response("```json\n{bad\n```\n{\"authoritative_grader\": \"c\"}"),
             AuthoringResponse::CannotCompile(CannotCompile::default())
         );
-        // A non-object JSON payload is cannot-compile.
         assert_eq!(
             parse_authoring_response(&fenced(json!(["list"]))),
             AuthoringResponse::CannotCompile(CannotCompile::default())
@@ -2170,10 +1827,6 @@ mod tests {
 
     #[test]
     fn crlf_issue_body_mints_a_receipt_that_stays_settled_once_embedded() {
-        // Bodies typed in GitHub's web editor arrive with CRLF line endings.
-        // The receipt is minted from the block-less body, then re-checked
-        // against the body carrying the embedded block; both reads must
-        // hash the same human content.
         let title = "Fix the widget";
         let prose = "Widget drops retries.\r\n\r\nRepro: run the load test.\r\n";
         let gh = ScriptedGh::all(vec![issue(9, title, prose)]);
@@ -2197,7 +1850,6 @@ mod tests {
             None
         );
 
-        // The next pass sees the issue ready and settled: no agent, no grader, no write.
         let gh2 = ScriptedGh::by_label(vec![("ready", vec![issue(9, title, &written)])]);
         let ex2 = ScriptedExecutor::exiting(1);
         run(&pass(
@@ -2208,8 +1860,6 @@ mod tests {
         assert!(ex2.commands().is_empty());
         assert!(gh2.edits().is_empty());
     }
-
-    // --- drift: a drifted ready issue is re-triaged within the pass ---------------------------
 
     #[test]
     fn drifted_ready_issue_is_retriaged_and_reminted_ready() {
@@ -2322,8 +1972,6 @@ mod tests {
         assert!(body_of(&comments[0]).contains(gap));
     }
 
-    // --- idempotency: an unchanged second pass writes nothing -------------------------------
-
     #[test]
     fn second_pass_over_unchanged_state_records_zero_writes() {
         let (title, prose) = ("Fix the widget", "Widget drops retries under load.");
@@ -2368,8 +2016,6 @@ mod tests {
         assert!(result.outcomes.is_empty());
         assert!(gh.writes().is_empty());
     }
-
-    // --- the per-pass cap ----------------------------------------------------------------
 
     #[test]
     fn per_pass_cap_processes_cap_issues_and_defers_the_remainder() {
@@ -2463,8 +2109,6 @@ mod tests {
         ));
     }
 
-    // --- board reads ---------------------------------------------------------------------
-
     #[test]
     fn malformed_issue_numbers_are_skipped_and_logged() {
         let bad = json!({"number": "seven", "title": "x", "body": "y"});
@@ -2521,19 +2165,14 @@ mod tests {
                 .starts_with("gh issue list returned invalid JSON: ")
         );
         assert_eq!(err.kind_name(), "TriageError");
-        // Empty stdout is an empty board.
         let result = rt.block_on(build(Arc::new(Stdout(""))).run()).unwrap();
         assert_eq!(result, TriagePassResult::default());
-        // A failing gh aborts the pass with the branded message.
         let failing = crate::github::test_support::FakeGh::failing("boom");
         let err = rt.block_on(build(failing).run()).unwrap_err();
         assert_eq!(err.kind_name(), "WorkSourceError");
         assert!(err.to_string().contains("failed (exit 1): boom"));
     }
 
-    // --- needs-detail write atomicity across a failed comment --------------------------
-
-    /// One issue on a stateful board: its labels, body, and posted comments.
     struct BoardIssue {
         number: i64,
         title: String,
@@ -2542,10 +2181,6 @@ mod tests {
         comments: Vec<String>,
     }
 
-    /// A stateful `gh` board: `issue list` answers from the issues' current
-    /// labels, `issue edit` applies `--body`/`--add-label`/`--remove-label`,
-    /// and `issue comment` appends -- except the first `failing_comments`
-    /// comments, which GitHub refuses (a transient API/rate-limit error).
     struct StatefulBoardGh {
         issues: Mutex<Vec<BoardIssue>>,
         failing_comments: Mutex<usize>,
@@ -2565,7 +2200,6 @@ mod tests {
             }
         }
 
-        /// The single issue's `(labels, body, comments)`.
         fn state(&self) -> (Vec<String>, String, Vec<String>) {
             let issues = self.issues.lock().unwrap();
             let issue = &issues[0];
@@ -2660,10 +2294,6 @@ mod tests {
 
     #[test]
     fn needs_detail_explanation_survives_a_failed_comment_on_an_intake_issue() {
-        // GitHub refuses the explanation comment once. The issue must not be
-        // left labeled needs-detail with no explanation: nothing lists the
-        // needs-detail label, so such an issue is never revisited and the
-        // author never learns what is missing. The next pass must post it.
         let gap = "which module owns the retry logic -- src/widget.py or src/net.py";
         let response = fenced(json!({"authoritative_grader": "", "missing_information": [gap]}));
         let gh = Arc::new(StatefulBoardGh::new(
@@ -2695,7 +2325,6 @@ mod tests {
         assert_eq!(comments.len(), 1);
         assert!(comments[0].contains(gap));
 
-        // Settled: a third pass writes nothing more.
         let third = run_tolerating_failure(&board_pass(&gh, ScriptedExecutor::boom(), &response))
             .expect("an idle pass succeeds");
         assert_eq!(third, TriagePassResult::default());
@@ -2734,10 +2363,6 @@ mod tests {
         assert!(comments[0].to_lowercase().contains("vacuous"));
     }
 
-    // --- per-candidate failure isolation --------------------------------------------------
-
-    /// An authoring agent that errors on any prompt naming `poison` and
-    /// answers every other prompt with a fail-first plan.
     struct PoisonInvoke {
         poison: &'static str,
     }
@@ -2756,8 +2381,6 @@ mod tests {
         }
     }
 
-    /// Delegates to [`ScriptedGh`] but refuses every `issue edit` of `number`
-    /// (e.g. a body GitHub rejects as too long).
     struct EditRefusingGh {
         inner: Arc<ScriptedGh>,
         number: &'static str,
@@ -2797,10 +2420,6 @@ mod tests {
 
     #[test]
     fn a_failing_candidate_does_not_starve_the_rest_of_the_board() {
-        // #1 (lowest number, processed first) fails at the authoring agent;
-        // #3 fails at its board write. Neither may abort the pass: #2 and #4
-        // are still triaged, and the failures are logged and left for a
-        // later pass instead of blocking every pass forever.
         let gh = ScriptedGh::by_label(vec![(
             "intake",
             vec![
@@ -2870,8 +2489,6 @@ mod tests {
         );
         assert_eq!(result.ready().len(), 1);
         assert_eq!(result.deferred, 0);
-        // The failed issue was not written, so it is still an intake
-        // candidate: the next pass attempts it again.
         let (log, lines) = capture_log();
         rt.block_on(isolating_pass(&gh, log).run()).unwrap();
         assert!(
@@ -2883,8 +2500,6 @@ mod tests {
 
     #[test]
     fn a_pass_where_every_candidate_fails_errors_with_the_first_failure() {
-        // No candidate made progress: a systemic fault must still reach the
-        // daemon's circuit breaker as a failed cycle.
         let gh = ScriptedGh::by_label(vec![(
             "intake",
             vec![
@@ -2903,7 +2518,6 @@ mod tests {
             err.to_string(),
             "authoring agent failed: prompt exceeds the context window"
         );
-        // Both candidates were still attempted and logged.
         assert_eq!(lines.lock().unwrap().len(), 2);
         let edited: Vec<String> = gh.edits().iter().map(|e| e[2].clone()).collect();
         assert_eq!(edited, ["3"]);
@@ -2911,8 +2525,6 @@ mod tests {
 
     #[test]
     fn a_full_issue_page_warns_that_the_listing_was_truncated() {
-        // Entries the backlog skips (non-integer numbers), so the pass
-        // writes nothing and runs no agent: only the page size matters.
         let full = vec![json!({"number": "n/a", "title": "t", "body": "b"}); LIST_LIMIT];
         let short = full[..LIST_LIMIT - 1].to_vec();
         for (issues, expect_warning) in [(full, true), (short, false)] {
@@ -2942,8 +2554,6 @@ mod tests {
             assert!(gh.writes().is_empty());
         }
     }
-
-    // --- production seams -----------------------------------------------------------------
 
     #[test]
     fn shell_executor_reports_the_observed_exit_code() {

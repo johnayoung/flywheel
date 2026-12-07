@@ -1,21 +1,3 @@
-//! `flywheel autopilot` entry: the single refill pass and (daemon) loop.
-//!
-//! `--once` runs exactly one refill pass; bare `flywheel autopilot` wraps
-//! the same pass in a neverending loop on an interval. The composed pass
-//! (discovery -> score -> author -> emit) lives in [`crate::autopilot`];
-//! this module is the thin CLI/runtime shell over it -- argument parsing,
-//! policy resolution, logging, the circuit breaker, the activity/liveness
-//! record, the no-progress back-off and signal handling -- mirroring how
-//! `flywheel worker` shells over the worktree daemon.
-//!
-//! Every process-level effect sits behind [`AutopilotHost`] so the shell
-//! runs hermetically in tests: stderr, the repo-root lookup, the store
-//! factories, the pass itself, the clocks, the wait and signal arming.
-//! [`ProductionHost`] is the real one.
-//!
-//! Authoritative specs: `docs/autopilot.md`, `docs/cli.md` (`autopilot`),
-//! `docs/configuration.md` (built-in defaults).
-
 use crate::autopilot::{
     AutopilotPassResult, DEFAULT_LANDING, DEFAULT_TARGET_DEPTH, QueueDepthFn, RefillError,
     RefillPassOptions, ScoreWeights, actionable_queue_depth, run_refill_pass,
@@ -58,10 +40,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// The prefix every daemon log line carries.
 pub const LOG_PREFIX: &str = "[autopilot]";
 
-/// The usage block argparse prints on a bad argument (80-column wrap).
 pub const USAGE: &str = "usage: flywheel autopilot [-h] [--tasks-dir TASKS_DIR] [--model MODEL]
                           [--target-depth TARGET_DEPTH] [--interval INTERVAL]
                           [--once] [--dry-run] [--activity-file ACTIVITY_FILE]
@@ -96,8 +76,6 @@ options:
   --agent AGENT         The agent adapter discovery and authoring run on
                         (claude-code default, or codex).";
 
-/// The long options in argparse declaration order (abbreviation matching
-/// reports ambiguities in this order).
 const LONG_OPTIONS: [&str; 11] = [
     "--help",
     "--tasks-dir",
@@ -112,9 +90,6 @@ const LONG_OPTIONS: [&str; 11] = [
     "--agent",
 ];
 
-// --- Arguments ------------------------------------------------------------------------
-
-/// The parsed `flywheel autopilot` command line.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AutopilotArgs {
     pub tasks_dir: Option<String>,
@@ -123,21 +98,13 @@ pub struct AutopilotArgs {
     pub interval: Option<f64>,
     pub once: bool,
     pub activity_file: Option<String>,
-    /// Write the pause marker and exit (no pass, no daemon).
     pub pause: bool,
-    /// Remove the pause marker and exit.
     pub resume: bool,
-    /// `--dry-run` (with `--once`): decide, emit nothing.
     pub dry_run: bool,
-    /// `--agent ID`: the agent adapter (`claude-code` default, `codex`).
     pub agent: Option<String>,
     pub help: bool,
 }
 
-/// Resolve a `--flag` token against `options` the way argparse does: an
-/// exact match wins; otherwise a unique prefix selects its option; an
-/// ambiguous prefix is the `ambiguous option: ...` error; no match is
-/// `Ok(None)` (the token is collected as unrecognized).
 pub fn match_long_option<'a>(
     token: &str,
     flag: &str,
@@ -161,8 +128,6 @@ pub fn match_long_option<'a>(
     }
 }
 
-/// argparse's negative-number test: a token like `-1` or `-.5` is a value,
-/// not an option, when the parser defines no negative-number-like option.
 pub fn looks_like_negative_number(token: &str) -> bool {
     let Some(rest) = token.strip_prefix('-') else {
         return false;
@@ -180,7 +145,6 @@ pub fn looks_like_negative_number(token: &str) -> bool {
     }
 }
 
-/// Python `int(raw)` for an argparse `type=int` option.
 pub fn parse_int_arg(name: &str, raw: &str) -> Result<i64, String> {
     let text = raw.trim();
     let text = text.strip_prefix('+').unwrap_or(text);
@@ -192,7 +156,6 @@ pub fn parse_int_arg(name: &str, raw: &str) -> Result<i64, String> {
     cleaned.parse::<i64>().map_err(|_| invalid())
 }
 
-/// Python `float(raw)` for an argparse `type=float` option.
 pub fn parse_float_arg(name: &str, raw: &str) -> Result<f64, String> {
     let text = raw.trim();
     let invalid = || format!("argument {name}: invalid float value: '{raw}'");
@@ -208,7 +171,6 @@ pub fn parse_float_arg(name: &str, raw: &str) -> Result<f64, String> {
     }
 }
 
-/// A long-option token split into its flag and inline `=value`.
 pub(crate) fn split_flag(arg: &str) -> (&str, Option<&str>) {
     match arg.split_once('=') {
         Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
@@ -216,8 +178,6 @@ pub(crate) fn split_flag(arg: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Take an option's value: the inline `=value`, else the next token unless
-/// it is missing or looks like another option.
 pub(crate) fn take_value(
     flag: &str,
     inline: Option<&str>,
@@ -235,7 +195,6 @@ pub(crate) fn take_value(
     }
 }
 
-/// Reject an inline value on a store-true flag (`--once=1`).
 pub(crate) fn reject_inline(flag: &str, inline: Option<&str>) -> Result<(), String> {
     match inline {
         Some(value) => Err(format!(
@@ -245,12 +204,6 @@ pub(crate) fn reject_inline(flag: &str, inline: Option<&str>) -> Result<(), Stri
     }
 }
 
-/// Parse `argv` (everything after the verb) as argparse would: every long
-/// option accepts the `--flag=value` spelling and a unique-prefix
-/// abbreviation, a repeated option takes its last value, `--once=x` is
-/// rejected, and every token no option claims is collected into one
-/// `unrecognized arguments: ...` error reported after the parse. The error
-/// is argparse's message for the failure.
 pub fn parse_args(argv: &[String]) -> Result<AutopilotArgs, String> {
     let mut args = AutopilotArgs::default();
     let mut unrecognized: Vec<String> = Vec::new();
@@ -331,16 +284,11 @@ pub fn parse_args(argv: &[String]) -> Result<AutopilotArgs, String> {
     Ok(args)
 }
 
-// --- Logging ---------------------------------------------------------------------------
-
-/// A stderr line sink prefixed with `prefix` (`[autopilot] <message>`).
 pub fn make_logger(prefix: &str, emit: LogSink) -> LogSink {
     let prefix = prefix.to_owned();
     Arc::new(move |message: &str| emit(&format!("{prefix} {message}")))
 }
 
-/// The innermost error of `err`'s source chain: the root cause,
-/// before the wrappers added their context.
 fn innermost<'a>(err: &'a (dyn Error + 'static)) -> &'a (dyn Error + 'static) {
     let mut current = err;
     while let Some(next) = current.source() {
@@ -349,13 +297,6 @@ fn innermost<'a>(err: &'a (dyn Error + 'static)) -> &'a (dyn Error + 'static) {
     current
 }
 
-/// The schema-mismatch marker `err` carries at this chain level, if any.
-///
-/// `#[error(transparent)]` wrappers forward `source()` to the inner error's
-/// own source, so a wrapped [`OrchestratorSchemaError`]/[`StoreSchemaError`]
-/// never appears as its own link in the chain: the wrapping `Schema`
-/// variants are matched directly, exactly as the core classifier matches
-/// `StoreError::Schema`.
 fn schema_marker(err: &(dyn Error + 'static)) -> Option<&'static str> {
     if err.downcast_ref::<OrchestratorSchemaError>().is_some() {
         return Some("OrchestratorSchemaError");
@@ -382,7 +323,6 @@ fn schema_marker(err: &(dyn Error + 'static)) -> Option<&'static str> {
     }
 }
 
-/// The first schema-mismatch marker anywhere in `err`'s source chain.
 fn schema_marker_in_chain(err: &(dyn Error + 'static)) -> Option<&'static str> {
     let mut current: Option<&(dyn Error + 'static)> = Some(err);
     while let Some(level) = current {
@@ -394,11 +334,6 @@ fn schema_marker_in_chain(err: &(dyn Error + 'static)) -> Option<&'static str> {
     None
 }
 
-/// The error's class name for the `(<name>: <message>)` log parenthetical,
-/// standing in for Python's `type(exc).__name__`: a schema mismatch
-/// anywhere in the chain is named as such; otherwise the innermost error
-/// of the chain (the root cause, before the wrappers added their context) is named,
-/// with the error types mapped to stable exception-class names.
 pub fn error_type_name(err: &(dyn Error + 'static)) -> &'static str {
     if let Some(marker) = schema_marker_in_chain(err) {
         return marker;
@@ -423,9 +358,6 @@ pub fn error_type_name(err: &(dyn Error + 'static)) -> &'static str {
     }
 }
 
-/// Whether `result` is a no-op cycle (no discovery, nothing emitted or
-/// dropped) whose reason the previous no-op cycle already logged; tracks
-/// the last no-op reason in `last` (any other cycle clears it).
 fn repeats_noop(last: &mut Option<String>, result: &AutopilotPassResult) -> bool {
     let noop = result.emitted.is_empty()
         && result.dropped.is_empty()
@@ -468,11 +400,6 @@ fn log_result(log: &LogSink, result: &AutopilotPassResult) {
     }
 }
 
-// --- Runtime resolution -------------------------------------------------------------------
-
-/// `(tasks_dir, target_depth, landing, weights)` resolved from flags + policy
-/// with the documented precedence: CLI flag > policy > built-in default.
-/// `landing` and the weights come from policy only (no CLI flag).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedRuntime {
     pub tasks_dir: PathBuf,
@@ -481,7 +408,6 @@ pub struct ResolvedRuntime {
     pub weights: ScoreWeights,
 }
 
-/// Resolve the runtime knobs from `args` and the effective `policy`.
 pub fn resolve_runtime(args: &AutopilotArgs, policy: Option<&WorkPolicy>) -> ResolvedRuntime {
     let tasks_dir = match args.tasks_dir.as_deref().filter(|d| !d.is_empty()) {
         Some(dir) => PathBuf::from(dir),
@@ -508,10 +434,6 @@ pub fn resolve_runtime(args: &AutopilotArgs, policy: Option<&WorkPolicy>) -> Res
     }
 }
 
-/// The store path the daemon's counters open: the policy's store (the home
-/// project's `flywheel.sqlite`; [`DEFAULT_DB_PATH`] for a policy with none),
-/// anchored under `repo_root` when relative -- exactly as the worker
-/// resolves it.
 pub fn resolve_daemon_db_path(policy: Option<&WorkPolicy>, repo_root: &Path) -> PathBuf {
     let raw = policy
         .and_then(|p| p.db_path.clone())
@@ -523,10 +445,6 @@ pub fn resolve_daemon_db_path(policy: Option<&WorkPolicy>, repo_root: &Path) -> 
     }
 }
 
-/// The directory the daemon's activity record and discovery cache live in:
-/// `$FLYWHEEL_HOME/projects/<id>/logs/autopilot` for a home project, else
-/// `<repo>/.flywheel/logs/autopilot` for a policy bound to no project
-/// (direct construction only).
 pub fn autopilot_log_dir(policy: Option<&WorkPolicy>, repo_root: &Path) -> PathBuf {
     match policy.and_then(|p| p.project.as_ref()) {
         Some(project) => project.paths().autopilot_logs(),
@@ -536,16 +454,6 @@ pub fn autopilot_log_dir(policy: Option<&WorkPolicy>, repo_root: &Path) -> PathB
     }
 }
 
-// --- One pass ---------------------------------------------------------------------------
-
-/// Everything one production pass needs beyond its injected probe.
-///
-/// `deadlines` is the policy-resolved [`DeadlineConfig`] (spec 00066) whose
-/// `[deadlines] autopilot_agent_seconds` ceiling bounds the discovery and
-/// authoring agent calls; `None` is forwarded unchanged so the pass falls
-/// back to the built-in ceilings. `agent_id`/`agent_transport` are the
-/// policy's `[agent]` opt-in, forwarded to the pass's default invoker
-/// constructions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SinglePassSpec {
     pub repo_root: PathBuf,
@@ -557,16 +465,12 @@ pub struct SinglePassSpec {
     pub deadlines: Option<DeadlineConfig>,
     pub agent_id: Option<String>,
     pub agent_transport: Option<String>,
-    /// `[autopilot] authoring_concurrency` (1 = serial authoring).
     pub authoring_concurrency: usize,
-    /// The durable discovery-verdict cache file; `None` disables it.
     pub discovery_cache: Option<PathBuf>,
-    /// `[autopilot] discovery_cache_ttl_seconds` (0 disables the cache).
     pub discovery_cache_ttl_seconds: f64,
 }
 
 impl SinglePassSpec {
-    /// A spec at the built-in defaults for `repo_root`/`tasks_dir`.
     pub fn new(repo_root: impl Into<PathBuf>, tasks_dir: impl Into<PathBuf>) -> Self {
         Self {
             repo_root: repo_root.into(),
@@ -586,13 +490,6 @@ impl SinglePassSpec {
     }
 }
 
-/// Drive exactly one refill pass with the real agents-backed invokers.
-///
-/// `queue_depth` measures actionable work for the fill-to-target decision;
-/// `None` falls back to the directory adapter's raw active-file count
-/// (spec 00062: the daemon passes a store-backed counter that excludes
-/// terminal tasks so a finished-but-unarchived task file never suppresses
-/// refill).
 pub async fn run_single_pass(
     spec: &SinglePassSpec,
     queue_depth: Option<&QueueDepthFn<'_>>,
@@ -612,12 +509,6 @@ pub async fn run_single_pass(
     run_refill_pass(options).await
 }
 
-// --- Store-backed counters (best-effort) ----------------------------------------------------
-
-/// Open the core store the actionable-depth counter reads, or `None`.
-///
-/// Spec 00062: a build failure (missing/locked db, missing backend extra)
-/// degrades to the raw active-file count rather than crashing the daemon.
 pub fn open_queue_depth_store(
     policy: Option<&WorkPolicy>,
     db_path: &Path,
@@ -637,8 +528,6 @@ pub fn open_queue_depth_store(
     }
 }
 
-/// Open the claim store the no-progress back-off records witnesses on, or
-/// `None` (back-off disabled; the loop simply keeps running).
 pub fn open_backoff_claims(
     policy: Option<&WorkPolicy>,
     db_path: &Path,
@@ -658,14 +547,6 @@ pub fn open_backoff_claims(
     }
 }
 
-// --- No-progress back-off around the refill pass (spec 00069, #9/#13) ------------------------
-
-/// Did this refill cycle make observable progress on the repo unit?
-///
-/// Progress is a task authored this cycle OR a queue already at/above
-/// target -- healthy backpressure, not a dead-end, exactly as the no-op
-/// ledger treats it. Only a below-target cycle that did discovery work yet
-/// authored nothing is a genuine no-progress cycle.
 pub fn cycle_made_progress(result: &AutopilotPassResult) -> bool {
     if result.emitted_count() > 0 {
         return true;
@@ -673,13 +554,6 @@ pub fn cycle_made_progress(result: &AutopilotPassResult) -> bool {
     i64::try_from(result.queue_depth_before).unwrap_or(i64::MAX) >= result.target_depth
 }
 
-/// Feed one autopilot cycle to the bounded no-progress back-off re-driver.
-///
-/// The autopilot repo IS the "unit": after `bound` consecutive
-/// below-target cycles that authored nothing the re-driver backs the repo
-/// off -- routing it to the human-review queue with the machine-readable
-/// `no-progress` reason -- and a `Queued` outcome is the daemon's cue to
-/// stop. A cycle that makes progress resets the streak.
 pub fn apply_no_progress_backoff(
     result: &AutopilotPassResult,
     claims: &dyn ClaimStore,
@@ -702,27 +576,11 @@ pub fn apply_no_progress_backoff(
         })
 }
 
-// --- The neverending daemon loop ---------------------------------------------------------------
-
-/// Consecutive whole-cycle failures (a refill pass erroring) before the
-/// daemon gives up so an operator can inspect, rather than hot-looping.
-/// Mirrors the worker daemon's cross-cycle backstop: a single failing cycle
-/// is counted and backed off so the loop runs further cycles; a subsequent
-/// success resets the count; on the bounded count the loop stops by
-/// surfacing a give-up signal the caller turns into a non-zero exit (never
-/// a silent exit).
 pub const MAX_CONSECUTIVE_CYCLE_FAILURES: u32 = 5;
-/// Seconds the daemon backs off after a failed cycle before the next one.
 pub const CYCLE_FAILURE_BACKOFF_SECONDS: f64 = 10.0;
 
-/// Any error one cycle can fail with.
 pub type CycleError = Box<dyn Error + Send + Sync + 'static>;
 
-/// Bucket a cycle's error as TRANSIENT/PERMANENT, or `None` when out of
-/// scope. The core classifier ([`classify_error`]) knows the core store's
-/// schema mismatch; the orchestrator store's [`OrchestratorSchemaError`] is
-/// the same PERMANENT marker, so it is
-/// recognized here anywhere in the source chain.
 pub fn classify_cycle_fault(err: &(dyn Error + 'static)) -> Option<FaultClass> {
     if schema_marker_in_chain(err).is_some() {
         return Some(FaultClass::Permanent);
@@ -730,37 +588,20 @@ pub fn classify_cycle_fault(err: &(dyn Error + 'static)) -> Option<FaultClass> {
     classify_error(err)
 }
 
-/// A failed-cycle observer: the error and the consecutive failure count.
 pub type CycleFailureHook<'a> = &'a dyn Fn(&CycleError, u32);
 
-/// The optional observers of [`run_daemon_loop`].
 #[derive(Default, Clone, Copy)]
 pub struct DaemonHooks<'a> {
-    /// Runs before every cycle.
     pub before_cycle: Option<&'a dyn Fn()>,
-    /// Runs after every successful cycle with its result.
     pub on_cycle: Option<&'a dyn Fn(&AutopilotPassResult)>,
-    /// Runs after every transiently failed cycle with the error and the
-    /// consecutive failure count.
     pub on_cycle_failure: Option<CycleFailureHook<'a>>,
-    /// Runs once when the circuit breaker gives up.
     pub on_give_up: Option<&'a dyn Fn(u32)>,
-    /// Runs once when a PERMANENT fault stops the loop (distinct from the
-    /// transient breaker so a caller can assert on it).
     pub on_permanent_stop: Option<&'a dyn Fn(&CycleError)>,
-    /// A test-only safety bound on attempted cycles; production leaves it
-    /// `None` (truly neverending).
     pub max_cycles: Option<u32>,
-    /// Whether the operator's pause marker holds the loop: checked before
-    /// every cycle; while true no cycle runs (nothing counts toward the
-    /// circuit breaker or the no-progress back-off).
     pub paused: Option<&'a dyn Fn() -> bool>,
-    /// Runs on every held check while paused (keeps the record fresh).
     pub on_paused: Option<&'a dyn Fn()>,
 }
 
-/// How often a paused daemon looks at its marker again (at most; a
-/// shorter interval is used as is).
 pub const PAUSE_POLL_SECONDS: f64 = 2.0;
 
 impl fmt::Debug for DaemonHooks<'_> {
@@ -778,35 +619,6 @@ impl fmt::Debug for DaemonHooks<'_> {
     }
 }
 
-/// Run refill passes on an interval until an explicit stop signal.
-///
-/// The testable core of `flywheel autopilot` (no `--once`): each cycle runs
-/// one `run_cycle` pass, then waits `interval_seconds` before the next. It
-/// MUST NOT terminate on an idle (nothing-actionable) cycle -- an empty
-/// pass writes nothing and the loop continues (D-5). The loop exits only
-/// when `should_stop()` is true (an injected flag in tests; a
-/// SIGTERM/SIGINT flag in production), or when the circuit breaker gives
-/// up, or on a permanent fault, and at no other time.
-///
-/// Circuit breaker (mirrors the worker daemon): a `run_cycle` that errors is
-/// contained -- the error is counted, `on_cycle_failure` is notified, and
-/// the loop backs off [`CYCLE_FAILURE_BACKOFF_SECONDS`] (via the injected,
-/// interruptible `sleep`) before running a further cycle. A subsequent
-/// successful cycle resets the consecutive-failure count. After
-/// [`MAX_CONSECUTIVE_CYCLE_FAILURES`] consecutive failures the loop stops
-/// and calls `on_give_up` so the caller can surface a visible non-zero
-/// signal -- never a silent exit.
-///
-/// Permanent stop (distinct from the transient breaker): a fault that
-/// [`classify_cycle_fault`] buckets PERMANENT -- a schema-version mismatch
-/// reopening a store every cycle -- can never succeed on retry. It is NOT
-/// counted as a transient strike (it would otherwise burn all five and
-/// back off between each); the loop counts exactly this one cycle, calls
-/// `on_permanent_stop`, and stops immediately.
-///
-/// Every collaborator is injected so the loop runs with no real wall-clock
-/// waits and no live model. Returns the number of cycles attempted
-/// (successful and failed).
 pub fn run_daemon_loop(
     run_cycle: &mut dyn FnMut() -> Result<AutopilotPassResult, CycleError>,
     interval_seconds: f64,
@@ -874,11 +686,6 @@ pub fn run_daemon_loop(
     cycles
 }
 
-// --- The decision ledger -----------------------------------------------------------------------
-
-/// Writes every pass's decisions to the core store's audit ledger
-/// ([`crate::autopilot_ledger`]). Best effort like the store it rides on: a
-/// missing store or a failed write is logged, never fatal to a cycle.
 struct LedgerWriter {
     store: Option<Arc<dyn HarnessStore>>,
     log: LogSink,
@@ -912,25 +719,10 @@ impl LedgerWriter {
     }
 }
 
-// --- The activity / liveness record -----------------------------------------------------------
-
-/// The liveness record's freshness window is one interval (the gap between
-/// the daemon's record writes while it idles between cycles) plus this
-/// grace, so a healthy daemon -- idling between cycles or busy inside one
-/// -- always writes its next record before the deadline lapses, exactly as
-/// the worker's lease (300s) comfortably outlives its heartbeat (10s). Kept
-/// modestly larger than one interval so a dead daemon's record still
-/// lapses within roughly one cycle rather than reading live for hours --
-/// the "don't adopt a corpse" bound.
 pub const LIVENESS_GRACE_SECONDS: f64 = 60.0;
 
-/// An epoch-seconds clock; injected so `next_cycle_at`/`expires_at` are
-/// deterministic in tests.
 pub type EpochClock = Arc<dyn Fn() -> f64 + Send + Sync>;
 
-/// The previous cycle's summary the console keeps showing while the next
-/// cycle runs. Only the summary fields are retained, never the full pass
-/// result.
 #[derive(Debug, Clone, PartialEq, Default)]
 struct LastCycle {
     emitted: i64,
@@ -1002,27 +794,11 @@ impl LastCycle {
 struct RecorderState {
     cycle_index: i64,
     last: Option<LastCycle>,
-    /// The cycle `last` came from (a failed cycle records none).
     last_cycle: i64,
-    /// The newest cycle that decided anything.
     last_decision: Option<CycleSummary>,
-    /// The phase and time of the last write (a paused daemon rewrites only
-    /// to keep its deadline fresh).
     written: Option<(String, f64)>,
 }
 
-/// Writes the daemon's per-cycle activity snapshots for the console.
-///
-/// `starting` before the first cycle, `running` at each cycle start
-/// (carrying the *previous* cycle's summary so the console keeps showing
-/// "last: N emitted" while the next cycle runs), and `idle` with
-/// `next_cycle_at` after each cycle. Snapshot I/O is best-effort -- a write
-/// failure never crashes a cycle.
-///
-/// Every snapshot doubles as the daemon's liveness record: each write
-/// stamps `expires_at = now + interval + LIVENESS_GRACE_SECONDS` so a second
-/// supervisor reading the file (via `read_live_activity`) sees a fresh
-/// deadline while this daemon lives and a lapsed one once it dies.
 pub struct ActivityRecorder {
     path: PathBuf,
     interval: f64,
@@ -1042,7 +818,6 @@ impl fmt::Debug for ActivityRecorder {
 }
 
 impl ActivityRecorder {
-    /// A recorder for this process on the shared machine clock.
     pub fn new(path: impl Into<PathBuf>, interval_seconds: f64) -> Self {
         Self {
             path: path.into(),
@@ -1053,13 +828,11 @@ impl ActivityRecorder {
         }
     }
 
-    /// Record under `pid` instead of this process's id.
     pub fn with_pid(mut self, pid: i64) -> Self {
         self.pid = pid;
         self
     }
 
-    /// Stamp timestamps from `clock` instead of the machine clock.
     pub fn with_clock(mut self, clock: EpochClock) -> Self {
         self.clock = clock;
         self
@@ -1108,16 +881,13 @@ impl ActivityRecorder {
             last_cycle,
             last_decision,
         };
-        // Best-effort by contract: a snapshot write failure never crashes a cycle.
         let _ = write_activity(&self.path, &activity);
     }
 
-    /// The `starting` snapshot, before the first cycle.
     pub fn starting(&self) {
         self.write(PHASE_STARTING, (self.clock)(), None);
     }
 
-    /// The `running` snapshot at a cycle start (bumps the cycle index).
     pub fn before_cycle(&self) {
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1126,11 +896,6 @@ impl ActivityRecorder {
         self.write(PHASE_RUNNING, (self.clock)(), None);
     }
 
-    /// The `paused` snapshot while the pause marker holds the loop (the
-    /// last cycle's summary kept; the deadline pushed forward). Called on
-    /// every held check, it writes on entering the pause and then only
-    /// once half the liveness window has passed, so a paused daemon does
-    /// not churn its record (and every reader of it) each poll.
     pub fn paused(&self) {
         let now = (self.clock)();
         let fresh = {
@@ -1144,14 +909,11 @@ impl ActivityRecorder {
         }
     }
 
-    /// The `stopped` snapshot on a graceful exit: its deadline is already
-    /// past, so the record reads not-live at once.
     pub fn stopped(&self) {
         let now = (self.clock)();
         self.write_until(PHASE_STOPPED, now, None, now);
     }
 
-    /// The `idle` snapshot after a cycle, carrying its summary.
     pub fn on_cycle(&self, result: &AutopilotPassResult) {
         let now = (self.clock)();
         {
@@ -1168,20 +930,11 @@ impl ActivityRecorder {
     }
 }
 
-// --- Signals -----------------------------------------------------------------------------------
-
-/// A stop-signal observer: receives the signal number.
 pub type SignalHandler = Arc<dyn Fn(i32) + Send + Sync>;
 
-/// SIGTERM's number on every unix.
 pub const SIGTERM: i32 = 15;
-/// SIGINT's number on every unix.
 pub const SIGINT: i32 = 2;
 
-/// Call `on_signal(signum)` on every SIGTERM/SIGINT for the life of the
-/// process (the handler stays armed across cycles), then terminate every live
-/// agent process group: agent sessions lead groups of their own, out of reach
-/// of a signal aimed at this daemon's group.
 #[cfg(unix)]
 pub(crate) async fn watch_stop_signals(on_signal: SignalHandler, log: LogSink) {
     use tokio::signal::unix::{SignalKind, signal};
@@ -1221,13 +974,7 @@ pub(crate) async fn watch_stop_signals(on_signal: SignalHandler, log: LogSink) {
     }
 }
 
-// --- The host seam -----------------------------------------------------------------------------
-
-/// The process-level effects `flywheel autopilot` performs, behind one seam
-/// so [`run_main`] is hermetic in tests.
 pub trait AutopilotHost: Send + Sync {
-    /// The policy a run resolves: the working directory's home project
-    /// with its effective config ([`load_effective_policy`]).
     fn load_policy(
         &self,
         access: crate::config::Access,
@@ -1235,15 +982,10 @@ pub trait AutopilotHost: Send + Sync {
         load_effective_policy(access)
     }
 
-    /// The raw stderr line sink (no prefix).
     fn stderr(&self) -> LogSink;
 
-    /// The repo root a pass runs in; the error is the message to print
-    /// before exiting 1.
     fn repo_root(&self) -> Result<PathBuf, String>;
 
-    /// The core store behind the actionable-depth counter, or `None` to
-    /// fall back to the raw active-file count.
     fn queue_depth_store(
         &self,
         policy: Option<&WorkPolicy>,
@@ -1259,8 +1001,6 @@ pub trait AutopilotHost: Send + Sync {
         )
     }
 
-    /// The claim store the no-progress back-off witnesses on, or `None`
-    /// to disable back-off.
     fn backoff_claims(
         &self,
         policy: Option<&WorkPolicy>,
@@ -1276,36 +1016,27 @@ pub trait AutopilotHost: Send + Sync {
         )
     }
 
-    /// Run one refill pass.
     fn run_cycle(
         &self,
         spec: &SinglePassSpec,
         queue_depth: Option<&QueueDepthFn<'_>>,
     ) -> Result<AutopilotPassResult, CycleError>;
 
-    /// Arm the daemon's stop signals: SIGTERM/SIGINT set `stop` and log the
-    /// `stop signal <n>; exiting after the current cycle` line.
     fn arm_stop_signals(&self, stop: &StopFlag, log: &LogSink);
 
-    /// Wait between cycles: up to `seconds`, waking as soon as `stop` is
-    /// set ([`interruptible_sleep`] in production; a no-op in tests).
     fn sleep(&self, stop: &StopFlag, seconds: f64) {
         interruptible_sleep(stop, seconds);
     }
 
-    /// The epoch-seconds clock the activity record is stamped from.
     fn epoch_clock(&self) -> EpochClock {
         Arc::new(epoch_now)
     }
 
-    /// The wall clock the no-progress witnesses are stamped from.
     fn utc_clock(&self) -> Clock {
         Arc::new(Utc::now)
     }
 }
 
-/// The real host: stderr, `git`, the store factories, a tokio runtime
-/// driving the pass, and OS signal handlers.
 pub struct ProductionHost {
     runtime: Arc<tokio::runtime::Runtime>,
 }
@@ -1317,7 +1048,6 @@ impl fmt::Debug for ProductionHost {
 }
 
 impl ProductionHost {
-    /// A host over a fresh multi-thread tokio runtime.
     pub fn new() -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -1327,7 +1057,6 @@ impl ProductionHost {
         })
     }
 
-    /// A host over an existing runtime.
     pub fn with_runtime(runtime: Arc<tokio::runtime::Runtime>) -> Self {
         Self { runtime }
     }
@@ -1367,10 +1096,6 @@ impl AutopilotHost for ProductionHost {
     }
 }
 
-/// `fw autopilot --once --dry-run`: measure the actionable queue against
-/// the target depth and log the refill decision. Runs no discovery or
-/// authoring agent and writes nothing (no task file, no activity record,
-/// no discovery cache). Exit 0, or 1 when the queue cannot be measured.
 pub fn dry_run_pass(
     runtime: &ResolvedRuntime,
     queue_depth: Option<&QueueDepthFn<'_>>,
@@ -1409,9 +1134,6 @@ pub fn dry_run_pass(
     0
 }
 
-// --- main -------------------------------------------------------------------------------------
-
-/// Run `flywheel autopilot` with the real host; returns the process exit code.
 pub fn main(argv: &[String]) -> i32 {
     match ProductionHost::new() {
         Ok(host) => run_main(argv, &host),
@@ -1422,18 +1144,6 @@ pub fn main(argv: &[String]) -> i32 {
     }
 }
 
-/// Run `flywheel autopilot`: a neverending daemon, or one pass.
-///
-/// Bare `flywheel autopilot` runs the neverending refill loop on the
-/// configured interval (idling, not exiting, on an empty cycle, D-5),
-/// stopping only on SIGTERM/SIGINT, on a bounded no-progress back-off, or
-/// when the circuit breaker gives up. `--once` runs exactly one refill
-/// pass and exits 0 (the testable unit and a manual escape hatch). Mirrors
-/// `flywheel worker` (daemon by default, `--once` for a single drain).
-///
-/// Exit codes: 2 for a bad argument or a policy error; 1 when the repo
-/// root cannot be resolved, a `--once` pass fails, the breaker gives up,
-/// or a permanent fault stops the loop; 0 otherwise.
 pub fn run_main(argv: &[String], host: &dyn AutopilotHost) -> i32 {
     let stderr = host.stderr();
     let args = match parse_args(argv) {
@@ -1456,9 +1166,6 @@ pub fn run_main(argv: &[String], host: &dyn AutopilotHost) -> i32 {
         }
     };
     let log = make_logger(LOG_PREFIX, stderr.clone());
-    // A pass runs the repo's verify gate through the tasks it lands, so a
-    // daemon run needs a trusted `.flywheel.toml`; pause/resume only flip
-    // the activity record.
     let access = if args.pause || args.resume {
         crate::config::Access::ReadOnly
     } else {
@@ -1520,10 +1227,8 @@ pub fn run_main(argv: &[String], host: &dyn AutopilotHost) -> i32 {
         .model
         .clone()
         .or_else(|| policy.and_then(|p| p.model.clone()));
-    // Resolve the store path once; both best-effort counters open from it.
     let db_path = resolve_daemon_db_path(policy, &repo_root);
     let depth_store = host.queue_depth_store(policy, &db_path, &log);
-    // The same core store receives every pass's decisions as ledger rows.
     let ledger = LedgerWriter {
         store: depth_store.clone(),
         log: log.clone(),
@@ -1542,9 +1247,6 @@ pub fn run_main(argv: &[String], host: &dyn AutopilotHost) -> i32 {
         landing: runtime.landing.clone(),
         weights: runtime.weights.clone(),
         model,
-        // A loaded policy always carries a DeadlineConfig (spec 00066); a
-        // None policy forwards None, which the pass maps to the built-in
-        // ceilings.
         deadlines: policy.map(|p| p.deadlines.clone()),
         agent_id: policy.and_then(|p| p.agent_id.clone()),
         agent_transport: None,
@@ -1608,11 +1310,6 @@ pub fn run_main(argv: &[String], host: &dyn AutopilotHost) -> i32 {
     host.arm_stop_signals(&stop, &log);
     let gave_up = Cell::new(false);
 
-    // Bounded no-progress back-off (spec 00069, #9/#13): a repo that keeps
-    // authoring nothing while below target is backed off after a finite
-    // number of fruitless cycles -- routed to the human-review queue and no
-    // longer re-attempted -- so a never-progressing repo cannot burn agent
-    // cost forever.
     let backoff_claims = host.backoff_claims(policy, &db_path, &log);
     let backoff_unit = tasks_text.clone();
     let now_clock = host.utc_clock();
@@ -1643,8 +1340,6 @@ pub fn run_main(argv: &[String], host: &dyn AutopilotHost) -> i32 {
     let last_noop: RefCell<Option<String>> = RefCell::new(None);
     let on_cycle = |result: &AutopilotPassResult| {
         if repeats_noop(&mut last_noop.borrow_mut(), result) {
-            // The same "queue at target, nothing emitted" every interval
-            // would fill the scrollback; the record still says it.
         } else {
             log_result(&log, result);
         }
@@ -1668,8 +1363,6 @@ pub fn run_main(argv: &[String], host: &dyn AutopilotHost) -> i32 {
                     ));
                 }
                 Ok(_) => {}
-                // A ledger hiccup must not take the daemon down: the
-                // back-off is best-effort, like its store open.
                 Err(err) => log(&format!(
                     "no-progress back-off failed ({}: {err}); continuing",
                     error_type_name(&err)
@@ -1733,8 +1426,6 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicU32, Ordering};
     use tempfile::TempDir;
-
-    // --- helpers -------------------------------------------------------------------------
 
     fn argv(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| (*a).to_string()).collect()
@@ -1803,16 +1494,12 @@ mod tests {
         )))
     }
 
-    /// The directory-source policy the entrypoint tests run on (tasks at
-    /// the relative `.flywheel/tasks`, no project bound).
     fn dir_policy() -> WorkPolicy {
         WorkPolicy {
             tasks_dir: Some(PathBuf::from(".flywheel/tasks")),
             ..WorkPolicy::default()
         }
     }
-
-    // --- argument parsing ------------------------------------------------------------------
 
     #[test]
     fn parse_args_mirrors_argparse() {
@@ -1908,8 +1595,6 @@ mod tests {
             parse_args(&argv(&["--bogus", "foo", "-x"])).unwrap_err(),
             "unrecognized arguments: --bogus foo -x"
         );
-        // A type error is raised during the parse, before the unrecognized
-        // tokens are reported.
         assert_eq!(
             parse_args(&argv(&["--bogus", "--interval", "x"])).unwrap_err(),
             "argument --interval: invalid float value: 'x'"
@@ -1926,8 +1611,6 @@ mod tests {
         assert!(!looks_like_negative_number("--1"));
         assert!(!looks_like_negative_number("1"));
     }
-
-    // --- runtime resolution ----------------------------------------------------------------
 
     #[test]
     fn resolve_runtime_prefers_flag_then_policy_then_default() {
@@ -1964,10 +1647,8 @@ mod tests {
         );
         assert_eq!(from_flags.tasks_dir, PathBuf::from("flag-dir"));
         assert_eq!(from_flags.target_depth, 2);
-        // landing and the weights come from policy only.
         assert_eq!(from_flags.landing, "pr");
         assert_eq!(from_flags.weights.tier, 1.5);
-        // An empty --tasks-dir counts as unspecified (Python truthiness).
         let empty = resolve_runtime(
             &AutopilotArgs {
                 tasks_dir: Some(String::new()),
@@ -2036,12 +1717,9 @@ mod tests {
         assert!(logged.contains("would author up to 2 task(s)"), "{logged}");
         assert!(logged.contains("nothing to author"), "{logged}");
         assert!(logged.contains("nothing emitted"), "{logged}");
-        // Nothing was written: the tasks tree is exactly as it was.
         let entries: Vec<_> = std::fs::read_dir(&tasks).unwrap().collect();
         assert_eq!(entries.len(), 1);
     }
-
-    // --- no-progress back-off -------------------------------------------------------------------
 
     #[test]
     fn progress_is_an_emit_or_a_full_queue() {
@@ -2098,8 +1776,6 @@ mod tests {
             .count();
         assert_eq!(witnesses, 4);
     }
-
-    // --- the daemon loop ------------------------------------------------------------------------
 
     #[test]
     fn idle_cycle_does_not_exit_and_a_later_cycle_authors() {
@@ -2359,8 +2035,6 @@ mod tests {
         assert_eq!(error_type_name(io.as_ref()), "OSError");
     }
 
-    // --- the activity recorder ------------------------------------------------------------------
-
     fn recorder_at(path: &Path, interval: f64, pid: i64, ticks: &[f64]) -> ActivityRecorder {
         let ticks: Vec<f64> = ticks.to_vec();
         let index = AtomicU32::new(0);
@@ -2525,12 +2199,6 @@ mod tests {
         assert!(read_live_activity(Some(&dir.path().join("never.json")), Some(1.0)).is_none());
     }
 
-    // --- the entrypoint ------------------------------------------------------------------------
-
-    /// A hermetic host: a fixed policy (or policy error), captured stderr, a repo root,
-    /// scripted pass outcomes (an idle result once the script is exhausted),
-    /// optional in-memory stores, and the armed stop flag so the script can
-    /// stand in for a signal arriving mid-cycle.
     struct FakeHost {
         policy: Result<WorkPolicy, crate::policy::PolicyError>,
         stderr: Arc<Mutex<Vec<String>>>,
@@ -2648,8 +2316,6 @@ mod tests {
             match self.outcomes.lock().unwrap().pop_front() {
                 Some(outcome) => outcome,
                 None => {
-                    // An exhausted script with no scheduled stop ends the run
-                    // the way a signal would, so no test can loop forever.
                     if self.stop_after_cycles.is_none()
                         && let Some(stop) = self.armed.lock().unwrap().as_ref()
                     {
@@ -2761,7 +2427,6 @@ mod tests {
         assert_eq!(specs[0].landing, "pr");
         assert_eq!(specs[0].target_depth, 3);
         assert_eq!(specs[0].repo_root, dir.path());
-        // Without a store the pass falls back to the raw active-file count.
         assert_eq!(*host.probed.lock().unwrap(), vec![None]);
     }
 
@@ -2791,7 +2456,6 @@ mod tests {
             deadlines.for_class(DeadlineClass::AutopilotAgent),
             Some(DEFAULT_AUTOPILOT_AGENT_SECONDS)
         );
-        // The zero opt-out reaches the seam as the unbounded ceiling.
         let host = host_with(&dir, deadline_policy(0.0));
         assert_eq!(run_main(&argv(&["--once"]), &host), 0);
         let specs = host.specs.lock().unwrap();
@@ -2884,8 +2548,6 @@ mod tests {
         host(dir, policy)
     }
 
-    /// [`dir_policy`] with the autopilot agent deadline at `seconds` (0:
-    /// the unbounded opt-out).
     fn deadline_policy(seconds: f64) -> WorkPolicy {
         let mut policy = dir_policy();
         policy.deadlines.autopilot_agent_seconds = (seconds > 0.0).then_some(seconds);
@@ -2948,7 +2610,6 @@ mod tests {
         assert_eq!(rows[0].payload["mode"], "once");
         assert_eq!(rows[2].payload["reason"], "ungradeable");
 
-        // A failed pass is a cycle row carrying the error.
         let store = Arc::new(InMemoryStore::new());
         let host = host_with(&dir, dir_policy())
             .with_depth_store(store.clone())
@@ -2960,7 +2621,6 @@ mod tests {
         assert_eq!(rows[0].payload["outcome"], "error");
         assert_eq!(rows[0].payload["error"], "agent unreachable");
 
-        // Daemon cycles are numbered.
         let store = Arc::new(InMemoryStore::new());
         let activity = dir.path().join("logs").join("ledger-act.json");
         let host = host_with(&dir, dir_policy())
@@ -3022,8 +2682,6 @@ mod tests {
              operator inspection."
         );
         assert_eq!(lines[7], "[autopilot] daemon stopped after 5 cycle(s)");
-        // The activity record says the daemon stopped (not live), with the
-        // last cycle's index and the pid.
         let activity = read_activity(Some(&activity)).unwrap();
         assert_eq!(activity.phase, PHASE_STOPPED);
         assert!(!is_record_live(Some(&activity), activity.updated_at));
@@ -3078,8 +2736,6 @@ mod tests {
             lines.last().unwrap(),
             "[autopilot] daemon stopped after 2 cycle(s)"
         );
-        // A graceful stop leaves a `stopped` record whose deadline is
-        // already past: it reads not-live at once.
         let activity = read_activity(Some(&activity)).unwrap();
         assert_eq!(activity.phase, PHASE_STOPPED);
         assert_eq!(activity.cycle_index, 2);
@@ -3098,7 +2754,6 @@ mod tests {
             ran.set(ran.get() + 1);
             Ok(idle("nothing"))
         };
-        // Paused for the first three checks, then resumed.
         let paused = || {
             checks.set(checks.get() + 1);
             checks.get() <= 3
@@ -3180,7 +2835,6 @@ mod tests {
             ..idle("emitted 1 task(s)")
         };
         recorder.on_cycle(&decided);
-        // Cycle 2 fails (no summary); cycle 3 starts.
         recorder.before_cycle();
         recorder.before_cycle();
         let running = read_activity(Some(&path)).unwrap();

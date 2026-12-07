@@ -1,6 +1,3 @@
-//! Grader integration: rubric judges, the manual-approval gate and its
-//! resolver, and the landability gate.
-
 use super::support::*;
 use crate::envelope::Intent;
 use crate::events::{DomainEventPayload, replay};
@@ -63,8 +60,6 @@ fn pass_verdict(summary: &str) -> Result<String, RubricJudgeError> {
         "{{\"passed\": true, \"summary\": \"{summary}\"}}"
     )))
 }
-
-// --- Rubric integration -----------------------------------------------------
 
 #[tokio::test]
 async fn all_pass_rubric_reaches_done() {
@@ -292,7 +287,6 @@ async fn judge_crash_routes_to_internal_error() {
     assert_eq!(crashes[0].payload["classification"], "rubric_judge_error");
     assert_eq!(crashes[0].payload["grader_name"], "rcrash");
     assert_eq!(crashes[0].payload["reason"], "network down");
-    // No rubric receipt is persisted for a judge-infrastructure failure.
     let rows = h.store.list_grader_results("run-rubric-crash", 1).unwrap();
     assert!(rows.iter().all(|r| r.grader_type != GraderType::Rubric));
 }
@@ -385,8 +379,6 @@ async fn retry_attempt_carries_prior_rubric_findings_into_prompt() {
     assert!(!prompt_of(&calls, 0).contains("# Reviewer feedback"));
 }
 
-// --- Manual gate entry ------------------------------------------------------
-
 #[tokio::test]
 async fn all_pass_with_manual_gate_parks_at_awaiting_approval() {
     let dir = tempfile::tempdir().unwrap();
@@ -421,7 +413,6 @@ async fn all_pass_with_manual_gate_parks_at_awaiting_approval() {
     assert_eq!(payload["attempt_number"], 1);
     assert_eq!(payload["artifacts_dir"], "");
     assert!(!outcome.lifecycle.timestamps.contains_key(&Status::Done));
-    // Event-sourced park: loaded == folded.
     let mut loaded = h.store.load_lifecycle("run-manual-park").unwrap().unwrap();
     assert_eq!(loaded.awaiting_manual_ordinal, Some(2));
     let mut folded = replay(&h.store.list_domain_events("run-manual-park").unwrap()).unwrap();
@@ -460,7 +451,6 @@ async fn all_pass_with_no_manual_gate_still_reaches_done() {
 #[tokio::test]
 async fn failures_never_enter_the_manual_gate() {
     let dir = tempfile::tempdir().unwrap();
-    // Rubric failure (retry_on_fail=false) -> INTERRUPTED, no gate.
     let h = Harness::new();
     let task = task(vec![
         ok_command(),
@@ -481,7 +471,6 @@ async fn failures_never_enter_the_manual_gate() {
             .is_empty()
     );
 
-    // Command failure -> FAILED, no gate.
     let task = super::support::task(vec![command("false", Some("bad")), manual("never", "x")]);
     let mut lc = lifecycle("run-cmd-fail-no-gate");
     let (invoke, _) = scripted_invoker(vec![verify_iteration()]);
@@ -493,7 +482,6 @@ async fn failures_never_enter_the_manual_gate() {
             .is_empty()
     );
 
-    // Transcript breach -> FAILED, no gate.
     let task = super::support::task(vec![
         ok_command(),
         Grader::Transcript(TranscriptGrader {
@@ -519,8 +507,6 @@ async fn failures_never_enter_the_manual_gate() {
             .is_empty()
     );
 }
-
-// --- Resolver ----------------------------------------------------------------
 
 async fn park(
     h: &Harness,
@@ -601,7 +587,6 @@ async fn approve_single_gate_reaches_done_with_passed_receipt() {
     assert_eq!(rows[0].grader_name.as_deref(), Some("confirm-migration"));
     assert_eq!(rows[0].ordinal, 2);
     assert_eq!(rows[0].payload["summary"], "approved");
-    // Attempt NOT re-finalized.
     let reloaded = h.store.list_attempts("run-resolver").unwrap();
     assert_eq!(reloaded.len(), 1);
     assert_eq!(reloaded[0].outcome, Some(Outcome::Succeeded));
@@ -624,7 +609,6 @@ async fn approve_single_gate_reaches_done_with_passed_receipt() {
     assert_eq!(applied.len(), 1);
     assert_eq!(applied[0].payload["kind"], "approve");
     assert_eq!(applied[0].payload["command_id"], json!(result.command_id));
-    // Steering ledgered and the queue row deleted.
     let steering: Vec<_> = h
         .store
         .list_domain_events("run-resolver")
@@ -639,7 +623,6 @@ async fn approve_single_gate_reaches_done_with_passed_receipt() {
             .unwrap()
             .is_empty()
     );
-    // The persisted row agrees with the caller's handle.
     let stored = h.store.load_lifecycle("run-resolver").unwrap().unwrap();
     assert_eq!(stored.status, Status::Done);
     assert_eq!(stored.version, lc.version);
@@ -722,7 +705,6 @@ async fn resolver_noop_when_no_pending_command_or_not_awaiting() {
             .is_empty()
     );
 
-    // A DONE lifecycle is not awaiting.
     let task2 = task_clone_done(&h, &dir).await;
     let mut done = h
         .store
@@ -732,7 +714,6 @@ async fn resolver_noop_when_no_pending_command_or_not_awaiting() {
     let result = resolve(&h, &mut done, &task2, 0);
     assert_eq!(result.reason, "not_awaiting");
 
-    // Task drift: the persisted ordinal no longer points at a manual grader.
     let drifted = crate::harness::tests::support::task(vec![ok_command()]);
     let result = resolve(&h, &mut lc, &drifted, 0);
     assert_eq!(result.reason, "missing_gate");
@@ -955,10 +936,6 @@ fn not_applicable_ids(h: &Harness, run_id: &str) -> Vec<serde_json::Value> {
 
 #[tokio::test]
 async fn an_approve_queued_before_the_park_does_not_approve_the_gate() {
-    // The pre-park decision: an `approve` row carrying no gate binding, the
-    // exact row an operator's `approve` enqueued while the run was still
-    // VALIDATING (no watcher drains during command graders). Nobody has
-    // seen this gate yet, so it must not approve it.
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new();
     let run_id = "run-approve-before-park";
@@ -1002,9 +979,6 @@ async fn an_approve_bound_to_one_gate_does_not_approve_the_next() {
     assert_eq!(resolve(&h, &mut lc, &task, 0).reason, "approved_next_gate");
     assert_eq!(lc.awaiting_manual_ordinal, Some(3));
 
-    // A second decision issued against the gate the operator saw (ordinal
-    // 2, attempt 1) that only reaches the queue after that gate resolved:
-    // the operator never saw `review-rollout`.
     let late = h
         .store
         .enqueue_command(
@@ -1025,7 +999,6 @@ async fn an_approve_bound_to_one_gate_does_not_approve_the_next() {
     assert_eq!(rows.iter().map(|r| r.ordinal).collect::<Vec<_>>(), [2]);
     assert_eq!(not_applicable_ids(&h, run_id), vec![json!(late.id)]);
 
-    // A decision bound to the gate now parked still applies.
     enqueue_approve(h.store.as_ref(), run_id, Utc::now()).unwrap();
     assert_eq!(resolve(&h, &mut lc, &task, 0).reason, "approved_done");
 }
@@ -1042,7 +1015,6 @@ async fn a_repeated_approve_pinned_to_a_resolved_gate_is_refused_not_applied_to_
         vec![("review-migration", "x"), ("review-rollout", "y")],
     )
     .await;
-    // The operator saw gate ordinal 2 on attempt 1 and pins the approve to it.
     let seen = json!({"awaiting_ordinal": 2, "attempt_number": 1})
         .as_object()
         .unwrap()
@@ -1058,9 +1030,6 @@ async fn a_repeated_approve_pinned_to_a_resolved_gate_is_refused_not_applied_to_
     assert_eq!(resolve(&h, &mut lc, &task, 0).reason, "approved_next_gate");
     assert_eq!(lc.awaiting_manual_ordinal, Some(3));
 
-    // The same intent re-issued (shell history, a retried script) after
-    // `review-rollout` parked: it names the gate the operator saw, which is
-    // no longer parked, so it is refused and nothing is queued.
     let err = crate::invoker_client::enqueue_gate_decision(
         h.store.as_ref(),
         run_id,
@@ -1162,8 +1131,6 @@ async fn retry_after_manual_reject_carries_operator_feedback_into_prompt() {
     )));
     assert!(!second_prompt.contains("- rubric `r0`"));
 }
-
-// --- Landability gate ---------------------------------------------------------
 
 fn gate_config(max_retries: u32, gate: crate::harness::LandabilityGate) -> HarnessConfig {
     HarnessConfig {
@@ -1298,13 +1265,10 @@ async fn gate_is_not_consulted_when_a_manual_gate_parks_first() {
 
 #[tokio::test]
 async fn store_is_the_harness_store_trait_object() {
-    // The out-of-loop ops accept the same `Arc<dyn HarnessStore>` seam.
     let h = Harness::new();
     let store: Arc<dyn HarnessStore> = h.store.clone();
     assert!(store.load_lifecycle("nope").unwrap().is_none());
 }
-
-// --- Validation routing pins (mutation survey, iteration 53) ---------------
 
 #[tokio::test]
 async fn judge_infra_failure_walks_through_internal_error() {

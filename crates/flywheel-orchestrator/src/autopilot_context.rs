@@ -1,28 +1,3 @@
-//! Per-cycle repo context for autopilot: the shared digest, the structural
-//! tier pre-filter, and the durable discovery-verdict cache.
-//!
-//! Three cost cuts over the refill pass (`docs/autopilot.md`, "Cycle cost
-//! controls"):
-//!
-//! * [`build_repo_digest`] -- ONE bounded repo summary (file-tree layout,
-//!   file-type histogram, structural markers, root manifest and README
-//!   excerpts, recent git log) built once per cycle and injected into every
-//!   discovery and authoring prompt, so each agent session stops
-//!   re-surveying the same tree from cold.
-//! * [`structural_prefilter`] -- a deterministic, file-listing-only check
-//!   that skips a tier whose precondition is structurally absent (no
-//!   deployment config for "production down", no build manifest or CI for
-//!   "broken build", no source code for the code-only tiers). A skipped tier
-//!   is recorded with an explicit reason; it never reaches an agent.
-//! * [`DiscoveryCache`] -- tier verdicts persisted under the project's
-//!   `logs/autopilot/` (`$FLYWHEEL_HOME/projects/<id>/`) keyed on the repo state (HEAD sha plus a
-//!   working-tree fingerprint) and, per tier, on the exact rendered prompt
-//!   and agent configuration, so an unchanged repo reuses its verdicts
-//!   across cycles and daemon restarts. Bounded by entry count and TTL.
-//!
-//! Everything here is best-effort by design: a git or file failure degrades
-//! to "no cache" / "no markers", never to a failed cycle.
-
 use crate::autopilot::{Tier, TierVerdict};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -32,30 +7,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
 
-/// Bumped whenever the digest layout changes, so a cached digest from an
-/// older build is never reused.
 pub const DIGEST_FORMAT_VERSION: u32 = 1;
 
-/// Bumped whenever the pre-filter rules change, so a cached skip decision
-/// from an older build is never reused.
 pub const PREFILTER_VERSION: u32 = 1;
 
-/// Hard cap on the digest text (characters). Sized so 11 subagent prompts
-/// plus each authoring prompt carry it for well under one discovery
-/// session's own repo survey.
 pub const DIGEST_MAX_CHARS: usize = 8_000;
 
-/// Repo-relative prefix of the pre-home flywheel state dir; excluded from
-/// the inventory and the working-tree fingerprint so a leftover (ignored,
-/// never read) `.flywheel/` neither reshapes the digest nor invalidates the
-/// cache. Live state is under `$FLYWHEEL_HOME`, outside the repo tree.
 pub const FLYWHEEL_DIR_PREFIX: &str = ".flywheel/";
 
-/// Upper bound on the inventory size, so a pathological tree cannot balloon
-/// the per-cycle scan.
 pub const MAX_INVENTORY_FILES: usize = 200_000;
 
-/// Directories the non-git fallback walk never descends into.
 const WALK_SKIP_DIRS: [&str; 7] = [
     ".git",
     ".flywheel",
@@ -66,17 +27,12 @@ const WALK_SKIP_DIRS: [&str; 7] = [
     "__pycache__",
 ];
 
-// --- Inventory ----------------------------------------------------------------------
-
-/// The repo's file listing (repo-relative, `/`-separated, sorted, unique),
-/// excluding a leftover pre-home `.flywheel/` dir.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoInventory {
     pub files: Vec<String>,
 }
 
 impl RepoInventory {
-    /// An inventory over an explicit listing (normalized and sorted).
     pub fn from_files<I, S>(files: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -93,8 +49,6 @@ impl RepoInventory {
         }
     }
 
-    /// List `repo_root`'s files: tracked plus untracked-not-ignored via
-    /// `git ls-files`, falling back to a bounded directory walk outside git.
     pub fn scan(repo_root: &Path) -> Self {
         match git_bytes(
             repo_root,
@@ -116,7 +70,6 @@ impl RepoInventory {
     }
 }
 
-/// Bounded, deterministic directory walk for a repo outside git.
 fn walk_files(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![PathBuf::new()];
@@ -149,7 +102,6 @@ fn walk_files(root: &Path) -> Vec<String> {
     out
 }
 
-/// Run git in `repo_root`; stdout on success, `None` on any failure.
 fn git_bytes(repo_root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let output = Command::new("git")
         .arg("-C")
@@ -179,8 +131,6 @@ fn dir_segments(path: &str) -> impl Iterator<Item = String> + '_ {
     parts.pop();
     parts.into_iter().map(str::to_ascii_lowercase)
 }
-
-// --- Structural markers -------------------------------------------------------------
 
 const DEPLOY_BASENAMES: [&str; 33] = [
     "dockerfile",
@@ -230,9 +180,6 @@ const DEPLOY_DIRS: [&str; 9] = [
     ".ebextensions",
 ];
 
-/// True when `path` is evidence the repo is deployed somewhere: container
-/// or orchestration config, a PaaS/serverless manifest, infrastructure as
-/// code, a service unit, or a deploy workflow/script.
 pub fn is_deployment_marker(path: &str) -> bool {
     let name = basename(path).to_ascii_lowercase();
     DEPLOY_BASENAMES.contains(&name.as_str())
@@ -306,14 +253,12 @@ const CI_DIR_PREFIXES: [&str; 4] = [
     ".woodpecker/",
 ];
 
-/// True when `path` is a build manifest (something that can fail to build).
 pub fn is_build_manifest(path: &str) -> bool {
     let name = basename(path).to_ascii_lowercase();
     BUILD_BASENAMES.contains(&name.as_str())
         || extension(path).is_some_and(|e| BUILD_EXTENSIONS.contains(&e.as_str()))
 }
 
-/// True when `path` is CI pipeline configuration.
 pub fn is_ci_config(path: &str) -> bool {
     let name = basename(path).to_ascii_lowercase();
     CI_BASENAMES.contains(&name.as_str())
@@ -329,42 +274,25 @@ const SOURCE_EXTENSIONS: [&str; 56] = [
     "pm", "r", "jl", "dart", "zig", "nim", "sql", "vue", "svelte", "sol", "elm", "groovy", "f90",
 ];
 
-/// True when `path` is source code in a recognized language.
 pub fn is_source_file(path: &str) -> bool {
     extension(path).is_some_and(|e| SOURCE_EXTENSIONS.contains(&e.as_str()))
 }
 
-// --- Structural pre-filter ----------------------------------------------------------
-
-/// A tier skipped before discovery because its precondition is
-/// structurally absent from the repo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TierPrefilterSkip {
     pub tier: Tier,
     pub reason: String,
 }
 
-/// The reason prefix every pre-filter verdict carries.
 pub const PREFILTER_REASON_PREFIX: &str = "structural pre-filter: ";
 
-/// The precondition a tier's remit structurally needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Precondition {
-    /// Tier 1 ("outages, data loss, active breach, payments failing")
-    /// presupposes a deployed system.
     Deployment,
-    /// Tier 3 ("CI red, main can't deploy") presupposes a build or a
-    /// pipeline.
     BuildOrCi,
-    /// Tiers 6-8 (tests for code, defects in code, refactoring code)
-    /// presuppose code.
     SourceCode,
 }
 
-/// Tier -> precondition, derived from the tier remits in
-/// [`Tier::description`]. Tiers absent here (2, 4, 5, 9, 10, 11) have no
-/// structural precondition a file listing can refute and are always
-/// dispatched.
 const PREFILTER_RULES: [(Tier, Precondition, &str); 5] = [
     (
         Tier::ProductionDown,
@@ -396,8 +324,6 @@ const PREFILTER_RULES: [(Tier, Precondition, &str); 5] = [
     ),
 ];
 
-/// The tiers whose precondition is structurally absent from `inventory`,
-/// in tier order. Deterministic: a pure function of the file listing.
 pub fn structural_prefilter(inventory: &RepoInventory) -> Vec<TierPrefilterSkip> {
     let has = |pred: fn(&str) -> bool| inventory.files.iter().any(|f| pred(f));
     let deployment = has(is_deployment_marker);
@@ -416,8 +342,6 @@ pub fn structural_prefilter(inventory: &RepoInventory) -> Vec<TierPrefilterSkip>
         })
         .collect()
 }
-
-// --- Digest -------------------------------------------------------------------------
 
 const MAX_LAYOUT_LINES: usize = 60;
 const MAX_MARKERS_PER_KIND: usize = 8;
@@ -448,7 +372,6 @@ const READMES: [&str; 5] = [
     "readme.md",
 ];
 
-/// Truncate `text` to `max` characters on a char boundary, marking the cut.
 fn clip(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
@@ -458,7 +381,6 @@ fn clip(text: &str, max: usize) -> String {
     out
 }
 
-/// The first `EXCERPT_MAX_LINES` lines / `max_chars` chars of a root file.
 fn excerpt(repo_root: &Path, rel: &str, max_chars: usize) -> Option<String> {
     let text = std::fs::read_to_string(repo_root.join(rel)).ok()?;
     let head: Vec<&str> = text.lines().take(EXCERPT_MAX_LINES).collect();
@@ -466,7 +388,6 @@ fn excerpt(repo_root: &Path, rel: &str, max_chars: usize) -> Option<String> {
     (!body.trim().is_empty()).then_some(body)
 }
 
-/// Two-level directory layout with per-directory file counts.
 fn layout_lines(inventory: &RepoInventory) -> Vec<String> {
     let mut top: BTreeMap<String, usize> = BTreeMap::new();
     let mut top_files: Vec<String> = Vec::new();
@@ -540,12 +461,6 @@ fn marker_line(inventory: &RepoInventory, label: &str, pred: fn(&str) -> bool) -
     format!("  {label}: {}{suffix}", shown.join(", "))
 }
 
-/// Build the shared, bounded repo digest for one cycle.
-///
-/// Deterministic for a given repo state: the file layout and type
-/// histogram from `inventory`, the structural markers the pre-filter keys
-/// on, root manifest and README excerpts, and the last commits. Capped at
-/// [`DIGEST_MAX_CHARS`].
 pub fn build_repo_digest(
     repo_root: &Path,
     inventory: &RepoInventory,
@@ -617,11 +532,6 @@ fn short_sha(sha: &str) -> String {
     sha.chars().take(12).collect()
 }
 
-/// Append the shared digest to an agent prompt.
-///
-/// The prompt above it is unchanged; the digest rides as a trailing
-/// section so a tier subagent or authoring agent starts from the cycle's
-/// shared survey instead of re-reading the tree.
 pub fn prompt_with_digest(prompt: String, digest: Option<&str>) -> String {
     match digest.filter(|d| !d.trim().is_empty()) {
         None => prompt,
@@ -635,10 +545,6 @@ pub fn prompt_with_digest(prompt: String, digest: Option<&str>) -> String {
     }
 }
 
-// --- Repo state (the cache key) -----------------------------------------------------
-
-/// The repo state a cached verdict is valid for: HEAD plus a fingerprint
-/// of the uncommitted working tree (outside `.flywheel/`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoState {
     pub head: String,
@@ -646,7 +552,6 @@ pub struct RepoState {
 }
 
 impl RepoState {
-    /// Probe `repo_root`; `Err` with a reason when it has no git HEAD.
     pub fn probe(repo_root: &Path) -> Result<Self, String> {
         let head = git_text(repo_root, &["rev-parse", "--verify", "HEAD"])
             .filter(|h| !h.is_empty())
@@ -670,8 +575,6 @@ impl RepoState {
         })
     }
 
-    /// The digest/pre-filter key: this state under the current digest and
-    /// pre-filter versions.
     pub fn state_key(&self) -> String {
         sha256_hex(
             &json!({
@@ -686,8 +589,6 @@ impl RepoState {
     }
 }
 
-/// Hash `git status -z` plus each listed path's size and mtime, so editing
-/// an already-dirty file still changes the fingerprint.
 fn tree_fingerprint(repo_root: &Path, status: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(status);
@@ -719,19 +620,10 @@ pub fn sha256_hex(text: &str) -> String {
     hex::encode(Sha256::digest(text.as_bytes()))
 }
 
-// --- The durable verdict cache ------------------------------------------------------
-
-/// Bumped whenever the cache file shape changes; an unrecognized version
-/// reads as empty.
 pub const DISCOVERY_CACHE_SCHEMA_VERSION: u64 = 1;
 
-/// At most this many repo states are retained (most recent first).
 pub const DISCOVERY_CACHE_MAX_ENTRIES: usize = 8;
 
-/// The cache file for a policy bound to no project (direct construction
-/// only): under `<repo>/.flywheel/logs/autopilot/`. A home project's cache
-/// lives beside its activity record in the project dir
-/// ([`crate::autopilot_run::autopilot_log_dir`]).
 pub fn default_discovery_cache_path(repo_root: &Path) -> PathBuf {
     repo_root
         .join(".flywheel")
@@ -740,22 +632,14 @@ pub fn default_discovery_cache_path(repo_root: &Path) -> PathBuf {
         .join(DISCOVERY_CACHE_FILENAME)
 }
 
-/// The discovery cache's file name inside the autopilot log dir.
 pub const DISCOVERY_CACHE_FILENAME: &str = "discovery-cache.json";
 
-/// One tier verdict, valid only under `key` (the rendered prompt and agent
-/// configuration it was produced with).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedVerdict {
     pub key: String,
     pub verdict: TierVerdict,
 }
 
-/// Everything cached for one repo state.
-///
-/// `consumed` records the finding ids already authored (emitted or
-/// dropped) at this state, so a reused verdict never re-authors the same
-/// finding into a duplicate task.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiscoveryCacheEntry {
     pub state_key: String,
@@ -770,7 +654,6 @@ pub struct DiscoveryCacheEntry {
 }
 
 impl DiscoveryCacheEntry {
-    /// The cached verdict for `tier` when it was produced under `key`.
     pub fn verdict_for(&self, tier: Tier, key: &str) -> Option<&TierVerdict> {
         self.verdicts
             .iter()
@@ -778,7 +661,6 @@ impl DiscoveryCacheEntry {
             .map(|c| &c.verdict)
     }
 
-    /// Store `verdict` under `key`, replacing any earlier one for its tier.
     pub fn put_verdict(&mut self, key: String, verdict: TierVerdict) {
         self.verdicts.retain(|c| c.verdict.tier != verdict.tier);
         self.verdicts.push(CachedVerdict { key, verdict });
@@ -786,19 +668,15 @@ impl DiscoveryCacheEntry {
     }
 }
 
-/// How one refill pass used the discovery-verdict cache.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum DiscoveryCacheStatus {
-    /// The pass never reached discovery (e.g. the queue was already full).
     #[default]
     NotConsulted,
-    /// The cache was off for this pass, with the reason.
     Disabled(String),
-    /// Every dispatchable tier was re-discovered.
     Miss,
-    /// Some tiers reused cached verdicts; the rest were re-discovered.
-    Partial { reused: Vec<Tier> },
-    /// Every dispatchable tier reused its cached verdict; no agent ran.
+    Partial {
+        reused: Vec<Tier>,
+    },
     Hit,
 }
 
@@ -823,8 +701,6 @@ struct DiscoveryCacheFile {
     entries: Vec<DiscoveryCacheEntry>,
 }
 
-/// The on-disk verdict cache: bounded by [`DISCOVERY_CACHE_MAX_ENTRIES`]
-/// and a TTL measured from each entry's creation.
 #[derive(Debug)]
 pub struct DiscoveryCache {
     path: PathBuf,
@@ -833,9 +709,6 @@ pub struct DiscoveryCache {
 }
 
 impl DiscoveryCache {
-    /// Load the cache at `path`, dropping entries older than `ttl_seconds`
-    /// at `now` (epoch seconds). A missing, malformed, or other-version
-    /// file loads empty.
     pub fn load(path: impl Into<PathBuf>, ttl_seconds: f64, now: f64) -> Self {
         let path = path.into();
         let entries = std::fs::read_to_string(&path)
@@ -870,20 +743,16 @@ impl DiscoveryCache {
         self.entries.is_empty()
     }
 
-    /// The live entry for `state_key`, if any.
     pub fn entry(&self, state_key: &str) -> Option<&DiscoveryCacheEntry> {
         self.entries.iter().find(|e| e.state_key == state_key)
     }
 
-    /// Insert or replace the entry for its state, most recent first,
-    /// evicting beyond [`DISCOVERY_CACHE_MAX_ENTRIES`].
     pub fn upsert(&mut self, entry: DiscoveryCacheEntry) {
         self.entries.retain(|e| e.state_key != entry.state_key);
         self.entries.insert(0, entry);
         self.entries.truncate(DISCOVERY_CACHE_MAX_ENTRIES);
     }
 
-    /// Persist atomically (write a sibling temp file, then rename).
     pub fn save(&self) -> std::io::Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -1026,7 +895,6 @@ mod tests {
         assert!(digest.contains("Cargo.toml (excerpt):\n[package]"));
         assert!(digest.contains("README.md (excerpt):\n# lib"));
         assert!(digest.chars().count() <= DIGEST_MAX_CHARS + "\n[... truncated]".len());
-        // Deterministic for the same state.
         assert_eq!(digest, build_repo_digest(&root, &inv, Some(&state.head)));
     }
 
@@ -1055,14 +923,12 @@ mod tests {
         let clean = RepoState::probe(&root).unwrap();
         assert_eq!(clean, RepoState::probe(&root).unwrap());
 
-        // Autopilot's own task emission never changes the key.
         write(&root, ".flywheel/tasks/active/autopilot/t.json", "{}");
         assert_eq!(
             clean.state_key(),
             RepoState::probe(&root).unwrap().state_key()
         );
 
-        // An uncommitted edit does, and so does a further edit to the same file.
         write(&root, "src/lib.rs", "pub fn g() {}\n");
         let dirty = RepoState::probe(&root).unwrap();
         assert_ne!(clean.state_key(), dirty.state_key());
@@ -1072,7 +938,6 @@ mod tests {
             RepoState::probe(&root).unwrap().state_key()
         );
 
-        // A new commit moves HEAD.
         git(&root, &["commit", "-qam", "second"]);
         let moved = RepoState::probe(&root).unwrap();
         assert_ne!(moved.head, clean.head);
@@ -1115,7 +980,6 @@ mod tests {
 
         let reloaded = DiscoveryCache::load(&path, 100.0, 1_050.0);
         assert_eq!(reloaded.entry("s0"), Some(&e));
-        // Past the TTL the entry is gone.
         assert!(DiscoveryCache::load(&path, 100.0, 1_100.0).is_empty());
 
         let mut bounded = DiscoveryCache::load(&path, 1e9, 1_000.0);

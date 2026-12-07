@@ -1,19 +1,3 @@
-//! The per-run shared state and the single authoritative state-write seam.
-//!
-//! [`Run`] bundles the mirroring store, the run telemetry, the shared
-//! in-memory lifecycle, the clocks, and the shutdown signal. Every status
-//! change in the harness goes through [`Run::append`] / [`Run::transition`]:
-//! the store folds the event onto the persisted projection, advances the
-//! lifecycle / attempts projections, and appends the event row in one
-//! atomic unit; the returned lifecycle is reconciled back into the shared
-//! in-memory copy (including `version`, the optimistic-concurrency key for
-//! the next append). State and timeline cannot diverge: the append *is*
-//! the transition.
-//!
-//! The lifecycle is shared behind a mutex because the steering-ledger
-//! observer appends `CommandApplied` facts from the invoker's watcher task
-//! while the harness is parked awaiting the iteration.
-
 use super::HarnessError;
 use super::telemetry::{MirroringStore, RunTelemetry, store_error_type};
 use crate::events::{AttemptFinalized, DomainEvent, DomainEventPayload, TransitionedTo};
@@ -28,14 +12,6 @@ use std::future::pending;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::watch;
 
-/// The operator shutdown signal (SIGINT / SIGTERM).
-///
-/// Trigger it from a signal handler or any supervisor; the harness
-/// observes it at the attempt boundary (the in-flight agent invocation and
-/// the rubric-judge await are the cancellation points), finalizes the open
-/// attempt `INTERNAL_ERROR`, emits `harness.interrupted`, transitions the
-/// lifecycle to `INTERRUPTED`, and returns [`HarnessError::Interrupted`] so
-/// the worker stops cleanly.
 #[derive(Clone, Debug)]
 pub struct ShutdownSignal {
     tx: Arc<watch::Sender<bool>>,
@@ -57,7 +33,6 @@ impl ShutdownSignal {
         }
     }
 
-    /// Request shutdown. Idempotent.
     pub fn trigger(&self) {
         let _ = self.tx.send(true);
     }
@@ -66,7 +41,6 @@ impl ShutdownSignal {
         *self.rx.borrow()
     }
 
-    /// Resolve once the signal has been triggered; never resolves otherwise.
     pub async fn triggered(&self) {
         let mut rx = self.rx.clone();
         if rx.wait_for(|triggered| *triggered).await.is_err() {
@@ -75,7 +49,6 @@ impl ShutdownSignal {
     }
 }
 
-/// Resolve when `signal` fires; pending forever when there is no signal.
 pub(super) async fn wait_shutdown(signal: Option<&ShutdownSignal>) {
     match signal {
         Some(signal) => signal.triggered().await,
@@ -83,23 +56,17 @@ pub(super) async fn wait_shutdown(signal: Option<&ShutdownSignal>) {
     }
 }
 
-/// Why an attempt body stopped before finalizing normally.
 #[derive(Debug)]
 pub(super) enum AttemptError {
-    /// The hang watchdog cancelled the invocation.
     Hang {
         timeout_seconds: f64,
         silence_seconds: f64,
     },
-    /// The wall-clock agent-iteration deadline cancelled the invocation.
     Deadline {
         ceiling_seconds: f64,
         elapsed_seconds: f64,
     },
-    /// Operator-driven shutdown (SIGINT/SIGTERM or an operator `interrupt`
-    /// command) surfaced mid-attempt.
     Interrupted,
-    /// An infrastructure failure (store, grader runner, filesystem).
     Failed(HarnessError),
 }
 
@@ -138,11 +105,8 @@ impl From<HarnessError> for AttemptError {
     }
 }
 
-/// Statuses from which the operator-interrupt finalizer can land cleanly on
-/// INTERRUPTED via a single transition.
 const INTERRUPTIBLE_STATUSES: [Status; 2] = [Status::Running, Status::Validating];
 
-/// The shared per-run context.
 pub(super) struct Run {
     pub store: Arc<MirroringStore>,
     pub telemetry: Arc<RunTelemetry>,
@@ -213,7 +177,6 @@ impl Run {
         self.telemetry.emit(kind, payload, attempt_number, None);
     }
 
-    /// Append one domain event and re-sync the shared lifecycle.
     pub fn append(&self, event: DomainEvent) -> Result<(), StoreError> {
         let mut lifecycle = self.lock();
         let folded = self.store.append_domain_event(&event, lifecycle.version)?;
@@ -233,7 +196,6 @@ impl Run {
         self.append(event)
     }
 
-    /// Apply one lifecycle transition by appending a `TransitionedTo` event.
     pub fn transition(&self, target: Status, error: &str) -> Result<(), StoreError> {
         self.append_payload(
             self.now(),
@@ -245,11 +207,6 @@ impl Run {
         )
     }
 
-    /// Persist the attempt's terminal fields and emit the finalization event.
-    ///
-    /// `stop_reason` is required: every finalize path names why the attempt
-    /// stopped, and a path the vocabulary does not name passes
-    /// [`StopReason::Crash`].
     pub fn finalize_attempt(
         &self,
         attempt: &mut Attempt,
@@ -294,12 +251,6 @@ impl Run {
         );
     }
 
-    /// Finalize an attempt whose invocation the hang watchdog or the
-    /// wall-clock deadline cancelled: close the open attempt
-    /// `INTERNAL_ERROR` and transition `running -> internal_error`. The
-    /// `harness.hang_detected` / `harness.deadline_exceeded` audit event
-    /// was emitted before the cancel. Idempotent against an already
-    /// finalized attempt.
     pub fn handle_timeout_class(
         &self,
         attempt: &mut Attempt,
@@ -315,17 +266,6 @@ impl Run {
         Ok(())
     }
 
-    /// In-band finalization for an operator-driven SIGINT/SIGTERM.
-    ///
-    /// Closes the open attempt as `INTERNAL_ERROR`, emits
-    /// `harness.interrupted`, and transitions the lifecycle to
-    /// `INTERRUPTED` (not a retry-source state, so the retry budget is
-    /// preserved). Idempotent: a lifecycle outside RUNNING / VALIDATING is
-    /// left untouched so a second signal during shutdown is safe. Never
-    /// fails: a store fault during the attempt finalization is swallowed
-    /// and one during the transition is surfaced as a `harness.crash`
-    /// event (`classification='interrupt_transition_failed'`) so the row
-    /// left in RUNNING / VALIDATING is observable for the stranded sweep.
     pub fn handle_interrupt(&self, attempt: Option<&mut Attempt>) {
         let from_status = self.status();
         if !INTERRUPTIBLE_STATUSES.contains(&from_status) {
@@ -362,8 +302,6 @@ impl Run {
                     stop_reason: Some(StopReason::OperatorInterrupted),
                 }),
             );
-            // Mirror finalize_stranded_lifecycle's telemetry shape so the
-            // in-band path and the out-of-band sweep share one signature.
             self.emit_attempt_finalized(attempt.number, Outcome::InternalError, reason);
         }
         if let Err(err) = self.transition(Status::Interrupted, "") {
@@ -380,7 +318,6 @@ impl Run {
     }
 }
 
-/// Coerce a `json!` object literal into the payload map type.
 pub(super) fn object(value: serde_json::Value) -> JsonObject {
     match value {
         serde_json::Value::Object(map) => map,

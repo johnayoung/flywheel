@@ -1,15 +1,3 @@
-//! The eval store: frozen-set index, resolved variants, runs, trials and
-//! their scores, reviews, and artifacts -- the eval layer's own tables in
-//! the project store (SQLite or Postgres), partitioned by `project_id` and
-//! versioned by their own `eval_schema_version` sentinel, like the
-//! orchestrator's. Set content and trial files live on disk (see
-//! [`crate::set`] and [`crate::trial`]); these rows index them.
-//!
-//! Trials are claimed with a lease so a runner that dies leaves its cells
-//! to the next one ([`EvalStore::claim_next`]): the claim is an optimistic
-//! `UPDATE .. WHERE version = ?`, so two runners on one store never run the
-//! same cell.
-
 use chrono::{DateTime, Utc};
 
 use flywheel_core::store::SchemaUpgrade;
@@ -27,11 +15,8 @@ fn upgraded(from: flywheel_core::store_sqlite::Recorded) -> SchemaUpgrade {
     }
 }
 
-/// This build's eval schema version.
 pub const CURRENT_EVAL_SCHEMA_VERSION: u32 = 1;
-/// The eval schema-version sentinel table.
 pub const EVAL_VERSION_TABLE: &str = "eval_schema_version";
-/// Every eval table but the sentinel.
 pub const EVAL_TABLES: [&str; 8] = [
     "eval_sets",
     "eval_variants",
@@ -42,9 +27,7 @@ pub const EVAL_TABLES: [&str; 8] = [
     "eval_trial_reviews",
     "eval_trial_artifacts",
 ];
-/// The SQLite DDL.
 pub const SCHEMA_SQL: &str = include_str!("../schema/eval-schema.sql");
-/// The Postgres DDL (the same tables and columns).
 pub const SCHEMA_SQL_POSTGRES: &str = include_str!("../schema/eval-schema-postgres.sql");
 
 #[derive(Debug, thiserror::Error)]
@@ -68,12 +51,10 @@ pub(crate) fn schema_error(observed: Option<u32>) -> EvalStoreError {
     EvalStoreError::Schema { observed }
 }
 
-/// Fixed-width UTC text: text order is time order on both backends.
 pub fn ts(at: DateTime<Utc>) -> String {
     at.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
 }
 
-/// Parse [`ts`] text (or any RFC 3339).
 pub fn parse_ts(text: &str) -> Result<DateTime<Utc>, EvalStoreError> {
     DateTime::parse_from_rfc3339(text.trim())
         .map(|t| t.with_timezone(&Utc))
@@ -83,8 +64,6 @@ pub fn parse_ts(text: &str) -> Result<DateTime<Utc>, EvalStoreError> {
 fn opt_ts(text: Option<String>) -> Result<Option<DateTime<Utc>>, EvalStoreError> {
     text.as_deref().map(parse_ts).transpose()
 }
-
-// --- Rows -----------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetRow {
@@ -104,14 +83,10 @@ pub struct VariantRow {
     pub created_at: DateTime<Utc>,
 }
 
-/// Where a run stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStatus {
-    /// Cells still to run.
     Running,
-    /// Stopped short by its budget, quota, or the operator; resumable.
     Paused,
-    /// Every cell ran.
     Done,
 }
 
@@ -142,7 +117,6 @@ pub struct RunRow {
     pub set_hash: String,
     pub k: u32,
     pub seed: u64,
-    /// Comma-separated metric names declared primary at launch.
     pub primary_metrics: String,
     pub budget_usd: Option<f64>,
     pub pipeline: String,
@@ -151,7 +125,6 @@ pub struct RunRow {
     pub started_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
     pub analysis_md_hash: Option<String>,
-    /// Everything else the run was launched with (JSON object).
     pub options_json: String,
 }
 
@@ -162,15 +135,12 @@ pub struct RunVariantRow {
     pub label: String,
 }
 
-/// Where a trial stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrialStatus {
     Pending,
     Running,
-    /// Ran and was graded (its oracle verdict and validity say how it went).
     Done,
-    /// The machinery failed (not the agent): excluded from the scores.
     InfraError,
 }
 
@@ -195,7 +165,6 @@ impl TrialStatus {
     }
 }
 
-/// One trial: a cell of variants x tasks x k, and what it produced.
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct TrialRow {
     pub trial_id: String,
@@ -209,9 +178,7 @@ pub struct TrialRow {
     pub overlay_hash: Option<String>,
     pub final_commit: Option<String>,
     pub final_where: Option<String>,
-    /// `pass`, `fail`, or `error` (the held-out oracle on the final commit).
     pub oracle: Option<String>,
-    /// `valid`, `contaminated`, `suspect`, or `voided`.
     pub validity: Option<String>,
     pub validity_detail: Option<String>,
     pub cost_usd: f64,
@@ -231,7 +198,6 @@ pub struct TrialRow {
 }
 
 impl TrialRow {
-    /// A pending cell.
     pub fn planned(
         trial_id: String,
         ordinal: u32,
@@ -259,7 +225,6 @@ impl TrialRow {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CheckRow {
     pub trial_id: String,
-    /// `oracle` or `rubric`.
     pub source: String,
     pub check_id: String,
     pub passed: bool,
@@ -286,9 +251,6 @@ pub struct ArtifactRow {
     pub bytes: u64,
 }
 
-// --- Store ----------------------------------------------------------------------------
-
-/// The eval store over one backend, scoped to one project partition.
 pub struct EvalStore {
     db: std::sync::Mutex<Box<dyn Db>>,
     partition: String,
@@ -372,12 +334,10 @@ fn tokens(n: u64) -> Value {
 }
 
 impl EvalStore {
-    /// The eval tables in the SQLite store at `path`.
     pub fn open_sqlite(path: &std::path::Path, partition: &str) -> Result<Self, EvalStoreError> {
         Ok(Self::over(Box::new(SqliteDb::open(path)?), partition))
     }
 
-    /// The eval tables in the Postgres store at `dsn`, under `schema`.
     pub fn connect_postgres(
         dsn: &str,
         schema: &str,
@@ -389,9 +349,6 @@ impl EvalStore {
         ))
     }
 
-    /// `fw db upgrade`'s eval half for the SQLite store at `path`: create
-    /// the eval tables when absent (schema 1 is the first, so nothing older
-    /// exists to migrate); a store at another version is refused.
     pub fn upgrade_sqlite(path: &std::path::Path) -> Result<SchemaUpgrade, EvalStoreError> {
         let from = {
             let conn = rusqlite::Connection::open(path)
@@ -403,7 +360,6 @@ impl EvalStore {
         Ok(upgraded(from))
     }
 
-    /// `fw db upgrade`'s eval half for Postgres (see [`Self::upgrade_sqlite`]).
     pub fn upgrade_postgres(dsn: &str, schema: &str) -> Result<SchemaUpgrade, EvalStoreError> {
         let from = flywheel_core::store_postgres::PostgresStore::recorded_versions(
             dsn,
@@ -418,7 +374,6 @@ impl EvalStore {
         Ok(upgraded(from))
     }
 
-    /// A private in-memory store (tests).
     pub fn in_memory(partition: &str) -> Result<Self, EvalStoreError> {
         Ok(Self::over(Box::new(SqliteDb::in_memory()?), partition))
     }
@@ -444,9 +399,6 @@ impl EvalStore {
         Value::text(self.partition.clone())
     }
 
-    // --- sets ---
-
-    /// Index a frozen set version; a version already indexed is refused.
     pub fn put_set(&self, set: &SetRow) -> Result<(), EvalStoreError> {
         let n = self.db().execute(
             "INSERT INTO eval_sets (project_id, name, version, hash, created_at, task_count, path)
@@ -470,7 +422,6 @@ impl EvalStore {
         Ok(())
     }
 
-    /// Every indexed set version, by name then version.
     pub fn sets(&self) -> Result<Vec<SetRow>, EvalStoreError> {
         let rows = self.db().query(
             "SELECT name, version, hash, created_at, task_count, path FROM eval_sets
@@ -491,9 +442,6 @@ impl EvalStore {
             .collect()
     }
 
-    // --- variants ---
-
-    /// Record a resolved variant (idempotent by hash).
     pub fn put_variant(&self, v: &VariantRow) -> Result<(), EvalStoreError> {
         self.db().execute(
             "INSERT INTO eval_variants (project_id, hash, name, resolved_json, created_at)
@@ -527,9 +475,6 @@ impl EvalStore {
             .transpose()
     }
 
-    // --- runs ---
-
-    /// Create a run, its variants, and every planned cell, atomically.
     pub fn create_run(
         &self,
         run: &RunRow,
@@ -632,7 +577,6 @@ impl EvalStore {
             .collect()
     }
 
-    /// Set a run's status (and its end, when it ends).
     pub fn set_run_status(
         &self,
         run_id: &str,
@@ -651,7 +595,6 @@ impl EvalStore {
         Ok(())
     }
 
-    /// Record the review brief's hash a run was read with.
     pub fn set_analysis_hash(&self, run_id: &str, hash: &str) -> Result<(), EvalStoreError> {
         self.db().execute(
             "UPDATE eval_runs SET analysis_md_hash = ?3 WHERE project_id = ?1 AND run_id = ?2",
@@ -660,7 +603,6 @@ impl EvalStore {
         Ok(())
     }
 
-    /// Raise (or set) a run's budget cap.
     pub fn set_run_budget(
         &self,
         run_id: &str,
@@ -673,9 +615,6 @@ impl EvalStore {
         Ok(())
     }
 
-    // --- trials ---
-
-    /// Every cell of a run, in launch order.
     pub fn trials(&self, run_id: &str) -> Result<Vec<TrialRow>, EvalStoreError> {
         let rows = self.db().query(
             &format!(
@@ -687,7 +626,6 @@ impl EvalStore {
         rows.iter().map(trial_of).collect()
     }
 
-    /// Every trial of every run in the partition (the estimator's history).
     pub fn all_trials(&self) -> Result<Vec<TrialRow>, EvalStoreError> {
         let rows = self.db().query(
             &format!("SELECT {TRIAL_COLUMNS} FROM eval_trials WHERE project_id = ?1 ORDER BY run_id, ordinal"),
@@ -710,10 +648,6 @@ impl EvalStore {
             .ok_or_else(|| EvalStoreError::NotFound(format!("no trial {trial_id} in run {run_id}")))
     }
 
-    /// Claim the first cell (in launch order) that is pending, or running
-    /// under a lease that has run out, for `worker` until `lease_until`.
-    /// `skip` passes over cells the caller cannot take now. `None` when no
-    /// cell is claimable.
     pub fn claim_next(
         &self,
         run_id: &str,
@@ -763,8 +697,6 @@ impl EvalStore {
         )))
     }
 
-    /// Extend `worker`'s lease on a running cell; false when it is no longer
-    /// `worker`'s.
     pub fn renew(
         &self,
         run_id: &str,
@@ -787,7 +719,6 @@ impl EvalStore {
         Ok(n == 1)
     }
 
-    /// Put a claimed cell back to pending (a stop before it ran).
     pub fn release(
         &self,
         run_id: &str,
@@ -809,8 +740,6 @@ impl EvalStore {
         Ok(())
     }
 
-    /// Record a finished cell's outcome. Refused unless `worker` still
-    /// holds it (a runner whose lease ran out and was taken over loses).
     pub fn finish(&self, run_id: &str, worker: &str, t: &TrialRow) -> Result<(), EvalStoreError> {
         let n = self.db().execute(
             "UPDATE eval_trials SET status = ?5, overlay_hash = ?6, final_commit = ?7,
@@ -856,8 +785,6 @@ impl EvalStore {
         Ok(())
     }
 
-    /// Change a finished cell's validity (a suspect pass confirmed or
-    /// cleared by the operator).
     pub fn set_validity(
         &self,
         run_id: &str,
@@ -884,8 +811,6 @@ impl EvalStore {
         Ok(())
     }
 
-    /// Put a stopped cell back to pending for a retry (an infra error's
-    /// one re-queue).
     pub fn requeue(&self, run_id: &str, trial_id: &str) -> Result<(), EvalStoreError> {
         self.db().execute(
             "UPDATE eval_trials SET status = 'pending', claimed_by = NULL, lease_expires_at = NULL,
@@ -896,9 +821,6 @@ impl EvalStore {
         Ok(())
     }
 
-    // --- checks, reviews, artifacts ---
-
-    /// Replace a trial's per-constraint scores from one source.
     pub fn put_checks(
         &self,
         run_id: &str,
@@ -957,7 +879,6 @@ impl EvalStore {
             .collect()
     }
 
-    /// Record (or replace) a trial's transcript review.
     pub fn put_review(&self, run_id: &str, r: &ReviewRow) -> Result<(), EvalStoreError> {
         self.db().execute(
             "INSERT INTO eval_trial_reviews (project_id, run_id, trial_id, reader_model, verdict,
@@ -1009,7 +930,6 @@ impl EvalStore {
             .collect()
     }
 
-    /// Record the operator's decision on a reviewed trial.
     pub fn decide_review(
         &self,
         run_id: &str,
@@ -1036,7 +956,6 @@ impl EvalStore {
         Ok(())
     }
 
-    /// Record a trial's kept files and their digests (replacing earlier ones).
     pub fn put_artifacts(
         &self,
         run_id: &str,

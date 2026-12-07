@@ -1,32 +1,3 @@
-//! Bridge from the `flywheel-agents` runtime to the harness invoke seam.
-//!
-//! [`AgentsInvoker`] builds the harness [`InvokeFn`]: one call drives one
-//! agent iteration through [`AgentRuntime::start`], streams every normalized
-//! [`AgentEvent`] to the per-message observer (hang-watchdog liveness and
-//! telemetry), enforces transcript hard limits mid-run via
-//! [`enforce_transcript_limits`] (cancelling the run on the first breach),
-//! runs the in-run control watcher over the live [`AgentControl`]
-//! (operator `interrupt` / `say` / `set_model`, the context-usage observer,
-//! the recovery request, the checkpoint nudge), and folds the
-//! [`CompletedRun`] onto an [`IterationResult`] with
-//! [`completed_run_to_iteration_result`] (field mapping specified in
-//! `docs/agent-harness.md` section 15.1).
-//!
-//! A lost closing envelope on a cleanly finished iteration
-//! ([`iteration_envelope_is_salvageable`]) is salvaged by resuming the same
-//! native session with [`ENVELOPE_SALVAGE_PROMPT`] -- the CLI transport's
-//! equivalent of re-prompting the live SDK session -- and only a VALID
-//! re-emitted envelope is adopted via [`merge_salvaged_iteration`].
-//!
-//! [`ColdSession`] is the shared "fresh session, full skill surface, auto
-//! permissions, turn cap" runner behind the rubric judge
-//! ([`crate::grader_rubric::AgentsJudgeInvoke`]) and the recovery summarizer
-//! ([`crate::recovery_summarizer::AgentsSummarizerInvoke`]).
-//!
-//! There is no vendor SDK: every agent runs through the
-//! claude-code (or codex) adapter under an [`ExecutionHost`], so this module
-//! is the single agent-driving boundary.
-
 use crate::envelope::{EnvelopeResult, parse_envelope};
 use crate::grader_transcript::{TranscriptCounter, first_breach};
 use crate::invoker::{
@@ -54,29 +25,16 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
-/// The runtime's own failure marker for a run it cancelled on request.
 const RUNTIME_CANCELLED: &str = "cancelled";
 
-/// Receives each recorded message (the serialized normalized event) the
-/// instant it arrives, before the iteration result is assembled. A
-/// panicking observer is contained so a faulty live renderer can never break
-/// the agent run.
 pub type MessageObserver = Arc<dyn Fn(&Value) + Send + Sync>;
 
-/// The per-iteration callbacks the harness threads into an invocation.
-///
-/// All optional; a default-constructed value leaves every seam dormant.
 #[derive(Clone, Default)]
 pub struct InvocationObservers {
-    /// Per-message persistence / liveness observer.
     pub on_message: Option<MessageObserver>,
-    /// Mid-turn context-occupancy readings, once per watcher poll.
     pub context_observer: Option<ContextUsageObserver>,
-    /// The harness's mid-turn recovery request.
     pub recovery_interrupt: Option<RecoverySignal>,
-    /// Steering-ledger seam: fired once per applied control command.
     pub on_command_applied: Option<CommandAppliedObserver>,
-    /// Git-free progress probe for the checkpoint nudge.
     pub checkpoint_progress_probe: Option<ProgressProbe>,
 }
 
@@ -95,21 +53,6 @@ impl fmt::Debug for InvocationObservers {
     }
 }
 
-/// The harness's request to stop an in-flight invocation and the
-/// invoker's acknowledgement that it owns a process whose termination the
-/// harness must wait for.
-///
-/// Dropping an invocation future only *requests* cancellation of a run
-/// whose teardown (SIGTERM, grace, SIGKILL, reap) happens elsewhere, so a
-/// retry could otherwise start a new agent in the same worktree while the
-/// old one is still alive. Instead the harness calls [`abort`] and keeps
-/// awaiting the invocation; an invoker that [`bind`]s the handle cancels
-/// its run on abort and resolves only once the agent is gone. An invoker
-/// that never binds (a scripted test double) owns no process, so the
-/// harness drops it immediately.
-///
-/// [`abort`]: InvocationAbort::abort
-/// [`bind`]: InvocationAbort::bind
 #[derive(Debug, Clone)]
 pub struct InvocationAbort {
     aborted: watch::Sender<bool>,
@@ -130,7 +73,6 @@ impl InvocationAbort {
         }
     }
 
-    /// Request the invocation stop. Idempotent.
     pub fn abort(&self) {
         self.aborted.send_replace(true);
     }
@@ -139,15 +81,11 @@ impl InvocationAbort {
         *self.aborted.borrow()
     }
 
-    /// Resolve once [`InvocationAbort::abort`] has been called.
     pub async fn aborted(&self) {
         let mut rx = self.aborted.subscribe();
-        // The sender lives in `self`, so the channel cannot close here.
         let _ = rx.wait_for(|aborted| *aborted).await;
     }
 
-    /// Declare that this invocation drives a process the harness must
-    /// wait on after an abort.
     pub fn bind(&self) {
         self.bound.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -157,34 +95,20 @@ impl InvocationAbort {
     }
 }
 
-/// The data handed to the harness's invoke callable for one iteration.
-///
-/// Decoupled from the invoker so the harness can hand the transcript graders
-/// (enforced mid-run as hard limits), the attempt / iteration context, the
-/// checkpoint-nudge inputs, and the session to resume to a substitutable
-/// transport without each invoker re-deriving them.
 #[derive(Clone, Default)]
 pub struct InvocationRequest {
     pub prompt: String,
     pub transcript_graders: Vec<TranscriptGrader>,
     pub attempt_number: u32,
     pub iteration_number: u32,
-    /// Remaining-wall-time threshold for the checkpoint nudge; `None` or
-    /// non-positive disables it.
     pub checkpoint_nudge_seconds: Option<f64>,
-    /// The resolved `AGENT_ITERATION` ceiling the nudge measures against;
-    /// `None` (unbounded) disables it.
     pub agent_iteration_ceiling_seconds: Option<f64>,
-    /// Native session to resume; `None` starts a fresh session.
     pub resume_session_id: Option<String>,
     pub observers: InvocationObservers,
-    /// The harness's stop request for this invocation; `None` when the
-    /// caller never aborts (it awaits the invocation to completion).
     pub abort: Option<InvocationAbort>,
 }
 
 impl InvocationRequest {
-    /// A fresh-session request for `prompt` with every seam dormant.
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
             prompt: prompt.into(),
@@ -215,23 +139,14 @@ impl fmt::Debug for InvocationRequest {
     }
 }
 
-/// The future one agent iteration resolves to.
 pub type InvokeFuture = Pin<Box<dyn Future<Output = IterationResult> + Send>>;
 
-/// One agent iteration as a shareable async function.
 pub type InvokeFn = Arc<dyn Fn(InvocationRequest) -> InvokeFuture + Send + Sync>;
 
-/// Run `f`, containing a panic: observers are best-effort by contract.
 fn guarded(f: impl FnOnce()) {
     let _ = catch_unwind(AssertUnwindSafe(f));
 }
 
-// --- The fold ---------------------------------------------------------------------
-
-/// Serialize one normalized event into the message shape the invoker
-/// records (`IterationResult::messages`) and the transcript counter reads:
-/// `{"type": "<event type>", "payload": {...}, "source", "native_type",
-/// "sequence", "timestamp"}`.
 pub fn event_to_message(event: &AgentEvent) -> Value {
     serde_json::to_value(event).unwrap_or_else(|_| {
         json!({
@@ -274,12 +189,6 @@ fn api_error_status(messages: &[Value]) -> Option<u16> {
     })
 }
 
-/// Pure fold: `CompletedRun` + the recorded messages -> `IterationResult`.
-///
-/// `api_error_status` is read from the recorded `session.finished` message
-/// (the fold does not carry it); `result_is_error` is `None` when the agent
-/// never emitted its terminal envelope. Rate-limit events and permission
-/// denials are carried as their JSON forms.
 pub fn completed_run_to_iteration_result(
     completed: &CompletedRun,
     messages: Vec<Value>,
@@ -336,10 +245,6 @@ pub fn completed_run_to_iteration_result(
     IterationResult {
         transcript: completed.final_text.clone(),
         messages,
-        // The latest answer carries the envelope: a process that answered
-        // more than once (re-entered by a background task that ended after
-        // its turn) said one envelope per answer, and the last supersedes
-        // the rest. Two in one answer stay a duplicate.
         envelope: parse_envelope(if completed.last_segment_text.is_empty() {
             &completed.final_text
         } else {
@@ -351,17 +256,8 @@ pub fn completed_run_to_iteration_result(
     }
 }
 
-/// Largest credential file accepted (matches the hub's account token cap).
 pub const MAX_CREDENTIAL_BYTES: usize = 4096;
 
-/// A credential the agent process authenticates with: the token in
-/// `token_file`, handed to the agent as `env` with `removed_env` (the
-/// variables that would outrank it) removed from its environment.
-///
-/// The file is read at every spawn ([`AgentCredential::apply`]), never
-/// cached, so a token replaced between attempts reaches the next one. The
-/// token itself is never held here: `Debug` shows only the variable name
-/// and the path, and read errors name the path, never the contents.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AgentCredential {
     pub env: String,
@@ -380,8 +276,6 @@ impl fmt::Debug for AgentCredential {
 }
 
 impl AgentCredential {
-    /// The token, read now: surrounding whitespace trimmed (a trailing
-    /// newline is not part of it), one non-empty printable word.
     pub fn read_token(&self) -> Result<String, AgentError> {
         let path = self.token_file.display();
         let raw = std::fs::read(&self.token_file).map_err(|e| {
@@ -409,9 +303,6 @@ impl AgentCredential {
         Ok(token.to_owned())
     }
 
-    /// Put the current token onto `configuration`: `env` set to it, every
-    /// `removed_env` variable dropped from the configured extras and denied
-    /// from the inherited environment.
     pub fn apply(&self, configuration: &mut AgentConfiguration) -> Result<(), AgentError> {
         let token = self.read_token()?;
         for name in &self.removed_env {
@@ -425,9 +316,6 @@ impl AgentCredential {
     }
 }
 
-/// The result for a run that never started (adapter lookup, spawn, or
-/// authentication-policy failure): no transcript, a missing envelope, and
-/// the runtime's error code as the failure type.
 pub fn startup_failure_result(err: &AgentError) -> IterationResult {
     IterationResult {
         transcript: String::new(),
@@ -444,11 +332,6 @@ pub fn startup_failure_result(err: &AgentError) -> IterationResult {
     }
 }
 
-// --- The invoker -------------------------------------------------------------------
-
-/// The agents-backed harness invoker: one configured agent, one working
-/// directory, one optional control plane; [`AgentsInvoker::invoke`] drives
-/// one iteration.
 pub struct AgentsInvoker {
     runtime: Arc<AgentRuntime>,
     configuration: AgentConfiguration,
@@ -475,9 +358,6 @@ impl fmt::Debug for AgentsInvoker {
 }
 
 impl AgentsInvoker {
-    /// An invoker for `configuration` running in `working_directory` on the
-    /// default runtime (default registry, local host), with lost-envelope
-    /// salvage enabled.
     pub fn new(configuration: AgentConfiguration, working_directory: impl Into<PathBuf>) -> Self {
         Self {
             runtime: Arc::new(AgentRuntime::new()),
@@ -497,40 +377,31 @@ impl AgentsInvoker {
         self
     }
 
-    /// Run under `host` instead of the runtime's default host (the Docker
-    /// backend passes its `DockerExecHost` here).
     pub fn with_host(mut self, host: Arc<dyn ExecutionHost>) -> Self {
         self.host = Some(host);
         self
     }
 
-    /// A dedicated sink for raw and normalized events (telemetry of the
-    /// native envelopes); the per-message observer sees normalized events
-    /// regardless.
     pub fn with_sink(mut self, sink: Arc<dyn EventSink>) -> Self {
         self.sink = Some(sink);
         self
     }
 
-    /// Hard wall-clock ceiling per run, enforced by the runtime.
     pub fn with_timeout_seconds(mut self, timeout_seconds: Option<f64>) -> Self {
         self.timeout_seconds = timeout_seconds;
         self
     }
 
-    /// Wire the store-routed control plane (operator steering).
     pub fn with_control_plane(mut self, plane: ControlPlane) -> Self {
         self.control_plane = Some(plane);
         self
     }
 
-    /// Authenticate every spawn with `credential` (read at each spawn).
     pub fn with_credential(mut self, credential: Option<AgentCredential>) -> Self {
         self.credential = credential;
         self
     }
 
-    /// Enable or disable the lost-envelope salvage re-prompt.
     pub fn with_envelope_salvage(mut self, enabled: bool) -> Self {
         self.salvage_lost_envelope = enabled;
         self
@@ -585,14 +456,6 @@ impl AgentsInvoker {
         })
     }
 
-    /// Drive exactly one agent iteration and return its structured result.
-    ///
-    /// Never fails at the type level: a run that could not start, crashed,
-    /// timed out, or was cancelled reports through `IterationResult::failure`
-    /// (`error_type` is the runtime's code, [`FAILURE_OPERATOR_INTERRUPT`],
-    /// or [`FAILURE_HARNESS_RECOVERY`]). A run cut off by a transcript hard
-    /// limit ends cleanly (no failure) with whatever was observed; the
-    /// grader stage records the breach.
     pub async fn invoke(&self, request: InvocationRequest) -> IterationResult {
         if let Some(abort) = &request.abort {
             abort.bind();
@@ -619,12 +482,6 @@ impl AgentsInvoker {
         if !self.supports_resume() {
             return base;
         }
-        // Lost-envelope salvage: the agent finished its turn but the closing
-        // envelope did not survive. Resume the SAME native session and ask
-        // for just the envelope -- one bounded attempt -- so the completed
-        // work is not thrown away. Only a VALID re-emitted envelope is
-        // adopted; anything else leaves the original result untouched so a
-        // genuinely broken agent still finalizes as a protocol failure.
         let salvage = self
             .run_once(&request, ENVELOPE_SALVAGE_PROMPT, Some(&session_id))
             .await;
@@ -650,9 +507,6 @@ impl AgentsInvoker {
             Err(err) => return startup_failure_result(&err),
         };
         let cancel = active.cancel.clone();
-        // A harness abort cancels the run; the drain below then ends and
-        // `finish` resolves only after the runtime has terminated and
-        // reaped the agent's process tree.
         let abort_forward = request.abort.clone().map(|abort| {
             let cancel = cancel.clone();
             tokio::spawn(async move {
@@ -705,8 +559,6 @@ impl AgentsInvoker {
                     );
                 }
                 WatcherStop::Finished if breached => {
-                    // A transcript hard limit ended the stream: a clean end
-                    // of iteration, not a transport failure.
                     result.failure = None;
                 }
                 WatcherStop::Finished => {}
@@ -740,10 +592,6 @@ impl AgentsInvoker {
         watcher.with_checkpoint_nudge(nudge)
     }
 
-    /// Forward every normalized event to the observer and the recorded
-    /// message list, stopping the stream (and reporting `true`) at the first
-    /// transcript-limit breach. After a breach the remaining buffered events
-    /// are still recorded so telemetry stays complete.
     async fn drain_events(
         &self,
         active: &mut ActiveRun,
@@ -757,10 +605,6 @@ impl AgentsInvoker {
             }
             messages.push(msg);
         };
-        // The same contract as `enforce_transcript_limits`: every forwarded
-        // message updates the counter, and the first grader breach ends the
-        // stream. Written out as a loop over the channel so the future stays
-        // `Send` for the boxed `InvokeFn`.
         let graders = &request.transcript_graders;
         let mut counter = TranscriptCounter::start();
         let mut breached = false;
@@ -786,7 +630,6 @@ impl AgentsInvoker {
         (messages, breached)
     }
 
-    /// Package the invoker as the harness [`InvokeFn`].
     pub fn into_invoke_fn(self) -> InvokeFn {
         let invoker = Arc::new(self);
         Arc::new(move |request: InvocationRequest| {
@@ -810,16 +653,10 @@ fn override_failure(result: &mut IterationResult, error_type: &str, message: Str
     });
 }
 
-/// Build the harness [`InvokeFn`] backed by the flywheel-agents runtime.
 pub fn make_agents_invoke(invoker: AgentsInvoker) -> InvokeFn {
     invoker.into_invoke_fn()
 }
 
-// --- Cold sessions ------------------------------------------------------------------
-
-/// The configuration every cold (judge / summarizer) session starts from:
-/// `auto` permissions, the full skill surface, a turn cap, and the model
-/// resolved by the caller (`None` falls through to the agent's default).
 pub fn cold_session_configuration(
     agent_id: &str,
     model: Option<&str>,
@@ -835,24 +672,18 @@ pub fn cold_session_configuration(
     configuration
 }
 
-/// What a cold session produced.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColdSessionOutput {
-    /// The agent's concatenated assistant text.
     pub text: String,
-    /// The model the agent reported on `session.started`, when it did.
     pub model: Option<String>,
     pub usage: Option<Usage>,
     pub session_id: Option<String>,
 }
 
-/// A cold session failed before producing its text.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ColdSessionError {
-    /// The run could not start (unknown agent, spawn failure, policy).
     #[error("{0}")]
     Start(AgentError),
-    /// The agent process or transport failed mid-run.
     #[error("{error_type}: {message}")]
     Run {
         error_type: String,
@@ -862,7 +693,6 @@ pub enum ColdSessionError {
     },
 }
 
-/// Captures the model the agent announced on `session.started`.
 #[derive(Default)]
 struct ModelCapture {
     model: Mutex<Option<String>>,
@@ -881,8 +711,6 @@ impl EventSink for ModelCapture {
     }
 }
 
-/// A fresh-per-call agent session runner: no session inheritance, cwd set
-/// to the worktree supplied per call.
 pub struct ColdSession {
     runtime: Arc<AgentRuntime>,
     host: Option<Arc<dyn ExecutionHost>>,
@@ -903,13 +731,10 @@ impl fmt::Debug for ColdSession {
 }
 
 impl ColdSession {
-    /// A cold session for `agent_id` from [`cold_session_configuration`].
     pub fn new(agent_id: &str, model: Option<&str>, max_turns: u32) -> Self {
         Self::with_configuration(cold_session_configuration(agent_id, model, max_turns))
     }
 
-    /// A cold session from an explicit configuration (the caller owns the
-    /// permission / skills choices).
     pub fn with_configuration(configuration: AgentConfiguration) -> Self {
         Self {
             runtime: Arc::new(AgentRuntime::new()),
@@ -920,7 +745,6 @@ impl ColdSession {
         }
     }
 
-    /// Authenticate every run with `credential` (read at each run).
     pub fn with_credential(mut self, credential: Option<AgentCredential>) -> Self {
         self.credential = credential;
         self
@@ -952,8 +776,6 @@ impl ColdSession {
         &self.configuration
     }
 
-    /// Run `prompt` in a fresh session rooted at `worktree`. `model_override`
-    /// replaces the configured model for this call only.
     pub async fn run(
         &self,
         prompt: &str,
@@ -1006,30 +828,12 @@ impl ColdSession {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    //! A deterministic fake claude-code CLI written to a tempdir at test
-    //! time (a POSIX sh script emitting canned stream-json lines), plus the
-    //! configuration that runs it through `/bin/sh`.
-
     use flywheel_agents::{AgentConfiguration, PermissionPolicy};
     use serde_json::json;
     use std::path::{Path, PathBuf};
 
     pub const SCENARIO_VAR: &str = "CORE_FAKE_SCENARIO";
 
-    /// Scenarios: `envelope` (clean iteration with a valid LOOP_STATUS),
-    /// `no_envelope` (clean `end_turn` without an envelope; with
-    /// `--resume=sess-core` on argv it re-emits just the envelope),
-    /// `turns` (four assistant turns then a long sleep), `inject` (echoes
-    /// the second stdin line's content), `control` (acknowledges one
-    /// control request and reports its subtype), `interrupt` (acknowledges
-    /// one control request then sleeps), `crash` (exit 3), `verdict`
-    /// (a RUBRIC_VERDICT naming the `--model` / `--max-turns` it received),
-    /// `handoff` (a RECOVERY_HANDOFF), `no_verdict` (prose only), `tree`
-    /// (records a graceful SIGTERM in `terminated.marker` and leaves a
-    /// SIGTERM-ignoring grandchild whose pid lands in `grandchild.pid`),
-    /// `reentered` (answers with a `continue` envelope, then is re-entered
-    /// by a background task and answers again with `verify`), `twice`
-    /// (two envelopes in one answer).
     pub const FAKE_CLAUDE: &str = r#"#!/bin/sh
 IFS= read -r FIRST_LINE || true
 MODEL=default; MAXT=none; PREV=""
@@ -1162,9 +966,6 @@ esac
         path
     }
 
-    /// A claude-code configuration that runs the fake through `/bin/sh`
-    /// (never exec-ing the freshly written file: parallel spawns can briefly
-    /// hold the write fd) under `scenario`.
     pub fn fake_configuration(script: &Path, scenario: &str) -> AgentConfiguration {
         let mut configuration = AgentConfiguration::new("claude-code");
         configuration.permission_policy = PermissionPolicy::Auto;
@@ -1246,8 +1047,6 @@ mod tests {
             event_count: 4,
         }
     }
-
-    // --- the fold --------------------------------------------------------------
 
     #[test]
     fn fold_maps_signals_fields() {
@@ -1426,8 +1225,6 @@ mod tests {
         assert_eq!(cfg.option_str("skills"), Some("all"));
     }
 
-    // --- end to end through the real runtime + fake CLI ---------------------------
-
     struct Fixture {
         _dir: tempfile::TempDir,
         script: PathBuf,
@@ -1469,9 +1266,6 @@ mod tests {
         (plane, log)
     }
 
-    /// reland-verb-t1 (noise floor, 2026-11-19): a background check.sh
-    /// re-entered the session after its envelope; every answer's envelope
-    /// counted toward one, so the attempt failed "duplicate envelope".
     #[tokio::test]
     async fn a_re_entered_process_is_judged_by_its_latest_answer() {
         let fx = fixture();
@@ -1485,7 +1279,6 @@ mod tests {
         assert_eq!(result.signals.num_turns, Some(5));
         assert!(result.transcript.contains("gate running"));
 
-        // Two envelopes in one answer are still a duplicate.
         let result = invoker(&fx, "twice")
             .invoke(InvocationRequest::new("do the thing"))
             .await;
@@ -1540,10 +1333,6 @@ mod tests {
         let started = Instant::now();
         let result = invoker(&fx, "turns").invoke(request).await;
         assert!(started.elapsed() < Duration::from_secs(10));
-        // A clean end of iteration: no transport failure, no terminal
-        // envelope (the agent was cut off before its result line). Events
-        // the agent had already buffered past the breach are still recorded
-        // for telemetry, so at least the breaching turn is observed.
         assert_eq!(result.failure, None);
         assert_eq!(result.signals.result_subtype, None);
         assert_eq!(result.signals.stop_reason, None);
@@ -1589,7 +1378,6 @@ mod tests {
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].1.command_kind, "say");
         assert_eq!(facts[0].1.command_id, Some(1));
-        // Claim-once: the row is no longer pending.
         assert!(
             store
                 .claim_commands("run-1", Utc::now())
@@ -1662,8 +1450,6 @@ mod tests {
         request.observers.context_observer = Some(Arc::new(move |reading| {
             sink.lock().unwrap().push(reading.clone());
         }));
-        // The `control` scenario answers exactly one control request (the
-        // watcher's first context-usage read) and reports its subtype.
         let result = invoker(&fx, "control").invoke(request).await;
         assert!(result.failure.is_none(), "{:?}", result.failure);
         assert!(result.transcript.contains("control:get_context_usage"));

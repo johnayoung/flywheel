@@ -1,7 +1,3 @@
-//! Edge cases of `ClaudeStreamNormalizer` pinned by a mutation survey: each
-//! test fails under one planted normalizer bug the main fixture suite let
-//! through. JSONL strings in, normalized events out. No subprocesses.
-
 use flywheel_agents::claude_code::ClaudeStreamNormalizer;
 use flywheel_agents::{AgentEvent, EventType};
 use serde_json::{Value, json};
@@ -30,11 +26,6 @@ fn assistant(message: &Value) -> Value {
     json!({"type": "assistant", "message": message})
 }
 
-/// Recorded shape (a real run, 2026-07): the first turn's assistant
-/// messages carried `stop_reason: "tool_use"`, every later message carried
-/// `null`, and the terminal result said `end_turn`. The stale first-turn
-/// value must not stand in for how the session actually ended: the harness
-/// only salvages a lost envelope when the stop reason is `end_turn`.
 #[test]
 fn result_stop_reason_wins_over_a_stale_assistant_stop_reason() {
     let events = feed(
@@ -171,7 +162,6 @@ fn result_is_error_is_carried_and_defaults_to_false() {
     assert_eq!(errored.payload["is_error"], json!(true));
     let absent = finished(&feed_one(json!({"type": "result", "subtype": "success"})));
     assert_eq!(absent.payload["is_error"], json!(false));
-    // An unrecognized subtype with no stop reason falls back on is_error.
     let unknown = finished(&feed_one(json!({
         "type": "result", "subtype": "error_max_budget_usd", "is_error": true,
     })));

@@ -1,40 +1,3 @@
-//! The worker pool supervisor (spec 00060, D-5): one `flywheel worker`
-//! invocation with concurrency > 1 supervises N single-task worker
-//! subprocesses.
-//!
-//! Each pool member is its own OS process in its own session, running
-//! `flywheel worker --concurrency 1` with a distinct `--worker-id` against
-//! the one shared store. Per-task leases keep members off the same task and
-//! the repo merge-flock serializes their landings, so `size` members give
-//! up to `size` tasks executing at once and never more. Surplus members
-//! find nothing claimable and idle -- or, in `--once` mode, drain and exit
-//! 0 -- without double-claiming.
-//!
-//! Crash policy is restart-and-reclaim: a member that exits non-zero is
-//! respawned so the live pool returns to `size`, and its in-flight task's
-//! lease lapses (or, on a same-worker-id respawn, is reclaimed immediately)
-//! so a live member finishes it exactly once. Per-slot restarts are bounded
-//! by a *windowed* crash-loop budget (spec 00070): a slot that exhausts its
-//! budget is retired in isolation while every other live member keeps
-//! running -- one bad slot never group-kills the healthy fleet.
-//!
-//! Shutdown reuses the group-kill supervisor model (commit 36a0622): each
-//! member is a session leader, and [`WorkerPool::stop`] signals every
-//! member's whole group (SIGTERM, then SIGKILL on the survivors after the
-//! stop window). Agents and command graders run in process groups of their
-//! own, which a member-group signal does not reach; each member's
-//! SIGTERM/SIGINT/SIGHUP handler terminates every group it registered in
-//! `flywheel_agents::process_groups` before it exits.
-//!
-//! The supervisor also catches SIGHUP (what a closing terminal or PTY sends
-//! its foreground job -- the supervisor, never the members, which sit in
-//! sessions of their own) and stops the pool exactly as on SIGTERM. A
-//! supervisor that dies without running any handler (SIGKILL, OOM) is
-//! covered by the lifeline: each member inherits the read end of a pipe
-//! whose only write end the supervisor holds, so the kernel closing it on
-//! the supervisor's death is end-of-file in the member, which then stops as
-//! on SIGTERM (`--supervisor-fd`, [`crate::daemon::arm_supervisor_lifeline`]).
-
 use crate::daemon::WorkerArgs;
 use crate::submitter::Logger;
 use chrono::Utc;
@@ -54,36 +17,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-// --- Constants ----------------------------------------------------------------------------
-
-/// How long the pool's group shutdown gives each member's SIGTERM window
-/// before escalating to SIGKILL (mirrors the console worker supervisor).
 pub const DEFAULT_POOL_STOP_TIMEOUT_SECONDS: f64 = 10.0;
-/// How often the supervise loop polls members for exit: short so a stop
-/// signal or a member crash is noticed promptly without busy-spinning.
 pub const POOL_SUPERVISE_POLL_SECONDS: f64 = 0.2;
-/// Per-slot windowed crash-loop budget (spec 00070): a member that keeps
-/// crashing is respawned at most this many times within a rolling window;
-/// the next death inside the window retires that one slot in isolation.
 pub const DEFAULT_POOL_RESTARTS_PER_SLOT: i64 = 5;
-/// The rolling window the per-slot budget is measured over.
 pub const DEFAULT_POOL_RESTART_WINDOW_SECONDS: f64 = 300.0;
-/// How much of a dead member's captured output is read back for the death
-/// log (bytes from the tail of its log file).
 pub const DEATH_LOG_TAIL_BYTES: u64 = 4096;
-/// How many trailing output lines a death log reports.
 pub const DEATH_LOG_TAIL_LINES: usize = 8;
 
-/// Maps a member's worker id to the argv that launches it, keeping the
-/// production worker entrypoint and a test substitute (a trivial child) on
-/// the same supervision path.
 pub type SpawnMember = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
 
-/// A monotonic clock reading in seconds (the crash-loop window's time
-/// source; injected so tests drive it deterministically).
 pub type PoolClock = Arc<dyn Fn() -> f64 + Send + Sync>;
-
-// --- Errors / exits ------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 pub enum PoolError {
@@ -99,7 +42,6 @@ pub enum PoolError {
     },
 }
 
-/// How a member died, rendered as `Popen.returncode`: the exit code, or the negated signal number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemberExit {
     pub code: Option<i32>,
@@ -121,7 +63,6 @@ impl MemberExit {
         }
     }
 
-    /// Whether the member drained cleanly (exit 0).
     pub fn is_clean(&self) -> bool {
         self.code == Some(0)
     }
@@ -137,19 +78,6 @@ impl fmt::Display for MemberExit {
     }
 }
 
-// --- Members ---------------------------------------------------------------------------------
-
-/// One supervised pool member: a single-task worker subprocess.
-///
-/// The child is its own session leader (`setsid`), so a group signal
-/// reaches the member and every descendant still in its group; its agents
-/// and graders lead groups of their own, swept by the member's own signal
-/// handler. A member that dies without running that handler (SIGKILL, the
-/// OOM killer, the stop window's escalation) leaves those groups behind,
-/// still in its session: [`PoolMember::poll`] kills whatever is left there
-/// before reaping it. `log_path` is the redirected stdout/stderr sink
-/// (`None` when output is inherited), kept for forensics after the member
-/// dies.
 pub struct PoolMember {
     pub slot: usize,
     pub worker_id: String,
@@ -157,11 +85,7 @@ pub struct PoolMember {
     pub log_path: Option<PathBuf>,
     child: Child,
     exit: Option<ExitStatus>,
-    /// Processes left in the member's session after it died, killed by
-    /// [`PoolMember::poll`] (logged by the supervisor).
     orphans_killed: usize,
-    /// The write end of this member's lifeline pipe, held only here; dropped
-    /// (closing it) when the member leaves the pool or the supervisor dies.
     #[cfg(unix)]
     _lifeline: Option<OwnedFd>,
 }
@@ -179,13 +103,6 @@ impl fmt::Debug for PoolMember {
 }
 
 impl PoolMember {
-    /// The member's exit status if it has exited (reaping it), else `None`.
-    ///
-    /// Before reaping, everything still in the dead member's session is
-    /// killed: its agent / grader groups (and their children) when it died
-    /// without its own sweep running. The member is still an unreaped
-    /// zombie at that point, so its pid -- the session id -- cannot have
-    /// been reused, and only its own descendants can match.
     fn poll(&mut self) -> Option<ExitStatus> {
         if let Some(status) = self.exit {
             return Some(status);
@@ -202,8 +119,6 @@ impl PoolMember {
                 Some(status)
             }
             Ok(None) => None,
-            // A wait error means the child is gone and already reaped
-            // elsewhere; treat it as exited without a status.
             Err(_) => {
                 let status = ExitStatus::default();
                 self.exit = Some(status);
@@ -216,7 +131,6 @@ impl PoolMember {
         self.poll().is_none()
     }
 
-    /// Wait up to `timeout` for the member to exit; whether it did.
     fn wait_for_exit(&mut self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
@@ -231,7 +145,6 @@ impl PoolMember {
     }
 }
 
-/// Everything [`WorkerPool::new`] takes; `new` fills the defaults.
 #[derive(Clone)]
 pub struct PoolOptions {
     pub size: i64,
@@ -239,20 +152,13 @@ pub struct PoolOptions {
     pub log: Logger,
     pub once: bool,
     pub prefix: String,
-    /// Where member stdout/stderr is redirected (`pool-<id>-<ts>.log`);
-    /// `None` inherits the supervisor's.
     pub log_dir: Option<PathBuf>,
-    /// The members' full environment; `None` inherits the supervisor's.
     pub env: Option<BTreeMap<String, String>>,
     pub stop_timeout: f64,
     pub poll_interval: f64,
     pub max_restarts_per_slot: i64,
     pub restart_window_seconds: f64,
-    /// The crash-loop window clock; the process-monotonic clock when unset.
     pub clock: Option<PoolClock>,
-    /// Hand each member a lifeline (`--supervisor-fd N` appended to its
-    /// argv) so it stops when this supervisor dies. Only for members that
-    /// are `flywheel worker` invocations.
     pub supervisor_lifeline: bool,
 }
 
@@ -323,10 +229,6 @@ impl PoolOptions {
     }
 }
 
-// --- Process-wide stop signal ------------------------------------------------------------------
-
-/// The last SIGTERM/SIGINT/SIGHUP the supervisor received (0 = none). Written by
-/// the async-signal-safe handler, read by the supervise loop.
 static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 #[cfg(unix)]
@@ -334,22 +236,6 @@ extern "C" fn on_stop_signal(signum: libc::c_int) {
     STOP_SIGNAL.store(signum, Ordering::SeqCst);
 }
 
-/// Install the SIGTERM/SIGINT/SIGHUP shutdown handler. The pool parent runs
-/// no async runtime, so the handler is installed once and stays armed for
-/// the whole invocation; it only records the signal number. SIGHUP is a
-/// terminal or PTY closing on the supervisor's foreground job: left at its
-/// default it would kill the supervisor alone and orphan every member.
-///
-/// An inherited SIG_IGN for SIGHUP (`nohup fw worker ...`, or a parent that
-/// detached it deliberately) is left in place: the operator asked for the
-/// worker to outlive its terminal, and the members inherit the same
-/// disposition.
-///
-/// Also the startup recorder: `fw worker` arms it first thing
-/// ([`crate::daemon::main`]), so a signal while the policy loads and the
-/// stores open is kept (not the default action, instant death) and acted
-/// on once the worker's own handlers exist. Arming again keeps a recorded
-/// signal.
 #[cfg(unix)]
 pub(crate) fn arm_stop_signals() {
     let hangup = (!hangup_ignored()).then_some(libc::SIGHUP);
@@ -365,8 +251,6 @@ pub(crate) fn arm_stop_signals() {
     }
 }
 
-/// Whether SIGHUP is currently ignored (SIG_IGN), i.e. inherited that way
-/// from `nohup` or a detaching parent. Read without changing it.
 #[cfg(unix)]
 pub(crate) fn hangup_ignored() -> bool {
     // SAFETY: sigaction with a null new action only reads the current
@@ -381,7 +265,6 @@ pub(crate) fn hangup_ignored() -> bool {
 #[cfg(not(unix))]
 pub(crate) fn arm_stop_signals() {}
 
-/// The pending stop signal, consuming it.
 pub(crate) fn take_stop_signal() -> Option<i32> {
     match STOP_SIGNAL.swap(0, Ordering::SeqCst) {
         0 => None,
@@ -389,7 +272,6 @@ pub(crate) fn take_stop_signal() -> Option<i32> {
     }
 }
 
-/// Signal a process group; `false` if it is gone.
 #[cfg(unix)]
 fn signal_group(pid: u32, sig: libc::c_int) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
@@ -420,9 +302,6 @@ const TERM_SIGNAL: i32 = 15;
 #[cfg(not(unix))]
 const KILL_SIGNAL: i32 = 9;
 
-// --- Dead members' sessions ------------------------------------------------------------------
-
-/// Whether child `pid` has exited and awaits reaping (left unreaped).
 #[cfg(target_os = "linux")]
 fn exited_unreaped(pid: libc::pid_t) -> bool {
     // SAFETY: waitid writes into the zeroed siginfo buffer; WNOWAIT leaves
@@ -439,7 +318,6 @@ fn exited_unreaped(pid: libc::pid_t) -> bool {
     }
 }
 
-/// The pids (other than `sid` itself) whose session is `sid`.
 #[cfg(target_os = "linux")]
 fn session_members(sid: libc::pid_t) -> Vec<libc::pid_t> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -450,8 +328,6 @@ fn session_members(sid: libc::pid_t) -> Vec<libc::pid_t> {
         .filter_map(|entry| entry.file_name().to_str()?.parse::<libc::pid_t>().ok())
         .filter(|pid| *pid != sid)
         .filter(|pid| {
-            // `pid (comm) state ppid pgrp session ...`; comm may hold spaces
-            // or parens, so split after the last ')'.
             std::fs::read_to_string(format!("/proc/{pid}/stat"))
                 .ok()
                 .and_then(|stat| {
@@ -463,10 +339,6 @@ fn session_members(sid: libc::pid_t) -> Vec<libc::pid_t> {
         .collect()
 }
 
-/// SIGKILL everything left in session `sid` (a dead member's), repeating
-/// until a pass finds nothing so a process forked mid-sweep is caught too.
-/// Returns how many processes were killed. The member that owned them is
-/// gone, so there is nobody left to finalize for and no grace to give.
 #[cfg(target_os = "linux")]
 fn kill_session(sid: libc::pid_t) -> usize {
     let mut killed = BTreeSet::new();
@@ -490,12 +362,6 @@ fn kill_session(sid: libc::pid_t) -> usize {
     killed.len()
 }
 
-// --- The supervisor lifeline ---------------------------------------------------------------------
-
-/// A close-on-exec pipe for one member's lifeline: `(read, write)`. The read
-/// end is kept off the standard descriptors (a supervisor started with a
-/// closed stdin would otherwise get fd 0 back and lose it to the member's
-/// stdio setup).
 #[cfg(unix)]
 fn lifeline_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let mut fds: [libc::c_int; 2] = [-1, -1];
@@ -530,12 +396,6 @@ fn lifeline_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok((unsafe { OwnedFd::from_raw_fd(raised) }, write))
 }
 
-/// Take ownership of the lifeline read end a pool supervisor handed this
-/// member as `--supervisor-fd <fd>`.
-///
-/// The descriptor must be an inherited pipe (anything else is refused, so a
-/// stray flag can never adopt an unrelated file); it is marked close-on-exec
-/// at once so no agent, grader, or git child this member spawns inherits it.
 #[cfg(unix)]
 pub fn adopt_supervisor_lifeline(fd: RawFd) -> Result<File, String> {
     let invalid = |why: &str| format!("{} {fd}: {why}", crate::daemon::SUPERVISOR_FD_FLAG);
@@ -567,13 +427,6 @@ pub fn adopt_supervisor_lifeline(fd: i32) -> Result<File, String> {
     ))
 }
 
-// --- The pool -------------------------------------------------------------------------------------
-
-/// Supervise up to `size` single-task worker subprocesses from one
-/// `flywheel worker` invocation. Construction spawns nothing; call
-/// [`run_supervised`](Self::run_supervised) to drive the pool, or drive
-/// [`start`](Self::start) / [`supervise_tick`](Self::supervise_tick) /
-/// [`stop`](Self::stop) directly.
 pub struct WorkerPool {
     size: usize,
     spawn_member: SpawnMember,
@@ -586,11 +439,8 @@ pub struct WorkerPool {
     poll_interval: f64,
     budget: SupervisionBudget,
     clock: PoolClock,
-    /// One windowed crash-loop policy per slot so slots decay independently.
     policies: BTreeMap<usize, SupervisionPolicy>,
     members: BTreeMap<usize, PoolMember>,
-    /// Slots no longer supervised: cleanly drained (`--once`, exit 0) or
-    /// quarantined after exhausting their crash-loop budget (`exhausted`).
     retired: BTreeSet<usize>,
     exhausted: BTreeSet<usize>,
     supervisor_lifeline: bool,
@@ -654,12 +504,10 @@ impl WorkerPool {
         self.size
     }
 
-    /// Slots no longer supervised (drained or quarantined).
     pub fn retired(&self) -> &BTreeSet<usize> {
         &self.retired
     }
 
-    /// Slots quarantined after exhausting their crash-loop budget.
     pub fn exhausted(&self) -> &BTreeSet<usize> {
         &self.exhausted
     }
@@ -672,18 +520,10 @@ impl WorkerPool {
         self.exit_code
     }
 
-    /// The pid of the member currently filling `slot`, if any.
     pub fn member_pid(&self, slot: usize) -> Option<u32> {
         self.members.get(&slot).map(|m| m.pid)
     }
 
-    /// Spawn the pool, supervise it, and return the process exit code.
-    ///
-    /// Installs the SIGTERM/SIGINT/SIGHUP shutdown handler, spawns `size` members,
-    /// then loops: in `--once` mode it returns 0 once every member has
-    /// drained and exited cleanly; as a daemon it runs until a stop signal.
-    /// Either way every surviving member is group-killed on the way out so
-    /// the invocation never leaves an orphan behind.
     pub fn run_supervised(&mut self) -> i32 {
         arm_stop_signals();
         let code = self.supervise();
@@ -692,8 +532,6 @@ impl WorkerPool {
     }
 
     fn supervise(&mut self) -> i32 {
-        // A signal recorded while the invocation was starting: no member
-        // is spawned at all.
         if let Some(signum) = take_stop_signal() {
             self.stop_requested = true;
             (self.log)(&format!(
@@ -731,7 +569,6 @@ impl WorkerPool {
         self.exit_code
     }
 
-    /// Spawn one member into every not-yet-filled, not-retired slot.
     pub fn start(&mut self) -> Result<(), PoolError> {
         for slot in 0..self.size {
             if !self.members.contains_key(&slot) && !self.retired.contains(&slot) {
@@ -741,12 +578,10 @@ impl WorkerPool {
         Ok(())
     }
 
-    /// `--once` only: every slot has drained and exited cleanly.
     pub fn is_done(&self) -> bool {
         self.once && self.retired.len() >= self.size
     }
 
-    /// PIDs of members currently alive.
     pub fn live_member_pids(&mut self) -> Vec<u32> {
         self.members
             .values_mut()
@@ -754,8 +589,6 @@ impl WorkerPool {
             .collect()
     }
 
-    /// Wait up to `timeout` for the member in `slot` to exit; whether it
-    /// did (`false` also when the slot is empty).
     pub fn wait_member(&mut self, slot: usize, timeout: Duration) -> bool {
         match self.members.get_mut(&slot) {
             Some(member) => member.wait_for_exit(timeout),
@@ -763,15 +596,6 @@ impl WorkerPool {
         }
     }
 
-    /// One supervision pass: reap exited members, retire cleanly drained
-    /// `--once` members, respawn crashed ones within their windowed budget,
-    /// and retire (in isolation) a slot that exhausts that budget.
-    ///
-    /// Budget exhaustion retires only the offending slot and leaves every
-    /// other live member running -- it never sets a pool-wide stop or
-    /// group-kills the fleet. Once every slot is retired the pool has
-    /// nothing left to supervise, so the loop is asked to stop rather than
-    /// spin below-strength forever.
     pub fn supervise_tick(&mut self) -> Result<(), PoolError> {
         for slot in 0..self.size {
             if self.retired.contains(&slot) {
@@ -781,7 +605,7 @@ impl WorkerPool {
                 continue;
             };
             let Some(status) = member.poll() else {
-                continue; // still running
+                continue;
             };
             let exit = MemberExit::of(status);
             let worker_id = member.worker_id.clone();
@@ -795,16 +619,10 @@ impl WorkerPool {
                 ));
             }
             if exit.is_clean() && self.once {
-                // Clean drain: this slot is done, do not respawn (else the
-                // pool would never terminate in --once mode).
                 self.retired.insert(slot);
                 (self.log)(&format!("pool member {worker_id} drained (exit 0)"));
                 continue;
             }
-            // Non-zero exit, or an unexpected daemon-mode exit: charge the
-            // death against this slot's windowed crash-loop budget. The
-            // dead member's task is reclaimed by a live worker via the
-            // existing lease machinery.
             for line in death_log_tail(log_path.as_deref()) {
                 (self.log)(&format!("pool member {worker_id} last output: {line}"));
             }
@@ -824,8 +642,6 @@ impl WorkerPool {
                 self.spawn_slot(slot)?;
                 continue;
             }
-            // Budget exhausted: retire THIS slot only and keep supervising
-            // the rest of the fleet -- a smaller live fleet beats a dead one.
             self.retired.insert(slot);
             self.exhausted.insert(slot);
             self.exit_code = 1;
@@ -842,16 +658,6 @@ impl WorkerPool {
         Ok(())
     }
 
-    /// Group-kill every surviving member; idempotent.
-    ///
-    /// Sends SIGTERM to each live member's process group first (a shared
-    /// graceful window so the pool does not pay `timeout` per member),
-    /// waits out the window, then escalates the survivors to SIGKILL so the
-    /// pool always returns with no member left alive. The SIGTERM reaches
-    /// each member's signal handler, which terminates its own agent and
-    /// grader groups (and their MCP / tool children) within the window. A
-    /// force-killed member's lease simply lapses and another worker
-    /// reclaims its task.
     pub fn stop(&mut self, timeout: Option<f64>) {
         if self.stopped {
             return;
@@ -914,8 +720,6 @@ impl WorkerPool {
             )));
         };
         let (log_file, log_path) = self.open_member_log(&worker_id).map_err(spawn_error)?;
-        // The lifeline: the member inherits the read end (and learns its
-        // number from argv); the write end never leaves this process.
         #[cfg(unix)]
         let lifeline = if self.supervisor_lifeline {
             Some(lifeline_pipe().map_err(spawn_error)?)
@@ -938,11 +742,6 @@ impl WorkerPool {
         if let Some(env) = &self.env {
             command.env_clear().envs(env);
         }
-        // Own session so a group signal takes the member and everything
-        // still in its group down (its agents and graders, in groups of
-        // their own, are swept by the member's signal handler); also so a
-        // Ctrl+C on the console terminal does not reach members behind the
-        // pool's back.
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -975,8 +774,6 @@ impl WorkerPool {
                 child,
                 exit: None,
                 orphans_killed: 0,
-                // This process's copy of the read end closes here; the
-                // member holds its own.
                 #[cfg(unix)]
                 _lifeline: lifeline.map(|(_read, write)| write),
             },
@@ -999,15 +796,10 @@ impl WorkerPool {
 
 impl Drop for WorkerPool {
     fn drop(&mut self) {
-        // A pool dropped mid-supervision (a panic, an early return) still
-        // leaves nothing alive.
         self.stop(None);
     }
 }
 
-/// The last [`DEATH_LOG_TAIL_LINES`] non-empty lines of a dead member's
-/// captured output, read from at most [`DEATH_LOG_TAIL_BYTES`] of the file's
-/// tail; empty when output was inherited or the file is unreadable.
 pub fn death_log_tail(log_path: Option<&Path>) -> Vec<String> {
     let Some(path) = log_path else {
         return Vec::new();
@@ -1034,14 +826,12 @@ pub fn death_log_tail(log_path: Option<&Path>) -> Vec<String> {
         .map(str::to_owned)
         .collect();
     if start > 0 && !lines.is_empty() {
-        // The first line of a mid-file read is almost always a fragment.
         lines.remove(0);
     }
     let keep = lines.len().saturating_sub(DEATH_LOG_TAIL_LINES);
     lines.split_off(keep)
 }
 
-/// Python `%g` (precision 6) for the budget-window log fields.
 fn format_g(value: f64) -> String {
     if value.is_nan() {
         return "nan".to_owned();
@@ -1073,10 +863,6 @@ fn trim_fraction(text: &str) -> String {
     trimmed.to_owned()
 }
 
-// --- Member argv / the pool entry point --------------------------------------------------------
-
-/// The launcher a pool member is re-invoked through: this executable's
-/// `worker` verb (`flywheel worker` / `fw worker`, one implementation).
 pub fn member_program() -> std::io::Result<Vec<String>> {
     let exe = std::env::current_exe()?;
     Ok(vec![
@@ -1085,14 +871,6 @@ pub fn member_program() -> std::io::Result<Vec<String>> {
     ])
 }
 
-/// Compose the argv for one pool member: `program` (the worker launcher)
-/// re-invoked at `--concurrency 1` with a distinct `--worker-id`.
-///
-/// Every other run knob the operator passed is forwarded verbatim so a pool
-/// member behaves exactly like a hand-launched single worker against the
-/// same store; `--concurrency 1` is pinned explicitly so the member runs one
-/// task at a time and never recurses into another pool, regardless of
-/// config.
 pub fn pool_member_argv(
     program: &[String],
     args: &WorkerArgs,
@@ -1147,15 +925,6 @@ pub fn pool_member_argv(
     argv
 }
 
-/// Drive a [`WorkerPool`] of `concurrency` single-task members.
-///
-/// The members share the one store at `db_path` and land through the same
-/// merge-flock as a hand-launched fleet would; this only supervises them
-/// from one invocation. The pool's worker-id prefix is the operator's
-/// `--worker-id` when given (so members read `<id>-0`, `<id>-1`, ...), else
-/// a fresh per-invocation prefix, keeping every member's id distinct so
-/// claims attribute to the right worker. Member output lands under
-/// `<db dir>/logs/worker/`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_pool(
     program: Vec<String>,
@@ -1183,8 +952,6 @@ pub fn run_pool(
             model.as_deref(),
         )
     });
-    // A scoped member exits 0 once its scope settles: like a `--once`
-    // drain, that retires its slot instead of reading as a daemon death.
     let retire_on_clean_exit = args.once || !scope_flags.is_empty();
     let log_dir = db_path
         .parent()
@@ -1214,7 +981,6 @@ pub fn run_pool(
     pool.run_supervised()
 }
 
-// Unix-only: the tests drive scripts, modes, and signals.
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1250,9 +1016,6 @@ mod tests {
         Arc::new(|_id: &str| sh("exit 7"))
     }
 
-    /// A member that ignores SIGTERM and spawns a SIGTERM-ignoring
-    /// grandchild whose pid it writes to `pidfile`: only the escalation to
-    /// SIGKILL can end them -- a true group-escalation probe.
     fn ignore_term_argv(pidfile: &Path) -> Vec<String> {
         sh(&format!(
             "trap '' TERM; ( trap '' TERM; exec sleep 300 ) & echo $! > '{}'; wait",
@@ -1260,8 +1023,6 @@ mod tests {
         ))
     }
 
-    /// Alive and not a zombie (a reaped-by-init orphan reads as gone; a
-    /// zombie would still answer `kill(pid, 0)`).
     fn alive(pid: u32) -> bool {
         // SAFETY: signal 0 performs no delivery; it only probes existence.
         if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
@@ -1293,8 +1054,6 @@ mod tests {
         WorkerPool::new(PoolOptions::new(size, spawn, quiet(), once).with_prefix(prefix)).unwrap()
     }
 
-    // --- supervisor lifeline -------------------------------------------------------------
-
     fn wait_for_file(path: &Path) -> String {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
@@ -1313,7 +1072,6 @@ mod tests {
     fn lifeline_member_sees_eof_once_the_supervisor_end_closes() {
         let tmp = tempfile::tempdir().unwrap();
         let marker = tmp.path().join("eof");
-        // `sh -c SCRIPT --supervisor-fd N`: $0 is the flag, $1 the fd.
         let script = format!(
             "[ \"$0\" = --supervisor-fd ] && [ -p /dev/fd/$1 ] || exit 3; \
              cat /dev/fd/$1 >/dev/null; echo eof > '{}'; exec sleep 300",
@@ -1334,15 +1092,11 @@ mod tests {
             1,
             "the member rejected its lifeline"
         );
-        // What the kernel does when the supervisor dies: its write end closes.
         drop(pool.members.get_mut(&0).unwrap()._lifeline.take());
         assert_eq!(wait_for_file(&marker), "eof\n");
         pool.stop(Some(0.5));
     }
 
-    /// A member SIGKILLed (the pid alone: no handler, no group signal) with
-    /// a child still running must not leave that child behind: reaping the
-    /// member kills what is left in its session, whatever group it is in.
     #[cfg(target_os = "linux")]
     #[test]
     fn reaping_a_killed_member_kills_what_is_left_in_its_session() {
@@ -1412,8 +1166,6 @@ mod tests {
         assert_eq!(adopted.read(&mut buf).unwrap(), 0);
     }
 
-    // --- spawn / identity ---------------------------------------------------------------
-
     #[test]
     fn pool_spawns_size_distinct_members() {
         let mut pool = pool(3, sleep_argv(), false, "t");
@@ -1461,8 +1213,6 @@ mod tests {
         assert!(matches!(err, PoolError::Budget(_)));
     }
 
-    // --- --once drain / retire -----------------------------------------------------------
-
     #[test]
     fn pool_once_retires_cleanly_drained_members() {
         let mut pool = WorkerPool::new(
@@ -1498,8 +1248,6 @@ mod tests {
         assert_eq!(seen, ["once-0", "once-1"]);
     }
 
-    // --- crash restart-and-reclaim (bounded) ----------------------------------------------
-
     #[test]
     fn pool_restarts_crashed_member_same_slot() {
         let mut pool = WorkerPool::new(
@@ -1528,10 +1276,6 @@ mod tests {
                 .with_restart_budget(2, 300.0),
         )
         .unwrap();
-        // A member that crashes on every (re)start exhausts its windowed
-        // crash-loop budget and the pool RETIRES that slot rather than
-        // spinning forever; the single slot is the whole fleet, so the pool
-        // ends with a non-zero exit for operator inspection.
         assert_eq!(pool.run_supervised(), 1);
         assert!(pool.live_member_pids().is_empty());
         assert_eq!(pool.exhausted(), &BTreeSet::from([0]));
@@ -1547,11 +1291,6 @@ mod tests {
 
     #[test]
     fn slot_retire_keeps_fleet() {
-        // A pool of size 2 where one slot crash-loops past its budget
-        // retires THAT slot in isolation and keeps the healthy member
-        // running (spec 00070, D-C): the surviving pid is still alive after
-        // slot 0 retires, no pool-wide stop was requested, and stop()
-        // afterwards still leaves nothing alive.
         let spawn: SpawnMember = Arc::new(|id: &str| {
             if id.ends_with("-0") {
                 sh("exit 7")
@@ -1586,8 +1325,6 @@ mod tests {
 
     #[test]
     fn pool_slot_budget_is_windowed_not_lifetime() {
-        // Two crashes straddling the window both respawn: the budget is
-        // windowed, not a lifetime counter (spec 00070, D-B).
         let now = Arc::new(Mutex::new(0.0f64));
         let clock_now = Arc::clone(&now);
         let spawns: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -1621,8 +1358,6 @@ mod tests {
         pool.stop(Some(1.0));
     }
 
-    // --- orphan-free shutdown ---------------------------------------------------------------
-
     #[test]
     fn pool_stop_force_kills_sigterm_ignoring_groups() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1648,11 +1383,8 @@ mod tests {
                 .chain(&grandchild_pids)
                 .all(|p| alive(*p))
         );
-        // SIGTERM is ignored, so stop must escalate to SIGKILL within the
-        // window and take down every member's whole process group.
         pool.stop(Some(0.5));
         assert!(member_pids.iter().all(|p| !alive(*p)));
-        // The escalation is reported, once per member it had to kill.
         let escalations: Vec<String> = lines
             .lock()
             .unwrap()
@@ -1773,8 +1505,6 @@ mod tests {
         assert_eq!(pool.run_supervised(), 1);
     }
 
-    // --- member argv plumbing ----------------------------------------------------------------
-
     fn program() -> Vec<String> {
         vec!["/opt/flywheel".to_owned(), "worker".to_owned()]
     }
@@ -1868,7 +1598,6 @@ mod tests {
         assert_eq!(value_after(&argv, "--sandbox-root"), "/tmp/boxes");
         assert_eq!(value_after(&argv, "--model"), "sonnet");
         assert!(argv.iter().any(|a| a == "--once"));
-        // The member argv round-trips through the worker parser.
         let parsed = crate::daemon::parse_args(&argv[2..]).unwrap();
         assert!(matches!(parsed, crate::daemon::Parsed::Args(ref a) if a.once && a.max_turns == 9));
     }
@@ -1909,8 +1638,6 @@ mod tests {
         assert_eq!(program.len(), 2);
         assert_eq!(program[1], "worker");
     }
-
-    // --- rendering helpers ----------------------------------------------------------------
 
     #[test]
     fn python_g_formatting() {

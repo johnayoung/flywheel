@@ -1,18 +1,3 @@
-//! `fw land BRANCH --task ID [--db PATH]`: one operator-initiated landing
-//! of a branch's current head as task ID (spec 00097, C7), through the same
-//! landing function and inputs as `fw reland` ([`crate::reland::LandingKit`]
-//! and the orchestrator's operator landing): the held-out gate on the head
-//! rebased onto the base, the rebase with the task's command graders
-//! re-run, `verify`, protected paths, the merge lock, and the harness's
-//! `Flywheel-*` trailers. No DONE run or prior park is needed.
-//!
-//! The branch itself is never rewritten: its head is checked out as the
-//! task branch (`flywheel/<phase>/<ID>`) in the task's worktree under the
-//! task claim, and that copy is what rebases and lands.
-//!
-//! Exit codes: 0 landed (prints the landed ref), 1 parked (prints
-//! `park_kind` and detail) or refused (prints why), 2 usage.
-
 use crate::reland::{GitRelandWorkspace, LandingSetup};
 use crate::submitter::{GitWorktreeSubmitter, git};
 use flywheel_core::task::{Task, validate_id_path_safe};
@@ -22,10 +7,8 @@ use flywheel_orchestrator::strategy::SubmitRequest;
 use std::io::Write;
 use std::path::PathBuf;
 
-/// The verb name the router dispatches on.
 pub const LAND_VERB: &str = "land";
 
-/// `fw land --help`.
 pub const LAND_USAGE: &str = "usage: fw land BRANCH --task ID [--db PATH]
 
 Make one landing attempt for BRANCH's current head as task ID, through the
@@ -54,7 +37,6 @@ exit codes:
 
 const PROG: &str = "fw land";
 
-/// The parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandArgs {
     pub branch: String,
@@ -62,7 +44,6 @@ pub struct LandArgs {
     pub db: Option<PathBuf>,
 }
 
-/// What the parser produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LandParsed {
     Args(LandArgs),
@@ -76,8 +57,6 @@ fn value_of(flag: &str, value: Option<&String>) -> Result<String, String> {
     }
 }
 
-/// Parse `fw land` argv (the verb itself excluded). An `Err` is a usage
-/// error message.
 pub fn parse_args(argv: &[String]) -> Result<LandParsed, String> {
     let mut branch: Option<String> = None;
     let mut task_id: Option<String> = None;
@@ -133,9 +112,6 @@ pub fn parse_args(argv: &[String]) -> Result<LandParsed, String> {
     }))
 }
 
-/// The git workspace seam of a direct landing: BRANCH must exist and hold
-/// commits beyond the base; under the claim its head becomes the task
-/// branch in the task worktree the strategy lands from.
 pub struct GitLandWorkspace<'a> {
     pub submitter: &'a GitWorktreeSubmitter,
     pub branch: String,
@@ -157,7 +133,6 @@ impl GitLandWorkspace<'_> {
         Ok(out.ok().then(|| out.trimmed().to_owned()))
     }
 
-    /// Run `git` in `cwd`, failing with its stderr.
     fn run(&self, cwd: &std::path::Path, args: &[&str]) -> Result<String, String> {
         let out = git(cwd, args).map_err(|err| err.to_string())?;
         if !out.ok() {
@@ -201,7 +176,6 @@ impl RelandWorkspace for GitLandWorkspace<'_> {
     fn materialize(&self, request: &SubmitRequest) -> Result<(), String> {
         let task_branch = self.task_branch(request);
         if task_branch == self.branch {
-            // Landing the task branch itself: exactly the re-land seam.
             return GitRelandWorkspace {
                 submitter: self.submitter,
             }
@@ -263,7 +237,6 @@ impl RelandWorkspace for GitLandWorkspace<'_> {
     }
 }
 
-/// `fw land` entry with injected stdout/stderr.
 pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let args = match parse_args(argv) {
         Ok(LandParsed::Args(args)) => args,
@@ -286,8 +259,6 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
     }
 }
 
-/// The task the landing is recorded as: its active definition (with its
-/// command graders), else a definition carrying no graders.
 fn task_item(listed: Vec<WorkItem>, args: &LandArgs) -> WorkItem {
     listed
         .into_iter()
@@ -316,8 +287,6 @@ fn run(args: &LandArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32,
     Ok(report(args, &outcome, out, err))
 }
 
-/// Print the outcome and return the exit code. A landing prints only the
-/// landed ref on stdout (its summary goes to stderr).
 fn report(args: &LandArgs, outcome: &LandOutcome, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let (branch, task_id) = (&args.branch, &args.task_id);
     match outcome {

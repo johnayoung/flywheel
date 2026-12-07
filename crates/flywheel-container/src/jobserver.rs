@@ -1,28 +1,13 @@
-//! A build jobserver the worker shares with its containers.
-//!
-//! A worker started inside a budgeted hub session (`fw hub`'s build
-//! budget) carries `MAKEFLAGS` / `CARGO_MAKEFLAGS` naming a FIFO jobserver
-//! (`--jobserver-auth=fifo:PATH`). The container backend bind-mounts that
-//! FIFO at the same path and passes the variables into every `docker
-//! exec`, so builds in the container draw from the same pool as the host's.
-//! The contract is the environment variable alone: nothing here knows the
-//! hub. A worker without one runs exactly as before.
-
 use std::path::{Path, PathBuf};
 
-/// The variables that carry a jobserver, in the order they are passed.
 pub const JOBSERVER_VARS: [&str; 2] = ["CARGO_MAKEFLAGS", "MAKEFLAGS"];
 
-/// A FIFO jobserver found in an environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Jobserver {
-    /// The FIFO, mounted into the container at this same path.
     pub fifo: PathBuf,
-    /// The jobserver variables as set (passed into each exec unchanged).
     pub env: Vec<(String, String)>,
 }
 
-/// The FIFO a make-flags value names (`--jobserver-auth=fifo:PATH`).
 pub fn fifo_of(flags: &str) -> Option<PathBuf> {
     flags.split_whitespace().find_map(|word| {
         word.strip_prefix("--jobserver-auth=fifo:")
@@ -32,9 +17,6 @@ pub fn fifo_of(flags: &str) -> Option<PathBuf> {
 }
 
 impl Jobserver {
-    /// The jobserver `var` reads (a variable's value, `None` when unset),
-    /// if one of [`JOBSERVER_VARS`] names a FIFO. Cargo reads
-    /// `CARGO_MAKEFLAGS` first, so its FIFO wins.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Option<Self> {
         let env: Vec<(String, String)> = JOBSERVER_VARS
             .iter()
@@ -44,7 +26,6 @@ impl Jobserver {
         Some(Self { fifo, env })
     }
 
-    /// The jobserver this process's environment carries.
     pub fn from_env() -> Option<Self> {
         Self::from_vars(|key| std::env::var(key).ok())
     }
@@ -83,7 +64,6 @@ mod tests {
     #[test]
     fn no_fifo_no_jobserver() {
         assert_eq!(Jobserver::from_vars(vars(&[])), None);
-        // A pipe jobserver's descriptors mean nothing in a container.
         assert_eq!(
             Jobserver::from_vars(vars(&[("MAKEFLAGS", "-j4 --jobserver-auth=3,4")])),
             None

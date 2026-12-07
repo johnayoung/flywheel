@@ -1,19 +1,3 @@
-//! Task loaders: JSON mapping / file / directory / JSONL sources, the
-//! `Task -> JSON` projection, and the content digest.
-//!
-//! `Task` is input-source agnostic; everything here is an optional
-//! convenience that lives outside the purity-enforced `crate::task` because
-//! it touches the filesystem and JSON.
-//!
-//! Error messages always identify the offending source (a file path, or
-//! `<path>:<line>` for JSONL) so callers see actionable errors, never raw
-//! parser output.
-//!
-//! The digest canonicalization reproduces Python's
-//! `json.dumps(obj, sort_keys=True, separators=(",", ":"))` byte-for-byte
-//! (ASCII-only output with `\uXXXX` escapes, Python float `repr`) so every
-//! store pins identical `task_versions` rows for the same task.
-
 use crate::task::{
     CommandGrader, Context, Grader, ManualGrader, RubricGrader, Seconds, Task, TaskBudgets,
     TranscriptGrader, python_float_repr,
@@ -24,10 +8,6 @@ use std::fmt::Write as _;
 use std::io::Read;
 use std::path::Path;
 
-/// Raised when a task source cannot be parsed or fails validation.
-///
-/// The message always identifies the offending source (file path, or
-/// `<path>:<line>` for JSONL).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct TaskLoadError(pub String);
@@ -38,46 +18,25 @@ impl TaskLoadError {
     }
 }
 
-/// The exact `budgets` keys a task source may carry.
 pub const BUDGET_KEYS: [&str; 3] = [
     "agent_iteration_seconds",
     "rubric_judge_seconds",
     "rubric_judge_max_turns",
 ];
 
-/// Source label used by [`load_task_data`] when the caller gives none.
 pub const DEFAULT_DATA_SOURCE: &str = "<data>";
-/// Source label used by [`deserialize_task`].
 pub const SERIALIZED_TASK_SOURCE: &str = "<serialized task>";
-/// Source label used by the JSONL reader/str loaders when none is given.
 pub const DEFAULT_STREAM_SOURCE: &str = "<stream>";
 
-// --- Loading (JSON -> Task) -------------------------------------------------
-
-/// Build a validated [`Task`] from an already-decoded JSON value.
-///
-/// The non-file twin of [`load_task_file`] for callers that obtained the
-/// task object from somewhere other than disk (an API payload, an issue
-/// body, an inline literal). `source` labels error messages so failures
-/// stay actionable.
 pub fn load_task_data(data: &Value, source: &str) -> Result<Task, TaskLoadError> {
     task_from_value(data, source)
 }
 
-/// Build a validated [`Task`] from JSON text.
-///
-/// `source` labels both JSON-syntax and schema errors.
 pub fn load_task_str(text: &str, source: &str) -> Result<Task, TaskLoadError> {
     let data = parse_json(text, source)?;
     task_from_value(&data, source)
 }
 
-/// Build validated graders from a decoded `graders`-shaped list.
-///
-/// Applies exactly the per-entry validation [`load_task_file`] applies to a
-/// task's `graders` field. Useful for callers that assemble graders
-/// separately from a full task definition (e.g. a default-grader policy
-/// applied to externally-sourced work items).
 pub fn load_graders(entries: &Value, source: &str) -> Result<Vec<Grader>, TaskLoadError> {
     let Value::Array(entries) = entries else {
         return Err(TaskLoadError::new(format!(
@@ -98,7 +57,6 @@ pub fn load_graders(entries: &Value, source: &str) -> Result<Vec<Grader>, TaskLo
         .collect()
 }
 
-/// Build a validated [`Task`] from a single JSON file.
 pub fn load_task_file(path: impl AsRef<Path>) -> Result<Task, TaskLoadError> {
     let path = path.as_ref();
     let source = path.display().to_string();
@@ -106,10 +64,6 @@ pub fn load_task_file(path: impl AsRef<Path>) -> Result<Task, TaskLoadError> {
     load_task_str(&text, &source)
 }
 
-/// Build validated [`Task`]s from every `.json` file directly under `path`.
-///
-/// Non-`.json` entries and subdirectories are ignored; files are visited in
-/// name order. An empty (or JSON-less) directory returns an empty list.
 pub fn load_task_directory(path: impl AsRef<Path>) -> Result<Vec<Task>, TaskLoadError> {
     let dir = path.as_ref();
     if !dir.is_dir() {
@@ -136,11 +90,6 @@ pub fn load_task_directory(path: impl AsRef<Path>) -> Result<Vec<Task>, TaskLoad
         .collect()
 }
 
-/// Build validated [`Task`]s from a JSONL file.
-///
-/// Blank lines and lines whose first non-whitespace character is `#` are
-/// skipped. Trailing newlines are tolerated. Malformed lines raise a
-/// [`TaskLoadError`] citing the path and 1-based line number.
 pub fn load_tasks_jsonl_file(path: impl AsRef<Path>) -> Result<Vec<Task>, TaskLoadError> {
     let path = path.as_ref();
     let label = path.display().to_string();
@@ -148,8 +97,6 @@ pub fn load_tasks_jsonl_file(path: impl AsRef<Path>) -> Result<Vec<Task>, TaskLo
     load_tasks_jsonl_str(&text, &label)
 }
 
-/// Build validated [`Task`]s from a JSONL stream; `label` names the stream
-/// in error messages (see [`DEFAULT_STREAM_SOURCE`]).
 pub fn load_tasks_jsonl_reader(
     mut reader: impl Read,
     label: &str,
@@ -161,8 +108,6 @@ pub fn load_tasks_jsonl_reader(
     load_tasks_jsonl_str(&text, label)
 }
 
-/// Build validated [`Task`]s from in-memory JSONL text; `label` names the
-/// source in error messages.
 pub fn load_tasks_jsonl_str(text: &str, label: &str) -> Result<Vec<Task>, TaskLoadError> {
     let mut tasks = Vec::new();
     for (idx, raw) in text.lines().enumerate() {
@@ -188,7 +133,6 @@ fn parse_json(text: &str, source: &str) -> Result<Value, TaskLoadError> {
         .map_err(|err| TaskLoadError::new(format!("{source}: invalid JSON: {err}")))
 }
 
-/// `dict.get(key)` semantics: an explicit JSON `null` reads as absent.
 fn get<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
     obj.get(key).filter(|v| !v.is_null())
 }
@@ -207,7 +151,6 @@ fn opt_string(
     }
 }
 
-/// A JSON integer that fits `u64`; floats, bools, and negatives are rejected.
 fn opt_u64(obj: &Map<String, Value>, key: &str, what: &str) -> Result<Option<u64>, TaskLoadError> {
     match get(obj, key) {
         None => Ok(None),
@@ -331,11 +274,6 @@ fn build_grader(
     Ok(grader)
 }
 
-/// Coerce an optional JSON list-of-strings field.
-///
-/// Absent/`null` yields `[]`. A non-list (notably a bare string, the common
-/// authoring typo `"tags": "http"`) is rejected rather than silently
-/// iterated into a per-character list. Every entry must be a string.
 fn str_list_field(
     value: Option<&Value>,
     field: &str,
@@ -364,13 +302,6 @@ fn str_list_field(
         .collect()
 }
 
-/// Coerce an optional `context.notes` field to a string.
-///
-/// Absent/`null` yields `""`. A string passes through. A list of strings (a
-/// common multi-paragraph authoring convention) is joined with blank lines
-/// so `Context::notes` is always the single string the prompt builder
-/// requires. Any other type, or a list with a non-string entry, is rejected
-/// at load time.
 fn notes_field(value: Option<&Value>, source: &str) -> Result<String, TaskLoadError> {
     match value {
         None | Some(Value::Null) => Ok(String::new()),
@@ -396,13 +327,6 @@ fn notes_field(value: Option<&Value>, source: &str) -> Result<String, TaskLoadEr
     }
 }
 
-/// Parse the optional per-task `budgets` object (execution overrides).
-///
-/// Exactly the [`BUDGET_KEYS`] are accepted; an unknown key is rejected
-/// loudly so a typo (`iteration_seconds`) never silently leaves a
-/// heavyweight task on the repo-wide ceiling it declared itself out of.
-/// Range validation is `TaskBudgets::validate`'s job, reached via
-/// `Task::validate`.
 fn budgets_field(value: &Value, source: &str) -> Result<TaskBudgets, TaskLoadError> {
     let Value::Object(obj) = value else {
         return Err(TaskLoadError::new(format!(
@@ -448,7 +372,6 @@ fn budgets_field(value: &Value, source: &str) -> Result<TaskBudgets, TaskLoadErr
     })
 }
 
-/// Python truthiness of a JSON value (`data.get("context") or {}`).
 fn is_falsy(value: &Value) -> bool {
     match value {
         Value::Null => true,
@@ -498,9 +421,6 @@ fn task_from_value(data: &Value, source: &str) -> Result<Task, TaskLoadError> {
         Some(Value::String(s)) => s.clone(),
         _ => String::new(),
     };
-    // A non-string `id` (including an explicit null) must fail validation;
-    // an empty string is the sentinel that
-    // `Task::validate` rejects with the same message.
     let id = match data.get("id") {
         None => crate::task::default_task_id(),
         Some(Value::String(s)) => s.clone(),
@@ -514,8 +434,6 @@ fn task_from_value(data: &Value, source: &str) -> Result<Task, TaskLoadError> {
         None => TaskBudgets::default(),
         Some(v) => budgets_field(v, source)?,
     };
-    // `prerequisites` is an orchestration-layer concept (the inter-task
-    // DAG), not part of a single task's definition: core ignores it here.
 
     let task = Task {
         id,
@@ -530,15 +448,6 @@ fn task_from_value(data: &Value, source: &str) -> Result<Task, TaskLoadError> {
     Ok(task)
 }
 
-// --- Serialization (Task -> JSON / digest) ------------------------------------
-//
-// The inverse of `task_from_value`. Concrete stores call these to persist a
-// Task and to content-address it for the `task_versions` table.
-
-/// Project a grader back into the JSON object [`load_graders`] consumes.
-///
-/// Optional fields that are `None` are omitted so the output matches the
-/// on-disk file shape.
 pub fn grader_to_value(grader: &Grader) -> Value {
     let mut spec = Map::new();
     spec.insert("type".into(), grader.grader_type().as_str().into());
@@ -597,11 +506,6 @@ fn context_to_value(context: &Context) -> Value {
     Value::Object(obj)
 }
 
-/// The set fields of `budgets`, omitting the inherit-`None` defaults.
-///
-/// Empty for a default-constructed instance, so tasks that declare no
-/// overrides serialize (and digest) byte-identically to before the field
-/// existed.
 fn budgets_to_map(budgets: &TaskBudgets) -> Map<String, Value> {
     let mut obj = Map::new();
     if let Some(v) = budgets.agent_iteration_seconds {
@@ -616,8 +520,6 @@ fn budgets_to_map(budgets: &TaskBudgets) -> Map<String, Value> {
     obj
 }
 
-/// The definition fields a digest covers: goal, graders, tags, context, and
-/// budgets only when any override is set.
 fn definition_value(task: &Task) -> Map<String, Value> {
     let mut def = Map::new();
     def.insert("goal".into(), task.goal.clone().into());
@@ -634,10 +536,6 @@ fn definition_value(task: &Task) -> Map<String, Value> {
     def
 }
 
-/// Return the JSON form of `task`.
-///
-/// Exact inverse of [`load_task_data`]: feeding the result to
-/// [`deserialize_task`] reconstructs an equal [`Task`].
 pub fn serialize_task(task: &Task) -> Value {
     let mut payload = Map::new();
     payload.insert("id".into(), task.id.clone().into());
@@ -647,34 +545,15 @@ pub fn serialize_task(task: &Task) -> Value {
     Value::Object(payload)
 }
 
-/// Reconstruct a validated [`Task`] from its serialized JSON form.
 pub fn deserialize_task(data: &Value) -> Result<Task, TaskLoadError> {
     task_from_value(data, SERIALIZED_TASK_SOURCE)
 }
 
-/// Content hash of a task's definition: goal, graders, tags, context (and
-/// budgets when any override is set).
-///
-/// Two tasks with the same definition share a digest regardless of `id`.
-/// Editing the goal, a grader, a tag, or the context yields a new digest (a
-/// new immutable version a run can pin). `prerequisites` is excluded because
-/// it is not a core concept at all. Stable byte for byte for the same
-/// definition (see [`canonical_json`]).
 pub fn task_digest(task: &Task) -> String {
     let canonical = canonical_json(&Value::Object(definition_value(task)));
     hex::encode(Sha256::digest(canonical.as_bytes()))
 }
 
-// --- Canonical JSON (Python json.dumps parity) -------------------------------
-
-/// Serialize `value` exactly as Python's
-/// `json.dumps(value, sort_keys=True, separators=(",", ":"))` would.
-///
-/// Object keys are emitted in code-point order, output is pure ASCII (every
-/// non-ASCII or control character becomes a `\uXXXX` escape, astral
-/// characters as surrogate pairs), and floats use Python's `repr` form
-/// (`1e+16`, `1e-05`, `1000000000000000.0`). This is the shape the content
-/// digest hashes, so it must never drift.
 pub fn canonical_json(value: &Value) -> String {
     let mut out = String::new();
     write_canonical(value, &mut out);
@@ -721,7 +600,6 @@ fn write_canonical(value: &Value, out: &mut String) {
     }
 }
 
-/// Python `json.dumps` string encoding with `ensure_ascii=True`.
 fn write_python_escaped(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {
@@ -745,9 +623,6 @@ fn write_python_escaped(s: &str, out: &mut String) {
     out.push('"');
 }
 
-// --- Python-flavored diagnostics ----------------------------------------------
-
-/// `type(x).__name__` for the Python value a JSON value decodes to.
 fn py_type_name(value: &Value) -> &'static str {
     match value {
         Value::Null => "NoneType",
@@ -760,7 +635,6 @@ fn py_type_name(value: &Value) -> &'static str {
     }
 }
 
-/// `repr(x)` for the Python value a JSON value decodes to.
 fn py_repr(value: &Value) -> String {
     match value {
         Value::Null => "None".to_owned(),
@@ -785,10 +659,6 @@ fn py_repr(value: &Value) -> String {
     }
 }
 
-/// Python's `repr()` of a `str`: single-quoted unless the text holds a
-/// single quote and no double quote, with backslash escapes for the quote,
-/// backslashes, and control characters. Operator-facing messages that quote a
-/// value with `{value!r}` use this.
 pub fn py_str_repr(s: &str) -> String {
     let quote = if s.contains('\'') && !s.contains('"') {
         '"'
@@ -875,8 +745,6 @@ mod tests {
     fn err(result: Result<impl std::fmt::Debug, TaskLoadError>) -> String {
         result.unwrap_err().0
     }
-
-    // ---------- load_task_file ----------
 
     #[test]
     fn load_task_file_returns_validated_task() {
@@ -993,8 +861,6 @@ mod tests {
         );
     }
 
-    // ---------- load_task_directory ----------
-
     #[test]
     fn load_task_directory_returns_all_json_tasks_in_name_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -1063,8 +929,6 @@ mod tests {
             format!("{}: not a directory", p.display())
         );
     }
-
-    // ---------- load_tasks_jsonl ----------
 
     #[test]
     fn load_tasks_jsonl_from_path_returns_all() {
@@ -1157,8 +1021,6 @@ mod tests {
         ));
         assert!(msg.starts_with("<stream>:1: invalid JSON"), "{msg}");
     }
-
-    // ---------- rubric grader optional fields ----------
 
     #[test]
     fn rubric_judge_model_and_retry_on_fail_parse_and_default() {
@@ -1268,8 +1130,6 @@ mod tests {
         );
     }
 
-    // ---------- serialize / deserialize / digest ----------
-
     fn minimal_task() -> Task {
         Task::new(
             "Demo goal.",
@@ -1345,7 +1205,6 @@ mod tests {
         assert_ne!(task_digest(&t), digest);
     }
 
-    /// Hard-coded golden hashes for the same definitions.
     #[test]
     fn task_digest_matches_golden_byte_for_byte() {
         let minimal = load_task_data(&well_formed(), "S").unwrap();
@@ -1436,8 +1295,6 @@ mod tests {
             r#"{"a":{"y":"\b\f\n","z":"x"},"b":[1,2.0,true,null]}"#
         );
     }
-
-    // ---------- load_task_data / load_graders ----------
 
     #[test]
     fn load_task_data_errors_cite_the_source_label() {
@@ -1581,8 +1438,6 @@ mod tests {
         .unwrap();
         assert_eq!(task.context.notes, "first para\n\nsecond para");
     }
-
-    // ---------- per-task budgets ----------
 
     #[test]
     fn budgets_parse_and_round_trip() {

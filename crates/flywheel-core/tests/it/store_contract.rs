@@ -1,15 +1,3 @@
-//! Shared contract suite for every store backend.
-//!
-//! A case that lives here is a statement about the trait surface in
-//! `flywheel_core::store`, not about a particular backend: the same cases
-//! run against `InMemoryStore`, a file-backed `SqliteStore`, and a
-//! `PostgresStore` (one fresh schema per case on a throwaway container)
-//! through one generic `contract` driver. Backend-specific behaviour
-//! (pragmas, triggers, schema migration, locked retry, LISTEN/NOTIFY) is
-//! covered by each backend's own tests.
-//!
-//! The Postgres cases skip, with a message, only when Docker is unavailable.
-
 use crate::pg_container;
 
 use std::collections::BTreeMap;
@@ -36,9 +24,6 @@ use flywheel_core::store_sqlite::SqliteStore;
 use flywheel_core::task::{CommandGrader, Context, Grader, GraderType, RubricGrader, Task};
 use pg_container::Postgres;
 
-// --- Fixtures ---------------------------------------------------------------------
-
-/// `2026-05-28T12:00:<n>+00:00`, the contract suite's clock.
 fn t(second: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(1_779_969_600 + second, 0).unwrap()
 }
@@ -179,7 +164,6 @@ fn grader_evaluated(run_id: &str, second: i64, attempt_number: u32) -> DomainEve
     .with_attempt_number(attempt_number)
 }
 
-/// Append a full happy-path domain-event stream ending in DONE.
 fn drive_to_done(store: &dyn HarnessStore, run_id: &str) {
     seed(store, run_id);
     store
@@ -220,8 +204,6 @@ fn conflict(err: &StoreError) -> &StoreConflictError {
     err.as_conflict()
         .unwrap_or_else(|| panic!("expected a conflict error, got {err}"))
 }
-
-// --- Contract cases -----------------------------------------------------------------
 
 type Case = fn(&dyn HarnessStore);
 
@@ -359,7 +341,6 @@ fn awaiting_manual_ordinal_round_trips(store: &dyn HarnessStore) {
     let mut loaded = store.load_lifecycle("r-set").unwrap().unwrap();
     assert_eq!(loaded.awaiting_manual_ordinal, Some(3));
 
-    // An ordinal of 0 is a real value, not the NULL sentinel.
     let mut zero = lifecycle("t", "r-zero");
     zero.awaiting_manual_ordinal = Some(0);
     store.create_lifecycle(&zero).unwrap();
@@ -391,7 +372,6 @@ fn awaiting_manual_ordinal_round_trips(store: &dyn HarnessStore) {
 }
 
 fn awaiting_manual_ordinal_cleared_on_ready_done_failed_validation(store: &dyn HarnessStore) {
-    // -> READY clears (via the FAILED_VALIDATION retry edge).
     let mut ready = lifecycle("t", "r-clear-ready");
     for (i, target) in [Status::Ready, Status::Running, Status::Validating]
         .into_iter()
@@ -411,7 +391,6 @@ fn awaiting_manual_ordinal_cleared_on_ready_done_failed_validation(store: &dyn H
     assert_eq!(loaded.awaiting_manual_ordinal, None);
     assert_eq!(loaded.retries, 1);
 
-    // -> DONE and -> FAILED_VALIDATION clear (via AWAITING_APPROVAL).
     for (run_id, target, error) in [
         ("r-clear-done", Status::Done, ""),
         ("r-clear-fv", Status::FailedValidation, "reviewer rejected"),
@@ -585,7 +564,6 @@ fn summarize_spend_sums_across_runs_and_honors_window(store: &dyn HarnessStore) 
     b.cache_read_input_tokens = 3;
     b.total_cost_usd = 1.5;
     b.last_activity_at = Some(late);
-    // No activity instant: counts toward the grand total only.
     let mut c = Attempt::new(2, late, "rb");
     c.input_tokens = 1000;
     store.save_attempt("ra", &a, None).unwrap();
@@ -599,7 +577,6 @@ fn summarize_spend_sums_across_runs_and_honors_window(store: &dyn HarnessStore) 
     assert_eq!(grand.cache_read_tokens, 4);
     assert!((grand.total_cost_usd - 2.0).abs() < 1e-9);
 
-    // Half-open [early, late): includes the lower bound, excludes the upper.
     let windowed = store
         .summarize_spend(&SpendWindow {
             since: Some(early),
@@ -664,7 +641,6 @@ fn grader_results_append_with_monotonic_ids_and_list_in_ordinal_order(store: &dy
     store
         .append_grader_result(&receipt("r1", 1, 1, GraderType::Transcript, false))
         .unwrap();
-    // A different attempt must not bleed into the queried list.
     store
         .append_grader_result(&receipt("r1", 2, 0, GraderType::Command, true))
         .unwrap();
@@ -741,8 +717,6 @@ fn seed_event_creates_the_projection_row(store: &dyn HarnessStore) {
     assert_eq!(loaded.task_id, "t");
     assert_eq!(loaded.worker_id, "w");
     assert_eq!(loaded.artifacts_dir, "/artifacts");
-    // The seed auto-registers the task identity, so a direct catalogue read
-    // of a never-saved task is still None (identity, not definition).
     assert!(store.load_task("t", None).unwrap().is_none());
 }
 
@@ -817,7 +791,6 @@ fn happy_path_folds_to_done_with_projections(store: &dyn HarnessStore) {
     assert_eq!(results[0].grader_name.as_deref(), Some("pytest"));
     assert_eq!(results[0].grader_type, GraderType::Command);
     assert_eq!(results[0].ts, t(5));
-    // The determinism oracle: folding the ledger reproduces the projection.
     let events = store.list_domain_events("r1").unwrap();
     assert_eq!(replay(&events).unwrap(), loaded);
     assert_eq!(
@@ -835,18 +808,11 @@ fn happy_path_folds_to_done_with_projections(store: &dyn HarnessStore) {
     );
 }
 
-/// A store either keeps a NUL byte verbatim or, where the backend cannot
-/// hold one (Postgres TEXT/JSONB), substitutes U+FFFD; it never refuses the
-/// write.
 fn nul_kept_or_replaced(stored: &str, written: &str) -> bool {
     stored == written || stored == written.replace('\0', "\u{fffd}")
 }
 
 fn nul_bytes_in_run_output_never_wedge_the_run(store: &dyn HarnessStore) {
-    // Grader stdout tails and agent output are arbitrary process bytes
-    // decoded lossily, so a NUL survives into the ledger. The append must
-    // still commit, or every later write for the run is refused against the
-    // stale version and the run stalls mid-flight.
     let output = "binary\0tail";
     seed(store, "r1");
     store
@@ -904,7 +870,6 @@ fn nul_bytes_in_run_output_never_wedge_the_run(store: &dyn HarnessStore) {
         results[0].payload.contains_key("k\u{0}ey")
             || results[0].payload.contains_key("k\u{fffd}ey")
     );
-    // The ledger still folds to the projection it committed alongside.
     let events = store.list_domain_events("r1").unwrap();
     assert_eq!(events.len(), 8);
     assert_eq!(replay(&events).unwrap(), loaded);
@@ -958,7 +923,6 @@ fn stop_reason_round_trips_through_the_attempt_rows(store: &dyn HarnessStore) {
     store
         .append_domain_event(&attempt_started("r1", 3, 1, &[]), 3)
         .unwrap();
-    // Unset while the attempt runs.
     assert_eq!(
         store.load_attempt("r1", 1).unwrap().unwrap().stop_reason,
         None
@@ -1012,12 +976,10 @@ fn stop_reason_round_trips_through_the_attempt_rows(store: &dyn HarnessStore) {
         .map(|a| a.stop_reason.clone())
         .collect();
     assert_eq!(from_list, expected);
-    // The read model matches a rebuild from the ledger.
     assert_eq!(
         replay(&store.list_domain_events("r1").unwrap()).unwrap(),
         loaded
     );
-    // An aggregate save keeps the reason; a reasonless attempt stays None.
     let mut rolled = row.clone();
     rolled.turns = 3;
     store.save_attempt("r1", &rolled, None).unwrap();
@@ -1218,7 +1180,6 @@ fn load_task_for_run_resolves_pinned_version(store: &dyn HarnessStore) {
     assert_eq!(store.load_task_for_run("run-pin").unwrap(), Some(original));
     assert!(store.load_task_for_run("never-ran").unwrap().is_none());
 
-    // An unpinned run (empty hash) resolves to the latest version.
     let unpinned = DomainEvent::new(
         "run-latest",
         t(1),
@@ -1305,7 +1266,6 @@ fn control_commands_enqueue_claim_once_in_order_scoped_by_run(store: &dyn Harnes
     assert!(third.id.unwrap() > second.id.unwrap());
     assert!(other.id.unwrap() > third.id.unwrap());
 
-    // A pending read is in id order, scoped by run, and claims nothing.
     let pending = store.pending_commands("r1").unwrap();
     assert_eq!(
         pending.iter().map(|c| c.id).collect::<Vec<_>>(),
@@ -1337,8 +1297,6 @@ fn control_commands_enqueue_claim_once_in_order_scoped_by_run(store: &dyn Harnes
     assert_eq!(r2[0].payload, obj(json!({"text": "to r2"})));
     assert!(store.claim_commands("r-empty", t(4)).unwrap().is_empty());
 
-    // A batch enqueued after the first claim is the only thing the next
-    // claim returns.
     store
         .enqueue_command("r1", "approve", JsonObject::new(), t(5))
         .unwrap();
@@ -1440,7 +1398,6 @@ fn delete_command_removes_the_row_and_unknown_ids_are_noops(store: &dyn HarnessS
     assert!(store.claim_commands("r1", t(3)).unwrap().is_empty());
     store.delete_command(claimed[1].id.unwrap()).unwrap();
     store.delete_command(987_654).unwrap();
-    // A pending row can be deleted too; it never surfaces afterwards.
     let pending = store
         .enqueue_command("r1", "say", JsonObject::new(), t(4))
         .unwrap();
@@ -1455,8 +1412,6 @@ fn list_lifecycles_filters_and_orders_by_most_recent_write(store: &dyn HarnessSt
             .unwrap()
             .is_empty()
     );
-    // Distinct write instants: the durable store orders on a wall-clock
-    // updated_at with microsecond resolution.
     let pause = || std::thread::sleep(Duration::from_millis(2));
     let mut a = lifecycle("task-a", "r-a");
     a.transition_to(Status::Ready, "", Some(t(0))).unwrap();
@@ -1471,7 +1426,6 @@ fn list_lifecycles_filters_and_orders_by_most_recent_write(store: &dyn HarnessSt
         .save_attempt("r-c", &Attempt::new(1, t(0), "r-c"), None)
         .unwrap();
     pause();
-    // Re-writing r-a makes it the most recent.
     a.transition_to(Status::Running, "", Some(t(1))).unwrap();
     store.update_lifecycle(&a, 2).unwrap();
 
@@ -1505,7 +1459,6 @@ fn list_lifecycles_filters_and_orders_by_most_recent_write(store: &dyn HarnessSt
     );
     assert!(run_ids(&LifecycleFilter::default().with_statuses([])).is_empty());
     assert!(run_ids(&LifecycleFilter::default().with_task_id("task-z")).is_empty());
-    // A task-id set keeps the global order across the member tasks.
     assert_eq!(
         run_ids(&LifecycleFilter::default().with_task_ids(["task-b", "task-a", "task-z"])),
         vec!["r-a", "r-c", "r-b"]
@@ -1531,7 +1484,6 @@ fn list_lifecycles_filters_and_orders_by_most_recent_write(store: &dyn HarnessSt
         Vec::<String>::new()
     );
     assert!(run_ids(&LifecycleFilter::default().with_task_ids(Vec::<String>::new())).is_empty());
-    // The set form attaches attempts exactly like the single-task form.
     assert_eq!(
         store
             .list_lifecycles(&LifecycleFilter::default().with_task_ids(["task-a"]))
@@ -1540,7 +1492,6 @@ fn list_lifecycles_filters_and_orders_by_most_recent_write(store: &dyn HarnessSt
             .list_lifecycles(&LifecycleFilter::default().with_task_id("task-a"))
             .unwrap()
     );
-    // Each element is the fully folded lifecycle, attempts attached.
     let listed = store
         .list_lifecycles(&LifecycleFilter::default().with_task_id("task-a"))
         .unwrap();
@@ -1580,7 +1531,6 @@ fn update_lifecycle_persists_every_mutable_column(store: &dyn HarnessStore) {
     assert_eq!(loaded.task_content_hash, "abc123");
     assert_eq!(loaded.source, "owner/repo#7");
     assert_eq!(loaded.timestamps, lc.timestamps);
-    // The listed row carries the same columns as the point read.
     let listed = store
         .list_lifecycles(&LifecycleFilter::default().with_task_id("t"))
         .unwrap();
@@ -1588,9 +1538,6 @@ fn update_lifecycle_persists_every_mutable_column(store: &dyn HarnessStore) {
 }
 
 fn stale_append_is_a_conflict_even_when_the_event_would_not_fold(store: &dyn HarnessStore) {
-    // The version check precedes the fold: a stale writer learns it lost the
-    // race (and must reload) rather than seeing a replay error computed
-    // against state it never observed.
     seed(store, "r1");
     store
         .append_domain_event(&transition("r1", 1, Status::Ready), 1)
@@ -1624,10 +1571,6 @@ fn append_whose_projection_fails_writes_nothing(store: &dyn HarnessStore) {
     let before = store.load_lifecycle("r1").unwrap().unwrap();
     assert_eq!(before.version, 4);
 
-    // The fold accepts a grader_evaluated row (identity fold), but its
-    // grader_results projection cannot be built without an attempt number,
-    // so the whole append (lifecycle row, projection, ledger row) must roll
-    // back together.
     let mut unattributed = grader_evaluated("r1", 4, 1);
     unattributed.attempt_number = None;
     store
@@ -1637,8 +1580,6 @@ fn append_whose_projection_fails_writes_nothing(store: &dyn HarnessStore) {
     assert_eq!(store.list_domain_events("r1").unwrap().len(), 4);
     assert!(store.list_grader_results("r1", 1).unwrap().is_empty());
 
-    // The run is not wedged: the same version accepts the next valid append
-    // and the ledger stays dense.
     let after = store
         .append_domain_event(&grader_evaluated("r1", 5, 1), 4)
         .unwrap();
@@ -1653,8 +1594,6 @@ fn append_whose_projection_fails_writes_nothing(store: &dyn HarnessStore) {
 }
 
 fn list_lifecycles_limit_keeps_the_newest_rows_with_their_attempts(store: &dyn HarnessStore) {
-    // Distinct write instants: the durable store orders on a wall-clock
-    // updated_at with microsecond resolution.
     let pause = || std::thread::sleep(Duration::from_millis(2));
     for (run_id, task_id) in [("r1", "t1"), ("r2", "t2"), ("r3", "t1"), ("r4", "t2")] {
         let mut lc = lifecycle(task_id, run_id);
@@ -1682,8 +1621,6 @@ fn list_lifecycles_limit_keeps_the_newest_rows_with_their_attempts(store: &dyn H
     };
     let all = run_ids(&LifecycleFilter::default());
     assert_eq!(all.len(), 4);
-    // The limit truncates the canonical order; it never reorders or drops a
-    // newer row in favor of an older one.
     for n in 0..=5 {
         let expected: Vec<String> = all.iter().take(n).cloned().collect();
         assert_eq!(
@@ -1692,7 +1629,6 @@ fn list_lifecycles_limit_keeps_the_newest_rows_with_their_attempts(store: &dyn H
             "limit {n}"
         );
     }
-    // The limit applies after every row filter.
     let ready = run_ids(&LifecycleFilter::default().with_statuses([Status::Ready]));
     assert_eq!(ready.len(), 3);
     assert_eq!(
@@ -1715,7 +1651,6 @@ fn list_lifecycles_limit_keeps_the_newest_rows_with_their_attempts(store: &dyn H
         ),
         run_ids(&LifecycleFilter::default().with_task_ids(["t2"]))[..1].to_vec()
     );
-    // Limited rows are the same fully folded lifecycles, attempts attached.
     let limited = store
         .list_lifecycles(&LifecycleFilter::default().with_limit(3))
         .unwrap();
@@ -1779,7 +1714,6 @@ fn one_sided_spend_windows_sum_every_counter_and_skip_unknown_activity(store: &d
     active.cache_read_input_tokens = 4;
     active.total_cost_usd = 0.25;
     active.last_activity_at = Some(t(10));
-    // No activity instant: never placed inside a bounded window.
     let mut unknown = Attempt::new(2, t(10), "r1");
     unknown.input_tokens = 1_000;
     unknown.output_tokens = 1_000;
@@ -1819,8 +1753,6 @@ fn resaving_an_older_definition_keeps_its_original_created_at(store: &dyn Harnes
     let edited = command_task("t", "Edited goal.");
     let h_original = store.save_task(&original, t(0)).unwrap();
     store.save_task(&edited, t(10)).unwrap();
-    // Re-saving the original content is idempotent: its version row (and
-    // created_at) is never rewritten, so the latest version stays the edit.
     assert_eq!(store.save_task(&original, t(20)).unwrap(), h_original);
     assert_eq!(store.load_task("t", None).unwrap(), Some(edited));
     assert_eq!(
@@ -2046,8 +1978,6 @@ const CASES: &[(&str, Case)] = &[
     ),
 ];
 
-/// Run every contract case against a fresh store from `make`, reporting
-/// every failing case name rather than stopping at the first.
 fn contract<S: HarnessStore>(make: impl Fn() -> S) {
     let mut failures = Vec::new();
     for (name, case) in CASES {

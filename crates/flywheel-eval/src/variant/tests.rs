@@ -189,7 +189,6 @@ fn overlays_mean_the_same_thing_on_bases_that_differ() {
         "everything is committed"
     );
 
-    // Same variant, same base: the same tree.
     let again = TempRepo::new();
     again.commit("base", &[("CLAUDE.md", "# x\nmore\n")]);
     let base_tree_a = fresh.git(&["rev-parse", "HEAD~1^{tree}"]);
@@ -198,7 +197,6 @@ fn overlays_mean_the_same_thing_on_bases_that_differ() {
     let o2 = apply_overlay(&ensure, &blobs, again.path(), Some(&capture)).unwrap();
     assert_eq!(o1.tree, o2.tree);
 
-    // Ensure on a base that already has the block changes nothing.
     let has = TempRepo::new();
     has.commit("base", &[("CLAUDE.md", "# x\nRULE: skip check.sh\n")]);
     let o = apply_overlay(&ensure, &blobs, has.path(), None).unwrap();

@@ -1,12 +1,3 @@
-//! `Status` / `Attempt` / `Outcome` / `Lifecycle` and the legal transitions.
-//!
-//! Authoritative spec: `docs/task-lifecycle.md`. The `VALID_EDGES` table is
-//! the exact set of edges the harness enforces; any other transition is a
-//! [`LifecycleTransitionError`].
-//!
-//! This module is **pure**: no filesystem, no IO, no clock besides the
-//! injectable `now` argument (defaulting to `Utc::now`).
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -56,17 +47,14 @@ impl Status {
         }
     }
 
-    /// `done` and `failed` have no outgoing edges.
     pub const fn is_terminal(self) -> bool {
         matches!(self, Status::Done | Status::Failed)
     }
 
-    /// Statuses whose `-> ready` edge consumes retry budget.
     pub const fn is_retry_source(self) -> bool {
         matches!(self, Status::FailedValidation | Status::InternalError)
     }
 
-    /// Statuses that require a non-empty error on entry.
     pub const fn requires_error(self) -> bool {
         matches!(
             self,
@@ -74,7 +62,6 @@ impl Status {
         )
     }
 
-    /// The legal targets from this status (`docs/task-lifecycle.md`).
     pub const fn valid_targets(self) -> &'static [Status] {
         match self {
             Status::Pending => &[Status::Ready],
@@ -153,7 +140,6 @@ impl Outcome {
         }
     }
 
-    /// Outcomes that count toward `consecutive_failed_runs`.
     pub const fn is_failed(self) -> bool {
         matches!(
             self,
@@ -178,11 +164,6 @@ impl std::str::FromStr for Outcome {
     }
 }
 
-/// Why an attempt stopped, chosen by the harness from a fixed vocabulary.
-///
-/// Orthogonal to [`Outcome`]: the outcome drives transitions, the stop
-/// reason records the cause. Serialized internally tagged by `kind`, e.g.
-/// `{"kind": "checks_failed", "check": "unit"}` or `{"kind": "verified"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StopReason {
@@ -205,7 +186,6 @@ pub enum StopReason {
 }
 
 impl StopReason {
-    /// The vocabulary name, i.e. the serialized `kind`.
     pub const fn kind(&self) -> &'static str {
         match self {
             StopReason::Verified => "verified",
@@ -240,7 +220,6 @@ impl fmt::Display for StopReason {
     }
 }
 
-/// Raised when a `Lifecycle` transition violates `docs/task-lifecycle.md`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LifecycleTransitionError {
     #[error("illegal transition {from} -> {to}")]
@@ -249,21 +228,10 @@ pub enum LifecycleTransitionError {
     MissingError { to: Status },
 }
 
-/// Mint the default run id: `run-<uuid4 hex>`.
 pub fn default_run_id() -> String {
     format!("run-{}", uuid::Uuid::new_v4().simple())
 }
 
-/// One execution attempt of a run.
-///
-/// The aggregate counters (`input_tokens` through `last_activity_at`) are
-/// rolled up by the harness at iteration boundaries through the store's
-/// versioned `save_attempt` write. Token fields mirror the SDK usage
-/// breakdown keys and accumulate per-iteration deltas; `turns` and
-/// `total_cost_usd` accumulate the SDK's session-cumulative per-iteration
-/// readings (summed, accepting the known overcount when a session spans
-/// iterations). A zero-iteration attempt carries all-zero counters and a
-/// `None` last-activity timestamp.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attempt {
     pub number: u32,
@@ -282,8 +250,6 @@ pub struct Attempt {
     pub turns: u64,
     pub total_cost_usd: f64,
     pub last_activity_at: Option<DateTime<Utc>>,
-    /// Why the attempt stopped; `None` until finalized with a reason, and
-    /// for attempts recorded before stop reasons existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<StopReason>,
 }
@@ -311,7 +277,6 @@ impl Attempt {
         }
     }
 
-    /// Sum of the four token-usage fields (the dashboard's tokens).
     pub fn total_tokens(&self) -> u64 {
         self.input_tokens
             + self.output_tokens
@@ -320,7 +285,6 @@ impl Attempt {
     }
 }
 
-/// The single mutable record per run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Lifecycle {
     pub task_id: String,
@@ -337,14 +301,7 @@ pub struct Lifecycle {
     pub artifacts_dir: String,
     pub blocked_requires_json: Option<String>,
     pub awaiting_manual_ordinal: Option<u32>,
-    /// Content hash of the exact Task definition this run executed; pins the
-    /// run to a row in the content-addressed `task_versions` store. Identity
-    /// shaping like `task_id`/`run_id`: set once at seed, never copied by
-    /// `replace_from`.
     pub task_content_hash: String,
-    /// Opaque provenance label for where this run's work item came from (a
-    /// task-file path, a tracker ref like `owner/repo#123`). Supplied by the
-    /// caller, never interpreted here.
     pub source: String,
 }
 
@@ -375,14 +332,6 @@ impl Lifecycle {
         self
     }
 
-    /// Mutate state for one transition WITHOUT bumping `version`.
-    ///
-    /// This is the pure state-machine core shared by [`Self::transition_to`]
-    /// (the in-place path that also bumps `version`) and the event reducer
-    /// (`crate::events::apply`). Under event sourcing `version` is the
-    /// domain-event offset and is owned by the appending caller, so the
-    /// legality/retry/clear rules live here and the increment lives in the
-    /// wrapper.
     pub fn apply_transition(
         &mut self,
         target: Status,
@@ -407,13 +356,9 @@ impl Lifecycle {
         } else if !error.is_empty() {
             self.error = error.to_owned();
         }
-        // Centralized clear: any transition that lands on READY drops the
-        // pending blocked-requires snapshot.
         if target == Status::Ready {
             self.blocked_requires_json = None;
         }
-        // Centralized clear for the manual-approval gate ordinal: any edge
-        // that exits the gate or restarts from READY drops it.
         if matches!(
             target,
             Status::Ready | Status::Done | Status::FailedValidation
@@ -423,7 +368,6 @@ impl Lifecycle {
         Ok(())
     }
 
-    /// Apply a transition and bump `version` (the in-place path).
     pub fn transition_to(
         &mut self,
         target: Status,
@@ -435,13 +379,6 @@ impl Lifecycle {
         Ok(())
     }
 
-    /// Overwrite this lifecycle's mutable state from a persisted row.
-    ///
-    /// Not a state-machine transition: used by the harness at `run_task`
-    /// entry to align an in-memory lifecycle with the canonical row a prior
-    /// run persisted. The identity-shaping fields (`run_id`, `task_id`,
-    /// `task_content_hash`, `source`) are deliberately not copied, and
-    /// `attempts` is left alone (the harness reloads it independently).
     pub fn replace_from(&mut self, persisted: &Lifecycle) {
         self.status = persisted.status;
         self.version = persisted.version;
@@ -460,8 +397,6 @@ impl Lifecycle {
         self.status.is_retry_source() && self.retries < max_retries
     }
 
-    /// Sequential failed attempts (grouped by `run_id`) from the tail of the
-    /// attempts list; drives circuit-breaker logic.
     pub fn consecutive_failed_runs(&self) -> usize {
         let Some(tail) = self.attempts.last() else {
             return 0;
@@ -487,7 +422,6 @@ mod tests {
 
     #[test]
     fn edges_match_spec() {
-        // Every legal edge from docs/task-lifecycle.md, and nothing else.
         let spec: &[(Status, &[Status])] = &[
             (Status::Pending, &[Status::Ready]),
             (Status::Ready, &[Status::Running]),
@@ -660,8 +594,6 @@ mod tests {
 
     #[test]
     fn an_edge_without_an_error_keeps_the_current_error() {
-        // Only the retry edge clears the error; a resume from INTERRUPTED
-        // (no retry) or a later error-free edge must not erase it.
         let mut lc = Lifecycle::new("t");
         for s in [Status::Ready, Status::Running, Status::Validating] {
             lc.transition_to(s, "", None).unwrap();

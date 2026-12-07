@@ -1,6 +1,3 @@
-//! The out-of-loop operator verbs: `recheck-blocked`, `recover`, and
-//! `resolve`.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
@@ -25,10 +22,6 @@ use crate::sources::WorkItem;
 use super::args::{RecheckBlockedArgs, RecoverArgs, ResolveArgs};
 use super::{WorkflowError, py_repr};
 
-/// `(run_id, task_id)` for every recheckable blocked lifecycle: INTERRUPTED
-/// rows with a persisted requires snapshot, oldest-updated first.
-/// SIGINT-paused lifecycles (a NULL snapshot) are excluded; they resume
-/// through `run_task`'s entry-time normalization instead.
 pub fn list_blocked_lifecycles(
     store: &dyn HarnessStore,
 ) -> Result<Vec<(String, String)>, StoreError> {
@@ -42,8 +35,6 @@ pub fn list_blocked_lifecycles(
         .collect())
 }
 
-/// Render the unmet predicates of a `RecheckOutcome.per_predicate` as
-/// `type=identifier, ...` (an identifier-less miss renders its type alone).
 pub fn format_unsatisfied(per_predicate: &[JsonObject]) -> String {
     let mut parts: Vec<String> = Vec::new();
     for pred in per_predicate {
@@ -66,8 +57,6 @@ pub fn format_unsatisfied(per_predicate: &[JsonObject]) -> String {
     parts.join(", ")
 }
 
-/// One CLI line for a recheck outcome: `unblocked`, `would unblock` (a
-/// fully satisfied dry run), or `still blocked (...)` naming the misses.
 pub fn format_recheck_line(run_id: &str, outcome: &RecheckOutcome, dry_run: bool) -> String {
     if outcome.applied {
         return format!("{run_id}: unblocked");
@@ -92,11 +81,6 @@ fn file_sink(logs_root: &Path) -> SharedSink {
     Arc::new(FileTelemetrySink::new(logs_root))
 }
 
-/// Re-evaluate blocked lifecycles' persisted requires and, when every
-/// predicate is satisfied, transition INTERRUPTED -> READY. `--run-id`
-/// targets one lifecycle (a missing or unblocked run prints a clear line
-/// and exits 0); `--dry-run` reports without transitioning. A blocked task
-/// absent from the active listing is skipped with a stderr warning.
 pub fn cmd_recheck_blocked(
     args: &RecheckBlockedArgs,
     items: &[WorkItem],
@@ -166,24 +150,10 @@ pub fn cmd_recheck_blocked(
     Ok(0)
 }
 
-/// Worker identity on the short bookkeeping claim `recover` holds while it
-/// finalizes one strand.
 pub const RECOVER_WORKER_ID: &str = "operator-recover";
 
-/// Lease on that bookkeeping claim: finalizing one lifecycle is a handful
-/// of store writes, and the claim is released right after.
 const RECOVER_LEASE_SECONDS: f64 = 60.0;
 
-/// Finalize stranded lifecycles and print each transitioned run id, or
-/// `(no stranded lifecycles)`.
-///
-/// A lifecycle in running/validating is stranded only when no worker is
-/// running it; a live worker's in-flight run looks identical in the store.
-/// As in the orchestrator's own lease sweep, the task claim is the liveness
-/// signal: recover finalizes a run only under that task's claim, and a run
-/// whose claim a live worker holds is skipped with a stderr note instead of
-/// being finalized out from under the worker. A lapsed lease is acquirable,
-/// so a dead or lease-lost worker's run is recovered.
 pub fn cmd_recover(
     args: &RecoverArgs,
     store: &Arc<dyn HarnessStore>,
@@ -241,12 +211,6 @@ pub fn cmd_recover(
     Ok(0)
 }
 
-/// Deliberately abandon a strand (spec 00077, criterion 5 / D-3): record an
-/// operator-attributed `stop-resolved` marker keyed to the task id carrying
-/// `--reason` verbatim. A strand is either an unresolved pre-run stop or a
-/// ledger-only landing strand (a parked DONE run with no stop row, which
-/// `status` surfaces); the marker clears both. Refuses (exit 1) when the
-/// subject has neither; an empty reason exits 2.
 pub fn cmd_resolve(
     args: &ResolveArgs,
     store: &dyn HarnessStore,
@@ -296,12 +260,6 @@ pub fn cmd_resolve(
     Ok(0)
 }
 
-/// [`cmd_resolve`] plus the release report (spec 00086, criterion 16):
-/// after a successful resolve, one `releases: a, b` line names every
-/// listed dependent that was held on `args.task_id` as an unlanded
-/// prerequisite and is no longer held on any. No line when it releases
-/// none, so resolve's output is otherwise unchanged. `items` is the
-/// active listing the dependents are read from.
 pub fn cmd_resolve_releasing(
     args: &ResolveArgs,
     items: &[WorkItem],
@@ -498,7 +456,6 @@ mod tests {
             recheck(&tmp, &store, Some("run-paused-interrupted"), false).0,
             "run-paused-interrupted: not blocked\n"
         );
-        // A SIGINT-paused lifecycle (NULL snapshot) is not a scan target.
         assert_eq!(
             recheck(&tmp, &store, None, false).0,
             "(no blocked lifecycles)\n"

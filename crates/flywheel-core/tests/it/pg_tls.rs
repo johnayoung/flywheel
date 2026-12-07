@@ -1,11 +1,3 @@
-//! TLS against a real server: a throwaway `postgres:16` container with
-//! `ssl=on` and a certificate (SAN `localhost`) issued by a CA generated
-//! inside the container at start-up. Every `sslmode` is exercised through
-//! `flywheel_core::pg_tls` and the core store, and the server's own
-//! `pg_stat_ssl` view is the oracle for whether the session is encrypted.
-//!
-//! Skips, with a message, when Docker is unavailable.
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -20,8 +12,6 @@ const IMAGE: &str = "postgres:16";
 const PASSWORD: &str = "fw-tls";
 const TTL_SECONDS: u32 = 900;
 
-/// Generates a CA, a server certificate for `localhost` signed by it, and an
-/// unrelated second CA, then starts the server with TLS enabled.
 const START_SCRIPT: &str = r#"
 set -e
 mkdir -p /certs && cd /certs
@@ -168,22 +158,18 @@ fn every_sslmode_against_a_tls_server() {
     let ca = server.cert("ca.crt");
     let other = server.cert("other.crt");
 
-    // Default (prefer) and require encrypt without a root file.
     let mut client = pg_tls::connect(&server.dsn("localhost", "application_name=fw")).unwrap();
     assert!(encrypted(&mut client), "prefer negotiates TLS when offered");
     let mut client = pg_tls::connect(&server.dsn("127.0.0.1", "sslmode=require")).unwrap();
     assert!(encrypted(&mut client));
 
-    // disable stays plaintext.
     let mut client = pg_tls::connect(&server.dsn("localhost", "sslmode=disable")).unwrap();
     assert!(!encrypted(&mut client));
 
-    // verify-full: right CA and name succeeds.
     let dsn = server.dsn("localhost", &format!("sslmode=verify-full&{}", root(&ca)));
     let mut client = pg_tls::connect(&dsn).unwrap();
     assert!(encrypted(&mut client));
 
-    // verify-full: the certificate does not name 127.0.0.1.
     let dsn = server.dsn("127.0.0.1", &format!("sslmode=verify-full&{}", root(&ca)));
     let Err(err) = pg_tls::connect(&dsn) else {
         panic!("verify-full accepted a certificate that does not name the host");
@@ -193,18 +179,15 @@ fn every_sslmode_against_a_tls_server() {
         "a handshake failure, got {err}"
     );
 
-    // verify-ca forgives the name but not the chain.
     let dsn = server.dsn("127.0.0.1", &format!("sslmode=verify-ca&{}", root(&ca)));
     let mut client = pg_tls::connect(&dsn).unwrap();
     assert!(encrypted(&mut client));
     let dsn = server.dsn("localhost", &format!("sslmode=verify-ca&{}", root(&other)));
     assert!(pg_tls::connect(&dsn).is_err(), "an untrusted CA is refused");
 
-    // require with a root file present verifies the chain (libpq rule).
     let dsn = server.dsn("localhost", &format!("sslmode=require&{}", root(&other)));
     assert!(pg_tls::connect(&dsn).is_err());
 
-    // key=value syntax goes through the same path.
     let dsn = format!(
         "host=localhost port={} user=postgres password={PASSWORD} dbname=postgres \
          sslmode=verify-full sslrootcert='{}'",

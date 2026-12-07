@@ -1,29 +1,3 @@
-//! The landing seam: how finished work leaves the loop.
-//!
-//! A *submit strategy* is the consumer code between "agent finished" and
-//! "result landed": branches, worktrees, merges, pull requests, review
-//! gates, or nothing at all. It stays out of core by design
-//! (`docs/strategy.md`): the orchestrator owns selection and execution
-//! order; what a terminal status *means* for the repository is the
-//! strategy's call.
-//!
-//! The seam is two hooks the orchestrator invokes around every run:
-//!
-//! * [`SubmitStrategy::prepare_sandbox`] provisions the directory the task
-//!   runs in (a git worktree, a container mount, a plain dir). It may fail:
-//!   the task is skipped for the session and peers are never starved.
-//! * [`SubmitStrategy::submit`] acts on the run's terminal status while the
-//!   task's lease is still held, so two workers never land the same task
-//!   concurrently. It cannot fail at the type level: it returns the
-//!   [`SubmitOutcome`] it recorded, and [`submit_guarded`] additionally
-//!   converts a panicking implementation into a `submit-error` park so a
-//!   landing failure never unwinds the orchestrator and abandons peers.
-//!
-//! The git-worktree, pull-request, phase, and container strategies live in
-//! consumer crates. This module ships the contract, the handle shape a
-//! backend returns, and [`PlainDirectoryStrategy`], the no-landing default
-//! the orchestrator falls back to when no strategy is wired.
-
 use crate::landing_queue::LandingTicket;
 use crate::sources::{GraderReceipt, WorkItem};
 use flywheel_core::events::PARK_KIND_SUBMIT_ERROR;
@@ -36,11 +10,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-// --- Requests -----------------------------------------------------------------
-
-/// Whether a sandbox is being provisioned for a fresh run or to continue a
-/// parked lifecycle (a resume/recheck), so a git-aware provider can rebase a
-/// parked worktree on resume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxMode {
@@ -63,12 +32,6 @@ impl fmt::Display for SandboxMode {
     }
 }
 
-/// What the orchestrator needs a consumer to provision a run's sandbox.
-///
-/// `task_file` is the backing file for file-backed work sources and `None`
-/// otherwise; `source_ref`
-/// always carries the source's opaque item handle. `run_id` is `None` for a
-/// fresh run and the lifecycle being continued on a resume.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxRequest {
     pub task_id: String,
@@ -82,7 +45,6 @@ pub struct SandboxRequest {
 }
 
 impl SandboxRequest {
-    /// A fresh-run request for `item` (no lifecycle yet).
     pub fn fresh(item: &WorkItem) -> Self {
         Self {
             task_id: item.task.id.clone(),
@@ -93,7 +55,6 @@ impl SandboxRequest {
         }
     }
 
-    /// A resume request for `item` continuing lifecycle `run_id`.
     pub fn resume(item: &WorkItem, run_id: impl Into<String>) -> Self {
         Self {
             run_id: Some(run_id.into()),
@@ -103,15 +64,6 @@ impl SandboxRequest {
     }
 }
 
-/// The terminal outcome of one run, handed to a strategy's submit step.
-///
-/// `task` is the validated core task the run was driven with: everything a
-/// strategy needs to re-verify the work against the tree it is about to
-/// land on (the graders) or render the outcome elsewhere (the goal), with
-/// no assumption of a file-backed source. `sandbox` is exactly the path the
-/// matching `prepare_sandbox` returned. `receipts` are the final attempt's
-/// grader verdicts (the same projection the work source's report receives),
-/// best-effort: empty when the projection failed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubmitRequest {
     pub task_id: String,
@@ -125,15 +77,11 @@ pub struct SubmitRequest {
     pub source_ref: String,
     #[serde(default)]
     pub receipts: Vec<GraderReceipt>,
-    /// Set only by the orchestrator's normal landing: the merge strategy
-    /// enters the machine-local landing queue under this ticket instead of
-    /// landing directly (spec 00089). Never persisted.
     #[serde(skip)]
     pub landing_ticket: Option<LandingTicket>,
 }
 
 impl SubmitRequest {
-    /// A request with the required fields; `task_id` is taken from `task`.
     pub fn new(
         task: Task,
         run_id: impl Into<String>,
@@ -153,7 +101,6 @@ impl SubmitRequest {
         }
     }
 
-    /// Stamp the work item's provenance (`local_path`, `source_ref`).
     pub fn with_item(mut self, item: &WorkItem) -> Self {
         self.task_file = item.local_path.clone();
         self.source_ref = item.source_ref.clone();
@@ -165,38 +112,22 @@ impl SubmitRequest {
         self
     }
 
-    /// Route this landing through the landing queue under `ticket`.
     pub fn queued_by(mut self, ticket: LandingTicket) -> Self {
         self.landing_ticket = Some(ticket);
         self
     }
 }
 
-// --- Invocation seam --------------------------------------------------------------
-
-/// The invocation seam is owned by core: the request type, the future, and
-/// the shareable invoke function are re-exported here so sandbox backends
-/// key their [`InvokeWrapper`] on the same types the harness drives.
 pub use flywheel_core::agents_invoke::{InvocationRequest, InvokeFn, InvokeFuture};
 
-/// Wraps the run's base invoke so the iteration executes in the backend.
-///
-/// The base is `None` in normal operation (the orchestrator is driven
-/// without an explicit invoke and the agent invoker is built downstream); a
-/// replacing wrapper ignores it, an augmenting one composes it.
 pub type InvokeWrapper = Arc<dyn Fn(Option<InvokeFn>) -> InvokeFn + Send + Sync>;
 
-/// Disposes a provisioned environment after the run lands. Invoked through
-/// [`SandboxHandle::run_teardown`], which contains a panic.
 pub type Teardown = Arc<dyn Fn() + Send + Sync>;
 
-/// A teardown panicked. The panic was contained; this carries its message
-/// so the worker can log it and move on.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("sandbox teardown panicked: {0}")]
 pub struct TeardownPanic(pub String);
 
-/// Render a panic payload as the message it was raised with.
 pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_owned()
@@ -207,24 +138,6 @@ pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-// --- SandboxHandle --------------------------------------------------------------------
-
-/// A provisioned sandbox plus how a run should attach to it.
-///
-/// A worktree backend needs only `path` (build one via `From<PathBuf>`;
-/// the contributions stay empty, byte-identical to the pre-handle
-/// behavior). A non-worktree backend (a container) populates the optional
-/// fields so the orchestrator runs the agent *inside* the environment:
-///
-/// * `env_contribution` is merged onto the policy-resolved agent env via
-///   [`apply_env`](Self::apply_env); the handle wins on key collision.
-/// * `invoke_wrapper` wraps the run's [`InvokeFn`] via
-///   [`wrap_invoke`](Self::wrap_invoke); `None` runs in-process.
-/// * `teardown` disposes the environment after `submit`, before the lease
-///   releases, via [`run_teardown`](Self::run_teardown). It is per-task by
-///   construction (the provider captures the container identity in the
-///   closure), which is why it lives on the handle rather than the shared
-///   strategy. `None` means there is nothing to dispose.
 #[derive(Clone)]
 pub struct SandboxHandle {
     pub path: PathBuf,
@@ -245,7 +158,6 @@ impl fmt::Debug for SandboxHandle {
 }
 
 impl SandboxHandle {
-    /// A bare handle: `path` with no contributions.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
@@ -270,16 +182,12 @@ impl SandboxHandle {
         self
     }
 
-    /// True when the handle carries anything beyond its path.
     pub fn has_contributions(&self) -> bool {
         !self.env_contribution.is_empty()
             || self.invoke_wrapper.is_some()
             || self.teardown.is_some()
     }
 
-    /// Merge the handle's env contribution onto `base`: the handle wins on
-    /// collision. `base` is never mutated; an empty contribution yields an
-    /// equal copy.
     pub fn apply_env(&self, base: &BTreeMap<String, String>) -> BTreeMap<String, String> {
         let mut merged = base.clone();
         for (key, value) in &self.env_contribution {
@@ -288,9 +196,6 @@ impl SandboxHandle {
         merged
     }
 
-    /// Hand `base` to the handle's wrapper, or pass it through unchanged
-    /// when there is none. A replacing wrapper is applied even to a `None`
-    /// base (the normal case).
     pub fn wrap_invoke(&self, base: Option<InvokeFn>) -> Option<InvokeFn> {
         match &self.invoke_wrapper {
             Some(wrapper) => Some(wrapper(base)),
@@ -298,8 +203,6 @@ impl SandboxHandle {
         }
     }
 
-    /// Run the teardown, if any, containing a panic. Never unwinds into the
-    /// caller; returns the contained panic's message so it can be logged.
     pub fn run_teardown(&self) -> Result<(), TeardownPanic> {
         let Some(teardown) = &self.teardown else {
             return Ok(());
@@ -321,11 +224,6 @@ impl From<&Path> for SandboxHandle {
     }
 }
 
-// --- Errors and outcomes -----------------------------------------------------------
-
-/// `prepare_sandbox` could not provision the run's directory. The task is
-/// skipped for the session; `message` is operator-facing and `source`
-/// carries the underlying cause when one exists.
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct PrepareError {
@@ -359,23 +257,20 @@ impl From<std::io::Error> for PrepareError {
     }
 }
 
-/// What `submit` did with the run. Every variant is a recorded fact, not an
-/// error: a strategy that could not land reports a park, never a failure.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum SubmitOutcome {
-    /// The work landed (fast-forward merge, opened PR): `strategy` names
-    /// the mechanism and `landed_ref` the commit / PR it landed as.
     Landed {
         strategy: String,
         landed_ref: String,
     },
-    /// The work was parked for forensics; `park_kind` is one of the closed
-    /// `LANDING_PARK_KINDS` vocabulary and `detail` is operator-readable.
-    Parked { park_kind: String, detail: String },
-    /// Nothing to land and nothing parked (a non-landing terminal status, an
-    /// empty diff, or a strategy with no landing notion).
-    NoOp { reason: String },
+    Parked {
+        park_kind: String,
+        detail: String,
+    },
+    NoOp {
+        reason: String,
+    },
 }
 
 impl SubmitOutcome {
@@ -408,29 +303,16 @@ impl SubmitOutcome {
     }
 }
 
-/// A landing strategy's read-only verdict on a finished run's change.
-///
-/// `landable` is true iff the sandbox is clean and there is at least one
-/// commit with a non-empty diff against the base (decision D-3 of spec
-/// 00061); `reason` names why not and is empty for a landable verdict.
-/// Producing it must not mutate, merge, park, rebase, or clean up anything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandabilityVerdict {
     pub landable: bool,
     #[serde(default)]
     pub reason: String,
-    /// What a landing would land, as the strategy identifies it (the merge
-    /// strategy: `<base tip>..<branch tip>`); empty when it has no notion.
-    /// Unchanged since a park whose failure a rerun confirmed, the landing
-    /// re-driver does not re-attempt it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tree: String,
 }
 
 impl LandabilityVerdict {
-    /// The verdict a strategy with no diff notion yields for everything it
-    /// finishes: always landable, so non-code task classes opt out of the
-    /// landable-change gate entirely.
     pub fn landable() -> Self {
         Self {
             landable: true,
@@ -439,7 +321,6 @@ impl LandabilityVerdict {
         }
     }
 
-    /// The same verdict, naming what it would land.
     pub fn with_tree(mut self, tree: impl Into<String>) -> Self {
         self.tree = tree.into();
         self
@@ -460,41 +341,23 @@ impl Default for LandabilityVerdict {
     }
 }
 
-// --- The strategy contract --------------------------------------------------------
-
-/// One landing policy, bundled: provision the sandbox, land the outcome.
-///
-/// Every method takes `&self` so one instance can be shared across workers;
-/// per-task state belongs in the returned [`SandboxHandle`].
 pub trait SubmitStrategy: Send + Sync {
-    /// Provision the directory `request`'s task runs in. An error skips the
-    /// task for the session.
     fn prepare_sandbox(&self, request: &SandboxRequest) -> Result<SandboxHandle, PrepareError>;
 
-    /// Act on the run's terminal status under the task's lease. Records its
-    /// own outcome; it has no error channel by design.
     fn submit(&self, request: &SubmitRequest) -> SubmitOutcome;
 
-    /// Whether the finished run produced a landable change. Read-only. The
-    /// default is always-landable, for strategies with no notion of a diff.
     fn is_landable(&self, request: &SubmitRequest) -> LandabilityVerdict {
         let _ = request;
         LandabilityVerdict::landable()
     }
 }
 
-// --- Landing candidate -----------------------------------------------------------
-
-/// A scratch tree holding exactly the content a landing would produce, for a
-/// held-out gate to grade before `submit` runs. Its cleanup (removing a
-/// scratch worktree, say) runs when it drops, containing a panic.
 pub struct CandidateTree {
     path: PathBuf,
     cleanup: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl CandidateTree {
-    /// A tree at `path` with nothing to dispose.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
@@ -502,7 +365,6 @@ impl CandidateTree {
         }
     }
 
-    /// Run `cleanup` when the tree drops.
     pub fn with_cleanup(mut self, cleanup: impl FnOnce() + Send + 'static) -> Self {
         self.cleanup = Some(Box::new(cleanup));
         self
@@ -530,29 +392,15 @@ impl Drop for CandidateTree {
     }
 }
 
-/// Builds the candidate tree an operator re-land's held-out gate grades: the
-/// run's task branch head rebased onto the current landing base, in a
-/// scratch location that leaves the run's sandbox untouched -- so `submit`
-/// still takes its own rebase path and re-runs the task's command graders
-/// on the rebased tree (spec 00086). Called under the task's claim. An
-/// `Err` (the scratch tree cannot be built) aborts the attempt before any
-/// gate runs or anything is recorded.
 pub trait LandingCandidate: Send + Sync {
     fn candidate_tree(&self, request: &SubmitRequest) -> Result<CandidateTree, String>;
 }
 
-/// The standalone provisioning hook, for consumers wiring callables rather
-/// than a bundled strategy.
 pub type SandboxProvider =
     Arc<dyn Fn(&SandboxRequest) -> Result<SandboxHandle, PrepareError> + Send + Sync>;
 
-/// The standalone landing hook, for consumers wiring callables rather than
-/// a bundled strategy.
 pub type Submitter = Arc<dyn Fn(&SubmitRequest) -> SubmitOutcome + Send + Sync>;
 
-/// Call `strategy.prepare_sandbox`, converting a panic into a
-/// [`PrepareError`] so a misbehaving provider skips the task instead of
-/// unwinding the session.
 pub fn prepare_sandbox_guarded(
     strategy: &dyn SubmitStrategy,
     request: &SandboxRequest,
@@ -567,8 +415,6 @@ pub fn prepare_sandbox_guarded(
     }
 }
 
-/// Call `strategy.submit`, converting a panic into a `submit-error` park so
-/// a landing failure never unwinds the orchestrator and abandons peers.
 pub fn submit_guarded(strategy: &dyn SubmitStrategy, request: &SubmitRequest) -> SubmitOutcome {
     match catch_unwind(AssertUnwindSafe(|| strategy.submit(request))) {
         Ok(outcome) => outcome,
@@ -583,7 +429,6 @@ pub fn submit_guarded(strategy: &dyn SubmitStrategy, request: &SubmitRequest) ->
     }
 }
 
-/// A strategy assembled from the two standalone callables.
 #[derive(Clone)]
 pub struct CallableStrategy {
     pub prepare: SandboxProvider,
@@ -612,11 +457,6 @@ impl SubmitStrategy for CallableStrategy {
     }
 }
 
-/// The default when no strategy is wired: each task runs in
-/// `sandbox_root/<task-id>` (created on demand) and nothing lands.
-///
-/// Suitable for research / config / non-code task classes with no landing
-/// notion; always landable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlainDirectoryStrategy {
     pub sandbox_root: PathBuf,
@@ -629,7 +469,6 @@ impl PlainDirectoryStrategy {
         }
     }
 
-    /// The directory a task runs in under this strategy.
     pub fn sandbox_for(&self, task_id: &str) -> PathBuf {
         self.sandbox_root.join(task_id)
     }
@@ -703,8 +542,6 @@ mod tests {
         Arc::new(move |_req| Box::pin(async move { result(transcript) }))
     }
 
-    // --- SandboxHandle -----------------------------------------------------------
-
     #[test]
     fn from_path_wraps_bare_path_with_empty_contributions() {
         let dir = tempfile::tempdir().unwrap();
@@ -774,8 +611,6 @@ mod tests {
 
     #[tokio::test]
     async fn wrap_invoke_applies_replacing_wrapper_to_none_base() {
-        // Normal operation drives with no explicit invoke; a container
-        // backend's replacing wrapper must still be applied.
         let seen: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
         let sink = Arc::clone(&seen);
         let wrapper: InvokeWrapper = Arc::new(move |inner| {
@@ -816,8 +651,6 @@ mod tests {
         assert!(rendered.contains("teardown: true"));
         assert!(rendered.contains("invoke_wrapper: false"));
     }
-
-    // --- Requests ---------------------------------------------------------------------
 
     #[test]
     fn sandbox_request_from_item_carries_provenance() {
@@ -861,8 +694,6 @@ mod tests {
         assert_eq!(back, req);
     }
 
-    // --- Outcomes and errors --------------------------------------------------------
-
     #[test]
     fn submit_outcome_serializes_tagged() {
         let landed = SubmitOutcome::landed("merge", "abc123");
@@ -897,8 +728,6 @@ mod tests {
         assert!(std::error::Error::source(&err).is_some());
         assert!(std::error::Error::source(&PrepareError::new("plain")).is_none());
     }
-
-    // --- Strategies -----------------------------------------------------------------
 
     #[test]
     fn plain_directory_strategy_provisions_and_lands_nothing() {
@@ -992,7 +821,6 @@ mod tests {
             }
             other => panic!("expected a park, got {other:?}"),
         }
-        // A well-behaved strategy passes through untouched.
         let dir = tempfile::tempdir().unwrap();
         let plain = PlainDirectoryStrategy::new(dir.path());
         assert!(matches!(

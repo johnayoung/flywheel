@@ -1,8 +1,3 @@
-//! A hang, a deadline, or a shutdown returns only after the cancelled
-//! agent's whole process tree is dead, so a retry can never start a new
-//! agent beside the old one. Real processes: the agents-backed invoker
-//! drives the fake CLI's `tree` scenario, whose grandchild ignores SIGTERM
-//! (only the group SIGKILL sweep stops it within the kill grace).
 #![cfg(target_os = "linux")]
 
 use super::support::*;
@@ -20,7 +15,6 @@ fn tree_invoker(dir: &Path) -> InvokeFn {
     AgentsInvoker::new(fake_configuration(&script, "tree"), dir).into_invoke_fn()
 }
 
-/// Gone, or a zombie awaiting its reaper.
 fn process_gone(pid: &str) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat
@@ -31,10 +25,6 @@ fn process_gone(pid: &str) -> bool {
     }
 }
 
-/// Immediately on return the agent was cancelled gracefully and its
-/// grandchild is dead: the teardown was awaited, not left detached (a
-/// detached teardown leaves the grandchild alive for the whole kill
-/// grace). The short poll only absorbs SIGKILL delivery latency.
 fn assert_tree_dead_on_return(dir: &Path) {
     assert!(
         dir.join("terminated.marker").exists(),
@@ -49,7 +39,6 @@ fn assert_tree_dead_on_return(dir: &Path) {
     assert!(process_gone(pid), "grandchild {pid} outlived the attempt");
 }
 
-/// Resolve once the fake agent has recorded its grandchild.
 async fn agent_started(dir: &Path) {
     let pid_file = dir.join("grandchild.pid");
     let deadline = Instant::now() + Duration::from_secs(10);

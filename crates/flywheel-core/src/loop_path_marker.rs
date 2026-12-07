@@ -1,53 +1,16 @@
-//! Loop-path signal detection over a unified-diff string.
-//!
-//! Pure string analysis: the input is a unified-diff text, the output is the
-//! set of watched loop-path signals it contains. No file IO, no git
-//! invocation. Implements the trigger set of the in-loop verification gate
-//! (`docs/loop.md`, "In-loop verification gate").
-//!
-//! Only **added** content is considered: lines beginning with `+` and not
-//! the `+++` file header. A watched symbol that appears only in a context
-//! line or a removed line is not a hit. Operating on the **net cumulative**
-//! diff text the caller hands in means an add-then-revert within one phase
-//! naturally nets no new symbol.
-//!
-//! The watched files are the crate's `crates/flywheel-core/src/`
-//! `lifecycle.rs`, `task.rs`, `grader_*.rs`, `store.rs`,
-//! `invoker_client.rs`, and the canonical DDL under
-//! `crates/flywheel-core/schema/*.sql`.
-//!
-//! The detection is intentionally an over-approximation: file/symbol
-//! presence cannot prove a new loop path exists. Signal 4 is scoped to its
-//! decidable core -- a newly added required method on a store trait in
-//! `store.rs` (a bodiless `fn ...;`, which only a trait can declare) -- and
-//! explicitly does NOT fire on any new function in the harness/orchestrator. The opt-out
-//! artifact (`loop-path-exempt.md`) is parsed by the orchestrator's archive
-//! gate, not here.
-
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::LazyLock;
 
-/// Watched signals from the gate's trigger-set table. The numeric suffix in
-/// each doc comment mirrors the table row in `docs/loop.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoopPathSignal {
-    /// Signal 1: new `Status`/`Outcome` enum member or transition-rule
-    /// entry in `lifecycle.rs`.
     StatusOrTransition,
-    /// Signal 2: new `ADD COLUMN` / table / column definition in a
-    /// `schema/*.sql` file the live store binds to.
     SchemaColumnOrTable,
-    /// Signal 3: new `Grader` enum variant in `task.rs` or a new
-    /// `grader_*.rs` module the harness dispatches.
     GraderVariant,
-    /// Signal 4: new required method on a store trait in `store.rs`: the
-    /// decidable core of the store-contract/resolver-entry signal.
     ProtocolMethod,
-    /// Signal 5: new `CONTROL_COMMAND_*` constant in `invoker_client.rs`.
     ControlCommandVerb,
 }
 
@@ -77,16 +40,6 @@ impl fmt::Display for LoopPathSignal {
     }
 }
 
-// --- Public entry point -----------------------------------------------------
-
-/// Return the set of watched loop-path signals present in `diff`.
-///
-/// `diff` is a unified-diff text. An empty or signal-free diff returns an
-/// empty set; the function never fails on malformed input -- unparseable
-/// segments are silently skipped, which is the correct behavior for an
-/// over-approximating gate (false negatives only hurt coverage, never
-/// archive-correctness, because every signal it does fire is verified by
-/// either the verify-task gate or the audit re-check).
 pub fn detect_loop_path_signals(diff: &str) -> BTreeSet<LoopPathSignal> {
     let mut signals = BTreeSet::new();
     for section in parse_diff(diff) {
@@ -116,9 +69,6 @@ pub fn detect_loop_path_signals(diff: &str) -> BTreeSet<LoopPathSignal> {
     signals
 }
 
-// --- Diff parsing -----------------------------------------------------------
-
-/// One file's worth of added content extracted from a unified diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileSection {
     new_path: String,
@@ -130,22 +80,6 @@ fn header_path(line: &str) -> &str {
     line.split('\t').next().unwrap_or("").trim()
 }
 
-/// Split a unified diff into per-file added-content sections.
-///
-/// Only the post-image path (the `+++` header) and added lines (those
-/// beginning with `+` but not the `+++` header) are extracted. Context
-/// lines, removed lines, hunk headers, and `\ No newline at end of file`
-/// markers are ignored. A section's `is_new_file` flag is set when the
-/// matching `---` header pointed at `/dev/null` (the canonical "file
-/// creation" marker in a unified diff).
-///
-/// Hunk extents are tracked from the `@@ -a,b +c,d @@` counts so that a
-/// removed `-- comment` line (rendered `--- comment`) or an added `++ x`
-/// line (rendered `+++ x`) inside a hunk is attributed as body content, not
-/// mistaken for a file header. When counts are off (hand-written diffs),
-/// a `---` line is still accepted as a header if it is followed by a `+++`
-/// line and then a hunk header, a `diff --git` separator, or the end of
-/// the text -- the only shape a file boundary can take.
 fn parse_diff(diff: &str) -> Vec<FileSection> {
     let lines: Vec<&str> = diff.lines().collect();
     let mut sections: Vec<FileSection> = Vec::new();
@@ -200,7 +134,6 @@ fn parse_diff(diff: &str) -> Vec<FileSection> {
             expect_new_header = false;
             let new = header_path(rest);
             if new == "/dev/null" {
-                // File deletion: no added content to attribute.
                 current = None;
                 pending_old_is_null = false;
                 continue;
@@ -218,7 +151,6 @@ fn parse_diff(diff: &str) -> Vec<FileSection> {
         expect_new_header = false;
 
         if line.starts_with('\\') {
-            // "\ No newline at end of file" consumes no hunk lines.
             continue;
         }
         if in_hunk {
@@ -246,23 +178,16 @@ fn parse_diff(diff: &str) -> Vec<FileSection> {
 static HUNK_HEADER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@").expect("static regex"));
 
-/// `(old_count, new_count)` of a `@@ -a,b +c,d @@` hunk header; an omitted
-/// count means one line.
 fn hunk_counts(line: &str) -> Option<(usize, usize)> {
     let caps = HUNK_HEADER_RE.captures(line)?;
     let count = |idx: usize| caps.get(idx).map_or(Some(1), |m| m.as_str().parse().ok());
     Some((count(1)?, count(2)?))
 }
 
-// --- Path predicates --------------------------------------------------------
-
 fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// A `.sql` file directly inside a `schema/` directory (the crate's
-/// `crates/flywheel-core/schema/`): the canonical DDL the live store binds
-/// to.
 fn is_schema_sql_path(path: &str) -> bool {
     if !path.ends_with(".sql") {
         return false;
@@ -279,13 +204,6 @@ fn is_grader_module_path(path: &str) -> bool {
     GRADER_MODULE_RE.is_match(basename(path))
 }
 
-// --- Signal detectors -------------------------------------------------------
-
-// Signal 2: a new SQL column or table. `ADD COLUMN` and `CREATE TABLE` are
-// unambiguous; column-definition lines added directly inside an existing
-// `CREATE TABLE` block are caught too (the phase-08 pattern, where
-// `awaiting_manual_ordinal INTEGER` was added as a new column inside the
-// existing `lifecycles` definition).
 static ADD_COLUMN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bADD\s+COLUMN\b").expect("static regex"));
 static CREATE_TABLE_RE: LazyLock<Regex> =
@@ -311,13 +229,6 @@ fn detect_schema_column_or_table(added_lines: &[String]) -> bool {
         })
 }
 
-// Signal 1 (lifecycle.rs): adding a `Status`/`Outcome` member adds its enum
-// variant line (`    Reviewing,` at item-body indentation) and, because
-// the matches are exhaustive, a `Status::Reviewing => ...` arm (the
-// `as_str` mapping or a `valid_targets` row). A new transition edge adds a
-// `valid_targets` row or a `Status::X,` target line inside an existing
-// row's array. The array-entry form also matches a status list elsewhere in
-// the file (an over-approximation the opt-out artifact downgrades).
 static RUST_ENUM_VARIANT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^ {4}[A-Z][A-Za-z0-9]*,\s*$").expect("static regex"));
 static RUST_STATUS_ARM_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -341,9 +252,6 @@ fn detect_rust_status_or_transition(added_lines: &[String]) -> bool {
         })
 }
 
-// Signal 3 (task.rs): a new `struct XxxGrader` definition, or a new
-// `Xxx(XxxGrader)` variant line in the `Grader` enum (or its private
-// deserialization mirror).
 static RUST_GRADER_STRUCT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+[A-Za-z_]\w*Grader\b").expect("static regex")
 });
@@ -358,12 +266,6 @@ fn detect_rust_grader_variant_in_task(added_lines: &[String]) -> bool {
         .any(|line| RUST_GRADER_STRUCT_RE.is_match(line) || RUST_GRADER_VARIANT_RE.is_match(line))
 }
 
-// Signal 4 (store.rs, scoped decidable core): a newly added required trait
-// method -- an `fn` at trait-body indentation (4 spaces, no `pub`, which an
-// inherent method would carry) whose signature ends in `;`. Only a trait
-// can declare a bodiless `fn`, so this excludes the test module's helper
-// functions and trait *impls* (`fn fmt(...) {`), whose signatures end in
-// `{`. A signature spanning several added lines is followed to its end.
 static RUST_TRAIT_FN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^ {4}fn\s+[a-z][a-z_0-9]*\s*[(<]").expect("static regex"));
 
@@ -392,7 +294,6 @@ fn detect_rust_trait_method(added_lines: &[String]) -> bool {
     false
 }
 
-// Signal 5 (invoker_client.rs): a new top-level `CONTROL_COMMAND_*` const.
 static RUST_CONTROL_CMD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?const\s+CONTROL_COMMAND_[A-Z][A-Z_0-9]*\s*:")
         .expect("static regex")
@@ -403,8 +304,6 @@ fn detect_rust_control_command_verb(added_lines: &[String]) -> bool {
         .iter()
         .any(|line| RUST_CONTROL_CMD_RE.is_match(line))
 }
-
-// --- Helpers ----------------------------------------------------------------
 
 fn is_rust_comment_or_blank(line: &str) -> bool {
     let stripped = line.trim_start();
@@ -441,13 +340,8 @@ mod tests {
         diff(&refs)
     }
 
-    // --- Diff parsing ---
-
     #[test]
     fn removed_sql_comment_inside_hunk_is_not_a_file_header() {
-        // A removed `-- comment` line renders as `--- comment` inside the
-        // hunk. Mistaking it for a file header drops every added line that
-        // follows; the column below must still fire.
         let d = rust_diff(
             SCHEMA_SQL,
             "@@ -70,5 +70,5 @@",
@@ -467,7 +361,6 @@ mod tests {
 
     #[test]
     fn plain_unified_diff_without_git_separators_splits_files() {
-        // Exact hunk counts, as `diff -u` emits them.
         let exact = diff(&[
             "--- a/crates/flywheel-core/src/lifecycle.rs",
             "+++ b/crates/flywheel-core/src/lifecycle.rs",
@@ -480,8 +373,6 @@ mod tests {
             " pub const CONTROL_COMMAND_REJECT: &str = \"reject\";",
             "+pub const CONTROL_COMMAND_REVIEW: &str = \"review\";",
         ]);
-        // Overstated counts (a hand-written diff): the header triple
-        // `---`, `+++`, `@@` is still recognized as a file boundary.
         let sloppy = exact.replace("@@ -16,1 +16,2 @@", "@@ -16,6 +16,7 @@");
         for d in [exact, sloppy] {
             assert_eq!(
@@ -543,8 +434,6 @@ mod tests {
         );
     }
 
-    // --- Signal 1: Status/Outcome member or transition-rule entry ---
-
     #[test]
     fn rust_outcome_arm_addition_fires_signal_1() {
         let d = rust_diff(
@@ -573,9 +462,6 @@ mod tests {
 
     #[test]
     fn context_line_with_watched_symbol_does_not_fire() {
-        // The modified `Status::Failed` arm matches the transition pattern
-        // because the detector is intentionally over-approximating; the
-        // context `Status::Done` line must not contribute anything more.
         let d = rust_diff(
             LIFECYCLE_RS,
             "@@ -57,3 +57,3 @@ impl Status {",
@@ -622,8 +508,6 @@ mod tests {
         );
         assert!(detect_loop_path_signals(&d).is_empty());
     }
-
-    // --- Signal 2: ADD COLUMN / new table / column DDL ---
 
     #[test]
     fn new_create_table_fires_signal_2() {
@@ -680,8 +564,6 @@ mod tests {
         assert!(detect_loop_path_signals(&d).is_empty());
     }
 
-    // --- Signal 3: grader module edits and deletions ---
-
     #[test]
     fn editing_existing_grader_module_does_not_fire_signal_3() {
         let d = rust_diff(
@@ -706,11 +588,8 @@ mod tests {
         assert!(detect_loop_path_signals(&d).is_empty());
     }
 
-    // --- Signal 4 scoping ---
-
     #[test]
     fn new_fn_in_harness_does_not_fire_signal_4() {
-        // A bodiless trait method outside `store.rs` is not a store contract.
         let d = rust_diff(
             "crates/flywheel-core/src/harness.rs",
             "@@ -1,3 +1,7 @@",
@@ -725,8 +604,6 @@ mod tests {
         assert!(detect_loop_path_signals(&d).is_empty());
     }
 
-    // --- Signal 5 scoping ---
-
     #[test]
     fn unrelated_constant_in_invoker_client_does_not_fire_signal_5() {
         let d = rust_diff(
@@ -739,8 +616,6 @@ mod tests {
         );
         assert!(detect_loop_path_signals(&d).is_empty());
     }
-
-    // --- Combined / edge cases ---
 
     #[test]
     fn multiple_signals_in_one_phase_diff() {
@@ -776,8 +651,6 @@ mod tests {
         );
     }
 
-    // --- Rust-crate signals ---
-
     #[test]
     fn rust_status_member_addition_fires_signal_1() {
         let d = rust_diff(
@@ -812,7 +685,6 @@ mod tests {
 
     #[test]
     fn rust_transition_edge_fires_signal_1() {
-        // A new target inside an existing `valid_targets` row.
         let d = rust_diff(
             LIFECYCLE_RS,
             "@@ -94,2 +94,3 @@ impl Status {",
@@ -927,7 +799,6 @@ mod tests {
             detect_loop_path_signals(&module),
             only(LoopPathSignal::GraderVariant)
         );
-        // A non-grader edit to task.rs does not fire.
         let field = rust_diff(
             "crates/flywheel-core/src/task.rs",
             "@@ -190,3 +190,4 @@ pub struct CommandGrader {",

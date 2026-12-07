@@ -1,9 +1,3 @@
-//! The operator-initiated one-shot re-land (spec 00086, D-1/D-2/D-3): one
-//! landing attempt for a task's parked latest DONE run, through exactly the
-//! held-out gate and `submit_guarded` path the landing re-driver uses, under
-//! a freshly acquired heartbeat-renewed claim. It never re-arms the
-//! re-driver's bound, and it clears the task's stop only when it lands.
-
 use crate::claims::{ClaimStore, RESOLUTION_ATTRIBUTION_RELAND, STOP_RESOLVED};
 use crate::held_out_gate::{GateOptions, HeldOutGraderSource};
 use crate::sources::{LogSink, WorkItem};
@@ -29,30 +23,17 @@ use super::redrive::{
 };
 use super::sweep::emit;
 
-/// The caller-side workspace seam of a re-land: the strategy-specific
-/// checks and provisioning the orchestrator cannot do itself (the CLI verb
-/// wires the git implementation).
 pub trait RelandWorkspace: Send + Sync {
-    /// Read-only check run before anything is claimed or recorded. An `Err`
-    /// refuses the re-land with that reason (e.g. the run's task branch no
-    /// longer exists).
     fn preflight(&self, request: &SubmitRequest) -> Result<(), String>;
 
-    /// Under the task's claim, before the gate: make `request.sandbox` hold
-    /// the task branch's current head (re-materializing a pruned worktree,
-    /// D-7). An `Err` aborts the attempt with nothing recorded.
     fn materialize(&self, request: &SubmitRequest) -> Result<(), String>;
 }
 
-/// Everything one [`reland`] call needs.
 pub struct RelandContext<'a> {
     pub control: &'a Arc<dyn HarnessStore>,
     pub claims: &'a Arc<dyn ClaimStore>,
     pub strategy: &'a dyn SubmitStrategy,
-    /// Builds the scratch tree the held-out gate grades: the task branch
-    /// head rebased onto the current base.
     pub candidate: &'a dyn LandingCandidate,
-    /// `None` uses `request.sandbox` as it stands.
     pub workspace: Option<&'a dyn RelandWorkspace>,
     pub worker_id: &'a str,
     pub held_out_source: Option<&'a dyn HeldOutGraderSource>,
@@ -80,23 +61,13 @@ impl RelandContext<'_> {
     }
 }
 
-/// Why a re-land refused before attempting: nothing was claimed and nothing
-/// was recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelandRefusal {
-    /// The task has no DONE run.
     NoDoneRun { task_id: String },
-    /// The latest DONE run never parked its landing.
     NeverParked { run_id: String },
-    /// The latest DONE run already landed after its latest park.
     AlreadyLanded { run_id: String },
-    /// An attributed `stop-resolved` is at least as recent as the latest
-    /// park (abandoned, or confirmed landed by the archive probe).
     ResolvedSinceLatestPark { run_id: String },
-    /// Another worker holds the task's claim.
     ClaimHeld { run_id: String, holder: String },
-    /// The workspace seam refused or could not provision the attempt (no
-    /// gate ran).
     Workspace { run_id: String, reason: String },
 }
 
@@ -130,28 +101,25 @@ impl fmt::Display for RelandRefusal {
     }
 }
 
-/// What one [`reland`] call did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelandOutcome {
-    /// The attempt landed; `landing_redriven{landed, operator}` and a
-    /// `reland`-attributed `stop-resolved` were appended.
     Landed {
         run_id: String,
         strategy: String,
         landed_ref: String,
     },
-    /// The attempt parked (the gate's or `submit`'s park witness plus
-    /// `landing_redriven{re-parked, operator}`); the run stays routed.
     Reparked {
         run_id: String,
         park_kind: String,
         detail: String,
     },
-    /// `submit` neither landed nor parked; nothing further recorded.
-    NoOp { run_id: String, reason: String },
-    /// The lease was lost before the irreversible step; nothing submitted.
-    LeaseLost { run_id: String },
-    /// Refused before attempting; nothing claimed or recorded.
+    NoOp {
+        run_id: String,
+        reason: String,
+    },
+    LeaseLost {
+        run_id: String,
+    },
     Refused(RelandRefusal),
 }
 
@@ -161,7 +129,6 @@ impl RelandOutcome {
     }
 }
 
-/// The re-landable DONE run of `task_id`, or why there is none. Read-only.
 fn relandable_run(
     control: &dyn HarnessStore,
     claims: &dyn ClaimStore,
@@ -197,20 +164,6 @@ fn relandable_run(
     Ok(Ok((run_id, park_kind)))
 }
 
-/// One operator-initiated landing attempt for `item`'s latest DONE run,
-/// landing from `sandbox` (the run's task-branch checkout).
-///
-/// Refuses (nothing claimed, nothing recorded) when the task has no DONE
-/// run, the run never parked, it already landed after its latest park, an
-/// attributed resolution postdates its latest park, the workspace preflight
-/// refuses, or another worker holds the claim. Otherwise acquires the claim
-/// and makes exactly one attempt through the re-driver's own landing path,
-/// with the held-out gate grading the candidate tree (the branch head
-/// rebased onto the current base). On landing it appends
-/// `landing_redriven{landed, operator}` after the `Landed` witness, then a
-/// `reland`-attributed `stop-resolved` for the task; on a park it appends
-/// `landing_redriven{re-parked, operator}` beside the park witness and no
-/// resolution. The re-driver's bound and routing are never touched.
 pub async fn reland(
     ctx: &RelandContext<'_>,
     item: &WorkItem,
@@ -236,8 +189,6 @@ pub async fn reland(
         if let Some(workspace) = ctx.workspace {
             workspace.materialize(&request)?;
         }
-        // With no held-out source the gate never grades a tree; building a
-        // scratch candidate would be wasted work.
         if ctx.held_out_source.is_none() {
             return Ok(None);
         }
@@ -338,25 +289,13 @@ pub async fn reland(
     }
 }
 
-/// What [`operator_landing`] did with the one attempt.
 pub(super) enum OperatorLanding {
-    /// The gate and `submit` ran; the outcome witness is recorded.
     Submitted(SubmitOutcome),
-    /// Another worker holds the task's claim (this worker id): nothing
-    /// claimed, nothing recorded.
     ClaimHeld(String),
-    /// The lease was lost before the irreversible step; nothing submitted.
     LeaseLost,
-    /// `prepare` failed under the claim (released); no gate ran.
     Unprepared(String),
 }
 
-/// The landing function an operator's one-shot attempt takes -- `fw
-/// reland` and `fw land` alike: refuse when another worker holds the task's
-/// claim, otherwise acquire it, log `announce`, and make exactly one
-/// attempt through the re-driver's landing path ([`land_once`]: `prepare`
-/// under the claim, the held-out gate on the candidate tree it returns,
-/// then `submit` under the merge lock), releasing the claim after.
 pub(super) async fn operator_landing(
     ctx: &RelandContext<'_>,
     request: &SubmitRequest,

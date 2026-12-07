@@ -1,49 +1,30 @@
-//! Error taxonomy for the agents runtime.
-//!
-//! Every error carries a stable `code` (machine-routable) and `retryable`
-//! (whether the same call may succeed later without operator action). Errors
-//! must never carry secrets, tokens, or environment dumps in their messages.
-
-/// Every failure the agents runtime can surface to a caller.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AgentError {
-    /// No adapter is registered for the requested `agent_id`.
     #[error("{0}")]
     UnknownAgent(String),
-    /// An adapter with the same id is already registered.
     #[error("{0}")]
     AdapterAlreadyRegistered(String),
-    /// The agent executable is not present on this host.
     #[error("{0}")]
     AgentNotInstalled(String),
-    /// The agent is installed but not authenticated.
     #[error("{0}")]
     AgentAuthentication(String),
-    /// The requested authentication policy cannot be verified or enforced.
     #[error("{0}")]
     AuthenticationPolicy(String),
-    /// A capability was requested that this adapter does not implement.
     #[error("{0}")]
     UnsupportedCapability(String),
-    /// The agent process or transport failed before the run began.
     #[error("{0}")]
     AgentStartup(String),
-    /// The native protocol violated its own framing or size contract.
     #[error("{0}")]
     AgentProtocol(String),
-    /// The agent process died mid-run in a way the adapter cannot fold.
     #[error("{0}")]
     AgentProcessExited(String),
-    /// An approval request expired without a decision (resolved as deny).
     #[error("{0}")]
     ApprovalTimeout(String),
-    /// A mid-turn control request was rejected by the agent or timed out.
     #[error("{0}")]
     ControlRequest(String),
 }
 
 impl AgentError {
-    /// Stable machine-routable code.
     pub const fn code(&self) -> &'static str {
         match self {
             AgentError::UnknownAgent(_) => "unknown_agent",
@@ -60,7 +41,6 @@ impl AgentError {
         }
     }
 
-    /// Whether the same call may succeed later without operator action.
     pub const fn retryable(&self) -> bool {
         matches!(
             self,

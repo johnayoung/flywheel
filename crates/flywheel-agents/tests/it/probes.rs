@@ -1,6 +1,3 @@
-//! Installation/authentication probes against a temp PATH holding a fake
-//! executable and a temp HOME, so no real credentials are inspected.
-
 use flywheel_agents::claude_code::probe_claude_code_in;
 use flywheel_agents::codex::probe_codex_in;
 use flywheel_agents::{AssuranceLevel, AuthenticationKind, ProbeEnvironment};
@@ -14,12 +11,6 @@ fn environment(bin: Option<&Path>, home: &Path) -> ProbeEnvironment {
     }
 }
 
-/// Install `name` as a symlink to a system binary (never exec a freshly
-/// written file: parallel spawns can briefly hold its write fd). The target
-/// must not dispatch on argv[0]: multicall coreutils (uutils, the default on
-/// Ubuntu 26.04) refuse to run under the fake name, so `env` cannot stand in.
-/// `bash --version` prints a version line and exits 0 under any name; `false`
-/// exits non-zero either way.
 fn install(dir: &Path, name: &str, target: &str) -> PathBuf {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();

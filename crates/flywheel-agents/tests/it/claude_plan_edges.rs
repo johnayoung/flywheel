@@ -1,8 +1,3 @@
-//! Edge cases of the claude-code `build_cli_plan` / settings builder pinned
-//! by a mutation survey: empty values never become flags, precedence between
-//! overlapping options, and malformed settings / skills / MCP names fail
-//! loudly instead of reaching the CLI.
-
 use flywheel_agents::claude_code::{build_cli_plan, cli::build_settings_value};
 use flywheel_agents::{AgentConfiguration, RunRequest};
 use serde_json::{Value, json};
@@ -96,8 +91,6 @@ fn non_object_settings_rejected_even_without_merges() {
 
 #[test]
 fn brace_prefixed_settings_string_without_closing_brace_is_a_path() {
-    // Only a `{...}` string is inline JSON; anything else names a file, so
-    // a missing file is an unreadable path, not malformed JSON.
     let request = options(&[("settings", json!("{profile}/settings.json"))]);
     let err = settings_of(&request).unwrap_err();
     assert!(err.contains("unreadable"), "{err}");

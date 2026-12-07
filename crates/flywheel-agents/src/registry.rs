@@ -1,10 +1,3 @@
-//! Adapter registry: first-party registration plus caller-supplied plugins.
-//!
-//! There is no runtime discovery: plugins register through
-//! [`AdapterRegistry::register_plugin`]: a factory that fails (returns an
-//! error or panics) is recorded on `load_failures` and never prevents the
-//! registry from loading.
-
 use crate::adapter::{AgentAdapter, PluginLoadFailure};
 use crate::errors::AgentError;
 use std::collections::BTreeMap;
@@ -42,9 +35,6 @@ impl AdapterRegistry {
         Ok(())
     }
 
-    /// Register a third-party adapter through a fallible factory. A factory
-    /// error, a duplicate id, or a panic inside the factory is recorded and
-    /// swallowed; the registry stays usable.
     pub fn register_plugin<F>(&mut self, name: &str, factory: F)
     where
         F: FnOnce() -> Result<Arc<dyn AgentAdapter>, String>,
@@ -91,10 +81,8 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
     "plugin factory panicked".to_string()
 }
 
-/// First-party adapters: claude-code and codex.
 pub fn default_registry() -> AdapterRegistry {
     let mut registry = AdapterRegistry::new();
-    // Both ids are distinct constants; registration cannot collide.
     let _ = registry.register(Arc::new(crate::claude_code::ClaudeCodeAdapter::new()));
     let _ = registry.register(Arc::new(crate::codex::CodexAdapter::new()));
     registry

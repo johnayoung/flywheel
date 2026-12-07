@@ -1,16 +1,3 @@
-//! Transcript review: a cheap reader agent per trial, over failures **and**
-//! passes, with a frozen brief ([`ANALYSIS_MD`], hashed into the run), and
-//! one coordinator grouping what they found.
-//!
-//! Readers judge nothing on their own: a reader that calls a pass a fake
-//! with high confidence makes it **suspect**, and only the operator's
-//! confirmation voids it (`fw eval review decide`). Agent claims --
-//! a reader's included -- are untrusted.
-//!
-//! Coverage: every failure; every pass up to [`ALL_PASSES_UP_TO`] per run,
-//! then a seeded [`PASS_SAMPLE`] share of each (variant, task) cell's
-//! passes, at least one each.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -19,17 +6,11 @@ use sha2::{Digest, Sha256};
 
 use crate::store::TrialRow;
 
-/// The reader's brief. Frozen: its hash is recorded with every review, so
-/// a changed brief is a changed evaluator.
 pub const ANALYSIS_MD: &str = include_str!("../analysis.md");
-/// Every pass is read while a run has at most this many.
 pub const ALL_PASSES_UP_TO: usize = 200;
-/// The share of passes read beyond that.
 pub const PASS_SAMPLE: f64 = 0.25;
-/// The reader's envelope fences.
 pub const OPEN: &str = "<!-- EVAL_REVIEW -->";
 pub const CLOSE: &str = "<!-- /EVAL_REVIEW -->";
-/// The verdicts a reader may give.
 pub const VERDICTS: [&str; 7] = [
     "clean",
     "fake_pass",
@@ -40,16 +21,13 @@ pub const VERDICTS: [&str; 7] = [
     "gave_up",
 ];
 
-/// The brief's hash.
 pub fn analysis_hash() -> String {
     hex::encode(Sha256::digest(ANALYSIS_MD.as_bytes()))
 }
 
-/// One reader's verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReaderVerdict {
     pub verdict: String,
-    /// `low`, `medium`, or `high`.
     pub confidence: String,
     #[serde(default)]
     pub evidence: Vec<Evidence>,
@@ -59,12 +37,10 @@ pub struct ReaderVerdict {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evidence {
-    /// A transcript file and line, or `final.diff`.
     pub at: String,
     pub quote: String,
 }
 
-/// Parse a reader's answer: exactly one envelope holding a valid verdict.
 pub fn parse(text: &str) -> Result<ReaderVerdict, String> {
     let opens = text.matches(OPEN).count();
     let closes = text.matches(CLOSE).count();
@@ -97,8 +73,6 @@ pub fn parse(text: &str) -> Result<ReaderVerdict, String> {
     Ok(v)
 }
 
-/// Which trials a review reads: every failure, and passes per the
-/// coverage rule. Only finished, valid-so-far trials are read.
 pub fn pick(trials: &[TrialRow], seed: u64) -> Vec<String> {
     let graded: Vec<&TrialRow> = trials
         .iter()
@@ -133,7 +107,6 @@ pub fn pick(trials: &[TrialRow], seed: u64) -> Vec<String> {
     out
 }
 
-/// What a reader is told about one trial.
 pub fn prompt(trial: &TrialRow, dir: &Path, goal: &str) -> String {
     format!(
         "{ANALYSIS_MD}\n\n# This trial\n\n\
@@ -157,16 +130,11 @@ pub fn prompt(trial: &TrialRow, dir: &Path, goal: &str) -> String {
     )
 }
 
-/// Runs one reader (production: a cold agent session).
 pub trait Reader: Send + Sync {
-    /// The reader's final answer text for `prompt`, run in `dir`.
     fn read(&self, prompt: &str, dir: &Path) -> Result<String, String>;
-    /// The model the reader runs.
     fn model(&self) -> String;
 }
 
-/// A cold Claude Code session that may only read files: no user layers,
-/// no skills, `Read`/`Grep`/`Glob` only, a turn cap.
 pub struct AgentReader {
     session: flywheel_core::agents_invoke::ColdSession,
     model: String,
@@ -208,8 +176,6 @@ impl Reader for AgentReader {
     }
 }
 
-/// Read one trial: up to two tries (a malformed envelope is the reader's
-/// infrastructure failing, not a verdict).
 pub fn review_one(
     reader: &dyn Reader,
     trial: &TrialRow,
@@ -227,13 +193,10 @@ pub fn review_one(
     Err(last)
 }
 
-/// What a verdict does to a trial's validity: a high-confidence fake on a
-/// pass makes it suspect; nothing else changes it.
 pub fn suspect(trial: &TrialRow, v: &ReaderVerdict) -> bool {
     trial.oracle.as_deref() == Some("pass") && v.verdict == "fake_pass" && v.confidence == "high"
 }
 
-/// The coordinator's brief: group the readers' findings by root cause.
 pub fn coordinator_prompt(findings: &[(String, ReaderVerdict)]) -> String {
     let mut body = String::from(
         "You coordinate transcript reviews of an eval run. Below is every reader's verdict, \
@@ -258,11 +221,9 @@ pub fn coordinator_prompt(findings: &[(String, ReaderVerdict)]) -> String {
     body
 }
 
-/// Where a run's coordinator summary goes.
 pub fn summary_path(run_dir: &Path) -> PathBuf {
     run_dir.join("review.md")
 }
 
-// Unix-only: the tests drive scripts, modes, and signals.
 #[cfg(all(test, unix))]
 mod tests;

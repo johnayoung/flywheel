@@ -1,15 +1,3 @@
-//! Shared JSON-lines transport: line-at-a-time normalization plus the
-//! optional bidirectional control protocol.
-//!
-//! Both shipped adapters read newline-delimited JSON on stdout. A
-//! [`LineNormalizer`] turns one line into normalized events (never dropping
-//! anything: non-JSON lines become RAW); [`JsonLinesAgent`] drives a
-//! [`RunningProcess`] through it, records every envelope raw before its
-//! normalized events, and, when the plan kept stdin open, services the
-//! control protocol: outbound `control_request` frames awaiting their
-//! `control_response`, and inbound `control_request` frames (tool
-//! permission prompts) answered through the approval resolver.
-
 use crate::BoxFuture;
 use crate::adapter::{
     AgentControl, ApprovalDecision, ApprovalRequest, ApprovalResolver, RunningAgent,
@@ -25,34 +13,29 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-/// Protocol tag recorded on every raw envelope of a JSON-lines transport.
 pub const PROTOCOL: &str = "jsonl";
 
-/// A control-protocol frame peeled off the output stream.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlFrame {
-    /// Reply to one of our requests.
     Response {
         request_id: String,
         result: Result<Value, String>,
     },
-    /// A request the agent is making of us (e.g. `can_use_tool`).
     Request {
         request_id: String,
         subtype: String,
         request: Map<String, Value>,
     },
-    /// The agent withdrew an earlier request.
-    CancelRequest { request_id: String },
+    CancelRequest {
+        request_id: String,
+    },
 }
 
-/// What one stdout line normalized to.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct LineOutcome {
     pub native_type: Option<String>,
     pub events: Vec<AgentEvent>,
     pub control: Option<ControlFrame>,
-    /// The agent emitted its terminal envelope for this run.
     pub finished: bool,
 }
 
@@ -71,27 +54,21 @@ impl LineOutcome {
     }
 }
 
-/// Stateful per-run normalizer for one vendor's line protocol.
 pub trait LineNormalizer: Send {
     fn feed_line(&mut self, line: &str) -> LineOutcome;
     fn session_id(&self) -> Option<&str>;
 }
 
-/// RAW event for a line that was not a JSON object.
 pub fn raw_line_event(line: &str) -> AgentEvent {
     AgentEvent::new(EventType::Raw, json!({"data": {"line": line}}))
 }
 
-/// RAW event for a JSON object the normalizer did not recognize.
 pub fn raw_object_event(obj: &Map<String, Value>, native_type: Option<&str>) -> AgentEvent {
     let mut event = AgentEvent::new(EventType::Raw, json!({"data": Value::Object(obj.clone())}));
     event.native_type = native_type.map(str::to_string);
     event
 }
 
-/// Parse one line as a JSON object. Blank lines yield `Ok(None)`; anything
-/// that is not a JSON object (including malformed or too deeply nested
-/// JSON) yields `Err(())` so the caller records it RAW.
 #[allow(clippy::result_unit_err)]
 pub fn parse_object_line(line: &str) -> Result<Option<Map<String, Value>>, ()> {
     let stripped = line.trim();
@@ -107,8 +84,6 @@ pub fn parse_object_line(line: &str) -> Result<Option<Map<String, Value>>, ()> {
     }
 }
 
-/// Outbound control requests over the agent's stdin, matched to their
-/// responses by request id.
 pub struct ControlChannel {
     writer: StdinWriter,
     pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
@@ -146,9 +121,6 @@ impl ControlChannel {
         format!("req_{n}_{}", &nonce[..8])
     }
 
-    /// Send `{"type":"control_request",...}` and await the matching
-    /// `control_response`, which the agent's reader delivers via
-    /// [`ControlChannel::resolve`].
     pub async fn request(&self, request: Value) -> Result<Value, AgentError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AgentError::ControlRequest(
@@ -197,7 +169,6 @@ impl ControlChannel {
         }
     }
 
-    /// Deliver a `control_response` frame to its waiter.
     pub fn resolve(&self, request_id: &str, result: Result<Value, String>) {
         let waiter = self
             .pending
@@ -209,7 +180,6 @@ impl ControlChannel {
         }
     }
 
-    /// Fail every outstanding request (the stream ended).
     pub fn close(&self, reason: &str) {
         self.closed.store(true, Ordering::SeqCst);
         if let Ok(mut pending) = self.pending.lock() {
@@ -219,7 +189,6 @@ impl ControlChannel {
         }
     }
 
-    /// Answer an inbound control request.
     pub fn respond(
         &self,
         request_id: &str,
@@ -238,7 +207,6 @@ impl ControlChannel {
         self.writer.write_line(frame.to_string())
     }
 
-    /// Queue a user message on the live conversation.
     pub fn send_user_message(&self, text: &str) -> Result<(), AgentError> {
         let frame = json!({
             "type": "user",
@@ -250,13 +218,9 @@ impl ControlChannel {
     }
 }
 
-/// Tunables for one [`JsonLinesAgent`].
 #[derive(Debug, Clone)]
 pub struct JsonLinesSettings {
-    /// How long an approval resolver may take before the request is denied.
     pub approval_timeout: Duration,
-    /// After the terminal envelope, how long the agent may take to exit on
-    /// its own before its process group is terminated.
     pub exit_grace: Duration,
 }
 
@@ -269,7 +233,6 @@ impl Default for JsonLinesSettings {
     }
 }
 
-/// A running agent over a JSON-lines process.
 pub struct JsonLinesAgent<N: LineNormalizer> {
     process: Box<dyn RunningProcess>,
     recorder: Arc<RunRecorder>,
@@ -305,7 +268,6 @@ impl<N: LineNormalizer> JsonLinesAgent<N> {
         }
     }
 
-    /// Attach the control protocol over the process's open stdin.
     pub fn with_control(
         mut self,
         channel: Arc<ControlChannel>,
@@ -316,7 +278,6 @@ impl<N: LineNormalizer> JsonLinesAgent<N> {
         self
     }
 
-    /// The process's stdin writer, when the plan kept it open.
     pub fn process_stdin(&self) -> Option<StdinWriter> {
         self.process.stdin()
     }
@@ -359,7 +320,6 @@ impl<N: LineNormalizer> JsonLinesAgent<N> {
             }
             if outcome.finished && !self.finished {
                 self.finished = true;
-                // The CLI exits on stdin EOF in streaming-input mode.
                 if let Some(channel) = &self.control {
                     channel.writer().close();
                 } else if let Some(writer) = self.process.stdin() {
@@ -369,7 +329,6 @@ impl<N: LineNormalizer> JsonLinesAgent<N> {
         }
     }
 
-    /// Fail outstanding control requests and release the agent's stdin.
     fn shut_control(&self, reason: &str) {
         if let Some(channel) = &self.control {
             channel.close(reason);
@@ -402,8 +361,6 @@ impl<N: LineNormalizer> JsonLinesAgent<N> {
                     );
                 }
             }
-            // Approvals are resolved inline before the next line is read,
-            // so a cancellation can never catch one in flight.
             ControlFrame::CancelRequest { .. } => {}
         }
     }

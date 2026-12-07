@@ -1,27 +1,3 @@
-//! The container submit strategy (spec 00044 G5, rebased on flywheel-agents).
-//!
-//! Assembles the G3 lifecycle primitives onto the `SandboxHandle` seam.
-//! [`ContainerSubmitStrategy`] *composes* an inner landing strategy (e.g. the
-//! git-worktree merge submitter) rather than depending on it: the inner
-//! strategy provisions the worktree and lands the result host-side
-//! (unchanged; the worktree is bind-mounted, so the agent's edits are already
-//! on the host), while this layer starts the container, runs the agent CLI
-//! inside it, and tears the container down.
-//!
-//! The agent invocation rides the flywheel-agents claude-code CLI transport
-//! (`docs/agent-harness.md` section 15.4) over a
-//! [`flywheel_agents::hosts::DockerExecHost`]. The host-to-`InvokeFn` bridge
-//! lives in core (`flywheel_core::agents_invoke`), above this crate's
-//! dependency line, so the strategy takes it as a constructor parameter
-//! ([`HostInvokeBuilder`]): the worker wires the core builder in when it
-//! selects `backend = "container"` (see [`crate::config::maybe_wrap_for_backend`]).
-//! Every normalized event reaches the harness observer, so the hang watchdog
-//! and per-message telemetry are live on this path.
-//!
-//! SDK-free: the agent runs as its own CLI inside the image; this module
-//! never links a vendor SDK (the flywheel-agents CLI transport shells out to
-//! the vendor executable via `docker exec`).
-
 use crate::auth::{AuthError, ClaudeAuth};
 use crate::docker::{
     CleanupRegistry, DEFAULT_AGENT_HOME, DEFAULT_START_TIMEOUT, DEFAULT_WORKDIR, Docker,
@@ -41,54 +17,28 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Builds the per-run `InvokeFn` from the execution host the strategy
-/// provides (a `DockerExecHost` over the started container) and the
-/// agent-level parameters the strategy resolved. The worker supplies the
-/// core `agents_invoke` builder; tests supply their own.
 pub type HostInvokeBuilder =
     Arc<dyn Fn(Arc<dyn ExecutionHost>, &ContainerInvokeSpec) -> InvokeFn + Send + Sync>;
 
-/// Where the strategy reports best-effort failures (teardown timeouts, a
-/// start-failure cleanup that itself failed). Defaults to stderr.
 pub type ContainerLog = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// The agent-level parameters of one in-container invocation.
-///
-/// `docker exec` runs the agent as direct argv (no `sh -c`) with the prompt
-/// piped on stdin, in `working_directory` (the in-container workdir the
-/// worktree is mounted at). `timeout_seconds` becomes the runtime's
-/// wall-clock ceiling: a run that exceeds it folds into a structured failure
-/// with `error_type = "timeout"`; a nonzero agent exit folds into
-/// `error_type = "agent_exit"`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContainerInvokeSpec {
     pub agent_id: String,
     pub working_directory: PathBuf,
     pub model: String,
-    /// `"auto"` (headless, no TTY to approve tool use) or `"supervised"`.
     pub permission_policy: String,
     pub timeout_seconds: Option<f64>,
 }
 
-/// Everything [`ContainerSubmitStrategy::new`] needs; a plain data shape so
-/// the policy bridge ([`crate::config`]) and tests build it directly.
 #[derive(Debug, Clone)]
 pub struct ContainerConfig {
     pub image: String,
-    /// Deployment config: the host SDK invoker is bypassed entirely, so the
-    /// model cannot be inferred from there.
     pub model: String,
-    /// Defaults true (mirroring the SDK path's `bypassPermissions`): a
-    /// headless `--print` run has no TTY to approve tool use, so without it
-    /// the CLI blocks forever the first time the agent writes a file.
     pub dangerously_skip_permissions: bool,
-    /// `None` = the host's uid.
     pub container_uid: Option<u32>,
-    /// `None` = the host's gid.
     pub container_gid: Option<u32>,
-    /// Raw `--network` override, used only when `network_policy` is unset.
     pub network: Vec<String>,
-    /// `[sandbox.network] policy`; when set it drives `--network` (G6).
     pub network_policy: Option<String>,
     pub allow_hosts: Vec<String>,
     pub egress_network: Option<String>,
@@ -98,14 +48,9 @@ pub struct ContainerConfig {
     pub auth: Option<ClaudeAuth>,
     pub cpus: Option<f64>,
     pub workdir: String,
-    /// Wall-clock ceiling for the whole in-container run; `None` unbounded.
     pub exec_timeout: Option<f64>,
-    /// Ceiling for every docker management call; `None` unbounded.
     pub management_timeout: Option<Duration>,
-    /// Run the image/UID pre-flight before each start.
     pub preflight: bool,
-    /// Command override appended after the image (a generic base image kept
-    /// alive with `sleep infinity`); empty relies on the image `ENTRYPOINT`.
     pub command: Vec<String>,
 }
 
@@ -135,13 +80,6 @@ impl ContainerConfig {
     }
 }
 
-/// The per-run container name: `flywheel-<task_id>-<8 hex>`.
-///
-/// Docker names must match `[a-zA-Z0-9][a-zA-Z0-9_.-]+`, but a task id may
-/// be a nested path (`phase1/login`, see
-/// `flywheel_core::task::validate_id_path_safe`), so every character
-/// outside that set is mapped to `_`. The random suffix keeps two ids that
-/// sanitize alike (`a/b`, `a_b`) from colliding.
 pub fn new_container_name(task_id: &str) -> String {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let id: String = task_id
@@ -169,8 +107,6 @@ fn host_gid() -> u32 {
     unsafe { libc::getgid() }
 }
 
-/// Windows: no host uid to match. Docker Desktop shows a bind mount to
-/// any container user, so the image's default, root, writes it.
 #[cfg(not(unix))]
 fn host_uid() -> u32 {
     0
@@ -181,11 +117,6 @@ fn host_gid() -> u32 {
     0
 }
 
-/// Run the task agent inside a Docker container (a [`SubmitStrategy`]).
-///
-/// `inner` provisions the worktree and lands the terminal status; this
-/// strategy bind-mounts that worktree into a container, runs the agent CLI
-/// in it, and disposes the container via the handle's teardown.
 pub struct ContainerSubmitStrategy {
     inner: Arc<dyn SubmitStrategy>,
     image: String,
@@ -210,8 +141,6 @@ pub struct ContainerSubmitStrategy {
     registry: Arc<CleanupRegistry>,
     invoke_builder: HostInvokeBuilder,
     log: ContainerLog,
-    /// The build jobserver the worker's environment carries (a budgeted
-    /// hub session's): its FIFO mounted, its variables in every exec.
     jobserver: Option<Jobserver>,
 }
 
@@ -231,27 +160,16 @@ impl fmt::Debug for ContainerSubmitStrategy {
 }
 
 impl ContainerSubmitStrategy {
-    /// Wrap `inner`. Fails when `config.auth` is a subscription mode and the
-    /// operator env already carries `ANTHROPIC_API_KEY` (the key would
-    /// silently win over the session).
     pub fn new(
         inner: Arc<dyn SubmitStrategy>,
         config: ContainerConfig,
         invoke_builder: HostInvokeBuilder,
     ) -> Result<Self, AuthError> {
         let mut env = config.env;
-        // The agent CLI resolves its config/cache/credentials under $HOME
-        // (~/.claude). A `docker run --user <uid>` numeric override leaves
-        // HOME unset (or "/"), which the agent cannot write to; it stalls or
-        // fails. Always point HOME at the agent home unless the operator set
-        // it.
         env.entry("HOME".to_owned())
             .or_insert_with(|| DEFAULT_AGENT_HOME.to_owned());
         let mut mounts = config.mounts;
         if let Some(auth) = &config.auth {
-            // Auth env/mounts are validated against the operator-supplied env
-            // (a subscription mode rejects a stray ANTHROPIC_API_KEY) and then
-            // folded in, so the container starts already authenticated.
             let (auth_env, auth_mounts) = auth.resolve(&env)?;
             env.extend(auth_env);
             mounts.extend(auth_mounts);
@@ -284,21 +202,16 @@ impl ContainerSubmitStrategy {
         })
     }
 
-    /// Share `jobserver` with the containers instead of the one the
-    /// environment carries (`None`: share none).
     pub fn with_jobserver(mut self, jobserver: Option<Jobserver>) -> Self {
         self.jobserver = jobserver;
         self
     }
 
-    /// Use `docker` for every management call and as the `docker` argv
-    /// prefix of the `DockerExecHost` the invoke runs through.
     pub fn with_docker(mut self, docker: Docker) -> Self {
         self.docker = docker;
         self
     }
 
-    /// Register started containers on `registry` instead of the global one.
     pub fn with_registry(mut self, registry: Arc<CleanupRegistry>) -> Self {
         self.registry = registry;
         self
@@ -317,7 +230,6 @@ impl ContainerSubmitStrategy {
         self.exec_timeout
     }
 
-    /// The agent-level parameters every in-container invocation uses.
     pub fn invoke_spec(&self) -> ContainerInvokeSpec {
         ContainerInvokeSpec {
             agent_id: "claude-code".to_owned(),
@@ -332,8 +244,6 @@ impl ContainerSubmitStrategy {
         }
     }
 
-    /// The container's `--network`: `[sandbox.network]` policy when
-    /// configured (G6), otherwise the raw `network` override.
     fn resolve_networks(&self) -> Result<Vec<String>, PrepareError> {
         let Some(policy) = &self.network_policy else {
             return Ok(self.network.clone());
@@ -358,9 +268,6 @@ impl ContainerSubmitStrategy {
         }
     }
 
-    /// Pre-flight, start, and register the container for `worktree`;
-    /// returns its name. A failed `docker run` force-removes the name so a
-    /// half-created container never lingers until the next orphan reap.
     fn start_for(&self, task_id: &str, worktree: &Path) -> Result<String, PrepareError> {
         if self.preflight {
             self.docker
@@ -373,8 +280,6 @@ impl ContainerSubmitStrategy {
             worktree.to_string_lossy().into_owned(),
             self.workdir.clone(),
         )];
-        // A linked worktree's `.git` file names host paths outside the
-        // worktree; without these the in-container agent cannot run git.
         mounts.extend(
             git_metadata_mounts(worktree, Path::new(&self.workdir))
                 .map_err(|err| PrepareError::with_source(err.to_string(), err))?,
@@ -417,8 +322,6 @@ impl ContainerSubmitStrategy {
         Ok(name)
     }
 
-    /// The host the agent runs through: `docker exec` into `container_name`,
-    /// with the shared jobserver's variables when there is one.
     pub fn exec_host(&self, container_name: &str) -> DockerExecHost {
         let host =
             DockerExecHost::new(container_name).with_docker_argv(self.docker.program().to_vec());
@@ -432,9 +335,6 @@ impl ContainerSubmitStrategy {
         let builder = Arc::clone(&self.invoke_builder);
         let spec = self.invoke_spec();
         let host: Arc<dyn ExecutionHost> = Arc::new(self.exec_host(container_name));
-        // The host SDK invoker is replaced wholesale: the agent runs in the
-        // container, not the worker process. The base invoke (`None` in
-        // normal operation) is intentionally ignored.
         Arc::new(move |_base: Option<InvokeFn>| builder(Arc::clone(&host), &spec))
     }
 
@@ -444,18 +344,12 @@ impl ContainerSubmitStrategy {
         let timeout = self.management_timeout;
         let log = Arc::clone(&self.log);
         Arc::new(move || {
-            // Only a removed container leaves the registry: one whose removal
-            // failed stays registered so the exit-time flush retries it (the
-            // startup orphan reap skips containers of a live owner, so it
-            // would never be collected while this worker runs).
             match docker.remove_container(&container_name, timeout) {
                 Ok(()) => registry.unregister(&container_name),
                 Err(err) => log(&format!(
                     "Container {container_name} teardown failed ({err})"
                 )),
             }
-            // The inner strategy's own teardown (if any) runs after the
-            // container is gone, since the container mounted its path.
             if let Err(panic) = inner_handle.run_teardown() {
                 log(&format!(
                     "Inner sandbox teardown for {container_name} panicked: {panic}"
@@ -476,9 +370,6 @@ impl SubmitStrategy for ContainerSubmitStrategy {
         let name = match self.start_for(&request.task_id, &worktree) {
             Ok(name) => name,
             Err(err) => {
-                // The inner strategy already provisioned; give it back its
-                // sandbox rather than stranding a worktree behind a failed
-                // container start.
                 if let Err(panic) = inner_handle.run_teardown() {
                     (self.log)(&format!(
                         "Inner sandbox teardown for {} panicked after a failed container start: \
@@ -499,9 +390,6 @@ impl SubmitStrategy for ContainerSubmitStrategy {
     }
 
     fn submit(&self, request: &SubmitRequest) -> SubmitOutcome {
-        // Landing is host-side and backend-agnostic: the worktree the inner
-        // strategy provisioned was bind-mounted, so the agent's edits are
-        // already on it. Delegate the merge/park unchanged.
         self.inner.submit(request)
     }
 
@@ -510,7 +398,6 @@ impl SubmitStrategy for ContainerSubmitStrategy {
     }
 }
 
-// Unix-only: the tests drive scripts, modes, and signals.
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -551,8 +438,6 @@ mod tests {
         }
     }
 
-    /// A builder that records the spec it was handed and returns an invoke
-    /// producing a fixed result; the host is never spawned.
     struct RecordingBuilder {
         specs: Mutex<Vec<ContainerInvokeSpec>>,
     }
@@ -626,7 +511,6 @@ mod tests {
         let registry = Arc::new(CleanupRegistry::new());
         let lines = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&lines);
-        // Hermetic: a worker run in a budgeted hub session carries one.
         let strategy = ContainerSubmitStrategy::new(inner, config, builder)
             .unwrap()
             .with_jobserver(None)
@@ -663,14 +547,10 @@ mod tests {
             .collect()
     }
 
-    /// The container env the recorded `docker run` received: read from its
-    /// `--env-file` (values never ride the argv).
     fn env_of(log: &Path) -> BTreeMap<String, String> {
         assert_eq!(flag_values(&run_call(log), "--env-file").len(), 1);
         recorded_env(log)
     }
-
-    // --- prepare / teardown over a real inner strategy ------------------------
 
     #[test]
     fn prepare_bind_mounts_worktree_and_returns_handle() {
@@ -716,9 +596,6 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
-    /// A repo whose `sandboxes/<task_id>` is a linked `git worktree` (the
-    /// shape the git-worktree landing strategy provisions), so the plain
-    /// inner strategy hands it straight back. Returns (common git dir, inner).
     fn linked_worktree_inner(dir: &Path, task_id: &str) -> (PathBuf, Arc<dyn SubmitStrategy>) {
         let repo = dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -774,7 +651,6 @@ mod tests {
         );
     }
 
-    /// Docker's container-name grammar: `[a-zA-Z0-9][a-zA-Z0-9_.-]+`.
     fn is_valid_docker_name(name: &str) -> bool {
         let mut chars = name.chars();
         chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
@@ -784,8 +660,6 @@ mod tests {
 
     #[test]
     fn nested_task_id_yields_a_valid_docker_container_name() {
-        // `validate_id_path_safe` admits `/`-separated ids; docker rejects
-        // `/` in --name ("Invalid container name"), so the run never starts.
         let name = new_container_name("phase1/login");
         assert!(is_valid_docker_name(&name), "invalid docker name {name:?}");
         assert!(name.starts_with("flywheel-phase1_login-"), "{name}");
@@ -882,7 +756,6 @@ mod tests {
         assert_eq!(handle.path, sandbox);
         assert_eq!(handle.env_contribution["FOO"], "bar");
         handle.run_teardown().unwrap();
-        // Container removal happens first, then the inner teardown.
         assert_eq!(inner_teardowns.load(Ordering::SeqCst), 1);
         let calls = recorded_calls(&h.log);
         assert!(calls.iter().any(|c| c[0] == "stop"));
@@ -933,8 +806,6 @@ mod tests {
         assert!(recorded_calls(&h.log).is_empty());
     }
 
-    // --- invoke wrapper ----------------------------------------------------------
-
     #[test]
     fn invoke_wrapper_builds_from_spec_and_ignores_base() {
         let dir = tempfile::tempdir().unwrap();
@@ -978,7 +849,6 @@ mod tests {
         let jobserver = Jobserver::from_vars(|key| (key == "MAKEFLAGS").then(|| flags.to_owned()));
         let h = harness(dir.path(), inner, config(), HAPPY_BODY);
         let plan = flywheel_agents::ProcessPlan::new(vec!["claude".into()]);
-        // Without one: the exec argv is the one without the feature.
         let today = DockerExecHost::new("box")
             .with_docker_argv(h.strategy.docker.program().to_vec())
             .assemble_argv(&plan, "f");
@@ -1021,9 +891,6 @@ mod tests {
 
     #[test]
     fn invoke_host_execs_into_the_started_container() {
-        // The builder receives a DockerExecHost bound to the container the
-        // strategy started and to the strategy's docker program, proven by
-        // spawning a plan through it and reading the recorded argv.
         let dir = tempfile::tempdir().unwrap();
         let (inner, _) = plain(dir.path());
         let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1055,7 +922,6 @@ mod tests {
                 })
             })
         });
-        // The scripted docker echoes exec argv back on stdout.
         let body = r#"case "$1" in exec) echo "$@"; cat >/dev/null ;; run) echo cid ;; esac"#;
         let h = harness_with_builder(dir.path(), inner, config(), body, builder);
         let handle = h.strategy.prepare_sandbox(&request("t")).unwrap();
@@ -1067,8 +933,6 @@ mod tests {
             .unwrap();
         runtime.block_on(invoke(invocation()));
         let echoed = seen.lock().unwrap().join("\n");
-        // The agent runs under the pgid-recording wrapper so a cancel can
-        // reach it inside the container.
         assert!(
             echoed.starts_with(&format!("exec -i -w {DEFAULT_WORKDIR} {name} /bin/sh -c ")),
             "{echoed}"
@@ -1076,8 +940,6 @@ mod tests {
         assert!(echoed.contains(" /tmp/flywheel-agent-"), "{echoed}");
         assert!(echoed.ends_with(".pgid claude --print"), "{echoed}");
     }
-
-    // --- submit delegates -----------------------------------------------------------
 
     #[test]
     fn submit_and_landability_delegate_to_inner() {
@@ -1093,8 +955,6 @@ mod tests {
         assert!(!h.strategy.submit(&req).is_landed());
         assert_eq!(h.strategy.is_landable(&req), inner.is_landable(&req));
     }
-
-    // --- auth wiring ------------------------------------------------------------------
 
     #[test]
     fn oauth_auth_reaches_container_start_env() {
@@ -1145,8 +1005,6 @@ mod tests {
             .unwrap();
         assert_eq!(err, AuthError::ApiKeyConflict);
     }
-
-    // --- network wiring ------------------------------------------------------------
 
     #[test]
     fn deny_policy_creates_and_attaches_internal_network() {
@@ -1236,8 +1094,6 @@ mod tests {
         assert!(recorded_calls(&h.log).is_empty());
     }
 
-    // --- management ceiling reaches every seam (spec 00066 criterion 5) -----------
-
     #[test]
     fn configured_ceiling_bounds_the_preflight_against_a_hung_daemon() {
         let dir = tempfile::tempdir().unwrap();
@@ -1257,7 +1113,6 @@ mod tests {
     fn configured_ceiling_bounds_network_ensure_and_teardown() {
         let dir = tempfile::tempdir().unwrap();
         let (inner, _) = plain(dir.path());
-        // run succeeds; everything else (network inspect, stop) hangs.
         let body = r#"case "$1" in run) echo cid ;; *) exec sleep 30 ;; esac"#;
         let mut cfg = config();
         cfg.management_timeout = Some(Duration::from_millis(200));
@@ -1289,7 +1144,6 @@ mod tests {
     fn teardown_force_removes_a_container_whose_stop_timed_out() {
         let dir = tempfile::tempdir().unwrap();
         let (inner, _) = plain(dir.path());
-        // run succeeds; stop hangs past the ceiling; rm answers normally.
         let body = r#"case "$1" in run) echo cid ;; stop) exec sleep 30 ;; esac"#;
         let mut cfg = config();
         cfg.management_timeout = Some(Duration::from_millis(200));
@@ -1313,7 +1167,6 @@ mod tests {
     fn a_container_whose_teardown_failed_stays_registered_for_the_exit_flush() {
         let dir = tempfile::tempdir().unwrap();
         let (inner, _) = plain(dir.path());
-        // run succeeds; stop and rm both hang (a wedged daemon).
         let body = r#"case "$1" in run) echo cid ;; *) exec sleep 30 ;; esac"#;
         let mut cfg = config();
         cfg.management_timeout = Some(Duration::from_millis(200));
@@ -1325,7 +1178,6 @@ mod tests {
             h.registry.active_names(),
             std::collections::BTreeSet::from([name.clone()])
         );
-        // The daemon recovers: the exit-time flush removes the survivor.
         let flush_dir = dir.path().join("flush");
         std::fs::create_dir(&flush_dir).unwrap();
         let (docker, flush_log) = scripted_docker(&flush_dir, "");
@@ -1377,8 +1229,6 @@ mod tests {
         assert_eq!(subs, ["image", "network", "network", "run", "stop", "rm"]);
     }
 
-    // --- config reaches the run, failed-start cleanup is bounded ------------------
-
     #[test]
     fn configured_uid_gid_and_cpus_reach_docker_run() {
         let dir = tempfile::tempdir().unwrap();
@@ -1406,8 +1256,6 @@ mod tests {
 
     #[test]
     fn failed_start_cleanup_honors_the_management_ceiling() {
-        // A failed `docker run` whose cleanup `rm -f` hangs must not wedge
-        // prepare (the worker holds its lease); the timeout is logged.
         let dir = tempfile::tempdir().unwrap();
         let (inner, _) = plain(dir.path());
         let body = r#"case "$1" in run) exit 125 ;; rm) exec sleep 30 ;; esac"#;
@@ -1428,10 +1276,6 @@ mod tests {
         assert!(h.registry.active_names().is_empty());
     }
 
-    // --- live: the whole seam against the daemon -------------------------------------
-
-    /// A builder whose invoke runs `sh -c script` through the execution host
-    /// (prompt on stdin), collecting stdout lines into `sink`.
     fn shell_builder(script: &'static str, sink: Arc<Mutex<Vec<String>>>) -> HostInvokeBuilder {
         Arc::new(move |host, spec| {
             let sink = Arc::clone(&sink);
@@ -1523,8 +1367,6 @@ mod tests {
         let _ = docker.remove_container(&name, None);
     }
 
-    /// An image with git on top of `alpine:latest`, built once and cached on
-    /// the daemon; `None` when it cannot be built (no network for `apk`).
     fn git_image() -> Option<&'static str> {
         const IMAGE: &str = "flywheel-test/alpine-git:latest";
         let docker = |args: &[&str], stdin: Option<&str>| {

@@ -1,6 +1,3 @@
-//! Manual-gate decision binding invariants: a decision names one parked
-//! gate instance (gate ordinal + attempt) and applies to nothing else.
-
 use super::*;
 use crate::invoker_client::{
     EVENT_CONTROL_NOT_APPLICABLE, GateBinding, GateDecisionError, enqueue_gate_decision,
@@ -36,7 +33,6 @@ async fn a_decision_on_one_attempts_gate_never_resolves_the_retried_attempts_rep
     let second = h.run(&task, &mut lc, &config, invoke).await;
     assert_eq!(second.lifecycle.status, Status::AwaitingApproval);
     let mut lc = second.lifecycle;
-    // Attempt 2 re-parked the same gate ordinal attempt 1 parked.
     assert_eq!(lc.awaiting_manual_ordinal, Some(2));
     assert_eq!(
         GateBinding::of_parked(&lc),
@@ -46,7 +42,6 @@ async fn a_decision_on_one_attempts_gate_never_resolves_the_retried_attempts_rep
         })
     );
 
-    // A decision pinned to attempt 1's park is refused at enqueue ...
     let err = enqueue_gate_decision(
         h.store.as_ref(),
         run_id,
@@ -61,7 +56,6 @@ async fn a_decision_on_one_attempts_gate_never_resolves_the_retried_attempts_rep
     );
     assert_eq!(queued(&h, run_id), 0);
 
-    // ... and one that reached the queue anyway never applies to attempt 2.
     let stale = h
         .store
         .enqueue_command(
@@ -77,7 +71,6 @@ async fn a_decision_on_one_attempts_gate_never_resolves_the_retried_attempts_rep
     assert!(manual_rows(&h, run_id, 2).is_empty());
     assert_eq!(not_applicable_ids(&h, run_id), vec![json!(stale.id)]);
 
-    // A decision bound to the gate parked now carries attempt 2 and applies.
     let fresh = enqueue_approve(h.store.as_ref(), run_id, Utc::now()).unwrap();
     assert_eq!(
         GateBinding::of_command(&fresh),
@@ -105,8 +98,6 @@ async fn a_lifecycle_off_the_gate_takes_no_decision_even_with_a_stale_gate_ordin
     assert_eq!(off_gate.awaiting_manual_ordinal, Some(2));
     assert_eq!(GateBinding::of_parked(&off_gate), None);
 
-    // The producer refuses a lifecycle that is not parked, whatever ordinal
-    // it still carries.
     let version = parked.version;
     h.store.update_lifecycle(&off_gate, version).unwrap();
     match enqueue_approve(h.store.as_ref(), run_id, Utc::now()) {
@@ -115,7 +106,6 @@ async fn a_lifecycle_off_the_gate_takes_no_decision_even_with_a_stale_gate_ordin
     }
     assert_eq!(queued(&h, run_id), 0);
 
-    // The resolver does not apply even a decision bound to that ordinal.
     let bound = h
         .store
         .enqueue_command(
@@ -147,8 +137,6 @@ async fn a_gate_ordinal_that_names_no_manual_grader_is_never_decided() {
     let h = Harness::new();
     let run_id = "run-gate-not-manual";
     let (task, parked) = park(&h, &dir, run_id, vec![("confirm", "Confirm.")]).await;
-    // Ordinal 0 is the command grader, not a manual gate; ordinal 9 names
-    // no grader at all. Neither may fall through to the real manual gate.
     for ordinal in [0_u32, 9] {
         let mut lc = parked.clone();
         lc.awaiting_manual_ordinal = Some(ordinal);
@@ -184,8 +172,6 @@ async fn a_malformed_binding_never_matches_the_parked_gate() {
             attempt_number: 1,
         }
     );
-    // An ordinal past u32 must not wrap onto the parked gate, and a
-    // stringly-typed one is no binding at all.
     let wrapped = h
         .store
         .enqueue_command(

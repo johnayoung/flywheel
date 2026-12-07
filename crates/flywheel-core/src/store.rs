@@ -1,18 +1,3 @@
-//! Persistence contracts for flywheel.
-//!
-//! Pure type module: defines the wire-level shape every concrete store must
-//! satisfy (in-memory, SQLite, future backends). Keying mirrors
-//! `crates/flywheel-core/schema/persistence-schema.sql`
-//! column-level definitions exactly so concrete stores converge on the same
-//! surface.
-//!
-//! This module deliberately touches no IO, SQLite, file, stream, or network
-//! API. Serialization is the concrete store's concern; the traits traffic in
-//! typed records and JSON object payloads. Every method is synchronous:
-//! SQLite is fast, and the harness calls the store directly from async code.
-//! Implementations take `&self` so a store can be shared (`Arc<dyn
-//! HarnessStore>`); interior mutability is the implementation's business.
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -24,44 +9,16 @@ use crate::events::{DomainEvent, DomainEventKind, EventReplayError};
 use crate::lifecycle::{Attempt, Lifecycle, Status};
 use crate::task::{GraderType, Task};
 
-// --- Schema version -------------------------------------------------------------
-
-/// Bumped whenever the persistence schema changes shape. Stores compare their
-/// on-disk `schema_version` row against this constant on open: a brand-new
-/// store is created at it, a store at it opens, and anything else fails with
-/// [`StoreSchemaError`] (a store behind it names the in-place upgrade, a
-/// store ahead of it names a newer flywheel). v13 partitions every table by
-/// the opaque `project_id` key ([`DEFAULT_PARTITION`]); v14 adds the audit
-/// ledger (`transcripts`, `audit_log`; see [`LedgerStore`]); v15 adds the
-/// nullable `attempts.stop_reason_json` column.
 pub const CURRENT_SCHEMA_VERSION: u32 = 15;
 
-/// The oldest on-disk version the in-place upgrade migrates from (v11: the
-/// domain-event-only `events` table). Older stores must be re-created.
 pub const OLDEST_UPGRADABLE_SCHEMA_VERSION: u32 = 11;
 
-/// The partition key a store binds when its opener supplies none.
-///
-/// Every persisted row carries an opaque `project_id` partition key (named
-/// for operators; core never interprets it): whoever opens a store passes
-/// one, and every read and write is scoped to that value, so one database
-/// can hold many independent partitions. Callers that resolve no partition
-/// (an explicit legacy `--db` path, a direct `SqliteStore::open`) bind this
-/// fixed value.
 pub const DEFAULT_PARTITION: &str = "default";
 
-/// The upgrade command a behind-schema error names.
 pub const UPGRADE_COMMAND: &str = "fw db upgrade";
 
-// --- Typed conflict signals -----------------------------------------------------
-
-/// Typed conflict signals surfaced by a store contract.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StoreConflictError {
-    /// A lifecycle write's `expected_version` does not match the stored
-    /// `Lifecycle.version`. Carries enough structured detail that callers
-    /// can decide between reload-and-retry, abort, or merge without
-    /// re-parsing the message.
     #[error(
         "lifecycle {run_id:?}: expected version {expected_version}, stored version {actual_version}"
     )]
@@ -70,11 +27,8 @@ pub enum StoreConflictError {
         expected_version: u64,
         actual_version: u64,
     },
-    /// `create_lifecycle` (or the seed domain event) was called with a
-    /// `run_id` already present in the store.
     #[error("lifecycle {run_id:?} already exists")]
     LifecycleAlreadyExists { run_id: String },
-    /// A versioned write named a `run_id` that has no stored row.
     #[error("lifecycle {run_id:?} not found")]
     LifecycleNotFound { run_id: String },
 }
@@ -89,15 +43,6 @@ impl StoreConflictError {
     }
 }
 
-// --- Schema-version mismatch signal ---------------------------------------------
-
-/// The operator-facing text for a schema-version mismatch of the store
-/// `label` whose sentinel lives in `table`.
-///
-/// * behind (`observed < expected`): names [`UPGRADE_COMMAND`], which
-///   migrates in place; there is no implicit migration on open.
-/// * ahead: the store was written by a newer flywheel; refuse.
-/// * `None`: the sentinel row is missing or unreadable.
 pub fn schema_version_message(
     label: &str,
     table: &str,
@@ -120,20 +65,12 @@ pub fn schema_version_message(
     }
 }
 
-/// A concrete store opened a database whose `schema_version` row does not
-/// match [`CURRENT_SCHEMA_VERSION`].
-///
-/// The value carries both the observed and expected versions so callers can
-/// tell a behind store (upgradable in place) from a newer or damaged one.
-/// Retrying a mismatch cannot reconcile the on-disk schema, so the fault
-/// classifier buckets it as PERMANENT via [`StoreError::is_schema_mismatch`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
     "{}",
     schema_version_message("store", "schema_version", *.observed_version, *.expected_version)
 )]
 pub struct StoreSchemaError {
-    /// `None` when the sentinel row is missing entirely.
     pub observed_version: Option<u32>,
     pub expected_version: u32,
 }
@@ -146,63 +83,44 @@ impl StoreSchemaError {
         }
     }
 
-    /// The store is at an older version the in-place upgrade migrates.
     pub fn is_behind(&self) -> bool {
         self.observed_version
             .is_some_and(|v| v < self.expected_version)
     }
 }
 
-/// What an in-place schema upgrade did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaUpgrade {
-    /// The recorded version before the upgrade; `None` for a store created
-    /// fresh by the upgrade.
     pub from: Option<u32>,
-    /// The version recorded after the upgrade.
     pub to: u32,
-    /// Tables re-keyed by the partition column, in upgrade order.
     pub partitioned: Vec<String>,
 }
 
 impl SchemaUpgrade {
-    /// Whether the upgrade changed nothing (already current, fully keyed).
     pub fn is_noop(&self) -> bool {
         self.from == Some(self.to) && self.partitioned.is_empty()
     }
 }
 
-/// Every failure a store contract can surface.
-///
-/// Conflict and schema signals are typed so callers branch on them; anything
-/// backend-specific (a database driver error, a filesystem failure) rides in
-/// [`StoreError::Backend`] / [`StoreError::Io`] with its source preserved.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error(transparent)]
     Conflict(#[from] StoreConflictError),
     #[error(transparent)]
     Schema(#[from] StoreSchemaError),
-    /// The stored event log could not be folded (corrupt ledger).
     #[error(transparent)]
     Replay(#[from] EventReplayError),
-    /// A stored event row could not be decoded, or an event could not be
-    /// encoded for storage.
     #[error(transparent)]
     EventSerde(#[from] EventSerdeError),
-    /// A JSON payload column (grader spec/payload, control-command payload,
-    /// lifecycle timestamps) failed to encode or decode.
     #[error("store json: {0}")]
     Json(#[from] serde_json::Error),
     #[error("store io: {0}")]
     Io(#[from] std::io::Error),
-    /// A backend-specific failure (database driver, lock, corruption).
     #[error("store backend: {0}")]
     Backend(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
 }
 
 impl StoreError {
-    /// Wrap a backend-specific error, preserving it as the source.
     pub fn backend(err: impl std::error::Error + Send + Sync + 'static) -> Self {
         StoreError::Backend(Box::new(err))
     }
@@ -241,26 +159,13 @@ impl StoreError {
         }
     }
 
-    /// The single check a fault classifier needs to bucket any
-    /// schema-version mismatch as PERMANENT.
     pub fn is_schema_mismatch(&self) -> bool {
         matches!(self, StoreError::Schema(_))
     }
 }
 
-// --- Record types ---------------------------------------------------------------
-
-/// A JSON object payload persisted verbatim.
 pub type JsonObject = Map<String, Value>;
 
-/// A harness telemetry event as read back from a run's stream.
-///
-/// Since spec 00025 this is a read-model shape, not a table mirror:
-/// telemetry lives in the per-run JSONL file behind [`TelemetrySink`], and
-/// the file reader (`crate::audit`) reconstructs `EventRecord` values from
-/// `harness.*` lines. `sequence` is assigned by the reader (line count
-/// within the file) and defines the per-run ordering consumers see; `id` is
-/// unused on the file path and stays `None`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventRecord {
     pub run_id: String,
@@ -291,15 +196,6 @@ impl EventRecord {
     }
 }
 
-/// A single SDK message as read back from a run's stream.
-///
-/// Since spec 00025 this is a read-model shape, not a table mirror: the
-/// verbatim SDK message stream lives in the per-run JSONL file behind
-/// [`TelemetrySink`], and the file reader reconstructs `SdkMessageRecord`
-/// values from message lines. `sequence` is assigned by the reader (line
-/// count within the file); `id` is unused on the file path and stays
-/// `None`. `payload` is an opaque JSON object (no typed coupling to any
-/// agent SDK), persisted and read back verbatim.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SdkMessageRecord {
     pub run_id: String,
@@ -315,8 +211,6 @@ pub struct SdkMessageRecord {
     pub id: Option<i64>,
 }
 
-/// Typed union yielded by the observability readers (`crate::audit`). Both
-/// arms expose the per-run `sequence` that defines the stream ordering.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AuditRecord {
     Event(EventRecord),
@@ -346,19 +240,6 @@ impl AuditRecord {
     }
 }
 
-/// One line in a run's observability stream: the unit of [`TelemetrySink`]
-/// appends.
-///
-/// Mirrors no table: telemetry lives outside the database, in per-run
-/// destinations owned by a concrete sink (see `docs/data-taxonomy.md`).
-/// There is no store-assigned `id` or `sequence`; emission order at the
-/// sink is the canonical observability ordering for the run.
-///
-/// `kind` discriminates the record (an SDK message type, a harness
-/// telemetry event kind, or a mirrored domain-event kind).
-/// `attempt_number` / `iteration_number` locate the record within the run;
-/// either may be `None` for records emitted outside an attempt or
-/// iteration. `payload` is an opaque JSON object persisted verbatim.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TelemetryRecord {
     pub run_id: String,
@@ -386,13 +267,6 @@ impl TelemetryRecord {
     }
 }
 
-/// A single grader execution receipt; append-only by contract.
-///
-/// Mirrors the `grader_results` table. `grader_spec` snapshots the exact
-/// grader object as it appeared in the task at run time so historical truth
-/// survives later edits. `payload` carries per-type execution detail (shape
-/// defined by `grader_type` per the schema header). `id` is assigned by the
-/// store on append.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GraderResultRecord {
     pub run_id: String,
@@ -411,14 +285,6 @@ pub struct GraderResultRecord {
     pub id: Option<i64>,
 }
 
-/// One row in the `transcripts` table: a finalized run transcript body.
-///
-/// The body itself is a file (or any other addressable object) named by
-/// `uri`; the row pins what it held when it was finalized: the SHA-256 of
-/// the body's bytes (lowercase hex) and their count. Rows are append-only
-/// and outlive their bodies: deleting a body (retention, purge) never
-/// deletes its row. A run that is resumed and finalized again records a
-/// second row describing the longer body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptRecord {
     pub run_id: String,
@@ -431,12 +297,6 @@ pub struct TranscriptRecord {
     pub id: Option<i64>,
 }
 
-/// One row in the `audit_log` table: an opaque, append-only ledger entry.
-///
-/// `kind` is a caller-chosen dotted name (`autopilot.cycle`, ...) core never
-/// interprets; `payload` is its kind-specific detail, persisted verbatim;
-/// `run_id` optionally ties the entry to a run. `id` is assigned by the
-/// store on append and orders entries recorded at the same instant.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LedgerEntry {
     pub kind: String,
@@ -450,7 +310,6 @@ pub struct LedgerEntry {
 }
 
 impl LedgerEntry {
-    /// A store-id-less entry.
     pub fn new(kind: impl Into<String>, at: DateTime<Utc>, payload: JsonObject) -> Self {
         Self {
             kind: kind.into(),
@@ -467,12 +326,9 @@ impl LedgerEntry {
     }
 }
 
-/// Which ledger entries [`LedgerStore::list_ledger_entries`] returns.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LedgerFilter {
-    /// Only entries whose `kind` starts with this text.
     pub kind_prefix: Option<String>,
-    /// Only the newest `n` matching entries (still returned oldest first).
     pub newest: Option<usize>,
 }
 
@@ -489,7 +345,6 @@ impl LedgerFilter {
         self
     }
 
-    /// Whether `entry` passes the kind filter (the limit is the caller's).
     pub fn matches(&self, entry: &LedgerEntry) -> bool {
         self.kind_prefix
             .as_deref()
@@ -497,7 +352,6 @@ impl LedgerFilter {
     }
 }
 
-/// Keep the newest `filter.newest` of `rows` (already oldest first).
 pub fn keep_newest<T>(mut rows: Vec<T>, filter: &LedgerFilter) -> Vec<T> {
     if let Some(n) = filter.newest
         && rows.len() > n
@@ -507,21 +361,6 @@ pub fn keep_newest<T>(mut rows: Vec<T>, filter: &LedgerFilter) -> Vec<T> {
     rows
 }
 
-/// One row in the `control_commands` table.
-///
-/// A control command is an operator-issued intervention against a live run
-/// (`interrupt`, `say`, `set_model`, `approve`, `reject`, ...) routed
-/// through the store so producers and the in-process watcher coordinate
-/// across the worker-daemon boundary. `payload` is opaque per-kind detail
-/// (the operator message for `say`, the target identifier for
-/// `set_model`), persisted verbatim.
-///
-/// `id` is assigned by the store on `enqueue_command` and is the canonical
-/// enqueue-order key: `claim_commands` returns pending rows ascending by
-/// `id`. `claimed_at` is `None` while pending and populated with the claim
-/// moment by `claim_commands`; the column drives claim-once semantics so a
-/// single command applies at most one time across watcher restarts and
-/// concurrent workers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlCommandRecord {
     pub run_id: String,
@@ -536,7 +375,6 @@ pub struct ControlCommandRecord {
 }
 
 impl ControlCommandRecord {
-    /// A freshly enqueued, unclaimed, store-id-less command.
     pub fn pending(
         run_id: impl Into<String>,
         kind: impl Into<String>,
@@ -558,22 +396,6 @@ impl ControlCommandRecord {
     }
 }
 
-/// A queryable witness that a disk/inode preflight declined an authoritative
-/// store write because free space or free inodes fell below threshold.
-///
-/// Pure data. It is produced by the worker-layer preflight (which owns the
-/// filesystem probe; this module performs no IO) and surfaced on the
-/// worker's status/telemetry surface so an operator can see the decline as
-/// first-class state instead of a half-written store row or a swallowed
-/// `ENOSPC` crash. The record exists precisely because the crashing write
-/// was *not* attempted: it is emitted before that write, never after
-/// catching its failure.
-///
-/// `below_bytes` / `below_inodes` say which dimension tripped (either, or
-/// both); at least one is always `true` on a record that exists. The
-/// observed and configured values are captured verbatim so the decision is
-/// auditable. `run_id` locates the declined unit when the preflight guards
-/// a run-scoped write; it is `None` for writes not tied to a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DegradedSpaceRecord {
     pub path: String,
@@ -589,15 +411,6 @@ pub struct DegradedSpaceRecord {
     pub run_id: Option<String>,
 }
 
-// --- Aggregate read shapes ------------------------------------------------------
-
-/// Cross-run token and cost totals returned by
-/// [`LifecycleStore::summarize_spend`].
-///
-/// The four token fields mirror the `attempts` aggregate columns summed
-/// across every attempt of every run; `total_cost_usd` is the matching
-/// `SUM(total_cost_usd)`. An empty store (or an empty window) yields
-/// all-zero totals, never an absent value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct SpendSummary {
     pub input_tokens: u64,
@@ -608,7 +421,6 @@ pub struct SpendSummary {
 }
 
 impl SpendSummary {
-    /// Add one attempt's aggregate counters to the running total.
     pub fn add_attempt(&mut self, attempt: &Attempt) {
         self.input_tokens += attempt.input_tokens;
         self.output_tokens += attempt.output_tokens;
@@ -622,8 +434,6 @@ impl SpendSummary {
     }
 }
 
-/// The half-open activity window `[since, until)` a spend summary is bounded
-/// by. Both bounds are optional; the default is unbounded.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SpendWindow {
     pub since: Option<DateTime<Utc>>,
@@ -640,12 +450,6 @@ impl SpendWindow {
         self.since.is_none() && self.until.is_none()
     }
 
-    /// The single predicate every backend applies to an attempt's
-    /// `last_activity_at`: an attempt exactly at `since` is included, one
-    /// exactly at `until` is excluded, and an attempt with no activity
-    /// instant contributes to the unbounded grand total but is excluded from
-    /// any bounded window (its instant is unknown, so it cannot be placed
-    /// inside one).
     pub fn includes(&self, last_activity_at: Option<DateTime<Utc>>) -> bool {
         if self.is_unbounded() {
             return true;
@@ -663,21 +467,11 @@ impl SpendWindow {
     }
 }
 
-/// The optional filters for [`LifecycleStore::list_lifecycles`]. All
-/// compose with AND; the default applies no filter.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LifecycleFilter {
-    /// `None` applies no status filter; `Some(set)` keeps rows whose status
-    /// is a member (an empty set matches nothing).
     pub statuses: Option<Vec<Status>>,
     pub task_id: Option<String>,
-    /// `None` applies no task-set filter; `Some(set)` keeps rows whose task
-    /// id is a member (an empty set matches nothing). Lets a caller classify
-    /// many tasks with one read instead of one read per task.
     pub task_ids: Option<Vec<String>>,
-    /// `None` returns every matching row; `Some(n)` keeps only the first `n`
-    /// rows of the `(updated_at DESC, run_id DESC)` order, applied by the
-    /// backend so a "newest N runs" read never folds the whole table.
     pub limit: Option<usize>,
 }
 
@@ -710,9 +504,6 @@ impl LifecycleFilter {
         self
     }
 
-    /// Whether a lifecycle satisfies the row predicates (status and task
-    /// filters); backends that scan rather than query apply exactly this,
-    /// then sort and apply [`limit`](Self::limit).
     pub fn matches(&self, lifecycle: &Lifecycle) -> bool {
         if let Some(statuses) = &self.statuses
             && !statuses.contains(&lifecycle.status)
@@ -733,26 +524,6 @@ impl LifecycleFilter {
     }
 }
 
-// --- Store traits ----------------------------------------------------------------
-
-/// Persistence contract for [`Lifecycle`] rows, keyed by `run_id`.
-///
-/// Writes are split into `create` and `update` so optimistic concurrency is
-/// enforced on every mutation:
-///
-/// * [`create_lifecycle`](Self::create_lifecycle) fails with
-///   [`StoreConflictError::LifecycleAlreadyExists`] if the `run_id` already
-///   exists.
-/// * [`update_lifecycle`](Self::update_lifecycle) fails with
-///   [`StoreConflictError::OptimisticConcurrency`] if the stored `version`
-///   does not match `expected_version`, and
-///   [`StoreConflictError::LifecycleNotFound`] if no row exists for
-///   `run_id`. The write persists the lifecycle's own `version` (the caller
-///   has already advanced it); the check is against the row's prior value.
-///
-/// [`load_lifecycle`](Self::load_lifecycle) returns a typed [`Lifecycle`]
-/// with its `attempts` populated in ascending `number` order, or `None`
-/// when the `run_id` is unknown.
 pub trait LifecycleStore {
     fn create_lifecycle(&self, lifecycle: &Lifecycle) -> Result<(), StoreError>;
 
@@ -764,103 +535,23 @@ pub trait LifecycleStore {
 
     fn load_lifecycle(&self, run_id: &str) -> Result<Option<Lifecycle>, StoreError>;
 
-    /// List stored lifecycles, optionally filtered, fully folded.
-    ///
-    /// The cross-task read: holding only the store, a caller can enumerate
-    /// every lifecycle and filter by status and/or `task_id` without a
-    /// `WorkSource` or on-disk task files. The two filters compose with AND
-    /// (see [`LifecycleFilter::matches`]). A filter matching no row returns
-    /// an empty vector, never an error.
-    ///
-    /// Each element is the same fully-folded [`Lifecycle`]
-    /// [`load_lifecycle`](Self::load_lifecycle) returns for that `run_id`
-    /// (`attempts` populated in ascending `number` order), not a stub or
-    /// column projection.
-    ///
-    /// Results are ordered `(updated_at DESC, run_id DESC)` where
-    /// `updated_at` is the store-set write timestamp (not a [`Lifecycle`]
-    /// field): the most-recently-written row first, ties broken by greater
-    /// `run_id`. The order is deterministic (identical calls return an
-    /// identical `run_id` sequence) and identical across every backend.
-    /// [`LifecycleFilter::limit`] truncates this order to its first `n`
-    /// rows.
     fn list_lifecycles(&self, filter: &LifecycleFilter) -> Result<Vec<Lifecycle>, StoreError>;
 
-    /// Sum token and cost spend across every attempt of every run.
-    ///
-    /// The cross-run analogue of the per-run rollup: the grand total of the
-    /// four `attempts` token columns plus `total_cost_usd` as a
-    /// [`SpendSummary`]. `window` bounds a half-open `[since, until)` on
-    /// each attempt's `last_activity_at` with exactly the predicate
-    /// [`SpendWindow::includes`] defines, so all backends return the same
-    /// totals for the same data. An empty store, or a window containing no
-    /// attempt, returns all-zero totals, never the grand total in place of
-    /// an empty window.
     fn summarize_spend(&self, window: &SpendWindow) -> Result<SpendSummary, StoreError>;
 }
 
-/// Persistence contract for [`Task`] definitions, content-addressed.
-///
-/// A task is stored across a logical identity and immutable,
-/// content-addressed *versions*:
-///
-/// * The logical task (its stable `id`) is the identity every other task
-///   reference foreign-keys, so a run can never point at a task the store
-///   has never heard of.
-/// * A *version* is keyed `(id, content_hash)` where `content_hash` is the
-///   task digest (`crate::loaders`) over the definition: goal, graders,
-///   tags, and context. Versions are immutable and deduplicated: re-saving
-///   an unchanged definition is a no-op, while editing any hashed field
-///   produces a new version. A run pins the exact version it executed via
-///   `Lifecycle.task_content_hash`, so historical truth survives later
-///   edits.
-///
-/// Flywheel owns a single task's lifecycle; the dependency DAG between tasks
-/// (`prerequisites`) is an orchestration-layer concern and is not persisted
-/// here.
 pub trait TaskStore {
-    /// Idempotent. Registers the task identity and inserts the version row
-    /// keyed by `(task.id, digest)` only if absent; returns the digest. A
-    /// version's `created_at` is set from `now` on first insert and never
-    /// mutated thereafter.
     fn save_task(&self, task: &Task, now: DateTime<Utc>) -> Result<String, StoreError>;
 
-    /// The exact version when `content_hash` is given, else the most
-    /// recently created version for `task_id`; `None` when no version row
-    /// exists.
     fn load_task(
         &self,
         task_id: &str,
         content_hash: Option<&str>,
     ) -> Result<Option<Task>, StoreError>;
 
-    /// Resolve the run's lifecycle `task_id` + `task_content_hash` to the
-    /// precise version that run executed; `None` when the run or its pinned
-    /// version is unknown.
     fn load_task_for_run(&self, run_id: &str) -> Result<Option<Task>, StoreError>;
 }
 
-/// Event-sourced write contract for the lifecycle.
-///
-/// Lifecycle state is the fold of an ordered domain-event log. Appending a
-/// domain event is the single authoritative write: it advances the log,
-/// updates the `lifecycles` projection (and the `attempts` /
-/// `grader_results` projections it implies) atomically, and returns the
-/// folded [`Lifecycle`]. There is no separate "mutate row then emit event"
-/// step, so state and timeline cannot diverge.
-///
-/// Concurrency: `expected_version` is the optimistic-concurrency
-/// compare-and-swap key, the caller's view of the current domain-event
-/// offset (`Lifecycle.version`). A mismatch fails with
-/// [`StoreConflictError::OptimisticConcurrency`]. The seed event
-/// (`LifecycleInitialized`) creates the projection row and fails with
-/// [`StoreConflictError::LifecycleAlreadyExists`] if it already exists; its
-/// `expected_version` is ignored. Every other event fails with
-/// [`StoreConflictError::LifecycleNotFound`] when no row exists for the
-/// event's `run_id`.
-///
-/// `sequence` is allocated per run and strictly monotonic (`MAX + 1` inside
-/// the append transaction); `(run_id, sequence)` is unique.
 pub trait DomainEventStore {
     fn append_domain_event(
         &self,
@@ -868,19 +559,8 @@ pub trait DomainEventStore {
         expected_version: u64,
     ) -> Result<Lifecycle, StoreError>;
 
-    /// The run's domain events in ascending `sequence` order, suitable for
-    /// `crate::events::replay`. An unknown run yields an empty vector.
     fn list_domain_events(&self, run_id: &str) -> Result<Vec<DomainEvent>, StoreError>;
 
-    /// The run's highest-`sequence` event of `kind`, or `None` (also for an
-    /// unknown run). Equivalent to the last `kind` event of
-    /// [`list_domain_events`](Self::list_domain_events); durable backends
-    /// override it with an indexed read that decodes only the one row, so
-    /// per-run probes ("is this run parked?") stay cheap on large ledgers.
-    ///
-    /// # Errors
-    ///
-    /// The backend's read failure, or a stored row that does not decode.
     fn latest_domain_event_of_kind(
         &self,
         run_id: &str,
@@ -894,28 +574,6 @@ pub trait DomainEventStore {
     }
 }
 
-/// Persistence contract for [`Attempt`] records, keyed by `(run_id, number)`.
-///
-/// [`save_attempt`](Self::save_attempt) is upsert-style: it inserts a new
-/// attempt or replaces an existing row keyed by `(run_id, attempt.number)`.
-/// The harness uses this to record both the start (`started_at` set,
-/// `ended_at` / `outcome` unset) and the finalization (`ended_at` and
-/// `outcome` set) of a single attempt without separate verbs.
-///
-/// `expected_version` opts the write into the lifecycle's
-/// optimistic-concurrency check: when supplied, the store verifies,
-/// atomically with the upsert, that the stored `Lifecycle.version` for
-/// `run_id` still equals it, failing with
-/// [`StoreConflictError::OptimisticConcurrency`] on mismatch and
-/// [`StoreConflictError::LifecycleNotFound`] when no lifecycle row exists.
-/// The harness uses this for the iteration-boundary aggregate rollup so a
-/// stale worker cannot clobber counters after the run moved on. When `None`
-/// the write is unconditional, matching the projection path that already
-/// runs inside a version-checked `append_domain_event` transaction.
-///
-/// [`list_attempts`](Self::list_attempts) returns attempts in ascending
-/// `number` order regardless of insertion order;
-/// [`load_attempt`](Self::load_attempt) returns `None` for missing rows.
 pub trait AttemptStore {
     fn save_attempt(
         &self,
@@ -929,34 +587,11 @@ pub trait AttemptStore {
     fn list_attempts(&self, run_id: &str) -> Result<Vec<Attempt>, StoreError>;
 }
 
-/// Pluggable destination for a run's telemetry stream.
-///
-/// Telemetry (SDK messages, harness telemetry events, mirrored domain
-/// events) flows to a sink, not to the relational store: loss is
-/// acceptable, ordering is defined by emission order at the sink, and
-/// durability semantics belong entirely to the implementation. The shipped
-/// implementation is `crate::telemetry_file` (one append-only JSONL file per
-/// run); nothing in core depends on a concrete sink.
-///
-/// [`append_telemetry`](Self::append_telemetry) is the single verb: it
-/// accepts one [`TelemetryRecord`] and persists it to the destination keyed
-/// by `record.run_id`. Implementations must keep concurrent runs disjoint
-/// (records for different `run_id` values never interleave into one
-/// destination) and must not reorder or rewrite previously appended
-/// records.
 pub trait TelemetrySink {
     fn append_telemetry(&self, record: &TelemetryRecord) -> Result<(), StoreError>;
 }
 
-/// Persistence contract for `grader_results`. Append-only by contract.
-///
-/// The trait intentionally exposes no update or delete entry point:
-/// corrections go in new rows or compensating events, never in-place edits.
-/// Records are keyed by `(run_id, attempt_number, ordinal)` and
-/// [`list_grader_results`](Self::list_grader_results) returns them in that
-/// order.
 pub trait GraderResultStore {
-    /// Persist one receipt and return it with the store-assigned `id` set.
     fn append_grader_result(
         &self,
         result: &GraderResultRecord,
@@ -969,35 +604,6 @@ pub trait GraderResultStore {
     ) -> Result<Vec<GraderResultRecord>, StoreError>;
 }
 
-/// Persistence contract for operator-issued control commands.
-///
-/// A control command is a store-routed intervention against a live run:
-/// [`enqueue_command`](Self::enqueue_command) persists a pending row,
-/// [`claim_commands`](Self::claim_commands) returns and atomically marks
-/// every pending row for one run exactly once, in enqueue order. The
-/// producer (a CLI subcommand) and the consuming in-process watcher
-/// communicate only through the store so steering works across the
-/// worker-daemon boundary.
-///
-/// * `enqueue_command` writes a fresh row with `claimed_at = None` and
-///   `enqueued_at = now`, assigns the store-side `id` (the enqueue-order
-///   key), and returns the persisted record. The command is persisted
-///   unconditionally: a command targeting a run that is not currently
-///   in-flight is kept pending rather than silently dropped. Concrete stores
-///   that enforce a foreign key to `lifecycles` require the run to be known;
-///   where enforcement is missing the contract still accepts unknown runs
-///   and they remain pending.
-/// * `claim_commands` is the claim-once primitive: it atomically selects
-///   every pending row for `run_id`, sets `claimed_at = now` on each, and
-///   returns the claimed rows in ascending `id` order. A second call (or a
-///   concurrent worker's call) returns nothing for the same rows; the claim
-///   never double-applies. An empty pending queue returns an empty vector
-///   with no error.
-/// * `delete_command` removes one row by its store-side `id`: queue
-///   hygiene, not retention (spec 00025 FR-10). The consumer deletes an
-///   applied row only after the `CommandApplied` domain event recording the
-///   application has committed to the ledger, so the operator fact outlives
-///   the queue row. Deleting an unknown id is a no-op.
 pub trait ControlCommandStore {
     fn enqueue_command(
         &self,
@@ -1015,16 +621,9 @@ pub trait ControlCommandStore {
 
     fn delete_command(&self, command_id: i64) -> Result<(), StoreError>;
 
-    /// Every still-pending (unclaimed) row for `run_id`, ascending `id`,
-    /// without claiming it: a read for status surfaces (a decision already
-    /// queued on a gate).
     fn pending_commands(&self, run_id: &str) -> Result<Vec<ControlCommandRecord>, StoreError>;
 }
 
-/// Persistence contract for the audit ledger: `transcripts` and
-/// `audit_log`. Append-only: there is no update or delete entry point, and
-/// the stores reject both at the database layer. Lists return rows oldest
-/// first, ordered by their timestamp then store id.
 pub trait LedgerStore {
     fn append_transcript(&self, record: &TranscriptRecord) -> Result<TranscriptRecord, StoreError>;
 
@@ -1035,14 +634,6 @@ pub trait LedgerStore {
     fn list_ledger_entries(&self, filter: &LedgerFilter) -> Result<Vec<LedgerEntry>, StoreError>;
 }
 
-/// Composite store contract the harness requires.
-///
-/// Satisfied automatically by any `Send + Sync` type implementing every
-/// part (the in-memory and SQLite stores), so the harness operates against
-/// `dyn HarnessStore` alone and never against a concrete backend. Telemetry
-/// is deliberately not part of it: the sink is a separate seam (see
-/// [`TelemetrySink`]) because telemetry never lives in the relational
-/// store.
 pub trait HarnessStore:
     LifecycleStore
     + TaskStore
@@ -1069,11 +660,6 @@ impl<T> HarnessStore for T where
         + ?Sized
 {
 }
-
-// --- Forwarding through smart pointers --------------------------------------------
-//
-// `Box<S>` and `Arc<S>` forward every trait so a wrapped or shared store can be
-// handed to anything that takes `impl HarnessStore` / `&dyn HarnessStore`.
 
 macro_rules! forward_store_traits {
     ($($ptr:ident),* $(,)?) => {$(
@@ -1210,10 +796,6 @@ mod tests {
         DateTime::from_timestamp(1_780_000_000 + secs, 0).unwrap()
     }
 
-    /// A complete, real in-memory implementation of every store part: it
-    /// proves the traits are satisfiable together, that the blanket
-    /// `HarnessStore` impl kicks in, and that `dyn HarnessStore` is usable
-    /// through `Box` / `Arc`.
     #[derive(Default)]
     struct MemoryStore {
         lifecycles: Mutex<Vec<Lifecycle>>,
@@ -1583,7 +1165,6 @@ mod tests {
         let shared: Arc<dyn HarnessStore> = Arc::new(MemoryStore::default());
         let via_arc = uses_dyn(&shared).unwrap();
         assert_eq!(via_arc.status, Status::Ready);
-        // The forwarding impls make the pointer itself a HarnessStore.
         fn takes_impl(store: impl HarnessStore) -> Result<Option<Lifecycle>, StoreError> {
             store.load_lifecycle("run-1")
         }

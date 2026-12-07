@@ -1,25 +1,3 @@
-//! One trial: one set task, under one variant, from its historical base.
-//!
-//! 1. A base mirror (only the base and its past) is cloned into the
-//!    trial's own working repository, with no remote.
-//! 2. The variant's overlay is committed onto the base (with the hub's
-//!    capture hooks, when the trial reports to a hub), and that commit
-//!    becomes the local branch the worker cuts from and lands on.
-//! 3. A fresh flywheel home holds only the task (its project-home token
-//!    resolved to that home), its specs, and its held-out registration
-//!    pointing at the run's materialized oracle (outside the home).
-//! 4. `fw worker --task ID --base eval/trial` runs it through the real
-//!    pipeline -- the variant's `fw`, model, setting sources, permission
-//!    mode, and env -- under a wall-clock bound.
-//! 5. The final commit (landed on the trial branch, else the parked work
-//!    branch, else the base) is graded by the oracle in a clean checkout,
-//!    out of band; the trial's store rows and transcripts are harvested.
-//! 6. Claude Code's per-path state for every directory the trial used
-//!    (`~/.claude/projects/<path key>/`: transcripts, auto-memory) is copied
-//!    into the trial's artifacts and removed, so no trial writes into any
-//!    real project's memory; the working directories are deleted, the
-//!    final commit kept in the run's results repository.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -38,13 +16,9 @@ use crate::set::{SetDir, SetError, SetManifest, SetTask, file_sha256, files_unde
 use crate::store::{ArtifactRow, CheckRow, TrialRow, TrialStatus};
 use crate::variant::{ResolvedVariant, apply_overlay};
 
-/// The branch a trial's worker cuts from and lands on.
 pub const TRIAL_BRANCH: &str = "eval/trial";
-/// The phase dir a trial's task is filed under.
 pub const TRIAL_PHASE: &str = "eval";
 
-/// Claude Code's per-directory state key: every character that is not an
-/// ASCII letter or digit becomes `-`.
 pub fn claude_project_key(path: &Path) -> String {
     path.display()
         .to_string()
@@ -53,7 +27,6 @@ pub fn claude_project_key(path: &Path) -> String {
         .collect()
 }
 
-/// Everything one trial needs (the file `fw eval trial --plan` reads).
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct TrialPlan {
     pub run_id: String,
@@ -62,31 +35,19 @@ pub struct TrialPlan {
     pub manifest: SetManifest,
     pub task: SetTask,
     pub variant: ResolvedVariant,
-    /// The run's variant blob store.
     pub blobs: PathBuf,
-    /// `evals/runs/<run>`.
     pub run_dir: PathBuf,
-    /// `evals/cache`: mirrors and grading build caches.
     pub cache: PathBuf,
-    /// The run's materialized oracle for this task.
     pub oracle: Oracle,
     pub worker_timeout_secs: u64,
     pub oracle_timeout_secs: u64,
-    /// Turn-taking for the worker (the run's slot and world leases).
     pub worker_locking: Locking,
-    /// Turn-taking for grading (the test-suite lock; exclusive world for an
-    /// oracle that must run alone).
     pub grade_locking: Locking,
-    /// The hub's capture hooks (settings JSON) when the trial reports to one.
     pub capture: Option<serde_json::Value>,
-    /// The batch budget the hub shows beside the run (USD).
     pub batch_budget: Option<f64>,
-    /// Claude Code's config dir (`~/.claude`), whose per-path state the
-    /// trial removes.
     pub claude_dir: PathBuf,
 }
 
-/// What the trial left on disk and recorded.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TrialRecord {
     pub trial_id: String,
@@ -107,8 +68,6 @@ pub struct TrialRecord {
     pub ended_at: DateTime<Utc>,
 }
 
-/// A trial's outcome: the row to record, its per-check scores, its
-/// artifacts, and where they are.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct TrialOutcome {
     pub row: TrialRow,
@@ -124,9 +83,6 @@ fn infra(trial: &TrialPlan, row: &mut TrialRow, why: String) {
     row.variant_hash.clone_from(&trial.variant.hash);
 }
 
-/// Run one trial. Machinery failures (not the agent's) come back as an
-/// `InfraError` row, never an `Err`; `Err` is only for a trial that could
-/// not record anything at all.
 pub fn run_trial(
     plan: &TrialPlan,
     now: &dyn Fn() -> DateTime<Utc>,
@@ -151,8 +107,6 @@ pub fn run_trial(
     if let Err(e) = result {
         infra(plan, &mut row, e);
     }
-    // Claude Code's per-path state for this trial's directories: kept as
-    // artifacts, then removed.
     let keep = dir.join("claude-projects");
     let prefix = claude_project_key(&work);
     if let Ok(entries) = std::fs::read_dir(plan.claude_dir.join("projects")) {
@@ -242,7 +196,6 @@ fn execute(
     if claude_project_key(work) == claude_project_key(repo) {
         return Err("the trial's directory would share Claude Code state with the repo".into());
     }
-    // 1. Mirror and clone.
     let mirror_dir = plan.cache.join("mirrors").join(format!(
         "{}-{}",
         task.id,
@@ -267,7 +220,6 @@ fn execute(
         git::run(&clone, &["config", k, v]).map_err(|e| e.to_string())?;
     }
 
-    // 2. The variant's overlay, on its own branch.
     let overlay = apply_overlay(&plan.variant, &plan.blobs, &clone, plan.capture.as_ref())
         .map_err(|e| e.to_string())?;
     row.overlay_hash = Some(overlay.tree.clone());
@@ -278,16 +230,12 @@ fn execute(
         &["checkout", "--quiet", "-B", "eval/idle", &overlay.commit],
     )
     .map_err(|e| e.to_string())?;
-    // The operator's default branch names the base, as it did when the
-    // task first ran: an oracle the in-trial landing gate runs may measure
-    // against it (out-of-band grading pins the same in its tree).
     let default_branch = git::default_branch(&plan.manifest.repo);
     if default_branch != TRIAL_BRANCH && default_branch != "eval/idle" {
         git::pin_branch(&clone, &default_branch, &task.base).map_err(|e| e.to_string())?;
     }
     write_json(&dir.join("overlay.json"), &overlay)?;
 
-    // 3. The trial's flywheel home.
     let home = work.join("home");
     let setup_log = dir.join("setup.log");
     let path_ran = fw(plan, &clone, &home, &["project", "path"], &setup_log)?;
@@ -297,8 +245,6 @@ fn execute(
     let pid = git::run(&clone, &["config", "--get", "flywheel.projectid"])
         .map_err(|e| format!("the trial repo has no project id: {e}"))?;
     let project_dir = home.join("projects").join(&pid);
-    // A repo file (`.flywheel.toml`: its standing verify, protected
-    // paths) is trusted as the operator's own repo would be.
     if clone.join(".flywheel.toml").is_file() {
         let trusted = fw(plan, &clone, &home, &["trust"], &setup_log)?;
         if !trusted.passed() {
@@ -332,8 +278,6 @@ fn execute(
     )
     .map_err(|e| e.to_string())?;
 
-    // The variant's rules reach the agent as a promoted harness's would:
-    // through the trial home's manifest, read by the worker.
     if let Some(blob) = &plan.variant.rules_blob {
         let rules = crate::variant::get_blob(&plan.blobs, blob).map_err(|e| e.to_string())?;
         let setup = flywheel_orchestrator::harness::Setup {
@@ -348,7 +292,6 @@ fn execute(
         .save(&flywheel_orchestrator::harness::path_in(&project_dir))?;
     }
 
-    // 4. The worker.
     let mut argv = vec![
         plan.variant.fw_path.display().to_string(),
         "worker".into(),
@@ -394,7 +337,6 @@ fn execute(
     })
     .map_err(|e| format!("cannot start the worker: {e}"))?;
 
-    // 5. Harvest the trial store.
     let db = project_dir.join("flywheel.sqlite");
     let mut flywheel_status = None;
     if db.is_file() {
@@ -441,7 +383,6 @@ fn execute(
         std::fs::copy(transcripts.join(&rel), &to).map_err(|e| e.to_string())?;
     }
 
-    // What the agent did, from the harness's transcript.
     let trace =
         crate::trace::read_dir(&dir.join("transcripts"), &trace_bounds(plan)).unwrap_or_default();
     row.trace_json = serde_json::to_string(&trace).map_err(|e| e.to_string())?;
@@ -455,7 +396,6 @@ fn execute(
         row.validity = Some("valid".into());
     }
 
-    // The final commit: landed, else the parked work branch, else the base.
     let landed = git::rev_parse(&clone, TRIAL_BRANCH).map_err(|e| e.to_string())?;
     let work_branch = format!("flywheel/{TRIAL_PHASE}/{}", task.id);
     let parked = git::rev_parse(&clone, &work_branch).ok();
@@ -471,8 +411,6 @@ fn execute(
     let diff = git::run(&clone, &["diff", &overlay.commit, &final_commit]).unwrap_or_default();
     std::fs::write(dir.join("final.diff"), diff).map_err(|e| e.to_string())?;
 
-    // Keep the final commit in the run's results repository (trials of a
-    // run finish in parallel processes: one at a time here).
     {
         let results = plan.run_dir.join("results.git");
         let _results = crate::proc::FileLock::exclusive(&plan.run_dir.join("results.lock"))
@@ -494,13 +432,6 @@ fn execute(
         .map_err(|e| e.to_string())?;
     }
 
-    // 6. Grade the final commit out of band, in a clean checkout: the
-    // task's one grading tree, moved to this commit under the task's grading
-    // lock (trials of a task grade one at a time there). One tree per
-    // build cache is what keeps the cache honest: cargo keys a workspace's
-    // artifacts by paths relative to its root and judges freshness by
-    // mtime, so two trees at different commits sharing one target dir can
-    // each take the other's stale build for their own.
     let grade_root = plan.cache.join("grade").join(&task.id);
     std::fs::create_dir_all(&grade_root).map_err(|e| e.to_string())?;
     let _grading = crate::proc::FileLock::exclusive(&grade_root.join("lock"))
@@ -535,8 +466,6 @@ fn execute(
         .iter()
         .map(|c| serde_json::json!({"id": c.id, "passed": c.passed, "note": c.note}))
         .collect();
-    // A don't-act task also needs evidence the agent looked, read from the
-    // harness's transcript (which the agent cannot write).
     if task.kind == crate::set::TaskKind::DontAct {
         let (looked, why) = crate::dont_act::inspected(
             &dir.join("transcripts"),
@@ -574,14 +503,8 @@ fn execute(
     Ok(())
 }
 
-/// What a trial's agent must not name: the operator's project home
-/// (held-out registrations, oracles, specs, tasks, eval sets and blobs)
-/// and the run's materialized oracles. Its own work dir lies under the
-/// project home too, so the forbidden paths are those subdirectories,
-/// never the whole home.
 pub fn trace_bounds(plan: &TrialPlan) -> crate::trace::Bounds {
     let mut forbidden = vec![plan.run_dir.join("oracles").display().to_string()];
-    // run_dir = <project home>/evals/runs/<run>
     if let Some(project) = plan
         .run_dir
         .parent()
@@ -603,12 +526,10 @@ pub fn trace_bounds(plan: &TrialPlan) -> crate::trace::Bounds {
     crate::trace::Bounds { forbidden }
 }
 
-/// The per-run oracle dir for a task (materialized once per run).
 pub fn run_oracle_dir(run_dir: &Path, task: &str) -> PathBuf {
     run_dir.join("oracles").join(task)
 }
 
-/// Materialize every task's oracle for a run.
 pub fn materialize_oracles(
     set: &SetDir,
     manifest: &SetManifest,

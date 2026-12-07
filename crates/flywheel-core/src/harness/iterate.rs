@@ -1,8 +1,3 @@
-//! The inner iteration loop: prompt -> invoke (under the hang watchdog, the
-//! wall-clock deadline, and the shutdown signal) -> rollup -> loop guards
-//! -> context-recovery trigger, plus the transient rate-limit re-invocation
-//! and the session-limit fast-abort.
-
 use super::state::{AttemptError, Run, object, wait_shutdown};
 use super::telemetry::RunTelemetry;
 use super::{HarnessConfig, InvokeFn, RecoveryState};
@@ -32,15 +27,12 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Input-side context-occupancy keys (spec 00018 FR-1): the resent
-/// conversation plus the cached prefix; `output_tokens` is excluded.
 pub const OCCUPANCY_USAGE_KEYS: [&str; 3] = [
     "input_tokens",
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
 ];
 
-/// Mid-turn observe tiers (spec 00019 FR-3).
 pub const CONTEXT_OBSERVE_TIERS: [f64; 3] = [0.5, 0.75, 0.9];
 
 pub const CAPACITY_SOURCE_SDK: &str = "sdk";
@@ -48,12 +40,9 @@ pub const CAPACITY_SOURCE_OPERATOR: &str = "operator";
 pub const RECOVERY_TRIGGER_BOUNDARY: &str = "boundary";
 pub const RECOVERY_TRIGGER_MID_TURN: &str = "mid_turn";
 
-/// Hang watchdog tick bounds (seconds): `min(hang_timeout / 4, 0.5)`
-/// clamped to the floor.
 pub const HANG_WATCHDOG_MIN_TICK_SECONDS: f64 = 0.01;
 pub const HANG_WATCHDOG_MAX_TICK_SECONDS: f64 = 0.5;
 
-/// The iteration crossed the context-recovery threshold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RecoveryTrigger {
     pub occupancy_tokens: u64,
@@ -62,7 +51,6 @@ pub(super) struct RecoveryTrigger {
     pub trigger: &'static str,
 }
 
-/// What [`drive_iterations`] produced.
 pub(super) struct Driven {
     pub result: Option<IterationResult>,
     pub iterations_run: u32,
@@ -73,8 +61,6 @@ pub(super) struct Driven {
     pub session_limit_reset: Option<DateTime<Utc>>,
 }
 
-/// A usage field as Python's `int(value)` would read it: integers, floats
-/// (truncated), and numeric strings; anything else is absent.
 fn usage_field(usage: &Value, key: &str) -> Option<i64> {
     match usage.get(key)? {
         Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
@@ -83,17 +69,10 @@ fn usage_field(usage: &Value, key: &str) -> Option<i64> {
     }
 }
 
-/// A usage field as a token count: absent and negative readings count as
-/// zero (a negative token count carries no usable signal).
 fn non_negative_usage_field(usage: &Value, key: &str) -> u64 {
     usage_field(usage, key).map_or(0, |v| u64::try_from(v).unwrap_or(0))
 }
 
-/// Sum the input-side token fields of an iteration's usage payload.
-///
-/// The latest iteration's input-side tokens *are* the current context sent
-/// to the model; summing per-iteration deltas would double-count the
-/// re-sent conversation. Missing fields contribute zero.
 pub fn occupancy_from_usage(usage: &Usage) -> u64 {
     OCCUPANCY_USAGE_KEYS
         .iter()
@@ -118,15 +97,6 @@ fn breakdown_from_value(usage: &Value) -> Usage {
     out
 }
 
-/// Aggregate the iteration's per-field token usage breakdown from its
-/// recorded messages.
-///
-/// Mirrors [`build_observation`]'s `total_tokens` algorithm field by field
-/// so the emitted `harness.iteration_completed` payload's `total_tokens`
-/// equals `observation.total_tokens` for the same iteration: assistant
-/// turns (and usage-only readings) add their fields; when a result message
-/// reports a *larger* aggregate than the running breakdown, its breakdown
-/// wins.
 pub fn build_usage_breakdown(messages: &[Value]) -> Usage {
     let mut breakdown = Usage::new();
     for key in USAGE_TOKEN_KEYS {
@@ -156,9 +126,6 @@ pub fn build_usage_breakdown(messages: &[Value]) -> Usage {
     breakdown
 }
 
-/// Aggregate the iteration's messages into a [`TranscriptObservation`],
-/// recomputing the same totals the live [`TranscriptCounter`] tracked so the
-/// validation-time grader and the hard-limit enforcer converge.
 pub fn build_observation(messages: &[Value], wall_seconds: f64) -> TranscriptObservation {
     let mut counter = TranscriptCounter::start_with_clock(Arc::new(|| 0.0));
     for msg in messages {
@@ -171,8 +138,6 @@ pub fn build_observation(messages: &[Value], wall_seconds: f64) -> TranscriptObs
     }
 }
 
-/// Text chunks of an assistant message: SDK-shaped `content[].text`
-/// blocks, a normalized event's `payload.text`, or a top-level `text`.
 fn assistant_text_chunks(msg: &Value) -> Vec<String> {
     let mut chunks = Vec::new();
     let content = msg
@@ -203,7 +168,6 @@ fn assistant_text_chunks(msg: &Value) -> Vec<String> {
     chunks
 }
 
-/// Event payload describing the envelope kind.
 pub(super) fn envelope_payload(envelope: &EnvelopeResult) -> JsonObject {
     object(match envelope {
         EnvelopeResult::Valid(v) => json!({
@@ -222,7 +186,6 @@ pub(super) fn envelope_payload(envelope: &EnvelopeResult) -> JsonObject {
     })
 }
 
-/// Render a protocol-failure envelope as a short error string.
 pub(super) fn envelope_protocol_error(envelope: &EnvelopeResult) -> String {
     match envelope {
         EnvelopeResult::Missing => "protocol failure: missing iteration envelope".to_owned(),
@@ -239,9 +202,6 @@ pub(super) fn envelope_protocol_error(envelope: &EnvelopeResult) -> String {
     }
 }
 
-/// A short reason when `signals` mark a transient rate limit: a
-/// TRANSIENT-classified `api_error_status` or a `rejected` rate-limit
-/// event. `None` when no transient signal is present.
 fn transient_rate_limit_reason(signals: &InvocationSignals) -> Option<String> {
     if let Some(status) = signals.api_error_status
         && classify_status(status) == Some(FaultClass::Transient)
@@ -260,9 +220,6 @@ fn transient_rate_limit_reason(signals: &InvocationSignals) -> Option<String> {
         })
 }
 
-/// The transient reason when `result` is a rate-limited iteration. A valid
-/// envelope of any intent is never transient (the agent produced actionable
-/// output).
 fn iteration_is_transient_rate_limit(result: &IterationResult) -> Option<String> {
     if result.envelope.as_valid().is_some() {
         return None;
@@ -270,9 +227,6 @@ fn iteration_is_transient_rate_limit(result: &IterationResult) -> Option<String>
     transient_rate_limit_reason(&result.signals)
 }
 
-/// Per-task budget precedence over a policy-resolved deadline class:
-/// `None` inherits, `0` is the explicit unbounded opt-out, a positive value
-/// replaces the ceiling.
 pub(super) fn override_ceiling(task_override: Option<f64>, resolved: Option<f64>) -> Option<f64> {
     match task_override {
         None => resolved,
@@ -281,7 +235,6 @@ pub(super) fn override_ceiling(task_override: Option<f64>, resolved: Option<f64>
     }
 }
 
-/// Mid-turn occupancy state for one iteration (spec 00019).
 #[derive(Default)]
 struct IterationWatch {
     emitted_tiers: Vec<f64>,
@@ -292,8 +245,6 @@ struct IterationWatch {
     partial_transcript: String,
 }
 
-/// The threshold checker shared by the per-message observer and the SDK
-/// context-usage observer.
 struct ThresholdChecker {
     watch: Mutex<IterationWatch>,
     telemetry: Arc<RunTelemetry>,
@@ -313,14 +264,6 @@ impl ThresholdChecker {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Emit `harness.context_threshold_crossed` for newly-crossed tiers and
-    /// arm mid-turn recovery when the act ratio is crossed with budget
-    /// remaining.
-    ///
-    /// Capacity: the SDK reading's `maxTokens` wins when positive, else the
-    /// operator knob; neither leaves the iteration inert. Occupancy: the
-    /// SDK reading's `totalTokens` wins, else the accumulated per-message
-    /// estimate.
     fn check(&self) {
         let mut watch = self.lock();
         let mut capacity: Option<u64> = None;
@@ -409,21 +352,8 @@ impl ThresholdChecker {
     }
 }
 
-/// How long the harness waits, after aborting an invocation, for the
-/// invoker to report its agent terminated: the runtime's SIGTERM-to-SIGKILL
-/// grace plus slack for the SIGKILL sweep and the reap. Past it the
-/// invocation is dropped; the agent's process-group handle still SIGKILLs
-/// the group on drop.
 pub const INVOCATION_TEARDOWN_SECONDS: f64 = DEFAULT_KILL_GRACE.as_secs_f64() * 2.0;
 
-/// Stop an in-flight invocation and wait for its agent to die.
-///
-/// The agent is cancelled and awaited before a hang, deadline, or interrupt
-/// propagates; dropping the future would only *request*
-/// cancellation and leave the teardown running detached, so a retry could
-/// spawn a new agent into the same worktree beside the old one. An invoker
-/// that bound `abort` resolves once its agent is terminated and reaped;
-/// one that did not owns no process and is dropped straight away.
 async fn stop_invocation(invocation: InvokeFuture, abort: &InvocationAbort) {
     abort.abort();
     if abort.is_bound() {
@@ -435,18 +365,6 @@ async fn stop_invocation(invocation: InvokeFuture, abort: &InvocationAbort) {
     }
 }
 
-/// One bounded invocation: the inter-message hang watchdog (when enabled)
-/// and the wall-clock agent-iteration deadline (when bounded), raced
-/// against the operator shutdown signal.
-///
-/// Any observed message resets the hang timer (the watchdog wraps the
-/// per-message observer, so a rate-limit notice or a thinking block counts
-/// as liveness). On silence past `hang_timeout` `harness.hang_detected` is
-/// emitted and [`AttemptError::Hang`] returned; past the deadline
-/// `harness.deadline_exceeded` and [`AttemptError::Deadline`]; on shutdown
-/// [`AttemptError::Interrupted`]. Each of the three first stops the
-/// invocation and waits for its agent to terminate ([`stop_invocation`]).
-/// A completed invocation always wins the race.
 async fn run_invocation(
     run: &Run,
     invoker: &InvokeFn,
@@ -554,8 +472,6 @@ async fn run_invocation(
     }
 }
 
-/// Build `IterationInputs.prior_rubric_findings` from the most recent prior
-/// attempt carrying failing rubric records (ordinal order).
 fn collect_prior_findings(
     run: &Run,
     current_attempt_number: u32,
@@ -598,8 +514,6 @@ fn collect_prior_findings(
     Ok(Vec::new())
 }
 
-/// Run iterations until a non-`continue` envelope, a crash, a loop-guard
-/// verdict, a context-recovery trigger, or the cap.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn drive_iterations(
     run: &Run,
@@ -640,8 +554,6 @@ pub(super) async fn drive_iterations(
                 ManualFinding::new(name, number, summary).with_ordinal(ordinal)
             })
             .collect();
-    // Consume any pending handoff exactly once: the recovery attempt gets
-    // it on its first iteration prompt only.
     let pending_handoff = recovery_state.pending_handoff.take();
 
     let steering_run = Arc::new(SteeringRun {
@@ -724,11 +636,7 @@ pub(super) async fn drive_iterations(
         };
         let hang_timeout = config.loop_guard.hang_timeout_seconds;
 
-        // Transient rate-limit retry: re-invoke the SAME iteration on the
-        // separate bounded budget, backing off between tries.
         let mut transient_retries: u32 = 0;
-        // `None` is the mid-turn recovery exit; every other exit carries
-        // the iteration's result.
         let iteration_result: Option<IterationResult> = loop {
             let result = run_invocation(
                 run,
@@ -742,9 +650,6 @@ pub(super) async fn drive_iterations(
             .await?;
             if let Some(failure) = &result.failure {
                 if failure.error_type == FAILURE_HARNESS_RECOVERY {
-                    // Mid-turn recovery (spec 00019 FR-4): the invoker
-                    // honored the armed recovery signal. Capture the
-                    // work-so-far and the occupancy that armed it.
                     let watch = checker.lock();
                     driven.recovery_trigger = Some(RecoveryTrigger {
                         occupancy_tokens: watch.midturn_occupancy,
@@ -756,15 +661,11 @@ pub(super) async fn drive_iterations(
                     break None;
                 }
                 if failure.error_type == FAILURE_OPERATOR_INTERRUPT {
-                    // The store-routed operator interrupt is the twin of
-                    // SIGINT/SIGTERM: route through the interrupt path.
                     return Err(AttemptError::Interrupted);
                 }
             }
 
             let transient_reason = iteration_is_transient_rate_limit(&result);
-            // Session-limit fast-abort: a refusal whose reset is derivable
-            // AND still in the future is a hard block until that instant.
             let session_now = run.now();
             let derived = if result.envelope.as_valid().is_some() {
                 None
@@ -840,8 +741,6 @@ pub(super) async fn drive_iterations(
         };
         driven.wall_seconds = run.monotonic() - started_monotonic;
 
-        // Context-pressure telemetry: token fields are per-iteration deltas;
-        // cost / turns are forwarded verbatim (session-cumulative).
         let usage_breakdown = match &result.usage {
             Some(usage) => {
                 let mut out = Usage::new();
@@ -882,9 +781,6 @@ pub(super) async fn drive_iterations(
             None,
         );
 
-        // Iteration-boundary aggregate rollup (spec 00025 FR-6) through the
-        // versioned save_attempt path; a mismatch means another writer moved
-        // the run on and this worker must not clobber it.
         let get = |key: &str| usage_breakdown.get(key).copied().unwrap_or(0);
         attempt.input_tokens += get("input_tokens");
         attempt.output_tokens += get("output_tokens");
@@ -907,17 +803,12 @@ pub(super) async fn drive_iterations(
             break;
         }
 
-        // Loop guards preempt the cap-reached and even the final-iteration
-        // outcomes.
         driven.loop_guard_verdict = loop_guard.observe(&result.signals.tool_interactions);
         if driven.loop_guard_verdict.is_some() {
             driven.result = Some(result);
             break;
         }
 
-        // Boundary context-recovery trigger (spec 00018 FR-1), after the
-        // loop-guard check so loop-guard precedence holds. Only a validly
-        // continuing iteration recovers.
         let is_continue = matches!(
             &result.envelope,
             EnvelopeResult::Valid(v) if v.intent == Intent::Continue
@@ -948,9 +839,6 @@ pub(super) async fn drive_iterations(
     Ok(driven)
 }
 
-/// The slice of the run the steering-ledger observer needs: it appends the
-/// `CommandApplied` fact against the shared lifecycle version from the
-/// invoker's watcher task.
 pub(super) struct SteeringRun {
     pub store: Arc<super::MirroringStore>,
     pub lifecycle: Arc<Mutex<crate::lifecycle::Lifecycle>>,
@@ -959,11 +847,6 @@ pub(super) struct SteeringRun {
 }
 
 impl SteeringRun {
-    /// Append the `CommandApplied` ledger fact, then delete the queue row.
-    ///
-    /// The application already happened, so an append failure retains the
-    /// claimed queue row as the visible trace and surfaces on stderr rather
-    /// than failing the caller; the delete is best-effort hygiene.
     pub fn ledger(
         &self,
         command: &crate::store::ControlCommandRecord,
@@ -1011,8 +894,6 @@ impl SteeringRun {
     }
 }
 
-/// Non-command graders are skipped; the transcript graders of `task` in
-/// list order.
 pub(super) fn transcript_graders(task: &Task) -> Vec<TranscriptGrader> {
     task.graders
         .iter()

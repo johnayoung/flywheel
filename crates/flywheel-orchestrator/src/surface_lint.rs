@@ -1,51 +1,9 @@
-//! Cross-task surface-overlap lint (authoring-time gate).
-//!
-//! Two active tasks that write the *same* file surface with no declared
-//! coordination are a data-loss trap: they can be dispatched concurrently,
-//! both edit the shared file, and the loser's rebase collides -- the infrared
-//! incident of 2026-07-09 (`wsteth-goldens` and `balancer-bpt-base-golden`
-//! carried disjoint conflict-key sets, both wrote the shared golden-harness
-//! surface, ran concurrently, and the loser's rebase collision triggered the
-//! P5 data loss).
-//!
-//! This module is the static, pre-dispatch detector for that shape. It is
-//! pairwise over the active listing only: it never executes a grader, never
-//! reads the store, and never checks whether a derived path exists on disk
-//! (an output path a task will create is still a surface -- the same
-//! rationale that tabled `flywheel_core::validation`'s missing-path check).
-//!
-//! A task's **surface** is the union of the file paths it declares it
-//! touches:
-//!
-//! * `context.relevant` entries, each with a trailing ` -- comment`
-//!   annotation stripped (no other code parses that convention -- it is
-//!   implemented here);
-//! * path tokens pulled from every `command` grader's `run` string, with
-//!   `pytest` `::node-ids` reduced to the file path.
-//!
-//! Every candidate passes the one true normalization autopilot uses
-//! ([`conflict_key_for_path`]): empty, absolute, parent-escaping,
-//! directory-like, and manifest/lockfile paths drop out, and any candidate
-//! containing `://` (a URL) contributes nothing.
-//!
-//! A pair is **flagged** when their surfaces intersect AND their
-//! `conflict_keys` sets are disjoint (a shared key already serializes them at
-//! claim time) AND at least one overlapping path is listed in neither task's
-//! top-level `overlap_ok` allow-list AND neither task is reachable from the
-//! other over the active listing's `prerequisites` edges (transitively -- a
-//! chained pair already runs in sequence). `overlap_ok` is a
-//! validate-time-only orchestration key; this lint is its only consumer.
-
 use crate::sources::{read_overlap_ok, read_prerequisites, read_scheduling_metadata};
 use flywheel_core::task::{Grader, Task};
 use flywheel_core::validation::TaskDefect;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Build-manifest / lockfile basenames that make poor conflict resources:
-/// many legitimately-distinct tasks land against the same manifest, so
-/// treating it as a shared surface would flag unrelated work. The one true
-/// list, shared with autopilot's claim-key derivation.
 pub const MANIFEST_BASENAMES: [&str; 15] = [
     "Cargo.toml",
     "Cargo.lock",
@@ -64,9 +22,6 @@ pub const MANIFEST_BASENAMES: [&str; 15] = [
     "build.gradle.kts",
 ];
 
-/// The suffix of a path's final component the way `PurePosixPath.suffix`
-/// reports it: the text from the last `.` on, unless that dot is the first
-/// or last character of the name (so `.bashrc` and `name.` have none).
 fn posix_suffix(name: &str) -> &str {
     match name.rfind('.') {
         Some(i) if i > 0 && i < name.len() - 1 => &name[i..],
@@ -74,17 +29,6 @@ fn posix_suffix(name: &str) -> &str {
     }
 }
 
-/// Normalize a repo-relative path into a stable conflict-key token, or
-/// `None` when it is too coarse to be a useful contended resource.
-///
-/// Returns `None` for a path that is empty, absolute, parent-escaping,
-/// directory-like (no file suffix -- e.g. `crates/`), or a shared build
-/// manifest / lockfile (see [`MANIFEST_BASENAMES`]). A specific source file
-/// (`crates/infrared-feed/src/tycho.rs`) returns its normalized posix form
-/// (`.` components and empty segments collapsed, trailing slash dropped) so
-/// two tasks scoped to it are seen as the same surface. This is the single
-/// normalization autopilot's claim keys and this lint's surfaces both pass
-/// through.
 pub fn conflict_key_for_path(raw: &str) -> Option<String> {
     let s = raw.trim();
     if s.is_empty() || s.starts_with('/') {
@@ -107,13 +51,6 @@ pub fn conflict_key_for_path(raw: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// One active task's derived file surface plus its coordination metadata.
-///
-/// `paths` is the normalized surface (see the module docs). `conflict_keys`
-/// (a shared key exempts the pair -- claim-time serialization already covers
-/// it), `overlap_ok` (per-path allow-list, exempts only the listed path), and
-/// `prerequisites` (a chain exempts the pair) are the three coordination
-/// signals the pairwise check consults.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TaskSurface {
     pub task_id: String,
@@ -124,8 +61,6 @@ pub struct TaskSurface {
 }
 
 impl TaskSurface {
-    /// A surface with only the two load-bearing fields set; the three
-    /// coordination signals default to empty.
     pub fn new<I, S>(task_id: impl Into<String>, paths: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -139,12 +74,6 @@ impl TaskSurface {
     }
 }
 
-/// Return a `context.relevant` entry with any ` -- comment` suffix cut.
-///
-/// The ` -- ` convention (path, then a free-text note) is documented but
-/// parsed nowhere else, so the strip is implemented here. Only the first
-/// occurrence splits, so a note that itself contains ` -- ` is discarded
-/// whole.
 fn strip_relevant_annotation(entry: &str) -> &str {
     match entry.find(" -- ") {
         Some(idx) => entry[..idx].trim(),
@@ -152,14 +81,6 @@ fn strip_relevant_annotation(entry: &str) -> &str {
     }
 }
 
-/// Split `input` the way Python's `shlex.split` does in POSIX mode (no
-/// comment handling, whitespace-only token boundaries).
-///
-/// Single quotes protect everything; inside double quotes a backslash
-/// escapes only `"` and `\` (any other backslash is kept literally); outside
-/// quotes a backslash escapes the next character. `None` for an unclosed
-/// quote or a trailing backslash -- the shapes `shlex` raises `ValueError`
-/// on.
 fn shlex_split(input: &str) -> Option<Vec<String>> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum State {
@@ -258,13 +179,6 @@ fn is_shell_whitespace(ch: char) -> bool {
     matches!(ch, ' ' | '\t' | '\r' | '\n')
 }
 
-/// Path-candidate tokens from a command grader's `run` string.
-///
-/// Tokenized as a shell command (falling back to whitespace split when the
-/// string does not parse -- an unparseable `run` is a separate defect the
-/// grader check already surfaces). Each token has any `pytest` `::node-id`
-/// suffix reduced to the leading file path; the URL and normalization
-/// filters are applied downstream by [`task_surface`].
 fn run_path_tokens(run: &str) -> Vec<String> {
     let tokens =
         shlex_split(run).unwrap_or_else(|| run.split_whitespace().map(str::to_owned).collect());
@@ -277,11 +191,6 @@ fn run_path_tokens(run: &str) -> Vec<String> {
         .collect()
 }
 
-/// Add `candidate` to `surface` when it normalizes to a real path.
-///
-/// URLs (anything containing `://`) contribute nothing; everything else is
-/// run through [`conflict_key_for_path`], which drops the coarse and
-/// unusable forms.
 fn add_candidate(surface: &mut BTreeSet<String>, candidate: &str) {
     if candidate.contains("://") {
         return;
@@ -291,12 +200,6 @@ fn add_candidate(surface: &mut BTreeSet<String>, candidate: &str) {
     }
 }
 
-/// Derive `task`'s normalized file surface (empty when it declares none).
-///
-/// The union of `context.relevant` entries (annotation-stripped) and every
-/// `command` grader `run`'s path tokens, each passed through the URL filter
-/// and [`conflict_key_for_path`]. Never touches the filesystem -- an output
-/// path a task will create is still a surface.
 pub fn task_surface(task: &Task) -> BTreeSet<String> {
     let mut surface = BTreeSet::new();
     for entry in &task.context.relevant {
@@ -312,13 +215,6 @@ pub fn task_surface(task: &Task) -> BTreeSet<String> {
     surface
 }
 
-/// Assemble a [`TaskSurface`] from a loaded task and its source file.
-///
-/// The surface comes from the compiled [`Task`]; the three coordination
-/// signals (`conflict_keys`, `overlap_ok`, `prerequisites`) are top-level
-/// orchestration keys core flywheel ignores, so they are read straight from
-/// the task file with the tolerant `sources` readers (an absent or malformed
-/// key yields its default).
 pub fn build_surface(path: impl AsRef<Path>, task: &Task) -> TaskSurface {
     let path = path.as_ref();
     TaskSurface {
@@ -330,13 +226,6 @@ pub fn build_surface(path: impl AsRef<Path>, task: &Task) -> TaskSurface {
     }
 }
 
-/// Transitive prerequisite reachability, over active-listing edges only.
-///
-/// For each task, the set of task ids reachable by following
-/// `prerequisites` edges. An edge whose target is not in the active listing
-/// is dropped, so a path through an archived (absent) task does not connect
-/// the two ends -- the exemption is intentionally not inherited across a
-/// gap.
 fn reachability(surfaces: &[TaskSurface]) -> BTreeMap<&str, BTreeSet<&str>> {
     let present: BTreeSet<&str> = surfaces.iter().map(|s| s.task_id.as_str()).collect();
     let adjacency: BTreeMap<&str, Vec<&str>> = surfaces
@@ -368,9 +257,6 @@ fn reachability(surfaces: &[TaskSurface]) -> BTreeMap<&str, BTreeSet<&str>> {
     closure
 }
 
-/// Python's `repr()` of a string: single-quoted unless the text contains a
-/// single quote and no double quote, with backslashes, the chosen quote,
-/// and control characters escaped.
 fn py_repr_str(text: &str) -> String {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
@@ -396,7 +282,6 @@ fn py_repr_str(text: &str) -> String {
     out
 }
 
-/// The defect detail: both task ids, every overlapping path, remediations.
 fn overlap_detail(task_a: &str, task_b: &str, paths: &[&str]) -> String {
     format!(
         "surface overlap between tasks {} and {} on: {}. Resolve by declaring a shared \
@@ -408,13 +293,6 @@ fn overlap_detail(task_a: &str, task_b: &str, paths: &[&str]) -> String {
     )
 }
 
-/// Pairwise surface-overlap defects across the active listing.
-///
-/// Returns one [`TaskDefect`] per flagged pair (attached to the first task
-/// of the pair in listing order). A pair is flagged when their surfaces
-/// intersect, their `conflict_keys` are disjoint, at least one overlapping
-/// path is in neither task's `overlap_ok`, and neither is reachable from
-/// the other over prerequisites. Empty when nothing overlaps.
 pub fn surface_overlap_defects(surfaces: &[TaskSurface]) -> Vec<TaskDefect> {
     let reachable = reachability(surfaces);
     let mut defects = Vec::new();
@@ -429,17 +307,13 @@ pub fn surface_overlap_defects(surfaces: &[TaskSurface]) -> Vec<TaskDefect> {
                 .next()
                 .is_some()
             {
-                // A shared key already serializes them at claim time.
                 continue;
             }
-            // BTreeSet intersection is already sorted, matching Python's
-            // `sorted(...)` over the flagged subset.
             let flagged: Vec<&str> = overlap
                 .into_iter()
                 .filter(|p| !a.overlap_ok.contains(*p) && !b.overlap_ok.contains(*p))
                 .collect();
             if flagged.is_empty() {
-                // Every overlapping path is individually allow-listed.
                 continue;
             }
             let a_reaches_b = reachable
@@ -449,7 +323,6 @@ pub fn surface_overlap_defects(surfaces: &[TaskSurface]) -> Vec<TaskDefect> {
                 .get(b.task_id.as_str())
                 .is_some_and(|set| set.contains(a.task_id.as_str()));
             if a_reaches_b || b_reaches_a {
-                // A prerequisite chain already runs them in sequence.
                 continue;
             }
             defects.push(TaskDefect {
@@ -502,8 +375,6 @@ mod tests {
         }
     }
 
-    // --- shlex port ---------------------------------------------------------
-
     #[test]
     fn shlex_split_matches_python_posix_semantics() {
         assert_eq!(
@@ -514,19 +385,15 @@ mod tests {
             shlex_split(r#"echo "a b" 'c d' e\ f"#).unwrap(),
             vec!["echo", "a b", "c d", "e f"]
         );
-        // Inside double quotes a backslash escapes only `"` and `\`.
         assert_eq!(
             shlex_split(r#"x "a\"b" "c\nd" "e\\f""#).unwrap(),
             vec!["x", "a\"b", "c\\nd", "e\\f"]
         );
-        // An empty quoted token survives; adjacent quoted pieces join.
         assert_eq!(shlex_split(r#"a "" 'b'"c""#).unwrap(), vec!["a", "", "bc"]);
         assert_eq!(shlex_split("  \t\n ").unwrap(), Vec::<String>::new());
         assert!(shlex_split("unterminated \"quote").is_none());
         assert!(shlex_split("trailing \\").is_none());
     }
-
-    // --- normalization ------------------------------------------------------
 
     #[test]
     fn conflict_key_normalizes_and_rejects_coarse_shapes() {
@@ -544,8 +411,6 @@ mod tests {
         assert_eq!(conflict_key_for_path("pyproject.toml"), None);
         assert_eq!(conflict_key_for_path("sub/Cargo.lock"), None);
     }
-
-    // --- surface derivation -------------------------------------------------
 
     #[test]
     fn surface_includes_command_grader_run_paths() {
@@ -594,8 +459,6 @@ mod tests {
         let t = task("t", "pytest tests/a.py \"unterminated", &[]);
         assert_eq!(task_surface(&t), set(&["tests/a.py"]));
     }
-
-    // --- pairwise flagging --------------------------------------------------
 
     #[test]
     fn disjoint_nonempty_conflict_keys_still_flag_with_identical_detail() {
@@ -706,8 +569,6 @@ mod tests {
             vec!["a", "a", "b"]
         );
     }
-
-    // --- build_surface reads the top-level orchestration keys ----------------
 
     #[test]
     fn build_surface_reads_conflict_keys_overlap_ok_prerequisites() {

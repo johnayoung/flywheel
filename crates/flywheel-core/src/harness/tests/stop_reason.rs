@@ -1,8 +1,3 @@
-//! Stop reasons (spec 00085): every finalize path records exactly one
-//! reason from the vocabulary, a path the vocabulary does not name records
-//! `crash`, and the already-satisfied intent is a claim that never verifies
-//! the task.
-
 use super::support::*;
 use crate::envelope::{EnvelopeResult, Intent};
 use crate::events::replay;
@@ -31,8 +26,6 @@ fn only_attempt(attempts: &[Attempt]) -> &Attempt {
     &attempts[0]
 }
 
-/// Run `task` once with `config` and return the single attempt's reason,
-/// asserting the persisted attempt row agrees with the returned one.
 async fn reason_of(
     run_id: &str,
     task: &Task,
@@ -184,7 +177,6 @@ async fn stop_reason_already_satisfied_is_a_claim_that_never_verifies() {
         attempt.stop_reason,
         Some(StopReason::AgentClaimedAlreadyDone)
     );
-    // The claim is recorded, never trusted: no DONE, no success, no grading.
     assert_eq!(outcome.lifecycle.status, Status::Failed);
     assert_ne!(attempt.outcome, Some(Outcome::Succeeded));
     assert!(
@@ -205,7 +197,6 @@ async fn stop_reason_already_satisfied_is_a_claim_that_never_verifies() {
             .unwrap()
             .is_empty()
     );
-    // One invocation, no retry loop on the claim.
     assert_eq!(call_count(&calls), 1);
     assert_eq!(outcome.lifecycle.retries, 0);
 }
@@ -464,7 +455,6 @@ fn stop_reason_stranded_backstop_records_worker_interrupted() {
 
 #[tokio::test]
 async fn stop_reason_unnamed_paths_record_crash() {
-    // An agent CLI crash.
     let mut crashed = iteration(EnvelopeResult::Missing, vec![]);
     crashed.failure = Some(failure("ProcessError", "cli exited 137"));
     let (_, attempt) = reason_of(
@@ -476,7 +466,6 @@ async fn stop_reason_unnamed_paths_record_crash() {
     .await;
     assert_eq!(attempt.stop_reason, Some(StopReason::Crash));
 
-    // No iteration was invoked at all.
     let config = HarnessConfig {
         max_retries: 0,
         max_iterations_per_attempt: 0,
@@ -492,8 +481,6 @@ async fn stop_reason_unnamed_paths_record_crash() {
     assert_eq!(attempt.stop_reason, Some(StopReason::Crash));
 }
 
-/// Every finalize path leaves a reason on the attempt, and the reasons on
-/// the persisted rows are exactly what the domain-event ledger replays to.
 #[tokio::test]
 async fn stop_reason_is_set_on_every_finalized_attempt_and_survives_replay() {
     let h = Harness::new();
@@ -560,7 +547,6 @@ async fn stop_reason_is_set_on_every_finalized_attempt_and_survives_replay() {
     assert_eq!(
         reasons,
         [
-            // An unnamed grader is labelled by its type.
             Some(StopReason::ChecksFailed {
                 check: "command".into()
             }),
@@ -568,7 +554,6 @@ async fn stop_reason_is_set_on_every_finalized_attempt_and_survives_replay() {
             Some(StopReason::AgentClaimedAlreadyDone),
         ]
     );
-    // A blocked pause has no vocabulary name and records crash.
     let blocked = h.store.list_attempts("run-sr-all-blocked").unwrap();
     assert_eq!(only_attempt(&blocked).stop_reason, Some(StopReason::Crash));
 }

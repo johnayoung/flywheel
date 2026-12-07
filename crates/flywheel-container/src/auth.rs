@@ -1,28 +1,8 @@
-//! How the in-container Claude CLI authenticates (spec 00044).
-//!
-//! A first-class, validated alternative to hand-building the container env:
-//! prefer a Claude Pro/Max **subscription** session over an API key. Three
-//! modes, each via a constructor; the fields are an implementation detail.
-//!
-//! - [`ClaudeAuth::oauth_token`]: a long-lived subscription OAuth token from
-//!   `claude setup-token`, passed as `CLAUDE_CODE_OAUTH_TOKEN`. No API key,
-//!   no on-disk state, no refresh. The recommended container path.
-//! - [`ClaudeAuth::session`]: bind-mount the host's existing `~/.claude`
-//!   credentials (a prior `claude /login`) read-write so OAuth refresh
-//!   persists; sets `HOME` so the CLI finds them.
-//! - [`ClaudeAuth::api_key`]: a raw `ANTHROPIC_API_KEY` (not a subscription).
-//!
-//! Guard: `ANTHROPIC_API_KEY` takes precedence over the subscription token in
-//! the CLI's auth order, so a subscription mode refuses to coexist with one
-//! in the container env, otherwise the key would silently win.
-
 use crate::docker::{DEFAULT_AGENT_HOME, VolumeMount};
 use std::collections::BTreeMap;
 use std::fmt;
 
-/// The env var carrying a subscription OAuth token.
 pub const OAUTH_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
-/// The env var carrying a raw API key.
 pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -39,18 +19,14 @@ pub enum AuthError {
     ApiKeyConflict,
 }
 
-/// The env + mounts an auth mode contributes to the container.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClaudeAuth {
     env: BTreeMap<String, String>,
     mounts: Vec<VolumeMount>,
-    /// True for subscription modes (oauth/session): `ANTHROPIC_API_KEY` must
-    /// be absent from the container env or it would override the session.
     subscription: bool,
 }
 
 impl fmt::Debug for ClaudeAuth {
-    /// Env values are secrets; only the key names are rendered.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClaudeAuth")
             .field("env_keys", &self.env.keys().collect::<Vec<_>>())
@@ -60,8 +36,6 @@ impl fmt::Debug for ClaudeAuth {
     }
 }
 
-/// Expand a leading `~` / `~/` against `HOME`; an unresolvable path is
-/// returned unchanged (the same contract as Python's `expanduser`).
 fn expand_user(path: &str) -> String {
     let Some(rest) = path.strip_prefix('~') else {
         return path.to_owned();
@@ -76,7 +50,6 @@ fn expand_user(path: &str) -> String {
 }
 
 impl ClaudeAuth {
-    /// Subscription OAuth token (`claude setup-token`) via env. Recommended.
     pub fn oauth_token(token: impl Into<String>) -> Result<Self, AuthError> {
         let token = token.into();
         if token.is_empty() {
@@ -89,11 +62,6 @@ impl ClaudeAuth {
         })
     }
 
-    /// Bind-mount the host's `~/.claude` (an existing `claude /login`).
-    ///
-    /// Mounted read-write so OAuth refresh persists; `HOME` is set so the CLI
-    /// resolves credentials there. The container user must be UID-matched to
-    /// the host owner of the dir (the strategy's `--user` default).
     pub fn session(claude_dir: Option<&str>) -> Self {
         let host = expand_user(claude_dir.unwrap_or("~/.claude"));
         let sandbox = format!("{DEFAULT_AGENT_HOME}/.claude");
@@ -104,7 +72,6 @@ impl ClaudeAuth {
         }
     }
 
-    /// A raw `ANTHROPIC_API_KEY` (not a subscription session).
     pub fn api_key(key: impl Into<String>) -> Result<Self, AuthError> {
         let key = key.into();
         if key.is_empty() {
@@ -121,10 +88,6 @@ impl ClaudeAuth {
         self.subscription
     }
 
-    /// Validate against `base_env` and return the (env, mounts) to add.
-    ///
-    /// Fails if a subscription mode would be overridden by an
-    /// `ANTHROPIC_API_KEY` already in the container env.
     pub fn resolve(
         &self,
         base_env: &BTreeMap<String, String>,

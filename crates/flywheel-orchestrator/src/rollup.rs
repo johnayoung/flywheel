@@ -1,24 +1,3 @@
-//! Evidence-derived status rollup -- the read-only projection behind
-//! `flywheel status --rollup`.
-//!
-//! This is a pure projection over state the store already holds. It
-//! introduces no authoritative state of its own (consistent with
-//! `docs/data-taxonomy.md`): every node's status is *computed* from
-//! lifecycle state and grader receipts, never set by hand. That is the whole
-//! point -- a rollup whose "verified" can only be earned by a green grader,
-//! not asserted by an operator dragging a card.
-//!
-//! The honest distinction this surface draws, and a plain status table does
-//! not: a task that reached `done` with passing graders is `verified`; a
-//! task that reached `done` with *no* graders is `accepted` -- the agent's
-//! own claim, structurally unverifiable. The rollup never lets the second
-//! masquerade as the first.
-//!
-//! The per-task classification the rollup consumes ([`TaskState`],
-//! [`TaskStatusRow`], [`status_rows_for_items`]) lives here as well: it is
-//! the `status` verb's row shape, derived from the latest lifecycle of each
-//! work item through the public cross-task store seam.
-
 use crate::sources::WorkItem;
 use flywheel_core::lifecycle::{Lifecycle, Status};
 use flywheel_core::store::{GraderResultStore, LifecycleFilter, LifecycleStore, StoreError};
@@ -28,31 +7,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// A task's status as the rollup *derives* it from evidence.
-///
-/// The declaration order of the variants is the report's column legend
-/// order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RollupStatus {
-    /// Done, every recorded grader passed.
     Verified,
-    /// Done, but no graders ran -- agent claim, unverified.
     Accepted,
-    /// An active lifecycle exists.
     InProgress,
-    /// Interrupted or parked on a manual gate.
     Blocked,
-    /// Last lifecycle failed (retryable or terminal).
     Failed,
-    /// Never started; a prerequisite is not done.
     BlockedByPrereq,
-    /// Never started; prerequisites are satisfied.
     NotStarted,
 }
 
 impl RollupStatus {
-    /// Legend order.
     pub const ALL: [RollupStatus; 7] = [
         RollupStatus::Verified,
         RollupStatus::Accepted,
@@ -75,10 +42,6 @@ impl RollupStatus {
         }
     }
 
-    /// Statuses that count as "this task reached done" for prerequisite
-    /// resolution. Both verified and accepted reached the DONE lifecycle
-    /// state; the rollup only distinguishes them on *evidence quality*, not
-    /// on completion.
     pub const fn is_done(self) -> bool {
         matches!(self, RollupStatus::Verified | RollupStatus::Accepted)
     }
@@ -90,28 +53,16 @@ impl fmt::Display for RollupStatus {
     }
 }
 
-/// Width of the widest status label (`blocked_by_prereq`), so the status
-/// column aligns the way the plain `status` renderer pads its own state
-/// column.
 const STATUS_WIDTH: usize = 17;
 
-// --- Status rows ----------------------------------------------------------------
-
-/// Task-level status derived from the latest lifecycle, if any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {
-    /// Never attempted.
     Fresh,
-    /// An active lifecycle exists.
     InProgress,
-    /// The last lifecycle failed.
     Retryable,
-    /// The last lifecycle paused for an operator.
     Interrupted,
-    /// Parked on a manual gate.
     AwaitingApproval,
-    /// At least one lifecycle reached DONE.
     Done,
 }
 
@@ -134,13 +85,6 @@ impl fmt::Display for TaskState {
     }
 }
 
-/// Per-task status snapshot used by `status` and the rollup.
-///
-/// `task_file` is the on-disk path for file-backed sources and `None`
-/// otherwise -- path-deriving consumers treat `None` as "no file".
-/// `prerequisites` is the task's dependency edges (other task ids that must
-/// reach DONE first), an orchestration-layer concept carried on the row.
-/// `source_ref` is the work source's opaque handle for the item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskStatusRow {
     pub task_file: Option<PathBuf>,
@@ -156,8 +100,6 @@ pub struct TaskStatusRow {
 }
 
 impl TaskStatusRow {
-    /// A never-attempted row with no file, no edges, and an empty source
-    /// ref.
     pub fn fresh(task_id: impl Into<String>) -> Self {
         Self {
             task_file: None,
@@ -174,14 +116,6 @@ impl TaskStatusRow {
     }
 }
 
-/// Classify `task_id` from the lifecycles the store holds for it, newest
-/// first (the `(updated_at DESC, run_id DESC)` order
-/// [`LifecycleStore::list_lifecycles`] guarantees).
-///
-/// DONE wins whenever *any* lifecycle reached it; otherwise the latest
-/// lifecycle's status decides. A persisted INTERNAL_ERROR is a dead-worker
-/// strand (the harness's own loop never exits in that state), so it is
-/// recoverable exactly like FAILED_VALIDATION.
 fn classify_lifecycles(task_id: &str, lifecycles: &[Lifecycle]) -> TaskStatusRow {
     let Some(latest) = lifecycles.first() else {
         return TaskStatusRow::fresh(task_id);
@@ -213,7 +147,6 @@ fn classify_lifecycles(task_id: &str, lifecycles: &[Lifecycle]) -> TaskStatusRow
     }
 }
 
-/// Classify one task against `store` with a single cross-task read.
 pub fn task_state<S: LifecycleStore + ?Sized>(
     store: &S,
     task_id: &str,
@@ -222,15 +155,6 @@ pub fn task_state<S: LifecycleStore + ?Sized>(
     Ok(classify_lifecycles(task_id, &lifecycles))
 }
 
-/// Classify each work item's task against `store`, in item order.
-///
-/// Items come from any `WorkSource`; the row carries the item's
-/// `source_ref` and (for file-backed sources) its `local_path` so
-/// downstream consumers keep their path-derived behavior.
-///
-/// One cross-task read covers every item: the store's
-/// `(updated_at DESC, run_id DESC)` order survives grouping by task id, so
-/// each task's slice is exactly what [`task_state`] would have read.
 pub fn status_rows_for_items<S: LifecycleStore + ?Sized>(
     items: &[WorkItem],
     store: &S,
@@ -260,8 +184,6 @@ pub fn status_rows_for_items<S: LifecycleStore + ?Sized>(
         .collect())
 }
 
-/// The subset of `task_ids` holding a DONE lifecycle in `store`, in one
-/// read.
 fn tasks_with_done_lifecycle<S: LifecycleStore + ?Sized>(
     store: &S,
     task_ids: &BTreeSet<&str>,
@@ -276,13 +198,6 @@ fn tasks_with_done_lifecycle<S: LifecycleStore + ?Sized>(
         .collect())
 }
 
-/// The `archive/` sibling of the rows' `active/` tasks tree, if any.
-///
-/// Derived from the listed rows' own task-file paths: a directory-source row
-/// lives at `<tasks>/active/<phase>/<id>.json`, so the first path with an
-/// `active` ancestor names the tasks root. Non-directory sources have no
-/// such shape and yield `None`, which keeps the store as the sole
-/// authority.
 fn archive_root_for_rows(rows: &[TaskStatusRow]) -> Option<PathBuf> {
     for row in rows {
         let Some(task_file) = &row.task_file else {
@@ -298,7 +213,6 @@ fn archive_root_for_rows(rows: &[TaskStatusRow]) -> Option<PathBuf> {
     None
 }
 
-/// Whether `archive/*/<task_id>.json` exists under `archive_root`.
 fn archived_task_file_exists(archive_root: &Path, task_id: &str) -> bool {
     let Ok(entries) = std::fs::read_dir(archive_root) else {
         return false;
@@ -308,23 +222,6 @@ fn archived_task_file_exists(archive_root: &Path, task_id: &str) -> bool {
         .any(|entry| entry.path().join(format!("{task_id}.json")).is_file())
 }
 
-/// Prerequisite ids absent from `rows` yet DONE in `store`.
-///
-/// The store is the authoritative record of completion
-/// (`docs/data-taxonomy.md`); the source listing is an input surface, not
-/// the record. A prerequisite whose defining task has left the listing --
-/// e.g. its phase archived, moving the task JSON out of `active/` -- is
-/// still satisfied when its lifecycle reached [`Status::Done`].
-///
-/// Only ids that no listed row provides are consulted: a listed
-/// prerequisite's DONE-ness is already folded into its row state. A DONE
-/// lifecycle satisfies; so does an archived task file (cross-store
-/// continuity): a task completed under an earlier store backend has no
-/// lifecycle row in the policy-selected store, but its task JSON under
-/// `archive/` is durable proof of verified completion, because a phase
-/// archives only after every task passed the landed predicate and the
-/// phase-exit gates. An id absent from BOTH the store and the archive stays
-/// unsatisfied (fail closed).
 pub fn satisfied_prerequisites_from_store<S: LifecycleStore + ?Sized>(
     rows: &[TaskStatusRow],
     store: &S,
@@ -353,16 +250,6 @@ pub fn satisfied_prerequisites_from_store<S: LifecycleStore + ?Sized>(
     Ok(satisfied)
 }
 
-/// A dependent held because a DONE prerequisite's landed work is not yet
-/// reachable from the base the dependent would branch from (spec 00079,
-/// #7).
-///
-/// `blocking_phase` names the prerequisite's phase whose integration branch
-/// has not merged into the true base -- the phase whose PR must merge before
-/// the dependent becomes claimable. `held_by` lists the DONE-but-unreachable
-/// prerequisite ids driving the hold, in the dependent's prerequisite order.
-/// Computed by the phase-strategy scheduler from git state; the rollup only
-/// renders it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrerequisiteReachabilityHold {
     pub task_id: String,
@@ -370,9 +257,6 @@ pub struct PrerequisiteReachabilityHold {
     pub held_by: Vec<String>,
 }
 
-// --- The projection --------------------------------------------------------------
-
-/// One task's derived status plus the evidence that earned it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskRollup {
     pub task_id: String,
@@ -385,7 +269,6 @@ pub struct TaskRollup {
     pub detail: String,
 }
 
-/// All tasks under one phase, in source order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhaseRollup {
     pub name: String,
@@ -401,8 +284,6 @@ impl PhaseRollup {
     }
 }
 
-/// The full projection: phases in first-seen order plus status totals in
-/// first-seen order.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Rollup {
     pub phases: Vec<PhaseRollup>,
@@ -410,7 +291,6 @@ pub struct Rollup {
 }
 
 impl Rollup {
-    /// The count for `status` (zero when no task carries it).
     pub fn total(&self, status: RollupStatus) -> usize {
         self.totals
             .iter()
@@ -423,10 +303,6 @@ impl Rollup {
     }
 }
 
-/// Group key for a row -- mirrors the plain `status` renderer.
-///
-/// File-backed rows group under their phase directory; external items (no
-/// local path) group under their source ref, falling back to `"external"`.
 fn phase_of(row: &TaskStatusRow) -> String {
     let dir_name = row
         .task_file
@@ -444,14 +320,6 @@ fn phase_of(row: &TaskStatusRow) -> String {
     "external".to_owned()
 }
 
-/// `(passed, total)` grader receipts for the verifying attempt of the most
-/// recent DONE run, or `(0, 0)` when the run recorded none.
-///
-/// The verifying attempt is the highest-numbered attempt that recorded any
-/// grader receipt: a DONE run's final attempt is the one whose graders all
-/// passed. Reading the *latest* receipt-bearing attempt avoids counting an
-/// earlier failed attempt's red graders against a task that has since
-/// passed.
 fn verification_evidence<S: LifecycleStore + GraderResultStore + ?Sized>(
     store: &S,
     task_id: &str,
@@ -475,10 +343,6 @@ fn verification_evidence<S: LifecycleStore + GraderResultStore + ?Sized>(
     Ok((0, 0))
 }
 
-/// Map one status row to its base rollup status plus grader evidence.
-///
-/// The prerequisite refinement (NOT_STARTED -> BLOCKED_BY_PREREQ) happens in
-/// a second pass in [`build_rollup`], once every task's status is known.
 fn classify<S: LifecycleStore + GraderResultStore + ?Sized>(
     row: &TaskStatusRow,
     store: &S,
@@ -522,14 +386,6 @@ fn classify<S: LifecycleStore + GraderResultStore + ?Sized>(
     })
 }
 
-/// Project status rows into a phase-grouped, evidence-derived rollup.
-///
-/// `reachability_holds` arms the phase-prerequisite reachability surface
-/// (spec 00079, #7): under the phase strategy a not-started dependent whose
-/// DONE prerequisite landed on an *unmerged* sibling phase is reported
-/// `blocked_by_prereq` naming the blocking phase, not idle `not_started` --
-/// the same visible-hold verdict the scheduler withholds it on. Pass an
-/// empty map (what [`compute_rollup`] does) for the plain projection.
 pub fn build_rollup<S: LifecycleStore + GraderResultStore + ?Sized>(
     rows: &[TaskStatusRow],
     store: &S,
@@ -538,20 +394,12 @@ pub fn build_rollup<S: LifecycleStore + GraderResultStore + ?Sized>(
     build_rollup_landed(rows, store, reachability_holds, &BTreeMap::new())
 }
 
-/// [`build_rollup`] with the landed-only prerequisite rule (spec 00086,
-/// D-4): `unlanded_holds` maps a dependent to its DONE-but-unlanded
-/// prerequisite ids (the orchestrator's `unlanded_prerequisite_holds`
-/// projection). A not-started dependent with any such id is blocked by
-/// prerequisite, and those ids join its `unsatisfied_prerequisites` in
-/// prerequisite order.
 pub fn build_rollup_landed<S: LifecycleStore + GraderResultStore + ?Sized>(
     rows: &[TaskStatusRow],
     store: &S,
     reachability_holds: &BTreeMap<String, PrerequisiteReachabilityHold>,
     unlanded_holds: &BTreeMap<String, Vec<String>>,
 ) -> Result<Rollup, StoreError> {
-    // First pass: classify each task in isolation, recording its status so
-    // the prerequisite pass can resolve dependencies by id.
     let mut classified = Vec::with_capacity(rows.len());
     let mut status_by_id: BTreeMap<&str, RollupStatus> = BTreeMap::new();
     for row in rows {
@@ -560,11 +408,6 @@ pub fn build_rollup_landed<S: LifecycleStore + GraderResultStore + ?Sized>(
         status_by_id.insert(&row.task_id, status);
     }
 
-    // Second pass: a not-started task whose prerequisites have not all
-    // reached done is blocked *by* those prerequisites, not merely idle. A
-    // prerequisite is satisfied when a listed row classified it as done OR
-    // -- for an id no listed row provides -- the store still carries its
-    // DONE lifecycle (or its archived task file).
     let store_done = satisfied_prerequisites_from_store(rows, store)?;
 
     let mut phases: Vec<PhaseRollup> = Vec::new();
@@ -603,10 +446,6 @@ pub fn build_rollup_landed<S: LifecycleStore + GraderResultStore + ?Sized>(
                 detail = parts.join("; ");
             }
         }
-        // A dependent whose prerequisites are all DONE but not yet reachable
-        // is blocked by phase merge order, not by an incomplete
-        // prerequisite. Gated on NOT_STARTED so a genuinely incomplete
-        // prerequisite (handled above) keeps precedence.
         if status == RollupStatus::NotStarted
             && let Some(hold) = reachability_holds.get(&row.task_id)
         {
@@ -644,8 +483,6 @@ pub fn build_rollup_landed<S: LifecycleStore + GraderResultStore + ?Sized>(
     Ok(Rollup { phases, totals })
 }
 
-/// Classify `items` against `store` and project them into the rollup, with
-/// no phase-reachability holds armed (the merge/pr-strategy projection).
 pub fn compute_rollup<S: LifecycleStore + GraderResultStore + ?Sized>(
     items: &[WorkItem],
     store: &S,
@@ -653,8 +490,6 @@ pub fn compute_rollup<S: LifecycleStore + GraderResultStore + ?Sized>(
     let rows = status_rows_for_items(items, store)?;
     build_rollup(&rows, store, &BTreeMap::new())
 }
-
-// --- Renderers --------------------------------------------------------------------
 
 fn detail_for(task: &TaskRollup) -> String {
     if task.status == RollupStatus::Verified {
@@ -667,7 +502,6 @@ fn detail_for(task: &TaskRollup) -> String {
     }
 }
 
-/// Render the rollup as an aligned, evidence-first text report.
 pub fn render_rollup_text(rollup: &Rollup) -> String {
     let mut lines =
         vec!["rollup -- status is derived from grader evidence, not self-reported".to_owned()];
@@ -719,10 +553,6 @@ pub fn render_rollup_text(rollup: &Rollup) -> String {
     lines.join("\n")
 }
 
-/// Serialize the rollup for `status --rollup --json` consumers.
-///
-/// The shape is the stakeholder-legible read projection: a stable
-/// machine-readable face over the same evidence the text report renders.
 pub fn rollup_to_json(rollup: &Rollup) -> Value {
     let totals: serde_json::Map<String, Value> = rollup
         .totals
@@ -774,7 +604,6 @@ mod tests {
         t
     }
 
-    /// A file-backed work item so the rollup derives `phase` from the path.
     fn item(task_id: &str, phase: &str, prerequisites: &[&str]) -> WorkItem {
         let mut item = WorkItem::new(task(task_id), format!("{phase}/{task_id}.json"))
             .with_prerequisites(prerequisites.iter().copied());
@@ -833,7 +662,6 @@ mod tests {
         }
     }
 
-    /// A DONE run with a recorded grader receipt -- the verifiable shape.
     fn seed_verified(store: &InMemoryStore, task_id: &str, passed: bool) {
         let run_id = seed_done(store, task_id);
         store
@@ -874,8 +702,6 @@ mod tests {
         items.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    // --- classification -----------------------------------------------------
-
     #[test]
     fn done_with_graders_is_verified_not_accepted() {
         let store = InMemoryStore::new();
@@ -908,8 +734,6 @@ mod tests {
 
     #[test]
     fn evidence_reads_the_latest_receipt_bearing_attempt() {
-        // Attempt 1 failed its grader; attempt 2 passed; attempt 3 recorded
-        // no receipts at all and must be skipped, not counted as (0, 0).
         let store = InMemoryStore::new();
         let run_id = seed_done(&store, "retried");
         for (n, outcome) in [
@@ -1001,7 +825,6 @@ mod tests {
             ],
         );
         store.create_lifecycle(&strand).unwrap();
-        // An older DONE run plus a newer FAILED run: DONE still wins.
         seed_done(&store, "d");
         seed_failed(&store, "d");
         let rows =
@@ -1145,8 +968,6 @@ mod tests {
         );
     }
 
-    // --- prerequisites ------------------------------------------------------
-
     #[test]
     fn unsatisfied_prerequisite_blocks_a_fresh_task() {
         let store = InMemoryStore::new();
@@ -1242,8 +1063,6 @@ mod tests {
 
     #[test]
     fn archived_task_file_satisfies_an_unlisted_prereq() {
-        // Cross-store continuity: no lifecycle for "old", but its task JSON
-        // sits under archive/<phase>/ next to the rows' active/ tree.
         let dir = TempDir::new().unwrap();
         let tasks = dir.path().join("tasks");
         let archived = tasks.join("archive").join("00-old");
@@ -1305,11 +1124,8 @@ mod tests {
             held.detail,
             "prerequisite landed but not reachable; waiting on phase p1 to merge: dep"
         );
-        // A genuinely incomplete prerequisite keeps precedence over the hold.
         assert_eq!(find(&rollup, "still-blocked").detail, "waiting on: other");
     }
-
-    // --- grouping, totals, renderers ----------------------------------------
 
     #[test]
     fn phase_grouping_and_totals() {
@@ -1388,10 +1204,8 @@ mod tests {
         );
     }
 
-    /// The fixture the goldens below were rendered from.
     fn fixture_rollup() -> Rollup {
         let store = InMemoryStore::new();
-        // a: verified across a retry -- attempt 1 red, attempt 2 all green.
         let rid = seed_done(&store, "a");
         store
             .save_attempt(&rid, &attempt(&rid, 1, Outcome::ValidationFailed), None)

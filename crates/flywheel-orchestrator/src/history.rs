@@ -1,29 +1,3 @@
-//! Completed-run history: the read path over terminal lifecycles.
-//!
-//! The live surfaces (`flywheel live`, the fw console) deliberately show
-//! only in-flight runs; once a run reaches a terminal status it leaves those
-//! views, and `flywheel archive` then moves the task files out of
-//! `active/`. Nothing is lost -- the store keeps every lifecycle, attempt,
-//! event, and grader receipt -- but without this module there is no way to
-//! *list* that history. [`collect_history_rows`] is that listing, and
-//! [`collect_run_detail`] is the drill-in for one run.
-//!
-//! Grouping: a task retried across runs has several lifecycle rows; the
-//! history surface shows one row per task (the most recently updated
-//! terminal run) with the older runs carried as `prior_runs` so a
-//! failed-then-succeeded task reads as one line, not noise.
-//!
-//! Phase attribution: every run seeded through the orchestrator records the
-//! work item's `source_ref` on the lifecycle (`lifecycles.source`, schema
-//! v12). For the directory work source that is the task-file path, and
-//! [`phase_from_source`] derives the phase directory name from it. Runs
-//! recorded before v12 have no source; callers may supply a
-//! `fallback_phases` map (see [`build_task_phase_index`], which scans
-//! `active/` and `archive/`) so pre-migration history still groups.
-//!
-//! The `history` / `show` verb renderers (text and JSON) live here too, so
-//! the orchestrator owns the whole read surface end to end.
-
 use chrono::{DateTime, Utc};
 use flywheel_core::event_serde::{event_kind, event_payload, format_timestamp};
 use flywheel_core::events::{
@@ -42,21 +16,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::LazyLock;
 
-/// A run is history once it can no longer move on its own. INTERRUPTED and
-/// AWAITING_APPROVAL are parked-but-live (an operator owes an action) and
-/// stay on the live surfaces instead.
 pub const TERMINAL_STATUSES: [Status; 3] = [Status::Done, Status::Failed, Status::FailedValidation];
 
-/// One terminal run's rolled-up summary.
-///
-/// Totals sum the per-attempt aggregate columns the harness maintains at
-/// iteration boundaries -- the same relational rollup the live surface
-/// reads, so live and history agree on a run's numbers. `finished_at` is
-/// the terminal transition's timestamp; `started_at` is the earliest
-/// recorded signal -- the folded transition stamps and the first attempt's
-/// start. (Per-status stamps are overwritten when a retry re-enters a
-/// status, so on a retried run only the attempt record still carries the
-/// true start.)
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryRun {
     pub run_id: String,
@@ -73,11 +34,6 @@ pub struct HistoryRun {
     pub turns_total: u64,
 }
 
-/// One task's history line: the latest terminal run plus its priors.
-///
-/// `phase` is the derived grouping label (`None` when the source is absent
-/// or not phase-shaped). `prior_runs` are older terminal runs of the same
-/// task, most recent first.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryRow {
     pub task_id: String,
@@ -86,12 +42,6 @@ pub struct HistoryRow {
     pub prior_runs: Vec<HistoryRun>,
 }
 
-/// One attempt's render-ready rollup for the `show` surface.
-///
-/// `grader_results` are that attempt's own receipts in ordinal order (empty
-/// when the attempt was finalized before grading -- e.g. a protocol
-/// failure). Keying each receipt set to its own attempt is what lets the
-/// run detail carry every attempt's verdicts, not only the last.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttemptSummary {
     pub number: u32,
@@ -103,15 +53,11 @@ pub struct AttemptSummary {
     pub tokens: u64,
     pub cost_usd: f64,
     pub error: String,
-    /// Why the attempt stopped; `None` when not recorded (in flight, or
-    /// finalized before stop reasons existed).
     pub stop_reason: Option<StopReason>,
     pub grader_results: Vec<GraderResultRecord>,
     pub checks: Vec<CheckResult>,
 }
 
-/// What kind of check a [`CheckResult`] reports: a task grader's type, or a
-/// held-out gate oracle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckKind {
     Command,
@@ -144,13 +90,6 @@ impl From<GraderType> for CheckKind {
     }
 }
 
-/// One check's verdict on one attempt.
-///
-/// `NotRun` is derived, never stored (spec 00084 D-2): the harness writes a
-/// receipt for every grader it runs and stops at the first failure, so a
-/// task check without a receipt on its attempt never ran. `JudgeFaulted` is
-/// the rubric check whose judge itself failed, read from the attempt's
-/// recorded `judge_failed` stop reason (the harness writes no receipt).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckStatus {
     Passed,
@@ -178,15 +117,6 @@ impl CheckStatus {
     }
 }
 
-/// One entry of an attempt's `checks` list (spec 00084 testability
-/// contract). Absent values are omitted from the JSON.
-///
-/// For a command check that ran: `exit_code` / `termination` / `signal` /
-/// `timeout_seconds` / `duration_ms` exactly as the receipt stored them,
-/// and redacted `stdout_tail` / `stderr_tail`. A rubric check carries the
-/// judge's redacted `summary`. A held-out check (`held_out` true) carries
-/// only its name, verdict, and the gate's redacted combined output excerpt
-/// in `stdout_tail` -- never the oracle's command or path.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckResult {
     pub name: Option<String>,
@@ -222,19 +152,6 @@ impl CheckResult {
     }
 }
 
-/// Everything `show` renders for one run.
-///
-/// `task` is the exact definition the run pinned (content-addressed);
-/// `None` when the pin cannot resolve. `grader_results` are *every*
-/// attempt's receipts, ordered by attempt then ordinal (each record carries
-/// its own `attempt_number`); the per-attempt split lives on each
-/// [`AttemptSummary::grader_results`] so a retried run shows the verdicts
-/// of the discarded attempt too. `related_runs` are the task's other runs
-/// (any status), most recent first. `decisions` are the landing-stage
-/// decision records from the domain-event ledger (spec 00073): gate
-/// verdicts, parks, landings, redrives, in ascending-sequence order --
-/// sourced from the store, never the telemetry file, so they survive JSONL
-/// deletion.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunDetail {
     pub run: HistoryRun,
@@ -247,13 +164,6 @@ pub struct RunDetail {
     pub decisions: Vec<DomainEvent>,
 }
 
-/// Derive the phase directory name from a recorded source label.
-///
-/// Only path-shaped sources from the directory layout
-/// (`.../active/<phase>/<task>.json` or the post-archive
-/// `.../archive/<phase>/<task>.json`) yield a phase: the file's parent
-/// directory name. Tracker refs (`owner/repo#123`) and absent sources
-/// return `None` -- the caller renders those ungrouped.
 pub fn phase_from_source(source: Option<&str>) -> Option<String> {
     let source = source.filter(|s| !s.is_empty())?;
     let path = Path::new(source);
@@ -282,14 +192,6 @@ fn file_name_str(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Map task id -> phase by scanning `active/` and `archive/`.
-///
-/// The fallback for runs recorded before `lifecycles.source` existed
-/// (schema v12): their lifecycle rows carry no provenance, but for the
-/// directory layout the task files themselves still sit in (or were
-/// archived into) a phase directory. Archive is scanned first so an active
-/// re-issue of the same task id wins. Unreadable or id-less files are
-/// skipped -- the index is best-effort by design.
 pub fn build_task_phase_index(tasks_dir: impl AsRef<Path>) -> BTreeMap<String, String> {
     let mut index = BTreeMap::new();
     for bucket in ["archive", "active"] {
@@ -328,21 +230,9 @@ pub fn build_task_phase_index(tasks_dir: impl AsRef<Path>) -> BTreeMap<String, S
     index
 }
 
-/// Roll one folded lifecycle into its [`HistoryRun`].
-///
-/// The attempts are the ones the store folded onto the lifecycle
-/// (`list_lifecycles` / `load_lifecycle` populate them in ascending `number`
-/// order), so no second per-run read is needed.
 fn history_run_from_lifecycle(lifecycle: &Lifecycle) -> HistoryRun {
     let attempts: &[Attempt] = &lifecycle.attempts;
-    // The terminal transition's timestamp is the honest finish instant. A
-    // terminal run always records its terminal status' stamp; an unstamped
-    // row degrades finished_at to None.
     let finished = lifecycle.timestamps.get(&lifecycle.status).copied();
-    // The folded per-status stamps are overwritten when a retry re-enters
-    // a status (READY/RUNNING), so min(stamps) alone reports the *latest*
-    // attempt's start on a retried run. Attempt 1's start is the honest
-    // run start; take the earliest signal available.
     let started = lifecycle
         .timestamps
         .values()
@@ -365,14 +255,6 @@ fn history_run_from_lifecycle(lifecycle: &Lifecycle) -> HistoryRun {
     }
 }
 
-/// The filters for [`collect_history_rows`].
-///
-/// `statuses` narrows which terminal states qualify (default
-/// [`TERMINAL_STATUSES`]); `phase` keeps only rows whose derived (or
-/// fallback) phase matches; `limit` caps the number of *task rows* returned
-/// (0 = no cap). `fallback_phases` supplies task-id -> phase attribution for
-/// pre-v12 runs whose lifecycle carries no source (see
-/// [`build_task_phase_index`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryQuery {
     pub statuses: Vec<Status>,
@@ -422,14 +304,10 @@ fn derive_phase(
     phase_from_source(Some(source)).or_else(|| fallback.get(task_id).cloned())
 }
 
-/// List finished work, one row per task, most recently finished first.
 pub fn collect_history_rows<S: LifecycleStore + ?Sized>(
     store: &S,
     query: &HistoryQuery,
 ) -> Result<Vec<HistoryRow>, StoreError> {
-    // list_lifecycles returns rows in (updated_at DESC, run_id DESC) order
-    // across every backend, so the first row seen for a task is its latest
-    // run and the rest are its priors, most recent first.
     let filter = LifecycleFilter::default().with_statuses(query.statuses.iter().copied());
     let mut rows: Vec<HistoryRow> = Vec::new();
     let mut index: BTreeMap<String, usize> = BTreeMap::new();
@@ -452,9 +330,6 @@ pub fn collect_history_rows<S: LifecycleStore + ?Sized>(
     if let Some(phase) = &query.phase {
         rows.retain(|row| row.phase.as_deref() == Some(phase.as_str()));
     }
-    // Most recently *finished* first; the terminal timestamp is the honest
-    // sort key and rows without one sink to the bottom. The sort is stable
-    // so ties keep the store's order.
     rows.sort_by(|a, b| b.latest.finished_at.cmp(&a.latest.finished_at));
     if query.limit > 0 {
         rows.truncate(query.limit);
@@ -462,23 +337,16 @@ pub fn collect_history_rows<S: LifecycleStore + ?Sized>(
     Ok(rows)
 }
 
-/// One flake the landing edge caught (vision M5): a check that failed and
-/// then passed on a rerun of the same tree, so it landed instead of
-/// parking. `history --flakes` files them, newest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlakeRow {
     pub ts: DateTime<Utc>,
     pub task_id: String,
     pub run_id: String,
-    /// `verify` (the standing verify or a re-verify grader, on the landing)
-    /// or `held-out` (a held-out oracle).
     pub gate: &'static str,
     pub check: String,
-    /// The tests its failing run named, when its runner's output was known.
     pub failures: Vec<String>,
 }
 
-/// Every flake on the ledger of a finished run, newest first.
 pub fn collect_flakes<S: LifecycleStore + DomainEventStore + ?Sized>(
     store: &S,
 ) -> Result<Vec<FlakeRow>, StoreError> {
@@ -507,8 +375,6 @@ pub fn collect_flakes<S: LifecycleStore + DomainEventStore + ?Sized>(
     Ok(rows)
 }
 
-/// `history --flakes`: each flaky test (or check, when its tests were not
-/// named) with how often and when it last flaked, then every flake.
 pub fn render_flakes_text(rows: &[FlakeRow]) -> String {
     if rows.is_empty() {
         return "no flakes caught: no landing check has failed and then passed on a rerun"
@@ -562,7 +428,6 @@ pub fn render_flakes_text(rows: &[FlakeRow]) -> String {
     lines.join("\n")
 }
 
-/// `history --flakes --json`.
 pub fn flakes_to_json(rows: &[FlakeRow]) -> Value {
     Value::Array(
         rows.iter()
@@ -580,11 +445,6 @@ pub fn flakes_to_json(rows: &[FlakeRow]) -> Value {
     )
 }
 
-/// Resolve a `show` argument to a run id.
-///
-/// A literal run id wins; otherwise the argument is treated as a task id
-/// and the task's most recently updated lifecycle (any status) is chosen.
-/// `None` when neither resolves.
 pub fn resolve_run_id<S: LifecycleStore + ?Sized>(
     store: &S,
     run_or_task_id: &str,
@@ -600,12 +460,6 @@ pub fn resolve_run_id<S: LifecycleStore + ?Sized>(
         .map(|lc| lc.run_id))
 }
 
-/// The landing-stage domain events the run-detail surface promotes to
-/// first-class "decision" records: the held-out gate verdict, the land-park
-/// witness, the positive landing, and the re-drive disposition. Every other
-/// domain event is already surfaced through the lifecycle/attempts/grader
-/// projections, so the decision list stays scoped to the trust decisions
-/// the loop took at land time.
 fn is_landing_decision(event: &DomainEvent) -> bool {
     matches!(
         event.kind(),
@@ -616,12 +470,6 @@ fn is_landing_decision(event: &DomainEvent) -> bool {
     )
 }
 
-/// Read the run's landing-stage decision records from the ledger.
-///
-/// Best-effort and read-only, mirroring the audit stream's ledger
-/// projection: a ledger read that fails yields no decisions -- the ledger is
-/// authoritative and this list is a disposable projection, so a lookup
-/// failure must never break the run-detail surface.
 fn landing_decisions<S: DomainEventStore + ?Sized>(store: &S, run_id: &str) -> Vec<DomainEvent> {
     store
         .list_domain_events(run_id)
@@ -629,8 +477,6 @@ fn landing_decisions<S: DomainEventStore + ?Sized>(store: &S, run_id: &str) -> V
         .unwrap_or_default()
 }
 
-/// Pass `text` through `redactor` the way the audit stream scrubs an event
-/// payload's string leaves.
 fn redact_text(redactor: &dyn Redactor, text: &str) -> String {
     let mut payload = Map::new();
     payload.insert("text".to_owned(), Value::String(text.to_owned()));
@@ -654,14 +500,10 @@ fn redact_text(redactor: &dyn Redactor, text: &str) -> String {
     }
 }
 
-/// Any path-like token naming a file under a held-out root
-/// (`<project>/held-out/...`); oracles must live directly under it.
 static HELD_OUT_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"[^\s'"`]*held-out/[^\s'"`:]*"#).expect("static held-out path pattern")
 });
 
-/// Redact a held-out gate excerpt: the default secret patterns, then any
-/// held-out oracle path an oracle's own output (e.g. a shell error) echoed.
 fn redact_held_out_excerpt(redactor: &dyn Redactor, excerpt: &str) -> String {
     let redacted = redact_text(redactor, excerpt);
     HELD_OUT_PATH
@@ -669,7 +511,6 @@ fn redact_held_out_excerpt(redactor: &dyn Redactor, excerpt: &str) -> String {
         .into_owned()
 }
 
-/// One stored receipt as a check entry, its outputs redacted.
 fn check_from_receipt(record: &GraderResultRecord, redactor: &dyn Redactor) -> CheckResult {
     let mut check = CheckResult::new(
         record.grader_name.clone(),
@@ -702,10 +543,6 @@ fn check_from_receipt(record: &GraderResultRecord, redactor: &dyn Redactor) -> C
     check
 }
 
-/// The ordinal of the rubric check whose judge failed on `attempt`, from its
-/// recorded `judge_failed` stop reason: the unreceipted rubric the reason
-/// names, else the first unreceipted rubric in task order (rubrics run in
-/// task order and the judge failure ends the attempt).
 fn judge_faulted_ordinal(
     task: &Task,
     attempt: &Attempt,
@@ -729,7 +566,6 @@ fn judge_faulted_ordinal(
         .map(|(index, _)| *index)
 }
 
-/// The receipt the harness wrote for the task grader at `index`, if any.
 fn receipt_for<'a>(
     receipts: &'a [GraderResultRecord],
     index: usize,
@@ -741,13 +577,6 @@ fn receipt_for<'a>(
     })
 }
 
-/// Every check of one attempt (spec 00084): the pinned task's checks in task
-/// order, then the held-out gate's checks for this attempt.
-///
-/// A task check reads its receipt; without one it is `judge_faulted` when
-/// the attempt's stop reason names its judge's failure, else `not_run`. When
-/// the run's task pin cannot resolve, the attempt's receipts stand in, in
-/// ordinal order (no not-run checks can be derived without the task).
 pub fn attempt_checks(
     task: Option<&Task>,
     attempt: &Attempt,
@@ -799,10 +628,6 @@ pub fn attempt_checks(
     checks
 }
 
-/// The held-out gate verdict that graded attempt `number`: the latest gate
-/// event stamped with that attempt, or -- the gate runs after the run's
-/// final attempt and records no attempt number -- the latest unstamped one
-/// when `number` is the final attempt.
 fn gate_for_attempt(
     decisions: &[DomainEvent],
     number: u32,
@@ -822,10 +647,8 @@ fn gate_for_attempt(
         })
 }
 
-/// One attempt's receipts and its [`attempt_checks`] list.
 type GradedAttempt = (Vec<GraderResultRecord>, Vec<CheckResult>);
 
-/// Each attempt of `lifecycle` (in order) with its receipts and checks.
 fn graded_attempts<S>(
     store: &S,
     lifecycle: &Lifecycle,
@@ -849,9 +672,6 @@ where
         .collect()
 }
 
-/// Every attempt's `checks` list for one run, keyed by attempt number in
-/// order: exactly what [`collect_run_detail`] reports, for surfaces that
-/// need only the checks (the hub's run detail and task history).
 pub fn run_attempt_checks<S>(
     store: &S,
     lifecycle: &Lifecycle,
@@ -870,11 +690,6 @@ where
         .collect())
 }
 
-/// Assemble the full `show` payload for one run, or `None`.
-///
-/// Unlike [`collect_history_rows`] this accepts any status -- an operator
-/// may inspect a parked or in-flight run too; the surface renders whatever
-/// the row says.
 pub fn collect_run_detail<S>(
     store: &S,
     run_id: &str,
@@ -912,9 +727,6 @@ where
             checks,
         });
     }
-    // Every attempt's receipts, not just the last one's. Each record
-    // already carries its own attempt_number, so the flat concatenation
-    // stays keyed by attempt.
     let grader_results: Vec<GraderResultRecord> = attempts
         .iter()
         .flat_map(|a| a.grader_results.iter().cloned())
@@ -939,9 +751,6 @@ where
     }))
 }
 
-// --- Renderers --------------------------------------------------------------------
-
-/// `YYYY-MM-DD HH:MM`, or an em dash for an absent stamp.
 pub fn format_history_ts(ts: Option<DateTime<Utc>>) -> String {
     match ts {
         Some(ts) => ts.format("%Y-%m-%d %H:%M").to_string(),
@@ -949,8 +758,6 @@ pub fn format_history_ts(ts: Option<DateTime<Utc>>) -> String {
     }
 }
 
-/// Collapse newlines and clip to `limit` characters with a trailing
-/// ellipsis (the operator-surface one-liner).
 pub fn short(value: &str, limit: usize) -> String {
     let text: String = value
         .chars()
@@ -969,7 +776,6 @@ fn iso(ts: Option<DateTime<Utc>>) -> Value {
     ts.map_or(Value::Null, |ts| Value::String(format_timestamp(&ts)))
 }
 
-/// One run as the `history --json` / `show --json` consumers see it.
 pub fn history_run_to_json(run: &HistoryRun) -> Value {
     json!({
         "run_id": run.run_id,
@@ -1012,8 +818,6 @@ fn format_history_line(row: &HistoryRow, width: usize) -> String {
     )
 }
 
-/// The `history` verb's text listing: one aligned line per task row, or
-/// `(no finished runs)`.
 pub fn render_history_text(rows: &[HistoryRow]) -> String {
     if rows.is_empty() {
         return "(no finished runs)".to_owned();
@@ -1029,7 +833,6 @@ pub fn render_history_text(rows: &[HistoryRow]) -> String {
         .join("\n")
 }
 
-/// The `history --json` payload.
 pub fn history_rows_to_json(rows: &[HistoryRow]) -> Value {
     Value::Array(
         rows.iter()
@@ -1056,8 +859,6 @@ fn grader_result_to_json(g: &GraderResultRecord) -> Value {
     })
 }
 
-/// One `checks` entry as the spec 00084 contract object; absent optional
-/// values are omitted.
 pub fn check_to_json(check: &CheckResult) -> Value {
     let mut map = Map::new();
     map.insert("name".to_owned(), json!(check.name));
@@ -1082,12 +883,6 @@ pub fn check_to_json(check: &CheckResult) -> Value {
     Value::Object(map)
 }
 
-/// One landing-stage decision event as a JSON object: a `kind`
-/// discriminator, the ledger coordinates, and the event-specific payload
-/// flattened beside them (the gate `outcome`/`receipts`, a park's
-/// `park_kind`/`detail`, a landing's `strategy`/`landed_ref`, a redrive's
-/// `result`, and an operator re-land's `initiator`). Rendered verbatim from
-/// the store.
 pub fn decision_to_json(event: &DomainEvent) -> Value {
     let mut map = Map::new();
     map.insert(
@@ -1103,9 +898,6 @@ pub fn decision_to_json(event: &DomainEvent) -> Value {
     Value::Object(map)
 }
 
-/// Format one decision event as human-readable text lines. The first line
-/// is a `<kind>` summary; a gate verdict adds one indented line per
-/// executed grader carrying its output excerpt.
 fn format_decision_lines(event: &DomainEvent) -> Vec<String> {
     match &event.payload {
         DomainEventPayload::HeldOutGateEvaluated(gate) => {
@@ -1154,8 +946,6 @@ fn format_decision_lines(event: &DomainEvent) -> Vec<String> {
     }
 }
 
-/// One check's receipt: `pass`/`FAIL`/`FLAKY`, its name, how long it ran,
-/// whether a rerun confirmed it, the tests it named, and its output.
 fn receipt_line(receipt: &flywheel_core::events::GateGraderReceipt) -> String {
     let verdict = match (receipt.passed, receipt.flaky) {
         (true, true) => "FLAKY",
@@ -1188,7 +978,6 @@ fn receipt_line(receipt: &flywheel_core::events::GateGraderReceipt) -> String {
     )
 }
 
-/// `850 ms`, `12.3 s`, `4m05s`.
 fn format_duration_ms(ms: u64) -> String {
     match ms {
         0..1000 => format!("{ms} ms"),
@@ -1197,7 +986,6 @@ fn format_duration_ms(ms: u64) -> String {
     }
 }
 
-/// The `show` verb's text report for one run.
 pub fn render_run_detail_text(detail: &RunDetail) -> String {
     let run = &detail.run;
     let mut lines = vec![
@@ -1275,7 +1063,6 @@ pub fn render_run_detail_text(detail: &RunDetail) -> String {
     lines.join("\n")
 }
 
-/// The `show --json` payload.
 pub fn run_detail_to_json(detail: &RunDetail) -> Value {
     json!({
         "run": history_run_to_json(&detail.run),
@@ -1388,8 +1175,6 @@ mod tests {
         store.create_lifecycle(&lc).unwrap();
     }
 
-    // --- phase_from_source --------------------------------------------------
-
     #[test]
     fn phase_from_source_derives_directory_phase() {
         assert_eq!(
@@ -1414,8 +1199,6 @@ mod tests {
         );
         assert_eq!(phase_from_source(Some("tasks/t1.json")), None);
     }
-
-    // --- collect_history_rows -----------------------------------------------
 
     #[test]
     fn history_lists_only_terminal_runs() {
@@ -1599,8 +1382,6 @@ mod tests {
         assert_eq!(rows[0].latest.retries, 1);
     }
 
-    // --- build_task_phase_index ---------------------------------------------
-
     #[test]
     fn phase_index_scans_active_and_archive() {
         let dir = TempDir::new().unwrap();
@@ -1618,12 +1399,10 @@ mod tests {
             "active/30-new/t-active.json",
             r#"{"id": "t-active", "goal": "g"}"#,
         );
-        // A re-issued task id present in both buckets: active wins.
         write(
             "active/31-redo/t-archived.json",
             r#"{"id": "t-archived", "goal": "g"}"#,
         );
-        // Garbage, hidden, and underscore-prefixed files are skipped.
         write("archive/05-old/broken.json", "{not json");
         write("archive/05-old/_notes.json", r#"{"id": "hidden"}"#);
         write("active/.hidden/x.json", r#"{"id": "hidden2"}"#);
@@ -1638,8 +1417,6 @@ mod tests {
         );
         assert!(build_task_phase_index(dir.path().join("missing")).is_empty());
     }
-
-    // --- resolve_run_id / collect_run_detail --------------------------------
 
     #[test]
     fn resolve_run_id_accepts_run_or_task_id() {
@@ -1718,9 +1495,6 @@ mod tests {
         );
     }
 
-    /// A run that failed verification on attempt 1 and passed on attempt 2,
-    /// with landing decisions appended to its ledger: the fixture the
-    /// embedded renderer goldens were generated from.
     fn seed_two_attempt_run(store: &InMemoryStore, run_id: &str, task_id: &str, source: &str) {
         let mut lc = Lifecycle::new(task_id).with_run_id(run_id);
         lc.source = source.to_owned();
@@ -1808,7 +1582,6 @@ mod tests {
                 batch: Some(LandedBatch::single("batch-7c1e")),
                 ..Landed::default()
             }),
-            // Routing is not a landing decision; the surface must drop it.
             DomainEventPayload::LandingRouted(LandingRouted {
                 winning_tier: 1,
                 strategy: "merge".to_owned(),
@@ -1900,8 +1673,6 @@ mod tests {
             ]
         );
     }
-
-    // --- renderers: byte-identical to the goldens ------------------------------
 
     #[test]
     fn history_text_matches_golden_byte_for_byte() {
@@ -2303,8 +2074,6 @@ attempts :
         assert_eq!(json, expected_open);
     }
 
-    // --- per-check results (spec 00084) ----------------------------------
-
     fn named_cmd(name: &str) -> Grader {
         Grader::Command(flywheel_core::task::CommandGrader {
             run: format!("run-{name}"),
@@ -2318,8 +2087,6 @@ attempts :
         Grader::Rubric(rubric)
     }
 
-    /// Seed a run pinned to `task` with `attempts`, returning nothing; the
-    /// caller appends receipts and events.
     fn seed_pinned_run(store: &InMemoryStore, run_id: &str, task: &Task, attempts: &[Attempt]) {
         let digest = store.save_task(task, t0()).unwrap();
         let mut lc = Lifecycle::new(&task.id).with_run_id(run_id);
@@ -2435,7 +2202,6 @@ attempts :
             .map(|c| c["kind"].as_str().unwrap())
             .collect();
         assert_eq!(kinds, ["command", "rubric", "command", "command"]);
-        // A not-run check carries no fabricated execution values.
         let unrun = &checks[0][3];
         assert_eq!(
             unrun,
@@ -2462,7 +2228,6 @@ attempts :
         faulted.stop_reason = Some(StopReason::JudgeFailed {
             check: "design".to_owned(),
         });
-        // Same error text, no recorded stop reason: never judge_faulted.
         let mut unrecorded = attempt("run-j", 2, 0, 0.0, 0);
         unrecorded.outcome = Some(Outcome::InternalError);
         unrecorded.error = faulted.error.clone();

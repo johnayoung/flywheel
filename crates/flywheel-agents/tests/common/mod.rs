@@ -1,5 +1,3 @@
-//! Shared fixtures: deterministic fake vendor CLIs written to a tempdir at
-//! test time (POSIX sh scripts), plus request builders.
 #![allow(dead_code)]
 
 use flywheel_agents::{AgentConfiguration, AuthenticationPolicy, PermissionPolicy, RunRequest};
@@ -7,11 +5,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Whether `pid` is gone (or a zombie awaiting its reaper). Only positive
-/// evidence counts as dead: `kill` saying no such process, its `/proc`
-/// entry gone, or a zombie/dead state. A probe that cannot tell (a process
-/// it may not signal, a `/proc` read that failed mid-exit) says alive, so
-/// a caller polls again rather than trusting a glimpse.
 #[cfg(unix)]
 pub fn process_dead(pid: i32) -> bool {
     // SAFETY: kill with signal 0 only probes for existence.
@@ -28,9 +21,6 @@ pub fn process_dead(pid: i32) -> bool {
     }
 }
 
-/// Poll until `pid` is dead, up to `within`. Death is final for a pid, so
-/// the first time it is seen dead is the verdict (a second look could
-/// catch a dying process mid-exit and disagree).
 #[cfg(unix)]
 pub async fn wait_dead(pid: i32, within: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + within;
@@ -45,7 +35,6 @@ pub async fn wait_dead(pid: i32, within: std::time::Duration) -> bool {
     }
 }
 
-/// Poll for a pid written to `path`, up to `within`.
 pub async fn read_pid_file(path: &Path, within: std::time::Duration) -> i32 {
     let deadline = std::time::Instant::now() + within;
     loop {
@@ -75,11 +64,6 @@ pub fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
-/// Fake Claude Code CLI: stream-json lines selected by FAKE_AGENT_SCENARIO.
-/// The first stdin line (the stream-json user message, or the piped text
-/// prompt) is consumed before any output. argv flags are ignored except
-/// that the `approval` scenario, like the real CLI, sends `can_use_tool`
-/// only under `--permission-prompt-tool stdio`.
 pub const FAKE_CLAUDE: &str = r#"#!/bin/sh
 IFS= read -r FIRST_LINE || true
 emit() { printf '%s\n' "$1"; }
@@ -264,7 +248,6 @@ linger)
 esac
 "#;
 
-/// Fake codex CLI: `codex exec --json` JSONL selected by FAKE_CODEX_SCENARIO.
 pub const FAKE_CODEX: &str = r#"#!/bin/sh
 cat >/dev/null
 emit() { printf '%s\n' "$1"; }
@@ -421,8 +404,6 @@ impl ScenarioBuilder {
         let mut configuration = AgentConfiguration::new(self.agent_id);
         configuration.permission_policy = self.permission_policy;
         configuration.authentication_policy = self.authentication_policy;
-        // Run fixtures through sh rather than exec-ing the freshly written
-        // file: parallel spawns can briefly hold the write fd (ETXTBSY).
         configuration.command_override = Some(vec![
             "/bin/sh".into(),
             self.script.to_string_lossy().into_owned(),

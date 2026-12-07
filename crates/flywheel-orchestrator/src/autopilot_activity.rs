@@ -1,64 +1,25 @@
-//! Cross-process activity snapshot for the autopilot daemon.
-//!
-//! The autopilot daemon runs detached from the console that spawned it, so
-//! the only channel back to the console's status surface is a file. Each
-//! cycle the daemon writes an [`AutopilotActivity`] snapshot here; the
-//! console-side supervisor reads it best-effort to show what the daemon is
-//! doing *right now* -- which cycle it is on, the last cycle's
-//! emitted/dropped counts, and when the next cycle fires.
-//!
-//! The snapshot doubles as the daemon's cross-process **liveness record**:
-//! it carries the daemon `pid` plus an `expires_at` freshness deadline
-//! (epoch seconds) that the daemon pushes forward on every write. A second
-//! supervisor reads that deadline through [`read_live_activity`] to decide
-//! whether a live daemon is already running -- if so it adopts it instead of
-//! spawning a duplicate. The staleness rule mirrors the worker lease
-//! exactly: a record whose `expires_at` is at/before `now` reads as
-//! not-live, just like a lapsed `lease_expires_at`, so a truly dead daemon
-//! is respawned rather than adopted forever.
-//!
-//! This file is a live activity surface only; it is NOT authoritative
-//! lifecycle state. A stale file left by a previous daemon is ignored on the
-//! read side by pid mismatch, and any malformed/missing/old-schema file
-//! reads back as `None`.
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Bump when the on-disk shape changes incompatibly; a reader that sees an
-/// unrecognized version treats the file as absent rather than guessing.
 pub const ACTIVITY_SCHEMA_VERSION: u64 = 1;
 
-/// The phases the daemon reports. Coarse by design: the console shows
-/// per-cycle activity, not intra-pass steps (a single refill pass is one
-/// opaque async call). `starting` is the brief window before the first
-/// cycle records.
 pub const PHASE_STARTING: &str = "starting";
 pub const PHASE_RUNNING: &str = "running";
 pub const PHASE_IDLE: &str = "idle";
-/// Held between cycles by the operator's pause marker
-/// ([`pause_marker_path`]): no discovery, no authoring, no emit; the
-/// record stays fresh so the daemon still reads live.
 pub const PHASE_PAUSED: &str = "paused";
-/// Written once on a graceful exit with an already-lapsed deadline, so a
-/// stopped daemon reads not-live at once instead of after its grace.
 pub const PHASE_STOPPED: &str = "stopped";
 
-/// The most dropped findings a record keeps (the first ones of the cycle).
 pub const MAX_DROPPED_SUMMARIES: usize = 20;
-/// A dropped finding's reason is cut past this many characters.
 pub const MAX_DROPPED_REASON_CHARS: usize = 300;
 
-/// One emitted task's id and tier, for the status line's breakdown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmittedSummary {
     pub task_id: String,
     pub tier: u8,
 }
 
-/// One finding the last cycle could not compile into a task, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DroppedSummary {
     pub finding_id: String,
@@ -68,7 +29,6 @@ pub struct DroppedSummary {
 }
 
 impl DroppedSummary {
-    /// `reason` cut to [`MAX_DROPPED_REASON_CHARS`] characters.
     pub fn new(finding_id: &str, tier: u8, title: &str, reason: &str) -> Self {
         let cut = |text: &str| -> String {
             if text.chars().count() <= MAX_DROPPED_REASON_CHARS {
@@ -88,16 +48,9 @@ impl DroppedSummary {
     }
 }
 
-/// One cycle's decision, kept whole: what it emitted and dropped (with
-/// reasons) and its tier verdicts. The record carries the last cycle that
-/// actually decided something ([`AutopilotActivity::last_decision`]), so a
-/// later cycle that only finds the queue at its target does not erase why
-/// the last tasks were emitted or findings dropped.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct CycleSummary {
-    /// The cycle's index (`cycle_index` when it ran; 1-based).
     pub cycle: i64,
-    /// When it finished (epoch seconds).
     pub at: f64,
     #[serde(default)]
     pub emitted: i64,
@@ -117,35 +70,14 @@ pub struct CycleSummary {
     pub dropped_findings: Vec<DroppedSummary>,
 }
 
-/// The discovery-cache wording of a cycle that never reached discovery
-/// (the queue was already at its target).
 pub const DISCOVERY_NOT_CONSULTED: &str = "not consulted";
 
 impl CycleSummary {
-    /// Whether the cycle decided anything: it ran discovery, or emitted or
-    /// dropped work.
     pub fn decided(&self) -> bool {
         self.emitted > 0 || self.dropped > 0 || self.discovery_cache != DISCOVERY_NOT_CONSULTED
     }
 }
 
-/// What the autopilot daemon is doing right now, for the status surface.
-///
-/// Timestamps are epoch seconds so the reader can compute a countdown
-/// without parsing -- both processes share one machine clock.
-/// `next_cycle_at` is set only while `phase == PHASE_IDLE` (sleeping
-/// between cycles); during a cycle it is `None` (the daemon is busy, not
-/// waiting).
-///
-/// `expires_at` is the liveness-record freshness deadline (epoch seconds):
-/// the wall-clock instant at/after which this record reads as not-live. The
-/// daemon pushes it forward on every write to `now + interval + grace` so a
-/// healthy daemon -- idling between cycles or busy inside one -- always
-/// reads live, while a dead daemon's last record lapses and reads not-live.
-/// It is the autopilot analogue of the worker lease's `lease_expires_at`;
-/// the read is the identical `deadline > now` comparison (see
-/// [`is_record_live`]). A record with `expires_at == None` (e.g. an older
-/// writer) reads not-live.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutopilotActivity {
     pub pid: i64,
@@ -167,30 +99,19 @@ pub struct AutopilotActivity {
     pub last_relevant_tiers: Vec<u8>,
     #[serde(default)]
     pub last_emitted_tasks: Vec<EmittedSummary>,
-    /// Tiers the last cycle's structural pre-filter skipped before discovery.
     #[serde(default)]
     pub last_prefiltered_tiers: Vec<u8>,
-    /// How the last cycle used the discovery-verdict cache (`hit`, `miss`,
-    /// `partial (...)`, `disabled (...)`, `not consulted`).
     #[serde(default)]
     pub last_discovery_cache: String,
-    /// The last cycle's dropped findings with their reasons (at most
-    /// [`MAX_DROPPED_SUMMARIES`]; `last_dropped` is the full count).
     #[serde(default)]
     pub last_dropped_findings: Vec<DroppedSummary>,
-    /// The cycle the `last_*` summary describes (0: none recorded yet, or
-    /// a record from before this field). A failed cycle records no
-    /// summary, so this can trail `cycle_index` by more than one.
     #[serde(default)]
     pub last_cycle: i64,
-    /// The newest cycle that decided anything ([`CycleSummary::decided`]),
-    /// kept across later no-op cycles.
     #[serde(default)]
     pub last_decision: Option<CycleSummary>,
 }
 
 impl AutopilotActivity {
-    /// A snapshot with no last-cycle summary and no freshness deadline.
     pub fn new(
         pid: i64,
         phase: impl Into<String>,
@@ -243,8 +164,6 @@ fn to_value(activity: &AutopilotActivity) -> Value {
     })
 }
 
-/// Python `int(value)`: an integral number, a float truncated toward zero,
-/// or a numeric string.
 fn as_int(value: Option<&Value>) -> Option<i64> {
     match value? {
         Value::Number(n) => n.as_i64().or_else(|| {
@@ -258,7 +177,6 @@ fn as_int(value: Option<&Value>) -> Option<i64> {
     }
 }
 
-/// Python `float(value)`: any number, or a numeric string.
 fn as_float(value: Option<&Value>) -> Option<f64> {
     match value? {
         Value::Number(n) => n.as_f64(),
@@ -268,7 +186,6 @@ fn as_float(value: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// Python `str(value)` for the string-typed fields.
 fn as_text(value: Option<&Value>) -> Option<String> {
     match value? {
         Value::String(s) => Some(s.clone()),
@@ -278,7 +195,6 @@ fn as_text(value: Option<&Value>) -> Option<String> {
     }
 }
 
-/// An optional epoch field: absent/null or unparseable reads as `None`.
 fn optional_float(value: Option<&Value>) -> Option<f64> {
     match value {
         None | Some(Value::Null) => None,
@@ -380,8 +296,6 @@ fn from_value(data: &Value) -> Option<AutopilotActivity> {
             .unwrap_or_default(),
         last_dropped_findings: dropped,
         last_cycle: as_int(data.get("last_cycle")).unwrap_or(0),
-        // Lenient: a malformed nested summary reads as none, never as a
-        // missing record.
         last_decision: data
             .get("last_decision")
             .filter(|v| !v.is_null())
@@ -389,12 +303,6 @@ fn from_value(data: &Value) -> Option<AutopilotActivity> {
     })
 }
 
-/// Atomically write the activity snapshot to `path`.
-///
-/// Writes a sibling temp file and renames it over the target so a reader
-/// never observes a half-written JSON document. The parent directory is
-/// created if missing. Best-effort by contract on the daemon side: the
-/// caller should not let an activity-write failure crash a refill cycle.
 pub fn write_activity(path: &Path, activity: &AutopilotActivity) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
@@ -415,51 +323,28 @@ pub fn write_activity(path: &Path, activity: &AutopilotActivity) -> std::io::Res
     written
 }
 
-/// Read the activity snapshot, or `None` if absent/malformed.
-///
-/// Never fails: a missing file, an unreadable file, malformed JSON, or an
-/// unrecognized schema version all read back as `None` so the status
-/// surface degrades to plain liveness rather than erroring.
 pub fn read_activity(path: Option<&Path>) -> Option<AutopilotActivity> {
     let text = std::fs::read_to_string(path?).ok()?;
     let data: Value = serde_json::from_str(&text).ok()?;
     from_value(&data)
 }
 
-/// Whether the record represents a live daemon at `now` (epoch seconds).
-///
-/// The autopilot analogue of the worker lease's `lease_expires_at > now`: a
-/// record whose `expires_at` freshness deadline is strictly in the future
-/// reads as live; a record at/before `now` (a lapsed record) reads as
-/// not-live, so a truly dead daemon is respawned rather than adopted
-/// forever. A missing record (`None`) or one without a freshness deadline
-/// (`expires_at == None`) is not-live -- the same "no lease, no live worker"
-/// default the worker takes for an absent `task_claims` row.
 pub fn is_record_live(activity: Option<&AutopilotActivity>, now: f64) -> bool {
     activity
         .and_then(|a| a.expires_at)
         .is_some_and(|expires_at| expires_at > now)
 }
 
-/// The operator's pause marker for the daemon whose activity record is
-/// `activity_path`: `<activity_path>.paused`. While it exists the daemon
-/// runs no refill pass (see `autopilot_run`); removing it resumes.
 pub fn pause_marker_path(activity_path: &Path) -> std::path::PathBuf {
     let mut name = activity_path.as_os_str().to_owned();
     name.push(".paused");
     std::path::PathBuf::from(name)
 }
 
-/// Whether the daemon recording to `activity_path` is held by its pause
-/// marker.
 pub fn is_paused(activity_path: &Path) -> bool {
     pause_marker_path(activity_path).is_file()
 }
 
-/// Pause (`true`: write the marker) or resume (`false`: remove it) the
-/// daemon recording to `activity_path`. Returns whether anything changed.
-/// Takes effect at the daemon's next cycle boundary: a running pass
-/// finishes first.
 pub fn set_paused(activity_path: &Path, paused: bool) -> std::io::Result<bool> {
     let marker = pause_marker_path(activity_path);
     if paused {
@@ -480,7 +365,6 @@ pub fn set_paused(activity_path: &Path, paused: bool) -> std::io::Result<bool> {
     }
 }
 
-/// The shared machine clock, in epoch seconds.
 pub fn epoch_now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -488,14 +372,6 @@ pub fn epoch_now() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Read the liveness record and return it only if it reads live at `now`.
-///
-/// Composes [`read_activity`] with [`is_record_live`] so a caller (a second
-/// supervisor) gets the live daemon's record -- `pid` and all -- to adopt,
-/// or `None` when there is no live daemon to adopt (missing, malformed, or
-/// stale record). `now` defaults to the shared machine clock; tests inject
-/// a fixed instant. The returned record's `pid` lets the caller distinguish
-/// a foreign daemon from a child it owns.
 pub fn read_live_activity(path: Option<&Path>, now: Option<f64>) -> Option<AutopilotActivity> {
     let activity = read_activity(path)?;
     let moment = now.unwrap_or_else(epoch_now);
@@ -613,8 +489,6 @@ mod tests {
         assert_eq!(summary.reason.chars().count(), MAX_DROPPED_REASON_CHARS + 3);
     }
 
-    // --- on-disk round-trip ----------------------------------------------------------
-
     #[test]
     fn write_read_round_trip_preserves_all_fields() {
         let tmp = TempDir::new().unwrap();
@@ -665,8 +539,6 @@ mod tests {
         assert_eq!(raw["last_emitted_tasks"][0]["task_id"], json!("fix-a"));
         assert_eq!(raw["next_cycle_at"], json!(1300.0));
     }
-
-    // --- degrade-to-None reads -------------------------------------------------------
 
     #[test]
     fn read_missing_file_is_none() {
@@ -753,8 +625,6 @@ mod tests {
             }]
         );
     }
-
-    // --- liveness --------------------------------------------------------------------
 
     #[test]
     fn record_is_live_only_while_its_deadline_is_in_the_future() {

@@ -89,7 +89,6 @@ fn claims_go_in_order_skip_what_the_caller_skips_and_take_over_lapsed_leases() {
         .unwrap()
         .unwrap();
     assert_eq!(b.trial_id, "c2");
-    // w1's lease lapses: another runner takes c0 over; w1 can no longer finish it.
     let c = store
         .claim_next("r1", "w3", t(120), t(180), &skip_c1)
         .unwrap()
@@ -113,7 +112,6 @@ fn claims_go_in_order_skip_what_the_caller_skips_and_take_over_lapsed_leases() {
     assert_eq!(got.oracle.as_deref(), Some("pass"));
     assert_eq!(got.turns, 31);
     assert!(got.lease_expires_at.is_none());
-    // Renew only for the holder; release puts the cell back.
     assert!(store.renew("r1", "c2", "w2", t(300)).unwrap());
     assert!(!store.renew("r1", "c2", "w1", t(300)).unwrap());
     store.release("r1", "c2", "w2").unwrap();

@@ -1,10 +1,7 @@
-//! Shared Claude normalization: usage coercion and stop-reason mapping.
-
 use crate::fold::number_as_i64;
 use crate::models::{StopReason, Usage};
 use serde_json::Value;
 
-/// flywheel's four canonical token counters.
 pub const USAGE_KEYS: [&str; 4] = [
     "input_tokens",
     "output_tokens",
@@ -12,10 +9,6 @@ pub const USAGE_KEYS: [&str; 4] = [
     "cache_read_input_tokens",
 ];
 
-/// Project a native usage mapping onto the four canonical counters.
-///
-/// When any canonical key is present the result is zero-filled across all
-/// four; otherwise it is empty. Bools and non-numbers are excluded.
 pub fn coerce_usage(raw: Option<&Value>) -> Usage {
     let Some(Value::Object(map)) = raw else {
         return Usage::new();
@@ -35,8 +28,6 @@ pub fn coerce_usage(raw: Option<&Value>) -> Usage {
         .collect()
 }
 
-/// Result subtypes are the most reliable stop signal in `--print` mode;
-/// assistant `stop_reason` strings are the fallback.
 pub fn normalize_stop(
     subtype: Option<&str>,
     native_stop: Option<&str>,

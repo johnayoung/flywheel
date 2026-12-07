@@ -1,11 +1,3 @@
-//! Tests for the guided Postgres preflight (`flywheel_orchestrator::pg_preflight`).
-//!
-//! The pooler-mode decision and the report formatter are unit-tested without
-//! a database. The integration cases run against the throwaway container from
-//! flywheel-core's test support and skip cleanly when Docker is unavailable.
-//! The fail-loud case (a configured-but-unreachable target) needs no server:
-//! it uses a closed local port.
-
 use crate::pg_container;
 
 use flywheel_core::store::CURRENT_SCHEMA_VERSION;
@@ -25,8 +17,6 @@ fn observed(value: &str) -> SessionProbe {
     SessionProbe::Observed(Some(value.to_owned()))
 }
 
-// --- pooler-mode decision (no database) -------------------------------------------------------
-
 #[test]
 fn pooler_mode_ok_when_session_state_survives_on_session_port() {
     let check = pooler_mode_verdict("postgresql://h:5432/db", &observed("session-ok"));
@@ -40,8 +30,6 @@ fn pooler_mode_ok_when_session_state_survives_on_session_port() {
 
 #[test]
 fn pooler_mode_blocks_when_session_state_lost() {
-    // A failed probe is the one trustworthy behavioral signal -- it blocks
-    // regardless of port.
     for probe in [observed(""), SessionProbe::Observed(None)] {
         let check = pooler_mode_verdict("postgresql://h:5432/db", &probe);
         assert_eq!(check.status, CheckStatus::Block);
@@ -56,8 +44,6 @@ fn pooler_mode_blocks_when_session_state_lost() {
 
 #[test]
 fn pooler_mode_blocks_on_supabase_transaction_port_even_if_probe_passes() {
-    // A lone idle client can make a transaction pooler pass the GUC probe;
-    // the unambiguous 6543 port still blocks.
     let check = pooler_mode_verdict("postgresql://h:6543/db", &observed("session-ok"));
     assert_eq!(check.status, CheckStatus::Block);
     assert_eq!(
@@ -87,14 +73,10 @@ fn pooler_mode_warns_when_the_probe_itself_fails() {
 fn dsn_port_parses_and_tolerates_missing() {
     assert_eq!(dsn_port("postgresql://h:6543/db"), Some(6543));
     assert_eq!(dsn_port("host=h port=6543 dbname=db"), Some(6543));
-    // A URL without a port resolves to the libpq default the connection
-    // will actually use; it is never a transaction-pooler hint.
     assert_eq!(dsn_port("postgresql://h/db"), Some(5432));
     assert_eq!(dsn_port("host=h dbname=db"), None);
     assert_eq!(dsn_port("not a dsn at all"), None);
 }
-
-// --- report formatter -------------------------------------------------------------------------
 
 #[test]
 fn format_report_renders_status_and_remedy() {
@@ -115,7 +97,6 @@ fn format_report_indents_multiline_remedy() {
         PreflightCheck::new("privileges", CheckStatus::Block, "x").with_remedy("line1\nline2")
     ]);
     assert!(report.contains("fix: line1"));
-    // Continuation lines align under the first, not re-prefixed with "fix:".
     assert!(report.contains("\n              line2"));
     assert_eq!(report.matches("fix:").count(), 1);
     let warn = format_report(&[PreflightCheck::new("x", CheckStatus::Warn, "w")]);
@@ -129,11 +110,8 @@ fn provisioning_sql_is_idempotent_and_grants_the_role() {
     assert!(sql.contains("GRANT ALL ON SCHEMA \"flywheel\" TO \"flywheel_app\";"));
 }
 
-// --- fail loud (no server) --------------------------------------------------------------------
-
 #[test]
 fn unreachable_server_blocks_on_connection_without_leaking_the_dsn() {
-    // A closed local port: connection is refused fast, no live server needed.
     let dsn = "postgresql://flywheel:hunter2@127.0.0.1:1/flywheel?connect_timeout=1";
     let outcome = run_postgres_preflight(dsn, "flywheel", PreflightOptions::default());
     assert!(outcome.blocked());
@@ -156,10 +134,8 @@ fn unreachable_server_blocks_on_connection_without_leaking_the_dsn() {
             .as_deref()
             .is_some_and(|r| r.contains("6543"))
     );
-    // Short-circuited: nothing after the connection check ran.
     assert_eq!(outcome.checks.len(), 1);
     assert!(!outcome.provisioned);
-    // The override does not provision an unreachable target either.
     let forced = run_postgres_preflight(
         dsn,
         "flywheel",
@@ -186,8 +162,6 @@ fn malformed_dsn_blocks_on_connection() {
     );
 }
 
-// --- integration against the real container ---------------------------------------------------
-
 #[test]
 fn preflight_fresh_schema_all_ok() {
     let Some(pg) = Postgres::acquire() else {
@@ -199,7 +173,6 @@ fn preflight_fresh_schema_all_ok() {
     assert_eq!(status(&outcome, "connection"), CheckStatus::Ok);
     assert_eq!(status(&outcome, "pooler mode"), CheckStatus::Ok);
     assert_eq!(status(&outcome, "privileges"), CheckStatus::Ok);
-    // Not yet initialized -> the version check is informational, not a block.
     assert_eq!(status(&outcome, "schema version"), CheckStatus::Ok);
     assert_eq!(
         outcome.check("privileges").unwrap().detail,
@@ -236,8 +209,6 @@ fn preflight_provision_creates_schema_at_current_version() {
         format!("schema '{schema}' provisioned at version {CURRENT_SCHEMA_VERSION}")
     );
 
-    // A second preflight now sees an initialized schema at the current
-    // version, owned by a role that can create objects in it.
     let again = run_postgres_preflight(&pg.dsn(), &schema, PreflightOptions::default());
     let version_check = again.check("schema version").unwrap();
     assert_eq!(version_check.status, CheckStatus::Ok);
@@ -257,8 +228,6 @@ fn preflight_incompatible_schema_version_blocks() {
         return;
     };
     let schema = pg.fresh_schema("fw_incompat");
-    // Stand up just enough of a foreign schema to look initialized at a
-    // version the store would refuse.
     pg.admin()
         .batch_execute(&format!(
             "CREATE SCHEMA \"{schema}\";
@@ -280,7 +249,6 @@ fn preflight_incompatible_schema_version_blocks() {
     let remedy = version_check.remedy.as_deref().unwrap();
     assert!(remedy.contains("DROP SCHEMA"), "{remedy}");
     assert!(remedy.contains(&schema), "{remedy}");
-    // Blocked without the override: provisioning is withheld.
     let withheld = run_postgres_preflight(
         &pg.dsn(),
         &schema,
@@ -291,7 +259,6 @@ fn preflight_incompatible_schema_version_blocks() {
     );
     assert!(!withheld.provisioned);
     assert!(withheld.check("provision").is_none());
-    // With the override the store is still refused, so provision blocks too.
     let forced = run_postgres_preflight(
         &pg.dsn(),
         &schema,
@@ -347,8 +314,6 @@ fn preflight_privileges_block_for_unprivileged_role() {
     let role = format!("fw_preflight_lowpriv_{}", std::process::id());
     let schema = pg.fresh_schema("fw_lowpriv");
     let mut admin = pg.admin();
-    // A fresh role has CONNECT (via PUBLIC) but no CREATE on the database, so
-    // it cannot create the absent target schema.
     admin
         .batch_execute(&format!(
             "DROP ROLE IF EXISTS \"{role}\"; CREATE ROLE \"{role}\" LOGIN PASSWORD 'probe-pw'"
@@ -371,12 +336,10 @@ fn preflight_privileges_block_for_unprivileged_role() {
              does not exist"
         )
     );
-    // The block hands back the exact provisioning SQL to copy-paste.
     let remedy = priv_check.remedy.as_deref().unwrap();
     assert!(remedy.contains("CREATE SCHEMA IF NOT EXISTS"), "{remedy}");
     assert!(remedy.contains("GRANT ALL ON SCHEMA"), "{remedy}");
     assert!(remedy.contains(&role), "{remedy}");
-    // The report renders the multi-line remedy under one "fix:" label.
     let report = format_report(&outcome.checks);
     assert_eq!(report.matches("fix:").count(), 1);
     assert!(report.contains(&format!(

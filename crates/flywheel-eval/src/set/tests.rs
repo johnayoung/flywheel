@@ -24,7 +24,6 @@ fn task(id: &str, base: &str, reference: &str) -> SetTask {
     }
 }
 
-/// A draft with two tasks (files written) in a repo with two commits.
 fn draft(evals: &Path, repo: &TempRepo) -> (SetDir, String, String) {
     let base = repo.commit("base", &[("a.txt", "1")]);
     let reference = repo.commit("ref", &[("a.txt", "2")]);

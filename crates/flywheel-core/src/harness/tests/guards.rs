@@ -1,6 +1,3 @@
-//! Loop guards (STUCK / THRASH), the hang watchdog, the wall-clock
-//! iteration deadline, and the checkpoint-nudge threading.
-
 use super::support::*;
 use crate::deadline_config::DeadlineConfig;
 use crate::envelope::Intent;
@@ -31,8 +28,6 @@ fn continue_with_tools(tools: Vec<crate::invoker::ToolInteraction>) -> Iteration
 fn failing_block(n: usize) -> Vec<crate::invoker::ToolInteraction> {
     (0..n).map(|i| tool_call(&format!("t{i}"), true)).collect()
 }
-
-// --- STUCK ----------------------------------------------------------------
 
 #[tokio::test]
 async fn three_consecutive_failing_calls_route_to_interrupted() {
@@ -69,7 +64,6 @@ async fn three_consecutive_failing_calls_route_to_interrupted() {
         outcome.lifecycle.blocked_requires_json.as_deref(),
         Some(format!(r#"[{{"type": "tool_loop_block", "tool_name": "Bash", "input_digest": "{digest}"}}]"#).as_str())
     );
-    // An operator transition to READY clears the snapshot.
     let mut reloaded = h.store.load_lifecycle("run-loop-stuck").unwrap().unwrap();
     reloaded.transition_to(Status::Ready, "", None).unwrap();
     assert_eq!(reloaded.blocked_requires_json, None);
@@ -97,8 +91,6 @@ async fn stuck_trips_on_final_iteration_and_preempts_cap() {
     assert!(kinds.contains(&"harness.stuck".to_string()));
     assert!(!kinds.contains(&"harness.protocol_failure".to_string()));
 }
-
-// --- THRASH ---------------------------------------------------------------
 
 #[tokio::test]
 async fn thrash_routes_to_ready_when_retries_remain() {
@@ -128,7 +120,6 @@ async fn thrash_routes_to_ready_when_retries_remain() {
         thrash[0].payload["input_digest"].as_str().unwrap().len(),
         64
     );
-    // THRASH walks through VALIDATING so the FAILED_VALIDATION edge is legal.
     assert!(
         outcome
             .lifecycle
@@ -196,8 +187,6 @@ async fn thrashing_stream_runs_to_cap_when_detectors_disabled() {
 
 #[tokio::test]
 async fn loop_guard_counters_do_not_bleed_across_attempts() {
-    // Two failing calls in attempt 1 (below threshold), two more in attempt
-    // 2: a fresh guard per attempt never reaches three.
     let h = Harness::new();
     let task = task(vec![fail_command()]);
     let mut lc = lifecycle("run-guard-fresh");
@@ -220,8 +209,6 @@ async fn loop_guard_counters_do_not_bleed_across_attempts() {
     );
 }
 
-// --- Hang watchdog --------------------------------------------------------
-
 fn fake_mclock() -> (crate::grader_transcript::MonotonicClock, Arc<Mutex<f64>>) {
     let state = Arc::new(Mutex::new(0.0f64));
     let reader = state.clone();
@@ -238,8 +225,6 @@ fn hang_config(hang_timeout: f64) -> HarnessConfig {
     }
 }
 
-/// An invoker that stalls forever once entered, advancing the fake clock
-/// past the threshold so the next watchdog tick trips.
 fn stalling_invoker(state: Arc<Mutex<f64>>) -> InvokeFn {
     Arc::new(move |_request| {
         let state = state.clone();
@@ -453,8 +438,6 @@ async fn hang_detected_lands_in_telemetry_stream_in_order() {
     );
 }
 
-// --- Wall-clock agent-iteration deadline ---------------------------------
-
 fn never_returning() -> InvokeFn {
     Arc::new(|_request| Box::pin(std::future::pending::<IterationResult>()))
 }
@@ -503,8 +486,6 @@ async fn agent_deadline_cancels_never_returning_invoker() {
 
 #[tokio::test]
 async fn agent_deadline_streaming_invoker_is_cut_off() {
-    // The bound is wall-clock, not silence: a steadily streaming invoker
-    // that the hang watchdog would never trip on is still cancelled.
     let h = Harness::new();
     let task = task(vec![]);
     let mut lc = lifecycle("run-agent-deadline-stream");
@@ -560,8 +541,6 @@ async fn agent_deadline_normal_completion_not_tripped() {
 
 #[tokio::test]
 async fn task_budget_overrides_the_agent_iteration_ceiling() {
-    // A per-task `agent_iteration_seconds` beats the policy ceiling; `0`
-    // opts the task out entirely (threads a None ceiling to the request).
     let h = Harness::new();
     let mut task = task(vec![]);
     task.budgets.agent_iteration_seconds = Some(crate::task::Seconds::Float(0.05));
@@ -590,8 +569,6 @@ async fn task_budget_overrides_the_agent_iteration_ceiling() {
         None
     );
 }
-
-// --- Checkpoint nudge threading ------------------------------------------
 
 #[tokio::test]
 async fn harness_threads_nudge_fields_onto_request() {

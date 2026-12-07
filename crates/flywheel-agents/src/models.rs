@@ -1,10 +1,3 @@
-//! Domain models: identity, probe results, run requests, and the fold output.
-//!
-//! [`CompletedRun`] is the supported product contract: one agent run drained
-//! to completion and folded into structured signals. Its field set maps
-//! one-to-one onto flywheel-core's invocation signals without this crate
-//! importing anything from core: the bridge lives above this crate.
-
 use crate::capabilities::AgentCapabilities;
 use crate::config::AgentConfiguration;
 use serde::{Deserialize, Serialize};
@@ -13,7 +6,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
-/// Token counters keyed by the vendor's counter name.
 pub type Usage = BTreeMap<String, i64>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,7 +18,6 @@ pub struct AdapterCompatibility {
     pub pinned_package_version: Option<String>,
 }
 
-/// Stable identity of one adapter. `id` is an open string, never an enum.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentDescriptor {
     pub id: String,
@@ -64,11 +55,6 @@ pub enum AssuranceLevel {
     Unknown,
 }
 
-/// Installation and authentication evidence for one agent on this host.
-///
-/// Never claims more than it can verify: `authentication_assurance`
-/// qualifies `authentication_kind`, and evidence strings must not contain
-/// secret values (names and paths only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentProbeResult {
     pub installed: bool,
@@ -103,7 +89,6 @@ impl AgentProbeResult {
     }
 }
 
-/// One run: a prompt drained to completion in a working directory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunRequest {
     pub prompt: String,
@@ -156,11 +141,6 @@ impl fmt::Display for StopReason {
     }
 }
 
-/// Why the run stopped: normalized reason plus the vendor's own string.
-///
-/// `finished` is true only when the agent emitted its terminal envelope (a
-/// stream-json `result`, a codex `turn.completed`); a crash or kill before
-/// the terminal envelope leaves it false.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StopInfo {
     pub reason: StopReason,
@@ -185,7 +165,6 @@ pub struct ToolResult {
     pub content: Option<Value>,
 }
 
-/// A tool call paired with its result (when one was observed).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolInteraction {
     pub tool_use_id: String,
@@ -206,25 +185,16 @@ pub struct PermissionDenial {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RateLimitInfo {
-    /// When the limit resets, as epoch seconds (UTC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at_epoch: Option<f64>,
-    /// The vendor's limit state: `allowed`, `allowed_warning`, or
-    /// `rejected` (a hard block until `resets_at_epoch`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
-    /// Which window tripped (e.g. `five_hour`, `seven_day`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_type: Option<String>,
-    /// The full normalized `rate.limited` payload (native info under `detail`).
     #[serde(default)]
     pub detail: serde_json::Map<String, Value>,
 }
 
-/// A vendor-specific fault recognized by the adapter's classifier.
-///
-/// `kind` is a small open vocabulary: `session_limit`, `auth`, `quota`,
-/// `infra`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentFault {
     pub kind: String,
@@ -233,7 +203,6 @@ pub struct AgentFault {
     pub resets_at_epoch: Option<f64>,
 }
 
-/// What a fault classifier may inspect. No live process access.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FaultEvidence {
     pub final_text: String,
@@ -247,9 +216,6 @@ pub struct FaultEvidence {
     pub is_error: bool,
 }
 
-/// Transport or process failure, distinct from agent output.
-///
-/// Raw evidence, no classification. The caller decides what a failure means.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunFailure {
     pub error_type: String,
@@ -262,7 +228,6 @@ pub struct RunFailure {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentExit {
-    /// Exit code, or the negated signal number when signal-terminated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub returncode: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -271,14 +236,9 @@ pub struct AgentExit {
     pub duration_seconds: Option<f64>,
 }
 
-/// One run folded to completion. The supported product contract.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompletedRun {
-    /// Every assistant text of the run, in order.
     pub final_text: String,
-    /// The text of the run's last segment that said anything. One process
-    /// can answer more than once (Claude Code re-enters its session when a
-    /// background task ends after the turn did); this is the latest answer.
     #[serde(default)]
     pub last_segment_text: String,
     pub stop: StopInfo,

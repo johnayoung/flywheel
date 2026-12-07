@@ -1,36 +1,16 @@
-//! Flake detection at the landing edge (vision M5).
-//!
-//! A landing check (the standing `verify`, a held-out oracle) that fails is
-//! rerun once on the same tree before anything parks. A check that passes
-//! on the rerun is a flake; so is one whose two failing runs share no
-//! failed test (each failed test passed in the other run on this exact
-//! tree -- Bazel's `--flaky_test_attempts` rule, per test). Only a failure
-//! the rerun confirms parks, and a confirmed failure is never re-driven
-//! on an unchanged tree. Measured on this repo's own store: 19 of 42
-//! no-change re-parks were standing-verify flakes that landed later on the
-//! same attempt; the other 23 were confirmed oracle failures re-driven
-//! three times within seconds.
-//!
-//! Pure: the callers run the commands, this decides and builds receipts.
-
 use flywheel_core::events::GateGraderReceipt;
 use regex::Regex;
 use std::sync::OnceLock;
 
-/// One run of a check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckRun {
     pub passed: bool,
-    /// Its bounded output, for the receipt.
     pub excerpt: String,
-    /// The tests its output named as failed ([`failing_tests`]).
     pub failures: Vec<String>,
     pub duration_ms: u64,
 }
 
 impl CheckRun {
-    /// A run from its full output (failed tests are read from all of it,
-    /// not only the excerpt).
     pub fn new(passed: bool, output: &str, excerpt: String, duration_ms: u64) -> Self {
         Self {
             passed,
@@ -45,8 +25,6 @@ impl CheckRun {
     }
 }
 
-/// The receipt for a check run once (`rerun: None`) or failed and rerun.
-/// `passed` is the landing's verdict: true for a pass and for a flake.
 pub fn receipt(
     name: Option<String>,
     first: &CheckRun,
@@ -77,7 +55,6 @@ pub fn receipt(
         .cloned()
         .collect();
     if !first.failures.is_empty() && !second.failures.is_empty() && shared.is_empty() {
-        // Every failed test passed in the other run on this tree.
         out.passed = true;
         out.flaky = true;
         out.failures = first
@@ -97,11 +74,6 @@ pub fn receipt(
     out
 }
 
-/// The verdict and receipts of a sequence of checks (a task's command
-/// graders, held-out oracles) run once and, when one failed, run again on
-/// the same tree: `(passed, receipts)`. The rerun decides; when it passes,
-/// the check that failed first is marked a flake, keeping that failure's
-/// output and failed tests. Receipts keep each check's total duration.
 pub fn rerun_verdict(
     first: Vec<GateGraderReceipt>,
     first_passed: bool,
@@ -110,7 +82,6 @@ pub fn rerun_verdict(
     let Some((mut second, second_passed)) = rerun.filter(|_| !first_passed) else {
         return (first_passed, first);
     };
-    // Both runs take the checks in the same order.
     for (i, receipt) in second.iter_mut().enumerate() {
         let before = first.get(i);
         if let Some(before) = before {
@@ -132,10 +103,6 @@ pub fn rerun_verdict(
     (second_passed, second)
 }
 
-/// The tests `output` names as failed, in order, each once: cargo test
-/// (`test x ... FAILED`), cargo nextest (`FAIL [ 0.7s] (3/9) bin x`),
-/// pytest (`FAILED path::test`), go test (`--- FAIL: TestX`), and jest /
-/// vitest (`FAIL path`). ANSI colour is ignored.
 pub fn failing_tests(output: &str) -> Vec<String> {
     static PATTERNS: OnceLock<(Regex, Vec<Regex>)> = OnceLock::new();
     let (ansi, patterns) = PATTERNS.get_or_init(|| {
@@ -271,19 +238,16 @@ test result: FAILED. 2 passed; 1 failed
             "the failing run's"
         );
 
-        // Different tests failed each time: each passed once on this tree.
         let b = run(false, "test x::b ... FAILED", 90);
         let disjoint = receipt(None, &a, Some(&b));
         assert!(disjoint.passed && disjoint.flaky);
         assert_eq!(disjoint.failures, ["x::a", "x::b"]);
 
-        // One failed both times: confirmed, whatever else flaked.
         let ab = run(false, "test x::a ... FAILED\ntest x::b ... FAILED", 95);
         let confirmed = receipt(None, &ab, Some(&a));
         assert!(!confirmed.passed && confirmed.reran && !confirmed.flaky);
         assert_eq!(confirmed.failures, ["x::a"]);
 
-        // No test names to compare: two failures confirm.
         let opaque = run(false, "build failed", 5);
         let both = receipt(None, &opaque, Some(&opaque));
         assert!(!both.passed && both.reran && !both.flaky);

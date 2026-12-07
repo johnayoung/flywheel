@@ -108,8 +108,8 @@ const HUB_ACTOR: &str = "hub (idle)";
 
 /// The `idle_close` value of an end the hub makes for the spec flow's
 /// cleanup (a finished piece of work, not an idle session): the same
-/// hub-as-actor end, nobody told.
-pub(super) const FLOW_CLEANUP: u64 = 0;
+/// hub-as-actor end, nobody told (a value no idle setting gives).
+pub(super) const FLOW_CLEANUP: u64 = u64::MAX;
 
 /// Who an end with `idle_close` set is by.
 fn hub_actor(idle_close: Option<u64>) -> &'static str {

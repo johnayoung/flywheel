@@ -18,6 +18,7 @@
 //!   A stopped builder's worktree and branch are always kept.
 //! - Why an item stays is kept in the spec's leftovers (written on change).
 
+use super::specs::BUILD_LOCK;
 use super::{Hub, HubEvent};
 use crate::close::{CloseChoices, SessionChoice, WorktreeChoice};
 use crate::git;
@@ -28,7 +29,7 @@ use crate::specs::{Spec, SpecState};
 use crate::state::{SessionRecord, SessionState};
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 /// The spec's own session.
 pub const ROLE_SPEC: &str = "spec";
@@ -45,6 +46,15 @@ enum Due {
     /// Stopped or withdrawn: hang it up, then remove its record (and its
     /// worktree, when clean, when `remove_worktree`).
     HangUp { remove_worktree: bool },
+}
+
+/// What a look at a branch row came to.
+enum Sweep {
+    /// Nothing of it is left.
+    Gone,
+    /// It stays; `removable`: it is due for removal but refused (the cause
+    /// may go any time), else kept by design.
+    Kept { removable: bool },
 }
 
 /// A session the flow started.
@@ -196,26 +206,33 @@ impl Hub {
             if self.stopping() {
                 return;
             }
-            let (Ok(tasks), Ok(reviews)) = (
-                self.specs.tasks(&spec.id),
-                self.specs.draft_reviews(&spec.id),
-            ) else {
-                continue;
+            // The spec, its tasks, reviews, and sessions are read whole, under
+            // the build lock: a start being linked is in all of them or none.
+            let read = {
+                let _one = BUILD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+                let (Ok(spec), Ok(tasks), Ok(reviews)) = (
+                    self.specs.get(&spec.id).map(|r| r.spec),
+                    self.specs.tasks(&spec.id),
+                    self.specs.draft_reviews(&spec.id),
+                ) else {
+                    continue;
+                };
+                let latest = reviews.iter().map(|r| r.version).max();
+                let ctx = Ctx {
+                    spec,
+                    tasks,
+                    reviews,
+                    latest,
+                    open: open.clone(),
+                };
+                let flows = self.flows_of(&ctx);
+                (ctx, flows)
             };
-            let latest = reviews.iter().map(|r| r.version).max();
-            let ctx = Ctx {
-                spec,
-                tasks,
-                reviews,
-                latest,
-                open: open.clone(),
-            };
-            self.cleanup_spec(&ctx, now);
+            self.cleanup_spec(&read.0, read.1, now);
         }
     }
 
-    fn cleanup_spec(self: &Arc<Self>, ctx: &Ctx, now: i64) {
-        let flows = self.flows_of(ctx);
+    fn cleanup_spec(self: &Arc<Self>, ctx: &Ctx, flows: Vec<Flow>, now: i64) {
         let mut live_branches: HashSet<String> = HashSet::new();
         let mut seen: HashSet<String> = HashSet::new();
         for f in &flows {
@@ -328,70 +345,112 @@ impl Hub {
             Due::End { remove_worktree } => (*remove_worktree, false),
             Due::HangUp { remove_worktree } => (*remove_worktree, true),
         };
-        // The branch and worktree are known before the session goes, so the
-        // sweep can finish what the close leaves (a builder that never
-        // reported has no branch on its task).
         if record.ending.is_some() {
             return say("ending: its work is closed once it has ended");
         }
-        if !remove_worktree {
-            let disp = ctx.disposition(&f.role, f.task.as_deref());
-            say(&disp.why);
+        // One reason per look, written before anything is done: the branch
+        // and worktree are known to the sweep before the session goes, so
+        // it can finish or list what the close leaves.
+        let keeps = ctx.disposition(&f.role, f.task.as_deref()).why;
+        let running = record.state == SessionState::Running;
+        let blocked = if running && !hang_up {
+            self.end_blocked(&record)
+        } else {
+            None
+        };
+        let reason = match (&blocked, running, hang_up) {
+            (Some(why), ..) => format!("waiting to rest: {why}"),
+            (None, true, true) => "being hung up".to_owned(),
+            (None, true, false) => "ending: its work is closed once it has ended".to_owned(),
+            (None, false, _) if remove_worktree => {
+                "closing: its worktree goes once it is clean".to_owned()
+            }
+            (None, false, _) => keeps,
+        };
+        say(&reason);
+        if blocked.is_some() {
+            return;
         }
-        match &record.state {
-            SessionState::Running if hang_up => {
-                say("being hung up");
-                self.stop_session(&f.id);
+        if running && hang_up {
+            self.stop_session(&f.id);
+        } else if running {
+            let choices = CloseChoices {
+                worktree: if remove_worktree && record.worktree.is_some() {
+                    WorktreeChoice::Remove
+                } else {
+                    WorktreeChoice::Keep
+                },
+                session: Some(SessionChoice::Remove),
+                ..Default::default()
+            };
+            if let Err(e) = self.begin_flow_end(&record, Some(choices)) {
+                say(&format!("not ended yet: {e}"));
             }
-            SessionState::Running => {
-                if !self.leases_of(&f.id).leases.is_empty() {
-                    return say("waiting to rest: it holds a lease");
-                }
-                if let Err(why) = self.at_rest(&record, true) {
-                    return say(&format!("waiting to rest: {why}"));
-                }
-                let choices = CloseChoices {
-                    worktree: if remove_worktree && record.worktree.is_some() {
-                        WorktreeChoice::Remove
-                    } else {
-                        WorktreeChoice::Keep
-                    },
-                    session: Some(SessionChoice::Remove),
-                    ..Default::default()
-                };
-                match self.begin_flow_end(&record, Some(choices)) {
-                    Ok(()) => say("ending: its work is closed once it has ended"),
-                    Err(e) => say(&format!("not ended yet: {e}")),
-                }
-            }
+        } else {
             // Its agent is gone: nothing to wait for.
-            _ => {
-                if let Some(w) = record.worktree.as_ref().filter(|_| remove_worktree) {
-                    if hang_up {
-                        // Its branch stays: it may point at work not landed
-                        // (the sweep decides).
-                        if let Err(why) = remove_clean_worktree(&ctx.spec.folder, &w.path) {
-                            say(&format!("kept: {why}"));
-                        }
-                    } else {
-                        // The close's own checks: clean, and no other session
-                        // there.
-                        let choices = CloseChoices {
-                            worktree: WorktreeChoice::Remove,
-                            ..Default::default()
-                        };
-                        self.apply_close(&record, &choices, &crate::state::new_id());
+            if let Some(w) = record.worktree.as_ref().filter(|_| remove_worktree) {
+                if hang_up {
+                    // Its branch stays: it may point at work not landed (the
+                    // sweep decides).
+                    let others = self.working_in(&w.path, &f.id);
+                    if let Err(why) = remove_clean_worktree(&ctx.spec.folder, &w.path, &others) {
+                        say(&format!("kept: {why}"));
                     }
-                }
-                match self.remove_session(&f.id) {
-                    Ok(()) => {
-                        self.drop_leftover(spec, &f.id, left::SESSION);
-                        seen.remove(&f.id);
-                    }
-                    Err(e) => say(&format!("not removed: {e}")),
+                } else {
+                    // The close's own checks: clean, and no other session there.
+                    let choices = CloseChoices {
+                        worktree: WorktreeChoice::Remove,
+                        ..Default::default()
+                    };
+                    self.apply_close(&record, &choices, &crate::state::new_id());
                 }
             }
+            match self.remove_session(&f.id) {
+                Ok(()) => {
+                    self.drop_leftover(spec, &f.id, left::SESSION);
+                    seen.remove(&f.id);
+                }
+                Err(e) => say(&format!("not removed: {e}")),
+            }
         }
+    }
+
+    /// Why running session `record` may not be ended now (the end waits and
+    /// is looked at again): a lease, a queued message, a watch of its own, or
+    /// not at rest.
+    fn end_blocked(&self, record: &SessionRecord) -> Option<String> {
+        if !self.leases_of(&record.id).leases.is_empty() {
+            return Some("it holds a lease".into());
+        }
+        let queued = self
+            .store()
+            .queue(&record.id)
+            .is_some_and(|q| q.head().is_some());
+        if queued {
+            return Some("a message is queued for it".into());
+        }
+        let waits = self
+            .store()
+            .watches()
+            .iter()
+            .any(|w| w.owner == record.id && w.filter.children.is_none());
+        if waits {
+            return Some("it keeps a watch".into());
+        }
+        self.at_rest(record, true).err()
+    }
+
+    /// The other sessions working in `path` (names).
+    fn working_in(&self, path: &Path, except: &str) -> Vec<String> {
+        self.store()
+            .sessions()
+            .iter()
+            .filter(|s| s.id != except && s.state == SessionState::Running)
+            .filter(|s| {
+                s.cwd.starts_with(path) || s.worktree.as_ref().is_some_and(|w| w.path == path)
+            })
+            .map(|s| s.name.clone())
+            .collect()
     }
 
     /// Record `reason` for `f`'s session and for the branch and worktree it
@@ -469,7 +528,15 @@ impl Hub {
             }
         }
         let rows = self.specs.leftovers(spec).unwrap_or_default();
-        if !rows.iter().any(|r| r.kind == left::BRANCH) {
+        // Only the branches whose turn it is: a kept branch is looked at
+        // again after a growing pause, so git does not run every tick for
+        // work that is kept by design.
+        let due: Vec<&Leftover> = rows
+            .iter()
+            .filter(|r| r.kind == left::BRANCH)
+            .filter(|r| !live.contains(&r.item) && self.builds.look_due(spec, &r.item, now))
+            .collect();
+        if due.is_empty() {
             return;
         }
         let Ok(worktrees) = git::linked_worktrees(folder) else {
@@ -479,87 +546,112 @@ impl Hub {
             .ok()
             .filter(|(ok, _)| *ok)
             .map(|(_, b)| b);
-        for row in rows.iter().filter(|r| r.kind == left::BRANCH) {
+        for row in due {
             if self.stopping() {
                 return;
             }
             let branch = row.item.as_str();
-            let exists = matches!(
-                git::git_answer(
-                    folder,
-                    &[
-                        "show-ref",
-                        "--verify",
-                        "--quiet",
-                        &format!("refs/heads/{branch}")
-                    ]
-                ),
-                Ok((true, _))
-            );
-            if !exists || current.as_deref() == Some(branch) {
-                // Gone (removed by hand, or deleted by the close).
-                self.drop_leftover(spec, branch, left::BRANCH);
-                self.drop_branch_worktrees(spec, branch);
-                continue;
-            }
-            if live.contains(branch) {
-                continue;
-            }
-            let disp = ctx.disposition(&row.role, row.task.as_deref());
-            let keep_row = |kind: &str, item: &str, reason: &str| {
-                self.set_leftover(&Leftover {
-                    spec_id: spec.to_owned(),
-                    item: item.to_owned(),
-                    kind: kind.into(),
-                    role: row.role.clone(),
-                    task: row.task.clone(),
-                    branch: Some(branch.to_owned()),
-                    reason: reason.to_owned(),
-                    at: now,
-                });
-            };
-            let here = worktrees
-                .iter()
-                .find(|w| w.branch.as_deref() == Some(branch));
-            if let Some(w) = here {
-                let path = w.path.to_string_lossy().into_owned();
-                if !disp.remove_worktree {
-                    keep_row(left::WORKTREE, &path, &disp.why);
-                    keep_row(left::BRANCH, branch, &disp.why);
-                    continue;
+            match self.sweep_one(ctx, row, &worktrees, current.as_deref(), now) {
+                Sweep::Gone => self.builds.look_done(spec, branch),
+                Sweep::Kept { removable } => {
+                    self.builds.look_later(
+                        spec,
+                        branch,
+                        now,
+                        if removable { 15_000 } else { 60_000 },
+                    );
                 }
-                if let Err(why) = remove_clean_worktree(folder, &w.path) {
-                    keep_row(left::WORKTREE, &path, &format!("kept: {why}"));
-                    keep_row(left::BRANCH, branch, &format!("kept: {why}"));
-                    continue;
-                }
-                self.drop_leftover(spec, &path, left::WORKTREE);
-            } else {
-                self.drop_branch_worktrees(spec, branch);
-            }
-            if !disp.delete_branch {
-                keep_row(left::BRANCH, branch, &disp.why);
-                continue;
-            }
-            match unlanded_commits(folder, branch) {
-                Ok(0) => {
-                    if git::delete_branch(folder, branch) {
-                        self.drop_leftover(spec, branch, left::BRANCH);
-                    } else {
-                        keep_row(left::BRANCH, branch, "kept: git would not delete it");
-                    }
-                }
-                Ok(n) => keep_row(
-                    left::BRANCH,
-                    branch,
-                    &format!(
-                        "kept unfinished work: {n} commit(s) whose patch is not on {}",
-                        current.as_deref().unwrap_or("the spec folder's branch")
-                    ),
-                ),
-                Err(why) => keep_row(left::BRANCH, branch, &format!("kept: {why}")),
             }
         }
+    }
+
+    /// One branch row's look: remove what is safe, keep and explain the rest.
+    fn sweep_one(
+        &self,
+        ctx: &Ctx,
+        row: &Leftover,
+        worktrees: &[git::WorktreeEntry],
+        current: Option<&str>,
+        now: i64,
+    ) -> Sweep {
+        let spec = ctx.spec.id.as_str();
+        let folder = ctx.spec.folder.as_path();
+        let branch = row.item.as_str();
+        let exists = matches!(
+            git::git_answer(
+                folder,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}")
+                ]
+            ),
+            Ok((true, _))
+        );
+        if !exists || current == Some(branch) {
+            // Gone (removed by hand, or deleted by the close).
+            self.drop_leftover(spec, branch, left::BRANCH);
+            self.drop_branch_worktrees(spec, branch);
+            return Sweep::Gone;
+        }
+        let disp = ctx.disposition(&row.role, row.task.as_deref());
+        let keep_row = |kind: &str, item: &str, reason: &str| {
+            self.set_leftover(&Leftover {
+                spec_id: spec.to_owned(),
+                item: item.to_owned(),
+                kind: kind.into(),
+                role: row.role.clone(),
+                task: row.task.clone(),
+                branch: Some(branch.to_owned()),
+                reason: reason.to_owned(),
+                at: now,
+            });
+        };
+        let removable = disp.remove_worktree;
+        let here = worktrees
+            .iter()
+            .find(|w| w.branch.as_deref() == Some(branch));
+        if let Some(w) = here {
+            let path = w.path.to_string_lossy().into_owned();
+            if !disp.remove_worktree {
+                keep_row(left::WORKTREE, &path, &disp.why);
+                keep_row(left::BRANCH, branch, &disp.why);
+                return Sweep::Kept { removable };
+            }
+            let others = self.working_in(&w.path, "");
+            if let Err(why) = remove_clean_worktree(folder, &w.path, &others) {
+                keep_row(left::WORKTREE, &path, &format!("kept: {why}"));
+                keep_row(left::BRANCH, branch, &format!("kept: {why}"));
+                return Sweep::Kept { removable };
+            }
+            self.drop_leftover(spec, &path, left::WORKTREE);
+        } else {
+            self.drop_branch_worktrees(spec, branch);
+        }
+        if !disp.delete_branch {
+            keep_row(left::BRANCH, branch, &disp.why);
+            return Sweep::Kept { removable };
+        }
+        match unlanded_commits(folder, branch) {
+            Ok(0) => {
+                if git::delete_branch(folder, branch) {
+                    self.drop_leftover(spec, branch, left::BRANCH);
+                    return Sweep::Gone;
+                }
+                keep_row(left::BRANCH, branch, "kept: git would not delete it");
+            }
+            Ok(n) => keep_row(
+                left::BRANCH,
+                branch,
+                &format!(
+                    "kept unfinished work: {n} commit(s) whose patch is not on {}",
+                    current.unwrap_or("the spec folder's branch")
+                ),
+            ),
+            Err(why) => keep_row(left::BRANCH, branch, &format!("kept: {why}")),
+        }
+        Sweep::Kept { removable }
     }
 
     /// Drop the worktree rows of `branch`.
@@ -583,7 +675,10 @@ fn unlanded_commits(folder: &Path, branch: &str) -> Result<usize, String> {
 
 /// Remove the worktree at `path` (never forced): refused with the reason
 /// while it holds uncommitted or untracked files.
-fn remove_clean_worktree(folder: &Path, path: &Path) -> Result<(), String> {
+fn remove_clean_worktree(folder: &Path, path: &Path, others: &[String]) -> Result<(), String> {
+    if !others.is_empty() {
+        return Err(format!("{} also work there", others.join(", ")));
+    }
     if !path.is_dir() {
         git::git_answer(folder, &["worktree", "prune"])?;
         return Ok(());

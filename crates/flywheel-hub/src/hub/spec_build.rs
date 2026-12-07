@@ -56,12 +56,36 @@ pub(crate) struct BuildRuntime {
     /// Specs whose tasks' branches the cleanup already looked at since this
     /// hub started.
     swept: Mutex<HashSet<String>>,
+    /// Branch looks to come: (spec, branch) -> (next look, pause after it).
+    looks: Mutex<std::collections::HashMap<(String, String), (i64, i64)>>,
 }
 
 impl BuildRuntime {
     /// Whether this is the first look at spec `id` since the hub started.
     pub(super) fn sweep_once(&self, id: &str) -> bool {
         lock(&self.swept).insert(id.to_owned())
+    }
+
+    /// Whether it is time to look at `branch` of spec `id` again.
+    pub(super) fn look_due(&self, id: &str, branch: &str, now: i64) -> bool {
+        lock(&self.looks)
+            .get(&(id.to_owned(), branch.to_owned()))
+            .is_none_or(|(next, _)| now >= *next)
+    }
+
+    /// `branch` stays: look again after a pause that doubles up to `cap` ms.
+    pub(super) fn look_later(&self, id: &str, branch: &str, now: i64, cap: i64) {
+        let mut looks = lock(&self.looks);
+        let key = (id.to_owned(), branch.to_owned());
+        let gap = looks
+            .get(&key)
+            .map_or(TICK_EVERY_MS, |(_, gap)| (gap * 2).min(cap));
+        looks.insert(key, (now + gap, gap));
+    }
+
+    /// Nothing of `branch` is left.
+    pub(super) fn look_done(&self, id: &str, branch: &str) {
+        lock(&self.looks).remove(&(id.to_owned(), branch.to_owned()));
     }
 }
 

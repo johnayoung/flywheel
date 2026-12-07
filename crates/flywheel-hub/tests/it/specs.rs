@@ -5468,3 +5468,43 @@ async fn cleanup_applies_to_specs_finished_before_it_shipped() {
         .await;
     hub.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cleanup_finishes_what_the_close_leaves_of_a_session_that_already_exited() {
+    let hub = TestHub::start().await;
+    let l = hub.landed_first().await;
+    std::fs::write(l.b.path.join("scratch.txt"), "x").unwrap();
+    // Both sessions are gone before the cleanup first looks at them, and
+    // it holds no row of theirs.
+    for sid in [&l.b.sid, &l.r.sid] {
+        hub.post(&format!("/api/sessions/{sid}/kill"), json!({}))
+            .await;
+    }
+    let store = SpecStore::new(&hub.dir.path().join("state"));
+    hub.ticks_until("both exited", async || {
+        let mut all = true;
+        for sid in [&l.b.sid, &l.r.sid] {
+            all &= hub
+                .session_view(sid)
+                .await
+                .is_none_or(|v| v["state"] != "running");
+        }
+        all
+    })
+    .await;
+    for row in store.leftovers(&l.id).unwrap() {
+        if row.role != "draft_reviewer" {
+            store.clear_leftover(&l.id, &row.item, &row.kind).unwrap();
+        }
+    }
+    hub.wait_gone(&l.r.sid).await;
+    hub.wait_gone(&l.b.sid).await;
+    // The reviewer's branch was kept by the close (a rebased landing): the
+    // sweep deletes it. The builder's dirty worktree is listed, not lost.
+    hub.wait_branch_gone(&l.r.branch).await;
+    assert!(!l.r.path.exists());
+    let path = l.b.path.to_string_lossy().into_owned();
+    hub.wait_reason(&l.id, "worktree", &path, "untracked").await;
+    assert!(l.b.path.join("scratch.txt").exists() && hub.branch_exists(&l.b.branch));
+    hub.shutdown().await;
+}

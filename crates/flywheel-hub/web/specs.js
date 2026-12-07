@@ -565,14 +565,19 @@ window.FwHubSpecs = function (ctx) {
       const n = tasks.length;
       const landed = tasks.filter((t) => t.state === "landed").length;
       if (r.built || (n && landed === n)) return `Built: ${plural(n, "task")} landed`;
-      const at = tasks.find((t) => t.state !== "landed");
+      const nth = (t) => `task ${tasks.indexOf(t) + 1} of ${n}`;
+      const stopped = tasks.find((t) => t.state === "stopped");
+      if (stopped) return `Needs you: ${nth(stopped)} stopped (Retry or Withdraw)`;
+      const starting = tasks.find((t) => t.state === "starting");
+      if (starting) return `Needs you: ${nth(starting)} waits for you to allow its session to start`;
+      const live = tasks.filter((t) => ["building", "in_review", "landing"].includes(t.state));
+      if (live.length > 1) return `Building: ${live.length} tasks at once, ${landed} of ${n} landed; nothing needed from you`;
+      const at = live[0] || tasks.find((t) => t.state !== "landed");
       if (!at) return "Approved and locked";
-      const k = `task ${landed + 1} of ${n}`;
-      if (at.state === "stopped") return `Needs you: ${k} stopped (Retry or Withdraw)`;
-      if (at.state === "starting") return `Needs you: ${k} waits for you to allow its session to start`;
-      const fixing = at.state === "building" && (at.reason || "").startsWith("sent back");
-      const doing = fixing ? "being fixed after its review" : { pending: "about to start", building: "building", in_review: "in review", landing: "landing" }[at.state] || at.state;
-      return `Building: ${k} ${doing}; nothing needed from you`;
+      const why = at.state === "building" ? at.reason || "" : "";
+      const fixing = why.startsWith("sent back") ? "being fixed after its review" : why.startsWith("checks failed") ? "being fixed after its checks failed" : why === "running its checks" ? "having its checks run" : "";
+      const doing = fixing || { pending: "about to start", building: "building", in_review: "in review", landing: "landing" }[at.state] || at.state;
+      return `Building: ${nth(at)} ${doing}; nothing needed from you`;
     }
     if (ph === "ready") {
       const v = reviewOf(r);

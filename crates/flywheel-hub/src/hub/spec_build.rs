@@ -41,6 +41,25 @@ const NUDGE_AFTER_MS: i64 = 90_000;
 const REVIEW_ROUNDS: i64 = 3;
 /// How a task's reason begins while its builder fixes a review's findings.
 pub(crate) const SENT_BACK: &str = "sent back";
+/// How a task's reason reads while the hub runs its command checks.
+pub(crate) const CHECKING: &str = "running its checks";
+/// How a task's reason begins while its builder fixes checks that failed.
+pub(crate) const CHECKS_FAILED: &str = "checks failed";
+/// Times one builder's branch may fail its command checks before the build
+/// stops.
+const CHECK_ROUNDS: u32 = 5;
+/// The longest one command check may run.
+const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90 * 60);
+/// The tail of a failed check's output sent to the builder.
+const CHECK_TAIL_CHARS: usize = 1200;
+/// The report the hub writes for a builder whose turn ended on committed
+/// work with no report of its own.
+const UNREPORTED: &str = "(no report: the builder's turn ended on committed work, which the hub \
+     took as done)";
+/// Tasks of one spec in flight at once (starting to landing).
+pub(super) const MAX_ACTIVE_TASKS: usize = 3;
+/// One landing at a time on this hub: each lands on what the last left.
+static LAND_ONE: Mutex<()> = Mutex::new(());
 /// How long a landing may wait on another `fw land` that holds its task
 /// claim (one the previous hub left running) before it counts as stopped.
 const CLAIM_WAIT_MS: i64 = 2 * 60 * 60 * 1000;
@@ -64,6 +83,11 @@ pub(crate) struct BuildRuntime {
     /// Sessions told once that their turn ended without the report the
     /// build waits on.
     nudged: Mutex<HashSet<String>>,
+    /// Tasks whose command checks run now: (spec, task). The tick leaves
+    /// such a task alone.
+    checking: Mutex<HashSet<(String, String)>>,
+    /// Times a task's checks failed since its builder started.
+    check_tries: Mutex<std::collections::HashMap<(String, String), u32>>,
     last_tick: AtomicI64,
     /// Specs whose tasks' branches the cleanup already looked at since this
     /// hub started.
@@ -414,7 +438,6 @@ impl Hub {
             .into())
             .into());
         };
-        let spec = self.specs.get(&spec_id).map_err(spec_err)?.spec;
         if task.state != build::BUILDING {
             return Err(StateError::Conflict(format!(
                 "task {} is {} already: its builder reports once",
@@ -434,63 +457,270 @@ impl Hub {
             let _ = self.specs.set_report(&spec_id, &task.task_id, summary);
             return Ok("Recorded: the build stops here and the operator is told.".into());
         }
+        self.submit_done(&spec_id, &task, session, summary)
+    }
+
+    /// The builder `session` of `task` is done at its branch's head: the
+    /// hub runs the task's command checks there, and a pass goes to review.
+    fn submit_done(
+        self: &Arc<Self>,
+        spec_id: &str,
+        task: &SpecTask,
+        session: &str,
+        summary: &str,
+    ) -> Result<String, HubError> {
         let (branch, base, head) = match self.branch_of(session) {
             Ok(found) => found,
             Err(why) => {
-                self.stop_task(&spec_id, &task.task_id, &[build::BUILDING], &why);
+                self.stop_task(spec_id, &task.task_id, &[build::BUILDING], &why);
                 return Err(StateError::Invalid(why).into());
             }
         };
-        // Sent back by a review: the same head would only be read again.
-        let sent_back = task
+        // Back from a review or failed checks: the same head would only be
+        // read again.
+        let came_back = task
             .reason
             .as_deref()
-            .is_some_and(|r| r.starts_with(SENT_BACK));
-        if sent_back && task.head.as_deref() == Some(head.as_str()) {
+            .is_some_and(|r| r.starts_with(SENT_BACK) || r.starts_with(CHECKS_FAILED));
+        if came_back && task.head.as_deref() == Some(head.as_str()) {
             return Err(StateError::Invalid(format!(
-                "task {} was sent back by its review and has no new commit since ({head}): \
-                 commit your fixes, then report again",
+                "task {} came back to you and has no new commit since ({head}): commit your \
+                 fixes, then report again",
                 task.task_id
             ))
             .into());
         }
+        let key = (spec_id.to_owned(), task.task_id.clone());
+        if !lock(&self.builds.checking).insert(key.clone()) {
+            return Err(StateError::Conflict(format!(
+                "the hub is running task {}'s checks already",
+                task.task_id
+            ))
+            .into());
+        }
+        let done = |hub: &Self| {
+            lock(&hub.builds.checking).remove(&key);
+        };
         let moved = self.specs.move_task(
-            &spec_id,
+            spec_id,
             &task.task_id,
+            &[build::BUILDING],
+            build::BUILDING,
+            Some(CHECKING),
+            now_ms(),
+        );
+        if !matches!(moved, Ok(true)) {
+            done(self);
+            return Err(
+                StateError::Conflict(format!("task {} moved on already", task.task_id)).into(),
+            );
+        }
+        if let Err(e) =
+            self.specs
+                .set_submission(spec_id, &task.task_id, &branch, &base, &head, summary)
+        {
+            done(self);
+            return Err(spec_err(e));
+        }
+        self.spec_changed(
+            spec_id,
+            "spec.build",
+            Some(session),
+            json!({ "spec": spec_id, "task": task.task_id, "reported": "done" }),
+        );
+        let commands: Vec<build::TaskCheck> = task
+            .checks
+            .iter()
+            .filter(|c| c.kind == "command" && !c.how.trim().is_empty())
+            .cloned()
+            .collect();
+        let dir = self
+            .store()
+            .session(session)
+            .ok()
+            .and_then(|s| s.worktree.as_ref().map(|w| w.path.clone()));
+        let (Some(dir), false) = (dir, commands.is_empty()) else {
+            done(self);
+            self.to_review(spec_id, &task.task_id, session, &head);
+            return Ok(
+                "Recorded: one reviewer reads your branch; the hub lands it on a pass. End your \
+                 turn."
+                    .into(),
+            );
+        };
+        let hub = Arc::clone(self);
+        let run = (key.clone(), session.to_owned(), head.clone());
+        let spawned = std::thread::Builder::new()
+            .name("hub-spec-check".into())
+            .spawn(move || {
+                let ((spec, task), session, head) = run;
+                hub.run_task_checks(&spec, &task, &session, &head, &commands, &dir);
+                lock(&hub.builds.checking).remove(&(spec, task));
+            });
+        if let Err(e) = spawned {
+            done(self);
+            eprintln!(
+                "fw hub: spec {spec_id}: cannot run the checks of {}: {e}",
+                task.task_id
+            );
+            self.to_review(spec_id, &task.task_id, session, &head);
+        }
+        Ok(
+            "Recorded: the hub runs this task's command checks on your branch now. A failure \
+             comes back to you with its output; a pass goes to one reviewer, and the hub lands \
+             the branch when the review passes. End your turn."
+                .into(),
+        )
+    }
+
+    /// Run `checks` in the builder's worktree `dir` at `head`: all pass, the
+    /// task goes to review; else the failures go back to its builder.
+    fn run_task_checks(
+        self: &Arc<Self>,
+        spec_id: &str,
+        task_id: &str,
+        session: &str,
+        head: &str,
+        checks: &[build::TaskCheck],
+        dir: &std::path::Path,
+    ) {
+        let work = self.spec_work();
+        let out_dir = self.state_dir().join("spec-checks");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let env = crate::watch::check_env();
+        let mut failed: Vec<String> = Vec::new();
+        let mut detail = String::new();
+        for c in checks {
+            // A hub that stops leaves the task as it is: the next hub runs
+            // the checks again from the builder's rest.
+            if self.stopping() {
+                return;
+            }
+            let how = work
+                .as_ref()
+                .map_or_else(|| c.how.clone(), |w| w.check_command(&c.how));
+            // Checks are bash command lines (the task loader's rule).
+            let command = format!("bash -c '{}'", how.replace('\'', "'\\''"));
+            let out = out_dir.join(format!("{task_id}-{}.out", c.id));
+            let run = crate::check::run(&command, dir, &env, &out, CHECK_TIMEOUT);
+            if run.passed() {
+                continue;
+            }
+            let tail: Vec<char> = run.output.chars().rev().take(CHECK_TAIL_CHARS).collect();
+            let tail: String = tail.into_iter().rev().collect();
+            failed.push(c.id.clone());
+            detail.push_str(&format!(
+                "\n- {}: `{}` -> {}\n{}\n",
+                c.id,
+                c.how,
+                run.status(),
+                tail.trim()
+            ));
+        }
+        let key = (spec_id.to_owned(), task_id.to_owned());
+        if failed.is_empty() {
+            lock(&self.builds.check_tries).remove(&key);
+            self.to_review(spec_id, task_id, session, head);
+            return;
+        }
+        let tries = {
+            let mut all = lock(&self.builds.check_tries);
+            let n = all.entry(key.clone()).or_insert(0);
+            *n += 1;
+            *n
+        };
+        let names = failed.join(", ");
+        if tries >= CHECK_ROUNDS {
+            lock(&self.builds.check_tries).remove(&key);
+            self.stop_task(
+                spec_id,
+                task_id,
+                &[build::BUILDING],
+                &format!(
+                    "its command checks still fail after {tries} tries: {names}. Last \
+                     output:{detail}"
+                ),
+            );
+            return;
+        }
+        let moved = self.specs.move_task(
+            spec_id,
+            task_id,
+            &[build::BUILDING],
+            build::BUILDING,
+            Some(&format!(
+                "{CHECKS_FAILED}: {names} (try {tries} of {CHECK_ROUNDS})"
+            )),
+            now_ms(),
+        );
+        if !matches!(moved, Ok(true)) {
+            return;
+        }
+        self.spec_changed(
+            spec_id,
+            "spec.build",
+            None,
+            json!({ "spec": spec_id, "task": task_id, "checks_failed": failed }),
+        );
+        let prompt = format!(
+            "From the flywheel hub: I ran this task's command checks on your branch at {} and \
+             these failed (try {tries} of {CHECK_ROUNDS}):\n{detail}\nFix them on this same \
+             branch, commit, then call mcp__flywheel__build_report again: the hub runs every \
+             check again. If a check cannot pass as written, call build_report with status \
+             \"blocked\" and say why; do not work around it.",
+            &head[..8.min(head.len())]
+        );
+        if let Err(e) = self.send_or_queue(session, &prompt) {
+            eprintln!("fw hub: telling {session} its checks failed: {e}");
+        }
+    }
+
+    /// The checks of `task_id` passed at `head` (or it has none): one
+    /// reviewer reads the branch.
+    fn to_review(self: &Arc<Self>, spec_id: &str, task_id: &str, session: &str, head: &str) {
+        let Ok(spec) = self.specs.get(spec_id).map(|r| r.spec) else {
+            return;
+        };
+        // Only what was checked is reviewed: a commit made meanwhile is
+        // taken at the builder's next rest.
+        if !matches!(self.branch_of(session), Ok((_, _, now)) if now == head) {
+            let _ = self.specs.move_task(
+                spec_id,
+                task_id,
+                &[build::BUILDING],
+                build::BUILDING,
+                Some("its branch moved while its checks ran"),
+                now_ms(),
+            );
+            return;
+        }
+        let moved = self.specs.move_task(
+            spec_id,
+            task_id,
             &[build::BUILDING],
             build::REVIEW,
             None,
             now_ms(),
         );
         if !matches!(moved, Ok(true)) {
-            return Err(
-                StateError::Conflict(format!("task {} moved on already", task.task_id)).into(),
-            );
+            return;
         }
-        self.specs
-            .set_submission(&spec_id, &task.task_id, &branch, &base, &head, summary)
-            .map_err(spec_err)?;
-        let task = SpecTask {
-            branch: Some(branch),
-            base: Some(base),
-            head: Some(head),
-            report: Some(summary.to_owned()),
-            ..task
+        let task = self
+            .specs
+            .tasks(spec_id)
+            .ok()
+            .and_then(|t| t.into_iter().find(|t| t.task_id == task_id));
+        let Some(task) = task else {
+            return;
         };
-        self.spec_changed(
-            &spec_id,
-            "spec.build",
-            Some(session),
-            json!({ "spec": spec_id, "task": task.task_id, "reported": "done" }),
-        );
         match self.start_reviewer(&spec, &task) {
             Ok(Opened::Started(_)) => {}
             Ok(Opened::Waiting { request, .. }) => {
                 // Only while it is still in review: a withdrawal in between
                 // stands.
                 let waiting = self.specs.move_task(
-                    &spec_id,
-                    &task.task_id,
+                    spec_id,
+                    task_id,
                     &[build::REVIEW],
                     build::REVIEW,
                     Some(&format!(
@@ -501,26 +731,28 @@ impl Hub {
                 );
                 // Withdrawn meanwhile: the request just lodged is for nothing.
                 if !matches!(waiting, Ok(true))
-                    && let Ok(now) = self.specs.tasks(&spec_id)
-                    && let Some(t) = now.iter().find(|t| t.task_id == task.task_id)
+                    && let Ok(now) = self.specs.tasks(spec_id)
+                    && let Some(t) = now.iter().find(|t| t.task_id == task_id)
                 {
                     self.drop_start(t);
                 }
             }
             Err(why) => {
                 self.stop_task(
-                    &spec_id,
-                    &task.task_id,
+                    spec_id,
+                    task_id,
                     &[build::REVIEW],
                     &format!("the reviewer could not start: {why}"),
                 );
             }
         }
+        self.spec_changed(
+            spec_id,
+            "spec.build",
+            Some(session),
+            json!({ "spec": spec_id, "task": task_id, "checks": "passed" }),
+        );
         self.emit(HubEvent::Sessions);
-        Ok(
-            "Recorded: one reviewer reads your branch; the hub lands it on a pass. End your turn."
-                .into(),
-        )
     }
 
     /// A builder session's branch, the commit it forked from, and its
@@ -594,8 +826,9 @@ impl Hub {
             }
         }
         focus.push_str(&format!(
-            "\nThe builder's report: {}\nRead the spec's Decisions: they are binding. Run each \
-             command check above and say which fail. NOT_READY if a criterion is not met. Do not \
+            "\nThe builder's report: {}\nRead the spec's Decisions: they are binding. The hub \
+             ran every command check above on this head and each passed: rerun one only if you \
+             doubt what it proves. NOT_READY if a criterion is not met. Do not \
              run fw land: the hub lands the branch on a pass.",
             task.report.as_deref().unwrap_or("none")
         ));
@@ -849,6 +1082,7 @@ impl Hub {
         let Some((program, rest)) = argv.split_first() else {
             return stop("no land command".into());
         };
+        let _one = lock(&LAND_ONE);
         let out = std::process::Command::new(program)
             .args(rest)
             .current_dir(&record.spec.folder)
@@ -1268,19 +1502,56 @@ impl Hub {
         now - since.max(seen)
     }
 
-    /// Tell `sid` once per building period (begun at `since`), when it has sat at rest for `NUDGE_AFTER_MS`, that the
-    /// build waits on a report it has not made.
-    fn nudge_unreported(&self, sid: &str, since: i64, now: i64, prompt: &str) {
-        let at_rest = self.agent_status(sid).is_some_and(|status| {
-            matches!(status.state, State::Done | State::Idle)
-                && now - status.since.timestamp_millis() >= NUDGE_AFTER_MS
-        });
-        if !at_rest || !lock(&self.builds.nudged).insert(format!("{sid}:{since}")) {
+    /// The builder `sid` of `t` sits at rest with no report: once per rest,
+    /// committed work on a clean worktree is taken as its report; else it
+    /// is told what the build waits on.
+    fn rest_without_report(self: &Arc<Self>, spec: &str, t: &SpecTask, sid: &str, now: i64) {
+        let Some(status) = self.agent_status(sid) else {
+            return;
+        };
+        let since = status.since.timestamp_millis();
+        if !matches!(status.state, State::Done | State::Idle) || now - since < NUDGE_AFTER_MS {
             return;
         }
+        if !lock(&self.builds.nudged).insert(format!("{sid}:{since}")) {
+            return;
+        }
+        if self.committed_unreported(t, sid) {
+            if let Err(e) = self.submit_done(spec, t, sid, UNREPORTED) {
+                eprintln!(
+                    "fw hub: spec {spec}: taking {}'s branch as done: {e:?}",
+                    t.task_id
+                );
+            }
+            return;
+        }
+        let prompt = "From the flywheel hub: your turn ended, but the build of your task only \
+                      moves on when your work is committed on a clean worktree, or you call \
+                      mcp__flywheel__build_report {status, summary}. If the work is done, \
+                      commit it and call build_report with status \"done\"; if you cannot go \
+                      on, with status \"blocked\" and why. Otherwise carry on with the task.";
         if let Err(e) = self.send_or_queue(sid, prompt) {
             eprintln!("fw hub: telling {sid} to report: {e}");
         }
+    }
+
+    /// Whether builder `sid` of `t` stands on a commit the hub has not
+    /// taken yet (or whose checks a restart cut short), with nothing
+    /// uncommitted.
+    fn committed_unreported(&self, t: &SpecTask, sid: &str) -> bool {
+        let Ok((_, _, head)) = self.branch_of(sid) else {
+            return false;
+        };
+        let fresh =
+            t.head.as_deref() != Some(head.as_str()) || t.reason.as_deref() == Some(CHECKING);
+        let clean = self
+            .store()
+            .session(sid)
+            .ok()
+            .and_then(|s| s.worktree.as_ref().map(|w| w.path.clone()))
+            .and_then(|path| git::status(&path, None).ok())
+            .is_some_and(|st| st.dirty + st.untracked == 0);
+        fresh && clean
     }
 
     /// Look at every live build as of `now`: stop a task whose builder or
@@ -1364,6 +1635,10 @@ impl Hub {
                 let Some(sid) = t.session_id.as_deref() else {
                     return;
                 };
+                // Its checks run: nothing else is its turn.
+                if lock(&self.builds.checking).contains(&(spec.to_owned(), t.task_id.clone())) {
+                    return;
+                }
                 if let Some(gone) = self.session_gone(sid) {
                     self.stop_task_at(
                         spec,
@@ -1381,16 +1656,7 @@ impl Hub {
                         &format!("the builder was {quiet}"),
                     );
                 } else {
-                    self.nudge_unreported(
-                        sid,
-                        t.updated_at,
-                        now,
-                        "From the flywheel hub: your turn ended, but the build of your task \
-                         only moves on when you call mcp__flywheel__build_report {status, \
-                         summary}; a written summary does not count. If the work is committed \
-                         and done, call it now with status \"done\"; if you cannot go on, with \
-                         status \"blocked\" and why. Otherwise carry on with the task.",
-                    );
+                    self.rest_without_report(spec, t, sid, now);
                 }
             }
             build::STARTING => {

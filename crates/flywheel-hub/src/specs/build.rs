@@ -101,8 +101,8 @@ fn part_slug(name: &str) -> String {
 
 /// The tasks of `draft` for spec `name`, in build order.
 ///
-/// A criterion goes to the part that names it, else to the milestone that
-/// names it (a milestone with parts: to its first part); one that names
+/// A criterion goes to the part that names it (the last of several, which
+/// then waits for the others), else to the milestone that names it (a milestone with parts: to its first part); one that names
 /// neither goes to the last task. A draft with no milestones is one task.
 pub fn plan(name: &str, draft: &Draft) -> Vec<PlannedTask> {
     // (milestone name, part name, what, notes, part criteria ids)
@@ -167,9 +167,11 @@ pub fn plan(name: &str, draft: &Draft) -> Vec<PlannedTask> {
     let mut assigned: Vec<Vec<&Criterion>> = vec![Vec::new(); slots.len()];
     let last = slots.len() - 1;
     for c in &draft.criteria {
+        // Named by several parts: it gates the last of them, which waits
+        // for the others (it can only pass once all are done).
         let slot = slots
             .iter()
-            .position(|s| s.grouped && s.ids.contains(&c.id))
+            .rposition(|s| s.grouped && s.ids.contains(&c.id))
             .or_else(|| {
                 slots
                     .iter()
@@ -197,7 +199,7 @@ pub fn plan(name: &str, draft: &Draft) -> Vec<PlannedTask> {
             k += 1;
         }
         taken.push(id.clone());
-        let prerequisites = if slot.index == 0 {
+        let mut prerequisites: Vec<String> = if slot.index == 0 {
             Vec::new()
         } else {
             tasks
@@ -207,6 +209,15 @@ pub fn plan(name: &str, draft: &Draft) -> Vec<PlannedTask> {
                 .map(|(t, _)| t.id.clone())
                 .collect()
         };
+        // Earlier parts that share one of this part's criteria come first.
+        for (t, earlier) in tasks.iter().zip(&slots) {
+            let shares = earlier.grouped
+                && criteria.iter().any(|c| earlier.ids.contains(&c.id))
+                && !prerequisites.contains(&t.id);
+            if shares {
+                prerequisites.push(t.id.clone());
+            }
+        }
         let what = slot.what.clone();
         let goal = match &slot.part {
             Some(p) => format!(
@@ -297,10 +308,12 @@ pub fn brief(spec: &Spec, task: &SpecTask, export: &str) -> String {
     }
     out.push_str(
         "\nWork in this worktree on its own branch; commit your work there. Do not merge, push, \
-         or land: the hub lands the branch. Run each command check before you report. When you \
-         are done, end your turn with a report: the outcome first, then the branch and commit, \
-         then each check and its result. If the spec or a criterion cannot be met as written, \
-         stop and say so in the report; do not work around it.",
+         or land: the hub lands the branch. When your work is committed, call \
+         mcp__flywheel__build_report with status \"done\" and a summary (the outcome, then \
+         what the reviewer should know): the hub then runs each command check above on your \
+         branch itself; a failure comes back to you with its output, a pass goes to review. \
+         If the spec or a criterion cannot be met as written, call it with status \"blocked\" \
+         and why; do not work around it.",
     );
     out
 }

@@ -43,6 +43,11 @@ pub trait SpecWork: Send + Sync {
     /// The argv that lands `branch` as task `task` of `folder` (run in
     /// `folder`; see [`FlywheelProvider::land_command`]).
     fn land_command(&self, folder: &Path, branch: &str, task: &str) -> Vec<String>;
+    /// The command the hub runs for a task's command check `how` in its
+    /// builder's worktree: the check itself.
+    fn check_command(&self, how: &str) -> String {
+        how.to_owned()
+    }
 }
 
 /// A flywheel provider as the spec flow's writer.
@@ -800,69 +805,82 @@ impl Hub {
             return Ok(());
         }
         let tasks = self.specs.tasks(id).map_err(spec_err)?;
-        let busy = |t: &SpecTask| {
-            [
-                build::BUILDING,
-                build::STARTING,
-                build::REVIEW,
-                build::LANDING,
-                build::STOPPED,
-            ]
-            .contains(&t.state.as_str())
-        };
-        if tasks.iter().any(busy) {
+        // A stopped task waits on the operator: nothing new starts beside it.
+        if tasks.iter().any(|t| t.state == build::STOPPED) {
             return Ok(());
         }
-        let ready = tasks.iter().find(|t| {
-            t.state == build::PENDING
-                && t.prerequisites.iter().all(|p| {
-                    tasks
-                        .iter()
-                        .any(|o| o.task_id == *p && o.state == build::LANDED)
-                })
-        });
-        let Some(task) = ready else {
-            return Ok(());
-        };
-        match self.start_builder(&record.spec, task) {
-            Ok(Opened::Started(view)) => {
-                self.link_builder(id, &task.task_id, &view.record.id);
+        let mut active = tasks
+            .iter()
+            .filter(|t| {
+                [
+                    build::BUILDING,
+                    build::STARTING,
+                    build::REVIEW,
+                    build::LANDING,
+                ]
+                .contains(&t.state.as_str())
+            })
+            .count();
+        // Every task whose prerequisites landed builds beside the others, in
+        // its own worktree; their landings go one at a time.
+        let ready: Vec<&SpecTask> = tasks
+            .iter()
+            .filter(|t| {
+                t.state == build::PENDING
+                    && t.prerequisites.iter().all(|p| {
+                        tasks
+                            .iter()
+                            .any(|o| o.task_id == *p && o.state == build::LANDED)
+                    })
+            })
+            .collect();
+        let mut stopped = false;
+        for task in ready {
+            if stopped || active >= super::spec_build::MAX_ACTIVE_TASKS || self.stopping() {
+                break;
             }
-            Ok(Opened::Waiting { request, .. }) => {
-                self.specs
-                    .set_task(
-                        id,
-                        &task.task_id,
-                        build::STARTING,
-                        None,
-                        Some(&format!(
-                            "waiting for you to allow the builder's start (request {})",
-                            request.id
-                        )),
-                        now_ms(),
-                    )
-                    .map_err(spec_err)?;
+            active += 1;
+            match self.start_builder(&record.spec, task) {
+                Ok(Opened::Started(view)) => {
+                    self.link_builder(id, &task.task_id, &view.record.id);
+                }
+                Ok(Opened::Waiting { request, .. }) => {
+                    self.specs
+                        .set_task(
+                            id,
+                            &task.task_id,
+                            build::STARTING,
+                            None,
+                            Some(&format!(
+                                "waiting for you to allow the builder's start (request {})",
+                                request.id
+                            )),
+                            now_ms(),
+                        )
+                        .map_err(spec_err)?;
+                }
+                Err(why) => {
+                    let _ = self.specs.set_start(id, &task.task_id, None);
+                    self.specs
+                        .set_task(
+                            id,
+                            &task.task_id,
+                            build::STOPPED,
+                            None,
+                            Some(&why.to_string()),
+                            now_ms(),
+                        )
+                        .map_err(spec_err)?;
+                    stopped = true;
+                }
             }
-            Err(why) => {
-                let _ = self.specs.set_start(id, &task.task_id, None);
-                self.specs
-                    .set_task(
-                        id,
-                        &task.task_id,
-                        build::STOPPED,
-                        None,
-                        Some(&why.to_string()),
-                        now_ms(),
-                    )
-                    .map_err(spec_err)?;
-            }
+            self.spec_changed(
+                id,
+                "spec.build",
+                None,
+                json!({ "spec": id, "task": task.task_id }),
+            );
         }
-        self.spec_changed(
-            id,
-            "spec.build",
-            None,
-            json!({ "spec": id, "task": task.task_id }),
-        );
         self.emit(HubEvent::Sessions);
         Ok(())
     }

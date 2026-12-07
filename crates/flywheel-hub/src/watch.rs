@@ -125,7 +125,7 @@ const MAX_CHECKS_RUNNING: usize = 16;
 const CHECKS_DIR: &str = "checks";
 
 /// A check's environment: the hub's own, minus the hub's variables.
-fn check_env() -> Vec<(String, String)> {
+pub(crate) fn check_env() -> Vec<(String, String)> {
     std::env::vars()
         .filter(|(k, _)| !k.starts_with("FLYWHEEL_HUB_") && !k.starts_with("FW_HUB_"))
         .collect()

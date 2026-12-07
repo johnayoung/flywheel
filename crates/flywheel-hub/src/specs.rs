@@ -1929,12 +1929,15 @@ const RESUME_MESSAGES: usize = 4;
 const RESUME_MESSAGE_CHARS: usize = 600;
 
 /// What a command check is, told to the spec session at start and resume;
-/// spec_draft refuses a draft that breaks it.
+/// spec_draft refuses what does not parse as shell.
 const COMMAND_CHECK_PROMPT: &str = "A command check is one shell command line whose exit status is \
-     the result: good `cargo test -p app parse::` ; bad `scripts/x.sh; exit 0 and output has a \
-     row` (prose is not a command; explanation goes in the criterion text). A check that needs \
-     several steps is a script or test the work adds, called by one command. spec_draft refuses \
-     a draft with a command check that is not a command.";
+     the result, with no words of explanation, no <placeholders>, and no text like \"exits 0 and \
+     ...\" or \"Fails today ...\" (explanation goes in the criterion text). Good: `cargo test -p \
+     app parse::`. Bad, and spec_draft refuses it (it does not parse as shell): `scripts/x.sh \
+     --base b03b390d; exit 0 and output has a row. Fails today: no script (exit 127).` Bad, and \
+     spec_draft does NOT catch it (it parses, but is prose; the draft reviewer reports it): \
+     `scripts/x.sh; exit 0 and output has a row`. A check that needs several steps is a script \
+     or test the work adds, called by one command.";
 
 /// What the spec session is told when the operator reopens its approved
 /// spec: it writes a new draft; the export and tasks are rewritten when the

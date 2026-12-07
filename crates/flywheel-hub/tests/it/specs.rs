@@ -1208,6 +1208,20 @@ impl SpecWork for Work {
                 return Err(format!("unknown prerequisite {p}"));
             }
         }
+        // The real loader's rule: a command grader must parse as shell.
+        for g in &draft.graders {
+            let parsed = std::process::Command::new("bash")
+                .args(["-n", "-c", &g.run])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !parsed {
+                return Err(format!(
+                    "graders command grader 'run' does not parse: {:?}",
+                    g.run
+                ));
+            }
+        }
         if let Some(g) = draft.graders.iter().find(|g| self.reject.contains(&g.run)) {
             return Err(format!(
                 "graders[0] command grader 'run' does not parse: {:?}",
@@ -4619,26 +4633,22 @@ async fn draft_review_approve_against_a_reviewer_start_leaves_one_state() {
     hub.shutdown().await;
 }
 
-/// `built_draft` with C1 and C2 checks as prose, as a spec session wrote them.
+/// `built_draft` with C1 and C2 checks as prose that does not parse as shell
+/// (what the real loader refuses; prose that parses is the reviewer's).
 fn prose_checks_draft() -> Value {
     let mut draft = built_draft();
     draft["criteria"][0]["check"]["how"] =
-        json!("scripts/comments.sh --base b03b390d; exit 0 and output has a row");
-    draft["criteria"][1]["check"]["how"] = json!("run it twice; the second run is a no-op");
+        json!("scripts/comments.sh --base b03b390d; exit 0 and output has a row (exit 127).");
+    draft["criteria"][1]["check"]["how"] = json!("the hub's log has no error");
     draft
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn draft_checks_refuse_prose_naming_every_criterion_and_change_nothing() {
+async fn draft_checks_refuse_what_does_not_parse_naming_every_criterion_and_change_nothing() {
     let hub = TestHub::start().await;
     hub.git_repo();
     let (id, _, agent, _) = hub.ready_reviewed("built", built_draft()).await;
-    let mut work = Work::new(hub.dir.path());
-    work.reject = vec![
-        "scripts/comments.sh --base b03b390d; exit 0 and output has a row".into(),
-        "run it twice; the second run is a no-op".into(),
-    ];
-    hub.hub.set_spec_work(Arc::new(work));
+    hub.hub.set_spec_work(Arc::new(Work::new(hub.dir.path())));
     let before = hub.view(&id).await;
     let (failed, said) = hub
         .tool(&agent, "spec_draft", json!({"draft": prose_checks_draft()}))
@@ -4649,7 +4659,8 @@ async fn draft_checks_refuse_prose_naming_every_criterion_and_change_nothing() {
             && said.contains("criterion C2")
             && !said.contains("criterion C3")
             && said.contains("one shell command line whose exit status is the result")
-            && said.contains("a script or test the work adds"),
+            && said.contains("a script or test the work adds")
+            && said.contains("prose that happens to parse is not caught here"),
         "{said}"
     );
     // Nothing moved: the last draft, its review, and the spec's state.
@@ -4671,25 +4682,67 @@ async fn draft_checks_refuse_prose_naming_every_criterion_and_change_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn draft_checks_prompts_say_what_a_command_check_is() {
-    for prompt in [flywheel_hub::specs::start_prompt("build it")] {
-        for needle in [
-            "one shell command line",
-            "good `",
-            "bad `",
-            "called by one command",
-        ] {
-            assert!(prompt.contains(needle), "{needle:?} not in {prompt}");
-        }
-    }
+async fn draft_checks_a_failure_no_check_explains_leaves_the_draft_accepted() {
     let hub = TestHub::start().await;
     hub.git_repo();
-    let (_, _, _, reviewer) = hub.ready_reviewed("built", built_draft()).await;
+    let (id, _, agent, _) = hub.ready_reviewed("built", built_draft()).await;
+    let work = Work::new(hub.dir.path());
+    // Every planned task's id is taken: its plan fails whatever its checks say.
+    let taken = hub.dir.path().join("tasks/active/old");
+    std::fs::create_dir_all(&taken).unwrap();
+    for task in ["built-m1", "built-m2"] {
+        std::fs::write(taken.join(format!("{task}.json")), "{}").unwrap();
+        assert!(work.defined(task).is_some());
+    }
+    hub.hub.set_spec_work(Arc::new(work));
+    let (failed, said) = hub
+        .tool(&agent, "spec_draft", json!({"draft": prose_checks_draft()}))
+        .await;
+    assert!(!failed, "{said}");
+    assert_eq!(hub.view(&id).await["draft"]["version"], 2);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_checks_prompts_say_what_a_command_check_is() {
+    let needles = [
+        "one shell command line",
+        "Good: `",
+        "Bad, and spec_draft refuses it",
+        "spec_draft does NOT catch it",
+        "called by one command",
+    ];
+    let start = flywheel_hub::specs::start_prompt("build it");
+    for needle in needles {
+        assert!(start.contains(needle), "{needle:?} not in {start}");
+    }
+    // The resume prompt: kill the spec session, resume it, read its launch.
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, session, _, reviewer) = hub.ready_reviewed("built", built_draft()).await;
+    // The draft reviewer reads the rule it reports on.
     assert!(reviewer.is_some(), "the draft reviewer launched");
     let args = std::fs::read_to_string(hub.dir.path().join("claude.args")).unwrap();
     assert!(
-        args.contains("exactly as written") && args.contains("not_runnable"),
+        args.contains("exactly as written")
+            && args.contains("not_runnable")
+            && args.contains("<placeholder>"),
         "{args}"
     );
+    hub.post(&format!("/api/sessions/{session}/kill"), json!({}))
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while hub.view(&id).await["session"]["live"] != json!(false) {
+        assert!(Instant::now() < deadline, "the session never ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
+    hub.post(&format!("/api/specs/{id}/resume"), json!({}))
+        .await;
+    let _agent = hub.launched().await;
+    let resumed = std::fs::read_to_string(hub.dir.path().join("claude.args")).unwrap();
+    for needle in needles {
+        assert!(resumed.contains(needle), "{needle:?} not in {resumed}");
+    }
     hub.shutdown().await;
 }

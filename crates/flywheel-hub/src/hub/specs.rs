@@ -356,7 +356,7 @@ impl Hub {
     }
 
     /// `spec_draft` from agent session `session`.
-    pub(crate) fn agent_spec_draft(
+    pub fn agent_spec_draft(
         self: &Arc<Self>,
         session: &str,
         args: &Value,
@@ -389,21 +389,28 @@ impl Hub {
 
     /// Refuse a draft whose command check the task loader rejects, before
     /// anything is recorded: the last good draft and its review stay.
-    pub fn draft_checks_load(
+    fn draft_checks_load(
         &self,
         session: &str,
         draft: &specs::Draft,
         work: &dyn SpecWork,
     ) -> Result<(), HubError> {
-        // No spec (or a locked one) is the store's refusal to give.
-        let Some(spec) = self.specs.bound(session).map_err(spec_err)? else {
+        // No spec, or a locked one, is the store's refusal to give.
+        let Some(spec) = self
+            .specs
+            .bound(session)
+            .map_err(spec_err)?
+            .filter(|spec| !spec.state.is_locked())
+        else {
             return Ok(());
         };
         let planned = build::plan(&spec.name, draft);
         match Self::check_failures(work, &spec, &planned) {
             Err(CheckFailure::Checks(lines)) => Err(StateError::Invalid(format!(
                 "draft refused, nothing was recorded (the last draft stands): {}; \
-                 {COMMAND_CHECK_RULE}. Fix these and call spec_draft again.",
+                 {COMMAND_CHECK_RULE}. The hub refuses only a check that does not parse as shell; \
+                 prose that happens to parse is not caught here, and the draft reviewer reports \
+                 it. Fix these and call spec_draft again.",
                 lines.join("; ")
             ))
             .into()),

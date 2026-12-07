@@ -543,11 +543,14 @@ pub fn prompt(name: &str, version: i64, folder: &std::path::Path, markdown: &str
          report. The operator reads your report beside the draft before approving; it never \
          blocks them.\n\n\
          Read the draft below against the code, then:\n\
-         1. Run each command check of a criterion here, on today's code. A check that fails \
-         because the work does not exist yet is as it should be. Report one that already passes \
-         (kind already_passes: it proves nothing before any work), or that matches no test (it \
-         cannot fail). Run it exactly as written: report one that is not runnable as written (prose, \
-         not one shell command line; kind not_runnable, with the command's output as evidence).\n\
+         1. Run each command check of a criterion here, on today's code, exactly as written. A \
+         check that fails because the work does not exist yet is as it should be. Report one \
+         that is not runnable as written: it contains prose, a <placeholder>, or text after the \
+         command that is not shell (kind not_runnable, with the output as evidence; the hub only \
+         refuses what does not parse, so prose that parses reaches you). Report one that already \
+         passes (kind already_passes: it proves nothing before any work, unless the criterion \
+         declares it a guard), or that matches no test (it cannot fail), and one whose result \
+         today contradicts its criterion (kind wrong_fact, with the output as evidence).\n\
          2. For each manual check, say whether a command could do it (kind \
          manual_could_be_command; put the command in the evidence).\n\
          3. Check every statement the draft makes about the code (paths, names, behavior, what \

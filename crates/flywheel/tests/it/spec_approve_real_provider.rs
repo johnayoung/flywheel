@@ -19,6 +19,7 @@ struct Fixture {
     state: PathBuf,
     repo: PathBuf,
     tasks: PathBuf,
+    home: PathBuf,
     provider: HubFlywheel,
 }
 
@@ -47,6 +48,7 @@ fn fixture() -> Fixture {
         state,
         repo,
         tasks: project.paths.tasks(),
+        home: home.clone(),
         provider: HubFlywheel::new("/bin/fw").with_home(&home),
     }
 }
@@ -177,8 +179,8 @@ fn spec_approve_real_provider_refuses_a_check_the_loader_rejects_and_writes_noth
 }
 
 /// A spec session's draft whose C2 check is `how`, as `spec_draft` hands it over.
-fn drafted(how: &str) -> flywheel_hub::specs::Draft {
-    parse_draft(&json!({
+fn drafted_json(how: &str) -> Value {
+    json!({
         "name": "Real", "size": "S", "outcome": "it is real",
         "scope_in": ["a"], "scope_out": ["b"],
         "criteria": [
@@ -190,8 +192,7 @@ fn drafted(how: &str) -> flywheel_hub::specs::Draft {
              "check": {"kind": "manual", "how": "look at it"}}],
         "decisions": [{"text": "d", "source": "operator, q1"}],
         "milestones": [{"name": "M1 First", "what": "first"}]
-    }))
-    .unwrap()
+    })
 }
 
 #[test]
@@ -199,24 +200,26 @@ fn spec_draft_real_provider_refuses_a_prose_check_and_accepts_a_command() {
     let f = fixture();
     let id = ready_spec(&f, "cargo test two");
     let hub = hub(&f);
-    let work = ViaProvider(&f.provider);
-    // The check a spec session wrote on 2026-12-07.
+    // What the server installs for a flywheel hub.
+    hub.set_spec_work(Arc::new(flywheel_hub::hub::OwnedProvider(Arc::new(
+        HubFlywheel::new("/bin/fw").with_home(&f.home),
+    ))));
+    // The check a spec session wrote on 2026-12-07: it does not parse as shell.
     let prose = "scripts/comments.sh --base b03b390d; exit 0 and output contains a row for each \
                  of rust, js, ... Fails today: the script does not exist (exit 127).";
-    let err = hub
-        .draft_checks_load("session-1", &drafted(prose), &work)
-        .unwrap_err()
-        .to_string();
+    let call =
+        |how: &str| hub.agent_spec_draft("session-1", &json!({ "draft": drafted_json(how) }));
+    let err = call(prose).unwrap_err().to_string();
     assert!(
         err.contains("criterion C2")
             && !err.contains("criterion C1")
             && err.contains("one shell command line whose exit status is the result"),
         "{err}"
     );
-    hub.draft_checks_load("session-1", &drafted("cargo test -p app two::"), &work)
-        .unwrap();
-    // Checking writes nothing: no task, no draft.
-    assert!(task_files(&f).is_empty());
     let store = SpecStore::new(&f.state);
     assert_eq!(store.get(&id).unwrap().draft.unwrap().version, 1);
+    call("cargo test -p app two::").unwrap();
+    assert_eq!(store.get(&id).unwrap().draft.unwrap().version, 2);
+    // Drafting writes no task.
+    assert!(task_files(&f).is_empty());
 }

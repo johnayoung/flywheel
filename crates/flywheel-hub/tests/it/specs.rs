@@ -2440,6 +2440,117 @@ async fn build_checks_a_failing_check_goes_back_to_the_builder_and_a_pass_goes_t
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn build_checks_that_keep_failing_stop_the_build_after_five_tries() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let sid = hub.builder_of(&id, 0).await;
+    std::fs::write(hub.dir.path().join("check.sh"), "echo still red; exit 7\n").unwrap();
+    for n in 1..=5 {
+        hub.commit_work(&sid).await;
+        let (failed, said) = hub
+            .tool(
+                &builder,
+                "build_report",
+                json!({"status": "done", "summary": "built it"}),
+            )
+            .await;
+        assert!(!failed, "try {n}: {said}");
+        let want = if n < 5 {
+            format!("checks failed: C1 (try {n} of 5)")
+        } else {
+            "its command checks still fail after 5 tries: C1".to_owned()
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let task = hub.view(&id).await["tasks"][0].clone();
+            if task["reason"]
+                .as_str()
+                .is_some_and(|r| r.starts_with(&want))
+            {
+                assert_eq!(task["state"], if n < 5 { "building" } else { "stopped" });
+                break;
+            }
+            assert!(Instant::now() < deadline, "try {n}: {task}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let task = hub.view(&id).await["tasks"][0].clone();
+    assert!(
+        task["reason"].as_str().unwrap().contains("exit 7"),
+        "{task}"
+    );
+    assert!(task["reviewer"]["id"].is_null(), "{task}");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_checks_run_only_on_committed_work_and_take_no_report_meanwhile() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let sid = hub.builder_of(&id, 0).await;
+    let b = hub.session_dir(&sid).await;
+    hub.commit_work(&sid).await;
+    // A file the commit does not hold: the checks would not prove the head.
+    std::fs::write(b.path.join("forgot.txt"), "x").unwrap();
+    let report = json!({"status": "done", "summary": "built it"});
+    let (failed, said) = hub.tool(&builder, "build_report", report.clone()).await;
+    assert!(failed && said.contains("1 untracked file"), "{said}");
+    assert_eq!(hub.view(&id).await["tasks"][0]["reason"], Value::Null);
+    std::fs::remove_file(b.path.join("forgot.txt")).unwrap();
+    // While the checks run, the builder's reports wait for their result.
+    std::fs::write(hub.dir.path().join("check.sh"), "sleep 3\n").unwrap();
+    hub.fresh();
+    let (failed, said) = hub.tool(&builder, "build_report", report).await;
+    assert!(!failed, "{said}");
+    let (failed, said) = hub
+        .tool(
+            &builder,
+            "build_report",
+            json!({"status": "blocked", "summary": "changed my mind"}),
+        )
+        .await;
+    assert!(failed && said.contains("wait for their result"), "{said}");
+    let task = hub.wait_task(&id, 0, "in_review").await;
+    assert_eq!(task["report"], "built it", "{task}");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_checks_cut_short_by_a_restart_run_again_without_the_builder() {
+    let hub = TestHub::start().await;
+    let (id, _builder) = hub.built_spec().await;
+    let sid = hub.builder_of(&id, 0).await;
+    let b = hub.session_dir(&sid).await;
+    hub.commit_work(&sid).await;
+    // As a hub that went down mid-check left it: reported, checks running,
+    // no run alive.
+    let head = git_out(&b.path, &["rev-parse", "HEAD"]);
+    let base = git_out(&hub.repo, &["rev-parse", "HEAD"]);
+    let store = SpecStore::new(&hub.dir.path().join("state"));
+    store
+        .set_submission(&id, "built-m1", &b.branch, &base, &head, "built it")
+        .unwrap();
+    assert!(
+        store
+            .move_task(
+                &id,
+                "built-m1",
+                &["building"],
+                "building",
+                Some("running its checks"),
+                flywheel_hub::telemetry::now_ms(),
+            )
+            .unwrap()
+    );
+    hub.fresh();
+    hub.hub.spec_builds_resume();
+    let task = hub.wait_task(&id, 0, "in_review").await;
+    assert_eq!(task["head"], head.as_str(), "{task}");
+    hub.launched().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn build_checks_a_builder_at_rest_on_committed_work_is_taken_as_done() {
     let hub = TestHub::start().await;
     let (id, builder) = hub.built_spec().await;

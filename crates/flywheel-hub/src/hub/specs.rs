@@ -787,9 +787,9 @@ impl Hub {
         task_failure.map_or(Ok(()), Err)
     }
 
-    /// Start the builder of the first ready task of approved spec `id`
-    /// unless one runs already (or a task is stopped): a task is ready
-    /// when every prerequisite has landed. The start goes through the
+    /// Start the builders of the ready tasks of approved spec `id`, up to
+    /// the cap of tasks in flight (none while a task is stopped): a task is
+    /// ready when every prerequisite has landed. The start goes through the
     /// agent-starts policy, limits, and quota as the spec session's (the
     /// hub's own policy once that session is gone); a refusal stops the
     /// task with its reason.

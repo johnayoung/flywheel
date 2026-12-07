@@ -592,6 +592,29 @@ impl SpecStore {
         Ok(changed > 0)
     }
 
+    /// As [`Self::move_task`] from [`BUILDING`], only while `session` is
+    /// still the task's builder and `head` the head it reported: what a
+    /// check run of that head decides is not written onto a later attempt.
+    pub fn move_checked(
+        &self,
+        id: &str,
+        task: &str,
+        (session, head): (&str, &str),
+        to: &str,
+        reason: Option<&str>,
+        now: i64,
+    ) -> Res<bool> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE spec_tasks SET state = ?3, reason = ?4, updated_at = ?5 \
+                 WHERE spec_id = ?1 AND task_id = ?2 AND state = ?6 AND session_id = ?7 \
+                 AND head = ?8",
+                params![id, task, to, reason, now, BUILDING, session, head],
+            )
+            .map(|n| n > 0)
+        })
+    }
+
     /// The task (of which spec) whose pending start is `start`.
     pub fn task_of_start(&self, start: &str) -> Res<Option<(String, SpecTask)>> {
         self.task_where("start_id = ?1", start)

@@ -5299,7 +5299,17 @@ async fn cleanup_failed_review_ends_reviewer_and_removes_worktree() {
     let (id, builder) = hub.built_spec().await;
     let b = hub.builder_of(&id, 0).await;
     let b = hub.session_dir(&b).await;
-    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    // Two reviews go back to the builder; the third stops the task.
+    let mut reviewer = hub.builder_done(&id, 0, &builder).await;
+    for _ in 0..2 {
+        hub.wait_task(&id, 0, "in_review").await;
+        let (failed, said) = hub
+            .review(&id, 0, &reviewer, "NOT_READY", json!({"high": 1}))
+            .await;
+        assert!(!failed, "{said}");
+        hub.wait_task(&id, 0, "building").await;
+        reviewer = hub.builder_done(&id, 0, &builder).await;
+    }
     let task = hub.wait_task(&id, 0, "in_review").await;
     let r = hub
         .session_dir(task["reviewer"]["id"].as_str().unwrap())
@@ -5564,28 +5574,10 @@ async fn cleanup_finishes_what_the_close_leaves_of_a_session_that_already_exited
     let hub = TestHub::start().await;
     let l = hub.landed_first().await;
     std::fs::write(l.b.path.join("scratch.txt"), "x").unwrap();
-    // Both sessions are gone before the cleanup first looks at them, and
-    // it holds no row of theirs.
+    // Both sessions exit by themselves, before the cleanup ends them.
     for sid in [&l.b.sid, &l.r.sid] {
         hub.post(&format!("/api/sessions/{sid}/kill"), json!({}))
             .await;
-    }
-    let store = SpecStore::new(&hub.dir.path().join("state"));
-    hub.ticks_until("both exited", async || {
-        let mut all = true;
-        for sid in [&l.b.sid, &l.r.sid] {
-            all &= hub
-                .session_view(sid)
-                .await
-                .is_none_or(|v| v["state"] != "running");
-        }
-        all
-    })
-    .await;
-    for row in store.leftovers(&l.id).unwrap() {
-        if row.role != "draft_reviewer" {
-            store.clear_leftover(&l.id, &row.item, &row.kind).unwrap();
-        }
     }
     hub.wait_gone(&l.r.sid).await;
     hub.wait_gone(&l.b.sid).await;

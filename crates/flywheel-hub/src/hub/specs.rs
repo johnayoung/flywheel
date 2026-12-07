@@ -518,6 +518,7 @@ impl Hub {
                 .unwrap_or_default()
                 .iter()
                 .any(|(_, _, role)| role == build::BUILDER);
+        let leftovers = self.specs.leftovers(&record.spec.id).unwrap_or_default();
         json!({
             "spec": record.spec,
             "reopenable": reopenable,
@@ -531,7 +532,8 @@ impl Hub {
                 .draft_reviews_view(&record.spec.id, record.draft.as_ref().map(|d| d.version)),
             "build": build,
             "built": built,
-            "leftovers": self.specs.leftovers(&record.spec.id).unwrap_or_default(),
+            "leftovers": leftovers,
+            "kept": crate::specs::cleanup::kept(&leftovers),
         })
     }
 

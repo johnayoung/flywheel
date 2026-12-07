@@ -501,6 +501,13 @@ window.FwHubSpecs = function (ctx) {
     const sess = v && v.session && v.state !== "none" ? sessionLink(v.session) : "";
     return `<div class="sp-review"><span class="field-label">Draft review</span>${line}<span class="sp-task-sess">${sess}</span></div>`;
   }
+  // What the cleanup kept: its kind, the task (or draft) it belonged to, why.
+  function keptList(rows) {
+    if (!rows || !rows.length) return "";
+    const who = (x) => (x.role === "spec" ? "spec" : x.role === "draft_reviewer" ? `draft ${x.task}` : x.task || "");
+    return `<section><h3 class="field-label">Kept</h3><ul class="sp-sum">${rows.map((x) => `<li><span class="pm-kind">${esc(x.kind)}</span><span><b>${esc(who(x))}</b> ${esc(x.reason)}</span><span></span></li>`).join("")}</ul></section>`;
+  }
+
   function taskRows(r) {
     const tasks = r.tasks || [];
     if (!tasks.length) return "";
@@ -629,6 +636,7 @@ window.FwHubSpecs = function (ctx) {
       <section><h3 class="field-label">Done when</h3><ol class="sp-dcs">${critRows}</ol></section>
       <section class="sp-scope"><div><h3 class="field-label">In scope</h3>${list(d.scope_in)}</div><div><h3 class="field-label">Out of scope</h3>${list(d.scope_out)}</div></section>
       ${more}
+      ${keptList(r.kept)}
       <footer class="sp-foot">${foot}</footer>
     </article>`;
   }

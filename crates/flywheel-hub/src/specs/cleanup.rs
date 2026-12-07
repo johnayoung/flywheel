@@ -16,6 +16,20 @@ pub const WORKTREE: &str = "worktree";
 /// A branch the flow started.
 pub const BRANCH: &str = "branch";
 
+/// The start of a reason for an item whose work is going on.
+pub const STILL_WORKING: &str = "still working";
+/// The reason of the spec's session while its spec is open.
+pub const SPEC_OPEN: &str = "the spec is open";
+
+/// The rows worth showing: every leftover but those that only say the work
+/// goes on or the spec is open.
+pub fn kept(rows: &[Leftover]) -> Vec<Leftover> {
+    rows.iter()
+        .filter(|r| !r.reason.starts_with(STILL_WORKING) && r.reason != SPEC_OPEN)
+        .cloned()
+        .collect()
+}
+
 /// One item the flow started that still exists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Leftover {

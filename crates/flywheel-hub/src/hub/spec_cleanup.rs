@@ -143,12 +143,14 @@ impl Ctx {
                 {
                     Disposition::remove()
                 }
-                Some(_) => Disposition::keep(format!("still working: reviewing task {id}")),
+                Some(_) => {
+                    Disposition::keep(format!("{}: reviewing task {id}", left::STILL_WORKING))
+                }
                 None => Disposition::keep(format!("task {id} is gone: kept as it is")),
             },
             (ROLE_DRAFT, Some(task)) => match self.draft_of(task) {
                 Some(r) if self.draft_over(r) => Disposition::remove(),
-                _ => Disposition::keep(format!("still working: reviewing draft {task}")),
+                _ => Disposition::keep(format!("{}: reviewing draft {task}", left::STILL_WORKING)),
             },
             _ => Disposition::keep("kept as it is"),
         }
@@ -179,7 +181,8 @@ impl Ctx {
                 remove_worktree: reviewer,
             },
             state => Due::Working(format!(
-                "still working: {role} of task {task} ({})",
+                "{}: {role} of task {task} ({})",
+                left::STILL_WORKING,
                 state.replace('_', " ")
             )),
         }
@@ -267,7 +270,7 @@ impl Hub {
                     remove_worktree: false,
                 }
             } else {
-                Due::Working("the spec is open".into())
+                Due::Working(left::SPEC_OPEN.into())
             };
             add(
                 &mut out,
@@ -289,7 +292,7 @@ impl Hub {
                     remove_worktree: true,
                 }
             } else {
-                Due::Working(format!("still working: reviewing draft {task}"))
+                Due::Working(format!("{}: reviewing draft {task}", left::STILL_WORKING))
             };
             add(
                 &mut out,

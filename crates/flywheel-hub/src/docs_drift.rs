@@ -699,8 +699,10 @@ const PAGES: [(&str, &str); 6] = [
 /// KiB for cross-machine starts (a tool parameter, a label), after
 /// condensing workflows.md's telemetry line: 155 bytes over; to 106 KiB
 /// for closing children (a key, its example line, the one-job rule),
-/// after condensing workflows.md's agent lines: 2 bytes were left.
-const HUB_DOCS_MAX_BYTES: usize = 106 * 1024;
+/// after condensing workflows.md's agent lines: 2 bytes were left; to 107
+/// KiB for the spec cleanup's lines (what it removes, what it keeps, the
+/// Kept list): 90 bytes were left.
+const HUB_DOCS_MAX_BYTES: usize = 107 * 1024;
 /// One reference page's budget. Raised from 25 KiB to 26 for asks,
 /// handoffs, and session links (a route, two event kinds, the snapshot's
 /// `ask` and `links`): api.md was condensed first and still 80 bytes over.
@@ -827,5 +829,25 @@ fn link_scanner_reads_labels() {
     assert_eq!(
         links("a [hub-api](hub/api.md) b [x [y]](z.md#q)"),
         vec![("hub-api", "hub/api.md"), ("y]", "z.md#q")]
+    );
+}
+
+#[test]
+fn spec_cleanup_is_documented() {
+    use crate::specs::cleanup::{BRANCH, SESSION, WORKTREE};
+    let text = read_doc("hub/workflows.md");
+    let line = text
+        .lines()
+        .find(|l| l.contains("Spec cleanup"))
+        .expect("workflows.md describes the spec cleanup");
+    for kind in [SESSION, WORKTREE, BRANCH] {
+        assert!(
+            line.contains(&format!("`{kind}`")),
+            "the cleanup line misses the `{kind}` kind"
+        );
+    }
+    assert!(
+        line.contains("Kept"),
+        "the cleanup line misses the Kept list"
     );
 }

@@ -5590,3 +5590,62 @@ async fn cleanup_finishes_what_the_close_leaves_of_a_session_that_already_exited
     assert!(l.b.path.join("scratch.txt").exists() && hub.branch_exists(&l.b.branch));
     hub.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kept_list_hides_only_working_and_open_rows() {
+    use flywheel_hub::specs::cleanup::{BRANCH, Leftover, SESSION, kept};
+    let row = |reason: &str| Leftover {
+        spec_id: "s".into(),
+        item: "i".into(),
+        kind: SESSION.into(),
+        role: "builder".into(),
+        task: Some("t1".into()),
+        branch: None,
+        reason: reason.into(),
+        at: 0,
+    };
+    let shown = [
+        "checking",
+        "ending: graceful",
+        "waiting to rest: mid-turn",
+        "being hung up",
+        "closing: removing",
+        "kept unfinished work: 2 commits",
+        "kept as it is",
+        "kept: dirty",
+        "task t1 is gone",
+        "task t1 is gone: kept as it is",
+        "not ended yet: busy",
+        "not removed: dirty",
+    ];
+    let hidden = [
+        "still working: builder of task t1 (building)",
+        "still working: reviewing draft v1",
+        "the spec is open",
+    ];
+    let rows: Vec<Leftover> = shown.iter().chain(&hidden).map(|r| row(r)).collect();
+    let out = kept(&rows);
+    assert_eq!(
+        out.iter().map(|r| r.reason.as_str()).collect::<Vec<_>>(),
+        shown
+    );
+    assert!(kept(&[]).is_empty());
+    assert!(kept(&[row(hidden[2])]).is_empty());
+    let mut branch = row("kept: dirty");
+    branch.kind = BRANCH.into();
+    assert_eq!(kept(&[branch.clone()]), vec![branch]);
+
+    let hub = TestHub::start().await;
+    let (_, agent) = hub.spec_session("add a dark mode").await;
+    let (failed, said) = hub
+        .tool(
+            &agent,
+            "spec_ask",
+            json!({"name": "dark-mode", "request": "add a dark mode",
+                   "questions": [question("q1", "default")]}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let view = hub.get(&format!("/api/specs/{}", spec_id(&said))).await;
+    assert_eq!(view["kept"], json!([]), "{view}");
+}

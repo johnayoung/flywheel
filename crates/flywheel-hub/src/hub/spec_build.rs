@@ -649,13 +649,32 @@ impl Hub {
         let Some(dir) = dir else {
             return false;
         };
-        if !matches!(git::commit_id(&dir, "HEAD"), Ok(now) if now == head)
-            || unclean(&dir).is_some()
-        {
+        if !matches!(git::commit_id(&dir, "HEAD"), Ok(now) if now == head) {
             return false;
         }
         let key = (spec.to_owned(), t.task_id.clone());
-        lock(&self.builds.checking).insert(key.clone(), sid.to_owned());
+        {
+            let mut checking = lock(&self.builds.checking);
+            if checking.contains_key(&key) {
+                return true;
+            }
+            checking.insert(key.clone(), sid.to_owned());
+        }
+        // The tick's row may be old: a run that ended since it was read has
+        // decided this head already.
+        let still = self.specs.tasks(spec).ok().is_some_and(|all| {
+            all.iter().any(|now| {
+                now.task_id == t.task_id
+                    && now.state == build::BUILDING
+                    && now.reason.as_deref() == Some(CHECKING)
+                    && now.session_id.as_deref() == Some(sid)
+                    && now.head.as_deref() == Some(head)
+            })
+        });
+        if !still {
+            self.checks_over(&key, sid);
+            return true;
+        }
         let commands = command_checks(t);
         if commands.is_empty() {
             self.to_review(spec, &t.task_id, sid, head);
@@ -782,20 +801,16 @@ impl Hub {
         };
         // Only what was checked is reviewed: a commit made meanwhile is
         // taken at the builder's next rest.
-        let dir = self
-            .store()
-            .session(session)
-            .ok()
-            .and_then(|s| s.worktree.as_ref().map(|w| w.path.clone()));
-        let same = matches!(self.branch_of(session), Ok((_, _, now)) if now == head)
-            && dir.as_deref().is_some_and(|d| unclean(d).is_none());
+        // (The tree was clean when the checks began; files a check wrote
+        // are not the builder's.)
+        let same = matches!(self.branch_of(session), Ok((_, _, now)) if now == head);
         if !same {
             let _ = self.specs.move_checked(
                 spec_id,
                 task_id,
                 (session, head),
                 build::BUILDING,
-                Some("its worktree changed while its checks ran"),
+                Some("its branch moved while its checks ran"),
                 now_ms(),
             );
             return;

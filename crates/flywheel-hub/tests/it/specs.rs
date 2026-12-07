@@ -2254,6 +2254,26 @@ async fn build_stops_a_failed_landing_shows_the_failing_check() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn build_stops_a_builder_at_rest_without_its_report_is_told_what_the_build_waits_on() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let sid = hub.view(&id).await["tasks"][0]["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let now = flywheel_hub::telemetry::now_ms();
+    // Still working: nothing is said.
+    hub.hub.spec_build_tick_at(now + 2 * 60_000);
+    // Its turn ended with no build_report: told, and the task goes on.
+    hub.hook(&builder, "Stop", json!({})).await;
+    hub.hub.spec_build_tick_at(now + 4 * 60_000);
+    hub.told(&sid, &["only moves on when you call", "build_report"])
+        .await;
+    assert_eq!(hub.view(&id).await["tasks"][0]["state"], "building");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn build_stops_a_builder_quiet_for_thirty_minutes_is_stopped() {
     let hub = TestHub::start().await;
     let (id, _builder) = hub.built_spec().await;

@@ -19,6 +19,7 @@ use crate::specs::{self, Spec};
 use crate::state::{
     PendingStart, SessionState, StartPolicy, StateError, WorktreeRequest, new_id, validate_name,
 };
+use crate::status::State;
 use crate::telemetry::now_ms;
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -32,6 +33,9 @@ pub const QUIET_MS: i64 = 30 * 60 * 1000;
 const TICK_EVERY_MS: i64 = 5_000;
 /// How long a reviewer start may be in flight with nothing recorded.
 const START_GRACE_MS: i64 = 60_000;
+/// How long a builder sits at rest without its report before the hub tells
+/// it, once, what the build waits on.
+const NUDGE_AFTER_MS: i64 = 90_000;
 /// How long a landing may wait on another `fw land` that holds its task
 /// claim (one the previous hub left running) before it counts as stopped.
 const CLAIM_WAIT_MS: i64 = 2 * 60 * 60 * 1000;
@@ -52,6 +56,9 @@ pub(crate) struct BuildRuntime {
     /// not read the moment between "request taken" and "session linked"
     /// as a lost request.
     flying: Mutex<HashSet<String>>,
+    /// Sessions told once that their turn ended without the report the
+    /// build waits on.
+    nudged: Mutex<HashSet<String>>,
     last_tick: AtomicI64,
     /// Specs whose tasks' branches the cleanup already looked at since this
     /// hub started.
@@ -1168,6 +1175,21 @@ impl Hub {
         now - since.max(seen)
     }
 
+    /// Tell `sid` once, when it has sat at rest for `NUDGE_AFTER_MS`, that the
+    /// build waits on a report it has not made.
+    fn nudge_unreported(&self, sid: &str, now: i64, prompt: &str) {
+        let at_rest = self.agent_status(sid).is_some_and(|status| {
+            matches!(status.state, State::Done | State::Idle)
+                && now - status.since.timestamp_millis() >= NUDGE_AFTER_MS
+        });
+        if !at_rest || !lock(&self.builds.nudged).insert(sid.to_owned()) {
+            return;
+        }
+        if let Err(e) = self.send_or_queue(sid, prompt) {
+            eprintln!("fw hub: telling {sid} to report: {e}");
+        }
+    }
+
     /// Look at every live build as of `now`: stop a task whose builder or
     /// reviewer is gone, ended, or quiet 30 minutes without reporting, or
     /// whose start request is gone; re-drive a landing the restart cut
@@ -1264,6 +1286,16 @@ impl Hub {
                         &[build::BUILDING],
                         (None, Some(sid)),
                         &format!("the builder was {quiet}"),
+                    );
+                } else {
+                    self.nudge_unreported(
+                        sid,
+                        now,
+                        "From the flywheel hub: your turn ended, but the build of your task \
+                         only moves on when you call mcp__flywheel__build_report {status, \
+                         summary}; a written summary does not count. If the work is committed \
+                         and done, call it now with status \"done\"; if you cannot go on, with \
+                         status \"blocked\" and why. Otherwise carry on with the task.",
                     );
                 }
             }

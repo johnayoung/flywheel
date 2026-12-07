@@ -6,3 +6,4 @@ SELECT "col--x", 'a' FROM t; -- trailing
 SELECT $$ -- inside dollar quote $$;
 SELECT $tag$ /* inside */ $tag$;
 SELECT 1 /* inline */;
+SELECT E'it\'s -- not'; -- real after E string

@@ -14,3 +14,5 @@ const i = x /* inline */ + 1;
 function k() {
   return /re\/*x/.test(s);
 }
+let d = e++ / 2; // real after postfix
+if (x) /re\/\//.test(y); // real after paren

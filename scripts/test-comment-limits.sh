@@ -15,10 +15,11 @@ COMMENTS="$REPO_ROOT/scripts/comments.sh"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 "$COMMENTS" --self-test >/dev/null 2>&1 || fail "--self-test does not pass"
+rustfmt --edition 2024 --check "$REPO_ROOT/crates/flywheel/tools/comments/main.rs" >/dev/null 2>&1 || fail "crates/flywheel/tools/comments/main.rs is not rustfmt-clean"
 
 in_scope_files() {
   git ls-files | grep -E '(\.(rs|js|mjs|css|sql|sh|toml|ya?ml|html)|(^|/)Dockerfile)$' |
-    grep -v -e 'web/vendor/' -e '^crates/flywheel/tools/comments/fixtures/' || true
+    grep -v -e '^crates/flywheel-hub/web/vendor/' -e '^crates/flywheel/tools/comments/fixtures/' || true
 }
 
 expected_count=$(in_scope_files | wc -l)

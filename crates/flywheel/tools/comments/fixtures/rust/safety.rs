@@ -61,3 +61,12 @@ fn two() {
 fn end() {
     // SAFETY: nothing follows
 }
+
+fn generics() {
+    // SAFETY: generic let
+    let x: HashMap<K, V> = unsafe { a() };
+    // SAFETY: closure with two parameters
+    let g = |a, b| unsafe { b() };
+    // SAFETY: turbofish
+    foo::<A, B>(unsafe { c() });
+}

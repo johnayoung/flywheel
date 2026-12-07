@@ -67,7 +67,7 @@ fn lang_of(path: &str) -> Option<Lang> {
 }
 
 fn in_scope(path: &str) -> Option<Lang> {
-    if path.starts_with(FIXTURE_PREFIX) || path.contains("web/vendor/") {
+    if path.starts_with(FIXTURE_PREFIX) || path.starts_with("crates/flywheel-hub/web/vendor/") {
         return None;
     }
     lang_of(path)
@@ -164,6 +164,9 @@ fn doc_attr(s: &[u8], i: usize) -> Option<(usize, bool)> {
         return None;
     }
     j = skip_ws(s, j + 1);
+    if s[j..].starts_with(b"cfg_attr") {
+        return cfg_attr_doc(s, j).map(|end| (end, false));
+    }
     if !s[j..].starts_with(b"doc") {
         return None;
     }
@@ -198,6 +201,52 @@ fn doc_attr(s: &[u8], i: usize) -> Option<(usize, bool)> {
     None
 }
 
+fn cfg_attr_doc(s: &[u8], from: usize) -> Option<usize> {
+    let n = s.len();
+    let mut depth = 1usize;
+    let mut found = false;
+    let mut j = from;
+    while j < n {
+        match s[j] {
+            b'"' => {
+                j += 1;
+                while j < n && s[j] != b'"' {
+                    if s[j] == b'\\' {
+                        j += 1;
+                    }
+                    j += 1;
+                }
+                j += 1;
+            }
+            b'[' => {
+                depth += 1;
+                j += 1;
+            }
+            b']' => {
+                depth -= 1;
+                j += 1;
+                if depth == 0 {
+                    return found.then_some(j);
+                }
+            }
+            c if is_ident(c) => {
+                let st = j;
+                while j < n && is_ident(s[j]) {
+                    j += 1;
+                }
+                if &s[st..j] == b"doc" {
+                    let k = skip_ws(s, j);
+                    if k < n && s[k] == b'=' && s.get(k + 1) != Some(&b'=') {
+                        found = true;
+                    }
+                }
+            }
+            _ => j += 1,
+        }
+    }
+    None
+}
+
 struct RustScan {
     comments: Vec<Cm>,
     masked: Vec<u8>,
@@ -221,7 +270,11 @@ fn scan_rust(s: &[u8]) -> Res<RustScan> {
                 Ck::Line
             };
             blank(&mut m, i, j);
-            cs.push(Cm { start: i, end: j, ck });
+            cs.push(Cm {
+                start: i,
+                end: j,
+                ck,
+            });
             i = j;
         } else if c == b'/' && i + 1 < n && s[i + 1] == b'*' {
             let mut depth = 1;
@@ -241,7 +294,11 @@ fn scan_rust(s: &[u8]) -> Res<RustScan> {
                 return Err((i, "unterminated block comment"));
             }
             blank(&mut m, i, j);
-            cs.push(Cm { start: i, end: j, ck: Ck::Other });
+            cs.push(Cm {
+                start: i,
+                end: j,
+                ck: Ck::Other,
+            });
             i = j;
         } else if c == b'"' {
             let mut j = i + 1;
@@ -282,7 +339,11 @@ fn scan_rust(s: &[u8]) -> Res<RustScan> {
         } else if c == b'#' {
             if let Some((end, outer)) = doc_attr(s, i) {
                 blank(&mut m, i, end);
-                cs.push(Cm { start: i, end, ck: if outer { Ck::Outer } else { Ck::Other } });
+                cs.push(Cm {
+                    start: i,
+                    end,
+                    ck: if outer { Ck::Outer } else { Ck::Other },
+                });
                 i = end;
             } else {
                 i += 1;
@@ -293,7 +354,9 @@ fn scan_rust(s: &[u8]) -> Res<RustScan> {
                 j += 1;
             }
             let id = &s[i..j];
-            let raw = (id == b"r" || id == b"br" || id == b"cr") && j < n && (s[j] == b'"' || s[j] == b'#');
+            let raw = (id == b"r" || id == b"br" || id == b"cr")
+                && j < n
+                && (s[j] == b'"' || s[j] == b'#');
             if raw {
                 let mut h = 0;
                 let mut k = j;
@@ -305,7 +368,8 @@ fn scan_rust(s: &[u8]) -> Res<RustScan> {
                     let mut e = k + 1;
                     let mut found = None;
                     while e < n {
-                        if s[e] == b'"' && e + h < n && s[e + 1..=e + h].iter().all(|&b| b == b'#') {
+                        if s[e] == b'"' && e + h < n && s[e + 1..=e + h].iter().all(|&b| b == b'#')
+                        {
                             found = Some(e);
                             break;
                         }
@@ -326,7 +390,10 @@ fn scan_rust(s: &[u8]) -> Res<RustScan> {
             i += 1;
         }
     }
-    Ok(RustScan { comments: cs, masked: m })
+    Ok(RustScan {
+        comments: cs,
+        masked: m,
+    })
 }
 
 fn parse_attr(m: &[u8], i: usize) -> Option<(usize, usize, usize)> {
@@ -386,7 +453,8 @@ fn clap_regions(m: &[u8]) -> Vec<(usize, usize)> {
             let k = skip_ws(t, 6);
             k < t.len() && t[k] == b'('
         };
-        let clap = derive && words(body).any(|w| matches!(w, b"Parser" | b"Subcommand" | b"Args" | b"ValueEnum"));
+        let clap = derive
+            && words(body).any(|w| matches!(w, b"Parser" | b"Subcommand" | b"Args" | b"ValueEnum"));
         if clap {
             let mut st = i;
             loop {
@@ -450,7 +518,11 @@ fn clap_regions(m: &[u8]) -> Vec<(usize, usize)> {
                         while z < n && !matches!(m[z], b'{' | b';') {
                             z += 1;
                         }
-                        end = if z < n && m[z] == b'{' { match_close(m, z).unwrap_or(n - 1) } else { z.min(n - 1) };
+                        end = if z < n && m[z] == b'{' {
+                            match_close(m, z).unwrap_or(n - 1)
+                        } else {
+                            z.min(n - 1)
+                        };
                     }
                     _ => {}
                 }
@@ -480,9 +552,23 @@ fn safety_covers_unsafe(m: &[u8], from: usize) -> bool {
     }
     let start = i;
     let first = words(&m[i..(i + 16).min(n)]).next().unwrap_or(b"");
+    let is_let = first == b"let";
+    let mut generic = false;
     let item_like = matches!(
         first,
-        b"fn" | b"impl" | b"struct" | b"enum" | b"trait" | b"type" | b"mod" | b"static" | b"const" | b"pub" | b"unsafe" | b"extern" | b"async"
+        b"fn"
+            | b"impl"
+            | b"struct"
+            | b"enum"
+            | b"trait"
+            | b"type"
+            | b"mod"
+            | b"static"
+            | b"const"
+            | b"pub"
+            | b"unsafe"
+            | b"extern"
+            | b"async"
     );
     let mut depth = 0usize;
     let mut j = i;
@@ -502,7 +588,11 @@ fn safety_covers_unsafe(m: &[u8], from: usize) -> bool {
                 depth -= 1;
                 if depth == 0 {
                     let k = skip_ws(m, j + 1);
-                    let cont = k < n && (m[k] == b'.' || m[k] == b'?' || (m[k..].starts_with(b"else") && !m.get(k + 4).is_some_and(|&b| is_ident(b))));
+                    let cont = k < n
+                        && (m[k] == b'.'
+                            || m[k] == b'?'
+                            || (m[k..].starts_with(b"else")
+                                && !m.get(k + 4).is_some_and(|&b| is_ident(b))));
                     if !cont {
                         j += 1;
                         break;
@@ -513,7 +603,8 @@ fn safety_covers_unsafe(m: &[u8], from: usize) -> bool {
                 j += 1;
                 break;
             }
-            b',' if depth == 0 && !item_like => break,
+            b'<' | b'|' if depth == 0 => generic = true,
+            b',' if depth == 0 && !item_like && !is_let && !generic => break,
             _ => {}
         }
         j += 1;
@@ -532,9 +623,15 @@ fn scan_js(s: &[u8]) -> Res<Vec<Cm>> {
     let mut st: Vec<Cx> = Vec::new();
     let mut i = 0;
     let mut re_ok = true;
+    let mut parens: Vec<bool> = Vec::new();
+    let mut last_kw = false;
     if s.starts_with(b"#!") {
         let j = eol(s, 0);
-        cs.push(Cm { start: 0, end: j, ck: Ck::Other });
+        cs.push(Cm {
+            start: 0,
+            end: j,
+            ck: Ck::Other,
+        });
         i = j;
     }
     while i < n {
@@ -560,7 +657,11 @@ fn scan_js(s: &[u8]) -> Res<Vec<Cm>> {
             i += 1;
         } else if c == b'/' && s.get(i + 1) == Some(&b'/') {
             let j = eol(s, i);
-            cs.push(Cm { start: i, end: j, ck: Ck::Other });
+            cs.push(Cm {
+                start: i,
+                end: j,
+                ck: Ck::Other,
+            });
             i = j;
         } else if c == b'/' && s.get(i + 1) == Some(&b'*') {
             let mut j = i + 2;
@@ -571,7 +672,11 @@ fn scan_js(s: &[u8]) -> Res<Vec<Cm>> {
                 return Err((i, "unterminated block comment"));
             }
             j += 2;
-            cs.push(Cm { start: i, end: j, ck: Ck::Other });
+            cs.push(Cm {
+                start: i,
+                end: j,
+                ck: Ck::Other,
+            });
             i = j;
         } else if c == b'/' {
             let mut done = false;
@@ -646,9 +751,23 @@ fn scan_js(s: &[u8]) -> Res<Vec<Cm>> {
             while j < n && (is_ident(s[j]) || s[j] == b'$') {
                 j += 1;
             }
+            last_kw = matches!(&s[i..j], b"if" | b"while" | b"for" | b"with");
             re_ok = matches!(
                 &s[i..j],
-                b"return" | b"typeof" | b"instanceof" | b"in" | b"of" | b"new" | b"delete" | b"void" | b"throw" | b"case" | b"do" | b"else" | b"yield" | b"await"
+                b"return"
+                    | b"typeof"
+                    | b"instanceof"
+                    | b"in"
+                    | b"of"
+                    | b"new"
+                    | b"delete"
+                    | b"void"
+                    | b"throw"
+                    | b"case"
+                    | b"do"
+                    | b"else"
+                    | b"yield"
+                    | b"await"
             );
             i = j;
         } else if c.is_ascii_digit() {
@@ -658,9 +777,19 @@ fn scan_js(s: &[u8]) -> Res<Vec<Cm>> {
             }
             i = j;
             re_ok = false;
-        } else if c == b')' || c == b']' {
+        } else if c == b'(' {
+            parens.push(last_kw);
+            last_kw = false;
+            i += 1;
+            re_ok = true;
+        } else if c == b')' {
+            re_ok = parens.pop().unwrap_or(false);
+            i += 1;
+        } else if c == b']' {
             i += 1;
             re_ok = false;
+        } else if (c == b'+' || c == b'-') && s.get(i + 1) == Some(&c) {
+            i += 2;
         } else {
             i += 1;
             re_ok = true;
@@ -687,7 +816,11 @@ fn scan_css(s: &[u8]) -> Res<Vec<Cm>> {
                 return Err((i, "unterminated block comment"));
             }
             j += 2;
-            cs.push(Cm { start: i, end: j, ck: Ck::Other });
+            cs.push(Cm {
+                start: i,
+                end: j,
+                ck: Ck::Other,
+            });
             i = j;
         } else if c == b'"' || c == b'\'' {
             let mut j = i + 1;
@@ -734,7 +867,11 @@ fn scan_sql(s: &[u8]) -> Res<Vec<Cm>> {
         let c = s[i];
         if c == b'-' && s.get(i + 1) == Some(&b'-') {
             let j = eol(s, i);
-            cs.push(Cm { start: i, end: j, ck: Ck::Other });
+            cs.push(Cm {
+                start: i,
+                end: j,
+                ck: Ck::Other,
+            });
             i = j;
         } else if c == b'/' && s.get(i + 1) == Some(&b'*') {
             let mut j = i + 2;
@@ -745,13 +882,25 @@ fn scan_sql(s: &[u8]) -> Res<Vec<Cm>> {
                 return Err((i, "unterminated block comment"));
             }
             j += 2;
-            cs.push(Cm { start: i, end: j, ck: Ck::Other });
+            cs.push(Cm {
+                start: i,
+                end: j,
+                ck: Ck::Other,
+            });
             i = j;
         } else if c == b'\'' || c == b'"' {
+            let esc = c == b'\''
+                && i > 0
+                && (s[i - 1] == b'E' || s[i - 1] == b'e')
+                && (i < 2 || !is_ident(s[i - 2]));
             let mut j = i + 1;
             loop {
                 if j >= n {
                     return Err((i, "unterminated string"));
+                }
+                if esc && s[j] == b'\\' {
+                    j += 2;
+                    continue;
                 }
                 if s[j] == c {
                     if s.get(j + 1) == Some(&c) {
@@ -880,7 +1029,11 @@ fn scan_shell(s: &[u8]) -> Res<Vec<Cm>> {
                 b'#' => {
                     if i == 0 || b" \t\n;&|()<>".contains(&s[i - 1]) {
                         let j = eol(s, i);
-                        cs.push(Cm { start: i, end: j, ck: Ck::Other });
+                        cs.push(Cm {
+                            start: i,
+                            end: j,
+                            ck: Ck::Other,
+                        });
                         i = j;
                     } else {
                         i += 1;
@@ -1033,7 +1186,11 @@ fn scan_toml(s: &[u8]) -> Res<Vec<Cm>> {
         let c = s[i];
         if c == b'#' {
             let j = eol(s, i);
-            cs.push(Cm { start: i, end: j, ck: Ck::Other });
+            cs.push(Cm {
+                start: i,
+                end: j,
+                ck: Ck::Other,
+            });
             i = j;
         } else if c == b'"' || c == b'\'' {
             let triple = s[i..].starts_with(&[c, c, c]);
@@ -1087,7 +1244,10 @@ fn block_header(line: &[u8], code_end: usize, indent: usize) -> Option<usize> {
         end -= 1;
     }
     let head = &line[..end];
-    let ts = head.iter().rposition(|b| b.is_ascii_whitespace()).map_or(0, |p| p + 1);
+    let ts = head
+        .iter()
+        .rposition(|b| b.is_ascii_whitespace())
+        .map_or(0, |p| p + 1);
     let tok = &head[ts..];
     let ok = !tok.is_empty()
         && tok.len() <= 3
@@ -1172,7 +1332,12 @@ fn scan_yaml(s: &[u8]) -> Res<Vec<Cm>> {
                 cstart = Some(j);
                 break;
             }
-            if (b == b'"' || b == b'\'') && matches!(last_sig, None | Some(b':' | b'-' | b',' | b'[' | b'{' | b'?')) {
+            if (b == b'"' || b == b'\'')
+                && matches!(
+                    last_sig,
+                    None | Some(b':' | b'-' | b',' | b'[' | b'{' | b'?')
+                )
+            {
                 if b == b'"' {
                     dq = true;
                 } else {
@@ -1188,7 +1353,11 @@ fn scan_yaml(s: &[u8]) -> Res<Vec<Cm>> {
             j += 1;
         }
         if let Some(c) = cstart {
-            cs.push(Cm { start: ls + c, end: le, ck: Ck::Other });
+            cs.push(Cm {
+                start: ls + c,
+                end: le,
+                ck: Ck::Other,
+            });
         }
         if !dq && !sq {
             block = block_header(line, cstart.unwrap_or(line.len()), indent);
@@ -1215,7 +1384,11 @@ fn scan_html(s: &[u8]) -> Res<Vec<Cm>> {
                 return Err((i, "unterminated comment"));
             }
             j += 3;
-            cs.push(Cm { start: i, end: j, ck: Ck::Other });
+            cs.push(Cm {
+                start: i,
+                end: j,
+                ck: Ck::Other,
+            });
             i = j;
         } else if s[i] == b'<' && (s[i + 1].is_ascii_alphabetic() || s[i + 1] == b'/') {
             let mut j = i + 1;
@@ -1248,7 +1421,11 @@ fn scan_dockerfile(s: &[u8]) -> Res<Vec<Cm>> {
             k += 1;
         }
         if k < le && s[k] == b'#' {
-            cs.push(Cm { start: k, end: le, ck: Ck::Other });
+            cs.push(Cm {
+                start: k,
+                end: le,
+                ck: Ck::Other,
+            });
         }
         ls = le + 1;
     }
@@ -1307,7 +1484,8 @@ fn analyze(lang: Lang, s: &[u8]) -> Res<Analysis> {
                 }
             }
             let ls = line_starts(s);
-            let is_safety = |c: &Cm| c.ck == Ck::Line && s[c.start..c.end].starts_with(b"// SAFETY:");
+            let is_safety =
+                |c: &Cm| c.ck == Ck::Line && s[c.start..c.end].starts_with(b"// SAFETY:");
             let mut k = 0;
             while k < cs.len() {
                 let c = cs[k];
@@ -1348,8 +1526,18 @@ fn analyze(lang: Lang, s: &[u8]) -> Res<Analysis> {
                 Lang::Rust => unreachable!(),
             };
             for c in cs {
-                let shebang = c.start == 0 && s[c.start..c.end].starts_with(b"#!") && matches!(lang, Lang::Shell | Lang::Js);
-                out.push((c.start, c.end, if shebang { Kind::Shebang } else { Kind::Disallowed }));
+                let shebang = c.start == 0
+                    && s[c.start..c.end].starts_with(b"#!")
+                    && matches!(lang, Lang::Shell | Lang::Js);
+                out.push((
+                    c.start,
+                    c.end,
+                    if shebang {
+                        Kind::Shebang
+                    } else {
+                        Kind::Disallowed
+                    },
+                ));
             }
         }
     }
@@ -1381,16 +1569,30 @@ fn entries(s: &[u8], a: &Analysis) -> Vec<Entry> {
             }
         }
     }
-    map.into_iter().map(|(l, (kind, text))| Entry { line: l + 1, kind, text }).collect()
+    map.into_iter()
+        .map(|(l, (kind, text))| Entry {
+            line: l + 1,
+            kind,
+            text,
+        })
+        .collect()
 }
 
 fn line_count(s: &[u8]) -> usize {
     let nl = s.iter().filter(|&&b| b == b'\n').count();
-    if s.is_empty() || s.last() == Some(&b'\n') { nl } else { nl + 1 }
+    if s.is_empty() || s.last() == Some(&b'\n') {
+        nl
+    } else {
+        nl + 1
+    }
 }
 
 fn err_line(s: &[u8], pos: usize) -> usize {
-    s[..pos.min(s.len())].iter().filter(|&&b| b == b'\n').count() + 1
+    s[..pos.min(s.len())]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1
 }
 
 fn strip_bytes(s: &[u8], a: &Analysis) -> Vec<u8> {
@@ -1437,7 +1639,9 @@ fn strip_bytes(s: &[u8], a: &Analysis) -> Vec<u8> {
         if touched && is_blank {
             flag = true;
         } else if is_blank {
-            let prev_blank = out_lines.last().is_none_or(|l| l.iter().all(|b| b.is_ascii_whitespace()));
+            let prev_blank = out_lines
+                .last()
+                .is_none_or(|l| l.iter().all(|b| b.is_ascii_whitespace()));
             let prev_open = out_lines.last().is_some_and(|l| {
                 let t = l.trim_ascii_end();
                 t.ends_with(b"{") || t.ends_with(b"(") || t.ends_with(b"[")
@@ -1448,7 +1652,10 @@ fn strip_bytes(s: &[u8], a: &Analysis) -> Vec<u8> {
         } else {
             let t = buf.trim_ascii_start();
             if flag && t.first().is_some_and(|b| matches!(b, b'}' | b')' | b']')) {
-                while out_lines.last().is_some_and(|l| l.iter().all(|b| b.is_ascii_whitespace())) {
+                while out_lines
+                    .last()
+                    .is_some_and(|l| l.iter().all(|b| b.is_ascii_whitespace()))
+                {
                     out_lines.pop();
                 }
             }
@@ -1458,7 +1665,10 @@ fn strip_bytes(s: &[u8], a: &Analysis) -> Vec<u8> {
         ls = le + 1;
     }
     if flag {
-        while out_lines.last().is_some_and(|l| l.iter().all(|b| b.is_ascii_whitespace())) {
+        while out_lines
+            .last()
+            .is_some_and(|l| l.iter().all(|b| b.is_ascii_whitespace()))
+        {
             out_lines.pop();
         }
     }
@@ -1480,13 +1690,24 @@ fn code_signature(s: &[u8], a: &Analysis) -> Vec<u8> {
             *d = true;
         }
     }
-    s.iter().zip(skip).filter(|(b, sk)| !sk && !b.is_ascii_whitespace()).map(|(b, _)| *b).collect()
+    s.iter()
+        .zip(skip)
+        .filter(|(b, sk)| !sk && !b.is_ascii_whitespace())
+        .map(|(b, _)| *b)
+        .collect()
 }
 
 fn run_git(args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new("git").args(args).output().map_err(|e| format!("git: {e}"))?;
+    let out = Command::new("git")
+        .args(args)
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
     if !out.status.success() {
-        return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     Ok(out.stdout)
 }
@@ -1497,19 +1718,22 @@ struct Source {
     data: Vec<u8>,
 }
 
-fn current_sources() -> Result<Vec<Source>, String> {
+fn current_sources() -> Result<(Vec<Source>, usize), String> {
     let list = run_git(&["ls-files", "-z"])?;
     let mut v = Vec::new();
+    let mut skipped = 0;
     for p in list.split(|&b| b == 0).filter(|p| !p.is_empty()) {
         let path = String::from_utf8_lossy(p).to_string();
-        let Some(lang) = in_scope(&path) else { continue };
+        let Some(lang) = in_scope(&path) else {
+            continue;
+        };
         match fs::read(&path) {
             Ok(data) => v.push(Source { path, lang, data }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => skipped += 1,
             Err(e) => return Err(format!("{path}: {e}")),
         }
     }
-    Ok(v)
+    Ok((v, skipped))
 }
 
 fn base_sources(rev: &str) -> Result<Vec<Source>, String> {
@@ -1518,7 +1742,9 @@ fn base_sources(rev: &str) -> Result<Vec<Source>, String> {
     let mut want: Vec<(String, Lang, String)> = Vec::new();
     for rec in list.split(|&b| b == 0).filter(|p| !p.is_empty()) {
         let text = String::from_utf8_lossy(rec).to_string();
-        let Some((meta, path)) = text.split_once('\t') else { continue };
+        let Some((meta, path)) = text.split_once('\t') else {
+            continue;
+        };
         let parts: Vec<&str> = meta.split(' ').collect();
         if parts.len() < 3 || parts[1] != "blob" {
             continue;
@@ -1588,7 +1814,11 @@ fn tally(srcs: &[Source], label: &str) -> Tally {
             t.largest = (lc, src.path.clone());
         }
         match analyze(src.lang, &src.data) {
-            Err((pos, msg)) => t.errors.push(format!("{label}{}:{}: cannot tokenize: {msg}", src.path, err_line(&src.data, pos))),
+            Err((pos, msg)) => t.errors.push(format!(
+                "{label}{}:{}: cannot tokenize: {msg}",
+                src.path,
+                err_line(&src.data, pos)
+            )),
             Ok(a) => {
                 let es = entries(&src.data, &a);
                 *t.lines.get_mut(&src.lang).unwrap() += es.len();
@@ -1605,12 +1835,16 @@ fn tally(srcs: &[Source], label: &str) -> Tally {
     t
 }
 
-fn pct(base: usize, now: usize) -> String {
+fn pct_f(base: usize, now: usize) -> f64 {
     if base == 0 {
-        "0.00".to_string()
+        0.0
     } else {
-        format!("{:.2}", (base as f64 - now as f64) * 100.0 / base as f64)
+        (base as f64 - now as f64) * 100.0 / base as f64
     }
+}
+
+fn pct(base: usize, now: usize) -> String {
+    format!("{:.2}", pct_f(base, now))
 }
 
 fn collect_paths(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
@@ -1635,14 +1869,18 @@ fn fixture_report(dir: &Path) -> Result<Vec<String>, String> {
         let rels = rel.to_string_lossy().to_string();
         let Some(lang) = lang_of(&rels) else { continue };
         let data = fs::read(dir.join(&rel)).map_err(|e| format!("{rels}: {e}"))?;
-        let a = analyze(lang, &data).map_err(|(p, m)| format!("{rels}:{}: {m}", err_line(&data, p)))?;
+        let a =
+            analyze(lang, &data).map_err(|(p, m)| format!("{rels}:{}: {m}", err_line(&data, p)))?;
         let es = entries(&data, &a);
         *counts.get_mut(&lang).unwrap() += es.len();
         for e in es {
             lines.push(format!("{rels}:{} {}", e.line, e.kind.label()));
         }
     }
-    let mut out: Vec<String> = LANGS.iter().map(|l| format!("count {} {}", l.name(), counts[l])).collect();
+    let mut out: Vec<String> = LANGS
+        .iter()
+        .map(|l| format!("count {} {}", l.name(), counts[l]))
+        .collect();
     out.extend(lines);
     Ok(out)
 }
@@ -1663,7 +1901,11 @@ fn self_test(dir: &Path) -> i32 {
             return 1;
         }
     };
-    let expected: Vec<String> = expected_text.lines().filter(|l| !l.trim().is_empty()).map(|l| l.to_string()).collect();
+    let expected: Vec<String> = expected_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.to_string())
+        .collect();
     let max = actual.len().max(expected.len());
     for i in 0..max {
         let a = actual.get(i);
@@ -1671,7 +1913,12 @@ fn self_test(dir: &Path) -> i32 {
         if a != e {
             fails += 1;
             if fails <= 40 {
-                eprintln!("self-test: mismatch at row {}: expected {:?}, actual {:?}", i + 1, e, a);
+                eprintln!(
+                    "self-test: mismatch at row {}: expected {:?}, actual {:?}",
+                    i + 1,
+                    e,
+                    a
+                );
             }
         }
     }
@@ -1697,8 +1944,15 @@ fn self_test(dir: &Path) -> i32 {
                     fails += 1;
                     eprintln!("self-test: {rels}: --strip changed code");
                 }
-                let before: Vec<(Kind, String)> = entries(&data, &a).into_iter().filter(|e| e.kind != Kind::Disallowed).map(|e| (e.kind, e.text)).collect();
-                let after: Vec<(Kind, String)> = entries(&stripped, &b).into_iter().map(|e| (e.kind, e.text)).collect();
+                let before: Vec<(Kind, String)> = entries(&data, &a)
+                    .into_iter()
+                    .filter(|e| e.kind != Kind::Disallowed)
+                    .map(|e| (e.kind, e.text))
+                    .collect();
+                let after: Vec<(Kind, String)> = entries(&stripped, &b)
+                    .into_iter()
+                    .map(|e| (e.kind, e.text))
+                    .collect();
                 if before != after {
                     fails += 1;
                     eprintln!("self-test: {rels}: --strip changed the allowed comments");
@@ -1753,7 +2007,7 @@ fn expand_paths(args: &[String], all: Vec<Source>) -> Vec<Source> {
 
 fn strip_mode(args: &[String]) -> i32 {
     let all = match current_sources() {
-        Ok(a) => a,
+        Ok(a) => a.0,
         Err(e) => {
             eprintln!("error: {e}");
             return 1;
@@ -1767,22 +2021,35 @@ fn strip_mode(args: &[String]) -> i32 {
         let a = match analyze(src.lang, &src.data) {
             Ok(a) => a,
             Err((p, m)) => {
-                eprintln!("error: {}:{}: cannot tokenize: {m}", src.path, err_line(&src.data, p));
+                eprintln!(
+                    "error: {}:{}: cannot tokenize: {m}",
+                    src.path,
+                    err_line(&src.data, p)
+                );
                 failed += 1;
                 continue;
             }
         };
-        let before = entries(&src.data, &a).iter().filter(|e| e.kind == Kind::Disallowed).count();
+        let before = entries(&src.data, &a)
+            .iter()
+            .filter(|e| e.kind == Kind::Disallowed)
+            .count();
         if before == 0 {
             continue;
         }
         let out = strip_bytes(&src.data, &a);
         let ok = match analyze(src.lang, &out) {
-            Ok(b) => !b.comments.iter().any(|c| c.2 == Kind::Disallowed) && code_signature(&src.data, &a) == code_signature(&out, &b),
+            Ok(b) => {
+                !b.comments.iter().any(|c| c.2 == Kind::Disallowed)
+                    && code_signature(&src.data, &a) == code_signature(&out, &b)
+            }
             Err(_) => false,
         };
         if !ok {
-            eprintln!("error: {}: strip would change code or leave comments; file left untouched", src.path);
+            eprintln!(
+                "error: {}: strip would change code or leave comments; file left untouched",
+                src.path
+            );
             failed += 1;
             continue;
         }
@@ -1868,7 +2135,7 @@ fn main() {
         eprintln!("error: --min-removed needs --base");
         std::process::exit(2);
     }
-    let now_src = match current_sources() {
+    let (now_src, skipped) = match current_sources() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1887,7 +2154,11 @@ fn main() {
         None => None,
     };
     let mut failed = false;
-    for e in now.errors.iter().chain(base_t.iter().flat_map(|b| b.errors.iter())) {
+    for e in now
+        .errors
+        .iter()
+        .chain(base_t.iter().flat_map(|b| b.errors.iter()))
+    {
         eprintln!("error: {e}");
         failed = true;
     }
@@ -1899,38 +2170,73 @@ fn main() {
             println!("{p}:{}: disallowed comment: {}", e.line, e.text);
         }
         if now.disallowed.len() > shown {
-            println!("... and {} more disallowed comment lines", now.disallowed.len() - shown);
+            println!(
+                "... and {} more disallowed comment lines",
+                now.disallowed.len() - shown
+            );
         }
         if !now.disallowed.is_empty() {
             failed = true;
         }
         if let (Some(min), Some(bt)) = (min_removed, base_total) {
-            let p: f64 = pct(bt, now_total).parse().unwrap_or(0.0);
+            let p = pct_f(bt, now_total);
             if p < min {
-                eprintln!("error: {p:.2}% of comment lines removed since base, need at least {min}%");
+                eprintln!(
+                    "error: {p:.2}% of comment lines removed since base, need at least {min}%"
+                );
                 failed = true;
             }
         }
-        println!("files: {} largest: {} ({} lines) skipped: 0", now.files, now.largest.1, now.largest.0);
-        println!("comment lines: {now_total} total, {} disallowed", now.disallowed.len());
+        println!(
+            "files: {} largest: {} ({} lines) skipped: {skipped}",
+            now.files, now.largest.1, now.largest.0
+        );
+        println!(
+            "comment lines: {now_total} total, {} disallowed",
+            now.disallowed.len()
+        );
         if !failed {
             println!("comment gate: ok");
         }
         std::process::exit(i32::from(failed));
     }
-    println!("{:<11} {:>8} {:>8} {:>9}", "language", "base", "now", "removed%");
+    println!(
+        "{:<11} {:>8} {:>8} {:>9}",
+        "language", "base", "now", "removed%"
+    );
     for l in LANGS {
         match &base_t {
-            Some(b) => println!("{:<11} {:>8} {:>8} {:>9}", l.name(), b.lines[&l], now.lines[&l], pct(b.lines[&l], now.lines[&l])),
-            None => println!("{:<11} {:>8} {:>8} {:>9}", l.name(), "-", now.lines[&l], "-"),
+            Some(b) => println!(
+                "{:<11} {:>8} {:>8} {:>9}",
+                l.name(),
+                b.lines[&l],
+                now.lines[&l],
+                pct(b.lines[&l], now.lines[&l])
+            ),
+            None => println!(
+                "{:<11} {:>8} {:>8} {:>9}",
+                l.name(),
+                "-",
+                now.lines[&l],
+                "-"
+            ),
         }
     }
     match base_total {
-        Some(bt) => println!("{:<11} {:>8} {:>8} {:>9}", "total", bt, now_total, pct(bt, now_total)),
+        Some(bt) => println!(
+            "{:<11} {:>8} {:>8} {:>9}",
+            "total",
+            bt,
+            now_total,
+            pct(bt, now_total)
+        ),
         None => println!("{:<11} {:>8} {:>8} {:>9}", "total", "-", now_total, "-"),
     }
     println!();
-    println!("files: {} largest: {} ({} lines) skipped: 0", now.files, now.largest.1, now.largest.0);
+    println!(
+        "files: {} largest: {} ({} lines) skipped: {skipped}",
+        now.files, now.largest.1, now.largest.0
+    );
     println!("disallowed comment lines now: {}", now.disallowed.len());
     println!();
     println!("surviving comments (file:line kind text):");
@@ -1938,7 +2244,7 @@ fn main() {
         println!("{p}:{} {} {}", e.line, e.kind.label(), e.text);
     }
     if let (Some(min), Some(bt)) = (min_removed, base_total) {
-        let p: f64 = pct(bt, now_total).parse().unwrap_or(0.0);
+        let p = pct_f(bt, now_total);
         if p < min {
             eprintln!("error: {p:.2}% of comment lines removed since base, need at least {min}%");
             failed = true;

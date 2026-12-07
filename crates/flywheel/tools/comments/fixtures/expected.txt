@@ -1,7 +1,7 @@
-count rust 58
-count js 6
+count rust 62
+count js 8
 count css 5
-count sql 5
+count sql 6
 count shell 4
 count toml 2
 count yaml 3
@@ -24,6 +24,8 @@ js/strings.js:10 disallowed
 js/strings.js:11 disallowed
 js/strings.js:12 disallowed
 js/strings.js:13 disallowed
+js/strings.js:17 disallowed
+js/strings.js:18 disallowed
 rust/clap.rs:3 cli-help
 rust/clap.rs:7 cli-help
 rust/clap.rs:10 disallowed
@@ -58,6 +60,7 @@ rust/comments.rs:15 disallowed
 rust/comments.rs:17 disallowed
 rust/comments.rs:19 disallowed
 rust/comments.rs:22 disallowed
+rust/comments.rs:25 disallowed
 rust/safety.rs:2 safety
 rust/safety.rs:5 safety
 rust/safety.rs:6 safety
@@ -80,6 +83,9 @@ rust/safety.rs:55 safety
 rust/safety.rs:57 disallowed
 rust/safety.rs:58 disallowed
 rust/safety.rs:62 disallowed
+rust/safety.rs:66 safety
+rust/safety.rs:68 safety
+rust/safety.rs:70 safety
 rust/strings.rs:14 disallowed
 rust/strings.rs:15 disallowed
 shell/strings.sh:1 shebang
@@ -91,6 +97,7 @@ sql/strings.sql:3 disallowed
 sql/strings.sql:4 disallowed
 sql/strings.sql:5 disallowed
 sql/strings.sql:8 disallowed
+sql/strings.sql:9 disallowed
 toml/strings.toml:1 disallowed
 toml/strings.toml:7 disallowed
 yaml/strings.yaml:1 disallowed

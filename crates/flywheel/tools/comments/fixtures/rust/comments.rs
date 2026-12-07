@@ -22,3 +22,7 @@ fn hidden() {}
 /** block doc */
 fn block_doc() {}
 fn after() {}
+#[cfg_attr(feature = "x", doc = "cfg_attr doc")]
+fn cfg_doc() {}
+#[cfg_attr(unix, allow(dead_code))]
+fn cfg_plain() {}

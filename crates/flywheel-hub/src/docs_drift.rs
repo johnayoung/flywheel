@@ -701,7 +701,7 @@ const PAGES: [(&str, &str); 6] = [
 /// for closing children (a key, its example line, the one-job rule),
 /// after condensing workflows.md's agent lines: 2 bytes were left; to 107
 /// KiB for the spec cleanup's lines (what it removes, what it keeps, the
-/// Kept list): 90 bytes were left.
+/// Kept list): none were left.
 const HUB_DOCS_MAX_BYTES: usize = 107 * 1024;
 /// One reference page's budget. Raised from 25 KiB to 26 for asks,
 /// handoffs, and session links (a route, two event kinds, the snapshot's

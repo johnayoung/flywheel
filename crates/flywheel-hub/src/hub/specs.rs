@@ -92,6 +92,19 @@ impl SpecWork for OwnedProvider {
     }
 }
 
+/// What a command check must be, said wherever one is refused.
+const COMMAND_CHECK_RULE: &str = "a command check is one shell command line whose exit status is \
+     the result; put any explanation in the criterion text, not in the check; a check that \
+     needs several steps is a script or test the work adds, called by one command";
+
+/// Why a draft's tasks do not plan.
+enum CheckFailure {
+    /// Command checks the loader rejects, one line per criterion.
+    Checks(Vec<String>),
+    /// A task that does not plan for a reason no check explains.
+    Task { id: String, why: String },
+}
+
 /// The label the hub puts on a builder session once it is linked to its
 /// task: `<spec id>/<task id>`. A hub label (`fw.`): only the hub sets it,
 /// and the link itself is the start the hub made (see
@@ -350,6 +363,9 @@ impl Hub {
     ) -> Result<String, HubError> {
         let draft = specs::parse_draft(args.get("draft").unwrap_or(&Value::Null))
             .map_err(StateError::Invalid)?;
+        if let Some(work) = self.spec_work() {
+            self.draft_checks_load(session, &draft, work.as_ref())?;
+        }
         let (spec, version) = self
             .specs
             .draft(session, &draft, now_ms())
@@ -369,6 +385,30 @@ impl Hub {
             "{}\nDraft v{version} recorded; the operator reads it in the Specs view.",
             json!({ "spec": spec.id, "version": version })
         ))
+    }
+
+    /// Refuse a draft whose command check the task loader rejects, before
+    /// anything is recorded: the last good draft and its review stay.
+    pub fn draft_checks_load(
+        &self,
+        session: &str,
+        draft: &specs::Draft,
+        work: &dyn SpecWork,
+    ) -> Result<(), HubError> {
+        // No spec (or a locked one) is the store's refusal to give.
+        let Some(spec) = self.specs.bound(session).map_err(spec_err)? else {
+            return Ok(());
+        };
+        let planned = build::plan(&spec.name, draft);
+        match Self::check_failures(work, &spec, &planned) {
+            Err(CheckFailure::Checks(lines)) => Err(StateError::Invalid(format!(
+                "draft refused, nothing was recorded (the last draft stands): {}; \
+                 {COMMAND_CHECK_RULE}. Fix these and call spec_draft again.",
+                lines.join("; ")
+            ))
+            .into()),
+            _ => Ok(()),
+        }
     }
 
     /// Every spec, newest first, as list rows.
@@ -657,7 +697,31 @@ impl Hub {
         spec: &Spec,
         planned: &[PlannedTask],
     ) -> Result<(), HubError> {
+        match Self::check_failures(work, spec, planned) {
+            Ok(()) => Ok(()),
+            Err(CheckFailure::Checks(lines)) => Err(StateError::Invalid(format!(
+                "{}; nothing was approved ({COMMAND_CHECK_RULE})",
+                lines.join("; ")
+            ))
+            .into()),
+            Err(CheckFailure::Task { id, why }) => Err(StateError::Invalid(format!(
+                "task {id} cannot be written: {why}; nothing was approved"
+            ))
+            .into()),
+        }
+    }
+
+    /// The command checks of `planned` the task loader rejects, every one
+    /// named with its criterion; else the first task that does not plan
+    /// for a reason no check explains.
+    fn check_failures(
+        work: &dyn SpecWork,
+        spec: &Spec,
+        planned: &[PlannedTask],
+    ) -> Result<(), CheckFailure> {
         let export = Path::new("the approved spec");
+        let mut lines = Vec::new();
+        let mut task_failure = None;
         for task in planned {
             // Prerequisites are written by now only on approval, not here.
             let mut bare = task.clone();
@@ -668,6 +732,7 @@ impl Hub {
             // The task does not plan: blame a criterion only when its check
             // is what fails (and the same task plans with that check made
             // a plain command), otherwise report the failure as it is.
+            let before = lines.len();
             for check in task.checks.iter().filter(|c| c.kind == "command") {
                 let probe = |how: &str| {
                     let mut alone = task.clone();
@@ -680,21 +745,23 @@ impl Hub {
                 if let Err(e) = probe(&check.how)
                     && probe("true").is_ok()
                 {
-                    return Err(StateError::Invalid(format!(
-                        "criterion {}: its command check {:?} would not load as a task grader: \
-                         {e}; nothing was approved (make the check a shell command)",
+                    lines.push(format!(
+                        "criterion {}: its command check {:?} would not load as a task grader: {e}",
                         check.id, check.how
-                    ))
-                    .into());
+                    ));
                 }
             }
-            return Err(StateError::Invalid(format!(
-                "task {} cannot be written: {whole}; nothing was approved",
-                task.id
-            ))
-            .into());
+            if lines.len() == before && task_failure.is_none() {
+                task_failure = Some(CheckFailure::Task {
+                    id: task.id.clone(),
+                    why: whole,
+                });
+            }
         }
-        Ok(())
+        if !lines.is_empty() {
+            return Err(CheckFailure::Checks(lines));
+        }
+        task_failure.map_or(Ok(()), Err)
     }
 
     /// Start the builder of the first ready task of approved spec `id`

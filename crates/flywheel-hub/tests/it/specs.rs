@@ -475,6 +475,7 @@ async fn a_killed_spec_session_resumes_with_every_answer_and_approval_locks_the_
         "add a dark mode",
         "answer: default no (you)",
         "answer: a key (your own words)",
+        "one shell command line",
     ] {
         assert!(argv.contains(needle), "{needle:?} not in {argv}");
     }
@@ -1135,7 +1136,7 @@ struct Work {
     land: String,
     /// A command check this writer refuses (as the real task loader
     /// refuses one that is not a shell command).
-    reject: Option<String>,
+    reject: Vec<String>,
 }
 
 impl Work {
@@ -1144,7 +1145,7 @@ impl Work {
             root: root.to_path_buf(),
             fail_on: None,
             land: format!("echo \"$@\" > '{}/landed.txt'", root.display()),
-            reject: None,
+            reject: Vec::new(),
         }
     }
 
@@ -1207,9 +1208,7 @@ impl SpecWork for Work {
                 return Err(format!("unknown prerequisite {p}"));
             }
         }
-        if let Some(bad) = &self.reject
-            && let Some(g) = draft.graders.iter().find(|g| &g.run == bad)
-        {
+        if let Some(g) = draft.graders.iter().find(|g| self.reject.contains(&g.run)) {
             return Err(format!(
                 "graders[0] command grader 'run' does not parse: {:?}",
                 g.run
@@ -2698,7 +2697,7 @@ async fn build_limits_refuses_a_check_the_loader_would_reject_naming_the_criteri
     hub.git_repo();
     let (id, _, _) = hub.ready_named("built", built_draft()).await;
     let mut work = Work::new(hub.dir.path());
-    work.reject = Some("cargo test two".into());
+    work.reject = vec!["cargo test two".into()];
     let err = hub
         .hub
         .spec_approve(&id, Some(2), &work)
@@ -4617,5 +4616,80 @@ async fn draft_review_approve_against_a_reviewer_start_leaves_one_state() {
         ),
         other => panic!("review left {other}: {review}"),
     }
+    hub.shutdown().await;
+}
+
+/// `built_draft` with C1 and C2 checks as prose, as a spec session wrote them.
+fn prose_checks_draft() -> Value {
+    let mut draft = built_draft();
+    draft["criteria"][0]["check"]["how"] =
+        json!("scripts/comments.sh --base b03b390d; exit 0 and output has a row");
+    draft["criteria"][1]["check"]["how"] = json!("run it twice; the second run is a no-op");
+    draft
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_checks_refuse_prose_naming_every_criterion_and_change_nothing() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, _, agent, _) = hub.ready_reviewed("built", built_draft()).await;
+    let mut work = Work::new(hub.dir.path());
+    work.reject = vec![
+        "scripts/comments.sh --base b03b390d; exit 0 and output has a row".into(),
+        "run it twice; the second run is a no-op".into(),
+    ];
+    hub.hub.set_spec_work(Arc::new(work));
+    let before = hub.view(&id).await;
+    let (failed, said) = hub
+        .tool(&agent, "spec_draft", json!({"draft": prose_checks_draft()}))
+        .await;
+    assert!(
+        failed
+            && said.contains("criterion C1")
+            && said.contains("criterion C2")
+            && !said.contains("criterion C3")
+            && said.contains("one shell command line whose exit status is the result")
+            && said.contains("a script or test the work adds"),
+        "{said}"
+    );
+    // Nothing moved: the last draft, its review, and the spec's state.
+    let after = hub.view(&id).await;
+    assert_eq!(after["draft"], before["draft"]);
+    assert_eq!(after["draft"]["version"], 1);
+    assert_eq!(after["draft_reviews"], before["draft_reviews"]);
+    assert_eq!(after["spec"]["state"], before["spec"]["state"]);
+    // The same draft with real commands is recorded as the next version.
+    let mut fixed = prose_checks_draft();
+    fixed["criteria"][0]["check"]["how"] = json!("cargo test one");
+    fixed["criteria"][1]["check"]["how"] = json!("cargo test two");
+    let (failed, said) = hub
+        .tool(&agent, "spec_draft", json!({"draft": fixed}))
+        .await;
+    assert!(!failed, "{said}");
+    assert_eq!(hub.view(&id).await["draft"]["version"], 2);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_checks_prompts_say_what_a_command_check_is() {
+    for prompt in [flywheel_hub::specs::start_prompt("build it")] {
+        for needle in [
+            "one shell command line",
+            "good `",
+            "bad `",
+            "called by one command",
+        ] {
+            assert!(prompt.contains(needle), "{needle:?} not in {prompt}");
+        }
+    }
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (_, _, _, reviewer) = hub.ready_reviewed("built", built_draft()).await;
+    assert!(reviewer.is_some(), "the draft reviewer launched");
+    let args = std::fs::read_to_string(hub.dir.path().join("claude.args")).unwrap();
+    assert!(
+        args.contains("exactly as written") && args.contains("not_runnable"),
+        "{args}"
+    );
     hub.shutdown().await;
 }

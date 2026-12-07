@@ -175,3 +175,48 @@ fn spec_approve_real_provider_refuses_a_check_the_loader_rejects_and_writes_noth
     assert!(store.tasks(&id).unwrap().is_empty());
     assert!(!f.state.join("specs").exists() && store.get(&id).unwrap().spec.export_path.is_none());
 }
+
+/// A spec session's draft whose C2 check is `how`, as `spec_draft` hands it over.
+fn drafted(how: &str) -> flywheel_hub::specs::Draft {
+    parse_draft(&json!({
+        "name": "Real", "size": "S", "outcome": "it is real",
+        "scope_in": ["a"], "scope_out": ["b"],
+        "criteria": [
+            {"id": "C1", "text": "one", "visibility": "visible",
+             "check": {"kind": "command", "how": "cargo test one"}},
+            {"id": "C2", "text": "two", "visibility": "visible",
+             "check": {"kind": "command", "how": how}},
+            {"id": "C3", "text": "three", "visibility": "visible",
+             "check": {"kind": "manual", "how": "look at it"}}],
+        "decisions": [{"text": "d", "source": "operator, q1"}],
+        "milestones": [{"name": "M1 First", "what": "first"}]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn spec_draft_real_provider_refuses_a_prose_check_and_accepts_a_command() {
+    let f = fixture();
+    let id = ready_spec(&f, "cargo test two");
+    let hub = hub(&f);
+    let work = ViaProvider(&f.provider);
+    // The check a spec session wrote on 2026-12-07.
+    let prose = "scripts/comments.sh --base b03b390d; exit 0 and output contains a row for each \
+                 of rust, js, ... Fails today: the script does not exist (exit 127).";
+    let err = hub
+        .draft_checks_load("session-1", &drafted(prose), &work)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("criterion C2")
+            && !err.contains("criterion C1")
+            && err.contains("one shell command line whose exit status is the result"),
+        "{err}"
+    );
+    hub.draft_checks_load("session-1", &drafted("cargo test -p app two::"), &work)
+        .unwrap();
+    // Checking writes nothing: no task, no draft.
+    assert!(task_files(&f).is_empty());
+    let store = SpecStore::new(&f.state);
+    assert_eq!(store.get(&id).unwrap().draft.unwrap().version, 1);
+}

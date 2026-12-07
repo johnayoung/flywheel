@@ -96,7 +96,7 @@ impl Hub {
         *lock(&self.builds.work) = Some(work);
     }
 
-    fn spec_work(&self) -> Option<Arc<dyn SpecWork>> {
+    pub(super) fn spec_work(&self) -> Option<Arc<dyn SpecWork>> {
         lock(&self.builds.work).clone()
     }
 

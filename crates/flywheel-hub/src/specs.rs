@@ -1912,7 +1912,7 @@ pub fn start_prompt(request: &str) -> String {
          see; a mechanism goes in a decision, never in a criterion. Give each criterion a command check wherever the \
          behaviour can be tested without a person, and keep manual checks for look and feel \
          only; a command check must fail before the work exists, so a test-name filter that \
-         matches nothing is not a check. Before drafting, ask what happens when the feature \
+         matches nothing is not a check. {COMMAND_CHECK_PROMPT} Before drafting, ask what happens when the feature \
          stalls, fails, or hits a limit, and cover each case that matters with a criterion or \
          name it out of scope. For any new tool a session can call, say in a decision which \
          existing policy and limits apply to it. The agents that build the \
@@ -1927,6 +1927,14 @@ pub fn start_prompt(request: &str) -> String {
 const RESUME_MESSAGES: usize = 4;
 /// Characters kept of each of them.
 const RESUME_MESSAGE_CHARS: usize = 600;
+
+/// What a command check is, told to the spec session at start and resume;
+/// spec_draft refuses a draft that breaks it.
+const COMMAND_CHECK_PROMPT: &str = "A command check is one shell command line whose exit status is \
+     the result: good `cargo test -p app parse::` ; bad `scripts/x.sh; exit 0 and output has a \
+     row` (prose is not a command; explanation goes in the criterion text). A check that needs \
+     several steps is a script or test the work adds, called by one command. spec_draft refuses \
+     a draft with a command check that is not a command.";
 
 /// What the spec session is told when the operator reopens its approved
 /// spec: it writes a new draft; the export and tasks are rewritten when the
@@ -2013,7 +2021,7 @@ pub fn resume_prompt(record: &SpecRecord) -> String {
         }
         None => out.push_str("\nNo draft yet.\n"),
     }
-    out.push('\n');
+    let _ = write!(out, "\n{COMMAND_CHECK_PROMPT}\n\n");
     out.push_str(if record.open_batch().is_some() {
         "Where it stands: a batch of questions is open. Wait: end your turn now; the operator's \
          answers arrive as your next prompt (a discussion on a question also arrives as a prompt: \

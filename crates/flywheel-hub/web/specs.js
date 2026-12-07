@@ -471,7 +471,7 @@ window.FwHubSpecs = function (ctx) {
   };
   // The read-only reviewer of the latest draft, in one line beside Approve
   // (its findings open in a dialog, so nothing on the view moves).
-  const FINDING_KIND = { already_passes: "already passes", manual_could_be_command: "manual, could be a command", wrong_fact: "wrong fact" };
+  const FINDING_KIND = { already_passes: "already passes", manual_could_be_command: "manual, could be a command", not_runnable: "not runnable", wrong_fact: "wrong fact" };
   const reviewOf = (r) => (r.draft_reviews || []).filter((x) => !x.superseded).pop();
   // The latest draft's findings are with the spec session for a revised draft.
   const revising = (r) => {

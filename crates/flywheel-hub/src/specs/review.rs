@@ -34,6 +34,8 @@ pub const FINDINGS: &str = "findings";
 pub const ALREADY_PASSES: &str = "already_passes";
 /// A manual check that a command could do.
 pub const COULD_BE_COMMAND: &str = "manual_could_be_command";
+/// A command check that is not runnable as written.
+pub const NOT_RUNNABLE: &str = "not_runnable";
 /// A statement about the code that is wrong.
 pub const WRONG_FACT: &str = "wrong_fact";
 
@@ -89,9 +91,10 @@ pub fn parse_report(args: &Value, draft: &Draft) -> Result<ReviewReport, String>
     for (at, f) in raw.iter().enumerate() {
         let field = |name: &str| format!("findings[{at}].{name}");
         let kind = required_text(f, "kind", &field("kind"))?;
-        if ![ALREADY_PASSES, COULD_BE_COMMAND, WRONG_FACT].contains(&kind.as_str()) {
+        if ![ALREADY_PASSES, COULD_BE_COMMAND, NOT_RUNNABLE, WRONG_FACT].contains(&kind.as_str()) {
             return Err(format!(
-                "{}: {kind:?} is not {ALREADY_PASSES}, {COULD_BE_COMMAND}, or {WRONG_FACT}",
+                "{}: {kind:?} is not {ALREADY_PASSES}, {COULD_BE_COMMAND}, {NOT_RUNNABLE}, or \
+                 {WRONG_FACT}",
                 field("kind")
             ));
         }
@@ -543,7 +546,8 @@ pub fn prompt(name: &str, version: i64, folder: &std::path::Path, markdown: &str
          1. Run each command check of a criterion here, on today's code. A check that fails \
          because the work does not exist yet is as it should be. Report one that already passes \
          (kind already_passes: it proves nothing before any work), or that matches no test (it \
-         cannot fail).\n\
+         cannot fail). Run it exactly as written: report one that is not runnable as written (prose, \
+         not one shell command line; kind not_runnable, with the command's output as evidence).\n\
          2. For each manual check, say whether a command could do it (kind \
          manual_could_be_command; put the command in the evidence).\n\
          3. Check every statement the draft makes about the code (paths, names, behavior, what \

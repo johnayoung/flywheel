@@ -1074,7 +1074,8 @@ fn spec_review_tool() -> Value {
                         only: report once what you found reading the draft against the code. \
                         findings: a command check that already passes on today's code \
                         (already_passes), a manual check a command could do \
-                        (manual_could_be_command), a statement about the code that is wrong \
+                        (manual_could_be_command), a command check that is not runnable as written \
+                        (not_runnable), a statement about the code that is wrong \
                         (wrong_fact). Nothing found: verdict no_findings. The operator reads it \
                         beside Approve; it never blocks them. Then end your turn. Refused from \
                         any other session.",
@@ -1088,7 +1089,7 @@ fn spec_review_tool() -> Value {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "kind": { "type": "string", "enum": ["already_passes", "manual_could_be_command", "wrong_fact"] },
+                            "kind": { "type": "string", "enum": ["already_passes", "manual_could_be_command", "not_runnable", "wrong_fact"] },
                             "criterion": { "type": "string", "description": "The draft's criterion id, when it is about one." },
                             "text": { "type": "string", "description": "What is wrong, or what to change." },
                             "evidence": { "type": "string", "description": "The command and its result, or file:line." }

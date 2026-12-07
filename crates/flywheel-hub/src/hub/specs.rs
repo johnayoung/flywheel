@@ -694,6 +694,11 @@ impl Hub {
         if let Err(e) = self.spec_build_next(id) {
             eprintln!("fw hub: spec {}: starting its builder: {e}", spec.name);
         }
+        // Its session's part is over: say so, so it asks nothing more.
+        let _ = self.to_spec_session(
+            spec.session_id.as_deref(),
+            &specs::approved_prompt(&spec.name, draft.version),
+        );
         self.spec_view(id)
     }
 

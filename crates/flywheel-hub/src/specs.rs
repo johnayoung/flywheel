@@ -1944,6 +1944,17 @@ const COMMAND_CHECK_PROMPT: &str = "A command check is one shell command line wh
      `scripts/x.sh; exit 0 and output has a row`. A check that needs several steps is a script \
      or test the work adds, called by one command.";
 
+/// What the spec session is told once its spec is approved: its part is
+/// over.
+pub fn approved_prompt(name: &str, version: i64) -> String {
+    format!(
+        "From the flywheel hub: the operator approved spec {name} (draft v{version}). It is \
+         locked and its build has started. Your part is done: ask the operator nothing more, \
+         change nothing, and do not message its builders or reviewers. If you know of a problem \
+         in the approved draft, say it once in your closing message. End your turn."
+    )
+}
+
 /// What the spec session is told when the operator reopens its approved
 /// spec: it writes a new draft; the export and tasks are rewritten when the
 /// operator approves it.

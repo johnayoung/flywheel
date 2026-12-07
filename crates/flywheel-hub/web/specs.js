@@ -550,11 +550,37 @@ window.FwHubSpecs = function (ctx) {
     return `${text}<div>similar specs (${history.landed} landed): median ${sessions(median.sessions)}, ${num(median.minutes)} min, ${usd(median.cost_usd)}</div>`;
   }
 
+  // Where the spec stands and whether it waits on the operator, in one line.
+  function whatNow(r, ph) {
+    if (ph === "withdrawn") return "Withdrawn";
+    if (ph === "approved") {
+      const tasks = (r.tasks || []).filter((t) => t.state !== "withdrawn");
+      const n = tasks.length;
+      const landed = tasks.filter((t) => t.state === "landed").length;
+      if (r.built || (n && landed === n)) return `Built: ${plural(n, "task")} landed`;
+      const at = tasks.find((t) => t.state !== "landed");
+      if (!at) return "Approved and locked";
+      const k = `task ${landed + 1} of ${n}`;
+      if (at.state === "stopped") return `Needs you: ${k} stopped (Retry or Withdraw)`;
+      if (at.state === "starting") return `Needs you: ${k} waits for you to allow its session to start`;
+      const doing = { pending: "about to start", building: "building", in_review: "in review", landing: "landing" }[at.state] || at.state;
+      return `Building: ${k} ${doing}; nothing needed from you`;
+    }
+    if (ph === "ready") {
+      const v = reviewOf(r);
+      if (reviewRunning(r)) return "Ready: its review is running; wait for it or approve now";
+      const found = v && v.state === "done" ? (v.findings || []).length : 0;
+      return found ? `Ready: read the ${plural(found, "finding")} of its review, then approve` : "Ready for you to approve";
+    }
+    if (revising(r)) return `Draft v${r.draft.version}, being revised after its review; nothing needed from you`;
+    return `Draft v${r.draft.version}, revised after your next answers`;
+  }
+
   // The spec, as the session last wrote it (spec_draft).
   function specDoc(r, ph) {
     const d = (r.draft && r.draft.body) || {};
     const crit = d.criteria || [];
-    const status = ph === "withdrawn" ? "Withdrawn" : ph === "approved" ? "Approved and locked" : ph === "ready" ? "Written and checked by the hub" : revising(r) ? `Draft v${r.draft.version}, being revised after its review` : `Draft v${r.draft.version}, revised after your next answers`;
+    const status = whatNow(r, ph);
     const list = (xs) => `<ul>${(xs || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
     const critRows = crit
       .map((c) => {

@@ -4169,7 +4169,7 @@ async fn draft_review_a_newer_draft_supersedes_the_older_review_and_gets_its_own
 async fn draft_review_approve_is_never_blocked_by_a_review_that_is_running() {
     let hub = TestHub::start().await;
     hub.git_repo();
-    let (id, _, _, reviewer) = hub.ready_reviewed("approved", staged_draft()).await;
+    let (id, session, _, reviewer) = hub.ready_reviewed("approved", staged_draft()).await;
     let reviewer = reviewer.unwrap();
     hub.wait_review(&id, 1, "reviewing").await;
     hub.fresh();
@@ -4179,6 +4179,12 @@ async fn draft_review_approve_is_never_blocked_by_a_review_that_is_running() {
         .unwrap();
     assert_eq!(view["spec"]["state"], "approved", "{view}");
     hub.wait_task(&id, 0, "building").await;
+    // The spec's session is told its part is over.
+    hub.told(
+        &session,
+        &["Your part is done", "ask the operator nothing more"],
+    )
+    .await;
     // The review goes on and still reports.
     let review = hub.reviews(&id).await[0].clone();
     assert_eq!(review["state"], "reviewing", "{review}");

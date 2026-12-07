@@ -253,12 +253,12 @@ window.FwHubSpecs = function (ctx) {
     const open = current(r).filter((q) => !q.answer).length;
     const [pill, label] = {
       asking: ["asking", ui.edit[id] ? "editing answers" : open ? "needs you" : "answered"],
-      writing: ["working", "writing"],
+      writing: ["working", revising(r) ? "revising" : "writing"],
       ready: ["done", "to approve"],
       approved: ["done", r.built ? "built" : "approved"],
       withdrawn: ["idle", "withdrawn"],
     }[ph];
-    const showDoc = ph === "ready" || ph === "approved" || ph === "withdrawn" || (ui.pane[id] === "spec" && !!r.draft);
+    const showDoc = ph === "ready" || ph === "approved" || ph === "withdrawn" || revising(r) || (ui.pane[id] === "spec" && !!r.draft);
     const link =
       r.draft && (ph === "asking" || ph === "writing")
         ? showDoc
@@ -473,6 +473,15 @@ window.FwHubSpecs = function (ctx) {
   // (its findings open in a dialog, so nothing on the view moves).
   const FINDING_KIND = { already_passes: "already passes", manual_could_be_command: "manual, could be a command", wrong_fact: "wrong fact" };
   const reviewOf = (r) => (r.draft_reviews || []).filter((x) => !x.superseded).pop();
+  // The latest draft's findings are with the spec session for a revised draft.
+  const revising = (r) => {
+    const v = reviewOf(r);
+    return !!v && r.spec.state === "writing" && v.state === "done" && v.reason === "revising";
+  };
+  const reviewRunning = (r) => {
+    const v = reviewOf(r);
+    return !!v && (v.state === "starting" || v.state === "reviewing");
+  };
   function findingsText(v) {
     return (v.findings || [])
       .map((f) => `${FINDING_KIND[f.kind] || f.kind}${f.criterion ? ` (${f.criterion})` : ""}: ${f.text}${f.evidence ? `\n  ${f.evidence}` : ""}`)
@@ -483,7 +492,7 @@ window.FwHubSpecs = function (ctx) {
     let text = "no review";
     if (v && v.state === "starting") text = v.reason || "starting the reviewer";
     else if (v && v.state === "reviewing") text = "reading the draft against the code";
-    else if (v && v.state === "done") text = v.verdict === "no_findings" ? "no findings" : plural((v.findings || []).length, "finding");
+    else if (v && v.state === "done") text = v.verdict === "no_findings" ? "no findings" : plural((v.findings || []).length, "finding") + (revising(r) ? ", sent back for a revised draft" : "");
     else if (v && v.state === "none") text = `no review: ${v.reason || "it did not start"}`;
     const open = v && v.state === "done" && (v.findings || []).length;
     const line = open
@@ -545,7 +554,7 @@ window.FwHubSpecs = function (ctx) {
   function specDoc(r, ph) {
     const d = (r.draft && r.draft.body) || {};
     const crit = d.criteria || [];
-    const status = ph === "withdrawn" ? "Withdrawn" : ph === "approved" ? "Approved and locked" : ph === "ready" ? "Written and checked by the hub" : `Draft v${r.draft.version}, revised after your next answers`;
+    const status = ph === "withdrawn" ? "Withdrawn" : ph === "approved" ? "Approved and locked" : ph === "ready" ? "Written and checked by the hub" : revising(r) ? `Draft v${r.draft.version}, being revised after its review` : `Draft v${r.draft.version}, revised after your next answers`;
     const list = (xs) => `<ul>${(xs || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
     const critRows = crit
       .map((c) => {
@@ -579,7 +588,9 @@ window.FwHubSpecs = function (ctx) {
     } else if (ph === "ready") {
       const n = r.build ? r.build.tasks : 0;
       foot = `${draftReviewRow(r)}<p class="sp-note">Approving starts a build: it locks the spec, writes it and ${n} task${n === 1 ? "" : "s"} to the project, and starts the first builder.</p>
-        <div class="sp-actions"><button type="button" class="slab ghost" data-sp-edit>Edit answers</button><span class="sp-spacer"></span><button type="button" class="slab" data-sp-approve${ui.busy ? " disabled" : ""}>Approve spec</button></div>`;
+        <div class="sp-actions"><button type="button" class="slab ghost" data-sp-edit>Edit answers</button><span class="sp-spacer"></span><button type="button" class="slab" data-sp-approve${ui.busy ? " disabled" : ""}>${reviewRunning(r) ? "Approve without the review" : "Approve spec"}</button></div>`;
+    } else if (revising(r)) {
+      foot = `${draftReviewRow(r)}<p class="sp-note">The spec session is answering the review in a revised draft; Approve returns when it is written.</p>`;
     } else {
       foot = `<div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab" data-sp-pane="interview">Back to the questions</button></div>`;
     }

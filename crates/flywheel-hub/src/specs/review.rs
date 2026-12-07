@@ -42,6 +42,13 @@ pub const MAX_FINDINGS: usize = 30;
 /// The longest finding text, evidence, or summary (characters).
 const MAX_TEXT: usize = 2000;
 
+/// The reason a finished review carries while its findings are with the
+/// spec session for a revised draft.
+pub const REVISING: &str = "revising";
+/// How many drafts in a row the hub sends back to the spec session with
+/// their review's findings; the next one's findings wait on the operator.
+pub const REVISE_ROUNDS: i64 = 2;
+
 /// One finding of a draft review.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct ReviewFinding {
@@ -352,6 +359,7 @@ impl SpecStore {
         &self,
         session: &str,
         report: &ReviewReport,
+        revise: bool,
         now: i64,
     ) -> Res<Result<DraftReview, String>> {
         let findings = serde_json::to_string(&report.findings)
@@ -391,9 +399,24 @@ impl SpecStore {
                     row.reason.as_deref().unwrap_or(&row.state)
                 )));
             }
+            // With findings on a draft still waiting on Approve, the spec
+            // goes back to its session in this same write (so an Approve
+            // meets one state or the other), unless the last
+            // `REVISE_ROUNDS` drafts went back already.
+            let ready = super::read_spec(tx, &row.spec_id)?
+                .is_some_and(|s| s.state == super::SpecState::Ready);
+            let sent_back: i64 = tx.query_row(
+                "SELECT count(*) FROM spec_reviews WHERE spec_id = ?1 AND version < ?2 \
+                 AND version >= ?2 - ?3 AND state = ?4 AND reason = ?5",
+                params![row.spec_id, row.version, REVISE_ROUNDS, DONE, REVISING],
+                |r| r.get(0),
+            )?;
+            let revising =
+                revise && ready && !report.findings.is_empty() && sent_back < REVISE_ROUNDS;
+            let reason = revising.then_some(REVISING);
             tx.execute(
                 "UPDATE spec_reviews SET state = ?3, verdict = ?4, findings_json = ?5, \
-                 summary = ?6, reason = NULL, updated_at = ?7 \
+                 summary = ?6, reason = ?8, updated_at = ?7 \
                  WHERE spec_id = ?1 AND version = ?2",
                 params![
                     row.spec_id,
@@ -402,20 +425,109 @@ impl SpecStore {
                     report.verdict,
                     findings,
                     report.summary,
-                    now
+                    now,
+                    reason
                 ],
             )?;
+            if revising {
+                super::set_state(tx, &row.spec_id, super::SpecState::Writing)?;
+            }
             Ok(Ok(DraftReview {
                 state: DONE.to_owned(),
                 verdict: Some(report.verdict.clone()),
                 findings: report.findings.clone(),
                 summary: report.summary.clone(),
-                reason: None,
+                reason: reason.map(str::to_owned),
                 updated_at: now,
                 ..row
             }))
         })
     }
+}
+
+impl SpecStore {
+    /// The findings of draft `version` could not be handed to the spec
+    /// session: the draft waits on the operator again, findings beside it.
+    pub fn revise_undelivered(&self, spec: &str, version: i64) -> Res<()> {
+        self.transaction(|tx| {
+            let marked = tx.execute(
+                "UPDATE spec_reviews SET reason = NULL \
+                 WHERE spec_id = ?1 AND version = ?2 AND state = ?3 AND reason = ?4",
+                params![spec, version, DONE, REVISING],
+            )?;
+            let latest: Option<i64> = tx.query_row(
+                "SELECT MAX(version) FROM spec_drafts WHERE spec_id = ?1",
+                params![spec],
+                |r| r.get(0),
+            )?;
+            let writing =
+                super::read_spec(tx, spec)?.is_some_and(|s| s.state == super::SpecState::Writing);
+            if marked > 0 && writing && latest == Some(version) {
+                super::set_state(tx, spec, super::SpecState::Ready)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Whether draft `version` of `spec` is with its session for a revised
+/// draft after its review.
+pub(super) fn revising_in(
+    conn: &rusqlite::Connection,
+    spec: &str,
+    version: i64,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT count(*) FROM spec_reviews \
+         WHERE spec_id = ?1 AND version = ?2 AND state = ?3 AND reason = ?4",
+        params![spec, version, DONE, REVISING],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+}
+
+/// Why a draft with its session for a revision is not approved.
+pub(super) fn revising_refusal(spec: &str, version: i64) -> String {
+    format!(
+        "spec {spec} is being revised: its session is answering the review of draft v{version} \
+         in a new draft; approve that one when it is written"
+    )
+}
+
+/// What the spec session is told when its draft's review found something:
+/// answer every finding in one revised draft.
+pub fn revise_prompt(name: &str, review: &DraftReview) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!(
+        "From the flywheel hub: the read-only reviewer of draft v{} of spec {name} checked it \
+         against the code and found {}. The operator has not been asked to approve this draft. \
+         Record one revised draft with spec_draft that answers every finding: fix a wrong fact \
+         after reading the code yourself; replace a check that already passes with one that \
+         fails until the work is done, or say in its criterion that it is a guard that must stay \
+         green; turn a manual check into a command where the finding shows one. A command check \
+         is one shell command line, with no words of explanation and no placeholders. Where a \
+         finding is wrong, keep the draft and say why in a decision. Do not ask the operator \
+         unless a finding changes what they asked for (then spec_ask). The revised draft gets \
+         its own review.\n",
+        review.version,
+        if review.findings.len() == 1 {
+            "1 thing".to_owned()
+        } else {
+            format!("{} things", review.findings.len())
+        }
+    );
+    for (i, f) in review.findings.iter().enumerate() {
+        let _ = write!(out, "\n{}. [{}]", i + 1, f.kind);
+        if let Some(c) = f.criterion.as_deref() {
+            let _ = write!(out, " {c}:");
+        }
+        let _ = write!(out, " {}", f.text);
+        if let Some(e) = f.evidence.as_deref() {
+            let _ = write!(out, "\n   evidence: {e}");
+        }
+    }
+    out.push('\n');
+    out
 }
 
 /// What a draft reviewer is first told: read-only, the draft as the export

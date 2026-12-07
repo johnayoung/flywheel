@@ -962,7 +962,7 @@ impl Hub {
             &record.spec.folder,
             kind,
             self.unique_session_name(&spec_session_name(&record.spec.name)),
-            specs::resume_prompt(&record),
+            self.resume_prompt_with_review(&record),
         )?;
         self.specs.rebind(id, &session).map_err(spec_err)?;
         self.spec_changed(

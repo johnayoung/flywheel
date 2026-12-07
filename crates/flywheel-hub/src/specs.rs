@@ -1712,6 +1712,12 @@ impl SpecStore {
         let draft = record.draft.clone().ok_or_else(|| {
             SpecError::Invalid(format!("spec {} has no draft yet", record.spec.name))
         })?;
+        if self.transaction(|tx| review::revising_in(tx, id, draft.version))? {
+            return Err(SpecError::Invalid(review::revising_refusal(
+                &record.spec.name,
+                draft.version,
+            )));
+        }
         Ok((record, draft))
     }
 
@@ -1729,6 +1735,9 @@ impl SpecStore {
                 return Err(invalid(format!(
                     "spec {id} got a new draft while it was being approved: read it and approve again"
                 )));
+            }
+            if review::revising_in(tx, id, version)? {
+                return Err(invalid(review::revising_refusal(id, version)));
             }
             let changed = tx.execute(
                 "UPDATE specs SET state = 'approved', approved_at = ?2, export_path = ?3, \

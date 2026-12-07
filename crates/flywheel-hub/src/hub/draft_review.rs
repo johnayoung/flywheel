@@ -14,7 +14,7 @@
 
 use super::spec_build::QUIET_MS;
 use super::specs::{BUILD_LOCK, spec_err};
-use super::starts::Opened;
+use super::starts::{Opened, running_agent};
 use super::{Hub, HubError, SessionView};
 use crate::agent::SessionKind;
 use crate::config::SpecRole;
@@ -55,11 +55,27 @@ impl Hub {
             .into());
         }
         let report = review::parse_report(args, &stored.body).map_err(StateError::Invalid)?;
+        // Findings go back to the spec's session for one revised draft,
+        // when it has one that runs to take them.
+        let author = record.spec.session_id.as_deref().filter(|sid| {
+            self.store()
+                .sessions()
+                .iter()
+                .any(|s| s.id == *sid && running_agent(s))
+        });
         let done = self
             .specs
-            .finish_review(session, &report, now_ms())
+            .finish_review(session, &report, author.is_some(), now_ms())
             .map_err(spec_err)?
             .map_err(StateError::Conflict)?;
+        let revising = done.reason.as_deref() == Some(review::REVISING);
+        if revising {
+            let sent =
+                self.to_spec_session(author, &review::revise_prompt(&record.spec.name, &done));
+            if sent["delivered"] == Value::Bool(false) {
+                let _ = self.specs.revise_undelivered(&done.spec_id, done.version);
+            }
+        }
         self.spec_changed(
             &done.spec_id,
             "spec.reviewed",
@@ -68,6 +84,24 @@ impl Hub {
                     "findings": report.findings.len() }),
         );
         Ok("Recorded: the operator reads it beside the draft. End your turn.".into())
+    }
+
+    /// What a new session for `record` is told, with the review findings
+    /// its last session was sent and had not yet answered.
+    pub(super) fn resume_prompt_with_review(&self, record: &crate::specs::SpecRecord) -> String {
+        let mut out = crate::specs::resume_prompt(record);
+        let latest = record.draft.as_ref().map(|d| d.version);
+        let owed = self
+            .specs
+            .draft_reviews(&record.spec.id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|r| Some(r.version) == latest && r.reason.as_deref() == Some(review::REVISING));
+        if let Some(r) = owed {
+            out.push_str("\n\n");
+            out.push_str(&review::revise_prompt(&record.spec.name, &r));
+        }
+        out
     }
 
     /// A draft was written for `spec`: start what its reviews need.

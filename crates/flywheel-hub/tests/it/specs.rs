@@ -3985,6 +3985,90 @@ async fn draft_review_a_ready_draft_starts_one_read_only_reviewer_whose_findings
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn draft_review_findings_go_back_to_the_spec_session_twice_then_wait_on_the_operator() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, session, spec_agent, reviewer) = hub.ready_reviewed("sentback", staged_draft()).await;
+    let found = json!({"verdict": "findings",
+                       "findings": [finding("wrong_fact", "C2", "there is no such module")]});
+    let mut reviewer = reviewer.unwrap();
+    for version in 1..=2 {
+        hub.wait_review(&id, version, "reviewing").await;
+        let (failed, said) = hub.tool(&reviewer, "spec_review", found.clone()).await;
+        assert!(!failed, "{said}");
+        let review = hub.wait_review(&id, version, "done").await;
+        assert_eq!(review["reason"], "revising", "{review}");
+        // Not offered for approval while its session answers the review.
+        let view = hub.view(&id).await;
+        assert_eq!(view["spec"]["state"], "writing", "{view}");
+        let refused = hub
+            .hub
+            .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("being revised"), "{refused}");
+        // The spec session holds the findings.
+        hub.told(&session, &["there is no such module", "spec_draft"])
+            .await;
+        hub.fresh();
+        reviewer = hub
+            .write_draft(&spec_agent, staged_draft())
+            .await
+            .expect("the revised draft's reviewer");
+        let view = hub.view(&id).await;
+        assert_eq!(view["spec"]["state"], "ready", "{view}");
+    }
+    // The third draft in a row with findings waits on the operator.
+    hub.wait_review(&id, 3, "reviewing").await;
+    let (failed, said) = hub.tool(&reviewer, "spec_review", found).await;
+    assert!(!failed, "{said}");
+    let review = hub.wait_review(&id, 3, "done").await;
+    assert_eq!(review["reason"], Value::Null, "{review}");
+    let view = hub.view(&id).await;
+    assert_eq!(view["spec"]["state"], "ready", "{view}");
+    hub.fresh();
+    let view = hub
+        .hub
+        .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
+        .unwrap();
+    assert_eq!(view["spec"]["state"], "approved", "{view}");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_review_findings_stay_beside_approve_when_approved_first_or_no_session_runs() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let found = json!({"verdict": "findings",
+                       "findings": [finding("wrong_fact", "C2", "there is no such module")]});
+    // Approved while the review ran: the build goes on, nothing is sent back.
+    let (id, _, _, reviewer) = hub.ready_reviewed("first", staged_draft()).await;
+    let reviewer = reviewer.unwrap();
+    hub.wait_review(&id, 1, "reviewing").await;
+    hub.fresh();
+    hub.hub
+        .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
+        .unwrap();
+    let (failed, said) = hub.tool(&reviewer, "spec_review", found.clone()).await;
+    assert!(!failed, "{said}");
+    let review = hub.wait_review(&id, 1, "done").await;
+    assert_eq!(review["reason"], Value::Null, "{review}");
+    assert_eq!(hub.view(&id).await["spec"]["state"], "approved");
+    // The spec's session is gone: the findings wait beside Approve.
+    hub.fresh();
+    let (id, session, _, reviewer) = hub.ready_reviewed("gone", staged_draft()).await;
+    let reviewer = reviewer.unwrap();
+    hub.wait_review(&id, 1, "reviewing").await;
+    hub.hub.kill_session(&session).unwrap();
+    let (failed, said) = hub.tool(&reviewer, "spec_review", found).await;
+    assert!(!failed, "{said}");
+    let review = hub.wait_review(&id, 1, "done").await;
+    assert_eq!(review["reason"], Value::Null, "{review}");
+    assert_eq!(hub.view(&id).await["spec"]["state"], "ready");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn draft_review_no_findings_reads_as_such_and_a_malformed_report_is_refused() {
     let hub = TestHub::start().await;
     hub.git_repo();

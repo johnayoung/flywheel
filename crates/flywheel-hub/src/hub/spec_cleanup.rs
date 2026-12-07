@@ -440,7 +440,14 @@ impl Hub {
         if waits {
             return Some("it keeps a watch".into());
         }
-        self.at_rest(record, true).err()
+        // A question left open to the operator is about work that is over:
+        // it does not keep the session.
+        match self.at_rest(record, true) {
+            Err(why) if why == crate::status::State::Asking.as_str() => {
+                self.at_rest(record, false).err()
+            }
+            other => other.err(),
+        }
     }
 
     /// The other sessions working in `path` (names).

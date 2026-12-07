@@ -1700,6 +1700,8 @@ async fn build_start_runs_one_builder_in_a_new_worktree_from_a_brief() {
     assert_eq!(builders.len(), 1, "{builders:?}");
     let b = &builders[0];
     assert_eq!(b["labels"]["fw.spec_task"], format!("{id}/staged-m1-alpha"));
+    // Listed under the spec's session in the sidebar, still the operator's.
+    assert_eq!(b["labels"]["fw.spec_session"], spec_session.as_str());
     // An ordinary session in a new worktree of the spec's folder.
     assert_ne!(b["id"], spec_session.as_str());
     let cwd = b["cwd"].as_str().unwrap();
@@ -5163,7 +5165,7 @@ async fn cleanup_draft_reviewer_after_report_and_supersede() {
     hub.wait_gone(&one.sid).await;
     hub.wait_branch_gone(&one.branch).await;
     assert!(!one.path.exists());
-    // Superseded by a newer draft while at rest: the same.
+    // Superseded by a newer draft while still reading: hung up, the same.
     hub.fresh();
     let second = hub.write_draft(&spec_agent, staged_draft()).await.unwrap();
     let sid = hub.wait_review(&id, 2, "reviewing").await["session"]["id"]
@@ -5174,7 +5176,7 @@ async fn cleanup_draft_reviewer_after_report_and_supersede() {
     hub.fresh();
     hub.write_draft(&spec_agent, staged_draft()).await.unwrap();
     hub.wait_review(&id, 2, "superseded").await;
-    hub.rest(&second).await;
+    drop(second);
     hub.wait_gone(&two.sid).await;
     hub.wait_branch_gone(&two.branch).await;
     assert!(!two.path.exists());

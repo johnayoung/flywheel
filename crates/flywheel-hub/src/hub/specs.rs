@@ -110,6 +110,9 @@ enum CheckFailure {
 /// and the link itself is the start the hub made (see
 /// [`crate::specs::SpecStore::task_of_start`]), never this label.
 pub const SPEC_TASK_LABEL: &str = "fw.spec_task";
+/// On a spec build's builder: the spec's session (its id), which the
+/// sidebar lists it under. The builder stays the operator's.
+pub const SPEC_SESSION_LABEL: &str = "fw.spec_session";
 
 /// One build step at a time: starting a builder, withdrawing, reopening.
 pub(super) static BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -211,6 +211,8 @@ impl Hub {
             super::specs::SPEC_TASK_LABEL,
             Some(&format!("{spec}/{task}")),
         );
+        let lead = self.specs.get(spec).ok().and_then(|r| r.spec.session_id);
+        self.set_hub_label(session, super::specs::SPEC_SESSION_LABEL, lead.as_deref());
         self.spec_changed(
             spec,
             "spec.build",

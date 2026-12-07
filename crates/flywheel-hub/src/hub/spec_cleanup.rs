@@ -287,8 +287,14 @@ impl Hub {
                 continue;
             };
             let task = format!("v{}", r.version);
-            let due = if ctx.draft_over(r) {
+            let due = if r.state == review::DONE || r.state == review::NONE {
                 Due::End {
+                    remove_worktree: true,
+                }
+            } else if ctx.draft_over(r) {
+                // It reads a draft a newer one replaced: nothing it finds
+                // is used, and it changes no file.
+                Due::HangUp {
                     remove_worktree: true,
                 }
             } else {

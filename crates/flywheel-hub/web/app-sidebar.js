@@ -739,9 +739,11 @@ const listGroup = (name, count) =>
 
 // The listed session this one hangs under: its lead (the hub's `parent`:
 // who it was given to, else who started it), the agent a companion shell
-// belongs to, the author a reviewer reviews.
+// belongs to, the author a reviewer reviews, the spec session a spec's
+// builder builds for.
 function parentOf(session, listed) {
-  for (const id of [session.parent, session.companion_of, session.review_of]) {
+  const spec = session.labels && session.labels["fw.spec_session"];
+  for (const id of [session.parent, session.companion_of, session.review_of, spec]) {
     if (id && id !== session.id && listed.has(id)) return id;
   }
   return null;

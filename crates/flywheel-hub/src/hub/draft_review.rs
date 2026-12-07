@@ -137,13 +137,11 @@ impl Hub {
     fn draft_review_step(self: &Arc<Self>, row: &DraftReview, stale: bool, now: i64) {
         let (id, version) = (row.spec_id.as_str(), row.version);
         if stale {
-            // A newer draft: its request is taken back and its session
-            // hung up (both idempotent), then the row reads superseded.
+            // A newer draft: its request is taken back (idempotent), then
+            // the row reads superseded. Its session is not cut off: the
+            // spec cleanup ends it once it is at rest.
             if let Some(start) = row.start_id.as_deref() {
                 self.drop_start_key(start);
-            }
-            if let Some(sid) = row.session_id.as_deref() {
-                self.stop_session(sid);
             }
             if matches!(self.specs.supersede_review(id, version, now), Ok(true)) {
                 self.spec_changed(

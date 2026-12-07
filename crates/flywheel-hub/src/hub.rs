@@ -27,6 +27,7 @@ mod relaunches;
 pub mod reviews;
 mod rulings;
 mod spec_build;
+mod spec_cleanup;
 mod specs;
 mod starts;
 mod workstate;

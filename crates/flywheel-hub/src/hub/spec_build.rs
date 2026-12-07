@@ -53,6 +53,16 @@ pub(crate) struct BuildRuntime {
     /// as a lost request.
     flying: Mutex<HashSet<String>>,
     last_tick: AtomicI64,
+    /// Specs whose tasks' branches the cleanup already looked at since this
+    /// hub started.
+    swept: Mutex<HashSet<String>>,
+}
+
+impl BuildRuntime {
+    /// Whether this is the first look at spec `id` since the hub started.
+    pub(super) fn sweep_once(&self, id: &str) -> bool {
+        lock(&self.swept).insert(id.to_owned())
+    }
 }
 
 /// A pending start counted as in flight while this lives.
@@ -1145,9 +1155,7 @@ impl Hub {
             return;
         }
         self.draft_reviews_tick(now);
-        let Ok(ids) = self.specs.live_builds() else {
-            return;
-        };
+        let ids = self.specs.live_builds().unwrap_or_default();
         for id in ids {
             if self.stopping() {
                 return;
@@ -1162,6 +1170,7 @@ impl Hub {
                 eprintln!("fw hub: spec {id}: starting its next builder: {e}");
             }
         }
+        self.spec_cleanup_tick();
     }
 
     /// The build lock, when pending start `id` is a spec build's builder or

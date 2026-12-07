@@ -44,6 +44,7 @@ fn fake_claude(dir: &Path) -> PathBuf {
             "#!/bin/sh\n\
              for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{d}.args.tmp'\n\
              env > '{d}.env.tmp'\n\
+             cp '{d}.env.tmp' \"{d}.env.$FLYWHEEL_HUB_SESSION\"\n\
              mv '{d}.env.tmp' '{d}.env' && mv '{d}.args.tmp' '{d}.args'\n\
              sleep 600\n",
             d = path.display()
@@ -2185,7 +2186,11 @@ async fn build_stops_a_blocked_builder_stops_the_build_and_retry_starts_a_fresh_
             json!({"status": "done", "summary": "late"}),
         )
         .await;
-    assert!(failed, "{said}");
+    // Refused, or its session is already gone: the fresh builder's task
+    // is as it was.
+    assert!(failed || said.is_empty(), "{said}");
+    let view = hub.view(&id).await;
+    assert_eq!(view["tasks"][0]["state"], "building", "{view}");
     hub.shutdown().await;
 }
 
@@ -3275,7 +3280,9 @@ async fn withdraw_reopen_withdraw_stops_a_running_builder_and_keeps_its_worktree
     hub.hub.spec_build_next(&id).unwrap();
     hub.hub
         .spec_build_tick_at(flywheel_hub::telemetry::now_ms());
-    assert_eq!(hub.builders().await.len(), 1);
+    // The withdrawn builder is gone by now or on its way (the cleanup
+    // removes its session); no other one started.
+    assert!(hub.builders().await.iter().all(|b| b["id"] == sid.as_str()));
     hub.all_tasks(&id, "withdrawn").await;
     let (failed, said) = hub
         .tool(
@@ -3284,7 +3291,9 @@ async fn withdraw_reopen_withdraw_stops_a_running_builder_and_keeps_its_worktree
             json!({"status": "done", "summary": "built"}),
         )
         .await;
-    assert!(failed, "{said}");
+    // Refused, or the session is already gone: either way nothing changed.
+    assert!(failed || said.is_empty(), "{said}");
+    hub.all_tasks(&id, "withdrawn").await;
     hub.shutdown().await;
 }
 
@@ -3674,6 +3683,7 @@ impl TestHub {
 async fn withdraw_reopen_a_withdrawn_spec_stays_withdrawn_across_a_restart() {
     let hub = TestHub::start().await;
     let (id, _) = hub.built_spec().await;
+    let sid = hub.builder_of(&id, 0).await;
     hub.post(&format!("/api/specs/{id}/withdraw"), json!({}))
         .await;
     let hub = hub.restart().await;
@@ -3683,7 +3693,10 @@ async fn withdraw_reopen_a_withdrawn_spec_stays_withdrawn_across_a_restart() {
     assert_eq!(view["spec"]["state"], "withdrawn", "{view}");
     hub.all_tasks(&id, "withdrawn").await;
     assert_eq!(hub.get("/api/specs").await[0]["state"], "withdrawn");
-    assert_eq!(hub.builders().await.len(), 1, "nothing new started");
+    assert!(
+        hub.builders().await.iter().all(|b| b["id"] == sid.as_str()),
+        "nothing new started"
+    );
     assert_eq!(hub.get("/api/holds?kind=spec").await["count"], 0);
     hub.shutdown().await;
 }
@@ -4744,5 +4757,714 @@ async fn draft_checks_prompts_say_what_a_command_check_is() {
     for needle in needles {
         assert!(resumed.contains(needle), "{needle:?} not in {resumed}");
     }
+    hub.shutdown().await;
+}
+
+// --- cleanup: the flow closes what it starts ---------------------------------
+
+/// A landing that rebases: it cherry-picks the branch onto the folder's
+/// branch, so the landed commits are copies with other ids.
+const CHERRY_LAND: &str = "git -c user.name=t -c user.email=t@t.t cherry-pick -x \"$2\" >/dev/null";
+
+/// A session's worktree and branch.
+struct SessionDir {
+    sid: String,
+    path: PathBuf,
+    branch: String,
+}
+
+/// Task 0 of a built spec after it landed: its builder and reviewer.
+struct Landed {
+    id: String,
+    builder: Agent,
+    reviewer: Agent,
+    b: SessionDir,
+    r: SessionDir,
+}
+
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+impl TestHub {
+    async fn session_dir(&self, sid: &str) -> SessionDir {
+        let v = self.get(&format!("/api/sessions/{sid}")).await;
+        SessionDir {
+            sid: sid.to_owned(),
+            path: PathBuf::from(v["worktree"]["path"].as_str().unwrap()),
+            branch: v["worktree"]["branch"].as_str().unwrap().to_owned(),
+        }
+    }
+
+    /// `agent` finishes a turn: at rest once it settles.
+    async fn rest(&self, agent: &Agent) {
+        self.hook(agent, "UserPromptSubmit", json!({"prompt": "go"}))
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.hook(agent, "Stop", json!({})).await;
+    }
+
+    /// The session's view, or none once it is gone from the hub.
+    async fn session_view(&self, sid: &str) -> Option<Value> {
+        let (status, view) = self
+            .call(reqwest::Method::GET, &format!("/api/sessions/{sid}"), None)
+            .await;
+        (status != StatusCode::NOT_FOUND).then_some(view)
+    }
+
+    /// Tick the builds until `done` holds.
+    async fn ticks_until(&self, what: &str, mut done: impl AsyncFnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            self.hub.spec_builds_resume();
+            if done().await {
+                return;
+            }
+            if Instant::now() >= deadline {
+                let specs = self.get("/api/specs").await;
+                let mut said = String::new();
+                for spec in specs.as_array().unwrap() {
+                    let view = self.view(spec["id"].as_str().unwrap()).await;
+                    said.push_str(&format!("{}\n", view["leftovers"]));
+                }
+                panic!("never happened: {what}; leftovers: {said}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// As [`Self::wait_gone`], with `agent` finishing a turn every few
+    /// seconds (a prompt the hub delivers after one is a turn the scripted
+    /// agent never starts).
+    async fn gone_resting(&self, sid: &str, agent: &Agent) {
+        let mut at = 0;
+        self.ticks_until(&format!("session {sid} gone"), async || {
+            at += 1;
+            if at % 30 == 1 {
+                self.rest(agent).await;
+            }
+            self.session_view(sid).await.is_none()
+        })
+        .await;
+    }
+
+    /// The agent session `sid` as its latest launch started it.
+    fn agent_of(&self, sid: &str) -> Option<Agent> {
+        let raw =
+            std::fs::read_to_string(self.dir.path().join(format!("claude.env.{sid}"))).ok()?;
+        Some(Agent {
+            headers: json!({"x-flywheel-session": "${FLYWHEEL_HUB_SESSION}",
+                            "x-flywheel-secret": "${FLYWHEEL_HUB_REPORT_SECRET}"}),
+            env: raw
+                .lines()
+                .filter_map(|l| l.split_once('='))
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        })
+    }
+
+    /// As [`Self::gone_resting`] for a session the hub relaunched since
+    /// `old` (its earlier secret) was issued: it finishes turns once its
+    /// new launch is up.
+    async fn gone_after_restart(&self, sid: &str, old: &Agent) {
+        let old = old.env["FLYWHEEL_HUB_REPORT_SECRET"].clone();
+        let mut at = 0;
+        self.ticks_until(&format!("session {sid} gone"), async || {
+            if self.session_view(sid).await.is_none() {
+                return true;
+            }
+            at += 1;
+            if at % 30 == 1
+                && let Some(agent) = self.agent_of(sid)
+                && agent.env.get("FLYWHEEL_HUB_REPORT_SECRET") != Some(&old)
+            {
+                self.rest(&agent).await;
+            }
+            false
+        })
+        .await;
+    }
+
+    async fn wait_gone(&self, sid: &str) {
+        self.ticks_until(&format!("session {sid} gone"), async || {
+            self.session_view(sid).await.is_none()
+        })
+        .await;
+    }
+
+    fn branch_exists(&self, branch: &str) -> bool {
+        !git_out(&self.repo, &["branch", "--list", branch]).is_empty()
+    }
+
+    async fn wait_branch_gone(&self, branch: &str) {
+        self.ticks_until(&format!("branch {branch} deleted"), async || {
+            !self.branch_exists(branch)
+        })
+        .await;
+    }
+
+    /// The spec view's leftovers of `kind`.
+    async fn leftovers(&self, id: &str, kind: &str) -> Vec<Value> {
+        self.view(id).await["leftovers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|l| l["kind"] == kind)
+            .cloned()
+            .collect()
+    }
+
+    /// The reason the spec view gives for leftover `item`, once it has one
+    /// holding `needle`.
+    async fn wait_reason(&self, id: &str, kind: &str, item: &str, needle: &str) -> String {
+        let mut said = String::new();
+        self.ticks_until(&format!("{kind} {item} says {needle:?}"), async || {
+            said = self
+                .leftovers(id, kind)
+                .await
+                .iter()
+                .find(|l| l["item"] == item)
+                .and_then(|l| l["reason"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+            said.contains(needle)
+        })
+        .await;
+        said
+    }
+
+    /// A built spec whose first task landed by a rebasing landing.
+    async fn landed_first(&self) -> Landed {
+        let (id, builder) = self.built_spec().await;
+        self.lands_with(CHERRY_LAND);
+        let b = self.builder_of(&id, 0).await;
+        let b = self.session_dir(&b).await;
+        let reviewer = self.builder_done(&id, 0, &builder).await;
+        let task = self.wait_task(&id, 0, "in_review").await;
+        let r = self
+            .session_dir(task["reviewer"]["id"].as_str().unwrap())
+            .await;
+        let (failed, said) = self.review(&id, 0, &reviewer, "READY", json!({})).await;
+        assert!(!failed, "{said}");
+        self.wait_task(&id, 0, "landed").await;
+        Landed {
+            id,
+            builder,
+            reviewer,
+            b,
+            r,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cleanup_landed_task_ends_sessions_and_removes_worktrees_and_branches() {
+    let hub = TestHub::start().await;
+    let l = hub.landed_first().await;
+    assert!(l.b.path.exists() && l.r.path.exists());
+    assert!(hub.branch_exists(&l.b.branch) && hub.branch_exists(&l.r.branch));
+    // The landing rebased: the branch's own commit is not on main.
+    assert_ne!(
+        git_out(&hub.repo, &["rev-parse", "HEAD"]),
+        git_out(&hub.repo, &["rev-parse", &l.b.branch])
+    );
+    let head = git_out(&hub.repo, &["rev-parse", "HEAD"]);
+    hub.rest(&l.builder).await;
+    hub.rest(&l.reviewer).await;
+    hub.wait_gone(&l.b.sid).await;
+    hub.wait_gone(&l.r.sid).await;
+    hub.wait_branch_gone(&l.b.branch).await;
+    hub.wait_branch_gone(&l.r.branch).await;
+    assert!(!l.b.path.exists() && !l.r.path.exists());
+    // Main and its working tree are as the landing left them.
+    assert_eq!(git_out(&hub.repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git_out(&hub.repo, &["status", "--porcelain"]), "");
+    // The next task's builder is untouched; nothing of the first is left.
+    let second = hub.builder_of(&l.id, 1).await;
+    assert!(hub.session_view(&second).await.is_some());
+    let left = hub.view(&l.id).await["leftovers"].clone();
+    assert!(
+        left.as_array()
+            .unwrap()
+            .iter()
+            .all(|l| l["task"] != "built-m1"),
+        "{left}"
+    );
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cleanup_keeps_unsafe_work_says_why_and_retries() {
+    let hub = TestHub::start().await;
+    let l = hub.landed_first().await;
+    // After the landing the builder left an untracked file and a commit
+    // whose patch is not on main.
+    std::fs::write(l.b.path.join("scratch.txt"), "x").unwrap();
+    std::fs::write(l.b.path.join("extra.txt"), "y").unwrap();
+    git(&l.b.path, &["add", "extra.txt"]);
+    git(&l.b.path, &["commit", "-q", "-m", "extra"]);
+    hub.rest(&l.builder).await;
+    hub.rest(&l.reviewer).await;
+    hub.wait_gone(&l.b.sid).await;
+    hub.wait_gone(&l.r.sid).await;
+    // The worktree stays, with the reason; so does the branch.
+    let path = l.b.path.to_string_lossy().into_owned();
+    let said = hub.wait_reason(&l.id, "worktree", &path, "untracked").await;
+    assert!(said.contains("1 untracked"), "{said}");
+    assert!(l.b.path.join("scratch.txt").exists());
+    assert!(hub.branch_exists(&l.b.branch));
+    hub.wait_reason(&l.id, "branch", &l.b.branch, "untracked")
+        .await;
+    // The cause gone: the next pass removes the worktree on its own, and
+    // keeps the branch for its unlanded commit.
+    std::fs::remove_file(l.b.path.join("scratch.txt")).unwrap();
+    hub.ticks_until("worktree removed", async || !l.b.path.exists())
+        .await;
+    let said = hub
+        .wait_reason(&l.id, "branch", &l.b.branch, "not on")
+        .await;
+    assert!(said.contains("1 commit"), "{said}");
+    assert!(hub.branch_exists(&l.b.branch));
+    hub.ticks_until("worktree row gone", async || {
+        hub.leftovers(&l.id, "worktree")
+            .await
+            .iter()
+            .all(|r| r["branch"] != l.b.branch.as_str())
+    })
+    .await;
+    // Landed by hand: the branch goes.
+    git(&hub.repo, &["cherry-pick", "-x", &l.b.branch]);
+    hub.wait_branch_gone(&l.b.branch).await;
+    hub.ticks_until("no leftover of the task", async || {
+        hub.leftovers(&l.id, "branch")
+            .await
+            .iter()
+            .all(|r| r["task"] != "built-m1")
+    })
+    .await;
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cleanup_draft_reviewer_after_report_and_supersede() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, _, spec_agent, first) = hub.ready_reviewed("drafts", staged_draft()).await;
+    let first = first.unwrap();
+    let sid = hub.wait_review(&id, 1, "reviewing").await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let one = hub.session_dir(&sid).await;
+    assert!(one.path.exists() && hub.branch_exists(&one.branch));
+    // Reported: ended, worktree and branch removed.
+    let (failed, said) = hub
+        .tool(&first, "spec_review", json!({"verdict": "no_findings"}))
+        .await;
+    assert!(!failed, "{said}");
+    hub.wait_review(&id, 1, "done").await;
+    hub.rest(&first).await;
+    hub.wait_gone(&one.sid).await;
+    hub.wait_branch_gone(&one.branch).await;
+    assert!(!one.path.exists());
+    // Superseded by a newer draft while at rest: the same.
+    hub.fresh();
+    let second = hub.write_draft(&spec_agent, staged_draft()).await.unwrap();
+    let sid = hub.wait_review(&id, 2, "reviewing").await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let two = hub.session_dir(&sid).await;
+    hub.fresh();
+    hub.write_draft(&spec_agent, staged_draft()).await.unwrap();
+    hub.wait_review(&id, 2, "superseded").await;
+    hub.rest(&second).await;
+    hub.wait_gone(&two.sid).await;
+    hub.wait_branch_gone(&two.branch).await;
+    assert!(!two.path.exists());
+    // The newest draft's reviewer is still reading.
+    let third = hub.wait_review(&id, 3, "reviewing").await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(hub.session_view(&third).await.is_some());
+    hub.shutdown().await;
+}
+
+impl TestHub {
+    /// A built spec's approved start with its session kept: id, spec
+    /// session id and agent, the first builder.
+    async fn built_spec_keeping_session(&self) -> (String, String, Agent, Agent) {
+        self.git_repo();
+        let (id, session, spec_agent) = self.ready_named("built", built_draft()).await;
+        self.lands_with(CHERRY_LAND);
+        self.fresh();
+        self.hub
+            .spec_approve(&id, Some(2), &Work::new(self.dir.path()))
+            .unwrap();
+        let builder = self.launched().await;
+        (id, session, spec_agent, builder)
+    }
+
+    /// Task `at` of spec `id` goes through its review and lands.
+    async fn land_task(&self, id: &str, at: usize, builder: &Agent) {
+        let reviewer = self.builder_done(id, at, builder).await;
+        let (failed, said) = self.review(id, at, &reviewer, "READY", json!({})).await;
+        assert!(!failed, "{said}");
+        self.wait_task(id, at, "landed").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cleanup_spec_session_on_built_and_withdrawn() {
+    // Built.
+    let hub = TestHub::start().await;
+    let (id, session, spec_agent, builder) = hub.built_spec_keeping_session().await;
+    hub.land_task(&id, 0, &builder).await;
+    hub.fresh();
+    let builder2 = hub.launched().await;
+    hub.rest(&spec_agent).await;
+    // Open while a task is left: it stays.
+    for _ in 0..4 {
+        hub.hub.spec_builds_resume();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(hub.session_view(&session).await.is_some());
+    hub.land_task(&id, 1, &builder2).await;
+    assert!(hub.view(&id).await["built"].is_object());
+    hub.gone_resting(&session, &spec_agent).await;
+    hub.shutdown().await;
+    // Withdrawn.
+    let hub = TestHub::start().await;
+    let (id, session, spec_agent, _builder) = hub.built_spec_keeping_session().await;
+    hub.post(&format!("/api/specs/{id}/withdraw"), json!({}))
+        .await;
+    hub.gone_resting(&session, &spec_agent).await;
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cleanup_withdrawn_and_stopped_builder_keeps_its_work() {
+    for withdraw in [false, true] {
+        let hub = TestHub::start().await;
+        let (id, builder) = hub.built_spec().await;
+        let sid = hub.builder_of(&id, 0).await;
+        let dir = hub.session_dir(&sid).await;
+        hub.commit_work(&sid).await;
+        std::fs::write(dir.path_join("wip.txt"), "unsaved").unwrap();
+        if withdraw {
+            hub.post(&format!("/api/specs/{id}/withdraw"), json!({}))
+                .await;
+        } else {
+            let (failed, said) = hub
+                .tool(
+                    &builder,
+                    "build_report",
+                    json!({"status": "blocked", "summary": "cannot"}),
+                )
+                .await;
+            assert!(!failed, "{said}");
+            hub.wait_task(&id, 0, "stopped").await;
+        }
+        // Its session is ended and gone, mid-turn or not.
+        hub.wait_gone(&sid).await;
+        let path = dir.path.to_string_lossy().into_owned();
+        hub.wait_reason(&id, "worktree", &path, "kept unfinished work")
+            .await;
+        hub.wait_reason(&id, "branch", &dir.branch, "kept unfinished work")
+            .await;
+        // Every commit and file is where it was.
+        assert_eq!(
+            std::fs::read_to_string(dir.path.join("wip.txt")).unwrap(),
+            "unsaved"
+        );
+        assert_eq!(
+            git_out(&hub.repo, &["log", "-1", "--format=%s", &dir.branch]),
+            "work"
+        );
+        // And it stays on later passes.
+        for _ in 0..3 {
+            hub.hub.spec_builds_resume();
+        }
+        assert!(dir.path.exists() && hub.branch_exists(&dir.branch));
+        hub.shutdown().await;
+    }
+}
+
+impl SessionDir {
+    fn path_join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cleanup_failed_review_ends_reviewer_and_removes_worktree() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let b = hub.builder_of(&id, 0).await;
+    let b = hub.session_dir(&b).await;
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    let task = hub.wait_task(&id, 0, "in_review").await;
+    let r = hub
+        .session_dir(task["reviewer"]["id"].as_str().unwrap())
+        .await;
+    let (failed, said) = hub
+        .review(&id, 0, &reviewer, "NOT_READY", json!({"high": 1}))
+        .await;
+    assert!(!failed, "{said}");
+    hub.wait_task(&id, 0, "stopped").await;
+    hub.wait_gone(&r.sid).await;
+    hub.wait_gone(&b.sid).await;
+    // The reviewer's worktree is gone; its branch holds the builder's
+    // unlanded commit, so it is kept and listed.
+    assert!(!r.path.exists());
+    assert!(hub.branch_exists(&r.branch));
+    hub.wait_reason(&id, "branch", &r.branch, "not on").await;
+    // The builder's work is kept whole.
+    assert!(b.path.exists() && hub.branch_exists(&b.branch));
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_close_spares_the_session_of_an_open_spec() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (lead_id, lead) = hub.spec_session("the lead").await;
+    let (child, agent) = start_as(&hub, &lead, json!({"request": "a spec by an agent"})).await;
+    // The operator's session of an agent's start is theirs; give this one
+    // to the lead so the idle rule would otherwise take it.
+    let (status, view) = hub
+        .call(
+            reqwest::Method::PUT,
+            &format!("/api/sessions/{child}/owner"),
+            Some(json!({"owner": lead_id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    // A plain child of the lead's, for the rule to take.
+    hub.fresh();
+    let (failed, said) = hub
+        .tool(
+            &lead,
+            "start_session",
+            json!({"name": "control", "prompt": "do one job"}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let control_agent = hub.launched().await;
+    let control = hub.get("/api/sessions").await["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "control")
+        .map(|s| s["id"].as_str().unwrap().to_owned())
+        .unwrap();
+    let (failed, said) = hub
+        .tool(
+            &agent,
+            "spec_ask",
+            json!({"name": "by-agent", "request": "a spec by an agent",
+                   "questions": [question("q1", "default")]}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let id = spec_id(&said);
+    hub.post(
+        &format!("/api/specs/{id}/answer"),
+        json!({"qid": "q1", "choice": 0}),
+    )
+    .await;
+    hub.post(&format!("/api/specs/{id}/submit"), json!({}))
+        .await;
+    // A ready draft waits on Approve.
+    let reviewer = hub.write_draft(&agent, staged_draft()).await.unwrap();
+    assert_eq!(hub.view(&id).await["spec"]["state"], "ready");
+    // Its draft reviewer reported and was cleaned up: no session runs
+    // under the spec's, so only the spec's own state spares it.
+    let review = hub.wait_review(&id, 1, "reviewing").await;
+    let (failed, said) = hub
+        .tool(&reviewer, "spec_review", json!({"verdict": "no_findings"}))
+        .await;
+    assert!(!failed, "{said}");
+    hub.gone_resting(review["session"]["id"].as_str().unwrap(), &reviewer)
+        .await;
+    // The watch message about that reviewer reaches the spec session and
+    // its turn ends: nothing is queued for it, nothing is left unstarted.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        hub.rest(&agent).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let queue = hub.get(&format!("/api/sessions/{child}/queue")).await;
+        if queue["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["state"] != "pending")
+        {
+            hub.rest(&agent).await;
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "its queue never drained: {queue}"
+        );
+    }
+    let mut tunables = hub.hub.tunables();
+    tunables.agent_starts.close_idle_after = Some(Duration::from_secs(2));
+    hub.hub.set_tunables(tunables);
+    // The rule works: a session of no spec is closed...
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while hub.session_view(&control).await.is_some() {
+        assert!(Instant::now() < deadline, "the idle rule never closed it");
+        hub.rest(&agent).await;
+        hub.rest(&control_agent).await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
+    // ...and the spec's is not, however long it sits.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let view = hub.session_view(&child).await.expect("the spec session");
+    assert_eq!(view["state"], "running", "{view}");
+    assert!(view["ending"].is_null(), "{view}");
+    // Approve, then Reopen: that same session gets the reopen prompt.
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
+    hub.hub
+        .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
+        .unwrap();
+    let reopened = hub
+        .post(&format!("/api/specs/{id}/reopen"), json!({}))
+        .await;
+    assert_eq!(reopened["spec"]["session_id"], child.as_str(), "{reopened}");
+    hub.told(&child, &["reopened"]).await;
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cleanup_waits_for_a_busy_session_to_rest() {
+    let hub = TestHub::start().await;
+    let l = hub.landed_first().await;
+    hub.rest(&l.reviewer).await;
+    // The builder is mid-turn: it is not cut off while the cleanup is due.
+    hub.hook(&l.builder, "UserPromptSubmit", json!({"prompt": "go"}))
+        .await;
+    hub.wait_gone(&l.r.sid).await;
+    for _ in 0..8 {
+        hub.hub.spec_builds_resume();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let view = hub.session_view(&l.b.sid).await.expect("still there");
+    assert_eq!(view["state"], "running", "{view}");
+    assert!(view["ending"].is_null(), "{view}");
+    assert!(l.b.path.exists());
+    hub.wait_reason(&l.id, "session", &l.b.sid, "waiting to rest")
+        .await;
+    // At rest: ended.
+    hub.hook(&l.builder, "Stop", json!({})).await;
+    hub.wait_gone(&l.b.sid).await;
+    assert!(!l.b.path.exists());
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cleanup_owed_before_restart_happens_after() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, session, spec_agent, reviewer) = hub.ready_reviewed("built", built_draft()).await;
+    let reviewer = reviewer.unwrap();
+    let draft_sid = hub.wait_review(&id, 1, "reviewing").await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let draft_dir = hub.session_dir(&draft_sid).await;
+    let (failed, said) = hub
+        .tool(&reviewer, "spec_review", json!({"verdict": "no_findings"}))
+        .await;
+    assert!(!failed, "{said}");
+    hub.lands_with(CHERRY_LAND);
+    hub.fresh();
+    hub.hub
+        .spec_approve(&id, Some(2), &Work::new(hub.dir.path()))
+        .unwrap();
+    let builder = hub.launched().await;
+    let b = hub.builder_of(&id, 0).await;
+    let b = hub.session_dir(&b).await;
+    hub.land_task(&id, 0, &builder).await;
+    hub.fresh();
+    let builder2 = hub.launched().await;
+    hub.land_task(&id, 1, &builder2).await;
+    assert!(hub.view(&id).await["built"].is_object());
+    // Nothing was at rest, so nothing was cleaned: all of it is owed.
+    let agents = [&spec_agent, &reviewer, &builder, &builder2];
+    assert!(hub.session_view(&session).await.is_some());
+    assert!(hub.session_view(&draft_sid).await.is_some());
+    assert!(hub.session_view(&b.sid).await.is_some());
+    // A hub that is shutting down starts no cleanup.
+    for a in agents {
+        hub.rest(a).await;
+    }
+    hub.hub.shutdown(Duration::from_secs(5));
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    hub.hub.spec_builds_resume();
+    for sid in [&session, &draft_sid, &b.sid] {
+        let view = hub.session_view(sid).await.expect("not cleaned up");
+        assert!(view["ending"].is_null(), "{view}");
+    }
+    assert!(b.path.exists() && draft_dir.path.exists());
+    // A new hub on the same state does it.
+    let hub = hub.restart().await;
+    hub.gone_after_restart(&session, &spec_agent).await;
+    hub.gone_after_restart(&draft_sid, &reviewer).await;
+    hub.gone_after_restart(&b.sid, &builder).await;
+    hub.wait_branch_gone(&b.branch).await;
+    hub.wait_branch_gone(&draft_dir.branch).await;
+    assert!(!b.path.exists() && !draft_dir.path.exists());
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cleanup_applies_to_specs_finished_before_it_shipped() {
+    let hub = TestHub::start().await;
+    let (id, session, spec_agent, builder) = hub.built_spec_keeping_session().await;
+    // Task 0 landed; task 1's builder has work that is not landed; then
+    // the spec is withdrawn. Every session still exists.
+    let b0 = hub.builder_of(&id, 0).await;
+    let b0 = hub.session_dir(&b0).await;
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    let task = hub.wait_task(&id, 0, "in_review").await;
+    let r0 = hub
+        .session_dir(task["reviewer"]["id"].as_str().unwrap())
+        .await;
+    let (failed, said) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
+    assert!(!failed, "{said}");
+    hub.wait_task(&id, 0, "landed").await;
+    hub.fresh();
+    let _builder2 = hub.launched().await;
+    hub.wait_task(&id, 1, "building").await;
+    let b1 = hub.builder_of(&id, 1).await;
+    let b1 = hub.session_dir(&b1).await;
+    hub.commit_work(&b1.sid).await;
+    hub.post(&format!("/api/specs/{id}/withdraw"), json!({}))
+        .await;
+    assert_eq!(hub.view(&id).await["spec"]["state"], "withdrawn");
+    // The first pass: landed work removed, the spec session ended.
+    hub.gone_resting(&session, &spec_agent).await;
+    hub.gone_resting(&b0.sid, &builder).await;
+    hub.gone_resting(&r0.sid, &reviewer).await;
+    hub.wait_gone(&b1.sid).await;
+    hub.wait_branch_gone(&b0.branch).await;
+    hub.wait_branch_gone(&r0.branch).await;
+    assert!(!b0.path.exists() && !r0.path.exists());
+    // Unlanded work kept and listed.
+    assert!(b1.path.exists() && hub.branch_exists(&b1.branch));
+    let path = b1.path.to_string_lossy().into_owned();
+    hub.wait_reason(&id, "worktree", &path, "kept unfinished work")
+        .await;
+    hub.wait_reason(&id, "branch", &b1.branch, "kept unfinished work")
+        .await;
     hub.shutdown().await;
 }

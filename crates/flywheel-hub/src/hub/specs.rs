@@ -531,6 +531,7 @@ impl Hub {
                 .draft_reviews_view(&record.spec.id, record.draft.as_ref().map(|d| d.version)),
             "build": build,
             "built": built,
+            "leftovers": self.specs.leftovers(&record.spec.id).unwrap_or_default(),
         })
     }
 

@@ -106,6 +106,20 @@ pub const OPERATOR_OWNER: &str = "operator";
 /// finished, idle session (`agent_starts.close_idle_after`).
 const HUB_ACTOR: &str = "hub (idle)";
 
+/// The `idle_close` value of an end the hub makes for the spec flow's
+/// cleanup (a finished piece of work, not an idle session): the same
+/// hub-as-actor end, nobody told.
+pub(super) const FLOW_CLEANUP: u64 = 0;
+
+/// Who an end with `idle_close` set is by.
+fn hub_actor(idle_close: Option<u64>) -> &'static str {
+    if idle_close == Some(FLOW_CLEANUP) {
+        "hub (spec cleanup)"
+    } else {
+        HUB_ACTOR
+    }
+}
+
 /// Whether `record` lives (or will, once the hub restores it).
 fn alive(record: &SessionRecord) -> bool {
     record.state == SessionState::Running || record.state.is_restorable()
@@ -983,7 +997,9 @@ impl Hub {
             "fw hub: session {}: ending ({}, request {id}, by {})",
             target.id,
             mode.as_str(),
-            if idle_close.is_some() {
+            if idle_close == Some(FLOW_CLEANUP) {
+                "the hub: spec flow cleanup"
+            } else if idle_close.is_some() {
                 "the hub: finished and idle"
             } else {
                 by.name.as_str()
@@ -992,7 +1008,7 @@ impl Hub {
         self.queue_changed();
         // The hub's own end of an idle session is the hub's, not its owner's.
         let by_tag = if idle_close.is_some() {
-            HUB_ACTOR.to_owned()
+            hub_actor(idle_close).to_owned()
         } else {
             by.id.clone()
         };
@@ -1009,7 +1025,9 @@ impl Hub {
             requested(Some(target.id.clone())),
         );
         self.tell_owner(
-            owner.as_deref(),
+            owner
+                .as_deref()
+                .filter(|_| idle_close != Some(FLOW_CLEANUP)),
             by,
             &target.id,
             &match &replacing {
@@ -1559,6 +1577,10 @@ impl Hub {
         let Some(after) = self.tunables().agent_starts.close_idle_after else {
             return;
         };
+        // A spec's current session stays until the spec reads built or
+        // withdrawn (the spec cleanup ends it then): Approve and Reopen
+        // need it, however long it sits idle.
+        let spared = self.specs.open_spec_sessions().unwrap_or_default();
         let candidates: Vec<(SessionRecord, SessionRecord)> = {
             let store = self.store();
             let sessions = store.sessions();
@@ -1569,6 +1591,7 @@ impl Hub {
                         && s.ending.is_none()
                         && s.opened_by.is_some()
                         && s.start_requests.is_empty()
+                        && !spared.contains(&s.id)
                 })
                 .filter_map(|s| {
                     let owner = effective_owner(s, sessions)?;
@@ -1644,6 +1667,28 @@ impl Hub {
                 Err(e) => eprintln!("fw hub: session {}: idle close: {e}", record.id),
             }
         }
+    }
+
+    /// End `target` at rest for the spec flow's cleanup (a finished piece
+    /// of work): the hub is the actor, nobody is told, and `close` says
+    /// what becomes of its worktree and record.
+    pub(super) fn begin_flow_end(
+        &self,
+        target: &SessionRecord,
+        close: Option<crate::close::CloseChoices>,
+    ) -> Result<(), HubError> {
+        let close = self.close_choices(target, close)?;
+        self.begin_end(
+            target,
+            target,
+            EndMode::AtRest,
+            None,
+            DEFAULT_WAIT_MINUTES,
+            None,
+            close,
+            Some(FLOW_CLEANUP),
+        )
+        .map(|_| ())
     }
 
     fn set_ending(&self, id: &str, edit: impl FnOnce(&mut Ending)) {
@@ -1960,7 +2005,7 @@ impl Hub {
             dirty,
             successor: ending.successor.clone(),
             by_name: if ending.idle_close.is_some() {
-                Some(HUB_ACTOR.to_owned())
+                Some(hub_actor(ending.idle_close).to_owned())
             } else {
                 ending.by.session().map(|id| self.session_name(id))
             },
@@ -2032,7 +2077,7 @@ impl Hub {
         let ended = |target: Option<String>| {
             let mut event = ended_event(end, target);
             if idle && let What::Ended { by, .. } = &mut event {
-                HUB_ACTOR.clone_into(by);
+                hub_actor(ending.idle_close).clone_into(by);
             }
             event
         };
@@ -2053,7 +2098,8 @@ impl Hub {
                 )],
             );
         }
-        let Some(by) = by else {
+        // The hub's cleanup of finished flow work tells nobody.
+        let Some(by) = by.filter(|_| ending.idle_close != Some(FLOW_CLEANUP)) else {
             return;
         };
         let head = match &end.successor {

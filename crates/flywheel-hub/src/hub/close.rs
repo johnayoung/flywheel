@@ -157,7 +157,7 @@ impl Hub {
 
     /// Apply `choices` to ended session `record`; recorded on its end
     /// record.
-    fn apply_close(
+    pub(super) fn apply_close(
         &self,
         record: &SessionRecord,
         choices: &CloseChoices,

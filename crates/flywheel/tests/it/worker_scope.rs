@@ -1,11 +1,3 @@
-//! `fw worker --task ID` end to end through the real binary: a git repo
-//! adopted by flywheel with several queued tasks, a scripted `claude`
-//! stand-in on PATH that commits a file and reports `verify`, real command
-//! graders, the real merge strategy. Only the named tasks run; their
-//! prerequisites are refused or pulled in; the exit code and the one-line
-//! summary follow the outcome; a pool never outnumbers its scope; and a
-//! claim another worker holds is waited out, never stolen.
-
 #![cfg(unix)]
 
 use crate::script;
@@ -17,11 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// How long one worker invocation may take before the test calls it hung.
 const DEADLINE: Duration = Duration::from_secs(90);
 
-/// The agent: records which task it ran (its worktree is named after the
-/// task), commits a change there, and ends the iteration with `verify`.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo '2.1.0 (Claude Code)'; exit 0; fi
 id=$(basename "$PWD")
@@ -38,12 +27,9 @@ struct Repo {
     _dir: tempfile::TempDir,
     root: PathBuf,
     repo: PathBuf,
-    /// The repo's home project dir (`$FLYWHEEL_HOME/projects/<id>`).
     project: PathBuf,
 }
 
-/// The test environment every spawned `fw` gets: a tempdir home, never the
-/// operator's.
 fn test_env(command: &mut Command, root: &Path) {
     command
         .env("HOME", root)
@@ -71,8 +57,6 @@ struct Run {
 }
 
 impl Repo {
-    /// `alpha`, `beta`, `gamma` independent; `delta` after `alpha`;
-    /// `broken`'s grader always fails.
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -142,13 +126,10 @@ impl Repo {
         self.command(args).spawn().unwrap()
     }
 
-    /// Run `fw worker ARGS` to completion (killed and failed past the
-    /// deadline: a scoped worker must exit on its own).
     fn worker(&self, args: &[&str]) -> Run {
         finish(self.spawn(args), DEADLINE)
     }
 
-    /// The task ids the agent ran, in order.
     fn ran(&self) -> Vec<String> {
         std::fs::read_to_string(self.root.join("ran.log"))
             .unwrap_or_default()
@@ -161,7 +142,6 @@ impl Repo {
         self.project.join("flywheel.sqlite")
     }
 
-    /// Every task with a lifecycle, sorted.
     fn touched(&self) -> Vec<String> {
         if !self.db_path().exists() {
             return Vec::new();
@@ -177,7 +157,6 @@ impl Repo {
             .unwrap()
     }
 
-    /// The commit subjects on main, newest first.
     fn landed(&self) -> Vec<String> {
         git(&self.repo, &["log", "--format=%s", "main"])
             .lines()
@@ -211,7 +190,6 @@ fn finish(mut child: Child, deadline: Duration) -> Run {
     }
 }
 
-/// The scope summary: stdout's last line.
 fn summary(run: &Run) -> &str {
     run.stdout.lines().last().unwrap_or_default()
 }
@@ -226,9 +204,7 @@ fn only_the_named_task_runs_and_every_other_stays_untouched() {
     assert_eq!(repo.ran(), ["beta"]);
     assert_eq!(repo.touched(), ["beta"]);
     assert_eq!(repo.landed(), ["work beta", "init"]);
-    // Every runtime artifact lives under the home project, none in the repo.
     assert_eq!(git(&repo.repo, &["status", "--porcelain", "--ignored"]), "");
-    // Named again once verified: nothing runs, and it reports so.
     let again = repo.worker(&["--task", "beta"]);
     assert_eq!(again.code, 0, "{}{}", again.stdout, again.stderr);
     assert_eq!(summary(&again), "scope: 1/1 verified -- beta verified");
@@ -258,7 +234,6 @@ fn unmet_prerequisites_refuse_and_with_prereqs_runs_them_first() {
 
     let run = repo.worker(&["--task", "delta", "--with-prereqs"]);
     assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
-    // The pulled-in prerequisite counts in the line too.
     assert_eq!(
         summary(&run),
         "scope: 2/2 verified -- delta verified; prerequisite alpha verified"
@@ -276,7 +251,6 @@ fn unmet_prerequisites_refuse_and_with_prereqs_runs_them_first() {
 #[test]
 fn a_failing_task_exits_one_without_idling_or_rerunning() {
     let repo = Repo::new();
-    // A daemon (no --once): it must stop by itself once the task settles.
     let run = repo.worker(&["--task", "broken", "--max-retries", "0"]);
     assert_eq!(run.code, 1, "{}{}", run.stdout, run.stderr);
     let line = summary(&run);
@@ -286,7 +260,6 @@ fn a_failing_task_exits_one_without_idling_or_rerunning() {
     );
     assert_eq!(repo.ran(), ["broken"]);
     assert_eq!(repo.touched(), ["broken"]);
-    // A mixed scope: one verified, one failed -> 1, both named.
     let mixed = repo.worker(&["--task", "gamma", "--task", "broken", "--max-retries", "0"]);
     assert_eq!(mixed.code, 1, "{}{}", mixed.stdout, mixed.stderr);
     assert!(
@@ -294,7 +267,6 @@ fn a_failing_task_exits_one_without_idling_or_rerunning() {
         "{}",
         summary(&mixed)
     );
-    // The earlier failure predates this scope, so broken runs again (once).
     let mut ran = repo.ran();
     ran.sort();
     assert_eq!(ran, ["broken", "broken", "gamma"]);
@@ -314,7 +286,6 @@ fn a_pool_never_outnumbers_its_scope_and_runs_no_extras() {
     assert_eq!(repo.ran(), ["gamma"]);
     assert_eq!(repo.touched(), ["gamma"]);
 
-    // Two members sharing a two-task scope: each task once, nothing else.
     let pool = repo.worker(&["--task", "alpha", "--task", "beta", "--concurrency", "2"]);
     assert_eq!(pool.code, 0, "{}{}", pool.stdout, pool.stderr);
     assert!(
@@ -335,8 +306,6 @@ fn a_pool_never_outnumbers_its_scope_and_runs_no_extras() {
 #[test]
 fn a_claim_another_worker_holds_is_waited_out_never_stolen() {
     let repo = Repo::new();
-    // The store exists once a worker opened it; open it the same way.
-    // Bound to the project's partition (the project dir's name is its id).
     let partition = repo.project.file_name().unwrap().to_string_lossy();
     let claims = SqliteClaimStore::open_partition(repo.db_path(), &partition).unwrap();
     let held = claims
@@ -356,7 +325,6 @@ fn a_claim_another_worker_holds_is_waited_out_never_stolen() {
         "peer-worker"
     );
 
-    // As a daemon it waits for the peer, then runs it and exits.
     let mut daemon = repo.spawn(&["--task", "beta"]);
     std::thread::sleep(Duration::from_secs(3));
     assert!(
@@ -372,7 +340,6 @@ fn a_claim_another_worker_holds_is_waited_out_never_stolen() {
     let run = finish(daemon, DEADLINE);
     assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
     assert_eq!(summary(&run), "scope: 1/1 verified -- beta verified");
-    // While it waited it said so, once (not every poll).
     let waiting = "scope: waiting -- beta pending (claimed by peer-worker)";
     assert_eq!(run.stderr.matches(waiting).count(), 1, "{}", run.stderr);
     assert_eq!(repo.ran(), ["beta"]);
@@ -382,8 +349,6 @@ fn a_claim_another_worker_holds_is_waited_out_never_stolen() {
 #[test]
 fn a_held_out_gate_block_parks_the_task_and_exits_one() {
     let repo = Repo::new();
-    // The gate is fixed at the project's held-out/ and on once it holds a
-    // registration.
     let held_out = repo.project.join("held-out");
     std::fs::create_dir_all(&held_out).unwrap();
     std::fs::write(
@@ -406,8 +371,6 @@ fn a_held_out_gate_block_parks_the_task_and_exits_one() {
 #[test]
 fn a_sandbox_that_will_not_prepare_settles_parked_instead_of_idling() {
     let repo = Repo::new();
-    // A stray directory where gamma's worktree goes: the merge strategy
-    // refuses to clobber it on every attempt.
     std::fs::create_dir_all(repo.project.join("worktrees/gamma")).unwrap();
     let run = repo.worker(&["--task", "gamma"]);
     assert_eq!(run.code, 1, "{}{}", run.stdout, run.stderr);
@@ -441,7 +404,6 @@ fn a_dependent_held_behind_an_unmerged_phase_is_refused_at_start() {
     std::fs::write(next.join("omega.json"), omega.to_string()).unwrap();
     let alpha = repo.worker(&["--task", "alpha"]);
     assert_eq!(alpha.code, 0, "{}{}", alpha.stdout, alpha.stderr);
-    // Phase 01-scope's integration branch carries work main cannot see.
     git(
         &repo.repo,
         &["checkout", "-q", "-b", "flywheel/phase/01-scope"],
@@ -460,7 +422,6 @@ fn a_dependent_held_behind_an_unmerged_phase_is_refused_at_start() {
     );
     assert_eq!(repo.ran(), ["alpha"]);
 
-    // Once the phase merges the same command runs it.
     git(
         &repo.repo,
         &["merge", "-q", "--no-edit", "flywheel/phase/01-scope"],

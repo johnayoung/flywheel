@@ -1,13 +1,6 @@
-//! The step lines (human) or JSON Lines (`--json`) `fw self-update` prints.
-//!
-//! Every run reports each of [`STEPS`] exactly once, in order, then one
-//! summary: `self-update: <outcome>` (human) or one `{"summary":{...}}`
-//! object (`--json`). A step the run never reached reports `skipped`.
-
 use serde_json::{Value, json};
 use std::io::Write;
 
-/// The fixed step order.
 pub const STEPS: [Step; 8] = [
     Step::Preflight,
     Step::Build,
@@ -67,7 +60,6 @@ impl Status {
     }
 }
 
-/// The run's final outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Updated,
@@ -90,7 +82,6 @@ impl Outcome {
         }
     }
 
-    /// The process exit code this outcome maps to.
     pub fn exit_code(self) -> i32 {
         match self {
             Self::Updated | Self::Current | Self::Planned => 0,
@@ -101,7 +92,6 @@ impl Outcome {
     }
 }
 
-/// `{version, commit|null, sha256}`: one side of the update.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BinaryInfo {
     pub version: Option<String>,
@@ -115,15 +105,12 @@ impl BinaryInfo {
     }
 }
 
-/// `{kind:"checkout", path, commit}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceInfo {
     pub path: String,
     pub commit: Option<String>,
 }
 
-/// Everything the summary reports. The drain / store / hub / restart
-/// collections stay empty until a run performs those steps.
 #[derive(Debug, Clone, Default)]
 pub struct Summary {
     pub source: Option<SourceInfo>,
@@ -162,13 +149,10 @@ impl Summary {
     }
 }
 
-/// Collapse a detail to one line so a step stays one output line.
 fn one_line(detail: &str) -> String {
     detail.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Prints each step as it is reported and fills every unreached one with
-/// `skipped` before the summary.
 pub struct Reporter<'a> {
     out: &'a mut dyn Write,
     json: bool,
@@ -180,9 +164,6 @@ impl<'a> Reporter<'a> {
         Self { out, json, next: 0 }
     }
 
-    /// Report `step`. Steps before it that were never reported print as
-    /// `skipped` first; a step already reported (or one before it) is a
-    /// programming error and is ignored so the stream stays well-formed.
     pub fn step(&mut self, step: Step, status: Status, detail: Option<&str>) {
         let Some(index) = STEPS.iter().position(|s| *s == step) else {
             return;
@@ -222,7 +203,6 @@ impl<'a> Reporter<'a> {
         let _ = self.out.flush();
     }
 
-    /// Report every remaining step `status`, then the summary.
     pub fn finish(mut self, rest: Status, outcome: Outcome, summary: &Summary) -> i32 {
         while self.next < STEPS.len() {
             let step = STEPS[self.next];
@@ -335,7 +315,6 @@ mod tests {
         let (text, _) = render(true, |r| {
             r.step(Step::Preflight, Status::Ok, None);
             r.step(Step::Install, Status::Ok, None);
-            // Out of order: ignored.
             r.step(Step::Build, Status::Ok, None);
         });
         let objects: Vec<Value> = text

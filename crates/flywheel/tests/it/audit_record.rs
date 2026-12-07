@@ -1,12 +1,3 @@
-//! The audit record end to end through the real binary: a worker's run
-//! leaves a `transcript` row whose `file://` URI names its body under
-//! `$FLYWHEEL_HOME/projects/<id>/transcripts/` with a matching SHA-256;
-//! `fw purge` deletes the bodies but not the rows; `fw autopilot --once`
-//! leaves `autopilot.*` rows; `fw purge --project` refuses unattended
-//! without `--yes` and deletes the project dir with it. The agent is a
-//! stand-in script; `FLYWHEEL_HOME`, `HOME`, and `XDG_STATE_HOME` point at
-//! a tempdir and the repo is a real git repo in it.
-
 #![cfg(unix)]
 
 use crate::script;
@@ -17,8 +8,6 @@ use std::process::{Command, Output, Stdio};
 use flywheel_core::transcripts::{sha256_hex, uri_path};
 use serde_json::Value;
 
-/// The agent stand-in: commits a file in its worktree and ends the
-/// iteration with `verify`.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo '2.1.0 (Claude Code)'; exit 0; fi
 id=$(basename "$PWD")
@@ -162,8 +151,6 @@ fn a_run_leaves_a_transcript_row_that_outlives_its_body() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // One transcript row; its body lives under the project's transcripts/
-    // and hashes to the recorded sha256.
     let rows = sandbox.audit(&repo);
     let transcripts: Vec<&Value> = rows.iter().filter(|r| r["kind"] == "transcript").collect();
     assert_eq!(transcripts.len(), 1, "{rows:?}");
@@ -179,11 +166,9 @@ fn a_run_leaves_a_transcript_row_that_outlives_its_body() {
     assert_eq!(row["bytes"], bytes.len());
     assert!(!row["run_id"].as_str().unwrap().is_empty());
     assert!(!project.join("logs/runs").exists());
-    // Newest last, plain text form too.
     let text = sandbox.ok(&repo, &["audit", "--project"]);
     assert!(text.contains("transcript  run="), "{text}");
 
-    // fw purge deletes every body; the row stays.
     let purged = sandbox.ok(&repo, &["purge"]);
     assert!(purged.contains("deleted 1 transcript body"), "{purged}");
     assert_eq!(files_under(&project.join("transcripts")), 0);
@@ -195,7 +180,6 @@ fn a_run_leaves_a_transcript_row_that_outlives_its_body() {
         "{after:?}"
     );
 
-    // An autopilot pass records its decisions as rows.
     let _ = sandbox.fw(&repo, &["autopilot", "--once"]);
     let rows = sandbox.audit(&repo);
     assert!(
@@ -204,7 +188,6 @@ fn a_run_leaves_a_transcript_row_that_outlives_its_body() {
         "{rows:?}"
     );
 
-    // The whole project dir: refused unattended without --yes.
     let refused = sandbox.fw(&repo, &["purge", "--project"]);
     assert_eq!(refused.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&refused.stderr).contains("--yes"));

@@ -1,21 +1,3 @@
-//! Modal quit prompt for the supervised-daemon handoff.
-//!
-//! When the operator quits a console that owns a supervised worker and/or
-//! autopilot daemon, the spec requires a single one-shot prompt: `Enter`
-//! detaches (the daemons keep running, the console exits), `s` stops every
-//! supervised child gracefully (SIGTERM; the in-flight finalization lands
-//! the run at `interrupted`), `Escape` cancels the quit so the operator can
-//! keep working without disturbing anything.
-//!
-//! The prompt is intentionally minimal -- four lines of instructions, three
-//! key bindings -- and is *not* shown when the console spawned nothing
-//! (detached / external / already stopped); the dashboard's quit path
-//! short-circuits in that case.
-//!
-//! Structured as pure state plus `render` so it is testable headless: the
-//! dashboard pushes it as a modal overlay and feeds it key events through
-//! [`QuitPrompt::handle_key`].
-
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -23,21 +5,15 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
-/// The three operator decisions a prompt can resolve to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuitChoice {
-    /// Detach every supervised daemon (they keep running), exit.
     Detach,
-    /// Stop every supervised daemon gracefully (SIGTERM + wait), exit.
     Stop,
-    /// Stay on the console; no daemon is touched.
     Cancel,
 }
 
-/// The default running-daemons label (a worker-only console).
 pub const DEFAULT_RUNNING_LABEL: &str = "supervised worker is running";
 
-/// The prompt body: the running-daemons label plus the three key lines.
 pub fn prompt_lines(running_label: &str) -> [String; 4] {
     [
         running_label.to_owned(),
@@ -47,7 +23,6 @@ pub fn prompt_lines(running_label: &str) -> [String; 4] {
     ]
 }
 
-/// The quit prompt's first line, naming the supervised daemons at risk.
 pub fn running_daemons_label(worker_live: bool, autopilot_live: bool) -> &'static str {
     if worker_live && autopilot_live {
         "supervised worker and autopilot are running"
@@ -58,10 +33,6 @@ pub fn running_daemons_label(worker_live: bool, autopilot_live: bool) -> &'stati
     }
 }
 
-/// Single-purpose modal asking detach / stop / cancel on quit.
-///
-/// `running_label` names which daemons are live (worker, autopilot, or
-/// both) so the operator sees exactly what `stop` will terminate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuitPrompt {
     running_label: String,
@@ -84,12 +55,6 @@ impl QuitPrompt {
         &self.running_label
     }
 
-    /// Map one key press to a decision; `None` for keys the prompt ignores.
-    ///
-    /// The modal owns every key while it is on top of the stack, so an
-    /// unrelated key is swallowed (returns `None`) rather than reaching the
-    /// screen underneath. `ctrl+c` is treated as cancel so the terminal's
-    /// interrupt reflex never silently kills a child.
     pub fn handle_key(&self, key: KeyEvent) -> Option<QuitChoice> {
         match key.code {
             KeyCode::Enter => Some(QuitChoice::Detach),
@@ -104,7 +69,6 @@ impl QuitPrompt {
         }
     }
 
-    /// The text block the prompt shows.
     pub fn text(&self) -> Text<'static> {
         Text::from(
             prompt_lines(&self.running_label)
@@ -114,8 +78,6 @@ impl QuitPrompt {
         )
     }
 
-    /// Draw the prompt as a centered bordered box over `area`, clearing
-    /// whatever was underneath so the modal reads as a modal.
     pub fn render(&self, frame: &mut Frame<'_>, area: Rect) {
         let box_area = centered_box(area, 64, 6);
         frame.render_widget(Clear, box_area);
@@ -127,7 +89,6 @@ impl QuitPrompt {
     }
 }
 
-/// A `width` x `height` rectangle centered inside `area`, clamped to it.
 fn centered_box(area: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(area.width);
     let height = height.min(area.height);

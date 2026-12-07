@@ -1,9 +1,3 @@
-//! Live handoff end to end through the real binary: a detached hub (A)
-//! with shell and agent sessions is replaced by a new hub process (B) via
-//! `fw hub upgrade`, and every session keeps its process, screen, and
-//! scrollback; and a handoff the new side refuses or abandons leaves A
-//! serving exactly as before.
-
 #![cfg(target_os = "linux")]
 
 use serde_json::{Value, json};
@@ -35,8 +29,6 @@ impl Env {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        // Right after the verb (`perms show`: both words): anything after
-        // `--` is a session's argv.
         let mut argv: Vec<&str> = vec!["hub"];
         argv.extend(args[0].split(' '));
         argv.extend(["--state-dir", self.state.to_str().unwrap()]);
@@ -49,7 +41,6 @@ impl Env {
             .args(&argv)
             .env("SHELL", "/bin/sh")
             .env("HOME", &self.root)
-            // A scripted `claude` first on PATH: never the real one.
             .env("PATH", std::env::join_paths(paths).unwrap())
             .env("CLAUDE_CONFIG_DIR", self.root.join("claude"))
             .env("PS1", "$ ")
@@ -130,13 +121,10 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        // Never leave a daemon behind, whatever the test did.
         let _ = self.fw(&["stop", "--force", "--timeout", "10"]);
     }
 }
 
-/// Write an executable script without this process holding a writable
-/// descriptor to it (see `flywheel-hub`'s test support: ETXTBSY).
 fn write_script(path: &Path, contents: &str) {
     let mut child = Command::new("/bin/sh")
         .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
@@ -153,7 +141,6 @@ fn write_script(path: &Path, contents: &str) {
     assert!(child.wait().unwrap().success());
 }
 
-/// A scripted `claude`: logs its report secret, then echoes its terminal.
 fn fake_claude(env: &Env) {
     write_script(
         &env.root.join("bin/claude"),
@@ -187,7 +174,6 @@ fn alive(pid: u64) -> bool {
 
 type Ws = tungstenite::WebSocket<TcpStream>;
 
-/// Attach to a session's terminal: the socket and its snapshot bytes.
 fn attach(env: &Env, port: u16, session: &str) -> (Ws, Vec<u8>) {
     use tungstenite::client::IntoClientRequest;
     let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -221,7 +207,6 @@ fn attach(env: &Env, port: u16, session: &str) -> (Ws, Vec<u8>) {
     (socket, snapshot)
 }
 
-/// Type into an attached terminal and read live output until `needle`.
 fn type_and_see(socket: &mut Ws, input: &str, needle: &str) {
     socket
         .send(tungstenite::Message::Text(
@@ -257,8 +242,6 @@ fn healthz_within(port: u16, timeout: Duration) -> bool {
     response.starts_with("HTTP/1.1 200")
 }
 
-/// A hub with: a shell running `sleep 1000` (the leader itself), a shell
-/// with 400 lines of scrollback, and a scripted Claude Code session.
 struct Setup {
     sleeper: String,
     sleeper_pid: u64,
@@ -269,8 +252,6 @@ struct Setup {
 
 fn setup(env: &Env) -> Setup {
     fake_claude(env);
-    // Only the first hub's environment carries the marker: an upgrade
-    // passes the old hub's environment on, not the caller's.
     let started = env
         .command(&[
             "start",
@@ -328,7 +309,6 @@ fn setup(env: &Env) -> Setup {
     }
 }
 
-/// Report an agent hook event the way the session's hooks would.
 fn report(env: &Env, session: &str, event: &str) -> Output {
     let secret = std::fs::read_to_string(env.root.join("claude.secret")).unwrap();
     let secret = secret.trim().strip_prefix("secret=").unwrap().to_owned();
@@ -369,11 +349,7 @@ fn upgrade_hands_every_session_to_the_new_process_alive() {
     });
     let (_, scroll_before) = attach(&env, setup.port, &setup.scroll);
     let (_, sleeper_before) = attach(&env, setup.port, &setup.sleeper);
-    // A browser attached across the handoff: its socket closes with 1012
-    // (service restart), and it reconnects to the new one.
     let (mut open, _) = attach(&env, setup.port, &setup.scroll);
-    // A scripted wait across the handoff: it reconnects and still sees
-    // the turn finish.
     let waiting = env
         .command(&["wait", &setup.agent, "--until", "done", "--timeout", "60"])
         .stdout(Stdio::piped())
@@ -402,7 +378,6 @@ fn upgrade_hands_every_session_to_the_new_process_alive() {
     assert!(!alive(old_pid), "the old process exited");
     assert_eq!(env.port(), setup.port, "same port");
     assert!(healthz(setup.port));
-    // The old socket was closed for the restart, not dropped.
     let code = loop {
         match open.read() {
             Ok(tungstenite::Message::Close(frame)) => break frame.map(|f| u16::from(f.code)),
@@ -426,12 +401,10 @@ fn upgrade_hands_every_session_to_the_new_process_alive() {
         "{status}"
     );
 
-    // The same processes, still running.
     assert!(alive(setup.sleeper_pid), "sleep survived");
     let sleeper = env.session(&setup.sleeper);
     assert_eq!(sleeper["state"], "running");
     assert_eq!(sleeper["live"]["pid"].as_u64(), Some(setup.sleeper_pid));
-    // The same screens, scrollback included.
     let (mut scroll_socket, scroll_after) = attach(&env, setup.port, &setup.scroll);
     assert_eq!(
         String::from_utf8_lossy(&scroll_after),
@@ -441,9 +414,7 @@ fn upgrade_hands_every_session_to_the_new_process_alive() {
     assert!(String::from_utf8_lossy(&scroll_after).contains("scroll-line-1\r\n"));
     let (_, sleeper_after) = attach(&env, setup.port, &setup.sleeper);
     assert_eq!(sleeper_after, sleeper_before, "sleeper snapshot");
-    // Typing reaches the same shell over a new attach.
     type_and_see(&mut scroll_socket, "echo typed-$((40+2))\r", "typed-42");
-    // The state file still has every session running, nothing demoted.
     let records_after: Vec<(Value, Value)> = env.state_doc()["sessions"]
         .as_array()
         .unwrap()
@@ -452,8 +423,6 @@ fn upgrade_hands_every_session_to_the_new_process_alive() {
         .collect();
     assert_eq!(records_after, records_before);
     assert!(records_after.iter().all(|(_, state)| state == "running"));
-    // The agent's status came along, and its hooks' secret still works
-    // through the handed-over report socket.
     assert_eq!(agent_status(&env, &setup.agent), "working");
     assert!(report(&env, &setup.agent, "Stop").status.success());
     wait_for("done", Duration::from_secs(5), || {
@@ -474,7 +443,6 @@ fn upgrade_hands_every_session_to_the_new_process_alive() {
         .unwrap();
     assert!(!wrong.status.success(), "a wrong secret is still refused");
 
-    // Hand off again (B -> C): adopted sessions pass on too.
     env.ok(&["upgrade", "--binary", env!("CARGO_BIN_EXE_fw")]);
     assert_ne!(env.status()["pid"].as_u64().unwrap(), new_pid);
     assert!(alive(setup.sleeper_pid));
@@ -482,8 +450,6 @@ fn upgrade_hands_every_session_to_the_new_process_alive() {
     assert!(String::from_utf8_lossy(&scroll_again).contains("typed-42"));
     type_and_see(&mut again, "echo again-$((1+1))\r", "again-2");
 
-    // A process that is not the hub's child: its exit is still seen, with
-    // an unknown code.
     // SAFETY: kill(2) on the test's own sleep process.
     unsafe { libc::kill(i32::try_from(setup.sleeper_pid).unwrap(), libc::SIGTERM) };
     wait_for("the sleeper's exit", Duration::from_secs(10), || {
@@ -495,8 +461,6 @@ fn upgrade_hands_every_session_to_the_new_process_alive() {
         "{sleeper}"
     );
 
-    // An ended session lets go of its terminal, and still hands over
-    // (its screen alone) on the next upgrade.
     let (_, ended_before) = attach(&env, setup.port, &setup.sleeper);
     env.ok(&["upgrade", "--binary", env!("CARGO_BIN_EXE_fw")]);
     let sleeper = env.session(&setup.sleeper);
@@ -505,13 +469,11 @@ fn upgrade_hands_every_session_to_the_new_process_alive() {
     assert_eq!(ended_after, ended_before, "an ended session's screen");
     assert!(String::from_utf8_lossy(&ended_after).contains("sleeping"));
 
-    // A normal stop still records the running sessions for restore.
     let stopped = env.ok(&["stop"]);
     assert!(stopped.contains("recorded for restore"), "{stopped}");
     assert!(!env.state.join("handoff.sock").exists());
 }
 
-/// Speak the handoff protocol as a new hub would.
 struct FakeSuccessor {
     stream: UnixStream,
 }
@@ -533,7 +495,6 @@ impl FakeSuccessor {
         self.stream.write_all(&json).unwrap();
     }
 
-    /// One frame's JSON (descriptors passed with it are discarded).
     fn recv(&mut self) -> Value {
         let mut header = [0u8; 8];
         self.stream.read_exact(&mut header).unwrap();
@@ -555,7 +516,6 @@ impl FakeSuccessor {
         }));
     }
 
-    /// Hello, then the whole offer: its session frames' ids.
     fn take_offer(&mut self) -> Vec<String> {
         self.hello(1);
         let offer = self.recv();
@@ -598,7 +558,6 @@ fn a_refused_or_abandoned_handoff_leaves_the_old_hub_serving() {
     let setup = setup(&env);
     let old_pid = env.status()["pid"].as_u64().unwrap();
 
-    // Version skew: refused before anything is frozen.
     let mut skewed = FakeSuccessor::connect(&env);
     skewed.hello(999);
     let refused = skewed.recv();
@@ -609,7 +568,6 @@ fn a_refused_or_abandoned_handoff_leaves_the_old_hub_serving() {
     );
     assert_still_serving(&env, &setup, old_pid, "skew");
 
-    // The new hub fails after receiving everything: the old one thaws.
     let mut failing = FakeSuccessor::connect(&env);
     let mut ids = failing.take_offer();
     ids.sort();
@@ -620,16 +578,12 @@ fn a_refused_or_abandoned_handoff_leaves_the_old_hub_serving() {
     ];
     expected.sort();
     assert_eq!(ids, expected, "every live session is offered");
-    // Frozen meanwhile: the port stays open, but a new connection waits
-    // in the backlog unanswered.
     assert!(!healthz_within(setup.port, Duration::from_millis(800)));
     failing.send(&json!({"type": "failed", "reason": "injected failure"}));
     drop(failing);
     wait_for("the thaw", Duration::from_secs(10), || healthz(setup.port));
     assert_still_serving(&env, &setup, old_pid, "failed");
 
-    // A frozen hub closes its terminal sockets for the restart (1012)
-    // rather than taking input it could no longer hand over.
     let (mut socket, _) = attach(&env, setup.port, &setup.scroll);
     let mut vanishing = FakeSuccessor::connect(&env);
     vanishing.take_offer();
@@ -641,19 +595,15 @@ fn a_refused_or_abandoned_handoff_leaves_the_old_hub_serving() {
         }
     };
     assert_eq!(code, Some(1012));
-    // Meanwhile a second handoff is refused as busy (never a restart).
     let mut second = FakeSuccessor::connect(&env);
     second.hello(1);
     let refused = second.recv();
     assert_eq!(refused["type"], "refused", "{refused}");
     assert_eq!(refused["kind"], "busy", "{refused}");
-    // The new hub dies before answering.
     drop(vanishing);
     wait_for("the thaw", Duration::from_secs(10), || healthz(setup.port));
     assert_still_serving(&env, &setup, old_pid, "vanished");
 
-    // The new hub dies after it said `resuming`: the old one rolls back
-    // (without typing held input a second time) and serves on.
     let mut resuming = FakeSuccessor::connect(&env);
     resuming.take_offer();
     resuming.send(&json!({"type": "ready"}));
@@ -665,8 +615,6 @@ fn a_refused_or_abandoned_handoff_leaves_the_old_hub_serving() {
     });
     assert_still_serving(&env, &setup, old_pid, "resumed");
 
-    // A new hub that goes silent is given up on after the time it asked
-    // for, not the protocol's minute.
     let mut silent = FakeSuccessor::connect(&env);
     silent.send(&json!({
         "type": "hello",
@@ -691,8 +639,6 @@ fn a_refused_or_abandoned_handoff_leaves_the_old_hub_serving() {
     drop(silent);
     assert_still_serving(&env, &setup, old_pid, "silent");
 
-    // `upgrade` with a flywheel from before live handoff: refused (exit
-    // 4), nothing changes.
     let stub = env.root.join("old-fw");
     write_script(
         &stub,
@@ -705,8 +651,6 @@ fn a_refused_or_abandoned_handoff_leaves_the_old_hub_serving() {
     assert!(said.contains("--allow-restart"), "{said}");
     assert_still_serving(&env, &setup, old_pid, "stub");
 
-    // A binary that is no flywheel at all: refused before anything is
-    // asked of the hub.
     let upgraded = env.fw(&["upgrade", "--binary", "/bin/false"]);
     assert_eq!(upgraded.status.code(), Some(1), "{upgraded:?}");
     let said = String::from_utf8_lossy(&upgraded.stderr);
@@ -720,8 +664,6 @@ fn a_restart_fallback_keeps_the_old_hubs_port_and_flags() {
     let env = Env::new();
     let setup = setup(&env);
     let old_pid = env.status()["pid"].as_u64().unwrap();
-    // A hub that cannot hand off (one from before live handoff answers no
-    // handoff socket).
     std::fs::remove_file(env.state.join("handoff.sock")).unwrap();
     let refused = env.fw(&["upgrade", "--binary", env!("CARGO_BIN_EXE_fw")]);
     assert_eq!(refused.status.code(), Some(4), "{refused:?}");
@@ -741,7 +683,6 @@ fn a_restart_fallback_keeps_the_old_hubs_port_and_flags() {
         "same port (it was picked by --port 0)"
     );
     assert_eq!(status["public_urls"], json!(["https://box.example"]));
-    // Restored (a shell comes back; its process is new).
     env.read_until(&setup.scroll, "$");
 }
 
@@ -756,7 +697,6 @@ fn handoff_without_a_running_hub_is_refused_cleanly() {
         String::from_utf8_lossy(&serve.stderr).contains("cannot hand off"),
         "{serve:?}"
     );
-    // One wording and exit code for every lifecycle verb that needs a hub.
     let said = format!(
         "fw hub: no hub is running for state dir {} (start one with `fw hub start --state-dir {}`)",
         env.state.display(),
@@ -777,8 +717,6 @@ fn handoff_without_a_running_hub_is_refused_cleanly() {
         assert_eq!(output.status.code(), Some(3), "{verb:?}: {text}");
         assert_eq!(text.trim(), said, "{verb:?}");
     }
-    // Verbs that work without a hub say so the same way.
-    // (exit 1 here: the test box lacks the agents it checks for)
     let doctor: Value = serde_json::from_slice(&env.fw(&["doctor", "--json"]).stdout).unwrap();
     let hub = doctor["checks"]
         .as_array()
@@ -794,8 +732,6 @@ fn handoff_without_a_running_hub_is_refused_cleanly() {
 fn a_blocked_session_keeps_its_always_allow_candidates_across_an_upgrade() {
     let env = Env::new();
     let setup = setup(&env);
-    // The hook's PermissionRequest names the request; the fake claude's
-    // screen shows no dialog, so only the carried request can answer.
     let secret = std::fs::read_to_string(env.root.join("claude.secret")).unwrap();
     let secret = secret.trim().strip_prefix("secret=").unwrap().to_owned();
     let mut hook = Command::new(env!("CARGO_BIN_EXE_fw"))

@@ -1,28 +1,16 @@
-//! `fw self-update` argv parsing.
-
 use std::path::PathBuf;
 
-/// `--drain-timeout`'s default, in seconds.
 pub const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 120;
 
-/// The parsed flags of one `fw self-update` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
-    /// `--from PATH`: the flywheel checkout to build.
     pub from: Option<PathBuf>,
-    /// `--install-dir DIR`: where `fw` / `flywheel` are replaced.
     pub install_dir: Option<PathBuf>,
-    /// `--allow-unlanded`: skip the HEAD-on-the-default-branch check.
     pub allow_unlanded: bool,
-    /// `--force`: skip the already-current check.
     pub force: bool,
-    /// `--drain-timeout SECS`: the per-process wait after SIGTERM.
     pub drain_timeout_secs: u64,
-    /// `--upgrade-postgres`: allow upgrading a behind Postgres store.
     pub upgrade_postgres: bool,
-    /// `--dry-run`: build, then plan every later step.
     pub dry_run: bool,
-    /// `--json`: JSON Lines on stdout.
     pub json: bool,
 }
 
@@ -41,14 +29,12 @@ impl Default for Args {
     }
 }
 
-/// What the argv asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Parsed {
     Help,
     Run(Args),
 }
 
-/// Parse `args` (the argv after `self-update`). Errors are usage errors.
 pub fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut parsed = Args::default();
     let mut iter = args.iter();

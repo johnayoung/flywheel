@@ -1,24 +1,3 @@
-//! The drain step: find this home's `worker` / `autopilot` / `triage`
-//! daemons from the process table, classify each, refuse while an
-//! operator console of this home runs, and stop them with SIGTERM.
-//!
-//! Discovery reads Linux `/proc` for the invoking uid only. A process is
-//! in the drain set when its argv[0] basename is `fw` or `flywheel`, its
-//! first verb is `worker`, `autopilot`, or `triage`, its argv carries no
-//! `--supervisor-fd` (a pool member is stopped by its supervisor), and the
-//! `FLYWHEEL_HOME` in its environment (`~/.flywheel` when unset) resolves
-//! to this home. The store cannot name worker processes (claims carry only
-//! a random worker id), so no presence table or pidfile is consulted.
-//!
-//! Kinds: `hub-worker` / `hub-autopilot` when an ancestor is the session
-//! wrapper (`/bin/sh -c SCRIPT fw-worker|fw-autopilot ...`) of a session
-//! recorded in this home's hub state (`$FLYWHEEL_HOME/hub/state.json`),
-//! `terminal` otherwise.
-//!
-//! Drain is SIGTERM only, never SIGKILL: an in-flight run finalizes
-//! `interrupted` and releases its claim; a process still alive at the
-//! timeout is reported, never killed.
-
 use flywheel_hub::flywheel::{AUTOPILOT_MARKER, WORKER_MARKER};
 use flywheel_orchestrator::home::{Home, home_from};
 use serde_json::{Value, json};
@@ -26,25 +5,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// The daemon verbs a self-update stops.
 pub const DAEMON_VERBS: [&str; 3] = ["worker", "autopilot", "triage"];
-/// A pool member's lifeline flag: its supervisor stops it.
 pub const SUPERVISOR_FD_FLAG: &str = "--supervisor-fd";
-/// The hub session id every session process inherits.
 pub const HUB_SESSION_ENV: &str = "FLYWHEEL_HUB_SESSION";
-/// The hub's persisted state inside its state dir.
 const HUB_STATE_FILE: &str = "state.json";
-/// How often the drain re-checks its processes.
 const POLL: Duration = Duration::from_millis(100);
-/// The credential variables a drained process's environment is checked
-/// for: named in its `manual` entry, never valued.
 pub const SECRET_ENV: [&str; 3] = [
     "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
 ];
 
-/// What a drained process is, for the summary and the later restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     HubWorker,
@@ -62,18 +33,13 @@ impl Kind {
     }
 }
 
-/// What an `fw` / `flywheel` argv is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Role {
-    /// A daemon of the drain set (the verb).
     Daemon(String),
-    /// The operator console: no verb, or a leading-flag argv.
     Console,
-    /// Anything else (another verb, a pool member, not flywheel at all).
     Other,
 }
 
-/// Whether `argv0`'s basename is `fw` or `flywheel`.
 pub fn is_flywheel_program(argv0: &str) -> bool {
     matches!(
         Path::new(argv0).file_name().and_then(|n| n.to_str()),
@@ -81,7 +47,6 @@ pub fn is_flywheel_program(argv0: &str) -> bool {
     )
 }
 
-/// Classify a full argv (argv[0] included).
 pub fn role(argv: &[String]) -> Role {
     let Some(argv0) = argv.first() else {
         return Role::Other;
@@ -93,8 +58,6 @@ pub fn role(argv: &[String]) -> Role {
         return Role::Console;
     };
     if first.starts_with('-') {
-        // `--help` / `--version` print and exit; every other leading flag
-        // is a console flag (`fw --json`, `fw --db PATH`).
         return if matches!(first.as_str(), "-h" | "--help" | "-V" | "--version") {
             Role::Other
         } else {
@@ -116,8 +79,6 @@ pub fn role(argv: &[String]) -> Role {
     }
 }
 
-/// The hub session marker a wrapper argv carries (`/bin/sh -c SCRIPT
-/// <marker> ...`), when it is a worker or autopilot wrapper.
 pub fn wrapper_marker(argv: &[String]) -> Option<&'static str> {
     if argv.get(1).map(String::as_str) != Some("-c") {
         return None;
@@ -129,13 +90,10 @@ pub fn wrapper_marker(argv: &[String]) -> Option<&'static str> {
     }
 }
 
-/// One process of the invoking uid, read from `/proc`.
 #[derive(Debug, Clone)]
 pub struct Proc {
     pub pid: u32,
     pub ppid: u32,
-    /// Clock ticks since boot at which it started: with the pid, its
-    /// identity (a pid alone can be reused).
     pub start: u64,
     pub argv: Vec<String>,
     pub env: HashMap<String, String>,
@@ -148,20 +106,16 @@ impl Proc {
     }
 }
 
-/// `(ppid, starttime, state)` from `/proc/<pid>/stat`.
 fn stat_of(pid: u32) -> Option<(u32, u64, char)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (_, rest) = stat.rsplit_once(')')?;
     let fields: Vec<&str> = rest.split_whitespace().collect();
-    // Fields after the comm: [0] state (field 3), [1] ppid (4), [19]
-    // starttime (22).
     let state = fields.first()?.chars().next()?;
     let ppid = fields.get(1)?.parse().ok()?;
     let start = fields.get(19)?.parse().ok()?;
     Some((ppid, start, state))
 }
 
-/// The real uid in `/proc/<pid>/status`.
 fn uid_of(pid: u32) -> Option<u32> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     status
@@ -179,8 +133,6 @@ fn nul_split(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// `/proc/<pid>/cmdline` as argv: NUL-terminated arguments, empty ones
-/// kept (a restart command must reproduce them exactly).
 fn cmdline_split(bytes: &[u8]) -> Vec<String> {
     let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
     if bytes.is_empty() {
@@ -226,14 +178,11 @@ fn read_proc(pid: u32, uid: u32) -> Option<Proc> {
     })
 }
 
-/// The invoking uid.
 pub fn current_uid() -> u32 {
     // SAFETY: getuid(2) has no preconditions and cannot fail.
     unsafe { libc::getuid() }
 }
 
-/// Every readable process of `uid` (an empty table where `/proc` is
-/// absent).
 pub fn scan(uid: u32) -> Vec<Proc> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
@@ -251,8 +200,6 @@ fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// The flywheel home a process resolves: its `FLYWHEEL_HOME`, else
-/// `~/.flywheel` (its own `HOME`, else `fallback_home`).
 pub fn home_of(process: &Proc, fallback_home: Option<&str>) -> Option<PathBuf> {
     let cwd = process.cwd.clone().unwrap_or_default();
     let home = process.env("HOME").or(fallback_home);
@@ -264,22 +211,15 @@ pub fn home_of(process: &Proc, fallback_home: Option<&str>) -> Option<PathBuf> {
     .map(|p| canonical(&p))
 }
 
-/// A worker or autopilot session this home's hub records: what a restart
-/// through the hub API needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubSession {
     pub id: String,
-    /// The daemon marker its wrapper command carries.
     pub marker: &'static str,
     pub workspace_id: Option<String>,
-    /// The folder it was started in (the session's working directory).
     pub folder: Option<PathBuf>,
-    /// The session's wrapper command (`/bin/sh -c SCRIPT <marker> fw ...`).
     pub command: Vec<String>,
 }
 
-/// The worker and autopilot sessions recorded in `hub_dir`'s state, by
-/// session id.
 pub fn hub_sessions(hub_dir: &Path) -> HashMap<String, HubSession> {
     fn walk(value: &Value, out: &mut HashMap<String, HubSession>) {
         match value {
@@ -320,13 +260,10 @@ pub fn hub_sessions(hub_dir: &Path) -> HashMap<String, HubSession> {
     out
 }
 
-/// The pid of the hub serving `hub_dir`, read without writing anything:
-/// its runtime file, trusted only while its serve lock is held.
 pub fn hub_pid(hub_dir: &Path) -> Option<u32> {
     let info = flywheel_hub::remote::RuntimeInfo::read(hub_dir).ok()??;
     let lock = std::fs::File::open(hub_dir.join(flywheel_hub::remote::LOCK_FILE)).ok()?;
     match lock.try_lock_shared() {
-        // Nobody holds it: the runtime file is stale.
         Ok(()) => {
             let _ = lock.unlock();
             None
@@ -336,7 +273,6 @@ pub fn hub_pid(hub_dir: &Path) -> Option<u32> {
     }
 }
 
-/// One process of the drain set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Drainable {
     pub pid: u32,
@@ -345,14 +281,9 @@ pub struct Drainable {
     pub verb: String,
     pub cwd: Option<PathBuf>,
     pub project_id: Option<String>,
-    /// The hub session it runs in (hub kinds only).
     pub session_id: Option<String>,
-    /// That session as the hub records it (hub kinds only).
     pub session: Option<HubSession>,
-    /// Its full argv (argv[0] included), for a `manual` restart command.
     pub argv: Vec<String>,
-    /// Which of [`SECRET_ENV`] its environment set (names only: a value
-    /// never leaves discovery).
     pub secret_env: Vec<&'static str>,
 }
 
@@ -364,7 +295,6 @@ impl Drainable {
             .unwrap_or_default()
     }
 
-    /// `{pid, kind, verb, cwd, project_id|null}`.
     pub fn to_json(&self) -> Value {
         json!({
             "pid": self.pid,
@@ -376,17 +306,12 @@ impl Drainable {
     }
 }
 
-/// Discovery's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Discovery {
-    /// The drain set, by pid.
     Drain(Vec<Drainable>),
-    /// An operator console of this home runs (its pid): refuse.
     Console(u32),
 }
 
-/// Classify `table` (processes of the invoking uid) against `home`.
-/// `fallback_home` is the invoking `HOME`, for processes without one.
 pub fn classify(table: &[Proc], home: &Home, fallback_home: Option<&str>) -> Discovery {
     let this_home = canonical(home.root());
     let by_pid: BTreeMap<u32, &Proc> = table.iter().map(|p| (p.pid, p)).collect();
@@ -438,8 +363,6 @@ pub fn classify(table: &[Proc], home: &Home, fallback_home: Option<&str>) -> Dis
     }
 }
 
-/// The kind of a daemon: a hub kind when an ancestor is a worker or
-/// autopilot wrapper of a session this home's hub records.
 fn hub_session_of(
     process: &Proc,
     by_pid: &BTreeMap<u32, &Proc>,
@@ -467,14 +390,11 @@ fn hub_session_of(
     (Kind::Terminal, None)
 }
 
-/// Scan `/proc` and classify against `home`.
 pub fn discover(home: &Home) -> Discovery {
     let fallback = std::env::var("HOME").ok();
     classify(&scan(current_uid()), home, fallback.as_deref())
 }
 
-/// Whether the process `pid` that started at `start` is gone (exited, a
-/// zombie awaiting its reaper, or the pid reused).
 pub fn is_gone(pid: u32, start: u64) -> bool {
     match stat_of(pid) {
         Some((_, now_start, state)) => state == 'Z' || now_start != start,
@@ -482,17 +402,12 @@ pub fn is_gone(pid: u32, start: u64) -> bool {
     }
 }
 
-/// The drain's result.
 #[derive(Debug, Clone, Default)]
 pub struct Drained {
-    /// Processes that exited after SIGTERM.
     pub stopped: Vec<Drainable>,
-    /// Processes still alive at the timeout.
     pub not_stopped: Vec<Drainable>,
 }
 
-/// SIGTERM every process of `set` (each checked to still be the process
-/// discovery saw), then wait up to `timeout` for all of them to exit.
 pub fn drain(set: &[Drainable], timeout: Duration) -> Drained {
     for process in set {
         if is_gone(process.pid, process.start) {
@@ -524,9 +439,6 @@ pub fn drain(set: &[Drainable], timeout: Duration) -> Drained {
     }
 }
 
-/// Live leases (`lease_expires_at > now`) in every SQLite project store of
-/// `home`: `{project_id, task_id, worker_id, lease_expires_at}`. Read
-/// only; a store that cannot be read is skipped.
 pub fn live_claims(home: &Home) -> Vec<Value> {
     let Ok(projects) = flywheel_orchestrator::home::list_projects(home) else {
         return Vec::new();
@@ -579,7 +491,6 @@ fn claims_in(db: &Path, project_id: &str) -> Vec<(String, String, String)> {
         true,
     )
     .or_else(|_| {
-        // A store from before partitioning has no project_id column.
         query(
             "SELECT task_id, worker_id, lease_expires_at FROM task_claims ORDER BY task_id",
             false,
@@ -705,7 +616,6 @@ mod tests {
                 &[("FLYWHEEL_HOME", &fh)],
                 "/r",
             ),
-            // A wrapper of a session this hub does not record.
             proc(
                 30,
                 1,
@@ -721,7 +631,6 @@ mod tests {
                 &[("FLYWHEEL_HOME", &fh)],
                 "/r",
             ),
-            // Another home, and a pool member.
             proc(50, 1, &["fw", "worker"], &[("FLYWHEEL_HOME", &other)], "/r"),
             proc(
                 60,
@@ -730,7 +639,6 @@ mod tests {
                 &[("FLYWHEEL_HOME", &fh)],
                 "/r",
             ),
-            // Unset FLYWHEEL_HOME: ~/.flywheel, not this home.
             proc(70, 1, &["fw", "worker"], &[("HOME", &user)], "/r"),
         ];
         let Discovery::Drain(set) = classify(&table, &home, None) else {
@@ -749,8 +657,6 @@ mod tests {
                 (40, "terminal", "triage"),
             ]
         );
-        // With HOME pointing at a parent whose .flywheel is this home, an
-        // unset FLYWHEEL_HOME matches.
         let dotted = Home::at(root.join(".flywheel"));
         let Discovery::Drain(set) = classify(&table, &dotted, None) else {
             panic!("no console runs");

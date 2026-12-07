@@ -1,14 +1,3 @@
-//! The partitioned store and `fw db upgrade`, end to end through the real
-//! binary: `FLYWHEEL_HOME`, `HOME`, and `XDG_STATE_HOME` point at a tempdir,
-//! repos are real git repos in tempdirs, stdin is `/dev/null`.
-//!
-//! A fresh repo's store has a `project_id` column on every table but the
-//! schema-version sentinels and nothing lands in the repo; a store whose
-//! sentinels are behind is refused naming `fw db upgrade`, which fixes it
-//! (idempotently); a real v12 store is migrated with its rows assigned the
-//! project's id, so the project's verbs read them back; an explicit `--db`
-//! upgrade binds the `default` partition.
-
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -120,7 +109,6 @@ fn columns(conn: &Connection, table: &str) -> Vec<String> {
         .unwrap()
 }
 
-/// Decrement the first column of every `*schema_version` table by one.
 fn age_sentinels(db: &Path) {
     let conn = Connection::open(db).unwrap();
     for table in tables(&conn) {
@@ -172,7 +160,6 @@ fn a_fresh_store_is_partitioned_and_a_behind_one_is_refused_until_upgraded() {
         "{report}"
     );
     sandbox.ok(&repo, &["status", "--json"]);
-    // Idempotent.
     let again = sandbox.ok(&repo, &["db", "upgrade"]);
     assert!(again.contains("already at schema"), "{again}");
     assert!(again.contains("eval store: already at schema 1"), "{again}");
@@ -187,7 +174,6 @@ fn a_v12_store_upgrades_with_its_rows_assigned_the_project_id() {
     sandbox.ok(&repo, &["status", "--json"]);
     let id = git(&repo, &["config", "--get", "flywheel.projectid"]);
     let db = sandbox.db(&id);
-    // Replace the store with a legacy v12 one holding one finished run.
     std::fs::remove_file(&db).unwrap();
     for suffix in ["-wal", "-shm"] {
         let _ = std::fs::remove_file(PathBuf::from(format!("{}{suffix}", db.display())));
@@ -252,7 +238,6 @@ fn an_explicit_db_upgrade_binds_the_default_partition() {
         .unwrap();
     }
     let db_arg = db.to_str().unwrap();
-    // Outside any git repo: --db names the store, nothing is resolved.
     let report = sandbox.ok(&outside, &["db", "upgrade", "--db", db_arg]);
     assert!(report.contains("project default"), "{report}");
     let conn = Connection::open(&db).unwrap();

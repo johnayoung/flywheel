@@ -1,12 +1,3 @@
-//! `fw self-update`'s store steps: plan, backup, upgrade, Postgres gating,
-//! and revert (spec 00088 #8, #17-#21).
-//!
-//! Every run is confined: `HOME` and `FLYWHEEL_HOME` are fresh temp dirs,
-//! every inherited `FLYWHEEL_*` variable is removed from the child, the
-//! install dir is an explicit temp dir seeded with copies of the `fw`
-//! under test, and no test signals a process (none is spawned to drain).
-//! Target versions come from the crates' constants, never literals.
-
 use crate::support;
 
 use crate::pg_container;
@@ -30,14 +21,12 @@ fn targets() -> (i64, i64) {
     )
 }
 
-/// A registered project repo under the fixture root; returns `(repo, project dir)`.
 fn project(fx: &Fixture, name: &str) -> (PathBuf, PathBuf) {
     let repo = fx.root.join(name);
     let dir = project_repo(&repo, &fx.home, &fx.flywheel_home);
     (repo, dir)
 }
 
-/// A project whose store is seeded at the previous schema versions.
 fn behind_project(fx: &Fixture, name: &str) -> (PathBuf, PathBuf) {
     let (repo, dir) = project(fx, name);
     seed_behind_store(&dir.join("flywheel.sqlite"), &project_id_of(&dir));
@@ -48,8 +37,6 @@ fn behind_project(fx: &Fixture, name: &str) -> (PathBuf, PathBuf) {
     (repo, dir)
 }
 
-/// A project whose store is at this build's versions (created by `fw db
-/// upgrade` in its repo).
 fn current_project(fx: &Fixture, name: &str) -> (PathBuf, PathBuf) {
     let (repo, dir) = project(fx, name);
     let out = fw_confined(&repo, &fx.home, &fx.flywheel_home, &["db", "upgrade"]);
@@ -74,10 +61,6 @@ fn status_of(run: &support::Run, step: &str) -> String {
         .unwrap_or_else(|| panic!("no step {step}: {run:?}"))
 }
 
-/// Copy `file` alone (no sidecars) into a fresh directory; returns the
-/// copy. The copy runs in a `/bin/cp` child: opening and closing a live
-/// store's file in this process would drop the POSIX locks a connection
-/// held open here relies on, and SQLite would then corrupt the store.
 fn copy_alone(file: &Path, into: &Path) -> PathBuf {
     std::fs::create_dir_all(into).unwrap();
     let copy = into.join(file.file_name().unwrap());
@@ -97,7 +80,6 @@ fn backups_of(project_dir: &Path) -> Vec<String> {
     names
 }
 
-/// `<UTC %Y%m%dT%H%M%SZ>-run<N>-orch<M>.sqlite`.
 fn assert_backup_name(name: &str, run: i64, orch: i64) {
     let suffix = format!("-run{run}-orch{orch}.sqlite");
     let stamp = name
@@ -118,7 +100,6 @@ fn backups_capture_wal_only_rows_and_every_project_upgrades_in_its_own_partition
     let db_a = dir_a.join("flywheel.sqlite");
     let db_b = dir_b.join("flywheel.sqlite");
 
-    // Committed rows that live only in A's WAL, held open through the run.
     let holder = rusqlite::Connection::open(&db_a).unwrap();
     holder
         .execute_batch(
@@ -135,7 +116,6 @@ fn backups_capture_wal_only_rows_and_every_project_upgrades_in_its_own_partition
             [&id_a],
         )
         .unwrap();
-    // Copying the main file alone misses them: the test exercises the WAL.
     let naive = copy_alone(&db_a, &fx.root.join("naive-copy"));
     assert!(!store_dump(&naive).contains("wal-only"));
     let pre_a = store_dump(&db_a);
@@ -150,8 +130,6 @@ fn backups_capture_wal_only_rows_and_every_project_upgrades_in_its_own_partition
     assert_eq!(status_of(&run, "db-upgrade"), "ok", "{run:?}");
     assert_eq!(summary["outcome"], "updated");
 
-    // Backups: one per behind project, named by its pre-upgrade versions,
-    // self-contained, equal to the pre-run store.
     let backups = summary["backups"].as_array().unwrap();
     assert_eq!(backups.len(), 2, "{summary}");
     for (id, dir, pre) in [(&id_a, &dir_a, &pre_a), (&id_b, &dir_b, &pre_b)] {
@@ -181,8 +159,6 @@ fn backups_capture_wal_only_rows_and_every_project_upgrades_in_its_own_partition
         );
     }
 
-    // Upgraded: both stores at the build's versions, every row kept, every
-    // partitioned row in its own project's partition.
     let (run_v, orch_v) = targets();
     let upgraded = summary["upgraded"].as_array().unwrap();
     assert_eq!(upgraded.len(), 2, "{summary}");
@@ -216,7 +192,6 @@ fn backups_capture_wal_only_rows_and_every_project_upgrades_in_its_own_partition
     }
     drop(holder);
 
-    // The record names both upgraded stores and their backups.
     let state: Value = serde_json::from_str(
         &std::fs::read_to_string(fx.flywheel_home.join("self-update/state.json")).unwrap(),
     )
@@ -235,7 +210,6 @@ fn a_failed_second_upgrade_restores_the_first_store_and_the_previous_binaries() 
     let pre_b = store_dump(&db_b);
     let install_before = fx.install_manifest();
 
-    // Hold B's write lock for the whole run: its upgrade cannot commit.
     let lock = rusqlite::Connection::open(&db_b).unwrap();
     lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
 
@@ -270,9 +244,6 @@ fn a_failed_second_upgrade_restores_the_first_store_and_the_previous_binaries() 
 
 #[test]
 fn upgrading_only_the_cwd_project_would_mis_partition_every_other_store() {
-    // The discriminating counterpart of the partition check above: the
-    // default (cwd-less) `fw db upgrade --db` keys orchestrator rows
-    // `default`, which the self-update run must never do.
     let fx = Fixture::new();
     let (_, dir) = behind_project(&fx, "repo-a");
     let db = dir.join("flywheel.sqlite");

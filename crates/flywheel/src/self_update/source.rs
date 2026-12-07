@@ -1,45 +1,26 @@
-//! The source checkout: resolution, the flywheel / clean / landed checks,
-//! the `cargo` build, and the artifact smoke check.
-//!
-//! Every check here runs before `cargo` does; a failure is a refusal (exit
-//! 3) with nothing changed. A release-binary source is a future second
-//! `source.kind`: [`SourceKind`] is the seam it plugs into.
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The package and bins a flywheel checkout's `crates/flywheel/Cargo.toml`
-/// must declare.
 pub const PACKAGE: &str = "flywheel";
 pub const BINS: [&str; 2] = ["fw", "flywheel"];
-/// The manifest, relative to the checkout root.
 pub const MANIFEST: &str = "crates/flywheel/Cargo.toml";
-/// The default branch when `refs/remotes/origin/HEAD` names none.
 pub const FALLBACK_DEFAULT_BRANCH: &str = "main";
-/// The build `cargo` runs (argv after `cargo`).
 pub const BUILD_ARGS: [&str; 5] = ["build", "--release", "--locked", "-p", "flywheel"];
-/// How long one artifact's `--version` may take.
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Where the binaries come from. Only checkouts exist today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
     Checkout,
 }
 
-/// A resolved, validated flywheel checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checkout {
     pub kind: SourceKind,
-    /// The work tree root (canonical).
     pub root: PathBuf,
-    /// HEAD's commit id.
     pub head: String,
 }
 
-/// Run `git -C dir args`, with any inherited repository-selecting
-/// variables removed so `dir` alone picks the repo.
 fn git(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     Command::new("git")
         .arg("-C")
@@ -63,7 +44,6 @@ fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// The work tree root containing `dir`, or `None` outside a git work tree.
 pub fn work_tree_root(dir: &Path) -> Option<PathBuf> {
     let inside = git_stdout(dir, &["rev-parse", "--is-inside-work-tree"])?;
     if inside != "true" {
@@ -74,8 +54,6 @@ pub fn work_tree_root(dir: &Path) -> Option<PathBuf> {
     Some(top.canonicalize().unwrap_or(top))
 }
 
-/// Whether `manifest` (a `Cargo.toml` body) declares package [`PACKAGE`]
-/// with both [`BINS`].
 pub fn manifest_is_flywheel(manifest: &str) -> Result<(), String> {
     let value: toml::Value =
         toml::from_str(manifest).map_err(|e| format!("{MANIFEST} does not parse: {e}"))?;
@@ -105,7 +83,6 @@ pub fn manifest_is_flywheel(manifest: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate that `dir` is inside a flywheel checkout; returns its root.
 pub fn flywheel_checkout(dir: &Path) -> Result<PathBuf, String> {
     let root = work_tree_root(dir)
         .ok_or_else(|| format!("{} is not inside a git work tree", dir.display()))?;
@@ -121,8 +98,6 @@ pub fn flywheel_checkout(dir: &Path) -> Result<PathBuf, String> {
     Ok(root)
 }
 
-/// Resolve the source: `--from`, else the cwd repo when it is a flywheel
-/// checkout, else the checkout the last successful update recorded.
 pub fn resolve(
     from: Option<&Path>,
     cwd: &Path,
@@ -144,7 +119,6 @@ pub fn resolve(
     }
 }
 
-/// The paths `git status` reports as modified or untracked-not-ignored.
 pub fn dirty_paths(root: &Path) -> Result<Vec<String>, String> {
     let output = git(root, &["status", "--porcelain=v1", "--untracked-files=all"])?;
     if !output.status.success() {
@@ -160,7 +134,6 @@ pub fn dirty_paths(root: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Refuse a tree with any modified tracked or untracked non-ignored file.
 pub fn require_clean(root: &Path) -> Result<(), String> {
     let dirty = dirty_paths(root)?;
     if dirty.is_empty() {
@@ -178,14 +151,11 @@ pub fn require_clean(root: &Path) -> Result<(), String> {
     ))
 }
 
-/// HEAD's commit id.
 pub fn head_commit(root: &Path) -> Result<String, String> {
     git_stdout(root, &["rev-parse", "--verify", "HEAD^{commit}"])
         .ok_or_else(|| format!("{} has no HEAD commit", root.display()))
 }
 
-/// The default branch name: `refs/remotes/origin/HEAD`'s target, else
-/// [`FALLBACK_DEFAULT_BRANCH`].
 pub fn default_branch(root: &Path) -> String {
     git_stdout(root, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
         .and_then(|target| {
@@ -197,8 +167,6 @@ pub fn default_branch(root: &Path) -> String {
         .unwrap_or_else(|| FALLBACK_DEFAULT_BRANCH.to_owned())
 }
 
-/// Refuse a HEAD not reachable from the default branch (the local branch or
-/// its `origin` remote-tracking ref).
 pub fn require_landed(root: &Path, head: &str) -> Result<(), String> {
     let branch = default_branch(root);
     let candidates = [
@@ -227,13 +195,10 @@ pub fn require_landed(root: &Path, head: &str) -> Result<(), String> {
     ))
 }
 
-/// The first 12 characters of a commit id.
 pub fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
 
-/// Every source check, in order: flywheel checkout (already resolved),
-/// clean tree, landed HEAD.
 pub fn validate(root: &Path, allow_unlanded: bool) -> Result<Checkout, String> {
     require_clean(root)?;
     let head = head_commit(root)?;
@@ -247,8 +212,6 @@ pub fn validate(root: &Path, allow_unlanded: bool) -> Result<Checkout, String> {
     })
 }
 
-/// The cargo target dir the build writes: `$CARGO_TARGET_DIR` (relative to
-/// the checkout when relative), else `<checkout>/target`.
 pub fn target_dir(root: &Path, cargo_target_dir: Option<&str>) -> PathBuf {
     match cargo_target_dir.filter(|v| !v.is_empty()) {
         Some(dir) => {
@@ -263,7 +226,6 @@ pub fn target_dir(root: &Path, cargo_target_dir: Option<&str>) -> PathBuf {
     }
 }
 
-/// The two artifacts a build produces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Artifacts {
     pub fw: PathBuf,
@@ -278,9 +240,6 @@ pub fn artifacts(root: &Path, cargo_target_dir: Option<&str>) -> Artifacts {
     }
 }
 
-/// Run `cargo build --release --locked -p flywheel` in the checkout. Its
-/// stdout and stderr go to this process's stderr so `--json` stdout stays
-/// JSON Lines.
 pub fn build(root: &Path) -> Result<(), String> {
     use std::os::fd::AsFd;
     let stdout = std::io::stderr()
@@ -302,7 +261,6 @@ pub fn build(root: &Path) -> Result<(), String> {
     }
 }
 
-/// Parse `fw <version>` (one line) from a `--version` stdout.
 pub fn parse_version(stdout: &str) -> Option<String> {
     let line = stdout.trim();
     if line.contains('\n') {
@@ -317,8 +275,6 @@ pub fn parse_version(stdout: &str) -> Option<String> {
     valid.then(|| version.to_owned())
 }
 
-/// Run `binary --version` and return the version it prints, requiring exit
-/// 0 and `fw <version>`.
 pub fn version_of(binary: &Path) -> Result<String, String> {
     let mut child = Command::new(binary)
         .arg("--version")
@@ -361,7 +317,6 @@ pub fn version_of(binary: &Path) -> Result<String, String> {
     })
 }
 
-/// Smoke-check both artifacts; returns the version `fw` reports.
 pub fn smoke(artifacts: &Artifacts) -> Result<String, String> {
     let fw = version_of(&artifacts.fw)?;
     let flywheel = version_of(&artifacts.flywheel)?;
@@ -482,7 +437,6 @@ path = "src/bin/fw.rs"
         let checkout = validate(&root, false).unwrap();
         assert_eq!(checkout.head.len(), 40);
 
-        // Ignored output does not dirty the tree; an untracked file does.
         std::fs::create_dir_all(repo.join("target/release")).unwrap();
         std::fs::write(repo.join("target/release/fw"), "x").unwrap();
         validate(&root, false).unwrap();
@@ -490,7 +444,6 @@ path = "src/bin/fw.rs"
         assert!(validate(&root, false).unwrap_err().contains("stray.txt"));
         std::fs::remove_file(repo.join("stray.txt")).unwrap();
 
-        // A commit only on a feature branch is unlanded.
         sh_git(&repo, &["checkout", "-qb", "feature"]);
         std::fs::write(repo.join("extra.txt"), "x").unwrap();
         sh_git(&repo, &["add", "-A"]);
@@ -499,7 +452,6 @@ path = "src/bin/fw.rs"
         assert!(err.contains("--allow-unlanded"), "{err}");
         validate(&root, true).unwrap();
 
-        // Not a flywheel checkout.
         let other = tmp.path().join("other");
         std::fs::create_dir_all(&other).unwrap();
         sh_git(&other, &["init", "-q", "-b", "main"]);

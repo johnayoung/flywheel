@@ -1,16 +1,3 @@
-//! The hub's audit sink: hub actions (`hub.session.start`, `hub.merge`,
-//! ...; see `flywheel_hub::audit`) appended to the `audit_log` of the
-//! project each touched, where `fw audit --project` reads them.
-//!
-//! Project resolution is read-only: a folder records only when it is in a
-//! git repo that is already a flywheel project (its id in the repo's git
-//! config, its project dir under `$FLYWHEEL_HOME`) and resolving it would
-//! not mint an id (a copy of a project repo is not that project). Anything
-//! else -- not a git repo, a repo flywheel never ran in -- records nothing
-//! and creates nothing: no project dir, no `.git/config` write. Opening a
-//! hub session is not using flywheel in that repo; the first `fw` verb run
-//! there makes it a project, and hub actions are recorded from then on.
-
 use std::path::{Path, PathBuf};
 
 use flywheel_core::store::LedgerEntry;
@@ -22,22 +9,16 @@ use serde_json::Value;
 
 use crate::tui::open_store_bundle;
 
-/// Appends hub actions to their projects' stores.
 #[derive(Debug, Default)]
 pub struct HubAudit {
-    /// The home projects resolve under; `None` reads `$FLYWHEEL_HOME`
-    /// (default `~/.flywheel`) on each record.
     home: Option<PathBuf>,
 }
 
 impl HubAudit {
-    /// A sink resolving projects under `$FLYWHEEL_HOME`.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// A sink resolving projects under the home at `root` (tests,
-    /// embedders).
     pub fn with_home(root: impl Into<PathBuf>) -> Self {
         Self {
             home: Some(root.into()),
@@ -52,7 +33,6 @@ impl HubAudit {
     }
 }
 
-/// The id of the project `folder` is already in, never creating one.
 pub fn existing_project(home: &Home, folder: &Path) -> Option<String> {
     if !folder.is_dir() {
         return None;
@@ -128,16 +108,13 @@ mod tests {
         let home_root = tmp.path().join("home");
         let sink = HubAudit::with_home(&home_root);
 
-        // Not a git repo.
         let plain = tmp.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         assert_eq!(sink.record(&record(&plain)), Ok(Recorded::NoProject));
-        // A directory that is gone.
         assert_eq!(
             sink.record(&record(&tmp.path().join("gone"))),
             Ok(Recorded::NoProject)
         );
-        // A git repo flywheel never ran in.
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q"]);
@@ -177,7 +154,6 @@ mod tests {
             json!(toplevel.display().to_string())
         );
 
-        // A copy of the repo (same id in its git config): not that project.
         let copy = tmp.path().join("copy");
         let status = std::process::Command::new("cp")
             .arg("-R")

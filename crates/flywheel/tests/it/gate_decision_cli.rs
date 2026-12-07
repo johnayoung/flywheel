@@ -1,6 +1,3 @@
-//! `fw approve` / `fw reject` tell the operator which manual-gate instance
-//! the decision was bound to, and say nothing of the kind when refused.
-
 use chrono::Utc;
 use flywheel_core::lifecycle::{Attempt, Lifecycle, Outcome, Status};
 use flywheel_core::store::{AttemptStore, ControlCommandStore, LifecycleStore};
@@ -73,7 +70,6 @@ fn a_decision_reports_the_gate_instance_it_was_bound_to() {
         )]
     );
 
-    // A pin naming another attempt is refused: no binding note, nothing queued.
     let refused = fw(
         &[
             "reject",

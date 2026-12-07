@@ -1,9 +1,3 @@
-//! `fw self-update` source, build, and install, end to end through the
-//! real binary: a scratch flywheel checkout cloned from a bare `origin`, a
-//! fake `cargo` that "builds" unique marker-stamped copies of the `fw`
-//! under test, and a temp install dir. Every run is confined to a
-//! disposable `HOME` / `FLYWHEEL_HOME` (see `support`).
-
 #![cfg(target_os = "linux")]
 
 use crate::support;
@@ -52,13 +46,11 @@ fn installs_both_binaries_from_a_landed_checkout() {
         ])
     );
 
-    // The fake cargo ran the pinned build once, in the checkout.
     let log = fx.cargo_log();
     assert_eq!(log.len(), 1, "{log:?}");
     assert_eq!(log[0].0, fx.checkout.display().to_string());
     assert_eq!(log[0].1, BUILD_ARGV);
 
-    // Both installed files are this run's artifacts.
     let marker = fx.last_marker().expect("the fake cargo built");
     let release = fx.checkout.join("target/release");
     fx.assert_installed_from(&release, &marker);
@@ -92,8 +84,6 @@ fn installs_both_binaries_from_a_landed_checkout() {
         assert_eq!(summary[key], serde_json::json!([]), "{key}");
     }
 
-    // The previous pair is kept, and the record names commit, checkout,
-    // and the installed bytes.
     let previous = fx.flywheel_home.join("self-update/previous");
     assert_eq!(sha256(&previous.join("fw")), original);
     assert_eq!(sha256(&previous.join("flywheel")), original);
@@ -112,7 +102,6 @@ fn installs_both_binaries_from_a_landed_checkout() {
         sha256(&fx.install.join("flywheel")).as_str()
     );
 
-    // The installed binaries run and still print `fw <version>`.
     for name in ["fw", "flywheel"] {
         let out = std::process::Command::new(fx.install.join(name))
             .arg("--version")
@@ -124,9 +113,7 @@ fn installs_both_binaries_from_a_landed_checkout() {
             format!("fw {version}\n")
         );
     }
-    // No temp files are left in the install dir.
     assert_eq!(fx.install_manifest().len(), 2);
-    // Nothing was written into HOME.
     assert!(fx.user_home_manifest().is_empty());
 }
 
@@ -188,7 +175,6 @@ fn a_modified_tracked_file_refuses_before_cargo() {
 fn an_untracked_file_alone_refuses_before_cargo() {
     let fx = Fixture::new();
     std::fs::write(fx.checkout.join("notes.txt"), "untracked\n").unwrap();
-    // `git diff` sees nothing: only the untracked check can refuse this.
     assert_eq!(git(&fx.checkout, &["diff", "HEAD", "--name-only"]), "");
     let before = Snapshot::take(&fx);
     let run = fx.run(&fx.checkout, &["--json"]);
@@ -208,7 +194,6 @@ fn an_unlanded_head_refuses_unless_allowed() {
     std::fs::write(fx.checkout.join("feature.txt"), "x\n").unwrap();
     git(&fx.checkout, &["add", "-A"]);
     git(&fx.checkout, &["commit", "-qm", "feature", "--no-gpg-sign"]);
-    // Also absent locally: only origin/main could make it landed.
     git(&fx.checkout, &["branch", "-D", "main"]);
     let before = Snapshot::take(&fx);
     let run = fx.run(&fx.checkout, &[]);
@@ -224,7 +209,6 @@ fn an_unlanded_head_refuses_unless_allowed() {
 #[test]
 fn a_head_landed_only_on_origin_is_accepted() {
     let fx = Fixture::new();
-    // Advance origin/main past the local main, then detach at it.
     let other = fx.root.join("other");
     git(
         &fx.root,
@@ -255,12 +239,10 @@ fn a_non_flywheel_repo_refuses_then_the_recorded_checkout_is_used() {
     git(&unrelated, &["add", "-A"]);
     git(&unrelated, &["commit", "-qm", "init", "--no-gpg-sign"]);
 
-    // Fresh home: nothing recorded, so the unrelated repo is refused.
     let before = Snapshot::take(&fx);
     let run = fx.run(&unrelated, &[]);
     assert_refused_unchanged(&fx, &run, &before, "not a flywheel checkout");
 
-    // A repo whose crates/flywheel is some other package is refused too.
     std::fs::create_dir_all(unrelated.join("crates/flywheel")).unwrap();
     std::fs::write(
         unrelated.join("crates/flywheel/Cargo.toml"),
@@ -272,8 +254,6 @@ fn a_non_flywheel_repo_refuses_then_the_recorded_checkout_is_used() {
     let run = fx.run(&unrelated, &[]);
     assert_refused_unchanged(&fx, &run, &before, "not a flywheel checkout");
 
-    // After one successful update, the same repo builds the recorded
-    // checkout.
     let run = fx.run(&fx.checkout, &[]);
     assert_eq!(run.code, 0, "{run:?}");
     let run = fx.run(&unrelated, &["--force", "--json"]);
@@ -286,12 +266,10 @@ fn a_non_flywheel_repo_refuses_then_the_recorded_checkout_is_used() {
         fx.checkout.display().to_string().as_str()
     );
 
-    // --from names the checkout explicitly from anywhere.
     let from = fx.checkout.display().to_string();
     let run = fx.run(&unrelated, &["--from", &from, "--force"]);
     assert_eq!(run.code, 0, "{run:?}");
     assert_eq!(fx.cargo_log()[2].0, from);
-    // --from at a non-flywheel repo is refused.
     let before = Snapshot::take(&fx);
     let unrelated_str = unrelated.display().to_string();
     let run = fx.run(&fx.checkout, &["--from", &unrelated_str, "--force"]);
@@ -366,7 +344,6 @@ fn a_held_lock_refuses_a_second_run_at_once_naming_the_holder() {
         assert_eq!(fx.cargo_log().len(), 1, "the second run ran cargo");
         before.assert_unchanged(&fx);
     }));
-    // Release the first run (our own child) and let it finish.
     std::fs::write(&hold, "").unwrap();
     let output = first.wait_with_output().unwrap();
     if let Err(panic) = result {
@@ -392,7 +369,6 @@ fn a_second_run_at_the_installed_head_is_current_and_force_updates() {
     assert_eq!(fx.cargo_log().len(), 1, "cargo ran for a current install");
     before.assert_unchanged(&fx);
 
-    // --force rebuilds and installs new bytes.
     let run = fx.run(&fx.checkout, &["--force"]);
     assert_eq!(run.code, 0, "{run:?}");
     assert_eq!(run.human_statuses().1, "updated");
@@ -406,7 +382,6 @@ fn a_second_run_at_the_installed_head_is_current_and_force_updates() {
 fn current_is_decided_by_installed_bytes_not_the_version_string() {
     let fx = Fixture::new();
     assert_eq!(fx.run(&fx.checkout, &[]).code, 0);
-    // Same HEAD, same version string, different bytes: not current.
     support::copy_exe(&support::fw_under_test(), &fx.install.join("fw"));
     let run = fx.run(&fx.checkout, &[]);
     assert_eq!(run.code, 0, "{run:?}");
@@ -415,7 +390,6 @@ fn current_is_decided_by_installed_bytes_not_the_version_string() {
     let marker = fx.last_marker().unwrap();
     fx.assert_installed_from(&fx.checkout.join("target/release"), &marker);
 
-    // A new landed commit is not current either.
     std::fs::write(fx.checkout.join("README.md"), "next\n").unwrap();
     git(&fx.checkout, &["commit", "-qam", "next", "--no-gpg-sign"]);
     let run = fx.run(&fx.checkout, &[]);
@@ -438,7 +412,6 @@ fn dry_run_builds_but_changes_nothing() {
     assert!(st[2..].iter().all(|(_, s)| s == "planned"), "{st:?}");
     assert_eq!(fx.cargo_log().len(), 1);
     before.assert_unchanged(&fx);
-    // Only the lock file was written under FLYWHEEL_HOME.
     let all = support::manifest(&fx.flywheel_home, &[]);
     assert_eq!(all.keys().collect::<Vec<_>>(), ["self-update/lock"]);
 }
@@ -446,7 +419,6 @@ fn dry_run_builds_but_changes_nothing() {
 #[test]
 fn refused_install_dirs() {
     let fx = Fixture::new();
-    // Lacking flywheel.
     let half = fx.root.join("half");
     std::fs::create_dir_all(&half).unwrap();
     support::copy_exe(&support::fw_under_test(), &half.join("fw"));
@@ -457,7 +429,6 @@ fn refused_install_dirs() {
     assert!(run.stdout.contains("lacks flywheel"), "{run:?}");
     assert_eq!(support::manifest(&half, &[]).len(), 1);
 
-    // Inside a cargo target dir.
     let ws = fx.root.join("ws");
     let target = ws.join("target/release");
     std::fs::create_dir_all(&target).unwrap();
@@ -471,7 +442,6 @@ fn refused_install_dirs() {
     assert!(run.stdout.contains("cargo target dir"), "{run:?}");
     assert_eq!(support::manifest(&target, &[]), target_manifest);
 
-    // Missing.
     let missing = fx.root.join("missing").display().to_string();
     let run = fx.run(&fx.checkout, &["--install-dir", &missing]);
     assert_eq!(run.code, 3, "{run:?}");

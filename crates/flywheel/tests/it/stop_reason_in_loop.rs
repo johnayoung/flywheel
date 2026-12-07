@@ -1,13 +1,3 @@
-//! The stop reason end to end through the real binary: a home project whose
-//! store starts at schema v14 (the committed pre-stop-reason fixture, holding
-//! a finalized attempt) is refused by the worker, migrated by `fw db
-//! upgrade`, then driven by real `fw worker` cycles against a scripted
-//! `claude` stand-in. Each attempt's stop reason is read back from the store
-//! (and `fw show --json`), never from the agent's output: abort ->
-//! agent_gave_up, already_satisfied -> agent_claimed_already_done, a failing
-//! check -> checks_failed{check}, success -> verified; the pre-upgrade
-//! attempt reads back with no reason.
-
 #![cfg(unix)]
 
 use crate::script;
@@ -18,9 +8,6 @@ use flywheel_core::store_sqlite::SqliteStore;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-/// The agent: its worktree is named after the task, which picks the
-/// iteration's envelope. Every branch commits a change first so the outcome
-/// turns on the envelope and the graders alone.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo '2.1.0 (Claude Code)'; exit 0; fi
 id=$(basename "$PWD")
@@ -37,7 +24,6 @@ printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"'"$E"'","num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":7,"output_tokens":2}}'
 "#;
 
-/// The tasks the worker runs: (id, the `unit` grader's command).
 const TASKS: [(&str, &str); 4] = [
     ("gives-up", "true"),
     ("satisfied", "true"),
@@ -49,7 +35,6 @@ struct Env {
     _dir: tempfile::TempDir,
     root: PathBuf,
     repo: PathBuf,
-    /// The repo's home project dir (`$FLYWHEEL_HOME/projects/<id>`).
     project: PathBuf,
 }
 
@@ -100,8 +85,6 @@ impl Env {
         env
     }
 
-    /// `fw ARGS` in the repo with a tempdir home (never the operator's) and
-    /// the scripted agent first on PATH.
     fn fw(&self, args: &[&str]) -> Output {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![self.root.join("bin")];
@@ -125,7 +108,6 @@ impl Env {
         self.project.join("flywheel.sqlite")
     }
 
-    /// The store partition: the project dir's name is its id.
     fn partition(&self) -> String {
         self.project
             .file_name()
@@ -134,8 +116,6 @@ impl Env {
             .into_owned()
     }
 
-    /// Build the project's store from the frozen v14 DDL with one
-    /// pre-existing run whose attempt finalized before stop reasons existed.
     fn seed_v14(&self) {
         let raw = rusqlite::Connection::open(self.db_path()).unwrap();
         raw.execute_batch(include_str!(
@@ -171,7 +151,6 @@ impl Env {
         SqliteStore::open_partition(self.db_path(), &self.partition()).unwrap()
     }
 
-    /// The task's single run, as the store folds it.
     fn lifecycle(&self, store: &SqliteStore, task_id: &str) -> Lifecycle {
         let filter = LifecycleFilter {
             task_id: Some(task_id.to_owned()),
@@ -182,7 +161,6 @@ impl Env {
         runs.remove(0)
     }
 
-    /// `fw show RUN --json`'s per-attempt `stop_reason` values.
     fn shown_reasons(&self, run_id: &str) -> Vec<serde_json::Value> {
         let out = self.fw(&["show", run_id, "--json"]);
         assert!(out.status.success(), "fw show {run_id}: {out:?}");
@@ -201,7 +179,6 @@ fn a_v14_store_upgrades_and_real_worker_cycles_record_each_stop_reason() {
     let env = Env::new();
     env.seed_v14();
 
-    // The worker refuses the behind store and names the upgrade verb.
     let refused = env.fw(&["worker", "--task", "passes", "--once"]);
     assert!(!refused.status.success(), "{refused:?}");
     assert!(
@@ -229,7 +206,6 @@ fn a_v14_store_upgrades_and_real_worker_cycles_record_each_stop_reason() {
     let run = env.fw(&args);
     let stdout = String::from_utf8_lossy(&run.stdout);
     let stderr = String::from_utf8_lossy(&run.stderr);
-    // passes verifies; the other three fail, so the scope exits 1.
     assert_eq!(run.status.code(), Some(1), "{stdout}{stderr}");
     assert!(stdout.contains("scope: 1/4 verified"), "{stdout}{stderr}");
 
@@ -256,17 +232,14 @@ fn a_v14_store_upgrades_and_real_worker_cycles_record_each_stop_reason() {
         assert_eq!(lifecycle.attempts.len(), 1, "{task_id}: {lifecycle:?}");
         let attempt = &lifecycle.attempts[0];
         assert_eq!(attempt.stop_reason.as_ref(), Some(&reason), "{task_id}");
-        // The run read straight from the store agrees with the listing.
         let loaded = store.load_lifecycle(&lifecycle.run_id).unwrap().unwrap();
         assert_eq!(loaded.attempts[0].stop_reason.as_ref(), Some(&reason));
-        // And the operator readout reports exactly that reason.
         assert_eq!(
             env.shown_reasons(&lifecycle.run_id),
             [serde_json::to_value(&reason).unwrap()],
             "{task_id}"
         );
     }
-    // The already-satisfied claim is never success.
     let satisfied = env.lifecycle(&store, "satisfied");
     assert_ne!(satisfied.attempts[0].outcome, Some(Outcome::Succeeded));
     assert_eq!(
@@ -277,7 +250,6 @@ fn a_v14_store_upgrades_and_real_worker_cycles_record_each_stop_reason() {
         serde_json::json!({"kind": "checks_failed", "check": "unit"})
     );
 
-    // The pre-upgrade attempt is kept verbatim and reports no reason.
     let legacy = store.load_lifecycle("run-legacy").unwrap().unwrap();
     assert_eq!(legacy.task_id, "legacy");
     assert_eq!(legacy.status, Status::Failed);

@@ -1,43 +1,4 @@
 #!/usr/bin/env bash
-# Live end-to-end run of the flywheel container sandbox backend (spec 00044).
-#
-# Runs one real task with the agent executing INSIDE a Docker container against
-# a bind-mounted worktree, authenticated with your Claude subscription session
-# (no API key). Proves the whole path: container start -> agent CLI runs
-# headless in the container -> stream-json parsed into the loop envelope ->
-# host-side grader sees the agent's edits -> DONE -> landing -> teardown.
-#
-# It builds a throwaway git repo under $FW_E2E_DIR (default /tmp/fw-e2e/repo)
-# with its own flywheel home ($FW_E2E_DIR/home), seeds one task into the
-# project's tasks dir, and drains it with
-# `fw worker --once --sandbox container --image $FW_IMAGE`.
-#
-# Prerequisites
-#   1. Build the agent image (from examples/container/), matching your uid/gid:
-#        docker build -t flywheel-agent:latest \
-#          --build-arg AGENT_UID=$(id -u) --build-arg AGENT_GID=$(id -g) .
-#   2. Mint a subscription OAuth token (printed once, not saved) and export it:
-#        claude setup-token
-#        export CLAUDE_CODE_OAUTH_TOKEN="<paste>"
-#      Do NOT also set ANTHROPIC_API_KEY: the CLI prefers it over the
-#      subscription, and a subscription auth mode refuses to run beside it.
-#      Fallbacks, in order: an existing `claude /login` (~/.claude session),
-#      then ANTHROPIC_API_KEY.
-#   3. Run from anywhere:
-#        examples/container/run_e2e.sh
-#
-# Success looks like
-#   - the script ends with "[run_e2e] PASS" and exits 0;
-#   - DONE.txt is committed on the scratch repo's main branch, and the repo
-#     tree holds nothing else (state lives under the scratch home);
-#   - `docker ps -a | grep flywheel-hello` shows nothing (container torn down).
-#
-# Environment
-#   FW_IMAGE      agent image          (default flywheel-agent:latest)
-#   FW_MODEL      agent model          (default claude-sonnet-5-5)
-#   FW_E2E_DIR    scratch root         (default /tmp/fw-e2e; wiped each run)
-#   FLYWHEEL_BIN  flywheel binary      (default: `flywheel` on PATH, else a
-#                                       release build of this checkout)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -62,8 +23,6 @@ resolve_binary() {
     fi
 }
 
-# Name the auth mode the container backend will detect (it prefers a
-# subscription token, then a ~/.claude session, then an API key).
 resolve_auth() {
     if [[ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]]; then
         echo oauth
@@ -96,7 +55,6 @@ echo "# e2e" > README.md
 git add -A
 git commit --quiet -m "chore: seed container e2e scratch repo"
 
-# The agent model, from the user config (the container backend needs one).
 mkdir -p "$FLYWHEEL_HOME"
 printf 'model = "%s"\n' "$MODEL" > "$FLYWHEEL_HOME/config.toml"
 

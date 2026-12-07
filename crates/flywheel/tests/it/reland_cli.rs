@@ -1,12 +1,3 @@
-//! `fw reland TASK_ID` end to end through the real binary: a repo adopted by
-//! flywheel, a scripted `claude` on PATH that commits work and reports
-//! `verify`, the real merge strategy, and a personal `verify` that parks the
-//! first landing (standing-verify). The operator then fixes the task branch
-//! and re-lands it: the branch's current head lands on the advanced base
-//! with the harness's trailers; a pruned worktree is rebuilt; a deleted
-//! branch, a task with no DONE run, and an already-landed run refuse with
-//! nothing recorded.
-
 #![cfg(unix)]
 
 use crate::script;
@@ -17,7 +8,6 @@ use std::time::Duration;
 
 const DEADLINE: Duration = Duration::from_secs(90);
 
-/// The agent: commits a change in its worktree and ends with `verify`.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo '2.1.0 (Claude Code)'; exit 0; fi
 id=$(basename "$PWD")
@@ -76,8 +66,6 @@ impl From<Output> for Run {
 }
 
 impl Repo {
-    /// One task `alpha` (grader `true`) and `beta` (never run); the
-    /// personal `verify` passes only once `landable.txt` is in the tree.
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -175,8 +163,6 @@ impl Repo {
         git(&self.repo, &["rev-parse", "main"]).trim().to_owned()
     }
 
-    /// Run alpha to DONE with its landing parked on the failing `verify`,
-    /// then advance the base; returns alpha's run id.
     fn parked(&self) -> String {
         let run = self.fw(
             "worker",
@@ -214,14 +200,12 @@ impl Repo {
             run.stderr
         );
         assert_eq!(git(&self.repo, &["log", "--format=%s", "main"]), "init\n");
-        // The base advances after the park.
         std::fs::write(self.repo.join("base2.txt"), "later\n").unwrap();
         git(&self.repo, &["add", "base2.txt"]);
         git(&self.repo, &["commit", "-qm", "base after park"]);
         run_id
     }
 
-    /// The operator's fix on the task branch, carrying a forged trailer.
     fn operator_fix(&self) {
         let wt = self.worktree();
         std::fs::write(wt.join("landable.txt"), "fixed\n").unwrap();
@@ -258,14 +242,10 @@ impl Repo {
         assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
         assert!(run.stdout.contains("landed run"), "{}", run.stdout);
         assert!(run.stdout.contains(run_id), "{}", run.stdout);
-        // The operator's post-park commit and the post-park base commit are
-        // both on the base.
         let tree = git(&self.repo, &["ls-tree", "--name-only", "main"]);
         for file in ["landable.txt", "base2.txt", "work-alpha.txt"] {
             assert!(tree.lines().any(|l| l == file), "{file} missing: {tree}");
         }
-        // Every landed commit carries the harness's trailers, never the
-        // forged one.
         let range = format!("{before_tip}..main");
         let bodies = git(&self.repo, &["log", "--format=%B%x00", &range]);
         let commits: Vec<&str> = bodies
@@ -286,7 +266,6 @@ impl Repo {
             );
         }
         assert_eq!(self.stop_resolved_attributions(), ["reland"]);
-        // A second reland refuses: the run already landed.
         let before = self.counts();
         let tip = self.main_tip();
         let again = self.fw("reland", &["alpha"]);

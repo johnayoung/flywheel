@@ -1,11 +1,3 @@
-//! `fw land BRANCH --task ID` end to end through the real binary, in a repo
-//! cloned from a bare origin and adopted by flywheel: a branch whose
-//! held-out registration passes lands on the advanced base with the
-//! harness's trailers (the branch itself untouched); one failing its
-//! registration parks `held-out-gate`; one touching a protected path parks
-//! `protected-paths`; a missing branch and a branch with nothing beyond the
-//! base refuse. No attempt leaves `fw status` showing a strand.
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -63,8 +55,6 @@ fn identity(repo: &Path) {
 }
 
 impl Repo {
-    /// A bare origin with one commit, cloned and adopted; personal config
-    /// protects `protected/**`.
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -120,8 +110,6 @@ impl Repo {
         self.fw(&["land", branch, "--task", TASK])
     }
 
-    /// A branch off main, built in its own worktree (left checked out
-    /// there, as a builder's would be), committing `files`.
     fn branch(&self, name: &str, files: &[(&str, &str)]) -> String {
         let wt = self.root.join(format!("wt-{name}"));
         git(
@@ -146,14 +134,12 @@ impl Repo {
         self.tip(name)
     }
 
-    /// Advance main past the branches cut so far.
     fn advance_base(&self) {
         std::fs::write(self.repo.join("base2.txt"), "later\n").unwrap();
         git(&self.repo, &["add", "base2.txt"]);
         git(&self.repo, &["commit", "-qm", "base advances"]);
     }
 
-    /// Register `run` as TASK's held-out grader.
     fn register(&self, run: &str) {
         let dir = self.project.join("held-out");
         std::fs::create_dir_all(&dir).unwrap();
@@ -240,7 +226,6 @@ fn land_lands_a_passing_branch_on_the_advanced_base_with_trailers() {
         "{}",
         commits[0]
     );
-    // The operator's branch is never rewritten.
     assert_eq!(repo.tip("feat"), head);
     assert_eq!(repo.run_statuses(), ["done"]);
     let redriven = repo.redriven_payloads();
@@ -273,7 +258,6 @@ fn land_parks_a_branch_failing_its_held_out_registration() {
     assert!(redriven[0].contains("\"operator\""), "{}", redriven[0]);
     repo.assert_no_strand();
 
-    // Fixed on the branch, the next attempt lands from the same worktree.
     let wt = repo.root.join("wt-feat");
     std::fs::write(wt.join("never.txt"), "now\n").unwrap();
     git(&wt, &["add", "never.txt"]);

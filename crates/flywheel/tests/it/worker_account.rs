@@ -1,12 +1,3 @@
-//! `fw worker --account NAME` end to end through the real binary: a git
-//! repo adopted by flywheel, a scripted `claude` stand-in on PATH that
-//! records the credential each invocation receives, and the worker's own
-//! environment carrying decoys for every auth variable. The account's
-//! token (read from `$FLYWHEEL_HOME/hub/claude-accounts/NAME.token` at each
-//! spawn) is the only credential the agent sees, a token replaced between
-//! attempts reaches the next attempt, the token lands nowhere under the
-//! home, and a bad `--account` exits 2 having claimed nothing.
-
 #![cfg(unix)]
 
 use crate::script;
@@ -17,10 +8,6 @@ use std::process::{Command, Output, Stdio};
 const TOKEN_ONE: &str = "sk-ant-oat01-first-3c9d1f";
 const TOKEN_TWO: &str = "sk-ant-oat01-second-8e2b7a";
 
-/// The agent: logs `oauth|api_key|auth_token` as it received them. Under
-/// the first token it replaces the account's token file and leaves the
-/// task undone (the grader fails, so the run retries); under any other
-/// credential it does the work and reports `verify`.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo '2.1.0 (Claude Code)'; exit 0; fi
 printf '%s|%s|%s\n' "${CLAUDE_CODE_OAUTH_TOKEN-unset}" "${ANTHROPIC_API_KEY-unset}" \
@@ -69,7 +56,6 @@ fn git(repo: &Path, args: &[&str]) -> String {
 }
 
 impl Repo {
-    /// One task whose grader passes only once the agent has done the work.
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -125,7 +111,6 @@ impl Repo {
         self.root.join("control/agent.log")
     }
 
-    /// `fw worker --once ARGS` with decoys for every auth variable.
     fn worker(&self, args: &[&str]) -> Output {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![self.root.join("bin")];
@@ -165,7 +150,6 @@ impl Repo {
         command.output().unwrap()
     }
 
-    /// The credentials each agent invocation received, in order.
     fn received(&self) -> Vec<String> {
         std::fs::read_to_string(self.control_log())
             .unwrap_or_default()
@@ -205,7 +189,6 @@ fn text(output: &Output) -> String {
     )
 }
 
-/// Every file under `dir` but `skip` whose bytes contain `needle`.
 fn files_containing(dir: &Path, needle: &str, skip: &Path) -> Vec<PathBuf> {
     let mut hits = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -244,8 +227,6 @@ fn worker_account_token_reaches_every_attempt_and_nothing_else() {
 
     let received = repo.received();
     assert!(received.len() >= 2, "{received:?}\n{}", text(&run));
-    // Attempt 1 under the token on file at its spawn; every later spawn
-    // under the token that replaced it. No decoy, no outranking variable.
     assert_eq!(received[0], format!("{TOKEN_ONE}|unset|unset"));
     for line in &received[1..] {
         assert_eq!(line, &format!("{TOKEN_TWO}|unset|unset"), "{received:?}");
@@ -255,7 +236,6 @@ fn worker_account_token_reaches_every_attempt_and_nothing_else() {
         "work\ninit\n"
     );
 
-    // The token is in the token file and nowhere else under the home.
     let status = repo.fw(&["status"]);
     let show = repo.fw(&["show", "acct", "--json"]);
     for token in [TOKEN_ONE, TOKEN_TWO] {

@@ -1,16 +1,3 @@
-//! The hub step: hand this home's serving hub off to the installed `fw`
-//! exactly as `fw hub upgrade --binary <install dir>/fw` does -- by running
-//! that verb, never with `--allow-restart` -- and the hub API client the
-//! restart step uses.
-//!
-//! A hub that is not serving is skipped: nothing is started and no hub
-//! file is written. `fw hub upgrade`'s exit codes map to the summary's
-//! `hub.action`: 0 `handoff`, 3 `not-running` (it went away meanwhile),
-//! 4 (refused as incompatible) and 5 (busy) `refused`, anything else
-//! `failed`. A refused or failed handoff is not reverted: the binaries
-//! and stores are consistent, and the hub is left to `fw hub upgrade
-//! --allow-restart`.
-
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -18,31 +5,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// `fw hub upgrade`'s exit codes (`flywheel_hub::handoff`).
 const EXIT_NO_HUB: i32 = 3;
 const EXIT_REFUSED: i32 = 4;
 const EXIT_BUSY: i32 = 5;
-/// How long the handed-off hub may take to answer its API.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
-/// One API request's connect / read bound.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How the hub step ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Handoff {
-    /// No hub serves this home: nothing was started.
     NotRunning,
-    /// Handed off from `old_pid` to `new_pid`.
     Done { old_pid: u32, new_pid: u32 },
-    /// The running hub refused (incompatible or busy) and carries on.
     Refused { old_pid: u32, why: String },
-    /// The handoff did not complete.
     Failed { old_pid: u32, why: String },
 }
 
 impl Handoff {
-    /// The summary's `hub` object.
     pub fn to_json(&self) -> Value {
         let (action, old, new) = match self {
             Self::NotRunning => ("not-running", None, None),
@@ -54,8 +32,6 @@ impl Handoff {
     }
 }
 
-/// The `fw hub upgrade` command line this step runs, as a string a human
-/// can run (`allow_restart`: the manual follow-up after a refusal).
 pub fn upgrade_command(fw: &Path, hub_dir: &Path, allow_restart: bool) -> String {
     let fw = fw.display().to_string();
     let dir = hub_dir.display().to_string();
@@ -74,8 +50,6 @@ pub fn upgrade_command(fw: &Path, hub_dir: &Path, allow_restart: bool) -> String
     super::restart::shell_join(argv)
 }
 
-/// Hand the hub serving `hub_dir` off to `fw` (the installed binary) by
-/// running `fw hub upgrade --binary <fw> --state-dir <hub_dir>`.
 pub fn hand_off(fw: &Path, hub_dir: &Path) -> Handoff {
     let Some(old_pid) = super::drain::hub_pid(hub_dir) else {
         return Handoff::NotRunning;
@@ -129,7 +103,6 @@ pub fn hand_off(fw: &Path, hub_dir: &Path) -> Handoff {
     }
 }
 
-/// The last non-empty stderr line (what `fw hub upgrade` concluded).
 fn last_words(stderr: &[u8]) -> String {
     String::from_utf8_lossy(stderr)
         .lines()
@@ -139,8 +112,6 @@ fn last_words(stderr: &[u8]) -> String {
         .map_or_else(|| "no detail".to_owned(), str::to_owned)
 }
 
-/// The hub's REST API, as its own token holder (`<hub_dir>/token`) on its
-/// loopback address.
 #[derive(Debug, Clone)]
 pub struct Client {
     addr: SocketAddr,
@@ -148,7 +119,6 @@ pub struct Client {
 }
 
 impl Client {
-    /// A client of the hub serving `hub_dir` now.
     pub fn connect(hub_dir: &Path) -> Result<Self, String> {
         let info = flywheel_hub::remote::RuntimeInfo::read(hub_dir)
             .map_err(|e| format!("cannot read the hub's runtime file: {e}"))?
@@ -164,7 +134,6 @@ impl Client {
         })
     }
 
-    /// Wait until the hub answers `GET /api/sessions`.
     pub fn wait_ready(&self) -> Result<(), String> {
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
@@ -183,7 +152,6 @@ impl Client {
         }
     }
 
-    /// One HTTP/1.1 request: `(status, JSON body or null)`.
     pub fn request(
         &self,
         method: &str,
@@ -213,7 +181,6 @@ impl Client {
     }
 }
 
-/// `(status, JSON body)` of a raw HTTP/1.1 response (chunked or not).
 fn parse_response(raw: &[u8]) -> Option<(u16, Value)> {
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = String::from_utf8_lossy(&raw[..split]);
@@ -309,7 +276,6 @@ mod tests {
     #[test]
     fn a_hub_that_is_not_serving_is_skipped_without_running_anything() {
         let dir = tempfile::tempdir().unwrap();
-        // A program that cannot run: never invoked when no hub serves.
         let outcome = hand_off(Path::new("/nonexistent/fw"), dir.path());
         assert_eq!(outcome, Handoff::NotRunning);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);

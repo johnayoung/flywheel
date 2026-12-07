@@ -1,8 +1,3 @@
-//! `fw harness`: the project's agent harness (vision M8), promoted on eval
-//! evidence. The manifest and its fallback are
-//! [`flywheel_orchestrator::harness`]; the promotion judge and the scoped
-//! proposer are [`flywheel_eval::promote`]. Doc: `docs/eval.md#harness`.
-
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -233,7 +228,6 @@ fn rollback(path: &Path, why: &str, out: &mut dyn Write) -> Result<i32, String> 
     Ok(0)
 }
 
-/// What a run holds for a decision.
 struct RunMaterial {
     report: EvalReport,
     trials: Vec<TrialRow>,
@@ -272,8 +266,6 @@ fn material(
     if !variants.contains_key(&baseline) {
         return Err(format!("run {run} has no variant {baseline}"));
     }
-    // Splits decide what the proposer saw and what promotes: only a
-    // frozen set fixes them, and only the set the run recorded.
     if row.set_version == 0 {
         return Err(format!(
             "run {run} replayed the draft {}: the harness reads runs of a frozen set (fw eval \
@@ -382,8 +374,6 @@ fn decide(
             .collect::<Vec<_>>()
             .join(", ")
     });
-    // Judged against the harness as it is under the lock, so a version
-    // promoted meanwhile is never silently replaced.
     let decided = Manifest::update(path, |m| {
         let manifest = m.get_or_insert_with(Manifest::default);
         let current = manifest.active().map(|v| v.setup.clone());
@@ -434,8 +424,6 @@ fn decide(
     Ok(0)
 }
 
-/// Deny the reader every path it must not see: the flywheel home (held-out
-/// oracles, test-split trials, other runs) and the repo.
 fn confine(ctx: &Ctx, staged: &Path) -> Result<(), String> {
     let mut roots = vec![
         ctx.project.paths.root().to_path_buf(),
@@ -473,8 +461,6 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Copy RUN's dev-split trial results into `dir` for the proposer: an
-/// index, and per trial its review, trace checks, oracle log, and diff.
 fn stage(store: &EvalStore, evals: &Path, m: &RunMaterial, dir: &Path) -> Result<usize, String> {
     let dev: Vec<&TrialRow> = m
         .trials
@@ -575,8 +561,6 @@ fn propose(ctx: &Ctx, a: &ProposeArgs, out: &mut dyn Write) -> Result<i32, Strin
     if kept.exists() {
         return Err(format!("{} exists: pick another name", kept.display()));
     }
-    // Staged outside the flywheel home, with Read denied on the home and
-    // the repo: the reader sees the dev split and nothing beside it.
     let staged = std::env::temp_dir().join(format!(
         "fw-harness-propose-{}-{}",
         std::process::id(),

@@ -1,14 +1,3 @@
-//! A verified fan-out and a flywheel task, both ways, through the real
-//! `fw` binary: a detached hub on 127.0.0.1:0 over a git repo adopted as a
-//! home project (`fw init`, `$FLYWHEEL_HOME` in the tempdir; tasks, store,
-//! and held-out registry under its project dir, never in the repo), scripted
-//! `claude` stand-ins on PATH, graders run by
-//! flywheel-core's runner. Promote writes a task file the loop's loader
-//! and `fw status --json` read; "fan out this task" seeds a fan-out with
-//! the task's command graders plus its held-out graders, which run but
-//! never reach an agent (prompt, argv, ask-to-fix); promoting that fan-out
-//! back gives the task's command graders again.
-
 #![cfg(unix)]
 
 use crate::script;
@@ -22,7 +11,6 @@ struct Env {
     root: PathBuf,
     state: PathBuf,
     repo: PathBuf,
-    /// `$FLYWHEEL_HOME/projects/<id>` of the repo.
     project: PathBuf,
 }
 
@@ -51,8 +39,6 @@ impl Env {
         std::fs::write(env.repo.join("README.md"), "demo\n").unwrap();
         env.git(&["add", "-A"]);
         env.git(&["commit", "-qm", "initial"]);
-        // The repo's protected paths come from the config (here the user
-        // config); `fw init` adopts the repo without writing into it.
         std::fs::create_dir_all(env.flywheel_home()).unwrap();
         std::fs::write(
             env.flywheel_home().join("config.toml"),
@@ -112,7 +98,6 @@ impl Env {
         command
     }
 
-    /// `fw ARGS` run in the repo (the loop's own verbs).
     fn fw_in_repo(&self, args: &[&str]) -> Output {
         self.base_command()
             .args(args)
@@ -121,7 +106,6 @@ impl Env {
             .unwrap()
     }
 
-    /// `fw hub ARGS` against this env's state dir.
     fn fw(&self, args: &[&str]) -> Output {
         let mut argv: Vec<&str> = vec!["hub", args[0]];
         let mut rest = args[1..].to_vec();
@@ -170,10 +154,6 @@ impl Drop for Env {
     }
 }
 
-/// `claude` stand-in: `--model pass` commits 42 (and who it is, so it
-/// always changes something), `fail` 41, `sneaky` 420
-/// (which a substring check passes and an exact one does not). It writes
-/// the prompt it was given (its positional argument) beside the env.
 fn fake_claude(env: &Env) {
     let bin = env.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -271,7 +251,6 @@ fn a_fan_out_becomes_a_flywheel_task_and_a_task_fans_out_with_its_held_out_grade
         .trim()
         .to_owned();
     env.ok(&["fanout", "wait", &id, "--timeout", "90"]);
-    // Promoted instead of picked: the task's worker lands the work.
     let base = env.git(&["rev-parse", "main"]);
     let board = env.json(&["fanout", "show", &id, "--json"]);
     let head = candidate(&board, "c1")["grade"]["head"]
@@ -279,10 +258,8 @@ fn a_fan_out_becomes_a_flywheel_task_and_a_task_fans_out_with_its_held_out_grade
         .unwrap_or_else(|| panic!("c1 graded at a commit: {board:#}"))
         .to_owned();
 
-    // The dry run shows exactly what is written, and writes nothing.
     let plan = env.json(&["fanout", "promote", &id, "--reference", "c1", "--json"]);
     let task_id = format!("answer-{}", &id[..4]);
-    // The project's central tasks dir, outside the repo tree.
     let path = env
         .project
         .join(format!("tasks/active/01-{task_id}/{task_id}.json"));
@@ -349,11 +326,8 @@ fn a_fan_out_becomes_a_flywheel_task_and_a_task_fans_out_with_its_held_out_grade
             .iter()
             .all(|g| g["type"] == "command")
     );
-    // The hub never commits to the operator's branch, and the task file
-    // is not in the repo tree at all.
     assert_eq!(env.git(&["rev-parse", "main"]), base);
     assert_eq!(env.git(&["status", "--porcelain"]), "");
-    // What the loop reads.
     let listed = env.status();
     let entry = listed
         .iter()
@@ -369,13 +343,10 @@ fn a_fan_out_becomes_a_flywheel_task_and_a_task_fans_out_with_its_held_out_grade
     );
     let board = env.json(&["fanout", "show", &id, "--json"]);
     assert_eq!(board["promoted"][0]["task_id"], task_id.as_str());
-    // Never twice.
     let again = env.fw(&["fanout", "promote", &id, "--reference", "c1", "--yes"]);
     assert!(!again.status.success());
     assert!(String::from_utf8_lossy(&again.stderr).contains("already defined"));
 
-    // A held-out oracle for the task in the project's held-out registry,
-    // out of every worktree (registering it activates the gate).
     let held = env.project.join("held-out");
     std::fs::create_dir_all(&held).unwrap();
     let oracle = held.join("exact.sh");
@@ -390,7 +361,6 @@ fn a_fan_out_becomes_a_flywheel_task_and_a_task_fans_out_with_its_held_out_grade
     )
     .unwrap();
 
-    // A prompt naming the oracle is refused before anything starts.
     let leak = env.fw(&[
         "fanout",
         "new",
@@ -461,7 +431,6 @@ fn a_fan_out_becomes_a_flywheel_task_and_a_task_fans_out_with_its_held_out_grade
     );
 
     let settled = env.json(&["fanout", "wait", &sid, "--timeout", "90", "--json"]);
-    // What the agents really got: no held-out grader.
     for c in settled["candidates"].as_array().unwrap() {
         let dir = Path::new(c["path"].as_str().unwrap());
         let got = read(&env.root.join(format!(
@@ -483,7 +452,6 @@ fn a_fan_out_becomes_a_flywheel_task_and_a_task_fans_out_with_its_held_out_grade
         "the visible graders pass 420; the held-out one does not"
     );
     assert_eq!(runs[2]["held_out"], true);
-    // Asking it to fix says a held-out check failed, nothing more.
     let fix = env.json(&["fanout", "fix", &sid, "c2", "--json"]);
     let prompt = fix["prompt"].as_str().unwrap();
     assert!(prompt.contains("held-out check"), "{prompt}");
@@ -492,8 +460,6 @@ fn a_fan_out_becomes_a_flywheel_task_and_a_task_fans_out_with_its_held_out_grade
         "{prompt}"
     );
 
-    // The task it came from is the durable one: promoting it again needs
-    // a new id, named on purpose.
     let dup = env.fw(&["fanout", "promote", &sid, "--yes"]);
     assert!(!dup.status.success());
     let dup = String::from_utf8_lossy(&dup.stderr);
@@ -502,8 +468,6 @@ fn a_fan_out_becomes_a_flywheel_task_and_a_task_fans_out_with_its_held_out_grade
         "{dup}"
     );
 
-    // Round trip: the seeded fan-out promoted gives the task's command
-    // graders back (the held-out one stays in the registry).
     let back = env.json(&[
         "fanout",
         "promote",
@@ -521,7 +485,6 @@ fn a_fan_out_becomes_a_flywheel_task_and_a_task_fans_out_with_its_held_out_grade
         serde_json::from_str(&read(Path::new(back["written"]["path"].as_str().unwrap()))).unwrap();
     assert_eq!(again["goal"], task["goal"]);
     assert_eq!(graders(&again["graders"]), graders(&task["graders"]));
-    // Field for field, not flattened into one prompt and nested again.
     assert_eq!(again["context"]["notes"], task["context"]["notes"]);
     assert_eq!(
         again["context"]["constraints"], task["context"]["constraints"],
@@ -557,9 +520,6 @@ fn a_fan_out_becomes_a_flywheel_task_and_a_task_fans_out_with_its_held_out_grade
             "{id}: {listed:?}"
         );
     }
-    // The oracle changed under the fan-out: that is the operator's to
-    // restore, so its agent is asked nothing (nor told a held-out grader
-    // exists).
     let mut changed = read(&oracle);
     changed.push_str("# edited\n");
     std::fs::write(&oracle, changed).unwrap();
@@ -579,10 +539,6 @@ fn a_fan_out_becomes_a_flywheel_task_and_a_task_fans_out_with_its_held_out_grade
     assert!(refused.contains("not its agent's to fix"), "{refused}");
     assert!(!refused.contains("exact.sh"), "{refused}");
 
-    // Picked, the work is on the base: a task for it would have nothing
-    // to do (a real worker's agent stops: "already on the base"), so it
-    // is not written.
-    // Picking a promoted fan-out says what it does to the task.
     let shown = env.fw(&["fanout", "pick", &id, "c1"]);
     let shown = String::from_utf8_lossy(&shown.stderr);
     assert!(

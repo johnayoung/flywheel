@@ -1,25 +1,3 @@
-//! The live transcript of one run (the console's session view).
-//!
-//! Pressing `Enter` on a dashboard row opens this screen. It pulls the
-//! selected run's merged audit stream through a
-//! [`crate::session::TranscriptTailer`]-backed fetch, renders each entry
-//! chat-style, and tail-follows until either the operator scrolls up
-//! (follow pauses, a new-activity indicator appears) or the run reaches a
-//! terminal status (a banner pins the terminal state and the transcript
-//! stays scrollable). `Escape` returns to the dashboard with the row
-//! selection preserved.
-//!
-//! The compose box doubles as the persistent input bar: plain text is a
-//! `say`; a leading `/` switches the line into a slash command from the
-//! shared [`crate::slash`] vocabulary. Slash commands target the viewed
-//! run with the exact store-mediated semantics of their CLI twins; a
-//! submit-time status re-check enforces the lifecycle rule (say /
-//! interrupt only in RUNNING / VALIDATING, approve / reject only in
-//! AWAITING_APPROVAL).
-//!
-//! The screen takes `fetch` and `status` closures rather than a store
-//! handle so tests drive deterministic frames without timer races.
-
 use crate::dashboard::MOUSE_SCROLL_LINES;
 use crate::session::{EntryKind, TranscriptEntry, is_terminal, short};
 use crate::slash::{
@@ -43,44 +21,24 @@ use ratatui::widgets::Paragraph;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// How often the screen pulls new transcript entries (matches the audit
-/// CLI's default `--follow` cadence).
 pub const DEFAULT_SESSION_POLL_INTERVAL_SECONDS: f64 = 0.25;
 
-/// The compose box's placeholder, advertising the primary actions plus the
-/// slash escape.
 pub const COMPOSE_PLACEHOLDER: &str =
     "say message or /help (enter=say, ctrl+x=interrupt, ctrl+y=approve, ctrl+r=reject)";
 
-/// Statuses against which the in-session watcher applies `say` /
-/// `interrupt`; outside this set the SDK session is no longer driven.
 pub const STEERABLE_STATUSES: [Status; 2] = [Status::Running, Status::Validating];
 
-/// The status at which a parked manual gate accepts approve / reject.
 pub const APPROVABLE_STATUSES: [Status; 1] = [Status::AwaitingApproval];
 
-/// Most lines the pending-commands block occupies.
 const MAX_PENDING_ROWS: u16 = 6;
-/// Most lines the inline notice occupies (the `/help` listing fits).
 const MAX_NOTICE_ROWS: u16 = 12;
-/// Most lines the gate banner occupies.
 const MAX_GATE_ROWS: u16 = 3;
 
-/// Returns the entries appended since the previous call.
 pub type FetchEntries = Box<dyn FnMut() -> Result<Vec<TranscriptEntry>, String>>;
-/// Samples the viewed run's lifecycle.
 pub type StatusProbe = Box<dyn FnMut() -> Result<SessionStatus, String>>;
-/// Producer seam: `(kind, payload)` -> the store-assigned command id.
 pub type EnqueueCommand = Box<dyn FnMut(&str, JsonObject) -> Result<i64, String>>;
-/// `/archive` seam: the moved phase directories, for the inline summary.
 pub type ArchiveAction = Box<dyn FnMut() -> Result<Vec<String>, String>>;
 
-/// Snapshot of the viewed run's lifecycle, fed to the screen each tick.
-///
-/// `missing` is the "lifecycle row gone" sentinel; `awaiting_instruction`
-/// is the parked manual gate's instruction when the run is at
-/// AWAITING_APPROVAL, and `awaiting_gate` the gate instance it belongs to
-/// (an approve/reject submitted from this screen is pinned to it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStatus {
     pub status: Option<Status>,
@@ -115,18 +73,12 @@ impl SessionStatus {
     }
 }
 
-/// Whether a pending command is still outstanding or has failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingState {
     Pending,
     Failed,
 }
 
-/// One outstanding operator-issued command awaiting watcher feedback.
-///
-/// An applied command is removed from the pending list outright (the
-/// matching transcript entry already announces the apply); a failed one
-/// stays visible so the operator sees the error detail inline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingCommand {
     pub command_id: i64,
@@ -136,28 +88,16 @@ pub struct PendingCommand {
     pub error_detail: Option<String>,
 }
 
-/// What a key press on the session screen asks the app to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionAction {
     None,
-    /// `escape`: pop back to the previous screen.
     Back,
-    /// `/quit` or `ctrl+c`: route through the app's quit prompt.
     RequestQuit,
-    /// `/exit`: stop every supervised daemon and exit immediately.
     ExitAll,
-    /// `/worker <arg>`: the app owns the supervisor; it answers with a
-    /// notice the screen should show.
     WorkerSlash(String),
-    /// `/autopilot <arg>`: same routing as the worker verb.
     AutopilotSlash(String),
 }
 
-// --- Block grouping and styles -----------------------------------------------------
-
-/// The four block groups: agent prose, tool activity, operator turns, and
-/// lifecycle telemetry (SYSTEM / RESULT fold into lifecycle, USER_TEXT
-/// into operator).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockGroup {
     Agent,
@@ -175,9 +115,6 @@ pub fn block_group(entry: &TranscriptEntry) -> BlockGroup {
     }
 }
 
-/// Whether `curr` should be preceded by a blank line: never for the first
-/// entry, never between a tool call and its result, otherwise exactly when
-/// the block group changes.
 pub fn needs_blank_separator(prev: Option<&TranscriptEntry>, curr: &TranscriptEntry) -> bool {
     let Some(prev) = prev else {
         return false;
@@ -188,8 +125,6 @@ pub fn needs_blank_separator(prev: Option<&TranscriptEntry>, curr: &TranscriptEn
     block_group(prev) != block_group(curr)
 }
 
-/// Whether `entry` is an error-class line: an erroring tool result or a
-/// failed control command.
 pub fn is_error_entry(entry: &TranscriptEntry) -> bool {
     (entry.kind == EntryKind::ToolResult && entry.header.ends_with("(error)"))
         || (entry.kind == EntryKind::Lifecycle && entry.control_command_error.is_some())
@@ -203,8 +138,6 @@ fn bold(color: Color) -> Style {
     Style::default().fg(color).add_modifier(Modifier::BOLD)
 }
 
-/// The `(header_style, body_style)` pair for `entry`. Error-class entries
-/// are red (never dim+dim) regardless of the static map.
 pub fn resolve_styles(entry: &TranscriptEntry) -> (Style, Style) {
     if is_error_entry(entry) {
         return (bold(Color::Red), Style::default().fg(Color::Red));
@@ -221,15 +154,6 @@ pub fn resolve_styles(entry: &TranscriptEntry) -> (Style, Style) {
     }
 }
 
-/// Render one entry as styled lines.
-///
-/// Every entry starts with a dim `HH:MM:SS` prefix followed by two spaces;
-/// continuation lines inside a multi-line body do not repeat it.
-/// `leading_blank` prepends one empty line (the block-group separator).
-/// Single-line entries render as `HH:MM:SS  header  body`; multi-line
-/// AGENT_TEXT puts the header on its own line with the prose verbatim
-/// below; TOOL_RESULT nests two spaces under its call, with a multi-line
-/// error body indented four spaces per line.
 pub fn render_entry_text(entry: &TranscriptEntry, leading_blank: bool) -> Text<'static> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     if leading_blank {
@@ -276,13 +200,10 @@ pub fn render_entry_text(entry: &TranscriptEntry, leading_blank: bool) -> Text<'
     Text::from(lines)
 }
 
-/// The plain (unstyled) form of [`render_entry_text`], lines joined by
-/// newlines -- the layout tests' oracle.
 pub fn render_entry_plain(entry: &TranscriptEntry, leading_blank: bool) -> String {
     text_to_plain(&render_entry_text(entry, leading_blank))
 }
 
-/// Flatten styled text to its plain string.
 pub fn text_to_plain(text: &Text<'_>) -> String {
     text.lines
         .iter()
@@ -296,8 +217,6 @@ pub fn text_to_plain(text: &Text<'_>) -> String {
         .join("\n")
 }
 
-/// Hard-wrap one styled line at `width` characters, preserving span styles
-/// across the break. Width 0 returns the line unchanged.
 pub fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
     if width == 0 {
         return vec![line.clone()];
@@ -330,13 +249,6 @@ fn wrap_plain(text: &str, width: usize) -> Vec<Line<'static>> {
     wrap_line(&Line::from(text.to_owned()), width)
 }
 
-// --- The screen ----------------------------------------------------------------
-
-/// Drill-down view of one run's transcript.
-///
-/// Observable state (public for tests): `entries` (rendered so far),
-/// `pending_commands` (keyed by command id, so the list renders in submit
-/// order), plus the `follow` / `new_activity` / `notice` accessors.
 pub struct SessionScreen {
     run_id: String,
     task_id: String,
@@ -352,17 +264,11 @@ pub struct SessionScreen {
     pub pending_commands: BTreeMap<i64, PendingCommand>,
     notice: Option<String>,
     compose: InputBar,
-    /// Every rendered transcript line, in order (append-only).
     lines: Vec<Line<'static>>,
-    /// `lines` hard-wrapped at `wrapped_width`; `wrapped_upto` is how many
-    /// raw lines have been wrapped so an incremental fetch wraps only its
-    /// own additions.
     wrapped: Vec<Line<'static>>,
     wrapped_width: usize,
     wrapped_upto: usize,
-    /// The top wrapped-line index while follow is paused.
     scroll: usize,
-    /// The top index and viewport height observed at the last render.
     last_top: usize,
     viewport_height: usize,
 }
@@ -401,8 +307,6 @@ impl SessionScreen {
         }
     }
 
-    /// Wire the control-command producer; without it steering is
-    /// disabled (every verb is a silent no-op).
     pub fn with_enqueue(
         mut self,
         enqueue: impl FnMut(&str, JsonObject) -> Result<i64, String> + 'static,
@@ -411,7 +315,6 @@ impl SessionScreen {
         self
     }
 
-    /// Wire the `/archive` sweep.
     pub fn with_archive(
         mut self,
         archive: impl FnMut() -> Result<Vec<String>, String> + 'static,
@@ -456,18 +359,10 @@ impl SessionScreen {
         &mut self.compose
     }
 
-    /// Set the inline notice (the app uses this to answer `/worker` and
-    /// `/autopilot`, which it dispatches on the screen's behalf).
     pub fn set_notice(&mut self, message: impl Into<String>) {
         self.notice = Some(message.into());
     }
 
-    // ----- Polling + render state ------------------------------------------
-
-    /// Pull one tailer tick and re-sample the status.
-    ///
-    /// A failure inside the fetch or the status probe is contained: the
-    /// last good frame stays on screen and the banner carries the error.
     pub fn refresh_now(&mut self) {
         let new_entries = match (self.fetch)() {
             Ok(entries) => {
@@ -488,9 +383,6 @@ impl SessionScreen {
         }
     }
 
-    /// Append rendered lines and update the follow state: following, the
-    /// viewport pins to the bottom; paused, the lines still land but the
-    /// new-activity indicator lights up.
     fn append_entries(&mut self, new_entries: Vec<TranscriptEntry>) {
         for entry in new_entries {
             let leading_blank = needs_blank_separator(self.entries.last(), &entry);
@@ -502,9 +394,6 @@ impl SessionScreen {
         self.new_activity = !self.follow;
     }
 
-    /// Flip a pending steering command to applied (dropped) / failed
-    /// (kept, with detail) when its `control_command_id` lands in the
-    /// transcript. Ids this screen never enqueued slide past untouched.
     fn reconcile_pending(&mut self, entry: &TranscriptEntry) {
         let Some(command_id) = entry.control_command_id else {
             return;
@@ -524,8 +413,6 @@ impl SessionScreen {
         }
     }
 
-    /// The banner text: the read error, else the missing-lifecycle notice,
-    /// else the terminal-state pin, else nothing.
     pub fn banner_text(&self) -> Option<String> {
         if let Some(error) = &self.last_error {
             return Some(error.clone());
@@ -546,7 +433,6 @@ impl SessionScreen {
         }
     }
 
-    /// The gate line when the run is parked on a manual gate.
     pub fn gate_text(&self) -> Option<String> {
         self.last_status
             .as_ref()
@@ -555,13 +441,10 @@ impl SessionScreen {
             .map(|instruction| format!("manual gate awaiting approval: {instruction}"))
     }
 
-    /// Whether the new-activity indicator is showing.
     pub fn indicator_visible(&self) -> bool {
         !self.follow && self.new_activity
     }
 
-    /// The pending-commands lines: `[#id] kind pending: summary` or
-    /// `[#id] kind failed: <error>`.
     pub fn pending_lines(&self) -> Vec<String> {
         self.pending_commands
             .values()
@@ -597,8 +480,6 @@ impl SessionScreen {
             .is_some_and(|s| APPROVABLE_STATUSES.contains(&s))
     }
 
-    /// The steering help line advertising only the verbs that would
-    /// succeed for the current status; `None` when steering is disabled.
     pub fn steering_help_text(&self) -> Option<String> {
         self.enqueue.as_ref()?;
         let mut parts = Vec::new();
@@ -615,13 +496,10 @@ impl SessionScreen {
         }
     }
 
-    // ----- Keys ---------------------------------------------------------------
-
     fn page(&self) -> usize {
         self.viewport_height.max(1)
     }
 
-    /// Flip follow off, anchoring the viewport where it is.
     fn pause_follow(&mut self) {
         if self.follow {
             self.follow = false;
@@ -629,7 +507,6 @@ impl SessionScreen {
         }
     }
 
-    /// Resume tail-follow and snap the viewport to the bottom.
     pub fn follow_end(&mut self) {
         self.follow = true;
         self.new_activity = false;
@@ -662,9 +539,6 @@ impl SessionScreen {
         }
     }
 
-    /// Route one mouse event: the wheel scrolls the transcript
-    /// ([`MOUSE_SCROLL_LINES`] per notch). Scrolling up pauses tail-follow
-    /// exactly as the Up key does; End (or the keyboard) resumes it.
     pub fn handle_mouse(&mut self, event: MouseEvent) -> SessionAction {
         match event.kind {
             MouseEventKind::ScrollUp => {
@@ -682,8 +556,6 @@ impl SessionScreen {
         SessionAction::None
     }
 
-    /// Route one key press. Navigation keys drive the transcript; the
-    /// ctrl chords steer; everything else edits the compose box.
     pub fn handle_key(&mut self, key: KeyEvent) -> SessionAction {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
@@ -737,14 +609,11 @@ impl SessionScreen {
         }
     }
 
-    /// Compose-box submit: slash command, or fall through to `say`.
     pub fn submit_compose(&mut self, raw: &str) -> SessionAction {
         if is_slash(raw) {
             return self.handle_slash(raw);
         }
         if raw.trim_start().starts_with('/') {
-            // A bare `/` (or `/` plus whitespace) is not a verb; it is
-            // never forwarded to the agent as a `say`.
             self.notice = Some(unknown_command_notice(""));
             return SessionAction::None;
         }
@@ -758,8 +627,6 @@ impl SessionScreen {
         SessionAction::None
     }
 
-    /// Dispatch one slash command line. Errors leave the input populated
-    /// so the operator can edit and resubmit; successes clear it.
     fn handle_slash(&mut self, raw: &str) -> SessionAction {
         let Some(command) = parse_slash(raw) else {
             return SessionAction::None;
@@ -816,7 +683,6 @@ impl SessionScreen {
         SessionAction::None
     }
 
-    /// The viewed run's lifecycle status for `/status`.
     pub fn status_text(&self) -> String {
         let Some(status) = &self.last_status else {
             return format!("run {}: status unknown", self.run_id);
@@ -861,11 +727,6 @@ impl SessionScreen {
         self.submit_reject(feedback.as_deref());
     }
 
-    // ----- Steering ------------------------------------------------------------
-
-    /// Enqueue a `say`; `None` when steering is disabled or the run left
-    /// the steerable set between render and submit (an inline notice
-    /// surfaces; the store is untouched).
     pub fn submit_say(&mut self, text: &str) -> Option<i64> {
         let mut payload = JsonObject::new();
         payload.insert("text".to_owned(), Value::String(text.to_owned()));
@@ -895,8 +756,6 @@ impl SessionScreen {
         )
     }
 
-    /// Enqueue a `reject`; empty / whitespace feedback is omitted from the
-    /// payload so it matches the watcher's expected shape.
     pub fn submit_reject(&mut self, feedback: Option<&str>) -> Option<i64> {
         let mut payload = JsonObject::new();
         let mut summary = String::new();
@@ -912,8 +771,6 @@ impl SessionScreen {
         )
     }
 
-    /// Single enqueue path shared by the four steering verbs, with the
-    /// submit-time status re-check.
     fn enqueue_steering(
         &mut self,
         kind: &str,
@@ -936,9 +793,6 @@ impl SessionScreen {
         if (kind == CONTROL_COMMAND_APPROVE || kind == CONTROL_COMMAND_REJECT)
             && let Some(gate) = self.last_status.as_ref().and_then(|s| s.awaiting_gate)
         {
-            // Pin the decision to the gate on screen: if it resolved and the
-            // next gate parked since the last tick, the enqueue is refused
-            // instead of deciding a gate the operator never saw.
             gate.stamp(&mut payload);
         }
         let enqueue = self.enqueue.as_mut()?;
@@ -963,8 +817,6 @@ impl SessionScreen {
         Some(command_id)
     }
 
-    // ----- Render ------------------------------------------------------------
-
     fn ensure_wrapped(&mut self, width: usize) {
         if width != self.wrapped_width {
             self.wrapped_width = width;
@@ -977,8 +829,6 @@ impl SessionScreen {
         self.wrapped_upto = self.lines.len();
     }
 
-    /// Draw the header, gate, banner, transcript, indicator, pending
-    /// list, notice, steering help, and compose box.
     pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let width = usize::from(area.width);
         let gate_lines = self
@@ -1129,7 +979,6 @@ mod tests {
         SessionStatus::new(Some(Status::AwaitingApproval), Some(instruction.to_owned()))
     }
 
-    /// Hands out queued entry pages, one per fetch.
     type Queue = Rc<RefCell<VecDeque<Vec<TranscriptEntry>>>>;
 
     fn scripted_fetch() -> (Queue, impl FnMut() -> Result<Vec<TranscriptEntry>, String>) {
@@ -1140,7 +989,6 @@ mod tests {
         })
     }
 
-    /// Returns the head of a status queue, holding at the last value.
     fn scripted_status(
         initial: SessionStatus,
     ) -> (
@@ -1224,9 +1072,6 @@ mod tests {
             ]
         );
         assert_eq!(screen.entries[0].body, prose);
-        // Leading-blank pattern: none before the first entry; blank before
-        // each group change; none between a call and its result; none
-        // between two lifecycle-group entries.
         let expected_blank = [false, true, false, true, true, false];
         let mut prev: Option<&TranscriptEntry> = None;
         for (entry, blank) in screen.entries.iter().zip(expected_blank) {
@@ -1348,8 +1193,6 @@ mod tests {
         )]);
         screen.refresh_now();
         assert_eq!(screen.entries.len(), 2);
-        // The second entry arrived in a later fetch and still got its
-        // leading blank line: three rendered lines, the middle one empty.
         assert_eq!(screen.lines.len(), 3);
         assert!(screen.lines[1].spans.is_empty());
     }
@@ -1689,8 +1532,6 @@ mod tests {
             });
         screen.refresh_now();
 
-        // Gate 1 resolved and gate 2 parked before the screen's next tick:
-        // the approve the operator pressed was about gate 1.
         let mut moved = store.load_lifecycle(run_id).unwrap().unwrap();
         let version = moved.version;
         moved.awaiting_manual_ordinal = Some(2);
@@ -1705,7 +1546,6 @@ mod tests {
         );
         assert!(store.claim_commands(run_id, now()).unwrap().is_empty());
 
-        // Once the screen shows gate 2, a decision binds to it.
         statuses.borrow_mut().push_back(gate(2));
         screen.refresh_now();
         assert!(screen.submit_approve().is_some());
@@ -1768,7 +1608,6 @@ mod tests {
         assert_eq!(claimed[3].payload["feedback"], "please redo the migration");
         assert_eq!(claimed[4].payload["feedback"], "typed feedback");
         assert_eq!(claimed[5].payload["feedback"], "via slash");
-        // say / interrupt are refused on a parked run.
         assert_eq!(screen.submit_say("hi"), None);
         assert_eq!(
             screen.notice(),
@@ -1884,7 +1723,6 @@ mod tests {
         screen.refresh_now();
         assert_eq!(screen.submit_say("x"), None);
         assert_eq!(screen.notice(), Some("enqueue failed: disk full"));
-        // Without an enqueue seam every verb is a silent no-op.
         let mut bare = SessionScreen::new("run-x", "t", || Ok(Vec::new()), || Ok(running()));
         bare.refresh_now();
         assert_eq!(bare.submit_say("x"), None);

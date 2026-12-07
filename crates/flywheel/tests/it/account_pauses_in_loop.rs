@@ -1,24 +1,3 @@
-//! Account-aware workers and session-limit pauses end to end through the
-//! real binary: a disposable `FLYWHEEL_HOME` with two named accounts whose
-//! names and tokens are random, a scripted `claude` first on PATH that
-//! decides every invocation from the `CLAUDE_CODE_OAUTH_TOKEN` it receives
-//! (it logs only a hash of it, to a control dir outside the home), and
-//! workers launched with decoys for every auth variable.
-//!
-//! * A worker under account A hands A's token to every attempt, with
-//!   `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` removed.
-//! * A refusal under A records a pause on A only: the next A worker claims
-//!   nothing while a B worker and a default worker each claim and verify.
-//! * `fw pauses clear --account A` records the attributed clear and lets A
-//!   claim and verify again.
-//! * A pause seeded in a v10 orchestrator store (the committed
-//!   `orchestrator-schema-v10.sql` fixture, before pause accounts) survives
-//!   the real `fw db upgrade` as account `null` and holds every worker.
-//!
-//! Claims, pauses, and outcomes are read from the store, `fw pauses --json`,
-//! and `fw show --json`, never from the agent's output. The tokens land
-//! nowhere under the home but their own token files.
-
 #![cfg(unix)]
 
 use crate::script;
@@ -27,12 +6,6 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-/// The agent. Logs `sha256(oauth)|api_key?|auth_token?` per invocation to
-/// `$CONTROL_DIR/agent.log` (never the token itself). Refuses with a
-/// session-limit result when the received token's hash is listed in
-/// `$CONTROL_DIR/refuse`; consumes `$CONTROL_DIR/skip-once` by leaving the
-/// work undone (the grader fails, so the run retries); otherwise commits
-/// the work and reports `verify`.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo '2.1.0 (Claude Code)'; exit 0; fi
 if [ -n "${CLAUDE_CODE_OAUTH_TOKEN+x}" ]; then
@@ -65,10 +38,8 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"'
 
 const DECOY_OAUTH: &str = "decoy-oauth-from-the-worker-env";
 
-/// The queued tasks, in the order an unscoped worker selects them.
 const TASKS: [&str; 6] = ["t1", "t2", "t3", "t4", "t5", "t6"];
 
-/// A random marker (account names and tokens): `prefix` + 24 hex chars.
 fn marker(prefix: &str) -> String {
     format!(
         "{prefix}{}",
@@ -111,8 +82,6 @@ fn text(output: &Output) -> String {
 }
 
 impl Env {
-    /// A repo adopted by flywheel with the queued [`TASKS`], each graded on
-    /// the agent having done the work. The store is not created here.
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -166,7 +135,6 @@ impl Env {
         std::fs::write(&file, format!("{token}\n")).unwrap();
     }
 
-    /// The agent refuses (session limit) only for these token hashes.
     fn refuse_hashes(&self, hashes: &[&str]) {
         let file = self.control().join("refuse");
         if hashes.is_empty() {
@@ -195,8 +163,6 @@ impl Env {
         self.base(args).output().unwrap()
     }
 
-    /// `fw worker --once ARGS` with the scripted agent first on PATH and
-    /// decoys for every auth variable in the worker's own environment.
     fn worker(&self, args: &[&str]) -> Output {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![self.root.join("bin")];
@@ -220,7 +186,6 @@ impl Env {
             .unwrap()
     }
 
-    /// The agent invocations so far: `[hash, api, auth, task]` each.
     fn invocations(&self) -> Vec<Vec<String>> {
         std::fs::read_to_string(self.control().join("agent.log"))
             .unwrap_or_default()
@@ -247,7 +212,6 @@ impl Env {
         db
     }
 
-    /// `(task_id, run_id, status)` of every run in this project, by task.
     fn runs(&self) -> Vec<(String, String, String)> {
         if !self.db_path().exists() {
             return Vec::new();
@@ -267,7 +231,6 @@ impl Env {
         .unwrap()
     }
 
-    /// The task ids holding a claim row in this project.
     fn claimed(&self) -> Vec<String> {
         if !self.db_path().exists() {
             return Vec::new();
@@ -282,7 +245,6 @@ impl Env {
             .unwrap()
     }
 
-    /// `(id, account, run_id)` of every pause row in this project.
     fn pause_rows(&self) -> Vec<(i64, Option<String>, String)> {
         let db = self.db();
         let mut stmt = db
@@ -309,15 +271,12 @@ impl Env {
             .clone()
     }
 
-    /// `fw show RUN --json`.
     fn show(&self, run_id: &str) -> Value {
         let out = self.fw(&["show", run_id, "--json"]);
         assert!(out.status.success(), "fw show {run_id}: {}", text(&out));
         serde_json::from_slice(&out.stdout).unwrap()
     }
 
-    /// The task's single run: it exists, is `status` in the store, and
-    /// `fw show --json` agrees. Returns its run id.
     fn assert_run(&self, task_id: &str, status: &str) -> String {
         let runs: Vec<_> = self
             .runs()
@@ -337,7 +296,6 @@ impl Env {
         run_id.clone()
     }
 
-    /// Every file under `dir` but `skip` whose bytes contain `needle`.
     fn files_containing(dir: &Path, needle: &str, skip: &[PathBuf]) -> Vec<PathBuf> {
         let mut hits = Vec::new();
         let mut stack = vec![dir.to_path_buf()];
@@ -377,8 +335,6 @@ fn a_refusal_under_one_account_pauses_only_that_account_until_cleared() {
     env.add_account(&name_a, &token_a);
     env.add_account(&name_b, &token_b);
 
-    // 1. A worker under A: attempt 1 leaves the work undone, attempt 2
-    //    does it. Both attempts receive A's token, nothing outranking it.
     std::fs::write(env.control().join("skip-once"), "").unwrap();
     let run = env.worker(&["--task", "t1", "--account", &name_a, "--max-retries", "1"]);
     assert_eq!(run.status.code(), Some(0), "{}", text(&run));
@@ -395,7 +351,6 @@ fn a_refusal_under_one_account_pauses_only_that_account_until_cleared() {
     }
     assert!(env.pauses().is_empty());
 
-    // 2. A is refused for its session limit: the pause carries A.
     env.refuse_hashes(&[&hash_a]);
     let run = env.worker(&["--task", "t2", "--account", &name_a, "--max-retries", "0"]);
     let refused_run = {
@@ -435,7 +390,6 @@ fn a_refusal_under_one_account_pauses_only_that_account_until_cleared() {
     );
     assert!(env.claimed().is_empty(), "{:?}", env.claimed());
 
-    // 3. The next A worker claims nothing and says why.
     let before = env.runs();
     let held = env.worker(&["--task", "t3", "--account", &name_a]);
     assert!(
@@ -447,8 +401,6 @@ fn a_refusal_under_one_account_pauses_only_that_account_until_cleared() {
     assert!(env.claimed().is_empty());
     assert_eq!(env.invocations().len(), 3);
 
-    // 4. In the same store a B worker and a default worker each claim and
-    //    verify a queued task, under their own credentials.
     let run = env.worker(&["--task", "t3", "--account", &name_b]);
     assert_eq!(run.status.code(), Some(0), "{}", text(&run));
     env.assert_run("t3", "done");
@@ -466,7 +418,6 @@ fn a_refusal_under_one_account_pauses_only_that_account_until_cleared() {
             "t3".into()
         ]
     );
-    // No --account: the worker's own environment, unchanged.
     assert_eq!(
         calls[4][..4],
         [
@@ -476,12 +427,10 @@ fn a_refusal_under_one_account_pauses_only_that_account_until_cleared() {
             "t4".into()
         ]
     );
-    // A's pause is still the only one, and still active.
     let pauses = env.pauses();
     assert_eq!(pauses.len(), 1, "{pauses:?}");
     assert_eq!(pauses[0]["active"], Value::Bool(true));
 
-    // 5. Clearing A's pause records who/how/why; A resumes.
     env.refuse_hashes(&[]);
     let reason = format!("limit reset early {}", marker("r-"));
     let clear = env.fw(&["pauses", "clear", "--account", &name_a, "--reason", &reason]);
@@ -520,9 +469,6 @@ fn a_refusal_under_one_account_pauses_only_that_account_until_cleared() {
         ]
     );
 
-    // 6. The tokens are in their token files and nowhere else under the
-    //    home (store + WAL, logs, transcripts, worktrees), nor in any
-    //    operator readout.
     let skip = [env.token_file(&name_a), env.token_file(&name_b)];
     let status = env.fw(&["status"]);
     let pauses_json = env.fw(&["pauses", "--json"]);
@@ -537,7 +483,6 @@ fn a_refusal_under_one_account_pauses_only_that_account_until_cleared() {
             );
         }
     }
-    // The control dir sits outside the home and holds hashes only.
     assert!(!env.control().starts_with(home(&env.root)));
     let log = std::fs::read_to_string(env.control().join("agent.log")).unwrap();
     assert!(!log.contains(&token_a) && !log.contains(&token_b));
@@ -551,8 +496,6 @@ fn a_pause_seeded_in_a_v10_store_holds_every_worker_after_the_upgrade() {
     env.add_account(&name_a, &token_a);
     env.add_account(&name_b, &token_b);
 
-    // The project's store at orchestrator schema v10 (before pause
-    // accounts), holding an active project-wide pause for this project.
     let until = chrono::Utc::now() + chrono::Duration::hours(2);
     let recorded = chrono::Utc::now() - chrono::Duration::minutes(1);
     {
@@ -571,7 +514,6 @@ fn a_pause_seeded_in_a_v10_store_holds_every_worker_after_the_upgrade() {
         raw.close().unwrap();
     }
 
-    // The real forward upgrade.
     let upgrade = env.fw(&["db", "upgrade"]);
     assert!(
         upgrade.status.success(),
@@ -599,7 +541,6 @@ fn a_pause_seeded_in_a_v10_store_holds_every_worker_after_the_upgrade() {
     assert_eq!(pauses[0]["active"], Value::Bool(true), "{}", pauses[0]);
     assert_eq!(pauses[0]["run_id"], Value::from("run-legacy-limit"));
 
-    // Workers under A, under B, and with no account each claim nothing.
     for args in [
         vec!["--account", name_a.as_str()],
         vec!["--account", name_b.as_str()],
@@ -616,7 +557,6 @@ fn a_pause_seeded_in_a_v10_store_holds_every_worker_after_the_upgrade() {
         assert!(env.invocations().is_empty(), "{args:?}: the agent ran");
     }
 
-    // Clearing it (`--all` covers pre-change pauses) releases them.
     let clear = env.fw(&[
         "pauses",
         "clear",

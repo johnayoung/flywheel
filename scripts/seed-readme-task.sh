@@ -1,12 +1,4 @@
 #!/usr/bin/env bash
-# Seed a throwaway README-rewrite task into this repo's project tasks dir
-# ($(fw project path --tasks)/active/) to smoke-test
-# the loop after changes. Repeatable: each run replaces the previous seed and
-# stamps a fresh task id so the store never sees it as already completed.
-#
-# Usage:
-#   scripts/seed-readme-task.sh
-#   cargo run -p flywheel -- worker --once
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

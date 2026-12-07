@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-# test-comment-limits.sh -- limits of the comment counter/gate: speed, coverage, no silent pass.
-#
-# 1. `comments.sh --check --base HEAD` finishes in under 10 s and reads exactly the
-#    in-scope file set (git ls-files by extension minus web/vendor/ and the counter
-#    fixtures), skipping none, with the same largest file as wc -l reports.
-# 2. In a throwaway worktree, an unterminated /* in a .rs file, and an unterminated
-#    string in a .js file, each make the gate fail naming that file.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

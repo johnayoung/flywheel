@@ -1,14 +1,3 @@
-//! Shared fixture for the `self_update_*` integration tests.
-//!
-//! Every run is confined to disposable dirs: `HOME` and `FLYWHEEL_HOME`
-//! are fresh temp dirs, every inherited `FLYWHEEL_*` variable (and
-//! `CARGO_TARGET_DIR`) is removed from the child environment, and the
-//! install dir is a temp dir seeded with copies of the `fw` under test.
-//! A fake `cargo` first on `PATH` logs its cwd and argv to a control dir
-//! outside the home and "builds" by copying the `fw` under test to both
-//! artifact paths with a random trailing marker (unique bytes per run,
-//! still executable). Nothing here signals a process it did not spawn.
-
 #![allow(dead_code)]
 
 use crate::script;
@@ -21,10 +10,6 @@ use std::process::{Child, Command, Output, Stdio};
 
 pub use script::write_script;
 
-/// The fake `cargo`. Control variables (all optional):
-/// `FAKE_CARGO_EXIT` exits with that code before building;
-/// `FAKE_CARGO_HOLD` waits for that file to exist (after touching
-/// `$FAKE_CARGO_HOLD.started`); `FAKE_CARGO_NOEXEC` leaves `fw` mode 0644.
 pub const FAKE_CARGO: &str = r#"#!/bin/sh
 printf '%s\t%s\n' "$(pwd -P)" "$*" >> "$FAKE_CARGO_CONTROL/cargo.log"
 if [ -n "$FAKE_CARGO_HOLD" ]; then
@@ -45,7 +30,6 @@ if [ -n "$FAKE_CARGO_NOEXEC" ]; then chmod 644 "$t/fw"; fi
 printf '%s\n' "$marker" >> "$FAKE_CARGO_CONTROL/markers"
 "#;
 
-/// The minimal flywheel manifest a scratch checkout carries.
 pub const FLYWHEEL_MANIFEST: &str = r#"[package]
 name = "flywheel"
 version = "0.0.0"
@@ -68,15 +52,11 @@ pub fn sha256(path: &Path) -> String {
     hex::encode(Sha256::digest(std::fs::read(path).unwrap()))
 }
 
-/// Copy a file through a `/bin/cp` child, so this process never holds a
-/// writable descriptor to an executable another thread may exec (ETXTBSY).
 pub fn copy_exe(from: &Path, to: &Path) {
     let status = Command::new("/bin/cp").arg(from).arg(to).status().unwrap();
     assert!(status.success(), "cp {} {}", from.display(), to.display());
 }
 
-/// `relative path -> sha256` of every file under `dir` (symlinks by
-/// target), minus `skip` (relative paths).
 pub fn manifest(dir: &Path, skip: &[&str]) -> BTreeMap<String, String> {
     fn walk(root: &Path, dir: &Path, skip: &[&str], out: &mut BTreeMap<String, String>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -137,7 +117,6 @@ fn git_command(dir: &Path) -> Command {
     command
 }
 
-/// One finished `fw self-update` run.
 #[derive(Debug)]
 pub struct Run {
     pub code: i32,
@@ -154,7 +133,6 @@ impl Run {
         }
     }
 
-    /// Every stdout line as JSON (panics on a non-JSON line).
     pub fn json_lines(&self) -> Vec<Value> {
         self.stdout
             .lines()
@@ -165,8 +143,6 @@ impl Run {
             .collect()
     }
 
-    /// The `--json` summary, asserting the stream shape: the eight steps in
-    /// order, each once, then exactly one summary.
     pub fn summary(&self) -> Value {
         let lines = self.json_lines();
         assert_eq!(lines.len(), STEPS.len() + 1, "{self:?}");
@@ -184,7 +160,6 @@ impl Run {
         summary
     }
 
-    /// `(step, status)` pairs from `--json` output.
     pub fn json_statuses(&self) -> Vec<(String, String)> {
         self.json_lines()
             .iter()
@@ -198,8 +173,6 @@ impl Run {
             .collect()
     }
 
-    /// `(step, status)` pairs from human output, asserting one line per
-    /// step in order and a final `self-update: <outcome>` line.
     pub fn human_statuses(&self) -> (Vec<(String, String)>, String) {
         let lines: Vec<&str> = self.stdout.lines().collect();
         let step_lines: Vec<&str> = lines
@@ -243,23 +216,15 @@ pub const STEPS: [&str; 8] = [
     "restart",
 ];
 
-/// The disposable world one test runs in.
 pub struct Fixture {
     _dir: tempfile::TempDir,
     pub root: PathBuf,
-    /// `HOME`.
     pub home: PathBuf,
-    /// `FLYWHEEL_HOME`.
     pub flywheel_home: PathBuf,
-    /// The fake `cargo`'s log dir (outside both homes).
     pub control: PathBuf,
-    /// Holds the fake `cargo`.
     pub bin: PathBuf,
-    /// The install dir, seeded with copies of the `fw` under test.
     pub install: PathBuf,
-    /// The bare `origin` the checkout was cloned from.
     pub origin: PathBuf,
-    /// A clean flywheel checkout (a clone of `origin`) at a landed HEAD.
     pub checkout: PathBuf,
 }
 
@@ -324,8 +289,6 @@ impl Fixture {
         }
     }
 
-    /// `fw self-update args...` in `cwd`, fully confined to this fixture.
-    /// The install dir is always explicit unless `args` names one.
     pub fn command(&self, cwd: &Path, args: &[&str]) -> Command {
         let mut command = Command::new(fw_under_test());
         command.arg("self-update").args(args);
@@ -377,7 +340,6 @@ impl Fixture {
         command.spawn().unwrap()
     }
 
-    /// The fake `cargo`'s invocations: `(cwd, argv)`.
     pub fn cargo_log(&self) -> Vec<(String, String)> {
         std::fs::read_to_string(self.control.join("cargo.log"))
             .unwrap_or_default()
@@ -389,7 +351,6 @@ impl Fixture {
             .collect()
     }
 
-    /// The marker of the fake `cargo`'s most recent completed build.
     pub fn last_marker(&self) -> Option<String> {
         std::fs::read_to_string(self.control.join("markers"))
             .ok()?
@@ -402,23 +363,18 @@ impl Fixture {
         git(&self.checkout, &["rev-parse", "HEAD"])
     }
 
-    /// The install dir's manifest.
     pub fn install_manifest(&self) -> BTreeMap<String, String> {
         manifest(&self.install, &[])
     }
 
-    /// The `FLYWHEEL_HOME` manifest minus the lock file.
     pub fn home_manifest(&self) -> BTreeMap<String, String> {
         manifest(&self.flywheel_home, &["self-update/lock"])
     }
 
-    /// The `HOME` manifest.
     pub fn user_home_manifest(&self) -> BTreeMap<String, String> {
         manifest(&self.home, &[])
     }
 
-    /// Assert both installed binaries end with `marker` and equal the
-    /// artifacts at `release`.
     pub fn assert_installed_from(&self, release: &Path, marker: &str) {
         for name in ["fw", "flywheel"] {
             let installed = self.install.join(name);
@@ -436,10 +392,6 @@ impl Fixture {
     }
 }
 
-// --- processes the drain tests spawn ------------------------------------------
-
-/// Clear every inherited `FLYWHEEL_*` / `FAKE_CARGO_*` variable and confine
-/// `command` to `home` / `flywheel_home`, with `extra_path` first on PATH.
 pub fn confine(command: &mut Command, home: &Path, flywheel_home: &Path, extra_path: &[&Path]) {
     for (key, _) in std::env::vars_os() {
         let key = key.to_string_lossy().into_owned();
@@ -453,8 +405,6 @@ pub fn confine(command: &mut Command, home: &Path, flywheel_home: &Path, extra_p
     command
         .env("HOME", home)
         .env("FLYWHEEL_HOME", flywheel_home)
-        // `fw eval` oracle runs take turns on a lock of the test's own,
-        // never the machine's test-suite lock this suite may already hold.
         .env("FLYWHEEL_EVAL_LOCK", home.join("eval-test-suite.lock"))
         .env("XDG_STATE_HOME", home.join("xdg-state"))
         .env("XDG_CONFIG_HOME", home.join("xdg-config"))
@@ -473,9 +423,6 @@ pub fn confine(command: &mut Command, home: &Path, flywheel_home: &Path, extra_p
         .env_remove("GIT_INDEX_FILE");
 }
 
-/// A git repo with one commit at `dir`, registered as a project of the
-/// home at `flywheel_home` (`fw project path` run there); returns the
-/// project dir.
 pub fn project_repo(dir: &Path, home: &Path, flywheel_home: &Path) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     git(dir, &["init", "-q", "-b", "main"]);
@@ -493,7 +440,6 @@ pub fn project_repo(dir: &Path, home: &Path, flywheel_home: &Path) -> PathBuf {
     PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
 }
 
-/// `(ppid, starttime, state)` of `pid`.
 pub fn stat_of(pid: u32) -> Option<(u32, u64, char)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (_, rest) = stat.rsplit_once(')')?;
@@ -505,12 +451,10 @@ pub fn stat_of(pid: u32) -> Option<(u32, u64, char)> {
     ))
 }
 
-/// Gone, or a zombie awaiting its reaper.
 pub fn gone(pid: u32) -> bool {
     stat_of(pid).is_none_or(|(_, _, state)| state == 'Z')
 }
 
-/// `/proc/<pid>/cmdline` as argv.
 pub fn argv_of(pid: u32) -> Vec<String> {
     std::fs::read(format!("/proc/{pid}/cmdline"))
         .unwrap_or_default()
@@ -520,7 +464,6 @@ pub fn argv_of(pid: u32) -> Vec<String> {
         .collect()
 }
 
-/// Live (non-zombie) children of `parent`.
 pub fn children_of(parent: u32) -> Vec<u32> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir("/proc").unwrap().flatten() {
@@ -537,7 +480,6 @@ pub fn children_of(parent: u32) -> Vec<u32> {
     out
 }
 
-/// Every live descendant of `root` (not `root` itself).
 pub fn descendants_of(root: u32) -> Vec<u32> {
     let mut out = Vec::new();
     let mut queue = vec![root];
@@ -579,9 +521,6 @@ pub fn wait_until<T>(
     }
 }
 
-/// Processes this test spawned (and their descendants, recorded as they
-/// are learned), SIGKILLed with their groups on drop so a failed
-/// assertion leaks nothing. Only pids the test itself started go in.
 #[derive(Default)]
 pub struct Spawned {
     children: Vec<Child>,
@@ -595,12 +534,10 @@ impl Spawned {
         pid
     }
 
-    /// Record a descendant of a spawned process.
     pub fn track(&mut self, pid: u32) {
         self.pids.push(pid);
     }
 
-    /// The child spawned with `pid`.
     pub fn child(&mut self, pid: u32) -> &mut Child {
         self.children.iter_mut().find(|c| c.id() == pid).unwrap()
     }
@@ -618,7 +555,6 @@ impl Drop for Spawned {
             signal(*pid, libc::SIGKILL);
         }
         for root in &roots {
-            // Group leaders (setsid) take their groups down with them.
             if let Ok(pgid) = libc::pid_t::try_from(*root) {
                 signal_group(pgid, libc::SIGKILL);
             }
@@ -637,7 +573,6 @@ fn signal_group(pgid: libc::pid_t, sig: libc::c_int) {
     }
 }
 
-/// `command` runs as the leader of a new session and process group.
 pub fn new_session(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     // SAFETY: setsid(2) is async-signal-safe and touches no memory.
@@ -651,8 +586,6 @@ pub fn new_session(command: &mut Command) {
     }
 }
 
-/// A running `fw hub serve` for a fixture home (state dir
-/// `$FLYWHEEL_HOME/hub`, the default).
 pub struct Hub {
     pub pid: u32,
     pub port: u16,
@@ -660,8 +593,6 @@ pub struct Hub {
 }
 
 impl Hub {
-    /// Start `program hub serve --port 0` confined to `home` /
-    /// `flywheel_home`, with `extra_path` first on PATH.
     pub fn start(
         spawned: &mut Spawned,
         program: &Path,
@@ -697,7 +628,6 @@ impl Hub {
         Self { pid, port, token }
     }
 
-    /// One HTTP request with the hub token: `(status, JSON body)`.
     pub fn http(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
         use std::io::{Read, Write};
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", self.port)).unwrap();
@@ -733,8 +663,6 @@ impl Hub {
         )
     }
 
-    /// A workspace holding `folder`, and a hub worker session started in
-    /// it: `(session id, the session's wrapper pid)`.
     pub fn start_worker(&self, folder: &Path) -> (String, u32) {
         let (code, workspace) = self.http(
             "POST",
@@ -776,7 +704,6 @@ fn dechunk(body: &str) -> String {
     out
 }
 
-/// The `fw worker` child of a hub worker session's wrapper `wrapper`.
 pub fn worker_under(wrapper: u32) -> u32 {
     wait_until(
         "the hub worker process",
@@ -789,9 +716,6 @@ pub fn worker_under(wrapper: u32) -> u32 {
     )
 }
 
-// --- project stores the stores tests seed and inspect -------------------------
-
-/// `fw args...` in `cwd`, confined to `home` / `flywheel_home`.
 pub fn fw_confined(cwd: &Path, home: &Path, flywheel_home: &Path, args: &[&str]) -> Output {
     let mut command = Command::new(fw_under_test());
     command
@@ -804,7 +728,6 @@ pub fn fw_confined(cwd: &Path, home: &Path, flywheel_home: &Path, args: &[&str])
     command.output().unwrap()
 }
 
-/// The project id a project dir is named by.
 pub fn project_id_of(project_dir: &Path) -> String {
     project_dir
         .file_name()
@@ -813,10 +736,6 @@ pub fn project_id_of(project_dir: &Path) -> String {
         .into_owned()
 }
 
-/// Build `db` from the frozen previous-version DDL (run store v14,
-/// orchestrator store v9, both WAL) with rows in both halves: run rows in
-/// partition `project_id` (v14 is already partitioned), orchestrator rows
-/// unkeyed (v9 predates the partition, so the upgrade assigns it).
 pub fn seed_behind_store(db: &Path, project_id: &str) {
     let conn = rusqlite::Connection::open(db).unwrap();
     conn.execute_batch(include_str!(
@@ -861,7 +780,6 @@ fn open_read_only(db: &Path) -> rusqlite::Connection {
     rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
 }
 
-/// `(run, orchestrator)` schema versions `db` records.
 pub fn store_versions(db: &Path) -> (Option<i64>, Option<i64>) {
     let conn = open_read_only(db);
     let read = |table: &str| match conn.query_row(
@@ -877,9 +795,6 @@ pub fn store_versions(db: &Path) -> (Option<i64>, Option<i64>) {
     (read("schema_version"), read("orchestrator_schema_version"))
 }
 
-/// A `.dump`-equivalent of `db`, read through its own connection: every
-/// schema object's SQL, then every table's rows (sorted), so two stores
-/// with equal content dump equal.
 pub fn store_dump(db: &Path) -> String {
     let conn = open_read_only(db);
     let mut out = String::new();
@@ -923,7 +838,6 @@ pub fn store_dump(db: &Path) -> String {
     out
 }
 
-/// Every `(table, project_id)` value of the tables that carry the column.
 pub fn partition_values(db: &Path) -> Vec<(String, String)> {
     let conn = open_read_only(db);
     let tables: Vec<String> = conn
@@ -960,14 +874,6 @@ pub fn partition_values(db: &Path) -> Vec<(String, String)> {
     out
 }
 
-// --- hubs a self-update hands off ---------------------------------------------
-
-/// Stops whatever hub serves a fixture home when dropped -- the one a
-/// test started, or the process a self-update handed it off to (spawned
-/// by the test's own run) -- with `fw hub stop --force`, then SIGKILLs
-/// every pid it was told about and every pid listed in its pid files
-/// (agents the test's processes started). Declare it after the
-/// [`Spawned`] it complements so it runs first.
 pub struct HubCleanup {
     program: PathBuf,
     home: PathBuf,
@@ -987,19 +893,15 @@ impl HubCleanup {
         }
     }
 
-    /// Kill `pid` (and what runs under it) at drop: a process the test's
-    /// own processes started.
     pub fn track(&mut self, pid: u32) {
         self.pids.push(pid);
     }
 
-    /// The pid `server.json` names now.
     pub fn hub_pid(&self) -> Option<u32> {
         server_pid(&self.flywheel_home)
     }
 }
 
-/// Whether `pid` runs with `FLYWHEEL_HOME=<flywheel_home>`.
 pub fn of_home(pid: u32, flywheel_home: &Path) -> bool {
     let wanted = format!("FLYWHEEL_HOME={}", flywheel_home.display());
     std::fs::read(format!("/proc/{pid}/environ"))
@@ -1008,7 +910,6 @@ pub fn of_home(pid: u32, flywheel_home: &Path) -> bool {
         .any(|kv| kv == wanted.as_bytes())
 }
 
-/// The pid this home's `server.json` names.
 pub fn server_pid(flywheel_home: &Path) -> Option<u32> {
     let text = std::fs::read_to_string(flywheel_home.join("hub/server.json")).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
@@ -1034,8 +935,6 @@ impl Drop for HubCleanup {
         let _ = stop.status();
         for file in &self.pid_files {
             let listed = std::fs::read_to_string(file).unwrap_or_default();
-            // A listed pid may have been reused: only one still running
-            // with this home in its environment is the test's.
             doomed.extend(
                 listed
                     .lines()
@@ -1053,10 +952,6 @@ impl Drop for HubCleanup {
     }
 }
 
-// --- fw eval fixtures -----------------------------------------------------------
-
-/// A store at `db` (partition `project_id`) with run `run_id` of `task_id`
-/// done on its first attempt and landed as `landed` (a merge).
 pub fn seed_landed_run(db: &Path, project_id: &str, task_id: &str, run_id: &str, landed: &str) {
     use chrono::{Duration, TimeZone, Utc};
     use flywheel_core::events::{DomainEvent, DomainEventPayload, Landed};
@@ -1095,7 +990,6 @@ pub fn seed_landed_run(db: &Path, project_id: &str, task_id: &str, run_id: &str,
         .unwrap();
 }
 
-/// Every file named `name` under `dir`.
 pub fn files_named(dir: &Path, name: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];

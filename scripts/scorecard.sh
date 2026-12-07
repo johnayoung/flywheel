@@ -1,54 +1,4 @@
 #!/usr/bin/env bash
-# scorecard.sh -- print one JSON object of repo-health / performance metrics.
-#
-# Used by the improvement loop to compare a candidate change against the last
-# kept baseline. Progress goes to stderr; stdout carries only the JSON.
-#
-# Usage:
-#   scripts/scorecard.sh [--skip-coverage] [--skip-build] [--skip-tests]
-#                        [--skip-clippy] [--skip-bench] [--fast]
-#                        [--list-unwrap-sites]
-#
-#   --fast   = --skip-coverage --skip-build --skip-bench (static metrics,
-#              clippy, and test time only). Default runs every section.
-#   A skipped section reports null for its fields.
-#
-# Metrics and method:
-#   coverage_line_pct      cargo llvm-cov --workspace --summary-only --json,
-#                          totals.lines.percent (needs cargo-llvm-cov).
-#   unwrap_expect_nontest  `.unwrap()` and `.expect(` method calls in
-#                          crates/*/src/**/*.rs, excluding test-only code.
-#                          Each file is lexed into Rust tokens (line, nested
-#                          block and doc comments dropped; string, raw string
-#                          r#"..."#, byte/C-string and char literals made
-#                          opaque, multi-line included; lifetimes told apart
-#                          from chars), so braces or calls inside literals
-#                          never count. Excluded: files named tests.rs or
-#                          *_tests.rs or under a `tests` directory; every item
-#                          carrying #[test], #[cfg(test)] or
-#                          #[cfg(all(.., test, ..))] (skipped to its `;` at
-#                          depth 0 or the balanced close of its first `{`);
-#                          files with an inner #![cfg(test)]; and the file /
-#                          directory of every out-of-line `#[cfg(test)] mod
-#                          x;`. --list-unwrap-sites prints each counted
-#                          file:line to stderr for auditing.
-#   largest_module_loc     max line count over the same non-test file set,
-#                          with its path (largest_module_path).
-#   clippy_pedantic_warnings  distinct (file, line, col, lint) clippy
-#                          warnings from cargo clippy --workspace
-#                          --all-targets -- -W clippy::pedantic.
-#   clean_build_secs       proxy: wall-clock of cargo build --release
-#                          -p flywheel after cargo clean --release for the
-#                          seven workspace crates only (third-party deps stay
-#                          cached), so it measures our own compile cost.
-#   test_secs              wall-clock of cargo test --workspace after the
-#                          test binaries are pre-built (--no-run), i.e. test
-#                          execution time, not compile time.
-#   release_binary_bytes   size of target/release/flywheel.
-#   bench_median_ns        criterion median point estimate per bench id
-#                          (<group>/<bench>) from
-#                          target/criterion/*/*/new/estimates.json, after a
-#                          fresh cargo bench of the workspace bench targets.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -85,7 +35,6 @@ trap 'rm -rf "$tmp"' EXIT
 now_secs() { date +%s.%N; }
 elapsed() { python3 -c "import sys; print(round(float(sys.argv[2]) - float(sys.argv[1]), 2))" "$1" "$2"; }
 
-# --- static metrics ----------------------------------------------------------------
 log "static source metrics"
 python3 - "$REPO_ROOT" "$list_unwrap_sites" > "$tmp/static.json" <<'PY'
 import json, pathlib, re, sys
@@ -347,7 +296,6 @@ json.dump(
 )
 PY
 
-# --- coverage ----------------------------------------------------------------------
 coverage=null
 if [[ $skip_coverage -eq 0 ]]; then
   if ! cargo llvm-cov --version >/dev/null 2>&1; then
@@ -360,7 +308,6 @@ if [[ $skip_coverage -eq 0 ]]; then
   coverage="$(python3 -c "import json,sys; print(round(json.load(open(sys.argv[1]))['data'][0]['totals']['lines']['percent'], 2))" "$tmp/cov.json")"
 fi
 
-# --- clippy pedantic ---------------------------------------------------------------
 pedantic=null
 if [[ $skip_clippy -eq 0 ]]; then
   log "clippy pedantic"
@@ -388,7 +335,6 @@ PY
 )"
 fi
 
-# --- clean build + binary size -----------------------------------------------------
 build_secs=null
 binary_bytes=null
 if [[ $skip_build -eq 0 ]]; then
@@ -402,7 +348,6 @@ if [[ $skip_build -eq 0 ]]; then
   binary_bytes="$(stat -c %s target/release/flywheel 2>/dev/null || stat -f %z target/release/flywheel)"
 fi
 
-# --- test wall-clock ---------------------------------------------------------------
 test_secs=null
 if [[ $skip_tests -eq 0 ]]; then
   log "cargo test (pre-build, then timed run)"
@@ -412,7 +357,6 @@ if [[ $skip_tests -eq 0 ]]; then
   test_secs="$(elapsed "$start" "$(now_secs)")"
 fi
 
-# --- benches -----------------------------------------------------------------------
 echo '{}' > "$tmp/bench.json"
 benches=null
 if [[ $skip_bench -eq 0 ]]; then
@@ -433,7 +377,6 @@ PY
   benches=present
 fi
 
-# --- assemble ----------------------------------------------------------------------
 python3 - "$tmp/static.json" "$tmp/bench.json" \
   "$coverage" "$pedantic" "$build_secs" "$test_secs" "$binary_bytes" "$benches" \
   "$(git rev-parse HEAD)" <<'PY'

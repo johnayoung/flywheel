@@ -1,29 +1,3 @@
-//! `fw db upgrade`: migrate a project's store in place to this build's
-//! schema.
-//!
-//! Every store verb refuses a store whose recorded schema version is behind
-//! this build (naming this verb) rather than migrating it implicitly. The
-//! upgrade migrates both halves of the store -- the core run tables and the
-//! orchestrator's coordination tables -- each in its own transaction, from
-//! any older supported version, filling the `project_id` partition column of
-//! existing rows with the project the store is bound to. It is idempotent: a
-//! second run, or a run against a store whose tables are already partitioned
-//! but whose version row is behind, succeeds and only fixes the version.
-//!
-//! Which store: the cwd project's (sqlite at
-//! `$FLYWHEEL_HOME/projects/<id>/flywheel.sqlite`, or the configured
-//! postgres DSN, partition = the project id); `--project ID` that known
-//! project's store, resolved from the home without the cwd (partition =
-//! ID, the same store and result as running inside its repo); `--db PATH`
-//! that sqlite file, which skips project resolution and binds the
-//! documented `default` partition.
-//!
-//! `fw db status [--project ID | --db PATH] [--json]` reads, without
-//! creating or changing anything, the recorded run and orchestrator schema
-//! versions of that store next to this build's targets -- the
-//! machine-readable surface `fw self-update` asks a freshly built `fw`
-//! for, so planning never trusts the running binary's constants.
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -44,7 +18,6 @@ use flywheel_orchestrator::workflow::{load_effective_policy, resolve_db_path, st
 
 pub const DB_VERB: &str = "db";
 
-/// `fw db --help`.
 pub const DB_USAGE: &str = "usage: fw db upgrade [--project ID | --db PATH]
        fw db status [--project ID | --db PATH] [--json]
 
@@ -74,7 +47,6 @@ struct UpgradeArgs {
     json: bool,
 }
 
-/// Parse `upgrade` (`allow_json = false`) or `status` flags.
 fn parse_args(args: &[String], allow_json: bool) -> Result<UpgradeArgs, String> {
     let mut parsed = UpgradeArgs::default();
     let mut iter = args.iter();
@@ -114,7 +86,6 @@ fn parse_upgrade(args: &[String]) -> Result<UpgradeArgs, String> {
     parse_args(args, false)
 }
 
-/// Run `fw db ...` (`args` excludes the verb).
 pub fn run_db(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match args.first().map(String::as_str) {
         Some("-h" | "--help") | None => {
@@ -157,7 +128,6 @@ pub fn run_db(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
     }
 }
 
-/// A store and the partition its rows belong to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreTarget {
     Sqlite { path: PathBuf, partition: String },
@@ -172,8 +142,6 @@ impl StoreTarget {
     }
 }
 
-/// The store `fw db` operates on: `--project ID`'s, `--db PATH`, or the
-/// cwd project's. `Err((message, exit code))`.
 fn resolve_target(args: &UpgradeArgs, err: &mut dyn Write) -> Result<StoreTarget, (String, i32)> {
     if let Some(id) = args.project.as_deref() {
         let home = Home::from_env().map_err(|e| (e.to_string(), 2))?;
@@ -183,9 +151,6 @@ fn resolve_target(args: &UpgradeArgs, err: &mut dyn Write) -> Result<StoreTarget
         }
         return Ok(target);
     }
-    // An explicit --db names the store, so the cwd project is not resolved
-    // (and the partition is the documented default); otherwise the cwd
-    // repo's home project supplies the store and the partition.
     let policy = if args.db.is_some() {
         None
     } else {
@@ -218,10 +183,6 @@ fn resolve_target(args: &UpgradeArgs, err: &mut dyn Write) -> Result<StoreTarget
     })
 }
 
-/// The store of the known project `id` and the config warnings, resolved
-/// from the home alone -- its meta.json, the user and personal config, the
-/// repo file at its recorded path (honored only when trusted), and
-/// `FLYWHEEL_PG_DSN` -- writing nothing. Partition = `id`.
 pub fn project_store(home: &Home, id: &str) -> Result<(StoreTarget, Vec<String>), String> {
     let paths = home.project(id);
     let meta = home::read_meta(&paths)
@@ -314,8 +275,6 @@ fn upgrade_postgres(dsn: &str, partition: &str) -> Result<Vec<String>, String> {
     ))
 }
 
-/// The versions a store records: `None` for a sentinel that is missing or
-/// unreadable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Versions {
     pub run: Option<u32>,
@@ -329,9 +288,6 @@ fn version_of(recorded: Recorded) -> Option<u32> {
     }
 }
 
-/// The versions the sqlite file at `path` records, read through a
-/// read-only connection (nothing is created, migrated, or checkpointed);
-/// `Ok(None)` when no file exists.
 pub fn sqlite_versions(path: &Path) -> Result<Option<Versions>, String> {
     if !path.is_file() {
         return Ok(None);
@@ -355,8 +311,6 @@ pub fn sqlite_versions(path: &Path) -> Result<Option<Versions>, String> {
     }))
 }
 
-/// The versions the Postgres store at `dsn` records; `Ok(None)` when it
-/// holds neither sentinel. Unreachable is an error naming the redacted DSN.
 pub fn postgres_versions(dsn: &str) -> Result<Option<Versions>, String> {
     let recorded =
         PostgresStore::recorded_versions(dsn, DEFAULT_SCHEMA, &[VERSION_TABLE, ORCH_VERSION_TABLE])

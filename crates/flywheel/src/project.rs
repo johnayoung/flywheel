@@ -1,16 +1,3 @@
-//! `fw project`: the projects the flywheel home knows.
-//!
-//! * `fw project ls [--json]` -- every project, `{id, path}`.
-//! * `fw project prune` -- remove project dirs whose recorded repo is gone
-//!   or no longer carries that id; prints what it removed.
-//! * `fw project relink [PATH]` -- re-point the cwd repo's id at an existing
-//!   project dir (recovery after a re-clone or a lost `.git/config` key).
-//! * `fw project path [--root|--specs|--tasks|--logs|--worktrees|--held-out]`
-//!   -- the absolute dir of the cwd project (created if missing), so skills
-//!   and scripts never hard-code a path.
-//!
-//! Identity and the home layout live in `flywheel_orchestrator::home`.
-
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -20,10 +7,8 @@ use flywheel_orchestrator::home::{
 };
 use flywheel_orchestrator::workflow::{load_project_config, notice_legacy_layout};
 
-/// The verb name.
 pub const PROJECT_VERB: &str = "project";
 
-/// `fw project --help`.
 pub const PROJECT_USAGE: &str =
     "usage: fw project <ls [--json] | prune | relink [PATH] | path [FLAG]>
 
@@ -42,7 +27,6 @@ $FLYWHEEL_HOME/projects/<id>/ (default ~/.flywheel).
                  --tasks, --logs, --worktrees, --held-out
 ";
 
-/// Run `fw project ...` (`args` excludes the verb); returns the exit code.
 pub fn run_with(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let Some(sub) = args.first() else {
         let _ = err.write_all(PROJECT_USAGE.as_bytes());
@@ -96,7 +80,6 @@ pub fn run_with(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
     }
 }
 
-/// One `fw project path` directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathKind {
     Root,
@@ -108,7 +91,6 @@ pub enum PathKind {
 }
 
 impl PathKind {
-    /// Every kind with its flag, in `--help` order.
     pub const ALL: [(PathKind, &'static str); 6] = [
         (PathKind::Root, "--root"),
         (PathKind::Specs, "--specs"),
@@ -125,7 +107,6 @@ impl PathKind {
             .map(|(kind, _)| *kind)
     }
 
-    /// This kind's directory under `project`.
     pub fn dir(self, project: &Project) -> PathBuf {
         let paths = &project.paths;
         match self {
@@ -139,11 +120,6 @@ impl PathKind {
     }
 }
 
-/// The project the working directory's invocations use: the cwd repo's
-/// project, re-bound to the `project_id` its effective config names (a
-/// shared project dir), loaded read-only -- an untrusted `.flywheel.toml`
-/// is warned about and ignored. Writes nothing into the repo tree beyond
-/// the `.git/config` id.
 pub fn cwd_bound_project() -> Result<Project, ConfigError> {
     let home = Home::from_env()?;
     let cwd = std::env::current_dir().map_err(|err| {
@@ -255,8 +231,6 @@ mod tests {
         )
     }
 
-    /// `flywheel-hub` cannot depend on the orchestrator, so it mirrors the
-    /// home rule; this pins its default state dir to `Home::hub_dir`.
     #[test]
     fn the_hub_default_state_dir_is_the_homes_hub_dir() {
         use flywheel_orchestrator::home::home_from;

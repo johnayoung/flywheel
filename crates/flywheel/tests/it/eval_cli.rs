@@ -1,8 +1,3 @@
-//! `fw eval set`: build a draft from a project's past runs, validate it,
-//! freeze it, and read it back -- through the real binary, in a confined
-//! home, against a store seeded with a landed run whose held-out oracle
-//! discriminates its base from its landed commit.
-
 use crate::support;
 
 use chrono::{Duration, TimeZone, Utc};
@@ -31,7 +26,6 @@ fn a_landed_run_becomes_a_validated_frozen_set() {
     let project = project_repo(&repo, &home, &fly);
     let id = project_id_of(&project);
 
-    // The work: one commit with the run's trailer, making a.txt say 2.
     std::fs::write(repo.join("a.txt"), "1\n").unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-qm", "base", "--no-gpg-sign"]);
@@ -49,7 +43,6 @@ fn a_landed_run_becomes_a_validated_frozen_set() {
     );
     let landed = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
 
-    // The task, its held-out registration, and its oracle in the project home.
     let phase = project.join("tasks/archive/01-x");
     std::fs::create_dir_all(&phase).unwrap();
     std::fs::write(
@@ -73,7 +66,6 @@ fn a_landed_run_becomes_a_validated_frozen_set() {
     )
     .unwrap();
 
-    // The store: one run that landed `landed` on its first attempt.
     let store = SqliteStore::open_partition(project.join("flywheel.sqlite"), &id).unwrap();
     let t0 = Utc.with_ymd_and_hms(2026, 11, 10, 9, 0, 0).unwrap();
     let mut lc = Lifecycle::new("two").with_run_id("run-1");
@@ -169,7 +161,6 @@ fn a_landed_run_becomes_a_validated_frozen_set() {
     let manifest: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(manifest["tasks"][0]["base"], base.as_str());
     assert_eq!(manifest["tasks"][0]["parallel_safe"], true);
-    // The set's oracle names no live home path: it was tokenized.
     let reg =
         std::fs::read_to_string(project.join("evals/sets/core/v1/oracles/two/registration.json"))
             .unwrap();

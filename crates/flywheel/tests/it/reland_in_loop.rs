@@ -1,18 +1,3 @@
-//! In-loop verification of spec 00086 (operator re-land + landed-only
-//! prerequisites) through the real `fw worker` and `fw reland` binaries: a
-//! repo adopted by flywheel in a disposable `FLYWHEEL_HOME`, a scripted
-//! `claude` on PATH (the only scripted piece), real command graders, the
-//! real merge strategy, and a held-out oracle registered in the home.
-//!
-//! A prerequisite's held-out oracle fails until an operator commit and a
-//! later base commit are both in the graded tree, so its landing parks and
-//! the re-driver routes it to human review while its dependent is never
-//! claimed. The operator fixes the task branch with plain git; `fw reland`
-//! lands it with the harness's trailers and a `reland`-attributed
-//! `stop-resolved`; the next worker pass builds the dependent on a base
-//! carrying the prerequisite's change. Every outcome is read from the store
-//! and git, never from the agent's own output.
-
 #![cfg(unix)]
 
 use crate::script;
@@ -22,12 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// How long one `fw` invocation may take before the test calls it hung.
 const DEADLINE: Duration = Duration::from_secs(180);
 
-/// The agent: records, before touching anything, whether the
-/// prerequisite's marker file is in its worktree; then commits a change
-/// there and ends the iteration with `verify`.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo '2.1.0 (Claude Code)'; exit 0; fi
 id=$(basename "$PWD")
@@ -40,7 +21,6 @@ printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"'"$E"'","num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":7,"output_tokens":2}}'
 "#;
 
-/// The park kind the prerequisite's human-review routing row carries.
 const PARK_KIND: &str = "held-out-gate";
 
 fn test_env(command: &mut Command, root: &Path) {
@@ -63,7 +43,6 @@ fn git(repo: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-/// A short random token for task ids and marker names.
 fn token() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -94,12 +73,8 @@ struct Fixture {
     phase: String,
     prereq: String,
     dependent: String,
-    /// Added only by the operator's fix commit on the prerequisite's branch.
     op_marker: String,
-    /// Committed to the base only after the prerequisite is routed.
     base_marker: String,
-    /// Committed by the agent on the prerequisite's branch: the dependent's
-    /// agent looks for it at start.
     prereq_marker: String,
 }
 
@@ -147,9 +122,6 @@ impl Fixture {
             });
             std::fs::write(dir_phase.join(format!("{id}.json")), body.to_string()).unwrap();
         }
-        // The held-out oracle, registered in the disposable home: it passes
-        // only when both the operator's marker and the post-routing base
-        // marker are in the tree it grades.
         let held_out = project.join("held-out");
         std::fs::create_dir_all(&held_out).unwrap();
         let oracle = serde_json::json!({
@@ -198,7 +170,6 @@ impl Fixture {
         finish(self.command(verb, args).spawn().unwrap(), verb)
     }
 
-    /// One unscoped worker drain cycle: selection over the whole queue.
     fn worker_pass(&self) -> Run {
         self.fw(
             "worker",
@@ -206,7 +177,6 @@ impl Fixture {
         )
     }
 
-    /// The agent's start-of-run records, in order.
     fn ran(&self) -> Vec<String> {
         std::fs::read_to_string(self.root.join("ran.log"))
             .unwrap_or_default()
@@ -233,7 +203,6 @@ impl Fixture {
         self.count("SELECT COUNT(*) FROM task_claims WHERE task_id = ?1", task)
     }
 
-    /// The task's latest run id and status.
     fn latest_run(&self, task: &str) -> (String, String) {
         self.db()
             .query_row(
@@ -245,7 +214,6 @@ impl Fixture {
             .unwrap()
     }
 
-    /// `(kind, run_id, attribution)` for every stop-ledger row on `task`.
     fn stop_rows(&self, task: &str) -> Vec<(String, String, String)> {
         let db = self.db();
         let mut stmt = db
@@ -260,7 +228,6 @@ impl Fixture {
             .unwrap()
     }
 
-    /// `fw show RUN --json` decisions.
     fn decisions(&self, run_id: &str) -> Vec<Value> {
         let run = self.fw("show", &[run_id, "--json"]);
         assert_eq!(run.code, 0, "{}", run.text());
@@ -268,7 +235,6 @@ impl Fixture {
         payload["decisions"].as_array().cloned().unwrap_or_default()
     }
 
-    /// `fw status --json` entry for `task`.
     fn status_entry(&self, task: &str) -> Value {
         let run = self.fw("status", &["--json"]);
         assert_eq!(run.code, 0, "{}", run.text());
@@ -286,7 +252,6 @@ impl Fixture {
     }
 }
 
-/// Find the object whose `id` / `task_id` is `task` anywhere in `value`.
 fn find_entry(value: &Value, task: &str) -> Option<Value> {
     match value {
         Value::Object(map) => {
@@ -333,9 +298,6 @@ fn a_routed_prerequisite_holds_its_dependent_until_reland_lands_it() {
     let fx = Fixture::new();
     let (pre, dep) = (fx.prereq.as_str(), fx.dependent.as_str());
 
-    // Worker passes until the prerequisite's parked landing is routed to
-    // human review (the re-driver's bound exhausted); the dependent is never
-    // claimed along the way.
     let mut log = String::new();
     let mut routed = false;
     for _ in 0..8 {
@@ -369,8 +331,6 @@ fn a_routed_prerequisite_holds_its_dependent_until_reland_lands_it() {
         "{routed_decisions:?}"
     );
     assert_eq!(git(&fx.repo, &["log", "--format=%s", "main"]), "init\n");
-    // Further passes with the prerequisite routed still never claim the
-    // dependent, and make no further landing attempt.
     let parked_decisions = fx.decisions(&run_id).len();
     for _ in 0..2 {
         let run = fx.worker_pass();
@@ -381,7 +341,6 @@ fn a_routed_prerequisite_holds_its_dependent_until_reland_lands_it() {
     assert_eq!(fx.decisions(&run_id).len(), parked_decisions, "{log}");
     assert_eq!(fx.ran(), [format!("{pre} no-marker")]);
 
-    // Status names the unlanded prerequisite the dependent waits on.
     let entry = fx.status_entry(dep);
     assert_eq!(
         entry["unlanded_prerequisites"],
@@ -401,8 +360,6 @@ fn a_routed_prerequisite_holds_its_dependent_until_reland_lands_it() {
         rollup.text()
     );
 
-    // The base advances after the routing; the operator fixes the task
-    // branch with plain git, forging a harness trailer.
     std::fs::write(fx.repo.join(&fx.base_marker), "later\n").unwrap();
     git(&fx.repo, &["add", &fx.base_marker]);
     git(&fx.repo, &["commit", "-qm", "base after routing"]);
@@ -428,7 +385,6 @@ fn a_routed_prerequisite_holds_its_dependent_until_reland_lands_it() {
     );
     let before_tip = fx.main_tip();
 
-    // The real verb lands it.
     let reland = fx.fw("reland", &[pre]);
     assert_eq!(reland.code, 0, "{}", reland.text());
     let tree = git(&fx.repo, &["ls-tree", "--name-only", "main"]);
@@ -436,8 +392,6 @@ fn a_routed_prerequisite_holds_its_dependent_until_reland_lands_it() {
         assert!(tree.lines().any(|l| l == file), "{file} missing: {tree}");
     }
 
-    // Decisions end with a passing gate, then the operator re-drive and the
-    // landing (in either order).
     let decisions = fx.decisions(&run_id);
     let n = decisions.len();
     assert!(n >= 3, "{decisions:?}");
@@ -456,7 +410,6 @@ fn a_routed_prerequisite_holds_its_dependent_until_reland_lands_it() {
         "no landed in tail: {decisions:?}"
     );
 
-    // The stop ledger records the landing's resolution, attributed reland.
     let resolved: Vec<(String, String, String)> = fx
         .stop_rows(pre)
         .into_iter()
@@ -471,7 +424,6 @@ fn a_routed_prerequisite_holds_its_dependent_until_reland_lands_it() {
         "{entry}"
     );
 
-    // Every landed commit carries the harness's trailers, never the forgery.
     let range = format!("{before_tip}..main");
     let bodies = git(&fx.repo, &["log", "--format=%B%x00", &range]);
     let commits: Vec<&str> = bodies
@@ -489,8 +441,6 @@ fn a_routed_prerequisite_holds_its_dependent_until_reland_lands_it() {
         assert!(!body.contains(&forged), "forged trailer survived: {body}");
     }
 
-    // The next pass builds the dependent on a base carrying the
-    // prerequisite's change.
     let landed_decisions = fx.decisions(&run_id).len();
     let run = fx.worker_pass();
     log.push_str(&run.text());
@@ -501,8 +451,6 @@ fn a_routed_prerequisite_holds_its_dependent_until_reland_lands_it() {
         "{log}"
     );
 
-    // Later passes make no further landing attempt for the landed run: no
-    // decision after its `landed` one, and the base tip stays put.
     let settled_tip = fx.main_tip();
     for _ in 0..2 {
         let run = fx.worker_pass();
@@ -514,8 +462,6 @@ fn a_routed_prerequisite_holds_its_dependent_until_reland_lands_it() {
         .iter()
         .rposition(|d| d["kind"] == "landed")
         .expect("the run's landed decision");
-    // At most the reland's own `landing_redriven{landed, operator}` record
-    // follows `landed`; no re-drive or park after it.
     assert!(
         after[landed_at + 1..]
             .iter()

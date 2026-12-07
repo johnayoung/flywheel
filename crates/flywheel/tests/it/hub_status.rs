@@ -1,9 +1,3 @@
-//! `fw hub` agent status through the real binaries: `fw hub serve` launches
-//! scripted stand-ins for `claude` and `codex`, and this test runs the hook
-//! commands the hub registered -- the real `fw hub report` -- exactly as the
-//! agent CLIs would (Claude Code: the `--settings` hook argv with the event
-//! JSON on stdin; Codex: the `-c notify=[...]` argv plus the payload).
-
 #![cfg(unix)]
 
 use serde_json::{Value, json};
@@ -27,7 +21,6 @@ impl Drop for Server {
     }
 }
 
-/// Minimal HTTP/1.1 against the hub (bearer auth, JSON, `Connection: close`).
 fn http(server: &Server, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
     let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
     stream
@@ -47,7 +40,6 @@ fn http(server: &Server, method: &str, path: &str, body: Option<Value>) -> (u16,
     stream.read_to_string(&mut raw).unwrap();
     let (head, payload) = raw.split_once("\r\n\r\n").unwrap();
     let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
-    // The hub answers small JSON bodies with Content-Length (no chunking).
     let value = serde_json::from_str(payload).unwrap_or(Value::Null);
     (status, value)
 }
@@ -110,7 +102,6 @@ fn start(dir: &Path) -> Server {
         .next()
         .and_then(|p| p.trim().parse().ok())
         .unwrap_or_else(|| panic!("unexpected banner {first:?}"));
-    // Keep draining stdout so the server never blocks on it.
     std::thread::spawn(move || for _ in lines {});
     let token = std::fs::read_to_string(dir.join("state/token"))
         .unwrap()
@@ -119,8 +110,6 @@ fn start(dir: &Path) -> Server {
     Server { child, port, token }
 }
 
-/// Run one hook command (argv + stdin) with the session's environment, as
-/// the agent CLI would; it must succeed silently on stdout.
 fn run_hook(argv: &[String], env: &HashMap<String, String>, stdin: &str) {
     let mut child = Command::new(&argv[0])
         .args(&argv[1..])
@@ -171,7 +160,6 @@ fn claude_hook(settings: &Value, event: &str, matcher: Option<&str>) -> Vec<Stri
         .collect()
 }
 
-/// `notify=["a","b",...]` (TOML strings without escapes here) -> argv.
 fn codex_notify(arg: &str) -> Vec<String> {
     let list = arg
         .strip_prefix("notify=[")
@@ -211,7 +199,6 @@ fn hooks_run_fw_hub_report_and_drive_agent_status() {
     assert_eq!(args[0], "--session-id");
     assert_eq!(args[1], session["agent_session_id"].as_str().unwrap());
     let settings: Value = serde_json::from_str(&args[3]).unwrap();
-    // The hooks call this very binary.
     let start_hook = claude_hook(&settings, "SessionStart", None);
     assert_eq!(
         PathBuf::from(&start_hook[0]),
@@ -251,7 +238,6 @@ fn hooks_run_fw_hub_report_and_drive_agent_status() {
     );
     run_hook(&claude_hook(&settings, "PostToolUse", None), &env, &payload);
     wait("working");
-    // A huge payload is cut to fit, not refused.
     let big = json!({ "session_id": args[1], "last_assistant_message": "x".repeat(2_000_000) });
     run_hook(
         &claude_hook(&settings, "Stop", None),
@@ -260,7 +246,6 @@ fn hooks_run_fw_hub_report_and_drive_agent_status() {
     );
     wait("done");
 
-    // Without the session's environment, report fails -- exit 1, not 2.
     let report = Command::new(env!("CARGO_BIN_EXE_fw"))
         .args(["hub", "report", "--source", "claude", "--event", "Stop"])
         .env_remove("FLYWHEEL_HUB_REPORT_SECRET")
@@ -269,7 +254,6 @@ fn hooks_run_fw_hub_report_and_drive_agent_status() {
     assert_eq!(report.status.code(), Some(1));
     assert!(report.stdout.is_empty());
 
-    // Codex: run its notify argv with the payload appended.
     let (code, codex) = http(
         &server,
         "POST",
@@ -289,7 +273,6 @@ fn hooks_run_fw_hub_report_and_drive_agent_status() {
         std::thread::sleep(Duration::from_millis(30));
     }
 
-    // SIGTERM: the hub stops and removes its report socket.
     let socket = dir.join("state/report.sock");
     assert!(socket.exists());
     let mut server = server;

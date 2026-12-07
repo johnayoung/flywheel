@@ -1,17 +1,3 @@
-# Cargo workspace for flywheel.
-#
-# One crate per layer, the dependency arrow pointing one way only (core
-# imports nothing downstream). Intra-workspace dependencies carry both a
-# `path` and a `version` so every crate is publishable.
-#
-#   crates/flywheel-agents        multi-agent execution layer (below core)
-#   crates/flywheel-core          the lifecycle of a SINGLE task
-#   crates/flywheel-orchestrator  many tasks: DAG, claims, work sources
-#   crates/flywheel-worktree      git-worktree submit strategy + worker
-#   crates/flywheel-container     Docker sandbox execution backend
-#   crates/flywheel-eval          eval sets, variant replay, oracle-judged reports
-#   crates/flywheel-hub           web workspace: server-owned PTY sessions
-#   crates/flywheel               the `flywheel` / `fw` product shell
 [workspace]
 resolver = "3"
 members = ["crates/*"]
@@ -54,16 +40,12 @@ tempfile = "3"
 regex = "1"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
-# Line tables keep file:line in backtraces and test panics; full DWARF for
-# every crate made each worktree's target/ 30-40 GB.
 [profile.dev]
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
 
-# Hashing whole binaries (`fw self-update`, its tests) is CPU-bound and an
-# unoptimized sha256 takes seconds per 100 MB debug binary.
 [profile.dev.package.sha2]
 opt-level = 3
 

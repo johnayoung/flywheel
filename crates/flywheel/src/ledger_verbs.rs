@@ -1,23 +1,3 @@
-//! The audit record of the cwd project: `fw audit --project` and `fw purge`.
-//!
-//! * `fw audit --project [--json]` -- every audit-ledger row of the project
-//!   at the working directory, oldest first (newest last): one
-//!   `transcript` row per finalized run transcript (`uri`, `sha256`,
-//!   `bytes`, `run_id`) and every `audit_log` row (`autopilot.cycle`,
-//!   `autopilot.decision`, `autopilot.approve`, `autopilot.deny`, ...).
-//!   `--json` prints NDJSON: one object per row with `kind`, `at`
-//!   (RFC 3339), and the kind's fields. Reads whichever store the project
-//!   is configured for (sqlite or postgres).
-//! * `fw purge` -- delete every transcript body of the cwd project now
-//!   (after the retention sweep); ledger rows stay.
-//! * `fw purge --project [--yes]` -- delete the whole project dir
-//!   (`$FLYWHEEL_HOME/projects/<id>/`) after a confirmation; unattended
-//!   (stdin not a terminal) it requires `--yes`.
-//!
-//! Ledger rows are append-only: nothing here deletes one. (Deleting a
-//! project dir removes its sqlite store file with it; a postgres store's
-//! rows stay.)
-
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -35,7 +15,6 @@ use crate::tui::open_store_bundle;
 
 pub const PURGE_VERB: &str = "purge";
 
-/// `fw audit --project --help`.
 pub const AUDIT_PROJECT_USAGE: &str = "usage: fw audit --project [--json]
 
 Print the audit record of the project at the working directory, oldest
@@ -48,7 +27,6 @@ options:
            kind's fields
 ";
 
-/// `fw purge --help`.
 pub const PURGE_USAGE: &str = "usage: fw purge [--project [--yes]]
 
 Delete the run transcript bodies of the project at the working directory
@@ -67,8 +45,6 @@ fn wants_help(args: &[String]) -> bool {
     args.iter().any(|a| a == "-h" || a == "--help")
 }
 
-/// The cwd's home project policy (store, project dir), or an error naming
-/// why there is none.
 fn project_policy() -> Result<(WorkPolicy, ProjectBinding), String> {
     let policy = load_effective_policy(Access::ReadOnly)
         .map_err(|e| format!("policy error: {e}"))?
@@ -80,19 +56,14 @@ fn project_policy() -> Result<(WorkPolicy, ProjectBinding), String> {
     Ok((policy, project))
 }
 
-// --- fw audit --project -----------------------------------------------------------------
-
-/// One audit row as `fw audit --project` prints it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditRow {
     pub kind: String,
     pub at: DateTime<Utc>,
-    /// Every kind-specific field (`run_id` included when the row has one).
     pub fields: Map<String, Value>,
 }
 
 impl AuditRow {
-    /// The NDJSON object: `kind`, `at`, then the kind's fields.
     pub fn to_json(&self) -> Value {
         let mut object = Map::new();
         object.insert("kind".into(), Value::String(self.kind.clone()));
@@ -108,7 +79,6 @@ impl AuditRow {
         Value::Object(object)
     }
 
-    /// One human-readable line.
     pub fn to_line(&self) -> String {
         let at = self.at.to_rfc3339_opts(SecondsFormat::Secs, true);
         let text = |key: &str| self.fields.get(key).and_then(Value::as_str).unwrap_or("");
@@ -127,8 +97,6 @@ impl AuditRow {
     }
 }
 
-/// Every audit row of `store`'s partition, oldest first: transcript rows
-/// and ledger rows merged by time (ledger rows first on a tie).
 pub fn audit_rows(store: &dyn HarnessStore) -> Result<Vec<AuditRow>, StoreError> {
     let mut rows: Vec<(DateTime<Utc>, u8, usize, AuditRow)> = Vec::new();
     for (n, entry) in store
@@ -175,8 +143,6 @@ pub fn audit_rows(store: &dyn HarnessStore) -> Result<Vec<AuditRow>, StoreError>
     Ok(rows.into_iter().map(|(_, _, _, row)| row).collect())
 }
 
-/// `fw audit --project [--json]` (`args` is the audit argv; `--project`
-/// is among them).
 pub fn run_audit_project(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if wants_help(args) {
         let _ = out.write_all(AUDIT_PROJECT_USAGE.as_bytes());
@@ -234,8 +200,6 @@ pub fn run_audit_project(args: &[String], out: &mut dyn Write, err: &mut dyn Wri
     0
 }
 
-// --- fw purge ---------------------------------------------------------------------------
-
 #[derive(Debug, Default, PartialEq, Eq)]
 struct PurgeArgs {
     project: bool,
@@ -257,14 +221,11 @@ fn parse_purge(args: &[String]) -> Result<PurgeArgs, String> {
     Ok(parsed)
 }
 
-/// The transcript dirs of a project: `transcripts/` plus the pre-ledger
-/// `logs/runs/` location run files used to land in.
 fn transcript_dirs(project: &ProjectBinding) -> [PathBuf; 2] {
     let paths = project.paths();
     [paths.transcripts(), paths.logs().join("runs")]
 }
 
-/// Run `fw purge ...` (`args` excludes the verb).
 pub fn run_purge(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
@@ -275,7 +236,6 @@ pub fn run_purge(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
     }
 }
 
-/// [`run_purge`] with the confirmation input injected (`None`: unattended).
 pub fn purge_with(
     args: &[String],
     confirm: Option<&mut dyn BufRead>,
@@ -376,8 +336,6 @@ fn purge_project(
         let _ = writeln!(err, "fw purge: deleting {}: {failure}", dir.display());
         return 1;
     }
-    // The project's worktrees lived in that dir: drop their stale git
-    // registrations (best effort).
     let _ = std::process::Command::new("git")
         .arg("-C")
         .arg(&project.repo_root)

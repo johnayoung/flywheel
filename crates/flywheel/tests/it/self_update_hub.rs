@@ -1,16 +1,3 @@
-//! `fw self-update`'s hub and restart steps, end to end through the real
-//! binary: a serving hub is handed off to the installed `fw` with its
-//! sessions intact; drained hub workers and autopilots come back through
-//! the hub API on the new bytes; terminal workers get an exact `manual`
-//! command and their credentials are named, never printed; a refused
-//! handoff exits 4; a drain timeout restarts the stopped hub workers on
-//! the previous binary.
-//!
-//! Every process here is spawned by the test (or by the self-update run
-//! it starts) inside a disposable `HOME` / `FLYWHEEL_HOME` with every
-//! inherited `FLYWHEEL_*` dropped and an explicit `--install-dir` (see
-//! `support`); only those processes are ever signalled.
-
 #![cfg(target_os = "linux")]
 
 use crate::support;
@@ -27,8 +14,6 @@ use support::{
 
 const SETTLE: Duration = Duration::from_secs(60);
 
-/// The fake agent: answers `--version`, records its pid, then blocks
-/// (bounded) until signalled.
 fn fake_claude(fx: &Fixture) -> PathBuf {
     let bin = fx.root.join("agent-bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -59,8 +44,6 @@ fn write_task(project: &Path, id: &str) {
     .unwrap();
 }
 
-/// The sha256 of the image `pid` runs (read through `/proc/<pid>/exe`,
-/// so a binary replaced since it started still hashes as what it runs).
 fn exe_sha(pid: u32) -> String {
     sha256(Path::new(&format!("/proc/{pid}/exe")))
 }
@@ -69,7 +52,6 @@ fn cwd_of(pid: u32) -> PathBuf {
     std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap()
 }
 
-/// `/proc/<pid>/cmdline` with empty arguments kept.
 fn cmdline(pid: u32) -> Vec<String> {
     let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
@@ -90,7 +72,6 @@ fn pids(entries: &Value) -> Vec<u64> {
     out
 }
 
-/// Every session object (`{"id", "command", ...}`) in an API answer.
 fn sessions_in(value: &Value, out: &mut Vec<Value>) {
     match value {
         Value::Object(map) => {
@@ -104,7 +85,6 @@ fn sessions_in(value: &Value, out: &mut Vec<Value>) {
     }
 }
 
-/// session id -> the session view, as `GET /api/sessions` lists them.
 fn sessions(hub: &Hub) -> BTreeMap<String, Value> {
     let (code, listed) = hub.http("GET", "/api/sessions", None);
     assert_eq!(code, 200, "{listed}");
@@ -127,7 +107,6 @@ fn workspace(hub: &Hub, name: &str, folders: &[&Path]) -> String {
     created["id"].as_str().unwrap().to_owned()
 }
 
-/// The wrapper pid of session `sid` once it runs.
 fn session_pid(hub: &Hub, sid: &str) -> u32 {
     wait_until("the session's process", SETTLE, || {
         let (_, view) = hub.http("GET", &format!("/api/sessions/{sid}"), None);
@@ -135,7 +114,6 @@ fn session_pid(hub: &Hub, sid: &str) -> u32 {
     })
 }
 
-/// The `fw <verb>` child of a session wrapper.
 fn daemon_under(wrapper: u32, verb: &str) -> u32 {
     wait_until(&format!("fw {verb} under {wrapper}"), SETTLE, || {
         descendants_of(wrapper)
@@ -163,11 +141,6 @@ fn random_hex(len: usize) -> String {
     out
 }
 
-/// Criteria #10 and #22: the serving hub is handed off to the installed
-/// `fw` (new pid, new bytes) with every session's process and screen
-/// kept; the drained hub worker comes back in the same folder with the
-/// same `--task` / `--with-prereqs` scope and the drained hub autopilot
-/// comes back too, both running the newly installed bytes.
 #[test]
 fn a_handoff_keeps_sessions_and_restarts_hub_daemons_on_the_new_fw() {
     let fx = Fixture::new();
@@ -196,7 +169,6 @@ fn a_handoff_keeps_sessions_and_restarts_hub_daemons_on_the_new_fw() {
     );
     let ws = workspace(&hub, "hub", &[&repo, &pilot_repo]);
 
-    // A shell session with a marker on its screen.
     let marker = format!("marker-{}", random_hex(16));
     let (code, shell) = hub.http(
         "POST",
@@ -215,7 +187,6 @@ fn a_handoff_keeps_sessions_and_restarts_hub_daemons_on_the_new_fw() {
         screen(&hub, &shell_id).contains(&marker).then_some(())
     });
 
-    // A scoped hub worker, mid-turn on alpha.
     let (code, worker_session) = hub.http(
         "POST",
         "/api/flywheel/worker",
@@ -234,7 +205,6 @@ fn a_handoff_keeps_sessions_and_restarts_hub_daemons_on_the_new_fw() {
         (!listed.trim().is_empty()).then_some(())
     });
 
-    // A hub autopilot.
     let (code, pilot_session) = hub.http(
         "POST",
         "/api/flywheel/autopilot/start",
@@ -284,8 +254,6 @@ fn a_handoff_keeps_sessions_and_restarts_hub_daemons_on_the_new_fw() {
     );
     assert_eq!(summary["manual"], json!([]), "{summary}");
 
-    // #22: a real handoff -- a new hub process on the installed bytes,
-    // every session the same process with the same screen.
     assert!(gone(hub.pid), "the old hub still runs");
     let new_hub = server_pid(&fx.flywheel_home).expect("no hub serves after the handoff");
     cleanup.track(new_hub);
@@ -311,8 +279,6 @@ fn a_handoff_keeps_sessions_and_restarts_hub_daemons_on_the_new_fw() {
         "the marker was lost"
     );
 
-    // #10: the worker and autopilot restarted as new sessions on the new
-    // bytes, the worker with its scope and folder.
     let restarted = summary["restarted"].as_array().unwrap();
     assert_eq!(restarted.len(), 2, "{summary}");
     let by_kind = |kind: &str| -> &Value {
@@ -369,11 +335,6 @@ fn a_handoff_keeps_sessions_and_restarts_hub_daemons_on_the_new_fw() {
     assert!(gone(worker) && gone(pilot), "a drained daemon still runs");
 }
 
-/// Criteria #12, #13, #23: with no hub running the hub step is skipped
-/// and no hub or `server.json` appears; a terminal worker is stopped, not
-/// restarted, and its `manual` command, run verbatim, starts a worker
-/// with the same argv in the same directory on the new bytes; the
-/// credentials it ran with are named and their bytes appear nowhere.
 #[test]
 fn without_a_hub_a_terminal_worker_gets_an_exact_manual_command_and_no_secret_leaks() {
     let fx = Fixture::new();
@@ -423,7 +384,6 @@ fn without_a_hub_a_terminal_worker_gets_an_exact_manual_command_and_no_secret_le
     assert_eq!(summary["restarted"], json!([]));
     assert!(gone(terminal), "the terminal worker still runs");
 
-    // #23: no hub was started.
     let hub_dir = fx.flywheel_home.join("hub");
     assert!(!hub_dir.join("server.json").exists());
     let hubs: Vec<u32> = std::fs::read_dir("/proc")
@@ -452,8 +412,6 @@ fn without_a_hub_a_terminal_worker_gets_an_exact_manual_command_and_no_secret_le
         "{listing:?}"
     );
 
-    // #12: the manual entry names the credentials and reruns the exact
-    // argv in the same directory on the new bytes.
     let manual = summary["manual"].as_array().unwrap();
     assert_eq!(manual.len(), 1, "{summary}");
     let entry = &manual[0];
@@ -473,8 +431,6 @@ fn without_a_hub_a_terminal_worker_gets_an_exact_manual_command_and_no_secret_le
         "{manual_command}"
     );
 
-    // #13: the secrets appear in no output and in no file the runs
-    // created or changed.
     for secret in [&token, &api_key] {
         for (name, text) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
             assert!(!text.contains(secret.as_str()), "a secret is in {name}");
@@ -506,7 +462,6 @@ fn without_a_hub_a_terminal_worker_gets_an_exact_manual_command_and_no_secret_le
         }
     }
 
-    // Run the manual command verbatim, from elsewhere.
     let mut rerun = Command::new("/bin/sh");
     rerun
         .args(["-c", &manual_command])
@@ -531,8 +486,6 @@ fn without_a_hub_a_terminal_worker_gets_an_exact_manual_command_and_no_secret_le
     assert_eq!(cwd_of(restarted), repo);
     assert_eq!(exe_sha(restarted), sha256(&fx.install.join("fw")));
 
-    // Human output prints the same kind of command on a `manual:` line:
-    // a second run drains the worker the manual command started.
     let human = fx.run(&fx.checkout, &["--force"]);
     assert_eq!(human.code, 0, "{human:?}");
     let line = format!("manual: {restarted} {manual_command}");
@@ -540,10 +493,6 @@ fn without_a_hub_a_terminal_worker_gets_an_exact_manual_command_and_no_secret_le
     assert!(gone(restarted));
 }
 
-/// The exit 4 path: a hub that cannot hand off (its handoff socket gone,
-/// as a hub from before live handoff) is left serving on the previous
-/// binary, not reverted; the hub worker is not restarted, and `fw hub
-/// upgrade --allow-restart` is the named manual step.
 #[test]
 fn a_refused_handoff_exits_4_and_leaves_the_hub_to_allow_restart() {
     let fx = Fixture::new();
@@ -585,7 +534,6 @@ fn a_refused_handoff_exits_4_and_leaves_the_hub_to_allow_restart() {
     assert_eq!(summary["hub"]["action"], "refused");
     assert_eq!(summary["hub"]["old_pid"], u64::from(hub.pid));
 
-    // Not reverted: the new pair stays installed; the hub carries on.
     assert_ne!(sha256(&fx.install.join("fw")), pre_update);
     assert!(!gone(hub.pid), "the hub was stopped");
     assert_eq!(server_pid(&fx.flywheel_home), Some(hub.pid));
@@ -611,18 +559,11 @@ fn a_refused_handoff_exits_4_and_leaves_the_hub_to_allow_restart() {
     assert_eq!(worker_step["cwd"], repo.display().to_string().as_str());
 }
 
-/// Criterion #16 (restart half): one of two hub workers is SIGSTOPped;
-/// with `--drain-timeout 5` the run fails (exit 1) without installing,
-/// and the other hub worker runs again on the pre-update `fw` through
-/// the untouched hub.
 #[test]
 fn a_drain_timeout_restarts_the_other_hub_worker_on_the_previous_fw() {
     drain_timeout_restarts_the_other_hub_worker(false);
 }
 
-/// Criterion #16 with both hub workers in one folder (the second started
-/// with `another`): the frozen worker still runs there, so the restart of
-/// the stopped one must not be refused as a duplicate worker.
 #[test]
 fn a_drain_timeout_restarts_the_other_hub_worker_of_the_same_folder() {
     drain_timeout_restarts_the_other_hub_worker(true);
@@ -660,7 +601,6 @@ fn drain_timeout_restarts_the_other_hub_worker(same_folder: bool) {
         assert_eq!(code, 201, "{session}");
         session_pid(&hub, session["id"].as_str().unwrap())
     };
-    // The worker that stops runs in `repo_b`, or beside the frozen one.
     let repo_b = if same_folder { repo_a.clone() } else { repo_b };
     let wrapper_a = start(&repo_a, false);
     let wrapper_b = start(&repo_b, same_folder);
@@ -669,8 +609,6 @@ fn drain_timeout_restarts_the_other_hub_worker(same_folder: bool) {
     for pid in [wrapper_a, wrapper_b, frozen] {
         cleanup.track(pid);
     }
-    // Freeze it between store transactions: a worker stopped holding the
-    // store's write lock would make the run refuse up front instead.
     wait_until("the worker frozen outside a transaction", SETTLE, || {
         signal(frozen, libc::SIGSTOP);
         wait_until("the worker to stop", SETTLE, || {

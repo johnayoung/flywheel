@@ -1,19 +1,3 @@
-//! `fw exec`: one agent call, nothing else.
-//!
-//! Drives a single run through [`AgentRuntime`] under a `LocalHost` and
-//! prints the folded [`CompletedRun`]. No task, no store, no worktree, no
-//! config: the verb never resolves a project and never writes anything, so
-//! any project can shell out to it.
-//!
-//! Exit codes: 0 when the agent stopped cleanly (terminal envelope seen, no
-//! `failure`, no `fault`, `stop.is_error` false); 1 when the run failed
-//! (the result is still printed); 2 on a usage error (stderr only, stdout
-//! empty). A start-up failure (agent CLI missing, a rejected adapter
-//! option) is a run failure: exit 1 with `failure.error_type` set to the
-//! agent error code. `--timeout` and SIGINT/SIGTERM cancel the run, which
-//! terminates the agent's whole process group; the result carries
-//! `failure.error_type` `timeout` or `cancelled`.
-
 use clap::Parser;
 use flywheel_agents::{
     AgentConfiguration, AgentRuntime, CompletedRun, RunFailure, RunOptions, RunRequest, claude_code,
@@ -23,9 +7,7 @@ use std::path::{Path, PathBuf};
 
 pub const EXEC_VERB: &str = "exec";
 
-/// Adapter option the `--system-prompt` flag sets.
 pub const SYSTEM_PROMPT_OPTION: &str = "system_prompt";
-/// Adapter option the args after `--` set.
 pub const EXTRA_CLI_ARGS_OPTION: &str = "extra_cli_args";
 
 const AFTER_HELP: &str = "\
@@ -89,7 +71,6 @@ fn parse_timeout(raw: &str) -> Result<f64, String> {
     }
 }
 
-/// Split `KEY=VALUE`; VALUE is JSON when it parses, else a plain string.
 fn parse_option(raw: &str) -> Result<(String, serde_json::Value), String> {
     let Some((key, value)) = raw.split_once('=') else {
         return Err(format!("--option expects KEY=VALUE, got '{raw}'"));
@@ -103,8 +84,6 @@ fn parse_option(raw: &str) -> Result<(String, serde_json::Value), String> {
     Ok((key.to_owned(), value))
 }
 
-/// Validate the parsed argv into a run request. Every `Err` is a usage
-/// error (exit 2). `stdin` is read only when the prompt is `-` or absent.
 fn build_request(
     args: ExecArgs,
     runtime: &AgentRuntime,
@@ -188,8 +167,6 @@ fn build_request(
     })
 }
 
-/// A run that never started: the agent error folded into `failure`, so the
-/// caller still gets one CompletedRun on stdout.
 fn startup_failure(error_type: &str, message: String) -> CompletedRun {
     CompletedRun {
         final_text: String::new(),
@@ -214,12 +191,7 @@ fn startup_failure(error_type: &str, message: String) -> CompletedRun {
     }
 }
 
-/// Start the run and wait for it; SIGINT/SIGTERM cancel it (the runtime
-/// then terminates the agent's process group and folds a `cancelled`
-/// failure).
 async fn drive(runtime: AgentRuntime, request: RunRequest) -> CompletedRun {
-    // Listen before the agent exists: a signal landing mid-start is queued,
-    // not lost, and no longer kills fw ahead of the agent.
     let mut shutdown = ShutdownSignals::install();
     let active = match runtime.start(request, RunOptions::default()).await {
         Ok(active) => active,
@@ -240,7 +212,6 @@ async fn drive(runtime: AgentRuntime, request: RunRequest) -> CompletedRun {
     }
 }
 
-/// SIGINT/SIGTERM listeners, registered at construction.
 #[cfg(unix)]
 struct ShutdownSignals {
     interrupt: Option<tokio::signal::unix::Signal>,
@@ -264,7 +235,6 @@ impl ShutdownSignals {
                 None => false,
             };
             if !received {
-                // No listener (or its stream closed): never fire.
                 std::future::pending::<()>().await;
             }
         }
@@ -291,12 +261,10 @@ impl ShutdownSignals {
     }
 }
 
-/// A clean stop: the agent's terminal envelope arrived and nothing failed.
 fn run_succeeded(run: &CompletedRun) -> bool {
     run.failure.is_none() && run.fault.is_none() && !run.stop.is_error && run.stop.finished
 }
 
-/// One-line stderr diagnostic for a failed run.
 fn failure_summary(run: &CompletedRun) -> String {
     if let Some(failure) = &run.failure {
         return format!("{}: {}", failure.error_type, failure.message);
@@ -311,7 +279,6 @@ fn failure_summary(run: &CompletedRun) -> String {
     )
 }
 
-/// `fw exec` against the process's stdin and working directory.
 pub fn run_with(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let current_dir = match std::env::current_dir() {
         Ok(dir) => dir,
@@ -323,7 +290,6 @@ pub fn run_with(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
     run_in(args, &current_dir, &mut std::io::stdin(), out, err)
 }
 
-/// [`run_with`] against an injected working directory and stdin.
 pub fn run_in(
     args: &[String],
     current_dir: &Path,
@@ -345,7 +311,6 @@ pub fn run_in(
         }
     };
     let json = parsed.json;
-    // The default registry under a LocalHost: never a container backend.
     let runtime = AgentRuntime::new();
     let request = match build_request(parsed, &runtime, current_dir, stdin) {
         Ok(request) => request,

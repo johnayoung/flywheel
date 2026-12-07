@@ -1,26 +1,3 @@
-//! The hub's autopilot view and actions for one adopted folder
-//! (`flywheel_hub::autopilot`), over the code the CLI and console use:
-//!
-//! * state: the daemon's activity record (`autopilot_activity`), its pause
-//!   marker, and -- on this machine -- whether its pid still runs;
-//! * what the last cycle decided: the `autopilot.cycle` rows every pass
-//!   writes to the store's audit ledger (`autopilot_ledger`; emitted
-//!   tasks, dropped findings with reasons, tier verdicts), falling back to
-//!   the activity record's last-cycle summary for a daemon that predates
-//!   the ledger;
-//! * candidates: the task files autopilot emitted (`active|archive/
-//!   autopilot*/`), with the score breakdown recorded in their
-//!   `autopilot` block and their latest run from the store;
-//! * gates: runs parked at `awaiting_approval`, pinned by
-//!   [`GateBinding::of_parked`]; a decision goes through
-//!   [`enqueue_gate_decision`], exactly as `fw approve` / `fw reject
-//!   --gate --attempt` and the console's keypress do, and is recorded in
-//!   the ledger: `autopilot.approve` / `autopilot.deny` for a task
-//!   autopilot emitted (an `autopilot.cycle` row lists it), else
-//!   `hub.approve` / `hub.deny` (`subject = "run_gate"`);
-//! * pause / resume: `autopilot_activity::set_paused`, as `fw autopilot
-//!   --pause|--resume`.
-
 use chrono::{DateTime, TimeZone, Utc};
 use flywheel_core::invoker_client::{
     CONTROL_COMMAND_APPROVE, CONTROL_COMMAND_REJECT, GateBinding, GateDecisionError,
@@ -50,13 +27,9 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-/// The most emitted tasks the view lists (newest first).
 pub const MAX_CANDIDATES: usize = 40;
-/// Task files larger than this are not read for the view.
 const MAX_TASK_FILE_BYTES: u64 = 1024 * 1024;
 
-/// Whether `pid` runs on this machine: alive and not a zombie (a daemon
-/// that exited unreaped is stopped, not running forever).
 fn pid_runs(pid: i64) -> bool {
     u32::try_from(pid).is_ok_and(flywheel_hub::daemon::process_alive)
 }
@@ -69,7 +42,6 @@ fn epoch(seconds: f64) -> Option<DateTime<Utc>> {
     Utc.timestamp_millis_opt(millis).single()
 }
 
-/// The daemon's state from its record (`None`: no record).
 fn daemon(activity: Option<&AutopilotActivity>, paused: bool) -> (PilotState, bool) {
     let Some(activity) = activity else {
         return (PilotState::Absent, false);
@@ -88,9 +60,6 @@ fn daemon(activity: Option<&AutopilotActivity>, paused: bool) -> (PilotState, bo
     (state, true)
 }
 
-/// The cycle the record's last-cycle summary describes: the record says
-/// (`last_cycle`). A record from before that field: its index once that
-/// cycle finished, the one before while the next runs.
 fn decided_cycle(activity: &AutopilotActivity) -> i64 {
     if activity.last_cycle > 0 {
         return activity.last_cycle;
@@ -133,7 +102,6 @@ fn pilot_decision(summary: &CycleSummary, at: Option<DateTime<Utc>>) -> PilotDec
     }
 }
 
-/// What the last completed cycle decided.
 fn decision(activity: &AutopilotActivity) -> Option<PilotDecision> {
     let cycle = decided_cycle(activity);
     if cycle <= 0 || activity.last_reason.is_empty() {
@@ -151,7 +119,6 @@ fn decision(activity: &AutopilotActivity) -> Option<PilotDecision> {
         discovery_cache: activity.last_discovery_cache.clone(),
         dropped_findings: activity.last_dropped_findings.clone(),
     };
-    // The last decision's own time when it is this cycle.
     let at = activity
         .last_decision
         .as_ref()
@@ -160,8 +127,6 @@ fn decision(activity: &AutopilotActivity) -> Option<PilotDecision> {
     Some(pilot_decision(&summary, at))
 }
 
-/// The newest cycle that decided anything (an older record: the last
-/// cycle, when it did).
 fn last_decided(activity: &AutopilotActivity) -> Option<PilotDecision> {
     match &activity.last_decision {
         Some(summary) => Some(pilot_decision(summary, epoch(summary.at))),
@@ -172,16 +137,10 @@ fn last_decided(activity: &AutopilotActivity) -> Option<PilotDecision> {
     }
 }
 
-/// How many of the newest `autopilot.cycle` rows the view scans for the
-/// last cycle that decided anything.
 const LEDGER_CYCLES: usize = 200;
 
-/// The last cycle's decision and the newest cycle that decided anything.
 type LedgerDecisions = (Option<PilotDecision>, Option<PilotDecision>);
 
-/// What the last cycle decided and the newest cycle that decided anything,
-/// from the store's `autopilot.cycle` ledger rows; `None` when the store
-/// holds none (a daemon that predates the ledger: use its record).
 fn ledger_decisions(core: &dyn HarnessStore) -> Result<Option<LedgerDecisions>, String> {
     let rows = core
         .list_ledger_entries(&LedgerFilter::kind_prefix(KIND_CYCLE).with_newest(LEDGER_CYCLES))
@@ -211,7 +170,6 @@ fn tiers(decision: Option<&PilotDecision>) -> Vec<PilotTier> {
             let value = tier.value();
             let verdict = match decision {
                 None => "unknown",
-                // A cycle that never reached discovery (queue at target).
                 Some(d) if d.discovery_cache == DISCOVERY_NOT_CONSULTED => "not run",
                 Some(d) if d.prefiltered_tiers.contains(&value) => "prefiltered",
                 Some(d) if d.relevant_tiers.contains(&value) => "relevant",
@@ -237,8 +195,6 @@ fn tiers(decision: Option<&PilotDecision>) -> Vec<PilotTier> {
         .collect()
 }
 
-/// The first approve / reject queued on `run_id` and bound to `parked`
-/// (the one the worker's resolver would apply).
 fn pending_decision(
     core: &dyn HarnessStore,
     run_id: &str,
@@ -305,7 +261,6 @@ fn config(policy: Option<&WorkPolicy>) -> PilotConfig {
     }
 }
 
-/// One emitted task file read back.
 struct Emitted {
     candidate: PilotCandidate,
     modified: std::time::SystemTime,
@@ -384,8 +339,6 @@ fn read_emitted(path: &Path, phase: &str, archived: bool) -> Option<Emitted> {
     })
 }
 
-/// Every task file under `<tasks_dir>/{active,archive}/autopilot*/`,
-/// newest first, bounded.
 fn emitted_tasks(tasks_dir: &Path) -> Vec<PilotCandidate> {
     let mut found: Vec<Emitted> = Vec::new();
     for (tree, archived) in [("active", false), ("archive", true)] {
@@ -436,8 +389,6 @@ fn newest(lifecycles: Vec<Lifecycle>) -> HashMap<String, Lifecycle> {
     latest
 }
 
-/// The folder's autopilot view (see the module doc). `panel` is the
-/// folder's panel read from the same stores, its tasks already folded.
 pub(crate) fn read_view(
     activity_path: Option<&Path>,
     policy: Option<&WorkPolicy>,
@@ -449,8 +400,6 @@ pub(crate) fn read_view(
     let paused = activity_path.is_some_and(is_paused);
     let (state, live) = daemon(activity.as_ref(), paused);
     let mut problems: Vec<String> = Vec::new();
-    // Decisions come from the store's ledger; the activity record only
-    // stands in when the ledger holds none.
     let (decision, last_decided) = match ledger_decisions(core) {
         Ok(Some(decisions)) => decisions,
         Ok(None) => (
@@ -506,7 +455,6 @@ pub(crate) fn read_view(
             if let Some(note) = &task.stranded {
                 hold("stranded", format!("{} -- {}", note.kind, note.detail));
             }
-            // A parked gate's stop note says what the gate row says.
             if let Some(note) = task
                 .stopped
                 .as_ref()
@@ -536,7 +484,6 @@ pub(crate) fn read_view(
         }
     }
 
-    // Every parked gate in the folder; autopilot's own first.
     let ours: HashSet<&str> = candidates.iter().map(|c| c.task_id.as_str()).collect();
     let mut gates: Vec<PilotGate> = Vec::new();
     for phase in &panel.phases {
@@ -601,9 +548,6 @@ pub(crate) fn read_view(
     }
 }
 
-/// Enqueue `decision` through [`enqueue_gate_decision`] (pinned to the
-/// gate and attempt it names).
-/// Whether autopilot emitted `task_id`: an `autopilot.cycle` row lists it.
 fn autopilot_emitted(core: &dyn HarnessStore, task_id: &str) -> Result<bool, StoreError> {
     let cycles = core.list_ledger_entries(&LedgerFilter::kind_prefix(KIND_CYCLE))?;
     Ok(cycles.iter().any(|row| {
@@ -618,9 +562,6 @@ fn autopilot_emitted(core: &dyn HarnessStore, task_id: &str) -> Result<bool, Sto
     }))
 }
 
-/// The ledger row of a gate decision made in the hub: `autopilot.approve`
-/// / `autopilot.deny` on autopilot's work, else `hub.approve` /
-/// `hub.deny` (with `subject = "run_gate"`).
 fn record_hub_gate_decision(
     core: &dyn HarnessStore,
     record: &GateDecisionRecord<'_>,
@@ -666,8 +607,6 @@ pub(crate) fn decide(
         .as_ref()
         .map(|l| l.task_id.clone())
         .unwrap_or_default();
-    // One decision per gate: a second, queued before a worker applied the
-    // first, would only be recorded as superseded -- refuse it here.
     if let Some(parked) = lifecycle.as_ref().and_then(GateBinding::of_parked)
         && let Some(queued) =
             pending_decision(core, &decision.run_id, parked).map_err(GateRefused::Store)?
@@ -692,9 +631,6 @@ pub(crate) fn decide(
                 gate: binding.awaiting_ordinal,
                 attempt: binding.attempt_number,
             };
-            // The ledger row is the audit record of the decision; the
-            // enqueued command is what a worker applies. A failed ledger
-            // write must not hide an already-enqueued decision.
             let record = GateDecisionRecord {
                 approve: decision.approve,
                 run_id: &decided.run_id,
@@ -745,7 +681,6 @@ mod tests {
         use flywheel_orchestrator::autopilot::AutopilotPassResult;
         use flywheel_orchestrator::autopilot_ledger::{PassMode, record_failed_pass, record_pass};
         let store = InMemoryStore::new();
-        // No rows: the caller falls back to the activity record.
         assert_eq!(ledger_decisions(&store).unwrap(), None);
 
         let decided = AutopilotPassResult {
@@ -802,9 +737,6 @@ mod tests {
         assert!(rows[1].payload.get("subject").is_none());
     }
 
-    /// A daemon that exited without its parent reaping it (a zombie)
-    /// still answers `kill(pid, 0)`; with a fresh record it would read as
-    /// running forever and `start` would answer 409.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_zombie_daemon_reads_as_stopped() {

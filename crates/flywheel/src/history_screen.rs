@@ -1,17 +1,3 @@
-//! The finished-run listing (the console's history view).
-//!
-//! Opened from the dashboard via the `h` key or the `/history` slash
-//! command. One row per task, most recently finished first -- the same
-//! grouping `flywheel history` prints (a retried task folds into one row
-//! with `runs=N`). `Enter` drills into the selected run through the same
-//! session-screen factory the dashboard uses; `Escape` returns to the
-//! dashboard; `r` reloads. History is fetched on open and on demand --
-//! finished runs do not change underneath the operator the way live rows
-//! do, so there is no polling timer.
-//!
-//! Pure state plus [`HistoryScreen::render`]: the dashboard owns the
-//! screen stack and interprets the [`HistoryAction`] each key returns.
-
 use crate::dashboard::{TableHit, format_tokens, table_widths};
 use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -23,8 +9,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
 
-/// `(key, label)` pairs: keys are the stable cell identifiers, labels the
-/// rendered header.
 pub const HISTORY_COLUMNS: [(&str, &str); 7] = [
     ("phase", "phase"),
     ("task_id", "task"),
@@ -35,25 +19,15 @@ pub const HISTORY_COLUMNS: [(&str, &str); 7] = [
     ("cost", "cost"),
 ];
 
-/// The header line above the table.
 pub const HISTORY_HEADER: &str = "history - finished runs (enter=open, r=reload, esc=back)";
 
-/// Returns the history rows; an `Err` surfaces inline and keeps the
-/// previous rows on screen.
 pub type FetchHistory = Box<dyn FnMut() -> Result<Vec<HistoryRow>, String>>;
 
-/// What a key press on the history screen asks the app to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistoryAction {
     None,
-    /// `escape`: pop back to the dashboard.
     Back,
-    /// `enter` on a row: open that run's session screen.
-    OpenSession {
-        run_id: String,
-        task_id: String,
-    },
-    /// `ctrl+c`: route through the app's quit path.
+    OpenSession { run_id: String, task_id: String },
     RequestQuit,
 }
 
@@ -76,7 +50,6 @@ fn format_finished(ts: Option<DateTime<Utc>>) -> String {
     )
 }
 
-/// The seven plain cell strings for one history row.
 pub fn row_to_cells(row: &HistoryRow) -> [String; 7] {
     let run = &row.latest;
     [
@@ -90,10 +63,6 @@ pub fn row_to_cells(row: &HistoryRow) -> [String; 7] {
     ]
 }
 
-/// Finished-run listing with drill-in to the per-run session view.
-///
-/// Exposed for tests: `rows` (the most recent fetch) and
-/// `visible_run_order` (run ids in table order).
 pub struct HistoryScreen {
     fetch: FetchHistory,
     pub rows: Vec<HistoryRow>,
@@ -105,7 +74,6 @@ pub struct HistoryScreen {
 }
 
 impl HistoryScreen {
-    /// Construct and perform the initial fetch.
     pub fn new(fetch: impl FnMut() -> Result<Vec<HistoryRow>, String> + 'static) -> Self {
         let mut screen = Self {
             fetch: Box::new(fetch),
@@ -128,8 +96,6 @@ impl HistoryScreen {
         self.last_error.as_deref()
     }
 
-    /// Fetch one history snapshot and rebuild the table. A fetch failure
-    /// keeps the previous rows on screen and surfaces the error inline.
     pub fn reload_now(&mut self) {
         match (self.fetch)() {
             Ok(rows) => {
@@ -145,7 +111,6 @@ impl HistoryScreen {
         }
     }
 
-    /// The run id under the cursor, or `None` on an empty table.
     pub fn selected_run_id(&self) -> Option<&str> {
         self.visible_run_order.get(self.cursor).map(String::as_str)
     }
@@ -160,7 +125,6 @@ impl HistoryScreen {
         }
     }
 
-    /// Route one key press.
     pub fn handle_key(&mut self, key: KeyEvent) -> HistoryAction {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             return match key.code {
@@ -187,10 +151,6 @@ impl HistoryScreen {
         }
     }
 
-    /// The open action for the selected finished run, or `None` when the
-    /// table is empty. A completed run renders fine in the session screen:
-    /// its transcript file persists under `logs/runs/` and the status
-    /// banner pins the terminal state.
     pub fn open_selected(&self) -> HistoryAction {
         let Some(run_id) = self.selected_run_id() else {
             return HistoryAction::None;
@@ -204,9 +164,6 @@ impl HistoryScreen {
         }
     }
 
-    /// Route one mouse event: the wheel moves the row cursor, and a left
-    /// click selects a row -- or opens the already-selected one, as Enter
-    /// does (the Textual `DataTable` click behaviour).
     pub fn handle_mouse(&mut self, event: MouseEvent) -> HistoryAction {
         match event.kind {
             MouseEventKind::ScrollUp => {
@@ -236,7 +193,6 @@ impl HistoryScreen {
         }
     }
 
-    /// Draw the header, the table, and the empty-state / error lines.
     pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let empty_rows = u16::from(self.rows.is_empty());
         let error_rows = u16::from(self.last_error.is_some());
@@ -476,7 +432,6 @@ mod tests {
         assert_eq!(screen.cursor(), 1);
         screen.handle_mouse(event(MouseEventKind::ScrollUp, 5));
         assert_eq!(screen.cursor(), 0);
-        // The header line and the empty space below the rows are inert.
         assert_eq!(screen.handle_mouse(event(left, 1)), HistoryAction::None);
         assert_eq!(screen.handle_mouse(event(left, 7)), HistoryAction::None);
         assert_eq!(screen.cursor(), 0);

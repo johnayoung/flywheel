@@ -1,15 +1,3 @@
-//! The flywheel home and project identity, end to end through the real
-//! binary: `FLYWHEEL_HOME`, `HOME`, and `XDG_STATE_HOME` point at a tempdir,
-//! repos are real git repos in tempdirs, and no `flywheel.toml` exists.
-//!
-//! A fresh repo's store verbs work and create exactly one project dir while
-//! writing nothing into the repo but the `.git/config` id; linked worktrees
-//! share the project; a moved repo keeps its id; a copy mints its own; a
-//! non-git dir is refused naming git; the hub keeps its state under
-//! `$FLYWHEEL_HOME/hub`; `fw project ls|prune|relink|path`; `fw spec
-//! ls|export` copy the central specs out byte-for-byte; and a worker drains
-//! a home project's queue and lands the work.
-
 #![cfg(unix)]
 
 use crate::script;
@@ -17,8 +5,6 @@ use crate::script;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-/// The agent stand-in: commits a file in its worktree and ends the
-/// iteration with `verify`.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo '2.1.0 (Claude Code)'; exit 0; fi
 id=$(basename "$PWD")
@@ -30,7 +16,6 @@ printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"'"$E"'","num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":7,"output_tokens":2}}'
 "#;
 
-/// A hermetic sandbox: its own home, flywheel home, and XDG state dir.
 struct Sandbox {
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -107,7 +92,6 @@ impl Sandbox {
         String::from_utf8(output.stdout).unwrap()
     }
 
-    /// A fresh git repo with one commit on `main`.
     fn repo(&self, name: &str) -> PathBuf {
         let repo = self.root.join(name);
         std::fs::create_dir_all(&repo).unwrap();
@@ -144,7 +128,6 @@ fn is_lowercase_uuid(id: &str) -> bool {
             .all(|c| c == '-' || c.is_ascii_digit() || ('a'..='f').contains(&c))
 }
 
-/// The repo's top-level entries and its git-visible state.
 fn tree(repo: &Path) -> (Vec<String>, String) {
     let mut entries: Vec<String> = std::fs::read_dir(repo)
         .unwrap()
@@ -199,8 +182,6 @@ fn a_fresh_repo_gets_one_project_and_nothing_in_its_tree() {
     );
     assert_eq!(tree(&repo), before, "the repo tree changed");
 
-    // The other store verbs read the same project; still one project dir,
-    // still nothing in the tree.
     for verb in [
         &["status"][..],
         &["history", "--json"],
@@ -231,9 +212,6 @@ fn the_hub_keeps_its_state_under_the_flywheel_home() {
     assert!(!sandbox.root.join("home/.local").exists());
 }
 
-/// A pre-home hub state dir (`$XDG_STATE_HOME/flywheel/hub`) is never read
-/// or moved: the first `fw hub start` / `fw hub serve` on the new layout
-/// prints the `mv` that moves it, once.
 #[test]
 fn a_legacy_hub_state_dir_gets_a_one_time_move_notice() {
     use std::io::{BufRead, BufReader};
@@ -244,7 +222,6 @@ fn a_legacy_hub_state_dir_gets_a_one_time_move_notice() {
     let new = sandbox.flywheel_home().join("hub");
     let mv = format!("mv {} {}", legacy.display(), new.display());
 
-    // `fw hub serve` (foreground): the notice is on stderr before it serves.
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut serve = Command::new(env!("CARGO_BIN_EXE_fw"))
         .args(["hub", "serve", "--port", "0"])
@@ -274,8 +251,6 @@ fn a_legacy_hub_state_dir_gets_a_one_time_move_notice() {
         "old-token\n"
     );
 
-    // Back to a first start (the killed serve may have created the dir):
-    // `fw hub start` prints it once, a second start says nothing.
     let _ = std::fs::remove_dir_all(&new);
     let started = sandbox.fw(&sandbox.root, &["hub", "start", "--port", "0"]);
     let stderr = String::from_utf8_lossy(&started.stderr).into_owned();
@@ -297,7 +272,6 @@ fn a_legacy_hub_state_dir_gets_a_one_time_move_notice() {
         !String::from_utf8_lossy(&again.stderr).contains("notice"),
         "{again:?}"
     );
-    // Nothing was moved: the old state is where it was.
     assert_eq!(
         std::fs::read_to_string(legacy.join("token")).unwrap(),
         "old-token\n"
@@ -312,7 +286,6 @@ fn linked_worktrees_share_and_moves_keep_and_copies_mint() {
     sandbox.ok(&repo, &["status", "--json"]);
     let id = stored_id(&repo);
 
-    // A linked worktree resolves to the same project.
     let linked = sandbox.root.join("linked");
     git(
         &repo,
@@ -330,7 +303,6 @@ fn linked_worktrees_share_and_moves_keep_and_copies_mint() {
     assert_eq!(sandbox.projects(), vec![id.clone()]);
     git(&repo, &["worktree", "remove", linked.to_str().unwrap()]);
 
-    // A moved repo keeps its id; meta.json follows it.
     let moved = sandbox.root.join("moved");
     std::fs::rename(&repo, &moved).unwrap();
     sandbox.ok(&moved, &["status", "--json"]);
@@ -338,7 +310,6 @@ fn linked_worktrees_share_and_moves_keep_and_copies_mint() {
     assert_eq!(sandbox.meta(&id)["path"], moved.to_str().unwrap());
     assert_eq!(sandbox.projects(), vec![id.clone()]);
 
-    // A copy mints its own id; the original keeps its own.
     let copy = sandbox.root.join("copy");
     let status = Command::new("cp")
         .arg("-a")
@@ -358,8 +329,6 @@ fn linked_worktrees_share_and_moves_keep_and_copies_mint() {
     assert_eq!(stored_id(&moved), id);
     assert_eq!(sandbox.projects().len(), 2);
 
-    // ls lists both; prune removes the deleted copy's dir; relink re-adopts
-    // a project after the repo lost its key.
     let listed: serde_json::Value =
         serde_json::from_str(&sandbox.ok(&sandbox.root, &["project", "ls", "--json"])).unwrap();
     let mut rows: Vec<(String, String)> = listed
@@ -428,12 +397,9 @@ fn audit_outside_a_git_repo_refuses_unless_db_names_the_store() {
         assert!(stderr.contains("not inside a git repository"), "{stderr}");
     };
 
-    // No project outside a git repo: the verb refuses naming git, and
-    // core's default store path is never created.
     refused(&sandbox.fw(&plain, &["audit", "run-ghost"]));
     assert!(!plain.join("flywheel.db").exists());
 
-    // A legacy flywheel.toml naming a db is not read: still refused.
     let db = plain.join("custom").join("store.sqlite");
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
     flywheel_core::store_sqlite::SqliteStore::open(&db).unwrap();
@@ -444,7 +410,6 @@ fn audit_outside_a_git_repo_refuses_unless_db_names_the_store() {
     .unwrap();
     refused(&sandbox.fw(&plain, &["audit", "run-ghost"]));
 
-    // An explicit --db names the store (relative to the cwd): it is read.
     let output = sandbox.fw(
         &plain,
         &["audit", "--db", "custom/store.sqlite", "run-ghost"],
@@ -471,7 +436,6 @@ fn worker_once_keeps_every_artifact_in_the_home_and_refuses_bad_flags_first() {
     let before = porcelain();
     let stderr = |output: &Output| String::from_utf8_lossy(&output.stderr).into_owned();
 
-    // A sub-one pool is a policy error before anything is claimed or opened.
     let output = sandbox.fw(&repo, &["worker", "--concurrency", "0", "--once"]);
     assert_ne!(output.status.code(), Some(0));
     assert!(
@@ -484,7 +448,6 @@ fn worker_once_keeps_every_artifact_in_the_home_and_refuses_bad_flags_first() {
     let project = sandbox.flywheel_home().join("projects").join(&id);
     assert!(!project.join("flywheel.sqlite").exists());
 
-    // Inconsistent run flags are refused (exit 2) before claiming.
     let output = sandbox.fw(&repo, &["worker", "--once", "--source", "github"]);
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(stderr(&output).contains("--source github needs --repo OWNER/NAME"));
@@ -492,15 +455,12 @@ fn worker_once_keeps_every_artifact_in_the_home_and_refuses_bad_flags_first() {
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(stderr(&output).contains("needs --image IMAGE"));
 
-    // An empty queue: the store, worktree root, and tasks dir all land in
-    // the project dir; the repo tree (ignored files included) is untouched.
     sandbox.ok(&repo, &["worker", "--once", "--heartbeat", "0"]);
     assert!(project.join("flywheel.sqlite").exists());
     assert!(project.join("worktrees").is_dir());
     assert!(project.join("tasks").join("active").is_dir());
     assert_eq!(porcelain(), before, "the worker wrote into the repo tree");
 
-    // Outside a git repo the worker names git and exits 1.
     let plain = sandbox.root.join("plain");
     std::fs::create_dir_all(&plain).unwrap();
     let output = sandbox.fw(&plain, &["worker", "--once"]);
@@ -542,15 +502,11 @@ fn a_worker_drains_a_home_project_and_lands_the_work() {
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(stderr.contains(project.to_str().unwrap()), "{stderr}");
 
-    // The work landed on the operator's branch; flywheel's own state stayed
-    // in the home.
     let log = git(&repo, &["log", "--format=%s", "main"]);
     assert!(log.lines().any(|s| s == "work alpha"), "{log}");
     assert!(repo.join("work-alpha.txt").is_file());
     assert!(!repo.join(".flywheel").exists());
     assert!(project.join("flywheel.sqlite").is_file());
-    // The run is in the home store, and the completed phase archived into
-    // the home tasks dir.
     let history = sandbox.ok(&repo, &["history"]);
     assert!(history.contains("alpha"), "{history}");
     assert!(project.join("tasks/archive/01-home/alpha.json").is_file());
@@ -598,7 +554,6 @@ fn project_path_names_the_cwd_projects_dirs_and_writes_nothing_in_the_tree() {
         assert_eq!(out, format!("{}\n", project.join(sub).display()), "{flag}");
         assert!(project.join(sub).is_dir(), "{flag} not created");
     }
-    // A subdirectory and a linked worktree resolve to the same project.
     let sub = repo.join("src");
     std::fs::create_dir_all(&sub).unwrap();
     assert_eq!(
@@ -672,7 +627,6 @@ fn spec_export_reproduces_the_central_specs_byte_for_byte() {
         ])
     );
 
-    // A relative DIR resolves against the working directory.
     let output = sandbox.fw(&repo, &["spec", "export", "../exported"]);
     assert!(output.status.success(), "{output:?}");
     let exported = sandbox.root.join("exported");
@@ -694,7 +648,6 @@ fn spec_export_reproduces_the_central_specs_byte_for_byte() {
         b"old\n"
     );
 
-    // A differing file is refused without --force, overwritten with it.
     std::fs::write(exported.join("00001-FEATURE-probe.md"), "edited\n").unwrap();
     let output = sandbox.fw(&repo, &["spec", "export", exported.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(1));
@@ -717,11 +670,6 @@ fn spec_export_reproduces_the_central_specs_byte_for_byte() {
     assert_eq!(tree(&repo), before, "the repo tree changed");
 }
 
-/// `fw worker --account` reads the token `fw hub account add` writes: the
-/// home's account token path is the hub state dir's `accounts::DIR` file,
-/// the two crates agree on the name rule and the variables, and a token the
-/// hub stores is the token the worker's credential reads (trailing newline
-/// dropped).
 #[test]
 fn account_token_path_is_the_hub_accounts_file() {
     use flywheel_hub::accounts;

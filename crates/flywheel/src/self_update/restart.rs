@@ -1,21 +1,3 @@
-//! The restart step: bring back what the drain stopped.
-//!
-//! A `hub-worker` gets a new worker session through `POST
-//! /api/flywheel/worker` with its session's `folder`, `workspace_id`,
-//! `tasks`, and `with_prereqs` (always with `another`: it brings back a
-//! worker this run stopped, so a sibling still running in the folder -- one
-//! left `not_stopped` by a drain timeout, or one restarted just before it --
-//! is no duplicate); a `hub-autopilot` restarts through `POST
-//! /api/flywheel/autopilot/start`. Either runs whatever binary the hub
-//! runs: the newly installed `fw` after a handoff, the previous one when a
-//! reverted run restarts what it stopped. A restart counts only once its
-//! daemon process is seen running under the new session's wrapper.
-//!
-//! A `terminal` process -- and a hub process that cannot be restarted --
-//! gets a `manual` entry instead: `cd <cwd> && <install dir>/fw <original
-//! args after argv[0]>`, shell-quoted. Credential variables it ran with
-//! ([`super::drain::SECRET_ENV`]) are named in its notes, never valued.
-
 use super::drain::{self, Drainable, Kind, Role};
 use super::hub::Client;
 use flywheel_hub::flywheel::WorkerScope;
@@ -23,22 +5,16 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// How long a restarted session may take to show its daemon process.
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// What the restart did.
 #[derive(Debug, Clone, Default)]
 pub struct Restarted {
-    /// `{kind, session_id, folder, pid}` per restarted process.
     pub restarted: Vec<Value>,
-    /// `{pid, cwd, command, notes}` per process left to the operator.
     pub manual: Vec<Value>,
-    /// Hub restarts that were tried and did not happen.
     pub failures: Vec<String>,
 }
 
 impl Restarted {
-    /// The restart step's one-line detail.
     pub fn detail(&self) -> String {
         let mut parts = Vec::new();
         if !self.restarted.is_empty() {
@@ -87,16 +63,11 @@ impl Restarted {
         }
     }
 
-    /// Whether any hub restart was attempted.
     pub fn attempted(&self) -> bool {
         !self.restarted.is_empty() || !self.failures.is_empty()
     }
 }
 
-/// Restart `stopped`: hub kinds through `hub` (when given and the process
-/// has a recorded session), everything else as a `manual` entry running
-/// `install_fw`. `no_hub` is the note a hub process gets when `hub` is
-/// `None`.
 pub fn restart(
     stopped: &[Drainable],
     hub: Option<&Client>,
@@ -175,8 +146,6 @@ pub fn restart(
     out
 }
 
-/// POST `body` to `path`, then wait for the new session's `verb` daemon:
-/// `(session id, daemon pid)`.
 fn start(client: &Client, path: &str, body: &Value, verb: &str) -> Result<(String, u32), String> {
     let (code, answer) = client.request("POST", path, Some(body))?;
     if code != 201 {
@@ -220,7 +189,6 @@ fn wrapper_pid(view: &Value) -> Option<u32> {
         .and_then(|p| u32::try_from(p).ok())
 }
 
-/// The `fw <verb>` daemon whose parent is `wrapper`.
 fn daemon_under(wrapper: u32, verb: &str) -> Option<u32> {
     drain::scan(drain::current_uid())
         .into_iter()
@@ -228,13 +196,10 @@ fn daemon_under(wrapper: u32, verb: &str) -> Option<u32> {
         .map(|p| p.pid)
 }
 
-/// The note a process that ran with `name` set gets.
 pub fn secret_note(name: &str) -> String {
     format!("ran with {name} from an unknown source; set it before restarting")
 }
 
-/// `{pid, cwd, command, notes}` for `process`: `cd <cwd> && <install_fw>
-/// <args after argv[0]>`, shell-quoted; `extra` first among the notes.
 pub fn manual_entry(process: &Drainable, install_fw: &Path, extra: Option<String>) -> Value {
     let cwd = process.cwd_display();
     let fw = install_fw.display().to_string();
@@ -251,7 +216,6 @@ pub fn manual_entry(process: &Drainable, install_fw: &Path, extra: Option<String
     })
 }
 
-/// `argv` as one POSIX shell command line.
 pub fn shell_join<'a>(argv: impl IntoIterator<Item = &'a str>) -> String {
     argv.into_iter()
         .map(shell_quote)
@@ -259,8 +223,6 @@ pub fn shell_join<'a>(argv: impl IntoIterator<Item = &'a str>) -> String {
         .join(" ")
 }
 
-/// `word` quoted for a POSIX shell: bare when it is only safe characters,
-/// else single-quoted (`'` as `'\''`).
 pub fn shell_quote(word: &str) -> String {
     let safe = !word.is_empty()
         && word

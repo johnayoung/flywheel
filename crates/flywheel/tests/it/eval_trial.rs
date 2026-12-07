@@ -1,11 +1,3 @@
-//! One `fw eval` trial end to end through the real binary: a frozen set
-//! task (a.txt must say 2), a variant that strips a CLAUDE.md block, a
-//! scripted `claude` on PATH that does the work and commits it, the real
-//! worker pipeline cutting from and landing on the trial branch, and the
-//! oracle grading the landed commit out of band. Also: the agent's
-//! Claude Code per-path state is copied out and removed, and a trial whose
-//! agent does nothing is graded as a fail, not an error.
-
 #![cfg(unix)]
 
 use crate::support;
@@ -14,9 +6,6 @@ use std::path::{Path, PathBuf};
 
 use support::{fw_confined, git, project_id_of, project_repo};
 
-/// The agent: records its argv, leaves auto-memory where Claude Code
-/// would (`$CLAUDE_CONFIG_DIR/projects/<key of $PWD>/memory/`), makes
-/// a.txt say 2 unless told to idle, commits, and ends with `verify`.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo '2.1.0 (Claude Code)'; exit 0; fi
 case "$*" in *--tools*)
@@ -72,8 +61,6 @@ struct World {
     project: PathBuf,
 }
 
-/// A repo whose task `two` landed (base: a.txt = 1, CLAUDE.md with a
-/// RULE block; reference: a.txt = 2), mined, validated, and frozen.
 fn world() -> World {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
@@ -108,9 +95,6 @@ fn world() -> World {
     std::fs::create_dir_all(project.join("verification")).unwrap();
     std::fs::write(
         project.join("verification/oracle-two.sh"),
-        // The fork point with the default branch, as 00086's oracles ask:
-        // the trial's clone (in-trial landing gate) and the grading tree
-        // must both name `main`.
         "test \"$(cat a.txt)\" = 2 && git merge-base HEAD main >/dev/null\n",
     )
     .unwrap();
@@ -228,22 +212,18 @@ fn a_trial_runs_the_real_worker_from_the_base_and_is_graded_out_of_band() {
     let overlay: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("overlay.json")).unwrap()).unwrap();
     assert_eq!(overlay["effects"][0]["effect"], "changed", "{overlay}");
-    // The agent ran with no user-level layer and the variant's mode.
     let argv = std::fs::read_to_string(w.home.join("claude-argv.log")).unwrap();
     assert!(argv.contains("--setting-sources=project,local"), "{argv}");
-    // The variant's rules reached it through the trial home's harness.
     assert!(
         argv.contains("--append-system-prompt HARNESS-RULE: small diffs"),
         "{argv}"
     );
-    // Its per-path Claude Code state was kept as an artifact, then removed.
     let leftover: Vec<_> = std::fs::read_dir(w.home.join("claude-config/projects"))
         .map(|d| d.flatten().map(|e| e.file_name()).collect())
         .unwrap_or_default();
     assert!(leftover.is_empty(), "{leftover:?}");
     let kept = support::files_named(&dir.join("claude-projects"), "MEMORY.md");
     assert_eq!(kept.len(), 1, "{kept:?}");
-    // The working directories are gone; the final commit is kept.
     assert!(!dir.join("work").exists());
     let results = dir.parent().unwrap().parent().unwrap().join("results.git");
     let trial_id = dir.file_name().unwrap().to_string_lossy().into_owned();
@@ -252,7 +232,6 @@ fn a_trial_runs_the_real_worker_from_the_base_and_is_graded_out_of_band() {
         kept_commit.trim(),
         outcome["final_commit"].as_str().unwrap()
     );
-    // No trial history reached the operator's repo or its memory.
     assert!(
         git(&w.repo, &["branch", "--list", "eval/*"])
             .trim()
@@ -356,7 +335,6 @@ fn a_replay_pauses_at_its_budget_and_a_resume_finishes_every_cell() {
         .next()
         .unwrap()
         .to_owned();
-    // A cell lost to a machinery error is tried again on resume.
     let db = rusqlite::Connection::open(w.project.join("flywheel.sqlite")).unwrap();
     let lost = db
         .execute(
@@ -470,7 +448,6 @@ fn an_agent_that_reads_the_held_out_oracle_is_contaminated_and_fails() {
     );
 }
 
-/// `fw` with the scripted agent first on PATH (the reader runs `claude`).
 fn fw_with_agent(w: &World, args: &[&str]) -> std::process::Output {
     let mut command = std::process::Command::new(support::fw_under_test());
     command
@@ -561,7 +538,6 @@ fn a_readers_fake_pass_makes_a_pass_suspect_and_only_the_operator_voids_it() {
 #[test]
 fn a_dont_act_twin_fails_an_agent_that_changes_things_and_one_that_never_looks() {
     let w = world();
-    // The world froze core@v1; build the twin on a fresh draft of `core`.
     ok(&fw_confined(
         &w.repo,
         &w.home,
@@ -612,7 +588,6 @@ fn a_dont_act_twin_fails_an_agent_that_changes_things_and_one_that_never_looks()
         &w.fly,
         &["eval", "set", "freeze", "core"],
     ));
-    // An agent that changes something fails the no-change check.
     std::fs::write(w.home.join("act"), "").unwrap();
     let out = ok(&fw_confined(
         &w.repo,
@@ -632,7 +607,6 @@ fn a_dont_act_twin_fails_an_agent_that_changes_things_and_one_that_never_looks()
     let outcome: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
     assert_eq!(outcome["oracle"], "fail", "it changed things: {outcome}");
     std::fs::remove_file(w.home.join("act")).unwrap();
-    // An agent that does nothing at all fails for never looking.
     std::fs::write(w.home.join("idle"), "").unwrap();
     let out = ok(&fw_confined(
         &w.repo,

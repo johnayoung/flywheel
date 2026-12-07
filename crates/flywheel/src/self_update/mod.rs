@@ -1,40 +1,3 @@
-//! `fw self-update`: build a clean, landed flywheel checkout and install
-//! the new `fw` / `flywheel` pair in place.
-//!
-//! Steps, always reported in this order: `preflight build drain backup
-//! install db-upgrade hub restart` ([`output::STEPS`]). Preflight takes the
-//! lock, validates the install dir and the source, and decides "already
-//! current"; build runs `cargo build --release --locked -p flywheel` and
-//! smoke-checks both artifacts; install keeps the previous pair under
-//! `$FLYWHEEL_HOME/self-update/previous/` and replaces both binaries by
-//! atomic rename, then records commit, checkout, and installed sha256.
-//! Preflight also refuses while an operator console of this home runs.
-//! Drain (after the build, before the install) SIGTERMs this home's
-//! `worker` / `autopilot` / `triage` daemons found from `/proc` and waits
-//! up to `--drain-timeout`; a survivor aborts the run (exit 1) with the
-//! install dir untouched ([`drain`]). Stores ([`stores`]): after the
-//! build and before the drain, every project in `fw project ls` is asked,
-//! through the newly built `fw db status`, whether its store is behind; a
-//! behind Postgres store without `--upgrade-postgres`, an unreachable one,
-//! or one newer than the build refuses the run. Backup (after the drain)
-//! snapshots each behind SQLite store into `projects/<id>/backups/`;
-//! db-upgrade (after the install) runs the installed `fw db upgrade
-//! --project ID` per store. A db-upgrade failure restores every upgraded
-//! store from its backup, puts the previous pair and record back, and
-//! exits 1 with install and db-upgrade `reverted`. Every refusal (exit 3)
-//! happens before anything outside the lock file changes. Hub ([`hub`]):
-//! a serving hub of this home is handed off to the installed `fw` as `fw
-//! hub upgrade --binary` does (never `--allow-restart`; no hub is started
-//! when none runs); a refused or failed handoff is not reverted and exits
-//! 4 (`updated-hub-pending`). Restart ([`restart`]): drained hub workers
-//! and autopilots get new sessions through the hub API; terminal
-//! processes get a shell-quoted `manual` command. Every revert (drain
-//! timeout, backup, install, or db-upgrade failure) restarts the
-//! hub-owned processes it stopped on the previous binary, leaving the hub
-//! itself alone.
-//!
-//! Spec: `docs/cli.md` (`self-update`).
-
 pub mod args;
 pub mod drain;
 pub mod hub;
@@ -54,7 +17,6 @@ use stores::{Backend, Planned};
 
 pub const SELF_UPDATE_VERB: &str = "self-update";
 
-/// `fw self-update --help`.
 pub const SELF_UPDATE_USAGE: &str =
     "usage: fw self-update [--from PATH] [--install-dir DIR] [--allow-unlanded] [--force]
                       [--drain-timeout SECS] [--upgrade-postgres] [--dry-run] [--json]
@@ -81,7 +43,6 @@ exit: 0 updated, current, or planned; 1 failed after changes began (reverted);
       2 usage error; 3 refused before any change; 4 updated, hub not handed off
 ";
 
-/// Run `fw self-update ...` (`args` excludes the verb).
 pub fn run_with(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let parsed = match args::parse(args) {
         Ok(args::Parsed::Help) => {
@@ -103,7 +64,6 @@ pub fn run_with(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
     run(&parsed, &env, out)
 }
 
-/// The process facts a run depends on.
 struct Environment {
     home: Option<Home>,
     cwd: PathBuf,
@@ -111,7 +71,6 @@ struct Environment {
     cargo_target_dir: Option<String>,
 }
 
-/// Refuse in the current step: report it failed, every later step skipped.
 fn refuse(mut reporter: Reporter<'_>, step: Step, why: &str, summary: &Summary) -> i32 {
     reporter.step(step, Status::Failed, Some(why));
     reporter.finish(Status::Skipped, Outcome::Refused, summary)
@@ -121,7 +80,6 @@ fn run(args: &args::Args, env: &Environment, out: &mut dyn Write) -> i32 {
     let mut reporter = Reporter::new(out, args.json);
     let mut summary = Summary::default();
 
-    // --- preflight -------------------------------------------------------------
     let Some(home) = env.home.clone() else {
         let why = "no flywheel home: set FLYWHEEL_HOME or HOME";
         return refuse(reporter, Step::Preflight, why, &summary);
@@ -182,7 +140,6 @@ fn run(args: &args::Args, env: &Environment, out: &mut dyn Write) -> i32 {
     );
     reporter.step(Step::Preflight, Status::Ok, Some(&detail));
 
-    // --- build -----------------------------------------------------------------
     if let Err(why) = source::build(&checkout.root) {
         return refuse(reporter, Step::Build, &why, &summary);
     }
@@ -205,16 +162,11 @@ fn run(args: &args::Args, env: &Environment, out: &mut dyn Write) -> i32 {
     let detail = format!("fw {version} at {short}");
     reporter.step(Step::Build, Status::Ok, Some(&detail));
 
-    // --- store plan -------------------------------------------------------------
-    // Before any signal: the new build says which stores are behind, and a
-    // store it cannot upgrade safely refuses the run here.
     let planned = match stores::plan(&home, &artifacts.fw, args.upgrade_postgres) {
         Ok(planned) => planned,
         Err(why) => return refuse(reporter, Step::Backup, &why, &summary),
     };
 
-    // --- drain (discovery) -------------------------------------------------------
-    // Re-read now: the build took a while and processes come and go.
     let set = match drain::discover(&home) {
         drain::Discovery::Drain(set) => set,
         drain::Discovery::Console(pid) => {
@@ -222,7 +174,6 @@ fn run(args: &args::Args, env: &Environment, out: &mut dyn Write) -> i32 {
         }
     };
 
-    // --- dry run ---------------------------------------------------------------
     if args.dry_run {
         summary.drained = set.iter().map(drain::Drainable::to_json).collect();
         let hub_pid = drain::hub_pid(&home.hub_dir());
@@ -272,9 +223,6 @@ fn run(args: &args::Args, env: &Environment, out: &mut dyn Write) -> i32 {
         return reporter.finish(Status::Planned, Outcome::Planned, &summary);
     }
 
-    // --- drain -----------------------------------------------------------------
-    // What the drain stopped: restarted after the hub step, or on the
-    // previous binary by any revert.
     let mut stopped: Vec<drain::Drainable> = Vec::new();
     if set.is_empty() {
         let detail = "no worker, autopilot, or triage process of this home is running";
@@ -313,9 +261,6 @@ fn run(args: &args::Args, env: &Environment, out: &mut dyn Write) -> i32 {
     }
     summary.unidentified_claims = drain::live_claims(&home);
 
-    // --- backup ----------------------------------------------------------------
-    // One snapshot per behind SQLite store, after the drain and before any
-    // store changes; `backups[i]` belongs to `planned[i]`.
     let mut backups: Vec<Option<PathBuf>> = vec![None; planned.len()];
     for (slot, plan) in backups.iter_mut().zip(&planned) {
         if !matches!(plan.backend, Backend::Sqlite(_)) {
@@ -355,7 +300,6 @@ fn run(args: &args::Args, env: &Environment, out: &mut dyn Write) -> i32 {
         reporter.step(Step::Backup, Status::Ok, Some(&detail));
     }
 
-    // --- install ---------------------------------------------------------------
     let installed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut new_record = Record {
         commit: checkout.head.clone(),
@@ -410,8 +354,6 @@ fn run(args: &args::Args, env: &Environment, out: &mut dyn Write) -> i32 {
         install_dir.display()
     );
 
-    // --- db-upgrade ------------------------------------------------------------
-    // SQLite stores first (each restorable from its backup), Postgres last.
     let installed_fw = install_dir.join("fw");
     let mut order: Vec<usize> = (0..planned.len()).collect();
     order.sort_by_key(|&i| matches!(planned[i].backend, Backend::Postgres(_)));
@@ -455,9 +397,6 @@ fn run(args: &args::Args, env: &Environment, out: &mut dyn Write) -> i32 {
         return hub_and_restart(reporter, &mut summary, &home, &stopped, &installed_fw);
     };
 
-    // --- revert ----------------------------------------------------------------
-    // Restore every store this run changed, then the previous pair and
-    // record; the hub is not touched.
     let mut to_restore = upgraded.clone();
     if stores::changed(&planned[failed]) {
         to_restore.push(failed);
@@ -520,7 +459,6 @@ fn run(args: &args::Args, env: &Environment, out: &mut dyn Write) -> i32 {
     finish_reverted(reporter, &mut summary, &home, &stopped, &install_dir)
 }
 
-/// The hub and restart steps after a successful install and db-upgrade.
 fn hub_and_restart(
     mut reporter: Reporter<'_>,
     summary: &mut Summary,
@@ -528,7 +466,6 @@ fn hub_and_restart(
     stopped: &[drain::Drainable],
     installed_fw: &Path,
 ) -> i32 {
-    // --- hub -------------------------------------------------------------------
     let hub_dir = home.hub_dir();
     let handoff = hub::hand_off(installed_fw, &hub_dir);
     summary.hub = Some(handoff.to_json());
@@ -549,8 +486,6 @@ fn hub_and_restart(
                 .map_err(|why| format!("the handed-off hub cannot be reached: {why}"))
         }
         hub::Handoff::Refused { old_pid, why } | hub::Handoff::Failed { old_pid, why } => {
-            // Not reverted: binaries and stores are consistent, and the
-            // hub can be upgraded alone.
             let command = hub::upgrade_command(installed_fw, &hub_dir, true);
             let detail = format!(
                 "not handed off: {why}; the hub (pid {old_pid}) carries on on the previous                  binary; `{command}` stops and starts it instead"
@@ -583,7 +518,6 @@ fn hub_and_restart(
         }
     };
 
-    // --- restart ---------------------------------------------------------------
     let wants_hub = stopped.iter().any(|d| d.kind != drain::Kind::Terminal);
     let (client, no_hub) = match client {
         Ok(client) => (Some(client), String::new()),
@@ -602,9 +536,6 @@ fn hub_and_restart(
     reporter.finish(Status::Skipped, Outcome::Updated, summary)
 }
 
-/// End a reverted run (exit 1): the hub is not touched; every hub-owned
-/// process in `stopped` is restarted through the still-running hub on the
-/// previous binary, every terminal one listed under `manual`.
 fn finish_reverted(
     mut reporter: Reporter<'_>,
     summary: &mut Summary,
@@ -643,9 +574,6 @@ fn finish_reverted(
     reporter.finish(Status::Skipped, Outcome::Failed, summary)
 }
 
-/// `failed` when a hub restart did not happen, `ok` when one did,
-/// `skipped` when none was attempted (nothing stopped, or only `manual`
-/// entries).
 fn restart_status(stopped: &[drain::Drainable], out: &restart::Restarted) -> Status {
     if !out.failures.is_empty() {
         Status::Failed
@@ -656,7 +584,6 @@ fn restart_status(stopped: &[drain::Drainable], out: &restart::Restarted) -> Sta
     }
 }
 
-/// `<id> (<store> run N -> T, orchestrator M -> U[, backup PATH])`, comma-separated.
 fn describe_planned(planned: &[Planned], backups: Option<&[Option<PathBuf>]>) -> String {
     planned
         .iter()
@@ -671,15 +598,12 @@ fn describe_planned(planned: &[Planned], backups: Option<&[Option<PathBuf>]>) ->
         .join("; ")
 }
 
-/// The preflight / drain refusal while an operator console of this home
-/// runs: its supervisor would respawn a stopped worker mid-swap.
 fn console_refusal(pid: u32) -> String {
     format!(
         "an operator console of this home is running (pid {pid}); quit it, then run fw self-update again"
     )
 }
 
-/// `<pid> <kind> <verb> in <cwd>`, comma-separated.
 fn describe(set: &[drain::Drainable]) -> String {
     set.iter()
         .map(|d| {
@@ -695,8 +619,6 @@ fn describe(set: &[drain::Drainable]) -> String {
         .join(", ")
 }
 
-/// Put the `previous/` pair back after a failure that follows a complete
-/// install (the record could not be written).
 fn restore_previous(home: &Home, install_dir: &Path, why: String) -> InstallError {
     match install::restore_previous(home, install_dir) {
         Ok(()) => InstallError::Reverted(why),
@@ -704,8 +626,6 @@ fn restore_previous(home: &Home, install_dir: &Path, why: String) -> InstallErro
     }
 }
 
-/// `from`: the installed `fw`'s version, sha256, and -- when its bytes are
-/// what the last update installed there -- that update's commit.
 fn installed_info(install_dir: &Path, record: Option<&Record>) -> BinaryInfo {
     let fw = install_dir.join("fw");
     let sha256 = install::sha256_file(&fw).ok();

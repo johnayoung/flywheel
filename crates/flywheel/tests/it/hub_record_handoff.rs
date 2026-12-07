@@ -1,8 +1,3 @@
-//! Recording and share links across a live handoff, through the real
-//! binary: a session recorded by hub A keeps being recorded, in the same
-//! file, by hub B after `fw hub upgrade` (no gap, times monotonic); a
-//! share link minted on A still opens on B.
-
 #![cfg(target_os = "linux")]
 
 use flywheel_hub::record::parse_cast;
@@ -33,7 +28,6 @@ impl Env {
     }
 
     fn fw(&self, args: &[&str]) -> Output {
-        // Last: subcommand verbs (`record start`) take it after theirs.
         let mut argv: Vec<&str> = vec!["hub"];
         argv.extend_from_slice(args);
         argv.extend(["--state-dir", self.state.to_str().unwrap()]);
@@ -91,8 +85,6 @@ impl Drop for Env {
     }
 }
 
-/// `GET path` on the hub with no credential but the one in the path: the
-/// status code.
 fn get_status(port: u16, path: &str) -> u16 {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
@@ -154,7 +146,6 @@ fn a_recording_carries_on_in_the_same_file_across_an_upgrade() {
         String::from_utf8_lossy(&upgraded.stdout),
         String::from_utf8_lossy(&upgraded.stderr)
     );
-    // Still recording, to the same file, on the new hub.
     let listed = env.json(&["record", "ls", "--json"]);
     let recordings = listed["recordings"].as_array().unwrap();
     assert_eq!(recordings.len(), 1, "{listed}");
@@ -162,7 +153,6 @@ fn a_recording_carries_on_in_the_same_file_across_an_upgrade() {
     let name = recordings[0]["name"].as_str().unwrap().to_owned();
     env.ok(&["send", "taped", "--enter", "echo after-$((2+2))"]);
     env.read_until(&session, "after-4");
-    // The share link minted on the old hub opens on the new one.
     assert_eq!(get_status(port, &format!("{path}/info")), 200);
     let listed = env.json(&["share", "ls", "--json"]);
     assert_eq!(listed["shares"][0]["name"], "pair", "{listed}");
@@ -182,13 +172,10 @@ fn a_recording_carries_on_in_the_same_file_across_an_upgrade() {
         "times stay monotonic across the handoff: {:?}",
         cast.events
     );
-    // One header: the new hub appended to the file, it did not restart it.
     let text = std::fs::read_to_string(&file).unwrap();
     assert_eq!(text.lines().filter(|l| l.starts_with('{')).count(), 1);
-    // Getting it again refuses to overwrite.
     let again = env.fw(&["record", "get", &name, "-o", file.to_str().unwrap()]);
     assert!(!again.status.success());
-    // Revoked through the CLI: the link answers 404.
     let id = shared["share"]["id"].as_str().unwrap();
     let said = env.ok(&["share", "revoke", id]);
     assert!(said.contains(id), "{said}");

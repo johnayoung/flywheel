@@ -1,18 +1,3 @@
-//! The hub's flywheel task seam (`flywheel_hub::fanout::promote`): a
-//! verified fan-out written as a task of a repo's directory work source,
-//! and a task read back as a fan-out seed -- through flywheel-core's task
-//! loader and the orchestrator's directory walk and held-out registry, so
-//! what the hub writes is exactly what `fw worker` and `fw status` read.
-//!
-//! Where the file goes: `<tasks dir>/active/<phase>/<id>.json` of the
-//! folder's project (the panel's resolution: the project's central
-//! `$FLYWHEEL_HOME/projects/<id>/tasks`, outside the repo tree, so the hub
-//! never writes into the checkout; `fw spec export` is how a team commits
-//! its specs).
-//! An id already defined there (active or archived), or with runs in the
-//! store, is refused: the loop keys runs by task id, so a reused id would
-//! read as already done.
-
 use crate::hub_flywheel::{HubFlywheel, TaskLayout};
 use flywheel_core::loaders::{load_task_data, load_task_file, load_task_str, task_digest};
 use flywheel_core::task::{Grader, Task};
@@ -30,11 +15,8 @@ use flywheel_worktree::submitter::protected_path_matches;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
-/// The longest task id or phase name a promotion writes.
 const MAX_NAME: usize = 100;
 
-/// A single path segment the directory walk lists: starts with a letter or
-/// digit (`_` and `.` files are skipped), then `[A-Za-z0-9._-]`.
 fn check_segment(what: &str, name: &str) -> Result<(), String> {
     let ok = !name.is_empty()
         && name.len() <= MAX_NAME
@@ -68,7 +50,6 @@ fn dir_names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// A new phase after every active and archived one: `NN-<slug>`.
 fn next_phase(tasks_dir: &Path, task_id: &str) -> String {
     let mut names = dir_names(&tasks_dir.join("active"));
     names.extend(dir_names(&tasks_dir.join("archive")));
@@ -89,8 +70,6 @@ fn next_phase(tasks_dir: &Path, task_id: &str) -> String {
     format!("{:02}-{name}", last + 1)
 }
 
-/// `draft` in flywheel's task file shape: empty optional fields left out,
-/// as hand-written task files are.
 fn task_value(draft: &TaskDraft) -> Value {
     let mut context = Map::new();
     for (key, list) in [
@@ -143,8 +122,6 @@ fn relative(root: &Path, path: &Path) -> String {
         .into_owned()
 }
 
-/// Whether git ignores `path` in `root` (`None`: not a git checkout, or
-/// git cannot say).
 fn git_ignored(root: &Path, path: &Path) -> Option<bool> {
     let status = std::process::Command::new("git")
         .arg("-C")
@@ -163,7 +140,6 @@ fn git_ignored(root: &Path, path: &Path) -> Option<bool> {
     }
 }
 
-/// See `FlywheelProvider::plan_task`.
 pub fn plan_task(
     provider: &HubFlywheel,
     folder: &Path,
@@ -236,12 +212,8 @@ pub fn plan_task(
             draft.task_id
         ));
     }
-    // The loop's own loader validates the definition; the bytes written
-    // are read back by it to the same task.
     let value = task_value(draft);
     let task = load_task_data(&value, &shown).map_err(|e| e.to_string())?;
-    // What the loop refuses to run (a command that is not a shell
-    // command) is refused here, not after the file is written.
     let defects = flywheel_core::validation::validate_task(&task, folder);
     if let Some(first) = defects.first() {
         return Err(format!("{shown}: {}", first.detail));
@@ -264,7 +236,6 @@ pub fn plan_task(
         .iter()
         .map(String::as_str)
         .filter(|p| {
-            // A directory is covered when what is under it is.
             let probe = if folder.join(p).is_dir() {
                 format!("{p}/x")
             } else {
@@ -307,15 +278,12 @@ pub fn plan_task(
     })
 }
 
-/// See `FlywheelProvider::write_task`.
 pub fn write_task(
     provider: &HubFlywheel,
     folder: &Path,
     draft: &TaskDraft,
     contents: &str,
 ) -> Result<TaskWritten, String> {
-    // The checks plan_task makes (no such id yet) hold until the file is
-    // in place: one write at a time.
     let _writing = provider.task_write_lock();
     let plan = plan_task(provider, folder, draft)?;
     if plan.contents != contents {
@@ -326,9 +294,6 @@ pub fn write_task(
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", plan.path.display()))?;
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    // Written aside (a dot file the walk skips), then linked into place:
-    // the listing never sees half a file, and an existing file is never
-    // replaced.
     static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let staging = dir.join(format!(
         ".{}.json.hub-{}-{}",
@@ -354,8 +319,6 @@ pub fn write_task(
     let listed = items
         .iter()
         .any(|item| item.task.id == task.id && item.local_path.as_deref() == Some(&plan.path));
-    // What else `fw worker` there would drain: it picks over every active
-    // task, not this one only.
     let done = provider.done_tasks(folder)?;
     let mut queue: Vec<String> = Vec::new();
     for item in &items {
@@ -381,9 +344,6 @@ fn bulleted(heading: &str, items: &[String]) -> Option<String> {
     })
 }
 
-/// A task as the agents' first turn: its goal and context (the loop's
-/// prompt headings), then its visible command graders -- never its
-/// held-out ones.
 pub fn seed_prompt(task: &Task) -> String {
     let mut sections = vec![format!("# Goal\n\n{}", task.goal.trim())];
     let ctx = &task.context;
@@ -426,11 +386,7 @@ pub fn seed_prompt(task: &Task) -> String {
     prompt
 }
 
-/// The held-out command graders the gate would run for `task` at
-/// landing: its registration plus the standing oracles matching it.
 fn held_out_graders(layout: &TaskLayout, task: &Task) -> Result<Vec<GraderSpec>, String> {
-    // The project's held-out dir: absent until an oracle is registered
-    // (the gate is off until then).
     let Some(source) = &layout.held_out else {
         return Ok(Vec::new());
     };
@@ -456,10 +412,6 @@ fn held_out_graders(layout: &TaskLayout, task: &Task) -> Result<Vec<GraderSpec>,
         .collect())
 }
 
-/// The `protected_paths` config key as hub protected paths (a path or a
-/// directory, compared by content): a literal path, or `dir/**`, maps to
-/// itself / `dir`; a pattern with a glob inside a name cannot, and is
-/// returned apart (the loop still enforces it at landing).
 fn hub_protect(patterns: &[String]) -> (Vec<String>, Vec<String>) {
     let mut paths = Vec::new();
     let mut skipped = Vec::new();
@@ -484,8 +436,6 @@ fn hub_protect(patterns: &[String]) -> (Vec<String>, Vec<String>) {
     (paths, skipped)
 }
 
-/// The task file defining `task_id` under `tasks_dir`: active phases
-/// first, then archived ones; `None` when no loadable file does.
 fn defined_task(tasks_dir: &Path, task_id: &str) -> Result<Option<Task>, String> {
     let listing = |e: &dyn std::fmt::Display| format!("listing {}: {e}", tasks_dir.display());
     let mut files = iter_active_task_files(tasks_dir).map_err(|e| listing(&e))?;
@@ -509,9 +459,6 @@ fn defined_task(tasks_dir: &Path, task_id: &str) -> Result<Option<Task>, String>
         .find(|task| task.id == task_id))
 }
 
-/// See `FlywheelProvider::task_history`: task `task_id`'s goal and its
-/// checks by name, its task file's graders then its held-out ones (never
-/// a held-out command or oracle path); none when no task file defines it.
 pub(crate) fn task_checks(
     provider: &HubFlywheel,
     folder: &Path,
@@ -546,7 +493,6 @@ pub(crate) fn task_checks(
     Ok((Some(task.goal), checks))
 }
 
-/// See `FlywheelProvider::task_seed`.
 pub fn task_seed(provider: &HubFlywheel, folder: &Path, task_id: &str) -> Result<TaskSeed, String> {
     let layout = provider.task_layout(folder)?;
     let files = iter_active_task_files(&layout.tasks_dir)
@@ -625,8 +571,6 @@ mod tests {
     use super::*;
     use flywheel_hub::flywheel::FlywheelProvider;
 
-    /// A real git repo (`repo/`) whose home project (under `home/`) holds
-    /// an active `01-first/existing` task and an archived `04-old` phase.
     struct Fixture {
         _dir: tempfile::TempDir,
         root: PathBuf,
@@ -762,7 +706,6 @@ mod tests {
             .collect();
         assert_eq!(staged.len(), 1, "no staging file left: {staged:?}");
 
-        // Never twice, never an id in use, never an id the walk skips.
         let again = provider.plan_task(&root, &draft("answer-42")).unwrap_err();
         assert!(again.contains("already defined"), "{again}");
         let used = provider.plan_task(&root, &draft("existing")).unwrap_err();
@@ -774,10 +717,8 @@ mod tests {
         into.phase = Some("01-first".into());
         let plan = provider.plan_task(&root, &into).unwrap();
         assert!(!plan.new_phase);
-        // A write must match what was reviewed.
         let stale = provider.write_task(&root, &into, "{}").unwrap_err();
         assert!(stale.contains("review it again"), "{stale}");
-        // An invalid definition is the loader's to refuse.
         let mut empty = draft("third");
         empty.goal = "   ".into();
         assert!(
@@ -808,7 +749,6 @@ mod tests {
         )
         .unwrap();
         let provider = f.provider();
-        // The project's held-out dir not created yet: nothing registered.
         let seed = provider.task_seed(&root, "answer").unwrap();
         assert!(seed.held_out.is_empty());
         assert_eq!(seed.phase.as_deref(), Some("01-first"));
@@ -842,7 +782,6 @@ mod tests {
         assert!(!seed.prompt.contains("oracle"), "{}", seed.prompt);
         assert_eq!(seed.graders.len(), 2);
 
-        // A broken registration fails closed.
         std::fs::write(held.join("answer.json"), "{not json").unwrap();
         let err = provider.task_seed(&root, "answer").unwrap_err();
         assert!(err.contains("held-out registry cannot be read"), "{err}");
@@ -937,7 +876,6 @@ mod tests {
         );
         let f = repo();
         let root = f.root.clone();
-        // The protected_paths config key (here the user config).
         std::fs::write(
             f.home.join("config.toml"),
             "protected_paths = [\".github/**\", \"flywheel.toml\", \"*.lock\"]\n",

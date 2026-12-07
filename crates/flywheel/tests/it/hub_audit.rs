@@ -1,11 +1,3 @@
-//! Hub session actions as audit rows, end to end through the real binary:
-//! `FLYWHEEL_HOME`, `HOME`, and XDG point at a tempdir; a temp git repo
-//! that is already a flywheel project (with a trusted `.flywheel.toml`) is
-//! imported as a hub workspace, a shell session is opened and killed, the
-//! hub is stopped, and `fw audit --project --json` in the repo lists the
-//! session's `hub.session.start` and `hub.session.end` rows. A session in a
-//! git repo flywheel never ran in records nothing and creates nothing.
-
 #![cfg(unix)]
 
 use serde_json::Value;
@@ -76,7 +68,6 @@ impl Sandbox {
         file
     }
 
-    /// Poll `fw hub ls --json` until session `id` is no longer running.
     fn wait_exited(&self, id: &str) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -133,7 +124,6 @@ fn hub_sessions_are_audited_in_their_project_and_nowhere_else() {
     std::fs::write(project.join(".flywheel.toml"), "land = \"merge\"\n").unwrap();
     sandbox.ok(&project, &["status"]);
     sandbox.ok(&project, &["trust"]);
-    // A git repo flywheel never ran in.
     let stranger = sandbox.git_repo("stranger");
 
     let port = free_port().to_string();
@@ -147,7 +137,6 @@ fn hub_sessions_are_audited_in_their_project_and_nowhere_else() {
         let id = id.trim().to_owned();
         let other = sandbox.ok(&sandbox.root, &["hub", "new", "stranger", "--", "sh"]);
         let other = other.trim().to_owned();
-        // Left running: `fw hub stop` hangs it up.
         let left = sandbox.ok(&sandbox.root, &["hub", "new", "proj", "--", "sh"]);
         let left = left.trim().to_owned();
         sandbox.ok(&sandbox.root, &["hub", "kill", &id]);
@@ -155,7 +144,6 @@ fn hub_sessions_are_audited_in_their_project_and_nowhere_else() {
         (id, other, left)
     };
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
-    // Stopped either way: no hub outlives the test.
     let stopped = sandbox.fw(&sandbox.root, &["hub", "stop"]);
     let (id, other, left) = outcome.unwrap();
     assert!(stopped.status.success(), "fw hub stop: {stopped:?}");
@@ -180,19 +168,16 @@ fn hub_sessions_are_audited_in_their_project_and_nowhere_else() {
     assert_eq!(end["session_id"], id.as_str());
     assert!(end.get("exit_code").is_some() && end.get("signal").is_some());
     assert!(end.get("hub_stopping").is_none(), "{end}");
-    // The session the stop hung up was written before the hub exited.
     let hung_up = rows
         .iter()
         .find(|r| r["kind"] == "hub.session.end" && r["session_id"] == left.as_str())
         .unwrap_or_else(|| panic!("no end row for {left}: {rows:?}"));
     assert_eq!(hung_up["hub_stopping"], true);
-    // Only this project's sessions: the stranger's never land here.
     assert!(
         rows.iter().all(|r| r["session_id"] != other.as_str()),
         "{rows:?}"
     );
 
-    // The stranger repo stays no project: no id written, no project dir.
     let config = std::fs::read_to_string(stranger.join(".git/config")).unwrap();
     assert!(!config.contains("projectid"), "{config}");
     let projects: Value =

@@ -1,9 +1,3 @@
-//! `fw pauses` / `fw pauses clear` end to end through the real binary: a
-//! sqlite store seeded with pauses on two named accounts, the default
-//! login, and one expired pause; the JSON listing, each clear selector, the
-//! cli attribution, and the exit-1 / exit-2 paths that must leave the pause
-//! data byte-identical.
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -16,8 +10,6 @@ struct Store {
     db: PathBuf,
 }
 
-/// Pauses 1 (account A), 2 (B), 3 (default ""), 4 (A, expired), each
-/// recorded a minute apart so newest-first is 4, 3, 2, 1.
 fn seeded() -> Store {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("flywheel.sqlite");
@@ -80,7 +72,6 @@ fn entry(entries: &[Value], id: i64) -> Value {
     entries.iter().find(|e| e["id"] == id).unwrap().clone()
 }
 
-/// Every pause and clear row, verbatim, for byte-identity comparisons.
 fn pause_rows(db: &Path) -> Vec<Vec<String>> {
     let conn = rusqlite::Connection::open(db).unwrap();
     let mut rows = Vec::new();
@@ -167,8 +158,6 @@ fn pauses_verb_clear_account_clears_only_that_account_with_a_cli_record() {
     ] {
         assert_eq!(a[key], entry(&before, 1)[key], "{key}");
     }
-    // B's and the default account's pauses stay active; the expired A
-    // pause is not cleared.
     assert_eq!(entry(&after, 2), entry(&before, 2));
     assert_eq!(entry(&after, 3), entry(&before, 3));
     assert_eq!(entry(&after, 4), entry(&before, 4));

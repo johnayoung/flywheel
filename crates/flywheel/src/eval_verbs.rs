@@ -1,8 +1,3 @@
-//! `fw eval`: build frozen task sets from past work, replay them under
-//! pinned agent-setup variants, and report the difference with its noise.
-//! The engine is `flywheel-eval`; this module resolves the cwd project,
-//! opens its stores, and prints. Doc: `docs/eval.md` (`fw docs eval`).
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -243,7 +238,6 @@ struct DiffArgs {
     b: String,
 }
 
-/// What every eval verb works on.
 pub(crate) struct Ctx {
     pub(crate) project: Project,
     pub(crate) policy: Option<WorkPolicy>,
@@ -267,7 +261,6 @@ impl Ctx {
         &self.project.meta.path
     }
 
-    /// The eval tables of the project store.
     pub(crate) fn store(&self) -> Result<EvalStore, String> {
         crate::hub_eval::open_store(
             self.policy.as_ref(),
@@ -285,7 +278,6 @@ impl Ctx {
     }
 }
 
-/// `90s`, `30m`, `2h`, or bare seconds.
 pub fn parse_span(raw: &str) -> Result<Duration, String> {
     let raw = raw.trim();
     let (num, unit) = raw.split_at(raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len()));
@@ -301,17 +293,8 @@ pub fn parse_span(raw: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(secs))
 }
 
-/// The variable naming the lock eval's oracle runs take turns on: a path,
-/// or `0` for none.
 pub const EVAL_LOCK_ENV: &str = "FLYWHEEL_EVAL_LOCK";
 
-/// The lock oracle runs take turns on, from the environment:
-/// `FLYWHEEL_EVAL_LOCK` (a path, or `0`/`off` for none) wins; else none
-/// when this process already runs inside a `scripts/check.sh` test phase
-/// (`FLYWHEEL_CHECK_PHASE=tests`, whose lock its caller holds: taking it
-/// again would wait on ourselves) or the check lock is off
-/// (`FLYWHEEL_CHECK_LOCK=0`); else the machine's test-suite lock,
-/// `scripts/check.sh`'s, so oracle runs take turns with every test suite.
 pub fn test_suite_lock_from(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     match env(EVAL_LOCK_ENV).as_deref().map(str::trim) {
         Some("0" | "off") => return None,
@@ -333,8 +316,6 @@ pub fn test_suite_lock_from(env: &dyn Fn(&str) -> Option<String>) -> Option<Path
 pub(crate) fn test_suite_lock() -> Option<PathBuf> {
     test_suite_lock_from(&|k| {
         let value = std::env::var(k).ok();
-        // The runtime dir only when it is there, as scripts/check.sh: a
-        // boot with no login session leaves it naming a dir nobody made.
         if k == "XDG_RUNTIME_DIR" {
             return value.filter(|dir| std::path::Path::new(dir).is_dir());
         }
@@ -342,8 +323,6 @@ pub(crate) fn test_suite_lock() -> Option<PathBuf> {
     })
 }
 
-/// Take the test-suite lock (see [`test_suite_lock`]) for the rest of the
-/// process, waiting at most `wait`; `None` when there is no lock to take.
 pub fn hold_test_suite_lock(
     wait: Duration,
     err: &mut dyn Write,
@@ -354,10 +333,6 @@ pub fn hold_test_suite_lock(
     }
 }
 
-/// Take `path`'s exclusive flock through the hub's lock helper
-/// ([`flywheel_hub::flock::hold`]): asked from inside a process that holds
-/// it (an ancestor), it fails at once; else it waits at most `wait`, and
-/// running out names the holder.
 fn hold_lock(
     path: &Path,
     wait: Duration,
@@ -759,7 +734,6 @@ fn variants_dir(ctx: &Ctx) -> PathBuf {
     ctx.evals.join("variants")
 }
 
-/// Resolve variant `name` (its file under `evals/variants/`, or `file`).
 pub(crate) fn resolve_variant(
     evals: &Path,
     name: &str,
@@ -962,7 +936,6 @@ fn variant_ls(ctx: &Ctx, args: &JsonArg, out: &mut dyn Write) -> Result<i32, Str
     Ok(0)
 }
 
-/// Claude Code's config dir: `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
 pub(crate) fn claude_dir() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR").map_or_else(
         || {
@@ -974,8 +947,6 @@ pub(crate) fn claude_dir() -> PathBuf {
     )
 }
 
-/// Prove the variant's Claude Code leaves out user layers (see
-/// `flywheel_eval::canary`), with the variant's own PATH.
 pub(crate) fn run_canary(ctx: &Ctx, v: &variant::ResolvedVariant) -> Result<(), String> {
     if !v.is_claude() {
         return Ok(());
@@ -1138,7 +1109,6 @@ fn one_trial(ctx: &Ctx, args: &TrialArgs, out: &mut dyn Write) -> Result<i32, St
     ))
 }
 
-/// `fw eval ...`.
 pub fn run_eval(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let argv = std::iter::once("fw eval".to_owned()).chain(args.iter().cloned());
     let cli = match EvalCli::try_parse_from(argv) {
@@ -1273,8 +1243,6 @@ mod tests {
         let path = dir.path().join("check.lock");
         let mut err = Vec::new();
         let _held = hold_lock(&path, Duration::from_secs(1), &mut err).unwrap();
-        // A child of the holder (a tool its test phase runs) asks with an
-        // hour to wait: it must answer at once, naming the ancestor.
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",

@@ -1,11 +1,3 @@
-//! Prompt queues through the real binary: a detached hub whose `claude`
-//! is a stand-in that runs its hooks itself (`fw hub report`, as Claude
-//! Code's `--settings` hooks would) and writes its transcript. Prompts
-//! queued with `fw hub queue add` go one finished turn at a time, and each
-//! is typed exactly once across `fw hub upgrade` (live handoff) and `fw
-//! hub stop` / `fw hub start` (restore with `--resume`); a draft left in
-//! the input line holds the queue across an upgrade.
-
 #![cfg(target_os = "linux")]
 
 use serde_json::Value;
@@ -36,7 +28,6 @@ impl Env {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        // Right after the verb (`queue`: after its sub-verb).
         let verb = if args[0] == "queue" { 2 } else { 1 };
         let mut argv: Vec<&str> = vec!["hub"];
         argv.extend_from_slice(&args[..verb]);
@@ -50,7 +41,6 @@ impl Env {
             .args(&argv)
             .env("SHELL", "/bin/sh")
             .env("HOME", &self.root)
-            // The stand-in `claude` first on PATH: never the real one.
             .env("PATH", std::env::join_paths(paths).unwrap())
             .env("CLAUDE_CONFIG_DIR", self.root.join("claude"))
             .env_remove("XDG_STATE_HOME")
@@ -84,7 +74,6 @@ impl Env {
         self.json(&["status", "--json"])["pid"].as_u64().unwrap()
     }
 
-    /// The prompts the stand-in took, in order (one per line).
     fn taken(&self, session: &str) -> Vec<String> {
         std::fs::read_to_string(self.root.join(format!("log/claude-{session}.in")))
             .unwrap_or_default()
@@ -128,11 +117,6 @@ fn write_script(path: &Path, contents: &str) {
     assert!(child.wait().unwrap().success());
 }
 
-/// A stand-in `claude` that behaves like the CLI for the hub: it reports
-/// `SessionStart` once up, and for each prompt (one line, bracketed paste
-/// markers stripped) appends it to its log and its transcript, reports
-/// `UserPromptSubmit`, works for `<log>/work` seconds, then reports
-/// `Stop` -- each through `fw hub report`, the program its hooks run.
 fn fake_claude(env: &Env) {
     let fw = env!("CARGO_BIN_EXE_fw");
     write_script(
@@ -211,8 +195,6 @@ fn queued_prompts_are_typed_exactly_once_across_upgrade_and_restart() {
         env.agent_status(&agent) == "idle"
     });
 
-    // Three queued while it rests: the first goes at once, then one per
-    // finished turn.
     for text in prompts(1..=3) {
         let said = env.ok(&["queue", "add", "agent", &text]);
         assert!(said.contains("queued"), "{said}");
@@ -222,17 +204,12 @@ fn queued_prompts_are_typed_exactly_once_across_upgrade_and_restart() {
     assert!(listed.contains("2 pending"), "{listed}");
     assert!(listed.contains("sent "), "{listed}");
 
-    // A live handoff while the agent works on step 1: nothing is typed
-    // twice, and the new hub carries on with step 2 and 3.
     let old_pid = env.pid();
     env.ok(&["upgrade", "--binary", env!("CARGO_BIN_EXE_fw")]);
     assert_ne!(env.pid(), old_pid, "a new hub process serves");
     wait_for("steps 2 and 3", WAIT, || env.taken(&agent).len() == 3);
     assert_eq!(env.taken(&agent), prompts(1..=3));
 
-    // Stopped mid-turn with two more queued: the one being worked on is
-    // delivered already, so after the restart (claude --resume, idle
-    // again) only the next goes.
     env.ok(&["queue", "add", "agent", "step 4 of the plan"]);
     env.ok(&[
         "queue",
@@ -259,7 +236,6 @@ fn queued_prompts_are_typed_exactly_once_across_upgrade_and_restart() {
     let argv_conv =
         std::fs::read_to_string(env.root.join(format!("log/claude-{agent}.conv"))).unwrap();
     assert!(!argv_conv.trim().is_empty(), "resumed its conversation");
-    // Let it finish, then make sure nothing comes again.
     wait_for("the last turn", WAIT, || {
         env.agent_status(&agent) != "working"
     });
@@ -270,14 +246,9 @@ fn queued_prompts_are_typed_exactly_once_across_upgrade_and_restart() {
     let all = env.json(&["queue", "ls", "--json"]);
     assert_eq!(all.as_array().unwrap().len(), 1);
 
-    // Text left unsent in its input line holds the queue (the paste and
-    // its Enter would send the two merged), and still does after a live
-    // handoff: the new hub carries the draft over.
     env.ok(&["send", "agent", "half typed"]);
     env.ok(&["queue", "add", "agent", "step 6 of the plan"]);
     env.ok(&["upgrade", "--binary", env!("CARGO_BIN_EXE_fw")]);
-    // First the typing window (its time carried over too), then the
-    // draft, however long: never the prompt.
     let waiting = || {
         env.json(&["queue", "ls", "agent", "--json"])["waiting"]
             .as_str()
@@ -290,12 +261,10 @@ fn queued_prompts_are_typed_exactly_once_across_upgrade_and_restart() {
     });
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(env.taken(&agent), prompts(1..=5));
-    // Cleared (Ctrl-U): it goes, alone, once the typing window passes.
     env.ok(&["send", "agent", "\u{15}", "--raw"]);
     wait_for("step 6", WAIT, || env.taken(&agent).len() == 6);
     assert_eq!(env.taken(&agent), prompts(1..=6));
 
-    // A shell has no queue.
     env.ok(&["new", "--name", "sh", "ws"]);
     let shell = env.fw(&["queue", "add", "sh", "hi"]);
     assert!(!shell.status.success());

@@ -1,15 +1,3 @@
-//! `fw spec`: the cwd project's authored specs.
-//!
-//! Specs live centrally under `$FLYWHEEL_HOME/projects/<id>/specs/` (print
-//! it with `fw project path --specs`); nothing is read from or written into
-//! the repo tree unless the operator asks:
-//!
-//! * `fw spec ls [--json]` -- every spec file, relative to the specs dir.
-//! * `fw spec export DIR [--force]` -- copy the specs tree (including
-//!   `archive/`) into DIR byte-for-byte, creating DIR. A differing existing
-//!   file is refused (nothing is written) unless `--force`; identical files
-//!   are left as they are.
-
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,10 +6,8 @@ use serde::Serialize;
 
 use crate::project::cwd_bound_project;
 
-/// The verb name.
 pub const SPEC_VERB: &str = "spec";
 
-/// `fw spec --help`.
 pub const SPEC_USAGE: &str = "usage: fw spec <ls [--json] | export DIR [--force]>
 
 Specs live under $FLYWHEEL_HOME/projects/<id>/specs/ (see
@@ -35,7 +21,6 @@ Specs live under $FLYWHEEL_HOME/projects/<id>/specs/ (see
                       any differing file aborts the export before a write)
 ";
 
-/// Failures of `fw spec`.
 #[derive(Debug, thiserror::Error)]
 pub enum SpecError {
     #[error(transparent)]
@@ -53,8 +38,6 @@ fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> SpecError + '_ {
     }
 }
 
-/// Every regular file under `root`, as sorted paths relative to it
-/// (empty when `root` does not exist). Symlinks are not followed.
 pub fn spec_files(root: &Path) -> Result<Vec<PathBuf>, SpecError> {
     let mut out = Vec::new();
     if !root.is_dir() {
@@ -78,21 +61,12 @@ pub fn spec_files(root: &Path) -> Result<Vec<PathBuf>, SpecError> {
     Ok(out)
 }
 
-/// What one [`export_specs`] wrote.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ExportReport {
-    /// Files created or overwritten, as paths under the destination.
     pub written: Vec<PathBuf>,
-    /// Files already byte-identical at the destination.
     pub unchanged: Vec<PathBuf>,
 }
 
-/// Copy every file under `src` into `dest` (same relative paths, same
-/// bytes), creating `dest`.
-///
-/// Every target is checked before anything is written: a differing file
-/// (or a directory where a file belongs) aborts the export unless `force`,
-/// and a directory is never overwritten. `dest` inside `src` is refused.
 pub fn export_specs(src: &Path, dest: &Path, force: bool) -> Result<ExportReport, SpecError> {
     if let (Ok(src_real), Some(dest_real)) = (src.canonicalize(), canonical_prefix(dest))
         && dest_real.starts_with(&src_real)
@@ -156,9 +130,6 @@ pub fn export_specs(src: &Path, dest: &Path, force: bool) -> Result<ExportReport
     Ok(report)
 }
 
-/// `path` canonicalized through its deepest existing ancestor (the
-/// not-yet-created tail re-appended), so containment checks work before
-/// the destination exists.
 fn canonical_prefix(path: &Path) -> Option<PathBuf> {
     let mut tail = Vec::new();
     let mut cursor = path;
@@ -178,14 +149,12 @@ fn canonical_prefix(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// One `fw spec ls --json` row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct SpecRow {
     path: PathBuf,
     archived: bool,
 }
 
-/// Run `fw spec ...` (`args` excludes the verb); returns the exit code.
 pub fn run_with(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let Some(sub) = args.first() else {
         let _ = err.write_all(SPEC_USAGE.as_bytes());
@@ -276,8 +245,6 @@ fn ls(json: bool, out: &mut dyn Write) -> Result<(), SpecError> {
 fn export(dir: &str, force: bool, out: &mut dyn Write) -> Result<(), SpecError> {
     let cwd = std::env::current_dir().map_err(io_err(Path::new(".")))?;
     let joined = cwd.join(dir);
-    // Printed paths are canonical (no `..`), through the deepest existing
-    // ancestor.
     let dest = canonical_prefix(&joined).unwrap_or(joined);
     let project = cwd_bound_project()?;
     let src = project.paths.specs();
@@ -298,8 +265,6 @@ fn export(dir: &str, force: bool, out: &mut dyn Write) -> Result<(), SpecError> 
     )
 }
 
-/// The number a new spec in `root` takes: one past the highest leading
-/// 5-digit number of any file in `root` or `root/archive`, 1 when none.
 fn next_spec_number(root: &Path) -> Result<u32, SpecError> {
     let mut highest = 0;
     for dir in [root.to_path_buf(), root.join("archive")] {
@@ -320,9 +285,6 @@ fn next_spec_number(root: &Path) -> Result<u32, SpecError> {
     Ok(highest + 1)
 }
 
-/// Write `markdown` into the specs dir `root` (created when missing) as
-/// `NNNNN-FEATURE-<slug>.md` under the next free number, never over an
-/// existing file; the path written.
 pub fn write_numbered_spec(root: &Path, slug: &str, markdown: &str) -> Result<PathBuf, SpecError> {
     let slug_ok = !slug.is_empty()
         && slug
@@ -335,8 +297,6 @@ pub fn write_numbered_spec(root: &Path, slug: &str, markdown: &str) -> Result<Pa
         )));
     }
     fs::create_dir_all(root).map_err(io_err(root))?;
-    // Writers with different slugs would both pass create_new on the same
-    // number, so the scan and the write happen under a lock file.
     let _lock = NumberLock::take(root)?;
     let mut number = next_spec_number(root)?;
     for _ in 0..100 {
@@ -362,13 +322,8 @@ pub fn write_numbered_spec(root: &Path, slug: &str, markdown: &str) -> Result<Pa
     )))
 }
 
-/// The specs dir's numbering lock file. It stays in place: the lock is the
-/// OS file lock on it, which the OS drops when its holder exits, so a dead
-/// writer never leaves a lock to take over. Spec listings skip it.
 const NUMBER_LOCK: &str = ".spec-number.lock";
 
-/// An exclusive OS lock on `.spec-number.lock`, released on drop or when
-/// the holding process dies.
 struct NumberLock {
     _file: fs::File,
 }
@@ -431,10 +386,6 @@ mod tests {
 
     #[test]
     fn stale_lock_race() {
-        // A dead writer's lock file (left by an older build, or a crash)
-        // holds no OS lock: it blocks nobody. Two approves racing over it,
-        // many times over, each export under their own number and neither
-        // file is lost.
         for round in 0..40 {
             let dir = TempDir::new().unwrap();
             let root = dir.path().to_path_buf();
@@ -466,7 +417,6 @@ mod tests {
             assert_eq!(spec_files(&root).unwrap().len(), 2, "round {round}");
         }
 
-        // A held lock makes the next writer wait for it, not take it over.
         let dir = TempDir::new().unwrap();
         let root = dir.path().to_path_buf();
         let held = NumberLock::take(&root).unwrap();
@@ -544,7 +494,6 @@ mod tests {
             b"old\n"
         );
 
-        // A re-run is a no-op: identical files are reported unchanged.
         let again = export_specs(&src, &dest, false).unwrap();
         assert!(again.written.is_empty());
         assert_eq!(again.unchanged.len(), 2);
@@ -565,7 +514,6 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("00001-FEATURE-a.md"), "{err}");
-        // Nothing was written, not even the non-conflicting file.
         assert!(!dest.join("00002-FEATURE-b.md").exists());
         assert_eq!(
             fs::read(dest.join("00001-FEATURE-a.md")).unwrap(),

@@ -1,27 +1,3 @@
-//! The console's subprocess supervisor for the operator-started autopilot
-//! daemon.
-//!
-//! The console keeps a second supervised child running underneath it,
-//! beside the git-worktree worker: the autopilot intake daemon, launched as
-//! a `flywheel autopilot` child with NO `--once` so it is the neverending
-//! loop. This module is deliberately the same shape as
-//! [`WorkerSupervisor`](crate::worker_supervisor::WorkerSupervisor) (it
-//! shares the spawn / detach / stop core) so the console gains an autopilot
-//! status the way it shows worker status.
-//!
-//! The one difference from the worker supervisor: autopilot writes no
-//! `task_claims` lease. Cross-process liveness instead rides on the daemon's
-//! activity snapshot, which doubles as a **liveness record** -- it carries
-//! the daemon `pid` plus an `expires_at` freshness deadline the daemon pushes
-//! forward every cycle. A second supervisor reads that record
-//! (`read_live_activity`) and, finding a live daemon it does not own, adopts
-//! it -- reporting `Detached` and spawning nothing, exactly as the worker
-//! supervisor treats a live foreign lease. A *stale* record (`expires_at` at
-//! or before now) reads as not-live by the identical rule the worker uses
-//! for a lapsed lease, so a dead daemon's leftover record does not block a
-//! respawn. A detached daemon keeps running after the console exits; the
-//! next console adopts it via its record.
-
 use crate::tui::{DaemonState, DaemonStatus};
 use crate::worker_supervisor::{DEFAULT_MAX_LOG_BYTES, SupervisedProcess, console_program};
 use flywheel_orchestrator::autopilot_activity::{
@@ -31,27 +7,12 @@ use flywheel_orchestrator::supervision_policy::SupervisionPolicy;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Where the autopilot supervisor's logs (and the activity record) land
-/// when no home project names a log dir (cwd-relative; the console passes
-/// the project's `logs/autopilot/`).
 pub const DEFAULT_AUTOPILOT_LOG_DIR: &str = ".flywheel/logs/autopilot";
 
-/// Every supervisor log is `autopilot-supervisor-<ts>-<seq>.log` under the
-/// log dir; the reclaim only ever touches files carrying this prefix,
-/// never the sibling `activity.json`.
 pub const LOG_FILENAME_PREFIX: &str = "autopilot-supervisor-";
 
-/// The activity record's filename inside the log dir.
 pub const ACTIVITY_FILENAME: &str = "activity.json";
 
-/// Compose the `<program> autopilot [--tasks-dir D] [--model M]
-/// [--activity-file F]` argv.
-///
-/// The spawned process is the neverending daemon: the argv carries NO
-/// `--once` flag -- the console must launch the continuous daemon, not a
-/// single pass. `tasks_dir` / `model` are forwarded when set, mirroring the
-/// worker supervisor's default argv; `activity_file` is the liveness record
-/// the supervisor reads back.
 pub fn build_autopilot_spawn_argv(
     program: &Path,
     tasks_dir: Option<&Path>,
@@ -77,12 +38,6 @@ pub fn build_autopilot_spawn_argv(
     argv
 }
 
-/// Spawn, detach from, and stop one autopilot daemon child.
-///
-/// Construction spawns nothing; call [`start`](Self::start). The supervisor
-/// manages only the child it spawned and is independent of the worker
-/// supervisor -- starting or stopping autopilot never touches the worker,
-/// and vice versa.
 pub struct AutopilotSupervisor {
     tasks_dir: Option<PathBuf>,
     model: Option<String>,
@@ -110,9 +65,6 @@ impl Default for AutopilotSupervisor {
 }
 
 impl AutopilotSupervisor {
-    /// A supervisor logging under [`DEFAULT_AUTOPILOT_LOG_DIR`], with the
-    /// activity record beside the logs, no crash-loop policy, and the
-    /// default-on log ceiling.
     pub fn new() -> Self {
         Self {
             tasks_dir: None,
@@ -134,7 +86,6 @@ impl AutopilotSupervisor {
         self
     }
 
-    /// Override the spawn command (tests pass a trivial child).
     pub fn with_spawn_argv(mut self, argv: Vec<String>) -> Self {
         self.spawn_argv = Some(argv);
         self
@@ -150,8 +101,6 @@ impl AutopilotSupervisor {
         self
     }
 
-    /// Where the daemon writes (and this supervisor reads) the activity
-    /// record; defaults to `activity.json` inside the log dir.
     pub fn with_activity_path(mut self, activity_path: impl Into<PathBuf>) -> Self {
         self.activity_override = Some(activity_path.into());
         self
@@ -175,15 +124,12 @@ impl AutopilotSupervisor {
         self.process.max_log_bytes()
     }
 
-    /// The activity record both ends agree on: the supervisor owns the
-    /// path and hands it to the child via `--activity-file`.
     pub fn activity_path(&self) -> PathBuf {
         self.activity_override
             .clone()
             .unwrap_or_else(|| self.process.log_dir().join(ACTIVITY_FILENAME))
     }
 
-    /// The argv the next spawn launches.
     pub fn spawn_argv(&self) -> Vec<String> {
         self.spawn_argv.clone().unwrap_or_else(|| {
             build_autopilot_spawn_argv(
@@ -195,16 +141,6 @@ impl AutopilotSupervisor {
         })
     }
 
-    /// Compute the current status.
-    ///
-    /// A live owned child reports `Supervised` (carrying the activity record
-    /// only when its pid matches the child -- a stale file from a previous
-    /// daemon is ignored); a child that exited on its own reads `Dead` (or
-    /// is respawned under the policy). With no owned child, a live record
-    /// from a daemon this console does not own reports `Detached` with that
-    /// daemon's pid and record (adopt, spawn nothing); otherwise `None` (or
-    /// `Error` after a failed spawn). Local state resolves first, so a
-    /// just-died owned child's own lapsing record never masks the death.
     pub fn status(&mut self) -> DaemonStatus {
         let argv = self.spawn_argv();
         let activity_path = self.activity_path();
@@ -227,19 +163,10 @@ impl AutopilotSupervisor {
         DaemonStatus::new(DaemonState::None)
     }
 
-    /// Whether this supervisor has a live child it spawned.
     pub fn owns_supervised_child(&mut self) -> bool {
         self.status().state == DaemonState::Supervised
     }
 
-    /// Spawn the autopilot daemon if none is owned; idempotent otherwise.
-    ///
-    /// Already `Supervised` returns unchanged without spawning a second
-    /// daemon. `Detached` -- a live daemon it does not own holds a fresh
-    /// liveness record -- likewise returns unchanged, adopting that daemon
-    /// instead of duplicating it. Leftover dead / error markers are cleared
-    /// and the record re-read first, so a live record is never missed
-    /// behind a stale `Dead`.
     pub fn start(&mut self) -> DaemonStatus {
         let current = self.status();
         if matches!(
@@ -257,14 +184,10 @@ impl AutopilotSupervisor {
         self.process.arm_and_spawn(&argv)
     }
 
-    /// Stop the supervised daemon and everything it spawned (group SIGTERM,
-    /// escalating to SIGKILL past `timeout`).
     pub fn stop(&mut self, timeout: Duration) -> bool {
         self.process.stop(timeout)
     }
 
-    /// Forget the supervised child; the detached daemon survives console
-    /// exit and the next console adopts it via its record.
     pub fn detach(&mut self) {
         self.process.detach();
     }
@@ -286,12 +209,6 @@ impl AutopilotSupervisor {
     }
 }
 
-/// Read the activity snapshot iff it belongs to the owned child.
-///
-/// Guards against a stale `activity.json` left by a previous daemon: a
-/// snapshot whose `pid` does not match the child this supervisor spawned is
-/// treated as absent, so the status surface shows plain liveness until the
-/// live daemon records its first cycle.
 fn read_owned_activity(activity_path: &Path, child_pid: u32) -> Option<AutopilotActivity> {
     let activity = read_activity(Some(activity_path))?;
     (activity.pid == i64::from(child_pid)).then_some(activity)
@@ -463,7 +380,6 @@ mod tests {
         let status = sup.status();
         assert_eq!(status.state, DaemonState::Dead);
         assert_eq!(status.pid, Some(pid));
-        // After a detach the foreign record is adopted.
         sup.detach();
         assert_eq!(sup.status().state, DaemonState::Detached);
     }

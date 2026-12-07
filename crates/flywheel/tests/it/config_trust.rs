@@ -1,17 +1,3 @@
-//! The effective config and repo-file trust, end to end through the real
-//! binary: `FLYWHEEL_HOME`, `HOME`, and `XDG_STATE_HOME` point at a tempdir,
-//! repos are real git repos in tempdirs, and stdin is never a terminal.
-//!
-//! `fw config --json` shows every key with its source under the precedence
-//! flag > env > personal > repo > user > default; a repo file with a
-//! non-repo key, an old section, or a credential is refused naming the key
-//! (never echoing a credential); an unapproved repo file is warned about by
-//! read-only verbs and refused by `fw worker` (naming `fw trust`) before it
-//! runs anything; `fw trust` approves exactly the current bytes, an edit
-//! revokes it, and `fw trust --revoke` drops it; a trusted `verify` gates the
-//! worker's landing; a legacy `flywheel.toml` / `.flywheel/` is ignored with
-//! a notice and left untouched.
-
 #![cfg(unix)]
 
 use crate::script;
@@ -21,8 +7,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-/// The agent stand-in: commits a file in its worktree and ends the
-/// iteration with `verify`.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo '2.1.0 (Claude Code)'; exit 0; fi
 id=$(basename "$PWD")
@@ -93,7 +77,6 @@ impl Sandbox {
         String::from_utf8(output.stdout).unwrap()
     }
 
-    /// `fw config --json` as `{key: (value, source)}`.
     fn config(&self, cwd: &Path) -> BTreeMap<String, (Value, String)> {
         let json: Value = serde_json::from_str(&self.ok(cwd, &["config", "--json"])).unwrap();
         json.as_object()
@@ -185,7 +168,6 @@ fn defaults_and_the_exact_key_set() {
     assert_eq!(config["land"], entry("merge", "default"));
     assert_eq!(config["project_id"], entry(id, "default"));
 
-    // The text form: one line per key, each naming its source.
     let text = sandbox.ok(&repo, &["config"]);
     assert_eq!(text.lines().count(), 8, "{text}");
     assert!(text.lines().all(|l| l.ends_with("(default)")), "{text}");
@@ -215,7 +197,6 @@ fn precedence_user_repo_personal_env_flag() {
     assert_eq!(config["land"], entry("pr", "personal"));
     assert_eq!(config["transcript_retention_days"], entry(30, "personal"));
 
-    // env (FLYWHEEL_PG_DSN) selects the store, its password redacted.
     let output = sandbox.fw_env(
         &repo,
         &["config", "--json"],
@@ -233,7 +214,6 @@ fn precedence_user_repo_personal_env_flag() {
     );
     assert!(!text(&output).contains("hunter2"));
 
-    // Flags win.
     let json: Value = serde_json::from_str(&sandbox.ok(
         &repo,
         &[
@@ -296,7 +276,6 @@ fn bad_repo_files_are_refused_naming_the_key() {
             assert!(!shown.contains("u:p@"), "{args:?} echoed: {shown}");
         }
     }
-    // A user config with an old section is refused too.
     std::fs::remove_file(repo.join(".flywheel.toml")).unwrap();
     std::fs::write(
         sandbox.flywheel_home().join("config.toml"),
@@ -319,7 +298,6 @@ fn trust_gates_the_worker_and_follows_the_bytes() {
     )
     .unwrap();
 
-    // Read-only verbs warn and continue without the file.
     let output = sandbox.fw(&repo, &["config", "--json"]);
     assert!(output.status.success(), "{}", text(&output));
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -332,12 +310,10 @@ fn trust_gates_the_worker_and_follows_the_bytes() {
     let output = sandbox.fw(&repo, &["status", "--json"]);
     assert!(output.status.success(), "{}", text(&output));
 
-    // The worker refuses unattended, naming the command, and runs nothing.
     let output = sandbox.fw(&repo, &["worker", "--once"]);
     assert_ne!(output.status.code(), Some(0));
     assert!(text(&output).contains("fw trust"), "{}", text(&output));
     assert!(!marker.exists());
-    // So does the autopilot.
     let output = sandbox.fw(&repo, &["autopilot", "--once"]);
     assert_ne!(output.status.code(), Some(0));
     assert!(text(&output).contains("fw trust"), "{}", text(&output));
@@ -357,7 +333,6 @@ fn trust_gates_the_worker_and_follows_the_bytes() {
         entry(format!("touch {}", marker.display()), "repo")
     );
 
-    // Editing the file revokes trust.
     std::fs::write(
         repo.join(".flywheel.toml"),
         format!("verify = \"touch {}\"\nland = \"pr\"\n", marker.display()),
@@ -376,7 +351,6 @@ fn trust_gates_the_worker_and_follows_the_bytes() {
     assert_eq!(config["verify"].1, "default");
     assert_eq!(config["land"].1, "default");
 
-    // Nothing to trust without a file.
     std::fs::remove_file(repo.join(".flywheel.toml")).unwrap();
     let output = sandbox.fw(&repo, &["trust"]);
     assert_eq!(output.status.code(), Some(1));
@@ -395,7 +369,6 @@ fn a_repo_project_id_shares_the_project_dir_but_not_the_trust_key() {
         format!("project_id = \"{shared}\"\n"),
     )
     .unwrap();
-    // Untrusted: the local id applies.
     assert_eq!(
         sandbox.config(&repo)["project_id"],
         entry(local.as_str(), "default")
@@ -404,19 +377,16 @@ fn a_repo_project_id_shares_the_project_dir_but_not_the_trust_key() {
     sandbox.ok(&repo, &["trust"]);
     let config = sandbox.config(&repo);
     assert_eq!(config["project_id"], entry(shared, "repo"));
-    // The store lives in the shared project dir; trust stays keyed locally.
     sandbox.ok(&repo, &["status", "--json"]);
     let shared_dir = sandbox.flywheel_home().join("projects").join(shared);
     assert!(shared_dir.join("tasks/active").is_dir());
     assert!(shared_dir.join("meta.json").is_file());
-    // `fw project path` (what the fw-* skills resolve through) names it too.
     assert_eq!(
         sandbox.ok(&repo, &["project", "path", "--specs"]).trim(),
         shared_dir.join("specs").to_str().unwrap()
     );
     let trust = std::fs::read_to_string(sandbox.flywheel_home().join("trust.json")).unwrap();
     assert!(trust.contains(&local) && !trust.contains(shared), "{trust}");
-    // prune keeps the shared dir while the repo declares it.
     let pruned = sandbox.ok(&repo, &["project", "prune"]);
     assert!(!pruned.contains(shared), "{pruned}");
     assert!(shared_dir.is_dir());
@@ -457,7 +427,6 @@ fn a_trusted_verify_gates_the_landing() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     let log = git(&repo, &["log", "--format=%s", "main"]);
     assert!(log.lines().any(|s| s == "work alpha"), "{log}");
-    // The repo's verify ran (the standing submit gate, then the phase exit).
     let ran = std::fs::read_to_string(&marker).unwrap_or_default();
     assert!(
         ran.lines().count() >= 1,

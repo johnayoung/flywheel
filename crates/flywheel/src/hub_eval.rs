@@ -1,8 +1,3 @@
-//! `fw eval` for the hub and the CLI alike: opening a project's eval store,
-//! the runs list (`fw eval runs --json`, the Flywheel panel's Evals
-//! section), a run's report, and one trial's detail -- one code path, so
-//! the view and the verbs cannot disagree.
-
 use std::path::{Path, PathBuf};
 
 use flywheel_eval::set::SetDir;
@@ -11,10 +6,8 @@ use flywheel_orchestrator::policy::WorkPolicy;
 use flywheel_orchestrator::workflow::store_partition;
 use serde_json::{Value, json};
 
-/// The most of a diff or log a trial view carries (bytes, the tail kept).
 const TEXT_CAP: usize = 200_000;
 
-/// The eval tables of the store `policy` selects (`db_path` for SQLite).
 pub fn open_store(policy: Option<&WorkPolicy>, db_path: &Path) -> Result<EvalStore, String> {
     let partition = store_partition(policy);
     if policy.map(|p| p.store_backend.as_str()) == Some("postgres") {
@@ -40,14 +33,12 @@ pub fn open_store(policy: Option<&WorkPolicy>, db_path: &Path) -> Result<EvalSto
     EvalStore::open_sqlite(db_path, &partition).map_err(|e| e.to_string())
 }
 
-/// The project's evals dir, when the policy names a project.
 pub fn evals_dir(policy: Option<&WorkPolicy>) -> Option<PathBuf> {
     policy
         .and_then(|p| p.project.as_ref())
         .map(|p| p.dir.join("evals"))
 }
 
-/// Every run, newest first: set, variants, progress, spend.
 pub fn runs(store: &EvalStore) -> Result<Vec<Value>, String> {
     let mut rows = Vec::new();
     for r in store.runs().map_err(|e| e.to_string())? {
@@ -83,7 +74,6 @@ fn set_dir(evals: &Path, set_name: &str, version: u32) -> SetDir {
     }
 }
 
-/// A run's report (`fw eval report --json`).
 pub fn report(
     store: &EvalStore,
     evals: &Path,
@@ -109,8 +99,6 @@ fn tail(path: &Path) -> Option<String> {
     Some(text)
 }
 
-/// One trial: its row (trace parsed), per-check scores, review, the
-/// trial record, and the tails of its diff and oracle log.
 pub fn trial(
     store: &EvalStore,
     evals: &Path,

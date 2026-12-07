@@ -1,9 +1,3 @@
-//! The harness manifest end to end through the real binary (vision M8): a
-//! promoted version's model, rules, and env reach the agent, every attempt
-//! records the version it ran under, `fw harness rollback` returns to the
-//! repo's own setup on the next run, and an unreadable manifest falls back
-//! to the last good copy instead of stopping the worker.
-
 #![cfg(unix)]
 
 use crate::script;
@@ -11,8 +5,6 @@ use crate::script;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-/// The agent: logs its argv (one line, `|`-joined) and `HARNESS_ENV`,
-/// does the work, and reports `verify`.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo '2.1.0 (Claude Code)'; exit 0; fi
 line=""
@@ -144,7 +136,6 @@ impl Repo {
             .collect()
     }
 
-    /// Each attempt's `harness` pin, in run order.
     fn pins(&self) -> Vec<Option<String>> {
         let db = rusqlite::Connection::open(self.project.join("flywheel.sqlite")).unwrap();
         let mut query = db
@@ -225,7 +216,6 @@ fn a_promoted_harness_reaches_the_agent_and_pins_each_attempt_until_rolled_back(
         "{log}"
     );
 
-    // The next run is the repo's own setup: no rules, no pin.
     repo.task("two");
     let run = repo.worker();
     assert_eq!(run.status.code(), Some(0), "{}", text(&run));
@@ -240,8 +230,6 @@ fn a_promoted_harness_reaches_the_agent_and_pins_each_attempt_until_rolled_back(
 fn an_unreadable_manifest_runs_the_last_good_copy() {
     let repo = Repo::new();
     let label = repo.promote();
-    // A second save keeps the first as the fallback copy; then the file
-    // breaks.
     let path = flywheel_orchestrator::harness::path_in(&repo.project);
     let manifest = flywheel_orchestrator::harness::Manifest::load(&path)
         .unwrap()

@@ -1,17 +1,3 @@
-//! The hub's verified fan-outs grade with flywheel-core's command-grader
-//! runner: this module implements `flywheel_hub::fanout::GraderRunner`
-//! over `flywheel_core::grader_command::run_command_graders`, and `fw hub
-//! serve` injects it (the hub crate sits below the loop's crates and never
-//! depends on them).
-//!
-//! Same semantics as a task's command graders: in list order, each `/bin/sh
-//! -c <run>` in the candidate's worktree in its own process group, pass =
-//! exit 0, the whole group SIGKILLed at the per-grader timeout, the first
-//! grader that does not pass ends the run, stdout/stderr kept as bounded
-//! tails. The receipts go to an in-memory store (the hub keeps them in its
-//! own state); a cancelled grading drops the runner's future, which kills
-//! the grader's process group.
-
 use chrono::Utc;
 use flywheel_core::grader_command::{
     CommandGraderOptions, Termination, payload_signal, payload_termination, run_command_graders,
@@ -24,10 +10,8 @@ use flywheel_hub::fanout::{
 };
 use std::time::Duration;
 
-/// How often a running grading looks at its cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
-/// flywheel-core's command-grader runner, for the hub.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CoreGraderRunner;
 
@@ -46,7 +30,6 @@ fn flag(payload: &serde_json::Map<String, serde_json::Value>, key: &str) -> bool
         .unwrap_or(false)
 }
 
-/// One core receipt as the hub's grader run.
 fn to_run(record: &GraderResultRecord, run: &str) -> GraderRun {
     let payload = &record.payload;
     let exit_code = payload
@@ -84,7 +67,6 @@ fn to_run(record: &GraderResultRecord, run: &str) -> GraderRun {
         stdout_truncated: flag(payload, "stdout_truncated"),
         stderr_truncated: flag(payload, "stderr_truncated"),
         detail,
-        // The engine marks held-out graders from the fan-out's own list.
         held_out: false,
     }
 }

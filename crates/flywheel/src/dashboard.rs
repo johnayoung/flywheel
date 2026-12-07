@@ -1,24 +1,3 @@
-//! The realtime in-flight-run dashboard and the console's screen stack.
-//!
-//! The app polls a supplied `poll` closure (~1s in production,
-//! deterministic in tests) and renders one [`DashboardSnapshot`] per tick.
-//! Rows that disappear from the live set linger dimmed for
-//! `linger_seconds` before dropping; a polling failure leaves the last good
-//! frame on screen with a status-bar warning rather than crashing the app.
-//!
-//! A persistent input bar at the bottom carries plain-text filtering and
-//! the shared [`crate::slash`] vocabulary. The input bar defers to the
-//! table for arrows / Enter / q / ? / h when unfocused so keyboard
-//! navigation survives unchanged; focus moves to the input on demand via
-//! `ctrl+i` (or `tab`, which terminals deliver for the same chord).
-//!
-//! The app also owns the screen stack (session and history screens pushed
-//! on top of the dashboard), the quit-handoff modal, and the
-//! [`DaemonControl`] handle the `/worker` and `/autopilot` verbs drive.
-//! Everything is pure state plus [`DashboardApp::render`] /
-//! [`DashboardApp::handle_key`] / [`DashboardApp::on_timer`], so the whole
-//! console is testable headless with ratatui's `TestBackend`.
-
 use crate::history_screen::{HistoryAction, HistoryScreen};
 use crate::quit_prompt::{QuitChoice, QuitPrompt, running_daemons_label};
 use crate::session_screen::{
@@ -53,13 +32,10 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-/// How long a row that just left the active set stays dimmed on screen.
 pub const DEFAULT_LINGER_SECONDS: i64 = 30;
 
-/// How often the dashboard re-polls the store.
 pub const DEFAULT_POLL_INTERVAL_SECONDS: f64 = 1.0;
 
-/// The `?` help footer.
 pub const HELP_LINES: [&str; 10] = [
     "key bindings",
     "  up/down     move row selection",
@@ -73,13 +49,10 @@ pub const HELP_LINES: [&str; 10] = [
     "input bar: plain text filters rows; /help lists slash commands.",
 ];
 
-/// [`HELP_LINES`] joined with newlines.
 pub fn dashboard_help_text() -> String {
     HELP_LINES.join("\n")
 }
 
-/// `(key, label)` pairs: keys are the stable cell identifiers, labels the
-/// rendered header.
 pub const TABLE_COLUMNS: [(&str, &str); 7] = [
     ("task_id", "task"),
     ("status", "status"),
@@ -90,42 +63,23 @@ pub const TABLE_COLUMNS: [(&str, &str); 7] = [
     ("last_action", "last action"),
 ];
 
-/// The input bar's placeholder.
 pub const INPUT_PLACEHOLDER: &str = "filter rows, or /help for slash commands";
 
-/// Last-action details can run long; cap the cell so one chatty run does
-/// not push every other column off a narrow terminal.
 pub const MAX_DETAIL_WIDTH: usize = 60;
 
-/// Most lines the inline notice occupies (the `/help` listing fits).
 const MAX_NOTICE_ROWS: u16 = 12;
 
-/// The most session-pause lines the status area gives up rows for.
 const MAX_PAUSE_ROWS: u16 = 6;
 
-/// Statuses against which the watcher applies `interrupt`.
 pub const STEERABLE_STATUSES: [Status; 2] = [Status::Running, Status::Validating];
-/// The status at which a parked manual gate accepts approve / reject.
 pub const APPROVABLE_STATUSES: [Status; 1] = [Status::AwaitingApproval];
 
-/// Returns one dashboard frame; an `Err` keeps the last good frame.
 pub type PollSnapshot = Box<dyn FnMut() -> Result<DashboardSnapshot, String>>;
-/// Builds the session screen for `(run_id, task_id)`; `None` disables Enter.
 pub type OpenSession = Box<dyn FnMut(&str, &str) -> Option<SessionScreen>>;
-/// Builds the history screen; `None` disables `h` / `/history`.
 pub type OpenHistory = Box<dyn FnMut() -> Option<HistoryScreen>>;
-/// Producer seam: `(run_id, kind, payload)` -> the store-assigned command id.
 pub type EnqueueForRun = Box<dyn FnMut(&str, &str, JsonObject) -> Result<i64, String>>;
-/// The wall clock the linger math reads.
 pub type Clock = Box<dyn FnMut() -> DateTime<Utc>>;
 
-/// Per-run state carried across polls.
-///
-/// `last_active_at` is the wall clock of the last poll that observed the
-/// run; once `active` flips to `false` the row renders dimmed and after
-/// `linger_seconds` it is dropped. The plain cells and the lowercase
-/// filter haystack are computed once per observation, not once per
-/// render.
 #[derive(Debug, Clone)]
 struct RowMemo {
     snapshot: RowSnapshot,
@@ -135,7 +89,6 @@ struct RowMemo {
     active: bool,
 }
 
-/// One row the table currently shows.
 #[derive(Debug, Clone)]
 struct VisibleRow {
     run_id: String,
@@ -143,26 +96,17 @@ struct VisibleRow {
     active: bool,
 }
 
-/// Which widget owns the keyboard on the dashboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Table,
     Input,
 }
 
-/// A screen pushed on top of the dashboard.
 pub enum Screen {
     Session(Box<SessionScreen>),
     History(Box<HistoryScreen>),
 }
 
-/// The realtime in-flight-run dashboard plus the console's screen stack.
-///
-/// The constructor takes a `poll` closure rather than a store handle so
-/// tests drive deterministic frames without touching SQLite. The optional
-/// seams (`open_session`, `open_history`, `enqueue`, `archive`,
-/// `daemons`) make the corresponding verbs degrade to an inline "not
-/// wired" notice when absent so snapshot-only tests stay light.
 pub struct DashboardApp {
     table_hit: Option<TableHit>,
     input_area: Rect,
@@ -289,24 +233,18 @@ impl DashboardApp {
         self
     }
 
-    // ----- Observable state ----------------------------------------------------
-
-    /// The active row-filter substring.
     pub fn filter_text(&self) -> &str {
         &self.filter
     }
 
-    /// The current inline notice text, if any.
     pub fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
     }
 
-    /// The most recent worker status, or `None` if no control is wired.
     pub fn worker_status(&self) -> Option<&DaemonStatus> {
         self.last_worker_status.as_ref()
     }
 
-    /// The run ids the table shows, in display order.
     pub fn visible_run_order(&self) -> Vec<String> {
         self.visible.iter().map(|r| r.run_id.clone()).collect()
     }
@@ -339,7 +277,6 @@ impl DashboardApp {
         self.quit_prompt.is_some()
     }
 
-    /// The exit code once the operator has quit.
     pub fn exit_code(&self) -> Option<i32> {
         self.exit_code
     }
@@ -348,7 +285,6 @@ impl DashboardApp {
         self.stack.len()
     }
 
-    /// The session screen on top of the stack, if that is what is showing.
     pub fn session(&self) -> Option<&SessionScreen> {
         match self.stack.last() {
             Some(Screen::Session(screen)) => Some(screen),
@@ -356,7 +292,6 @@ impl DashboardApp {
         }
     }
 
-    /// The history screen on top of the stack, if that is what is showing.
     pub fn history(&self) -> Option<&HistoryScreen> {
         match self.stack.last() {
             Some(Screen::History(screen)) => Some(screen),
@@ -364,7 +299,6 @@ impl DashboardApp {
         }
     }
 
-    /// The run id under the cursor, or `None` when the table is empty.
     pub fn selected_run_id(&self) -> Option<&str> {
         self.visible.get(self.cursor).map(|r| r.run_id.as_str())
     }
@@ -373,9 +307,6 @@ impl DashboardApp {
         self.memo.values().find(|m| m.snapshot.run_id == run_id)
     }
 
-    // ----- Screen stack ---------------------------------------------------------
-
-    /// Push a screen; a session screen takes its first tick immediately.
     pub fn push_screen(&mut self, screen: Screen) {
         let mut screen = screen;
         if let Screen::Session(session) = &mut screen {
@@ -385,8 +316,6 @@ impl DashboardApp {
         self.stack.push(screen);
     }
 
-    /// Pop the top screen; the dashboard's row cursor is intrinsically
-    /// preserved because its state is never rebuilt on a push.
     pub fn pop_screen(&mut self) -> Option<Screen> {
         self.stack.pop()
     }
@@ -395,11 +324,6 @@ impl DashboardApp {
         self.exit_code = Some(0);
     }
 
-    // ----- Polling + render state ------------------------------------------
-
-    /// Pull one snapshot and rebuild the rows. A poll that fails is
-    /// contained: the last good frame stays, the status bar carries the
-    /// error, and the next tick retries.
     pub fn refresh_now(&mut self) {
         match (self.poll)() {
             Ok(snapshot) => {
@@ -414,9 +338,6 @@ impl DashboardApp {
         self.rebuild_visible();
     }
 
-    /// Fold the last snapshot into the memos: freshly active rows refresh
-    /// their memo, absent rows are marked departing, and rows past the
-    /// linger window drop.
     fn absorb_snapshot(&mut self) {
         let now = (self.clock)();
         let rows: Vec<RowSnapshot> = self
@@ -451,7 +372,6 @@ impl DashboardApp {
         });
     }
 
-    /// Query both daemons so a dying child surfaces within one tick.
     fn refresh_daemon_statuses(&mut self) {
         let Some(daemons) = self.daemons.as_ref() else {
             return;
@@ -466,9 +386,6 @@ impl DashboardApp {
         }
     }
 
-    /// Recompute the visible rows from the memos and the filter, restoring
-    /// the selection by run id (rows may have shifted), falling back to
-    /// the old index clamped into the new bounds.
     fn rebuild_visible(&mut self) {
         let selected = self.selected_run_id().map(str::to_owned);
         let previous_row = self.cursor;
@@ -493,16 +410,12 @@ impl DashboardApp {
         };
     }
 
-    /// Apply a plain-text filter (case-insensitive substring over the
-    /// rendered cells) and rebuild the rows.
     pub fn set_filter(&mut self, filter: &str) {
         self.filter = filter.to_owned();
         self.needle = filter.to_lowercase();
         self.rebuild_visible();
     }
 
-    /// The empty-state line: "no runs at all" versus "filter excludes
-    /// everything", or `None` when rows are showing.
     pub fn empty_state_text(&self) -> Option<String> {
         if self.memo.is_empty() {
             Some("(no in-flight runs)".to_owned())
@@ -513,8 +426,6 @@ impl DashboardApp {
         }
     }
 
-    /// The worker / autopilot status bar, or `None` when no control is
-    /// wired (the bar is hidden entirely).
     pub fn daemon_bar(&self) -> Option<Line<'static>> {
         let now = (Utc::now().timestamp_millis() as f64) / 1000.0;
         let mut spans: Vec<Span<'static>> = Vec::new();
@@ -534,8 +445,6 @@ impl DashboardApp {
         }
     }
 
-    /// One `session-pause: <label> until <pause_until> (run <id>)` line per
-    /// session pause active at the last good poll, newest first.
     pub fn pause_lines(&self) -> Vec<String> {
         self.last_snapshot
             .as_ref()
@@ -543,11 +452,6 @@ impl DashboardApp {
             .unwrap_or_default()
     }
 
-    // ----- Timers ------------------------------------------------------------
-
-    /// Fire whichever refreshes are due at `now`: the dashboard poll every
-    /// `poll_interval`, the session screen's tick every
-    /// `session_poll_interval` while a session is on top.
     pub fn on_timer(&mut self, now: Instant) {
         let poll_due = self
             .last_poll
@@ -567,7 +471,6 @@ impl DashboardApp {
         }
     }
 
-    /// How long the event loop may block before the next refresh is due.
     pub fn due_in(&self, now: Instant) -> Duration {
         let poll_wait = self.last_poll.map_or(Duration::ZERO, |last| {
             self.poll_interval.saturating_sub(now.duration_since(last))
@@ -583,10 +486,6 @@ impl DashboardApp {
         }
     }
 
-    // ----- Keys ---------------------------------------------------------------
-
-    /// Route one key press: the quit prompt wins while active, then the
-    /// top pushed screen, then the dashboard itself.
     pub fn handle_key(&mut self, key: KeyEvent) {
         if let Some(prompt) = &self.quit_prompt {
             if let Some(choice) = prompt.handle_key(key) {
@@ -672,13 +571,6 @@ impl DashboardApp {
         }
     }
 
-    // ----- Mouse --------------------------------------------------------------
-
-    /// Route one mouse event (the Textual console's mouse surface): the
-    /// wheel scrolls the scrollable pane on screen, and a left click on a
-    /// table row selects it -- or, on the already-selected row, opens it
-    /// exactly as Enter does. A click on the input bar focuses it. The quit
-    /// prompt is modal, so the mouse is ignored while it is up.
     pub fn handle_mouse(&mut self, event: MouseEvent) {
         if self.quit_prompt.is_some() {
             return;
@@ -744,8 +636,6 @@ impl DashboardApp {
         self.input.set_focused(focus == Focus::Input);
     }
 
-    /// `ctrl+i` / `tab`: move focus to the input bar, or back to the table
-    /// when it already has it.
     pub fn toggle_input_focus(&mut self) {
         match self.focus {
             Focus::Table => self.set_focus(Focus::Input),
@@ -753,9 +643,6 @@ impl DashboardApp {
         }
     }
 
-    /// Live-update the row filter as the operator types. Slash keystrokes
-    /// do NOT filter: the previous filter stays until Enter or a non-slash
-    /// edit.
     fn on_input_changed(&mut self) {
         let value = self.input.value().to_owned();
         if value.starts_with('/') {
@@ -764,8 +651,6 @@ impl DashboardApp {
         self.set_filter(&value);
     }
 
-    /// Input submit: slash command, or set / clear the filter (leaving
-    /// the input populated so the operator can edit it).
     fn on_input_submitted(&mut self, raw: &str) {
         if is_slash(raw) {
             self.handle_slash(raw);
@@ -774,9 +659,6 @@ impl DashboardApp {
         self.set_filter(raw);
     }
 
-    /// Route one slash command from the input bar. Commands needing a
-    /// target run read the cursor's selection; failures surface an inline
-    /// notice and leave the input populated for editing.
     pub fn handle_slash(&mut self, raw: &str) {
         let Some(command) = parse_slash(raw) else {
             return;
@@ -850,10 +732,6 @@ impl DashboardApp {
         }
     }
 
-    /// Enqueue a control command against the cursor-selected run. Inline
-    /// notices cover the failure shapes: no enqueue seam, nothing
-    /// selected, a run that left the active set, a status that does not
-    /// permit the command, and a store failure.
     fn dispatch_run_command(&mut self, kind: &str, mut payload: JsonObject, permitted: &[Status]) {
         if self.enqueue.is_none() {
             self.set_notice(format!("/{kind} is not wired on this screen"));
@@ -878,13 +756,10 @@ impl DashboardApp {
             ));
             return;
         }
-        if kind == CONTROL_COMMAND_APPROVE || kind == CONTROL_COMMAND_REJECT {
-            // Pin the decision to the gate this row displayed: if it resolved
-            // and the next gate parked since the last frame, the enqueue is
-            // refused instead of deciding a gate the operator never saw.
-            if let Some(gate) = displayed_gate {
-                gate.stamp(&mut payload);
-            }
+        if (kind == CONTROL_COMMAND_APPROVE || kind == CONTROL_COMMAND_REJECT)
+            && let Some(gate) = displayed_gate
+        {
+            gate.stamp(&mut payload);
         }
         let outcome = self
             .enqueue
@@ -913,8 +788,6 @@ impl DashboardApp {
         self.set_notice(notice);
     }
 
-    /// Push the session screen for the selected row; a no-op without a
-    /// session factory, on an empty table, or while the prompt is up.
     pub fn action_open_session(&mut self) {
         if self.quit_prompt.is_some() || self.open_session.is_none() {
             return;
@@ -940,7 +813,6 @@ impl DashboardApp {
         }
     }
 
-    /// Push the finished-run history screen (`h` / `/history`).
     pub fn action_open_history(&mut self) {
         if self.quit_prompt.is_some() {
             return;
@@ -953,8 +825,6 @@ impl DashboardApp {
         }
     }
 
-    /// The selected run's status for `/status`, or the summary aggregate
-    /// with no selection.
     pub fn status_text(&self) -> String {
         let memo = self.selected_run_id().and_then(|id| self.memo_for_run(id));
         let Some(memo) = memo else {
@@ -982,8 +852,6 @@ impl DashboardApp {
         self.notice = Some(message.into());
     }
 
-    // ----- Quit handoff ------------------------------------------------------
-
     fn daemon_is_supervised(&self, name: &str) -> bool {
         self.daemons
             .as_ref()
@@ -991,10 +859,6 @@ impl DashboardApp {
             .is_some_and(|s| s.state == DaemonState::Supervised)
     }
 
-    /// Shared entry for `q`, `ctrl+c`, and `/quit`: route through the
-    /// supervised-daemon prompt when this console owns a live child, exit
-    /// silently otherwise (never block quit on a status hiccup, never kill
-    /// what we do not own).
     pub fn request_quit(&mut self) {
         if self.quit_prompt.is_some() {
             return;
@@ -1011,7 +875,6 @@ impl DashboardApp {
         )));
     }
 
-    /// Apply the operator's quit-prompt choice across BOTH daemons.
     pub fn handle_quit_choice(&mut self, choice: QuitChoice) {
         self.quit_prompt = None;
         match choice {
@@ -1027,7 +890,6 @@ impl DashboardApp {
         }
     }
 
-    /// Detach every supervised child (they keep running); idempotent.
     pub fn detach_daemons(&mut self) {
         if let Some(daemons) = self.daemons.as_mut() {
             daemons.detach(DAEMON_WORKER);
@@ -1035,7 +897,6 @@ impl DashboardApp {
         }
     }
 
-    /// Stop every supervised child; a failure on one never blocks the other.
     fn stop_daemons(&mut self) {
         if let Some(daemons) = self.daemons.as_mut() {
             let _ = daemons.stop(DAEMON_WORKER);
@@ -1043,18 +904,15 @@ impl DashboardApp {
         }
     }
 
-    /// `/exit`: stop every supervised daemon and exit with no prompt.
     pub fn handle_exit_slash(&mut self) {
         self.stop_daemons();
         self.exit();
     }
 
-    /// Dispatch `/worker start|stop`; returns the inline notice to show.
     pub fn handle_worker_slash(&mut self, argument: &str) -> String {
         self.handle_daemon_slash(DAEMON_WORKER, argument)
     }
 
-    /// Dispatch `/autopilot start|stop`; returns the inline notice to show.
     pub fn handle_autopilot_slash(&mut self, argument: &str) -> String {
         self.handle_daemon_slash(DAEMON_AUTOPILOT, argument)
     }
@@ -1134,10 +992,6 @@ impl DashboardApp {
         }
     }
 
-    // ----- Render ------------------------------------------------------------
-
-    /// Draw the whole console: the top pushed screen (or the dashboard),
-    /// with the quit prompt overlaid while it is active.
     pub fn render(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
         match self.stack.last_mut() {
@@ -1266,12 +1120,8 @@ impl DashboardApp {
     }
 }
 
-// --- Mouse hit-testing --------------------------------------------------------------
-
-/// Wheel notches scroll a transcript by this many lines.
 pub const MOUSE_SCROLL_LINES: usize = 3;
 
-/// Whether the cell `(column, row)` lies inside `area`.
 pub fn rect_contains(area: Rect, column: u16, row: u16) -> bool {
     column >= area.x
         && column < area.x.saturating_add(area.width)
@@ -1279,8 +1129,6 @@ pub fn rect_contains(area: Rect, column: u16, row: u16) -> bool {
         && row < area.y.saturating_add(area.height)
 }
 
-/// Where a header-led table was last drawn: its area and the first data
-/// row the render scrolled to. Maps a click back to a data-row index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TableHit {
     pub area: Rect,
@@ -1292,22 +1140,15 @@ impl TableHit {
         Self { area, offset }
     }
 
-    /// The data-row index under `(column, row)`: `None` outside the table
-    /// or on its header line. The caller bounds the index by its row count.
     pub fn row_at(&self, column: u16, row: u16) -> Option<usize> {
         if !rect_contains(self.area, column, row) {
             return None;
         }
         let line = usize::from(row - self.area.y);
-        // Line 0 is the header row.
         line.checked_sub(1).map(|data_line| self.offset + data_line)
     }
 }
 
-// --- Formatting helpers -----------------------------------------------------------
-
-/// Column constraints sized to the widest header / cell per column; the
-/// last column takes whatever remains.
 pub fn table_widths(labels: &[&str], cells: &[[String; 7]]) -> Vec<Constraint> {
     labels
         .iter()
@@ -1355,9 +1196,6 @@ fn status_style(status: &str) -> Option<Style> {
     }
 }
 
-/// Render one `worker:` span for the status bar, following the spec's
-/// vocabulary verbatim (`supervised` / `detached` / `none` / `dead` /
-/// `error: <reason>`); healthy states render calm, dead / error loud.
 pub fn format_worker_status(status: &DaemonStatus) -> Span<'static> {
     let detail = status
         .message
@@ -1399,9 +1237,6 @@ pub fn format_worker_status(status: &DaemonStatus) -> Span<'static> {
     }
 }
 
-/// Summarize one activity snapshot: `<phase> | last: E emitted, D dropped`
-/// with a countdown (`next in Xm Ys`) derived from `next_cycle_at`. The
-/// last-cycle summary appears only once a cycle has completed.
 pub fn format_autopilot_activity(activity: &AutopilotActivity, now: f64) -> String {
     let mut parts: Vec<String> = Vec::new();
     match activity.phase.as_str() {
@@ -1427,9 +1262,6 @@ pub fn format_autopilot_activity(activity: &AutopilotActivity, now: f64) -> Stri
     parts.join(" | ")
 }
 
-/// Render one `autopilot:` span, mirroring [`format_worker_status`]'s
-/// vocabulary. A live daemon (owned or adopted) with recorded activity has
-/// its per-cycle summary appended.
 pub fn format_autopilot_status(status: &DaemonStatus, now: f64) -> Span<'static> {
     let pid = status.pid.map_or_else(String::new, |p| format!(" pid={p}"));
     let activity = status.activity.as_ref().map_or_else(String::new, |a| {
@@ -1472,10 +1304,6 @@ pub fn format_autopilot_status(status: &DaemonStatus, now: f64) -> Span<'static>
     }
 }
 
-/// The summary header: one line so it stays readable on narrow terminals;
-/// counts roll up to match `flywheel status`; `landing=` counts the tasks
-/// in the machine's landing queue. Zero counts render dim so
-/// the populated ones carry the eye; `failed` goes red once non-zero.
 pub fn format_summary(summary: &SummaryData) -> Line<'static> {
     let queued = summary.count("fresh");
     let done = summary.count("done");
@@ -1527,7 +1355,6 @@ pub fn format_summary(summary: &SummaryData) -> Line<'static> {
     ])
 }
 
-/// `5s` / `2m05s` / `1h02m03s`; negatives clamp to `0s`.
 pub fn format_duration(seconds: i64) -> String {
     let seconds = seconds.max(0);
     let hours = seconds / 3600;
@@ -1542,7 +1369,6 @@ pub fn format_duration(seconds: i64) -> String {
     }
 }
 
-/// Humanize token counts: `980` / `56k` / `36.0M`.
 pub fn format_tokens(tokens: u64) -> String {
     if tokens >= 1_000_000 {
         format!("{:.1}M", tokens as f64 / 1_000_000.0)
@@ -1553,7 +1379,6 @@ pub fn format_tokens(tokens: u64) -> String {
     }
 }
 
-/// Dollars: cents once past $1, tenths of a cent below it.
 pub fn format_cost(cost_usd: f64) -> String {
     if cost_usd >= 1.0 {
         format!("${cost_usd:.2}")
@@ -1562,7 +1387,6 @@ pub fn format_cost(cost_usd: f64) -> String {
     }
 }
 
-/// Cap `text` at `width` characters with an ASCII `...` tail.
 pub fn truncate(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
         return text.to_owned();
@@ -1573,8 +1397,6 @@ pub fn truncate(text: &str, width: usize) -> String {
     out
 }
 
-/// The seven plain cell strings for one row (the filter haystack and the
-/// table share this one source).
 pub fn row_to_cells(row: &RowSnapshot) -> [String; 7] {
     let attempt = row
         .attempt
@@ -1662,8 +1484,6 @@ mod tests {
         }
     }
 
-    /// Faithful double of the supervisors: stop / detach act (and record)
-    /// only when a live child is owned.
     struct ScriptedDaemons {
         states: BTreeMap<&'static str, DaemonStatus>,
         start_to: BTreeMap<&'static str, DaemonStatus>,
@@ -1908,7 +1728,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let queue = LandingQueue::at(tmp.path());
         let claims = InMemoryClaimStore::new();
-        // beta queued before gamma: #1 and #2 in queued_at order, not id order.
         for (task_id, worker, ago) in [("gamma", "w1", 10), ("beta", "w2", 30)] {
             claims
                 .acquire_claim(
@@ -2064,7 +1883,6 @@ mod tests {
         *state.borrow_mut() = snapshot(&[row("beta"), row("gamma")]);
         app.refresh_now();
         assert_eq!(app.selected_run_id(), Some("run-beta"));
-        // The selected run itself departs: the index clamps.
         *state.borrow_mut() = snapshot(&[row("gamma")]);
         app.refresh_now();
         assert_eq!(app.selected_run_id(), Some("run-gamma"));
@@ -2107,11 +1925,9 @@ mod tests {
             vec!["run-alpha", "run-beta", "run-gamma"]
         );
         assert_eq!(app.filter_text(), "");
-        // Enter confirms a filter and leaves the input populated.
         type_line(&mut app, "beta");
         assert_eq!(app.visible_run_order(), vec!["run-beta"]);
         assert_eq!(app.input().value(), "beta");
-        // Typing a slash command does not disturb the active filter.
         app.input_mut_for_test().clear();
         for c in "/status".chars() {
             app.handle_key(key(KeyCode::Char(c)));
@@ -2158,7 +1974,6 @@ mod tests {
         assert_eq!(app.cursor(), 0);
         app.handle_key(key(KeyCode::Char('?')));
         assert!(app.help_visible());
-        // Focused, letters are text and escape returns focus to the table.
         app.handle_key(ctrl('i'));
         app.handle_key(key(KeyCode::Char('q')));
         assert_eq!(app.exit_code(), None);
@@ -2197,7 +2012,6 @@ mod tests {
         app.handle_key(key(KeyCode::Esc));
         assert!(app.session().is_none());
         assert_eq!(app.cursor(), 1);
-        // Without a factory Enter is a silent no-op.
         let mut bare = app_with(vec![row("alpha")]);
         bare.handle_key(key(KeyCode::Enter));
         assert_eq!(bare.screen_depth(), 0);
@@ -2235,7 +2049,6 @@ mod tests {
         app.refresh_now();
         let mut term = terminal(100, 14);
         term.draw(|f| app.render(f)).unwrap();
-        // Layout: summary on line 0, the table header on line 1, rows from 2.
         let text = buffer_text(&term);
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[2].contains("alpha"), "{text}");
@@ -2245,12 +2058,10 @@ mod tests {
         assert_eq!(app.cursor(), 1);
         app.handle_mouse(mouse(MouseEventKind::ScrollUp, 5, 3));
         assert_eq!(app.cursor(), 0);
-        // A header click and a click below the last row change nothing.
         app.handle_mouse(click(5, 1));
         app.handle_mouse(click(5, 8));
         assert_eq!(app.cursor(), 0);
         assert!(opened.borrow().is_empty());
-        // First click selects; a click on the selected row opens it.
         app.handle_mouse(click(5, 4));
         assert_eq!(app.cursor(), 2);
         assert!(opened.borrow().is_empty());
@@ -2259,7 +2070,6 @@ mod tests {
         assert_eq!(app.session().map(|s| s.run_id()), Some("run-gamma"));
         app.handle_key(key(KeyCode::Esc));
 
-        // Clicking the input bar (the last line) focuses it.
         term.draw(|f| app.render(f)).unwrap();
         app.handle_mouse(click(3, 13));
         assert_eq!(app.focus(), Focus::Input);
@@ -2286,7 +2096,6 @@ mod tests {
         app.handle_key(key(KeyCode::Char('h')));
         let mut term = terminal(100, 12);
         term.draw(|f| app.render(f)).unwrap();
-        // History: title line 0, table header line 1, rows from line 2.
         app.handle_mouse(mouse(MouseEventKind::ScrollDown, 4, 3));
         assert_eq!(app.history().unwrap().cursor(), 1);
         app.handle_mouse(click(4, 2));
@@ -2715,8 +2524,6 @@ mod tests {
             app.quit_prompt().unwrap().running_label(),
             "supervised autopilot is running"
         );
-        // A second q does not stack a second prompt; Enter on the dashboard
-        // is swallowed by the modal, not routed to the table.
         app.handle_key(key(KeyCode::Char('q')));
         assert!(app.quit_prompt_active());
         let mut term = terminal(80, 12);

@@ -1,36 +1,3 @@
-// arena — blind A/B eval of a prompt/skill change.
-//
-// Condenses the ad-hoc "bake-off": run an OLD and a NEW version of an artifact
-// (a prompt or skill) against the SAME input, then have diverse-lens judges
-// blind-score the two outputs and report an honest verdict (ties / old-wins
-// included). Re-invokable any time a prompt changes.
-//
-// INVOKE:  Workflow({ name: "arena", args: { ... } })
-//
-// args (all optional except a way to name the two variants):
-//   Convenience for a skill template change:
-//     { skill: "fw-plan", oldRef: "HEAD~1" }
-//       -> A = `git show <oldRef>:crates/flywheel-orchestrator/skill_templates/<skill>.md`  (default oldRef HEAD)
-//          B = the working-tree crates/flywheel-orchestrator/skill_templates/<skill>.md
-//   Explicit variants (any artifact):
-//     { a: { label, source }, b: { label, source }, task: "what the artifact does" }
-//       source is one of: { git: "REF:PATH" } | { file: "PATH" } | { text: "<inline>" }
-//   Input (the shared thing both variants process):
-//     { input: { kind: "generated", domain: "<describe a realistic input>" } }   (default)
-//     { input: { kind: "file", path: "<path>" } }                               (a real artifact)
-//   Judging:
-//     { rubric: ["dim1", "dim2", ...] }   // defaults to a general rubric
-//     { judges: 3 }                        // number of diverse-lens judges
-//
-// EXAMPLES:
-//   Workflow({ name:"arena", args:{ skill:"fw-plan", oldRef:"HEAD~1",
-//     input:{ kind:"file", path:"docs/some-plan.md" },
-//     rubric:["grader strength","decomposition","schema fidelity"] }})
-//   Workflow({ name:"arena", args:{
-//     a:{ label:"terse", source:{ text:"Summarize the input in one sentence." }},
-//     b:{ label:"structured", source:{ text:"Summarize the input as three bullets." }},
-//     task:"a summarizer prompt", input:{ kind:"generated", domain:"a product changelog" }}})
-
 export const meta = {
   name: 'arena',
   description: 'Blind A/B eval of a prompt/skill change: run an old and a new variant on the same input, then diverse-lens judges score the two outputs and report an honest verdict.',
@@ -109,7 +76,6 @@ if (!V.a || !V.a.source || !V.b || !V.b.source) {
   return { error: 'missing variants', got: { a: V.a, b: V.b } }
 }
 
-// --- Scenario: the shared input both variants process ---
 phase('Scenario')
 let inputDirective
 if (input.kind === 'file') {

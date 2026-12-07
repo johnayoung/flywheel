@@ -1,16 +1,3 @@
-//! `fw config` and `fw trust`: the effective config and repo-file trust.
-//!
-//! * `fw config [--json] [--model M] [--concurrency N]` -- every effective
-//!   key with its source (`default|user|repo|personal|env|flag`); the flags
-//!   show what a verb given them would run with. Read-only: an untrusted
-//!   `.flywheel.toml` is warned about and does not apply.
-//! * `fw trust` -- approve the cwd repo's `.flywheel.toml` as it is now
-//!   (shown first when stdin is a terminal). `fw trust --revoke` drops every
-//!   approval of this project.
-//!
-//! The loader and trust store live in `flywheel_orchestrator::{config,
-//! trust}`.
-
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
@@ -24,7 +11,6 @@ use flywheel_orchestrator::workflow::{load_project_config, notice_legacy_layout}
 pub const CONFIG_VERB: &str = "config";
 pub const TRUST_VERB: &str = "trust";
 
-/// `fw config --help`.
 pub const CONFIG_USAGE: &str = "usage: fw config [--json] [--model MODEL] [--concurrency N]
 
 Print the effective config of the project at the working directory: each
@@ -43,7 +29,6 @@ options:
   --concurrency N    likewise for --concurrency
 ";
 
-/// `fw trust --help`.
 pub const TRUST_USAGE: &str = "usage: fw trust [--revoke]
 
 Approve the current repo's .flywheel.toml as it is now. Verbs that run
@@ -54,8 +39,6 @@ options:
   --revoke   remove every approval for this project
 ";
 
-/// The cwd's home, project, and repo top level (re-anchored like every
-/// store verb).
 fn cwd_project() -> Result<(Home, Project, PathBuf), ConfigError> {
     let home = Home::from_env()?;
     let cwd = std::env::current_dir().map_err(|err| {
@@ -72,7 +55,6 @@ fn wants_help(args: &[String]) -> bool {
     args.iter().any(|a| a == "-h" || a == "--help")
 }
 
-/// Run `fw config ...` (`args` excludes the verb).
 pub fn run_config(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if wants_help(args) {
         let _ = out.write_all(CONFIG_USAGE.as_bytes());
@@ -129,7 +111,6 @@ pub fn run_config(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> 
     i32::from(written.is_err())
 }
 
-/// Run `fw trust [--revoke]` (`args` excludes the verb).
 pub fn run_trust(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if wants_help(args) {
         let _ = out.write_all(TRUST_USAGE.as_bytes());

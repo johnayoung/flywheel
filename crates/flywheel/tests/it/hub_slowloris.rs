@@ -1,11 +1,3 @@
-//! A flood of slow unauthenticated clients against a real detached hub
-//! (descriptor limit 256, so 64 main slots and 16 unauthenticated ones):
-//! clients trickling request heads and login bodies never starve the
-//! operator -- authenticated requests, `fw hub upgrade`, and `fw hub stop`
-//! all still go through promptly -- and one client address (as a trusted
-//! proxy's `X-Forwarded-For` names it) holds at most its share, churns
-//! only itself, and never locks out a credential from the same address.
-
 #![cfg(target_os = "linux")]
 
 use std::io::{Read, Write};
@@ -17,17 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Slow request heads in the flood (more than the 64 main slots).
 const SLOW_HEADS: usize = 100;
-/// Slow login bodies in it.
 const SLOW_BODIES: usize = 6;
-/// Slow heads beside the bodies when the point is requests in flight: few
-/// enough that the unauthenticated pool keeps every body.
 const FEW_SLOW_HEADS: usize = 8;
-/// Threads churning connections from one forwarded client: twice the 16
-/// unauthenticated slots, so new connections keep evicting.
 const CHURNERS: usize = 32;
-/// "Promptly": well under the 10 s header deadline the flood exploited.
 const PROMPT: Duration = Duration::from_secs(3);
 
 struct Env {
@@ -42,7 +27,6 @@ impl Env {
         let root = dir.path().canonicalize().unwrap();
         let state = root.join("state");
         std::fs::create_dir_all(root.join("bin")).unwrap();
-        // A `claude` first on PATH that is never the real one.
         let claude = root.join("bin/claude");
         std::fs::write(&claude, "#!/bin/sh\nexec cat\n").unwrap();
         let status = Command::new("chmod")
@@ -58,8 +42,6 @@ impl Env {
         }
     }
 
-    /// `fw hub <args>`; `limit`: run it under `ulimit -n` (a started hub
-    /// keeps it).
     fn command(&self, args: &[&str], limit: Option<u32>) -> Command {
         let mut argv: Vec<String> = vec![
             "hub".into(),
@@ -110,12 +92,10 @@ impl Env {
         String::from_utf8(output.stdout).unwrap()
     }
 
-    /// Start a hub with 256 descriptors; its port.
     fn start(&self) -> u16 {
         self.start_with(&[])
     }
 
-    /// [`Env::start`] with more `start` flags.
     fn start_with(&self, extra: &[&str]) -> u16 {
         let mut args = vec!["start", "--port", "0", "--no-flywheel"];
         args.extend_from_slice(extra);
@@ -141,21 +121,16 @@ impl Drop for Env {
     }
 }
 
-/// Slow clients, trickling on a thread until dropped.
 struct Flood {
     stop: Arc<AtomicBool>,
     trickler: Option<JoinHandle<()>>,
 }
 
 impl Flood {
-    /// `bodies` connections sending a login form a byte at a time, then
-    /// `heads` sending a request head a header line at a time, each half a
-    /// second apart; `extra` goes into every head (e.g. a forwarded-for).
     fn start(port: u16, heads: usize, bodies: usize, extra: &str) -> Self {
         Self::start_on("127.0.0.1", port, heads, bodies, extra)
     }
 
-    /// [`Flood::start`] against `host`.
     fn start_on(host: &str, port: u16, heads: usize, bodies: usize, extra: &str) -> Self {
         let mut streams = Vec::new();
         for _ in 0..bodies {
@@ -187,7 +162,6 @@ impl Flood {
                 std::thread::sleep(Duration::from_millis(500));
             }
         });
-        // Let the hub accept them all before the operator connects.
         std::thread::sleep(Duration::from_millis(500));
         Self {
             stop,
@@ -205,13 +179,10 @@ impl Drop for Flood {
     }
 }
 
-/// Send `request` on a fresh connection; the status line ("" when none
-/// came within `wait`).
 fn status_line(port: u16, request: &str, wait: Duration) -> String {
     status_line_on("127.0.0.1", port, request, wait)
 }
 
-/// [`status_line`] against `host`.
 fn status_line_on(host: &str, port: u16, request: &str, wait: Duration) -> String {
     let Ok(mut stream) = TcpStream::connect((host, port)) else {
         return String::new();
@@ -264,13 +235,11 @@ fn a_slow_unauthenticated_flood_does_not_starve_the_operator() {
     assert!(status.contains(" 200 "), "{status:?} after {took:?}");
     assert!(took < PROMPT, "an authenticated request took {took:?}");
 
-    // The CLI too (it authenticates with the state dir's token).
     let started = Instant::now();
     env.ok(&["ls", "--json"]);
     let took = started.elapsed();
     assert!(took < PROMPT, "`fw hub ls` took {took:?}");
 
-    // A fresh unauthenticated request with a prompt head is still served.
     let health = status_line(
         port,
         &format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
@@ -319,8 +288,6 @@ fn stop_is_prompt_under_a_slow_flood() {
 fn one_forwarded_client_holds_at_most_its_share() {
     let env = Env::new();
     let port = env.start();
-    // Through a proxy on this machine (loopback is trusted): eight slow
-    // logins from one client address fill its share.
     let _flood = Flood::start(port, 0, 8, "X-Forwarded-For: 198.51.100.7\r\n");
     let started = Instant::now();
     let refused = status_line(
@@ -333,7 +300,6 @@ fn one_forwarded_client_holds_at_most_its_share() {
     );
     assert!(refused.contains(" 429 "), "{refused:?}");
     assert!(started.elapsed() < PROMPT, "{:?}", started.elapsed());
-    // Another client behind the same proxy is served.
     let other = status_line(
         port,
         &format!(
@@ -345,9 +311,6 @@ fn one_forwarded_client_holds_at_most_its_share() {
     assert!(other.contains(" 200 "), "{other:?}");
 }
 
-/// One forwarded client churning fast unauthenticated requests on fresh
-/// connections (each answer is `Connection: close`), on a few threads,
-/// until dropped.
 struct Churn {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -387,8 +350,6 @@ impl Drop for Churn {
     }
 }
 
-/// A login form (a wrong token) from `forwarded_for`, its body spread over
-/// `over`; the status line, or what went wrong.
 fn slow_login(port: u16, forwarded_for: &str, over: Duration) -> String {
     let body = format!("token={}", "0".repeat(64));
     let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
@@ -435,14 +396,11 @@ fn a_churning_forwarded_client_does_not_reset_another_clients_login() {
     let baseline = slow_login(port, "203.0.113.5", Duration::from_millis(1500));
     assert!(baseline.contains(" 401 "), "{baseline:?}");
 
-    // Behind the trusted proxy (loopback), one client opens a fresh
-    // connection per request, far over its share of the pool.
     let _churn = Churn::start(port, CHURNERS, "198.51.100.66");
     for attempt in 0..3 {
         let login = slow_login(port, "203.0.113.5", Duration::from_millis(1500));
         assert!(login.contains(" 401 "), "attempt {attempt}: {login:?}");
     }
-    // The operator's fresh connections get through too, every time.
     let token = env.token();
     for attempt in 0..20 {
         let status = authenticated_get(port, &token);
@@ -450,8 +408,6 @@ fn a_churning_forwarded_client_does_not_reset_another_clients_login() {
     }
 }
 
-/// This host's first non-loopback IPv4 address, if any (the route a
-/// datagram socket would take; nothing is sent).
 fn lan_address() -> Option<String> {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("192.0.2.1:9").ok()?;
@@ -468,8 +424,6 @@ fn a_slow_flood_from_this_hosts_own_address_does_not_lock_out_the_operator() {
     let env = Env::new();
     let port = env.start_with(&["--bind", &lan]);
     let token = env.token();
-    // More slow heads than one address's share, from the address the CLI
-    // also connects from.
     let _flood = Flood::start_on(&lan, port, 12, 0, "");
     for _ in 0..3 {
         let started = Instant::now();

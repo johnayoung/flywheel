@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-# help-diff.sh BASE -- prove `fw` help output is byte-identical at BASE and now.
-#
-# Builds fw at BASE in a throwaway worktree with the help-dump test cherry-picked
-# onto it, dumps -h/--help of every verb (and every clap subcommand) there and in
-# this tree, then diffs the two dumps. Exits nonzero on any difference, on a
-# missing verb entry, on no nested subcommand under hub/eval/harness, or on a
-# `steer` entry.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

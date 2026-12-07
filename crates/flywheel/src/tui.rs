@@ -1,27 +1,3 @@
-//! Operator-console entry point for the `fw` / `flywheel` shell.
-//!
-//! Bare `fw` opens the dashboard against the store the orchestrator's
-//! policy resolves to; `fw --json` (or any invocation whose stdout is not a
-//! TTY) prints one machine-readable [`DashboardSnapshot`] and exits 0 with
-//! no ANSI sequences -- the interactive-default + print-mode pattern.
-//!
-//! Store path resolution mirrors `fw status` / `fw live` (explicit `--db`
-//! -> the home project's `flywheel.sqlite`); the work source
-//! (used by both the summary header's task-state counts and the `/archive`
-//! slash command) mirrors the same explicit `--tasks-dir` -> policy ->
-//! default chain.
-//!
-//! This module also owns two seams the screens share:
-//!
-//! * [`DaemonControl`] -- the console's handle on the supervised `worker`
-//!   and `autopilot` daemons. The supervisors (process spawning, crash-loop
-//!   budgets, liveness probes) live in `worker_supervisor` /
-//!   `autopilot_supervisor`; the console only ever calls this trait, so the
-//!   screens are testable with a scripted implementation and the real
-//!   supervisors are wired in by the caller through [`main_with`].
-//! * [`InputBar`] -- the persistent one-line input every screen carries
-//!   (plain text filters / says, a leading `/` is a slash command).
-
 use crate::dashboard::{DEFAULT_POLL_INTERVAL_SECONDS, DashboardApp};
 use crate::history_screen::HistoryScreen;
 use crate::session::TranscriptTailer;
@@ -70,34 +46,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The cwd-relative store path when neither `--db` nor a policy names one
-/// (direct callers only: the console always has a home-project policy
-/// unless `--db` is given).
 pub const DEFAULT_STORE_PATH: &str = ".flywheel/flywheel.sqlite";
 
-// --- Daemon control ---------------------------------------------------------------
-
-/// The supervised worker daemon's name.
 pub const DAEMON_WORKER: &str = "worker";
-/// The supervised autopilot daemon's name.
 pub const DAEMON_AUTOPILOT: &str = "autopilot";
 
-/// The states the console's status bar renders for a supervised daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DaemonState {
-    /// This console owns a child it spawned and the child is alive.
     Supervised,
-    /// A live daemon exists (lease / liveness record) that this console did
-    /// not spawn; it is never signaled from here.
     Detached,
-    /// No live daemon and no supervised child.
     None,
-    /// The supervised child terminated unexpectedly and was not respawned.
     Dead,
-    /// The child kept dying and exhausted the crash-loop budget; the
-    /// supervisor stopped respawning and latched this terminal state.
     DeadAfterBudget,
-    /// The most recent `start` failed before the child could launch.
     Error,
 }
 
@@ -114,14 +74,6 @@ impl DaemonState {
     }
 }
 
-/// Snapshot of one daemon's supervision state for the status bar.
-///
-/// `pid` is set for `Supervised` (the live child), `Detached` when the
-/// adopted daemon's pid is known, and the two dead states (the last dead
-/// child's). `message` carries human-readable detail for the dead states
-/// (exit code + captured reason -- the death reason) and for `Error` (the
-/// spawn failure). `activity` is the autopilot's live per-cycle record when
-/// it has one; always `None` for the worker.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DaemonStatus {
     pub state: DaemonState,
@@ -156,41 +108,14 @@ impl DaemonStatus {
     }
 }
 
-/// Why a daemon-control call failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DaemonError {
-    /// The name is not one of the daemons this control manages.
     #[error("unknown daemon {0:?}")]
     Unknown(String),
-    /// The supervisor itself failed (spawn error, probe error, ...).
     #[error("{0}")]
     Supervisor(String),
 }
 
-/// The console's handle on its supervised daemons.
-///
-/// Implemented by the worker / autopilot supervisors (one implementation
-/// fronting both, keyed by [`DAEMON_WORKER`] / [`DAEMON_AUTOPILOT`]); the
-/// console calls nothing else. Contract:
-///
-/// * `status(name)` is a read-only probe, safe to call every poll tick;
-///   it must reflect a dying child within one tick (state `Dead` /
-///   `DeadAfterBudget` with the death reason in `message`).
-/// * `start(name)` (re)spawns a child when none is live and returns the
-///   resulting status: `Supervised` on success, `Detached` when a live
-///   foreign daemon already exists (no spawn), `Error` with `message` when
-///   the spawn failed. Idempotent on an already-supervised child.
-/// * `stop(name)` signals ONLY a child this control owns (SIGTERM + wait);
-///   `Ok(true)` when it exited inside the wait window, `Ok(false)` when it
-///   did not or when nothing was supervised. A detached / foreign daemon
-///   is never signaled.
-/// * `detach(name)` forgets a supervised child without signaling it
-///   (console exit, quit-prompt `enter`); idempotent.
-/// * `death_reason(name)` is the last recorded death detail (exit code +
-///   captured stderr tail) regardless of the current state, so an operator
-///   can still read why the previous child died after a respawn.
-///
-/// An unknown `name` fails with [`DaemonError::Unknown`].
 pub trait DaemonControl {
     fn status(&self, name: &str) -> Result<DaemonStatus, DaemonError>;
     fn start(&mut self, name: &str) -> Result<DaemonStatus, DaemonError>;
@@ -199,10 +124,6 @@ pub trait DaemonControl {
     fn death_reason(&self, name: &str) -> Option<String>;
 }
 
-/// The "no supervision wired" control: every daemon reads as `None`,
-/// `start` reports a spawn error naming the gap, `stop` / `detach` are
-/// no-ops. Used when the console is launched without supervisors (library
-/// callers, `--json` mode, headless tests).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoDaemonControl;
 
@@ -230,7 +151,6 @@ impl DaemonControl for NoDaemonControl {
     }
 }
 
-/// Reject names outside the two daemons the console manages.
 pub fn check_daemon_name(name: &str) -> Result<(), DaemonError> {
     if name == DAEMON_WORKER || name == DAEMON_AUTOPILOT {
         Ok(())
@@ -239,22 +159,14 @@ pub fn check_daemon_name(name: &str) -> Result<(), DaemonError> {
     }
 }
 
-// --- Input bar -------------------------------------------------------------------
-
-/// What one key press did to an [`InputBar`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputEvent {
-    /// The value changed (live filter / edit).
     Changed,
-    /// Enter: the current value, left in place for the caller to clear.
     Submitted(String),
-    /// Escape: the caller should move focus away from the bar.
     Blur,
-    /// Not an editing key; the caller may route it elsewhere.
     Ignored,
 }
 
-/// A one-line text input with a cursor, a placeholder, and a focus flag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputBar {
     value: String,
@@ -277,7 +189,6 @@ impl InputBar {
         &self.value
     }
 
-    /// Replace the value and move the cursor to its end.
     pub fn set_value(&mut self, value: impl Into<String>) {
         self.value = value.into();
         self.cursor = self.value.chars().count();
@@ -306,9 +217,6 @@ impl InputBar {
             .map_or(self.value.len(), |(i, _)| i)
     }
 
-    /// Apply an editing key. Printable characters insert at the cursor;
-    /// `backspace` / `delete` / arrows / `home` / `end` (and `ctrl+a` /
-    /// `ctrl+e`) edit and move; `enter` submits; `esc` blurs.
     pub fn handle_key(&mut self, key: KeyEvent) -> InputEvent {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
@@ -373,9 +281,6 @@ impl InputBar {
         }
     }
 
-    /// Draw the bar on one row: a `> ` prompt, then the value (or the dim
-    /// placeholder when empty); a focused bar shows a reversed cursor cell
-    /// and scrolls so the cursor stays visible.
     pub fn render(&self, frame: &mut Frame<'_>, area: Rect) {
         let prompt_style = if self.focused {
             Style::default()
@@ -436,14 +341,11 @@ impl InputBar {
     }
 }
 
-// --- Console flags ------------------------------------------------------------------
-
 /// The console's command-line flags.
 #[derive(Debug, Clone, PartialEq, Parser)]
 #[command(
     name = "fw",
     disable_help_subcommand = true,
-    // argparse accepts any unambiguous long-option prefix (`--no-wor`).
     infer_long_args = true,
     about = "Interactive realtime dashboard of in-flight flywheel runs. Bare invocation opens \
              the console; --json (or a non-TTY stdout) prints one snapshot and exits."
@@ -488,16 +390,10 @@ impl Default for TuiArgs {
     }
 }
 
-/// Parse the console flags from `argv` (without the program name).
 pub fn parse_args(argv: &[String]) -> Result<TuiArgs, clap::Error> {
     TuiArgs::try_parse_from(std::iter::once("fw").chain(argv.iter().map(String::as_str)))
 }
 
-// --- Resolution helpers ----------------------------------------------------------
-
-/// The store path with `fw status`'s precedence: explicit `--db`, else the
-/// policy's store (the home project's `flywheel.sqlite`), else
-/// [`DEFAULT_STORE_PATH`].
 pub fn resolve_db_path(db_arg: Option<&str>, policy: Option<&WorkPolicy>) -> PathBuf {
     if let Some(db) = db_arg.filter(|d| !d.is_empty()) {
         return PathBuf::from(db);
@@ -508,9 +404,6 @@ pub fn resolve_db_path(db_arg: Option<&str>, policy: Option<&WorkPolicy>) -> Pat
     PathBuf::from(DEFAULT_STORE_PATH)
 }
 
-/// The agent model id the spawned worker should run with: an explicit
-/// `--model` wins, else the policy's `model` config key, else `None` so the
-/// worker omits `--model` and the SDK falls through to its default.
 pub fn resolve_model_for_worker(
     model_arg: Option<&str>,
     policy: Option<&WorkPolicy>,
@@ -521,9 +414,6 @@ pub fn resolve_model_for_worker(
     policy.and_then(|p| p.model.clone())
 }
 
-/// The `--tasks-dir` the spawned worker should use: the explicit flag, else
-/// the policy's directory-source `tasks_dir`, else `None` (the worker's own
-/// default).
 pub fn resolve_tasks_dir_for_worker(
     tasks_dir_arg: Option<&str>,
     policy: Option<&WorkPolicy>,
@@ -538,8 +428,6 @@ pub fn resolve_tasks_dir_for_worker(
     })
 }
 
-/// The directory `/archive` should sweep, or `None` for tracker sources
-/// (the slash command degrades to an inline notice).
 pub fn resolve_archive_tasks_dir(
     tasks_dir_arg: Option<&str>,
     policy: Option<&WorkPolicy>,
@@ -552,9 +440,6 @@ pub fn resolve_archive_tasks_dir(
         .and_then(|p| p.tasks_dir.clone())
 }
 
-/// The repo root an explicit `--tasks-dir` belongs to: the parent of an
-/// enclosing pre-home `.flywheel` directory, else the current working
-/// directory.
 pub fn repo_root_for_tasks_dir(tasks_dir: &Path) -> PathBuf {
     let resolved = tasks_dir
         .canonicalize()
@@ -569,8 +454,6 @@ pub fn repo_root_for_tasks_dir(tasks_dir: &Path) -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// The source settings table a policy's source fields re-materialize to, so the
-/// registry can build the adapter the policy selects.
 pub fn source_settings_for_policy(policy: &WorkPolicy) -> toml::Table {
     let mut settings = toml::Table::new();
     let set = |settings: &mut toml::Table, key: &str, value: Option<String>| {
@@ -621,10 +504,6 @@ pub fn source_settings_for_policy(policy: &WorkPolicy) -> toml::Table {
     settings
 }
 
-/// Mirror `fw status`'s work-source precedence: an explicit `--tasks-dir`
-/// selects the directory source, else the policy decides, else it is an
-/// error naming `--tasks-dir`. Directory sources are wrapped in a
-/// fingerprint cache so the per-tick listing cost is one metadata walk.
 pub fn resolve_work_source(
     tasks_dir_arg: Option<&str>,
     policy: Option<&WorkPolicy>,
@@ -657,27 +536,20 @@ pub fn resolve_work_source(
         .map_err(|err| err.to_string())
 }
 
-/// The process environment as the store factory's `Environ`.
 pub fn process_environ() -> Environ {
     std::env::vars().collect()
 }
 
-/// The shipped store registries: sqlite (core + claims) plus postgres.
 pub fn store_registries() -> StoreRegistries {
     let opener: SqliteCoreOpener = Arc::new(|path: &Path, partition: &str| {
         SqliteStore::open_partition(path, partition)
             .map(|store| Arc::new(store) as Arc<dyn HarnessStore>)
     });
     let mut registries = StoreRegistries::with_sqlite(opener);
-    // A fresh registry cannot already hold the postgres name.
     let _ = register_postgres_backends(&mut registries);
     registries
 }
 
-/// Enqueue one console-submitted control command. `approve` / `reject` go
-/// through [`enqueue_gate_decision`] so the decision binds to the gate parked
-/// at submit time (and refuses when none is); every other verb is enqueued
-/// as-is.
 fn enqueue_operator_command(
     store: &dyn HarnessStore,
     run_id: &str,
@@ -698,7 +570,6 @@ fn enqueue_operator_command(
         .ok_or_else(|| "store returned a command without an id".to_owned())
 }
 
-/// Open the core + claim stores the policy selects at `db_path`.
 pub fn open_store_bundle(
     policy: Option<&WorkPolicy>,
     db_path: &Path,
@@ -707,7 +578,6 @@ pub fn open_store_bundle(
     open_stores(&store_registries(), &config, &process_environ()).map_err(|err| err.to_string())
 }
 
-/// The missing-sqlite-store message (exit 2) with the `fw init` remedy.
 pub fn missing_store_message(db_path: &Path) -> String {
     format!(
         "fw: no store found at {}\n  run 'fw worker' (or drop the explicit --db) to create it.",
@@ -715,7 +585,6 @@ pub fn missing_store_message(db_path: &Path) -> String {
     )
 }
 
-/// The postgres analogue: no DSN env var set.
 pub fn missing_dsn_message() -> String {
     format!(
         "fw: store backend is postgres but neither {PG_DSN_ENV} nor {PG_DSN_FALLBACK_ENV} is set\n  \
@@ -723,44 +592,22 @@ pub fn missing_dsn_message() -> String {
     )
 }
 
-// --- Entry points ----------------------------------------------------------------
-
-/// What the console resolved for the daemons it supervises, handed to the
-/// caller's [`DaemonFactory`] so the supervisors spawn the same worker the
-/// console is watching.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonSpawnSpec {
-    /// The home project's paths: the supervisors log under its
-    /// `logs/worker/` and `logs/autopilot/`. `None` (explicit
-    /// `--db`/`--tasks-dir`, no project) keeps the supervisors' cwd-relative
-    /// `.flywheel/logs/` defaults.
     pub project: Option<ProjectPaths>,
     pub db_path: PathBuf,
-    /// The store partition the console reads (the project id, or
-    /// `default`); the worker supervisor's liveness probe reads the same.
     pub partition: String,
     pub tasks_dir: Option<PathBuf>,
     pub model: Option<String>,
-    /// `false` under `--no-worker`: construct the supervisors but do not
-    /// auto-spawn the worker. Autopilot is never auto-spawned.
     pub auto_start_worker: bool,
 }
 
-/// Builds the daemon control for a resolved spawn spec.
 pub type DaemonFactory = Box<dyn FnOnce(&DaemonSpawnSpec) -> Box<dyn DaemonControl>>;
 
-/// The console with no supervisors wired (status bar shows `none`).
 pub fn main(argv: &[String]) -> i32 {
     main_with(argv, None)
 }
 
-/// Resolve the store, then dispatch to the console or the JSON snapshot.
-///
-/// Returns 0 on a clean exit, 2 when the resolved store is missing, the
-/// policy is invalid, or the store cannot be opened. The missing-store
-/// check is backend-aware: sqlite checks file existence at the resolved
-/// path (with the `fw init` remedy); postgres checks DSN env presence.
-/// Snapshot mode auto-engages when stdout is not a TTY.
 pub fn main_with(argv: &[String], daemons: Option<DaemonFactory>) -> i32 {
     let args = match parse_args(argv) {
         Ok(args) => args,
@@ -769,13 +616,7 @@ pub fn main_with(argv: &[String], daemons: Option<DaemonFactory>) -> i32 {
             return if err.use_stderr() { 2 } else { 0 };
         }
     };
-    // Explicit --db and --tasks-dir name every path the console reads, so
-    // no project is resolved; otherwise the home project supplies the
-    // defaults.
     let given = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.is_empty());
-    // The console archives phases (running the phase-exit verify) and
-    // starts workers, so it needs a trusted `.flywheel.toml` (prompting on
-    // the terminal); a JSON snapshot only reads.
     let snapshot = args.json || !std::io::stdout().is_terminal();
     let access = if snapshot {
         Access::ReadOnly
@@ -840,8 +681,6 @@ pub fn main_with(argv: &[String], daemons: Option<DaemonFactory>) -> i32 {
         None => Box::new(NoDaemonControl),
     };
     if spec.auto_start_worker {
-        // The spawn outcome lands on the status bar through `status`; a
-        // failure here must not abort the console.
         let _ = control.start(DAEMON_WORKER);
     }
     let archive_dir = resolve_archive_tasks_dir(args.tasks_dir.as_deref(), policy.as_ref());
@@ -855,15 +694,10 @@ pub fn main_with(argv: &[String], daemons: Option<DaemonFactory>) -> i32 {
         Duration::from_secs_f64(args.poll_interval.max(0.05)),
     );
     let rc = run_terminal(&mut app);
-    // Console exit detaches by default: the supervised children keep
-    // running so a SIGINT on the console never silently kills them. The
-    // operator's explicit stop choice has already signaled them by now.
     app.detach_daemons();
     rc
 }
 
-/// Build one snapshot, print it as JSON, exit 0 -- no ANSI ever touches
-/// stdout in this mode.
 pub fn run_snapshot(store: &dyn HarnessStore, work_source: &dyn WorkSource) -> i32 {
     let now = Utc::now();
     match build_snapshot(store, Some(work_source), now, now) {
@@ -878,15 +712,10 @@ pub fn run_snapshot(store: &dyn HarnessStore, work_source: &dyn WorkSource) -> i
     }
 }
 
-/// The session screen's status probe for `run_id`: the lifecycle status, the
-/// parked gate's instruction, and the parked [`GateBinding`] a console
-/// approve / reject pins itself to.
 fn session_status_probe(
     status_store: Arc<dyn HarnessStore>,
     status_run: String,
 ) -> impl FnMut() -> Result<SessionStatus, String> + Send + 'static {
-    // The gate instruction is resolved once per ordinal, not once per
-    // 250ms tick: a parked run's task definition does not change.
     let mut instruction_cache: Option<(u32, Option<String>)> = None;
     move || -> Result<SessionStatus, String> {
         let Some(lifecycle) = status_store
@@ -920,13 +749,6 @@ fn session_status_probe(
     }
 }
 
-/// Wire the dashboard's seams over the opened stores.
-///
-/// Every closure the screens call is bound here: the poll, the per-run
-/// session factory (a fresh [`TranscriptTailer`] per open so re-opening a
-/// run rewinds to the top), the history factory (phase fallback index
-/// rebuilt per open), the control-command enqueue, and the `/archive`
-/// sweep with the same gates the worker / CLI sweeps apply.
 pub fn build_dashboard(
     bundle: StoreBundle,
     work_source: Arc<dyn WorkSource>,
@@ -1048,9 +870,6 @@ pub fn build_dashboard(
         .with_daemons(daemons)
 }
 
-/// Undo everything [`run_terminal`] set up: mouse capture, the alternate
-/// screen, the hidden cursor, and raw mode. Idempotent and best-effort, so
-/// both the drop guard and the panic hook may call it.
 pub fn restore_terminal() {
     let _ = crossterm::execute!(
         std::io::stdout(),
@@ -1061,13 +880,8 @@ pub fn restore_terminal() {
     let _ = crossterm::terminal::disable_raw_mode();
 }
 
-/// The panic hook in force while the console owns the terminal.
 type PanicHook = Arc<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static>;
 
-/// Compose `restore` in front of `previous`: the terminal is handed back
-/// (alternate screen left, raw mode and mouse capture off) *before* the
-/// previous hook prints the panic, so the message lands on the operator's
-/// normal screen instead of vanishing with the alternate one.
 pub fn restoring_panic_hook(
     restore: Arc<dyn Fn() + Send + Sync + 'static>,
     previous: PanicHook,
@@ -1078,15 +892,11 @@ pub fn restoring_panic_hook(
     })
 }
 
-/// Restores the terminal (and the process's prior panic hook) on drop, so
-/// neither an error return nor a panic unwinding out of the loop leaves the
-/// operator's shell in raw / alternate-screen / mouse-capture mode.
 struct TerminalGuard {
     previous_hook: PanicHook,
 }
 
 impl TerminalGuard {
-    /// Install the restoring panic hook in front of the current one.
     fn install() -> Self {
         let previous_hook: PanicHook = Arc::from(std::panic::take_hook());
         std::panic::set_hook(restoring_panic_hook(
@@ -1100,9 +910,6 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         restore_terminal();
-        // Hand the process its prior hook back (not while panicking: the
-        // hook has already run and swapping it mid-unwind would itself
-        // panic).
         if !std::thread::panicking() {
             let previous = Arc::clone(&self.previous_hook);
             let _ = std::panic::take_hook();
@@ -1111,12 +918,6 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Drive `app` against the real terminal until it requests exit.
-///
-/// Key events route through [`DashboardApp::handle_key`]; the dashboard
-/// poll and the per-screen refresh fire from [`DashboardApp::on_timer`]
-/// between events, with the event wait bounded by
-/// [`DashboardApp::due_in`] so the loop never spins.
 pub fn run_terminal(app: &mut DashboardApp) -> i32 {
     if crossterm::terminal::enable_raw_mode().is_err() {
         eprintln!("fw: cannot enable raw mode on this terminal");
@@ -1165,14 +966,12 @@ pub fn run_terminal(app: &mut DashboardApp) -> i32 {
     }
 }
 
-/// Headless rendering helpers shared by the screen tests.
 #[cfg(test)]
 pub(crate) mod test_support {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    /// The buffer as one string per row, trailing spaces trimmed.
     pub fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
         let buffer = terminal.backend().buffer();
         let area = buffer.area;
@@ -1303,8 +1102,6 @@ mod tests {
         );
         screen.refresh_now();
 
-        // Gate 2 resolved and gate 3 parked before the screen's next tick:
-        // neither decision the operator presses was made about gate 3.
         let mut moved = store.load_lifecycle(run_id).unwrap().unwrap();
         let version = moved.version;
         moved.awaiting_manual_ordinal = Some(3);
@@ -1313,7 +1110,6 @@ mod tests {
         assert_eq!(screen.submit_reject(Some("not yet")), None);
         assert!(store.claim_commands(run_id, now).unwrap().is_empty());
 
-        // Once the probe shows gate 3, a decision binds to it.
         screen.refresh_now();
         assert!(screen.submit_reject(Some("not yet")).is_some());
         let rows = store.claim_commands(run_id, now).unwrap();
@@ -1370,7 +1166,6 @@ mod tests {
             parse_args(&argv(&["--mod=m"])).unwrap().model.as_deref(),
             Some("m")
         );
-        // `--p` could be --policy or --poll-interval: ambiguous, rejected.
         assert!(parse_args(&argv(&["--p", "x"])).is_err());
     }
 
@@ -1489,8 +1284,6 @@ mod tests {
     fn main_missing_store_exits_2_and_json_mode_prints_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("does-not-exist.sqlite");
-        // Both explicit paths: no home project is resolved (the test never
-        // touches the real $FLYWHEEL_HOME or the checkout it runs in).
         let argv = vec![
             "--db".to_owned(),
             missing.display().to_string(),
@@ -1610,7 +1403,6 @@ mod tests {
         term.draw(|f| bar.render(f, f.area())).unwrap();
         assert!(buffer_text(&term).starts_with("> /status"));
         assert!(bar.focused());
-        // A long value scrolls so the cursor stays visible.
         bar.set_value("x".repeat(60));
         term.draw(|f| bar.render(f, f.area())).unwrap();
         let text = buffer_text(&term);

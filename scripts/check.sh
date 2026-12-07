@@ -1,42 +1,9 @@
 #!/usr/bin/env bash
-# check.sh -- the gate, run locally and quietly. There is no hosted CI.
-#
-# Runs rustfmt -> clippy -> tests, each through the run_silent.sh
-# backpressure wrapper. A clean tree prints three "ok" lines; the first failing
-# gate dumps only its own output and stops. Run this before reporting a task
-# done and before pushing to main.
-#
-# Usage:
-#   scripts/check.sh               # tests scoped to what changed since origin/main
-#   CHECK_FULL=1 scripts/check.sh  # every test (before a release)
-#
-# Scoped tests: the crates changed since origin/main (committed, staged,
-# unstaged, untracked) and every crate that depends on them; docs/ counts as
-# flywheel-hub (its docs-drift test, and flywheel embeds docs). The serial
-# self-update tests (~4 min alone) run only when self-update code or the
-# flywheel test support changed. Anything else that can change a build
-# (Cargo.toml/lock, toolchain, .config, scripts) runs everything, as does a
-# tree with no changes or no origin/main. Root docs and .github/.claude run
-# no tests. fmt and clippy always cover the whole workspace.
-#
-# Set RUN_SILENT_VERBOSE=1 to stream each gate's output live. Docker-backed
-# tests (Postgres, container backend) skip themselves when no daemon is
-# reachable; run them on a machine with Docker before a release.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-# cargo-nextest runs test binaries in parallel (one process per test); it
-# does not run doctests, so those get their own step. Without nextest the
-# plain `cargo test` covers both.
-#
-# Agent sessions may cap test threads (RUST_TEST_THREADS / NEXTEST_TEST_THREADS)
-# so parallel suites do not swamp the machine. This suite runs alone under the
-# lock below, so it takes every core.
-#
-# scope_tests sets test_filter (a nextest filterset; empty = every test,
-# "none" = no tests) and scope_note (what runs, for the log line).
 scope_tests() {
   test_filter="" scope_note="all tests"
   if [[ "${CHECK_FULL:-0}" == 1 ]]; then scope_note="all tests (CHECK_FULL=1)"; return; fi
@@ -88,7 +55,6 @@ run_tests() {
   fi
 }
 
-# The tests alone, under the lease below (check.sh runs itself again).
 if [[ "${FLYWHEEL_CHECK_PHASE:-}" == tests ]]; then
   run_tests
   exit
@@ -96,23 +62,7 @@ fi
 
 scripts/run_silent.sh "rustfmt"    cargo fmt --all --check
 scripts/run_silent.sh "clippy"     cargo clippy --workspace --all-targets -- -D warnings
-# Compile the test binaries before taking the lock, so only running them
-# is serialized.
 scripts/run_silent.sh "build tests" cargo test --workspace --no-run
-# One test suite at a time per machine: each run uses every core, and
-# several at once (parallel agent worktrees) run 3-4x slower and trip the
-# hub's timing-sensitive tests. Others wait here; build and clippy above
-# stay parallel. With a running hub that has leases, the turn is the hub
-# lease cpu:test-suite (fair, visible on the board, dropped if this run
-# dies) and the file lock too, so runs with and without a hub take turns;
-# else the file lock alone. FLYWHEEL_CHECK_LOCK=0 opts out.
-#
-# The wait is bounded (FLYWHEEL_CHECK_LOCK_WAIT seconds, default 4h) and
-# names the holder. A run nested inside one holding the lock (a tool or a
-# check.sh its tests start) fails at once instead of waiting on itself:
-# the holder lists itself in FLYWHEEL_FLOCKS_HELD for what it runs.
-# The runtime dir only when it is there (a boot with no login session
-# leaves XDG_RUNTIME_DIR naming a dir nobody made); `fw eval` agrees.
 run_dir=/tmp
 if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && -w "$XDG_RUNTIME_DIR" ]]; then
   run_dir=$XDG_RUNTIME_DIR
@@ -120,7 +70,6 @@ fi
 lock="$run_dir/flywheel-check.lock"
 wait_secs="${FLYWHEEL_CHECK_LOCK_WAIT:-14400}"
 
-# This shell's ancestors' pids, one per line.
 ancestors() {
   local p=$$ up
   while up=$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | cut -d' ' -f2) \
@@ -130,8 +79,6 @@ ancestors() {
   done
 }
 
-# Who holds the lock: a live holder /proc/locks names, else the one its
-# file names (a holder notes itself there).
 holder() {
   local pid label ino
   ino=$(stat -c %i "$lock" 2>/dev/null || true)
@@ -169,7 +116,6 @@ if [[ "${FLYWHEEL_CHECK_LOCK:-1}" != 0 ]] && command -v fw >/dev/null 2>&1 \
     --note "scripts/check.sh in $REPO_ROOT" --or-flock "$lock" -- "$REPO_ROOT/scripts/check.sh"
 fi
 if [[ "${FLYWHEEL_CHECK_LOCK:-1}" != 0 ]] && command -v flock >/dev/null 2>&1; then
-  # Opened to append: a waiter must not wipe the holder's note.
   exec 9>>"$lock"
   if ! flock -n 9; then
     echo "  ..   waiting for another scripts/check.sh test run on this machine: $(holder)"

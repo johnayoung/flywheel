@@ -1,10 +1,3 @@
-//! `fw self-update` discovery and drain, end to end through the real
-//! binary. Every process here -- hubs, hub worker sessions, terminal
-//! workers, a decoy worker of a second home, a console under a pty -- is
-//! spawned by the test from the fixture's install dir, inside a disposable
-//! `HOME` / `FLYWHEEL_HOME` (see `support`), and only those processes are
-//! ever signalled.
-
 #![cfg(target_os = "linux")]
 
 use crate::support;
@@ -20,9 +13,6 @@ use support::{
 
 const SETTLE: Duration = Duration::from_secs(60);
 
-/// The fake agent: answers `--version`, then records its pid and blocks
-/// in its process group until signalled. On SIGTERM it hashes the
-/// installed `fw` into `term.log` before exiting.
 fn fake_claude(fx: &Fixture) -> PathBuf {
     let bin = fx.root.join("agent-bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -43,8 +33,6 @@ fn fake_claude(fx: &Fixture) -> PathBuf {
     bin
 }
 
-/// `install/fw worker` in `cwd` for the home at `flywheel_home`, as the
-/// leader of its own session (a terminal's foreground job).
 fn spawn_terminal_worker(
     fx: &Fixture,
     spawned: &mut Spawned,
@@ -64,7 +52,6 @@ fn spawn_terminal_worker(
     confine(&mut command, home, flywheel_home, &[]);
     new_session(&mut command);
     let pid = spawned.push(command.spawn().unwrap());
-    // Wait for it to be the worker (exec done, still running).
     wait_until("the terminal worker to start", SETTLE, || {
         let argv = argv_of(pid);
         (argv.get(1).map(String::as_str) == Some("worker")).then_some(())
@@ -72,8 +59,6 @@ fn spawn_terminal_worker(
     pid
 }
 
-/// A second disposable home with its own project repo and a worker of it
-/// started from the same install dir: `(pid, starttime)`.
 fn spawn_decoy(fx: &Fixture, spawned: &mut Spawned) -> (u32, u64) {
     let home = fx.root.join("decoy-home");
     let flywheel_home = fx.root.join("decoy-flywheel-home");
@@ -91,8 +76,6 @@ fn alive_as(pid: u32, start: u64) -> bool {
     stat_of(pid).is_some_and(|(_, s, state)| s == start && state != 'Z')
 }
 
-/// Every number in `value` equal to `pid`, and every string naming it as
-/// a whole token.
 fn mentions(value: &Value, pid: u32) -> bool {
     match value {
         Value::Number(n) => n.as_u64() == Some(u64::from(pid)),
@@ -161,9 +144,6 @@ fn write_task(project: &Path, id: &str) {
     .unwrap();
 }
 
-/// Criterion #8 (drain half) and #14: the dry run lists exactly this
-/// home's hub worker and terminal worker, plus the hub pid, signals
-/// nothing, and never names the decoy of another home.
 #[test]
 fn dry_run_lists_exactly_the_drain_set_and_the_hub_pid() {
     let fx = Fixture::new();
@@ -232,7 +212,6 @@ fn dry_run_lists_exactly_the_drain_set_and_the_hub_pid() {
     }
     assert_eq!(summary["hub"]["old_pid"], u64::from(hub.pid), "{run:?}");
 
-    // Nothing was signalled or installed, and the decoy is never named.
     for (pid, start) in &watched {
         assert!(alive_as(*pid, *start), "pid {pid} changed after a dry run");
     }
@@ -245,9 +224,6 @@ fn dry_run_lists_exactly_the_drain_set_and_the_hub_pid() {
     assert!(!fx.flywheel_home.join("self-update/state.json").exists());
 }
 
-/// Criterion #14 on a real update: the decoy worker of a second home,
-/// started from the same install dir, keeps running with the same pid and
-/// appears nowhere; this home's terminal worker is drained.
 #[test]
 fn a_worker_of_another_home_is_never_drained() {
     let fx = Fixture::new();
@@ -288,8 +264,6 @@ fn a_worker_of_another_home_is_never_drained() {
         assert!(!mentions(&line, decoy), "the decoy appears in {line}");
     }
 
-    // Human output for the same world (a fresh terminal worker) names the
-    // drained pid and never the decoy.
     let again = spawn_terminal_worker(
         &fx,
         &mut spawned,
@@ -313,9 +287,6 @@ fn a_worker_of_another_home_is_never_drained() {
     assert!(alive_as(decoy, decoy_start));
 }
 
-/// Criterion #9: a hub worker mid-turn is drained before the install --
-/// its agent sees SIGTERM while the installed `fw` is still the
-/// pre-update bytes, the run ends `interrupted`, and the claim is gone.
 #[test]
 fn a_mid_turn_hub_worker_is_interrupted_before_the_install() {
     let fx = Fixture::new();
@@ -324,8 +295,6 @@ fn a_mid_turn_hub_worker_is_interrupted_before_the_install() {
     let repo = fx.root.join("repo");
     let project = project_repo(&repo, &fx.home, &fx.flywheel_home);
     write_task(&project, "mid-turn");
-    // The hub is handed off and the worker restarted by the run: stop
-    // whatever serves this home afterwards, and the agents it started.
     let agents = fx.control.join("agents.pids");
     let mut cleanup = support::HubCleanup::new(
         &fx.install.join("fw"),
@@ -369,21 +338,14 @@ fn a_mid_turn_hub_worker_is_interrupted_before_the_install() {
     assert_eq!(entry(&summary["drained"], worker)["kind"], "hub-worker");
     assert!(gone(worker), "the hub worker still runs");
 
-    // The agent got SIGTERM while the old bytes were installed.
     let term = std::fs::read_to_string(fx.control.join("term.log")).unwrap_or_default();
     let hashes: Vec<&str> = term.lines().collect();
-    // The worker may signal the agent's group more than once; every
-    // delivery must see the pre-update bytes.
     assert!(!hashes.is_empty(), "the agent never saw SIGTERM: {run:?}");
     assert!(
         hashes.iter().all(|h| *h == pre_update),
         "{hashes:?} vs {pre_update}"
     );
     assert_ne!(sha256(&fx.install.join("fw")), pre_update);
-    // The drained run ended `interrupted` and the drained worker's claim
-    // is gone. The hub worker restarted after the handoff resumes the
-    // same run under a new worker id, so the evidence is the run's own
-    // ledger and the drained worker's id, not the latest row.
     let ledger = transitions(&project, &run_before);
     assert!(
         ledger.starts_with(&["ready".into(), "running".into(), "interrupted".into()])
@@ -399,8 +361,6 @@ fn a_mid_turn_hub_worker_is_interrupted_before_the_install() {
         "the drained worker's claim survives: {claims_after:?}"
     );
     assert_eq!(summary["unidentified_claims"], serde_json::json!([]));
-    // Only the worker was signalled: its session (the wrapper) is the
-    // same process, now served by the hub it was handed off to.
     assert_eq!(summary["hub"]["action"], "handoff", "{summary}");
     assert_eq!(summary["hub"]["old_pid"], u64::from(hub.pid));
     let new_hub = support::server_pid(&fx.flywheel_home).expect("no hub serves");
@@ -409,7 +369,6 @@ fn a_mid_turn_hub_worker_is_interrupted_before_the_install() {
     assert!(!gone(wrapper), "the worker's session was ended");
 }
 
-/// The `transitioned_to` targets run `run_id` recorded, in order.
 fn transitions(project: &Path, run_id: &str) -> Vec<String> {
     let db = rusqlite::Connection::open(project.join("flywheel.sqlite")).unwrap();
     db.busy_timeout(Duration::from_secs(30)).unwrap();
@@ -428,7 +387,6 @@ fn transitions(project: &Path, run_id: &str) -> Vec<String> {
         .collect()
 }
 
-/// The run id of task `task_id`'s lifecycle.
 fn run_of(project: &Path, task_id: &str) -> String {
     let db = rusqlite::Connection::open(project.join("flywheel.sqlite")).unwrap();
     db.busy_timeout(Duration::from_secs(30)).unwrap();
@@ -440,8 +398,6 @@ fn run_of(project: &Path, task_id: &str) -> String {
     .unwrap()
 }
 
-/// Criterion #15: an operator console of this home, under a pty, refuses
-/// the run with exit 3 naming its pid; cargo never runs.
 #[test]
 fn a_console_of_this_home_refuses_the_run() {
     let fx = Fixture::new();
@@ -493,15 +449,11 @@ fn a_console_of_this_home_refuses_the_run() {
         "the console was signalled"
     );
 
-    // Human output names the pid too.
     let run = fx.run(&fx.checkout, &[]);
     assert_eq!(run.code, 3, "{run:?}");
     assert!(run.stdout.contains(&console.to_string()), "{run:?}");
 }
 
-/// Criterion #16 (drain half): a SIGSTOPped worker survives SIGTERM; with
-/// `--drain-timeout 5` the run fails (exit 1) in bounded time, names it
-/// under `not_stopped`, and leaves the install dir byte-identical.
 #[test]
 fn a_stopped_worker_at_the_drain_timeout_fails_without_installing() {
     let fx = Fixture::new();
@@ -565,22 +517,18 @@ fn a_stopped_worker_at_the_drain_timeout_fails_without_installing() {
     assert!(!fx.flywheel_home.join("self-update/previous").exists());
     assert!(!fx.flywheel_home.join("self-update/state.json").exists());
 
-    // Human output carries the not-stopped line.
     let run = fx.run(&fx.checkout, &["--drain-timeout", "1"]);
     assert_eq!(run.code, 1, "{run:?}");
     let line = format!("not-stopped: {frozen} terminal {}", repo_a.display());
     assert!(run.stdout.lines().any(|l| l == line), "{run:?}");
     assert_eq!(fx.install_manifest(), install_before);
 
-    // Resumed, it honours the pending SIGTERM and exits on its own.
     signal(frozen, libc::SIGCONT);
     wait_until("the resumed worker to exit", SETTLE, || {
         gone(frozen).then_some(())
     });
 }
 
-/// A live lease nobody drained (a SIGKILLed worker's lingering claim) is
-/// reported as an unidentified claim and does not block the update.
 #[test]
 fn a_lingering_lease_is_reported_not_blocking() {
     let fx = Fixture::new();

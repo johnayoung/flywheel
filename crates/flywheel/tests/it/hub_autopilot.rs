@@ -1,17 +1,3 @@
-//! Autopilot from the hub, end to end: a temp git repo adopted as a home
-//! project (`$FLYWHEEL_HOME` in the tempdir: its tasks, SQLite store, and
-//! autopilot activity live under the project dir, never in the repo), a
-//! `claude` stand-in on PATH
-//! that answers autopilot's discovery and authoring prompts and a worker's
-//! iteration, and the real `fw hub serve`. Through the hub's API: start
-//! the real `fw autopilot` daemon in a hub session, read what it decided
-//! and why, pause and resume it, run its task with a scoped worker until
-//! the task parks on its manual gate, approve that gate (the decision lands
-//! in the store exactly as `fw approve` enqueues it, and the next worker
-//! run lands the task), and stop it. Then the CLI verb against the same
-//! hub, and the provider's deny path against a store seeded through the
-//! real APIs.
-
 #![cfg(unix)]
 
 use crate::script;
@@ -33,14 +19,6 @@ use std::time::{Duration, Instant};
 
 use script::write_script;
 
-/// The `claude` stand-in: discovery finds a tier-6 and a (higher-scoring)
-/// tier-4 finding until the tier-6 one has been authored, and nothing after
-/// that (so the cycles after the one that emitted are deterministic, and a
-/// cycle that failed before authoring is retried with the same findings);
-/// authoring drops the tier-4 one with a reason and compiles the other into
-/// a task with a committed command grader and a manual gate; anything else
-/// is a worker iteration that commits and asks to verify. Every call
-/// appends its kind to `$FAKE_STATE/claude.log` for the timeout dumps.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo '2.1.0 (Claude Code)'; exit 0; fi
 IFS= read -r first || first=""
@@ -84,9 +62,6 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?}");
 }
 
-/// The adopted repo: a committed check (`check.sh`) the authored task's
-/// grader runs, and nothing queued. Returns its project dir under the
-/// flywheel home `home` (created here, as any `fw` verb in the repo would).
 fn adopted_repo(root: &Path, home: &Path) -> PathBuf {
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("check.sh"), "#!/bin/sh\nexit 0\n").unwrap();
@@ -104,7 +79,6 @@ fn adopted_repo(root: &Path, home: &Path) -> PathBuf {
     project.paths.root().to_path_buf()
 }
 
-/// The flywheel home every process of a test shares.
 fn flywheel_home(dir: &Path) -> PathBuf {
     dir.join("flywheel-home")
 }
@@ -134,8 +108,6 @@ fn start(dir: &Path) -> Server {
     start_in(dir, Some(&dir.join("state")))
 }
 
-/// [`start`] with state dir `state` (`None`: the default,
-/// `$FLYWHEEL_HOME/hub`).
 fn start_in(dir: &Path, state: Option<&Path>) -> Server {
     let home = dir.join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -224,8 +196,6 @@ fn wait_for<T>(what: &str, probe: impl FnMut() -> Option<T>) -> T {
     wait_for_or(what, probe, String::new)
 }
 
-/// [`wait_for`], with `context` (what the processes involved show) in the
-/// timeout message, so a timeout says where it stalled.
 fn wait_for_or<T>(
     what: &str,
     mut probe: impl FnMut() -> Option<T>,
@@ -263,7 +233,6 @@ fn screen_text(server: &Server, sid: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The pending control commands for `run_id`, read without claiming them.
 fn queued(db: &Path, run_id: &str) -> Vec<(String, Value)> {
     let conn = rusqlite::Connection::open(db).unwrap();
     let mut statement = conn
@@ -323,9 +292,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
         answer
     };
 
-    // Watched (events are changes between the monitor's reads), never
-    // ran here: absent, with the policy's configuration and the tier
-    // model.
     wait_for("the monitor to watch the folder", || {
         let (_, list) = http(&server, "GET", "/api/flywheel", None);
         (list["folders"][0]["folder"] == json!(root)).then_some(())
@@ -336,7 +302,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     assert_eq!(before["view"]["tiers"].as_array().unwrap().len(), 11);
     assert_eq!(before["view"]["config"]["landing"], "merge");
 
-    // Start is confirmed: autopilot writes the base branch unattended.
     let start_body = |confirm: bool| json!({ "folder": root, "workspace_id": workspace_id, "confirm": confirm, "cols": 120, "rows": 30 });
     let (code, refused) = http(
         &server,
@@ -360,14 +325,9 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
         .filter_map(Value::as_str)
         .collect();
     assert_eq!(argv[3], "fw-autopilot");
-    // The daemon resolves the folder's home project itself: no flags.
     assert_eq!(argv[5..], ["autopilot"], "the daemon, never --once");
     let sid = session["id"].as_str().unwrap().to_owned();
 
-    // Its first cycle: what it decided, and why. The view is the hub
-    // monitor's latest read, which lists the tasks before it reads the
-    // daemon's record: wait for one read that has both the decision and
-    // the task it emitted.
     let last_view = std::cell::RefCell::new(Value::Null);
     let decided = wait_for_or(
         "the first cycle's decision",
@@ -428,7 +388,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
             .then_some(())
     });
 
-    // One daemon per folder.
     let (code, again) = http(
         &server,
         "POST",
@@ -438,7 +397,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     assert_eq!(code, 409, "{again}");
     assert_eq!(again["running"]["id"], json!(sid));
 
-    // Pause and resume through the daemon's own marker.
     let marker = PathBuf::from(format!(
         "{}.paused",
         project
@@ -471,7 +429,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
         (state == "idle" || state == "running").then_some(())
     });
 
-    // Its task, run by a scoped worker, parks on the manual gate.
     let (code, worker) = http(
         &server,
         "POST",
@@ -500,13 +457,10 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     let ordinal = gate["gate"].as_u64().unwrap();
     assert_eq!(gate["attempt"], 1);
     assert_eq!(gate["pending"], Value::Null);
-    // The folder's summary counts it (sidebar badge, Needs you).
     wait_for("the summary to count the gate", || {
         let (_, list) = http(&server, "GET", "/api/flywheel", None);
         (list["folders"][0]["autopilot_gates"] == 1).then_some(())
     });
-    // Needs you says it once: the awaiting alert, not also the human-gate
-    // stop `fw status` keeps.
     let (_, panel) = http(
         &server,
         "GET",
@@ -520,8 +474,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
         .filter_map(|a| a["kind"].as_str())
         .collect();
     assert_eq!(alerts, ["awaiting"], "{panel}");
-    // Cycles since the first held the queue at its target: why it emitted
-    // and dropped is still there.
     let later = view();
     let kept = &later["view"]["last_decided"];
     assert_eq!(kept["cycle"], decision["cycle"], "{later}");
@@ -540,8 +492,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
             Some(body),
         )
     };
-    // Deny with feedback: the run goes back for another attempt, and only
-    // one decision can be queued on a gate.
     let (code, denied) = decide(json!({
         "folder": root, "run": run_id, "decision": "deny", "confirm": true,
         "gate": ordinal, "attempt": 1, "feedback": "use real parser samples",
@@ -587,7 +537,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
         !row.to_string().contains("use real parser samples"),
         "the feedback stays in the store: {row}"
     );
-    // Decided: Needs you lets go of it (the panel still shows it, marked).
     wait_for("Needs you to drop the decided gate", || {
         let (_, list) = http(&server, "GET", "/api/flywheel", None);
         let folder = &list["folders"][0];
@@ -598,7 +547,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
             .any(|a| a["kind"] == "awaiting");
         (folder["autopilot_gates"] == 0 && !awaiting).then_some(())
     });
-    // The panel's history keeps it with the cycle decision before it.
     let kinds_of = |answer: &Value| -> Vec<String> {
         answer["view"]["history"]
             .as_array()
@@ -617,9 +565,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
         "{history:?}"
     );
 
-    // The next worker run applies the deny and retries the task on the
-    // same run (the feedback in its prompt): it parks on the gate again,
-    // attempt 2.
     let (code, worker) = http(
         &server,
         "POST",
@@ -642,8 +587,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     assert_eq!(regated["pending"], Value::Null);
     let attempt = 2;
 
-    // Approve: confirmed, pinned to the gate shown; a stale pin is
-    // refused and enqueues nothing.
     let (code, _) = decide(json!({
         "folder": root, "run": run_id, "decision": "approve", "gate": ordinal, "attempt": attempt,
     }));
@@ -681,7 +624,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
             .then_some(())
     });
 
-    // Plugin events, journaled as activity rows.
     let kinds = wait_for("the approval row", || {
         let kinds = activity_kinds(&server);
         kinds
@@ -690,14 +632,10 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
             .then_some(kinds)
     });
     assert!(!kinds.iter().any(|k| k == "autopilot.stopped"), "{kinds:?}");
-    // The emit, then the queue held at its target: each cycle that only
-    // repeats that is not news.
     let decisions = |kinds: &[String]| kinds.iter().filter(|k| *k == "autopilot.decision").count();
     let announced = decisions(&kinds);
     assert!((1..=2).contains(&announced), "{kinds:?}");
 
-    // Stop: Ctrl-C to the session's daemon; it stops gracefully and the
-    // session becomes its shell.
     let (code, stopping) = http(
         &server,
         "POST",
@@ -732,7 +670,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     );
     assert_eq!(code, 409, "nothing runs now");
 
-    // The approval is applied by the next worker run: the task lands.
     let (code, worker) = http(
         &server,
         "POST",
@@ -747,9 +684,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
             .then_some(text)
     });
     assert!(screen.contains("cover-parser verified"), "{screen}");
-    // The worker archived the phase before it exited; the monitor's read
-    // may predate the move (the run already verified, the file still
-    // active), so wait for the read that shows both.
     let landed = wait_for("the view to show it verified and archived", || {
         let answer = view();
         let candidate = &answer["view"]["candidates"][0];
@@ -757,7 +691,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     });
     assert!(landed["view"]["gates"].as_array().unwrap().is_empty());
 
-    // The CLI verb against the same hub.
     let cli = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_fw"))
             .args(["hub", "autopilot"])
@@ -775,9 +708,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     let text = String::from_utf8_lossy(&status.stdout);
     assert_eq!(status.status.code(), Some(0), "{text}");
     assert!(text.starts_with("autopilot: stopped"), "{text}");
-    // The built-in cadence (no config knob), the cycle that emitted the
-    // task and why it dropped the other finding, and the emitted task
-    // with its score and landed run.
     assert!(
         text.contains("config: target depth 5, landing merge, every 300.0s"),
         "{text}"
@@ -791,7 +721,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
         text.contains("verified   tier  6 score     90.0  cover-parser  (run run-"),
         "{text}"
     );
-    // Its decision history: the gate decisions after the cycle's.
     let history = text.split("decisions (newest first):").nth(1).unwrap_or("");
     let approved = history.find("approved gate").expect(&text);
     let denied = history.find("denied gate").expect(&text);
@@ -806,8 +735,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     assert!(marker.is_file());
     assert_eq!(cli(&["resume"]).status.code(), Some(0));
     assert!(!marker.exists());
-    // Daemon, workers, gates, and the landing left nothing in the repo
-    // tree but the landed commit.
     let porcelain = Command::new("git")
         .args(["status", "--porcelain", "--ignored"])
         .current_dir(&root)
@@ -816,8 +743,6 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     assert_eq!(String::from_utf8_lossy(&porcelain.stdout), "");
 }
 
-/// Seed a run parked on manual gate 2 into the project store at `db`
-/// (partitioned by the project id, as every `fw` verb opens it).
 fn seed_parked(db: &Path, project_id: &str, task_id: &str, run_id: &str) {
     let store = SqliteStore::open_partition(db, project_id).unwrap();
     let now = Utc::now();
@@ -893,8 +818,6 @@ fn a_deny_carries_feedback_and_binds_to_the_parked_gate() {
         Err(GateRefused::UnknownRun(_))
     ));
 
-    // Pause and resume write the daemon's marker, as `fw autopilot
-    // --pause` does.
     assert!(provider.set_autopilot_paused(&root, true).unwrap());
     assert!(
         project
@@ -910,15 +833,12 @@ fn a_deny_carries_feedback_and_binds_to_the_parked_gate() {
     assert!(provider.set_autopilot_paused(&root, false).unwrap());
 }
 
-/// The sessions the hub at `server` has.
 fn session_count(server: &Server) -> usize {
     let (code, list) = http(server, "GET", "/api/sessions", None);
     assert_eq!(code, 200, "{list}");
     list["sessions"].as_array().unwrap().len()
 }
 
-/// The argv of `fw worker` in a worker session's command (after the
-/// wrapper's marker).
 fn worker_argv(session: &Value) -> Vec<String> {
     let command: Vec<String> = session["command"]
         .as_array()
@@ -930,8 +850,6 @@ fn worker_argv(session: &Value) -> Vec<String> {
     command[at + 1..].to_vec()
 }
 
-/// A hub on the default state dir with account `work`, and an adopted
-/// repo in one of its workspaces: `(server, repo, workspace id)`.
 fn account_hub(dir: &Path, state: Option<&Path>) -> (Server, PathBuf, String) {
     std::fs::create_dir_all(dir.join("bin")).unwrap();
     write_script(&dir.join("bin/claude"), FAKE_CLAUDE);
@@ -969,8 +887,6 @@ fn hub_worker_account_starts_fw_worker_under_the_named_account() {
     let (server, root, workspace_id) = account_hub(&dir, None);
     let start = |body: Value| http(&server, "POST", "/api/flywheel/worker", Some(body));
 
-    // Refused before anything is created: an unknown account, a name no
-    // account can have.
     let before = session_count(&server);
     for bad in ["nope", "Not A Name", "--once"] {
         let (code, refused) = start(json!({
@@ -981,7 +897,6 @@ fn hub_worker_account_starts_fw_worker_under_the_named_account() {
         assert_eq!(session_count(&server), before, "{bad:?} created a session");
     }
 
-    // A known account: `fw worker --account work`, the name only.
     let (code, worker) = start(json!({
         "folder": root, "workspace_id": workspace_id, "account": "work", "tasks": ["t-1"],
     }));
@@ -1004,7 +919,6 @@ fn hub_worker_account_starts_fw_worker_under_the_named_account() {
     );
     assert!(!panel.to_string().contains(ACCOUNT_TOKEN));
 
-    // No account (or an empty one): exactly today's worker.
     for body in [
         json!({ "folder": root, "workspace_id": workspace_id, "another": true }),
         json!({ "folder": root, "workspace_id": workspace_id, "another": true, "account": " " }),
@@ -1037,7 +951,6 @@ fn hub_worker_account_refused_off_the_default_state_dir() {
         "{refused}"
     );
     assert_eq!(session_count(&server), before);
-    // Without an account the same hub still starts one.
     let (code, worker) = http(
         &server,
         "POST",

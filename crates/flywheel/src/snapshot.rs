@@ -1,17 +1,3 @@
-//! Pure data shape + collector for one dashboard frame.
-//!
-//! The console and the `--json` snapshot mode render the exact same
-//! [`DashboardSnapshot`] so the two surfaces stay field-for-field parallel:
-//! one row per active run (RUNNING / VALIDATING / AWAITING_APPROVAL) sourced
-//! from [`collect_live_rows`], plus a summary header whose task-state counts
-//! mirror `flywheel status` against the same store.
-//!
-//! [`collect_live_rows`] is the live read model: every field is computed from
-//! relational rows only -- `lifecycles` plus the per-attempt aggregate
-//! columns the harness maintains at iteration boundaries -- never from a
-//! telemetry scan. Output is sorted by `(task_id, run_id)` so two
-//! consecutive snapshots over the same store are stable.
-
 use chrono::{DateTime, Utc};
 use flywheel_core::invoker_client::GateBinding;
 use flywheel_core::lifecycle::{Lifecycle, Status};
@@ -29,24 +15,12 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The lifecycle statuses the live surface shows: in-flight runs plus runs
-/// parked on a manual gate (no live worker, but owed operator attention).
 pub const ACTIVE_STATUSES: [Status; 3] = [
     Status::Running,
     Status::Validating,
     Status::AwaitingApproval,
 ];
 
-/// Per-in-flight-run snapshot used by the live surfaces.
-///
-/// `attempt` / `iteration` form the lifecycle-position breadcrumb;
-/// `last_kind` + `last_detail` describe the run's latest recorded position.
-/// `tokens_total` / `cost_usd_total` / `turns_total` sum the per-attempt
-/// rolled-up counters; `iterations_completed` sums the per-attempt iteration
-/// counts. `last_ts` is the latest attempt's `last_activity_at` rollup
-/// (falling back to its `started_at` before the first completed iteration);
-/// `started_at` is the earliest lifecycle transition timestamp. `worker_id`
-/// is `None` when the column is unset -- never a sentinel string.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveRunRow {
     pub run_id: String,
@@ -62,20 +36,11 @@ pub struct LiveRunRow {
     pub turns_total: u64,
     pub iterations_completed: u64,
     pub awaiting_instruction: Option<String>,
-    /// The parked gate instance (ordinal + attempt) the instruction belongs
-    /// to; a console decision on this row is pinned to it.
     pub awaiting_gate: Option<GateBinding>,
     pub started_at: Option<DateTime<Utc>>,
     pub worker_id: Option<String>,
 }
 
-/// Look up the pending manual gate's instruction for a parked run.
-///
-/// Returns `None` unless the lifecycle is at AWAITING_APPROVAL with a
-/// recorded ordinal that addresses a manual grader in the task definition
-/// pinned to the run. A pointer that does not resolve (forward-compat,
-/// data skew, archived task) is absorbed silently rather than failing the
-/// live view; a store read failure propagates.
 pub fn resolve_awaiting_instruction<S: TaskStore + ?Sized>(
     store: &S,
     run_id: &str,
@@ -97,11 +62,6 @@ pub fn resolve_awaiting_instruction<S: TaskStore + ?Sized>(
     })
 }
 
-/// Snapshot every in-flight run from relational rows only.
-///
-/// Reads `lifecycles` for status in [`ACTIVE_STATUSES`] and folds each
-/// row's attempts (already populated on the listed lifecycle -- one query
-/// per frame, not one per run). Output is sorted by `(task_id, run_id)`.
 pub fn collect_live_rows<S: LifecycleStore + TaskStore + ?Sized>(
     store: &S,
 ) -> Result<Vec<LiveRunRow>, StoreError> {
@@ -171,14 +131,6 @@ fn live_row_from_lifecycle<S: TaskStore + ?Sized>(
     })
 }
 
-/// One in-flight run's render-ready fields.
-///
-/// Mirrors [`LiveRunRow`] minus the live timestamps (collapsed against the
-/// snapshot's `now`) so the dashboard and `--json` surfaces consume the same
-/// flat shape. `age_seconds` is how long the run has existed (since its
-/// earliest lifecycle transition) and grows monotonically; `idle_seconds`
-/// is how long since the run's last recorded activity and is the staleness
-/// signal.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RowSnapshot {
     pub run_id: String,
@@ -198,12 +150,6 @@ pub struct RowSnapshot {
     pub awaiting_gate: Option<GateBinding>,
 }
 
-/// Summary header fields aggregated across the snapshot.
-///
-/// `task_counts` is keyed by the `TaskState` value (`fresh` /
-/// `in_progress` / `retryable` / `interrupted` / `awaiting_approval` /
-/// `done`) in first-seen order and matches what `flywheel status` would
-/// emit against the same store and work source. A missing key means zero.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SummaryData {
     pub active_workers: usize,
@@ -211,13 +157,10 @@ pub struct SummaryData {
     pub tokens_total: u64,
     pub cost_usd_total: f64,
     pub runtime_seconds: i64,
-    /// Tasks in the machine's landing queue (spec 00089): the console
-    /// header's `landing=<N>`. Filled by [`apply_landing`].
     pub landing: usize,
 }
 
 impl SummaryData {
-    /// An all-zero summary (the frame rendered before the first poll).
     pub fn empty() -> Self {
         Self {
             active_workers: 0,
@@ -229,7 +172,6 @@ impl SummaryData {
         }
     }
 
-    /// The count for one task-state key; zero when absent.
     pub fn count(&self, key: &str) -> u64 {
         self.task_counts
             .iter()
@@ -238,21 +180,14 @@ impl SummaryData {
     }
 }
 
-/// One full dashboard frame: header summary plus active-run rows, sorted by
-/// `(task_id, run_id)`, and the session pauses active at poll time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DashboardSnapshot {
     pub summary: SummaryData,
     pub rows: Vec<RowSnapshot>,
-    /// The active session pauses (newest first) from the shared
-    /// [`flywheel_orchestrator::workflow::active_pauses`] read; the console
-    /// poll fills it, [`build_snapshot`] leaves it empty, and
-    /// [`snapshot_to_json`] does not render it.
     pub pauses: Vec<PauseEntry>,
 }
 
 impl DashboardSnapshot {
-    /// The frame with no rows and an all-zero summary.
     pub fn empty() -> Self {
         Self {
             summary: SummaryData::empty(),
@@ -262,8 +197,6 @@ impl DashboardSnapshot {
     }
 }
 
-/// Whole seconds from `since` to `now`, clamped at zero (clock skew between
-/// the store and the host reads as 0s rather than a misleading negative).
 fn elapsed_seconds(now: DateTime<Utc>, since: DateTime<Utc>) -> i64 {
     (now - since).num_seconds().max(0)
 }
@@ -288,13 +221,6 @@ fn row_snapshot(row: &LiveRunRow, now: DateTime<Utc>) -> RowSnapshot {
     }
 }
 
-/// Snapshot the store for one dashboard frame.
-///
-/// `work_source` is consulted only for the summary header's task-state
-/// counts (matching `flywheel status`); a missing or failing source
-/// degrades to an empty counts map so the live-rows half still renders. A
-/// store read failure propagates. `started_at` and `now` are threaded
-/// explicitly so callers (the polling loop, tests) own time.
 pub fn build_snapshot<S: LifecycleStore + TaskStore + ?Sized>(
     store: &S,
     work_source: Option<&dyn WorkSource>,
@@ -319,8 +245,6 @@ pub fn build_snapshot<S: LifecycleStore + TaskStore + ?Sized>(
         active_workers: live.len(),
         task_counts: counts,
         tokens_total: live.iter().map(|r| r.tokens_total).sum(),
-        // Fold from +0.0: `f64`'s `Sum` starts at -0.0, so an empty sum
-        // would render as `-0.0`.
         cost_usd_total: live.iter().fold(0.0, |total, r| total + r.cost_usd_total),
         runtime_seconds: elapsed_seconds(now, started_at),
         landing: 0,
@@ -332,20 +256,12 @@ pub fn build_snapshot<S: LifecycleStore + TaskStore + ?Sized>(
     })
 }
 
-/// The `last_kind` of a landing-queue row.
 pub const LANDING_ROW_KIND: &str = "LANDING";
 
-/// The console status of a queued task: `landing #<position>`.
 pub fn landing_status(position: u32) -> String {
     format!("landing #{position}")
 }
 
-/// Fold the machine's live landing-queue `entries` (the
-/// [`flywheel_orchestrator::landing_queue::LandingQueue::live_entries`]
-/// read) into `snapshot`: one row per queued task whose status reads
-/// `landing #<position>` (position from
-/// [`landing_views`]), and the header's landing count. Rows stay sorted by
-/// `(task_id, run_id)`.
 pub fn apply_landing(snapshot: &mut DashboardSnapshot, entries: &[QueueEntry], now: DateTime<Utc>) {
     let views = landing_views(entries);
     for entry in entries {
@@ -384,8 +300,6 @@ pub fn apply_landing(snapshot: &mut DashboardSnapshot, entries: &[QueueEntry], n
     snapshot.summary.landing = views.len();
 }
 
-/// Render a snapshot as plain JSON data with stable field names: scripts
-/// piping `flywheel --json` rely on the same keys the console uses.
 pub fn snapshot_to_json(snapshot: &DashboardSnapshot) -> Value {
     let mut counts = Map::new();
     for (key, n) in &snapshot.summary.task_counts {
@@ -413,8 +327,6 @@ pub fn snapshot_to_json(snapshot: &DashboardSnapshot) -> Value {
             })
         })
         .collect();
-    // Python's `sum()` over no live rows is the integer 0; over any rows it
-    // is a float. Mirror that so `--json` prints `0`, never `0.0` / `-0.0`.
     let cost_usd_total = if snapshot.rows.is_empty() && snapshot.summary.cost_usd_total == 0.0 {
         Value::from(0)
     } else {
@@ -432,10 +344,6 @@ pub fn snapshot_to_json(snapshot: &DashboardSnapshot) -> Value {
     })
 }
 
-/// Serialize `value` exactly as Python's `json.dumps(value, indent=2)`
-/// would: two-space indentation, `", "`-free item separators (one member
-/// per line), `": "` key separators, empty containers as `{}` / `[]`,
-/// scalars and keys in Python's own escaping and float `repr`.
 pub fn python_json_dumps_indented(value: &Value) -> String {
     let mut out = String::new();
     write_indented(value, 0, &mut out);
@@ -485,21 +393,10 @@ fn push_indent(depth: usize, out: &mut String) {
     }
 }
 
-/// The `--json` payload: [`snapshot_to_json`] rendered as Python's
-/// `json.dumps(..., indent=2)` would print it.
 pub fn render_snapshot_json(snapshot: &DashboardSnapshot) -> String {
     python_json_dumps_indented(&snapshot_to_json(snapshot))
 }
 
-// --- Cached work-source listing ---------------------------------------------
-
-/// A content fingerprint over a tasks directory's `active/` tree.
-///
-/// Hashes every entry's path, modification time, and size two levels deep
-/// (`active/<phase>/<task>.json`); any add / remove / edit changes the
-/// value. Reading directory metadata is far cheaper than re-parsing and
-/// re-validating every task file, which is what a raw `list_work` costs on
-/// every poll tick. A missing tree hashes to a stable sentinel.
 pub fn directory_fingerprint(tasks_dir: &Path) -> u64 {
     let mut hasher = DefaultHasher::new();
     let active = tasks_dir.join("active");
@@ -536,14 +433,6 @@ fn hash_entry(path: &Path, hasher: &mut DefaultHasher) {
     }
 }
 
-/// A work source whose listing is re-read only when a caller-supplied
-/// fingerprint changes.
-///
-/// The dashboard polls once a second; listing a directory source parses
-/// and validates every task file each time. Wrapping the source here keeps
-/// the per-tick cost at one metadata walk while an unchanged tree is served
-/// from the last listing. A listing error is never cached: the next call
-/// retries. `report` passes straight through.
 pub struct CachedWorkSource {
     inner: Box<dyn WorkSource>,
     fingerprint: Box<dyn Fn() -> u64 + Send + Sync>,
@@ -564,7 +453,6 @@ impl CachedWorkSource {
         }
     }
 
-    /// A cached directory source keyed on [`directory_fingerprint`].
     pub fn for_directory(
         inner: Box<dyn WorkSource>,
         tasks_dir: impl Into<std::path::PathBuf>,
@@ -573,7 +461,6 @@ impl CachedWorkSource {
         Self::new(inner, move || directory_fingerprint(&tasks_dir))
     }
 
-    /// Whether the last `list_work` call was served from the cache.
     pub fn last_was_cached(&self) -> bool {
         self.last_cached.load(Ordering::SeqCst)
     }
@@ -803,7 +690,6 @@ mod tests {
         let store = InMemoryStore::new();
         let now = at(0, 0);
         seed_running(&store, "alpha", now);
-        // A tasks root with an unreadable entry: active/ is a file.
         let tasks = dir.path().join("tasks");
         std::fs::create_dir_all(&tasks).unwrap();
         std::fs::write(tasks.join("active"), "not a directory").unwrap();
@@ -886,7 +772,6 @@ mod tests {
             rows[0].awaiting_instruction.as_deref(),
             Some("Confirm the migration before merging.")
         );
-        // A stale ordinal degrades to None rather than failing the frame.
         assert_eq!(
             resolve_awaiting_instruction(&store, "run-gated", Status::AwaitingApproval, Some(7))
                 .unwrap(),
@@ -1073,7 +958,6 @@ mod tests {
         assert_eq!(cached.list_work().unwrap().len(), 1);
         assert!(!cached.last_was_cached());
         write_task(&tasks.join("active/01/b.json"), "b");
-        // Same fingerprint: served from the cache, the new file unseen.
         assert_eq!(cached.list_work().unwrap().len(), 1);
         assert!(cached.last_was_cached());
         stamp.store(2, Ordering::SeqCst);

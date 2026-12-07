@@ -1,12 +1,3 @@
-//! `fw eval estimate`, `fw eval replay`, `fw eval runs`, and the runner
-//! side of `fw eval trial --plan`: the CLI over `flywheel_eval::schedule`.
-//!
-//! A replay runs each cell as its own process (`fw eval trial --plan
-//! FILE`), so one trial's crash never takes the run down; with a hub
-//! (`--hub-state-dir`), each holds the shared lease `eval:<run>` (visible
-//! on the board) and its agent reports through the hub's capture hooks,
-//! labelled `fw.eval=<run>`.
-
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -28,10 +19,7 @@ use crate::eval_verbs::{
     Ctx, claude_dir, new_run_id, parse_span, resolve_variant, run_canary, test_suite_lock,
 };
 
-/// Above this estimate (P90, USD) a replay needs an explicit `--budget`.
 pub const EXPLICIT_BUDGET_ABOVE: f64 = 50.0;
-/// The noise floor's within-task CVs (2026-11-20): the planning default
-/// for turns and agent time until a run measures its own.
 pub const NOISE_FLOOR_TURNS_CV: f64 = 0.13;
 pub const NOISE_FLOOR_TIME_CV: f64 = 0.34;
 
@@ -111,8 +99,6 @@ fn load_set(ctx: &Ctx, raw: &str, allow_draft: bool) -> Result<(SetDir, SetManif
     let dir = set::resolve(&ctx.evals, &r).map_err(|e| e.to_string())?;
     let mut manifest = dir.load().map_err(|e| e.to_string())?;
     if manifest.version.is_none() {
-        // A draft (calibration): only validated tasks, with what their
-        // proofs found (a frozen set carries these itself).
         for t in &mut manifest.tasks {
             match dir.proof(&t.id).map_err(|e| e.to_string())? {
                 Some(p) if p.passed && p.base == t.base && p.reference == t.reference => {
@@ -130,7 +116,6 @@ fn load_set(ctx: &Ctx, raw: &str, allow_draft: bool) -> Result<(SetDir, SetManif
     Ok((dir, manifest))
 }
 
-/// The set's tasks a selection keeps.
 pub fn select(manifest: &SetManifest, s: &Select) -> Result<Vec<String>, String> {
     let ids: Option<Vec<&str>> = s
         .tasks
@@ -221,7 +206,6 @@ fn print_estimate(
     );
 }
 
-/// `fw eval estimate`.
 pub(crate) fn estimate(ctx: &Ctx, a: &EstimateArgs, out: &mut dyn Write) -> Result<i32, String> {
     let (_, manifest) = load_set(ctx, &a.set, false)?;
     let ids = select(&manifest, &a.select)?;
@@ -239,7 +223,6 @@ pub(crate) fn estimate(ctx: &Ctx, a: &EstimateArgs, out: &mut dyn Write) -> Resu
     Ok(0)
 }
 
-/// Runs each cell as `fw eval trial --plan FILE`.
 struct SubprocessRunner {
     exe: PathBuf,
     run_id: String,
@@ -330,8 +313,6 @@ impl CellRunner for SubprocessRunner {
     }
 }
 
-/// `fw eval trial --plan FILE`: run the planned trial, write its outcome
-/// beside the plan.
 pub fn run_plan(plan_file: &Path, out: &mut dyn Write) -> Result<i32, String> {
     let text =
         std::fs::read_to_string(plan_file).map_err(|e| format!("{}: {e}", plan_file.display()))?;
@@ -362,7 +343,6 @@ fn pin(store: &EvalStore, v: &ResolvedVariant) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// `fw eval replay`.
 pub(crate) fn replay(
     ctx: &Ctx,
     a: &ReplayArgs,
@@ -372,7 +352,6 @@ pub(crate) fn replay(
     replay_run(ctx, a, out, err).map(|(code, _)| code)
 }
 
-/// [`replay`], with the run's id.
 fn replay_run(
     ctx: &Ctx,
     a: &ReplayArgs,
@@ -404,8 +383,6 @@ fn replay_run(
                 .set_run_budget(run_id, Some(budget))
                 .map_err(|e| e.to_string())?;
         }
-        // A machinery error is not evidence: a resume gives each such cell
-        // another try.
         for t in store.trials(run_id).map_err(|e| e.to_string())? {
             if t.status() == flywheel_eval::store::TrialStatus::InfraError {
                 store
@@ -557,7 +534,6 @@ fn replay_run(
         .iter()
         .map(|v| (v.hash.clone(), v.name.clone()))
         .collect();
-    // Live progress goes to stderr, one line per finished cell.
     let progress = |p: &Progress| {
         let r = &p.row;
         eprintln!(
@@ -630,7 +606,6 @@ fn hostname() -> String {
         .unwrap_or_else(|_| "host".into())
 }
 
-/// `fw eval runs`.
 pub(crate) fn runs(ctx: &Ctx, json: bool, out: &mut dyn Write) -> Result<i32, String> {
     let store = ctx.store()?;
     let rows = crate::hub_eval::runs(&store)?;
@@ -688,7 +663,6 @@ pub struct ReportArgs {
     pub json: bool,
 }
 
-/// `fw eval report`.
 pub(crate) fn report(ctx: &Ctx, a: &ReportArgs, out: &mut dyn Write) -> Result<i32, String> {
     let tiers = a
         .tier
@@ -756,7 +730,6 @@ pub struct DecideArgs {
     pub clear: bool,
 }
 
-/// `fw eval review`.
 pub(crate) fn review(ctx: &Ctx, a: &ReviewArgs, out: &mut dyn Write) -> Result<i32, String> {
     use flywheel_eval::review;
     let store = ctx.store()?;
@@ -868,7 +841,6 @@ fn reader_model_name(reader: &flywheel_eval::review::AgentReader) -> String {
     reader.model()
 }
 
-/// `fw eval decide`.
 pub(crate) fn decide(ctx: &Ctx, a: &DecideArgs, out: &mut dyn Write) -> Result<i32, String> {
     let store = ctx.store()?;
     let trial = store.trial(&a.run, &a.trial).map_err(|e| e.to_string())?;
@@ -921,7 +893,6 @@ pub struct CalibrateArgs {
     pub from_run: Option<String>,
 }
 
-/// The tier each task's baseline trials put it in.
 pub fn tiers_of(trials: &[TrialRow]) -> BTreeMap<String, Tier> {
     let mut counts: BTreeMap<String, (u32, u32)> = BTreeMap::new();
     for t in trials
@@ -940,7 +911,6 @@ pub fn tiers_of(trials: &[TrialRow]) -> BTreeMap<String, Tier> {
         .collect()
 }
 
-/// `fw eval set calibrate`.
 pub(crate) fn calibrate(
     ctx: &Ctx,
     a: &CalibrateArgs,

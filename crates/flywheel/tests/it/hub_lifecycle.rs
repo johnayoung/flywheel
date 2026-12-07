@@ -1,8 +1,3 @@
-//! `fw hub start | status | stop | logs` and the scripting verbs (`new`,
-//! `send`, `read`, `ls`, `kill`) end to end through the real binary: a
-//! detached hub on 127.0.0.1:0 with real PTYs running `/bin/sh`, stopped
-//! and started again to restore its shells where they were.
-
 #![cfg(unix)]
 
 use serde_json::Value;
@@ -35,7 +30,6 @@ impl Env {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        // Right after the verb: anything after `--` is a session's argv.
         let mut argv: Vec<&str> = vec!["hub", args[0], "--state-dir", self.state.to_str().unwrap()];
         argv.extend_from_slice(&args[1..]);
         let mut command = Command::new(env!("CARGO_BIN_EXE_fw"));
@@ -46,7 +40,6 @@ impl Env {
             .args(&argv)
             .env("SHELL", "/bin/sh")
             .env("HOME", &self.root)
-            // Scripted `claude` / `codex` stand-ins (see `fake_agents`).
             .env("PATH", std::env::join_paths(paths).unwrap())
             .env("CLAUDE_CONFIG_DIR", self.root.join("claude"))
             .env("CODEX_HOME", self.root.join("codex"))
@@ -61,7 +54,6 @@ impl Env {
         self.command(args).output().unwrap()
     }
 
-    /// Run with `input` on stdin; require exit 0.
     fn ok_with_stdin(&self, args: &[&str], input: &str) {
         use std::io::Write;
         let mut child = self
@@ -79,7 +71,6 @@ impl Env {
         assert!(status.success(), "fw hub {args:?}: {status:?}");
     }
 
-    /// Run and require exit 0; stdout.
     fn ok(&self, args: &[&str]) -> String {
         let output = self.fw(args);
         assert!(
@@ -92,7 +83,6 @@ impl Env {
         String::from_utf8(output.stdout).unwrap()
     }
 
-    /// Poll `fw hub read` until the screen contains `needle`.
     fn read_until(&self, session: &str, needle: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -121,17 +111,10 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        // Never leave a daemon behind, whatever the test did.
         let _ = self.fw(&["stop", "--force", "--timeout", "10"]);
     }
 }
 
-/// Scripted `claude` and `codex` on the hub's PATH. Each launch appends
-/// its cwd, report secret, and argv to `<root>/<name>.log` (`---` between
-/// launches), then reads its terminal. A fresh `claude --session-id <id>`
-/// files a transcript for `<id>` where Claude Code would (unless its repo
-/// has a `.no-transcript`); a fresh `codex` writes a rollout and reports its
-/// thread id the way Codex's notifier does.
 fn fake_agents(env: &Env) {
     use std::os::unix::fs::PermissionsExt;
     let bin = env.root.join("bin");
@@ -171,9 +154,6 @@ fn fake_agents(env: &Env) {
     }
 }
 
-/// Each launch of fake agent `name` so far: its `cwd=`, `secret=`, and
-/// `arg=` lines. Only finished records count (each is several writes,
-/// ended by `---`): one being written is not a launch yet.
 fn launches(env: &Env, name: &str) -> Vec<Vec<String>> {
     let log = std::fs::read_to_string(env.root.join(format!("{name}.log"))).unwrap_or_default();
     let finished = log.rfind("---\n").map_or(0, |end| end + "---\n".len());
@@ -269,8 +249,6 @@ fn restore_resumes_agent_conversations_natively() {
         launches(&env, "claude").len() == 3 && launches(&env, "codex").len() == 2
     });
 
-    // Claude with a transcript: `--resume <id>` in its repo, with the
-    // status hooks and a fresh per-spawn secret; still a claude session.
     let claude = launches(&env, "claude");
     let resumed = &claude[2];
     assert_eq!(field(resumed, "cwd="), repo.to_str().unwrap());
@@ -280,12 +258,10 @@ fn restore_resumes_agent_conversations_natively() {
     assert!(args[3].contains("\"report\""), "{args:?}");
     assert!(!field(resumed, "secret=").is_empty());
     assert_ne!(field(resumed, "secret="), field(&first_cc, "secret="));
-    // Codex with a rollout: `codex -c notify=[...] resume <thread>`.
     let codex = launches(&env, "codex");
     let args = args_of(&codex[1]);
     assert_eq!(args[0], "-c", "{args:?}");
     assert!(args[1].starts_with("notify=["), "{args:?}");
-    // Then the hub's tools (its MCP server) and the sentence asking for them.
     assert!(
         args.iter()
             .any(|a| a.starts_with("mcp_servers.flywheel.url=")),
@@ -307,7 +283,6 @@ fn restore_resumes_agent_conversations_natively() {
     }
     assert_eq!(by_name(&sessions, "cc")["kind"], "claude");
     assert_eq!(by_name(&sessions, "cx")["kind"], "codex");
-    // No transcript: a fresh shell in its place, the record still claude.
     let unsaved = by_name(&sessions, "unsaved");
     assert_eq!(unsaved["kind"], "claude", "{unsaved}");
     assert_eq!(unsaved["fallback_command"], serde_json::json!(["/bin/sh"]));
@@ -317,7 +292,6 @@ fn restore_resumes_agent_conversations_natively() {
         "{logs}"
     );
 
-    // --no-agent-resume: agents come back as shells, losslessly...
     env.ok(&["stop"]);
     env.ok(&["start", "--port", "0", "--no-agent-resume"]);
     let sessions = env.sessions();
@@ -328,7 +302,6 @@ fn restore_resumes_agent_conversations_natively() {
     }
     assert_eq!(launches(&env, "claude").len(), 3);
     assert_eq!(launches(&env, "codex").len(), 2);
-    // ...so a later start resumes them again.
     env.ok(&["stop"]);
     env.ok(&["start", "--port", "0"]);
     wait_for("the resumed claude", || launches(&env, "claude").len() == 4);
@@ -359,11 +332,9 @@ fn start_script_stop_and_restore_shells_where_they_were() {
     assert!(started.contains("flywheel hub started (pid "), "{started}");
     assert!(started.contains("/login?code="), "{started}");
     assert_eq!(status_code(&env), 0);
-    // Idempotent.
     let again = env.ok(&["start", "--port", "0"]);
     assert!(again.contains("already running"), "{again}");
 
-    // Sessions by CLI: a workspace created on the fly, names, ids.
     let alpha = env
         .ok(&[
             "new",
@@ -378,7 +349,6 @@ fn start_script_stop_and_restore_shells_where_they_were() {
         .to_owned();
     assert_eq!(alpha.len(), 32, "{alpha}");
     let beta = env.ok(&["new", "proj", "--name", "beta"]).trim().to_owned();
-    // A taken name is refused: it would no longer address either.
     let output = env.fw(&["new", "proj", "--name", "beta"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("already exists"));
@@ -394,8 +364,6 @@ fn start_script_stop_and_restore_shells_where_they_were() {
         ])
         .trim()
         .to_owned();
-    // Not a shell `fw hub` would relaunch as is: it comes back as a fresh
-    // shell instead of rerunning the command.
     let script = env
         .ok(&[
             "new",
@@ -411,8 +379,6 @@ fn start_script_stop_and_restore_shells_where_they_were() {
         .to_owned();
     env.read_until("script", "ran-once");
 
-    // send / read by name and by id prefix; a multi-line send arrives as
-    // typed lines.
     env.ok(&[
         "send",
         "alpha",
@@ -421,7 +387,6 @@ fn start_script_stop_and_restore_shells_where_they_were() {
     ]);
     env.ok(&["send", &beta[..6], "echo one\necho two", "--enter"]);
     env.read_until("beta", "two");
-    // Piped text with a final newline runs (the newline is the Enter).
     env.ok_with_stdin(&["send", "beta", "-"], "echo piped-ran\n");
     env.read_until("beta", "\npiped-ran");
     env.ok(&["send", "alpha", "pwd", "--enter"]);
@@ -434,7 +399,6 @@ fn start_script_stop_and_restore_shells_where_they_were() {
     let screen: Value = serde_json::from_str(&env.ok(&["read", "alpha", "--json"])).unwrap();
     assert_eq!(screen["source"], "visible");
 
-    // Ambiguity and misses are errors, not guesses.
     let output = env.fw(&["read", "nope"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("no session matches"));
@@ -445,7 +409,6 @@ fn start_script_stop_and_restore_shells_where_they_were() {
     let ls = env.ok(&["ls"]);
     assert!(ls.contains(&alpha[..8]) && ls.contains("running"), "{ls}");
 
-    // Graceful stop: sessions recorded for restore, nothing left running.
     let stopped = env.ok(&["stop"]);
     assert!(
         stopped.contains("4 running sessions recorded for restore"),
@@ -480,7 +443,6 @@ fn start_script_stop_and_restore_shells_where_they_were() {
             .contains("no longer exists"),
         "{doomed_record}"
     );
-    // The script session keeps what it is; a shell runs in its place.
     assert_eq!(
         sessions[2]["command"],
         serde_json::json!(["/bin/sh", "-c", "echo ran-once; exec sh"])
@@ -489,12 +451,10 @@ fn start_script_stop_and_restore_shells_where_they_were() {
         sessions[2]["fallback_command"],
         serde_json::json!(["/bin/sh"])
     );
-    // ls shows where alpha's shell is, not just its repo.
     let ls = env.ok(&["ls"]);
     assert!(ls.contains(&deeper.display().to_string()), "{ls}");
     assert!(ls.contains("not restored"), "{ls}");
 
-    // The restored shell starts where alpha's shell had `cd`'d to.
     env.ok(&["send", "alpha", "pwd", "--enter"]);
     env.read_until("alpha", &deeper.display().to_string());
     env.ok(&["send", "script", "echo fresh-shell", "--enter"]);
@@ -517,21 +477,18 @@ fn start_script_stop_and_restore_shells_where_they_were() {
 
     let stopped = env.ok(&["stop"]);
     assert!(stopped.contains("flywheel hub stopped"), "{stopped}");
-    // Nothing to stop: the one "not running" exit code and wording.
     let output = env.fw(&["stop"]);
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("fw hub: no hub is running for state dir")
     );
 
-    // --no-restore leaves them stopped, on later starts too.
     env.ok(&["start", "--port", "0", "--no-restore"]);
     assert!(env.sessions().iter().all(|s| s["state"] != "running"));
     env.ok(&["stop"]);
     let started = env.ok(&["start", "--port", "0"]);
     assert!(!started.contains("restored"), "{started}");
     assert!(env.sessions().iter().all(|s| s["state"] != "running"));
-    // Relaunched by hand.
     let relaunched = env.ok(&["relaunch", "alpha"]);
     assert!(
         relaunched.contains("relaunched session \"alpha\""),
@@ -561,7 +518,6 @@ fn a_crash_is_reported_and_a_wedged_hub_does_not_stall_status_or_stop() {
         "--name",
         "alpha",
     ]);
-    // Killed outright: its sessions are not restored, and start says so.
     let pid = hub_pid(&env);
     unsafe { libc::kill(pid, libc::SIGKILL) };
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -581,8 +537,6 @@ fn a_crash_is_reported_and_a_wedged_hub_does_not_stall_status_or_stop() {
     let ls = env.ok(&["ls"]);
     assert!(ls.contains("not restored"), "{ls}");
 
-    // Alive but not answering: status and stop are bounded by their own
-    // timeouts, not the scripting verbs' 30s.
     let pid = hub_pid(&env);
     unsafe { libc::kill(pid, libc::SIGSTOP) };
     let started = Instant::now();
@@ -602,7 +556,6 @@ fn a_crash_is_reported_and_a_wedged_hub_does_not_stall_status_or_stop() {
         "{:?}",
         started.elapsed()
     );
-    // The queued SIGTERM lands once it runs again: a clean stop.
     unsafe { libc::kill(pid, libc::SIGCONT) };
     let deadline = Instant::now() + Duration::from_secs(60);
     while status_code(&env) != 3 {
@@ -640,14 +593,11 @@ fn install_service_prints_a_unit_running_serve() {
         )),
         "{unit}"
     );
-    // Only the flags given: the rest stays hub.toml's (or the default).
     assert!(!unit.contains("\"--bind\""), "{unit}");
     assert!(!unit.contains("\"--scrollback-lines\""), "{unit}");
     assert!(unit.contains(&format!("\"--state-dir\" \"{}\"", env.state.display())));
     assert!(unit.contains("Environment=\"SHELL=/bin/sh\""), "{unit}");
-    // Its output is the journal: no login code there.
     assert!(unit.contains("\"--no-login-code\""), "{unit}");
-    // Written under XDG_CONFIG_HOME, never enabled; refused twice.
     let config = env.root.join("config");
     let write = || {
         Command::new(env!("CARGO_BIN_EXE_fw"))
@@ -721,7 +671,6 @@ fn import_vscode_workspaces_and_open_a_signed_in_browser() {
     );
     assert!(stderr.contains("1 of 3 folders not imported"), "{stderr}");
 
-    // An existing name needs --update, which replaces the folders.
     let again = env.fw(&["import", life.to_str().unwrap()]);
     assert_eq!(again.status.code(), Some(1));
     let refusal = String::from_utf8_lossy(&again.stderr).into_owned();
@@ -749,7 +698,6 @@ fn import_vscode_workspaces_and_open_a_signed_in_browser() {
     );
     assert!(ls.contains(&format!("{} (App)", app.display())), "{ls}");
 
-    // `--folder` also takes a folder's label or directory name.
     let by_label = env.ok(&["new", "life", "--folder", "App", "--name", "by-label"]);
     let by_dir = env.ok(&["new", "life", "--folder", "notes", "--name", "by-dir"]);
     let listed = env.ok(&["ls", "--json"]);
@@ -769,7 +717,6 @@ fn import_vscode_workspaces_and_open_a_signed_in_browser() {
     env.ok(&["kill", "by-label"]);
     env.ok(&["kill", "by-dir"]);
 
-    // Sessions open in a plain folder by its path.
     let session = env
         .ok(&[
             "new",
@@ -782,8 +729,6 @@ fn import_vscode_workspaces_and_open_a_signed_in_browser() {
         .trim()
         .to_owned();
 
-    // `open` prints the URL and hands $BROWSER a private page that
-    // forwards to it (the code stays off every command line).
     let opened = env.root.join("opened");
     let browser = env.root.join("bin/record-browser");
     std::fs::create_dir_all(browser.parent().unwrap()).unwrap();
@@ -819,8 +764,6 @@ fn import_vscode_workspaces_and_open_a_signed_in_browser() {
         html.contains(&format!("location.replace(\"{url}\")")),
         "{html}"
     );
-    // An opener that ran and failed is not followed by another that would
-    // open a second tab on a spent code.
     let output = env
         .command(&["open"])
         .env("BROWSER", "false")
@@ -833,7 +776,6 @@ fn import_vscode_workspaces_and_open_a_signed_in_browser() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // The code signs a browser in (once).
     let get = |url: &str| -> String {
         use std::io::{Read, Write};
         let rest = url.strip_prefix("http://").unwrap();
@@ -857,7 +799,6 @@ fn import_vscode_workspaces_and_open_a_signed_in_browser() {
     );
     assert!(!get(&url).starts_with("HTTP/1.1 200"));
 
-    // An unknown session is refused before anything opens.
     let _ = std::fs::remove_file(&opened);
     let output = env
         .command(&["open", "--session", "nope"])

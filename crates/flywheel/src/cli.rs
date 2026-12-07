@@ -1,56 +1,3 @@
-//! The `flywheel` / `fw` verb router.
-//!
-//! Bare `flywheel` (or `fw`) opens the operator console; `--json` or a
-//! non-TTY stdout prints one JSON snapshot and exits (delegated to
-//! [`tui::main_with`], which already implements that fork, with the
-//! console's worker / autopilot supervisors wired in). Every other verb
-//! forwards its remaining argv to the pre-existing subcommand
-//! implementation so output and exit codes match the originals
-//! byte-for-byte. `flywheel` and `fw` are byte-identical entries on this
-//! one implementation.
-//!
-//! The verb map is fixed by spec 00021's FR-4:
-//!
-//! * orchestrator: `init`, `status`, `live`, `history`, `show`, `archive`,
-//!   `recover`, `resolve`, `recheck-blocked`, `validate`, `pauses`
-//! * core (single-task producer verbs): `interrupt`, `approve`, `reject`,
-//!   `say` (surface name) -> `steer` (core verb)
-//! * worker: `worker [--once] [--task ID]` -> the git-worktree daemon loop
-//! * reland: `reland TASK_ID [--db PATH]` -> one landing attempt for a
-//!   parked task (`flywheel_worktree::reland`)
-//! * land: `land BRANCH --task ID [--db PATH]` -> one landing attempt for
-//!   a branch's head as task ID, through reland's landing path
-//!   (`flywheel_worktree::land`)
-//! * daemons: `autopilot`, `triage` (and the headless
-//!   `autopilot-supervised` run path)
-//! * audit: `audit RUN_ID` -> the core audit stream; `audit --project
-//!   [--json]` -> the cwd project's audit rows (transcripts + ledger)
-//! * purge: `purge [--project [--yes]]` -> delete transcript bodies (or the
-//!   whole project dir); audit rows stay
-//! * docs: `docs [TOPIC]` -> the curated operator docs
-//! * hub: `hub <serve|token>` -> the web workspace (`flywheel-hub`)
-//! * exec: `exec [PROMPT]` -> one agent call, no config/store/worktree
-//! * project: `project <ls|prune|relink>` -> the home's project registry
-//! * config: `config [--json]` -> the effective config with sources
-//! * trust: `trust [--revoke]` -> approve (or revoke) the repo's `.flywheel.toml`
-//! * db: `db upgrade [--db PATH]` -> migrate the store in place
-//! * self-update: build a landed checkout and install `fw` / `flywheel`
-//!
-//! `next`, `orchestrate`, and the core single-task CLI (`run`, `is-done`,
-//! `set-model`, ... under `workflow`) are plumbing, not product verbs -- the
-//! spec keeps `worker --once` as the only blessed headless drain. They are
-//! routed as hidden verbs (absent from [`USAGE`]):
-//!
-//! * `flywheel next` / `flywheel orchestrate` -> the orchestrator CLI (the
-//!   latter through the `orchestrate` runner the shell binds)
-//! * `flywheel workflow <run|is-done|interrupt|steer|set-model|approve|reject>`
-//!   -> the core single-task CLI
-//!
-//! The two bindings that live in the worktree crate -- the `worker` verb
-//! and the orchestrator's `orchestrate` runner -- are injected through
-//! [`ShellBindings`] so the router stays testable without a git checkout;
-//! [`default_bindings`] wires the real daemon.
-
 use crate::autopilot_supervisor::AutopilotSupervisor;
 use crate::docs;
 use crate::exec;
@@ -101,13 +48,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-/// The program name every router-owned message carries.
 pub const PROG: &str = "fw";
 
-/// Verbs delegated verbatim to the orchestrator CLI (the multi-task
-/// layer): its parser already owns their flags (`--tasks-dir`
-/// / `--db` / `--json` / `--watch`) and exit codes, so the router hands the
-/// argv through.
 pub const ORCHESTRATOR_VERBS: [&str; 11] = [
     "init",
     "status",
@@ -122,32 +64,20 @@ pub const ORCHESTRATOR_VERBS: [&str; 11] = [
     "pauses",
 ];
 
-/// Producer verbs that enqueue control commands against an existing
-/// lifecycle. `say` is the surface alias for core's `steer` verb; the
-/// rename happens here so the underlying core CLI is unchanged.
 pub const CORE_VERBS: [&str; 3] = ["interrupt", "approve", "reject"];
 pub const SAY_VERB: &str = "say";
 pub const CORE_STEER_VERB: &str = "steer";
 
 pub const WORKER_VERB: &str = "worker";
 pub const AUTOPILOT_VERB: &str = "autopilot";
-/// The headless supervised autopilot run path (spec 00070 criterion #5).
-/// Routed but kept out of the operator usage text.
 pub const AUTOPILOT_SUPERVISED_VERB: &str = "autopilot-supervised";
 pub const TRIAGE_VERB: &str = "triage";
 pub const AUDIT_VERB: &str = "audit";
-/// Hidden orchestrator plumbing verbs. Routed but kept out of the operator
-/// usage text.|orchestrate`). Routed but
-/// kept out of the operator usage text.
 pub const HIDDEN_ORCHESTRATOR_VERBS: [&str; 2] = ["next", "orchestrate"];
-/// The hidden core single-task CLI: `flywheel workflow run GOAL_OR_FILE`,
-/// `is-done`, `set-model`, and the producer verbs under their core names.
 pub const WORKFLOW_VERB: &str = "workflow";
 pub const DOCS_VERB: &str = "docs";
-/// The web workspace of server-owned agent terminals (`flywheel-hub`).
 pub const HUB_VERB: &str = "hub";
 
-/// The `fw --help` text.
 pub const USAGE: &str = "usage: flywheel [--json] [--help] [--version] <verb> [args...]
        fw [--json] [--help] [--version] <verb> [args...]
 
@@ -204,18 +134,8 @@ so 'flywheel <verb> --help' (equivalently 'fw <verb> --help') lists
 that verb's specific flags.
 ";
 
-// --- Bindings ----------------------------------------------------------------------
-
-/// The `worker` verb's entry: the git-worktree daemon loop.
 pub type WorkerMain = fn(&[String]) -> i32;
 
-/// The two shell bindings that depend on the worktree crate's daemon.
-///
-/// `worker` is the in-process `flywheel worker` entry; `orchestrate` is
-/// the runner the orchestrator's `orchestrate` verb drives (the daemon's
-/// single pass). An unbound field prints the deterministic
-/// `error: <verb> is not available in this build` and exits 2, so the
-/// router can be exercised without the daemon.
 #[derive(Clone, Default)]
 pub struct ShellBindings {
     pub worker: Option<WorkerMain>,
@@ -232,8 +152,6 @@ impl std::fmt::Debug for ShellBindings {
 }
 
 impl ShellBindings {
-    /// The orchestrator's injected verbs: the bound `orchestrate` runner
-    /// plus the worktree crate's `archive` sweep.
     pub fn verbs(&self) -> Verbs {
         Verbs {
             orchestrate: self.orchestrate.clone(),
@@ -242,8 +160,6 @@ impl ShellBindings {
     }
 }
 
-/// The production bindings: `worker` is the worktree daemon's `main`, and
-/// `orchestrate` is its single drain pass.
 pub fn default_bindings() -> ShellBindings {
     ShellBindings {
         worker: Some(daemon::main),
@@ -251,15 +167,10 @@ pub fn default_bindings() -> ShellBindings {
     }
 }
 
-// --- Entry points ------------------------------------------------------------------
-
-/// Route one full process argv (`argv[0]` is the program) with the
-/// production bindings; returns the exit code.
 pub fn run(argv: Vec<String>) -> i32 {
     run_with(argv, default_bindings())
 }
 
-/// [`run`] with injected bindings: the testable seam.
 pub fn run_with(argv: Vec<String>, bindings: ShellBindings) -> i32 {
     let args = argv.get(1..).unwrap_or(&[]);
     let mut out = std::io::stdout();
@@ -270,17 +181,6 @@ pub fn run_with(argv: Vec<String>, bindings: ShellBindings) -> i32 {
     code
 }
 
-/// Route `fw <verb> ...` (`args` excludes the program name) to the
-/// pre-existing implementation and return its exit code unchanged.
-///
-/// The router's own output -- the usage text, the unknown-verb notice, the
-/// policy / store errors raised before a delegation, and the `audit` and
-/// `docs` verbs -- goes through `out` / `err`; the delegated core,
-/// orchestrator, and daemon entries write to the process stdio directly.
-/// Unknown verbs exit 2 (argparse convention) with a stderr line pointing
-/// at `fw --help`.
-/// One-shot, read-only verbs: they spawn no agents or graders, so a closed
-/// stdout (`fw status | head`) may end them the way it ends any Unix filter.
 const READ_ONLY_VERBS: [&str; 8] = [
     "status",
     "live",
@@ -292,10 +192,6 @@ const READ_ONLY_VERBS: [&str; 8] = [
     crate::config_verbs::CONFIG_VERB,
 ];
 
-/// Restore the default SIGPIPE disposition (the Rust runtime ignores it, so
-/// a closed pipe otherwise surfaces as an `error: Broken pipe` line). Only
-/// for [`READ_ONLY_VERBS`]: daemons keep ignoring SIGPIPE so a vanished
-/// reader can never kill a worker mid-run and orphan its process groups.
 fn exit_quietly_on_closed_stdout() {
     #[cfg(unix)]
     // SAFETY: resetting a signal disposition to its default has no
@@ -311,8 +207,6 @@ pub fn route(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    // Bare `fw` -> the TUI's TTY-vs--json fork already owns that decision;
-    // hand it the empty argv so its parser picks defaults.
     let Some(first) = args.first() else {
         return tui::main_with(&[], Some(daemon_factory()));
     };
@@ -324,8 +218,6 @@ pub fn route(
         let _ = writeln!(out, "{PROG} {}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
-    // Top-level flags without a verb (`fw --json`, `fw --db ...`) remain
-    // TUI flags -- the TUI's parser already accepts them.
     if first.starts_with('-') {
         return tui::main_with(args, Some(daemon_factory()));
     }
@@ -339,29 +231,20 @@ pub fn route(
         return orchestrator_workflow::main(args, &bindings.verbs());
     }
     if verb == WORKFLOW_VERB {
-        // The core CLI's own top level (`--help`, or no sub-verb) needs no
-        // store; a sub-verb goes through the store-injecting delegate so a
-        // postgres [store] policy is honoured exactly as for `fw say`.
         return match rest.first() {
             Some(sub) if !sub.starts_with('-') => delegate_producer(rest.to_vec(), err),
             _ => core_workflow::main(rest),
         };
     }
     if CORE_VERBS.contains(&verb) {
-        // Producer verbs enqueue a control command; route through the
-        // store-injecting delegate so a postgres [store] policy lands the
-        // command in postgres instead of a stray sqlite file.
         return delegate_producer(args.to_vec(), err);
     }
     if verb == SAY_VERB {
-        // Surface name rename: the shell's 'say' is core's 'steer' verb.
         let mut core_argv = vec![CORE_STEER_VERB.to_owned()];
         core_argv.extend_from_slice(rest);
         return delegate_producer(core_argv, err);
     }
     if verb == WORKER_VERB {
-        // In-process delegation to the git-worktree daemon loop (spec
-        // constraint: no shell-out).
         return match bindings.worker {
             Some(worker_main) => worker_main(rest),
             None => {
@@ -371,91 +254,65 @@ pub fn route(
         };
     }
     if verb == flywheel_worktree::reland::RELAND_VERB {
-        // One operator-initiated landing attempt for a parked task, through
-        // the worker's strategy and the orchestrator's re-land entry point.
         return flywheel_worktree::reland::main_with(rest, out, err);
     }
     if verb == flywheel_worktree::land::LAND_VERB {
-        // One operator-initiated landing of a branch's head as a task,
-        // through the same landing path as `reland`.
         return flywheel_worktree::land::main_with(rest, out, err);
     }
     if verb == AUTOPILOT_VERB {
-        // The autopilot intake daemon: neverending by default; --once runs
-        // a single refill pass.
         return autopilot_run::main(rest);
     }
     if verb == AUTOPILOT_SUPERVISED_VERB {
         return autopilot_supervised_run::main(rest);
     }
     if verb == TRIAGE_VERB {
-        // The triage intake daemon: neverending by default; --once runs a
-        // single triage pass.
         return triage_run::main(rest);
     }
     if verb == AUDIT_VERB {
         if rest.iter().any(|a| a == "--project") {
-            // The cwd project's audit record (any store backend).
             return crate::ledger_verbs::run_audit_project(rest, out, err);
         }
         return delegate_audit(rest, out, err);
     }
     if verb == crate::ledger_verbs::PURGE_VERB {
-        // Delete transcript bodies (or the project dir); rows stay.
         return crate::ledger_verbs::run_purge(rest, out, err);
     }
     if verb == DOCS_VERB {
-        // Curated operator docs served from the binary -- knowledge, not
-        // config: no project, no store, works from any directory.
         return docs::run_with(rest, out, err);
     }
     if verb == HUB_VERB {
-        // The hub's Flywheel panel reads each adopted folder through this
-        // crate's store and snapshot code, and fan-outs grade through core's
-        // command-grader runner (the hub sits below both).
         let extensions = flywheel_hub::cli::HubExtensions {
             flywheel: Some(std::sync::Arc::new(
                 crate::hub_flywheel::HubFlywheel::for_current_exe(),
             )),
-            // Verified fan-outs grade with flywheel-core's command graders.
             graders: Some(std::sync::Arc::new(crate::hub_graders::CoreGraderRunner)),
-            // Hub actions become audit rows in the store of the project
-            // each touched (an existing project only: none is created).
             audit: Some(std::sync::Arc::new(crate::hub_audit::HubAudit::new())),
         };
         return flywheel_hub::cli::run_with(rest, out, err, &extensions);
     }
     if verb == crate::project::PROJECT_VERB {
-        // The home's project registry: identity, listing, pruning, relink.
         return crate::project::run_with(rest, out, err);
     }
     if verb == crate::spec::SPEC_VERB {
-        // The project's central specs: list, export into a directory.
         return crate::spec::run_with(rest, out, err);
     }
     if verb == crate::config_verbs::CONFIG_VERB {
-        // The effective config: every key with its source.
         return crate::config_verbs::run_config(rest, out, err);
     }
     if verb == crate::config_verbs::TRUST_VERB {
-        // Approve (or revoke) the cwd repo's `.flywheel.toml`.
         return crate::config_verbs::run_trust(rest, out, err);
     }
     if verb == crate::eval_verbs::EVAL_VERB {
-        // Eval sets, variant replays, and their reports.
         return crate::eval_verbs::run_eval(rest, out, err);
     }
     if verb == crate::harness_verbs::HARNESS_VERB {
-        // The agent harness workers run, promoted on eval evidence.
         return crate::harness_verbs::run_harness(rest, out, err);
     }
     if verb == crate::db_verbs::DB_VERB {
-        // Migrate the store in place to this build's schema.
         return crate::db_verbs::run_db(rest, out, err);
     }
     #[cfg(unix)]
     if verb == crate::self_update::SELF_UPDATE_VERB {
-        // Build a clean, landed checkout and install the new pair in place.
         return crate::self_update::run_with(rest, out, err);
     }
     #[cfg(not(unix))]
@@ -467,7 +324,6 @@ pub fn route(
         return 2;
     }
     if verb == exec::EXEC_VERB {
-        // One agent call: no config, no store, no worktree.
         return exec::run_with(rest, out, err);
     }
 
@@ -476,20 +332,6 @@ pub fn route(
     2
 }
 
-// --- Delegates ---------------------------------------------------------------------
-
-/// Forward a producer verb to core, injecting the policy-selected store.
-///
-/// Core opens a sqlite store at the resolved `--db` by default; under a
-/// postgres `[store]` policy that would persist the command to the wrong
-/// backend and dual-write a stray sqlite file. So when the effective policy
-/// selects a non-sqlite backend, build that store here -- the layer that
-/// owns policy and the DSN environment -- and inject it through core's
-/// store seam, so the command lands in postgres. A sqlite policy (or no
-/// policy) forwards untouched, `--db` semantics and all. A bare `--help`
-/// forwards untouched too so help never requires a store. Postgres
-/// fail-fast configuration errors print to stderr and exit 2, never a
-/// silent sqlite fallback.
 fn delegate_producer(core_argv: Vec<String>, err: &mut dyn Write) -> i32 {
     if core_argv.iter().skip(1).any(|a| a == "-h" || a == "--help") {
         return core_workflow::main(&core_argv);
@@ -498,8 +340,6 @@ fn delegate_producer(core_argv: Vec<String>, err: &mut dyn Write) -> i32 {
         .iter()
         .skip(1)
         .any(|a| a == "--db" || a.starts_with("--db="));
-    // An explicit --db names the (sqlite) store, so the home project is not
-    // resolved.
     let loaded = if explicit_db {
         Ok(None)
     } else {
@@ -517,15 +357,8 @@ fn delegate_producer(core_argv: Vec<String>, err: &mut dyn Write) -> i32 {
         .map_or("sqlite", |p| p.store_backend.as_str());
     let home_project = !explicit_db && policy.as_ref().is_some_and(|p| p.project.is_some());
     if backend == "sqlite" && !home_project {
-        // No project and the default backend: core resolves --db and opens
-        // its own sqlite store (default partition) exactly as before.
         return core_workflow::main(&core_argv);
     }
-    // A home project's store lives under $FLYWHEEL_HOME and is partitioned
-    // by the project id; a postgres store is the policy's. Either way the
-    // store is opened here (bound to the project's partition) and injected,
-    // and a home project's --db names the project dir core anchors its run
-    // logs under.
     let db_path = resolve_db_path(None, policy.as_ref());
     let bundle = match open_store_bundle(policy.as_ref(), &db_path) {
         Ok(bundle) => bundle,
@@ -545,14 +378,6 @@ fn delegate_producer(core_argv: Vec<String>, err: &mut dyn Write) -> i32 {
     core_workflow::main_with_store(&argv, Some(store))
 }
 
-/// Forward `audit` to the core audit verb with the product's db resolution.
-///
-/// Core's audit plumbing defaults `--db` to `$FLYWHEEL_DB` or
-/// `./flywheel.db`; every sibling verb resolves the store as `--db` > the
-/// home project's `flywheel.sqlite`. Inject the resolved
-/// path when the operator did not pass `--db` so `fw audit` reads the same
-/// store `fw history` / `fw show` do. An explicit `--db` (or a bare
-/// `--help`) forwards untouched.
 fn delegate_audit(rest: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let explicit_db = rest.iter().any(|a| a == "--db" || a.starts_with("--db="));
     let help = rest.iter().any(|a| a == "-h" || a == "--help");
@@ -572,12 +397,8 @@ fn delegate_audit(rest: &[String], out: &mut dyn Write, err: &mut dyn Write) -> 
     audit_main_in(&argv, &store_partition(policy.as_ref()), out, err)
 }
 
-// --- The audit verb's command line --------------------------------------------------
-
-/// The audit parser's program name: the verb as the operator invokes it.
 pub const AUDIT_PROG: &str = "flywheel audit";
 
-/// The usage block argparse prints on a bad argument (80-column wrap).
 pub const AUDIT_USAGE: &str =
     "usage: flywheel audit [-h] [--db DB] [--logs-root LOGS_ROOT] [--json]
                       [--follow] [--poll-interval POLL_INTERVAL] [--redact]
@@ -586,7 +407,6 @@ pub const AUDIT_USAGE: &str =
                       run_id
 ";
 
-/// The `-h` text, byte-identical to argparse's.
 pub const AUDIT_HELP: &str = "usage: flywheel audit [-h] [--db DB] [--logs-root LOGS_ROOT] [--json]
                       [--follow] [--poll-interval POLL_INTERVAL] [--redact]
                       [--redact-policy NAME] [--raw] [--dry-run]
@@ -659,8 +479,6 @@ const AUDIT_OPTIONS: [&str; 11] = [
     "--redact-salt",
 ];
 
-/// The parsed `audit` command line: the core options plus the two the
-/// shell resolves itself (the store path and the logs root).
 #[derive(Debug, Clone)]
 pub struct AuditCommand {
     pub args: AuditArgs,
@@ -668,16 +486,12 @@ pub struct AuditCommand {
     pub logs_root: Option<String>,
 }
 
-/// The outcome of parsing: the command, or the help text to print.
 #[derive(Debug, Clone)]
 pub enum AuditParsed {
     Command(AuditCommand),
     Help,
 }
 
-/// argparse's `--flag VALUE` / `--flag=VALUE` consumption: the inline
-/// value, else the next token unless it is an option (a negative number
-/// counts as a value).
 fn take_value(
     flag: &str,
     inline: Option<&str>,
@@ -695,7 +509,6 @@ fn take_value(
     }
 }
 
-/// Reject an inline value on a store-true flag (`--json=1`).
 fn reject_inline(flag: &str, inline: Option<&str>) -> Result<(), String> {
     match inline {
         Some(value) => Err(format!(
@@ -705,12 +518,6 @@ fn reject_inline(flag: &str, inline: Option<&str>) -> Result<(), String> {
     }
 }
 
-/// Parse the `audit` argv (everything after the verb) as argparse would:
-/// every long option accepts the `--flag=value` spelling and a unique-prefix
-/// abbreviation, `-h` / `--help` anywhere wins, `--` ends the options, a
-/// token no option claims is collected into one `unrecognized arguments:`
-/// error reported after the parse, and a missing `run_id` is reported
-/// before any extras. The error is argparse's message for the failure.
 pub fn parse_audit_args(argv: &[String]) -> Result<AuditParsed, String> {
     let mut run_id: Option<String> = None;
     let mut extras: Vec<String> = Vec::new();
@@ -815,9 +622,6 @@ pub fn parse_audit_args(argv: &[String]) -> Result<AuditParsed, String> {
     }))
 }
 
-/// Arm a Ctrl-C watcher that trips `flag` so a `--follow` stream exits
-/// cleanly with code 130 instead of dying mid-record. Best effort: when the
-/// watcher cannot be installed, Ctrl-C keeps its default disposition.
 fn arm_audit_interrupt(flag: StopFlag) {
     let _ = std::thread::Builder::new()
         .name("audit-interrupt".to_owned())
@@ -836,19 +640,10 @@ fn arm_audit_interrupt(flag: StopFlag) {
         });
 }
 
-/// The `audit` verb: parse, resolve the store and logs root, stream.
-///
-/// Ordering: a disallowed flag combination or an
-/// unresolvable `--redact-policy` fails fast (exit 2) before the store is
-/// touched; a nonexistent store is an operator error (exit 2) rather than
-/// an empty result, since opening it would silently bootstrap an empty
-/// database; an unknown run exits 0 with a stderr notice.
 pub fn audit_main(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     audit_main_in(argv, DEFAULT_PARTITION, out, err)
 }
 
-/// [`audit_main`] reading the store's `partition` (the resolved project's
-/// id; [`DEFAULT_PARTITION`] for an explicit `--db`).
 pub fn audit_main_in(
     argv: &[String],
     partition: &str,
@@ -910,12 +705,6 @@ pub fn audit_main_in(
     }
 }
 
-// --- The orchestrator's injected verbs -----------------------------------------------
-
-/// The `archive` sweep runner: the worktree crate's phase archival with the
-/// same gates the worker and the console `/archive` apply (loop-path gate,
-/// landed predicate, phase-verify, stop-event markers). Refusals logged by
-/// the sweep are written to the verb's sink after the sweep returns.
 pub fn archive_runner() -> ArchiveRunner {
     Arc::new(
         |request: ArchiveRequest<'_>, sink: &mut dyn Write| -> Result<Vec<PathBuf>, String> {
@@ -949,11 +738,6 @@ pub fn archive_runner() -> ArchiveRunner {
     )
 }
 
-/// The `orchestrate` runner: one drain pass of the worktree daemon over the
-/// verb's resolved request, with the policy-selected landing strategy, the
-/// held-out gate, and the sandbox backend wired exactly as `flywheel
-/// worker --once` wires them. Prints the `[orchestrate]` report
-/// lines to stderr; exits 1 when any run ended in a non-done state.
 pub fn orchestrate_runner() -> OrchestrateRunner {
     Arc::new(
         |request: OrchestrateRequest<'_>, _out: &mut dyn Write, err: &mut dyn Write| -> i32 {
@@ -999,8 +783,6 @@ fn run_orchestrate_pass(request: OrchestrateRequest<'_>, err: &mut dyn Write) ->
     let db_parent = db_path
         .parent()
         .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf);
-    // The project's merge lock; an explicit --db/--tasks-dir run (no
-    // project) locks beside its store.
     let lock_path =
         flywheel_orchestrator::workflow::resolve_merge_lock_path(policy.as_deref(), &db_path);
     if let Err(failure) =
@@ -1108,9 +890,6 @@ fn run_orchestrate_pass(request: OrchestrateRequest<'_>, err: &mut dyn Write) ->
         phase_base,
         log: Arc::clone(&log),
     };
-    // Reap any flywheel-owned container a prior killed worker left
-    // orphaned, exactly as the daemon does alongside its first cycle; the
-    // handle joins the reap when this function returns.
     let _orphan_reap = spawn_container_orphan_reap(Arc::clone(&log));
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1154,9 +933,6 @@ fn run_orchestrate_pass(request: OrchestrateRequest<'_>, err: &mut dyn Write) ->
     }
 }
 
-/// The `orchestrate` report: recovered run ids, one line per
-/// run, and exit 1 when any run ended in a non-done state so a CI driver
-/// can tell the batch did not fully complete.
 pub fn print_orchestrate_report(report: &OrchestratorReport, err: &mut dyn Write) -> i32 {
     for run_id in &report.recovered {
         let _ = writeln!(err, "[orchestrate] recovered: {run_id}");
@@ -1178,21 +954,12 @@ pub fn print_orchestrate_report(report: &OrchestratorReport, err: &mut dyn Write
     }
 }
 
-// --- The console's daemon supervisors --------------------------------------------------
-
-/// The shared crash-loop budget both console supervisors enforce (the same
-/// one the headless supervised run uses): a handful of respawns inside a
-/// rolling window so a transient death self-heals while a persistent
-/// boot-loop is contained. Each supervisor gets its own policy built from
-/// this budget so their windows are independent.
 pub fn supervision_policy() -> Option<SupervisionPolicy> {
     SupervisionBudget::new(DEFAULT_MAX_RESPAWNS, DEFAULT_WINDOW_SECONDS)
         .ok()
         .map(SupervisionPolicy::new)
 }
 
-/// One [`DaemonControl`] fronting both console supervisors, keyed by
-/// [`DAEMON_WORKER`] / [`DAEMON_AUTOPILOT`].
 pub struct ConsoleDaemons {
     worker: Mutex<WorkerSupervisor>,
     autopilot: Mutex<AutopilotSupervisor>,
@@ -1205,9 +972,6 @@ impl std::fmt::Debug for ConsoleDaemons {
 }
 
 impl ConsoleDaemons {
-    /// The production supervisors for a resolved console: the worker spawns
-    /// against the console's store / tasks dir / model, autopilot beside it
-    /// (never auto-spawned -- it writes to the base branch unattended).
     pub fn new(spec: &DaemonSpawnSpec) -> Self {
         let worker = WorkerSupervisor::new(&spec.db_path)
             .with_partition(spec.partition.clone())
@@ -1229,8 +993,6 @@ impl ConsoleDaemons {
                 worker.with_log_dir(project.worker_logs()),
                 autopilot.with_log_dir(project.autopilot_logs()),
             ),
-            // Explicit --db/--tasks-dir (no project): logs beside the store,
-            // never in the working directory's tree.
             None => {
                 let logs = spec
                     .db_path
@@ -1245,7 +1007,6 @@ impl ConsoleDaemons {
         Self::with_supervisors(worker, autopilot)
     }
 
-    /// A control over explicit supervisors.
     pub fn with_supervisors(worker: WorkerSupervisor, autopilot: AutopilotSupervisor) -> Self {
         Self {
             worker: Mutex::new(worker),
@@ -1306,8 +1067,6 @@ impl DaemonControl for ConsoleDaemons {
     }
 }
 
-/// The factory the console takes: builds [`ConsoleDaemons`] for the spawn
-/// spec it resolved.
 pub fn daemon_factory() -> DaemonFactory {
     Box::new(|spec: &DaemonSpawnSpec| Box::new(ConsoleDaemons::new(spec)) as Box<dyn DaemonControl>)
 }
@@ -1364,8 +1123,6 @@ mod tests {
         run_id
     }
 
-    /// A run parked the way the harness parks one: at `awaiting_approval`
-    /// on manual gate ordinal 1, after a succeeded attempt 1.
     fn seed_awaiting(db: &Path, task_id: &str) -> String {
         let run_id = format!("run-{task_id}-awaiting");
         let store = SqliteStore::open(db).unwrap();
@@ -1397,8 +1154,6 @@ mod tests {
             .collect()
     }
 
-    // --- reland ------------------------------------------------------------------
-
     #[test]
     fn reland_is_listed_and_routes_help_and_usage() {
         assert!(USAGE.contains("\n  reland TASK_ID"));
@@ -1412,8 +1167,6 @@ mod tests {
         let (code, _out, _err) = run(&["reland", "a", "b"], &unbound());
         assert_eq!(code, 2);
     }
-
-    // --- land --------------------------------------------------------------------
 
     #[test]
     fn land_is_listed_and_routes_help_and_usage() {
@@ -1429,8 +1182,6 @@ mod tests {
         assert_eq!(out, "");
         assert!(err.contains("--task"), "{err}");
     }
-
-    // --- top-level surface ---------------------------------------------------
 
     #[cfg(unix)]
     #[test]
@@ -1534,8 +1285,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let db = tmp.path().join("db.sqlite");
         seed_running(&db, "beta");
-        // --db and --tasks-dir name every path: no home project (the cwd's
-        // repo) is resolved.
         let tasks = tmp.path().join("tasks");
         std::fs::create_dir_all(tasks.join("active")).unwrap();
         let (code, _out, err) = run(
@@ -1550,8 +1299,6 @@ mod tests {
         );
         assert_eq!(code, 0, "stderr: {err}");
     }
-
-    // --- bindings --------------------------------------------------------------
 
     #[test]
     fn worker_is_unavailable_when_unbound_and_delegates_when_bound() {
@@ -1586,7 +1333,6 @@ mod tests {
         for sub in ["run", "is-done", "set-model", "steer"] {
             assert_eq!(run(&["workflow", sub, "--help"], &unbound()).0, 0, "{sub}");
         }
-        // Bare `workflow` is the core parser's own missing-sub-verb error.
         assert_eq!(run(&["workflow"], &unbound()).0, 2);
 
         let tmp = TempDir::new().unwrap();
@@ -1610,7 +1356,6 @@ mod tests {
             1,
             "an empty queue has no next task"
         );
-        // `workflow set-model` enqueues a set_model control command.
         let run_id = seed_running(&db, "gamma");
         assert_eq!(
             run(
@@ -1627,7 +1372,6 @@ mod tests {
                 serde_json::json!({"model": "claude-x"})
             )]
         );
-        // `workflow is-done` on a task with no done lifecycle exits 1.
         let task_file = tmp.path().join("t.json");
         fs::write(
             &task_file,
@@ -1655,8 +1399,6 @@ mod tests {
         let (code, _out, _err) = run(&["orchestrate"], &unbound());
         assert_eq!(code, 2);
     }
-
-    // --- orchestrator-routed verbs --------------------------------------------
 
     #[test]
     fn status_live_history_and_show_delegate_to_the_orchestrator() {
@@ -1690,8 +1432,6 @@ mod tests {
         );
         assert_eq!(run(&["status", "--help"], &unbound()).0, 0);
     }
-
-    // --- core-routed producer verbs -------------------------------------------
 
     #[test]
     fn interrupt_enqueues_kind_interrupt() {
@@ -1731,8 +1471,6 @@ mod tests {
 
     #[test]
     fn approve_and_reject_refuse_a_run_still_validating() {
-        // Nothing is parked yet: a decision now would be about a gate nobody
-        // has seen, so it is refused and never queued.
         let tmp = TempDir::new().unwrap();
         let db = tmp.path().join("db.sqlite");
         let run_id = "run-task-v-validating";
@@ -1805,7 +1543,6 @@ mod tests {
         let bound_1 = json!({"awaiting_ordinal": 1, "attempt_number": 1});
         assert_eq!(claimed(&db, &run_id), vec![("approve".to_owned(), bound_1)]);
 
-        // The resolver applied it and re-parked on the next manual gate.
         let store = SqliteStore::open(&db).unwrap();
         let mut lc = store.load_lifecycle(&run_id).unwrap().unwrap();
         let version = lc.version;
@@ -1813,8 +1550,6 @@ mod tests {
         store.update_lifecycle(&lc, version).unwrap();
         drop(store);
 
-        // The same command re-run (shell history) names gate 1, which is no
-        // longer parked: refused, nothing enqueued, gate 2 untouched.
         assert_eq!(run(&approve_gate_1, &unbound()).0, 1);
         let reject_stale = [
             "reject",
@@ -1829,7 +1564,6 @@ mod tests {
         assert_eq!(run(&reject_stale, &unbound()).0, 1);
         assert!(claimed(&db, &run_id).is_empty());
 
-        // Naming the gate actually parked still decides it.
         let approve_gate_2 = [
             "approve",
             &run_id,
@@ -1851,8 +1585,6 @@ mod tests {
         let bad = ["approve", &run_id, "--gate", "two", "--db", db_arg];
         assert_eq!(run(&bad, &unbound()).0, 2);
     }
-
-    // --- audit ------------------------------------------------------------------
 
     #[test]
     fn audit_unknown_run_exits_zero_with_a_stderr_notice() {
@@ -1995,16 +1727,12 @@ mod tests {
         assert_eq!(run(&["audit", "--help"], &unbound()).0, 0);
     }
 
-    // --- daemons ------------------------------------------------------------------
-
     #[test]
     fn autopilot_and_triage_forward_help_to_their_parsers() {
         assert_eq!(run(&["autopilot", "--help"], &unbound()).0, 0);
         assert_eq!(run(&["triage", "--help"], &unbound()).0, 0);
         assert_eq!(run(&["autopilot-supervised", "--help"], &unbound()).0, 0);
     }
-
-    // --- docs -----------------------------------------------------------------------
 
     #[test]
     fn docs_lists_topics_and_rejects_an_unknown_one() {
@@ -2017,8 +1745,6 @@ mod tests {
         assert_eq!(out, "");
         assert!(err.contains("no-such-topic"));
     }
-
-    // --- console daemons --------------------------------------------------------------
 
     fn console(tmp: &TempDir) -> ConsoleDaemons {
         let worker = WorkerSupervisor::new(tmp.path().join("absent.sqlite"))

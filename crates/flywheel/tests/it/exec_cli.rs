@@ -1,6 +1,3 @@
-//! `fw exec` end to end: the real binary driving a scripted fake
-//! claude-code CLI (via `--command`) that emits valid stream-json.
-
 #![cfg(unix)]
 
 use serde_json::Value;
@@ -10,9 +7,6 @@ use std::process::{Command, Output, Stdio};
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
-/// A fake `claude --output-format stream-json`: records its argv (NUL
-/// separated) and the first stdin line (the stream-json user message),
-/// then plays `$FAKE_SCENARIO`.
 const FAKE_AGENT: &str = r#"#!/bin/sh
 for a in "$@"; do printf '%s\0' "$a"; done > "$FAKE_DIR/argv"
 IFS= read -r FIRST_LINE || true
@@ -60,7 +54,6 @@ impl Fake {
         self.dir.path()
     }
 
-    /// Run `fw exec --command /bin/sh --command <fake> <args>` in `cwd`.
     fn exec(&self, scenario: &str, args: &[&str], stdin: Option<&str>, cwd: &Path) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_fw"));
         command
@@ -90,7 +83,6 @@ impl Fake {
 
     fn argv(&self) -> Vec<String> {
         let raw = std::fs::read(self.path().join("argv")).expect("fake never ran");
-        // Every arg is NUL-terminated: drop the empty tail, keep empty args.
         let raw = raw.strip_suffix(&[0]).unwrap_or(&raw);
         raw.split(|b| *b == 0)
             .map(|part| String::from_utf8(part.to_vec()).unwrap())
@@ -112,7 +104,6 @@ fn stdout_json(output: &Output) -> Value {
     })
 }
 
-/// The flag's value: the argv element right after `flag`.
 fn value_after<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
     argv.iter()
         .position(|a| a == flag)
@@ -192,20 +183,16 @@ fn flags_options_and_passthrough_reach_the_agent_argv() {
     assert_eq!(value_after(&argv, "--model"), Some("claude-fake-1"));
     assert_eq!(value_after(&argv, "--max-turns"), Some("4"));
     assert_eq!(value_after(&argv, "--system-prompt"), Some("be terse"));
-    // JSON list option, rendered by the adapter as a comma list.
     assert!(
         value_after(&argv, "--allowedTools").is_some_and(|v| v.starts_with("Read,Grep")),
         "{argv:?}"
     );
-    // Non-JSON value fell back to a plain string.
     assert_eq!(value_after(&argv, "--effort"), Some("high"));
-    // `--` passthrough, empty-string arg intact.
     assert_eq!(value_after(&argv, "--tools"), Some(""));
     assert_eq!(
         value_after(&argv, "--json-schema"),
         Some(r#"{"type":"object"}"#)
     );
-    // The agent runs in the requested working directory.
     let cwd = fake.path().canonicalize().unwrap();
     assert_eq!(value_after(&argv, "--add-dir"), Some(cwd.to_str().unwrap()));
 }
@@ -289,7 +276,6 @@ fn usage_errors_exit_two_with_empty_stdout() {
     );
 }
 
-/// Gone, or a zombie awaiting its reaper (Linux `/proc`).
 #[cfg(target_os = "linux")]
 fn process_gone(pid: &str) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {

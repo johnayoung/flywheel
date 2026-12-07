@@ -1,15 +1,5 @@
 name: Release
 
-# Builds the `flywheel` and `fw` binaries for every supported target,
-# packages each target as a tar.gz (Windows: a zip) with a sha256 sum, and attaches them to a
-# GitHub Release for the tag.
-#
-# Triggers:
-#   * pushing a `v*` tag publishes a release for that tag;
-#   * workflow_dispatch builds the artifacts and, when `tag` names an
-#     existing tag, publishes a release for it (otherwise the archives are
-#     only uploaded as workflow artifacts).
-
 on:
   push:
     tags: ["v*"]
@@ -34,9 +24,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux ships fully static musl binaries so they run on any distro
-          # regardless of its glibc version (a gnu build on ubuntu-24.04
-          # requires glibc 2.39).
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-24.04
           - target: aarch64-unknown-linux-musl

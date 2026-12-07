@@ -1,50 +1,3 @@
-//! The hub's Flywheel panel data: [`HubFlywheel`] implements
-//! `flywheel_hub::flywheel::FlywheelProvider` over the same code paths the
-//! operator console and `fw status` use, for one adopted folder at a time.
-//!
-//! Why here and not in `flywheel-hub`: the read model (`snapshot`, the
-//! console's store resolution, the transcript tailer and its renderer)
-//! lives in this crate, which sits above the hub; the hub only defines the
-//! seam and plain data, so it never compiles the store backends.
-//!
-//! Per folder: the folder's home project (never the process's working
-//! directory -- one hub serves many repos): a folder whose git repo
-//! carries a project id flywheel already knows ([`known_project`]) is
-//! shown, resolved exactly as `fw status` there resolves it (store, tasks,
-//! and logs under `$FLYWHEEL_HOME/projects/<id>/`, the effective config
-//! applied, an untrusted `.flywheel.toml` ignored); the stores it selects,
-//! opened once and kept; the work listing behind the console's
-//! fingerprint cache. Then:
-//!
-//! * tasks and alerts: `fw status --json` itself ([`cmd_status`]), so a
-//!   strand, stop, or failure reads exactly as the CLI reports it;
-//! * in-flight runs: the console's live rows ([`collect_live_rows`]), each
-//!   with the latest tool call its transcript records (tailed per run);
-//! * a task's history: every lifecycle of the task with each attempt, and
-//!   its checks (held-out ones by name only);
-//! * recent runs: the newest lifecycles with their latest attempt's grader
-//!   receipts from `grader_results`;
-//! * plans: every phase under `tasks/active/` and `tasks/archive/`, folded
-//!   from every lifecycle of its tasks ([`fold_plans`]);
-//! * worker liveness: a live lease in `task_claims` (as the console's
-//!   supervisor reads it); autopilot liveness: its activity record;
-//! * run output: `fw show <run>` ([`cmd_show`]) plus the console's
-//!   redacted transcript ([`TranscriptTailer`]), tailed incrementally.
-//!
-//! Read-only but for the operator's commands (gate decisions, and `say` /
-//! `interrupt` for a live run, enqueued as `control_commands` rows exactly
-//! as the CLI verbs do): nothing else writes the store or the task tree
-//! (opening a store runs its idempotent schema bootstrap, as every `fw`
-//! read verb does). A missing SQLite store is never created: the panel lists the
-//! tasks as pending against an empty in-memory store instead.
-//!
-//! Postgres: like every `fw` verb, the DSN comes from the effective config
-//! (`store = "postgres://..."`) or the environment (`FLYWHEEL_PG_DSN` /
-//! `DATABASE_URL`) -- here the hub process's. The store label
-//! names the database read (`postgres host:port/db`, no credentials) so a
-//! folder read from the wrong one shows it. A failed read drops the
-//! connection; the next read reconnects.
-
 use crate::session::{EntryKind, TranscriptEntry, TranscriptTailer};
 use crate::session_screen::is_error_entry;
 use crate::snapshot::{CachedWorkSource, collect_live_rows, directory_fingerprint};
@@ -95,37 +48,21 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// How many recent runs the panel lists.
 pub const RECENT_RUNS: usize = 12;
-/// The activity record's file name under the project's
-/// `logs/autopilot/` (where `fw autopilot` keeps it).
 pub const AUTOPILOT_ACTIVITY: &str = "activity.json";
-/// Transcript entries kept per open run (older ones are dropped).
 pub const TRANSCRIPT_WINDOW: usize = 5000;
-/// The most transcript entries one answer carries (the newest).
 pub const TRANSCRIPT_PAGE: usize = 1500;
-/// Runs whose transcript tailers are kept warm.
 const OPEN_TRANSCRIPTS: usize = 8;
-/// A transcript entry's body is cut past this many characters.
 const MAX_BODY_CHARS: usize = 8000;
 
-/// The `flywheel` crate's [`FlywheelProvider`] (see the module doc).
 pub struct HubFlywheel {
-    /// The `fw` binary a started worker runs (`<program> worker`).
     program: PathBuf,
     folders: Mutex<HashMap<PathBuf, Arc<Mutex<Folder>>>>,
-    /// Most recently used last.
     transcripts: Mutex<VecDeque<OpenTranscript>>,
-    /// Held across a task file's final check and write
-    /// (`crate::hub_tasks::write_task`): two promotions never both pass
-    /// the "id not defined yet" check.
     task_writes: Mutex<()>,
-    /// The flywheel home projects resolve under; `None` reads
-    /// `$FLYWHEEL_HOME` (default `~/.flywheel`) on each use.
     home: Option<PathBuf>,
 }
 
-/// A run's transcript kept warm between polls.
 struct OpenTranscript {
     root: PathBuf,
     run_id: String,
@@ -141,7 +78,6 @@ impl std::fmt::Debug for HubFlywheel {
 }
 
 impl HubFlywheel {
-    /// A provider whose started workers run `program worker`.
     pub fn new(program: impl Into<PathBuf>) -> Self {
         Self {
             program: program.into(),
@@ -152,15 +88,11 @@ impl HubFlywheel {
         }
     }
 
-    /// The same provider resolving projects under the home at `root`
-    /// instead of `$FLYWHEEL_HOME` (tests, embedders).
     pub fn with_home(mut self, root: impl Into<PathBuf>) -> Self {
         self.home = Some(root.into());
         self
     }
 
-    /// The home projects resolve under.
-    /// `folder`'s eval store and evals dir (refused before any eval ran).
     fn eval_store(
         &self,
         folder: &Path,
@@ -187,12 +119,10 @@ impl HubFlywheel {
         }
     }
 
-    /// One whose workers run this very binary.
     pub fn for_current_exe() -> Self {
         Self::new(crate::worker_supervisor::console_program())
     }
 
-    /// How many folders have state kept open (policy, stores, listing).
     pub fn open_folders(&self) -> usize {
         self.folders
             .lock()
@@ -209,7 +139,6 @@ impl HubFlywheel {
         )
     }
 
-    /// Close `root`'s stores (kept: its policy and listing).
     fn drop_stores(&self, root: &Path) {
         let state = self.folder(root);
         let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -245,21 +174,13 @@ impl HubFlywheel {
     }
 }
 
-/// What the task writer and reader (`crate::hub_tasks`) need of a folder:
-/// its policy resolved the way the panel reads it.
 pub(crate) struct TaskLayout {
-    /// The directory source's tasks dir (absolute).
     pub tasks_dir: PathBuf,
-    /// The project's held-out registry (`<project>/held-out`), when it holds
-    /// registrations.
     pub held_out: Option<flywheel_orchestrator::held_out_gate::FilesystemHeldOutGraderSource>,
-    /// The `protected_paths` config key: what a landing may not change.
     pub protected_paths: Vec<String>,
 }
 
 impl HubFlywheel {
-    /// `root`'s tasks dir and held-out registry; refused when its tasks do
-    /// not come from a directory source.
     pub(crate) fn task_layout(&self, root: &Path) -> Result<TaskLayout, String> {
         let state = self.folder(root);
         let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -286,14 +207,12 @@ impl HubFlywheel {
         })
     }
 
-    /// The task file write lock (see `task_writes`).
     pub(crate) fn task_write_lock(&self) -> std::sync::MutexGuard<'_, ()> {
         self.task_writes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `root`'s store's runs matching `filter` (none without a store yet).
     fn lifecycles(&self, root: &Path, filter: &LifecycleFilter) -> Result<Vec<Lifecycle>, String> {
         let state = self.folder(root);
         let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -307,7 +226,6 @@ impl HubFlywheel {
             .map_err(|e| format!("reading the store: {e}"))
     }
 
-    /// How many runs `root`'s store holds for `task_id`.
     pub(crate) fn task_runs(&self, root: &Path, task_id: &str) -> Result<usize, String> {
         let filter = LifecycleFilter {
             task_id: Some(task_id.to_owned()),
@@ -316,7 +234,6 @@ impl HubFlywheel {
         Ok(self.lifecycles(root, &filter)?.len())
     }
 
-    /// The task ids with a done run in `root`'s store.
     pub(crate) fn done_tasks(&self, root: &Path) -> Result<HashSet<String>, String> {
         let filter = LifecycleFilter::default().with_statuses([Status::Done]);
         Ok(self
@@ -327,7 +244,6 @@ impl HubFlywheel {
     }
 }
 
-/// A file's (size, mtime) for change detection; `None` when absent.
 fn stamp(path: &Path) -> Option<(u64, u128)> {
     let meta = std::fs::metadata(path).ok()?;
     let modified = meta
@@ -338,7 +254,6 @@ fn stamp(path: &Path) -> Option<(u64, u128)> {
     Some((meta.len(), modified))
 }
 
-/// `path` relative to `root` for display, else as is.
 fn shown(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
@@ -346,18 +261,11 @@ fn shown(root: &Path, path: &Path) -> String {
         .into_owned()
 }
 
-/// What one folder's project resolves to, plus the stores and listing
-/// kept open across reads.
 #[derive(Default)]
 struct Folder {
-    /// The config stamps `resolved` was read under.
     config_stamp: Option<u64>,
     resolved: Option<Result<Resolved, String>>,
-    /// The main checkout when the folder is a linked git worktree; read
-    /// once (`Some(None)`: not one).
     worktree_of: Option<Option<PathBuf>>,
-    /// The in-flight runs' transcripts, tailed for their latest tool call
-    /// (kept to the runs the last panel read found in flight).
     tool_tails: HashMap<String, ToolTail>,
 }
 
@@ -365,24 +273,18 @@ struct Resolved {
     policy: Option<WorkPolicy>,
     db_path: PathBuf,
     backend: String,
-    /// The directory source's tasks dir (absolute).
     tasks_dir: Option<PathBuf>,
-    /// `None` for tracker sources (their listing is a network call).
     source: Option<Box<dyn WorkSource>>,
     source_label: String,
-    /// The project's autopilot activity record.
     activity: PathBuf,
     stores: Option<OpenStores>,
 }
 
 struct OpenStores {
     bundle: StoreBundle,
-    /// The SQLite file's identity when opened: a replaced file reopens.
     identity: Option<(u64, u64)>,
 }
 
-/// A hash of every file the folder's effective config is read from (the
-/// repo file, the user config, the project's personal config).
 fn config_stamp(home: &Home, folder: &Path) -> u64 {
     let mut hasher = DefaultHasher::new();
     stamp(&folder.join(REPO_CONFIG_FILENAME)).hash(&mut hasher);
@@ -400,7 +302,6 @@ impl Folder {
             .clone()
     }
 
-    /// Re-resolve the project when its config changed (or on first use).
     fn resolve(
         &mut self,
         home: &Result<Home, String>,
@@ -418,7 +319,6 @@ impl Folder {
         }
     }
 
-    /// The project's autopilot activity record, when the folder resolves.
     fn activity(&mut self, home: &Result<Home, String>, root: &Path) -> Option<PathBuf> {
         self.resolve(home, root).ok().map(|r| r.activity.clone())
     }
@@ -473,8 +373,6 @@ impl Resolved {
         label
     }
 
-    /// The policy's stores, opened on first use and kept; `Ok(None)` when
-    /// the SQLite file does not exist yet (it is never created here).
     fn stores(&mut self, root: &Path) -> Result<Option<&StoreBundle>, String> {
         let sqlite = self.backend == "sqlite";
         let identity = if sqlite {
@@ -515,8 +413,6 @@ impl Resolved {
     }
 }
 
-// --- fw status --json ------------------------------------------------------
-
 #[derive(Debug, Deserialize)]
 struct StatusEntry {
     task_id: Option<String>,
@@ -533,7 +429,6 @@ struct StatusEntry {
     prerequisites: Vec<String>,
     #[serde(default)]
     unlanded_prerequisites: Vec<String>,
-    /// The live landing-queue entry, kept verbatim for the panel.
     landing: Option<Value>,
     worker_id: Option<String>,
     blocked_requires: Option<Vec<Map<String, Value>>>,
@@ -561,7 +456,6 @@ struct Stopped {
     detail: String,
 }
 
-/// `fw status --json` against these stores, parsed.
 fn status_entries(
     items: &[flywheel_orchestrator::sources::WorkItem],
     core: &dyn HarnessStore,
@@ -609,8 +503,6 @@ fn joined(kind: &str, detail: &str) -> String {
     }
 }
 
-/// The phase a status entry renders under: its task file's directory,
-/// else its source ref, else `external` (as `fw status` labels it).
 fn phase_of(entry: &StatusEntry) -> String {
     let from_file = entry
         .task_file
@@ -626,13 +518,10 @@ fn phase_of(entry: &StatusEntry) -> String {
         .unwrap_or_else(|| "external".to_owned())
 }
 
-/// Fold the status entries into phases and alerts.
 fn fold_status(entries: Vec<StatusEntry>, panel: &mut FlywheelPanel) {
     let mut phases: BTreeMap<String, Vec<PanelTask>> = BTreeMap::new();
     for entry in entries {
         let Some(task_id) = entry.task_id.clone() else {
-            // A subject with no active row: a source-level stop or a
-            // strand whose task left the listing.
             let subject = entry.subject.clone().unwrap_or_default();
             if let Some(stop) = &entry.stopped {
                 panel.alerts.push(Alert {
@@ -653,10 +542,6 @@ fn fold_status(entries: Vec<StatusEntry>, panel: &mut FlywheelPanel) {
             continue;
         };
         let state = entry.state.clone().unwrap_or_default();
-        // A human-gate stop only mirrors a parked gate: while the gate is
-        // parked the awaiting alert (with approve / deny) says it, and once
-        // decided the stop is history. `fw status` keeps it until `fw
-        // resolve`; the hub does not repeat it.
         let stopped = entry
             .stopped
             .as_ref()
@@ -687,7 +572,6 @@ fn fold_status(entries: Vec<StatusEntry>, panel: &mut FlywheelPanel) {
             relandable: entry.stranded.is_some(),
             waiting_on: entry.unlanded_prerequisites.clone(),
             landing: entry.landing.clone(),
-            // The hub's to fill in (its running worker sessions).
             queued_in: None,
         };
         let mut alert = |kind: AlertKind, detail: String| {
@@ -729,9 +613,6 @@ fn fold_status(entries: Vec<StatusEntry>, panel: &mut FlywheelPanel) {
             alert(AlertKind::Stranded, joined(&park.park_kind, &park.detail));
         }
         if let Some(stop) = stopped {
-            // The run's own error says why (an abort's reason: "already
-            // present on the base"); the stop's detail opens with the run
-            // id, all a narrow card would show of it.
             let why = if entry.latest_error.is_empty() {
                 &stop.detail
             } else {
@@ -747,10 +628,6 @@ fn fold_status(entries: Vec<StatusEntry>, panel: &mut FlywheelPanel) {
         .collect();
 }
 
-/// Whether `task_id` has a landing to re-drive, by `fw status --json`'s
-/// `entries`: re-landable exactly when an entry for it carries `stranded`
-/// (its latest DONE run's landing park, unresolved). Known when listed, a
-/// status subject, or recorded in the store (`has_runs`).
 fn reland_verdict(
     entries: &[StatusEntry],
     has_runs: bool,
@@ -781,12 +658,8 @@ fn reland_verdict(
     )))
 }
 
-// --- plans -------------------------------------------------------------------
-
-/// The window `verified_24h` counts verifying runs in.
 const VERIFIED_WINDOW_HOURS: i64 = 24;
 
-/// One plan's task ids, as its task files define them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PlanFiles {
     name: String,
@@ -794,8 +667,6 @@ struct PlanFiles {
     tasks: BTreeSet<String>,
 }
 
-/// The id a task file defines: its `id` field, else its file stem (the
-/// rule `task_id_defined` applies).
 fn file_task_id(path: &Path) -> String {
     std::fs::read_to_string(path)
         .ok()
@@ -809,9 +680,6 @@ fn file_task_id(path: &Path) -> String {
         })
 }
 
-/// Every phase directory under `tasks_dir`'s `active/` and `archive/` with
-/// its task files' ids (the directory source's file rule); a phase in both
-/// is one plan, active.
 fn plan_files(tasks_dir: &Path) -> Result<Vec<PlanFiles>, String> {
     let mut plans: BTreeMap<String, PlanFiles> = BTreeMap::new();
     for bucket in ["active", "archive"] {
@@ -841,7 +709,6 @@ fn plan_files(tasks_dir: &Path) -> Result<Vec<PlanFiles>, String> {
     Ok(plans.into_values().collect())
 }
 
-/// The plans of a source with no task tree: its listed phases.
 fn listed_plans(phases: &[PanelPhase]) -> Vec<PlanFiles> {
     phases
         .iter()
@@ -853,9 +720,6 @@ fn listed_plans(phases: &[PanelPhase]) -> Vec<PlanFiles> {
         .collect()
 }
 
-/// The light of a task the listing does not carry (an archived one), from
-/// its runs newest first: what `fw status` would classify it as, short of
-/// a landing park (archived work has landed).
 fn unlisted_light(runs: &[&Lifecycle]) -> TaskLight {
     let Some(latest) = runs.first() else {
         return TaskLight::Pending;
@@ -873,7 +737,6 @@ fn unlisted_light(runs: &[&Lifecycle]) -> TaskLight {
     }
 }
 
-/// When a DONE run ended: its DONE transition, else its last attempt's end.
 fn verified_at(lc: &Lifecycle) -> Option<DateTime<Utc>> {
     lc.timestamps
         .get(&Status::Done)
@@ -881,9 +744,6 @@ fn verified_at(lc: &Lifecycle) -> Option<DateTime<Utc>> {
         .or_else(|| lc.attempts.last().and_then(|a| a.ended_at))
 }
 
-/// Fold `lifecycles` (every run of the plans' tasks, newest first, as the
-/// store lists them) into the plans' progress. `lights`: the listed tasks'
-/// panel states (an unlisted task is classified from its runs).
 fn fold_plans(
     files: Vec<PlanFiles>,
     lifecycles: &[Lifecycle],
@@ -928,8 +788,6 @@ fn fold_plans(
                     .get(task.as_str())
                     .copied()
                     .unwrap_or_else(|| unlisted_light(task_runs));
-                // An interrupted run waits for a person to release it: it needs
-                // someone, even though the panel's light reads it as blocked.
                 let interrupted = task_runs
                     .first()
                     .is_some_and(|lc| lc.status == Status::Interrupted);
@@ -952,9 +810,6 @@ fn fold_plans(
     plans
 }
 
-/// The panel's plans: the task tree's phases (else the listed ones) folded
-/// from every run of their tasks in `core`. What cannot be read is pushed
-/// to `problems`; the plans are still listed from their files.
 fn read_plans(
     tasks_dir: Option<&Path>,
     core: &dyn HarnessStore,
@@ -992,8 +847,6 @@ fn read_plans(
     fold_plans(files, &lifecycles, &lights, panel.generated_at)
 }
 
-// --- runs, claims, daemons ---------------------------------------------------
-
 fn elapsed(now: DateTime<Utc>, since: DateTime<Utc>) -> i64 {
     (now - since).num_seconds().max(0)
 }
@@ -1020,7 +873,6 @@ fn live_runs(core: &dyn HarnessStore, now: DateTime<Utc>) -> Result<Vec<LiveRun>
         .collect())
 }
 
-/// One attempt's grader receipts, by name (never a grader's command).
 fn grader_outcomes(
     core: &dyn HarnessStore,
     run_id: &str,
@@ -1074,8 +926,6 @@ fn recent_run(core: &dyn HarnessStore, lc: &Lifecycle) -> Result<RecentRun, Stri
     })
 }
 
-/// Every run of `task_id` (newest first, never windowed) with each
-/// attempt's outcome, error, and grader receipts.
 fn task_runs(core: &dyn HarnessStore, task_id: &str) -> Result<Vec<TaskRun>, String> {
     let lifecycles = core
         .list_lifecycles(&LifecycleFilter::default().with_task_id(task_id))
@@ -1121,8 +971,6 @@ fn task_runs(core: &dyn HarnessStore, task_id: &str) -> Result<Vec<TaskRun>, Str
         .collect()
 }
 
-/// Every attempt's `checks` of one run, from the read model `fw show
-/// --json` renders, as its JSON.
 fn attempt_checks(core: &dyn HarnessStore, lc: &Lifecycle) -> Result<Vec<AttemptChecks>, String> {
     Ok(run_attempt_checks(core, lc)
         .map_err(|e| format!("reading checks of run {}: {e}", lc.run_id))?
@@ -1135,8 +983,6 @@ fn attempt_checks(core: &dyn HarnessStore, lc: &Lifecycle) -> Result<Vec<Attempt
 }
 
 fn recent_runs(core: &dyn HarnessStore) -> Result<Vec<RecentRun>, String> {
-    // Newest first: the store orders by (updated_at DESC, run_id DESC) and
-    // applies the limit itself, so only the shown runs are folded.
     let lifecycles = core
         .list_lifecycles(&LifecycleFilter::default().with_limit(RECENT_RUNS))
         .map_err(|e| format!("reading runs: {e}"))?;
@@ -1183,8 +1029,6 @@ fn claims_and_worker(
     Ok((rows, worker))
 }
 
-/// The daemon's liveness for the panel's row; `running`: its pid still
-/// runs (false once the intake read found it gone).
 fn autopilot_state(path: Option<&Path>, running: bool) -> DaemonState {
     let Some(path) = path else {
         return DaemonState {
@@ -1230,9 +1074,6 @@ fn human_seconds(seconds: i64) -> String {
     }
 }
 
-// --- transcripts ---------------------------------------------------------------
-
-/// A transcript entry's tool call: `tool(<name>)` and its argument.
 fn tool_call(entry: &TranscriptEntry) -> Option<ToolCall> {
     if entry.kind != EntryKind::ToolCall {
         return None;
@@ -1249,7 +1090,6 @@ fn tool_call(entry: &TranscriptEntry) -> Option<ToolCall> {
     })
 }
 
-/// An in-flight run's transcript tailed only for its latest tool call.
 struct ToolTail {
     tailer: TranscriptTailer,
     last: Option<ToolCall>,
@@ -1263,9 +1103,6 @@ impl ToolTail {
         }
     }
 
-    /// The latest tool call, after reading what was appended since the
-    /// last pull. A missing transcript reads as none; a failed read keeps
-    /// the last one seen.
     fn pull(&mut self) -> Option<ToolCall> {
         if let Ok(fresh) = self.tailer.fetch()
             && let Some(call) = fresh.iter().rev().find_map(tool_call)
@@ -1276,8 +1113,6 @@ impl ToolTail {
     }
 }
 
-/// Fill in each live run's latest tool call from its transcript under
-/// `logs_root`, keeping `tails` to exactly those runs.
 fn mark_last_tools(tails: &mut HashMap<String, ToolTail>, logs_root: &Path, live: &mut [LiveRun]) {
     tails.retain(|run_id, _| live.iter().any(|run| &run.run_id == run_id));
     for run in live {
@@ -1291,7 +1126,6 @@ fn mark_last_tools(tails: &mut HashMap<String, ToolTail>, logs_root: &Path, live
     }
 }
 
-/// The console's logs root: `<store dir>/logs`.
 fn logs_root(db_path: &Path) -> PathBuf {
     db_path
         .parent()
@@ -1299,11 +1133,9 @@ fn logs_root(db_path: &Path) -> PathBuf {
         .join("logs")
 }
 
-/// One run's transcript, tailed incrementally and windowed.
 struct Transcript {
     tailer: TranscriptTailer,
     entries: VecDeque<RunEntry>,
-    /// The index of `entries[0]` in the whole transcript.
     base: usize,
 }
 
@@ -1341,8 +1173,6 @@ impl Transcript {
         Ok(())
     }
 
-    /// Entries from `since` on (at most the newest [`TRANSCRIPT_PAGE`]),
-    /// with the index of the first one.
     fn from(&self, since: usize) -> (usize, Vec<RunEntry>) {
         let total = self.total();
         let from = since
@@ -1372,12 +1202,6 @@ fn cut(body: String) -> String {
     kept
 }
 
-// --- the provider ----------------------------------------------------------------
-
-/// The folder's `.flywheel.toml` trust state: `Ok(Some)` while it awaits
-/// `fw trust` (keyed, like every verb, by the repo's local project id and
-/// the file's sha256), `Err` when the file does not load. Never mints an
-/// id or writes the home.
 fn repo_file_trust(
     home: Result<Home, String>,
     folder: &Path,
@@ -1401,7 +1225,6 @@ fn repo_file_trust(
     }))
 }
 
-/// A pause as the panel carries it: the `fw pauses --json` entry's fields.
 fn panel_pause(entry: &PauseEntry) -> PanelPause {
     PanelPause {
         id: entry.id,
@@ -1419,7 +1242,6 @@ fn panel_pause(entry: &PauseEntry) -> PanelPause {
     }
 }
 
-/// The `fw pauses clear` selector a hub target names.
 fn pause_selector(target: &PauseTarget) -> PauseSelector {
     match target {
         PauseTarget::Ids(ids) => PauseSelector::Ids(ids.clone()),
@@ -1430,10 +1252,6 @@ fn pause_selector(target: &PauseTarget) -> PauseSelector {
 
 impl FlywheelProvider for HubFlywheel {
     fn adopted(&self, folder: &Path) -> bool {
-        // A git repo flywheel already knows (its project id is recorded and
-        // its project dir exists under $FLYWHEEL_HOME); a linked worktree
-        // maps to its repo's project through the shared git dir, and its
-        // panel says so (`worktree_of`). Nothing in the repo tree marks it.
         self.home()
             .is_ok_and(|home| known_project(&home, folder).is_some())
     }
@@ -1442,7 +1260,6 @@ impl FlywheelProvider for HubFlywheel {
         let mut hasher = DefaultHasher::new();
         if let Ok(home) = self.home() {
             config_stamp(&home, folder).hash(&mut hasher);
-            // Trust: a new approval re-reads the panel.
             stamp(&home.trust_file()).hash(&mut hasher);
         }
         let state = self.folder(folder);
@@ -1460,7 +1277,6 @@ impl FlywheelProvider for HubFlywheel {
                 directory_fingerprint(dir).hash(&mut hasher);
             }
         }
-        // A tool call appended to an in-flight run's transcript.
         let mut tails: Vec<(&String, &ToolTail)> = state.tool_tails.iter().collect();
         tails.sort_by(|a, b| a.0.cmp(b.0));
         for (_, tail) in tails {
@@ -1579,14 +1395,10 @@ impl FlywheelProvider for HubFlywheel {
             core.as_ref(),
             &panel,
         );
-        // The record lapses with time, but a daemon that died (or was
-        // stopped) on this machine is gone now: the panel says so at once.
         if panel.autopilot.live && !intake.live {
             panel.autopilot = autopilot_state(activity.as_deref(), false);
         }
         panel.intake = Some(intake);
-        // fw eval runs, once the project has any (opening the eval store
-        // would otherwise create its tables from a read).
         if let Some(evals) =
             crate::hub_eval::evals_dir(policy.as_ref()).filter(|d| d.join("runs").is_dir())
         {
@@ -1598,9 +1410,6 @@ impl FlywheelProvider for HubFlywheel {
             }
         }
         if problems.len() > opened {
-            // A store read failed (a restarted database, a dropped
-            // connection): reopen on the next read rather than keep a dead
-            // handle.
             self.drop_stores(folder);
         }
         if !problems.is_empty() {
@@ -1690,7 +1499,6 @@ impl FlywheelProvider for HubFlywheel {
         drop(state);
         let runs = match core {
             Some(core) => task_runs(core.as_ref(), task_id).inspect_err(|_| {
-                // A dead handle: reopen on the next read.
                 self.drop_stores(folder);
             })?,
             None => Vec::new(),
@@ -1709,8 +1517,6 @@ impl FlywheelProvider for HubFlywheel {
     }
 
     fn forget(&self, folder: &Path) {
-        // Unhooked under the map lock; the state itself (stores, pools)
-        // drops when the last read still holding it finishes.
         self.folders
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1739,7 +1545,6 @@ impl FlywheelProvider for HubFlywheel {
         let (core, claims): (Arc<dyn HarnessStore>, Arc<dyn ClaimStore>) =
             match resolved.stores(folder).map_err(RelandRefused::Store)? {
                 Some(bundle) => (Arc::clone(&bundle.core), Arc::clone(&bundle.claims)),
-                // No store yet: nothing ever ran, so nothing parked.
                 None => (
                     Arc::new(InMemoryStore::new()),
                     Arc::new(InMemoryClaimStore::new()),
@@ -1762,7 +1567,6 @@ impl FlywheelProvider for HubFlywheel {
             },
         );
         let (entries, has_runs) = read.map_err(|message| {
-            // A dead handle: reopen on the next read.
             self.drop_stores(folder);
             RelandRefused::Store(message)
         })?;
@@ -1782,7 +1586,6 @@ impl FlywheelProvider for HubFlywheel {
             .map_err(PauseClearRefused::Store)?;
         let selector = pause_selector(target);
         let Some(bundle) = resolved.stores(folder).map_err(PauseClearRefused::Store)? else {
-            // No store yet: nothing ever ran, so nothing paused.
             return Err(PauseClearRefused::NoMatch(format!(
                 "no active session pause matches {}",
                 selector.describe()
@@ -1798,7 +1601,6 @@ impl FlywheelProvider for HubFlywheel {
             reason,
         )
         .map_err(|e| {
-            // A dead handle: reopen on the next read.
             self.drop_stores(folder);
             PauseClearRefused::Store(format!("clearing session pauses: {e}"))
         })?;
@@ -1925,9 +1727,6 @@ impl FlywheelProvider for HubFlywheel {
     }
 }
 
-/// Enqueue `steer` for `run_id` through the store's `control_commands`
-/// queue, as `fw say` / `fw interrupt` do, but only while the run is
-/// running or validating: any other state enqueues nothing.
 fn enqueue_steer(
     core: &dyn HarnessStore,
     run_id: &str,
@@ -1995,11 +1794,9 @@ mod tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q"]);
-        // No repo file: nothing to trust.
         assert_eq!(repo_file_trust(Ok(home.clone()), &repo), Ok(None));
 
         std::fs::write(repo.join(REPO_CONFIG_FILENAME), "verify = \"make\"\n").unwrap();
-        // No project id yet (never minted here): untrusted.
         let untrusted = repo_file_trust(Ok(home.clone()), &repo).unwrap().unwrap();
         assert_eq!(
             untrusted.command,
@@ -2008,7 +1805,6 @@ mod tests {
         assert_eq!(stored_project_id(&repo), Ok(None), "the hub mints no id");
         assert!(!home.root().exists(), "the hub writes no home state");
 
-        // Approved under the local id and these bytes: trusted.
         let project = flywheel_orchestrator::home::resolve_project(&home, &repo).unwrap();
         let bytes = std::fs::read(repo.join(REPO_CONFIG_FILENAME)).unwrap();
         trust::approve(
@@ -2020,11 +1816,9 @@ mod tests {
         .unwrap();
         assert_eq!(repo_file_trust(Ok(home.clone()), &repo), Ok(None));
 
-        // Edited: untrusted again.
         std::fs::write(repo.join(REPO_CONFIG_FILENAME), "verify = \"make all\"\n").unwrap();
         assert!(repo_file_trust(Ok(home.clone()), &repo).unwrap().is_some());
 
-        // A credential-bearing file is a problem, never trusted state.
         std::fs::write(
             repo.join(REPO_CONFIG_FILENAME),
             "dsn = \"postgres://u:p@h/d\"\n",
@@ -2099,8 +1893,6 @@ mod tests {
         );
     }
 
-    /// A run of `task` ending in `status` at `at`, its attempts costing
-    /// `costs`.
     fn run(
         task: &str,
         run_id: &str,
@@ -2132,8 +1924,6 @@ mod tests {
     #[test]
     fn portfolio_counts_an_interrupted_run_as_needing_someone() {
         let now = Utc::now();
-        // The panel's light calls an interrupted run blocked, like an unmet
-        // prerequisite; only the interrupted one waits for a person.
         let lifecycles = vec![run("held", "r-held", Status::Interrupted, now, &[0.5])];
         let lights: HashMap<&str, TaskLight> = [
             ("held", TaskLight::Blocked),
@@ -2158,9 +1948,7 @@ mod tests {
     fn portfolio_plans_fold_every_run_of_their_tasks() {
         let now = Utc::now();
         let hours = |h: i64| now - chrono::Duration::hours(h);
-        // Newest first, as the store lists them.
         let lifecycles = vec![
-            // redo: a DONE run superseded by a newer failed one.
             run("redo", "r-redo-2", Status::Failed, hours(1), &[0.5]),
             run("fresh", "r-fresh", Status::Done, hours(23), &[1.0, 0.25]),
             run("stale", "r-stale", Status::Done, hours(25), &[2.0]),
@@ -2183,7 +1971,6 @@ mod tests {
             &lights,
             now,
         );
-        // Needing someone first (the archived plan's parked gate).
         let names: Vec<&str> = plans.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["00-done", "01-live"]);
         let live = &plans[1];
@@ -2279,12 +2066,10 @@ mod tests {
             (last.tool.as_str(), last.argument.as_str()),
             ("Bash", "cargo test")
         );
-        // Nothing new: the last call seen is kept.
         let again = tail.pull().unwrap();
         assert_eq!(again.tool, "Bash");
     }
 
-    /// An in-memory store holding one run of `task-a` through `path`.
     fn store_with_run(run_id: &str, path: &[Status]) -> InMemoryStore {
         let store = InMemoryStore::new();
         let mut lc = Lifecycle::new("task-a");

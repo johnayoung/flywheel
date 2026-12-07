@@ -1,11 +1,3 @@
-//! `fw worker` shutdown end to end through the real binary: a repo with two
-//! queued tasks, a scripted `claude` stand-in that blocks (with a
-//! grandchild in its process group), and the worker killed the way an
-//! operator's environment kills it -- SIGHUP to its process group (a
-//! terminal / PTY closing), SIGTERM, or the pool supervisor dying outright.
-//! Every case asserts nothing survives (pool members, agents, their
-//! children) and no claim or running lifecycle is stranded.
-
 #![cfg(target_os = "linux")]
 
 use std::io::Write;
@@ -14,14 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// How long a shutdown may take before the test calls it hung. Well past
-/// the agent kill grace; well short of the pool's SIGKILL escalation
-/// window doubled.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Write an executable script without this process ever holding a writable
-/// descriptor to it (a parallel test's fork would copy it and exec would
-/// fail with ETXTBSY).
 fn write_script(path: &Path, contents: &str) {
     let mut child = Command::new("/bin/sh")
         .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
@@ -48,14 +34,12 @@ fn git(repo: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?}");
 }
 
-/// The session id of `pid` (`None` once it is gone).
 fn session_of(pid: i32) -> Option<i32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (_, rest) = stat.rsplit_once(')')?;
     rest.split_whitespace().nth(3)?.parse().ok()
 }
 
-/// Gone, or a zombie awaiting its reaper.
 fn process_gone(pid: i32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat
@@ -66,9 +50,6 @@ fn process_gone(pid: i32) -> bool {
     }
 }
 
-/// Whether `sig` is ignored (SIG_IGN) by `pid`, from `/proc/<pid>/status`.
-/// The kernel discards an ignored signal when it is sent, so a signal
-/// sent while this holds can have no later effect.
 fn ignores(pid: i32, sig: libc::c_int) -> bool {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     status
@@ -78,7 +59,6 @@ fn ignores(pid: i32, sig: libc::c_int) -> bool {
         .is_some_and(|mask| mask & (1 << (sig - 1)) != 0)
 }
 
-/// Live (non-zombie) children of `parent`.
 fn children_of(parent: i32) -> Vec<i32> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir("/proc").unwrap().flatten() {
@@ -122,8 +102,6 @@ fn wait_until(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// The test environment every spawned `fw` gets: a tempdir home, never the
-/// operator's.
 fn test_env(command: &mut Command, root: &Path) {
     command
         .env("HOME", root)
@@ -134,15 +112,11 @@ fn test_env(command: &mut Command, root: &Path) {
         .env_remove("DATABASE_URL");
 }
 
-/// A repo with two queued tasks and the scripted agent on PATH.
 struct Fixture {
     _dir: tempfile::TempDir,
     root: PathBuf,
     repo: PathBuf,
-    /// The repo's home project dir (`$FLYWHEEL_HOME/projects/<id>`).
     project: PathBuf,
-    /// Every pid this test learned about, SIGKILLed on drop so a failing
-    /// assertion never leaks processes.
     tracked: Vec<i32>,
 }
 
@@ -152,8 +126,6 @@ impl Fixture {
         let root = dir.path().canonicalize().unwrap();
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        // The agent: records its pid, parks a grandchild in its own process
-        // group, and blocks until signalled.
         write_script(
             &bin.join("claude"),
             &format!(
@@ -207,15 +179,10 @@ impl Fixture {
         }
     }
 
-    /// `fw worker --concurrency N` as the leader of a fresh session and
-    /// process group -- the shape of a shell's foreground job on a PTY, so
-    /// `kill(-pid, SIGHUP)` is exactly what the PTY closing delivers.
     fn spawn_worker(&mut self, concurrency: u32) -> Child {
         self.spawn_worker_with(concurrency, false)
     }
 
-    /// [`Fixture::spawn_worker`], optionally with SIGHUP ignored the way
-    /// `nohup` leaves it (SIG_IGN survives exec).
     fn spawn_worker_with(&mut self, concurrency: u32, nohup: bool) -> Child {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![self.root.join("bin")];
@@ -257,9 +224,6 @@ impl Fixture {
         pids_in(&self.root.join("grandchildren.pids"))
     }
 
-    /// A reader on the worker's store. WAL readers rarely block, but one
-    /// can still meet a transient lock (WAL recovery, the last writer's
-    /// close-time checkpoint), so wait it out instead of failing the read.
     fn db(&self) -> rusqlite::Connection {
         let db = rusqlite::Connection::open(self.project.join("flywheel.sqlite")).unwrap();
         db.busy_timeout(SHUTDOWN_DEADLINE).unwrap();
@@ -299,9 +263,6 @@ impl Fixture {
         text
     }
 
-    /// Wait until `tasks` agents are running and every task is claimed;
-    /// returns the pool members (children of `worker`; empty for a single
-    /// worker).
     fn wait_in_flight(&mut self, worker: &Child, tasks: usize, members: usize) -> Vec<i32> {
         let pid = worker.id() as i32;
         wait_until("agents in flight", Duration::from_secs(60), || {
@@ -325,8 +286,6 @@ impl Fixture {
         members_now
     }
 
-    /// The post-shutdown invariants: every tracked process is gone, no
-    /// claim is held, and no lifecycle is left running.
     fn assert_clean_shutdown(&self, members: &[i32]) {
         let agents = self.agents();
         let grandchildren = self.grandchildren();
@@ -382,9 +341,6 @@ fn wait_exit(child: &mut Child, timeout: Duration) -> Option<std::process::ExitS
     }
 }
 
-/// A PTY closing on `fw worker --concurrency 2` SIGHUPs the foreground
-/// group -- the pool supervisor only; members run in sessions of their own.
-/// The whole pool must still come down, agents with it, claims released.
 #[test]
 fn sighup_to_the_pool_group_stops_every_member_and_agent() {
     let mut fx = Fixture::new();
@@ -400,8 +356,6 @@ fn sighup_to_the_pool_group_stops_every_member_and_agent() {
     fx.assert_clean_shutdown(&members);
 }
 
-/// SIGTERM drains the pool: every member finalizes its run and exits on
-/// its own, well inside the supervisor's SIGKILL escalation window.
 #[test]
 fn sigterm_drains_the_pool_without_kill_escalation() {
     let mut fx = Fixture::new();
@@ -415,8 +369,6 @@ fn sigterm_drains_the_pool_without_kill_escalation() {
         fx.worker_log()
     );
     fx.assert_clean_shutdown(&members);
-    // The pool SIGKILLs (and logs) any member still alive when its stop
-    // window closes; an orderly drain has every member exit on its own.
     let log = fx.worker_log();
     assert!(
         !log.contains("of SIGTERM; killing its group"),
@@ -436,9 +388,6 @@ fn sigterm_drains_the_pool_without_kill_escalation() {
     assert_eq!(interrupted, 2, "{}", fx.worker_log());
 }
 
-/// The pool supervisor dying outright (SIGKILL: no handler runs) must not
-/// orphan its members: each notices its supervisor is gone and shuts down
-/// exactly as on SIGTERM.
 #[test]
 fn pool_members_shut_down_when_the_supervisor_dies() {
     let mut fx = Fixture::new();
@@ -449,9 +398,6 @@ fn pool_members_shut_down_when_the_supervisor_dies() {
     fx.assert_clean_shutdown(&members);
 }
 
-/// A single worker on a PTY gets the SIGHUP itself: it must finalize its
-/// in-flight run, sweep its agent's group, and release its claim instead
-/// of dying on the default action.
 #[test]
 fn sighup_to_a_single_worker_releases_its_claim_and_agent() {
     let mut fx = Fixture::new();
@@ -473,17 +419,11 @@ fn sighup_to_a_single_worker_releases_its_claim_and_agent() {
     );
 }
 
-/// `nohup fw worker --concurrency 2`: SIGHUP was ignored when the worker
-/// started, so a terminal closing (SIGHUP to the supervisor's group, and to
-/// each member directly) must not stop anything. SIGTERM still drains it.
 #[test]
 fn nohup_pool_ignores_sighup_and_still_drains_on_sigterm() {
     let mut fx = Fixture::new();
     let mut worker = fx.spawn_worker_with(2, true);
     let members = fx.wait_in_flight(&worker, 2, 2);
-    // SIGHUP stays ignored (no handler installed over the inherited
-    // SIG_IGN), so the kernel drops the signals below on sending: once they
-    // are sent, nothing can still be on its way to stop the pool.
     for pid in std::iter::once(worker.id() as i32).chain(members.iter().copied()) {
         assert!(
             ignores(pid, libc::SIGHUP),
@@ -513,14 +453,11 @@ fn nohup_pool_ignores_sighup_and_still_drains_on_sigterm() {
     fx.assert_clean_shutdown(&members);
 }
 
-/// `nohup fw worker` (a single worker): SIGHUP to its group is ignored;
-/// SIGTERM is still an orderly stop.
 #[test]
 fn nohup_single_worker_ignores_sighup_and_still_stops_on_sigterm() {
     let mut fx = Fixture::new();
     let mut worker = fx.spawn_worker_with(1, true);
     let members = fx.wait_in_flight(&worker, 1, 0);
-    // As above: an ignored signal is dropped on sending.
     assert!(
         ignores(worker.id() as i32, libc::SIGHUP),
         "the worker does not ignore SIGHUP\n{}",
@@ -539,11 +476,6 @@ fn nohup_single_worker_ignores_sighup_and_still_stops_on_sigterm() {
     fx.assert_clean_shutdown(&members);
 }
 
-/// A pool member SIGKILLed mid-run (operator, OOM killer, the stop
-/// window's escalation) runs no handler, so its agent group -- and the
-/// agent's own children -- would run on as orphans in the task worktree.
-/// The supervisor must kill them when it reaps the member, before anything
-/// can re-claim the task; the pool still shuts down clean afterwards.
 #[test]
 fn sigkilled_pool_member_leaves_no_orphaned_agent() {
     let mut fx = Fixture::new();
@@ -574,10 +506,6 @@ fn sigkilled_pool_member_leaves_no_orphaned_agent() {
         fx.worker_log()
     );
     assert!(worker.try_wait().unwrap().is_none(), "{}", fx.worker_log());
-    // The SIGKILLed member never released its claim; its respawn (same
-    // worker id) re-acquires that task straight away and runs a fresh
-    // agent. Stop only once it has, so the shutdown below covers a pool
-    // that is whole again rather than racing the respawn's startup.
     let respawned = {
         let pid = worker.id() as i32;
         let mut respawned = Vec::new();
@@ -608,10 +536,6 @@ fn sigkilled_pool_member_leaves_no_orphaned_agent() {
 }
 
 impl Fixture {
-    /// Put a `git` on the worker's PATH whose first run (the worker's repo
-    /// lookup, before any handler of its own is armed) blocks reading
-    /// `gate.fifo`; [`GitGate::reached`] returns once that run is parked
-    /// there, [`GitGate::open`] lets it go on to the real git.
     fn install_git_gate(&self) -> GitGate {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let real = std::env::split_paths(&path)
@@ -643,8 +567,6 @@ struct GitGate {
 }
 
 impl GitGate {
-    /// Block until the gated git has opened the fifo (opening a fifo for
-    /// writing waits for its reader).
     fn reached(&mut self) {
         let fifo = self.fifo.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -664,10 +586,6 @@ impl GitGate {
     }
 }
 
-/// A stop signal while the worker is still starting -- here parked in its
-/// first `git` run, before the policy loads or any store opens -- is an
-/// orderly stop once it is up, not the default action: exit 0, nothing
-/// claimed, no agent started.
 #[test]
 fn a_signal_during_startup_is_an_orderly_stop() {
     for (concurrency, said) in [
@@ -689,7 +607,6 @@ fn a_signal_during_startup_is_an_orderly_stop() {
         assert_eq!(status.code(), Some(0), "{status:?}\n{log}");
         assert!(log.contains(said), "{log}");
         assert_eq!(fx.agents(), Vec::<i32>::new(), "{log}");
-        // The store may not even hold its tables yet: none is no claim.
         let has = |table: &str| {
             fx.project.join("flywheel.sqlite").exists()
                 && fx

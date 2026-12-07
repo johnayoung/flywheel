@@ -1,35 +1,7 @@
-//! The `flywheel docs` / `fw docs` verb: serve the curated operator docs.
-//!
-//! The curated topics are embedded at build time (`include_str!`) from
-//! `crates/flywheel/doc_pages/<topic>.md`, each a relative symlink to the
-//! canonical repo-root doc ([`source_path`]: `docs/<topic>.md`, and for
-//! the hub's reference pages `hub-<page>` -> `docs/hub/<page>.md`). Repo-root `docs/` stays the single
-//! source of truth for humans; the in-crate symlinks keep every
-//! `include_str!` path inside the crate, so `cargo package` (which
-//! dereferences them into regular files) and `cargo install --git` both
-//! build. A topic prints identically from any working directory and never
-//! resolves a path outside the binary.
-//!
-//! [`TOPICS`] is the single source of truth for the curated set. The bare
-//! listing, the per-topic serving path, and the parity test all consume this
-//! one constant -- there is no second copy of the topic names anywhere.
-//! Adding or renaming a curated doc is a one-line edit here (plus the
-//! matching `include_str!` arm in [`render_topic`] and its
-//! `doc_pages/<topic>.md -> ../../../docs/<source_path>` symlink).
-//!
-//! Docs are knowledge, not policy: this verb loads no config and
-//! touches no store, so it works in a bare directory with nothing
-//! scaffolded.
-
 use std::io::Write;
 
 const PROG: &str = "fw";
 
-/// The curated topic set, in listing order: `(topic, description)`.
-///
-/// Topic names are the canonical `docs/<topic>.md` basenames; descriptions
-/// are the one-line summaries shown in the bare listing, condensed from
-/// `docs/README.md`.
 pub const TOPICS: [(&str, &str); 17] = [
     (
         "cli",
@@ -101,9 +73,6 @@ pub const TOPICS: [(&str, &str); 17] = [
     ),
 ];
 
-/// The canonical doc a topic serves, relative to the repo-root `docs/`:
-/// `<topic>.md`, except the hub's reference pages (`hub-<page>` ->
-/// `hub/<page>.md`).
 pub fn source_path(topic: &str) -> String {
     match topic.strip_prefix("hub-") {
         Some(page) => format!("hub/{page}.md"),
@@ -111,19 +80,14 @@ pub fn source_path(topic: &str) -> String {
     }
 }
 
-/// The topic names alone, in listing order.
 pub fn topic_names() -> impl Iterator<Item = &'static str> {
     TOPICS.iter().map(|(topic, _)| *topic)
 }
 
-/// Whether `topic` is one of the curated set.
 pub fn is_topic(topic: &str) -> bool {
     topic_names().any(|name| name == topic)
 }
 
-/// The byte-for-byte content of one curated doc, or `None` for an unknown
-/// topic. Every arm embeds `doc_pages/<topic>.md` (a symlink to the
-/// canonical `docs/` file, [`source_path`]) at build time.
 pub fn render_topic(topic: &str) -> Option<&'static str> {
     let page = match topic {
         "cli" => include_str!("../doc_pages/cli.md"),
@@ -148,10 +112,6 @@ pub fn render_topic(topic: &str) -> Option<&'static str> {
     Some(page)
 }
 
-/// The bare-listing text: one `<topic>  <description>` line each.
-///
-/// Both the names and the descriptions come from [`TOPICS`], so the listing
-/// can never name a topic the serving path cannot serve.
 pub fn render_listing() -> String {
     let width = TOPICS
         .iter()
@@ -173,12 +133,6 @@ pub fn render_listing() -> String {
     out
 }
 
-/// Serve the curated operator docs, writing to the supplied streams.
-///
-/// * no args (or `-h` / `--help`): the listing on `stdout`, exit 0;
-/// * `<topic>`: that doc verbatim on `stdout`, exit 0;
-/// * an unknown topic: an error naming it on `stderr` (nothing on
-///   `stdout`), exit 2.
 pub fn run_with(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let Some(topic) = args.first() else {
         let _ = stdout.write_all(render_listing().as_bytes());
@@ -201,7 +155,6 @@ pub fn run_with(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write)
     }
 }
 
-/// [`run_with`] against the process's own stdout / stderr: the verb entry.
 pub fn run(args: &[String]) -> i32 {
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
@@ -218,7 +171,6 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
 
-    /// The repo root: this crate lives at `<root>/crates/flywheel`.
     fn repo_root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()

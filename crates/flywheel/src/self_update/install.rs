@@ -1,6 +1,3 @@
-//! The install dir rules, the lock, the recorded state, and the atomic
-//! install of the `fw` / `flywheel` pair.
-
 use flywheel_orchestrator::home::Home;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,10 +7,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// The two binaries, in install order.
 pub const BINARIES: [&str; 2] = ["fw", "flywheel"];
 
-/// The sha256 (hex) of a file's bytes.
 pub fn sha256_file(path: &Path) -> Result<String, String> {
     let mut file = File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -30,11 +25,6 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-// --- install dir ---------------------------------------------------------------
-
-/// Whether `dir` lies inside a cargo target dir: an ancestor (or `dir`
-/// itself) carries cargo's `CACHEDIR.TAG` / `.rustc_info.json` markers, or
-/// is named `target` beside a `Cargo.toml`.
 pub fn inside_cargo_target(dir: &Path) -> bool {
     dir.ancestors().any(|ancestor| {
         let tagged = std::fs::read_to_string(ancestor.join("CACHEDIR.TAG"))
@@ -58,9 +48,6 @@ fn writable(dir: &Path) -> bool {
     unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
-/// Resolve and validate the install dir: `--install-dir`, else the running
-/// executable's dir. Refused when it lacks either binary, is inside a cargo
-/// target dir, or is not writable.
 pub fn resolve_install_dir(flag: Option<&Path>, current_exe: &Path) -> Result<PathBuf, String> {
     let raw = match flag {
         Some(dir) => dir.to_path_buf(),
@@ -99,16 +86,11 @@ pub fn resolve_install_dir(flag: Option<&Path>, current_exe: &Path) -> Result<Pa
     Ok(dir)
 }
 
-// --- lock ----------------------------------------------------------------------
-
-/// The held `self-update/lock` flock; released on drop (or exit).
 #[derive(Debug)]
 pub struct Lock {
     _file: File,
 }
 
-/// Take the exclusive non-blocking lock, writing this pid into the file.
-/// A held lock refuses at once, naming the holder's pid.
 pub fn take_lock(home: &Home) -> Result<Lock, String> {
     let path = home.self_update_lock();
     if let Some(parent) = path.parent() {
@@ -152,9 +134,6 @@ pub fn take_lock(home: &Home) -> Result<Lock, String> {
     Ok(Lock { _file: file })
 }
 
-// --- recorded state ------------------------------------------------------------
-
-/// What the last successful update installed (`self-update/state.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     pub commit: String,
@@ -164,13 +143,10 @@ pub struct Record {
     pub fw_sha256: String,
     pub flywheel_sha256: String,
     pub installed_at: String,
-    /// The stores this update upgraded (empty when none was behind).
     #[serde(default)]
     pub stores: Vec<StoreRecord>,
 }
 
-/// One store an update upgraded, and the backup taken before it
-/// (`None` for Postgres).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreRecord {
     pub project_id: String,
@@ -178,14 +154,11 @@ pub struct StoreRecord {
     pub backup: Option<PathBuf>,
 }
 
-/// Read the record; a missing or unreadable record is `None` (the next run
-/// is then never "already current").
 pub fn read_record(home: &Home) -> Option<Record> {
     let body = std::fs::read_to_string(home.self_update_state()).ok()?;
     serde_json::from_str(&body).ok()
 }
 
-/// Write the record atomically (temp file + rename).
 pub fn write_record(home: &Home, record: &Record) -> Result<(), String> {
     let path = home.self_update_state();
     let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
@@ -198,8 +171,6 @@ pub fn write_record(home: &Home, record: &Record) -> Result<(), String> {
         })
 }
 
-/// Already current: HEAD is the recorded commit, the install dir is the
-/// recorded one, and both installed binaries are the recorded bytes.
 pub fn is_current(record: &Record, head: &str, install_dir: &Path) -> bool {
     if record.commit != head || record.install_dir != install_dir {
         return false;
@@ -210,10 +181,6 @@ pub fn is_current(record: &Record, head: &str, install_dir: &Path) -> bool {
         && flywheel.as_deref() == Ok(record.flywheel_sha256.as_str())
 }
 
-// --- install -------------------------------------------------------------------
-
-/// Copy `from` to `to` through a sibling temp file and an atomic rename,
-/// mode 0755, synced before the rename.
 fn atomic_copy(from: &Path, to: &Path) -> Result<(), String> {
     let name = to
         .file_name()
@@ -239,10 +206,6 @@ fn atomic_copy(from: &Path, to: &Path) -> Result<(), String> {
     })
 }
 
-/// Install both artifacts into `install_dir`: copy the current pair to
-/// `previous/` first, then replace each by atomic rename and verify the
-/// installed bytes. On failure every binary already replaced is restored
-/// from `previous/`; the error says whether that revert succeeded.
 pub fn install(
     home: &Home,
     install_dir: &Path,
@@ -288,7 +251,6 @@ pub fn install(
     Ok(())
 }
 
-/// Copy the `previous/` pair back into `install_dir`.
 pub fn restore_previous(home: &Home, install_dir: &Path) -> Result<(), String> {
     let previous = home.self_update_previous_dir();
     let errors: Vec<String> = BINARIES
@@ -302,14 +264,10 @@ pub fn restore_previous(home: &Home, install_dir: &Path) -> Result<(), String> {
     }
 }
 
-/// How an install failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallError {
-    /// Failed before any install-dir file changed.
     NothingChanged(String),
-    /// Failed midway; the previous pair is back in place.
     Reverted(String),
-    /// Failed midway and the revert failed too.
     RevertFailed(String),
 }
 
@@ -386,7 +344,6 @@ mod tests {
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
         let result = resolve_install_dir(Some(&bin), Path::new("/x"));
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // root bypasses permission bits; only assert where they apply.
         // SAFETY: geteuid has no preconditions.
         if unsafe { libc::geteuid() } != 0 {
             assert!(result.unwrap_err().contains("not writable"));
@@ -400,8 +357,6 @@ mod tests {
         let held = take_lock(&home).unwrap();
         let body = std::fs::read_to_string(home.self_update_lock()).unwrap();
         assert_eq!(body.trim(), std::process::id().to_string());
-        // flock is per open file description: a second open in this
-        // process conflicts like another process would.
         let err = take_lock(&home).unwrap_err();
         assert!(
             err.contains(&format!("pid {}", std::process::id())),

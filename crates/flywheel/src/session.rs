@@ -1,26 +1,3 @@
-//! Pure transcript domain model + cursor-driven tailer for one run.
-//!
-//! The session screen renders a chat-style transcript of one run's merged
-//! audit stream. The shape of "what to render" is a function of
-//! [`AuditRecord`] only, so this module carries no terminal code and is
-//! exercised by ordinary unit tests.
-//!
-//! Two surfaces are exported:
-//!
-//! * [`classify`] -- convert one [`AuditRecord`] into zero or more
-//!   [`TranscriptEntry`] values, each tagged with an [`EntryKind`] (agent
-//!   text / tool call / tool result / operator say / lifecycle / gate /
-//!   system / result / user text). Multiple content blocks inside one
-//!   `AssistantMessage` produce multiple entries that share the record's
-//!   `sequence` and disambiguate via `sub_index` so the strict per-run
-//!   ordering survives a fan-out.
-//! * [`TranscriptTailer`] -- cursor-incremental reader over the run's
-//!   telemetry JSONL file. Each `fetch` returns only the lines appended
-//!   since the last call (tailing never re-reads full history per tick).
-//!   Records are piped through the same default redaction policy the audit
-//!   CLI applies on read so the session inherits the operator-facing read
-//!   path's best-effort secret suppression.
-
 use chrono::{DateTime, Utc};
 use flywheel_core::audit::{FileCursor, read_records_since};
 use flywheel_core::lifecycle::Status;
@@ -33,10 +10,6 @@ use serde_json::Value;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Lifecycle statuses at which a run no longer makes forward progress.
-///
-/// Mirrors the audit follow-loop's exit predicate so the session view's
-/// terminal-banner gate stays aligned with the stream's stopping condition.
 pub const TERMINAL_STATUSES: [Status; 5] = [
     Status::Done,
     Status::Failed,
@@ -45,37 +18,20 @@ pub const TERMINAL_STATUSES: [Status; 5] = [
     Status::Interrupted,
 ];
 
-/// Whether `status` is a leaf in the lifecycle state graph for the session
-/// view (the screen and the `--json` snapshot share one predicate).
 pub fn is_terminal(status: Status) -> bool {
     TERMINAL_STATUSES.contains(&status)
 }
 
-/// Maximum characters retained from a tool-call argument or tool-result
-/// body when collapsing into a transcript line.
 const COLLAPSED_BODY_LIMIT: usize = 240;
 
-/// Maximum characters retained from an individual `key=value` pair when
-/// summarising tool-call args.
 const TOOL_ARG_VALUE_LIMIT: usize = 60;
 
-/// Maximum lines of detail retained on an `is_error` tool result; anything
-/// beyond is replaced with a `... +N more lines` suffix.
 const TOOL_ERROR_LINE_LIMIT: usize = 10;
 
-/// Per-record cap on the number of content blocks fanned out into separate
-/// transcript entries.
 const MAX_BLOCKS_PER_MESSAGE: usize = 32;
 
-/// Environment variables whose ambient values seed the default-policy
-/// [`EnvValueRedactor`] so the operator's own key is redacted out of the
-/// transcript even when an agent has echoed it.
 const DEFAULT_ENV_SEEDS: [&str; 1] = ["ANTHROPIC_API_KEY"];
 
-/// Per-tool primary-argument map for the TOOL_CALL summary line: these
-/// tools render their key argument verbatim so the line is scannable at a
-/// glance; tools not listed fall back to the generic `k=v, k=v` summary of
-/// the first two input keys.
 const TOOL_KEY_ARG: [(&str, &str); 6] = [
     ("Edit", "file_path"),
     ("Read", "file_path"),
@@ -85,14 +41,12 @@ const TOOL_KEY_ARG: [(&str, &str); 6] = [
     ("Glob", "pattern"),
 ];
 
-/// Telemetry event kinds the session view promotes to dedicated gate lines.
 const GATE_EVENT_KINDS: [&str; 3] = [
     "harness.awaiting_approval",
     "harness.manual_approved",
     "harness.manual_rejected",
 ];
 
-/// The visible classes of transcript line the session screen renders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntryKind {
     AgentText,
@@ -122,18 +76,6 @@ impl EntryKind {
     }
 }
 
-/// One rendered chat-style line in the session transcript.
-///
-/// A single [`AuditRecord`] may expand into more than one entry when an
-/// `AssistantMessage` carries multiple content blocks. All entries from one
-/// record share its `sequence` and disambiguate via `sub_index`.
-///
-/// `header` is the short tag printed at the line head (`agent`,
-/// `tool(Edit)`, `operator(say)`, ...); `body` is the collapsed payload.
-/// `control_command_id` carries the store-side id of the control command
-/// this entry resolves (set on `harness.control_command_applied` /
-/// `_failed` events only); `control_command_error` is the human-readable
-/// failure detail on the failed variant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptEntry {
     pub sequence: u64,
@@ -148,11 +90,6 @@ pub struct TranscriptEntry {
     pub control_command_error: Option<String>,
 }
 
-// --- Text helpers --------------------------------------------------------------
-
-/// Python's `str()` for a JSON value: strings verbatim, `None` /
-/// `True` / `False` for null and booleans, numbers as written, containers
-/// as compact Python-style JSON.
 fn value_to_text(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -164,7 +101,6 @@ fn value_to_text(value: &Value) -> String {
     }
 }
 
-/// Python truthiness for a JSON value.
 fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -176,11 +112,6 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
-/// Flatten `text` to one line and cap it at `limit` characters.
-///
-/// Newlines become spaces; an over-budget string keeps `limit - 3`
-/// characters and ends in an ASCII `...` so the result is exactly `limit`
-/// wide.
 pub fn short(text: &str, limit: usize) -> String {
     let flat = flatten_to_line(text);
     if flat.chars().count() <= limit {
@@ -196,14 +127,10 @@ fn short_value(value: &Value, limit: usize) -> String {
     short(&value_to_text(value), limit)
 }
 
-/// Collapse `text` to a single line without truncating it.
 fn flatten_to_line(text: &str) -> String {
     text.replace(['\n', '\r'], " ")
 }
 
-/// Sanitise an AGENT_TEXT body without flattening or truncating: CRLF and
-/// CR become LF, per-line trailing whitespace is stripped, trailing
-/// whitespace at the very end is stripped. Leading whitespace survives.
 fn normalize_agent_text(text: &str) -> String {
     let cleaned = text.replace("\r\n", "\n").replace('\r', "\n");
     let joined = cleaned
@@ -214,7 +141,6 @@ fn normalize_agent_text(text: &str) -> String {
     joined.trim_end().to_owned()
 }
 
-/// Whether `value` is an integer (not a float, not a boolean).
 fn as_int(value: &Value) -> Option<i64> {
     match value {
         Value::Number(n) if n.is_i64() || n.is_u64() => n.as_i64(),
@@ -222,7 +148,6 @@ fn as_int(value: &Value) -> Option<i64> {
     }
 }
 
-/// Whether `value` is a number of either flavour (not a boolean).
 fn as_number(value: &Value) -> Option<f64> {
     match value {
         Value::Number(n) => n.as_f64(),
@@ -241,8 +166,6 @@ fn require_int(payload: &JsonObject, key: &str) -> Option<i64> {
     payload.get(key).and_then(as_int)
 }
 
-/// Collapse a tool_use `input` to a scannable summary (see
-/// [`TOOL_KEY_ARG`]). Never fails: an odd payload still renders.
 fn summarise_tool_input(name: &str, input: Option<&Value>) -> String {
     let Some(Value::Object(map)) = input else {
         return input.map_or_else(
@@ -272,9 +195,6 @@ fn summarise_tool_input(name: &str, input: Option<&Value>) -> String {
         .join(", ")
 }
 
-/// Render a payload as compact JSON for the lifecycle-line body: sorted
-/// keys, no whitespace (Python's `json.dumps(sort_keys=True,
-/// separators=(",", ":"))`). An empty payload renders as the empty string.
 fn payload_digest(payload: &JsonObject) -> String {
     if payload.is_empty() {
         return String::new();
@@ -288,10 +208,6 @@ fn payload_digest(payload: &JsonObject) -> String {
     python_json_dumps(&Value::Object(payload.clone()), &style)
 }
 
-// --- Assistant classification ---------------------------------------------------
-
-/// The one constructor every classifier branch funnels through; the
-/// argument count mirrors the entry's own fields.
 #[allow(clippy::too_many_arguments)]
 fn entry(
     record_ts: DateTime<Utc>,
@@ -317,8 +233,6 @@ fn entry(
     }
 }
 
-/// `payload["content"] or []`: the block list, or `None` for a non-list
-/// (odd) payload shape.
 fn content_blocks(payload: &JsonObject) -> Option<Vec<&Value>> {
     match payload.get("content") {
         None | Some(Value::Null) => Some(Vec::new()),
@@ -329,7 +243,6 @@ fn content_blocks(payload: &JsonObject) -> Option<Vec<&Value>> {
     }
 }
 
-/// The thinking prose of a block: `thinking` when truthy, else `text`.
 fn thinking_text(block: &JsonObject) -> Option<&Value> {
     match block.get("thinking") {
         Some(value) if truthy(value) => Some(value),
@@ -353,8 +266,6 @@ fn is_tool_use_block(block: &JsonObject) -> bool {
     }
 }
 
-/// True for a thinking block whose prose collapses to nothing (the
-/// keep-alive `{'thinking': '', 'signature': ...}` shape).
 fn is_suppressed_thinking_block(block: &Value) -> bool {
     let Value::Object(map) = block else {
         return false;
@@ -477,11 +388,6 @@ fn fallback_entry(
     )]
 }
 
-/// Expand one `AssistantMessage` into per-block transcript entries.
-///
-/// A message whose content is nothing but empty thinking blocks produces
-/// zero entries (not the `(empty)` fallback) so signature-only keep-alive
-/// turns leave no trace.
 fn classify_assistant(record: &SdkMessageRecord, sequence: u64) -> Vec<TranscriptEntry> {
     let Some(blocks) = content_blocks(&record.payload) else {
         return fallback_entry(record, sequence, EntryKind::AgentText, "agent");
@@ -503,14 +409,6 @@ fn classify_assistant(record: &SdkMessageRecord, sequence: u64) -> Vec<Transcrip
     entries
 }
 
-// --- User classification --------------------------------------------------------
-
-/// Format a tool result body for the indented outcome line.
-///
-/// Success collapses to one brief line: `ok`, `ok: <line>` for exactly one
-/// line of output, or `ok (N lines)`. Error keeps up to
-/// [`TOOL_ERROR_LINE_LIMIT`] lines verbatim plus a `... +N more lines`
-/// suffix. Carriage returns are normalised first.
 fn format_tool_result_body(text: &str, is_error: bool) -> String {
     let normalised = text.replace("\r\n", "\n").replace('\r', "\n");
     let normalised = normalised.trim_matches('\n');
@@ -627,10 +525,6 @@ fn classify_user_block(
     ))
 }
 
-/// Expand one `UserMessage` into per-block entries: tool-result blocks
-/// become TOOL_RESULT lines, plain text becomes USER_TEXT. Operator `say`
-/// injections are attributed by the matching `control_command_applied`
-/// event instead (see [`classify_event`]).
 fn classify_user(record: &SdkMessageRecord, sequence: u64) -> Vec<TranscriptEntry> {
     let Some(blocks) = content_blocks(&record.payload) else {
         return fallback_entry(record, sequence, EntryKind::UserText, "user");
@@ -691,15 +585,8 @@ fn classify_result(record: &SdkMessageRecord, sequence: u64) -> Vec<TranscriptEn
     )]
 }
 
-// --- Normalized agent-event classification --------------------------------------
-
-/// Normalized event kinds that render nothing: per-turn token counters and
-/// streaming deltas the full message supersedes (the raw stream-json path
-/// never rendered either).
 const SILENT_NORMALIZED_KINDS: [&str; 2] = ["context.usage", "message.assistant.delta"];
 
-/// The remaining normalized event kinds (see `flywheel_agents::EventType`),
-/// rendered as a `kind` header over a capped payload digest.
 const OTHER_NORMALIZED_KINDS: [&str; 8] = [
     "tool.updated",
     "file.changed",
@@ -711,14 +598,10 @@ const OTHER_NORMALIZED_KINDS: [&str; 8] = [
     "mode.changed",
 ];
 
-/// Raw CLI line types that are progress / streaming keep-alives.
 const NOISE_RAW_TYPES: [&str; 2] = ["tool_progress", "stream_event"];
 
-/// Raw CLI `system` subtypes that are keep-alive counters.
 const NOISE_RAW_SYSTEM_SUBTYPES: [&str; 1] = ["thinking_tokens"];
 
-/// `record` re-typed as a legacy SDK message carrying `payload`, so a
-/// normalized or raw record reuses the stream-json classifiers verbatim.
 fn retyped(record: &SdkMessageRecord, message_type: &str, payload: JsonObject) -> SdkMessageRecord {
     SdkMessageRecord {
         message_type: message_type.to_owned(),
@@ -727,8 +610,6 @@ fn retyped(record: &SdkMessageRecord, message_type: &str, payload: JsonObject) -
     }
 }
 
-/// A content block of type `kind` carrying the `(block key, payload key)`
-/// fields of `inner` that are present.
 fn block_from(kind: &str, fields: &[(&str, &str)], inner: &JsonObject) -> JsonObject {
     let mut block = JsonObject::new();
     block.insert("type".to_owned(), Value::String(kind.to_owned()));
@@ -758,17 +639,6 @@ fn system_entry(
     )]
 }
 
-/// Render one record of the `flywheel-agents` normalized stream
-/// (`{"type": <kind>, "payload": {...}, "source": ...}` under the record's
-/// payload), or `None` when `message_type` is not a normalized kind.
-///
-/// Agent turns funnel through the stream-json block classifiers so a
-/// normalized run renders exactly like a raw one: `tool.started` as a
-/// `tool_use` block, `tool.finished` as a `tool_result` block,
-/// `message.assistant` / `message.user` as text blocks, `thought` as a
-/// thinking block (empty thinking is suppressed). `session.finished` is the
-/// result line, `raw` unwraps its original CLI line, counters and deltas
-/// render nothing, and the rest render one compact system line.
 fn classify_normalized(record: &SdkMessageRecord, sequence: u64) -> Option<Vec<TranscriptEntry>> {
     let kind = record.message_type.as_str();
     let inner = match record.payload.get("payload") {
@@ -869,11 +739,6 @@ fn classify_normalized(record: &SdkMessageRecord, sequence: u64) -> Option<Vec<T
     Some(entries)
 }
 
-/// Render a `raw` normalized record through the stream-json path its
-/// original CLI line (`payload.data`) belongs to: `assistant` / `user`
-/// lines expand their `message` content blocks, `system` and `result`
-/// lines render as before. Keep-alive noise renders nothing; any other
-/// line is one `raw` system line naming its type (or the unparsed line).
 fn classify_raw(
     record: &SdkMessageRecord,
     sequence: u64,
@@ -919,8 +784,6 @@ fn classify_raw(
     }
 }
 
-// --- Event classification -------------------------------------------------------
-
 fn command_id_of(payload: &JsonObject) -> Option<i64> {
     payload.get("command_id").and_then(as_int)
 }
@@ -932,17 +795,6 @@ fn command_kind_of(payload: &JsonObject) -> String {
     }
 }
 
-/// Render one [`EventRecord`] as a lifecycle / gate / operator line.
-///
-/// * `harness.control_command_applied` with `kind == "say"` becomes an
-///   OPERATOR_SAY entry; every other applied command becomes a `control`
-///   lifecycle line. Both carry `control_command_id`.
-/// * `harness.control_command_failed` becomes a `control` lifecycle line
-///   with `control_command_error` populated.
-/// * The gate kinds become GATE lines.
-/// * Everything else is a LIFECYCLE line: a humanized phrase for the known
-///   kinds, the `kind + JSON digest` pair otherwise (or when a known kind's
-///   payload is malformed).
 fn classify_event(record: &EventRecord, sequence: u64) -> Vec<TranscriptEntry> {
     let kind = record.kind.as_str();
     let payload = &record.payload;
@@ -1051,13 +903,6 @@ fn classify_event(record: &EventRecord, sequence: u64) -> Vec<TranscriptEntry> {
     )]
 }
 
-/// Resolve the `(header, body)` pair for a lifecycle telemetry event.
-///
-/// Known harness kinds get a friendly header plus a brace-free human
-/// phrase built from named payload fields. Anything else -- a future
-/// plugin event, an unrecognized kind, or a known kind whose payload is
-/// missing / mistyped a required field -- falls back to the full kind as
-/// the header and the sorted-key JSON digest of the payload as the body.
 pub fn lifecycle_header_body(kind: &str, payload: &JsonObject) -> (String, String) {
     let humanized = match kind {
         "harness.iteration_completed" => fmt_iteration_completed(payload),
@@ -1089,10 +934,8 @@ pub fn lifecycle_header_body(kind: &str, payload: &JsonObject) -> (String, Strin
     })
 }
 
-/// The separator between phrase fragments on a humanized lifecycle line.
 pub const PHRASE_SEPARATOR: &str = " | ";
 
-/// Render a token count compactly: `500`, `1.2k`, `3.4M`.
 pub fn format_token_count(value: i64) -> String {
     if value < 1000 {
         value.to_string()
@@ -1348,13 +1191,6 @@ fn fmt_recheck_attempted(payload: &JsonObject) -> (String, String) {
     ("recheck".to_owned(), body)
 }
 
-/// Convert one [`AuditRecord`] into ordered transcript entries.
-///
-/// Both transcript shapes classify: legacy SDK messages (`AssistantMessage`
-/// and friends) and the `flywheel-agents` normalized stream (`tool.started`,
-/// `raw`, ...; see [`classify_normalized`]). The record's `sequence` is
-/// normally assigned by the file reader; a defensive `0` is substituted for
-/// a synthetic record without one.
 pub fn classify(record: &AuditRecord) -> Vec<TranscriptEntry> {
     let sequence = record.sequence().unwrap_or(0);
     match record {
@@ -1384,29 +1220,12 @@ pub fn classify(record: &AuditRecord) -> Vec<TranscriptEntry> {
     }
 }
 
-// --- Tailer --------------------------------------------------------------------
-
-/// The default-policy redactor the session uses: the built-in pattern
-/// policy composed with an [`EnvValueRedactor`] seeded from
-/// [`DEFAULT_ENV_SEEDS`], so the operator's own API key is caught even when
-/// an agent has echoed it verbatim. Absent / too-short env values are
-/// silently dropped, so this is safe where no secrets are set.
 pub fn build_default_redactor() -> ComposedRedactor {
     let env_redactor = EnvValueRedactor::new(&DEFAULT_ENV_SEEDS, None)
         .expect("the constant env seed list is a valid redactor configuration");
     compose(vec![Box::new(default_policy(None)), Box::new(env_redactor)])
 }
 
-/// Cursor-incremental tailer over one run's telemetry JSONL file.
-///
-/// Reads `<logs_root>/runs/<run_id>.jsonl` via
-/// [`read_records_since`], so each [`fetch`](Self::fetch) returns only the
-/// lines appended since the previous call. The cursor is a byte-offset /
-/// line-count pair; a missing file reads as empty (the tailer keeps
-/// polling until it appears), and a partial trailing line is withheld
-/// until the writer completes it. Records pass through the redactor (when
-/// set) before classification. Terminal-status detection stays with the
-/// lifecycle row -- the session screen samples the store separately.
 pub struct TranscriptTailer {
     run_file: PathBuf,
     run_id: String,
@@ -1415,12 +1234,10 @@ pub struct TranscriptTailer {
 }
 
 impl TranscriptTailer {
-    /// A tailer with the default-policy redactor.
     pub fn new(run_file: impl Into<PathBuf>, run_id: impl Into<String>) -> Self {
         Self::with_redactor(run_file, run_id, Some(Box::new(build_default_redactor())))
     }
 
-    /// A tailer with an explicit redactor; `None` is raw mode.
     pub fn with_redactor(
         run_file: impl Into<PathBuf>,
         run_id: impl Into<String>,
@@ -1434,7 +1251,6 @@ impl TranscriptTailer {
         }
     }
 
-    /// The count of complete lines the tailer has consumed.
     pub fn cursor(&self) -> u64 {
         self.cursor.line
     }
@@ -1447,11 +1263,6 @@ impl TranscriptTailer {
         &self.run_file
     }
 
-    /// Every transcript entry appended since the last fetch.
-    ///
-    /// An empty vector means "no new activity"; the cursor is unchanged in
-    /// that case so a future write is never skipped. An IO failure other
-    /// than a missing file surfaces so the screen can show it.
     pub fn fetch(&mut self) -> io::Result<Vec<TranscriptEntry>> {
         let (records, cursor) = read_records_since(&self.run_file, self.cursor, false)?;
         self.cursor = cursor;
@@ -1645,7 +1456,6 @@ mod tests {
 
     #[test]
     fn typeless_serialized_blocks_classify_by_shape() {
-        // ToolUseBlock persisted without a `type` discriminator.
         let e = one(&assistant(
             json!([{"id": "toolu_01JUhk", "name": "Bash", "input": {"command": "uv run pytest 2>&1 | tail -5"}}]),
             40,
@@ -1653,7 +1463,6 @@ mod tests {
         assert_eq!(e.kind, EntryKind::ToolCall);
         assert_eq!(e.header, "tool(Bash)");
         assert_eq!(e.body, "uv run pytest 2>&1 | tail -5");
-        // ThinkingBlock persisted as {thinking, signature}.
         let prose = "Plan: fix the classifier first.\nThen extend the tests.";
         let e = one(&assistant(
             json!([{"thinking": prose, "signature": "CAISxwMKYggOGAIqQ"}]),
@@ -1662,13 +1471,11 @@ mod tests {
         assert_eq!(e.header, "agent(thinking)");
         assert_eq!(e.body, prose);
         assert!(!e.body.contains("CAISxw"));
-        // Signature-only keep-alives produce nothing at all.
         let entries = classify(&assistant(
             json!([{"thinking": "", "signature": "a"}, {"thinking": "", "signature": "b"}]),
             42,
         ));
         assert!(entries.is_empty());
-        // Mixed: the empty thinking block is dropped, the tool call kept.
         let entries = classify(&assistant(
             json!([{"thinking": "", "signature": "a"}, {"id": "t", "name": "Bash", "input": {"command": "uv run pytest", "timeout": 600000}}]),
             44,
@@ -1677,7 +1484,6 @@ mod tests {
         assert_eq!(entries[0].header, "tool(Bash)");
         assert_eq!(entries[0].body, "uv run pytest");
         assert_eq!(entries[0].sub_index, 0);
-        // Unknown typeless block keeps a stringified fallback.
         let e = one(&assistant(json!([{"mystery": "value"}]), 45));
         assert_eq!(e.kind, EntryKind::AgentText);
         assert!(e.body.contains("mystery"));
@@ -2127,8 +1933,6 @@ mod tests {
         assert_eq!(e.header, "sdk");
     }
 
-    /// A `flywheel-agents` normalized record of `kind` as the transcript
-    /// writer persists it (the event nested under the record's payload).
     fn normalized(kind: &str, payload: Value) -> AuditRecord {
         AuditRecord::SdkMessage(SdkMessageRecord {
             run_id: "run-x".into(),
@@ -2235,7 +2039,6 @@ mod tests {
         assert_eq!(e.kind, EntryKind::AgentText);
         assert_eq!(e.header, "agent(thinking)");
         assert_eq!(e.body, "weigh the options");
-        // Signature-only keep-alive thinking and empty text leave no trace.
         for record in [
             normalized("thought", json!({"thinking": ""})),
             normalized("thought", json!({"thinking": null})),
@@ -2265,7 +2068,6 @@ mod tests {
             json!({"type": "user", "message": {"content": blocks}}),
         ));
         assert_eq!(shape(&entries), shape(&classify(&user(blocks))));
-        // Keep-alive noise renders nothing.
         for data in [
             json!({"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 50}),
             json!({"type": "tool_progress", "tool_name": "Bash", "heartbeat": true}),

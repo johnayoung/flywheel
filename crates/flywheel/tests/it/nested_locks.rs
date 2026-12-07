@@ -1,7 +1,3 @@
-//! `scripts/check.sh`'s test-suite lock, run for real (with a stand-in
-//! `cargo`) in a scratch copy: a run nested inside one that holds the lock
-//! fails at once naming its ancestor, and a wait for another holder is
-//! bounded and names it. Unix only (bash, flock(1), /proc).
 #![cfg(target_os = "linux")]
 
 use std::os::fd::AsRawFd;
@@ -28,7 +24,6 @@ fn scratch() -> Scratch {
     for name in ["check.sh", "run_silent.sh"] {
         std::fs::copy(scripts.join(name), repo.join("scripts").join(name)).unwrap();
     }
-    // A cargo that passes every gate, and whose test run runs $NESTED.
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let cargo = bin.join("cargo");
@@ -53,9 +48,6 @@ fn scratch() -> Scratch {
     }
 }
 
-/// Run the scratch check.sh with `nested` as its test run; `with_fw`: an
-/// `fw` on PATH (the hub lease path, no hub answering). Its exit code and
-/// output, failing the test if it runs past `limit`.
 fn check(
     s: &Scratch,
     nested: &str,
@@ -97,7 +89,6 @@ fn check(
             break status.code().unwrap_or(-1);
         }
         if started.elapsed() > limit {
-            // Its whole process group: the nested run is a grandchild.
             let _ = Command::new("pkill")
                 .args(["-KILL", "-f", &s.root.display().to_string()])
                 .status();
@@ -126,11 +117,8 @@ fn a_run_nested_in_the_check_lock_fails_at_once_naming_its_ancestor() {
         s.repo.display()
     );
     for (with_fw, nested) in [
-        // check.sh holds flock(1) itself; a tool its tests run asks for it.
         (false, inner_lease.as_str()),
-        // ... and a whole check.sh run from inside its tests.
         (false, inner_check.as_str()),
-        // check.sh's turn through `fw hub lease run --or-flock` (no hub).
         (true, inner_lease.as_str()),
         (true, inner_check.as_str()),
     ] {
@@ -146,8 +134,6 @@ fn a_run_nested_in_the_check_lock_fails_at_once_naming_its_ancestor() {
 #[test]
 fn a_wait_for_another_holder_is_bounded_and_names_it() {
     let s = scratch();
-    // Held by a process beside this one's (an ancestor's hold would be
-    // re-entrant): flock(1) holding it while it sleeps.
     use std::os::unix::process::CommandExt;
     let mut other = Command::new("flock")
         .arg(&s.lock)

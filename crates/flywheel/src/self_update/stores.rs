@@ -1,39 +1,17 @@
-//! The store half of `fw self-update`: plan, back up, upgrade, restore.
-//!
-//! * Plan (after the build, before the drain): every project in `fw
-//!   project ls` is asked, through the NEWLY BUILT `fw db status --project
-//!   ID --json`, for its store's recorded and target schema versions, so
-//!   targets never come from the running binary. A store that is behind is
-//!   planned; a Postgres store that is behind without `--upgrade-postgres`,
-//!   an unreachable one, or one newer than the build refuses the run.
-//! * Backup (after the drain): each planned SQLite store is snapshotted
-//!   with `VACUUM INTO` (a consistent read that includes committed rows
-//!   still in the WAL) to `projects/<id>/backups/<UTC>-run<N>-orch<M>.sqlite`,
-//!   converted to a single self-contained file, and only then published by
-//!   rename; the 5 newest per project are kept.
-//! * Upgrade (after the install): the installed `fw db upgrade --project
-//!   ID` -- the same store and partition as `fw db upgrade` in that repo.
-//! * Restore (revert): the SQLite online-backup API copies a backup back
-//!   into the live file under SQLite's own locking.
-
 use crate::db_verbs::{Versions, sqlite_versions};
 use flywheel_orchestrator::home::{Home, list_projects};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Backups kept per project.
 pub const BACKUPS_KEPT: usize = 5;
 
-/// Which backend a planned store lives on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Backend {
     Sqlite(PathBuf),
-    /// The redacted DSN (for messages only).
     Postgres(String),
 }
 
-/// One store that will be upgraded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Planned {
     pub project_id: String,
@@ -50,7 +28,6 @@ impl Planned {
         }
     }
 
-    /// The summary's `upgraded` entry.
     pub fn to_json(&self, backup: Option<&Path>) -> Value {
         json!({
             "project_id": self.project_id,
@@ -61,7 +38,6 @@ impl Planned {
         })
     }
 
-    /// `<id> (sqlite run 14 -> 15, orchestrator 9 -> 11)`.
     pub fn describe(&self) -> String {
         format!(
             "{} ({} run {} -> {}, orchestrator {} -> {})",
@@ -79,8 +55,6 @@ fn show(v: Option<u32>) -> String {
     v.map_or_else(|| "none".to_owned(), |v| v.to_string())
 }
 
-/// A child `fw` confined to this home: `FLYWHEEL_HOME` pinned, cwd the
-/// home root (the verbs used here never read the cwd).
 fn fw_command(fw: &Path, home: &Home, args: &[&str]) -> Command {
     let mut command = Command::new(fw);
     command
@@ -102,9 +76,6 @@ fn last_line(bytes: &[u8]) -> String {
         .to_owned()
 }
 
-/// Plan the stores to upgrade, asking `new_fw` (the built artifact) for
-/// each project's versions. `Err` is a refusal (exit 3) listing every
-/// project that blocks the run.
 pub fn plan(home: &Home, new_fw: &Path, upgrade_postgres: bool) -> Result<Vec<Planned>, String> {
     let projects =
         list_projects(home).map_err(|e| format!("cannot list this home's projects: {e}"))?;
@@ -142,7 +113,7 @@ pub fn plan(home: &Home, new_fw: &Path, upgrade_postgres: bool) -> Result<Vec<Pl
             continue;
         };
         if status["current"].is_null() {
-            continue; // no store yet: nothing to back up or upgrade
+            continue;
         }
         let from = Versions {
             run: json_u32(&status["current"]["run"]),
@@ -197,12 +168,10 @@ fn json_u32(value: &Value) -> Option<u32> {
     value.as_u64().and_then(|v| u32::try_from(v).ok())
 }
 
-/// `projects/<id>/backups`.
 pub fn backups_dir(home: &Home, project_id: &str) -> PathBuf {
     home.project(project_id).root().join("backups")
 }
 
-/// Whether `name` is a backup file name this module writes.
 fn is_backup_name(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".sqlite") else {
         return false;
@@ -220,7 +189,6 @@ fn is_backup_name(name: &str) -> bool {
         && digits(orch)
 }
 
-/// Every backup in `dir`, oldest first (the UTC stamp sorts by name).
 pub fn list_backups(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -235,7 +203,6 @@ pub fn list_backups(dir: &Path) -> Vec<PathBuf> {
     names.into_iter().map(|n| dir.join(n)).collect()
 }
 
-/// Remove all but the [`BACKUPS_KEPT`] newest backups in `dir`.
 fn prune(dir: &Path) -> Result<(), String> {
     let all = list_backups(dir);
     let excess = all.len().saturating_sub(BACKUPS_KEPT);
@@ -245,9 +212,6 @@ fn prune(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Snapshot the planned SQLite store into its project's `backups/` and
-/// return the published path. The file exists, complete and alone, before
-/// this returns; nothing in the store changes.
 pub fn backup(home: &Home, planned: &Planned) -> Result<PathBuf, String> {
     let Backend::Sqlite(source) = &planned.backend else {
         return Err(format!(
@@ -323,8 +287,6 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// `VACUUM INTO` `tmp` from `source` (read-only), then make `tmp` a
-/// rollback-journal file that needs no sidecar, check it, and fsync it.
 fn snapshot(source: &Path, tmp: &Path, expected: Versions) -> Result<(), String> {
     use rusqlite::{Connection, OpenFlags};
     let busy = std::time::Duration::from_secs(5);
@@ -364,8 +326,6 @@ fn snapshot(source: &Path, tmp: &Path, expected: Versions) -> Result<(), String>
         .map_err(|e| format!("cannot fsync {}: {e}", tmp.display()))
 }
 
-/// Upgrade one project's store with the installed `fw db upgrade
-/// --project ID`.
 pub fn upgrade(installed_fw: &Path, home: &Home, planned: &Planned) -> Result<(), String> {
     let id = planned.project_id.as_str();
     let output = fw_command(installed_fw, home, &["db", "upgrade", "--project", id])
@@ -381,8 +341,6 @@ pub fn upgrade(installed_fw: &Path, home: &Home, planned: &Planned) -> Result<()
     }
 }
 
-/// Whether the planned SQLite store no longer records its pre-run
-/// versions (an unreadable store counts as changed, so it is restored).
 pub fn changed(planned: &Planned) -> bool {
     match &planned.backend {
         Backend::Sqlite(path) => sqlite_versions(path).ok() != Some(Some(planned.from)),
@@ -390,8 +348,6 @@ pub fn changed(planned: &Planned) -> bool {
     }
 }
 
-/// Copy `backup` back into the planned SQLite store through the online
-/// backup API, then confirm it records the pre-run versions.
 pub fn restore(planned: &Planned, backup: &Path) -> Result<(), String> {
     let Backend::Sqlite(path) = &planned.backend else {
         return Err(format!(

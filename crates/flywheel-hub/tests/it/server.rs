@@ -1,6 +1,3 @@
-//! End-to-end: a real hub server on 127.0.0.1:0, real HTTP, real
-//! WebSockets, real PTYs running `/bin/sh`.
-
 use crate::support;
 
 use flywheel_hub::vt::{Emulator, TextSource};
@@ -27,7 +24,6 @@ struct TestHub {
     repo: PathBuf,
     addr: SocketAddr,
     token: String,
-    /// `name=value` of a browser login made at start.
     cookie: String,
     http: reqwest::Client,
     stop: Option<oneshot::Sender<()>>,
@@ -175,8 +171,6 @@ impl TestHub {
     }
 }
 
-/// Read frames until the accumulated terminal output contains `needle`.
-/// Returns (output, control messages).
 async fn read_until(ws: &mut Ws, needle: &str) -> (String, Vec<Value>) {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut output = String::new();
@@ -196,7 +190,6 @@ async fn read_until(ws: &mut Ws, needle: &str) -> (String, Vec<Value>) {
     (output, control)
 }
 
-/// Read frames until a control message of `kind` arrives.
 async fn read_control(ws: &mut Ws, kind: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -226,7 +219,6 @@ async fn input(ws: &mut Ws, data: &str) {
 async fn a_client_that_never_finishes_its_request_is_dropped() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let hub = TestHub::start().await;
-    // A request head with no terminating blank line, then silence.
     let mut stalled = TcpStream::connect(hub.addr).await.unwrap();
     stalled
         .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n")
@@ -238,20 +230,14 @@ async fn a_client_that_never_finishes_its_request_is_dropped() {
         .await
         .expect("the hub must close a stalled request");
     assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
-    // Unauthenticated: 3 s for its first head, not the 10 s an
-    // authenticated connection gets.
     let took = started.elapsed();
     assert!(took >= Duration::from_secs(2), "closed too early: {took:?}");
     assert!(took < Duration::from_secs(8), "closed too late: {took:?}");
-    // A real request is served meanwhile and after.
     let ok = hub.http.get(hub.url("/healthz")).send().await.unwrap();
     assert_eq!(ok.status(), StatusCode::OK);
     hub.shutdown().await;
 }
 
-/// A connection stays open only while its requests authenticate: an
-/// unauthenticated answer closes it (its slot is the small pool's); a
-/// token or login cookie keeps it alive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_authenticated_connections_are_kept_alive() {
     let hub = TestHub::start().await;
@@ -283,7 +269,6 @@ async fn only_authenticated_connections_are_kept_alive() {
         .unwrap();
     assert_eq!(bearer.status(), StatusCode::OK);
     assert_eq!(connection(&bearer), "");
-    // A signed-in browser's public pages too.
     let page = hub
         .http
         .get(hub.url("/healthz"))
@@ -324,7 +309,6 @@ async fn everything_but_login_requires_the_token() {
         .unwrap();
     assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
 
-    // Unauthenticated `/` is the login page, not the app.
     let page = get("/").await.unwrap();
     assert_eq!(page.status(), StatusCode::OK);
     let csp = page.headers()["content-security-policy"]
@@ -332,14 +316,11 @@ async fn everything_but_login_requires_the_token() {
         .unwrap()
         .to_owned();
     assert!(csp.contains("frame-ancestors 'none'"));
-    // `no-referrer` would make browsers send `Origin: null` on the login
-    // form post, which the origin guard refuses.
     assert_eq!(page.headers()["referrer-policy"], "same-origin");
     let body = page.text().await.unwrap();
     assert!(body.contains("action=\"/login\""));
     assert!(!body.contains("xterm.js"));
 
-    // The login page's fonts and icon are public.
     for path in [
         "/assets/icon.svg",
         "/assets/vendor/fonts/martian-mono.woff2",
@@ -347,7 +328,6 @@ async fn everything_but_login_requires_the_token() {
         assert_eq!(get(path).await.unwrap().status(), StatusCode::OK, "{path}");
     }
 
-    // A WebSocket without credentials is refused before upgrade.
     assert_eq!(hub.connect("whatever", None, false).await.unwrap_err(), 401);
     hub.shutdown().await;
 }
@@ -364,7 +344,6 @@ async fn pages_refuse_unreadable_query_strings_as_a_page_or_json() {
         } else {
             "signed_out"
         };
-        // A browser gets a page saying what is wrong, with a way back.
         let page = hub
             .http
             .get(hub.url(path))
@@ -391,8 +370,6 @@ async fn pages_refuse_unreadable_query_strings_as_a_page_or_json() {
         );
         assert!(body.contains("href=\"/\""), "{path}: {body}");
         assert!(!body.contains("Failed to"), "{path}: {body}");
-        // A client asking for JSON gets the API's form; one asking for
-        // nothing in particular gets the page.
         let json = hub
             .http
             .get(hub.url(path))
@@ -410,8 +387,6 @@ async fn pages_refuse_unreadable_query_strings_as_a_page_or_json() {
             "{path}"
         );
     }
-    // The sign-in form's body follows the same convention: a field given
-    // twice, or a body that is not a form at all.
     for (content_type, body, message) in [
         (
             "application/x-www-form-urlencoded",
@@ -450,7 +425,6 @@ async fn pages_refuse_unreadable_query_strings_as_a_page_or_json() {
         assert!(page.contains(message), "{content_type}: {page}");
         assert!(!page.contains("Failed to"), "{content_type}: {page}");
     }
-    // A readable query string still works.
     let ok = hub
         .http
         .get(hub.url(&format!("/login?token={}", hub.token)))
@@ -483,7 +457,6 @@ async fn login_trades_the_token_for_a_strict_http_only_cookie() {
     let cookie = ok.headers()[SET_COOKIE].to_str().unwrap().to_owned();
     let name = flywheel_hub::auth::cookie_name(&hub.token);
     assert!(name.starts_with("fw_hub_"), "{name}");
-    // The cookie carries a per-login secret, never the token.
     assert!(cookie.starts_with(&format!("{name}=")), "{cookie}");
     assert!(!cookie.contains(&hub.token), "{cookie}");
     assert_ne!(
@@ -495,7 +468,6 @@ async fn login_trades_the_token_for_a_strict_http_only_cookie() {
     assert_eq!(ok.headers()["cache-control"], "no-store");
     assert!(ok.text().await.unwrap().contains("url=/"));
 
-    // The form login works the same way.
     let form = hub
         .http
         .post(hub.url("/login"))
@@ -507,7 +479,6 @@ async fn login_trades_the_token_for_a_strict_http_only_cookie() {
     assert_eq!(form.status(), StatusCode::OK);
     assert!(form.headers().get(SET_COOKIE).is_some());
 
-    // The cookie opens the app and its assets.
     let app = hub
         .http
         .get(hub.url("/"))
@@ -558,8 +529,6 @@ async fn login_trades_the_token_for_a_strict_http_only_cookie() {
             .unwrap()
             .contains("Max-Age=0")
     );
-    // Logging out ends that login server side (a copied cookie is dead);
-    // other logins are unaffected.
     let after = hub
         .http
         .get(hub.url("/api/workspaces"))
@@ -636,8 +605,6 @@ async fn workspace_crud_validation_and_cross_origin_refusal() {
         StatusCode::CONFLICT
     );
 
-    // A cross-origin browser request may not change state, even with the
-    // credential; same-origin may.
     let evil = hub
         .authed(reqwest::Method::DELETE, &format!("/api/workspaces/{id}"))
         .header(ORIGIN, "http://evil.example")
@@ -672,7 +639,6 @@ async fn shell_session_over_websocket_replays_then_streams_live() {
     assert_eq!(session["command"], json!(["/bin/sh"]));
     assert!(session["live"]["pid"].as_u64().is_some());
 
-    // Cross-origin upgrades are refused; same-origin is accepted.
     assert_eq!(
         hub.connect(&sid, Some("http://evil.example"), true)
             .await
@@ -682,13 +648,10 @@ async fn shell_session_over_websocket_replays_then_streams_live() {
     let origin = hub.origin();
     let mut first = hub.connect(&sid, Some(&origin), true).await.unwrap();
 
-    // Type into the shell; see the evaluated output (not just the echo).
     input(&mut first, "echo hub-$((6*7)); pwd\r").await;
     let (output, _) = read_until(&mut first, "hub-42").await;
     assert!(output.contains("hub-42"), "{output}");
 
-    // A second client attaching later replays what already happened, then
-    // both see new output live.
     let mut second = hub.connect(&sid, Some(&origin), true).await.unwrap();
     let (replay, _) = read_until(&mut second, "hub-42").await;
     assert!(replay.contains(hub.repo.file_name().unwrap().to_str().unwrap()));
@@ -702,7 +665,6 @@ async fn shell_session_over_websocket_replays_then_streams_live() {
         .unwrap();
     assert_eq!(listed["live"]["clients"], 2);
 
-    // Resize from one client is visible to the child.
     second
         .send(Message::Text(
             json!({ "type": "resize", "cols": 101, "rows": 41 })
@@ -711,26 +673,22 @@ async fn shell_session_over_websocket_replays_then_streams_live() {
         ))
         .await
         .unwrap();
-    // The hub applies a socket's resize before input sent after it.
     input(&mut second, "stty size\r").await;
     read_until(&mut first, "41 101").await;
     read_until(&mut second, "41 101").await;
 
-    // Raw binary frames are input too.
     first
         .send(Message::Binary(b"echo bin-$((2+3))\r".to_vec().into()))
         .await
         .unwrap();
     read_until(&mut second, "bin-5").await;
 
-    // A malformed control message is answered, not fatal.
     first
         .send(Message::Text("{\"type\":\"bogus\"}".into()))
         .await
         .unwrap();
     assert_eq!(read_control(&mut first, "error").await["type"], "error");
 
-    // Kill: every client learns the exit; the record keeps the status.
     let kill = hub
         .authed(reqwest::Method::POST, &format!("/api/sessions/{sid}/kill"))
         .send()
@@ -765,7 +723,6 @@ async fn shell_session_over_websocket_replays_then_streams_live() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // Nothing is left to kill: a no-op is a conflict, not 202.
     let again = hub
         .authed(reqwest::Method::POST, &format!("/api/sessions/{sid}/kill"))
         .send()
@@ -773,13 +730,11 @@ async fn shell_session_over_websocket_replays_then_streams_live() {
         .unwrap();
     assert_eq!(again.status(), StatusCode::CONFLICT);
 
-    // An exited session still replays its scrollback and the exit.
     let mut late = hub.connect(&sid, Some(&origin), true).await.unwrap();
     let (replay, _) = read_until(&mut late, "bin-5").await;
     assert!(replay.contains("hub-42"));
     read_control(&mut late, "exit").await;
 
-    // Delete removes the record and the terminal.
     let deleted = hub
         .authed(reqwest::Method::DELETE, &format!("/api/sessions/{sid}"))
         .send()
@@ -827,7 +782,6 @@ async fn session_requests_are_validated() {
         StatusCode::INTERNAL_SERVER_ERROR
     );
 
-    // A workspace with a running session cannot be deleted.
     let session = hub
         .create_session(workspace_id, Some(vec!["/bin/sh", "-c", "sleep 30"]))
         .await;
@@ -868,7 +822,6 @@ async fn shutdown_hangs_up_sessions_and_state_survives_restart() {
         .await;
     let pid = session["live"]["pid"].as_u64().unwrap() as i32;
     let sid = session["id"].as_str().unwrap().to_owned();
-    // Keep a client attached: shutdown must not wait on it forever.
     let mut client = hub.connect(&sid, None, true).await.unwrap();
     read_until(&mut client, &pid.to_string()).await;
 
@@ -889,7 +842,6 @@ async fn shutdown_hangs_up_sessions_and_state_survives_restart() {
         .unwrap();
     let record = &list["sessions"][0];
     assert_eq!(record["id"], sid.as_str());
-    // Recorded as stopped by the hub, not as killed by its own hangup.
     assert_eq!(record["state"], "stopped", "{record}");
     assert!(record["live"].is_null());
     let workspaces: Value = restarted
@@ -901,7 +853,6 @@ async fn shutdown_hangs_up_sessions_and_state_survives_restart() {
         .await
         .unwrap();
     assert_eq!(workspaces["workspaces"][0]["id"], workspace_id.as_str());
-    // The token persisted too: the same credential still works.
     assert_eq!(
         std::fs::read_to_string(state_path(&restarted.state_dir, "token"))
             .unwrap()
@@ -936,7 +887,6 @@ async fn client_close_completes_the_closing_handshake() {
         .unwrap();
     read_until(&mut client, "up").await;
     client.close(None).await.unwrap();
-    // The server answers with its own Close frame, then ends the stream.
     let mut saw_close = false;
     while let Some(frame) = timeout(Duration::from_secs(10), client.next())
         .await
@@ -977,7 +927,6 @@ async fn deleting_a_workspace_frees_its_exited_sessions() {
         assert!(Instant::now() < deadline, "never exited: {view}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // The exited terminal is still attachable before the delete...
     drop(hub.connect(&sid, None, true).await.unwrap());
     let deleted = hub
         .authed(
@@ -988,7 +937,6 @@ async fn deleting_a_workspace_frees_its_exited_sessions() {
         .await
         .unwrap();
     assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
-    // ...and gone with it afterwards, not pinned in the live map.
     assert_eq!(hub.connect(&sid, None, true).await.unwrap_err(), 404);
     hub.shutdown().await;
 }
@@ -1009,7 +957,6 @@ async fn api_errors_are_json_and_edge_inputs_are_handled() {
         .unwrap();
     let workspace_id = created["id"].as_str().unwrap().to_owned();
 
-    // Body rejections answer in the same {"error": ...} JSON as the rest.
     for (body, status) in [
         ("garbage", StatusCode::BAD_REQUEST),
         (
@@ -1028,8 +975,6 @@ async fn api_errors_are_json_and_edge_inputs_are_handled() {
         let error: Value = response.json().await.expect("JSON error body");
         assert!(error["error"].as_str().is_some_and(|e| !e.is_empty()));
     }
-    // So do unknown endpoints, wrong methods, bad upgrades, and bad kinds;
-    // and no message carries axum's boilerplate lead-in.
     for (method, path, body, status, says) in [
         (
             reqwest::Method::GET,
@@ -1073,7 +1018,6 @@ async fn api_errors_are_json_and_edge_inputs_are_handled() {
             StatusCode::NOT_FOUND,
             "zzz",
         ),
-        // Query strings serde cannot read: JSON, in the caller's words.
         (
             reqwest::Method::GET,
             "/api/plugins/x/logs?limit=abc",
@@ -1108,7 +1052,6 @@ async fn api_errors_are_json_and_edge_inputs_are_handled() {
         assert!(!message.contains("Failed to"), "{path}: {message}");
     }
 
-    // A zero size means "default", not a 1x1 terminal.
     let zero: Value = hub
         .authed(reqwest::Method::POST, "/api/sessions")
         .json(&json!({ "workspace_id": workspace_id, "cols": 0, "rows": 0,
@@ -1122,7 +1065,6 @@ async fn api_errors_are_json_and_edge_inputs_are_handled() {
     assert_eq!(zero["live"]["cols"], 120);
     assert_eq!(zero["live"]["rows"], 32);
 
-    // The running session's repo cannot be dropped from the workspace.
     let patch = |repos: Value| {
         let request = hub
             .authed(
@@ -1137,7 +1079,6 @@ async fn api_errors_are_json_and_edge_inputs_are_handled() {
     hub.shutdown().await;
 }
 
-/// Write an executable script standing in for an agent CLI.
 fn fake_agent(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     support::write_script(&path, &format!("#!/bin/sh\n{body}\n"));
@@ -1200,8 +1141,6 @@ async fn agent_sessions_launch_their_cli_and_report_availability() {
     let mut ws = hub.connect(id, None, true).await.unwrap();
     let repo = hub.repo.canonicalize().unwrap();
     let (output, _) = read_until(&mut ws, &format!("session={id}")).await;
-    // The hub names the conversation; without a report command (library
-    // use) no hooks are injected.
     let conversation = session["agent_session_id"].as_str().unwrap();
     assert_eq!(conversation.len(), 36, "{session}");
     assert!(
@@ -1215,7 +1154,6 @@ async fn agent_sessions_launch_their_cli_and_report_availability() {
     input(&mut ws, "ping-through-agent\r").await;
     read_until(&mut ws, "ping-through-agent").await;
 
-    // An agent that is not installed is a clear 400, not a spawn failure.
     let response = hub
         .authed(reqwest::Method::POST, "/api/sessions")
         .json(&json!({ "workspace_id": workspace_id, "kind": "codex" }))
@@ -1231,7 +1169,6 @@ async fn agent_sessions_launch_their_cli_and_report_availability() {
             .contains("codex is not installed"),
         "{error}"
     );
-    // Agents run their CLI: an argv alongside is refused, as is an unknown kind.
     for body in [json!({ "workspace_id": workspace_id, "kind": "claude", "command": ["/bin/sh"] })]
     {
         let response = hub
@@ -1250,7 +1187,6 @@ async fn agent_sessions_launch_their_cli_and_report_availability() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    // The kind survives in the listing.
     let listed: Value = hub
         .authed(reqwest::Method::GET, "/api/sessions")
         .send()
@@ -1303,7 +1239,6 @@ async fn sessions_rename_over_patch() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    // Cross-origin renames are refused like every other write.
     let response = hub
         .authed(reqwest::Method::PATCH, &path)
         .header(ORIGIN, "http://evil.example")
@@ -1347,7 +1282,6 @@ async fn repo_check_validates_a_single_path() {
 
     assert_eq!(ok["git"], true);
 
-    // A plain directory is a folder too, flagged as not a git repo.
     let plain = hub.repo.parent().unwrap().join("plain");
     std::fs::create_dir_all(&plain).unwrap();
     let not_git = check(plain.display().to_string()).await;
@@ -1363,7 +1297,6 @@ async fn repo_check_validates_a_single_path() {
             .unwrap()
             .contains("not a directory")
     );
-    // The folders spelling of the same check.
     let folders = hub
         .authed(reqwest::Method::GET, "/api/folders/check")
         .query(&[("path", plain.display().to_string())])
@@ -1377,7 +1310,6 @@ async fn repo_check_validates_a_single_path() {
     assert_eq!(check("relative/path".into()).await["ok"], false);
     assert_eq!(check(String::new()).await["ok"], false);
 
-    // No `path` at all still answers 200 JSON, not a plain-text rejection.
     let missing = hub
         .authed(reqwest::Method::GET, "/api/repos/check")
         .send()
@@ -1398,9 +1330,6 @@ async fn repo_check_validates_a_single_path() {
     hub.shutdown().await;
 }
 
-/// The folder picker: subdirectories (never files) of a hub-side path,
-/// and suggestions led by the folders workspaces use; neither without a
-/// credential.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn folder_picker_lists_directories_and_suggests_used_folders() {
     let hub = TestHub::start().await;
@@ -1525,7 +1454,6 @@ async fn restart_relaunches_an_ended_session_in_place() {
         .send()
     };
 
-    // Still running: refused.
     assert_eq!(
         restart(sid.clone()).await.unwrap().status(),
         StatusCode::CONFLICT
@@ -1544,7 +1472,6 @@ async fn restart_relaunches_an_ended_session_in_place() {
     assert_eq!(view["name"], session["name"]);
     assert_eq!(view["state"], "running");
     assert_eq!(view["live"]["cols"], 90);
-    // One record, not a look-alike second one.
     let list: Value = hub
         .authed(reqwest::Method::GET, "/api/sessions")
         .send()
@@ -1555,8 +1482,6 @@ async fn restart_relaunches_an_ended_session_in_place() {
         .unwrap();
     assert_eq!(list["sessions"].as_array().unwrap().len(), 1);
 
-    // The relaunched process answers on the same session id, with fresh
-    // scrollback (the first run's output is not replayed).
     let mut client = hub.connect(&sid, None, true).await.unwrap();
     let (replay, _) = read_until(&mut client, "ready").await;
     assert!(!replay.contains("got-one"), "{replay:?}");
@@ -1565,7 +1490,6 @@ async fn restart_relaunches_an_ended_session_in_place() {
     assert_eq!(read_control(&mut client, "exit").await["code"], 3);
     wait_state(&hub, &sid, "exited").await;
 
-    // A session left stopped by a hub restart relaunches too.
     let (dir, state_dir, repo) = hub.shutdown().await;
     let hub = TestHub::start_in(dir, state_dir, repo).await;
     let long = hub
@@ -1600,8 +1524,6 @@ async fn restart_relaunches_an_ended_session_in_place() {
     hub.shutdown().await;
 }
 
-// --- terminal state: snapshots on attach, rendered text -----------------------
-
 impl TestHub {
     async fn screen(&self, sid: &str, query: &str) -> Value {
         let response = self
@@ -1616,7 +1538,6 @@ impl TestHub {
         response.json().await.unwrap()
     }
 
-    /// Poll the server's rendered screen until `done` holds.
     async fn wait_screen(&self, sid: &str, done: impl Fn(&Value) -> bool) -> Value {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -1633,15 +1554,12 @@ impl TestHub {
     }
 }
 
-/// A client-side terminal fed from a WebSocket: starts from the snapshot
-/// header's size, then replays every binary frame.
 struct Viewer {
     term: Emulator,
     header: Value,
 }
 
 impl Viewer {
-    /// Attach; the first message must be the snapshot header.
     async fn attach(hub: &TestHub, sid: &str) -> (Self, Ws) {
         let origin = hub.origin();
         let mut ws = hub.connect(sid, Some(&origin), true).await.unwrap();
@@ -1667,8 +1585,6 @@ impl Viewer {
                 "alt_screen": text.alt_screen, "title": text.title, "modes": text.modes })
     }
 
-    /// Replay frames until this viewer shows exactly what the server's
-    /// emulator shows and `done` holds for it.
     async fn converge(
         &mut self,
         ws: &mut Ws,
@@ -1708,9 +1624,6 @@ fn lines_of(screen: &Value) -> Vec<String> {
         .collect()
 }
 
-/// A full-screen program in plain sh: draws on the alternate screen with
-/// colours, a title, bracketed paste and SGR mouse on, waits for a line of
-/// input, then restores the shell screen.
 const FULL_SCREEN_SCRIPT: &str = r#"
 printf 'before-alt 1\r\nbefore-alt 2\r\n'
 printf '\033[?1049h\033[?2004h\033[?1002h\033[?1006h\033[?1h\033]2;tui-title\007'
@@ -1752,8 +1665,6 @@ async fn a_reattached_client_sees_the_same_full_screen_program() {
         );
     }
 
-    // Two clients attach after the fact (one, then a reattach): each
-    // rebuilds the alternate screen, cursor, modes, and title exactly.
     for _ in 0..2 {
         let (mut viewer, mut socket) = Viewer::attach(&hub, &sid).await;
         assert_eq!(viewer.header["alt_screen"], true);
@@ -1764,8 +1675,6 @@ async fn a_reattached_client_sees_the_same_full_screen_program() {
         drop(socket);
     }
 
-    // Live output continues the snapshot with no gap: leaving the
-    // alternate screen restores the shell rows the snapshot carried.
     let (mut viewer, mut socket) = Viewer::attach(&hub, &sid).await;
     viewer.converge(&mut socket, &hub, &sid, |_| true).await;
     input(&mut socket, "yes\r").await;
@@ -1835,7 +1744,6 @@ async fn a_reattached_client_sees_the_same_vim_screen() {
         "{seen}"
     );
 
-    // Drive vim through the reattached client: jump to the end, then quit.
     input(&mut socket, "G").await;
     viewer
         .converge(&mut socket, &hub, &sid, |s| {
@@ -1881,7 +1789,6 @@ async fn screen_text_sources_and_validation() {
     assert_eq!(visible["rows"], 24);
     assert_eq!(visible["lines"].as_array().unwrap().len(), 24);
 
-    // Recent joins the soft-wrapped 100-char line and reaches into history.
     let recent = hub.screen(&sid, "?source=recent&lines=3").await;
     assert_eq!(recent["source"], "recent");
     assert_eq!(lines_of(&recent), ["row 59", "row 60", long.as_str()]);
@@ -1933,7 +1840,6 @@ async fn screen_text_sources_and_validation() {
     hub.shutdown().await;
 }
 
-/// The next text message (skipping nothing else: binary is an error here).
 async fn next_text(ws: &mut Ws) -> Value {
     match timeout(Duration::from_secs(30), ws.next()).await {
         Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str(&text).unwrap(),
@@ -1941,7 +1847,6 @@ async fn next_text(ws: &mut Ws) -> Value {
     }
 }
 
-/// Read exactly `len` bytes of binary frames (the snapshot).
 async fn read_snapshot(ws: &mut Ws, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     while out.len() < len {
@@ -1959,8 +1864,6 @@ async fn read_snapshot(ws: &mut Ws, len: usize) -> Vec<u8> {
 async fn a_client_that_falls_behind_gets_the_screen_alone_and_catches_up() {
     let hub = TestHub::start().await;
     let ws = hub.create_workspace("lag").await;
-    // History first (a large snapshot), then, on cue, a flood far past the
-    // broadcast depth while the client is not reading.
     let script = "i=0; while [ $i -lt 3000 ]; do echo \"history line $i with some padding\"; \
                   i=$((i+1)); done; read go; \
                   yes 'flood flood flood flood flood flood flood flood' | head -c 40000000; \
@@ -1992,7 +1895,6 @@ async fn a_client_that_falls_behind_gets_the_screen_alone_and_catches_up() {
     read_snapshot(&mut socket, first).await;
 
     input(&mut socket, "go\r").await;
-    // Stop reading until the flood is over.
     hub.wait_screen(&sid, |s| {
         s["lines"]
             .as_array()
@@ -2057,8 +1959,6 @@ async fn input_is_pasted_bracketed_only_when_the_program_asked() {
     let hub = TestHub::start().await;
     let ws = hub.create_workspace("input").await;
     let workspace_id = ws["id"].as_str().unwrap().to_owned();
-    // `cat -v` shows exactly what arrives (ESC as `^[`); echo off so only
-    // cat's copy is on screen.
     let bracketed = hub
         .create_session(
             &workspace_id,
@@ -2084,11 +1984,8 @@ async fn input_is_pasted_bracketed_only_when_the_program_asked() {
         .wait_screen(&sid, |s| lines_of(s).iter().any(|l| l.contains("201~")))
         .await;
     let lines = lines_of(&screen);
-    // One paste: the embedded end marker was dropped, newlines became CR
-    // (the tty turns them into line ends), Enter followed separately.
     assert!(lines.contains(&"^[[200~one".to_owned()), "{lines:?}");
     assert!(lines.contains(&"twothree^[[201~".to_owned()), "{lines:?}");
-    // Raw input is passed through untouched.
     let (status, body) =
         send_input(&hub, &sid, json!({"data": "\u{1b}[Araw\n", "paste": false})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -2096,7 +1993,6 @@ async fn input_is_pasted_bracketed_only_when_the_program_asked() {
     hub.wait_screen(&sid, |s| lines_of(s).iter().any(|l| l == "^[[Araw"))
         .await;
 
-    // A program that did not enable bracketed paste gets plain lines.
     let plain = hub
         .create_session(
             &workspace_id,
@@ -2113,7 +2009,6 @@ async fn input_is_pasted_bracketed_only_when_the_program_asked() {
         .await;
     assert!(lines_of(&screen).contains(&"a".to_owned()));
 
-    // Refusals.
     let (status, _) = send_input(&hub, &sid, json!({"data": ""})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = send_input(&hub, "missing", json!({"data": "x"})).await;
@@ -2151,8 +2046,6 @@ async fn a_clean_shutdown_restores_shells_in_place_on_the_next_open() {
     let eid = exited["id"].as_str().unwrap().to_owned();
     wait_state(&hub, &eid, "exited").await;
     send_input(&hub, &sid, json!({"data": "cd sub", "enter": true})).await;
-    // Typed only at the prompt after the cd: typed ahead, its echo comes
-    // before that prompt and the output lands on the prompt's line.
     hub.wait_screen(&sid, |s| {
         let lines: Vec<String> = lines_of(s).into_iter().filter(|l| !l.is_empty()).collect();
         lines.iter().any(|l| l == "$ cd sub") && lines.last().is_some_and(|l| l == "$")
@@ -2167,7 +2060,6 @@ async fn a_clean_shutdown_restores_shells_in_place_on_the_next_open() {
     let raw = std::fs::read_to_string(state_dir.join("state.json")).unwrap();
     assert!(raw.contains("\"clean\": true"), "{raw}");
 
-    // What `fw hub serve` does on start.
     let mut options = HubOptions::new(state_dir.clone());
     options.default_shell = vec!["/bin/sh".into()];
     let reopened = support::open_hub(options);
@@ -2184,7 +2076,6 @@ async fn a_clean_shutdown_restores_shells_in_place_on_the_next_open() {
     let order: Vec<&str> = views.iter().map(|v| v.record.id.as_str()).collect();
     assert_eq!(order, [sid.as_str(), cid.as_str(), eid.as_str()]);
     assert!(views[0].record.state.is_running() && views[0].live.is_some());
-    // What it is stays recorded; the shell runs in its place.
     assert_eq!(
         views[1].record.command,
         vec!["/bin/sh", "-c", "echo ran; sleep 300"]
@@ -2194,13 +2085,10 @@ async fn a_clean_shutdown_restores_shells_in_place_on_the_next_open() {
         Some(vec!["/bin/sh".to_owned()])
     );
     assert!(!views[2].record.state.is_running());
-    // A second restore finds nothing left to do.
     assert!(reopened.restore_sessions().is_empty());
     reopened.shutdown(Duration::from_secs(4));
     drop(reopened);
 
-    // A hub that died leaves its sessions recorded `running`: loaded back
-    // as stopped, but not restored.
     let path = state_dir.join("state.json");
     let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     for session in doc["sessions"].as_array_mut().unwrap() {
@@ -2237,7 +2125,6 @@ async fn a_missing_directory_is_refused_not_replaced_by_home() {
         .create_session(&workspace_id, Some(vec!["/bin/sh", "-c", "exit 0"]))
         .await;
     let sid = session["id"].as_str().unwrap().to_owned();
-    // The live view reports where the process is.
     let live = hub.create_session(&workspace_id, None).await;
     let lid = live["id"].as_str().unwrap().to_owned();
     let repo = hub.repo.canonicalize().unwrap();
@@ -2288,7 +2175,6 @@ async fn a_missing_directory_is_refused_not_replaced_by_home() {
         body["error"].as_str().unwrap().contains("no longer exists"),
         "{body}"
     );
-    // Nothing was started, and the record did not change.
     let sessions: Value = hub
         .authed(reqwest::Method::GET, "/api/sessions")
         .send()
@@ -2324,7 +2210,6 @@ async fn workspaces_hold_plain_folders_and_sessions_open_in_them() {
     assert_eq!(ws["folders"][0]["git"], true);
     assert_eq!(ws["folders"][1]["git"], false);
     assert!(ws["folders"][1].get("name").is_none());
-    // The legacy mirror lists every folder.
     assert_eq!(ws["repos"][1], plain.to_str().unwrap());
     let response = hub
         .authed(reqwest::Method::POST, "/api/sessions")
@@ -2335,7 +2220,6 @@ async fn workspaces_hold_plain_folders_and_sessions_open_in_them() {
     assert_eq!(response.status(), StatusCode::CREATED);
     let session: Value = response.json().await.unwrap();
     assert_eq!(session["cwd"], plain.to_str().unwrap());
-    // `git init` shows on the next listing.
     std::fs::create_dir(plain.join(".git")).unwrap();
     let listed: Value = hub
         .authed(reqwest::Method::GET, "/api/workspaces")
@@ -2406,7 +2290,6 @@ async fn vscode_workspaces_import_list_and_update() {
     assert_eq!(folders[1]["git"], false);
     let skipped = report["skipped"].as_array().unwrap();
     assert_eq!(skipped.len(), 3, "{report}");
-    // A second entry for the same folder is reported, not lost.
     assert_eq!(skipped[0]["entry"], "../app/");
     assert_eq!(skipped[0]["reason"], "the same folder as ../app");
     assert_eq!(skipped[1]["entry"], "../gone");
@@ -2419,11 +2302,9 @@ async fn vscode_workspaces_import_list_and_update() {
             .contains("ssh-remote+box")
     );
 
-    // Again: refused without update.
     let (status, again) = import(json!({ "path": file })).await;
     assert_eq!(status, StatusCode::CONFLICT, "{again}");
 
-    // The picker lists both files, the importable one with its workspace.
     let listed: Value = hub
         .authed(reqwest::Method::GET, "/api/code-workspaces")
         .send()
@@ -2439,7 +2320,6 @@ async fn vscode_workspaces_import_list_and_update() {
     assert!(found[0]["error"].as_str().unwrap().contains("invalid JSON"));
     assert_eq!(found[1]["path"], file.to_str().unwrap());
     assert_eq!(found[1]["folders"], 4);
-    // Resolved as the hub stores them (for the UI's update preview).
     assert_eq!(found[1]["paths"][0], repo.to_str().unwrap());
     assert_eq!(found[1]["paths"][1], notes.to_str().unwrap());
     assert_eq!(found[1]["skipped"], 1);
@@ -2452,8 +2332,6 @@ async fn vscode_workspaces_import_list_and_update() {
         .unwrap();
     assert_eq!(elsewhere.status(), StatusCode::BAD_REQUEST);
 
-    // Update replaces the folders -- but not out from under a running
-    // session.
     let session: Value = hub
         .authed(reqwest::Method::POST, "/api/sessions")
         .json(&json!({ "workspace_id": ws["id"], "repo": notes, "command": ["/bin/sh"] }))
@@ -2487,7 +2365,6 @@ async fn vscode_workspaces_import_list_and_update() {
         "label dropped with the file's"
     );
 
-    // A file with nothing importable, and a relative path, are 400s.
     std::fs::write(&file, r#"{"folders": [{"path": "../gone"}]}"#).unwrap();
     let (status, none) = import(json!({ "path": file, "name": "other" })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -2500,8 +2377,6 @@ async fn vscode_workspaces_import_list_and_update() {
     let (status, _) = import(json!({ "path": "personal.code-workspace" })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // A folder moved away after import is listed as missing (not as a
-    // plain folder), and a session there is refused saying so.
     std::fs::rename(&repo, code.join("app-moved")).unwrap();
     let listed: Value = hub
         .authed(reqwest::Method::GET, "/api/workspaces")

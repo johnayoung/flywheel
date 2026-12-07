@@ -1,20 +1,12 @@
-//! Claude Code permission rules (`Tool` or `Tool(specifier)`, claude
-//! 2.1.306): parsing and the checks the hub makes before writing one, how
-//! a rule matches a request, how dangerous it is, and the sentence that
-//! says what it lets the agent do.
-
 use super::shell::{self, Word};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
-/// Longest rule the hub writes.
 pub const MAX_RULE_CHARS: usize = 1000;
 
-/// A parsed rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
     pub tool: String,
-    /// What is inside the parentheses (literal: no escaping).
     pub spec: Option<String>,
 }
 
@@ -27,13 +19,9 @@ impl std::fmt::Display for Rule {
     }
 }
 
-/// Tools whose path rules never match (Claude Code checks `Edit` and
-/// `Read` only) -- a rule for one is accepted by Claude and does nothing.
 const PATH_RULES_NEVER_MATCH: &[&str] = &["Write", "NotebookEdit", "MultiEdit", "Glob"];
 
 impl Rule {
-    /// Parse and check an allow rule the hub may write. Refused: what
-    /// Claude Code would skip or never match.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let raw = raw.trim();
         if raw.is_empty() {
@@ -63,7 +51,6 @@ impl Rule {
             return Err(format!("{raw:?}: not a tool name"));
         }
         if tool.contains('*') {
-            // Allow globs only count after a literal `mcp__<server>__`.
             let anchored = tool
                 .strip_prefix("mcp__")
                 .and_then(|rest| rest.split_once("__"))
@@ -110,8 +97,6 @@ impl Rule {
         })
     }
 
-    /// The same rule as Claude Code reads it: `Bash(x:*)` is `Bash(x *)`,
-    /// `Bash(*)` is `Bash`.
     pub fn canonical(&self) -> String {
         match (&self.tool[..], self.spec.as_deref()) {
             ("Bash", Some(spec)) => {
@@ -127,19 +112,15 @@ impl Rule {
     }
 }
 
-/// `Bash(command:...)`: a parameter rule (deny / ask only).
 fn param_form(spec: &str) -> bool {
     spec.split_once(':')
         .is_some_and(|(name, _)| name.trim() == "command" || name.trim() == "run_in_background")
 }
 
-/// A Bash specifier holding more than one simple command.
 fn compound(spec: &str) -> bool {
     shell::split(&bash_pattern(spec)).is_ok_and(|parts| parts.len() > 1)
 }
 
-/// A Bash specifier with a trailing `:*` written the way the dialog does
-/// (` *`).
 pub fn bash_pattern(spec: &str) -> String {
     match spec.strip_suffix(":*") {
         Some(head) => format!("{head} *"),
@@ -147,7 +128,6 @@ pub fn bash_pattern(spec: &str) -> String {
     }
 }
 
-/// Whether two rules are the same rule (canonically).
 pub fn same(a: &str, b: &str) -> bool {
     match (Rule::parse_any(a), Rule::parse_any(b)) {
         (Some(a), Some(b)) => a.canonical() == b.canonical(),
@@ -156,8 +136,6 @@ pub fn same(a: &str, b: &str) -> bool {
 }
 
 impl Rule {
-    /// Parse any rule found in a settings file (deny and ask rules too),
-    /// without the allow-rule checks.
     pub fn parse_any(raw: &str) -> Option<Self> {
         let raw = raw.trim();
         match raw.find('(') {
@@ -174,9 +152,6 @@ impl Rule {
     }
 }
 
-// --- matching ----------------------------------------------------------------
-
-/// `*` matches any text (spaces too); anything else is literal.
 fn glob(pattern: &[char], text: &[char]) -> bool {
     let (mut p, mut t) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
@@ -198,9 +173,6 @@ fn glob(pattern: &[char], text: &[char]) -> bool {
     pattern[p..].iter().all(|&c| c == '*')
 }
 
-/// Whether Bash pattern `spec` matches one simple command (wrappers
-/// already stripped), as Claude Code documents it: `*` is any text, and a
-/// lone trailing ` *` also matches the bare command.
 pub fn bash_matches(spec: &str, command: &str) -> bool {
     let pattern = bash_pattern(spec);
     let command = command.trim();
@@ -217,14 +189,12 @@ pub fn bash_matches(spec: &str, command: &str) -> bool {
     false
 }
 
-/// `**` any path, `*` any text within one segment, `?` one character.
 fn path_glob(pattern: &str, path: &str) -> bool {
     fn go(p: &[u8], t: &[u8]) -> bool {
         match p.split_first() {
             None => t.is_empty(),
             Some((b'*', rest)) if rest.first() == Some(&b'*') => {
                 let rest = &rest[1..];
-                // `**/` also matches no directory at all.
                 if let Some(after) = rest.strip_prefix(&b"/"[..])
                     && go(after, t)
                 {
@@ -242,21 +212,14 @@ fn path_glob(pattern: &str, path: &str) -> bool {
     go(pattern.as_bytes(), path.as_bytes())
 }
 
-/// Where the rule's paths are anchored: the session's primary working
-/// directory (`/path` in project and local settings), the settings file's
-/// own anchor (`/path` in user settings means `~/.claude/path`), and home.
 #[derive(Debug, Clone)]
 pub struct Anchors {
     pub cwd: PathBuf,
-    /// What a single leading `/` means in the file the rule is in.
     pub slash: PathBuf,
     pub home: PathBuf,
-    /// Secret directories wherever they live, each with what it holds:
-    /// the agents' config dirs and the hub's state dir (its token).
     pub secrets: Vec<(PathBuf, &'static str)>,
 }
 
-/// The absolute glob a path specifier stands for.
 pub fn absolute_pattern(spec: &str, anchors: &Anchors) -> String {
     let join = |base: &Path, rest: &str| {
         let base = base.to_string_lossy();
@@ -278,15 +241,12 @@ pub fn absolute_pattern(spec: &str, anchors: &Anchors) -> String {
     } else if let Some(rest) = spec.strip_prefix("./") {
         join(&anchors.cwd, rest)
     } else if !spec.contains('/') {
-        // A bare name matches at any depth (gitignore).
         join(&anchors.cwd, &format!("**/{spec}"))
     } else {
         join(&anchors.cwd, spec)
     }
 }
 
-/// The literal directory a path glob starts with (before its first glob
-/// character).
 fn literal_root(pattern: &str) -> PathBuf {
     let cut = pattern.find(['*', '?', '[']).unwrap_or(pattern.len());
     let head = &pattern[..cut];
@@ -300,7 +260,6 @@ fn literal_root(pattern: &str) -> PathBuf {
     }
 }
 
-/// Lexically normalized (`.` and `..` resolved without touching disk).
 pub fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -315,23 +274,16 @@ pub fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// A pending request, as rules see it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Target {
-    /// A shell command line.
     Command { command: String },
-    /// A file the agent edits or creates (absolute).
     Edit { path: PathBuf },
-    /// A file or directory the agent reads (absolute).
     Read { path: PathBuf },
-    /// A URL the agent fetches.
     Fetch { url: String },
-    /// Any other tool (an MCP tool, WebSearch, ...), by name.
     Tool { name: String },
 }
 
-/// The host of a URL (lowercase, no trailing dot).
 pub fn url_host(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url.trim()).ok()?;
     let host = parsed
@@ -353,8 +305,6 @@ fn domain_matches(pattern: &str, host: &str) -> bool {
     p.len() == h.len() && p.iter().zip(&h).all(|(p, h)| *p == "*" || p == h)
 }
 
-/// Whether `rule` covers `target` (for Bash: every simple command of the
-/// line it would need to approve; `None` when the line cannot be read).
 pub fn covers(rule: &Rule, target: &Target, anchors: &Anchors) -> bool {
     match (rule.tool.as_str(), target) {
         ("Bash", Target::Command { command }) => match &rule.spec {
@@ -406,12 +356,8 @@ pub fn covers(rule: &Rule, target: &Target, anchors: &Anchors) -> bool {
     }
 }
 
-/// Whether everything `narrow` matches, `broad` matches too (read with
-/// `narrow`'s `*` as text `broad` must cover): an allow rule that makes
-/// another redundant, or a deny / ask rule that overrides an allow.
 pub fn subsumes(broad: &Rule, narrow: &Rule, anchors: &Anchors) -> bool {
     if broad.tool != narrow.tool {
-        // `mcp__github` covers `mcp__github__x` and `mcp__github__*`.
         return broad.spec.is_none()
             && narrow.spec.is_none()
             && broad.tool.starts_with("mcp__")
@@ -438,7 +384,6 @@ pub fn subsumes(broad: &Rule, narrow: &Rule, anchors: &Anchors) -> bool {
         "WebFetch" => match (b.strip_prefix("domain:"), n.strip_prefix("domain:")) {
             (Some(b), Some(n)) => {
                 domain_matches(b, n.trim().trim_start_matches("*.")) && {
-                    // `*.x.com` is covered by `*.x.com` (above) or a broader glob.
                     !n.trim().starts_with("*.") || b.trim().starts_with("*.") || b.trim() == "*"
                 }
             }
@@ -448,7 +393,6 @@ pub fn subsumes(broad: &Rule, narrow: &Rule, anchors: &Anchors) -> bool {
     }
 }
 
-/// Words as written, one space apart.
 pub fn words_raw(words: &[Word]) -> String {
     words
         .iter()
@@ -457,14 +401,9 @@ pub fn words_raw(words: &[Word]) -> String {
         .join(" ")
 }
 
-// --- risk ----------------------------------------------------------------------
-
-/// How a rule's breadth is judged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Risk {
-    /// Never proposed by the hub; written only after the rule is typed.
     pub dangerous: bool,
-    /// Why (empty when it is not dangerous).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub reason: String,
 }
@@ -484,18 +423,12 @@ impl Risk {
     }
 }
 
-/// How a dangerous command family counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reach {
-    /// Any wildcard rule within the family (`git push origin x *` too).
     Family,
-    /// Only a rule at least as broad as the entry (`python *`, not
-    /// `python -m pytest *`).
     Covers,
 }
 
-/// Commands no wildcard rule may reach without a typed confirmation (and
-/// `exact`: no exact rule either). The denylist: never auto-proposed.
 const DANGEROUS: &[(&[&str], Reach, bool, &str)] = &[
     (&["sudo"], Reach::Family, true, "runs anything as root"),
     (
@@ -803,11 +736,8 @@ const DANGEROUS: &[(&[&str], Reach, bool, &str)] = &[
         true,
         "publishes a package",
     ),
-    // The hub's own CLI: starts any process, types into other sessions,
-    // prints the hub's token, and edits these very rules.
     (&["fw"], Reach::Family, true, HUB_CLI),
     (&["flywheel"], Reach::Family, true, HUB_CLI),
-    // Programs and subcommands that run any command they are given.
     (&["find"], Reach::Family, false, FIND_WHY),
     (
         &["git", "submodule", "foreach"],
@@ -928,18 +858,12 @@ const DANGEROUS: &[(&[&str], Reach, bool, &str)] = &[
     ),
 ];
 
-/// Why the hub's own CLI is never auto-allowed.
 const HUB_CLI: &str =
     "controls the hub: starts any process, types into other sessions, prints the hub's token";
-/// Why a `find` wildcard is never auto-allowed.
 const FIND_WHY: &str = "deletes, writes, or runs commands on what it finds";
 
-/// Interpreters whose versioned names (`python3.12`, `perl5.36`) run the
-/// same code: judged by their base name.
 const VERSIONED: &[&str] = &["python", "pypy", "perl", "ruby", "node", "php"];
 
-/// A program word judged by name: `/usr/bin/rm` and `./rm` are rm,
-/// `python3.12` is python.
 fn program_name(word: &str) -> String {
     let name = word.rsplit('/').next().unwrap_or(word);
     let base = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
@@ -949,8 +873,6 @@ fn program_name(word: &str) -> String {
     name.to_owned()
 }
 
-/// This hub's own executable name (`fw`, `flywheel`, or however it was
-/// installed): judged like the hub CLI.
 fn hub_exe_name() -> Option<&'static str> {
     static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {
@@ -961,7 +883,6 @@ fn hub_exe_name() -> Option<&'static str> {
     .as_deref()
 }
 
-/// `git push` flags that rewrite or delete what others have.
 const FORCE_FLAGS: &[&str] = &[
     "--force",
     "-f",
@@ -972,8 +893,6 @@ const FORCE_FLAGS: &[&str] = &[
     "--prune",
 ];
 
-/// A rule's literal words (before its first `*`): `(texts, whether the
-/// last one is cut short by the wildcard, whether there is a wildcard)`.
 fn literal_words(spec: &str) -> Option<(Vec<String>, bool, bool)> {
     let pattern = bash_pattern(spec);
     let wildcard = pattern.contains('*');
@@ -985,12 +904,8 @@ fn literal_words(spec: &str) -> Option<(Vec<String>, bool, bool)> {
     let parts = shell::split(literal).ok()?;
     let part = parts.into_iter().next()?;
     let mut words: Vec<Word> = part.words;
-    // Leading assignments and wrappers: Claude Code strips them from the
-    // command before matching; judge what runs.
     let skip = words.iter().take_while(|w| shell::is_assignment(w)).count();
     words.drain(..skip);
-    // Only wrappers before the wildcard (`timeout 5 *`, `nohup *`): the
-    // wildcard stands where the program goes.
     if wildcard && shell::only_wrappers(&words, partial) {
         return Some((Vec::new(), false, wildcard));
     }
@@ -1003,7 +918,6 @@ fn literal_words(spec: &str) -> Option<(Vec<String>, bool, bool)> {
     ))
 }
 
-/// Pipes into an interpreter: `curl ... | sh`.
 pub fn pipes_to_shell(spec: &str) -> bool {
     let Ok(parts) = shell::split(spec) else {
         return false;
@@ -1033,7 +947,6 @@ pub fn pipes_to_shell(spec: &str) -> bool {
     })
 }
 
-/// git's global options that take the next word as their value.
 const GIT_VALUE_OPTIONS: &[&str] = &[
     "-C",
     "--git-dir",
@@ -1041,7 +954,6 @@ const GIT_VALUE_OPTIONS: &[&str] = &[
     "--namespace",
     "--super-prefix",
 ];
-/// git's global options that take no value.
 const GIT_FLAG_OPTIONS: &[&str] = &[
     "-p",
     "-P",
@@ -1058,10 +970,6 @@ const GIT_FLAG_OPTIONS: &[&str] = &[
     "--icase-pathspecs",
 ];
 
-/// Strip git's global options (`git -C dir push` runs `git push`), so the
-/// subcommand is judged. A wildcard inside them reaches every subcommand:
-/// the words become just `git`. `Err` for an option that can make git run
-/// any program, or one the hub does not know.
 fn strip_git_globals(words: &mut Vec<String>, partial: &mut bool) -> Result<(), Risk> {
     if words.first().map(String::as_str) != Some("git") {
         return Ok(());
@@ -1071,14 +979,12 @@ fn strip_git_globals(words: &mut Vec<String>, partial: &mut bool) -> Result<(), 
             "sets git config or helpers on the command line, which can make git run any program",
         )
     };
-    // Each option found is removed, so the next word is again at 1.
     const I: usize = 1;
     while words.len() > I {
         let i = I;
         let w = words[i].as_str();
         let last_partial = *partial && i == words.len() - 1;
         if last_partial && (w.starts_with('-') || w.is_empty()) {
-            // `git -C *`, `git --no-p*`: any option, then any subcommand.
             words.truncate(1);
             *partial = false;
             return Ok(());
@@ -1092,7 +998,6 @@ fn strip_git_globals(words: &mut Vec<String>, partial: &mut bool) -> Result<(), 
         let name = w.split_once('=').map_or(w, |(name, _)| name);
         if GIT_VALUE_OPTIONS.contains(&name) && !w.contains('=') {
             if i + 1 >= words.len() || (*partial && i + 1 == words.len() - 1) {
-                // The value is cut by the wildcard: what follows is anything.
                 words.truncate(1);
                 *partial = false;
                 return Ok(());
@@ -1109,15 +1014,11 @@ fn strip_git_globals(words: &mut Vec<String>, partial: &mut bool) -> Result<(), 
     Ok(())
 }
 
-/// The path components a word names (`--out=.claude/x` names `.claude/x`).
 fn word_paths(word: &str) -> impl Iterator<Item = &str> {
     let value = word.split_once('=').map(|(_, v)| v);
     std::iter::once(word).chain(value)
 }
 
-/// What a command argument names that the agent must not be let change
-/// without a typed confirmation: `.claude/`, `.git/`, ... (any program),
-/// or (for a program that writes files) a path outside the repo.
 fn argument_risk(words: &[String], anchors: &Anchors, repo: &Path) -> Option<Risk> {
     let program = words.first()?.as_str();
     let writes = matches!(
@@ -1170,7 +1071,6 @@ fn argument_risk(words: &[String], anchors: &Anchors, repo: &Path) -> Option<Ris
     None
 }
 
-/// `find` actions that delete, write, or run commands.
 const FIND_ACTIONS: &[&str] = &[
     "-delete",
     "-exec",
@@ -1207,7 +1107,6 @@ fn bash_risk(spec: Option<&str>, anchors: &Anchors, repo: &Path) -> Risk {
     if words.is_empty() {
         return Risk::danger("the wildcard stands where the program goes: it matches any program");
     }
-    // The program by name (`/usr/bin/rm` is rm, `python3.12` is python).
     let mut words = words;
     if let Some(first) = words.first_mut() {
         *first = program_name(first);
@@ -1240,8 +1139,6 @@ fn bash_risk(spec: Option<&str>, anchors: &Anchors, repo: &Path) -> Risk {
         if !compatible {
             continue;
         }
-        // An interpreter given only options before the wildcard
-        // (`python -u *`, `perl -i *`) still runs any code.
         let as_broad =
             words.len() <= entry.len() || words[entry.len()..].iter().all(|w| w.starts_with('-'));
         let hit = if wildcard {
@@ -1260,7 +1157,6 @@ fn bash_risk(spec: Option<&str>, anchors: &Anchors, repo: &Path) -> Risk {
     if let Some(risk) = argument_risk(&words, anchors, repo) {
         return risk;
     }
-    // Exact forms that are dangerous by their arguments.
     if !wildcard {
         match words.first().map(String::as_str) {
             Some("rm")
@@ -1303,7 +1199,6 @@ fn bash_risk(spec: Option<&str>, anchors: &Anchors, repo: &Path) -> Risk {
                         FORCE_FLAGS.contains(&w.as_str())
                             || w.starts_with('+')
                             || w.starts_with("--force")
-                            // `git push origin :main` deletes main.
                             || w.starts_with(':')
                             || (w.starts_with('-')
                                 && !w.starts_with("--")
@@ -1318,11 +1213,8 @@ fn bash_risk(spec: Option<&str>, anchors: &Anchors, repo: &Path) -> Risk {
     Risk::ok()
 }
 
-/// What the agent must never be let edit without a typed confirmation:
-/// its own permission and hook settings, git internals, Codex's config.
 const PROTECTED: &[&str] = &[".claude", ".git", ".codex", ".mcp.json", ".gitmodules"];
 
-/// Sensitive directories under home a read rule must not cover.
 const SECRET_DIRS: &[&str] = &[
     ".ssh",
     ".aws",
@@ -1385,8 +1277,6 @@ fn path_risk(rule: &Rule, anchors: &Anchors, repo: &Path) -> Risk {
                 dir.display()
             ));
         }
-        // The agents' config dirs and the hub's state dir, wherever they
-        // are (not necessarily under home).
         let covered: Vec<String> = anchors
             .secrets
             .iter()
@@ -1414,7 +1304,6 @@ fn path_risk(rule: &Rule, anchors: &Anchors, repo: &Path) -> Risk {
     Risk::ok()
 }
 
-/// How dangerous `rule` is for a session in `anchors.cwd` of `repo`.
 pub fn risk(rule: &Rule, anchors: &Anchors, repo: &Path) -> Risk {
     match rule.tool.as_str() {
         "Bash" => bash_risk(rule.spec.as_deref(), anchors, repo),
@@ -1448,9 +1337,6 @@ pub fn risk(rule: &Rule, anchors: &Anchors, repo: &Path) -> Risk {
     }
 }
 
-// --- the sentence ----------------------------------------------------------------
-
-/// "This lets the agent ... without asking": what `rule` permits.
 pub fn describe(rule: &Rule, anchors: &Anchors) -> String {
     let spec = rule.spec.as_deref();
     match rule.tool.as_str() {

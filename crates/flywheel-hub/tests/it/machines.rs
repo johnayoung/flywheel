@@ -1,10 +1,3 @@
-//! Multiple machines end to end: two real hubs on 127.0.0.1 (A local, B
-//! remote; separate ports and state dirs). B mints a peer credential, A
-//! registers B, lists B's sessions and attaches to one through its proxy
-//! (HTTP and WebSockets), the peer scope is enforced on B, revoking the
-//! peer cuts A off (open sockets included), and an https B behind a
-//! self-signed certificate is reached only with its pinned fingerprint.
-
 use crate::support;
 
 use flywheel_hub::remote::{RuntimeInfo, ServeLock};
@@ -85,7 +78,6 @@ impl TestHub {
         format!("http://{}{path}", self.addr)
     }
 
-    /// `method path` with `bearer` (the hub's token unless given).
     async fn call(
         &self,
         method: reqwest::Method,
@@ -118,7 +110,6 @@ impl TestHub {
             .await
     }
 
-    /// A workspace with one shell session; its id.
     async fn shell(&self) -> String {
         let (status, ws) = self
             .post(
@@ -158,8 +149,6 @@ impl TestHub {
         }
     }
 
-    /// Record this test server as the state dir's running hub (as `fw hub
-    /// serve` does), so the CLI verbs reach it.
     fn as_running(&self) {
         assert!(ServeLock::acquire(&self.state_dir).unwrap().is_none());
         RuntimeInfo {
@@ -184,7 +173,6 @@ impl TestHub {
     }
 }
 
-/// Read terminal output until `needle` shows (text frames are protocol).
 async fn read_until(ws: &mut Ws, needle: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut output = String::new();
@@ -201,7 +189,6 @@ async fn read_until(ws: &mut Ws, needle: &str) -> String {
     output
 }
 
-/// The close code the socket ends with.
 async fn closed_with(ws: &mut Ws) -> u16 {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -216,7 +203,6 @@ async fn closed_with(ws: &mut Ws) -> u16 {
     }
 }
 
-/// `fw hub <args>` in-process (blocking: run under spawn_blocking).
 fn cli(args: Vec<String>) -> (i32, String, String) {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = flywheel_hub::cli::run(&args, &mut out, &mut err);
@@ -240,13 +226,11 @@ async fn a_hub_drives_another_through_its_proxy() {
     let a = TestHub::start().await;
     let session = b.shell().await;
 
-    // B mints a peer credential for A.
     let (status, issued) = b.post("/api/peers", json!({ "name": "hub-a" })).await;
     assert_eq!(status, StatusCode::CREATED, "{issued}");
     let credential = issued["credential"].as_str().unwrap().to_owned();
     assert!(credential.starts_with("fwpeer_"));
 
-    // The peer scope on B: sessions yes, administration no.
     let peer = Some(credential.as_str());
     let (status, who) = b
         .call(reqwest::Method::GET, "/api/whoami", peer, None)
@@ -258,8 +242,6 @@ async fn a_hub_drives_another_through_its_proxy() {
         .call(reqwest::Method::GET, "/api/sessions", peer, None)
         .await;
     assert_eq!(status, StatusCode::OK);
-    // The folder picker works where workspaces are made: a machine's
-    // folders are browsed on that machine, through its peer credential.
     let (status, listing) = b
         .call(reqwest::Method::GET, "/api/fs/dirs?path=/", peer, None)
         .await;
@@ -285,7 +267,6 @@ async fn a_hub_drives_another_through_its_proxy() {
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
     }
-    // Not a browser credential: no login, no app page.
     let login = b
         .http
         .get(b.url(&format!("/login?token={credential}")))
@@ -311,7 +292,6 @@ async fn a_hub_drives_another_through_its_proxy() {
         .unwrap();
     assert_eq!(asset.status(), StatusCode::UNAUTHORIZED);
 
-    // A never stores a hub's token as a machine credential.
     let (status, refused) = a
         .post(
             "/api/machines",
@@ -325,7 +305,6 @@ async fn a_hub_drives_another_through_its_proxy() {
     );
     assert!(!a.state_dir.join("machines.json").exists());
 
-    // A registers B with the peer credential.
     let (status, view) = a
         .post(
             "/api/machines",
@@ -350,9 +329,6 @@ async fn a_hub_drives_another_through_its_proxy() {
         assert_eq!(mode & 0o777, 0o600);
     }
 
-    // One hub is registered once: the same URL, or the same hub under
-    // another URL, is refused; so is this hub itself (and what was minted
-    // for that is revoked again).
     let (status, dup) = a
         .post(
             "/api/machines",
@@ -396,7 +372,6 @@ async fn a_hub_drives_another_through_its_proxy() {
     let (_, list) = a.get("/api/machines").await;
     assert_eq!(list["machines"].as_array().unwrap().len(), 1, "{list}");
 
-    // B's sessions, through A, with A's own token only.
     let (status, sessions) = a.get("/m/b/api/sessions").await;
     assert_eq!(status, StatusCode::OK, "{sessions}");
     assert!(
@@ -407,7 +382,6 @@ async fn a_hub_drives_another_through_its_proxy() {
             .any(|s| s["id"] == session.as_str()),
         "{sessions}"
     );
-    // A machine's answer never runs as A's page.
     let raw = a
         .http
         .get(a.url("/m/b/api/sessions"))
@@ -427,12 +401,10 @@ async fn a_hub_drives_another_through_its_proxy() {
     );
     let (status, _) = a.get("/m/nope/api/sessions").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    // Only B's API: nothing else on B, nothing elsewhere.
     for path in ["/m/b/login", "/m/b/", "/m/b/healthz"] {
         let (status, body) = a.get(path).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
     }
-    // Typing through the proxy, writes too.
     let (status, typed) = a
         .post(
             &format!("/m/b/api/sessions/{session}/input"),
@@ -441,7 +413,6 @@ async fn a_hub_drives_another_through_its_proxy() {
         .await;
     assert_eq!(status, StatusCode::OK, "{typed}");
 
-    // Attach over A's WebSocket proxy and type.
     let token_a = a.token();
     let ws_path = format!("/m/b/api/sessions/{session}/ws");
     assert_eq!(
@@ -477,7 +448,6 @@ async fn a_hub_drives_another_through_its_proxy() {
         .unwrap();
     read_until(&mut term, "raw-42-bin").await;
 
-    // The events socket through the proxy.
     let mut events = a
         .ws("/m/b/api/events?client=machines-test", &token_a, None)
         .await
@@ -493,7 +463,6 @@ async fn a_hub_drives_another_through_its_proxy() {
     let snapshot: Value = serde_json::from_str(snapshot.as_str()).unwrap();
     assert_eq!(snapshot["type"], "snapshot");
 
-    // Rotating B's token leaves the peer (and A's sockets) alone.
     let (status, _) = b.post("/api/token/rotate", json!({})).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, _) = a.get("/m/b/api/sessions").await;
@@ -507,7 +476,6 @@ async fn a_hub_drives_another_through_its_proxy() {
     .unwrap();
     read_until(&mut term, "after-25-rot").await;
 
-    // The CLI through A: `fw hub ls --machine b`, and the machine verbs.
     a.as_running();
     let state_a = a.state_dir.to_str().unwrap().to_owned();
     let (code, out, err) = run_cli(&["ls", "--machine", "b", "--state-dir", &state_a]).await;
@@ -525,9 +493,6 @@ async fn a_hub_drives_another_through_its_proxy() {
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("after-25-rot"), "{out}");
 
-    // Search, launch templates, and usage reach B through A (the web's
-    // fan-out and launcher, the CLI's --machine) and answer for B's
-    // sessions only; a peer may call them on B directly.
     let (_, listed) = b.get("/api/sessions").await;
     let workspace = listed["sessions"]
         .as_array()
@@ -604,8 +569,6 @@ async fn a_hub_drives_another_through_its_proxy() {
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{removed}");
 
-    // Revoking the peer on B cuts A off: the open sockets close (as a
-    // machine refusal, never a sign-out of A), and calls are refused.
     let (status, _) = b
         .call(reqwest::Method::DELETE, "/api/peers/hub-a", None, None)
         .await;
@@ -620,12 +583,9 @@ async fn a_hub_drives_another_through_its_proxy() {
     assert_eq!(tested["machine"]["status"]["state"], "refused");
     let (code, _, _) = run_cli(&["machine", "test", "b", "--state-dir", &state_a]).await;
     assert_eq!(code, 1);
-    // A's own sessions and login are untouched.
     let (status, _) = a.get("/api/sessions").await;
     assert_eq!(status, StatusCode::OK);
 
-    // Re-pair in place by minting with B's token: only the minted
-    // credential is kept.
     let (status, view) = a
         .post(
             "/api/machines",
@@ -652,8 +612,6 @@ async fn a_hub_drives_another_through_its_proxy() {
     let (status, _) = a.get("/m/b/api/sessions").await;
     assert_eq!(status, StatusCode::OK);
 
-    // Removing the machine revokes its credential on B, and closes the
-    // proxied sockets it had open.
     let mut term = a.ws(&ws_path, &token_a, None).await.unwrap();
     let (code, out, err) = run_cli(&["machine", "rm", "b", "--state-dir", &state_a]).await;
     assert_eq!(code, 0, "{err}");
@@ -673,14 +631,12 @@ async fn a_hub_drives_another_through_its_proxy() {
 async fn peers_are_managed_with_the_cli_with_or_without_a_running_hub() {
     let b = TestHub::start().await;
     let state = b.state_dir.to_str().unwrap().to_owned();
-    // Not running (no runtime file): the file is edited directly.
     let (code, out, err) =
         run_cli(&["peer", "issue", "--name", "laptop", "--state-dir", &state]).await;
     assert_eq!(code, 0, "{err}");
     let offline = out.trim().to_owned();
     assert!(offline.starts_with("fwpeer_"), "{out}");
     assert!(err.contains("shown once"), "{err}");
-    // Running: through the hub, so its live store has it at once.
     b.as_running();
     let (code, out, err) = run_cli(&[
         "peer",
@@ -720,7 +676,6 @@ async fn peers_are_managed_with_the_cli_with_or_without_a_running_hub() {
         .call(reqwest::Method::GET, "/api/sessions", Some(&live), None)
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    // A peer revokes itself (what `machine rm` asks), and nothing else.
     let (status, _) = b
         .call(reqwest::Method::DELETE, "/api/peer", None, None)
         .await;
@@ -728,9 +683,6 @@ async fn peers_are_managed_with_the_cli_with_or_without_a_running_hub() {
     b.shutdown().await;
 }
 
-/// A TLS front for `backend` with a self-signed certificate (openssl);
-/// returns its address and the certificate's SHA-256, or `None` without
-/// openssl.
 async fn tls_front(backend: SocketAddr, dir: &std::path::Path) -> Option<(SocketAddr, String)> {
     let run = |args: &[&str]| {
         std::process::Command::new("openssl")
@@ -820,8 +772,6 @@ async fn an_https_machine_needs_trusted_roots_or_its_pinned_fingerprint() {
     let credential = issued["credential"].as_str().unwrap().to_owned();
     let url = format!("https://127.0.0.1:{}", front.port());
 
-    // Self-signed, nothing pinned: refused, and the refusal names the
-    // fingerprint it saw.
     let (status, body) = a
         .post(
             "/api/machines",
@@ -836,7 +786,6 @@ async fn an_https_machine_needs_trusted_roots_or_its_pinned_fingerprint() {
         .collect::<Vec<_>>()
         .join(":");
     assert!(body["error"].as_str().unwrap().contains(&shown), "{body}");
-    // A wrong pin: refused.
     let (status, _) = a
         .post(
             "/api/machines",
@@ -844,7 +793,6 @@ async fn an_https_machine_needs_trusted_roots_or_its_pinned_fingerprint() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
-    // The right pin (as openssl prints it): HTTP and WebSockets work.
     let (status, view) = a
         .post(
             "/api/machines",

@@ -1,6 +1,3 @@
-//! Running a confirmed plan: one action per repository at a time, the
-//! fingerprint re-checked, every command's output kept.
-
 use super::integrate::{PrRequest, plan_abort, plan_merge, plan_pr, plan_rebase};
 use super::model::{nul_list, operation, read};
 use super::plan::{Outcome, Plan, Planned, Ran, plan_commit, plan_push, staged_as_planned};
@@ -15,8 +12,6 @@ use crate::util::plural;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-/// Main checkouts (git common dirs) an action is running in: one at a
-/// time per repository.
 static BUSY: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 pub(super) struct RepoLock(PathBuf);
@@ -47,7 +42,6 @@ impl Drop for RepoLock {
     }
 }
 
-/// Check a confirmed plan before running it.
 fn confirmed(plan: &Plan, confirm: &str) -> Result<(), ActionError> {
     if let Some(why) = &plan.refusal {
         return Err(ActionError::Conflict(why.clone()));
@@ -100,8 +94,6 @@ fn exec(command: &Planned) -> Result<Output, RunError> {
     })
 }
 
-/// Run `plan`'s commands in order, stopping at the first failure (an
-/// error naming the command and what it said).
 pub(super) fn run_plan(commands: &[Planned]) -> Result<Vec<(Ran, Output)>, ActionError> {
     let mut done = Vec::new();
     for command in commands {
@@ -139,12 +131,10 @@ fn head_of(tools: &Tools, dir: &Path) -> Option<String> {
     Git::new(tools, dir).maybe(&["rev-parse", "--verify", "-q", "HEAD^{commit}"])
 }
 
-/// Planning itself failed (git could not read the repository).
 fn unplannable(e: String) -> ActionError {
     ActionError::Conflict(e)
 }
 
-/// Commit every change with `message`, as confirmed.
 pub fn commit(
     tools: &Tools,
     target: &Target,
@@ -159,7 +149,6 @@ pub fn commit(
     let done = run_staged_as_planned(tools, target, &plan)?;
     let head = head_of(tools, &target.dir);
     let short = head.as_deref().map_or("?", |h| &h[..h.len().min(10)]);
-    // What the commit holds, as git recorded it.
     let files = Git::new(tools, &target.dir)
         .raw(
             &[
@@ -186,24 +175,17 @@ pub fn commit(
     })
 }
 
-/// Run a commit plan (`git add -A`, then `git commit`), committing only
-/// what was planned: what `add` staged is checked against the plan's
-/// contents first, and on a mismatch the index is put back as it was and
-/// nothing is committed.
 pub(super) fn run_staged_as_planned(
     tools: &Tools,
     target: &Target,
     plan: &Plan,
 ) -> Result<Vec<(Ran, Output)>, ActionError> {
     let git = Git::new(tools, &target.dir);
-    // Staging (add, and unstaging what is left out), then the commit.
     let (commit, stage) = plan
         .commands
         .split_last()
         .ok_or_else(|| ActionError::Conflict("the commit plan runs nothing".into()))?;
     let saved = git.out(&["write-tree"]).map_err(unplannable)?;
-    // A step that fails puts the index back as it was: nothing the user
-    // left untracked stays staged.
     let put_back = |e: ActionError| {
         let note = if git.out(&["read-tree", &saved]).is_ok() {
             "the index was put back as it was"
@@ -250,7 +232,6 @@ pub fn check_message(message: &str) -> Result<(), ActionError> {
     Ok(())
 }
 
-/// Push the branch, as confirmed.
 pub fn push(
     tools: &Tools,
     target: &Target,
@@ -272,7 +253,6 @@ pub fn push(
     })
 }
 
-/// Open the pull request, as confirmed: its URL.
 pub fn pr(
     tools: &Tools,
     target: &Target,
@@ -314,8 +294,6 @@ pub fn pr(
     })
 }
 
-/// Rebase onto the base, as confirmed. A conflict is an outcome (not an
-/// error): the rebase is left stopped, `conflicts` names the files.
 pub fn rebase(tools: &Tools, target: &Target, confirm: &str) -> Result<Outcome, ActionError> {
     let _lock = RepoLock::take(tools, &target.dir)?;
     let plan = plan_rebase(tools, target).map_err(unplannable)?;
@@ -375,8 +353,6 @@ pub fn rebase(tools: &Tools, target: &Target, confirm: &str) -> Result<Outcome, 
     })
 }
 
-/// What a rebase that went through did: git drops a commit whose change
-/// the base already has, so "replayed N" is said only of what is left.
 fn rebased_summary(
     planned: &str,
     before: Option<u32>,
@@ -414,7 +390,6 @@ fn rebased_summary(
     }
 }
 
-/// Abort the stopped rebase, as confirmed.
 pub fn abort(tools: &Tools, target: &Target, confirm: &str) -> Result<Outcome, ActionError> {
     let _lock = RepoLock::take(tools, &target.dir)?;
     let plan = plan_abort(tools, target).map_err(unplannable)?;
@@ -431,7 +406,6 @@ pub fn abort(tools: &Tools, target: &Target, confirm: &str) -> Result<Outcome, A
     })
 }
 
-/// Fast-forward the base in the main checkout, as confirmed.
 pub fn merge(
     tools: &Tools,
     target: &Target,

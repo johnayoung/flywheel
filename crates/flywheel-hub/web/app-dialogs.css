@@ -1,9 +1,3 @@
-/* flywheel hub -- Dialogs (workspace, session, import), the palette, the commands
- * drawer, and toasts.
- * Loaded after app.css, in index.html's order (the cascade depends on it). */
-
-/* --- dialogs ------------------------------------------------------------- */
-
 .sheet {
   width: min(34rem, calc(100vw - 2rem));
   max-height: calc(100dvh - 3rem);
@@ -25,7 +19,6 @@
 }
 
 .sheet form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.05rem; padding: 0 1.4rem 1.3rem; }
-/* Long unbroken content (a link, a command line) never widens a sheet. */
 .sheet form > * { min-width: 0; }
 
 .sheet-head {
@@ -53,8 +46,6 @@
 .sheet-body { margin: 0; color: var(--ink-2); line-height: 1.6; }
 .sheet-body strong { color: var(--ink); font-weight: 600; }
 
-/* Stuck to the bottom of a dialog taller than the screen, so its actions
-   never need a scroll to reach. */
 .sheet-foot {
   position: sticky;
   bottom: 0;
@@ -145,7 +136,6 @@
 
 .repo-row[data-state="bad"] .note { color: var(--alert); }
 
-/* folder kind tags (git / plain dir / skipped) */
 .folder-tag {
   display: inline-block;
   margin-left: .45rem;
@@ -161,7 +151,6 @@
 .folder-tag.git { color: var(--brass); border-color: color-mix(in srgb, var(--brass) 45%, transparent); }
 .folder-tag.bad { color: var(--alert); border-color: color-mix(in srgb, var(--alert) 45%, transparent); }
 
-/* --- import VS Code workspace (new-workspace dialog) --- */
 .ws-import {
   margin: 0 -1.4rem;
   border-bottom: 1px solid var(--rule);
@@ -276,7 +265,6 @@
 .form-error { margin: 0; min-height: 1em; color: var(--alert); font-size: 11px; }
 .form-error:empty { display: none; }
 
-/* session kinds */
 .kinds {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -348,23 +336,18 @@
 .repo-choice.missing { cursor: not-allowed; opacity: .6; }
 .repo-choice.missing .folder-tag { color: var(--alert); border-color: color-mix(in srgb, var(--alert) 45%, transparent); }
 .repo-list { display: grid; gap: .3rem; }
-/* Many folders: compact rows in a bounded list (the filter narrows it). */
 .repo-list.long { max-height: 14.5rem; overflow: auto; padding-right: .2rem; }
 .repo-list.long .repo-choice { padding: .3rem .55rem; }
 .repo-filter { font-family: var(--term) !important; font-stretch: normal !important; }
 
-/* Folder labels beside their paths in the workspace dialog. */
 .repo-row .folder-label { grid-area: label; min-width: 0; }
 @media (max-width: 520px) {
   .repo-row { grid-template-columns: 1.4rem 1fr 1.55rem 1.55rem; grid-template-areas: "n input browse x" ". label label label" ". note note note"; }
 }
 
-/* Phone: one scroller (the dialog), not lists scrolling inside it. */
 @media (max-width: 600px) {
   .import-files, .import-folders, .repo-list.long { max-height: none; overflow: visible; }
 }
-
-/* --- palette ------------------------------------------------------------- */
 
 .palette {
   position: fixed;
@@ -442,8 +425,6 @@
 
 .palette-none { padding: 1rem; color: var(--ink-3); }
 
-/* --- commands drawer ------------------------------------------------------ */
-
 .cmd-pill {
   display: inline-flex;
   align-items: center;
@@ -461,8 +442,6 @@
 .cmd-pill svg { width: .7rem; height: .7rem; }
 .cmd-pill:hover, .cmd-pill[aria-pressed="true"] { color: var(--ink); border-color: var(--ink-2); }
 .cmd-pill[aria-pressed="true"] { background: var(--signal-soft); border-color: var(--signal); }
-/* The suggesting agent, when it is not the attached session (text-
-   transform off: a session name is shown as typed). */
 .cmd-pill .cmd-from { font-weight: 600; text-transform: none; }
 @media (max-width: 1100px) { .cmd-pill .cmd-from { display: none; } }
 .cmd-pill b {
@@ -476,8 +455,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Over the terminal, not beside it: opening it must not resize the
-   session's PTY for every viewer. */
 .commands {
   position: absolute;
   inset: 0 0 0 auto;
@@ -528,8 +505,6 @@
   letter-spacing: 0;
   text-transform: none;
 }
-/* A phone: each picker's label above it, so the select has the sheet's
-   width (its choice whole at 16px). */
 @media (max-width: 760px) {
   .cmd-field { flex-basis: 100%; flex-direction: column; align-items: stretch; gap: .25rem; }
 }
@@ -571,7 +546,6 @@
 .cmd-note { color: var(--brass); }
 .cmd-seq { margin-left: auto; font-variant-numeric: tabular-nums; }
 
-/* Exactly the text: no wrapping, no added margins; scroll sideways. */
 .cmd-code {
   margin: 0;
   padding: .7rem .8rem;
@@ -606,7 +580,6 @@
 .cmd.selected { border-color: var(--signal); box-shadow: inset 3px 0 0 var(--signal); }
 .cmd:focus-visible, .cmd.selected:focus { box-shadow: inset 3px 0 0 var(--signal), 0 0 0 1px var(--signal); }
 
-/* A line wider than the card: fade the right edge and say so. */
 .cmd { position: relative; }
 .cmd-code { position: relative; }
 .cmd.overflows .cmd-code {
@@ -632,14 +605,11 @@
 .cmd-keys kbd { margin: 0 .15rem; }
 @media (hover: none) { .cmd-keys { display: none; } }
 
-/* --- replies (the Commands drawer's Replies view) --------------------------- */
-
 .cmd-tabs { padding: 0 1rem; }
 .reply .cmd-meta { flex-wrap: wrap; }
 .reply-copy { margin-left: auto; padding: .2rem .55rem; font-size: 10.5px; }
 .reply-copy svg { width: .75rem; height: .75rem; }
 .reply-body { padding: .35rem .3rem .5rem; }
-/* Shown as written (line breaks kept); copied exactly by its button. */
 .reply-block {
   position: relative;
   padding: .3rem 2.1rem .3rem .5rem;
@@ -675,8 +645,6 @@
 .reply-block:hover .reply-block-copy, .reply-block-copy:focus-visible { opacity: 1; }
 @media (hover: none) { .reply-block-copy { opacity: .7; } }
 
-/* --- toasts ----------------------------------------------------------------- */
-
 .toasts {
   position: fixed;
   right: 1.2rem;
@@ -687,8 +655,6 @@
   gap: .5rem;
   pointer-events: none;
 }
-/* A manual popover (shown above an open modal dialog): none of the
-   popover's own box. */
 .toasts[popover] {
   top: auto;
   left: auto;
@@ -699,9 +665,6 @@
   background: transparent;
   color: inherit;
 }
-/* Toasts while a dialog is open: the dialog ends above the stack
-   (commands.js sets --toast-room and .toast-docked), so no toast covers
-   its controls. */
 body.toast-docked dialog.sheet:modal {
   bottom: var(--toast-room, 0px);
   max-height: calc(100dvh - var(--toast-room, 0px) - 1.5rem);
@@ -709,12 +672,7 @@ body.toast-docked dialog.sheet:modal {
 @media (max-width: 760px) {
   body.toast-docked dialog.sheet:modal { max-height: calc(100dvh - var(--toast-room, 0px)); }
 }
-/* A drawer under the toast stack keeps its frame and lifts its content
-   and footer above the stack (commands.js sets its --toast-room and
-   .toast-docked), so no toast covers a drawer's controls either. */
 .commands.toast-docked { padding-bottom: var(--toast-room, 0px); }
-/* Desktop: the stack sits inside an open drawer's frame, not on its edge
-   (the drawer ends where the stack's 1.2rem margin does). */
 @media (min-width: 761px) {
   body:has(aside.commands:not([hidden])) .toasts { right: 2rem; }
 }
@@ -747,14 +705,10 @@ body.toast-docked dialog.sheet:modal {
 }
 .toast-actions { display: flex; gap: .8rem; flex: none; }
 .toast-link { color: var(--signal); text-decoration: none; text-transform: uppercase; letter-spacing: .1em; }
-/* Touch: a toast's actions take a finger (44px). */
 @media (pointer: coarse) {
   .toast-actions > button, .toast-actions > a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; padding: 0 .5rem; }
 }
 
-/* Phones: every drawer is a full-screen sheet over everything (header,
-   key bar), pinned to the visual viewport like the app: no strip of the
-   terminal shows around it. Its edge colour moves to the top. */
 @media (max-width: 760px) {
   .commands {
     position: fixed;
@@ -768,7 +722,6 @@ body.toast-docked dialog.sheet:modal {
     padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
     animation: rise .22s var(--ease);
   }
-  /* The sheet covers the key bar: toasts drop to the screen's foot. */
   body:has(.commands:not([hidden])) .toasts { bottom: calc(.6rem + env(safe-area-inset-bottom)); }
   .cmd-pill { padding: .2rem .4rem; }
   .toasts, .toasts[popover] { right: .6rem; left: .6rem; justify-items: stretch; }
@@ -776,8 +729,6 @@ body.toast-docked dialog.sheet:modal {
   .toast { max-width: none; }
 }
 
-/* Titles that are a session's name: the UI mono, which tells 1 from l and
-   0 from O ("c1" and "cl" read alike in the display face). */
 #rv-title, #q-title, #tx-title {
   font-family: var(--mono);
   font-size: 1.3rem;

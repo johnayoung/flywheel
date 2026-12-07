@@ -1,10 +1,3 @@
-//! Search end to end: a real hub on 127.0.0.1:0 with real shell PTYs and
-//! scripted stand-ins for the agent CLIs. Terminal output, Claude Code
-//! transcripts, and Codex rollouts written the way the agents write them
-//! are found over `GET /api/search`, `GET /api/sessions/{id}/transcript`,
-//! and `fw hub search`, also after the hub restarts with the agent
-//! sessions stopped.
-
 use crate::support;
 
 use flywheel_hub::agent::claude_project_dir_name;
@@ -38,8 +31,6 @@ impl TestHub {
         Self::reopen(dir, true).await
     }
 
-    /// A hub on `dir`'s state; `restore` brings back what a previous one
-    /// stopped (else those sessions stay stopped, without a terminal).
     async fn reopen(dir: tempfile::TempDir, restore: bool) -> Self {
         let mut options = HubOptions::new(dir.path().join("state"));
         options.default_shell = vec!["/bin/sh".into()];
@@ -59,7 +50,6 @@ impl TestHub {
         let token = hub.token().expose().to_owned();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        // What `fw hub serve` records, so the CLI finds this server.
         RuntimeInfo {
             pid: std::process::id(),
             listen: addr,
@@ -126,7 +116,6 @@ impl TestHub {
         self.get(&format!("/api/search?{query}")).await
     }
 
-    /// Type `line` + Enter into a shell, and wait for `marker` on screen.
     async fn run(&self, sid: &str, line: &str, marker: &str) {
         self.post(
             &format!("/api/sessions/{sid}/input"),
@@ -161,7 +150,6 @@ impl TestHub {
     }
 }
 
-/// A stand-in agent CLI: dumps its environment, then echoes its input.
 fn fake_agent(dir: &Path, name: &str) -> PathBuf {
     let path = dir.join(name);
     let env = dir.join(format!("{name}.env"));
@@ -233,9 +221,6 @@ fn sources(group: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// A Claude session with a transcript (a prompt, a reply with a shell
-/// block, a tool call), a Codex session with a rollout, and a shell with
-/// real output.
 struct Fixture {
     hub: TestHub,
     wid: String,
@@ -333,7 +318,6 @@ async fn fixture() -> Fixture {
             "type": "function_call", "name": "shell", "call_id": "call_1",
             "arguments": "{\"command\":[\"bash\",\"-lc\",\"psql -c 'alter table giraffe add column zebra int'\"]}"}}),
     );
-    // Codex tells the hub its thread id with its first notify.
     let env = agent_env(&hub, "codex").await;
     report::send(
         Path::new(&env[report::SOCKET_ENV]),
@@ -387,7 +371,6 @@ async fn search_finds_scrollback_transcripts_and_commands_across_sessions() {
     assert_eq!(answer["partial"], false, "{answer}");
     assert_eq!(answer["truncated"], false);
 
-    // The shell: the output line (and the typed command line).
     let terminal = group(&answer, &shell);
     assert_eq!(terminal["kind"], "shell");
     assert_eq!(terminal["terminal"], true);
@@ -407,9 +390,6 @@ async fn search_finds_scrollback_transcripts_and_commands_across_sessions() {
         "the command line: {terminal}"
     );
 
-    // Claude: the prompt, the reply, the tool call, and its result (named
-    // for the call's tool; newest first); not thinking or a subagent's
-    // sidechain. The reply's shell block is a suggested command too.
     let agent = group(&answer, &claude);
     assert_eq!(
         sources(agent),
@@ -445,14 +425,12 @@ async fn search_finds_scrollback_transcripts_and_commands_across_sessions() {
         json!({"scrollback": 0, "transcript": 4, "commands": 1})
     );
 
-    // Codex: its rollout's tool call (the user message names a giraffe).
     let coder = group(&answer, &codex);
     assert_eq!(sources(coder), ["transcript"]);
     assert_eq!(coder["hits"][0]["tool"], "shell");
     let giraffe = hub.search("q=giraffe&source=transcript").await;
     assert_eq!(group(&giraffe, &codex)["counts"]["transcript"], 2);
 
-    // The transcript viewer around a hit: messages with their text.
     let page = hub
         .get(&format!(
             "/api/sessions/{claude}/transcript?around=1&before=1&after=1"
@@ -469,7 +447,6 @@ async fn search_finds_scrollback_transcripts_and_commands_across_sessions() {
     assert_eq!(page["first"], 0);
     assert_eq!(page["next"], 4);
     assert_eq!(page["complete"], true);
-    // The newest: the tool's result, named for its call.
     let newest = hub
         .get(&format!("/api/sessions/{claude}/transcript?before=1"))
         .await;
@@ -477,10 +454,7 @@ async fn search_finds_scrollback_transcripts_and_commands_across_sessions() {
     assert_eq!(newest["messages"][0]["kind"], "result");
     assert_eq!(newest["messages"][0]["tool"], "Bash");
     assert_eq!(newest["messages"][0]["text"], "zebra-7f9 Running");
-    // ... and the index of that call (parallel calls' results come back
-    // in any order).
     assert_eq!(newest["messages"][0]["call_index"], 2);
-    // ... and that call, short, to tell it from its parallel siblings.
     assert!(
         newest["messages"][0]["call"]
             .as_str()
@@ -496,7 +470,6 @@ async fn search_finds_scrollback_transcripts_and_commands_across_sessions() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
-    // Filters: one session, one source, a kind, a workspace.
     let only = hub
         .search(&format!("q=zebra&session={claude}&source=commands"))
         .await;
@@ -510,7 +483,6 @@ async fn search_finds_scrollback_transcripts_and_commands_across_sessions() {
         .await;
     assert_eq!(in_ws["groups"].as_array().unwrap().len(), 2);
 
-    // Case and regex.
     assert_eq!(hub.search("q=ZEBRA&case=true").await["hits"], 0);
     let rows = hub
         .search(&format!(
@@ -538,7 +510,6 @@ async fn search_finds_scrollback_transcripts_and_commands_across_sessions() {
     assert_eq!(capped["hits"], 7);
     assert_eq!(capped["truncated"], true);
 
-    // Bad requests answer 400 with why; an unknown session 404.
     for (bad, why) in [
         ("q=", "required"),
         ("q=(&regex=true", "invalid regex"),
@@ -565,7 +536,6 @@ async fn search_finds_scrollback_transcripts_and_commands_across_sessions() {
         .call(reqwest::Method::GET, "/api/search?q=a&session=nope", None)
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    // Like every route, the token is required.
     let anonymous = hub
         .http
         .get(format!("http://{}/api/search?q=zebra", hub.addr))
@@ -574,8 +544,6 @@ async fn search_finds_scrollback_transcripts_and_commands_across_sessions() {
         .unwrap();
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 
-    // The CLI: grouped text (exit 0), JSON, a session by name, no hits
-    // (exit 1).
     let state = hub.state_dir();
     let (code, out, err) = tokio::task::spawn_blocking({
         let state = state.clone();
@@ -639,12 +607,10 @@ async fn search_finds_scrollback_transcripts_and_commands_across_sessions() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stopped_agent_sessions_keep_their_transcripts_and_commands_searchable() {
     let Fixture { hub, claude, .. } = fixture().await;
-    // The commands were read while it ran.
     let before = hub.search(&format!("q=zebra&session={claude}")).await;
     assert_eq!(group(&before, &claude)["counts"]["commands"], 1);
     let dir = hub.shutdown().await;
 
-    // The next hub does not restore them: stopped, no terminal.
     let hub = TestHub::reopen(dir, false).await;
     let answer = hub.search("q=zebra").await;
     let agent = group(&answer, &claude);
@@ -654,7 +620,6 @@ async fn stopped_agent_sessions_keep_their_transcripts_and_commands_searchable()
         agent["counts"],
         json!({"scrollback": 0, "transcript": 4, "commands": 1})
     );
-    // No terminal anywhere: no scrollback hits.
     assert!(
         answer["groups"]
             .as_array()
@@ -678,7 +643,6 @@ async fn exited_sessions_and_full_screen_programs_are_searched() {
         )
         .await;
     let wid = ws["id"].as_str().unwrap();
-    // Prints, then exits: its terminal is kept, as exited.
     let done = hub
         .post(
             "/api/sessions",
@@ -688,7 +652,6 @@ async fn exited_sessions_and_full_screen_programs_are_searched() {
         .as_str()
         .unwrap()
         .to_owned();
-    // Prints on the primary screen, then draws a full-screen view.
     let tui = hub
         .post(
             "/api/sessions",
@@ -726,9 +689,6 @@ async fn exited_sessions_and_full_screen_programs_are_searched() {
     hub.shutdown().await;
 }
 
-/// The size the task asks to measure: 20 sessions x 5k lines. Prints the
-/// latency (debug build here; `docs/hub/internals.md` quotes the release numbers).
-/// An answer is complete inside the budget, or partial having spent it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn twenty_sessions_of_five_thousand_lines_answer_within_the_budget() {
     let hub = TestHub::start().await;
@@ -755,8 +715,6 @@ async fn twenty_sessions_of_five_thousand_lines_answer_within_the_budget() {
             .to_owned();
         ids.push(id);
     }
-    // Wait on the screens, not on search: the first search below reads
-    // every terminal cold.
     for (i, id) in ids.iter().enumerate() {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -785,10 +743,6 @@ async fn twenty_sessions_of_five_thousand_lines_answer_within_the_budget() {
         ("q=LOREM%20IPSUM&case=true", "no match, case-sensitive"),
         ("q=line%20%5Cd%2B7%20&regex=true&limit=2000", "regex"),
     ] {
-        // A loaded machine can run a cold search past the budget: the
-        // answer must then say so (`partial`) having spent the whole
-        // budget, and the same query again resumes on the index the first
-        // one warmed, until one answer is complete.
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut attempt = 0;
         let answer = loop {
@@ -833,8 +787,6 @@ async fn twenty_sessions_of_five_thousand_lines_answer_within_the_budget() {
     hub.shutdown().await;
 }
 
-/// Past `limit`, later sessions are still listed with their counts; a
-/// session's hits page through with `offset` until none are left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sessions_past_the_limit_are_counted_and_hits_page_with_offset() {
     let hub = TestHub::start().await;
@@ -876,8 +828,6 @@ async fn sessions_past_the_limit_are_counted_and_hits_page_with_offset() {
         }
     }
 
-    // 100 lines match per session; a limit of 15 fills two sessions, and
-    // the other two are listed by count, not left out.
     let answer = hub
         .search("q=needle-1%5Cd%5Cd%24&regex=true&limit=15&per_session=10")
         .await;
@@ -892,7 +842,6 @@ async fn sessions_past_the_limit_are_counted_and_hits_page_with_offset() {
     }
     assert_eq!(answer["searched"]["sessions"], 4);
 
-    // Paging one session: every hit once, newest first, then nothing.
     let mut seen = Vec::new();
     let mut offset = 0;
     loop {
@@ -926,7 +875,6 @@ async fn sessions_past_the_limit_are_counted_and_hits_page_with_offset() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
-    // The CLI lists the counted sessions too.
     let state = hub.state_dir();
     let (code, out, err) = tokio::task::spawn_blocking(move || {
         cli(vec![

@@ -1,10 +1,7 @@
-//! The state dir (owner, modes, secrets) and the config files in it.
-
 use super::{Check, Level};
 use crate::util::shell_path;
 use std::path::Path;
 
-/// The state dir and its secrets: owned by this user, private.
 #[cfg(unix)]
 pub fn state_dir_checks(dir: &Path) -> Vec<Check> {
     use std::os::unix::fs::MetadataExt;
@@ -116,8 +113,6 @@ pub fn state_dir_checks(dir: &Path) -> Vec<Check> {
             }
         }
     }
-    // Directories of private files: recordings (whole terminal output)
-    // and plugin logs (what plugins printed), written 0600.
     for (name, what) in PRIVATE_DIRS {
         let sub = dir.join(name);
         let Ok(entries) = std::fs::read_dir(&sub) else {
@@ -158,9 +153,6 @@ pub fn state_dir_checks(dir: &Path) -> Vec<Check> {
     checks
 }
 
-/// Windows: the state dir exists and is writable. There are no mode bits
-/// to check: under the user profile its ACL admits this user (and
-/// administrators) only.
 #[cfg(windows)]
 pub fn state_dir_checks(dir: &Path) -> Vec<Check> {
     let id = "state dir";
@@ -203,7 +195,6 @@ pub fn state_dir_checks(dir: &Path) -> Vec<Check> {
     }
 }
 
-/// Create and remove a scratch file in `dir`.
 #[cfg(windows)]
 fn tempfile_in(dir: &Path) -> std::io::Result<()> {
     let path = dir.join(format!(".doctor-{}", std::process::id()));
@@ -211,8 +202,6 @@ fn tempfile_in(dir: &Path) -> std::io::Result<()> {
     std::fs::remove_file(&path)
 }
 
-/// State files holding credentials or their digests: never readable by
-/// other users.
 #[cfg(unix)]
 const SECRET_FILES: &[&str] = &[
     crate::auth::TOKEN_FILE,
@@ -223,7 +212,6 @@ const SECRET_FILES: &[&str] = &[
     crate::share::SHARES_FILE,
 ];
 
-/// State directories whose files are private: (directory, what a file is).
 #[cfg(unix)]
 const PRIVATE_DIRS: &[(&str, &str)] = &[
     (crate::record::RECORDINGS_DIR, "recording file"),
@@ -246,11 +234,6 @@ fn writable(dir: &Path) -> bool {
     unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
-// --- config files -------------------------------------------------------------------
-
-/// `hub.toml`, `notify.toml`, `settings.json`, and plugin manifests parse.
-/// `hub.toml` is checked by the validation `fw hub config check` and the
-/// hub's start run (every key, `[recordings]` and `[shares]` included).
 pub fn config_checks(dir: &Path, home: Option<&Path>) -> Vec<Check> {
     let mut checks = Vec::new();
     let hub_toml = dir.join(crate::config::CONFIG_FILE);
@@ -271,8 +254,6 @@ pub fn config_checks(dir: &Path, home: Option<&Path>) -> Vec<Check> {
              lists the keys); the hub refuses to start until then",
         ),
     });
-    // Its content only: a mode that is not private is the secrets check's
-    // finding (and does not hide a parse error here).
     let notify_path = dir.join(crate::notify::CONFIG_FILE);
     match std::fs::read_to_string(&notify_path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => checks.push(Check::new(

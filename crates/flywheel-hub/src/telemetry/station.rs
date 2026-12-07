@@ -1,35 +1,19 @@
-//! Where a tool call went: the kind of work it was, read from its name and
-//! summary, for drawing a turn by what it did (reading files, editing,
-//! the shell, the network) rather than as a list of calls. A shell
-//! command goes by its program (see [`super::shape`]): `grep` and `cat`
-//! read files, `curl`, `gh`, and `git push` reach the network.
-
 use super::shape;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Station {
-    /// Reading and searching files.
     Files,
-    /// Writing and editing files.
     Edits,
-    /// Any other shell command.
     Shell,
-    /// Wait loops (`sleep`, `until`, `while`).
     Wait,
-    /// The web, MCP servers, and shell commands that reach the network.
     Network,
     Browser,
-    /// Subagents.
     Agents,
-    /// Skills and tool search.
     Skills,
-    /// The agent's plan and progress tools.
     Plan,
-    /// The agent's memory files.
     Memory,
-    /// A question put to the operator.
     You,
     Other,
 }
@@ -72,16 +56,13 @@ const SHELLS: &[&str] = &[
     "shell_command",
     "PowerShell",
 ];
-/// Shell programs that only read or move files.
 const FILE_PROGRAMS: &[&str] = &[
     "cat", "head", "tail", "less", "grep", "rg", "find", "fd", "ls", "tree", "wc", "sed", "awk",
     "mv", "cp", "rm", "mkdir", "touch", "tee", "diff", "stat", "file", "du", "jq",
 ];
-/// Shell programs that reach the network.
 const NETWORK_PROGRAMS: &[&str] = &[
     "curl", "wget", "gh", "ssh", "scp", "rsync", "nc", "ping", "dig", "az", "gcloud", "aws",
 ];
-/// `program verb` shapes that reach the network.
 const NETWORK_VERBS: &[&str] = &[
     "git push",
     "git pull",
@@ -100,7 +81,6 @@ const NETWORK_VERBS: &[&str] = &[
     "docker push",
 ];
 
-/// The station of a call of `tool` that acts on `summary`.
 pub fn of(tool: &str, summary: Option<&str>) -> Station {
     let summary = summary.unwrap_or_default();
     if memory_path(summary) && (READS.contains(&tool) || is_edit(tool)) {
@@ -142,7 +122,6 @@ fn is_edit(tool: &str) -> bool {
     )
 }
 
-/// Claude Code's memory folder and the files it names memory.
 fn memory_path(path: &str) -> bool {
     (path.contains("/.claude/") && path.contains("/memory/")) || path.ends_with("MEMORY.md")
 }

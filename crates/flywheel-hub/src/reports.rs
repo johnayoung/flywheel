@@ -1,41 +1,20 @@
-//! Reports the hub keeps a copy of: a review's full text, a session's
-//! final status file. Copied into `<state-dir>/reports/` when given, so
-//! they outlive the worktree they were written in.
-//!
-//! Each agent session also gets an artifacts dir outside every repo
-//! (`<state-dir>/artifacts/<session>`, [`ARTIFACTS_ENV`]): where its
-//! reviews, notes, drafts, and scratch output go instead of the tree.
-//!
-//! An agent may only name a regular file under the directories its
-//! session works in (its cwd, its worktree, its workspace's folders and
-//! their sibling `.worktrees` dirs), symlinks resolved first: the hub
-//! reads it with the operator's rights, and a report path must not be a
-//! way to copy `~/.ssh` somewhere others can read it.
-
 use crate::util::Canonical;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// The reports dir in the state dir.
 pub const REPORTS_DIR: &str = "reports";
-/// The largest report kept.
 pub const MAX_REPORT_BYTES: u64 = 256 * 1024;
-/// Characters of its first line kept as its title.
 const TITLE_CHARS: usize = 120;
 
-/// The artifacts dir in the state dir.
 pub const ARTIFACTS_DIR: &str = "artifacts";
-/// Names a session's artifacts dir in its environment.
 pub const ARTIFACTS_ENV: &str = "FLYWHEEL_ARTIFACTS";
 
-/// Session `id`'s artifacts dir: `<state_dir>/artifacts/<id>`.
 pub fn artifacts_dir(state_dir: &Path, id: &str) -> PathBuf {
     state_dir.join(ARTIFACTS_DIR).join(id)
 }
 
-/// [`artifacts_dir`], created owner-only when missing.
 pub fn ensure_artifacts_dir(state_dir: &Path, id: &str) -> std::io::Result<PathBuf> {
     let dir = artifacts_dir(state_dir, id);
     let mut builder = std::fs::DirBuilder::new();
@@ -49,22 +28,15 @@ pub fn ensure_artifacts_dir(state_dir: &Path, id: &str) -> std::io::Result<PathB
     Ok(dir)
 }
 
-/// A report the hub keeps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportRef {
-    /// The hub's copy.
     pub stored: PathBuf,
-    /// Where it was read from.
     pub from: PathBuf,
     pub bytes: u64,
     pub sha256: String,
-    /// Its first non-empty line.
     pub title: String,
 }
 
-/// Copy the report at `path` into `<state_dir>/reports/<kind>/<name>.md`.
-/// `roots`: the directories it must be under (`None`: anywhere, the
-/// operator's own ask).
 pub fn keep(
     state_dir: &Path,
     kind: &str,
@@ -147,9 +119,6 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     options.open(path)?.write_all(bytes)
 }
 
-/// The directories an agent session may name reports under: its cwd,
-/// its worktree, its artifacts dir, and its workspace's folders with
-/// their `.worktrees` siblings.
 pub fn roots_of(
     cwd: &Path,
     worktree: Option<&Path>,
@@ -209,7 +178,6 @@ mod tests {
         let big = work.join("big.md");
         std::fs::write(&big, vec![b'x'; MAX_REPORT_BYTES as usize + 1]).unwrap();
         assert!(keep(&state, "reviews", "r5", &big, Some(&roots)).is_err());
-        // The operator may name any file.
         assert!(keep(&state, "reviews", "r6", &secret, None).is_ok());
     }
 
@@ -244,7 +212,6 @@ mod tests {
         assert!(keep(&state, "reviews", "r1", &report, Some(&without)).is_err());
         let with = roots_of(&work, None, Some(&artifacts), &[]);
         assert!(keep(&state, "reviews", "r2", &report, Some(&with)).is_ok());
-        // Another session's artifacts are not this one's.
         let other = ensure_artifacts_dir(&state, "s2").unwrap().join("x.md");
         std::fs::write(&other, "x").unwrap();
         assert!(keep(&state, "reviews", "r3", &other, Some(&with)).is_err());

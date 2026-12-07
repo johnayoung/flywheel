@@ -1,17 +1,3 @@
-//! Hub authentication: the state-dir token, the login cookie, and the
-//! same-origin check.
-//!
-//! A hub serves shells over HTTP -- remote code execution by design -- so
-//! every route except the login page requires the token. The token is 256
-//! random bits, hex-encoded, stored `0600` in the state dir, and compared in
-//! constant time. Browsers trade it once (`/login?token=...`) -- or a
-//! short-lived single-use [`LoginCodes`] code (`/login?code=...`), so the
-//! long-lived token never has to be shown on a screen or in a QR code --
-//! for an `HttpOnly; SameSite=Strict` cookie carrying a per-login secret
-//! ([`Logins`]; never the token itself); scripts send
-//! `Authorization: Bearer`. Failed credentials are rate-limited per client
-//! address ([`FailureLimiter`]).
-
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -21,31 +7,18 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
-/// Token file name inside the state dir.
 pub const TOKEN_FILE: &str = "token";
-/// The login cookie's name prefix; see [`cookie_name`].
 pub const COOKIE_PREFIX: &str = "fw_hub_";
-/// Default login lifetime in days (`server.login_days`): how long a
-/// browser login lasts after its last use (rotating the token or logging
-/// out ends it sooner).
 pub const DEFAULT_LOGIN_DAYS: u32 = 30;
-/// Bounds of `server.login_days`.
 pub const MIN_LOGIN_DAYS: u32 = 1;
 pub const MAX_LOGIN_DAYS: u32 = 365;
-/// A used login is renewed (and the logins file written) at most this
-/// often: its expiry slides to `now + lifetime` once it is this far behind.
 pub const LOGIN_RENEW_INTERVAL_SECS: u64 = 60 * 60;
 
-/// A login lifetime of `days`, in seconds.
 pub fn login_lifetime_secs(days: u32) -> u64 {
     u64::from(days) * 24 * 60 * 60
 }
-/// Random bytes in a token (256 bits).
 const TOKEN_BYTES: usize = 32;
-/// The browser logins file inside the state dir (digests only).
 pub const LOGINS_FILE: &str = "logins.json";
-/// Browser logins kept at once; issuing beyond this drops the one closest
-/// to expiry.
 pub const MAX_LOGINS: usize = 256;
 
 pub(crate) fn random_hex(bytes: usize) -> Result<String, TokenError> {
@@ -54,7 +27,6 @@ pub(crate) fn random_hex(bytes: usize) -> Result<String, TokenError> {
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Token file failures.
 #[derive(Debug, thiserror::Error)]
 pub enum TokenError {
     #[error("token file {path}: {source}")]
@@ -69,7 +41,6 @@ pub enum TokenError {
     Random(String),
 }
 
-/// The hub's shared secret.
 #[derive(Clone)]
 pub struct Token(String);
 
@@ -80,30 +51,24 @@ impl std::fmt::Debug for Token {
 }
 
 impl Token {
-    /// A fresh random token.
     pub fn generate() -> Result<Self, TokenError> {
         random_hex(TOKEN_BYTES).map(Self)
     }
 
-    /// A secret handed over by another hub process (a live handoff).
     pub(crate) fn from_secret(secret: String) -> Self {
         Self(secret)
     }
 
-    /// The token text (for the login URL and `fw hub token`).
     pub fn expose(&self) -> &str {
         &self.0
     }
 
-    /// Constant-time comparison against a presented credential.
     pub fn matches(&self, presented: &str) -> bool {
         let expected = self.0.as_bytes();
         let presented = presented.as_bytes();
-        // Token length is public (fixed); only content must not leak.
         expected.len() == presented.len() && bool::from(expected.ct_eq(presented))
     }
 
-    /// Load the token from `state_dir`, creating it (mode 0600) if absent.
     pub fn load_or_create(state_dir: &Path) -> Result<Self, TokenError> {
         match Self::load(state_dir)? {
             Some(token) => Ok(token),
@@ -111,7 +76,6 @@ impl Token {
         }
     }
 
-    /// Load the token from `state_dir`; `None` when there is none yet.
     pub fn load(state_dir: &Path) -> Result<Option<Self>, TokenError> {
         let path = state_dir.join(TOKEN_FILE);
         match fs::read_to_string(&path) {
@@ -128,8 +92,6 @@ impl Token {
         }
     }
 
-    /// Generate a fresh token and store it (mode 0600) in `state_dir`,
-    /// replacing any previous one.
     pub fn rotate(state_dir: &Path) -> Result<Self, TokenError> {
         let path = state_dir.join(TOKEN_FILE);
         let token = Self::generate()?;
@@ -139,15 +101,6 @@ impl Token {
     }
 }
 
-/// Browser logins: each successful sign-in gets its own 256-bit secret,
-/// which is what the login cookie carries -- so a phone that scanned a QR
-/// code holds a revocable login, not the long-lived token. Only SHA-256
-/// digests are kept, persisted (0600) in [`LOGINS_FILE`] so logins survive
-/// a hub restart (and a live handoff: the new hub reads the file after
-/// the old one froze). A login's expiry slides: each use renews it to
-/// `now + lifetime`, written at most once per [`LOGIN_RENEW_INTERVAL_SECS`]
-/// ([`Logins::renew`]), so only an unused login expires. Rotating the
-/// token forgets every login; logging out forgets that one.
 #[derive(Debug, Default)]
 pub struct Logins {
     entries: Vec<LoginEntry>,
@@ -155,9 +108,7 @@ pub struct Logins {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct LoginEntry {
-    /// Hex SHA-256 of the secret.
     digest: String,
-    /// Unix seconds.
     expires: u64,
 }
 
@@ -176,7 +127,6 @@ fn login_digest(secret: &str) -> String {
         .collect()
 }
 
-/// Seconds since the Unix epoch.
 pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -184,9 +134,6 @@ pub fn unix_now() -> u64 {
 }
 
 impl Logins {
-    /// The logins recorded in `state_dir`. A missing file is no logins; an
-    /// unreadable or malformed one too (everyone signs in again) -- it is
-    /// a cache of sessions, never a reason to refuse to start.
     pub fn load(state_dir: &Path, now: u64) -> Self {
         let entries = fs::read(state_dir.join(LOGINS_FILE))
             .ok()
@@ -198,7 +145,6 @@ impl Logins {
         logins
     }
 
-    /// Persist to `state_dir` (0600, atomic).
     pub fn save(&self, state_dir: &Path) -> Result<(), TokenError> {
         let path = state_dir.join(LOGINS_FILE);
         let file = LoginsFile {
@@ -211,7 +157,6 @@ impl Logins {
         write_private(&path, &json).map_err(|source| TokenError::Io { path, source })
     }
 
-    /// A fresh login secret valid for `lifetime` seconds (until renewed).
     pub fn issue(&mut self, now: u64, lifetime: u64) -> Result<String, TokenError> {
         let secret = random_hex(TOKEN_BYTES)?;
         self.prune(now);
@@ -239,12 +184,10 @@ impl Logins {
             .find(|e| e.expires > now && bool::from(e.digest.as_bytes().ct_eq(digest.as_bytes())))
     }
 
-    /// Whether `secret` is a live login.
     pub fn valid(&self, secret: &str, now: u64) -> bool {
         self.expires(secret, now).is_some()
     }
 
-    /// When the live login `secret` expires (Unix seconds).
     pub fn expires(&self, secret: &str, now: u64) -> Option<u64> {
         let digest = login_digest(secret);
         self.entries
@@ -253,11 +196,6 @@ impl Logins {
             .map(|e| e.expires)
     }
 
-    /// The live login `secret` was used: slide its expiry to `now +
-    /// lifetime` when that is at least [`LOGIN_RENEW_INTERVAL_SECS`] later
-    /// than it stands (or earlier: the lifetime was shortened). The new
-    /// expiry when it changed (the caller persists it); `None` for an
-    /// unknown or expired login, or within the interval.
     pub fn renew(&mut self, secret: &str, now: u64, lifetime: u64) -> Option<u64> {
         let entry = self.live_entry(secret, now)?;
         let renewed = now.saturating_add(lifetime);
@@ -270,7 +208,6 @@ impl Logins {
         Some(renewed)
     }
 
-    /// Forget `secret`; true when it was a login.
     pub fn revoke(&mut self, secret: &str) -> bool {
         let digest = login_digest(secret);
         let before = self.entries.len();
@@ -278,17 +215,14 @@ impl Logins {
         self.entries.len() != before
     }
 
-    /// Forget every login (the token was rotated).
     pub fn clear(&mut self) {
         self.entries.clear();
     }
 
-    /// Logins still live.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// No live logins.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -298,18 +232,11 @@ impl Logins {
     }
 }
 
-/// How long a one-time login code stays redeemable.
 pub const LOGIN_CODE_TTL: Duration = Duration::from_secs(5 * 60);
-/// Characters in a login code: 20 x 5 bits = 100 random bits.
 const LOGIN_CODE_LEN: usize = 20;
-/// Unredeemed codes kept at once; minting beyond this drops the oldest.
 const MAX_LOGIN_CODES: usize = 64;
-/// Crockford base32: no `i l o u`, so a code read aloud or typed from a
-/// screen survives.
 const CODE_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
-/// Short-lived, single-use login codes: what `fw hub url` and the QR code
-/// carry instead of the token. Only digests are kept.
 #[derive(Debug, Default)]
 pub struct LoginCodes {
     codes: Vec<([u8; 32], Instant)>,
@@ -323,8 +250,6 @@ fn code_digest(code: &str) -> [u8; 32] {
         .into()
 }
 
-/// A presented code in canonical form: lowercase, group separators and
-/// spaces dropped, look-alikes (`i l` -> `1`, `o` -> `0`) folded.
 fn canonical_code(presented: &str) -> String {
     presented
         .chars()
@@ -338,11 +263,9 @@ fn canonical_code(presented: &str) -> String {
 }
 
 impl LoginCodes {
-    /// Mint a code redeemable once until `now + LOGIN_CODE_TTL`.
     pub fn mint(&mut self, now: Instant) -> Result<String, TokenError> {
         let mut bytes = [0u8; LOGIN_CODE_LEN];
         getrandom::fill(&mut bytes).map_err(|e| TokenError::Random(e.to_string()))?;
-        // 256 is a multiple of 32: masking keeps every character uniform.
         let code: String = bytes
             .iter()
             .map(|b| char::from(CODE_ALPHABET[usize::from(b & 31)]))
@@ -355,8 +278,6 @@ impl LoginCodes {
         Ok(code)
     }
 
-    /// Redeem `presented`: true (and the code is spent) when it is a live
-    /// code.
     pub fn redeem(&mut self, presented: &str, now: Instant) -> bool {
         self.prune(now);
         let canonical = canonical_code(presented);
@@ -377,12 +298,10 @@ impl LoginCodes {
         }
     }
 
-    /// Forget every outstanding code (the token was rotated).
     pub fn clear(&mut self) {
         self.codes.clear();
     }
 
-    /// Codes still redeemable.
     pub fn outstanding(&mut self, now: Instant) -> usize {
         self.prune(now);
         self.codes.len()
@@ -393,20 +312,10 @@ impl LoginCodes {
     }
 }
 
-/// Failed credentials one client may present within [`FAILURE_WINDOW`]
-/// before it is refused outright.
 pub const MAX_FAILURES: usize = 10;
-/// The sliding window [`MAX_FAILURES`] counts over.
 pub const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
-/// Clients tracked at once (bounds memory under an address-spraying
-/// attacker; the least recently failing one is forgotten first).
 const MAX_TRACKED_CLIENTS: usize = 4096;
 
-/// Per-client rate limit on failed credentials (a wrong token, code,
-/// cookie, or bearer). A client at the limit is refused -- even with a
-/// valid token or code, or guessing could go on -- until its oldest failure
-/// leaves the window (the server still honours live login cookies). IPv6 clients are keyed by their /64, which one host
-/// usually owns whole.
 #[derive(Debug, Default)]
 pub struct FailureLimiter {
     clients: HashMap<IpAddr, VecDeque<Instant>>,
@@ -427,7 +336,6 @@ pub(crate) fn client_key(ip: IpAddr) -> IpAddr {
 }
 
 impl FailureLimiter {
-    /// `Some(wait)` while `ip` is locked out.
     pub fn locked(&mut self, ip: IpAddr, now: Instant) -> Option<Duration> {
         let key = client_key(ip);
         let failures = self.clients.get_mut(&key)?;
@@ -447,7 +355,6 @@ impl FailureLimiter {
         })
     }
 
-    /// Record a failed credential from `ip`.
     pub fn record_failure(&mut self, ip: IpAddr, now: Instant) {
         let key = client_key(ip);
         if !self.clients.contains_key(&key) && self.clients.len() >= MAX_TRACKED_CLIENTS {
@@ -473,22 +380,15 @@ impl FailureLimiter {
         }
     }
 
-    /// Clients currently tracked.
     pub fn tracked(&self) -> usize {
         self.clients.len()
     }
 }
 
-/// Write `bytes` to `path` atomically with mode 0600 (see
-/// [`crate::util::write_atomic`]).
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     crate::util::write_atomic(path, bytes, crate::util::FileMode::Private)
 }
 
-/// The login cookie's name for a hub with `token`: [`COOKIE_PREFIX`] plus a
-/// digest of the token. Browsers do not separate cookies by port, so a
-/// fixed name would let two hubs on one host (or one restarted with a new
-/// token) overwrite each other's login.
 pub fn cookie_name(token: &str) -> String {
     let digest = Sha256::new()
         .chain_update(b"flywheel-hub-cookie-name\0")
@@ -498,7 +398,6 @@ pub fn cookie_name(token: &str) -> String {
     format!("{COOKIE_PREFIX}{suffix}")
 }
 
-/// The login cookie value from a `Cookie` header, if present.
 pub fn cookie_value<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
     cookie_header.split(';').find_map(|pair| {
         let (key, value) = pair.trim().split_once('=')?;
@@ -506,7 +405,6 @@ pub fn cookie_value<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-/// The bearer credential from an `Authorization` header, if present.
 pub fn bearer_value(authorization: &str) -> Option<&str> {
     let (scheme, value) = authorization.trim().split_once(' ')?;
     scheme
@@ -514,9 +412,6 @@ pub fn bearer_value(authorization: &str) -> Option<&str> {
         .then_some(value.trim())
 }
 
-/// The `Set-Cookie` value that logs a browser in (or refreshes its
-/// expiry): the cookie named after `token`, carrying the login `secret`
-/// from [`Logins::issue`], kept by the browser for `max_age` seconds.
 pub fn login_cookie(token: &Token, secret: &str, max_age: u64, secure: bool) -> String {
     format!(
         "{}={secret}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{}",
@@ -525,7 +420,6 @@ pub fn login_cookie(token: &Token, secret: &str, max_age: u64, secure: bool) -> 
     )
 }
 
-/// The `Set-Cookie` value that logs a browser out.
 pub fn logout_cookie(token: &Token) -> String {
     format!(
         "{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
@@ -533,17 +427,6 @@ pub fn logout_cookie(token: &Token) -> String {
     )
 }
 
-/// Whether a request's `Origin` is acceptable for a state-changing or
-/// WebSocket request.
-///
-/// * no `Origin` header: a non-browser client (curl, the CLI); allowed --
-///   the credential check still applies;
-/// * `Origin` whose `host[:port]` equals one of `hosts` (the request's
-///   `Host`, and the `X-Forwarded-Host` a local reverse proxy set):
-///   same-origin;
-/// * `Origin` listed verbatim in `allowed` (e.g. a reverse proxy's public
-///   origin): allowed;
-/// * anything else, including the opaque `null` origin: rejected.
 pub fn origin_allowed(origin: Option<&str>, hosts: &[&str], allowed: &[String]) -> bool {
     let Some(origin) = origin else {
         return true;
@@ -567,7 +450,6 @@ pub fn origin_allowed(origin: Option<&str>, hosts: &[&str], allowed: &[String]) 
         .any(|host| normalize_authority(host.trim(), scheme) == authority)
 }
 
-/// Lowercase an authority and drop the scheme's default port.
 fn normalize_authority(authority: &str, scheme: &str) -> String {
     let lower = authority.to_ascii_lowercase();
     let default = if scheme.eq_ignore_ascii_case("https") {
@@ -692,7 +574,6 @@ mod tests {
             &["box.ts.net:443"],
             &[]
         ));
-        // A proxy's forwarded host counts as a second same-origin host.
         assert!(origin_allowed(
             Some("https://box.ts.net"),
             &["127.0.0.1:7420", "box.ts.net"],
@@ -779,30 +660,24 @@ mod tests {
         let mut logins = Logins::default();
         let a = logins.issue(t0, lifetime).unwrap();
         assert_eq!(logins.expires(&a, t0), Some(t0 + lifetime));
-        // Within the interval: nothing to write.
         assert_eq!(logins.renew(&a, t0 + 10, lifetime), None);
         let t1 = t0 + LOGIN_RENEW_INTERVAL_SECS - 1;
         assert_eq!(logins.renew(&a, t1, lifetime), None);
-        // Once the interval has passed, the expiry slides.
         let t2 = t0 + LOGIN_RENEW_INTERVAL_SECS;
         assert_eq!(logins.renew(&a, t2, lifetime), Some(t2 + lifetime));
         assert_eq!(logins.renew(&a, t2 + 60, lifetime), None, "rate limited");
-        // Used every 20 days, it outlives the original 30.
         let t3 = t0 + 20 * day;
         assert_eq!(logins.renew(&a, t3, lifetime), Some(t3 + lifetime));
         let t4 = t0 + 40 * day;
         assert!(logins.valid(&a, t4), "past the first expiry");
         assert_eq!(logins.renew(&a, t4, lifetime), Some(t4 + lifetime));
-        // A restart keeps the renewed expiry.
         logins.save(dir.path()).unwrap();
         let reloaded = Logins::load(dir.path(), t4);
         assert_eq!(reloaded.expires(&a, t4), Some(t4 + lifetime));
-        // Unused for the lifetime, it expires and cannot be renewed.
         let idle = t4 + lifetime;
         assert!(!logins.valid(&a, idle));
         assert_eq!(logins.renew(&a, idle, lifetime), None);
         assert!(Logins::load(dir.path(), idle).is_empty());
-        // A shortened lifetime pulls a live login in at its next use.
         let b = logins.issue(t0, lifetime).unwrap();
         assert_eq!(logins.renew(&b, t0 + 10, day), Some(t0 + 10 + day));
         assert_eq!(logins.renew(&b, t0 + 20, day), None);
@@ -811,7 +686,6 @@ mod tests {
 
     #[test]
     fn a_login_from_before_rolling_expiry_renews() {
-        // logins.json as written before expiries slid: same shape.
         let dir = tempfile::tempdir().unwrap();
         let t0 = 2_000_000;
         let lifetime = login_lifetime_secs(DEFAULT_LOGIN_DAYS);
@@ -839,7 +713,6 @@ mod tests {
         assert_eq!(codes.outstanding(t0), 2);
         assert!(!codes.redeem("", t0));
         assert!(!codes.redeem(&code[..19], t0));
-        // Case, separators, and look-alikes fold.
         let mut typed = String::new();
         for (i, c) in code.to_ascii_uppercase().chars().enumerate() {
             if i > 0 && i % 5 == 0 {
@@ -887,7 +760,6 @@ mod tests {
             FAILURE_WINDOW - Duration::from_secs(MAX_FAILURES as u64)
         );
         assert_eq!(limiter.locked(other, now), None, "per client");
-        // The oldest failure leaves the window: one more attempt allowed.
         assert_eq!(limiter.locked(ip, t0 + FAILURE_WINDOW), None);
         assert_eq!(limiter.locked(ip, t0 + FAILURE_WINDOW * 2), None);
         assert_eq!(limiter.tracked(), 0, "expired clients are forgotten");

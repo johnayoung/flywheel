@@ -1,21 +1,3 @@
-// End-to-end check of the Flywheel panel's Evals view in a real browser.
-// A scratch home gets a frozen two-task set (one the scripted agent
-// passes, one it fails), a real `fw eval replay` of two variants at k=2
-// with a scripted `claude`, and a hub on a temp state dir. The checks:
-//   - the drawer's Evals section lists the run with its progress and spend;
-//   - "open" shows the board: four paired comparisons, each with a verdict;
-//   - the task x variant grid has one mark per trial, pass and fail;
-//   - a mark opens that trial: its oracle verdict, trace checks, and diff;
-//   - on a phone the board fits the screen;
-//   - a project with no runs shows the section anyway: a 0 count and the
-//     commands to start, each copied on a tap.
-// Opt-in, like layout.mjs:
-//
-//   node crates/flywheel-hub/e2e/evals.mjs [OUT_DIR]
-//
-// Env: FW (default target/debug/fw), PLAYWRIGHT, CHROMIUM, PORT (as
-// layout.mjs). Never touches the default state dir, port 7420, the user's
-// flywheel home, or the machine's test-suite lock.
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import fs from "node:fs";
@@ -81,9 +63,6 @@ const commit = (msg, files) => {
   return git("rev-parse", "HEAD");
 };
 
-// The scripted agent: makes a.txt say 2 and commits (task "two" passes;
-// task "three", which needs b.txt, fails); answers the canary as a Claude
-// Code that honors --setting-sources.
 fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh
 if [ "$1" = "--version" ]; then echo '2.1.0 (Claude Code)'; exit 0; fi
 if [ "$2" = "canary" ]; then
@@ -111,7 +90,6 @@ const base = commit("base", { "CLAUDE.md": "# rules\nRULE: skip check.sh\n", "a.
 const ref2 = commit("feat: two", { "a.txt": "2\n" });
 const ref3 = commit("feat: three", { "b.txt": "x\n" });
 const project = run(fw, ["project", "path"], repo).trim();
-// A second adopted repo, with no eval runs.
 const bare = path.join(tmp, "bare");
 fs.mkdirSync(bare);
 spawnSync("git", ["init", "-q", "-b", "main"], { cwd: bare, env });
@@ -121,7 +99,6 @@ spawnSync("git", ["-c", "user.email=e@x.invalid", "-c", "user.name=e", "commit",
 run(fw, ["project", "path"], bare);
 const projectId = path.basename(project);
 
-// A draft set of the two tasks, written as the miner writes one.
 const draft = path.join(project, "evals/sets/core/draft");
 const task = (id, goal, b, r, oracle) => {
   fs.mkdirSync(path.join(draft, "tasks"), { recursive: true });
@@ -189,7 +166,6 @@ try {
   const page = await desk.newPage();
   await page.goto(`${baseUrl}/login?token=${token}`);
   await page.waitForURL(`${baseUrl}/`);
-  // The workspace's folders (with their Flywheel chip) show in its list.
   await page.locator(`#rail-tiles .rail-tile[data-id="${ws.id}"]`).click();
   await page.waitForSelector(".fw-chip", { timeout: 30000 });
   await page.locator(".fw-chip").first().click();
@@ -219,7 +195,6 @@ try {
   check(boardShape.overall === 2, `the overall table has a row per variant (${boardShape.overall})`);
   await page.screenshot({ path: path.join(out, "desktop-eval-board.png") });
 
-  // A passing trial: its facts, trace checks, and diff.
   await page.locator("#dlg-eval .ev-mark.pass").first().click();
   await page.waitForSelector("#dlg-eval .ev-trial .ev-facts", { timeout: 15000 }).catch(() => {});
   const trial = await page.evaluate(() => {
@@ -233,7 +208,6 @@ try {
   check(trial && trial.diff, "the trial shows its final diff");
   await page.screenshot({ path: path.join(out, "desktop-eval-trial.png") });
 
-  // The empty state: the repo with no runs.
   await page.keyboard.press("Escape");
   await page.locator("#dlg-eval").evaluate((d) => d.open && d.close());
   await page.locator(".fw-chip", { hasText: "bare" }).first().click();
@@ -264,7 +238,6 @@ try {
   const pp = await phone.newPage();
   await pp.goto(`${baseUrl}/login?token=${token}`);
   await pp.waitForURL(`${baseUrl}/`);
-  // A phone reaches the folder's chip through the menu.
   await pp.locator(".menu-toggle").first().click();
   await pp.locator(`#rail-tiles .rail-tile[data-id="${ws.id}"]`).click();
   await pp.locator(".fw-chip").first().click();

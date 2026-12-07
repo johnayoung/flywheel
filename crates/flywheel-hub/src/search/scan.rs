@@ -1,6 +1,3 @@
-//! Matching: a compiled query ([`Matcher`]) scanned over a corpus of
-//! units joined by newlines, and the snippets shown around a hit.
-
 use super::{
     BEFORE_CHARS, CLOCK_EVERY, MATCH_CHARS, MAX_QUERY_BYTES, REGEX_SIZE_LIMIT, SNIPPET_CHARS,
 };
@@ -9,16 +6,12 @@ use serde::Serialize;
 use std::collections::VecDeque;
 use std::time::Instant;
 
-/// A compiled query.
 #[derive(Debug, Clone)]
 pub struct Matcher {
     re: Regex,
 }
 
 impl Matcher {
-    /// `query` as a literal (`regex` false) or a `regex`-crate pattern;
-    /// case-insensitive unless `case_sensitive`. `^` and `$` match at line
-    /// boundaries.
     pub fn new(query: &str, regex: bool, case_sensitive: bool) -> Result<Self, String> {
         if query.is_empty() {
             return Err("the query is empty".into());
@@ -47,7 +40,6 @@ impl Matcher {
         Ok(Self { re })
     }
 
-    /// The non-empty matches in `text`, as byte ranges.
     pub fn find_iter<'a>(&'a self, text: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
         self.re
             .find_iter(text)
@@ -55,32 +47,25 @@ impl Matcher {
             .map(|m| (m.start(), m.end()))
     }
 
-    /// The first non-empty match in `text` starting at or after byte `at`
-    /// (anchors and word boundaries see the text before `at`).
     pub fn find_at(&self, text: &str, mut at: usize) -> Option<(usize, usize)> {
         while at <= text.len() {
             let m = self.re.find_at(text, at)?;
             if !m.is_empty() {
                 return Some((m.start(), m.end()));
             }
-            // Step over the empty match by one character.
             at = m.start() + text[m.start()..].chars().next()?.len_utf8();
         }
         None
     }
 
-    /// Whether `text` has a non-empty match.
     pub fn is_match(&self, text: &str) -> bool {
         self.find_iter(text).next().is_some()
     }
 }
 
-/// Units of text (lines, messages, blocks) joined by `\n`, scanned with
-/// one regex pass.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Corpus {
     pub(crate) text: String,
-    /// Where each unit starts in `text`.
     pub(crate) starts: Vec<usize>,
 }
 
@@ -115,15 +100,12 @@ impl Corpus {
         &self.text[self.starts[unit]..self.end_of(unit)]
     }
 
-    /// The unit holding byte `offset` (a separator belongs to the unit
-    /// before it).
     pub(crate) fn unit_of(&self, offset: usize) -> usize {
         self.starts
             .partition_point(|&s| s <= offset)
             .saturating_sub(1)
     }
 
-    /// Drop the first `n` units.
     pub(crate) fn drop_front(&mut self, n: usize) {
         if n >= self.starts.len() {
             self.text.clear();
@@ -139,32 +121,21 @@ impl Corpus {
     }
 }
 
-/// A matched unit: its index and its first match (bytes within the unit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UnitHit {
     pub(crate) unit: usize,
     pub(crate) start: usize,
     pub(crate) end: usize,
-    /// Matches in the unit.
     pub(crate) matches: usize,
 }
 
-/// What [`scan`] found.
 #[derive(Debug, Default)]
 pub(crate) struct Scan {
-    /// The last `keep` matched units, oldest first.
     pub(crate) hits: VecDeque<UnitHit>,
-    /// Units with a match (all of them, not only those kept).
     pub(crate) units: usize,
-    /// The whole text was scanned (the budget did not run out).
     pub(crate) complete: bool,
 }
 
-/// Scan `corpus`, keeping the last `keep` matched units.
-///
-/// A match never runs across units: one that would (a pattern with `\n`
-/// or `\s` spanning the separator) is retried inside its unit alone, so
-/// what is reported is a match the unit itself holds.
 pub(crate) fn scan(corpus: &Corpus, matcher: &Matcher, keep: usize, deadline: Instant) -> Scan {
     let mut found = Scan {
         complete: true,
@@ -209,7 +180,6 @@ pub(crate) fn scan(corpus: &Corpus, matcher: &Matcher, keep: usize, deadline: In
             pos = end;
             continue;
         }
-        // The match crosses into the next unit: look again inside this one.
         let mut inner = start;
         while inner < unit_end {
             let Some((s, e)) = matcher.find_at(&text[..unit_end], inner) else {
@@ -236,28 +206,21 @@ fn keep_last(hits: &mut VecDeque<UnitHit>, hit: UnitHit, keep: usize) {
     hits.push_back(hit);
 }
 
-/// A match in context, on one line: `before` + `match` + `after`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Snippet {
-    /// Up to [`BEFORE_CHARS`] characters before the match, `…`-prefixed
-    /// when cut.
     pub before: String,
     #[serde(rename = "match")]
     pub matched: String,
-    /// The rest of the line, `…`-suffixed when cut.
     pub after: String,
-    /// 0-based line of the match within its unit (a message or block).
     pub line: usize,
 }
 
-/// Control characters (tabs, newlines, escapes) shown as spaces.
 fn clean(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }
 
-/// The last `n` characters of `text`, and whether it was cut.
 fn tail_chars(text: &str, n: usize) -> (&str, bool) {
     match text.char_indices().rev().nth(n.saturating_sub(1)) {
         Some((i, _)) if n > 0 && i > 0 => (&text[i..], true),
@@ -266,7 +229,6 @@ fn tail_chars(text: &str, n: usize) -> (&str, bool) {
     }
 }
 
-/// The first `n` characters of `text`, and whether it was cut.
 pub(crate) fn head_chars(text: &str, n: usize) -> (&str, bool) {
     match text.char_indices().nth(n) {
         Some((i, _)) => (&text[..i], true),
@@ -274,12 +236,9 @@ pub(crate) fn head_chars(text: &str, n: usize) -> (&str, bool) {
     }
 }
 
-/// The snippet of `unit`'s match at bytes `start..end`.
 pub fn snippet(unit: &str, start: usize, end: usize) -> Snippet {
     let line_start = unit[..start].rfind('\n').map_or(0, |i| i + 1);
     let line_end = unit[start..].find('\n').map_or(unit.len(), |i| start + i);
-    // A match running past its line is shown up to the line's end (one
-    // that starts on a newline, as itself).
     let end = if end.min(line_end) > start {
         end.min(line_end)
     } else {

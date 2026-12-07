@@ -1,15 +1,3 @@
-// End-to-end check of Needs you as one inbox in a real browser: an agent
-// asks what another was already answered (same cause), and its card says
-// how ("You answered this ... for a: us-east") with a "Same answer" step
-// that gives it again; once nothing waits, the start screen says "All
-// caught up". The fake `claude` asks through the hub's own report hooks.
-// Opt-in, like layout.mjs:
-//
-//   node crates/flywheel-hub/e2e/inbox.mjs [OUT_DIR]
-//
-// Env: FW (default target/debug/fw), PLAYWRIGHT, CHROMIUM, PORT (as
-// layout.mjs). Runs a hub on a temp state dir with a fake `claude` first
-// on PATH; never touches the default state dir or port 7420.
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import fs from "node:fs";
@@ -56,8 +44,6 @@ const bin = path.join(tmp, "bin");
 fs.mkdirSync(bin);
 const claudeConfig = path.join(tmp, "claude-config");
 fs.mkdirSync(claudeConfig);
-// A claude that asks the region (its prompt says ASKME) through the
-// hub's hooks, then reports each line typed into it as a prompt.
 const ask = JSON.stringify({
   tool_name: "mcp__flywheel__ask_operator",
   tool_use_id: "t1",
@@ -124,7 +110,6 @@ try {
   const pp = await phone.newPage();
   await pp.goto(`${base}/login?token=${token}`);
   await pp.waitForURL(`${base}/`);
-  // Nothing waits: the start screen says so.
   const caught = await until("all caught up", () => pp.evaluate(() => document.querySelector("#empty-attention .attn-caught-up")?.textContent || ""), 20000).catch(() => "");
   check(caught === "All caught up: nothing waits on you.", `phone: all caught up (${caught})`);
   const place = await pp.evaluate(() => {
@@ -134,16 +119,13 @@ try {
   });
   check(place.left >= 0 && place.right <= 391 && place.scrollX === 0 && !place.shifted.length, `phone: nothing is scrolled sideways (${JSON.stringify(place)})`);
   await pp.screenshot({ path: path.join(out, "phone-caught-up.png") });
-  // Then, asks arrive.
 
-  // a asks and is answered.
   const a = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "a", prompt: "ASKME", cols: 100, rows: 30 });
   const first = await until("a's ask", regionGroup);
   check(!first.previous, "a first ask carries no earlier answer");
   await api("POST", "/api/holds/answer", { holds: first.holds.map((h) => h.id), answer: "us-east" });
   await until("a's answer recorded", async () => (await api("GET", `/api/decisions?session=${a.id}`)).decisions.find((d) => d.answer === "us-east"));
 
-  // b asks the same: its group carries a's answer.
   const b = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "b", prompt: "ASKME", cols: 100, rows: 30 });
   const second = await until("b's ask", async () => {
     const g = await regionGroup();
@@ -163,7 +145,6 @@ try {
   check(card && /You answered this .* ago for a: us-east/.test(card.text), `phone: the card says the earlier answer (${card && card.text})`);
   check(card && card.right <= 391, `phone: the line fits the screen (${card && card.right})`);
   await pp.screenshot({ path: path.join(out, "phone-previous-answer.png") });
-  // Later: off the list on every device, one "snoozed" line; Wake: back.
   const form = await pp.evaluate(() => {
     const f = document.querySelector("#empty-attention .attn-reply");
     return f ? [...f.children].map((c) => Math.round(c.getBoundingClientRect().right)) : [];
@@ -185,8 +166,6 @@ try {
   const given = await until("b answered", async () => (await api("GET", `/api/decisions?session=${b.id}`)).decisions.find((d) => d.answer === "us-east"), 20000).catch(() => null);
   check(!!given && given.by === "operator", `"Same answer" answers b with us-east, as the operator (${JSON.stringify(given)})`);
 
-  // The answer to what the operator sent is pinned over b's terminal on
-  // the desktop: one line, opened in full, dismissed.
   const desk = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await desk.newPage();
   await until("b's answer pinned", async () => (await api("GET", `/api/sessions/${b.id}`)).answer, 20000);
@@ -205,8 +184,6 @@ try {
   const gone = await page.evaluate(() => document.querySelector(".pane .pane-answer").hidden);
   check(gone, "desktop: dismissed, the strip goes");
 
-  // A check whose output says its login lapsed is a Needs-you row;
-  // Logged in runs it again, and a clean run clears the row.
   fs.writeFileSync(path.join(repo, "cred.txt"), "An error occurred (ExpiredToken) when calling GetCallerIdentity\n");
   await api("POST", "/api/watches", { owner: b.id, check: "cat cred.txt", every: "1m", prompt: "Prod check moved." });
   await page.waitForSelector('li[data-hold^="cred:"]', { timeout: 10000 }).catch(() => {});
@@ -221,8 +198,6 @@ try {
   await until("the login row clears", async () => page.evaluate(() => !document.querySelector('li[data-hold^="cred:"]')), 20000);
   check(true, "desktop: Logged in reruns the check and the row goes");
 
-  // Picking an account in New session says it lacks the login's
-  // claude.ai connectors.
   await api("POST", "/api/claude-accounts", { name: "work", token: "sk-ant-oat01-" + "x".repeat(40) });
   await page.evaluate(() => openSessionDialog());
   await page.locator('#kind-picker input[value="claude"]').check({ force: true }).catch(() => {});
@@ -236,8 +211,6 @@ try {
   await page.screenshot({ path: path.join(out, "desktop-account-note.png") });
   await page.keyboard.press("Escape");
 
-  // The fleet board's Work view: a lead and what it started are one
-  // workstream, with a headline built from what the hub saw.
   await api("PUT", `/api/sessions/${a.id}/start-policy`, { policy: "allowed" });
   const kid = (await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "a-kid", opened_by: a.id, cols: 100, rows: 30 }));
   await until("a-kid listed", async () => (await api("GET", "/api/workstreams")).workstreams.some((w) => w.members.some((m) => m.id === kid.id)));
@@ -257,7 +230,6 @@ try {
   await until("Work opens the session", async () => page.evaluate((id) => location.hash.includes(id), kid.id), 10000);
   check(true, "desktop: a card opens its session");
 
-  // The Map view (vision M6): a real repo's components by layer and stage.
   const mapRepo = path.join(tmp, "map-repo");
   const files = {
     "Cargo.toml": '[package]\nname = "tool"\n',
@@ -291,7 +263,6 @@ try {
   await page.screenshot({ path: path.join(out, "desktop-map.png") });
   await page.keyboard.press("Escape");
 
-  // The loop drawer (vision M7): a draft loop, its stops and oracle.
   await api("POST", "/api/loops", {
     name: "research", goal: "Find three tools worth copying.", workspace_id: mapWs.id,
     checks: [

@@ -1,8 +1,3 @@
-//! `fw hub tail`: the hub's event log (see [`crate::telemetry::log`]),
-//! filtered, from a cursor; `--follow` keeps reading as events arrive
-//! (long polls, never a busy loop). Against a collector (`--url`), every
-//! hub that reports to it.
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::query_escape;
 use crate::util::{fail, print_json, str_field};
@@ -10,7 +5,6 @@ use serde_json::Value;
 use std::io::Write;
 use std::time::Duration;
 
-/// How long one follow read waits on the hub.
 const FOLLOW_WAIT_SECS: u64 = 25;
 
 #[derive(Debug, clap::Args)]
@@ -61,7 +55,6 @@ pub(crate) fn tail(args: &TailArgs, out: &mut dyn Write, err: &mut dyn Write) ->
     }
 }
 
-/// The query string for one read from `after`.
 fn query(args: &TailArgs, after: Option<&str>, wait: Option<u64>) -> Result<String, String> {
     let mut params = vec![format!("limit={}", args.limit)];
     let list = |name: &str, values: &[String], params: &mut Vec<String>| {
@@ -132,7 +125,6 @@ fn run(args: &TailArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), 
     }
 }
 
-/// `HH:MM:SS  name  kind  -> state  what`, one line per event.
 fn print_events(out: &mut dyn Write, page: &Value) {
     for event in page["events"].as_array().into_iter().flatten() {
         let when = event["ts"]

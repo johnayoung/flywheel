@@ -1,32 +1,14 @@
-//! Suggested commands: the fenced code blocks of an agent's replies, with
-//! their exact text, classified as shell commands or not.
-//!
-//! Agents render suggested commands with margins and wrapping, so copying
-//! one out of the terminal mangles it. The hub reads the same text from
-//! the agent's transcript instead (see [`crate::transcript`]); this module
-//! is the pure part: Markdown fences in, blocks out.
-
 use serde::{Deserialize, Serialize};
 
-/// Largest block kept; a bigger one is not a command anyone pastes.
 pub const MAX_BLOCK_BYTES: usize = 256 * 1024;
 
-/// One fenced code block of a Markdown text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fenced {
-    /// The info string's first word (` ```bash title=x ` -> `bash`),
-    /// lowercased; `None` when untagged.
     pub lang: Option<String>,
-    /// The block's content exactly as written, minus the fence lines and
-    /// the fence's own indentation (a block nested in a list item); no
-    /// trailing newline.
     pub text: String,
-    /// Whether a closing fence was found (an unclosed fence runs to the
-    /// end of the text, as in CommonMark).
     pub closed: bool,
 }
 
-/// What a fence line opens: its character, length, and indentation.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Fence {
     ch: u8,
@@ -34,9 +16,6 @@ pub(crate) struct Fence {
     indent: usize,
 }
 
-/// A line that opens a fence: optional spaces, then 3+ backticks or
-/// tildes; a backtick fence's info string has no backticks (so ```` ```x``` ````
-/// on one line is inline code, not a fence).
 pub(crate) fn opening_fence(line: &str) -> Option<(Fence, &str)> {
     let indent = line.len() - line.trim_start_matches(' ').len();
     let rest = &line[indent..];
@@ -55,26 +34,21 @@ pub(crate) fn opening_fence(line: &str) -> Option<(Fence, &str)> {
     Some((Fence { ch, len, indent }, info.trim()))
 }
 
-/// Whether `line` closes `fence`: the same character, at least as long,
-/// nothing after it but whitespace.
 pub(crate) fn closes(line: &str, fence: Fence) -> bool {
     let rest = line.trim_start_matches(' ');
     let len = rest.bytes().take_while(|&b| b == fence.ch).count();
     len >= fence.len && rest[len..].trim().is_empty()
 }
 
-/// Remove up to `n` leading spaces.
 fn dedent(line: &str, n: usize) -> &str {
     let spaces = line.len() - line.trim_start_matches(' ').len();
     &line[spaces.min(n)..]
 }
 
-/// Every fenced code block of `markdown`, in order.
 pub fn fenced_blocks(markdown: &str) -> Vec<Fenced> {
     let mut blocks = Vec::new();
     let mut open: Option<(Fence, Option<String>, Vec<&str>)> = None;
     for raw in markdown.split('\n') {
-        // A CRLF text keeps its `\r` in content lines; fences ignore it.
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         match &mut open {
             None => {
@@ -103,12 +77,9 @@ pub fn fenced_blocks(markdown: &str) -> Vec<Fenced> {
         }
     }
     if let Some((_, lang, mut lines)) = open {
-        // The text's own final newline is not part of the block.
         if lines.last() == Some(&"") {
             lines.pop();
         }
-        // An unclosed fence at the very end with nothing in it is the
-        // start of a block still being written, not a block.
         if !lines.iter().all(|l| l.trim().is_empty()) {
             blocks.push(Fenced {
                 lang,
@@ -120,11 +91,6 @@ pub fn fenced_blocks(markdown: &str) -> Vec<Fenced> {
     blocks
 }
 
-/// The inline code spans of `markdown` (outside its fences) that an agent
-/// gives as an in-session shell command: `` `! cmd` ``, Claude Code's bash
-/// mode prefix. Each comes back as an untagged block whose text is the
-/// span as written (`! cmd`); a placeholder (`` `! <command>` ``) is not a
-/// command.
 pub fn bang_spans(markdown: &str) -> Vec<Fenced> {
     let mut spans = Vec::new();
     let mut open: Option<Fence> = None;
@@ -157,9 +123,6 @@ pub fn bang_spans(markdown: &str) -> Vec<Fenced> {
     spans
 }
 
-/// The `! cmd` code spans of a prose text (CommonMark: a backtick run
-/// opens, the next run of the same length closes; a line break inside is
-/// a space; one space is stripped from each end when both have one).
 fn code_spans(prose: &str, spans: &mut Vec<Fenced>) {
     let bytes = prose.as_bytes();
     let run_at = |i: usize| bytes[i..].iter().take_while(|&&b| b == b'`').count();
@@ -190,7 +153,6 @@ fn code_spans(prose: &str, spans: &mut Vec<Fenced>) {
             }
         }
         let Some(end) = end else {
-            // No closing run: the backticks are literal.
             i = start;
             continue;
         };
@@ -213,15 +175,12 @@ fn code_spans(prose: &str, spans: &mut Vec<Fenced>) {
     }
 }
 
-/// A line given with Claude Code's bash-mode prefix: `!` then a command
-/// (`! ls`, `!ls`), not `!=` or a lone `!`.
 fn bang_line(line: &str) -> Option<&str> {
     let rest = line.trim_start().strip_prefix('!')?;
     let command = rest.strip_prefix(' ').unwrap_or(rest);
     (!command.trim().is_empty() && !rest.starts_with('=')).then_some(command)
 }
 
-/// Info-string languages that are shell.
 const SHELL_LANGS: &[&str] = &[
     "bash",
     "sh",
@@ -235,10 +194,8 @@ const SHELL_LANGS: &[&str] = &[
     "ksh",
 ];
 
-/// Shell-session languages: commands behind `$ ` prompts, maybe output.
 const CONSOLE_LANGS: &[&str] = &["console", "shell-session", "shellsession", "sh-session"];
 
-/// First words that mark an untagged block as a command.
 const COMMAND_WORDS: &[&str] = &[
     "./gradlew",
     "[",
@@ -440,10 +397,6 @@ const COMMAND_WORDS: &[&str] = &[
     "zsh",
 ];
 
-/// Whether a block of language `lang` is a shell command block: a shell
-/// language, or untagged and starting like a command (its first line that
-/// is not a comment begins with a known command, a path to run, an
-/// environment assignment before one, or a `$ ` prompt).
 pub fn is_shell(lang: Option<&str>, text: &str) -> bool {
     match lang {
         Some(lang) => SHELL_LANGS.contains(&lang),
@@ -459,18 +412,15 @@ fn looks_like_command(text: &str) -> bool {
     else {
         return false;
     };
-    // Claude Code's `! cmd`: the agent says it is a command.
     if bang_line(first).is_some() {
         return true;
     }
     let first = first.strip_prefix("$ ").unwrap_or(first);
     let mut words = first.split_whitespace();
     let mut word = words.next().unwrap_or_default();
-    // `FOO=bar BAZ=1 cmd ...`
     while is_assignment(word) {
         match words.next() {
             Some(next) => word = next,
-            // A bare assignment line is shell too.
             None => return true,
         }
     }
@@ -492,28 +442,15 @@ fn is_assignment(word: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// The text to copy or paste for a block: `text` itself, except a
-/// console-style block (a console language, or an untagged block whose
-/// first line carries a `$ ` prompt) gets just its commands: the prompted
-/// lines without the `$ `, their continuations (after a trailing `\\`, or
-/// behind a `> ` secondary prompt, which is stripped too), and blank lines
-/// between commands. Every other line is the commands' output and is left
-/// out, so Send + Run never feeds output to the shell. A console block with
-/// no prompt at all is left exactly as written.
 pub fn copyable(lang: Option<&str>, text: &str) -> String {
     let prompted = |l: &str| l == "$" || l.starts_with("$ ");
     let lines: Vec<&str> = text.split('\n').collect();
-    // A session block, or an untagged or shell-tagged one (```sh) whose
-    // first line is behind a `$ ` prompt: a `$` is never part of the
-    // command (`$ git status` run verbatim is "$: command not found").
     let first_prompted = || {
         lines
             .iter()
             .find(|l| !l.trim().is_empty())
             .is_some_and(|l| prompted(l))
     };
-    // `! cmd` lines (Claude Code's bash mode) run in a shell without
-    // their `!`: every command line has one, comments and blanks kept.
     let shellish = lang.is_none_or(|l| SHELL_LANGS.contains(&l) && !CONSOLE_LANGS.contains(&l));
     let commands = || {
         lines
@@ -536,10 +473,7 @@ pub fn copyable(lang: Option<&str>, text: &str) -> String {
     if !console || !lines.iter().any(|l| prompted(l)) {
         return text.to_owned();
     }
-    // Each line: Some(command text) or None (output); blank lines decided
-    // after, by their neighbours.
     let mut kept: Vec<Option<&str>> = Vec::with_capacity(lines.len());
-    // The previous line was a command (`Some`), and whether it ended in `\`.
     let mut previous: Option<bool> = None;
     for line in &lines {
         let command = if *line == "$" {
@@ -547,11 +481,8 @@ pub fn copyable(lang: Option<&str>, text: &str) -> String {
         } else if let Some(rest) = line.strip_prefix("$ ") {
             Some(rest)
         } else if previous == Some(true) {
-            // After a trailing `\`: the same command, maybe behind `> `.
             Some(line.strip_prefix("> ").unwrap_or(line))
         } else if previous.is_some() && (line.starts_with("> ") || *line == ">") {
-            // A secondary prompt right after a command: its continuation
-            // (a heredoc body, an open quote).
             Some(line.strip_prefix("> ").unwrap_or(""))
         } else {
             None
@@ -578,44 +509,25 @@ pub fn copyable(lang: Option<&str>, text: &str) -> String {
     out.join("\n")
 }
 
-/// Where a command was read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandSource {
-    /// A Claude Code transcript (`projects/*/<id>.jsonl`).
     Transcript,
-    /// A Codex rollout (`sessions/YYYY/MM/DD/rollout-*-<id>.jsonl`).
     Rollout,
-    /// A Codex `notify` payload's `last-assistant-message` (no rollout
-    /// found).
     Notify,
-    /// A Claude Code Stop hook's `last_assistant_message`: the turn's
-    /// reply before its transcript line is on disk (Claude Code writes
-    /// that a moment after the hook runs).
     Hook,
 }
 
-/// A code block an agent suggested in one session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Command {
-    /// Per-session sequence number, increasing in arrival order.
     pub seq: u64,
-    /// The agent conversation it came from.
     pub conversation: Option<String>,
-    /// The reply it is part of (Claude's line `uuid`, Codex's message id
-    /// or turn id).
     pub message_id: String,
-    /// When the agent wrote it (RFC 3339, as the agent recorded it).
     pub timestamp: Option<String>,
-    /// Its position among the reply's code blocks (0-based).
     pub block_index: usize,
     pub lang: Option<String>,
-    /// A shell command block (see [`is_shell`]).
     pub shell: bool,
-    /// The block exactly as written.
     pub text: String,
-    /// What Copy / Send paste: `text`, or with `$ ` prompts stripped (see
-    /// [`copyable`]).
     pub command: String,
     pub source: CommandSource,
 }
@@ -649,23 +561,18 @@ mod tests {
 
     #[test]
     fn fences_follow_commonmark_rules() {
-        // Inline triple backticks are not a fence; a shorter or different
-        // fence inside does not close; a longer one does.
         let md = "use ```x``` inline\n````md\n```bash\nls\n```\n`````\n";
         assert_eq!(
             blocks(md),
             vec![(Some("md".into()), "```bash\nls\n```".into(), true)]
         );
-        // A closing fence may not carry text.
         let md = "```\na\n``` not\nb\n```";
         assert_eq!(blocks(md), vec![(None, "a\n``` not\nb".into(), true)]);
-        // Unclosed: runs to the end; empty unclosed is dropped.
         assert_eq!(
             blocks("```sh\necho hi\n"),
             vec![(Some("sh".into()), "echo hi".into(), false)]
         );
         assert!(blocks("text\n```sh\n").is_empty());
-        // Empty closed block survives (it is a block, if a useless one).
         assert_eq!(blocks("```\n```"), vec![(None, String::new(), true)]);
     }
 
@@ -732,7 +639,6 @@ mod tests {
             "cd x\nmake\n"
         );
         assert_eq!(copyable(None, "$ ls\n\n$ pwd"), "ls\n\npwd");
-        // Output lines are left out (the reviewers' live block).
         assert_eq!(
             copyable(Some("console"), "$ echo \"hello\"\nhello\n$ pwd"),
             "echo \"hello\"\npwd"
@@ -741,7 +647,6 @@ mod tests {
             copyable(None, "$ ls\nfile.txt\n\nother.txt\n\n$ pwd\n/tmp"),
             "ls\npwd"
         );
-        // Continuations: after a trailing backslash, and `> ` prompts.
         assert_eq!(
             copyable(
                 Some("console"),
@@ -749,20 +654,15 @@ mod tests {
             ),
             "cargo build \\\n    --release\ncat <<EOF > f\na b\nEOF\nwc -l f"
         );
-        // A shell-tagged block behind prompts (agents write ```sh then
-        // `$ cmd`): the prompts go, or Send + Run would run `$`.
         assert_eq!(
             copyable(Some("sh"), "$ git status --short"),
             "git status --short"
         );
         assert_eq!(copyable(Some("bash"), "$ ls\nx\n$ pwd"), "ls\npwd");
-        // No prompt at all, a shell block whose first line has none, or
-        // not a shell language: exactly as written.
         assert_eq!(copyable(Some("console"), "ls\nfile"), "ls\nfile");
         assert_eq!(copyable(Some("bash"), "ls\n$ pwd"), "ls\n$ pwd");
         assert_eq!(copyable(Some("python"), "$ ls"), "$ ls");
         assert_eq!(copyable(None, "ls\n$ pwd"), "ls\n$ pwd");
-        // `$HOME` is not a prompt.
         assert_eq!(copyable(None, "$HOME/bin/x"), "$HOME/bin/x");
         assert_eq!(copyable(Some("console"), ""), "");
     }
@@ -778,7 +678,6 @@ mod tests {
             copyable(Some("bash"), "# log in\n!gh auth login\n\n! gh auth status"),
             "# log in\ngh auth login\n\ngh auth status"
         );
-        // Not every line is a bang line: as written.
         assert_eq!(copyable(None, "! ls\npwd"), "! ls\npwd");
         assert_eq!(copyable(Some("python"), "! ls"), "! ls");
     }
@@ -795,9 +694,7 @@ mod tests {
             texts("Run `! gcloud auth login` here, then `` ! echo `x` ``.\nAlso `ls` and `!=`."),
             vec!["! gcloud auth login", "! echo `x`"]
         );
-        // Inside a fence, a placeholder, an unclosed span, an escaped tick.
         assert!(texts("```\n`! ls`\n```\ntype `! <command>`, \\`! no` and `! open").is_empty());
-        // A span broken over two lines.
         assert_eq!(texts("try `! cargo\ntest` now"), vec!["! cargo test"]);
         assert!(
             bang_spans("`! ls`")

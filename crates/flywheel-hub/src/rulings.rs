@@ -1,58 +1,29 @@
-//! Operator rulings a lead session keeps (the `record_ruling` tool): the
-//! operator's own words on how the work goes ("never merge without a
-//! review", "phase 2 keeps the old schema"), which compaction drops more
-//! often than the task itself. The hub keeps them on the lead's record and
-//! says them again, verbatim, after each compaction and in a handoff brief,
-//! and a successor inherits them.
-//!
-//! * A ruling is the operator's words (`text`), optionally with the agent's
-//!   one-line `note`, and who recorded it.
-//! * A `topic` makes it replaceable: a newer ruling on the same topic
-//!   replaces the older one. Retiring (by id or topic) removes one.
-//! * A session keeps at most [`MAX_RULINGS`]; the brief says the newest in
-//!   full and shortens older ones past [`BRIEF_MAX_CHARS`].
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// Most rulings one session keeps.
 pub const MAX_RULINGS: usize = 40;
-/// Longest ruling text (characters).
 pub const MAX_TEXT_CHARS: usize = 1000;
-/// Longest note (characters).
 pub const MAX_NOTE_CHARS: usize = 200;
-/// Longest topic (characters).
 pub const MAX_TOPIC_CHARS: usize = 64;
-/// The brief's rulings block is about this long at most: past it, older
-/// rulings are shortened to [`SHORT_CHARS`].
 pub const BRIEF_MAX_CHARS: usize = 6000;
-/// What a shortened ruling keeps of its text.
 pub const SHORT_CHARS: usize = 100;
 
-/// One operator ruling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ruling {
-    /// `r<n>`, unique within the session.
     pub id: String,
-    /// Replaces an earlier ruling on the same topic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic: Option<String>,
-    /// The operator's words.
     pub text: String,
-    /// The recording agent's one-line gloss.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// The session that recorded it (its name).
     pub by: String,
     pub at: DateTime<Utc>,
 }
 
-/// Why a ruling change was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct RulingError(pub String);
 
-/// A ruling to record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewRuling {
     pub text: String,
@@ -67,18 +38,13 @@ fn trimmed(value: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// What the `record_ruling` tool does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RulingAction {
-    /// Record one (replacing the one on its topic).
     Record(NewRuling),
-    /// Retire one, by id or topic.
     Retire(String),
-    /// List them.
     List,
 }
 
-/// Check a topic: `[a-z0-9][a-z0-9._:/-]*`, at most [`MAX_TOPIC_CHARS`].
 pub fn validate_topic(topic: &str) -> Result<(), RulingError> {
     let ok = !topic.is_empty()
         && topic.chars().count() <= MAX_TOPIC_CHARS
@@ -99,7 +65,6 @@ pub fn validate_topic(topic: &str) -> Result<(), RulingError> {
     }
 }
 
-/// The next free `r<n>` id in `rulings`.
 fn next_id(rulings: &[Ruling]) -> String {
     let top = rulings
         .iter()
@@ -109,9 +74,6 @@ fn next_id(rulings: &[Ruling]) -> String {
     format!("r{}", top + 1)
 }
 
-/// Record `new` in `rulings` (by `by`, at `at`): it replaces the ruling on
-/// its topic, if any. Returns the recorded ruling and the one it replaced.
-/// On any error nothing changes.
 pub fn record(
     rulings: &mut Vec<Ruling>,
     new: &NewRuling,
@@ -164,7 +126,6 @@ pub fn record(
     Ok((ruling, replaced))
 }
 
-/// Remove the ruling `which` names (its id or its topic); the removed one.
 pub fn retire(rulings: &mut Vec<Ruling>, which: &str) -> Result<Ruling, RulingError> {
     let which = which.trim();
     let at = rulings
@@ -184,10 +145,6 @@ pub fn retire(rulings: &mut Vec<Ruling>, which: &str) -> Result<Ruling, RulingEr
     Ok(rulings.remove(at))
 }
 
-/// Add `inherited` (a predecessor's rulings) to `rulings`: each one whose
-/// topic `rulings` does not already hold and whose text it does not
-/// already have, under a fresh id, up to [`MAX_RULINGS`]. How many were
-/// added.
 pub fn inherit(rulings: &mut Vec<Ruling>, inherited: &[Ruling]) -> usize {
     let mut added = 0;
     for ruling in inherited {
@@ -208,7 +165,6 @@ pub fn inherit(rulings: &mut Vec<Ruling>, inherited: &[Ruling]) -> usize {
     added
 }
 
-/// One ruling's line, its text cut to `chars` when given.
 fn line(ruling: &Ruling, chars: Option<usize>) -> String {
     let topic = ruling
         .topic
@@ -235,8 +191,6 @@ fn line(ruling: &Ruling, chars: Option<usize>) -> String {
     )
 }
 
-/// The lines saying `rulings`, oldest first: the newest in full, older
-/// ones shortened once the block would pass [`BRIEF_MAX_CHARS`].
 pub fn lines(rulings: &[Ruling]) -> Vec<String> {
     let mut out = Vec::with_capacity(rulings.len());
     let mut used = 0;

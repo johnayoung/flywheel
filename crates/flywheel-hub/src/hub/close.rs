@@ -1,12 +1,3 @@
-//! Closing a session's directory (see [`crate::close`]): its checklist
-//! now, and the cleanups an end carries, applied once it ended (on a
-//! thread of their own: sizing a build dir may take a while), recorded
-//! on its end record and in the log (`close.checked`, `close.recorded`).
-//!
-//! The operator's close (`fw hub close`, the API) ends a session at rest
-//! at once (never while it works or a tool call is open) and applies its
-//! choices; on a session that already exited it applies them alone.
-
 use super::{Hub, HubError, HubEvent};
 use crate::close::{CloseChoices, CloseRecord};
 use crate::state::{Actor, EndMode, EndRecord, SessionRecord, SessionState, StateError};
@@ -16,8 +7,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 impl Hub {
-    /// The other sessions working in `record`'s directory or on its
-    /// branch (names).
     fn close_neighbours(&self, record: &SessionRecord) -> Vec<String> {
         let store = self.store();
         let dir = record
@@ -45,8 +34,6 @@ impl Hub {
             .collect()
     }
 
-    /// The directory a session's close acts on: its worktree, else its
-    /// cwd.
     fn close_dir(record: &SessionRecord) -> PathBuf {
         record
             .worktree
@@ -54,8 +41,6 @@ impl Hub {
             .map_or_else(|| record.cwd.clone(), |w| w.path.clone())
     }
 
-    /// The close checklist of session `id`, now (runs git and sizes its
-    /// build output: call off the request thread).
     pub fn close_checklist(&self, id: &str) -> Result<crate::close::Checklist, HubError> {
         let record = self.store().session(id)?.clone();
         let dir = Self::close_dir(&record);
@@ -78,8 +63,6 @@ impl Hub {
         Ok(list)
     }
 
-    /// `choices` for ending `target`, its report made absolute (relative
-    /// to its directory); `None` when they ask for nothing.
     pub(super) fn close_choices(
         &self,
         target: &SessionRecord,
@@ -106,8 +89,6 @@ impl Hub {
         Ok(Some(choices))
     }
 
-    /// Apply `choices` to `record`'s directory now that it ended, on a
-    /// thread; `by`: the agent that asked (told the outcome).
     pub(super) fn close_after_end(
         self: &Arc<Self>,
         record: &SessionRecord,
@@ -155,8 +136,6 @@ impl Hub {
         }
     }
 
-    /// Apply `choices` to ended session `record`; recorded on its end
-    /// record.
     pub(super) fn apply_close(
         &self,
         record: &SessionRecord,
@@ -209,10 +188,6 @@ impl Hub {
         done
     }
 
-    /// The operator closes session `id` (`fw hub close`): a running one is
-    /// ended at once if at rest (refused while it works, a tool call is
-    /// open, or something waits), then `choices` applied; an exited one
-    /// gets `choices` alone. `dry_run`: the checklist only.
     pub fn operator_close(
         self: &Arc<Self>,
         id: &str,
@@ -272,7 +247,6 @@ impl Hub {
                 r.ended = Some(end);
             }
         })?;
-        // Its processes are gone before anything is removed.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while self
             .live_session(id)
@@ -286,7 +260,6 @@ impl Hub {
     }
 }
 
-/// A close's outcome in words.
 pub fn close_words(done: &CloseRecord) -> String {
     let mut parts = vec![
         format!("worktree {}", done.worktree.text()),

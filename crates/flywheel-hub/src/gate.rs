@@ -1,17 +1,10 @@
-//! The HTTP side of a live handoff's freeze ([`crate::handoff`], unix):
-//! whether the server accepts connections and requests, and how many are in
-//! flight. Every platform serves behind it; only a handoff ever closes it.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// How long the old hub may take to freeze.
 pub(crate) const FREEZE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The HTTP side of a freeze: whether the server accepts connections and
-/// requests, and how many requests are in flight.
 #[derive(Debug, Clone)]
 pub struct Gate {
     inner: Arc<GateInner>,
@@ -21,11 +14,7 @@ pub struct Gate {
 struct GateInner {
     open: tokio::sync::watch::Sender<bool>,
     in_flight: AtomicUsize,
-    /// A handoff is under way (a shutdown waits for it) or done.
     handing_off: tokio::sync::watch::Sender<bool>,
-    /// The hub is frozen for a handoff: open WebSockets close with
-    /// [`crate::server::WS_CLOSE_RESTART`] so clients reconnect (to the
-    /// new process, or to this one after a rollback).
     restarting: tokio::sync::watch::Sender<bool>,
 }
 
@@ -63,29 +52,21 @@ impl Gate {
         self.inner.restarting.send_replace(on);
     }
 
-    /// Resolves once a handoff has frozen the hub (a WebSocket then closes
-    /// with [`crate::server::WS_CLOSE_RESTART`]).
     pub async fn restarting(&self) {
         let mut rx = self.inner.restarting.subscribe();
         let _ = rx.wait_for(|on| *on).await;
     }
 
-    /// Resolves once a handoff has closed the gate (at once while it is
-    /// closed): the accept loop drops connections no request has
-    /// authenticated, so the freeze never waits on them.
     pub async fn frozen(&self) {
         let mut rx = self.inner.open.subscribe();
         gate_becomes(&mut rx, false).await;
     }
 
-    /// Resolves once no handoff is under way.
     pub async fn handoff_settled(&self) {
         let mut rx = self.inner.handing_off.subscribe();
         let _ = rx.wait_for(|on| !*on).await;
     }
 
-    /// Wait (blocking) until no request is in flight; false after
-    /// `timeout`.
     pub(crate) fn drain(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while self.inner.in_flight.load(Ordering::Acquire) > 0 {
@@ -98,7 +79,6 @@ impl Gate {
     }
 }
 
-/// Counts a request in flight while alive.
 struct InFlight(Arc<GateInner>);
 
 impl Drop for InFlight {
@@ -107,20 +87,12 @@ impl Drop for InFlight {
     }
 }
 
-/// What a request to a frozen hub is answered (with a 503): a client that
-/// recognizes it ([`handing_over`]) retries against the next process.
 pub const FROZEN_REPLY: &str = "the hub is handing over to a new process; retry";
 
-/// Whether `error` (an [`crate::endpoint::Endpoint`] call's) is a frozen
-/// hub's [`FROZEN_REPLY`]: a handoff is under way, so the same call
-/// succeeds against the next process in a moment.
 pub fn handing_over(error: &str) -> bool {
     error == format!("{FROZEN_REPLY} (HTTP 503)")
 }
 
-/// Middleware: while a handoff has the hub frozen, refuse requests (503,
-/// retry in a second: the new hub answers then); count the others, and
-/// hand them the [`Gate`] (an extension: WebSockets watch it).
 pub async fn gate_requests(
     axum::extract::State(gate): axum::extract::State<Gate>,
     mut request: axum::extract::Request,
@@ -144,7 +116,6 @@ pub async fn gate_requests(
     response
 }
 
-/// Resolves once the gate is `open` (at once when it is).
 async fn gate_becomes(rx: &mut tokio::sync::watch::Receiver<bool>, open: bool) {
     loop {
         let now = *rx.borrow_and_update();
@@ -152,14 +123,11 @@ async fn gate_becomes(rx: &mut tokio::sync::watch::Receiver<bool>, open: bool) {
             return;
         }
         if rx.changed().await.is_err() {
-            // The gate outlives every listener; never reached.
             std::future::pending::<()>().await;
         }
     }
 }
 
-/// A TCP listener that accepts only while its [`Gate`] is open (a frozen
-/// hub leaves connections in the backlog for its successor).
 #[derive(Debug)]
 pub struct GatedListener {
     inner: tokio::net::TcpListener,

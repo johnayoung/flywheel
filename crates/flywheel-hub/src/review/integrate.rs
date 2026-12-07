@@ -1,6 +1,3 @@
-//! Dry runs that bring a branch into its base: a pull request (`gh`),
-//! a rebase (and its abort), and a fast-forward merge in the main checkout.
-
 use super::model::{Review, left_right, nul_list, operation, read, url_host};
 use super::plan::{Plan, Planned, PrDefaults, fingerprint, push_destination, refused, tree_state};
 use super::runner;
@@ -13,8 +10,6 @@ use super::{
 use crate::util::plural;
 use std::path::{Path, PathBuf};
 
-/// Whether `gh` is installed and signed in for `host`: `(installed,
-/// authenticated, why not)`.
 pub fn gh_status(tools: &Tools, dir: &Path, host: Option<&str>) -> (bool, bool, Option<String>) {
     let Some(program) = crate::agent::which(&tools.gh) else {
         return (
@@ -52,8 +47,6 @@ pub fn gh_status(tools: &Tools, dir: &Path, host: Option<&str>) -> (bool, bool, 
     }
 }
 
-/// The pull request's base: given, else the worktree's base, else the
-/// remote's default branch.
 fn pr_base(git: &Git<'_>, review: &Review, remote: &str, given: Option<&str>) -> Option<String> {
     if let Some(base) = given.map(str::trim).filter(|b| !b.is_empty()) {
         return Some(base.to_owned());
@@ -74,7 +67,6 @@ fn pr_base(git: &Git<'_>, review: &Review, remote: &str, given: Option<&str>) ->
     head.strip_prefix(&format!("{remote}/")).map(str::to_owned)
 }
 
-/// The title and body offered for a pull request of `review`'s commits.
 fn pr_defaults(review: &Review, base: &str) -> PrDefaults {
     let branch = review.branch.clone().unwrap_or_default();
     let title = match review.commits.as_slice() {
@@ -98,7 +90,6 @@ fn pr_defaults(review: &Review, base: &str) -> PrDefaults {
     }
 }
 
-/// What a pull request is opened with.
 #[derive(Debug, Clone, Default)]
 pub struct PrRequest {
     pub title: Option<String>,
@@ -107,15 +98,11 @@ pub struct PrRequest {
     pub draft: bool,
 }
 
-/// Plan opening a pull request with `gh pr create` from the pushed
-/// branch (nothing is pushed, let alone forced).
 pub fn plan_pr(tools: &Tools, target: &Target, request: &PrRequest) -> Result<Plan, String> {
     let git = Git::new(tools, &target.dir);
     let review = read(tools, target)?;
     let mut refusal: Option<String> = None;
     let branch = review.branch.clone();
-    // The remote the branch is pushed to, and the same-named branch there
-    // (what the pull request is opened from).
     let remote = branch
         .as_deref()
         .and_then(|b| push_destination(&git, b, &review.remotes, None).ok())
@@ -240,14 +227,11 @@ pub fn plan_pr(tools: &Tools, target: &Target, request: &PrRequest) -> Result<Pl
         } else {
             vec!["uncommitted changes are not in the pull request".into()]
         },
-        // No base: no command to show (never `--base ''`).
         commands: if base.is_some() {
             vec![command]
         } else {
             Vec::new()
         },
-        // Everything that shapes the command: what runs is what was
-        // confirmed.
         fingerprint: fingerprint(&[
             "pr",
             &head,
@@ -267,7 +251,6 @@ pub fn plan_pr(tools: &Tools, target: &Target, request: &PrRequest) -> Result<Pl
     })
 }
 
-/// The main checkout of the repository `dir` belongs to.
 fn main_checkout(git: &Git<'_>) -> Result<PathBuf, String> {
     match crate::git::main_worktree(git.dir)? {
         (_, true) => {
@@ -277,8 +260,6 @@ fn main_checkout(git: &Git<'_>) -> Result<PathBuf, String> {
     }
 }
 
-/// Plan rebasing a worktree's branch onto its base, in the worktree. A
-/// conflict stops it there (left in progress for the agent or you).
 pub fn plan_rebase(tools: &Tools, target: &Target) -> Result<Plan, String> {
     let git = Git::new(tools, &target.dir);
     let review = read(tools, target)?;
@@ -347,8 +328,6 @@ pub fn plan_rebase(tools: &Tools, target: &Target) -> Result<Plan, String> {
     })
 }
 
-/// Plan aborting a stopped rebase: the branch goes back to where it was
-/// before it.
 pub fn plan_abort(tools: &Tools, target: &Target) -> Result<Plan, String> {
     let git = Git::new(tools, &target.dir);
     let review = read(tools, target)?;
@@ -388,13 +367,6 @@ pub fn plan_abort(tools: &Tools, target: &Target) -> Result<Plan, String> {
     })
 }
 
-/// Plan fast-forwarding the base onto a worktree's branch in the main
-/// checkout (`git merge --ff-only`): refused when the main checkout is
-/// not on the base, has uncommitted changes, or the branch is not a
-/// fast-forward of the base (`needs_rebase`).
-/// What a merge would land that looks like a secret, an agent's personal
-/// settings, or build output: the files the branch adds (since it left
-/// the base), judged as commit all judges them.
 fn landed_suspects(git: &Git<'_>, dir: &Path, base: &str, head: &str) -> Vec<Suspect> {
     let Ok(out) = git.raw(
         &[
@@ -417,9 +389,6 @@ fn landed_suspects(git: &Git<'_>, dir: &Path, base: &str, head: &str) -> Vec<Sus
     suspects(dir, &paths, None)
 }
 
-/// Plan fast-forwarding the base to a worktree session's branch.
-/// `include_suspects`: land what looks like a secret, personal settings,
-/// or build output anyway (else refused, naming it).
 pub fn plan_merge(tools: &Tools, target: &Target, include_suspects: bool) -> Result<Plan, String> {
     let git = Git::new(tools, &target.dir);
     let Some(worktree) = &target.worktree else {
@@ -545,8 +514,6 @@ pub fn plan_merge(tools: &Tools, target: &Target, include_suspects: bool) -> Res
     let command = Planned::new(
         &tools.git,
         &main,
-        // The commit planned, not the branch: a commit landing on it after
-        // the plan is not merged unreviewed.
         vec!["merge".into(), "--ff-only".into(), branch_sha.clone()],
         MERGE_TIMEOUT,
     );

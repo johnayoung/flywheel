@@ -1,20 +1,3 @@
-//! Session recording: opt-in per session (`fw hub record start|stop`, the
-//! UI's record toggle), written as asciinema v2 `.cast` files under
-//! `<state-dir>/recordings/` (0600).
-//!
-//! A recording starts with the screen as it is (a screen-only snapshot,
-//! as an output event at t=0), then every byte of output with its time,
-//! and every resize (`"r"` events). A marker (`"m"`) notes the process's
-//! exit, a resync after falling behind, and the hand-on to the next part.
-//! Each file is capped ([`RecordLimits::max_file_bytes`]): past it the
-//! recording rotates to a new part (`<base>.part<N>.cast`, starting from a
-//! fresh snapshot); the directory is capped too
-//! ([`RecordLimits::max_total_bytes`]): the oldest finished recordings are
-//! deleted to make room. A recording ends when its process exits, when it
-//! is stopped, or when the hub stops; a live handoff (`fw hub upgrade`)
-//! keeps it going in the same file (the new hub reopens it in append mode,
-//! from `recordings/active.json`).
-
 use crate::hub::{Hub, HubError, HubEvent};
 use crate::pty::{Attachment, PtySession, SessionEvent};
 use crate::state::StateError;
@@ -30,29 +13,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
-/// The recordings directory inside the state dir.
 pub const RECORDINGS_DIR: &str = "recordings";
-/// What a live handoff passes on (inside [`RECORDINGS_DIR`]).
 const ACTIVE_FILE: &str = "active.json";
-/// Default per-file cap: past it a recording rotates to a new part.
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
-/// Default cap on the whole directory: the oldest finished recordings go.
 pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
-/// Bytes an event line takes beyond its data (time, code, quoting).
 const EVENT_OVERHEAD: u64 = 64;
-/// Room kept at the end of a part for the marker that ends it
-/// (`continued in <next part>`, or the exit).
 const END_RESERVE: u64 = 512;
-/// Longest header line read when listing.
 const MAX_HEADER: u64 = 64 * 1024;
-/// How much of a file's end is read to find its last event time.
 const TAIL: u64 = 256 * 1024;
 
-/// Bounds of a part cap (`hub.toml` `recordings.part_cap`): below the
-/// floor a part would hold little beyond its opening snapshot.
 pub const MIN_PART_BYTES: u64 = 64 * 1024;
 pub const MAX_PART_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-/// Largest directory cap (`recordings.dir_cap`).
 pub const MAX_DIR_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 
 const SIZE_UNITS: &[(&str, u64)] = &[
@@ -71,9 +42,6 @@ const SIZE_UNITS: &[(&str, u64)] = &[
     ("b", 1),
 ];
 
-/// Parse a size: plain bytes (`65536`) or a number with a binary unit
-/// (`512KiB`, `64MiB`, `1GiB`; `K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB`
-/// mean the same, case aside).
 pub fn parse_size(raw: &str) -> Result<u64, String> {
     let text = raw.trim().to_ascii_lowercase().replace(' ', "");
     let digits = text.bytes().take_while(u8::is_ascii_digit).count();
@@ -93,8 +61,6 @@ pub fn parse_size(raw: &str) -> Result<u64, String> {
     n.checked_mul(scale).ok_or_else(bad)
 }
 
-/// A size written back the way [`parse_size`] reads it: the largest
-/// binary unit that divides it (`64MiB`), else bytes.
 pub fn format_size(bytes: u64) -> String {
     for (name, scale) in [
         ("TiB", 1u64 << 40),
@@ -110,15 +76,9 @@ pub fn format_size(bytes: u64) -> String {
 }
 
 const RUN: u8 = 0;
-/// Drain what was output, then end the recording.
 const STOP: u8 = 1;
-/// Drain what was output, then let go of the file (a handoff): the
-/// recording carries on in whichever process resumes it.
 const FREEZE: u8 = 2;
 
-/// What a recorder thread is told to do ([`RUN`], [`STOP`], [`FREEZE`]),
-/// and the wakeup that tells it: an idle recorder sleeps until output or
-/// this.
 struct Control {
     state: AtomicU8,
     changed: tokio::sync::Notify,
@@ -142,7 +102,6 @@ impl Control {
     }
 }
 
-/// Size caps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordLimits {
     pub max_file_bytes: u64,
@@ -158,7 +117,6 @@ impl Default for RecordLimits {
     }
 }
 
-/// Recording failures.
 #[derive(Debug, thiserror::Error)]
 pub enum RecordError {
     #[error("{0}")]
@@ -182,37 +140,26 @@ fn io_error(path: &Path) -> impl Fn(std::io::Error) -> RecordError + '_ {
     }
 }
 
-/// A recording as listed.
 #[derive(Debug, Clone, Serialize)]
 pub struct RecordingInfo {
-    /// The file name (`<session>-<when>[.partN].cast`).
     pub name: String,
     pub session_id: Option<String>,
     pub title: Option<String>,
     pub part: u32,
-    /// Bytes on disk.
     pub size: u64,
-    /// Unix seconds it started (the header's timestamp).
     pub started: Option<u64>,
-    /// Unix seconds it was last written.
     pub modified: Option<u64>,
     pub cols: Option<u64>,
     pub rows: Option<u64>,
-    /// Still being written.
     pub active: bool,
 }
 
-/// One recording being written, as a handoff passes it on.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct ActiveEntry {
     session_id: String,
-    /// The current part's file name.
     file: String,
-    /// The name every part shares (`<base>.cast`, `<base>.partN.cast`).
     base: String,
     part: u32,
-    /// Unix milliseconds the current part started (event times count
-    /// from here).
     started_ms: u64,
     title: String,
 }
@@ -222,8 +169,6 @@ struct ActiveFile {
     recordings: Vec<ActiveEntry>,
 }
 
-/// Told when a recording ended by itself (its process exited, or writing
-/// failed), with the session's id and the last part's file name.
 pub type EndNotice = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 struct Recorder {
@@ -233,17 +178,11 @@ struct Recorder {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-/// A hub's recordings: the directory, and a recorder thread per session
-/// being recorded.
 pub struct Recordings {
     dir: PathBuf,
-    /// Changeable while recordings run (`hub.toml` `[recordings]`): a
-    /// recorder reads the part cap before every event, sweeps the
-    /// directory cap.
     limits: Mutex<RecordLimits>,
     recorders: Mutex<HashMap<String, Recorder>>,
     generation: std::sync::atomic::AtomicU64,
-    /// Serializes rotations' and starts' directory sweeps.
     sweeping: Mutex<()>,
 }
 
@@ -261,7 +200,6 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Whether `name` is a recording file name (no path, no dot-dot).
 pub fn valid_name(name: &str) -> bool {
     name.len() <= 200
         && name.ends_with(".cast")
@@ -272,9 +210,6 @@ pub fn valid_name(name: &str) -> bool {
         && !name.contains("..")
 }
 
-/// A session name as a file name part: letters, digits, `-` and `_`
-/// (anything else a `-`), at most 48 characters; the session id's start
-/// when nothing is left.
 fn file_label(name: &str, session_id: &str) -> String {
     let mut label = String::new();
     for c in name.chars() {
@@ -299,7 +234,6 @@ fn file_label(name: &str, session_id: &str) -> String {
     }
 }
 
-/// The name every part of the recording `name` shares.
 fn base_of(name: &str) -> &str {
     let stem = name.strip_suffix(".cast").unwrap_or(name);
     match stem.rsplit_once(".part") {
@@ -317,7 +251,6 @@ fn part_file(base: &str, part: u32) -> String {
 }
 
 impl Recordings {
-    /// The recordings of `state_dir` (nothing is created until one starts).
     pub fn new(state_dir: &Path, limits: RecordLimits) -> Self {
         Self {
             dir: state_dir.join(RECORDINGS_DIR),
@@ -336,9 +269,6 @@ impl Recordings {
         *self.limits.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Put new caps in force: running recordings rotate at the new part
-    /// cap from their next event; the directory cap applies at the next
-    /// sweep (a start or a rotation).
     pub fn set_limits(&self, limits: RecordLimits) {
         *self.limits.lock().unwrap_or_else(PoisonError::into_inner) = limits;
     }
@@ -353,8 +283,6 @@ impl Recordings {
         crate::paths::ensure_private_dir(&self.dir).map_err(io_error(&self.dir))
     }
 
-    /// A normal start: recordings a previous hub left marked active ended
-    /// with it (their processes did not survive); forget them.
     pub fn clear_stale(&self) {
         let path = self.dir.join(ACTIVE_FILE);
         if path.exists() {
@@ -362,7 +290,6 @@ impl Recordings {
         }
     }
 
-    /// Persist the active recordings (for a handoff to pick up).
     fn save_active(&self) {
         let recordings: Vec<ActiveEntry> = self
             .recorders()
@@ -389,7 +316,6 @@ impl Recordings {
         }
     }
 
-    /// The file session `id` is being recorded to.
     pub fn active_file(&self, id: &str) -> Option<String> {
         self.recorders().get(id).map(|r| {
             r.entry
@@ -400,15 +326,10 @@ impl Recordings {
         })
     }
 
-    /// Whether session `id` is being recorded (its recorder subscribes to
-    /// the session's output: not a viewer).
     pub fn is_recording(&self, id: &str) -> bool {
         self.recorders().get(id).is_some_and(|r| r.thread.is_some())
     }
 
-    /// Start recording session `session_id` (live, running) under `title`,
-    /// in a file named for `label` (its session name) and the UTC time.
-    /// Already recording: that recording, `false`.
     pub fn start(
         self: &Arc<Self>,
         session_id: &str,
@@ -433,7 +354,6 @@ impl Recordings {
                 .to_string();
         let mut base = format!("{}-{stamp}", file_label(label, session_id));
         if self.dir.join(part_file(&base, 1)).exists() {
-            // Another session of that name started this millisecond.
             let short: String = session_id.chars().take(8).collect();
             base = format!("{base}-{short}");
         }
@@ -447,8 +367,6 @@ impl Recordings {
         };
         self.sweep();
         let attachment = session.attach_with(0);
-        // Exited since the check above: its exit event went out before
-        // this subscription, so a recorder would never see it.
         if attachment.exit.is_some() {
             return Err(RecordError::Conflict(format!(
                 "session {session_id} is not running: nothing to record"
@@ -465,7 +383,6 @@ impl Recordings {
         let started = {
             let mut recorders = self.recorders();
             if recorders.contains_key(session_id) {
-                // Raced another start: keep that one.
                 drop(recorders);
                 let _ = fs::remove_file(&path);
                 return Ok((
@@ -517,11 +434,7 @@ impl Recordings {
         }
     }
 
-    /// Stop recording session `id`: what was output so far is written out
-    /// and the file closed.
     pub fn stop(&self, id: &str) -> Result<RecordingInfo, RecordError> {
-        // Listed (its file active: no sweep deletes it) until its thread
-        // has written out and closed the file.
         let (entry, generation, thread) = {
             let mut recorders = self.recorders();
             let Some(recorder) = recorders.get_mut(id) else {
@@ -557,7 +470,6 @@ impl Recordings {
         self.info_of(&file)
     }
 
-    /// The hub is stopping: finish every recording.
     pub fn stop_all(&self) {
         let recorders: Vec<Recorder> = self.recorders().drain().map(|(_, r)| r).collect();
         for recorder in &recorders {
@@ -571,9 +483,6 @@ impl Recordings {
         self.clear_stale();
     }
 
-    /// A live handoff froze the sessions: write out what they output and
-    /// let go of the files, keeping the recordings active (in
-    /// `active.json`) for whichever process carries on.
     pub fn freeze(&self) {
         let threads: Vec<std::thread::JoinHandle<()>> = {
             let mut recorders = self.recorders();
@@ -591,8 +500,6 @@ impl Recordings {
         self.save_active();
     }
 
-    /// The new hub of a handoff: take over the recordings the old one
-    /// left active (not yet writing; see [`Recordings::resume`]).
     pub fn load_active(&self) {
         let path = self.dir.join(ACTIVE_FILE);
         let Ok(bytes) = fs::read(&path) else {
@@ -625,10 +532,6 @@ impl Recordings {
         }
     }
 
-    /// Carry on every frozen recording in its file (append mode), against
-    /// the live session `live` finds -- before the sessions resume, so no
-    /// output is missed. A session gone or ended meanwhile ends its
-    /// recording.
     pub fn resume(
         self: &Arc<Self>,
         live: impl Fn(&str) -> Option<Arc<PtySession>>,
@@ -662,7 +565,6 @@ impl Recordings {
                 }
             };
             if let Some(exit) = &attachment.exit {
-                // Ended during the handoff.
                 let _ = writer.marker(&exit_label(exit.code, exit.signal.as_deref()));
                 let _ = writer.flush();
                 continue;
@@ -673,7 +575,6 @@ impl Recordings {
         self.save_active();
     }
 
-    /// The thread of a recording that ended by itself drops its entry.
     fn ended(&self, id: &str, generation: u64) -> bool {
         let removed = {
             let mut recorders = self.recorders();
@@ -693,8 +594,6 @@ impl Recordings {
         removed
     }
 
-    /// Delete the oldest finished recordings until the directory fits
-    /// [`RecordLimits::max_total_bytes`].
     fn sweep(&self) {
         let _sweeping = self.sweeping.lock().unwrap_or_else(PoisonError::into_inner);
         let active: HashSet<String> = self
@@ -745,7 +644,6 @@ impl Recordings {
         }
     }
 
-    /// Every recording, newest first.
     pub fn list(&self) -> Result<Vec<RecordingInfo>, RecordError> {
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
@@ -766,8 +664,6 @@ impl Recordings {
                     .flatten()
             })
             .collect();
-        // A recording's parts together, in order; the recording with the
-        // latest part first.
         let mut latest: HashMap<String, (Option<u64>, Option<u64>)> = HashMap::new();
         for info in &list {
             let slot = latest.entry(base_of(&info.name).to_owned()).or_default();
@@ -783,7 +679,6 @@ impl Recordings {
         Ok(list)
     }
 
-    /// A recording's path (it exists).
     pub fn path_of(&self, name: &str) -> Result<PathBuf, RecordError> {
         if !valid_name(name) {
             return Err(RecordError::Invalid(format!(
@@ -797,7 +692,6 @@ impl Recordings {
         }
     }
 
-    /// Delete a finished recording (an active one is refused: stop it).
     pub fn delete(&self, name: &str) -> Result<(), RecordError> {
         let path = self.path_of(name)?;
         let active = self
@@ -859,25 +753,18 @@ fn exit_label(code: Option<i32>, signal: Option<&str>) -> String {
     }
 }
 
-/// A recorder thread.
 struct Worker {
     owner: Weak<Recordings>,
     entry: Arc<Mutex<ActiveEntry>>,
     generation: u64,
     control: Arc<Control>,
     session: Weak<PtySession>,
-    /// The terminal as the recording so far draws it: fed exactly what is
-    /// written, so a new part opens on the screen where the last one
-    /// ended -- not on the session's screen, which may be ahead by the
-    /// output still queued here.
     mirror: Emulator,
     events: broadcast::Receiver<SessionEvent>,
     writer: CastWriter,
     ended: EndNotice,
 }
 
-/// A recorder's [`Worker::mirror`], starting on the screen `replay` (a
-/// screen-only snapshot) rebuilds.
 fn mirror_of(cols: u16, rows: u16, replay: &[u8]) -> Emulator {
     let mut mirror = Emulator::new(cols, rows, 0);
     mirror.process(replay);
@@ -887,14 +774,8 @@ fn mirror_of(cols: u16, rows: u16, replay: &[u8]) -> Emulator {
 
 impl Worker {
     fn run(mut self) {
-        // Once stopping: how many more events to write (those queued when
-        // the stop was seen). Checked before every event, as under
-        // sustained output the queue never runs empty.
         let mut stopping: Option<usize> = None;
-        // Waits for output or a control change when idle: no drivers,
-        // neither the channel nor the notification needs one.
         let waiter = tokio::runtime::Builder::new_current_thread().build();
-        // An event taken while waiting, written before the queue's.
         let mut held: Option<Result<SessionEvent, broadcast::error::TryRecvError>> = None;
         let finished = loop {
             match (stopping, self.control.get()) {
@@ -905,7 +786,6 @@ impl Worker {
                     continue;
                 }
                 (None, FREEZE) => {
-                    // The next process resumes from here.
                     let _ = self.writer.flush();
                     return;
                 }
@@ -919,7 +799,6 @@ impl Worker {
                     }
                 }
                 Ok(SessionEvent::Resize { cols, rows }) => {
-                    // `[t,"r","65535x65535"]`: inside the overhead.
                     if !self.room_for(0) && !self.fresh() && !self.rotate() {
                         break true;
                     }
@@ -939,9 +818,6 @@ impl Worker {
                     break false;
                 }
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                    // Output was lost: carry on from the screen as it is
-                    // (in the next part when the screen would not fit),
-                    // marked as a resync.
                     let room = self.fresh()
                         || self.room_for(self.screen_estimate().saturating_mul(6))
                         || self.rotate();
@@ -953,9 +829,6 @@ impl Worker {
                     if stopping.is_some() {
                         break false;
                     }
-                    // Caught up: write out what is buffered (nothing to do
-                    // when nothing was written since), then sleep until
-                    // output or a stop.
                     if let Err(e) = self.writer.flush() {
                         break self.failed(&e);
                     }
@@ -993,12 +866,6 @@ impl Worker {
         }
     }
 
-    /// Write `text` (output) as events: in this part while it fits, else
-    /// from the start of the next one, which opens on the screen as it
-    /// was just before `text`. Text too big for even a fresh part (a PTY
-    /// read is up to 64 KiB, more once escaped) is cut: what fits fills a
-    /// part, the rest goes on in the next. False when the recording ends
-    /// here.
     fn record_output(&mut self, text: &str) -> bool {
         let mut rest = text;
         loop {
@@ -1037,35 +904,26 @@ impl Worker {
 
     fn mirror_output(&mut self, text: &str) {
         self.mirror.process(text.as_bytes());
-        // Queries are the session's to answer (its own emulator does).
         drop(self.mirror.take_replies());
     }
 
-    /// Whether `len` more bytes still fit the part, leaving room for the
-    /// marker that ends it.
     fn room_for(&self, len: usize) -> bool {
         u64::try_from(len).is_ok_and(|len| len <= self.room_left())
     }
 
-    /// Bytes an event line can still take, leaving room for the marker
-    /// that ends the part.
     fn room_left(&self) -> u64 {
         self.max_file_bytes()
             .saturating_sub(self.writer.bytes)
             .saturating_sub(1 + EVENT_OVERHEAD + END_RESERVE)
     }
 
-    /// Nothing but the header and snapshot yet: rotating again would make
-    /// no progress.
     fn fresh(&self) -> bool {
         self.writer.bytes <= self.writer.opening
     }
 
-    /// An upper bound on a screen-only snapshot of the session.
     fn screen_estimate(&self) -> usize {
         self.session.upgrade().map_or(0, |s| {
             let (cols, rows) = s.size();
-            // A cell is a character plus its attribute escapes.
             usize::from(cols) * usize::from(rows) * 24
         })
     }
@@ -1084,7 +942,6 @@ impl Worker {
         true
     }
 
-    /// Re-subscribe from a fresh screen snapshot (after falling behind).
     fn resync(&mut self) -> bool {
         let Some(session) = self.session.upgrade() else {
             return false;
@@ -1102,9 +959,6 @@ impl Worker {
         wrote.is_ok() && !self.ended_meanwhile(attachment.exit.as_ref())
     }
 
-    /// After re-subscribing: a process that had already exited sends no
-    /// exit event to the new receiver, so its marker is written here and
-    /// the recording ends (true).
     fn ended_meanwhile(&mut self, exit: Option<&crate::pty::ExitInfo>) -> bool {
         let Some(info) = exit else {
             return false;
@@ -1115,10 +969,6 @@ impl Worker {
         true
     }
 
-    /// The file reached its cap: carry on in the next part, opening on
-    /// the screen the recording has drawn so far (the same receiver goes
-    /// on: no queued output is skipped). False when the recording ends
-    /// here (it failed).
     fn rotate(&mut self) -> bool {
         let Some(owner) = self.owner.upgrade() else {
             return false;
@@ -1137,7 +987,6 @@ impl Worker {
                 ..entry.clone()
             }
         };
-        // A UTF-8 sequence the last output began goes on in the next part.
         let pending = std::mem::take(&mut self.writer.pending);
         let _ = self.writer.marker(&format!("continued in {}", next.file));
         let _ = self.writer.finish();
@@ -1164,8 +1013,6 @@ impl Worker {
     }
 }
 
-/// The longest prefix of `text` whose JSON-escaped form takes at most
-/// `budget` bytes -- never empty, so a part always makes progress.
 fn fitting_prefix(text: &str, budget: u64) -> &str {
     let mut used = 0u64;
     for (at, c) in text.char_indices() {
@@ -1183,19 +1030,13 @@ fn fitting_prefix(text: &str, budget: u64) -> &str {
     text
 }
 
-/// An asciinema v2 file being written.
 struct CastWriter {
     path: PathBuf,
     file: BufWriter<fs::File>,
-    /// Unix milliseconds event times count from.
     started_ms: u64,
-    /// Seconds of the last event (times never go backwards).
     last: f64,
-    /// Bytes in the file.
     bytes: u64,
-    /// Bytes its header and opening snapshot take.
     opening: u64,
-    /// The start of a UTF-8 sequence the next output completes.
     pending: Vec<u8>,
 }
 
@@ -1231,14 +1072,10 @@ impl CastWriter {
         Ok(writer)
     }
 
-    /// Reopen a recording to carry on (a live handoff): times continue
-    /// from its last event.
     fn append(path: &Path, started_ms: u64) -> std::io::Result<Self> {
         let mut file = fs::OpenOptions::new().read(true).append(true).open(path)?;
         let len = file.metadata()?.len();
         let last = last_event_time(&mut file, len).unwrap_or(0.0);
-        // A torn last line (the writer died mid-write) is ended so the next
-        // event starts a line of its own.
         let torn = len > 0 && {
             file.seek(SeekFrom::Start(len - 1))?;
             let mut byte = [0u8; 1];
@@ -1263,7 +1100,6 @@ impl CastWriter {
 
     fn time(&mut self) -> f64 {
         let elapsed = now_ms().saturating_sub(self.started_ms);
-        // Milliseconds as seconds: exact in an f64 for any recording length.
         #[allow(clippy::cast_precision_loss)]
         let t = elapsed as f64 / 1000.0;
         self.last = self.last.max(t);
@@ -1291,8 +1127,6 @@ impl CastWriter {
         }
     }
 
-    /// The event line for `bytes` of output, not yet written (`None`: it
-    /// only began a UTF-8 sequence).
     fn output_line(&mut self, bytes: &[u8]) -> std::io::Result<Option<String>> {
         let text = self.output_text(bytes);
         if text.is_empty() {
@@ -1301,20 +1135,15 @@ impl CastWriter {
         self.text_line(&text).map(Some)
     }
 
-    /// The text of `bytes` of output, a UTF-8 sequence they begin held
-    /// back for the next.
     fn output_text(&mut self, bytes: &[u8]) -> String {
         take_text(&mut self.pending, bytes)
     }
 
-    /// The output event line for `text`, timed now.
     fn text_line(&mut self, text: &str) -> std::io::Result<String> {
         let t = self.time();
         serde_json::to_string(&(t, "o", text)).map_err(std::io::Error::other)
     }
 
-    /// The screen the recording opens on, at t=0 (the moment its part
-    /// started).
     fn snapshot(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         let text = String::from_utf8_lossy(bytes).into_owned();
         let line = serde_json::to_string(&(0.0, "o", text)).map_err(std::io::Error::other)?;
@@ -1352,8 +1181,6 @@ impl CastWriter {
     }
 }
 
-/// The valid UTF-8 of `pending` + `bytes` (invalid bytes as U+FFFD),
-/// keeping an incomplete sequence at the end in `pending`.
 fn take_text(pending: &mut Vec<u8>, bytes: &[u8]) -> String {
     pending.extend_from_slice(bytes);
     let mut out = String::new();
@@ -1381,7 +1208,6 @@ fn take_text(pending: &mut Vec<u8>, bytes: &[u8]) -> String {
     out
 }
 
-/// The time of the last complete event line in the file's tail.
 fn last_event_time(file: &mut fs::File, len: u64) -> Option<f64> {
     let from = len.saturating_sub(TAIL);
     file.seek(SeekFrom::Start(from)).ok()?;
@@ -1408,8 +1234,6 @@ impl From<RecordError> for HubError {
 }
 
 impl Hub {
-    /// Start recording session `id` (it must be running here): the
-    /// recording, and whether it started now (`false`: already recording).
     pub fn start_recording(self: &Arc<Self>, id: &str) -> Result<(RecordingInfo, bool), HubError> {
         let view = self.session(id)?;
         let Some(session) = self.live_session(&view.record.id) else {
@@ -1444,7 +1268,6 @@ impl Hub {
         Ok(started)
     }
 
-    /// Stop recording session `id`.
     pub fn stop_recording(&self, id: &str) -> Result<RecordingInfo, HubError> {
         let view = self.session(id)?;
         let info = self.recordings().stop(&view.record.id)?;
@@ -1460,9 +1283,6 @@ impl Hub {
         Ok(info)
     }
 
-    /// What a recording that ends by itself (its process exited, or
-    /// writing failed) tells: the UIs, and plugins (`record.stopped`,
-    /// reason `ended`).
     pub(crate) fn recording_ended_notice(self: &Arc<Self>) -> EndNotice {
         let weak = Arc::downgrade(self);
         Arc::new(move |id: &str, file: &str| {
@@ -1484,9 +1304,6 @@ impl Hub {
         })
     }
 
-    /// Carry on the recordings a handoff froze (this hub's own after a
-    /// rollback, or the old hub's in the new one), before the sessions
-    /// resume.
     pub(crate) fn resume_recordings(self: &Arc<Self>) {
         let notice = self.recording_ended_notice();
         let hub = Arc::clone(self);
@@ -1495,16 +1312,13 @@ impl Hub {
     }
 }
 
-/// A parsed asciinema v2 recording.
 #[derive(Debug, Clone)]
 pub struct Cast {
     pub header: Value,
-    /// `(time, code, data)` in file order.
     pub events: Vec<(f64, String, String)>,
 }
 
 impl Cast {
-    /// Every output event's data, joined.
     pub fn output(&self) -> String {
         self.events
             .iter()
@@ -1514,8 +1328,6 @@ impl Cast {
     }
 }
 
-/// Parse an asciinema v2 file: a header object line, then one
-/// `[time, code, data]` array per line.
 pub fn parse_cast(text: &str) -> Result<Cast, String> {
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let header: Value = serde_json::from_str(lines.next().ok_or("empty recording")?)
@@ -1589,8 +1401,6 @@ mod tests {
         assert_eq!(file_label(&"x".repeat(100), "id").len(), 48);
     }
 
-    /// A recorder thread writing `path`, fed by the returned sender; the
-    /// receiver hears when it ends.
     fn spawn_worker(
         path: &Path,
     ) -> (
@@ -1630,8 +1440,6 @@ mod tests {
         (tx, control, done, thread)
     }
 
-    /// An idle recorder sleeps with no timeout: output wakes it (and is
-    /// written out once it catches up), and so do a stop and a freeze.
     #[test]
     fn an_idle_recorder_wakes_for_output_stop_and_freeze() {
         let dir = tempfile::tempdir().unwrap();
@@ -1639,12 +1447,10 @@ mod tests {
             let path = dir.path().join(format!("idle-{control_change}.cast"));
             let (tx, control, done, thread) = spawn_worker(&path);
             for n in 0..3 {
-                // Idle first, so the recorder is asleep when output comes.
                 std::thread::sleep(Duration::from_millis(50));
                 let line = format!("after idle {n}\n");
                 tx.send(SessionEvent::Output(axum::body::Bytes::from(line.clone())))
                     .unwrap();
-                // As JSON-escaped in its event line.
                 let wanted = serde_json::to_string(&line).unwrap();
                 let wanted = &wanted[1..wanted.len() - 1];
                 let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -1667,15 +1473,11 @@ mod tests {
         }
     }
 
-    /// A stop is seen between events, not only once the queue drains:
-    /// under sustained output it never does. What was queued when it was
-    /// seen is still written.
     #[test]
     fn a_stop_ends_a_recording_under_sustained_output() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.cast");
         let (tx, control, done, thread) = spawn_worker(&path);
-        // A producer that keeps the queue from ever running empty.
         let producing = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let producer = {
             let producing = Arc::clone(&producing);
@@ -1717,8 +1519,6 @@ mod tests {
         assert!(serde_json::to_string(cut).unwrap().len() <= 602);
     }
 
-    /// The parts of the one recording in `recordings`, in part order (by
-    /// file name: a part just created has no header on disk yet).
     fn parts_of(recordings: &Recordings) -> Vec<RecordingInfo> {
         let number = |name: &str| {
             name.strip_suffix(".cast")
@@ -1731,8 +1531,6 @@ mod tests {
         parts
     }
 
-    /// The parts read back: `None` while one is still being written (no
-    /// header yet, or a torn last line).
     fn read_parts(recordings: &Recordings) -> Option<Vec<(RecordingInfo, Cast)>> {
         parts_of(recordings)
             .into_iter()
@@ -1747,7 +1545,6 @@ mod tests {
             .collect()
     }
 
-    /// The output each part's events carry, after its opening snapshot.
     fn recorded(parts: &[(RecordingInfo, Cast)]) -> String {
         parts
             .iter()
@@ -1757,7 +1554,6 @@ mod tests {
             .collect()
     }
 
-    /// Wait until the recording's events carry exactly `want`; the parts.
     fn wait_recorded(recordings: &Recordings, want: &str) -> Vec<(RecordingInfo, Cast)> {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
@@ -1782,7 +1578,6 @@ mod tests {
         }
     }
 
-    /// The screen a player shows at the end of `cast` (its rows, cursor).
     fn screen_at_end(cast: &Cast, opening_only: bool) -> crate::vt::ScreenText {
         let size = |key: &str| u16::try_from(cast.header[key].as_u64().unwrap()).unwrap();
         let mut term = Emulator::new(size("width"), size("height"), 0);
@@ -1804,10 +1599,6 @@ mod tests {
         term.text(crate::vt::TextSource::Visible)
     }
 
-    /// What every recording's parts must hold: the cap, times that never
-    /// go back, an opening snapshot at t=0, an end marker naming the next
-    /// part (the last: the exit), no resync (nothing was lost), and each
-    /// part opening on exactly the screen the one before ended on.
     fn assert_parts_hold(parts: &[(RecordingInfo, Cast)], limits: RecordLimits, exit: &str) {
         let base = base_of(&parts[0].0.name).to_owned();
         let numbers: Vec<u32> = parts.iter().map(|(p, _)| p.part).collect();
@@ -1846,9 +1637,6 @@ mod tests {
         }
     }
 
-    /// A silent child on a 20x5 screen with no history (a snapshot is the
-    /// 100 cells of the screen): everything recorded is what the test
-    /// feeds it as reads of its PTY. It exits 7 on a line of input.
     fn silent_session() -> Arc<PtySession> {
         PtySession::spawn(
             crate::pty::SpawnSpec {
@@ -1869,7 +1657,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Start recording `session`; a receiver of the recording's end.
     fn record(
         recordings: &Arc<Recordings>,
         session: &Arc<PtySession>,
@@ -1894,12 +1681,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// Every part holds its cap, even when one PTY read escapes to more
-    /// than a whole part (control bytes take six bytes each in JSON), and
-    /// every byte of output is an event of some part, in order: a chunk
-    /// that would cross the cap opens the next part (on the screen as it
-    /// was before the chunk) and is its first event. Chunks of known
-    /// sizes, each handled before the next: the part counts are exact.
     #[test]
     fn output_bigger_than_a_part_is_cut_to_fit() {
         let dir = tempfile::tempdir().unwrap();
@@ -1910,10 +1691,6 @@ mod tests {
         let recordings = Arc::new(Recordings::new(dir.path(), limits));
         let session = silent_session();
         let ended = record(&recordings, &session);
-        // Printable chunks of 3000: two fit a part (a small screen keeps
-        // its snapshot short); the next opens a part. Then control bytes:
-        // 2000 escape to 12000, more than a whole part -- cut to fill one,
-        // the rest going on in the next.
         let mut chunks: Vec<String> = "abcdefgh"
             .chars()
             .map(|c| c.to_string().repeat(3000))
@@ -1928,13 +1705,9 @@ mod tests {
         }
         exit_and_end(&session, &ended);
         let parts = wait_recorded(&recordings, &fed);
-        // Each control chunk meets a part with events (it opens the next),
-        // fills that fresh part with its head (about 1200 of its 2000
-        // bytes) and goes on in another.
         assert_eq!(counts, vec![1, 1, 2, 2, 3, 3, 4, 4, 6, 8, 10]);
         assert_eq!(parts.len(), 10);
         assert_parts_hold(&parts, limits, "exit: 7");
-        // Byte-exact per part: whole chunks while they fit, then cuts.
         for (n, pair) in ["ab", "cd", "ef", "gh"].iter().enumerate() {
             let want: String = pair.chars().map(|c| c.to_string().repeat(3000)).collect();
             assert_eq!(recorded(&parts[n..=n]), want, "part {}", n + 1);
@@ -1942,7 +1715,6 @@ mod tests {
         for (n, pair) in parts[4..].chunks(2).enumerate() {
             assert_eq!(recorded(pair), chunks[8 + n], "control chunk {n}");
             let (head, _) = &pair[0];
-            // Filled to the cap, less the room kept for its end marker.
             assert!(
                 head.size + 1 + EVENT_OVERHEAD + END_RESERVE + 64 >= limits.max_file_bytes,
                 "{head:?}"
@@ -1953,10 +1725,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// Output that queues up behind the recorder while it rotates is not
-    /// lost: the backlog goes on in the next part, which opens on the
-    /// screen the last one ended on (once, the backlog was thrown away and
-    /// the next part opened on the session's later screen instead).
     #[test]
     fn a_backlog_goes_on_across_parts_byte_exact() {
         let dir = tempfile::tempdir().unwrap();
@@ -1967,9 +1735,6 @@ mod tests {
         let recordings = Arc::new(Recordings::new(dir.path(), limits));
         let session = silent_session();
         let ended = record(&recordings, &session);
-        // `seq 1 40000` (about 230 KB, dozens of parts), fed as fast as
-        // it goes in 1000-byte reads (fewer than the session's queue
-        // holds: the recorder cannot lag, only fall behind).
         let fed: String = (1..=40_000).map(|n| format!("{n}\r\n")).collect();
         for chunk in fed.as_bytes().chunks(1000) {
             session.ingest(axum::body::Bytes::copy_from_slice(chunk));
@@ -1978,7 +1743,6 @@ mod tests {
         let parts = wait_recorded(&recordings, &fed);
         assert!(parts.len() > 20, "{}", parts.len());
         assert_parts_hold(&parts, limits, "exit: 7");
-        // Every line is in the parts' events, in order.
         let all = recorded(&parts);
         let lines: Vec<&str> = all.split("\r\n").collect();
         assert_eq!(lines.len(), 40_001);
@@ -2016,7 +1780,6 @@ mod tests {
             file: "x.cast".into(),
             base: "x".into(),
             part: 1,
-            // Started in the future: wall-clock times would be negative.
             started_ms: now_ms() + 60_000,
             title: "t".into(),
         };

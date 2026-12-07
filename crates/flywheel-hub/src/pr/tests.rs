@@ -1,7 +1,3 @@
-//! What gh says, parsed; problems sorted; logs tidied and redacted; the
-//! events a change makes. The hub end to end (a scripted `gh`, a real
-//! server): `tests/it/pr.rs`.
-// Windows: most of these tests are unix-only (paths, `sh`).
 #![cfg_attr(not(unix), allow(unused_imports))]
 
 use super::gh::{Gh, MergeMethods, classify, log_args, plain, tail, tidy_log};
@@ -79,7 +75,6 @@ fn parse_checks(raw: serde_json::Value) -> Vec<Check> {
     items
         .into_iter()
         .map(|v| {
-            // Through the same parse gh's answer takes.
             let text = serde_json::to_vec(&vec![v]).unwrap();
             let dir = tempfile::tempdir().unwrap();
             let gh = dir.path().join("gh");
@@ -124,7 +119,6 @@ fn checks_parse_with_runs_jobs_durations_and_a_rollup() {
     assert_eq!((checks[0].run_id, checks[0].job_id), (Some(123), Some(456)));
     assert_eq!(checks[0].duration_secs, Some(125));
     assert_eq!(checks[0].workflow.as_deref(), Some("CI"));
-    // Not an Actions link: no run, no log.
     assert_eq!((checks[2].run_id, checks[2].job_id), (None, None));
     assert!(log_args(&checks[2]).is_none());
     assert_eq!(
@@ -134,7 +128,6 @@ fn checks_parse_with_runs_jobs_durations_and_a_rollup() {
     let summary = ChecksSummary::of(&checks);
     assert_eq!((summary.total, summary.passing, summary.failing), (4, 1, 1));
     assert_eq!((summary.pending, summary.skipped), (1, 1));
-    // A failure wins over checks still running.
     assert_eq!(summary.rollup, Rollup::Failing);
     assert_eq!(ChecksSummary::of(&checks[1..3]).rollup, Rollup::Pending);
     assert_eq!(ChecksSummary::of(&checks[1..2]).rollup, Rollup::Passing);
@@ -198,18 +191,14 @@ fn failed_logs_are_tidied_tailed_and_redacted() {
         redacted.contains("https://bot:[redacted]@example.com/x"),
         "{redacted}"
     );
-    // What an agent needs to fix it stays.
     assert!(
         redacted.contains("SyntaxError: Unexpected token '}'"),
         "{redacted}"
     );
     assert!(redacted.contains("test retry ... FAILED"));
-    // Line structure kept.
     assert_eq!(redacted.lines().count(), 6);
-    // Bounded by bytes too.
     let (small, n) = tail(&lines, 100, 40);
     assert!(small.len() <= 40 && n >= 1, "{small}");
-    // A single line past the budget: its end, not nothing.
     let long = vec![format!("{}END", "x".repeat(100))];
     let (end, n) = tail(&long, 10, 20);
     assert_eq!((end.len(), n), (20, 1));
@@ -267,20 +256,17 @@ fn changes_make_events_and_a_first_look_makes_none() {
     assert_eq!(transitions(Some(&pending), &failing), ["pr.checks_failed"]);
     assert!(transitions(Some(&failing), &failing).is_empty());
     assert_eq!(transitions(Some(&failing), &passing), ["pr.checks_passed"]);
-    // Passing all along is not news.
     assert!(transitions(Some(&passing), &passing).is_empty());
     assert_eq!(
         transitions(Some(&passing), &asked),
         ["pr.review_changes_requested"]
     );
     assert_eq!(transitions(Some(&passing), &merged), ["pr.merged"]);
-    // Another pull request on the branch: a first look.
     let mut other = failing.clone();
     other.pr.number = 8;
     assert!(transitions(Some(&pending), &other).is_empty());
 }
 
-/// A gh answering `answer` and writing its argv to `<dir>/args`.
 fn gh_answering(dir: &std::path::Path, answer: &str) -> Tools {
     let gh = dir.join("gh");
     crate::test_support::write_script(
@@ -308,8 +294,6 @@ fn raw_pr(number: u64, head: &str, state: &str, cross: bool) -> serde_json::Valu
 #[test]
 fn a_branch_named_like_a_number_is_never_bound_to_that_pull_request() {
     let dir = tempfile::tempdir().unwrap();
-    // `gh pr view 10` would answer pull request #10 of another branch;
-    // listed by head, only a pull request whose head is `10` counts.
     let tools = gh_answering(
         dir.path(),
         &serde_json::json!([raw_pr(10, "rust-rewrite", "OPEN", false)]).to_string(),
@@ -322,7 +306,6 @@ fn a_branch_named_like_a_number_is_never_bound_to_that_pull_request() {
     assert!(!args.contains(&"view"), "{args:?}");
     assert_eq!(gh.pr_view("#10").unwrap(), None);
 
-    // Open first (even when older), never a fork's same-named branch.
     let tools = gh_answering(
         dir.path(),
         &serde_json::json!([
@@ -334,7 +317,6 @@ fn a_branch_named_like_a_number_is_never_bound_to_that_pull_request() {
     );
     let gh = Gh::find(&tools, dir.path()).unwrap();
     assert_eq!(gh.pr_view("feat").unwrap().unwrap().number, 12);
-    // None open: the newest.
     let tools = gh_answering(
         dir.path(),
         &serde_json::json!([
@@ -354,21 +336,17 @@ fn a_branch_named_like_a_number_is_never_bound_to_that_pull_request() {
 #[cfg(unix)]
 #[test]
 fn terminal_control_from_github_is_stripped() {
-    // Bracketed-paste end, an OSC 52 clipboard write, a carriage return,
-    // colour codes, a title set ended by ESC backslash, a C1 CSI.
     let raw = "evil \x1b[201~rm -rf ~ \r\x1b]52;c;ZWNobyBwd25lZA==\x07 tail \
                \x1b[31mred\x1b[0m \x1b]0;t\x1b\\x \u{9b}2Jy \x1b(Bz\ttab";
     let clean = plain(raw);
     assert_eq!(clean, "evil rm -rf ~  tail red x y z\ttab");
     assert!(!clean.chars().any(|c| c.is_control() && c != '\t'));
-    // A log, line by line.
     let lines = tidy_log(&format!(
         "build\tRun tests\t2026-11-01T10:00:01.0000000Z \x1b[31merror[E0308]\x1b[0m: mismatched types\n{raw}\n"
     ));
     assert_eq!(lines[1], "error[E0308]: mismatched types");
     assert!(lines.iter().all(|l| !l.contains('\x1b')), "{lines:?}");
 
-    // Check names and links: plain text, web links only.
     let checks = parse_checks(serde_json::json!([
         check(
             "lint\u{1b}]0;pwned\u{7}",
@@ -400,7 +378,6 @@ fn ci_log_secret_shapes_are_redacted() {
     assert!(!redacted.contains("s3cr3tpass"), "{redacted}");
     assert!(!redacted.contains("abcd1234efgh"), "{redacted}");
     assert!(redacted.contains("--password [redacted] and"), "{redacted}");
-    // A commit is not a secret.
     assert!(
         redacted.contains("0123456789abcdef0123456789abcdef01234567"),
         "{redacted}"

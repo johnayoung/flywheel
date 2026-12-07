@@ -1,52 +1,29 @@
-// flywheel hub: the Flywheel panel. For every workspace folder that is a
-// flywheel-adopted repo: its active phases and tasks with lifecycle
-// status, in-flight and recent runs with grader receipts, worker and
-// autopilot liveness, claims, and the stop / strand alerts -- read-only,
-// beside the terminals. Actions: start `fw worker` in a hub shell session
-// there (the whole queue, or one task: `fw worker --task ID`, which runs
-// only it and exits once it settles), open a run's output (its `fw show` summary and redacted
-// agent transcript), drive autopilot (autopilot.js), and read fw eval runs (evals.js). app-base.js creates it with its helpers; protocol:
-// GET /api/flywheel, /api/flywheel/panel, /api/flywheel/run,
-// /api/claude-accounts (the start-worker account picker, launcher.js's
-// FwHubAccounts), POST /api/flywheel/worker, /api/flywheel/pauses/clear
-// (the panel's active session-limit pauses), and the events socket's {"type":"flywheel"} and
-// {"type":"flywheel_reset"} pushes. Another machine's folders
-// (machines.js) are read through this hub's proxy; their keys here are
-// `<machine>\u0001<path>` (a path alone is this hub's), so the same repo
-// path on two machines stays two panels.
 "use strict";
 
 window.FwHubFlywheel = function (ctx) {
   const { $, el, icon, api, state, store, workspaceById, folderLabel, openSession, toast, confirmDialog } = ctx;
 
   const RUN_POLL_MS = 2000;
-  // Transcript entries the run viewer keeps (the oldest are dropped).
   const RUN_WINDOW = 3000;
-  // The monitor re-reads every 15s but pushes only changes: past this,
-  // the open panel re-fetches its (server-cached) read to stay honest.
   const PANEL_STALE_MS = 20000;
-  // Needs you lists a folder's alerts one by one up to this many, then as
-  // one row that opens its panel.
   const ATTENTION_PER_FOLDER = 2;
   const SEEN_KEY = "fw-hub.flywheel-seen";
-  // The drawer's sections collapsed by title (this browser), kept across
-  // closing and reopening it.
   const COLLAPSED_KEY = "flywheel-collapsed";
   const collapsed = new Set(store.get(COLLAPSED_KEY, []));
   const ui = {
     enabled: false,
-    loaded: false, // this hub's folders were read once
-    summaries: new Map(), // folder path -> summary
-    folder: null, // folder whose panel is open
-    workspaceId: null, // workspace it was opened from
+    loaded: false,
+    summaries: new Map(),
+    folder: null,
+    workspaceId: null,
     panel: null,
     loading: false,
     error: "",
     seq: 0,
-    run: null, // the run viewer's state
-    pillSession: undefined, // the attached session the pill last showed
-    accounts: null, // {folder, workspaceId, list, pick}: the start-worker account picker
-    pauseReasons: new Map(), // pause id -> the clear reason being typed
+    run: null,
+    pillSession: undefined,
+    accounts: null,
+    pauseReasons: new Map(),
   };
 
   const LIGHTS = ["failed", "parked", "awaiting", "blocked", "running", "pending", "verified"];
@@ -58,18 +35,13 @@ window.FwHubFlywheel = function (ctx) {
     blocked: "blocked",
   };
 
-  // --- folders on machines -----------------------------------------------
-
   const SEP = "\u0001";
   const keyOf = (machine, path) => (machine ? `${machine}${SEP}${path}` : path);
   const machineOfKey = (key) => (key && key.includes(SEP) ? key.slice(0, key.indexOf(SEP)) : null);
   const pathOf = (key) => (key && key.includes(SEP) ? key.slice(key.indexOf(SEP) + 1) : key);
   const via = (key) => ctx.machinePrefix(machineOfKey(key));
   const sameMachine = (item, key) => (item.machine || null) === machineOfKey(key);
-  // A summary or panel as kept here: its folder is the key.
   const keyed = (machine, value) => (machine ? { ...value, folder: keyOf(machine, value.folder) } : value);
-
-  // --- time --------------------------------------------------------------
 
   const { age: ago, span } = ctx;
   function clock(iso) {
@@ -78,9 +50,6 @@ window.FwHubFlywheel = function (ctx) {
   }
   const { tokens, dollars } = window.FwHubFmt;
 
-  // --- data --------------------------------------------------------------
-
-  // One machine's folders (`null`: this hub's), replacing what it had.
   async function reloadMachine(machine) {
     try {
       const data = await api("GET", `${ctx.machinePrefix(machine)}/api/flywheel`);
@@ -97,7 +66,6 @@ window.FwHubFlywheel = function (ctx) {
         prune(kept.folder, kept);
       }
     } catch (_) {
-      // Unread: the board stops saying "reading" (its empty state shows).
       if (!machine && !ui.loaded) {
         ui.loaded = true;
         changed();
@@ -122,8 +90,6 @@ window.FwHubFlywheel = function (ctx) {
       const before = ui.summaries.get(key);
       ui.summaries.set(key, kept);
       prune(key, kept);
-      // Autopilot work newly waiting on a gate: this device hears it
-      // (notify.js decides whether to show it).
       if (before && (kept.autopilot_gates || 0) > (before.autopilot_gates || 0) && ctx.notifyGate) {
         ctx.notifyGate(key, labelFor(key), kept.autopilot_gates);
       }
@@ -143,7 +109,6 @@ window.FwHubFlywheel = function (ctx) {
     if (ctx.onSummaries) ctx.onSummaries();
   }
 
-  // The panel ignoring when it was read (and in-flight runs' ages).
   function content(panel) {
     return JSON.stringify({
       ...panel,
@@ -152,7 +117,6 @@ window.FwHubFlywheel = function (ctx) {
     });
   }
 
-  // Folder `key`'s panel, read through its machine's hub.
   async function readPanel(key) {
     return keyed(machineOfKey(key), await api("GET", `${via(key)}/api/flywheel/panel?folder=${encodeURIComponent(pathOf(key))}`));
   }
@@ -169,8 +133,6 @@ window.FwHubFlywheel = function (ctx) {
       const same = ui.panel && ui.panel.folder === folder && !ui.error && content(ui.panel) === content(panel);
       ui.panel = panel;
       if (same) {
-        // A re-read that changed nothing: freshen the stamp, keep the
-        // DOM (open folds, scroll) as it is.
         stamp();
         return;
       }
@@ -184,12 +146,6 @@ window.FwHubFlywheel = function (ctx) {
   }
 
   const summary = (folder) => ui.summaries.get(folder) || null;
-
-  // --- seen alerts ----------------------------------------------------------
-  // Like a finished agent turn, an alert this browser has acknowledged
-  // leaves Needs you (it stays in the panel, dimmed) until it changes or a
-  // new one appears. Kept per browser, pruned to the alerts that still
-  // exist.
 
   const alertKey = (a) => `${a.kind}\u0000${a.subject}\u0000${a.detail}`;
   const seen = loadSeen();
@@ -208,7 +164,6 @@ window.FwHubFlywheel = function (ctx) {
       const raw = Object.fromEntries([...seen].map(([folder, keys]) => [folder, [...keys]]));
       window.localStorage.setItem(SEEN_KEY, JSON.stringify(raw));
     } catch (_) {
-      // Private mode or a full quota: seen marks last for this page only.
     }
   }
 
@@ -246,7 +201,6 @@ window.FwHubFlywheel = function (ctx) {
     renderDrawer();
   }
 
-  // The worst thing about a folder, for its badge.
   function tone(s) {
     if (!s) return "";
     if (unseen(s.folder, s).length) return "alert";
@@ -258,11 +212,6 @@ window.FwHubFlywheel = function (ctx) {
     return Object.values(s.counts).reduce((a, b) => a + b, 0);
   }
 
-  // The adopted folder a session runs in (its own folder, or above it).
-  // A sibling-worktree session (worktree.js) whose worktree is not watched
-  // itself falls back to the folder it was cut from, labelled as such
-  // (worktreeNote): its worktree has a flywheel store of its own, empty
-  // until a worker runs there.
   function folderOf(session) {
     if (!session) return null;
     const cwd = session.cwd || "";
@@ -277,8 +226,6 @@ window.FwHubFlywheel = function (ctx) {
     return best;
   }
 
-  // Whether `session` reaches `folder`'s panel only through its worktree's
-  // base folder (not by running in it).
   function viaWorktree(session, key) {
     const folder = pathOf(key);
     if (!session || !sameMachine(session, key) || !session.worktree || session.worktree.repo !== folder) return false;
@@ -286,8 +233,6 @@ window.FwHubFlywheel = function (ctx) {
     return cwd !== folder && !cwd.startsWith(`${folder}/`);
   }
 
-  // What the panel says about checkouts: a folder that is itself a linked
-  // worktree reads its own store; a worktree session sees its base's loop.
   function worktreeNote(panel) {
     const session = ctx.sessionById(state.attached);
     if (panel.worktree_of) {
@@ -300,9 +245,6 @@ window.FwHubFlywheel = function (ctx) {
     return "";
   }
 
-  // Hub sessions running a worker in `folder` (started from this panel;
-  // one restored after a hub restart is a plain shell, and one whose
-  // worker exited is its shell now).
   function workerSessions(key) {
     const folder = pathOf(key);
     return state.sessions.filter((s) =>
@@ -318,7 +260,6 @@ window.FwHubFlywheel = function (ctx) {
     return state.workspaces.find(here) || null;
   }
 
-  // A folder's label; another machine's says which.
   function labelFor(key) {
     const folder = pathOf(key);
     const machine = machineOfKey(key);
@@ -334,10 +275,6 @@ window.FwHubFlywheel = function (ctx) {
     return machine ? `${label} (${machine})` : label;
   }
 
-  // --- sidebar: folder chips --------------------------------------------
-
-  // `node` is the plain folder chip; an adopted folder's becomes a button
-  // that opens its panel, with a verified / total count and a tone dot.
   function folderChip(folder, node, workspaceId) {
     const key = keyOf((workspaceById(workspaceId) || {}).machine, folder.path);
     const s = summary(key);
@@ -374,15 +311,9 @@ window.FwHubFlywheel = function (ctx) {
     );
   }
 
-  // --- attention list ------------------------------------------------------
-
   const RANK = { failed: 0, stranded: 1, awaiting: 2, blocked: 3, stopped: 4 };
   const byRank = (a, b) => (RANK[a.kind] ?? 9) - (RANK[b.kind] ?? 9);
 
-  // Every adopted folder's unseen alerts, for "Needs you": one row each
-  // while a folder has few, else one row for the folder (so a repo with
-  // dozens of old strands cannot bury a blocked agent). `count` is how
-  // many alerts a row stands for.
   function attention() {
     const out = [];
     for (const [folder, s] of ui.summaries) {
@@ -410,15 +341,11 @@ window.FwHubFlywheel = function (ctx) {
     return out;
   }
 
-  // --- header pill -----------------------------------------------------------
-
   function renderPill() {
     const pill = $("#fw-toggle");
     if (!pill) return;
     const session = ctx.sessionById(state.attached);
     const folder = folderOf(session);
-    // On a phone the panel covers the session: switching to a session of
-    // another folder (or none) closes it, as its pill would.
     if (state.attached !== ui.pillSession) {
       ui.pillSession = state.attached;
       if (ui.folder && ui.folder !== folder && window.matchMedia("(max-width: 760px)").matches) close();
@@ -446,8 +373,6 @@ window.FwHubFlywheel = function (ctx) {
     else open(folder, ctx.sessionById(state.attached).workspace_id);
   }
 
-  // --- the drawer -------------------------------------------------------------
-
   function open(folder, workspaceId) {
     if (ui.folder !== folder) ui.panel = null;
     ui.folder = folder;
@@ -462,8 +387,6 @@ window.FwHubFlywheel = function (ctx) {
     return loaded;
   }
 
-  // Open the panel of this hub's folder whose autopilot gate is `runId`
-  // (a push's link names the run, never a path); false when none has it.
   async function openGate(runId) {
     for (const [key, s] of ui.summaries) {
       if (machineOfKey(key) || !(s.autopilot_gates > 0)) continue;
@@ -498,7 +421,6 @@ window.FwHubFlywheel = function (ctx) {
     }
   });
 
-  // A drawer section; its heading folds it, remembered per title.
   function section(title, count, ...body) {
     const shut = collapsed.has(title);
     const content = el("div", { className: "fw-sec-body", hidden: shut }, ...body);
@@ -559,8 +481,6 @@ window.FwHubFlywheel = function (ctx) {
     );
   }
 
-  // POST answering status and body (api() keeps only the error text; a
-  // 409 here carries the running worker).
   async function post(path, body) {
     const response = await fetch(path, {
       method: "POST",
@@ -576,12 +496,10 @@ window.FwHubFlywheel = function (ctx) {
     try {
       data = await response.json();
     } catch (_) {
-      // An empty or non-JSON body: the status says it all.
     }
     return { status: response.status, ok: response.ok, data };
   }
 
-  // Autopilot's row, section, and gate actions (autopilot.js).
   const pilot = window.FwHubAutopilot({
     el, icon, state, toast, confirmDialog, openSession, post,
     ago, span,
@@ -594,18 +512,12 @@ window.FwHubFlywheel = function (ctx) {
     render: () => renderDrawer(),
   });
 
-  // fw eval runs: the Evals section and its run board (evals.js).
   const evals = window.FwHubEvals({
     el, icon, api, ago, section, via, pathOf, toast,
     copyText: (text) => (ctx.copyText ? ctx.copyText(text) : Promise.resolve(false)),
     focusTerminal: () => (ctx.focusTerminal ? ctx.focusTerminal() : undefined),
   });
 
-  // A panel task's prerequisites not verified yet (one the panel does not
-  // list is archived, so done).
-  // The prerequisites a scoped run would pull in, transitively: the ones
-  // not done. A `parked` task is done (its graders passed; only its landing
-  // parked), so the worker counts it as met, and so does this.
   function unmetPrerequisites(panel, taskId) {
     const tasks = new Map(panel.phases.flatMap((p) => p.tasks).map((t) => [t.id, t]));
     const done = (id) => ["verified", "parked"].includes(tasks.get(id).state);
@@ -623,12 +535,6 @@ window.FwHubFlywheel = function (ctx) {
     return unmet;
   }
 
-  // Start a worker in the open panel's folder: the whole queue, or only
-  // `taskId` (`fw worker --task`), with its unmet prerequisites if asked.
-  // `where` (the board): its folder key, panel and workspace instead of
-  // the open panel's; `exact` runs only `taskId`, never asking about its
-  // prerequisites or another worker's leases (a running worker session of
-  // this hub there is still asked about). True once started.
   async function startWorker(taskId, where) {
     const folder = where ? where.folder : ui.folder;
     const panel = where ? where.panel : ui.panel;
@@ -637,7 +543,6 @@ window.FwHubFlywheel = function (ctx) {
     if (!folder || !workspace) return false;
     const scoped = typeof taskId === "string" && taskId !== "";
     let withPrereqs = false;
-    // What this worker runs, in order (for the confirms below).
     let runs = scoped ? [taskId] : [];
     if (scoped && panel && !exact) {
       const unmet = unmetPrerequisites(panel, taskId);
@@ -668,7 +573,6 @@ window.FwHubFlywheel = function (ctx) {
     }
     try {
       const request = { folder, workspace_id: workspace.id, another };
-      // The drawer's account pick (none for the CLI login or the board).
       const account = where ? "" : chosenAccount(folder);
       if (account) request.account = account;
       if (scoped) {
@@ -696,8 +600,6 @@ window.FwHubFlywheel = function (ctx) {
       if (!out.ok) throw new Error((out.data && out.data.error) || `HTTP ${out.status}`);
       const view = out.data;
       await ctx.refresh();
-      // The worker's terminal is the thing to watch now: beside the pane
-      // in focus (a new tab when there is no room), never over its agent.
       close();
       openSession(view.id, { split: "down" });
       toast(el("span", {}, "Started ", el("b", { textContent: view.name }), ` in ${labelFor(folder)}`), { timeout: 3500 });
@@ -750,8 +652,6 @@ window.FwHubFlywheel = function (ctx) {
     );
   }
 
-  // A pending task a running scoped worker will run: "queued in <its
-  // session>" (this hub's: opens it).
   function queuedIn(task) {
     const queued = task.state === "pending" ? task.queued_in : null;
     if (!queued) return null;
@@ -770,10 +670,6 @@ window.FwHubFlywheel = function (ctx) {
     });
   }
 
-  // "Run <id> with worker here": `fw worker --task <id>` in a hub shell
-  // session, which runs that task alone and exits once it settles. This
-  // hub's folders only (a peer hub that predates scoped workers would
-  // drain its whole queue instead), and only work not verified or running.
   function runButton(task) {
     const folder = ui.folder;
     if (machineOfKey(folder) || task.state === "verified" || task.state === "running") return null;
@@ -790,8 +686,6 @@ window.FwHubFlywheel = function (ctx) {
     });
   }
 
-  // "Fan out this task" (fanout-task.js): this hub's folders only, and
-  // only work not verified yet.
   function fanOutButton(task) {
     const folder = ui.folder;
     if (!ctx.fanOutTask || machineOfKey(folder) || task.state === "verified") return null;
@@ -808,18 +702,11 @@ window.FwHubFlywheel = function (ctx) {
     });
   }
 
-  // "Run <id> with worker here" from elsewhere (a promoted fan-out): the
-  // folder's panel, then its scoped start -- once the panel is read, so a
-  // worker already holding leases there (one started outside the hub
-  // too) and unmet prerequisites are asked about first. No `taskId`
-  // starts the unscoped worker.
   async function startWorkerIn(folder, workspaceId, taskId) {
     await open(folder, workspaceId);
     return startWorker(taskId);
   }
 
-  // The active tasks in `folder` not verified yet, other than `except`:
-  // what `fw worker` there drains besides it (it takes no task).
   async function pendingTasks(folder, except) {
     const panel = await api("GET", `${via(folder)}/api/flywheel/panel?folder=${encodeURIComponent(pathOf(folder))}`);
     const ids = [];
@@ -844,9 +731,6 @@ window.FwHubFlywheel = function (ctx) {
     );
   }
 
-  // A run's status in the tasks' vocabulary: a DONE run passed its
-  // graders, which is what "verified" means on a task.
-  // (A parked gate is "awaiting": the full word overflows its pill.)
   const runLabel = (status) => (status === "done" ? "verified" : status === "awaiting_approval" ? "awaiting" : status.replace("_", " "));
 
   function runRow(run) {
@@ -944,7 +828,6 @@ window.FwHubFlywheel = function (ctx) {
     const folder = ui.folder;
     const panel = ui.panel && ui.panel.folder === folder ? ui.panel : null;
     $("#fw-title").textContent = labelFor(folder);
-    // Cut from its start, as the header's cwd meter is.
     $("#fw-path").textContent = window.FwHubFmt.pathTail(pathOf(folder));
     $("#fw-path").title = machineOfKey(folder) ? `${pathOf(folder)} on ${machineOfKey(folder)}` : folder;
     const workers = workerSessions(folder);
@@ -955,10 +838,7 @@ window.FwHubFlywheel = function (ctx) {
       return;
     }
     stamp();
-    // No source read: the policy itself does not load (a worker would exit
-    // at once with the same error).
     const broken = !!panel.problem && !panel.source;
-    // An unapproved .flywheel.toml: a worker would refuse at once.
     const untrusted = panel.untrusted || null;
     const start = el(
       "button",
@@ -1049,7 +929,6 @@ window.FwHubFlywheel = function (ctx) {
       children.push(section("Claims", panel.claims.length, el("ul", { className: "fw-list fw-claims" }, panel.claims.map(claimRow))));
     }
     const scroll = body.scrollTop;
-    // A clear reason being typed keeps its focus across a re-render.
     const typing = document.activeElement && document.activeElement.closest("[data-fw-pause]");
     const typingId = typing && document.activeElement.matches("input") ? typing.dataset.fwPauseId : null;
     body.replaceChildren(...children);
@@ -1060,11 +939,6 @@ window.FwHubFlywheel = function (ctx) {
     }
   }
 
-  // --- start-worker account ------------------------------------------------
-
-  // Folder `key`'s workspace's Claude accounts (read through its machine's
-  // hub), for the start-worker picker; the pick starts as the workspace's
-  // remembered one (launcher.js's FwHubAccounts).
   async function loadAccounts(key) {
     const workspace = (ui.workspaceId && workspaceById(ui.workspaceId)) || workspaceFor(key);
     const workspaceId = workspace ? workspace.id : null;
@@ -1076,8 +950,6 @@ window.FwHubFlywheel = function (ctx) {
     renderDrawer();
   }
 
-  // The account the drawer starts a worker in folder `key` under: "" for
-  // the CLI login.
   function chosenAccount(key) {
     const a = ui.accounts;
     return a && a.folder === key ? a.pick : "";
@@ -1097,7 +969,6 @@ window.FwHubFlywheel = function (ctx) {
       a.pick = select.value;
       if (a.workspaceId) window.FwHubAccounts.remember(a.workspaceId, select.value);
     });
-    // A picked account lacks the login's connectors: its title says so.
     const base = select.title;
     const sync = () => {
       select.title = select.value && window.FwHubAccounts.note ? `${base}. ${window.FwHubAccounts.note}` : base;
@@ -1108,11 +979,6 @@ window.FwHubFlywheel = function (ctx) {
     return select;
   }
 
-  // --- session-limit pauses ------------------------------------------------
-
-  // The panel's active pauses (`fw pauses --json` entries), each with a
-  // clear that takes a reason; cleared elsewhere, one leaves with the
-  // next panel read.
   function pausesSection(folder, pauses) {
     const live = new Set(pauses.map((p) => String(p.id)));
     for (const id of ui.pauseReasons.keys()) if (!live.has(id)) ui.pauseReasons.delete(id);
@@ -1148,14 +1014,11 @@ window.FwHubFlywheel = function (ctx) {
     );
     row.setAttribute("data-fw-pause", "");
     row.setAttribute("data-fw-pause-id", id);
-    // A pre-account row (account null, holding back every account) has no
-    // account attribute; "" is the CLI login.
     if (typeof pause.account === "string") row.setAttribute("data-fw-pause-account", pause.account);
     row.setAttribute("data-fw-pause-until", pause.pause_until);
     return row;
   }
 
-  // Clear one pause with the typed reason; an empty reason sends nothing.
   async function clearPause(folder, pause, input, button) {
     const reason = input.value.trim();
     if (!reason) {
@@ -1175,8 +1038,6 @@ window.FwHubFlywheel = function (ctx) {
     }
   }
 
-  // The panel's Needs you: unseen alerts first, a seen toggle, and long
-  // runs of one kind folded.
   function alertsSection(folder, alerts) {
     const fresh = alerts.filter((a) => !isSeen(folder, a)).sort(byRank);
     const old = alerts.filter((a) => isSeen(folder, a)).sort(byRank);
@@ -1214,19 +1075,14 @@ window.FwHubFlywheel = function (ctx) {
     $("#fw-read").title = `${ui.panel.source} · ${ui.panel.store}`;
   }
 
-  // "read Ns ago" moves while the drawer shows; past the monitor's
-  // re-read cadence the panel re-fetches its latest read.
   setInterval(() => {
     if (!ui.folder || !ui.panel || document.visibilityState !== "visible") return;
     stamp();
     if (!ui.loading && Date.now() - Date.parse(ui.panel.generated_at) > PANEL_STALE_MS) loadPanel();
   }, 5000);
 
-  // --- run output viewer -------------------------------------------------------
-
   const runDialog = $("#dlg-run");
 
-  // `opts.say`: focus the message box once the run reads as live.
   function openRun(folder, runId, task, opts = {}) {
     if (ui.run) clearTimeout(ui.run.timer);
     ui.run = { folder, runId, task, next: 0, from: 0, entries: [], summary: "", status: null, active: false, tab: "transcript", timer: null, error: "", seq: 0, shown: null, focusSay: !!opts.say };
@@ -1240,9 +1096,6 @@ window.FwHubFlywheel = function (ctx) {
     pollRun();
   }
 
-  // The live run's message bar: say (POST /api/flywheel/steer/say) and
-  // interrupt, which sends nothing until its confirm. This hub's folders
-  // only (peers are refused steering); shown while the run reads live.
   function sayBar(run) {
     const foot = $("#run-say");
     if (machineOfKey(run.folder)) {
@@ -1348,7 +1201,6 @@ window.FwHubFlywheel = function (ctx) {
       const restart = out.from > run.next || run.next === 0;
       let dropped = 0;
       if (restart) {
-        // The first read (or a gap past the retained window): start over.
         run.entries = out.entries.slice(-RUN_WINDOW);
         run.from = out.from + (out.entries.length - run.entries.length);
       } else {
@@ -1421,7 +1273,6 @@ window.FwHubFlywheel = function (ctx) {
     const run = ui.run;
     $("#run-meta").textContent = [run.runId, run.status, run.active ? "live" : null].filter(Boolean).join(" · ");
     $("#run-follow-wrap").hidden = !run.active;
-    // The message bar stays up while a refusal it just got is showing.
     const foot = $("#run-say");
     if (foot.firstChild) {
       const refused = foot.querySelector(".run-say-note.bad");
@@ -1460,15 +1311,12 @@ window.FwHubFlywheel = function (ctx) {
     const list = el("div", { className: "run-entries" }, run.entries.map(entryNode));
     nodes.push(list);
     body.replaceChildren(...nodes);
-    // Later polls append to this list instead of rebuilding it.
     if (run.entries.length && !run.error) run.shown = { list, earlier };
     if (scrollToEnd && ($("#run-follow").checked || nearEnd)) {
       body.scrollTop = body.scrollHeight;
     }
   }
 
-  // New transcript entries onto the shown list (the oldest `dropped` off
-  // it): a long live run costs the DOM only what changed.
   function appendEntries(fresh, dropped) {
     const run = ui.run;
     if (!run || run.tab !== "transcript" || !run.shown) {
@@ -1485,8 +1333,6 @@ window.FwHubFlywheel = function (ctx) {
     renderMeta();
     if ($("#run-follow").checked || nearEnd) body.scrollTop = body.scrollHeight;
   }
-
-  // --- palette ----------------------------------------------------------------
 
   function paletteItems(cmd) {
     for (const folder of ui.summaries.keys()) {

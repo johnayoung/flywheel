@@ -1,9 +1,3 @@
-//! Closing a session's directory (see [`crate::close`]): `GET
-//! /api/sessions/{id}/checklist` (its close checklist now) and `POST
-//! /api/sessions/{id}/close` `{"worktree"?,"build"?,"report"?,"dry_run"?}`
-//! (the operator ends it at rest, then applies the choices; 409 while it
-//! works), and `GET /api/sessions/{id}/report` (its kept final report).
-
 use super::{ApiJson, ApiResult, AppState, blocking};
 use crate::close::CloseChoices;
 use axum::Json;
@@ -12,7 +6,6 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use std::sync::Arc;
 
-/// Its final report (the hub's copy), as text: 404 when none was kept.
 pub(super) async fn report(
     State(app): State<AppState>,
     Path(id): Path<String>,

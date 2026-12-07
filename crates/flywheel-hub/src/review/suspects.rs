@@ -1,33 +1,16 @@
-//! What a change set holds that may not be wanted in a commit: build or
-//! tool output, secrets (by name, and private keys by content), and large
-//! files. Commit all leaves the sure ones out by default; fan-out pick and
-//! merge refuse to land them unless told to.
-
 use serde::Serialize;
 use std::path::Path;
 
-/// A changed file, or a directory of them, a commit-all may not want.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Suspect {
-    /// A file, or a directory of generated output (ending in `/`).
     pub path: String,
-    /// `generated` (build or tool output), `build` (a directory that may
-    /// be build output: `dist/`, `build/`, ...), `secret` (keys, `.env`,
-    /// credentials), `personal` (an agent's per-user settings), `junk` (OS
-    /// folder metadata, logs), or `large` (over [`LARGE_FILE_BYTES`]).
-    /// `generated`, `secret`, `personal`, and `junk` are left out by
-    /// default.
     pub kind: &'static str,
-    /// Left out of the commit.
     pub excluded: bool,
-    /// The changed files it stands for (a file: 1).
     pub files: usize,
 }
 
-/// A changed file at least this big is named before it is committed.
 pub const LARGE_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
-/// Directories that only ever hold dependency, cache or build output.
 const GENERATED_DIRS: &[&str] = &[
     "__pycache__",
     "node_modules",
@@ -40,12 +23,8 @@ const GENERATED_DIRS: &[&str] = &[
     ".next",
 ];
 
-/// Directories that are often build output and sometimes source (a
-/// `build/` of scripts, a checked-in `dist/`): named, never left out by
-/// default.
 const MAYBE_GENERATED_DIRS: &[&str] = &["dist", "build", "coverage", "venv"];
 
-/// What a Cargo target directory holds at its top.
 const CARGO_OUTPUT: &[&str] = &[
     "debug",
     "release",
@@ -56,17 +35,12 @@ const CARGO_OUTPUT: &[&str] = &[
     ".rustc_info.json",
 ];
 
-/// How sure a directory is generated output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Generated {
-    /// Only ever output: left out by default.
     Surely,
-    /// Often output, sometimes source: named, kept by default.
     Maybe,
 }
 
-/// Classifies changed paths' directories as generated output, reading the
-/// work tree `dir` for the markers that decide it (each looked up once).
 struct Classifier<'a> {
     dir: &'a Path,
     files: std::collections::HashMap<String, bool>,
@@ -80,7 +54,6 @@ impl<'a> Classifier<'a> {
         }
     }
 
-    /// Whether `rel` (under the work tree) is a file.
     fn file(&mut self, rel: String) -> bool {
         let dir = self.dir;
         *self
@@ -89,13 +62,6 @@ impl<'a> Classifier<'a> {
             .or_insert_with_key(|rel| dir.join(rel).is_file())
     }
 
-    /// Directory `parts[..=i]`, holding `parts[i + 1]`: generated output,
-    /// and how surely. Surely: one of [`GENERATED_DIRS`], a `*.egg-info`,
-    /// a directory tagged a cache (`CACHEDIR.TAG`: Cargo tags every target
-    /// directory, `CARGO_TARGET_DIR` ones included), a virtualenv
-    /// (`pyvenv.cfg`), or a `target/` beside a `Cargo.toml`. Maybe: a
-    /// `target/` shaped like Cargo's (a profile, `doc`, a target triple)
-    /// with no manifest beside it, or one of [`MAYBE_GENERATED_DIRS`].
     fn class(&mut self, parts: &[&str], i: usize) -> Option<Generated> {
         let name = parts[i];
         if GENERATED_DIRS.contains(&name)
@@ -126,8 +92,6 @@ impl<'a> Classifier<'a> {
             .then_some(Generated::Maybe)
     }
 
-    /// The directory of `path` that holds only generated output, with its
-    /// trailing `/`: the outermost sure one, else the outermost maybe.
     fn generated_dir(&mut self, path: &str) -> Option<(String, Generated)> {
         let parts: Vec<&str> = path.split('/').collect();
         let mut maybe = None;
@@ -144,8 +108,6 @@ impl<'a> Classifier<'a> {
     }
 }
 
-/// Whether a file looks like a build or tool artifact by itself
-/// (bytecode, objects) rather than source.
 fn looks_generated(path: &str) -> bool {
     const EXTENSIONS: &[&str] = &["pyc", "pyo", "o", "obj", "class"];
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -153,9 +115,6 @@ fn looks_generated(path: &str) -> bool {
         .is_some_and(|(stem, ext)| !stem.is_empty() && EXTENSIONS.contains(&ext))
 }
 
-/// Whether a file is an operating system's folder metadata or a log: a
-/// machine's leftovers, not the change (`.DS_Store`, `Thumbs.db`,
-/// `debug.log`, `npm-debug.log.1`).
 fn looks_junk(path: &str) -> bool {
     const OS: &[&str] = &[
         ".DS_Store",
@@ -172,8 +131,6 @@ fn looks_junk(path: &str) -> bool {
     OS.contains(&name) || name.starts_with("._") || (log && name.len() > ".log".len())
 }
 
-/// Whether a file looks like a secret by its name: a dotenv file (not a
-/// checked-in example), a private key or certificate store, credentials.
 fn looks_secret(path: &str) -> bool {
     const EXTENSIONS: &[&str] = &[
         "pem", "key", "p12", "pfx", "jks", "keystore", "ppk", "p8", "tfvars", "tfstate",
@@ -194,7 +151,6 @@ fn looks_secret(path: &str) -> bool {
     const EXAMPLES: &[&str] = &["example", "sample", "template", "dist"];
     let name = path.rsplit('/').next().unwrap_or(path);
     let example = |word: &str| EXAMPLES.iter().any(|e| word.contains(e));
-    // `.env`, `.env.local`, `prod.env`; not `.env.example`, `sample.env`.
     let dotenv = name == ".env"
         || name
             .strip_prefix(".env.")
@@ -202,7 +158,6 @@ fn looks_secret(path: &str) -> bool {
         || name.strip_suffix(".env").is_some_and(|stem| {
             !stem.is_empty() && !EXAMPLES.contains(&stem.rsplit('.').next().unwrap_or(stem))
         });
-    // `id_rsa`, `id_ed25519_deploy`; not the `.pub` half.
     let key = KEYS.iter().any(|k| name.starts_with(k)) && !name.ends_with(".pub");
     let aws = name == "credentials" && path.ends_with(".aws/credentials");
     let service_account = name.ends_with(".json")
@@ -221,23 +176,16 @@ fn looks_secret(path: &str) -> bool {
         || ext_secret
 }
 
-/// Whether a file is an agent's per-user settings, never meant to be
-/// shared: Claude Code's `.claude/settings.local.json` (the hub's own
-/// "Always allow" writes it) and `CLAUDE.local.md`.
 fn looks_personal(path: &str) -> bool {
     path == ".claude/settings.local.json"
         || path.ends_with("/.claude/settings.local.json")
         || path.rsplit('/').next() == Some("CLAUDE.local.md")
 }
 
-/// Largest file sniffed for a private key, and how much of it is read.
 const SNIFF_MAX_BYTES: u64 = 256 * 1024;
 const SNIFF_HEAD_BYTES: usize = 8 * 1024;
-/// Most files sniffed in one scan.
 const SNIFF_MAX_FILES: usize = 4096;
 
-/// Whether a small file holds a private key near its start (a key with an
-/// innocent name, a service-account JSON).
 fn holds_private_key(file: &Path, meta: &std::fs::Metadata) -> bool {
     use std::io::Read;
     if !meta.is_file() || meta.len() > SNIFF_MAX_BYTES {
@@ -257,7 +205,6 @@ fn holds_private_key(file: &Path, meta: &std::fs::Metadata) -> bool {
         .any(|w| w == b"PRIVATE KEY-----")
 }
 
-/// A `.key` that is a zip (a Keynote deck), not a key.
 fn is_zip(file: &Path) -> bool {
     use std::io::Read;
     let mut head = [0u8; 4];
@@ -266,14 +213,6 @@ fn is_zip(file: &Path) -> bool {
         .is_ok_and(|()| head == *b"PK\x03\x04")
 }
 
-/// What a commit-all would take that may not be wanted, from every
-/// changed path (`paths`, the full status, not the cut review list): a
-/// directory of generated output (one entry, ending in `/`, for all its
-/// files; `generated` when sure, `build` when only maybe), and each other
-/// file still in the work tree that looks secret or generated (left out
-/// unless `exclude` says otherwise) or is large (kept unless excluded).
-/// A secret or a sure directory inside a maybe one is its own entry.
-/// `exclude` (`None`: those defaults) names exactly what is left out.
 pub(super) fn suspects(dir: &Path, paths: &[&str], exclude: Option<&[String]>) -> Vec<Suspect> {
     let mut found: Vec<Suspect> = Vec::new();
     let mut dirs: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -333,8 +272,6 @@ pub(super) fn suspects(dir: &Path, paths: &[&str], exclude: Option<&[String]>) -
 mod tests {
     use super::*;
 
-    /// `path`'s generated directory as `(dir, sure)`, against work tree
-    /// `dir`.
     fn generated(dir: &Path, path: &str) -> Option<(String, bool)> {
         Classifier::new(dir)
             .generated_dir(path)
@@ -355,7 +292,6 @@ mod tests {
             ("app/.next/server/page.js", "app/.next/", true),
             (".venv/lib/site.py", ".venv/", true),
             ("src/calc.egg-info/PKG-INFO", "src/calc.egg-info/", true),
-            // Shaped like Cargo's but no manifest beside it: only maybe.
             ("target/debug/app", "target/", false),
             (
                 "target/x86_64-unknown-linux-musl/release/app",
@@ -367,7 +303,6 @@ mod tests {
             ("build/lib/calc.py", "build/", false),
             ("coverage/lcov.info", "coverage/", false),
             ("venv/bin/python", "venv/", false),
-            // A sure directory inside a maybe one wins.
             ("dist/node_modules/x.js", "dist/node_modules/", true),
         ] {
             assert_eq!(
@@ -379,7 +314,6 @@ mod tests {
         for path in ["Main.class", "src/lib.o"] {
             assert!(looks_generated(path), "{path}");
         }
-        // A machine's leftovers are their own kind, not build output.
         for path in [
             ".DS_Store",
             "web/Thumbs.db",
@@ -478,7 +412,6 @@ mod tests {
         mkfile("tool/target/custom/out.bin", "x");
         mkfile("crates/a/b/Cargo.toml", "[package]\n");
         mkfile("crates/a/b/target/debug/liba.rlib", "x");
-        // CARGO_TARGET_DIR=out/cargo: Cargo tags it.
         mkfile(
             "out/cargo/CACHEDIR.TAG",
             "Signature: 8a477f597d28d172789f06886806bc55\n",
@@ -500,7 +433,6 @@ mod tests {
                 "{path}"
             );
         }
-        // No manifest, no Cargo output inside: a directory like any other.
         assert_eq!(generated(root, "web/target/custom/out.bin"), None);
     }
 

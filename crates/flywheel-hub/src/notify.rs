@@ -1,33 +1,3 @@
-//! Push notifications: when an agent session becomes `blocked` (waits on
-//! a person) or `done` (finished a turn), POST a short message to an
-//! ntfy-compatible webhook (`https://ntfy.sh/<topic>` or a self-hosted
-//! ntfy), so a phone hears about it with the browser closed.
-//!
-//! What a push says: the session's and workspace's names, the agent kind,
-//! and the status detail (the permission or question a blocked agent
-//! asks) -- never terminal content, paths, or credentials. The webhook URL
-//! (its topic is the secret on ntfy.sh) and token are never logged: only
-//! the host is.
-//!
-//! When: a status spell must last [`NotifyConfig::settle`] (a prompt
-//! answered at once never pushes), nobody may be viewing the session (a
-//! person looking at it needs no push; once the last viewer looks away a
-//! still-unanswered spell pushes), a finished turn must still be unseen,
-//! and each spell pushes at most once. One session pushes one status at
-//! most once per [`NotifyConfig::debounce`]: a new spell inside the
-//! window is held until it ends, then pushes if it still stands.
-//!
-//! Configured by `fw hub serve --notify-url URL` and/or
-//! `<state-dir>/notify.toml`:
-//!
-//! ```toml
-//! url = "https://ntfy.sh/my-secret-topic"
-//! token = "tk_..."             # optional: Authorization: Bearer
-//! events = ["blocked", "done"] # default both
-//! debounce_secs = 30
-//! detail = false               # names only: leave out what a blocked agent asks
-//! ```
-
 use crate::agent::SessionKind;
 use crate::hub::{Hub, HubEvent};
 use crate::status::{AgentStatus, Alert};
@@ -38,38 +8,26 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::RecvError;
 
-/// The config file under the state dir.
 pub const CONFIG_FILE: &str = "notify.toml";
-/// Default least time between two pushes of one status for one session.
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_secs(30);
-/// Default time a status must hold before it pushes.
 pub const DEFAULT_SETTLE: Duration = Duration::from_secs(3);
-/// How long one webhook request may take.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
-/// Longest title / message sent (characters).
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_MESSAGE_CHARS: usize = 400;
 
-/// Where and when to push.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NotifyConfig {
     url: url::Url,
     token: Option<String>,
-    /// Push when an agent becomes blocked.
     pub blocked: bool,
-    /// Push when an agent finishes a turn nobody has seen.
     pub done: bool,
     pub debounce: Duration,
     pub settle: Duration,
-    /// Include the status detail (what a blocked agent asks) in pushes.
     pub detail: bool,
-    /// Origin a push's click opens (`<origin>/#session=<id>`): the hub's
-    /// public URL, when it has one a phone can reach.
     pub click_base: Option<String>,
 }
 
 impl std::fmt::Debug for NotifyConfig {
-    // The URL's path (an ntfy topic) and the token are secrets.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NotifyConfig")
             .field("host", &self.host())
@@ -96,7 +54,6 @@ struct FileConfig {
 }
 
 impl NotifyConfig {
-    /// Push both statuses to `url` with the default timings.
     pub fn new(url: &str) -> Result<Self, String> {
         Ok(Self {
             url: parse_url(url)?,
@@ -110,8 +67,6 @@ impl NotifyConfig {
         })
     }
 
-    /// The config from `<state_dir>/notify.toml` (if any) with `flag_url`
-    /// (`--notify-url`) taking the place of its `url`. `None`: no push.
     pub fn load(state_dir: &Path, flag_url: Option<&str>) -> Result<Option<Self>, String> {
         let path = state_dir.join(CONFIG_FILE);
         let text = match std::fs::read_to_string(&path) {
@@ -128,7 +83,6 @@ impl NotifyConfig {
         })
     }
 
-    /// [`NotifyConfig::load`] on the file's text.
     pub fn from_parts(file: Option<&str>, flag_url: Option<&str>) -> Result<Option<Self>, String> {
         let parsed: FileConfig = match file {
             Some(text) => toml::from_str(text).map_err(|e| e.message().to_owned())?,
@@ -178,8 +132,6 @@ impl NotifyConfig {
         Ok(Some(config))
     }
 
-    /// The webhook's host (with a non-default port): what logs and the UI
-    /// may show of it.
     pub fn host(&self) -> String {
         let host = self.url.host_str().unwrap_or("?");
         match self.url.port() {
@@ -188,7 +140,6 @@ impl NotifyConfig {
         }
     }
 
-    /// The statuses that push.
     pub fn events(&self) -> Vec<&'static str> {
         let mut events = Vec::new();
         if self.blocked {
@@ -208,7 +159,6 @@ impl NotifyConfig {
         }
     }
 
-    /// Whether `alert` deserves a push now.
     pub fn wants(&self, alert: &Alert) -> bool {
         self.enabled_for(alert.status) && !alert.watched && !alert.seen && !alert.held
     }
@@ -228,8 +178,6 @@ fn parse_url(raw: &str) -> Result<url::Url, String> {
     Ok(url)
 }
 
-/// The URL is a secret (an ntfy topic), and so is a token: the file must
-/// be readable by its owner only.
 fn check_private(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -251,35 +199,27 @@ fn check_private(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// A session a push may be about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subject {
     pub session_id: String,
     pub session: String,
     pub workspace: String,
-    /// The branch of the worktree it runs in, if it runs in one.
     pub branch: Option<String>,
     pub kind: SessionKind,
     pub alert: Alert,
-    /// What a done agent asks the operator (its turn ended on them).
     pub ask: Option<String>,
 }
 
-/// One webhook message (ntfy's publish-by-headers form).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Push {
     pub title: String,
     pub message: String,
-    /// ntfy priority: `high` or `default`.
     pub priority: &'static str,
     pub tags: String,
     pub click: Option<String>,
-    /// ntfy action buttons that open a URL: (label, url), at most three.
     pub actions: Vec<(String, String)>,
 }
 
-/// The push for `subject` (`None` unless it is blocked or done).
-/// `detail`: say what a blocked agent asks (else names only).
 pub fn compose(subject: &Subject, click_base: Option<&str>, detail: bool) -> Option<Push> {
     let session = clean(&subject.session);
     let workspace = clean(&subject.workspace);
@@ -343,8 +283,6 @@ pub fn compose(subject: &Subject, click_base: Option<&str>, detail: bool) -> Opt
     })
 }
 
-/// The push for an `autopilot.approval_needed` event: the folder's name
-/// and the task (the gate's instruction with `detail`), never a path.
 pub fn compose_gate(payload: &serde_json::Value, click_base: Option<&str>, detail: bool) -> Push {
     let field = |key: &str| clean(payload.get(key).and_then(|v| v.as_str()).unwrap_or(""));
     let task = field("task_id");
@@ -360,8 +298,6 @@ pub fn compose_gate(payload: &serde_json::Value, click_base: Option<&str>, detai
         message: bounded(&message, MAX_MESSAGE_CHARS),
         priority: "high",
         tags: "flywheel,autopilot".into(),
-        // The gate's run (never a path): the hub opens the folder whose
-        // autopilot waits on it.
         click: click_base.map(|base| {
             let run = payload.get("run_id").and_then(|v| v.as_str()).unwrap_or("");
             if crate::flywheel::valid_run_id(run) {
@@ -374,9 +310,6 @@ pub fn compose_gate(payload: &serde_json::Value, click_base: Option<&str>, detai
     }
 }
 
-/// ntfy's `Actions` header for `actions` (`view, <label>, <url>; ...`):
-/// at most three, labels without the header's separators, and only http(s)
-/// URLs.
 fn actions_header(actions: &[(String, String)]) -> Option<String> {
     let parts: Vec<String> = actions
         .iter()
@@ -402,7 +335,6 @@ fn actions_header(actions: &[(String, String)]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
-/// Control characters out, whitespace runs to one space.
 pub(crate) fn clean(text: &str) -> String {
     text.split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|w| !w.is_empty())
@@ -419,8 +351,6 @@ pub(crate) fn bounded(text: &str, max: usize) -> String {
     out
 }
 
-/// A header value: as is when printable ASCII, else RFC 2047 encoded
-/// (ntfy decodes `=?UTF-8?B?...?=`).
 fn header_text(text: &str) -> String {
     if text.bytes().all(|b| (0x20..0x7f).contains(&b)) {
         text.to_owned()
@@ -432,28 +362,19 @@ fn header_text(text: &str) -> String {
     }
 }
 
-/// Sends pushes and decides when.
 pub struct Notifier {
     config: NotifyConfig,
-    /// The webhook client: rustls on ring with the platform's roots, no
-    /// redirects, no proxies.
     http: reqwest::Client,
-    /// Which spells pushed, which wait to, and when each status last
-    /// pushed.
     state: Mutex<PushState>,
 }
 
 #[derive(Debug, Default)]
 struct PushState {
-    /// Last push per (session, status).
     sent: HashMap<(String, AgentStatus), Instant>,
-    /// The spell each session last pushed.
     pushed: HashMap<String, u64>,
-    /// The spell a settle task is waiting on, per session.
     pending: HashMap<String, u64>,
 }
 
-/// What a settle task does next.
 enum Next {
     Stop,
     Wait(Duration),
@@ -489,7 +410,6 @@ impl Notifier {
         &self.config
     }
 
-    /// POST one push. Errors name the host and what failed, never the URL.
     pub async fn send(&self, push: &Push) -> Result<(), String> {
         let mut headers = vec![
             ("Title", header_text(&push.title)),
@@ -520,10 +440,6 @@ impl Notifier {
         }
     }
 
-    /// One POST of `body` (plain text) with `headers`; returns the
-    /// response's status code. Redirects are not followed (one could carry
-    /// the message elsewhere). URL credentials travel only as the
-    /// `Authorization` header [`Self::send`] built.
     async fn post(&self, headers: &[(&str, String)], body: &[u8]) -> Result<u16, String> {
         let mut url = self.config.url.clone();
         let _ = url.set_username("");
@@ -540,7 +456,6 @@ impl Notifier {
         Ok(response.status().as_u16())
     }
 
-    /// A test push (`POST /api/notify/test`).
     pub async fn send_test(&self) -> Result<(), String> {
         self.send(&Push {
             title: "flywheel hub".into(),
@@ -557,8 +472,6 @@ impl Notifier {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Start waiting on `subject`'s spell unless it already pushed or a
-    /// task already waits on it. Returns whether a task should start.
     fn schedule(&self, subject: &Subject) -> bool {
         if !self.config.enabled_for(subject.alert.status) || subject.alert.watched {
             return false;
@@ -574,11 +487,6 @@ impl Notifier {
         true
     }
 
-    /// Decide, for the settle task waiting on `spell` of `session_id`,
-    /// with `now` the session's current facts. Reads and decides under
-    /// one lock, so a viewer leaving between the two cannot be missed:
-    /// either this sees the viewer gone, or its `pending` mark is gone
-    /// by the time the leave event is handled.
     fn decide(
         &self,
         session_id: &str,
@@ -631,8 +539,6 @@ impl Notifier {
         Next::Send
     }
 
-    /// Follow `hub`'s status changes and push (on the current tokio
-    /// runtime) until the hub goes away.
     pub fn watch(self: &Arc<Self>, hub: &Arc<Hub>) -> tokio::task::JoinHandle<()> {
         let mut events = hub.subscribe();
         let weak = Arc::downgrade(hub);
@@ -717,12 +623,10 @@ impl Notifier {
     }
 }
 
-/// `Authorization: Basic` for credentials in the URL (`https://user:pass@host/topic`).
 fn basic_auth(url: &url::Url) -> Option<String> {
     if url.username().is_empty() && url.password().is_none() {
         return None;
     }
-    // Userinfo is percent-encoded only: '+', '&', and '=' are literal.
     let decode = |s: &str| {
         percent_encoding::percent_decode_str(s)
             .decode_utf8_lossy()
@@ -739,8 +643,6 @@ fn basic_auth(url: &url::Url) -> Option<String> {
     ))
 }
 
-/// TLS for the webhook: rustls on ring, the platform's trusted roots (an
-/// https URL needs at least one).
 fn tls_config(https: bool) -> Result<rustls::ClientConfig, String> {
     if https {
         crate::net::roots_config(crate::net::native_roots("an https notify URL")?)
@@ -865,7 +767,6 @@ mod tests {
         assert!(err.contains("chmod 600"), "{err}");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(NotifyConfig::load(dir.path(), None).unwrap().is_some());
-        // No file, no flag: push is off.
         assert!(
             NotifyConfig::load(&dir.path().join("none"), None)
                 .unwrap()
@@ -901,13 +802,11 @@ mod tests {
         assert_eq!(done.click, None);
         assert!(compose(&subject(AgentStatus::Working, None), None, true).is_none());
         assert!(compose(&subject(AgentStatus::Idle, None), None, true).is_none());
-        // Control characters cannot forge lines or headers.
         let mut evil = subject(AgentStatus::Blocked, Some("a\r\nTitle: x\x1b[2J"));
         evil.session = "s\nx".into();
         let push = compose(&evil, None, true).unwrap();
         assert!(!push.title.contains('\n') && !push.message.contains('\r'));
         assert!(!push.message.contains('\x1b'));
-        // `detail = false`: names only.
         let quiet = compose(
             &subject(AgentStatus::Blocked, Some("Deploy with key sk-live-1?")),
             None,
@@ -915,7 +814,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(quiet.message, "infrared / claude 1 (claude) waits on you.");
-        // A worktree session says its branch.
         let mut worktree = subject(AgentStatus::Done, None);
         worktree.branch = Some("agent/fix-login".into());
         assert_eq!(
@@ -940,7 +838,6 @@ mod tests {
         );
         assert_eq!(push.priority, "high");
         assert_eq!(push.click.as_deref(), Some("https://hub.ts.net/"));
-        // With its run: the link opens that gate's folder.
         let mut with_run = payload.clone();
         with_run["run_id"] = "run-0123456789abcdef0123456789abcdef".into();
         let push = compose_gate(&with_run, Some("https://hub.ts.net/"), false);
@@ -967,7 +864,6 @@ mod tests {
         assert!(config.wants(&done));
         done.seen = true;
         assert!(!config.wants(&done));
-        // A lead's turn held while its children move waits on nobody.
         let mut held = subject(AgentStatus::Done, None).alert;
         held.held = true;
         assert!(!config.wants(&held));
@@ -1008,8 +904,6 @@ mod tests {
             "a pushed spell never pushes again"
         );
 
-        // Answered, then blocked again 8s later: a new spell, held until
-        // the window ends, then sent.
         blocked.alert.spell = 3;
         assert!(notifier.schedule(&blocked));
         let at = t0 + Duration::from_secs(8);
@@ -1022,7 +916,6 @@ mod tests {
             Next::Send
         ));
 
-        // Another session or status is not held.
         let mut other = subject(AgentStatus::Blocked, None);
         other.session_id = "other".into();
         assert!(notifier.schedule(&other));
@@ -1066,7 +959,6 @@ mod tests {
             basic_auth(&url::Url::parse("https://ntfy.sh/t").unwrap()),
             None
         );
-        // '&', '=' and '+' are literal in userinfo.
         let url = url::Url::parse("https://me:a&b=c%2Bd+e@ntfy.example.com/t").unwrap();
         assert_eq!(
             basic_auth(&url).as_deref(),

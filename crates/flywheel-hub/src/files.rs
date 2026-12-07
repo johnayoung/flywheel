@@ -1,51 +1,30 @@
-//! Files a session's output names, read for the web viewer: a path as an
-//! agent or a command prints it (relative to the session's directory or to
-//! one of its workspace's folders, absolute, or `~/`), resolved to a file
-//! under the session's own roots. Symlinks resolve first, so a link out of
-//! the roots is refused like any other path outside them: the route reads
-//! the session's work, not the disk.
-
 use serde::Serialize;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Largest prefix of a file the viewer is given.
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
-/// Most paths one check resolves.
 pub const MAX_CHECK_PATHS: usize = 64;
-/// Longest path accepted.
 const MAX_PATH_BYTES: usize = 4096;
-/// How much of a file is looked at for a NUL (a binary file).
 const SNIFF_BYTES: usize = 8192;
 
-/// Where a session's paths may resolve: the directories looked in for a
-/// relative path, in order, and the roots a resolved file must be under.
 #[derive(Debug, Clone)]
 pub struct Scope {
-    /// Where a relative path is looked for, in order: the session's
-    /// directory now (a shell that `cd`ed), then the roots.
     pub bases: Vec<PathBuf>,
-    /// What a file must be under: the directory the session was opened
-    /// in, its worktree, its workspace's folders.
     pub roots: Vec<PathBuf>,
     pub home: Option<PathBuf>,
 }
 
-/// A path resolved to a readable file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Found {
-    /// Canonical absolute path.
     pub path: PathBuf,
     pub size: u64,
 }
 
-/// A file's text for the viewer.
 #[derive(Debug, Clone, Serialize)]
 pub struct FileView {
     pub path: PathBuf,
     pub size: u64,
     pub text: String,
-    /// Only the first [`MAX_FILE_BYTES`] are in `text`.
     pub truncated: bool,
 }
 
@@ -66,7 +45,6 @@ pub enum FileError {
 }
 
 impl Scope {
-    /// The canonical roots a file must be under (missing ones dropped).
     fn roots(&self) -> Vec<PathBuf> {
         self.roots
             .iter()
@@ -74,8 +52,6 @@ impl Scope {
             .collect()
     }
 
-    /// Resolve `requested` to an existing path under the roots (a
-    /// directory too: the caller decides).
     fn resolve(&self, requested: &str) -> Result<(PathBuf, std::fs::Metadata), FileError> {
         let raw = requested.trim();
         if raw.is_empty() || raw.len() > MAX_PATH_BYTES || raw.contains('\0') {
@@ -113,7 +89,6 @@ impl Scope {
         })
     }
 
-    /// `requested` as a file under the roots.
     pub fn find(&self, requested: &str) -> Result<Found, FileError> {
         let (path, meta) = self.resolve(requested)?;
         if meta.is_dir() {
@@ -125,8 +100,6 @@ impl Scope {
         })
     }
 
-    /// Read `requested`: its first [`MAX_FILE_BYTES`] as text (invalid
-    /// UTF-8 replaced); a file with a NUL near its start is binary.
     pub fn read(&self, requested: &str) -> Result<FileView, FileError> {
         let found = self.find(requested)?;
         let io = |e: std::io::Error| FileError::Io(requested.trim().to_owned(), e.to_string());
@@ -220,13 +193,10 @@ mod tests {
             scope.read("../../../secret.txt"),
             Err(FileError::Outside(_))
         ));
-        // `~/` is the home directory, outside the roots here.
         assert!(matches!(
             scope.read("~/dot.txt"),
             Err(FileError::Outside(_))
         ));
-        // A shell that `cd`ed out of the roots finds paths there, but
-        // reads nothing outside them.
         let wandered = Scope {
             bases: vec![root.clone()],
             ..scope.clone()
@@ -236,7 +206,6 @@ mod tests {
             Err(FileError::Outside(_))
         ));
         assert!(wandered.read("repo/README.md").is_ok());
-        // A symlink out of the roots is refused once resolved.
         std::os::unix::fs::symlink(&secret, root.join("repo/link.txt")).unwrap();
         assert!(matches!(scope.read("link.txt"), Err(FileError::Outside(_))));
     }

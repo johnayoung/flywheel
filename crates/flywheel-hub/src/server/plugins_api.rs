@@ -1,7 +1,3 @@
-//! `/api/plugins`: the plugins on disk, enabling them, their run logs, and
-//! running their palette actions. Nothing here installs a plugin: they
-//! come only from `<state-dir>/plugins/` on the hub's machine.
-
 use super::ApiQuery;
 use super::{ApiJson, AppState, error_response};
 use crate::hub::HubEvent;
@@ -38,7 +34,6 @@ pub(super) struct Toggle {
     enabled: bool,
 }
 
-/// Enable or disable a plugin (`plugins.json`).
 pub(super) async fn toggle(
     State(app): State<AppState>,
     Path(name): Path<String>,
@@ -79,7 +74,6 @@ pub(super) struct LogsQuery {
     limit: Option<usize>,
 }
 
-/// A plugin's newest runs, newest first.
 pub(super) async fn logs(
     State(app): State<AppState>,
     Path(name): Path<String>,
@@ -100,8 +94,6 @@ pub(super) struct RunBody {
     session_id: Option<String>,
 }
 
-/// Run a plugin action: `{"ok","toast","paste","log"}`; 404 unknown
-/// plugin/action/session, 409 disabled or off or missing its session.
 pub(super) async fn run_action(
     State(app): State<AppState>,
     Path((name, action)): Path<(String, String)>,

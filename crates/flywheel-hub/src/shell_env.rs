@@ -1,29 +1,12 @@
-//! The login shell's `PATH` for a hub started outside one. A hub started
-//! at boot, by a service manager, or from a terminal profile's command
-//! lacks what the user's shell profile adds to `PATH` (`~/.local/bin`,
-//! nvm, pyenv, ...), so it finds no agent CLI and its sessions' tools miss
-//! commands the user's own terminal has. `fw hub serve` asks the user's
-//! shell once, as an interactive login shell, for its environment (the
-//! way VS Code's remote server resolves it), and puts the dirs of that
-//! `PATH` it lacks first. The `PATH` it was given keeps its order: a dir
-//! its caller put first stays ahead of the profile's. The trade: a
-//! profile that reorders dirs the given `PATH` already has (`/usr/local/bin`
-//! ahead of `/usr/bin`) is not followed. Any failure keeps the `PATH` it
-//! has.
-
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// How long the shell may take to start and print its environment.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Printed before the environment, past whatever the profile prints.
 const MARK: &str = "_FLYWHEEL_HUB_ENV_";
 
-/// The `PATH` an interactive login `shell` sets up: run, killed at
-/// `timeout`.
 pub fn login_path(shell: &Path, timeout: Duration) -> Result<String, String> {
     let mut cmd = Command::new(shell);
     cmd.args(["-i", "-l", "-c", &format!("echo {MARK}; env -0")])
@@ -33,8 +16,6 @@ pub fn login_path(shell: &Path, timeout: Duration) -> Result<String, String> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // Its own group: an interactive shell can start background jobs,
-        // and a timeout kills them all.
         cmd.process_group(0);
     }
     let mut child = cmd
@@ -71,7 +52,6 @@ pub fn login_path(shell: &Path, timeout: Duration) -> Result<String, String> {
 fn kill_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-        // It leads its own group (`process_group(0)`).
         unsafe {
             libc::killpg(pid, libc::SIGKILL);
         }
@@ -80,7 +60,6 @@ fn kill_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-/// The `PATH` in `env -0` output after [`MARK`].
 fn parse_path(output: &str) -> Option<String> {
     let (_, env) = output.rsplit_once(&format!("{MARK}\n"))?;
     env.split('\0')
@@ -89,9 +68,6 @@ fn parse_path(output: &str) -> Option<String> {
         .filter(|path| !path.is_empty())
 }
 
-/// The dirs of `login` that `current` lacks, in `login`'s order and each
-/// once, then `current` as it is: the order `current` was given in wins,
-/// so a dir its caller put first is never moved behind the profile's.
 pub fn merge_paths(login: &str, current: &str) -> String {
     let added = missing_dirs(login, current);
     if added.is_empty() {
@@ -104,7 +80,6 @@ pub fn merge_paths(login: &str, current: &str) -> String {
     dirs.join(":")
 }
 
-/// The dirs of `login` not in `current`, in `login`'s order, each once.
 fn missing_dirs<'a>(login: &'a str, current: &str) -> Vec<&'a str> {
     let mut seen: std::collections::HashSet<&str> = current.split(':').collect();
     login
@@ -113,17 +88,10 @@ fn missing_dirs<'a>(login: &'a str, current: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// Whether this process was started outside any shell: bash, zsh, and
-/// fish set `SHLVL` to 1 or more in every shell they start, so a process
-/// started by init, a service manager, or a terminal profile's command has
-/// none, or 0.
 pub fn outside_a_shell(shlvl: Option<&str>) -> bool {
     shlvl.is_none_or(|level| level.trim().parse::<i64>().unwrap_or(0) <= 0)
 }
 
-/// The `PATH` this process should run with, and what to log: `None` when
-/// it was started from a shell (its `PATH` is the user's already), has
-/// nothing to add, or has no shell to ask.
 pub fn resolve() -> Option<(String, String)> {
     if !outside_a_shell(std::env::var("SHLVL").ok().as_deref()) {
         return None;
@@ -164,7 +132,6 @@ mod tests {
     #[test]
     fn the_login_path_is_read_past_what_the_profile_prints() {
         let dir = tempfile::tempdir().unwrap();
-        // A profile that prints a banner, and a PATH-like variable first.
         let sh = shell(
             dir.path(),
             "echo 'welcome'; echo _FLYWHEEL_HUB_ENV_; \
@@ -198,8 +165,6 @@ mod tests {
 
     #[test]
     fn only_the_login_dirs_it_lacks_are_added_and_its_order_is_kept() {
-        // A caller's dir first (a test's fake agent CLI) stays first: the
-        // profile's dirs it already has are not moved ahead of it.
         assert_eq!(
             merge_paths(
                 "/home/u/.local/bin:/usr/bin",
@@ -207,7 +172,6 @@ mod tests {
             ),
             "/fake:/usr/bin:/home/u/.local/bin"
         );
-        // Dirs it lacks go first, in the login order, each once.
         assert_eq!(
             merge_paths("/a:/usr/bin:/b:/a", "/c:/usr/bin::/a"),
             "/b:/c:/usr/bin::/a"

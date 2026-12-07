@@ -1,7 +1,3 @@
-//! Session recordings (see [`crate::record`]): start / stop a session's
-//! recording, list, download, and delete `.cast` files, and the replay
-//! player page (`/replay#<name>`, a signed-in browser's).
-
 use super::auth::{Auth, authenticate, no_store, too_many_attempts};
 use super::{ApiResult, AppState, Client, blocking, error_response};
 use crate::web;
@@ -52,8 +48,6 @@ pub(super) async fn list(State(app): State<AppState>) -> ApiResult<Json<Value>> 
     })))
 }
 
-/// The `.cast` file itself (asciinema v2; an active one as written so
-/// far), always as a download.
 pub(super) async fn download(
     State(app): State<AppState>,
     Path(name): Path<String>,
@@ -77,7 +71,6 @@ pub(super) async fn download(
         HeaderValue::from_static("application/x-asciicast"),
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    // `name` is a validated plain file name (no quotes or separators).
     if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
@@ -94,8 +87,6 @@ pub(super) async fn delete(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// The replay player: a signed-in browser's page (the token or a login
-/// cookie); anything else goes to sign-in.
 pub(super) async fn player(
     State(app): State<AppState>,
     client: Client,

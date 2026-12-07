@@ -1,11 +1,3 @@
-// flywheel hub: the agent launcher and its cost meter. The new-session
-// form's agent fields (first prompt, model, permission mode / Codex
-// approval and sandbox), each workspace's saved launch templates (pick,
-// save, delete; POST/DELETE /api/workspaces/{id}/templates), quick launch
-// from a template (palette and the sidebar's "From template"), and token
-// usage: a session's tokens and cost in the header and its sidebar row,
-// each workspace's today cost, and the hub's today / this week strip
-// (GET /api/usage). app-base.js creates it with its helpers.
 "use strict";
 
 window.FwHubLauncher = function (ctx) {
@@ -68,12 +60,8 @@ window.FwHubLauncher = function (ctx) {
   let workspaceId = null;
   let folder = null;
 
-  // --- formatting -----------------------------------------------------------
-
   const { tokens, dollars } = window.FwHubFmt;
 
-  // "$0.42", "$0.42+" (some tokens of a model without a price), or the
-  // token count alone when nothing is priced -- never a guessed price.
   function costText(cost) {
     if (!cost) return "";
     if (cost.priced) return dollars(cost.cost_usd);
@@ -91,7 +79,6 @@ window.FwHubLauncher = function (ctx) {
     return lines.join("\n");
   }
 
-  // The tooltip of a session's usage: totals, today, by model, last call.
   function usageTitle(usage) {
     if (!usage) return "";
     const lines = [costTitle(`${usage.turns} API call${usage.turns === 1 ? "" : "s"}`, usage)];
@@ -109,13 +96,8 @@ window.FwHubLauncher = function (ctx) {
 
   const totalOf = (t) => (t ? (t.input || 0) + (t.output || 0) + (t.cache_read || 0) + (t.cache_write_5m || 0) + (t.cache_write_1h || 0) : 0);
 
-  // --- the session header and sidebar ---------------------------------------
-
-  // A model id as the header shows it ("claude-sonnet-5-5" -> "sonnet-5-5").
   const shortModel = (id) => String(id || "").replace(/^claude-/, "").replace(/-\d{8}$/, "");
 
-  // "30k tok · $0.08 · sonnet-5-5": the model the transcript says was
-  // billed (which can differ from the one asked for), or "+N" for more.
   function renderHeader(session) {
     const meter = $("#meter-usage");
     const usage = session && session.usage;
@@ -134,9 +116,6 @@ window.FwHubLauncher = function (ctx) {
     meter.setAttribute("aria-label", `usage: ${meter.textContent}. Show the breakdown`);
   }
 
-  // The breakdown, in a popover under the meter (touch screens have no
-  // tooltips): opened and closed by the meter, closed by Escape or a
-  // press elsewhere; it follows the attached session's usage while open.
   const usagePop = el("div", { className: "why-pop usage-pop", id: "usage-pop", role: "dialog", "aria-label": "Usage" });
   usagePop.hidden = true;
   document.body.append(usagePop);
@@ -190,7 +169,6 @@ window.FwHubLauncher = function (ctx) {
     if (!usagePop.hidden) window.FwHubFmt.placeUnder(usagePop, usageMeter, 460);
   });
 
-  // The cost chip of a sidebar row (agent sessions with usage).
   function rowChip(session) {
     const usage = session.usage;
     if (!usage) return null;
@@ -200,8 +178,6 @@ window.FwHubLauncher = function (ctx) {
       title: usageTitle(usage),
     });
   }
-
-  // --- rollups ----------------------------------------------------------------
 
   let rollups = null;
   let rollupTimer = null;
@@ -215,12 +191,10 @@ window.FwHubLauncher = function (ctx) {
         api("GET", "/api/usage"),
         ctx.remoteUsage ? ctx.remoteUsage() : [],
       ]);
-      // This hub's spend strip; every machine's workspace chips.
       rollups = { ...local, workspaces: [...(local.workspaces || []), ...remote] };
       renderSpend();
       ctx.onRollups();
     } catch (_) {
-      // An older hub, or offline: the strip stays as it was.
     } finally {
       rollupBusy = false;
     }
@@ -237,8 +211,6 @@ window.FwHubLauncher = function (ctx) {
     const any = hub && hub.total && hub.total.total_tokens > 0;
     strip.hidden = !any;
     if (!any) return;
-    // With machines, the strip is this hub's spend only (each machine's
-    // workspaces carry their own chips): it says so.
     const here = ctx.localLabel ? ctx.localLabel() : "";
     strip.replaceChildren(
       here ? el("span", { className: "spend-k spend-here", textContent: here }) : "",
@@ -256,7 +228,6 @@ window.FwHubLauncher = function (ctx) {
     ].filter(Boolean).join("\n");
   }
 
-  // A workspace's today cost for its sidebar head (null when nothing).
   function workspaceChip(id) {
     const w = rollups && (rollups.workspaces || []).find((x) => x.workspace_id === id);
     if (!w || !w.total || !w.total.total_tokens) return null;
@@ -267,14 +238,11 @@ window.FwHubLauncher = function (ctx) {
     });
   }
 
-  // --- the form's agent fields -------------------------------------------------
-
   function setKind(next) {
     kind = next;
     const agent = kind === "claude" || kind === "codex";
     box.hidden = !agent;
     box.dataset.kind = kind;
-    // A template starts an agent: a shell has nothing to save.
     $("#tpl-save-toggle").hidden = !agent;
     if (!agent) {
       tplSave.hidden = true;
@@ -291,12 +259,6 @@ window.FwHubLauncher = function (ctx) {
     loadAccounts();
   }
 
-  // --- Claude accounts -------------------------------------------------------------
-
-  // The account a Claude session launches with (`fw hub account`): the
-  // CLI's own login unless one is picked; the pick is remembered per
-  // workspace (FwHubAccounts, below).
-  // A picked account lacks the login's claude.ai connectors: said there.
   const syncAccountNote = window.FwHubAccounts.hint(accountSelect, $("#agent-account-note"));
   let accountsSeq = 0;
   async function loadAccounts() {
@@ -313,10 +275,6 @@ window.FwHubLauncher = function (ctx) {
   }
   accountSelect.addEventListener("change", () => window.FwHubAccounts.remember(workspaceId, accountSelect.value));
 
-  // --- resuming a conversation ---------------------------------------------------
-
-  // The picked folder's past conversations of this kind, newest first: a
-  // new conversation, the latest one (`--continue`), or one by id.
   let conversationsSeq = 0;
   async function loadConversations() {
     const seq = ++conversationsSeq;
@@ -353,7 +311,6 @@ window.FwHubLauncher = function (ctx) {
     resumeSelect.disabled = !list.length;
   }
 
-  // A resumed conversation takes no first prompt.
   function resumeChanged() {
     const resuming = !!resumeSelect.value;
     promptInput.disabled = resuming;
@@ -361,15 +318,12 @@ window.FwHubLauncher = function (ctx) {
   }
   resumeSelect.addEventListener("change", resumeChanged);
 
-  // The new-session form's folder changed.
   function setFolder(path) {
     if (path === folder) return;
     folder = path || null;
     loadConversations();
   }
 
-  // Settings' agent defaults for this kind go into fields the user has
-  // not touched since they were last filled.
   let filled = null;
   const fields = () => ({
     model: modelInput.value,
@@ -403,14 +357,12 @@ window.FwHubLauncher = function (ctx) {
     const shown = !warn.hidden;
     warn.textContent = text;
     warn.hidden = !text;
-    // Below the fold of a tall form: bring it into view as it appears.
     if (text && !shown) warn.scrollIntoView({ block: "nearest" });
   }
   modeSelect.addEventListener("change", updateWarning);
   approvalSelect.addEventListener("change", updateWarning);
   sandboxSelect.addEventListener("change", updateWarning);
 
-  // The request fields for the agent options (none for shells).
   function request() {
     if (kind !== "claude" && kind !== "codex") return {};
     const body = {};
@@ -428,7 +380,6 @@ window.FwHubLauncher = function (ctx) {
     return body;
   }
 
-  // The form opened (or its workspace changed).
   function reset(id) {
     workspaceId = id;
     folder = null;
@@ -450,14 +401,10 @@ window.FwHubLauncher = function (ctx) {
     loadAccounts();
   }
 
-  // What a save or delete did, said inside the dialog (a toast sits
-  // under the modal's backdrop).
   function note(text) {
     tplNote.textContent = text;
   }
 
-  // A click that needs a second one: the first arms `button` (its text
-  // `armedText`) for a few seconds; returns whether this click confirms.
   function armed(button, armedText) {
     if (button.dataset.armed === "1") {
       disarm(button);
@@ -497,7 +444,6 @@ window.FwHubLauncher = function (ctx) {
     tplDelete.hidden = !tplSelect.value;
   }
 
-  // Fill the form from template `name`.
   function apply(name) {
     const template = templatesOf(workspaceId).find((t) => t.name === name);
     disarm(tplDelete);
@@ -521,8 +467,6 @@ window.FwHubLauncher = function (ctx) {
   }
   tplSelect.addEventListener("change", () => apply(tplSelect.value));
 
-  // A worktree task for a launch from template `name`: branch-safe, with
-  // a short random suffix.
   function taskFrom(name) {
     const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40).replace(/-+$/, "");
     const suffix = Math.random().toString(16).slice(2, 6).padEnd(4, "0");
@@ -542,7 +486,6 @@ window.FwHubLauncher = function (ctx) {
       tplError.textContent = "A template starts an agent: pick Claude or Codex.";
       return;
     }
-    // Saving over one of the same name replaces all of it: say so first.
     const exists = templatesOf(workspaceId).some((t) => t.name === name);
     if (exists && !armed(tplSaveGo, `Replace ${name}`)) {
       note(`A template named ${name} exists. Click Replace to overwrite every option it has with this form's.`);
@@ -575,7 +518,6 @@ window.FwHubLauncher = function (ctx) {
     }
   }
 
-  // Open, the template form's own link closes it (not a second "save").
   const tplToggleLabel = () => {
     $("#tpl-save-toggle").textContent = tplSave.hidden ? "save as template" : "cancel template";
   };
@@ -601,11 +543,6 @@ window.FwHubLauncher = function (ctx) {
   });
   tplDelete.addEventListener("click", deleteTemplate);
 
-  // --- quick launch -------------------------------------------------------------
-
-  // Launch `template` of `workspace` as is: its folder the last picked
-  // (a git one when it runs in a worktree).
-  // Whether `template` starts its agent with the safety checks off.
   const unchecked = (t) => t.unchecked === true || t.permission_mode === "bypassPermissions" ||
     (t.approval === "never" && t.sandbox === "danger-full-access");
 
@@ -647,8 +584,6 @@ window.FwHubLauncher = function (ctx) {
 
   const PALETTE_PREFIX = "New agent from template";
 
-  // Every template, with its workspace and a short line of its options
-  // (an unchecked one says so, first).
   function eachTemplate(each) {
     for (const workspace of state.workspaces) {
       for (const template of workspace.templates || []) {
@@ -666,9 +601,6 @@ window.FwHubLauncher = function (ctx) {
     });
   }
 
-  // The quick-launch list ("From template"): items named by the template
-  // alone (a phone has no room for a prefix); unchecked ones last, so the
-  // highlighted first row is never one.
   function templateItems() {
     const items = [];
     eachTemplate((workspace, template, hint) => {
@@ -682,14 +614,11 @@ window.FwHubLauncher = function (ctx) {
 
   const anyTemplates = () => state.workspaces.some((w) => (w.templates || []).length);
 
-  // With the sidebar: its From template button.
   function render() {
     $("#from-template").hidden = !anyTemplates();
-    // Machines came or went: the strip's label follows.
     if (rollups) renderSpend();
   }
 
-  // An events-socket usage push: the session's usage changed.
   function onUsage(message) {
     const session = ctx.sessionById(message.session_id);
     if (session) session.usage = message.usage;
@@ -703,15 +632,9 @@ window.FwHubLauncher = function (ctx) {
   };
 };
 
-// The hub's Claude account picker, shared by the new-session form and the
-// Flywheel drawer's start-worker control (flywheel.js): "CLI login" ("")
-// then each account of GET /api/claude-accounts, the pick remembered per
-// workspace (one memory for both).
 window.FwHubAccounts = {
   key: (workspaceId) => `fw-hub.claude-account.${workspaceId}`,
-  // What an account session lacks, as the hub says it (its connectors).
   note: "",
-  // The account list from `path` (a machine's hub), or null when unread.
   async list(api, path = "/api/claude-accounts") {
     try {
       const listed = await api("GET", path);
@@ -721,7 +644,6 @@ window.FwHubAccounts = {
       return null;
     }
   },
-  // Show `hint` (the note) while `select` picks an account.
   hint(select, hint) {
     const sync = () => {
       hint.textContent = this.note;
@@ -735,18 +657,15 @@ window.FwHubAccounts = {
     try {
       return localStorage.getItem(this.key(workspaceId)) || "";
     } catch (_) {
-      return ""; // Private mode: no memory.
+      return "";
     }
   },
   remember(workspaceId, name) {
     try {
       localStorage.setItem(this.key(workspaceId), name);
     } catch (_) {
-      // Private mode: the pick lasts this view.
     }
   },
-  // Fill `select` with "CLI login" plus `list`, picking `pick` (default:
-  // the workspace's remembered account) when it is still listed.
   fill(select, el, list, workspaceId, pick) {
     select.replaceChildren(
       el("option", { value: "", textContent: "CLI login" }),

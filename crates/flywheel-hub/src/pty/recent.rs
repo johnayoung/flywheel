@@ -1,40 +1,26 @@
-//! A session's recent output, kept so a viewer whose link dropped can
-//! resume from the last byte it had instead of a full snapshot (see
-//! [`super::PtySession::reattach`]), and so a viewer on a slow link can be
-//! sent the bytes since its last update when they are few.
-
 use axum::body::Bytes;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
-/// Output bytes kept per session for resuming.
 pub const RECENT_BYTES: usize = 512 * 1024;
 
-/// What a kept resize counts toward [`RECENT_BYTES`]: a client resizing
-/// over and over between little output must not grow the ring unbounded.
 const RESIZE_COST: usize = 64;
 
-/// One thing a viewer was sent, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecentItem {
     Output(Bytes),
     Resize { cols: u16, rows: u16 },
 }
 
-/// The last [`RECENT_BYTES`] of output (and the resizes between), each
-/// item at the output offset (`seq`) it came at.
 #[derive(Debug)]
 pub(crate) struct Recent {
     items: VecDeque<(u64, RecentItem)>,
-    /// Output bytes kept plus [`RESIZE_COST`] per resize.
     bytes: usize,
-    /// The earliest offset a replay can start from.
     start: u64,
 }
 
 impl Recent {
-    /// Nothing kept yet; output so far ends at `seq`.
     pub(crate) fn new(seq: u64) -> Self {
         Self {
             items: VecDeque::new(),
@@ -44,8 +30,6 @@ impl Recent {
     }
 
     pub(crate) fn push(&mut self, seq: u64, item: RecentItem) {
-        // Resizes with no output between: only the last one matters to a
-        // viewer at any offset there.
         if let RecentItem::Resize { .. } = item
             && let Some((at, last @ RecentItem::Resize { .. })) = self.items.back_mut()
             && *at == seq
@@ -62,16 +46,12 @@ impl Recent {
             self.bytes -= cost(&dropped);
             let end = match &dropped {
                 RecentItem::Output(bytes) => at + bytes.len() as u64,
-                // A viewer at `at` may not have had this resize yet.
                 RecentItem::Resize { .. } => at + 1,
             };
             self.start = self.start.max(end);
         }
     }
 
-    /// Everything after offset `seq` up to `end` (the output so far), or
-    /// `None` when that is no longer kept (or `seq` is not an offset of
-    /// this output).
     pub(crate) fn since(&self, seq: u64, end: u64) -> Option<Vec<RecentItem>> {
         if seq < self.start || seq > end {
             return None;
@@ -98,8 +78,6 @@ impl Recent {
     }
 }
 
-/// [`Recent`] as a live handoff carries it: its items, the output of all
-/// of them in one base64 string.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RecentExport {
     start: u64,
@@ -142,8 +120,6 @@ impl Recent {
         }
     }
 
-    /// What [`Recent::export`] gave, for output ending at `end`; nothing
-    /// kept (as [`Recent::new`]) when it is absent or does not add up.
     pub(crate) fn restore(export: Option<RecentExport>, end: u64) -> Self {
         export
             .and_then(|export| Self::rebuild(export, end))
@@ -158,7 +134,6 @@ impl Recent {
         );
         let mut recent = Self::new(export.start);
         let mut taken = 0usize;
-        // Where the output kept so far ends: each item starts there.
         let mut at = None;
         for item in export.items {
             let (seq, item) = match item {
@@ -187,7 +162,6 @@ fn cost(item: &RecentItem) -> usize {
     }
 }
 
-/// Output bytes among `items`.
 pub fn output_len(items: &[RecentItem]) -> usize {
     items
         .iter()
@@ -228,7 +202,6 @@ mod tests {
             "hello [80x24]world"
         );
         assert_eq!(joined(&recent.since(103, end).unwrap()), "lo [80x24]world");
-        // At 106 the resize may not have been seen yet: it is replayed.
         assert_eq!(joined(&recent.since(106, end).unwrap()), "[80x24]world");
         assert_eq!(joined(&recent.since(111, end).unwrap()), "");
         assert!(recent.since(99, end).is_none(), "before what is kept");
@@ -244,7 +217,6 @@ mod tests {
         let back = Recent::restore(Some(recent.export()), 111);
         assert_eq!(joined(&back.since(103, 111).unwrap()), "lo [80x24]world");
         assert!(back.since(99, 111).is_none());
-        // One that does not end where the output does: nothing kept.
         let off = Recent::restore(Some(recent.export()), 120);
         assert!(off.since(103, 120).is_none());
         assert_eq!(joined(&off.since(120, 120).unwrap()), "");
@@ -265,15 +237,12 @@ mod tests {
         }
         let kept = recent.since(seq - 4 * chunk.len() as u64, seq).unwrap();
         assert_eq!(output_len(&kept), 4 * chunk.len());
-        // A resize counts too: the budget was full, the oldest chunk goes.
         recent.push(seq, RecentItem::Resize { cols: 10, rows: 5 });
         assert!(recent.since(0, seq).is_none());
         assert!(recent.since(seq - 4 * chunk.len() as u64, seq).is_none());
         let kept = recent.since(seq - 3 * chunk.len() as u64, seq).unwrap();
         assert_eq!(output_len(&kept), 3 * chunk.len());
         assert!(recent.bytes <= RECENT_BYTES);
-        // A resize falling off the front: a viewer at its offset cannot
-        // resume (it may not have had it).
         let mut recent = Recent::new(0);
         recent.push(0, RecentItem::Resize { cols: 10, rows: 5 });
         recent.push(0, out(&"y".repeat(RECENT_BYTES)));
@@ -283,7 +252,6 @@ mod tests {
 
     #[test]
     fn resizes_are_bounded_too() {
-        // Resizes back to back (no output between) collapse to the last.
         let mut recent = Recent::new(0);
         recent.push(0, out("ab"));
         for n in 0..10_000u16 {
@@ -297,7 +265,6 @@ mod tests {
         }
         assert_eq!(recent.items.len(), 2);
         assert_eq!(joined(&recent.since(0, 2).unwrap()), "ab[81x24]");
-        // Resizes between bytes of output count toward the budget.
         let mut recent = Recent::new(0);
         let mut seq = 0;
         for n in 0..100_000u64 {

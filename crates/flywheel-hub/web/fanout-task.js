@@ -1,16 +1,3 @@
-// flywheel hub: a verified fan-out and a flywheel task, both ways.
-// Promote (from the fan-out board): write the fan-out as a task of its
-// repo's directory work source -- the prompt as context, the graders as
-// command graders, the winner's commit as a reference -- shown first word
-// for word (path and bytes), written only on confirm (the dry run's
-// fingerprint), as an uncommitted file; then "Run <id> with worker here"
-// (`fw worker --task <id>`: that task alone) so the flywheel loop
-// verifies it again. Fan out this task (from the Flywheel
-// panel): a launch form seeded with the task's goal, context, and command
-// graders; its held-out graders are added by the hub at launch, run in
-// every worktree, and never shown to the agents. app-base.js creates it;
-// protocol: POST /api/fanouts/{id}/promote, GET /api/flywheel/task, and
-// POST /api/fanouts {"from_task"}.
 "use strict";
 
 window.FwHubFanoutTask = function (ctx) {
@@ -32,8 +19,6 @@ window.FwHubFanoutTask = function (ctx) {
   const field = (label, hint, ...children) =>
     el("label", { className: "field" }, el("span", { className: "field-label" }, label, hint ? el("span", { className: "field-hint", textContent: ` ${hint}` }) : null), ...children);
 
-  // The reference choices: the default (the winner, else the leader, if
-  // any), each other passing candidate, none.
   function referenceOptions(f) {
     const chosen = f.winner ? f.winner.label : f.leader;
     const label = f.winner ? `the winner, ${chosen} (default)` : chosen ? `the leader, ${chosen} (default)` : "none: no candidate passes (default)";
@@ -78,14 +63,12 @@ window.FwHubFanoutTask = function (ctx) {
       const answer = await api("POST", `/api/fanouts/${mine.f.id}/promote`, { ...request(), dry_run: true });
       if (form !== mine || seq !== mine.seq) return;
       if (!mine.filled) {
-        // The defaults, as the server drafted them, become the fields.
         mine.filled = true;
         mine.taskId.value = answer.plan.task_id;
         mine.phase.value = answer.plan.phase;
         try {
           mine.goal.value = JSON.parse(answer.plan.contents).goal || "";
         } catch (_) {
-          // The preview still shows the file.
         }
       }
       mine.fingerprint = answer.fingerprint;
@@ -118,7 +101,6 @@ window.FwHubFanoutTask = function (ctx) {
       mine.write.textContent = "Write task file";
       mine.error.hidden = false;
       mine.error.textContent = error.message;
-      // The plan may have moved under it: show what would be written now.
       if (form === mine) preview();
       return;
     }
@@ -127,7 +109,6 @@ window.FwHubFanoutTask = function (ctx) {
     ctx.onPromoted(done.fanout);
   }
 
-  // After the write: what was written, and the way into the loop.
   function written(f, done) {
     const w = done.written;
     const folder = f.folder || f.repo;
@@ -156,8 +137,6 @@ window.FwHubFanoutTask = function (ctx) {
     dialog.querySelector(".sheet-foot .slab:not(.ghost)").focus();
   }
 
-  // `fw worker --task <id>`: the task alone (its unmet prerequisites too,
-  // once confirmed in the panel), then the worker exits.
   function runButton(folder, workspaceId, taskId) {
     return el("button", {
       type: "button",
@@ -171,19 +150,15 @@ window.FwHubFanoutTask = function (ctx) {
     });
   }
 
-  // The scoped worker leaves the rest of the queue alone; say what stays.
   function queueNote(taskId, queue) {
     if (!queue.length) return null;
     return el("p", { className: "fo-plan-detail", textContent: `Only ${taskId} runs: ${queue.length} other active task${queue.length === 1 ? "" : "s"} not done yet stay${queue.length === 1 ? "s" : ""} queued (${queue.join(", ")}) for the panel's Start worker here, which drains them all.` });
   }
 
-  // A fan-out seeded from a task: that task is the durable one already.
-  // Re-verify it with the worker, or write a separate task deliberately.
   function promote(f) {
     if (!f.origin) return promoteForm(f, "");
     const o = f.origin;
     const folder = f.folder || f.repo;
-    // Filled in once the folder's panel is read.
     const queue = el("div", { "aria-live": "polite" });
     dialog.replaceChildren(el(
       "form",
@@ -240,7 +215,6 @@ window.FwHubFanoutTask = function (ctx) {
     preview();
   }
 
-  // "Fan out this task": the launch form, seeded.
   async function fanOutTask(folder, workspaceId, taskId) {
     let seed;
     try {
@@ -252,7 +226,6 @@ window.FwHubFanoutTask = function (ctx) {
     ctx.openLaunch(workspaceId, seed);
   }
 
-  // The board's word on where a fan-out stands with flywheel.
   function boardNotes(f) {
     const notes = [];
     if (f.origin) {

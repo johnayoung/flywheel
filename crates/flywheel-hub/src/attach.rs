@@ -1,44 +1,3 @@
-//! `fw hub attach [SESSION]`: the hub's sessions in this terminal (local,
-//! or over SSH, or against a remote hub by `--url`).
-//!
-//! Without SESSION a picker lists workspaces > sessions with live agent
-//! status (`/api/events`). Attached, the terminal is the session's: the
-//! hub's snapshot is replayed, then live output passes through raw (only
-//! terminal queries are held back -- the hub answers them -- see
-//! [`filter`]), every typed byte is forwarded verbatim (bracketed pastes,
-//! mouse reports, function keys), and the PTY follows this terminal's size
-//! (SIGWINCH). The prefix key (Ctrl+B unless `--prefix`) then:
-//!
-//! * `d` detach (the session keeps running), `s` switch session (picker),
-//!   `t` status bar on/off, `r` redraw (fresh snapshot), `?` the key table;
-//! * the prefix again sends it once.
-//!
-//! When the attached session's process ends the client ends too (as tmux
-//! does), its final screen left in place. A session that had already ended
-//! stays attached, to read its last screen.
-//!
-//! Output is flow-controlled: at most [`OUTPUT_CREDIT`] bytes are between
-//! the socket and this terminal, so a terminal slower than the session
-//! (a slow SSH link) stalls the socket, and the hub's own handling of a
-//! lagging viewer (a fresh snapshot) takes over instead of a backlog here.
-//!
-//! The status bar (one row under the session, which gets one row less)
-//! names the session and its status and counts blocked / done sessions
-//! hub-wide. It is drawn outside the session's scroll region and repainted
-//! with the session's own cursor and modes restored after it, from a local
-//! mirror of the session's terminal ([`crate::vt::Emulator`]).
-//!
-//! Attached counts as viewing the session, as a browser tab does: a turn
-//! that finishes is `idle` for this client, not `done`. The client id is
-//! the same on every run for this user on this machine, so what one
-//! attach saw stays seen in the next.
-//!
-//! With the token from the state dir, a rotation (`fw hub token --rotate`)
-//! re-reads it and reconnects.
-//!
-//! The terminal is restored on every way out: detach, errors, the hub
-//! going away, SIGTERM/SIGHUP, and panics (a hook).
-
 mod filter;
 mod keys;
 mod picker;
@@ -62,17 +21,11 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
-/// How long a status-bar message (help, an unbound key) stays.
 const MESSAGE_FOR: Duration = Duration::from_secs(4);
-/// How long a resize for a mismatched snapshot waits for the hub's word.
 const SIZE_WAIT: Duration = Duration::from_secs(2);
-/// Wait between reconnects of the events socket.
 const EVENTS_RETRY: Duration = Duration::from_secs(2);
-/// Most session output bytes received but not yet written to the terminal.
 const OUTPUT_CREDIT: usize = 256 * 1024;
-/// The hub's close code for a rotated token.
 const CLOSE_ROTATED: u16 = crate::server::WS_CLOSE_ROTATED;
-/// How long a restarting hub (`fw hub upgrade`) gets to come back.
 const RESTART_WINDOW: Duration = Duration::from_secs(120);
 
 #[derive(Debug, clap::Args)]
@@ -89,28 +42,18 @@ pub(crate) struct AttachArgs {
     endpoint: EndpointArgs,
 }
 
-/// What the hub looks like to this client (kept by the events task).
 #[derive(Debug, Clone, Default)]
 pub struct HubView {
     pub workspaces: Vec<Value>,
     pub sessions: Vec<Value>,
-    /// Agent status per session id, as this client sees it.
     pub status: HashMap<String, String>,
     pub workspace_status: HashMap<String, String>,
-    /// Sessions the hub grades itself (open fan-outs' candidates): their
-    /// finished turns are not counted done.
     pub graded: HashSet<String>,
-    /// Open fan-outs whose latest grading nobody has looked at: one done
-    /// each.
     pub fanouts: usize,
-    /// The events socket is connected.
     pub online: bool,
     pub error: Option<String>,
 }
 
-/// Blocked and done, hub-wide, counted as the browser's Needs you lists
-/// them: a graded session's finished turn is the hub's, and a fan-out
-/// needing you is one done.
 pub fn status_counts(view: &HubView) -> (usize, usize) {
     let blocked = view.status.values().filter(|s| *s == "blocked").count();
     let done = view
@@ -121,47 +64,27 @@ pub fn status_counts(view: &HubView) -> (usize, usize) {
     (blocked, done + view.fanouts)
 }
 
-/// Everything the attach loop waits on.
 pub enum Ev {
     Input(Input),
-    /// Traffic of the session connection `generation`; `credit`: output
-    /// bytes to give back to it once handled.
     Session {
         generation: u64,
         msg: SessionMsg,
         credit: u32,
     },
-    /// The hub view changed.
     Hub,
-    /// The terminal was resized.
     Winch,
-    /// A signal asks the client to end: why.
     Terminate(String),
 }
 
-/// What a session's WebSocket said.
 pub enum SessionMsg {
-    /// A snapshot follows: its size and length.
-    Snapshot {
-        cols: u16,
-        rows: u16,
-        bytes: usize,
-    },
+    Snapshot { cols: u16, rows: u16, bytes: usize },
     Bytes(Vec<u8>),
-    /// The PTY's size changed (any viewer).
-    Size {
-        cols: u16,
-        rows: u16,
-    },
+    Size { cols: u16, rows: u16 },
     Exit(String),
     Error(String),
-    /// The connection ended: why.
     Closed(String),
-    /// The hub rotated its token and closed the connection.
     Rotated,
-    /// The hub process is being replaced (`fw hub upgrade`): reconnect.
     Restart,
-    /// The ended session was relaunched in place: attach the new process.
     Relaunched,
 }
 
@@ -190,8 +113,6 @@ pub(crate) fn attach(args: &AttachArgs, out: &mut dyn Write, err: &mut dyn Write
         Ok(endpoint) => Arc::new(endpoint),
         Err(message) => return fail(err, &message),
     };
-    // Read the hub once up front: a bad token or session fails here, in
-    // cooked mode.
     let first = runtime.block_on(async {
         let sessions = endpoint.sessions().await?;
         let workspaces = endpoint.workspaces().await?;
@@ -253,7 +174,6 @@ pub(crate) fn attach(args: &AttachArgs, out: &mut dyn Write, err: &mut dyn Write
     let ending = client.run(target);
     drop(client);
     drop(tty);
-    // Background tasks hold sockets; do not wait for their goodbyes.
     runtime.shutdown_timeout(Duration::from_millis(200));
     match ending {
         Ending::Detached(name) => {
@@ -274,32 +194,21 @@ pub(crate) fn attach(args: &AttachArgs, out: &mut dyn Write, err: &mut dyn Write
     }
 }
 
-/// How the client ended.
 enum Ending {
-    /// Detached from this session (`workspace/name`).
     Detached(String),
-    /// The attached session's process ended: its name, how, and where to
-    /// put the cursor for the goodbye.
     Ended {
         label: String,
         how: String,
         park: String,
     },
-    /// Left the picker.
     Quit,
     Failed(String),
 }
 
-/// How an attachment ended.
 enum Leave {
     Detach,
     Switch,
-    /// The session's process ended while attached: how, and where the
-    /// cursor goes for the goodbye (set on the way out).
-    Exited {
-        how: String,
-        park: String,
-    },
+    Exited { how: String, park: String },
     Failed(String),
 }
 
@@ -330,8 +239,6 @@ impl Client<'_> {
                             Some(id) => id,
                             None => return Ending::Quit,
                         },
-                        // Quit from the switch picker: as a detach from the
-                        // session it was opened on.
                         Picked::Quit => match from {
                             Some(id) => return Ending::Detached(self.label(&id)),
                             None => return Ending::Quit,
@@ -350,7 +257,6 @@ impl Client<'_> {
         }
     }
 
-    /// `workspace/name` of a session.
     fn label(&self, id: &str) -> String {
         let view = self.view.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(session) = view.sessions.iter().find(|s| str_of(s, "id") == id) else {
@@ -384,7 +290,6 @@ impl Client<'_> {
         ))
     }
 
-    /// Attach to session `id` until detach, switch, or failure.
     fn attached(&mut self, id: &str) -> Leave {
         let _ = self.viewing.send(Some(id.to_owned()));
         let link = match self.connect(id) {
@@ -404,12 +309,8 @@ impl Client<'_> {
         let leave = self.pump(id, &mut screen);
         drop(reader);
         screen.link.close();
-        // Leave the terminal clean for the picker or the shell.
         let _ = term::write(term::RESET);
         if let Leave::Exited { how, .. } = leave {
-            // The session's last screen stays; the bar row (or a new last
-            // line) takes the client's goodbye, once the terminal is
-            // restored (which homes the cursor).
             let rows = screen.term.1;
             let park = if screen.bar_shown() {
                 format!("\x1b[{rows};1H\x1b[2K")
@@ -461,8 +362,6 @@ impl Client<'_> {
             };
             let step = match ev {
                 Ev::Input(Input::Bytes(_)) if screen.help => {
-                    // Any key leaves the key table; a fresh snapshot
-                    // repaints the session under it.
                     screen.help = false;
                     let _ = term::write(b"\x1b[0m\x1b[H\x1b[2J");
                     if let Err(message) = self.reattach(id, screen) {
@@ -508,12 +407,10 @@ impl Client<'_> {
                                 | SessionMsg::Restart
                                 | SessionMsg::Relaunched
                         ) {
-                        // Under the key table: dropped (redrawn after).
                         Ok(())
                     } else {
                         self.session_msg(id, screen, msg)
                     };
-                    // Written (or dropped): the socket may read on.
                     screen.link.credit.add_permits(credit as usize);
                     step
                 }
@@ -569,7 +466,6 @@ impl Client<'_> {
         screen.flush_bar(self).err()
     }
 
-    /// A new connection to the same session (a fresh snapshot).
     fn reattach(&mut self, id: &str, screen: &mut Screen) -> Result<(), String> {
         let link = self.connect(id)?;
         let old = std::mem::replace(&mut screen.link, link);
@@ -584,8 +480,6 @@ impl Client<'_> {
                 screen.snapshot(cols, rows, bytes);
                 let want = screen.wanted_size();
                 if (cols, rows) != want && !screen.resized_for_snapshot {
-                    // Attach at this terminal's size: resize, then take a
-                    // fresh snapshot at it (once).
                     screen.resized_for_snapshot = true;
                     screen.awaiting_size = Some(Instant::now() + SIZE_WAIT);
                     screen.link.resize(want);
@@ -605,18 +499,14 @@ impl Client<'_> {
             }
             SessionMsg::Exit(how) => {
                 if screen.running {
-                    // It ended while attached: so does the client.
                     return Err(Leave::Exited {
                         how,
                         park: String::new(),
                     });
                 }
-                // An ended session's PTY is not resized: no size will come.
                 screen.awaiting_size = None;
                 screen.exited = Some(how.clone());
                 if screen.pty != screen.wanted_size() && screen.snapshot_left == 0 {
-                    // Its final screen, at a size this terminal is not:
-                    // show the text top-aligned rather than scrolled.
                     screen.repaint_text().map_err(Leave::Failed)?;
                 }
                 let p = self.prefix.label();
@@ -640,8 +530,6 @@ impl Client<'_> {
                 screen.flash("the hub is restarting (upgrade); reconnecting".into());
                 screen.bar_dirty = true;
                 let _ = screen.flush_bar(self);
-                // The next process answers once the handoff completes (or
-                // this one again after a rollback).
                 let deadline = Instant::now() + RESTART_WINDOW;
                 let mut delay = Duration::from_millis(200);
                 loop {
@@ -660,15 +548,12 @@ impl Client<'_> {
                 }
             }
             SessionMsg::Relaunched => {
-                // Running again: its exit ends this client, as any other's.
                 screen.running = true;
                 screen.flash("the session was relaunched".into());
                 self.reattach(id, screen).map_err(Leave::Failed)
             }
             SessionMsg::Rotated => {
                 if self.endpoint.reload_token().is_some() {
-                    // The token came from the state dir: the new one is
-                    // there; carry on with it.
                     self.reattach(id, screen).map_err(Leave::Failed)
                 } else {
                     Err(Leave::Failed(
@@ -688,30 +573,20 @@ fn printable(byte: u8) -> String {
     }
 }
 
-/// The attached session as this terminal shows it.
 struct Screen {
     link: Link,
     filter: OutputFilter,
-    /// A mirror of the session's terminal (cursor, pen, modes) to restore
-    /// after drawing the bar.
     mirror: Emulator,
-    /// The PTY's size as the hub last said.
     pty: (u16, u16),
-    /// This terminal's size.
     term: (u16, u16),
     bar: bool,
     bar_dirty: bool,
-    /// Snapshot bytes still to come.
     snapshot_left: usize,
-    /// Resized for a mismatched snapshot: re-attach once the hub confirms
-    /// the size (an exited session never does; given up at the instant).
     awaiting_size: Option<Instant>,
     resized_for_snapshot: bool,
     armed: bool,
     exited: Option<String>,
-    /// The session's process ran when attached (its exit ends the client).
     running: bool,
-    /// The key table is up.
     help: bool,
     message: Option<(String, Instant)>,
     label: String,
@@ -740,12 +615,10 @@ impl Screen {
         }
     }
 
-    /// Whether a bar row exists (on, and the terminal has room).
     fn bar_shown(&self) -> bool {
         self.bar && self.term.1 >= 3
     }
 
-    /// The PTY size this terminal wants.
     fn wanted_size(&self) -> (u16, u16) {
         let rows = if self.bar_shown() {
             self.term.1 - 1
@@ -755,7 +628,6 @@ impl Screen {
         (self.term.0, rows)
     }
 
-    /// The session rows above the bar (the scroll region's bottom).
     fn region_rows(&self) -> Option<u16> {
         self.bar_shown()
             .then(|| self.pty.1.min(self.term.1 - 1).max(1))
@@ -773,7 +645,6 @@ impl Screen {
 
     fn output(&mut self, bytes: &[u8]) -> Result<(), String> {
         self.mirror.process(bytes);
-        // The hub answers queries; the mirror's replies go nowhere.
         let _ = self.mirror.take_replies();
         let filtered = self.filter.feed(bytes);
         if filtered.bar_damaged {
@@ -788,8 +659,6 @@ impl Screen {
         term::write(&filtered.out).map_err(|e| format!("terminal: {e}"))
     }
 
-    /// Paint the mirror's text (no colours), top-aligned and clipped to
-    /// the rows above the bar.
     fn repaint_text(&mut self) -> Result<(), String> {
         let (cols, _) = self.term;
         let rows = self.wanted_size().1;
@@ -810,7 +679,6 @@ impl Screen {
         self.bar_dirty = true;
     }
 
-    /// SIGWINCH: ask for the new size.
     fn resize_to_terminal(&mut self) {
         self.term = term::size();
         self.filter.set_rows(self.region_rows());
@@ -821,8 +689,6 @@ impl Screen {
     fn set_bar(&mut self, on: bool) {
         self.bar = on;
         if !self.bar_shown() {
-            // Free the bar row: full-height region, row cleared, cursor
-            // and modes back.
             let mut out = format!("\x1b[r\x1b[{};1H\x1b[0m\x1b[2K", self.term.1).into_bytes();
             out.extend(self.mirror.restore_sequence());
             let _ = term::write(&out);
@@ -836,7 +702,6 @@ impl Screen {
         if self.exited.is_some() {
             return;
         }
-        // Typing here claims the PTY size back from another viewer.
         let want = self.wanted_size();
         if self.pty != want && self.awaiting_size.is_none() {
             self.link.resize(want);
@@ -848,8 +713,6 @@ impl Screen {
         self.message = Some((message, Instant::now() + MESSAGE_FOR));
     }
 
-    /// Redraw the bar if due and safe now (between sequences, snapshot
-    /// done).
     fn flush_bar(&mut self, client: &Client<'_>) -> Result<(), Leave> {
         if !self.bar_dirty || !self.bar_shown() {
             self.bar_dirty = false;
@@ -919,10 +782,6 @@ struct BarText {
     right: String,
 }
 
-/// Draw the bar on the terminal's last row: everything that could change
-/// how text lands is neutralized first (origin and insert modes, charsets,
-/// pen, hyperlink), and the session's scroll region is set back after
-/// (its cursor and modes are the caller's to restore).
 fn bar_bytes(out: &mut Vec<u8>, (cols, rows): (u16, u16), region: u16, text: &BarText) {
     use std::fmt::Write as _;
     let width = usize::from(cols.saturating_sub(1));
@@ -976,7 +835,6 @@ fn bar_bytes(out: &mut Vec<u8>, (cols, rows): (u16, u16), region: u16, text: &Ba
     out.extend_from_slice(s.as_bytes());
 }
 
-/// The key table (`prefix ?`), one binding a line, clipped to the terminal.
 fn help_bytes((cols, rows): (u16, u16), p: &str) -> Vec<u8> {
     let lines = [
         format!("fw hub attach: keys (prefix {p})"),
@@ -1003,7 +861,6 @@ fn display_width(s: &str) -> usize {
     s.width()
 }
 
-/// `s` cut to `max` columns, control characters dropped.
 fn truncate(s: &str, max: usize) -> String {
     use unicode_width::UnicodeWidthChar;
     let mut out = String::new();
@@ -1019,14 +876,11 @@ fn truncate(s: &str, max: usize) -> String {
     out
 }
 
-/// One WebSocket to one session: a reader task feeding [`Ev::Session`] and
-/// a writer fed by [`Link::input`] / [`Link::resize`].
 struct Link {
     generation: u64,
     session: String,
     out: mpsc::UnboundedSender<Message>,
     reader: tokio::task::JoinHandle<()>,
-    /// Output bytes the reader may still pass on ([`OUTPUT_CREDIT`]).
     credit: Arc<Semaphore>,
 }
 
@@ -1077,9 +931,6 @@ impl Link {
                     Message::Close(frame) => break close_reason(frame.as_ref()),
                     _ => continue,
                 };
-                // Wait for the terminal to take earlier output first: the
-                // socket is not read meanwhile, so a slow terminal slows
-                // the hub's sending to it.
                 let cost = match &msg {
                     SessionMsg::Bytes(bytes) => bytes.len().min(OUTPUT_CREDIT),
                     _ => 0,
@@ -1172,13 +1023,10 @@ fn parse_text(text: &str) -> Option<SessionMsg> {
                 .unwrap_or("error")
                 .to_owned(),
         ),
-        // A lagging client is re-sent a snapshot: its header follows.
         _ => return None,
     })
 }
 
-/// Keep [`HubView`] current from `/api/events` (reconnecting), and tell
-/// the hub which session this client views.
 async fn events_task(
     endpoint: Arc<Endpoint>,
     view: Arc<Mutex<HubView>>,
@@ -1266,8 +1114,6 @@ async fn events_task(
         }) {
             return;
         }
-        // A rotated token (read from the state dir): reconnect with the
-        // new one at once.
         if endpoint.reload_token() != Some(true) {
             tokio::time::sleep(EVENTS_RETRY).await;
         }
@@ -1351,8 +1197,6 @@ fn apply_status(v: &mut HubView, event: &Value) {
     }
 }
 
-/// Windows: Ctrl-Break / console close end the client (resizes are
-/// read with each redraw).
 #[cfg(windows)]
 async fn signals_task(tx: Sender<Ev>) {
     let (Ok(mut brk), Ok(mut close)) = (
@@ -1368,7 +1212,6 @@ async fn signals_task(tx: Sender<Ev>) {
     let _ = tx.send(ev);
 }
 
-/// SIGWINCH -> [`Ev::Winch`]; SIGTERM / SIGHUP / SIGQUIT end the client.
 #[cfg(unix)]
 async fn signals_task(tx: Sender<Ev>) {
     use tokio::signal::unix::{SignalKind, signal};
@@ -1424,8 +1267,6 @@ mod tests {
     #[test]
     fn graded_sessions_and_fanouts_count_as_needs_you_lists_them() {
         let mut v = HubView::default();
-        // Two candidates finished (the hub's to grade), one plain session
-        // finished, and the fan-out's grading is unseen: two done.
         apply_snapshot(
             &mut v,
             &json!({ "type": "snapshot",
@@ -1436,7 +1277,6 @@ mod tests {
                 "fanouts": { "w": 1 } }),
         );
         assert_eq!(status_counts(&v), (0, 2));
-        // Looked at: the next snapshot no longer lists it.
         apply_snapshot(
             &mut v,
             &json!({ "type": "snapshot",
@@ -1484,11 +1324,9 @@ mod tests {
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("\x1b[24;1H"));
         assert!(s.ends_with("\x1b[K\x1b[0m\x1b[1;23r"));
-        // Visible text: exactly cols - 1 columns.
         let visible: String = strip_escapes(&s);
         assert_eq!(display_width(&visible), 39, "{visible:?}");
         assert!(visible.contains("2 blocked") && visible.contains("1 done"));
-        // Narrow terminals truncate rather than wrap.
         let mut out = Vec::new();
         bar_bytes(&mut out, (10, 5), 4, &text);
         assert_eq!(

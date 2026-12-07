@@ -1,5 +1,3 @@
-/* flywheel hub: autopilot in the Flywheel panel (autopilot.js). */
-
 .ap-config { margin: 0 0 .5rem; color: var(--ink-3); font-size: 10.5px; line-height: 1.5; overflow-wrap: anywhere; }
 .ap-sub {
   margin: .85rem 0 .35rem;
@@ -10,7 +8,6 @@
   color: var(--ink-2);
 }
 
-/* The tier model: 1-3 preemptive, a cell per tier with its last verdict. */
 .ap-tiers { display: grid; grid-template-columns: repeat(11, minmax(0, 1fr)); gap: 2px; margin: 0 0 .55rem; }
 .ap-tier {
   position: relative;
@@ -121,8 +118,6 @@ button.ap-tier { width: 100%; padding: 0; cursor: pointer; border-radius: 0; }
   .ap-tier { min-height: 2.75rem; }
   .ap-tier-names summary, .ap-history summary { min-height: 2.75rem; display: flex; align-items: center; }
   .ap-gate-actions button, .ap-deny-actions button, .ap-alert-actions button { min-height: 2.75rem; min-width: 2.75rem; }
-  /* The daemon rows' controls (session / stop / pause / resume, worker):
-     44px touch targets, spaced. */
   .fw-daemon-actions { flex-wrap: wrap; gap: .4rem .6rem; }
   .fw-daemon-actions button { min-height: 2.75rem; min-width: 2.75rem; }
 }

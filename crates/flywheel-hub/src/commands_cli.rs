@@ -1,12 +1,7 @@
-//! `fw hub commands <session>`: the code blocks an agent session suggested,
-//! exactly as written, from the running hub.
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::resolve;
 use std::io::{IsTerminal, Write};
 
-/// Commonly the most a terminal accepts in one OSC 52 sequence (xterm's
-/// default); larger copies are attempted, with a warning.
 const OSC52_COMFORT_BYTES: usize = 74_994;
 
 #[derive(Debug, clap::Args)]
@@ -36,10 +31,7 @@ pub struct CommandsArgs {
     endpoint: EndpointArgs,
 }
 
-/// Run `fw hub commands`.
 pub fn run(args: &CommandsArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    // Block text is agent-written: on a terminal its control characters
-    // are shown, not obeyed (piped output stays byte-exact).
     let escape = std::io::stdout().is_terminal();
     match fetch(args, err) {
         Ok((name, commands)) => match render(args, &name, &commands, escape, out, err) {
@@ -56,9 +48,6 @@ pub fn run(args: &CommandsArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32
     }
 }
 
-/// The agent session to read for `wanted`: the session itself, or, for a
-/// shell session, the one agent session of its workspace (as the web UI's
-/// drawer does). Returns (id, name, note to print).
 pub fn resolve_agent(
     sessions: &[serde_json::Value],
     wanted: &str,
@@ -104,7 +93,6 @@ pub fn resolve_agent(
     }
 }
 
-/// The session's name and its commands, newest first.
 fn fetch(
     args: &CommandsArgs,
     err: &mut dyn Write,
@@ -212,9 +200,6 @@ fn render(
     Ok(0)
 }
 
-/// `text` with C0 and C1 control characters (other than newline and tab)
-/// shown as `^X` / `\u{..}`, so an escape sequence in a block is printed,
-/// not run by the terminal.
 pub fn visible_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -234,16 +219,11 @@ pub fn visible_controls(text: &str) -> String {
     out
 }
 
-/// The OSC 52 sequence that sets the clipboard to `text`. Inside GNU
-/// screen (`screen`), it is passed through in DCS chunks, since screen
-/// does not forward OSC 52 itself. (tmux forwards plain OSC 52 with
-/// `set-clipboard on`.)
 pub fn osc52(text: &str, screen: bool) -> String {
     let encoded = base64(text.as_bytes());
     if !screen {
         return format!("\x1b]52;c;{encoded}\x07");
     }
-    // screen limits one DCS string; split the payload.
     let mut out = String::from("\x1bP\x1b]52;c;");
     for chunk in encoded.as_bytes().chunks(76) {
         out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
@@ -253,14 +233,11 @@ pub fn osc52(text: &str, screen: bool) -> String {
     out
 }
 
-/// Whether we run inside GNU screen (and not a tmux inside it).
 fn in_screen() -> bool {
     std::env::var_os("TMUX").is_none_or(|v| v.is_empty())
         && std::env::var_os("STY").is_some_and(|v| !v.is_empty())
 }
 
-/// Write the OSC 52 copy to the controlling terminal (stdout when that is
-/// one, else `/dev/tty`), so `--copy` works even with stdout redirected.
 fn copy_osc52(text: &str) -> Result<(), String> {
     let sequence = osc52(text, in_screen());
     let stdout = std::io::stdout();
@@ -280,7 +257,6 @@ fn copy_osc52(text: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Standard base64 with padding.
 pub fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -325,7 +301,6 @@ mod tests {
             osc52("ls\n", true),
             "\x1bP\x1b]52;c;bHMK\x1b\\\x1bP\x07\x1b\\"
         );
-        // Long payloads: every DCS piece stays small.
         let long = osc52(&"x".repeat(300), true);
         assert!(long.split("\x1bP").all(|piece| piece.len() < 100));
     }
@@ -345,7 +320,6 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         render(&args, "s1", &commands, true, &mut out, &mut err).unwrap();
         assert!(!out.contains(&0x1b), "no raw ESC reaches the terminal");
-        // Piped: exact.
         let mut out = Vec::new();
         render(&args, "s1", &commands, false, &mut out, &mut err).unwrap();
         assert_eq!(out, format!("{hostile}\n").into_bytes());

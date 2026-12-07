@@ -1,7 +1,3 @@
-/* flywheel hub -- the scheduled digest card (digest.js) and Settings >
-   Digest. The card reuses the "while you were away" card's parts
-   (app-activity.css: .away, .away-stats, .away-list). */
-
 .digest-card { z-index: 31; }
 .digest-card .away-list > li { min-width: 0; }
 .digest-card .away-stats.digest-stats { grid-template-columns: repeat(auto-fill, minmax(5.5rem, 1fr)); }

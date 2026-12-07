@@ -43,8 +43,6 @@ fn status(status: AgentStatus, since: i64) -> Option<StatusView> {
     })
 }
 
-/// An agent at rest since t=10, looked at t=20: nobody typing, nothing
-/// holding it.
 fn facts(status_now: Option<StatusView>) -> Facts {
     Facts {
         now: at(20),
@@ -120,17 +118,14 @@ fn never_while_blocked_whatever_the_trigger() {
 fn the_next_item_waits_for_a_rest_after_the_last_delivery() {
     let mut q = queue(vec![item("b2", When::Done)]);
     q.last_delivered_at = Some(at(15));
-    // Still the rest from before the delivery: the prompt was not taken up.
     waits(
         &decide(&q, &facts(status(AgentStatus::Done, 10))),
         "take up",
     );
-    // It worked and finished again.
     assert_eq!(
         decide(&q, &facts(status(AgentStatus::Done, 17))),
         Decision::Deliver("b2".into())
     );
-    // A prompt that never started a turn stalls the queue.
     let mut late = facts(status(AgentStatus::Done, 10));
     late.now = at(15) + chrono::Duration::from_std(ACK_TIMEOUT).unwrap();
     assert!(matches!(decide(&q, &late), Decision::Stall(why) if why.contains("did not start")));
@@ -138,8 +133,6 @@ fn the_next_item_waits_for_a_rest_after_the_last_delivery() {
 
 #[test]
 fn a_retry_after_a_lost_prompt_delivers_instead_of_stalling_again() {
-    // A prompt delivered at t=15 that the agent never took up (its
-    // process was replaced, say): its rest still dates from t=10.
     let mut q = queue(vec![item("b2", When::Done)]);
     q.last_delivered_at = Some(at(15));
     let mut late = facts(status(AgentStatus::Done, 10));
@@ -152,7 +145,6 @@ fn a_retry_after_a_lost_prompt_delivers_instead_of_stalling_again() {
         reason,
         item: Some("b2".into()),
     });
-    // Resumed (or relaunched): the next item goes, it does not stall again.
     q.retry();
     assert_eq!(decide(&q, &late), Decision::Deliver("b2".into()));
 }
@@ -259,7 +251,6 @@ fn stored_queues_round_trip_and_keep_their_order() {
     assert_eq!(back, q);
     assert_eq!(back.pending_count(), 2);
     assert_eq!(back.head().unwrap().id, "p1");
-    // A queue written without the optional fields loads.
     let minimal: SessionQueue = serde_json::from_str(
         r#"{"items":[{"id":"x1","text":"t","added_at":"2027-01-15T08:00:00Z","state":"pending"}]}"#,
     )
@@ -317,7 +308,6 @@ fn prompts_are_trimmed_and_bounded() {
 fn a_draft_left_in_the_input_or_an_open_editor_holds_it_back() {
     let q = queue(vec![item("a1", When::Done)]);
     let mut f = facts(status(AgentStatus::Done, 10));
-    // Typed long ago, but never sent: pasting now would merge into it.
     f.typed_ago = Some(Duration::from_secs(600));
     f.draft = 1;
     waits(&decide(&q, &f), "never sent");
@@ -332,15 +322,12 @@ fn the_draft_model_follows_typing_editing_and_sending() {
     let mut d = Draft::default();
     d.feed(b"x");
     assert_eq!(d.chars(), 1);
-    // Backspace (DEL and ^H) takes a character, multi-byte ones whole.
     d.feed("\u{e9}".as_bytes());
     assert_eq!(d.chars(), 2);
     d.feed(b"\x7f\x08");
     assert_eq!(d.chars(), 0);
-    // Arrows, focus, and SGR mouse reports are not text.
     d.feed(b"\x1b[A\x1b[I\x1b[<0;3;4M\x1bOB");
     assert_eq!(d.chars(), 0);
-    // Enter sends it; ^U and ^C clear it; ^W takes a word.
     d.feed(b"fix the bug\x17");
     assert_eq!(d.text(), "fix the ");
     d.feed(b"\x15");
@@ -349,7 +336,6 @@ fn the_draft_model_follows_typing_editing_and_sending() {
     assert_eq!(d.chars(), 0);
     d.feed(b"run it\r");
     assert_eq!(d.chars(), 0);
-    // Escape twice running (one key per feed, as a browser sends them).
     d.feed(b"draft");
     d.feed(b"\x1b");
     assert_eq!(d.chars(), 5);
@@ -358,8 +344,6 @@ fn the_draft_model_follows_typing_editing_and_sending() {
     d.feed(b"a\x1bb\x1b");
     assert_eq!(d.text(), "a");
     d.feed(b"\x15");
-    // A bracketed paste is text, its line breaks included; Enter after
-    // it sends it.
     d.feed(b"\x1b[200~one\rtwo\x1b[201~");
     assert_eq!(d.text(), "one\rtwo");
     d.feed(b"\r");
@@ -395,25 +379,19 @@ fn an_editor_lease_lapses_or_is_let_go() {
     assert!(!rt.is_editing("i1"));
 }
 
-/// The delivery thread's wakeup: a nudge sent while it is busy is kept
-/// for its next wait, a resume or stop nudges, and dropping the runtime
-/// (the hub) ends a wait with no timeout.
 #[test]
 fn the_delivery_wakeup_keeps_nudges_and_closes_with_the_runtime() {
     let rt = QueueRuntime::default();
     let wakeup = Arc::clone(&rt.wakeup);
-    // Nothing pending: a bounded wait times out (still open).
     let started = std::time::Instant::now();
     assert!(wakeup.wait(Some(Duration::from_millis(20))));
     assert!(started.elapsed() >= Duration::from_millis(20));
-    // A nudge before the wait is not lost, and is consumed by it.
     wakeup.nudge();
     assert!(wakeup.wait(None));
     rt.resume();
     assert!(wakeup.wait(None));
     rt.stop(Duration::ZERO);
     assert!(wakeup.wait(None));
-    // Blocked with no timeout, the thread is let go when the hub goes.
     let waiter = {
         let wakeup = Arc::clone(&wakeup);
         std::thread::spawn(move || wakeup.wait(None))
@@ -454,10 +432,7 @@ fn a_priority_item_goes_behind_earlier_priority_items_and_never_ahead_of_one_bei
     q.insert_pending(item("p3", When::Done));
     let order: Vec<&str> = q.items.iter().map(|i| i.id.as_str()).collect();
     assert_eq!(order, ["d1", "s1", "u1", "u2", "p1", "p2", "p3"]);
-    // The item being sent stays the head.
     assert_eq!(q.head().unwrap().id, "s1");
-    // With nothing being sent, a priority item takes the front, and the
-    // old head forgets the block it saw.
     let mut q = queue(vec![
         item("p1", When::BlockedCleared),
         item("p2", When::Done),
@@ -467,7 +442,6 @@ fn a_priority_item_goes_behind_earlier_priority_items_and_never_ahead_of_one_bei
     let order: Vec<&str> = q.items.iter().map(|i| i.id.as_str()).collect();
     assert_eq!(order, ["u1", "p1", "p2"]);
     assert_eq!(q.items[1].blocked_at, None);
-    // Stored items from before senders were kept read as the operator's.
     let old: QueueItem = serde_json::from_str(
         r#"{"id":"x1","text":"t","added_at":"2027-01-15T08:00:00Z","state":"pending"}"#,
     )
@@ -538,7 +512,6 @@ fn a_read_topic_is_remembered_and_reported() {
         Supersede::AfterRead { at: at(5) }
     );
     assert_eq!(q.topic_read_at(None, "t"), None, "the operator's are apart");
-    // Sending counts as read; a pending one on top takes the line.
     let mut sending = from("s", "lead", Some("u"));
     sending.state = ItemState::Sending { sending_at: at(9) };
     q.items = vec![sending, from("p", "lead", Some("u"))];
@@ -607,20 +580,17 @@ fn a_senders_burst_joins_its_unread_message_once() {
         q.items[0].text,
         format!("{head}\n\nfirst\n\n{JOINED_LINE}\n\nsecond")
     );
-    // An exact repeat of either part adds nothing.
     for again in ["first", "second"] {
         assert_eq!(
             q.join_unread("lead", &format!("{head}\n\n{again}")),
             Some(Joined::Repeat { item: "a".into() })
         );
     }
-    // A message that only contains an earlier one is not a repeat.
     assert_eq!(
         q.join_unread("lead", &format!("{head}\n\nfirst, then more")),
         Some(Joined::Appended { item: "a".into() })
     );
     assert_eq!(q.items.len(), 1);
-    // Another header (a successor's) is kept in full.
     q.join_unread("lead", "From lead-2 in r: x\n\nthird");
     assert!(q.items[0].text.ends_with("From lead-2 in r: x\n\nthird"));
 }
@@ -645,7 +615,6 @@ fn only_a_plain_unread_message_from_the_same_sender_is_joined() {
         item("op", When::Done),
     ]);
     assert_eq!(q.join_unread("lead", "From s in r: m\n\nnew"), None);
-    // Past the size limit: queued on its own.
     let mut big = queue(vec![message("b", "lead", &"x".repeat(MAX_TEXT_BYTES - 10))]);
     assert_eq!(
         big.join_unread("lead", "From s in r: m\n\nmore than ten bytes"),
@@ -653,8 +622,6 @@ fn only_a_plain_unread_message_from_the_same_sender_is_joined() {
     );
 }
 
-/// Facts for an agent working since `since` whose lead is `lead`, Claude
-/// Code's keys: Enter for its lead, send-now for priority.
 fn working(since: i64) -> Facts {
     Facts {
         steering: Some(Steering {
@@ -689,8 +656,6 @@ fn its_leads_message_and_a_priority_one_go_into_a_running_turn() {
         Decision::Deliver("b2".into())
     );
     assert_eq!(mid_turn_key(&urgent, &f), Some(Submit::SendNow));
-    // A peer's plain message, the operator's prompt, and a watch's wake
-    // wait for the turn to finish.
     let watch = QueueItem {
         watch: Some("w1".into()),
         ..sent_by("d4", Some("lead"), false)
@@ -706,8 +671,6 @@ fn its_leads_message_and_a_priority_one_go_into_a_running_turn() {
     ] {
         waits(&decide(&queue(vec![other]), &f), "working");
     }
-    // An agent that takes nothing mid-turn (a Haiku model on a CLI without
-    // send-now): after its turn.
     let none = Facts {
         steering: Some(Steering {
             lead: Some("lead".into()),
@@ -749,15 +712,12 @@ fn a_message_sent_into_a_turn_is_taken_up_when_the_agent_takes_a_prompt_in() {
     let mut q = queue(vec![sent_by("b2", Some("lead"), false)]);
     q.last_delivered_at = Some(at(15));
     q.mid_turn = true;
-    // Working since before it, no prompt taken in since: the next waits.
     waits(&decide(&q, &working(10)), "take up");
     let taken = Facts {
         prompted: Some(at(16)),
         ..working(10)
     };
     assert_eq!(decide(&q, &taken), Decision::Deliver("b2".into()));
-    // Its turn ended without taking it in: not taken up, whatever the
-    // status did; past the ack timeout it is the lost one.
     let mut rest = facts(status(AgentStatus::Done, 18));
     waits(&decide(&q, &rest), "take up");
     rest.now = at(15) + chrono::Duration::from_std(ACK_TIMEOUT).unwrap();

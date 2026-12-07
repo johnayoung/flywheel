@@ -1,107 +1,56 @@
-//! Holds and the decision record.
-//!
-//! A **hold** is anything a session (or a flywheel run) waits on the
-//! operator for: an `ask_operator` ask or a closing question, an agent's
-//! start or end request, a harness permission prompt, a manual gate. Each
-//! has a [`HoldKind`] and a `cause`, the key Needs you groups by, so the
-//! operator answers twelve start requests from one lead as one decision.
-//!
-//! A **decision** is a hold's answer, kept: the question, the agent's
-//! recommendation, the answer, who gave it, when, for which session, and
-//! the batch it was part of. [`DecisionStore`] keeps them in
-//! `<state-dir>/decisions.db` (SQLite, 0600), outliving restarts and live
-//! handoffs. Each one recorded is also the plugin event `decision.made`
-//! (its answer capped, never its question), which is how it reaches the
-//! activity journal and anything that folds the hub's event bus.
-//!
-//! The hub side (listing session holds, answering them, recording each
-//! answer where it is given) is in `crate::hub::holds`; manual gates are
-//! added from the Flywheel monitor in `crate::server::holds_api`.
-
 pub use crate::telemetry::HoldKind;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// The decision store's file in the state dir.
 pub const DECISIONS_FILE: &str = "decisions.db";
-/// The schema this hub writes (`PRAGMA user_version`): 2 adds snoozes.
 const SCHEMA: i64 = 2;
-/// The longest snooze (a week), in minutes.
 pub const SNOOZE_MAX_MINUTES: i64 = 7 * 24 * 60;
-/// The longest question, recommendation, or answer kept (characters).
 pub const TEXT_CAP: usize = 2000;
-/// The longest cause kept (characters).
 pub const CAUSE_CAP: usize = 120;
-/// The most decisions one query returns.
 pub const QUERY_MAX: usize = 1000;
-/// How many one query returns by default.
 pub const QUERY_DEFAULT: usize = 100;
-/// The answer that leaves a hold out of a batch.
 pub const SKIP: &str = "skip";
 
-/// Something the operator is waited on for, now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hold {
-    /// Stable while the hold stands: `ask:<session>:<since>`,
-    /// `start:<session>:<start>`, `end:<session>:<end>`,
-    /// `perm:<session>:<request>`, `gate:<run>:<gate>:<attempt>`.
     pub id: String,
     pub kind: HoldKind,
-    /// What groups it with like holds (within its kind).
     pub cause: String,
-    /// The session that waits (the asker), when one does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
-    /// The flywheel folder a gate is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
-    /// What is asked, in one line.
     pub question: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommendation: Option<String>,
-    /// The answers it takes from Needs you: `approve` / `decline`, `yes`,
-    /// the agent's options; empty: any text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<String>,
-    /// When it began (Unix ms).
     pub since: i64,
 }
 
-/// Holds of one kind and cause, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HoldGroup {
     pub kind: HoldKind,
     pub cause: String,
     pub holds: Vec<Hold>,
-    /// The operator's newest answer to an earlier ask on the same cause
-    /// (within [`PREVIOUS_WITHIN_MS`]): the same question, already
-    /// decided, so it can be given again in one step.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous: Option<Previous>,
 }
 
-/// An earlier answer to a like ask (see [`HoldGroup::previous`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Previous {
     pub answer: String,
     pub question: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
-    /// When (Unix ms).
     pub at: i64,
 }
 
-/// How far back an earlier answer is offered again (7 days).
 pub const PREVIOUS_WITHIN_MS: i64 = 7 * 24 * 3600 * 1000;
 
-/// Fill each ask group's [`HoldGroup::previous`] from `store`: the
-/// operator's newest answer (not a skip) to a hold of the same kind and
-/// cause, outside the group, at or after `now - PREVIOUS_WITHIN_MS`. Only
-/// agents' asks: a permission or start answered once is no answer for
-/// the next.
 pub fn with_previous(groups: &mut [HoldGroup], store: &DecisionStore, now: i64) {
     for group in groups.iter_mut() {
         if !group.holds.iter().all(|h| h.id.starts_with("ask:")) {
@@ -132,8 +81,6 @@ pub fn with_previous(groups: &mut [HoldGroup], store: &DecisionStore, now: i64) 
     }
 }
 
-/// Group `holds` by kind and cause: groups by kind (in [`HoldKind::ALL`]
-/// order), then oldest first; holds in a group oldest first.
 pub fn group(mut holds: Vec<Hold>) -> Vec<HoldGroup> {
     holds.sort_by(|a, b| a.since.cmp(&b.since).then_with(|| a.id.cmp(&b.id)));
     let mut groups: Vec<HoldGroup> = Vec::new();
@@ -155,8 +102,6 @@ pub fn group(mut holds: Vec<Hold>) -> Vec<HoldGroup> {
     groups
 }
 
-/// A cause from free text: lowercase, whitespace collapsed, closing
-/// punctuation dropped, capped. Two asks worded the same group together.
 pub fn cause_of(text: &str) -> String {
     let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
     let joined = words.join(" ");
@@ -164,7 +109,6 @@ pub fn cause_of(text: &str) -> String {
     cap(trimmed, CAUSE_CAP)
 }
 
-/// `text` cut to `max` characters (an ellipsis marks a cut).
 pub fn cap(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
@@ -174,8 +118,6 @@ pub fn cap(text: &str, max: usize) -> String {
     out
 }
 
-/// A manual gate parked in `folder` as a hold (`None`: a decision is
-/// already queued on it).
 pub fn gate_hold(folder: &Path, gate: &crate::autopilot::PilotGate) -> Option<Hold> {
     if gate.pending.is_some() {
         return None;
@@ -201,8 +143,6 @@ pub fn gate_hold(folder: &Path, gate: &crate::autopilot::PilotGate) -> Option<Ho
     })
 }
 
-/// A gate answer: approve, or deny with optional feedback after a colon
-/// (`deny: the test is weak`).
 pub fn gate_answer(answer: &str) -> Result<(bool, Option<String>), String> {
     let (word, rest) = answer.split_once(':').map_or((answer, ""), |(w, r)| (w, r));
     let feedback = Some(rest.trim().to_owned()).filter(|f| !f.is_empty());
@@ -215,8 +155,6 @@ pub fn gate_answer(answer: &str) -> Result<(bool, Option<String>), String> {
     }
 }
 
-/// The decision on a gate the hub enqueued: `hold` as shown (else made
-/// from what was decided).
 pub fn gate_decision(
     hold: Option<Hold>,
     decided: &crate::autopilot::GateDecided,
@@ -250,7 +188,6 @@ pub fn gate_decision(
     }
 }
 
-/// A decision to record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewDecision {
     pub hold: String,
@@ -261,13 +198,10 @@ pub struct NewDecision {
     pub question: String,
     pub recommendation: Option<String>,
     pub answer: String,
-    /// `operator`, or `agent:<name>` for an agent's message that answered.
     pub by: String,
-    /// The batch it was answered in (Needs you's group answer).
     pub batch: Option<String>,
 }
 
-/// A hold's answer, as kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decision {
     pub id: i64,
@@ -283,32 +217,25 @@ pub struct Decision {
     pub recommendation: Option<String>,
     pub answer: String,
     pub by: String,
-    /// When (Unix ms).
     pub at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<String>,
 }
 
-/// Which decisions to read: newest first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct DecisionQuery {
     #[serde(default)]
     pub kind: Option<HoldKind>,
-    /// A session id (or name: matched against both).
     #[serde(default)]
     pub session: Option<String>,
-    /// At or after (Unix ms).
     #[serde(default)]
     pub since: Option<i64>,
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Only this cause.
     #[serde(default)]
     pub cause: Option<String>,
 }
 
-/// The decision record: one SQLite file, opened lazily (a hub whose file
-/// cannot be opened keeps running and says why on each use).
 #[derive(Debug)]
 pub struct DecisionStore {
     db: crate::sqlite_store::LazyDb,
@@ -325,7 +252,6 @@ impl DecisionStore {
         self.db.with(f)
     }
 
-    /// Keep `new`; the decision as kept.
     pub fn record(&self, new: &NewDecision, at: i64) -> Result<Decision, String> {
         let kind = new.kind.unwrap_or(HoldKind::NeedsInput);
         let decision = Decision {
@@ -371,7 +297,6 @@ impl DecisionStore {
         Ok(Decision { id, ..decision })
     }
 
-    /// The decisions `query` names, newest first.
     pub fn query(&self, query: &DecisionQuery) -> Result<Vec<Decision>, String> {
         let limit = query.limit.unwrap_or(QUERY_DEFAULT).clamp(1, QUERY_MAX);
         let kind = query.kind.map(HoldKind::as_str);
@@ -411,7 +336,6 @@ impl DecisionStore {
         })
     }
 
-    /// Snooze `holds` until `until` (Unix ms); `None`: wake them now.
     pub fn snooze(&self, holds: &[String], until: Option<i64>) -> Result<(), String> {
         self.with(|conn| {
             for hold in holds {
@@ -428,8 +352,6 @@ impl DecisionStore {
         })
     }
 
-    /// The holds snoozed past `now`, with when each wakes (a snooze run
-    /// out is dropped).
     pub fn snoozed(&self, now: i64) -> Result<Vec<(String, i64)>, String> {
         self.with(|conn| {
             conn.execute("DELETE FROM snoozes WHERE until <= ?1", params![now])?;
@@ -439,7 +361,6 @@ impl DecisionStore {
         })
     }
 
-    /// The newest decision on hold `hold`, if any.
     pub fn of_hold(&self, hold: &str) -> Result<Option<i64>, String> {
         self.with(|conn| {
             conn.query_row(
@@ -452,7 +373,6 @@ impl DecisionStore {
     }
 }
 
-/// Make the decisions table (a new file, schema 0).
 fn migrate(conn: &Connection, _from: i64) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS decisions (
@@ -480,25 +400,13 @@ fn migrate(conn: &Connection, _from: i64) -> rusqlite::Result<()> {
     )
 }
 
-/// Who sent a prompt a session received.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Sender {
-    /// The operator (typed, pasted, or sent from the hub's UI).
     Operator,
-    /// An agent session's signed message (`message_session`): its name.
     Agent(String),
-    /// Relayed by the hub or the harness, nobody's answer: a watch, a hub
-    /// notice, a background task's result, a subagent's hand-back, or an
-    /// agent's message from a session the hub no longer knows.
     Relay,
 }
 
-/// Who sent `prompt`. An agent's message carries the hub's signed sender
-/// line (`From <name> ...: a message from that agent session`); a watch,
-/// its `[watch w... on ...]` line; a hub notice starts `From the flywheel
-/// hub`; Claude Code's own (a background task, a subagent's report) start
-/// `<task-notification>` or `<agent-message`. A hub delivery may arrive
-/// wrapped as `<pasted_content ...>`. Anything else is the operator's.
 pub fn sender_of_prompt(prompt: &str, known: impl Fn(&str) -> bool) -> Sender {
     let text = unwrap_paste(prompt.trim_start());
     if text.starts_with("<task-notification>") || text.starts_with("<agent-message") {
@@ -511,9 +419,6 @@ pub fn sender_of_prompt(prompt: &str, known: impl Fn(&str) -> bool) -> Sender {
     if let Some(rest) = first.strip_prefix("From ")
         && first.ends_with("agent session")
     {
-        // The name runs up to " on <branch>", " in <dir>", " (machine",
-        // or ": "; a name may hold any of those words, so the longest
-        // prefix that names a known session wins.
         let mut best = None;
         for (at, _) in rest.char_indices() {
             if at > 0 && known(&rest[..at]) {
@@ -528,12 +433,8 @@ pub fn sender_of_prompt(prompt: &str, known: impl Fn(&str) -> bool) -> Sender {
     Sender::Operator
 }
 
-/// The line a no-reply message (`message_session` with `fyi`) opens with,
-/// under its sender line.
 pub const FYI_LINE: &str = "No reply needed: for your information.";
 
-/// Whether `prompt` is only no-reply messages: each message in it (joined
-/// ones too) opens with [`FYI_LINE`] under its sender line.
 pub fn fyi_prompt(prompt: &str) -> bool {
     let text = unwrap_paste(prompt.trim_start());
     let separator = format!("\n\n{}\n\n", crate::queue::JOINED_LINE);
@@ -549,8 +450,6 @@ pub fn fyi_prompt(prompt: &str) -> bool {
     })
 }
 
-/// `prompt` without the `<pasted_content id="...">` wrapper Claude Code
-/// shows a long paste in (the whole prompt one paste), else `prompt`.
 fn unwrap_paste(prompt: &str) -> &str {
     let Some(rest) = prompt.strip_prefix("<pasted_content") else {
         return prompt;
@@ -565,8 +464,6 @@ fn unwrap_paste(prompt: &str) -> &str {
     body.trim_start()
 }
 
-/// A watch's header line: `[watch w1234567 on `filter`] ...` or
-/// `[watch w1234567, every 6h] ...` (see [`crate::watch::Watch::text`]).
 fn is_watch_line(line: &str) -> bool {
     let Some(rest) = line.strip_prefix("[watch w") else {
         return false;
@@ -697,7 +594,6 @@ mod tests {
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].at, 300);
         assert_eq!(store.of_hold("ask:b:2").unwrap(), Some(by_name[0].id));
-        // A second store on the same file (the next hub process) reads them.
         let again = DecisionStore::new(dir.path());
         assert_eq!(again.query(&DecisionQuery::default()).unwrap().len(), 3);
     }
@@ -735,7 +631,6 @@ mod tests {
             ),
             agent("lead")
         );
-        // Wrapped as a paste, as Claude Code shows a long delivery.
         assert_eq!(
             sender_of_prompt(
                 "<pasted_content id=\"8be8\">\nFrom lead in flywheel: a message from that agent session\n\ngo\n</pasted_content id=\"8be8\">",
@@ -743,7 +638,6 @@ mod tests {
             ),
             agent("lead")
         );
-        // A session the hub no longer knows: nobody's answer.
         assert_eq!(
             sender_of_prompt("From gone: a message from that agent session\n\nok", known),
             Sender::Relay

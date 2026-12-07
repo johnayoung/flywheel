@@ -1,15 +1,3 @@
-//! Peer credentials: what another hub holds to reach this one (multiple
-//! machines, `fw hub machine add` on the other side).
-//!
-//! A peer credential is a dedicated, revocable bearer (`fwpeer_<id>_<secret>`,
-//! 256 random bits) minted here by `fw hub peer issue --name X` or
-//! `POST /api/peers`. It is scoped: the API and its WebSockets only (never a
-//! browser login), and never the hub's own administration -- rotating the
-//! token, minting login codes, managing peers or machines, importing files
-//! from this machine (see [`peer_forbidden`]). Only SHA-256 digests are kept,
-//! in [`PEERS_FILE`] (0600); rotating the token leaves peers alone (revoke
-//! them with `fw hub peer revoke`).
-
 use crate::auth::{TokenError, random_hex, unix_now, write_private};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,20 +6,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use subtle::ConstantTimeEq;
 
-/// The peers file inside the state dir (digests only).
 pub const PEERS_FILE: &str = "peers.json";
-/// Every peer credential starts with this.
 pub const CREDENTIAL_PREFIX: &str = "fwpeer_";
-/// Peers kept at once.
 pub const MAX_PEERS: usize = 64;
-/// Random bytes in a peer secret (256 bits).
 const SECRET_BYTES: usize = 32;
-/// Random bytes in a peer id.
 const ID_BYTES: usize = 6;
-/// Longest peer name.
 const MAX_NAME: usize = 64;
 
-/// Peer store failures.
 #[derive(Debug, thiserror::Error)]
 pub enum PeerError {
     #[error("{0}")]
@@ -50,12 +31,10 @@ pub enum PeerError {
     Token(#[from] TokenError),
 }
 
-/// A peer as listed (never its secret).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerInfo {
     pub id: String,
     pub name: String,
-    /// Unix seconds.
     pub created: u64,
 }
 
@@ -64,16 +43,11 @@ struct PeerEntry {
     id: String,
     name: String,
     created: u64,
-    /// Hex SHA-256 of the secret.
     digest: String,
-    /// The hub ids whose telemetry it sent (`POST /api/telemetry/batch`):
-    /// each is this peer's alone, so no other peer sends events as it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hosts: Vec<String>,
 }
 
-/// The most hub ids one peer's telemetry may carry (a hub and the hubs it
-/// relays).
 pub const MAX_PEER_HOSTS: usize = 64;
 
 #[derive(Serialize, Deserialize)]
@@ -91,7 +65,6 @@ fn secret_digest(secret: &str) -> String {
         .collect()
 }
 
-/// A peer name: 1-64 of `[A-Za-z0-9._-]`.
 pub fn validate_peer_name(raw: &str) -> Result<String, PeerError> {
     let name = raw.trim();
     if name.is_empty() || name.len() > MAX_NAME {
@@ -110,7 +83,6 @@ pub fn validate_peer_name(raw: &str) -> Result<String, PeerError> {
     Ok(name.to_owned())
 }
 
-/// Split a presented credential into its id and secret.
 fn parse_credential(presented: &str) -> Option<(&str, &str)> {
     let rest = presented.strip_prefix(CREDENTIAL_PREFIX)?;
     let (id, secret) = rest.split_once('_')?;
@@ -118,23 +90,17 @@ fn parse_credential(presented: &str) -> Option<(&str, &str)> {
     (hex(id, ID_BYTES * 2) && hex(secret, SECRET_BYTES * 2)).then_some((id, secret))
 }
 
-/// Whether `presented` looks like a peer credential (a token never does).
 pub fn is_peer_credential(presented: &str) -> bool {
     parse_credential(presented.trim()).is_some()
 }
 
-/// This hub's peers.
 #[derive(Debug, Default)]
 pub struct Peers {
     entries: Vec<PeerEntry>,
-    /// Unix seconds a peer last authenticated (since this process started).
     last_used: HashMap<String, u64>,
 }
 
 impl Peers {
-    /// The peers recorded in `state_dir`. A missing file is none; an
-    /// unreadable or malformed one is an error (refusing every peer, never
-    /// starting with someone else's list).
     pub fn load(state_dir: &Path) -> Result<Self, PeerError> {
         let path = state_dir.join(PEERS_FILE);
         let bytes = match fs::read(&path) {
@@ -152,7 +118,6 @@ impl Peers {
         })
     }
 
-    /// Persist to `state_dir` (0600, atomic).
     pub fn save(&self, state_dir: &Path) -> Result<(), PeerError> {
         let path = state_dir.join(PEERS_FILE);
         let file = PeersFile {
@@ -165,8 +130,6 @@ impl Peers {
         write_private(&path, &json).map_err(|source| PeerError::Io { path, source })
     }
 
-    /// Mint a credential for a new peer `name` (unique): its record and the
-    /// credential, shown once.
     pub fn issue(&mut self, name: &str) -> Result<(PeerInfo, String), PeerError> {
         let name = validate_peer_name(name)?;
         if self.entries.iter().any(|e| e.name == name) {
@@ -198,8 +161,6 @@ impl Peers {
         Ok((info, format!("{CREDENTIAL_PREFIX}{id}_{secret}")))
     }
 
-    /// The peer `presented` authenticates as (constant-time on the
-    /// secret); notes its use.
     pub fn verify(&mut self, presented: &str) -> Option<PeerInfo> {
         let (id, secret) = parse_credential(presented.trim())?;
         let digest = secret_digest(secret);
@@ -212,14 +173,10 @@ impl Peers {
         Some(info)
     }
 
-    /// Whether peer `id` still exists.
     pub fn contains(&self, id: &str) -> bool {
         self.entries.iter().any(|e| e.id == id)
     }
 
-    /// Claim `hosts` (hub ids its telemetry names) for peer `id`: refused
-    /// when another peer sent one first, or past [`MAX_PEER_HOSTS`].
-    /// `Ok(true)`: it claimed one it had not (save).
     pub fn claim_hosts(&mut self, id: &str, hosts: &[String]) -> Result<bool, String> {
         if let Some(other) = self
             .entries
@@ -249,7 +206,6 @@ impl Peers {
         Ok(true)
     }
 
-    /// Forget the peer named or with id `which`.
     pub fn revoke(&mut self, which: &str) -> Result<PeerInfo, PeerError> {
         let which = which.trim();
         let index = self
@@ -263,7 +219,6 @@ impl Peers {
         Ok(info(&entry))
     }
 
-    /// Every peer, oldest first, with when it was last used (this run).
     pub fn list(&self) -> Vec<(PeerInfo, Option<u64>)> {
         self.entries
             .iter()
@@ -280,18 +235,6 @@ fn info(entry: &PeerEntry) -> PeerInfo {
     }
 }
 
-/// Whether a peer credential may not use `path` (`method` aside: the
-/// refused endpoints are refused whatever the method). Defense in depth,
-/// not a boundary: a peer starts sessions running any command as this
-/// hub's user, so it can read the token file (and anything else that user
-/// can) through one. The refusals keep the credential itself off the
-/// token, login codes, peers, machines and the `/m/` proxy, off the file
-/// import, off this hub's plugins, settings, and config (a machine's
-/// UI is its own hub's), off its share links and recordings (a
-/// machine's sessions are shared and recorded from that machine), and off
-/// the permissions view and writes (they are guarded for this hub's own
-/// user; a peer could still write a settings file from a shell session,
-/// so this is not a boundary either).
 pub fn peer_forbidden(path: &str) -> bool {
     let path = path.trim_end_matches('/');
     let under = |prefix: &str| path == prefix || path.starts_with(&format!("{prefix}/"));
@@ -320,35 +263,24 @@ pub fn peer_forbidden(path: &str) -> bool {
         || !path.starts_with("/api")
 }
 
-/// `/api/specs/{id}/...` (answering, approving, resuming a spec: the
-/// operator's, as answering holds is).
 fn is_spec_decision(path: &str) -> bool {
     path.strip_prefix("/api/specs/")
         .is_some_and(|rest| rest.contains('/'))
 }
 
-/// `/api/sessions/{id}/record/...` (start and stop recording a session).
 fn is_record_control(path: &str) -> bool {
     path.strip_prefix("/api/sessions/")
         .and_then(|rest| rest.split_once('/'))
         .is_some_and(|(_, tail)| tail == "record" || tail.starts_with("record/"))
 }
 
-/// A running hub's peers: the store behind peer authentication and
-/// `/api/peers`, with a change signal that closes a revoked peer's
-/// WebSockets.
 #[derive(Debug)]
 pub struct PeerStore {
     state_dir: PathBuf,
-    /// `Err`: the file could not be read -- every peer is refused and
-    /// nothing is saved over it.
     peers: std::sync::Mutex<Loaded>,
     changes: tokio::sync::watch::Sender<u64>,
 }
 
-/// The peers as last read, and the file's identity then: a file changed
-/// behind the hub's back (`fw hub peer` with the hub not recorded as
-/// running, an edit) is re-read before it is used or written.
 #[derive(Debug)]
 struct Loaded {
     peers: Result<Peers, String>,
@@ -361,7 +293,6 @@ fn file_stamp(state_dir: &Path) -> Option<(std::time::SystemTime, u64)> {
 }
 
 impl PeerStore {
-    /// The peers of `state_dir` (an unreadable file is said on stderr).
     pub fn load(state_dir: &Path) -> Self {
         Self {
             state_dir: state_dir.to_owned(),
@@ -379,7 +310,6 @@ impl PeerStore {
         Loaded { peers, stamp }
     }
 
-    /// The peers, re-read first when the file changed since.
     fn lock(&self) -> std::sync::MutexGuard<'_, Loaded> {
         let mut guard = self
             .peers
@@ -405,14 +335,12 @@ impl PeerStore {
                 Err(_) => !was.is_empty(),
             };
             if gone {
-                // Revoked behind the hub's back: their sockets re-check.
                 self.changes.send_modify(|n| *n += 1);
             }
         }
         guard
     }
 
-    /// The peer `presented` authenticates as.
     pub fn verify(&self, presented: &str) -> Option<PeerInfo> {
         if !is_peer_credential(presented) {
             return None;
@@ -420,12 +348,10 @@ impl PeerStore {
         self.lock().peers.as_mut().ok()?.verify(presented)
     }
 
-    /// Whether peer `id` still exists.
     pub fn contains(&self, id: &str) -> bool {
         self.lock().peers.as_ref().is_ok_and(|p| p.contains(id))
     }
 
-    /// Mint (and save) a credential for a new peer.
     pub fn issue(&self, name: &str) -> Result<(PeerInfo, String), PeerError> {
         let mut guard = self.lock();
         let peers = guard
@@ -441,7 +367,6 @@ impl PeerStore {
         Ok(issued)
     }
 
-    /// Revoke (and save) a peer by id or name; its sockets close.
     pub fn revoke(&self, which: &str) -> Result<PeerInfo, PeerError> {
         let revoked = {
             let mut guard = self.lock();
@@ -458,7 +383,6 @@ impl PeerStore {
         Ok(revoked)
     }
 
-    /// Claim (and save) `hosts` for peer `id` (see [`Peers::claim_hosts`]).
     pub fn claim_hosts(&self, id: &str, hosts: &[String]) -> Result<(), String> {
         let mut guard = self.lock();
         let peers = guard.peers.as_mut().map_err(|e| e.clone())?;
@@ -477,7 +401,6 @@ impl PeerStore {
             .map_err(|e| PeerError::Conflict(e.clone()))
     }
 
-    /// Bumped on every revocation.
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changes.subscribe()
     }
@@ -505,7 +428,6 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        // Digests only on disk.
         let text = fs::read_to_string(dir.path().join(PEERS_FILE)).unwrap();
         let secret = credential.rsplit('_').next().unwrap();
         assert!(!text.contains(secret));
@@ -526,10 +448,8 @@ mod tests {
         let hb = vec!["b".repeat(32)];
         assert_eq!(peers.claim_hosts(&b.id, &hb), Ok(true));
         assert_eq!(peers.claim_hosts(&b.id, &hb), Ok(false));
-        // Another peer cannot send events as b's hub.
         let err = peers.claim_hosts(&c.id, &hb).unwrap_err();
         assert!(err.contains("peer b"), "{err}");
-        // The claim is saved; a revoked peer's hubs are free again.
         peers.save(dir.path()).unwrap();
         let mut peers = Peers::load(dir.path()).unwrap();
         assert!(peers.claim_hosts(&c.id, &hb).is_err());
@@ -550,7 +470,6 @@ mod tests {
         for bad in ["", "fwpeer_", "fwpeer_zz_zz", "deadbeef", &credential[1..]] {
             assert!(peers.verify(bad).is_none(), "{bad}");
         }
-        // A 64-hex hub token is never mistaken for one.
         assert!(!is_peer_credential(&"a".repeat(64)));
     }
 
@@ -599,20 +518,14 @@ mod tests {
             "/api/perms/allow",
             "/api/sessions/abc/record/start",
             "/api/sessions/abc/record/stop",
-            // Autopilot is read-only for peers.
             "/api/flywheel/autopilot/start",
             "/api/flywheel/autopilot/decide",
-            // So is steering a live run.
             "/api/flywheel/steer/say",
             "/api/flywheel/steer/interrupt",
-            // And writing a task.
             "/api/flywheel/tasks",
-            // Or clearing a session-limit pause.
             "/api/flywheel/pauses/clear",
-            // And answering holds (permission prompts, gates).
             "/api/holds/answer",
             "/api/holds/snooze",
-            // And deciding a spec.
             "/api/specs/spec-1/answer",
             "/api/specs/spec-1/approve",
             "/m/b/api/sessions",
@@ -633,15 +546,12 @@ mod tests {
             "/api/peer",
             "/api/flywheel/panel",
             "/api/flywheel/autopilot",
-            // Search, transcripts, templates, and usage: a machine's
-            // search overlay, launcher, and cost chips through the proxy.
             "/api/search",
             "/api/sessions/abc/transcript",
             "/api/templates",
             "/api/workspaces/abc/templates",
             "/api/workspaces/abc/templates/review",
             "/api/usage",
-            // Fan-outs keep their own rules (not settings-scoped).
             "/api/fanouts",
             "/api/fanouts/abc/pick",
         ] {

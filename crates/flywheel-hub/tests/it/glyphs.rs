@@ -1,15 +1,3 @@
-//! The terminal fonts draw what agent TUIs print: every non-ASCII
-//! character captured from real Claude Code sessions (tests/fixtures/
-//! claude-glyphs.txt), and whole blocks TUIs draw from (box drawing,
-//! blocks, braille, arrows, geometric shapes, technical symbols,
-//! dingbats), is in a vendored font's character map -- never left to
-//! whatever a device has (a tofu box on most phones). Read from the
-//! embedded woff2 files themselves; the stylesheets' "FW Symbols"
-//! unicode-range is checked against its font's real map, and coverage is
-//! what the browser uses: JetBrains Mono's map plus those ranges (a
-//! character in a subset's map but outside its face's range is never
-//! drawn from it).
-
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -18,7 +6,6 @@ fn web(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("web").join(rel)
 }
 
-/// WOFF2's UIntBase128.
 fn base128(data: &[u8], at: &mut usize) -> u32 {
     let mut value: u32 = 0;
     for _ in 0..5 {
@@ -37,10 +24,7 @@ fn be32(data: &[u8], at: usize) -> u32 {
     u32::from_be_bytes(data[at..at + 4].try_into().unwrap())
 }
 
-/// The codepoints a woff2 font maps (its `cmap` table: untransformed in
-/// WOFF2, so it is read straight out of the decompressed table stream).
 fn woff2_codepoints(file: &str) -> BTreeSet<u32> {
-    // WOFF2's known-table index (spec section 5.1).
     const KNOWN: [&[u8; 4]; 63] = [
         b"cmap", b"head", b"hhea", b"hmtx", b"maxp", b"name", b"OS/2", b"post", b"cvt ", b"fpgm",
         b"glyf", b"loca", b"prep", b"CFF ", b"VORG", b"EBDT", b"EBLC", b"gasp", b"hdmx", b"kern",
@@ -56,7 +40,6 @@ fn woff2_codepoints(file: &str) -> BTreeSet<u32> {
     let tables = u16::from_be_bytes([data[12], data[13]]);
     let compressed = be32(&data, 20) as usize;
     let mut at = 48;
-    // (tag, offset in the stream, length there)
     let mut directory = Vec::new();
     let mut offset = 0usize;
     for _ in 0..tables {
@@ -114,7 +97,6 @@ fn woff2_codepoints(file: &str) -> BTreeSet<u32> {
     codepoints
 }
 
-/// `U+XXXX`, `U+XXXX-YYYY` items of a CSS unicode-range.
 fn unicode_range(value: &str) -> BTreeSet<u32> {
     let mut set = BTreeSet::new();
     for item in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -130,7 +112,6 @@ fn unicode_range(value: &str) -> BTreeSet<u32> {
     set
 }
 
-/// A stylesheet's "FW Symbols" faces: (font file, unicode-range).
 fn symbol_faces(css_file: &str) -> Vec<(String, BTreeSet<u32>)> {
     let css = std::fs::read_to_string(web(css_file)).unwrap();
     let mut faces = Vec::new();
@@ -157,10 +138,6 @@ fn symbol_faces_name_only_what_their_fonts_draw() {
         let faces = symbol_faces(css);
         assert_eq!(faces.len(), 2, "{css}: the core and extended symbol faces");
         for (file, range) in &faces {
-            // A range wider than the font sends the browser for a face
-            // that cannot draw the character. (The subset's map may hold a
-            // few more: characters sharing a kept glyph, most of them
-            // JetBrains Mono's, which the range leaves to it.)
             let map = woff2_codepoints(file);
             let undrawn: Vec<String> = range
                 .difference(&map)
@@ -170,17 +147,12 @@ fn symbol_faces_name_only_what_their_fonts_draw() {
                 undrawn.is_empty(),
                 "{css}: {file}'s unicode-range names characters it lacks: {undrawn:?}"
             );
-            // Only what JetBrains Mono lacks: one look for every cell.
             assert!(range.is_disjoint(&term), "{css}: {file} overlaps {TERM}");
         }
         assert!(faces[0].1.is_disjoint(&faces[1].1), "{css}: faces overlap");
     }
 }
 
-/// What a stylesheet's terminal stack draws from vendored fonts:
-/// JetBrains Mono's map plus each "FW Symbols" face's unicode-range
-/// (`core` = the preloaded first face only). The ranges, not the subsets'
-/// maps: the browser picks a face by its range.
 fn drawn(css: &str, core: bool) -> BTreeSet<u32> {
     let mut drawn = woff2_codepoints(TERM);
     let faces = symbol_faces(css);
@@ -202,8 +174,6 @@ fn every_character_real_claude_sessions_print_is_drawn() {
     }
     assert!(cps.len() >= 30, "fixture holds {} characters", cps.len());
     for css in ["app.css", "viewer.css"] {
-        // The face every agent's first screen needs is preloaded: these
-        // must not wait for the lazily fetched extended face.
         let drawn = drawn(css, true);
         let missing: Vec<&str> = cps
             .iter()

@@ -1,23 +1,7 @@
-# Codex screen rules (fw hub detection manifest).
-#
-# Codex reports only a finished turn (`notify`), so the screen is its
-# signal for working and blocked. Strings follow the codex TUI
-# (openai/codex codex-rs/tui: approval_overlay.rs, request_user_input,
-# onboarding/trust_directory.rs, status_indicator_widget.rs, and their
-# snapshot tests), plus the "Allow command?" dialog of older releases.
-# Copy to <state-dir>/agent-detection/codex.toml to override (the whole
-# file is replaced). Strings match case-insensitively within one line;
-# `line` / `not_line` are regexes (one line each). Rules are tried in
-# order; the first match wins.
-
 kind = "codex"
 version = 1
 description = "Codex TUI (codex-rs)"
 
-# Startup: "Folder access" / "Trust this folder? Codex can read, edit, and
-# run files here ..." with "› 1. Trust and continue" and
-# "enter continue · esc cancel"; older: "Do you trust the contents of this
-# directory?" ... "Press Enter to continue".
 [[rule]]
 id = "folder_trust"
 state = "blocked"
@@ -29,14 +13,6 @@ line = ['(?i)^\s*(?:enter continue\b|press enter to continue\b)']
 lines = 30
 any = ["trust this folder?", "do you trust the contents of this directory?"]
 
-# Exec, patch, permission, network, terminal-input, and MCP approvals
-# (approval_overlay.rs): a title ("Would you like to run the following
-# command?", "<server> needs your approval.") ... "› 1. Yes, proceed (y)"
-# ... "Press enter to confirm or esc to cancel" (a subagent's adds
-# " or o to open thread"). A patch or a long command sits between title
-# and options, so the title may be far up the screen. The detail is the
-# title plus the command ("$ cargo test") or the patched file.
-# Snapshot: approval_overlay_cross_thread_prompt.snap.
 [[rule]]
 id = "approval"
 state = "blocked"
@@ -59,7 +35,6 @@ any = [
   "needs your approval.",
 ]
 
-# Older releases: "Allow command?" with "Yes (y)" / "No (n)" choices.
 [[rule]]
 id = "legacy_approval"
 state = "blocked"
@@ -68,8 +43,6 @@ lines = 20
 any = ["allow command?"]
 line = ['(?i)\byes\b.*\(y\)']
 
-# request_user_input: "Question 1/2 (2 unanswered)" ... options ...
-# "enter to submit answer | esc to interrupt".
 [[rule]]
 id = "question"
 state = "blocked"
@@ -81,10 +54,6 @@ any = ["enter to submit answer", "enter to submit all"]
 lines = 24
 line = ['(?i)^\s*question \d+/\d+']
 
-# MCP server elicitation form (mcp_server_elicitation.rs): "Field 1/1"
-# above the request ("Allow this request?") and its options, footer
-# "enter to submit | esc to cancel" ("enter to submit all | ... | esc to
-# cancel" with several fields).
 [[rule]]
 id = "mcp_form"
 state = "blocked"
@@ -97,15 +66,12 @@ line = ['(?i)\bto submit\b.*\besc to cancel\s*$']
 lines = 30
 line = ['(?i)^\s*field \d+/\d+(?:\s|$)']
 
-# A running turn's status line: "• Working (12s • esc to interrupt)".
 [[rule]]
 id = "turn_status"
 state = "working"
 lines = 8
 line = ['(?i)\((?:\d+[hm] )*\d+s\s*•\s*[^)]*to interrupt\)']
 
-# The composer: "› Ask Codex to do anything" above "? for shortcuts",
-# no running turn, no numbered picker.
 [[rule]]
 id = "composer"
 state = "idle"

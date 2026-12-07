@@ -1,41 +1,10 @@
-//! The hub's operator docs checked against the code they describe, so a
-//! verb, flag, `hub.toml` key, default key binding, route, or plugin event
-//! added, renamed, or removed fails the build until the docs follow:
-//!
-//! * `docs/hub/reference.md` `## Verbs`: every `fw hub` (sub)command clap
-//!   knows has a `fw hub <path> ...` line in a code block naming each of its
-//!   flags, and names no flag it lacks. Shared flag sets are markers:
-//!   `{remote}` (`--url --token --fingerprint`), `{machine}` (`--machine`),
-//!   `{serve}` (the `## Serve flags` table); `--state-dir` is every verb's
-//!   but `report`'s.
-//! * `## Serve flags` lists exactly the serve flags; `## hub.toml` holds
-//!   [`config::EXAMPLE`] verbatim and one row per [`config::KEYS`] entry
-//!   with when it applies.
-//! * `## Keyboard shortcuts` holds the table generated from
-//!   [`keys::ACTIONS`] (printed on failure, ready to paste).
-//! * `docs/hub/api.md` lists every path the router mounts, lists no path
-//!   it does not, and has one `## Plugin events` row per
-//!   [`plugins::EVENTS`] entry.
-//! * `docs/hub.md` (the front door) names every top-level verb and stays
-//!   short; `docs/cli.md`'s `| Hub |` row names every top-level verb.
-//! * All hub pages stay within a total and per-page byte budget and a
-//!   line-length cap (condensed, not moved), and every link between them
-//!   names the `fw docs` topic it opens (`hub-workflows: Verified fan-out`).
-//!
-//! [`config::EXAMPLE`]: crate::config::EXAMPLE
-//! [`config::KEYS`]: crate::config::KEYS
-//! [`keys::ACTIONS`]: crate::settings::keys::ACTIONS
-//! [`plugins::EVENTS`]: crate::plugins::EVENTS
-
 use crate::config::{Apply, EXAMPLE, KEYS};
 use crate::settings::keys::ACTIONS;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-/// The front door's size budget: details belong in `docs/hub/`.
 const FRONT_DOOR_MAX_BYTES: usize = 12 * 1024;
 
-/// The router's source: the routes it mounts are read from it.
 const SERVER_RS: &str = include_str!("server.rs");
 
 fn docs_dir() -> PathBuf {
@@ -47,8 +16,6 @@ fn read_doc(relative: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-/// The body of `## <heading>`: up to the next `## ` heading outside a code
-/// block.
 fn section<'a>(text: &'a str, heading: &str) -> &'a str {
     let marker = format!("\n## {heading}\n");
     let start = text
@@ -69,7 +36,6 @@ fn section<'a>(text: &'a str, heading: &str) -> &'a str {
     body
 }
 
-/// The visible long flags of `cmd`, without `--help`.
 fn long_flags(cmd: &clap::Command) -> BTreeSet<String> {
     let mut flags: BTreeSet<String> = cmd
         .get_arguments()
@@ -80,8 +46,6 @@ fn long_flags(cmd: &clap::Command) -> BTreeSet<String> {
     flags
 }
 
-/// The visible aliases of `cmd`'s long flags (`--repo` for `--folder`):
-/// a doc may name them, need not.
 fn aliases(cmd: &clap::Command) -> BTreeSet<String> {
     cmd.get_arguments()
         .filter(|arg| !arg.is_hide_set())
@@ -90,7 +54,6 @@ fn aliases(cmd: &clap::Command) -> BTreeSet<String> {
         .collect()
 }
 
-/// Every (sub)command under `cmd` with its space-separated path.
 fn walk<'a>(cmd: &'a clap::Command, path: &str, out: &mut Vec<(String, &'a clap::Command)>) {
     for sub in cmd.get_subcommands() {
         if sub.get_name() == "help" {
@@ -106,10 +69,6 @@ fn walk<'a>(cmd: &'a clap::Command, path: &str, out: &mut Vec<(String, &'a clap:
     }
 }
 
-/// A verb is documented by its own line unless it only groups others
-/// (`fw hub fanout`), i.e. has subcommands and no flag of its own (an
-/// operand before the action, `fw hub autopilot FOLDER status`, is part
-/// of each action's line).
 fn needs_entry(cmd: &clap::Command) -> bool {
     cmd.get_subcommands().next().is_none()
         || cmd.get_arguments().any(|arg| {
@@ -117,7 +76,6 @@ fn needs_entry(cmd: &clap::Command) -> bool {
         })
 }
 
-/// Every `--flag` named in `text`.
 fn flags_in(text: &str) -> BTreeSet<String> {
     let bytes = text.as_bytes();
     let mut found = BTreeSet::new();
@@ -142,9 +100,6 @@ fn flags_in(text: &str) -> BTreeSet<String> {
     found
 }
 
-/// The `fw hub ...` lines of a section's code blocks, keyed by the verb
-/// path they resolve to in `tree` (`""`: no verb), the syntax part only
-/// (before a `  #` comment). An indented line continues the one above.
 fn entries(text: &str, tree: &clap::Command) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut fenced = false;
@@ -168,8 +123,6 @@ fn entries(text: &str, tree: &clap::Command) -> Vec<(String, String)> {
                         path.push(token);
                         cmd = sub;
                     }
-                    // A positional before the action (`fw hub autopilot
-                    // FOLDER status`): the path goes on after it.
                     _ if cmd.has_subcommands()
                         && token.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') =>
                     {
@@ -191,13 +144,11 @@ fn entries(text: &str, tree: &clap::Command) -> Vec<(String, String)> {
     out
 }
 
-/// Cells of a markdown table row (`| a | b |` -> `["a", "b"]`).
 fn cells(row: &str) -> Vec<&str> {
     let inner = row.trim().trim_start_matches('|').trim_end_matches('|');
     inner.split(" | ").map(str::trim).collect()
 }
 
-/// A code span for `text` (doubled backticks when it holds one).
 fn code(text: &str) -> String {
     if text.contains('`') {
         format!("`` {text} ``")
@@ -206,7 +157,6 @@ fn code(text: &str) -> String {
     }
 }
 
-/// The serve flags: `serve`'s own, less the state dir and handoff.
 fn serve_flags(tree: &clap::Command) -> BTreeSet<String> {
     let serve = tree.find_subcommand("serve").expect("fw hub serve");
     let mut flags = long_flags(serve);
@@ -230,7 +180,6 @@ fn reference_documents_every_verb_and_flag() {
     let mut by_path: BTreeMap<String, String> = BTreeMap::new();
     let mut errors = Vec::new();
     for (path, syntax) in entries(verbs, &tree) {
-        // `{where}` is shorthand for both.
         let syntax = syntax.replace("{where}", "{remote} {machine}");
         if path.is_empty() {
             errors.push(format!("`{syntax}`: no such verb"));
@@ -263,8 +212,6 @@ fn reference_documents_every_verb_and_flag() {
         let flags = long_flags(cmd);
         let mut covered = BTreeSet::new();
         let state_dir = flags.contains("state-dir");
-        // `report` and `role` run inside a session: its environment, not a
-        // state dir, says which hub.
         if state_dir == matches!(path.as_str(), "report" | "role") {
             errors.push(format!(
                 "`fw hub {path}`: --state-dir {} (the Conventions say every verb but report and role takes it)",
@@ -373,7 +320,6 @@ fn reference_documents_every_hub_toml_key() {
     for key in rows.keys() {
         errors.push(format!("`{key}` documented but not a hub.toml key"));
     }
-    // "Every one but --notify-url is also a hub.toml key".
     for flag in serve.difference(&flags_used) {
         if flag != "notify-url" {
             errors.push(format!("serve flag --{flag} maps to no hub.toml key row"));
@@ -386,8 +332,6 @@ fn reference_documents_every_hub_toml_key() {
     );
 }
 
-/// The key table, generated from the keymap catalog: each action's id,
-/// defaults, and what it does.
 fn key_table() -> String {
     let mut table = String::from("| Action | Default | Does |\n|---|---|---|\n");
     for action in ACTIONS {
@@ -420,7 +364,6 @@ fn reference_key_table_matches_the_keymap() {
     );
 }
 
-/// Every path literal `router()` mounts, catch-alls of the API excluded.
 fn routes() -> BTreeSet<String> {
     let start = SERVER_RS.find("pub fn router(").expect("router()");
     let body = &SERVER_RS[start..];
@@ -488,8 +431,6 @@ fn api_lists_every_plugin_event() {
     );
 }
 
-/// The API page names every journal kind that is not a plugin event (the
-/// plugin events are listed under Plugins, checked above).
 #[test]
 fn api_lists_every_activity_kind() {
     let api = read_doc("hub/api.md");
@@ -562,8 +503,6 @@ fn flag_scanner_reads_flags_not_dashes() {
     assert_eq!(cells("| `a` | b | c |"), vec!["`a`", "b", "c"]);
 }
 
-/// GitHub's anchor for a heading: lowercase, punctuation dropped, spaces
-/// to hyphens.
 fn anchor(heading: &str) -> String {
     heading
         .to_lowercase()
@@ -573,7 +512,6 @@ fn anchor(heading: &str) -> String {
         .collect()
 }
 
-/// The anchors of `text`'s headings (outside code blocks).
 fn anchors(text: &str) -> BTreeSet<String> {
     let mut fenced = false;
     let mut out = BTreeSet::new();
@@ -617,7 +555,6 @@ fn hub_doc_links_resolve() {
                 page.to_owned()
             } else {
                 let joined = dir.join(file);
-                // Normalize `hub/../x.md` -> `x.md`.
                 let mut parts: Vec<String> = Vec::new();
                 for part in joined.components() {
                     match part {
@@ -651,7 +588,6 @@ fn hub_doc_links_resolve() {
     assert_eq!(anchor("hub.toml"), "hubtoml");
 }
 
-/// Every hub doc page, as `(path under docs/, its \`fw docs\` topic)`.
 const PAGES: [(&str, &str); 6] = [
     ("hub.md", "hub"),
     ("hub/reference.md", "hub-reference"),
@@ -661,59 +597,8 @@ const PAGES: [(&str, &str); 6] = [
     ("hub/internals.md", "hub-internals"),
 ];
 
-/// The hub docs' size budget, all pages together: condensed, not moved.
-/// Condensed again to 77,762 bytes (iteration 54: under 76 KiB = 77,824
-/// bytes, request bodies and WebSocket frames kept), leaving about 8 KB
-/// for new features before the next pass.
-/// Raised from 84 KiB to 88 and a page from 24 KiB to 25 for session
-/// telemetry (six routes, an event log, a config key, two views): the
-/// earlier budget had 2 bytes left. Raised to 89 KiB for asks, handoffs,
-/// and session links (two verbs, a route, two event kinds, three agent
-/// tools), after condensing the fleet section they extend. Raised to 90
-/// KiB for durable handoffs (a route, three verb flags, a session field):
-/// 28 bytes were left. Raised to 91 KiB for agent starts (a verb, two
-/// routes, five keys, two agent tools, four session fields). Raised to 92
-/// KiB for agent ends (a verb, two routes, six event kinds, five agent
-/// tools, four session fields), after condensing the fleet section they
-/// extend: 1.6 KB over before. Raised to 93 KiB for relaunch on upgrade
-/// (two verb flags, a key, a session field, an event kind), after
-/// condensing the PR and digest sections by 0.5 KB. Raised to 95 KiB for
-/// labels and the event log (three verbs, two routes, a filter syntax,
-/// socket resume), after condensing api.md's sessions and plugin rows;
-/// to 96 KiB for watches (a verb with three actions, two routes, two
-/// agent tools); to 97 KiB for leases and review records (two verbs with
-/// nine actions, seven routes, three agent tools, three state files),
-/// after condensing the activity, fleet, and internals text by 0.7 KB;
-/// to 98 KiB for the close checklist (a verb, three routes, an end
-/// option), after condensing the agent-ends text it extends; to 99 KiB
-/// for adopted worktrees and time watches (two verbs, three routes, an
-/// agent tool), then condensed across docs/hub by 0.6 KB to 99.8 KB.
-/// Raised to 100 KiB for the build budget (a verb, a route, three keys,
-/// a session field, an event, a board readout), after condensing api.md;
-/// to 102 KiB for the build sweep (a verb, a route, five keys, two
-/// activity kinds, its safety rules), after condensing api.md by 0.3 KB;
-/// to 103 KiB for lead rulings and fencing (an agent tool, two briefs, a
-/// successor's fence): 102 bytes were left; to 104 KiB for review rounds
-/// and shared build dirs (a rule, a tool flag, an env var, a sweep
-/// candidate), after condensing workflows.md: 3 bytes were left; to 105
-/// KiB for cross-machine starts (a tool parameter, a label), after
-/// condensing workflows.md's telemetry line: 155 bytes over; to 106 KiB
-/// for closing children (a key, its example line, the one-job rule),
-/// after condensing workflows.md's agent lines: 2 bytes were left; to 107
-/// KiB for the spec cleanup's lines (what it removes, what it keeps, the
-/// Kept list): none were left.
 const HUB_DOCS_MAX_BYTES: usize = 107 * 1024;
-/// One reference page's budget. Raised from 25 KiB to 26 for asks,
-/// handoffs, and session links (a route, two event kinds, the snapshot's
-/// `ask` and `links`): api.md was condensed first and still 80 bytes over.
-/// Raised to 27 KiB for agent starts (two routes, four session fields),
-/// and to 28 KiB for labels and the event log (two routes, a socket
-/// parameter, two message types); to 29 KiB for leases and review records
-/// (seven routes), after condensing api.md's session and file rows; to
-/// 30 KiB for watch edits (a route), api.md being at its budget.
 const PAGE_MAX_BYTES: usize = 30 * 1024;
-/// The longest line any hub page may hold: a line longer than this is a
-/// paragraph that wants splitting or cutting.
 const LINE_MAX_CHARS: usize = 400;
 
 #[test]
@@ -751,7 +636,6 @@ fn hub_docs_stay_concise() {
     );
 }
 
-/// The `[text](target)` links of `text`.
 fn links(text: &str) -> Vec<(&str, &str)> {
     let mut out = Vec::new();
     let mut rest = text;
@@ -768,8 +652,6 @@ fn links(text: &str) -> Vec<(&str, &str)> {
 
 #[test]
 fn hub_links_name_their_fw_docs_topic() {
-    // `fw docs` prints the markdown raw: a link must say which topic to
-    // open (`hub-workflows: Verified fan-out`), not only a repo path.
     let mut errors = Vec::new();
     for (page, _) in PAGES {
         let dir = std::path::Path::new(page)

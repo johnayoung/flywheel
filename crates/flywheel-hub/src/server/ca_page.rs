@@ -1,15 +1,3 @@
-//! The CA onboarding page (`/ca`): public and read-only, over http and
-//! https alike, so a phone that does not trust the hub yet can fetch its
-//! CA certificate (DER, PEM, or an iOS `.mobileconfig` profile), compare
-//! the fingerprint out of band, and follow its OS's install steps. No
-//! credential ever comes here: the page is plain http to a device that
-//! does not trust the CA yet, so `fw hub url --qr` gives it a QR of its
-//! own and puts the login code only in the https login QR.
-//!
-//! Also `GET /api/tls` (the TLS status, signed in) and `POST
-//! /api/tls/reload` (re-read the CA and re-issue the leaf now; `fw hub tls
-//! rotate` calls it).
-
 use super::{AppState, error_response};
 use axum::Json;
 use axum::extract::State;
@@ -21,8 +9,6 @@ const PAGE: &str = include_str!("../../web/ca.html");
 const SCRIPT: &str = include_str!("../../web/ca.js");
 const STYLE: &str = include_str!("../../web/ca.css");
 
-/// The page's own policy: like the app's, but its script may probe this
-/// host over https from an http page.
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
                    font-src 'self'; connect-src 'self' https:; frame-ancestors 'none'; \
                    base-uri 'none'; form-action 'none'";
@@ -52,7 +38,6 @@ fn fixed(mut response: Response, content_type: &'static str) -> Response {
     response
 }
 
-/// `GET /ca`.
 pub(super) async fn page(State(app): State<AppState>) -> Response {
     let Some(tls) = app.options.tls.as_ref() else {
         return no_ca();
@@ -62,9 +47,6 @@ pub(super) async fn page(State(app): State<AppState>) -> Response {
     };
     let esc = crate::web::escape_html;
     let host = crate::machines::host_name();
-    // This hub's own names (its leaf's, in or out of the constraints, but
-    // not the extra ones) are not what a device is warned about; any other
-    // public one is.
     let names = tls
         .names()
         .map_or_else(crate::tls::Names::default, |(mut inside, outside)| {
@@ -112,7 +94,6 @@ pub(super) async fn page(State(app): State<AppState>) -> Response {
         )
         .replace(
             "{{FINGERPRINT}}",
-            // Lines may break after a colon only, never inside a byte.
             &esc(&crate::machines::display_fingerprint(ca.fingerprint())).replace(':', ":<wbr>"),
         )
         .replace("{{CONSTRAINTS}}", &constraints)
@@ -127,7 +108,6 @@ pub(super) async fn page(State(app): State<AppState>) -> Response {
     response
 }
 
-/// `GET /ca/hub-ca.crt`: DER (Android, Windows, macOS open it as a CA).
 pub(super) async fn der(State(app): State<AppState>) -> Response {
     let Some(ca) = app.options.tls.as_ref().and_then(|t| t.ca()) else {
         return no_ca();
@@ -139,7 +119,6 @@ pub(super) async fn der(State(app): State<AppState>) -> Response {
     )
 }
 
-/// `GET /ca/hub-ca.pem`.
 pub(super) async fn pem(State(app): State<AppState>) -> Response {
     let Some(ca) = app.options.tls.as_ref().and_then(|t| t.ca()) else {
         return no_ca();
@@ -151,8 +130,6 @@ pub(super) async fn pem(State(app): State<AppState>) -> Response {
     )
 }
 
-/// `GET /ca/hub-ca.mobileconfig`: the iOS profile (Safari offers to
-/// install it by its type).
 pub(super) async fn mobileconfig(State(app): State<AppState>) -> Response {
     let Some(ca) = app.options.tls.as_ref().and_then(|t| t.ca()) else {
         return no_ca();
@@ -174,8 +151,6 @@ fn attachment(bytes: Vec<u8>, content_type: &'static str, name: &'static str) ->
     response
 }
 
-/// `GET /ca/probe`: answers at all only when the TLS handshake succeeded
-/// (the page's trust check).
 pub(super) async fn probe() -> Response {
     let mut response = StatusCode::NO_CONTENT.into_response();
     response
@@ -192,21 +167,18 @@ pub(super) async fn style() -> Response {
     fixed(STYLE.into_response(), "text/css; charset=utf-8")
 }
 
-/// `GET /api/tls`.
 pub(super) async fn status(State(app): State<AppState>) -> Response {
     Json(crate::tls::summary(app.options.tls.as_deref())).into_response()
 }
 
-/// `POST /api/tls/reload`: re-read the CA (a rotation) and re-issue now.
 pub(super) async fn reload(State(app): State<AppState>) -> Response {
     let Some(tls) = app.options.tls.clone() else {
         return error_response(StatusCode::CONFLICT, "TLS is off on this hub");
     };
     let done = tokio::task::spawn_blocking(move || {
-        let names = tls.ca().map(|_| {
-            // The names now (a rotation may have been made for new ones).
-            crate::tls::discover_names(tls.listen(), tls.extra_names())
-        });
+        let names = tls
+            .ca()
+            .map(|_| crate::tls::discover_names(tls.listen(), tls.extra_names()));
         let done = tls.refresh(names.as_ref(), SystemTime::now(), true);
         (tls, done)
     })

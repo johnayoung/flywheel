@@ -1,7 +1,3 @@
-//! `fw hub sweep`: delete finished worktrees' `target/` dirs (see
-//! [`crate::sweep`]) through the running hub, which knows the sessions;
-//! `--keep PATH [--until TIME]` writes a keep marker here, no hub needed.
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::util::{fail, human_bytes, print_json, str_field};
 use serde_json::{Value, json};
@@ -9,7 +5,6 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// How long a sweep may take (it walks every candidate's `target/`).
 const SWEEP_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, clap::Args)]
@@ -37,7 +32,6 @@ pub(crate) struct SweepArgs {
     endpoint: EndpointArgs,
 }
 
-/// `--until`: an RFC 3339 time, or a span from now.
 fn until_time(raw: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
     let now = chrono::Utc::now();
     if let Ok(at) = chrono::DateTime::parse_from_rfc3339(raw.trim()) {
@@ -103,7 +97,6 @@ fn num(value: &Value, key: &str) -> u64 {
     value[key].as_u64().unwrap_or(0)
 }
 
-/// `/home: 92% used, 230.1 GiB free of 2.9 TiB`.
 pub(crate) fn disk_line(disk: &Value) -> String {
     let at = disk["mount"]
         .as_str()

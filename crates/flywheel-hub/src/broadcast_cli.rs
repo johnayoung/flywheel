@@ -1,7 +1,3 @@
-//! `fw hub broadcast TARGET... TEXT`: one prompt to several agent sessions
-//! (see [`crate::broadcast`]) through the running hub (or, with
-//! `--machine`, its proxy to the hub that owns them).
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::util::{fail, print_json, str_field};
 use serde_json::{Value, json};
@@ -68,8 +64,6 @@ fn run(args: &BroadcastArgs, out: &mut dyn Write) -> Result<i32, String> {
     Ok(i32::from(refused > 0))
 }
 
-/// The targets and the text (the last word); `labelled`: targets may be
-/// none.
 fn split(words: &[String], labelled: bool) -> Result<(&String, &[String]), String> {
     match words.split_last() {
         Some((text, targets)) if labelled || !targets.is_empty() => Ok((text, targets)),
@@ -77,7 +71,6 @@ fn split(words: &[String], labelled: bool) -> Result<(&String, &[String]), Strin
     }
 }
 
-/// One line per target: its result, the session, and why.
 fn print_results(out: &mut dyn Write, done: &Value) {
     let id = str_field(done, "id");
     let counts = &done["counts"];
@@ -132,11 +125,9 @@ mod tests {
         .unwrap();
         assert_eq!(args.words, ["api", "web-1", "rebase on main"]);
         assert!(args.header);
-        // `-` (stdin) is the text, never a flag.
         let args = parse(&["api", "-", "--json"]).unwrap();
         assert_eq!(args.words, ["api", "-"]);
         assert!(args.json);
-        // A target and the text, at least.
         assert!(split(&parse(&["only-text"]).unwrap().words, false).is_err());
         let words = parse(&["a", "b", "go"]).unwrap().words;
         let (text, targets) = split(&words, false).unwrap();

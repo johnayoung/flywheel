@@ -1,23 +1,14 @@
-//! The journal's storage: rows in memory (newest last) mirroring the
-//! JSON-lines files on disk, appended one line per row and rotated by size
-//! and age (see the module doc of [`crate::activity`]).
-
 use super::{Draft, Filter, JOURNAL_FILE, Row};
 use chrono::{DateTime, Utc};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// The journal's bounds.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// The current file rotates past this many bytes.
     pub file_cap: u64,
-    /// Rotated files kept.
     pub keep_rotated: usize,
-    /// The current file rotates once its first row is this old.
     pub rotate_age: chrono::Duration,
-    /// Rows older than this are forgotten.
     pub max_age: chrono::Duration,
 }
 
@@ -33,7 +24,6 @@ impl Default for Limits {
     }
 }
 
-/// One file's rows (oldest file first; the last is the current file).
 #[derive(Debug, Clone, Copy)]
 struct Span {
     first_id: u64,
@@ -41,20 +31,17 @@ struct Span {
     last_at: DateTime<Utc>,
 }
 
-/// The journal of one hub.
 #[derive(Debug)]
 pub struct Journal {
     dir: PathBuf,
     limits: Limits,
     rows: VecDeque<Row>,
-    /// Oldest first; the last is the current file (`None`: empty or absent).
     spans: VecDeque<Span>,
     current_bytes: u64,
     current_span: Option<Span>,
     next_id: u64,
 }
 
-/// `activity.jsonl` (`n` = 0) or `activity.<n>.jsonl`.
 fn file_path(dir: &Path, n: usize) -> PathBuf {
     if n == 0 {
         dir.join(JOURNAL_FILE)
@@ -63,8 +50,6 @@ fn file_path(dir: &Path, n: usize) -> PathBuf {
     }
 }
 
-/// The rows of one file (unreadable lines skipped: a torn last line after
-/// a crash loses that row only).
 fn read_rows(path: &Path) -> (Vec<Row>, u64) {
     let Ok(bytes) = std::fs::read(path) else {
         return (Vec::new(), 0);
@@ -86,8 +71,6 @@ fn span_of(rows: &[Row]) -> Option<Span> {
 }
 
 impl Journal {
-    /// Read the journal in `dir` (an absent one is empty), dropping rows and
-    /// rotated files past `limits.max_age`.
     pub fn open(dir: &Path, limits: Limits, now: DateTime<Utc>) -> Self {
         let cutoff = now - limits.max_age;
         renumber(dir, limits.keep_rotated);
@@ -107,7 +90,6 @@ impl Journal {
                 current_bytes = bytes;
                 current_span = span_of(&found);
             } else if found.last().is_none_or(|r| r.at < cutoff) {
-                // Nothing in it is kept: gone.
                 let _ = std::fs::remove_file(&path);
                 continue;
             } else if let Some(span) = span_of(&found) {
@@ -129,8 +111,6 @@ impl Journal {
         journal
     }
 
-    /// Append `draft` at `at`; returns the row written (kept in memory even
-    /// when the file write fails, which is logged).
     pub fn append(&mut self, draft: Draft, at: DateTime<Utc>) -> Row {
         let row = draft.into_row(self.next_id, at);
         self.next_id += 1;
@@ -166,9 +146,6 @@ impl Journal {
         row
     }
 
-    /// The current file becomes `activity.1.jsonl` (each rotated one moves
-    /// up; the oldest past [`Limits::keep_rotated`] is deleted, and its rows
-    /// forgotten).
     fn rotate(&mut self) -> std::io::Result<()> {
         let keep = self.limits.keep_rotated;
         if keep == 0 {
@@ -200,23 +177,18 @@ impl Journal {
         Ok(())
     }
 
-    /// Forget rows past the age limit, and delete rotated files holding
-    /// only such rows.
     fn forget_old(&mut self, now: DateTime<Utc>) {
         let cutoff = now - self.limits.max_age;
         while self.rows.front().is_some_and(|r| r.at < cutoff) {
             self.rows.pop_front();
         }
         while self.spans.front().is_some_and(|span| span.last_at < cutoff) {
-            // The oldest rotated file is the highest-numbered one present.
             let n = self.spans.len();
             let _ = std::fs::remove_file(file_path(&self.dir, n));
             self.spans.pop_front();
         }
     }
 
-    /// Rows matching `filter` newest first, before row `before` (`None`: from
-    /// the newest), at most `limit`; and whether more match past them.
     pub fn page(&self, filter: &Filter, before: Option<u64>, limit: usize) -> (Vec<Row>, bool) {
         let mut out = Vec::new();
         let mut more = false;
@@ -239,7 +211,6 @@ impl Journal {
         (out, more)
     }
 
-    /// Every row matching `filter`, oldest first.
     pub fn matching(&self, filter: &Filter) -> Vec<Row> {
         self.rows
             .iter()
@@ -248,7 +219,6 @@ impl Journal {
             .collect()
     }
 
-    /// Rows held.
     pub fn len(&self) -> usize {
         self.rows.len()
     }
@@ -257,14 +227,11 @@ impl Journal {
         self.rows.is_empty()
     }
 
-    /// The id the next row gets.
     pub fn next_id(&self) -> u64 {
         self.next_id
     }
 }
 
-/// Close gaps in the rotated files' numbers (one deleted by hand), so the
-/// oldest is always `activity.<count>.jsonl`; files past `keep` go.
 fn renumber(dir: &Path, keep: usize) {
     let present: Vec<usize> = (1..=keep.max(1) * 2)
         .filter(|n| file_path(dir, *n).exists())
@@ -279,7 +246,6 @@ fn renumber(dir: &Path, keep: usize) {
     }
 }
 
-/// Append `line` to `path` (created 0600).
 fn append_line(path: &Path, line: &[u8]) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
@@ -297,6 +263,5 @@ fn append_line(path: &Path, line: &[u8]) -> std::io::Result<()> {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
     }
-    // One write per row: a reader never sees half a line but at a crash.
     file.write_all(line)
 }

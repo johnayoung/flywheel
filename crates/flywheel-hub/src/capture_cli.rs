@@ -1,13 +1,3 @@
-//! `fw hub capture install | uninstall | status`: the user-level Claude
-//! Code hooks that report runs the hub did not start (`claude -p`, Agent
-//! SDK runs, a session in a plain terminal) to the hub on this machine.
-//!
-//! The hooks go in Claude Code's user settings
-//! (`$CLAUDE_CONFIG_DIR/settings.json`, default `~/.claude/settings.json`),
-//! beside whatever else is there: install replaces only the hub's own
-//! capture hooks (those POSTing to [`CAPTURE_PATH`]), uninstall removes
-//! only them, and the file is backed up before either writes it.
-
 use crate::agent::{BATCH_ENV, BUDGET_ENV, CAPTURE_PATH};
 use crate::cli::{StateDirArg, resolve_state_dir};
 use crate::endpoint::Endpoint;
@@ -15,7 +5,6 @@ use serde_json::{Map, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Beside the settings file: its content before the last write.
 const BACKUP_SUFFIX: &str = ".fw-hub-backup";
 
 #[derive(Debug, clap::Args)]
@@ -62,7 +51,6 @@ pub(crate) fn main(args: &CaptureArgs, out: &mut dyn Write, err: &mut dyn Write)
     }
 }
 
-/// Claude Code's user settings file.
 fn settings_path(target: &CaptureTarget) -> Result<PathBuf, String> {
     if let Some(path) = &target.settings {
         return Ok(path.clone());
@@ -76,8 +64,6 @@ fn settings_path(target: &CaptureTarget) -> Result<PathBuf, String> {
         .ok_or_else(|| "cannot find Claude Code's settings: set HOME or pass --settings".into())
 }
 
-/// The settings file as a JSON object (`{}` when there is none). One that
-/// does not read as an object is refused, never overwritten.
 fn read_settings(path: &Path) -> Result<Option<Map<String, Value>>, String> {
     match std::fs::read_to_string(path) {
         Ok(text) if text.trim().is_empty() => Ok(Some(Map::new())),
@@ -97,7 +83,6 @@ fn read_settings(path: &Path) -> Result<Option<Map<String, Value>>, String> {
     }
 }
 
-/// Whether a hook handler is one of the hub's capture hooks.
 fn is_capture(handler: &Value) -> bool {
     handler
         .get("url")
@@ -105,9 +90,6 @@ fn is_capture(handler: &Value) -> bool {
         .is_some_and(|url| url.ends_with(CAPTURE_PATH))
 }
 
-/// Remove the capture hooks from `settings`; how many handlers went.
-/// Groups and events left empty go too (and `hooks` itself, when nothing
-/// else was in it).
 fn strip(settings: &mut Map<String, Value>) -> usize {
     let Some(Value::Object(hooks)) = settings.get_mut("hooks") else {
         return 0;
@@ -134,7 +116,6 @@ fn strip(settings: &mut Map<String, Value>) -> usize {
     removed
 }
 
-/// Add `ours` (`{"hooks": {EVENT: [group]}}`) to `settings`' hooks.
 fn merge(settings: &mut Map<String, Value>, ours: &Value) -> Result<(), String> {
     let theirs = settings
         .entry("hooks")
@@ -161,8 +142,6 @@ fn merge(settings: &mut Map<String, Value>, ours: &Value) -> Result<(), String> 
     Ok(())
 }
 
-/// Write `settings` to `path` (pretty, a newline at the end) through a
-/// temporary file, after copying what was there to the backup.
 fn write_settings(path: &Path, settings: &Map<String, Value>) -> Result<(), String> {
     if path.exists() {
         let backup = PathBuf::from(format!("{}{BACKUP_SUFFIX}", path.display()));
@@ -258,7 +237,6 @@ fn status(target: &CaptureTarget, out: &mut dyn Write) -> Result<i32, String> {
     }
 }
 
-/// Where the installed capture hooks report.
 fn first_url(settings: &Map<String, Value>) -> Option<String> {
     settings
         .get("hooks")?
@@ -292,7 +270,6 @@ mod tests {
         .clone();
         assert_eq!(strip(&mut settings), 0);
         merge(&mut settings, &ours).unwrap();
-        // Installed twice: the earlier capture hooks are replaced.
         let again = strip(&mut settings);
         assert!(again > 0);
         merge(&mut settings, &ours).unwrap();
@@ -305,7 +282,6 @@ mod tests {
             first_url(&settings).as_deref(),
             Some("http://127.0.0.1:7420/api/telemetry/capture")
         );
-        // Uninstalled: the user's own hook and settings are all that is left.
         assert_eq!(strip(&mut settings), again);
         assert_eq!(
             Value::Object(settings),

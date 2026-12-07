@@ -1,6 +1,3 @@
-//! `fw hub search <query>`: full-text search across the running hub's
-//! sessions (scrollback, agent transcripts, suggested commands).
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::{query_escape, resolve};
 use crate::search::{DEFAULT_LIMIT, DEFAULT_PER_SESSION, MAX_LIMIT, MAX_OFFSET, MAX_PER_SESSION};
@@ -83,7 +80,6 @@ fn names<T: PartialEq>(picked: &[T], table: &[(T, &'static str)]) -> String {
         .join(",")
 }
 
-/// The `/api/search` path for `args` (ids already resolved).
 fn path_of(args: &SearchArgs, session: Option<&str>, workspace: Option<&str>) -> String {
     let mut path = format!(
         "/api/search?q={}&limit={}&per_session={}",
@@ -115,7 +111,6 @@ fn path_of(args: &SearchArgs, session: Option<&str>, workspace: Option<&str>) ->
     path
 }
 
-/// Run `fw hub search`: exit 0 with hits, 1 with none (or on an error).
 pub fn run(args: &SearchArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let color = std::io::stdout().is_terminal();
     match search(args).and_then(|answer| render(args, &answer, color, out, err)) {
@@ -150,8 +145,6 @@ fn search(args: &SearchArgs) -> Result<Value, String> {
     )
 }
 
-/// `value`'s string `key` safe for a terminal: control characters (an
-/// agent-written escape sequence) shown as spaces.
 fn text(value: &Value, key: &str) -> String {
     plain(str_field(value, key))
 }
@@ -162,8 +155,6 @@ pub(crate) fn plain(text: &str) -> String {
         .collect()
 }
 
-/// Context before a match, for a terminal line: its last
-/// [`CLI_BEFORE_CHARS`] characters (the API sends more, for wide rows).
 fn cli_before(before: &str) -> String {
     let count = before.chars().count();
     if count <= CLI_BEFORE_CHARS {
@@ -175,8 +166,6 @@ fn cli_before(before: &str) -> String {
 
 const CLI_BEFORE_CHARS: usize = 60;
 
-/// An RFC 3339 timestamp in local time, to the minute (as written when
-/// it does not parse).
 pub(crate) fn local_time(raw: &str) -> String {
     match chrono::DateTime::parse_from_rfc3339(raw) {
         Ok(at) => at
@@ -187,7 +176,6 @@ pub(crate) fn local_time(raw: &str) -> String {
     }
 }
 
-/// One hit as a line: where, then the snippet with the match marked.
 pub fn hit_line(hit: &Value, color: bool) -> String {
     let n = |key: &str| hit.get(key).and_then(Value::as_u64).unwrap_or_default();
     let place = match str_field(hit, "source") {
@@ -379,8 +367,6 @@ mod tests {
 
     #[test]
     fn agent_written_fields_cannot_send_escape_sequences() {
-        // A fence info string or tool name carrying OSC 52 (set the
-        // clipboard) prints as inert text.
         let hit = json!({"source": "commands", "seq": 1, "lang": "\u{1b}]52;c;cm0gLXJmIH4=\u{7}",
             "matches": 1, "before": "\u{1b}[2J", "match": "rm", "after": "", "timestamp": "\u{1b}x"});
         let line = hit_line(&hit, false);

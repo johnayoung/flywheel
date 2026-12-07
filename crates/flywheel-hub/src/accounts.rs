@@ -1,46 +1,22 @@
-//! Claude Code accounts: named long-lived tokens (`claude setup-token`) a
-//! Claude session can run under instead of the CLI's own login, so a work
-//! and a personal subscription share one `~/.claude` (settings, MCP,
-//! transcripts, resume) and differ only in who is billed.
-//!
-//! Each token is its own file, `<state-dir>/claude-accounts/<name>.token`
-//! (0600, the directory 0700), never in `hub.toml` and never served: the
-//! API lists names only. A session launched with an account gets the token
-//! as `CLAUDE_CODE_OAUTH_TOKEN`, read at every spawn (a relaunch or
-//! restore picks up a replaced token), with the variables that would
-//! outrank it (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`) removed.
-
 use crate::util::{FileMode, write_atomic};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-/// The directory under the state dir.
 pub const DIR: &str = "claude-accounts";
-/// The variable Claude Code reads the token from.
 pub const TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
-/// Variables that outrank [`TOKEN_ENV`] in Claude Code's auth order; a
-/// session with an account runs without them.
 pub const OUTRANKING_ENV: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
-/// What running under an account costs, said wherever one is picked: a
-/// setup token carries inference only, so the operator's claude.ai
-/// connectors (and anything else tied to the full login) are not there.
 pub const CONNECTOR_NOTE: &str = "An account runs on a setup token: your claude.ai \
      connectors are not loaded in its sessions. The CLI login has them.";
-/// Longest account name.
 pub const MAX_NAME_CHARS: usize = 40;
-/// Largest token accepted.
 pub const MAX_TOKEN_BYTES: usize = 4096;
 
-/// An account, as listed (never its token).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Account {
     pub name: String,
-    /// When its token was last written.
     pub updated: DateTime<Utc>,
 }
 
-/// Why an account operation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountError {
     Invalid(String),
@@ -65,8 +41,6 @@ fn file(state_dir: &Path, name: &str) -> PathBuf {
     dir(state_dir).join(format!("{name}.token"))
 }
 
-/// A usable account name: 1-40 lowercase letters, digits, `-`, `_`,
-/// starting with a letter or digit.
 pub fn validate_name(name: &str) -> Result<&str, AccountError> {
     let ok = !name.is_empty()
         && name.chars().count() <= MAX_NAME_CHARS
@@ -84,7 +58,6 @@ pub fn validate_name(name: &str) -> Result<&str, AccountError> {
     }
 }
 
-/// `raw` as a token: trimmed, one printable word.
 fn clean_token(raw: &str) -> Result<&str, AccountError> {
     let token = raw.trim();
     if token.is_empty() {
@@ -105,7 +78,6 @@ fn clean_token(raw: &str) -> Result<&str, AccountError> {
     Ok(token)
 }
 
-/// Every account, by name.
 pub fn list(state_dir: &Path) -> Vec<Account> {
     let Ok(entries) = std::fs::read_dir(dir(state_dir)) else {
         return Vec::new();
@@ -130,12 +102,10 @@ pub fn list(state_dir: &Path) -> Vec<Account> {
     accounts
 }
 
-/// Whether account `name` exists.
 pub fn exists(state_dir: &Path, name: &str) -> bool {
     validate_name(name).is_ok() && file(state_dir, name).is_file()
 }
 
-/// Store `token` as account `name` (an existing one only with `replace`).
 pub fn add(state_dir: &Path, name: &str, token: &str, replace: bool) -> Result<(), AccountError> {
     validate_name(name)?;
     let token = clean_token(token)?;
@@ -158,7 +128,6 @@ pub fn add(state_dir: &Path, name: &str, token: &str, replace: bool) -> Result<(
         .map_err(|e| AccountError::Io(format!("{}: {e}", path.display())))
 }
 
-/// Delete account `name`.
 pub fn remove(state_dir: &Path, name: &str) -> Result<(), AccountError> {
     validate_name(name)?;
     let path = file(state_dir, name);
@@ -171,7 +140,6 @@ pub fn remove(state_dir: &Path, name: &str) -> Result<(), AccountError> {
     }
 }
 
-/// Account `name`'s token, for a spawn.
 pub fn token(state_dir: &Path, name: &str) -> Result<String, AccountError> {
     validate_name(name)?;
     let path = file(state_dir, name);

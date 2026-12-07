@@ -1,7 +1,3 @@
-//! `GET /api/sessions/{id}/commands`, `GET /api/sessions/{id}/replies`,
-//! `POST /api/sessions/{id}/paste`, and the events socket's `commands` and
-//! `replies` messages.
-
 use super::ApiQuery;
 use super::{ApiJson, ApiResult, AppState, blocking, error_response, text};
 use crate::commands::Command;
@@ -16,18 +12,14 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
-/// Default `limit`.
 pub const DEFAULT_LIMIT: usize = 50;
 
 #[derive(Deserialize)]
 pub(super) struct CommandsQuery {
-    /// Parsed by hand so a bad value gets the API's JSON error.
     limit: Option<String>,
     all: Option<String>,
 }
 
-/// A session's suggested commands, newest first: shell blocks only unless
-/// `all=true`; at most `limit` (1..=500, default 50).
 pub(super) async fn list_commands(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -54,17 +46,13 @@ pub(super) async fn list_commands(
     Ok(Json(list).into_response())
 }
 
-/// Default `limit` of the replies route.
 pub const DEFAULT_REPLIES: usize = 20;
 
 #[derive(Deserialize)]
 pub(super) struct RepliesQuery {
-    /// Parsed by hand so a bad value gets the API's JSON error.
     limit: Option<String>,
 }
 
-/// A session's replies, newest first, each with its Markdown blocks: at
-/// most `limit` (1..=100, default 20).
 pub(super) async fn list_replies(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -90,13 +78,10 @@ pub(super) async fn list_replies(
 #[derive(Deserialize)]
 pub(super) struct PasteRequest {
     text: String,
-    /// Press Enter after the paste.
     #[serde(default)]
     run: bool,
 }
 
-/// Paste text into a running session's terminal (bracketed paste when the
-/// program enabled it; Enter only with `run`).
 pub(super) async fn paste(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -107,8 +92,6 @@ pub(super) async fn paste(
     Ok(Json(outcome).into_response())
 }
 
-/// The events socket's message for commands an agent session just
-/// suggested.
 pub(super) fn event_message(session_id: &str, mut added: Vec<Command>) -> Message {
     added.reverse();
     let fresh = added.first().is_some_and(is_fresh);
@@ -120,9 +103,6 @@ pub(super) fn event_message(session_id: &str, mut added: Vec<Command>) -> Messag
     }))
 }
 
-/// The events socket's message for replies an agent session just wrote
-/// (or a fallback replaced by its transcript line: same `seq`), newest
-/// first.
 pub(super) fn replies_message(session_id: &str, added: Vec<AgentReply>) -> Message {
     let replies: Vec<ReplyView> = added.into_iter().rev().map(ReplyView::from).collect();
     text(json!({

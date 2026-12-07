@@ -1,14 +1,3 @@
-// flywheel hub: loops (vision M7, option A: the loop drawer). A drawer at
-// the right, beside the session view: every loop on the hub, and one
-// loop's state -- deliverables passing (the hero number, form checks
-// apart), its stops (iteration, weekly quota, stall), its iteration track
-// (kept, negative, reverted, failed, running), each iteration's checks
-// (held-out ones labelled; the agent never saw them) and receipts (pages
-// fetched, files edited, commands run, read from telemetry), and a note
-// for the next iteration. Start, pause, and stop are the hub's; creating
-// a loop is `fw hub loop new` (the empty state says how). Protocol:
-// GET /api/loops, POST /api/loops/{id}/{start|pause|stop}, PUT
-// /api/loops/{id}/note.
 "use strict";
 
 window.FwHubLoops = function (ctx) {
@@ -46,7 +35,6 @@ window.FwHubLoops = function (ctx) {
   function open(pick) {
     if (pick) ui.pick = pick;
     render();
-    // Not modal: the session view beside it stays live.
     if (!drawer.open) drawer.show();
     load();
     clearInterval(ui.timer);
@@ -263,7 +251,6 @@ window.FwHubLoops = function (ctx) {
       if (lp.current) body.append(el("p", { className: "lp-sub" }, `it ${lp.current.n} ${lp.current.phase === "working" ? "works in" : "is being checked:"} `, el("button", { type: "button", className: "text-btn", textContent: lp.current.session_name, onclick: () => { drawer.close(); openSession(lp.current.session); } })));
     }
     const note = lp ? noteBox(lp) : null;
-    // A note being typed is not redrawn under the cursor.
     const typing = drawer.querySelector(".lp-note-text") === document.activeElement;
     if (typing && note) {
       drawer.replaceChildren(head(lp), body, drawer.querySelector(".lp-note"));

@@ -1,13 +1,3 @@
-//! Broadcast end to end: real hubs on 127.0.0.1:0, stand-in `claude`s in
-//! real PTYs that log every byte typed into them (raw mode, bracketed
-//! paste on, as the real TUI runs), their statuses driven the way Claude
-//! Code's hooks drive them. One prompt to agents at rest, working,
-//! blocked, and typed into: each sent now or queued (and delivered once
-//! its turn is done), never typed while blocked or typed into; shells and
-//! unknown names refused with why; the provenance header; the
-//! `broadcast.sent` event and activity row; and a broadcast on another
-//! machine through the proxy.
-
 use crate::support;
 
 use flywheel_hub::report::{self, Report};
@@ -26,13 +16,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const WAIT: Duration = Duration::from_secs(60);
-/// The quiet window these hubs use (`queue.typing_quiet`).
 const QUIET: Duration = Duration::from_secs(2);
-/// Long enough for the hub to have delivered if it were going to.
 const WOULD_HAVE: Duration = Duration::from_millis(3000);
 
-/// A stand-in `claude`: per hub session, its environment (`.env`) and
-/// every byte typed into it (`.in`), in raw mode with bracketed paste.
 fn fake_claude(bin: &Path, log: &Path) -> PathBuf {
     let path = bin.join("claude");
     support::write_script(
@@ -47,7 +33,6 @@ fn fake_claude(bin: &Path, log: &Path) -> PathBuf {
     path
 }
 
-/// What the hub types for one delivered prompt.
 fn pasted(text: &str) -> Vec<u8> {
     let mut bytes = flywheel_hub::pty::paste_bytes(text, true);
     bytes.push(b'\r');
@@ -156,7 +141,6 @@ impl TestHub {
         session["id"].as_str().unwrap().to_owned()
     }
 
-    /// A stand-in claude session, up.
     async fn claude(&self, workspace: &str, name: &str) -> Agent {
         let id = self.session(workspace, "claude", name).await;
         let agent = Agent {
@@ -202,7 +186,6 @@ impl TestHub {
     }
 }
 
-/// One stand-in agent session.
 struct Agent {
     id: String,
     log: PathBuf,
@@ -235,7 +218,6 @@ impl Agent {
         }
     }
 
-    /// Run the hook for `event` the way Claude Code does.
     async fn fire(&self, event: &str, detail: Option<&str>) {
         let env = self.env().await;
         report::send(
@@ -283,7 +265,6 @@ impl Agent {
     }
 }
 
-/// The next plugin lifecycle event `name`'s payload.
 async fn lifecycle(events: &mut broadcast::Receiver<HubEvent>, name: &str) -> Value {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -296,7 +277,6 @@ async fn lifecycle(events: &mut broadcast::Receiver<HubEvent>, name: &str) -> Va
     }
 }
 
-/// The result for session `sid` in a broadcast's answer.
 fn result_for<'a>(done: &'a Value, sid: &str) -> &'a Value {
     done["results"]
         .as_array()
@@ -324,9 +304,7 @@ async fn one_prompt_reaches_agents_in_every_state_each_on_its_own_terms() {
     asking.fire("UserPromptSubmit", None).await;
     asking.fire("Notification", Some("permission_prompt")).await;
     hub.status_is(&asking.id, "blocked").await;
-    // Settle the fresh rests, so only typing holds one back.
     sleep(Duration::from_secs(2)).await;
-    // Someone is typing into one of them, its line still half-typed.
     let mut term = hub.ws(&format!("/api/sessions/{}/ws", typed_into.id)).await;
     term.send(Message::Binary(b"wip".to_vec().into()))
         .await
@@ -348,8 +326,6 @@ async fn one_prompt_reaches_agents_in_every_state_each_on_its_own_terms() {
                   rebase on main, then run the tests";
     assert_eq!(done["header"], true);
     assert_eq!(done["bytes"], prompt.len(), "{done}");
-    // The workspace's four agents (the shell is not one of them; named
-    // again, `resting` still gets it once), the shell, and `nope`.
     assert_eq!(done["results"].as_array().unwrap().len(), 6, "{done}");
     assert_eq!(
         done["counts"],
@@ -364,7 +340,6 @@ async fn one_prompt_reaches_agents_in_every_state_each_on_its_own_terms() {
     assert_eq!(result_for(&done, &asking.id)["result"], "queued");
     assert!(why(&asking.id).contains("blocked"), "{}", why(&asking.id));
     assert_eq!(result_for(&done, &typed_into.id)["result"], "queued");
-    // Typed into just now, and its line holds "wip": either holds it.
     let held = why(&typed_into.id);
     assert!(
         held.contains("typed") || held.contains("characters"),
@@ -395,13 +370,11 @@ async fn one_prompt_reaches_agents_in_every_state_each_on_its_own_terms() {
         "{unknown}"
     );
 
-    // The one at rest has it now; the others have not.
     resting.typed_becomes(&pasted(prompt)).await;
     busy.stays(b"").await;
     assert_eq!(asking.typed(), b"");
     assert_eq!(typed_into.typed(), b"wip");
 
-    // One event (plugins and the timeline), every target in it.
     let event = lifecycle(&mut events, "broadcast.sent").await;
     assert_eq!(event["broadcast"]["id"], done["id"]);
     assert_eq!(event["broadcast"]["counts"], done["counts"]);
@@ -429,15 +402,12 @@ async fn one_prompt_reaches_agents_in_every_state_each_on_its_own_terms() {
     assert_eq!(row["workspace"], "api");
     assert!(!row.to_string().contains("rebase on main"), "{row}");
 
-    // Each queued one goes once its agent is done: the busy one when its
-    // turn finishes; the blocked one only after the answer and the turn.
     busy.fire("Stop", None).await;
     busy.typed_becomes(&pasted(prompt)).await;
     asking.fire("PreToolUse", None).await;
     asking.stays(b"").await;
     asking.fire("Stop", None).await;
     asking.typed_becomes(&pasted(prompt)).await;
-    // The half-typed line is cleared: then, once quiet, it goes.
     term.send(Message::Binary(b"\x7f\x7f\x7f".to_vec().into()))
         .await
         .unwrap();
@@ -468,8 +438,6 @@ async fn bad_broadcasts_are_refused_whole() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
         assert!(answer.to_string().contains(needle), "{needle}: {answer}");
     }
-    // A workspace with no agent is a refused target, not an error; the
-    // agent still gets it (queued: its status is not known yet).
     let done = hub
         .post(
             "/api/broadcast",
@@ -520,7 +488,6 @@ async fn a_broadcast_on_another_machine_works_through_the_proxy() {
     assert_eq!(result_for(&done, &one.id)["result"], "sent");
     assert_eq!(result_for(&done, &two.id)["result"], "queued");
     one.typed_becomes(&pasted("from the laptop")).await;
-    // Kept by the hub that owns the sessions.
     assert!(a.hub.queue_views().is_empty());
     let waiting: Vec<_> = b
         .hub
@@ -560,7 +527,6 @@ async fn simultaneous_broadcasts_to_one_resting_agent_type_one_and_queue_the_res
         }
         assert_eq!(r["result"], "queued", "{r}");
         let why = r["why"].as_str().unwrap();
-        // The hub's own paste holds the rest, not "someone typed".
         assert!(!why.contains("typed"), "{why}");
         assert!(
             why.contains("take up the last delivered prompt") || why.contains("queued before it"),
@@ -572,7 +538,6 @@ async fn simultaneous_broadcasts_to_one_resting_agent_type_one_and_queue_the_res
     agent.typed_becomes(&want).await;
     agent.stays(&want).await;
 
-    // The rest go one per finished turn, in the order they were queued.
     let queue = hub.get(&format!("/api/sessions/{}/queue", agent.id)).await;
     let order: Vec<String> = queue["items"]
         .as_array()
@@ -601,7 +566,6 @@ async fn header_names_given_recipients_and_refusals_say_what_happens() {
     hub.status_is(&agent.id, "idle").await;
     sleep(Duration::from_secs(2)).await;
 
-    // One machine's share of a wider broadcast: the header names everyone.
     let done = hub
         .post(
             "/api/broadcast",
@@ -617,7 +581,6 @@ async fn header_names_given_recipients_and_refusals_say_what_happens() {
     assert_eq!(result_for(&done, &agent.id)["result"], "sent", "{done}");
     agent.typed_becomes(&pasted(prompt)).await;
 
-    // A prompt that fits, but not with the header: the error says so.
     let (status, answer) = hub
         .call(
             reqwest::Method::POST,
@@ -630,8 +593,6 @@ async fn header_names_given_recipients_and_refusals_say_what_happens() {
     assert!(message.contains("with the header"), "{message}");
     assert!(message.contains("65500 of them yours"), "{message}");
 
-    // An exited agent is refused, and nothing says the prompt will follow
-    // a relaunch.
     hub.post(&format!("/api/sessions/{}/kill", gone.id), json!({}))
         .await;
     let deadline = Instant::now() + WAIT;

@@ -1,8 +1,5 @@
 use super::*;
 
-/// A fixture screen: Claude Code screens captured from 2.1.306 in a hub
-/// session (`GET /screen`), Codex screens laid out from the codex TUI's
-/// own snapshot tests.
 fn fixture(name: &str) -> Vec<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("detect/fixtures")
@@ -45,7 +42,6 @@ fn bundled_manifests_parse_and_name_their_files() {
 fn claude_rules_read_real_claude_code_screens() {
     let claude = SessionKind::Claude;
     assert_reads(claude, "claude-trust", Some(Blocked), Some("folder_trust"));
-    // The same dialog at a phone's 55 columns: its question wraps.
     assert_reads(
         claude,
         "claude-trust-narrow",
@@ -70,8 +66,6 @@ fn claude_rules_read_real_claude_code_screens() {
         Some(Blocked),
         Some("question"),
     );
-    // The same tool at a phone's 55 columns (2.1.306 on haiku): option
-    // descriptions wrap, a rule sits between the last two options.
     assert_reads(
         claude,
         "claude-ask-question-narrow",
@@ -135,7 +129,6 @@ fn claude_details_and_evidence_come_from_the_screen() {
 #[test]
 fn claude_turn_spinner_reads_working_without_the_footer() {
     let mut rows = fixture("claude-working");
-    // A narrow terminal cut the footer hint.
     for row in &mut rows {
         if row.contains("esc to interrupt") {
             *row = "  ⏸ manual mode on".into();
@@ -182,9 +175,6 @@ fn codex_rules_read_codex_tui_screens() {
     assert_reads(codex, "codex-working", Some(Working), Some("turn_status"));
     assert_reads(codex, "codex-idle", Some(Idle), Some("composer"));
     assert_reads(codex, "codex-interrupted", Some(Idle), Some("composer"));
-    // A subagent's approval (footer adds "or o to open thread"), an MCP
-    // server's (approval overlay and elicitation form), and approvals
-    // whose diff or command pushes the title far above the footer.
     for name in [
         "codex-approval-cross-thread",
         "codex-approval-mcp",
@@ -194,7 +184,6 @@ fn codex_rules_read_codex_tui_screens() {
         assert_reads(codex, name, Some(Blocked), Some("approval"));
     }
     assert_reads(codex, "codex-mcp-form", Some(Blocked), Some("mcp_form"));
-    // The detail names what is approved, not just the question.
     let detail = |name| read(codex, name).detail;
     assert_eq!(
         detail("codex-approval-exec").as_deref(),
@@ -230,32 +219,27 @@ fn codex_rules_read_codex_tui_screens() {
 
 #[test]
 fn blocked_is_strict_quoted_prompts_and_unknown_screens_never_block() {
-    // An answer quoting the approval dialog's text is not the dialog.
     assert_reads(
         SessionKind::Codex,
         "codex-quoted-approval",
         Some(Idle),
         Some("composer"),
     );
-    // A dialog footer alone, or the question alone, is not enough.
     let codex = Manifest::bundled(SessionKind::Codex);
     let footer_only = vec!["  Press enter to confirm or esc to cancel".to_owned()];
     assert_eq!(codex.evaluate(&footer_only).state, None);
     let mut exec = fixture("codex-approval-exec");
     exec.retain(|row| !row.contains("Press enter"));
     assert_ne!(codex.evaluate(&exec).state, Some(Blocked));
-    // The dialog scrolled up into history with the composer back below.
     let mut scrolled = fixture("codex-approval-exec");
     scrolled.extend(fixture("codex-idle"));
     assert_eq!(codex.evaluate(&scrolled).state, Some(Idle));
-    // Unknown screens: no verdict.
     for kind in SessionKind::ALL {
         let manifest = Manifest::bundled(kind);
         assert_eq!(manifest.evaluate(&[]).state, None);
         let noise: Vec<String> = (0..40).map(|i| format!("compiling crate {i}")).collect();
         assert_eq!(manifest.evaluate(&noise), Verdict::default());
     }
-    // A Claude prompt that merely mentions a dialog.
     let mut claude = fixture("claude-idle-manual");
     claude[6] = "❯ why does it ask Do you want to proceed? and 1. Yes".into();
     assert_eq!(
@@ -294,7 +278,6 @@ fn shell_rules_see_password_and_confirm_prompts_on_the_last_line() {
         read(&["me@box:~/code$"]),
         (Some(Idle), Some("prompt".into()))
     );
-    // A password prompt scrolled up is history, not a wait.
     assert_eq!(
         read(&["[sudo] password for me:", "me@box:~$"]),
         (Some(Idle), Some("prompt".into()))
@@ -392,7 +375,6 @@ fn manifests_are_validated() {
         &ok.replace("any = [\"x\"]", &format!("line = ['{long}']")),
         "longer than",
     );
-    // A regex whose compiled program blows the size cap is refused.
     bad(
         &ok.replace("any = [\"x\"]", "line = ['\\w{200}\\w{200}']"),
         "bad regex",
@@ -412,7 +394,6 @@ fn rows_are_cut_and_only_the_live_bottom_is_read() {
         "kind = \"codex\"\nversion = 1\n[[rule]]\nid = \"far\"\nstate = \"blocked\"\nlines = 2\nany = [\"needle\"]\n[[rule]]\nid = \"tail\"\nstate = \"idle\"\nlines = 1\nline = ['x{3}$']\n",
     )
     .unwrap();
-    // Blank rows do not count toward `lines`.
     let rows: Vec<String> = ["needle", "", "", "a", "", "b"]
         .into_iter()
         .map(str::to_owned)
@@ -425,7 +406,6 @@ fn rows_are_cut_and_only_the_live_bottom_is_read() {
     let verdict = manifest.evaluate(&rows);
     assert_eq!(verdict.rule.as_deref(), Some("far"));
     assert_eq!(verdict.evidence[0].row, 2);
-    // A row is read to MAX_LINE_CHARS only.
     let wide = format!("{}xxx", "y".repeat(MAX_LINE_CHARS));
     assert_eq!(manifest.evaluate(&[wide]).state, None);
     let fits = format!("{}xxx", "y".repeat(MAX_LINE_CHARS - 3));
@@ -434,12 +414,9 @@ fn rows_are_cut_and_only_the_live_bottom_is_read() {
 
 fn write(dir: &Path, name: &str, text: &str) {
     std::fs::create_dir_all(dir).unwrap();
-    // A different length every write: the stamp sees the change even
-    // within one mtime tick.
     std::fs::write(dir.join(name), text).unwrap();
 }
 
-/// Let the once-a-second recheck run again.
 fn expire(detection: &Detection) {
     detection.loaded.lock().unwrap().checked.take();
 }
@@ -458,7 +435,6 @@ fn overrides_win_bad_ones_are_reported_and_changes_reload() {
     let custom = "kind = \"codex\"\nversion = 7\n[[rule]]\nid = \"mine\"\nstate = \"blocked\"\ndetail = \"custom\"\nany = [\"approve me\"]\n";
     write(&dir, "codex.toml", custom);
     write(&dir, "gemini.toml", "kind = \"gemini\"\n");
-    // Within the recheck interval nothing is re-read...
     assert_eq!(detection.manifest(SessionKind::Codex).version, 1);
     expire(&detection);
     let codex = detection.manifest(SessionKind::Codex);
@@ -471,7 +447,6 @@ fn overrides_win_bad_ones_are_reported_and_changes_reload() {
     );
     let rows = vec!["please approve me".to_owned()];
     assert_eq!(codex.evaluate(&rows).rule.as_deref(), Some("mine"));
-    // ...other kinds keep their bundled manifest...
     assert_eq!(
         detection.manifest(SessionKind::Claude).origin,
         Origin::Bundled
@@ -481,8 +456,6 @@ fn overrides_win_bad_ones_are_reported_and_changes_reload() {
     assert_eq!(problems[0].path, dir.join("gemini.toml"));
     assert!(problems[0].error.contains("no such kind"));
 
-    // An invalid edit: reported, and the bundled manifest is back in force
-    // (never a half-loaded override).
     write(&dir, "codex.toml", &custom.replace("blocked", "stuck!"));
     expire(&detection);
     assert_eq!(
@@ -501,7 +474,6 @@ fn overrides_win_bad_ones_are_reported_and_changes_reload() {
                 .contains("the bundled codex.toml is used"),
         "{codex_problem:?}"
     );
-    // Fixed again, then removed.
     write(
         &dir,
         "codex.toml",
@@ -516,7 +488,6 @@ fn overrides_win_bad_ones_are_reported_and_changes_reload() {
         Origin::Bundled
     );
 
-    // Oversized files are not read.
     let huge = format!("{custom}# {}\n", "x".repeat(MAX_MANIFEST_BYTES as usize));
     write(&dir, "shell.toml", &huge.replace("codex", "shell"));
     expire(&detection);
@@ -559,7 +530,6 @@ fn explanations_carry_the_rule_evidence_trace_and_note() {
         text.contains("note     idle is not authorization"),
         "{text}"
     );
-    // Nothing matched: the fallback says what that means.
     let e = explain::explain_screen(&detection, SessionKind::Codex, Some(&["make".to_owned()]));
     assert!(
         e.screen
@@ -598,15 +568,12 @@ fn fw_hub_explain_reads_a_saved_screen_against_local_overrides() {
         out.contains("Press enter to confirm or esc to cancel"),
         "{out}"
     );
-    // Each rule's reason is printed whole (its regex is what to fix).
     assert!(
         out.contains(
             "- folder_trust     blocked  condition 1: no line matches '(?i)^\\s*(?:enter continue\\b|press enter to continue\\b)' in the last 1 lines"
         ),
         "{out}"
     );
-    // An override for codex is used (and a broken one for claude is
-    // reported, not used).
     write(
         &state.path().join(OVERRIDE_DIR),
         "codex.toml",
@@ -623,7 +590,6 @@ fn fw_hub_explain_reads_a_saved_screen_against_local_overrides() {
     assert_eq!(json["screen"]["rule"], "edits");
     assert_eq!(json["manifest"]["origin"], "override");
     assert_eq!(json["manifest"]["version"], 3);
-    // A status it sets names the override, not the bundled file.
     let detection = Detection::with_overrides_quiet(state.path());
     assert_eq!(
         detection.manifest(SessionKind::Codex).source_file(),
@@ -639,7 +605,6 @@ fn fw_hub_explain_reads_a_saved_screen_against_local_overrides() {
             .unwrap()
             .ends_with("claude.toml")
     );
-    // --file needs --kind; neither a session nor --file is an error.
     let (code, _, err) = run(&[]);
     assert_eq!(code, 2, "{err}");
     let (mut out, mut err) = (Vec::new(), Vec::new());

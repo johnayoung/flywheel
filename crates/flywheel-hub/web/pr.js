@@ -1,25 +1,11 @@
-// flywheel hub: pull requests and CI. A session whose branch has a pull
-// request shows a badge on its row (number, checks); the Review drawer
-// gets a PR section: state, review decision, mergeability, the checks
-// with status, duration, and link, a failing check's log, and the
-// actions -- ask the agent to fix CI (one tap: pasted at rest, else
-// queued), re-run failed checks, mark ready, merge (confirmed; checks
-// failing or a review missing: only with the PR number typed back).
-//
-// API: GET /api/sessions/{id}/pr[?refresh=1], GET .../pr/log?check=,
-// POST .../pr/fix, POST .../pr/{rerun,ready,merge} ({dry_run} plans,
-// {confirm, force?} runs). Changes arrive as session re-lists (the row's
-// `pr` brief) and `pr.*` activity rows.
 "use strict";
 
 window.FwHubPr = function (ctx) {
   const { el, icon, api, sessionById, toast } = ctx;
 
-  // A view older than this is read again when the section is shown.
   const STALE_MS = 60000;
-  const panels = new Map(); // session id -> {node, data, error, loading, at, brief, logs, busy}
+  const panels = new Map();
 
-  // replaceChildren, skipping the null a conditional child gives.
   const fill = (node, ...children) => node.replaceChildren(...children.filter((c) => c !== null && c !== undefined && c !== false));
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
@@ -30,7 +16,6 @@ window.FwHubPr = function (ctx) {
     return `${Math.floor(secs / 3600)}h ${String(Math.floor((secs % 3600) / 60)).padStart(2, "0")}m`;
   }
 
-  // The brief's tone: merged, closed, fail, pending, pass, none.
   function toneOf(brief) {
     if (brief.state === "merged" || brief.state === "closed") return brief.state;
     const c = brief.checks || {};
@@ -51,11 +36,8 @@ window.FwHubPr = function (ctx) {
   }
 
   const words = (w) => (w ? w.replace(/_/g, " ") : "");
-  // Only a web address becomes a link (never a `javascript:` URL).
   const webLink = (url) => (typeof url === "string" && /^https?:\/\//i.test(url) ? url : null);
   const failingBucket = (c) => c.bucket === "fail" || c.bucket === "cancel";
-
-  // --- the row badge ---------------------------------------------------------
 
   function rowChip(session) {
     const brief = session && session.pr;
@@ -96,8 +78,6 @@ window.FwHubPr = function (ctx) {
     );
   }
 
-  // --- the Review drawer section ---------------------------------------------
-
   function panelOf(id) {
     let panel = panels.get(id);
     if (!panel) {
@@ -108,8 +88,8 @@ window.FwHubPr = function (ctx) {
         loading: false,
         at: 0,
         brief: undefined,
-        logs: new Map(), // check name -> {open, loading, view, error, job, pre, bottom}
-        dueAt: 0, // when the hub asks GitHub again on its own (ms)
+        logs: new Map(),
+        dueAt: 0,
         foot: null,
         busy: "",
       };
@@ -118,7 +98,6 @@ window.FwHubPr = function (ctx) {
     return panel;
   }
 
-  // The section for `session` (re-read when stale or its badge moved).
   function panel(session) {
     if (!session) return null;
     const p = panelOf(session.id);
@@ -139,7 +118,6 @@ window.FwHubPr = function (ctx) {
       p.data = data;
       p.error = "";
       p.dueAt = data.next_check_secs === null || data.next_check_secs === undefined ? 0 : Date.now() + data.next_check_secs * 1000;
-      // A log stays open only under a check still failing in the same job.
       const failing = new Map((data.checks || []).filter(failingBucket).map((c) => [c.name, c.job_id || c.run_id || 0]));
       for (const [name, log] of [...p.logs]) {
         if (!failing.has(name) || (log.job !== undefined && log.job !== failing.get(name))) p.logs.delete(name);
@@ -156,7 +134,6 @@ window.FwHubPr = function (ctx) {
     paint(id);
   }
 
-  // "checked 18s ago · next in 41s", as of now.
   function footText(p) {
     const data = p.data;
     if (!data) return "";
@@ -169,8 +146,6 @@ window.FwHubPr = function (ctx) {
     return [p.busy ? `${p.busy}...` : "", p.loading ? "asking GitHub..." : checked, next].filter(Boolean).join(" · ");
   }
 
-  // Each second: the footers count down; one past its time re-reads the
-  // hub's cache (the watcher asked GitHub by then).
   setInterval(() => {
     const now = Date.now();
     for (const [id, p] of panels) {
@@ -266,7 +241,6 @@ window.FwHubPr = function (ctx) {
         pr.draft ? button("Ready for review…", { action: "ready", ghost: true, busy, onclick: () => act(id, "ready") }) : null,
         button("Merge PR…", {
           action: "merge",
-          // A draft merges only once ready for review.
           ghost: pr.draft || !!failing.length || !!summary.pending,
           disabled: pr.draft,
           busy,
@@ -277,8 +251,6 @@ window.FwHubPr = function (ctx) {
       : null;
     const rows = data.checks.map((check) => checkRow(id, check, open && !noAgent));
     p.foot = el("p", { className: "pr-note pr-foot", textContent: footText(p) });
-    // Open logs keep where they were scrolled to; a new one starts at its
-    // end (where the failure is).
     const scrolls = new Map();
     for (const [name, log] of p.logs) if (log.pre && log.pre.isConnected) scrolls.set(name, log.pre.scrollTop);
     fill(p.node, 
@@ -404,7 +376,6 @@ window.FwHubPr = function (ctx) {
     }
   }
 
-  // A plan's text for a confirm dialog.
   function planText(plan) {
     return [
       ...(plan.details || []),
@@ -453,7 +424,6 @@ window.FwHubPr = function (ctx) {
     }
   }
 
-  // A confirm that needs `word` typed back; resolves to it, or null.
   let typed = null;
   function typedConfirm({ title, body, word }) {
     if (!typed) {
@@ -499,8 +469,6 @@ window.FwHubPr = function (ctx) {
     });
   }
 
-  // --- events ----------------------------------------------------------------
-
   const ROW_TEXT = {
     "pr.checks_failed": ["CI failed", "bad"],
     "pr.checks_passed": ["CI passed", "ok"],
@@ -508,9 +476,6 @@ window.FwHubPr = function (ctx) {
     "pr.merged": ["Merged", "ok"],
   };
 
-  // A journal row (this hub's or a machine's): a `pr.*` one re-reads its
-  // section, toasts, and (alerts on, page in the background) notifies
-  // this device.
   function onActivity(row) {
     if (!row || !ROW_TEXT[row.kind]) return;
     const [title, tone] = ROW_TEXT[row.kind];

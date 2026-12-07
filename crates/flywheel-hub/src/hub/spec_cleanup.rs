@@ -1,23 +1,3 @@
-//! The spec flow closes what it starts. Every build tick works out, from
-//! the stored state alone (the spec, its tasks and draft reviews, whether
-//! each recorded session still exists, `git worktree list` in the spec's
-//! folder), which sessions, worktrees, and branches the flow started are
-//! done with, and ends or removes them. Nothing is queued: a hub that was
-//! down, or a spec finished before this existed, is looked at the same way
-//! on the next tick. A hub that is stopping starts none of it.
-//!
-//! - Ending a session reuses the hub's end at rest (the close checks, the
-//!   same as idle close) for a task that landed, a draft review that
-//!   reported or was superseded, and a spec that reads built or withdrawn:
-//!   a session mid-turn is not cut off, it is ended once at rest. A builder
-//!   or branch reviewer of a task that stopped or was withdrawn is hung up,
-//!   as Withdraw does.
-//! - A worktree goes only when it is clean (no uncommitted or untracked
-//!   file); a branch goes only when `git cherry` finds its patch on the
-//!   folder's branch (fw land may rebase, so its commits there are copies).
-//!   A stopped builder's worktree and branch are always kept.
-//! - Why an item stays is kept in the spec's leftovers (written on change).
-
 use super::specs::BUILD_LOCK;
 use super::{Hub, HubEvent};
 use crate::close::{CloseChoices, SessionChoice, WorktreeChoice};
@@ -31,33 +11,20 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, PoisonError};
 
-/// The spec's own session.
 pub const ROLE_SPEC: &str = "spec";
-/// A draft's reviewer.
 pub const ROLE_DRAFT: &str = "draft_reviewer";
 
-/// What a flow session is due.
 enum Due {
-    /// Not done: why.
     Working(String),
-    /// Done: end it at rest (waiting for it to rest), then remove its record
-    /// (and its worktree when `remove_worktree`).
     End { remove_worktree: bool },
-    /// Stopped or withdrawn: hang it up, then remove its record (and its
-    /// worktree, when clean, when `remove_worktree`).
     HangUp { remove_worktree: bool },
 }
 
-/// What a look at a branch row came to.
 enum Sweep {
-    /// Nothing of it is left.
     Gone,
-    /// It stays; `removable`: it is due for removal but refused (the cause
-    /// may go any time), else kept by design.
     Kept { removable: bool },
 }
 
-/// A session the flow started.
 struct Flow {
     id: String,
     role: String,
@@ -65,11 +32,9 @@ struct Flow {
     due: Due,
 }
 
-/// What may be done with the worktree and branch of a role and task.
 struct Disposition {
     remove_worktree: bool,
     delete_branch: bool,
-    /// Why they stay, when they do.
     why: String,
 }
 
@@ -91,14 +56,11 @@ impl Disposition {
     }
 }
 
-/// What the cleanup reads of one spec.
 struct Ctx {
     spec: Spec,
     tasks: Vec<SpecTask>,
     reviews: Vec<DraftReview>,
-    /// The newest draft version.
     latest: Option<i64>,
-    /// Sessions of specs not yet built or withdrawn.
     open: HashSet<String>,
 }
 
@@ -124,8 +86,6 @@ impl Ctx {
         self.reviews.iter().find(|r| r.version == version)
     }
 
-    /// What may be done with the worktree and branch `role` and `task`
-    /// started.
     fn disposition(&self, role: &str, task: Option<&str>) -> Disposition {
         match (role, task) {
             (build::BUILDER, Some(id)) => match self.task(id) {
@@ -156,7 +116,6 @@ impl Ctx {
         }
     }
 
-    /// What the builder or reviewer `session` of `task` is due.
     fn task_due(&self, role: &str, task: &str, session: &str) -> Due {
         let Some(t) = self.task(task) else {
             return Due::Working(format!("task {task} is gone"));
@@ -168,7 +127,6 @@ impl Ctx {
             t.session_id.as_deref() == Some(session)
         };
         if !current {
-            // A session a Retry left behind.
             return Due::HangUp {
                 remove_worktree: reviewer,
             };
@@ -190,7 +148,6 @@ impl Ctx {
 }
 
 impl Hub {
-    /// The build tick's look at every spec in the store.
     pub(super) fn spec_cleanup_tick(self: &Arc<Self>) {
         if self.stopping() {
             return;
@@ -209,8 +166,6 @@ impl Hub {
             if self.stopping() {
                 return;
             }
-            // The spec, its tasks, reviews, and sessions are read whole, under
-            // the build lock: a start being linked is in all of them or none.
             let read = {
                 let _one = BUILD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
                 let (Ok(spec), Ok(tasks), Ok(reviews)) = (
@@ -244,7 +199,6 @@ impl Hub {
             }
             self.flow_step(ctx, f, now, &mut live_branches, &mut seen);
         }
-        // Session rows of sessions that are gone.
         for row in self.specs.leftovers(&ctx.spec.id).unwrap_or_default() {
             if row.kind == left::SESSION && !seen.contains(&row.item) {
                 self.drop_leftover(&ctx.spec.id, &row.item, left::SESSION);
@@ -256,7 +210,6 @@ impl Hub {
         self.sweep_branches(ctx, &live_branches, now);
     }
 
-    /// Every session the flow started for the spec, with what it is due.
     fn flows_of(&self, ctx: &Ctx) -> Vec<Flow> {
         let mut out: Vec<Flow> = Vec::new();
         let add = |out: &mut Vec<Flow>, flow: Flow| {
@@ -292,8 +245,6 @@ impl Hub {
                     remove_worktree: true,
                 }
             } else if ctx.draft_over(r) {
-                // It reads a draft a newer one replaced: nothing it finds
-                // is used, and it changes no file.
                 Due::HangUp {
                     remove_worktree: true,
                 }
@@ -357,9 +308,6 @@ impl Hub {
         if record.ending.is_some() {
             return say("ending: its work is closed once it has ended");
         }
-        // One reason per look, written before anything is done: the branch
-        // and worktree are known to the sweep before the session goes, so
-        // it can finish or list what the close leaves.
         let keeps = ctx.disposition(&f.role, f.task.as_deref()).why;
         let running = record.state == SessionState::Running;
         let blocked = if running && !hang_up {
@@ -396,17 +344,13 @@ impl Hub {
                 say(&format!("not ended yet: {e}"));
             }
         } else {
-            // Its agent is gone: nothing to wait for.
             if let Some(w) = record.worktree.as_ref().filter(|_| remove_worktree) {
                 if hang_up {
-                    // Its branch stays: it may point at work not landed (the
-                    // sweep decides).
                     let others = self.working_in(&w.path, &f.id);
                     if let Err(why) = remove_clean_worktree(&ctx.spec.folder, &w.path, &others) {
                         say(&format!("kept: {why}"));
                     }
                 } else {
-                    // The close's own checks: clean, and no other session there.
                     let choices = CloseChoices {
                         worktree: WorktreeChoice::Remove,
                         ..Default::default()
@@ -424,9 +368,6 @@ impl Hub {
         }
     }
 
-    /// Why running session `record` may not be ended now (the end waits and
-    /// is looked at again): a lease, a queued message, a watch of its own, or
-    /// not at rest.
     fn end_blocked(&self, record: &SessionRecord) -> Option<String> {
         if !self.leases_of(&record.id).leases.is_empty() {
             return Some("it holds a lease".into());
@@ -446,8 +387,6 @@ impl Hub {
         if waits {
             return Some("it keeps a watch".into());
         }
-        // A question left open to the operator is about work that is over:
-        // it does not keep the session.
         match self.at_rest(record, true) {
             Err(why) if why == crate::status::State::Asking.as_str() => {
                 self.at_rest(record, false).err()
@@ -456,7 +395,6 @@ impl Hub {
         }
     }
 
-    /// The other sessions working in `path` (names).
     fn working_in(&self, path: &Path, except: &str) -> Vec<String> {
         self.store()
             .sessions()
@@ -469,8 +407,6 @@ impl Hub {
             .collect()
     }
 
-    /// Record `reason` for `f`'s session and for the branch and worktree it
-    /// works on.
     fn note_flow(&self, ctx: &Ctx, f: &Flow, record: &SessionRecord, reason: &str, now: i64) {
         let row = |kind: &str, item: String, branch: Option<String>| Leftover {
             spec_id: ctx.spec.id.clone(),
@@ -512,13 +448,9 @@ impl Hub {
         }
     }
 
-    /// Worktrees and branches whose session is gone: remove what is safe,
-    /// keep and explain the rest.
     fn sweep_branches(&self, ctx: &Ctx, live: &HashSet<String>, now: i64) {
         let spec = ctx.spec.id.as_str();
         let folder = ctx.spec.folder.as_path();
-        // Once per run, every task's builder branch is known to the sweep (a
-        // builder whose record went before this ran has no row).
         if self.builds.sweep_once(spec) {
             for t in &ctx.tasks {
                 if let Some(branch) = t.branch.as_deref() {
@@ -544,9 +476,6 @@ impl Hub {
             }
         }
         let rows = self.specs.leftovers(spec).unwrap_or_default();
-        // Only the branches whose turn it is: a kept branch is looked at
-        // again after a growing pause, so git does not run every tick for
-        // work that is kept by design.
         let due: Vec<&Leftover> = rows
             .iter()
             .filter(|r| r.kind == left::BRANCH)
@@ -581,7 +510,6 @@ impl Hub {
         }
     }
 
-    /// One branch row's look: remove what is safe, keep and explain the rest.
     fn sweep_one(
         &self,
         ctx: &Ctx,
@@ -606,7 +534,6 @@ impl Hub {
             Ok((true, _))
         );
         if !exists || current == Some(branch) {
-            // Gone (removed by hand, or deleted by the close).
             self.drop_leftover(spec, branch, left::BRANCH);
             self.drop_branch_worktrees(spec, branch);
             return Sweep::Gone;
@@ -670,7 +597,6 @@ impl Hub {
         Sweep::Kept { removable }
     }
 
-    /// Drop the worktree rows of `branch`.
     fn drop_branch_worktrees(&self, spec: &str, branch: &str) {
         for row in self.specs.leftovers(spec).unwrap_or_default() {
             if row.kind == left::WORKTREE && row.branch.as_deref() == Some(branch) {
@@ -680,8 +606,6 @@ impl Hub {
     }
 }
 
-/// Commits of `branch` whose patch the folder's checked-out branch lacks
-/// (`git cherry`; fw land may rebase, so its commits there are copies).
 fn unlanded_commits(folder: &Path, branch: &str) -> Result<usize, String> {
     match git::git_answer(folder, &["cherry", "HEAD", &format!("refs/heads/{branch}")])? {
         (true, out) => Ok(out.lines().filter(|l| l.starts_with('+')).count()),
@@ -689,8 +613,6 @@ fn unlanded_commits(folder: &Path, branch: &str) -> Result<usize, String> {
     }
 }
 
-/// Remove the worktree at `path` (never forced): refused with the reason
-/// while it holds uncommitted or untracked files.
 fn remove_clean_worktree(folder: &Path, path: &Path, others: &[String]) -> Result<(), String> {
     if !others.is_empty() {
         return Err(format!("{} also work there", others.join(", ")));

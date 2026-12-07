@@ -1,8 +1,3 @@
-//! `fw hub close SESSION [--remove-worktree] [--clean-build] [--report
-//! PATH] [--dry-run]`: the operator's close (see [`crate::close`]): the
-//! session's checklist, or its end at rest with the cleanups that lose
-//! nothing.
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::{find_session, query_escape};
 use crate::util::Canonical;

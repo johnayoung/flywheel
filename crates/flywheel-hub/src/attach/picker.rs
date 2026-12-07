@@ -1,9 +1,3 @@
-//! The session picker of `fw hub attach`: workspaces > sessions with live
-//! agent status, on the alternate screen (ratatui). `/` filters by session,
-//! kind, or workspace name; scrolled, the selected rows' workspace stays
-//! pinned on top. Sessions are made, ended, and relaunched with `fw hub
-//! new|kill|relaunch` or in the web UI.
-
 use super::{Ev, HubView, status_counts};
 use crate::util::str_field as str_of;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -18,18 +12,14 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-/// What the picker ended with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Picked {
     Attach(String),
-    /// Back to the session it was opened from.
     Back,
     Quit,
-    /// The program must end (a signal, the hub went away): the reason.
     Abort(String),
 }
 
-/// One line of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
     Workspace {
@@ -42,13 +32,10 @@ pub enum Row {
         kind: String,
         state: String,
         status: Option<String>,
-        /// The server holds its terminal (attachable).
         live: bool,
     },
 }
 
-/// The list: each workspace (in hub order) with its sessions, then any
-/// session whose workspace is not listed.
 pub fn rows(view: &HubView) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut placed = std::collections::HashSet::new();
@@ -94,9 +81,6 @@ pub fn rows(view: &HubView) -> Vec<Row> {
     rows
 }
 
-/// `rows` narrowed to those matching `query` (case-insensitive): sessions
-/// whose name or kind matches, and every session of a workspace whose name
-/// does; each under its workspace's header.
 pub fn filter_rows(rows: Vec<Row>, query: &str) -> Vec<Row> {
     let query = query.to_lowercase();
     if query.is_empty() {
@@ -104,8 +88,6 @@ pub fn filter_rows(rows: Vec<Row>, query: &str) -> Vec<Row> {
     }
     let hit = |s: &str| s.to_lowercase().contains(&query);
     let mut out = Vec::new();
-    // The current header: the row, whether its name matches, whether it
-    // is in `out` yet.
     let mut header: Option<(Row, bool, bool)> = None;
     for row in rows {
         match &row {
@@ -130,10 +112,8 @@ pub fn filter_rows(rows: Vec<Row>, query: &str) -> Vec<Row> {
     out
 }
 
-/// `running`, `exited 0`, `killed (Hangup)`, `stopped`, ...
 fn process_state(session: &Value) -> String {
     let label = crate::script::state_label(session);
-    // The agent status has its own column.
     match label.split_once(" (") {
         Some(("running", _)) => "running".into(),
         _ => label,
@@ -158,18 +138,14 @@ fn selectable(row: &Row) -> bool {
     matches!(row, Row::Session { .. })
 }
 
-/// The picker's state between draws.
 #[derive(Default)]
 struct Picker {
     rows: Vec<Row>,
     selected: Option<usize>,
     want: Option<String>,
     message: Option<String>,
-    /// The `/` filter.
     query: String,
-    /// Typing the filter.
     editing: bool,
-    /// The first row on screen.
     offset: usize,
 }
 
@@ -184,7 +160,6 @@ impl Picker {
                     .position(|r| matches!(r, Row::Session { id: i, .. } if *i == id))
             })
             .or_else(|| {
-                // The first attachable session, else the first at all.
                 self.rows
                     .iter()
                     .position(|r| matches!(r, Row::Session { live: true, .. }))
@@ -233,8 +208,6 @@ impl Picker {
     }
 }
 
-/// Run the picker until a choice. `current`: the session it was opened
-/// from (preselected; Esc returns to it).
 pub fn pick(
     view: &Arc<Mutex<HubView>>,
     events: &Receiver<Ev>,
@@ -275,13 +248,11 @@ fn run(
         if let Err(e) = drawn {
             return Picked::Abort(format!("cannot draw: {e}"));
         }
-        // Hub changes and signals.
         let mut changed = false;
         while let Ok(ev) = events.try_recv() {
             match ev {
                 Ev::Hub => changed = true,
                 Ev::Terminate(why) => return Picked::Abort(why),
-                // A stale session's traffic, or a resize (redrawn anyway).
                 _ => {}
             }
         }
@@ -367,8 +338,6 @@ fn on_key(picker: &mut Picker, key: KeyEvent, can_go_back: bool) -> Option<Picke
     None
 }
 
-/// `s` cut to `max` columns, an ellipsis marking the cut, padded to
-/// `max`.
 fn fit(s: &str, max: usize) -> String {
     use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
     let mut out = String::new();
@@ -391,8 +360,6 @@ fn fit(s: &str, max: usize) -> String {
     out
 }
 
-/// Column widths `(name, kind, state)`: each as wide as its widest entry,
-/// within a cap.
 fn columns(rows: &[Row]) -> (usize, usize, usize) {
     use unicode_width::UnicodeWidthStr;
     let mut widths = (4, 4, 5);
@@ -409,14 +376,11 @@ fn columns(rows: &[Row]) -> (usize, usize, usize) {
     (widths.0.min(32), widths.1.min(20), widths.2.min(18))
 }
 
-/// The rows on screen in `height` lines: the first row index, and the
-/// header pinned above them (the selected rows' workspace, scrolled off).
 fn window(picker: &mut Picker, height: usize) -> (usize, Option<usize>) {
     let len = picker.rows.len();
     let height = height.max(1);
     let selected = picker.selected.unwrap_or(0).min(len.saturating_sub(1));
     let mut offset = picker.offset.min(len.saturating_sub(1));
-    // A selected first session shows its header too.
     let top =
         if selected > 0 && matches!(picker.rows.get(selected - 1), Some(Row::Workspace { .. })) {
             selected - 1
@@ -440,7 +404,6 @@ fn window(picker: &mut Picker, height: usize) -> (usize, Option<usize>) {
     }
 }
 
-/// The header of the workspace row `at` belongs to, when `at` is not it.
 fn header_above(rows: &[Row], at: usize) -> Option<usize> {
     if !matches!(rows.get(at), Some(Row::Session { .. })) {
         return None;
@@ -664,7 +627,6 @@ mod tests {
         assert_eq!(picker.selected_id().as_deref(), Some("s1"));
         picker.edge(true);
         assert_eq!(picker.selected_id().as_deref(), Some("s3"));
-        // A stopped session is listed but not attachable.
         let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(on_key(&mut picker, key, false), None);
         assert!(picker.message.as_deref().unwrap().contains("relaunch"));
@@ -701,7 +663,6 @@ mod tests {
             ["# alpha", "shell", "# beta", "old"]
         );
         assert!(filter_rows(rows(&view()), "zzz").is_empty());
-        // Typed with `/`; Esc clears it before it means back.
         let mut picker = Picker::default();
         let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
         on_key(&mut picker, key('/'), true);
@@ -739,7 +700,6 @@ mod tests {
             .filter(|r| matches!(r, Row::Session { .. }))
             .map(text)
             .collect();
-        // The state column starts at the same place on every line.
         let at: Vec<usize> = lines
             .iter()
             .map(|l| {

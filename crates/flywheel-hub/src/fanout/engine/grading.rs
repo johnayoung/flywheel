@@ -1,6 +1,3 @@
-//! Grading: resume what the last hub left, follow the agents' turns,
-//! queue gradings and run them on the worker threads.
-
 use super::{Fanouts, IDLE_WAIT, Job, JobEnd, TREE_CACHE, session_map};
 use crate::fanout::facts::{self};
 use crate::fanout::{
@@ -16,9 +13,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::RecvError;
 
 impl Fanouts {
-    /// Pick up where the last hub process left off (gradings it did not
-    /// finish run again; turns finished meanwhile are graded), then follow
-    /// the hub's agents and run gradings until the hub goes away.
     pub fn start(self: &Arc<Self>) -> std::io::Result<()> {
         let hub = self
             .hub
@@ -76,8 +70,6 @@ impl Fanouts {
         Ok(())
     }
 
-    /// Follow the hub's events: finished turns and ended agents queue
-    /// gradings.
     fn follow(self: Arc<Self>, mut events: tokio::sync::broadcast::Receiver<HubEvent>) {
         loop {
             match events.blocking_recv() {
@@ -107,7 +99,6 @@ impl Fanouts {
         }
     }
 
-    /// The fan-out and candidate a session is, if any.
     fn candidate_of(hub: &Hub, session_id: &str) -> Option<(String, Candidate)> {
         hub.store().fanouts().iter().find_map(|f| {
             f.candidates
@@ -117,7 +108,6 @@ impl Fanouts {
         })
     }
 
-    /// A status change: a new finished turn queues a grading.
     pub(crate) fn on_turn(&self, session_id: &str) {
         let Some(hub) = self.hub.upgrade() else {
             return;
@@ -148,8 +138,6 @@ impl Fanouts {
         let _ = self.queue(&hub, &fanout, &candidate.label, Trigger::Done);
     }
 
-    /// Sessions changed: a candidate whose agent ended before it was ever
-    /// graded is graded as it is.
     pub(crate) fn on_sessions(&self) {
         let Some(hub) = self.hub.upgrade() else {
             return;
@@ -180,8 +168,6 @@ impl Fanouts {
         }
     }
 
-    /// Ask for a grading of `label` (`false`: one is pending already, or
-    /// it was cleaned up).
     pub(crate) fn queue(
         &self,
         hub: &Hub,
@@ -216,7 +202,6 @@ impl Fanouts {
         Ok(queued)
     }
 
-    /// A grading worker: run jobs until the hub goes or gradings stop.
     fn work(self: Arc<Self>) {
         loop {
             if self.control.is_stopped() || self.hub.strong_count() == 0 {
@@ -235,7 +220,6 @@ impl Fanouts {
             };
             let Some(job) = job else { continue };
             let Some(cancel) = self.control.begin(IDLE_WAIT) else {
-                // Paused (a handoff) or stopped: it stays pending.
                 self.inner().queue.push_front(job);
                 continue;
             };
@@ -255,7 +239,6 @@ impl Fanouts {
         }
     }
 
-    /// Run one grading and record it.
     fn grade_one(&self, hub: &Arc<Hub>, job: &Job, cancel: &Cancel) -> JobEnd {
         let (id, label) = job;
         let Ok(fanout) = hub.store().fanout(id).cloned() else {
@@ -286,8 +269,6 @@ impl Fanouts {
         let dir = candidate.worktree.path.clone();
         let before = facts::tree_state(&self.tools, &dir);
         let mut error = before.as_ref().err().cloned();
-        // Its own work: from where it left the base (the fan-out's commit,
-        // or the base's newer tip once rebased onto it).
         let since = facts::merge_base(&self.tools, &dir, &fanout.base)
             .unwrap_or_else(|| fanout.base_sha.clone());
         let (diff, changed) = match &before {
@@ -302,9 +283,6 @@ impl Fanouts {
             }
             Err(_) => Default::default(),
         };
-        // Checks git status cannot be trusted with: tracked files flagged
-        // out of its sight, protected files compared by content, and the
-        // grader scripts the fan-out pinned.
         let mut hashed: Vec<String> = Vec::new();
         if error.is_none() {
             match facts::hidden_paths(&self.tools, &dir) {
@@ -321,7 +299,6 @@ impl Fanouts {
                 Err(e) => error = Some(e),
             }
         }
-        // Errors no agent can fix: the board offers it no Ask to fix.
         let mut operator = false;
         if error.is_none()
             && let Some(why) = super::pins_broken(&fanout.pins)
@@ -345,8 +322,6 @@ impl Fanouts {
                     };
                     match runner.run(&request, cancel) {
                         Ok(mut runs) => {
-                            // Held out is the fan-out's to say, not the
-                            // runner's.
                             for (run, spec) in runs.iter_mut().zip(&fanout.graders) {
                                 run.held_out = spec.held_out;
                             }
@@ -365,7 +340,6 @@ impl Fanouts {
             self.unstart(hub, id, label);
             return JobEnd::Cancelled;
         }
-        // The graders not run (the first failure ends a run).
         for spec in fanout.graders.iter().skip(graders.len()) {
             graders.push(GraderRun::skipped(spec));
         }
@@ -396,8 +370,6 @@ impl Fanouts {
             error.is_none() && tampered.is_empty() && graders.iter().all(GraderRun::passed);
         for run in &mut graders {
             if run.passed() {
-                // Only a failure's output is shown or pasted: a pass keeps
-                // none (state.json stays small).
                 run.stdout.clear();
                 run.stderr.clear();
                 run.stdout_truncated = false;
@@ -443,7 +415,6 @@ impl Fanouts {
         self.inner().trees.remove(&dir);
         let saved = recorded.is_ok();
         if saved {
-            // What its graders said, on the session the work is in.
             let verdict = if passed { "pass" } else { "fail" };
             hub.set_hub_label(
                 &candidate.session_id,
@@ -469,10 +440,6 @@ impl Fanouts {
         JobEnd::Graded
     }
 
-    /// `fanout.finished` (for plugins) when the grading just recorded left
-    /// the fan-out settled: no agent at work, nothing queued or grading.
-    /// Each grading that settles it announces it again (a re-grade, a fix
-    /// round's grade).
     fn announce_if_settled(&self, hub: &Arc<Hub>, id: &str) {
         let Ok(fanout) = hub.store().fanout(id).cloned() else {
             return;
@@ -496,7 +463,6 @@ impl Fanouts {
         hub.emit_lifecycle("fanout.finished", super::finished_payload(&view));
     }
 
-    /// A cancelled grading is queued again, not running.
     fn unstart(&self, hub: &Hub, id: &str, label: &str) {
         let _ = hub.store().update_fanout(id, |f| {
             if let Some(p) = f.candidate_mut(label).and_then(|c| c.pending.as_mut()) {

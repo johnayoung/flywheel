@@ -1,13 +1,3 @@
-//! VS Code multi-root workspace files (`*.code-workspace`): parsing them
-//! into hub workspace folders, and finding them on disk for the UI's
-//! import picker.
-//!
-//! The format is JSONC (comments, trailing commas). Each entry of
-//! `folders` has a `path` (absolute, or relative to the file's directory)
-//! or a `uri`, plus an optional display `name`. Entries the hub cannot use
-//! (remote URIs, Windows paths) are reported as skipped, never dropped
-//! silently.
-
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -15,19 +5,12 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-/// The file extension VS Code gives workspace files.
 pub const EXTENSION: &str = ".code-workspace";
-/// Largest workspace file read (they are a few KiB in practice).
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
-/// How deep [`discover`] looks below its root by default.
 pub const DEFAULT_SEARCH_DEPTH: usize = 3;
-/// Directories [`discover`] visits at most (bounds a huge tree).
 pub const MAX_SEARCH_DIRS: usize = 20_000;
-/// Files [`discover`] returns at most.
 pub const MAX_SEARCH_FILES: usize = 500;
 
-/// Directory names [`discover`] never descends into: build output and
-/// dependency trees, which are large and hold no workspace files of yours.
 const SKIP_DIRS: &[&str] = &[
     "node_modules",
     "target",
@@ -38,61 +21,40 @@ const SKIP_DIRS: &[&str] = &[
     "build",
 ];
 
-/// A parsed workspace file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CodeWorkspace {
-    /// The file name without `.code-workspace`.
     pub name: String,
-    /// Usable folder entries, in file order (paths resolved, not yet
-    /// checked against the disk).
     pub folders: Vec<CodeFolder>,
-    /// Entries that name no local directory, with why.
     pub skipped: Vec<Skipped>,
 }
 
-/// One folder entry, resolved to an absolute path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CodeFolder {
-    /// Its place in the file's `folders` (0-based).
     #[serde(skip)]
     pub index: usize,
-    /// The entry as written (`path` or `uri`), for reports.
     pub entry: String,
-    /// Absolute, lexically normalized (`.`/`..` folded) path.
     pub path: PathBuf,
-    /// The entry's `name` label.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
 
-/// An entry that was not imported.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Skipped {
-    /// Its place in the file's `folders` (0-based), for reporting in file
-    /// order.
     #[serde(skip)]
     pub index: usize,
-    /// The entry as written (`path` or `uri`; `#N` for an entry with
-    /// neither).
     pub entry: String,
-    /// The resolved path, when there is one (a folder that does not exist).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
     pub reason: String,
 }
 
-/// What resolving paths needs from the environment.
 #[derive(Debug, Clone, Default)]
 pub struct ResolveEnv {
-    /// `$HOME`, for `~/...` paths.
     pub home: Option<PathBuf>,
-    /// The WSL distro this runs in (`$WSL_DISTRO_NAME`): a Windows VS Code
-    /// file's `vscode-remote://wsl+<distro>/...` folders are local here.
     pub wsl_distro: Option<String>,
 }
 
 impl ResolveEnv {
-    /// This process's environment.
     pub fn current() -> Self {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         Self {
@@ -102,8 +64,6 @@ impl ResolveEnv {
     }
 }
 
-/// The workspace name a file implies: its name without `.code-workspace`
-/// (or its stem, for a file named otherwise).
 pub fn default_name(file: &Path) -> Option<String> {
     let name = file.file_name()?.to_str()?;
     let stem = match name.strip_suffix(EXTENSION) {
@@ -113,16 +73,13 @@ pub fn default_name(file: &Path) -> Option<String> {
     (!stem.trim().is_empty()).then(|| stem.to_owned())
 }
 
-/// Read and parse the workspace file at `file` (absolute).
 pub fn read(file: &Path, env: &ResolveEnv) -> Result<CodeWorkspace, String> {
     let shown = file.display();
-    // Checked before opening: opening a FIFO blocks until a writer comes.
     let meta = fs::metadata(file).map_err(|e| format!("{shown}: {e}"))?;
     if !meta.is_file() {
         return Err(format!("{shown} is not a file"));
     }
     let opened = open_nonblocking(file).map_err(|e| format!("{shown}: {e}"))?;
-    // It may have been swapped for something else between the two looks.
     if !opened
         .metadata()
         .map_err(|e| format!("{shown}: {e}"))?
@@ -145,8 +102,6 @@ pub fn read(file: &Path, env: &ResolveEnv) -> Result<CodeWorkspace, String> {
     parse(&text, file, env).map_err(|e| format!("{shown}: {e}"))
 }
 
-/// Open `file` read-only without blocking on a FIFO (`O_NONBLOCK`; for a
-/// regular file it changes nothing).
 fn open_nonblocking(file: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -158,8 +113,6 @@ fn open_nonblocking(file: &Path) -> std::io::Result<fs::File> {
     options.open(file)
 }
 
-/// Parse workspace file text; `file` (absolute) anchors relative paths and
-/// names the workspace.
 pub fn parse(text: &str, file: &Path, env: &ResolveEnv) -> Result<CodeWorkspace, String> {
     let name = default_name(file).ok_or_else(|| "cannot name a workspace from it".to_owned())?;
     let base = file
@@ -213,7 +166,6 @@ pub fn parse(text: &str, file: &Path, env: &ResolveEnv) -> Result<CodeWorkspace,
     })
 }
 
-/// A Windows drive (`C:\...`, `C:/...`) or UNC (`\\host\...`) path.
 fn is_windows_path(path: &str) -> bool {
     let bytes = path.as_bytes();
     (bytes.len() >= 3
@@ -273,7 +225,6 @@ fn resolve_uri(uri: &str, env: &ResolveEnv) -> Result<PathBuf, String> {
     Ok(normalize(Path::new(&decoded)))
 }
 
-/// `%XX` escapes decoded (UTF-8); `None` when malformed.
 fn percent_decode(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -291,8 +242,6 @@ fn percent_decode(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Fold `.` and `..` components lexically (an absolute path's `..` at the
-/// root stays at the root).
 fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -309,9 +258,6 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// JSONC to JSON: `//` and `/* */` comments outside strings removed
-/// (newlines kept, so error positions still point at the right line) and
-/// trailing commas before `}` / `]` dropped.
 pub fn strip_jsonc(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut code = String::with_capacity(text.len());
@@ -360,8 +306,6 @@ pub fn strip_jsonc(text: &str) -> String {
             }
         }
     }
-    // Second pass: a comma whose next significant character closes the
-    // object or array is dropped.
     let chars: Vec<char> = code.chars().collect();
     let mut out = String::with_capacity(code.len());
     let mut in_string = false;
@@ -394,20 +338,12 @@ pub fn strip_jsonc(text: &str) -> String {
     out
 }
 
-/// Workspace files found under a root.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Discovery {
-    /// Sorted.
     pub files: Vec<PathBuf>,
-    /// The search stopped at [`MAX_SEARCH_DIRS`] or [`MAX_SEARCH_FILES`].
     pub truncated: bool,
 }
 
-/// Find `*.code-workspace` files in `root` and directories up to
-/// `max_depth` levels below it, breadth first. Hidden directories, build
-/// and dependency trees ([`SKIP_DIRS`]), and symlinked directories are not
-/// entered; symlinked files are listed. Unreadable directories are passed
-/// over.
 pub fn discover(root: &Path, max_depth: usize) -> Discovery {
     let mut found = Discovery::default();
     let mut queue = VecDeque::from([(root.to_path_buf(), 0usize)]);
@@ -483,7 +419,6 @@ mod tests {
         assert_eq!(value["folders"][0]["name"], "x /* y */");
         assert_eq!(value["folders"][1]["path"], "c\"//d");
         assert_eq!(value["settings"]["k"], serde_json::json!([1, 2]));
-        // Comments keep line numbers for errors.
         assert_eq!(strip_jsonc("/*a\nb*/x").lines().count(), 2);
     }
 
@@ -574,7 +509,6 @@ mod tests {
                 .contains("no \"folders\"")
         );
         assert!(parse("{\"folders\": []}", Path::new("rel.code-workspace"), &env()).is_err());
-        // A byte-order mark is fine.
         assert!(parse("\u{feff}{\"folders\": []}", file, &env()).is_ok());
     }
 

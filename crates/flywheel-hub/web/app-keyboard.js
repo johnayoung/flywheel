@@ -1,8 +1,4 @@
-// flywheel hub web client: the command palette, keyboard shortcuts,
-// and the header's data-action buttons.
 "use strict";
-
-// --- command palette -------------------------------------------------
 
 const palette = {
   items: [],
@@ -12,7 +8,6 @@ const palette = {
 
 function paletteCommands() {
   const attached = sessionById(state.attached);
-  // Hints name the keys in force (Settings: keyboard).
   const k = (id) => settings.keyOf(id);
   const prefixLabel = k("prefix.arm") || "(unbound)";
   const jump = (settings.keymap()["session.jump"] || [])[0] || "";
@@ -127,7 +122,6 @@ function paletteCommands() {
   return items;
 }
 
-// Subsequence match; returns [score, matched indices] or null.
 function fuzzy(query, text) {
   if (!query) return [0, []];
   const q = query.toLowerCase();
@@ -226,8 +220,6 @@ function markPalette() {
 
 const paletteOpen = () => !$("#palette").hidden;
 
-// `query`: a filter to start from. `items`: a list of its own (the
-// quick-launch list) instead of every command, with `placeholder`.
 function openPalette(query, items, placeholder) {
   explain.close();
   palette.items = items || paletteCommands();
@@ -276,8 +268,6 @@ $("#palette").addEventListener("mousedown", (event) => {
   if (event.target === $("#palette")) closePalette();
 });
 
-// --- keyboard --------------------------------------------------------
-
 function jumpBy(delta) {
   const live = attachable();
   if (!live.length) return;
@@ -288,9 +278,6 @@ function jumpBy(delta) {
 
 const ARROWS = { ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down" };
 
-// The tmux-style prefix (off unless turned on: Settings, or palette "Pane
-// prefix"): its key (default Ctrl+B), then one key. The prefix key twice
-// sends it to the terminal.
 const prefix = { on: settings.get("keyboard.pane_prefix", false) === true, armed: false, timer: 0 };
 function armPrefix(armed) {
   prefix.armed = armed;
@@ -303,7 +290,6 @@ function setPrefixOn(on) {
   armPrefix(false);
 }
 
-// The control character a Ctrl+letter key sends (Ctrl+B -> ^B), or "".
 function controlChar(event) {
   const m = /^Key([A-Z])$/.exec(event.code);
   return event.ctrlKey && m ? String.fromCharCode(m[1].charCodeAt(0) - 64) : "";
@@ -314,7 +300,6 @@ const isPrefixKey = (event) => {
   return !!hit && hit.id === "prefix.arm";
 };
 
-// What each prefix action does (index: the nth of a 1..9 range).
 const PREFIX_ACTIONS = {
   "prefix.split_right": () => splitWithShell(focusedPane(), "right"),
   "prefix.split_down": () => splitWithShell(focusedPane(), "down"),
@@ -351,7 +336,6 @@ const PREFIX_ACTIONS = {
   "prefix.help": () => settings.showKeys(),
 };
 
-// Returns true when the key was the prefix's (and is consumed).
 function prefixKey(event) {
   if (!prefix.on || phone()) return false;
   if (!prefix.armed) {
@@ -376,8 +360,6 @@ function prefixKey(event) {
   return true;
 }
 
-// What each global action does; returning false leaves the key to the
-// terminal (the action does not apply here and now).
 const GLOBAL_ACTIONS = {
   "session.new": () => openSessionDialog(),
   "workspace.new": () => openWorkspaceDialog(),
@@ -389,7 +371,6 @@ const GLOBAL_ACTIONS = {
   },
   "session.next": () => jumpBy(1),
   "session.prev": () => jumpBy(-1),
-  // The list's filter box (the list shown first if it was folded away).
   "list.filter": () => {
     if (state.listHidden) {
       state.listHidden = false;
@@ -446,8 +427,6 @@ const GLOBAL_ACTIONS = {
   "keys.show": () => settings.showKeys(),
 };
 
-// Capture phase: runs before xterm sees the key, so hub shortcuts never
-// reach the shell. Every binding comes from the keymap (Settings).
 window.addEventListener(
   "keydown",
   (event) => {
@@ -457,7 +436,6 @@ window.addEventListener(
       event.preventDefault();
       event.stopPropagation();
       if (paletteOpen()) {
-        // Again inside the palette: the key itself, to the terminal.
         closePalette();
         const literal = controlChar(event);
         if (focusedPane() && literal) focusedPane().input(literal);
@@ -484,16 +462,8 @@ window.addEventListener(
   true,
 );
 
-// --- session references ----------------------------------------------
-
-// How much of a referenced session's output a reference reads or a paste
-// takes: the last lines of its scrollback and screen.
 const REFERENCE_LINES = 200;
 
-// Put another session into the focused one's input, typed at its cursor
-// (nothing is submitted): a live reference its agent reads when it needs
-// to (`fw hub read`, against the hub both run on), or that session's
-// recent output, pasted.
 function referenceSession() {
   const pane = focusedPane();
   const target = pane && pane.term && sessionById(pane.sessionId);
@@ -519,8 +489,6 @@ function referenceSession() {
 
 function referenceMenu(pane, target, source) {
   const items = [];
-  // `fw hub read` inside the target reaches its own hub: a session on
-  // another machine is only reachable from there by pasting its output.
   if ((source.machine || "") === (target.machine || "")) {
     items.push({
       group: "Reference",
@@ -563,8 +531,6 @@ async function pasteOutput(pane, target, source) {
   typeInto(pane, target, `Output of the hub session "${source.name}" (last ${lines.length} lines):\n${fence}\n${lines.join("\n")}\n${fence}\n`);
 }
 
-// As a paste (bracketed when the program asked), so nothing in the text
-// submits the line; refused when the pane moved on to another session.
 function typeInto(pane, target, text) {
   if (pane.disposed || !pane.term || pane.sessionId !== target.id) {
     commands.toast(`${target.name} is no longer in that pane.`, { tone: "bad" });
@@ -573,8 +539,6 @@ function typeInto(pane, target, text) {
   pane.term.paste(text);
   pane.term.focus();
 }
-
-// --- chrome actions --------------------------------------------------
 
 async function logout() {
   pwa.forget();

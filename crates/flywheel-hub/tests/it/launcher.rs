@@ -1,10 +1,3 @@
-//! The agent launcher end to end: a real hub on 127.0.0.1:0, real PTYs
-//! running scripted stand-ins for `claude` and `codex` that record the
-//! exact argv they were started with (NUL-separated, so a multi-line
-//! prompt is one argument), launch templates over the HTTP API, and token
-//! usage read from a transcript the stand-in writes where Claude Code
-//! would, pushed over the events WebSocket and rolled up by `/api/usage`.
-
 use crate::support;
 
 use flywheel_hub::remote::RuntimeInfo;
@@ -29,8 +22,6 @@ struct TestHub {
     server: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 }
 
-/// A stand-in agent CLI: records its argv (NUL-separated) in
-/// `<dir>/<name>.args`, then runs `body`.
 fn fake_agent(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     let dump = dir.join(format!("{name}.args"));
@@ -58,7 +49,6 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(output.status.success(), "git {args:?}");
 }
 
-/// `fw hub ARGS --state-dir <the test hub's>`: (exit code, stdout, stderr).
 async fn cli(hub: &TestHub, args: &[&str]) -> (i32, String, String) {
     let mut args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
     args.push("--state-dir".into());
@@ -81,7 +71,6 @@ impl TestHub {
         Self::start_agents(dir, claude, "exec sleep 600").await
     }
 
-    /// With stand-ins running `claude` and `codex` (shell bodies).
     async fn start_agents(dir: tempfile::TempDir, claude: &str, codex: &str) -> Self {
         flywheel_hub::install_crypto_provider();
         let repo = dir.path().join("repo");
@@ -105,7 +94,6 @@ impl TestHub {
         let token = hub.token().expose().to_owned();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        // `fw hub <verb> --state-dir` finds this hub by its runtime file.
         RuntimeInfo {
             pid: std::process::id(),
             listen: addr,
@@ -179,7 +167,6 @@ impl TestHub {
         created["id"].as_str().unwrap().to_owned()
     }
 
-    /// The argv the stand-in `name` was last started with (consumed).
     async fn launched(&self, name: &str) -> Vec<String> {
         let path = self.dir.path().join(format!("{name}.args"));
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -242,8 +229,6 @@ async fn agents_launch_with_their_first_prompt_model_and_permission_mode() {
     );
     let settings: Value = serde_json::from_str(&args[3]).unwrap();
     assert!(settings["hooks"]["Stop"].is_array());
-    // Options after the hub's wiring; the prompt last, one argument,
-    // after `--` (so `-p ...` is not read as a flag).
     assert_eq!(
         args[4..],
         [
@@ -256,8 +241,6 @@ async fn agents_launch_with_their_first_prompt_model_and_permission_mode() {
         ]
     );
 
-    // Relaunched: the same options, but the prompt was the first turn
-    // only. With a transcript on disk it resumes.
     hub.ok(
         reqwest::Method::POST,
         &format!("/api/sessions/{id}/kill"),
@@ -285,7 +268,6 @@ async fn agents_launch_with_their_first_prompt_model_and_permission_mode() {
         ["--model", "opus", "--permission-mode", "acceptEdits"]
     );
 
-    // Codex: model, approval policy, sandbox, then the prompt.
     hub.ok(
         reqwest::Method::POST,
         "/api/sessions",
@@ -298,7 +280,6 @@ async fn agents_launch_with_their_first_prompt_model_and_permission_mode() {
     let args = hub.launched("codex").await;
     assert_eq!(args[0], "-c");
     assert!(args[1].starts_with("notify=["), "{}", args[1]);
-    // Its artifacts dir is a sandbox writable root.
     assert_eq!(args[2], "-c");
     assert!(
         args[3].starts_with("sandbox_workspace_write.writable_roots=["),
@@ -319,7 +300,6 @@ async fn agents_launch_with_their_first_prompt_model_and_permission_mode() {
         ]
     );
 
-    // Refused before anything starts.
     for (body, needle) in [
         (json!({ "kind": "shell", "model": "opus" }), "shell"),
         (json!({ "kind": "shell", "prompt": "hi" }), "prompt"),
@@ -372,7 +352,6 @@ async fn templates_are_saved_listed_replaced_and_removed_and_survive_a_restart()
         Some(json!({ "name": "Review", "kind": "codex", "approval": "never", "sandbox": "read-only" })),
     )
     .await;
-    // Same name again: refused unless it says to replace.
     let (status, error) = hub
         .call(
             reqwest::Method::POST,
@@ -387,8 +366,6 @@ async fn templates_are_saved_listed_replaced_and_removed_and_survive_a_restart()
         Some(json!({ "name": "Fix tests", "kind": "claude", "model": "opus", "replace": true })),
     )
     .await;
-    // A typo is refused, not saved without the option it meant; so is a
-    // shell (templates start agents).
     for body in [
         json!({ "name": "typo", "kind": "claude", "promt": "hi" }),
         json!({ "name": "sh", "kind": "shell" }),
@@ -398,7 +375,6 @@ async fn templates_are_saved_listed_replaced_and_removed_and_survive_a_restart()
             .await;
         assert!(status.is_client_error(), "{body}: {status} {error}");
     }
-    // One that switches the checks off says so.
     let danger = hub
         .ok(
             reqwest::Method::POST,
@@ -417,7 +393,6 @@ async fn templates_are_saved_listed_replaced_and_removed_and_survive_a_restart()
     assert_eq!(templates[0]["name"], "Fix tests");
     assert_eq!(templates[0]["model"], "opus");
     assert!(templates[0].get("prompt").is_none());
-    // The workspace listing carries them for the UI.
     let workspaces = hub.ok(reqwest::Method::GET, "/api/workspaces", None).await;
     assert_eq!(
         workspaces["workspaces"][0]["templates"]
@@ -426,7 +401,6 @@ async fn templates_are_saved_listed_replaced_and_removed_and_survive_a_restart()
             .len(),
         2
     );
-    // Checked like a launch.
     let (status, _) = hub
         .call(
             reqwest::Method::POST,
@@ -436,7 +410,6 @@ async fn templates_are_saved_listed_replaced_and_removed_and_survive_a_restart()
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // A restart keeps them.
     let dir = hub.stop().await;
     let hub = TestHub::start(dir, "exec sleep 600").await;
     let listed = hub
@@ -468,7 +441,6 @@ async fn templates_are_saved_listed_replaced_and_removed_and_survive_a_restart()
     hub.stop().await;
 }
 
-/// A transcript line as Claude Code writes one, dated now.
 fn assistant_line(id: &str, model: &str, input: u64, output: u64, cache_read: u64) -> String {
     json!({
         "type": "assistant",
@@ -488,8 +460,6 @@ fn assistant_line(id: &str, model: &str, input: u64, output: u64, cache_read: u6
 
 #[tokio::test]
 async fn usage_from_the_transcript_reaches_the_session_the_events_socket_and_rollups() {
-    // The stand-in writes its transcript where Claude Code would: under
-    // the config dir, by its --session-id.
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("claude-config/projects");
     let line1 = assistant_line("msg_1", "claude-opus-5-5", 100_000, 2_000, 50_000);
@@ -519,7 +489,6 @@ async fn usage_from_the_transcript_reaches_the_session_the_events_socket_and_rol
         )
         .await;
     let id = created["id"].as_str().unwrap().to_owned();
-    // Pushed as it is read.
     let deadline = Instant::now() + Duration::from_secs(60);
     let usage = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -535,8 +504,6 @@ async fn usage_from_the_transcript_reaches_the_session_the_events_socket_and_rol
             }
         }
     };
-    // The repeated line counted once; Opus 5.5 at $4 / $20, cache reads
-    // $0.20 per million.
     assert_eq!(usage["turns"], 1);
     assert_eq!(usage["tokens"]["input"], 100_000);
     let expected = (100_000.0 * 4.0 + 2_000.0 * 20.0 + 50_000.0 * 0.20) / 1e6;
@@ -544,7 +511,6 @@ async fn usage_from_the_transcript_reaches_the_session_the_events_socket_and_rol
     assert_eq!(usage["priced"], true);
     assert_eq!(usage["today"]["total_tokens"], 152_000);
 
-    // A model without a price: its tokens count, its cost is not guessed.
     let deadline = Instant::now() + Duration::from_secs(60);
     let session = loop {
         let session = hub
@@ -576,7 +542,6 @@ async fn usage_from_the_transcript_reaches_the_session_the_events_socket_and_rol
             .contains("Anthropic")
     );
 
-    // Removed: the hub's rollups keep what it used.
     hub.ok(
         reqwest::Method::POST,
         &format!("/api/sessions/{id}/kill"),
@@ -654,8 +619,6 @@ async fn cli_templates_and_new_from_a_template() {
         "{out}"
     );
 
-    // From the template, a flag overriding its model: claude in a new
-    // worktree named after it, with the template's prompt.
     let (code, out, err) = cli(
         &hub,
         &[
@@ -690,7 +653,6 @@ async fn cli_templates_and_new_from_a_template() {
     assert_eq!(code, 1);
     assert!(err.contains("no template named \"nope\""), "{err}");
 
-    // ls --json carries the hub's usage rollups.
     let (code, out, _) = cli(&hub, &["ls", "--json"]).await;
     assert_eq!(code, 0);
     let listing: Value = serde_json::from_str(&out).unwrap();
@@ -706,8 +668,6 @@ async fn cli_templates_and_new_from_a_template() {
 
 #[tokio::test]
 async fn codex_rollout_usage_reaches_the_session_the_events_socket_and_rollups() {
-    // The stand-in writes its rollout where Codex would (by its thread
-    // id, under CODEX_HOME's sessions/), and the test sends its notify.
     let dir = tempfile::tempdir().unwrap();
     let thread = "01a07c85-9201-7123-8801-041350ceed6a";
     let day = dir.path().join("codex-home/sessions/2026/11/02");
@@ -759,7 +719,6 @@ async fn codex_rollout_usage_reaches_the_session_the_events_socket_and_rollups()
         assert!(Instant::now() < deadline, "codex never launched");
         tokio::time::sleep(Duration::from_millis(30)).await;
     };
-    // Its turn-complete notify names the thread, so the rollout is found.
     flywheel_hub::report::send(
         Path::new(&env[flywheel_hub::report::SOCKET_ENV]),
         &flywheel_hub::report::Report {
@@ -790,8 +749,6 @@ async fn codex_rollout_usage_reaches_the_session_the_events_socket_and_rollups()
             }
         }
     };
-    // Totals counted by their growth (the repeat adds nothing): 2500
-    // uncached input, 2500 cached, 300 output at gpt-5-codex's prices.
     assert_eq!(usage["turns"], 2);
     assert_eq!(usage["tokens"]["input"], 2500);
     assert_eq!(usage["tokens"]["cache_read"], 2500);

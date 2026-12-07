@@ -1,20 +1,12 @@
-//! The event log on the hub (see [`crate::telemetry::log`]): filters
-//! resolved against this hub's sessions and workspaces, cursors checked
-//! against its store, rows named.
-
 use super::{Hub, HubError};
 use crate::eventlog::Filter;
 use crate::labels::Term;
 use crate::state::StateError;
 use crate::telemetry::log::{Cursor, LogPage, LogQuery};
 
-/// A session id no session has: a filter that resolved to no session
-/// selects nothing (an empty list would select everything).
 const NONE: &str = "-";
 
 impl Hub {
-    /// `raw` as a row id of this hub's log: `now` (or `end`) is its end;
-    /// `None` stays `None` (the newest rows).
     pub fn log_cursor(&self, raw: Option<&str>) -> Result<Option<i64>, HubError> {
         let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
             return Ok(None);
@@ -29,8 +21,6 @@ impl Hub {
         }
     }
 
-    /// `filter` with its sessions, workspaces, and children named by id
-    /// (`owner`: whose bare `children` they are).
     pub fn resolve_filter(&self, filter: &Filter, owner: Option<&str>) -> Result<Filter, HubError> {
         let store = self.store();
         let mut resolved = filter.clone();
@@ -79,8 +69,6 @@ impl Hub {
         Ok(resolved)
     }
 
-    /// A resolved filter as a read of the log (workspaces become their
-    /// sessions now, children a `fw.parent` term).
     pub fn log_query(&self, filter: &Filter, after: Option<i64>, limit: usize) -> LogQuery {
         let mut sessions = filter.sessions.clone();
         if !filter.workspaces.is_empty() {
@@ -119,7 +107,6 @@ impl Hub {
         }
     }
 
-    /// One read of the log, each row of this hub's own sessions named.
     pub fn read_log(&self, query: &LogQuery) -> Result<LogPage, HubError> {
         let mut page = self.telemetry().log(query)?;
         let own = self.telemetry().host().to_owned();

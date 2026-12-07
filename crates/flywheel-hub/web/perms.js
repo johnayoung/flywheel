@@ -1,13 +1,3 @@
-// flywheel hub: agent permission rules (perms.rs). The Permissions sheet
-// for a folder or session: every Claude Code settings source in
-// precedence order with its rules and file, Codex's trust / approval /
-// sandbox and prefix rules, a blocked session's pending request, and the
-// repo's most frequent blocked requests. "Always allow" (from here, the
-// why? popover, or the phone's quick answers) previews the narrowest rule:
-// the file it edits, the diff, the sentence saying what it lets the agent
-// do; writes once confirmed (a dangerous rule typed back), then answers
-// the prompt. This hub's own sessions only: a machine's are changed there.
-// app-base.js creates it with its helpers.
 "use strict";
 
 window.FwHubPerms = function (ctx) {
@@ -20,9 +10,9 @@ window.FwHubPerms = function (ctx) {
   });
 
   const ui = {
-    where: null, // {session} or {folder}
-    view: null, // the last GET /api/perms
-    seq: 0, // drops superseded answers
+    where: null,
+    view: null,
+    seq: 0,
     previewSeq: 0,
   };
 
@@ -30,7 +20,6 @@ window.FwHubPerms = function (ctx) {
     Object.entries(where)
       .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
       .join("&");
-  // replaceChildren with the nulls and nested lists `el` children may hold.
   const fill = (node, ...kids) => node.replaceChildren(...kids.flat(2).filter((k) => k !== null && k !== undefined && k !== false));
   const basename = (p) => String(p || "").replace(/\/+$/, "").split("/").pop() || p;
 
@@ -56,8 +45,6 @@ window.FwHubPerms = function (ctx) {
   function closeButton(label = "Close") {
     return el("button", { type: "button", className: "slab ghost", "data-pm-close": "", textContent: label });
   }
-
-  // --- the view --------------------------------------------------------
 
   function local(session) {
     return !!session && !session.machine;
@@ -98,7 +85,6 @@ window.FwHubPerms = function (ctx) {
     return items.length ? el("ul", { className: "pm-rules" }, items) : null;
   }
 
-  // A path that wraps only after a "/" (not mid-name) when it must.
   function pathText(text, className, title) {
     const span = el("span", { className, title: title || "" });
     String(text || "")
@@ -268,8 +254,6 @@ window.FwHubPerms = function (ctx) {
     suggestions(where, suggest);
   }
 
-  // --- always allow ------------------------------------------------------
-
   function diffView(diff) {
     const pre = el("pre", { className: "pm-diff" });
     for (const line of String(diff || "").split("\n")) {
@@ -280,8 +264,6 @@ window.FwHubPerms = function (ctx) {
     return pre;
   }
 
-  // The rule editor: `pending` (a blocked request with its proposal) or
-  // `suggestion` (from the journal), else a blank rule.
   function openAllow(where, pending, suggestion) {
     const view = ui.view || {};
     const sessionId = where.session || null;
@@ -298,7 +280,6 @@ window.FwHubPerms = function (ctx) {
     const custom = el("textarea", {
       className: "pm-custom",
       rows: 2,
-      // One line: it wraps to show a long rule, Enter adds nothing.
       onkeydown: (e) => {
         if (e.key === "Enter") e.preventDefault();
       },
@@ -376,7 +357,6 @@ window.FwHubPerms = function (ctx) {
       return b;
     }
 
-    // Why Allow is off, beside it (on a phone the reason may be far up).
     const offWhy = el("span", { className: "pm-off-why", "aria-live": "polite" });
     function gate() {
       const need = preview && preview.type_to_confirm;
@@ -394,7 +374,6 @@ window.FwHubPerms = function (ctx) {
     }
 
     function schedule() {
-      // The preview on screen is for the old text: Allow waits for the new one.
       ui.previewSeq++;
       preview = null;
       gate();
@@ -472,7 +451,6 @@ window.FwHubPerms = function (ctx) {
         { className: "pm-body pm-allow" },
         choices,
         el("label", { className: "field pm-rule-field" }, el("span", { className: "field-label", textContent: multi ? "Rules (one per command)" : codex ? "Command prefix" : "Rule" }), multi ? el("code", { className: "pm-multi", textContent: pick.rules.join("   ") }) : custom),
-        // Right under the rule it confirms, not below the diff.
         typedWrap,
         el("label", { className: "field" }, el("span", { className: "field-label", textContent: "Written to" }), fileSelect),
         userLabel,
@@ -537,10 +515,6 @@ window.FwHubPerms = function (ctx) {
       });
   }
 
-  // --- entry points --------------------------------------------------------
-
-  // "Always allow" for a blocked session: straight to the rule editor
-  // when its request can be read, else the sheet (which says why not).
   async function allowFor(sessionId) {
     const session = sessionById(sessionId);
     if (!local(session)) {

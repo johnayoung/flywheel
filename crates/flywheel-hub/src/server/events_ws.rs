@@ -1,7 +1,3 @@
-//! The hub-wide events WebSocket (`/api/events`): pushed agent status,
-//! list changes, and suggested commands; what each page shows, for
-//! seen-tracking.
-
 use super::ApiQuery;
 use super::commands_api;
 use super::flywheel_api;
@@ -23,7 +19,6 @@ use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 use tokio::time::Instant;
 
-/// Sleep until `at`; never, without one.
 async fn sleep_until(at: Option<Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -34,12 +29,9 @@ async fn sleep_until(at: Option<Instant>) {
 #[derive(Deserialize)]
 pub(super) struct EventsQuery {
     client: Option<String>,
-    /// The event-log cursor of the last `cursor` this client was sent: it
-    /// resumes from there instead of a snapshot.
     after: Option<String>,
 }
 
-/// A client id: 1..=64 of `[A-Za-z0-9_-]`.
 fn valid_client_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -78,7 +70,6 @@ pub(super) async fn events_ws(
     let hub = Arc::clone(&app.hub);
     let shutdown = app.shutdown.clone();
     let flywheel = app.options.flywheel.as_ref().map(|m| m.subscribe());
-    // Taken before the credentials were checked (see `require_auth`).
     let credential = match credential {
         Some(axum::Extension(watch)) => watch,
         None => CredentialWatch::new(&app.hub),
@@ -97,10 +88,6 @@ pub(super) async fn events_ws(
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum EventsClientMessage {
-    /// `session_id`: the focused pane's session; `visible`: the other
-    /// panes on screen (a split layout), which count as viewed too.
-    /// `present`: someone is at the page (visible, focused, touched
-    /// lately); absent, it is present while it shows a session.
     View {
         session_id: Option<String>,
         #[serde(default)]
@@ -110,7 +97,6 @@ enum EventsClientMessage {
     },
 }
 
-/// Unregisters a viewer (and its presence) however the pump ends.
 struct ViewerGuard {
     hub: Arc<Hub>,
     viewer: u64,
@@ -124,8 +110,6 @@ impl Drop for ViewerGuard {
     }
 }
 
-/// The `away` message: this client is back after a while; its digest
-/// (`GET /api/activity/digest?since=&until=`) covers the span.
 fn away_message(back: crate::activity::Return) -> Message {
     text(json!({
         "type": "away",
@@ -151,12 +135,9 @@ fn snapshot_message(hub: &Hub, client: &str, cursor: Option<&str>) -> Message {
     }))
 }
 
-/// Most log rows a resume replays; past it, a snapshot is cheaper.
 pub const RESUME_MAX_ROWS: usize = 50_000;
-/// Least time between two `cursor` messages to one client.
 pub const CURSOR_EVERY: Duration = Duration::from_secs(2);
 
-/// The log's end now, as a cursor (`None`: the store does not read).
 fn log_head(hub: &Hub) -> Option<(i64, String)> {
     hub.telemetry()
         .log_head()
@@ -164,10 +145,6 @@ fn log_head(hub: &Hub) -> Option<(i64, String)> {
         .map(|head| (head.at, head.encode()))
 }
 
-/// What a client that last saw log row `after` missed: the status and
-/// telemetry of each session with rows since, a re-list, then `resumed`
-/// with the cursor it is now at. `None`: the cursor is not this log's, or
-/// too much happened since (a snapshot is cheaper).
 fn resume_messages(hub: &Hub, client: &str, after: i64) -> Option<(Vec<Message>, i64, String)> {
     let (at, cursor) = log_head(hub)?;
     let (sessions, _listed) = hub
@@ -184,7 +161,6 @@ fn resume_messages(hub: &Hub, client: &str, after: i64) -> Option<(Vec<Message>,
             messages.push(text(json!({ "type": "telemetry", "session": snapshot })));
         }
     }
-    // The list itself (names, labels, queues) is one read away.
     messages.push(sessions_message());
     messages.push(text(json!({
         "type": "resumed",
@@ -212,26 +188,13 @@ fn status_message(hub: &Hub, client: &str, session_id: &str) -> Message {
     }
 }
 
-/// Least time between two `sessions` pushes to one client: each makes it
-/// re-list every workspace and session, and changes come in bursts (a
-/// fan-out's launch, badges after a turn, an import). One that comes
-/// sooner is sent when the interval is up (never dropped).
 pub const SESSIONS_PUSH_INTERVAL: Duration = Duration::from_millis(250);
-/// Most queued events read in one batch.
 const BATCH: usize = 512;
 
-/// What one batch of hub events comes to for one client: the events
-/// queued together, with repeats folded. A `status`, `usage`, or `fanout`
-/// push carries (or makes the client fetch) the current state, so one per
-/// session or fan-out says all that repeats would; `sessions` is a re-list
-/// signal, sent once (and paced, see [`SESSIONS_PUSH_INTERVAL`]).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Batch {
-    /// In order, repeats folded into their first place.
     pub(crate) events: Vec<HubEvent>,
-    /// Some event in it said to re-list.
     pub(crate) sessions: bool,
-    /// The queue overflowed: what was lost is unknown.
     pub(crate) lagged: bool,
 }
 
@@ -242,7 +205,6 @@ impl Batch {
                 self.sessions = true;
                 return;
             }
-            // Nothing for clients.
             HubEvent::Unwatched { .. }
             | HubEvent::Lifecycle { .. }
             | HubEvent::TurnFinished { .. }
@@ -271,8 +233,6 @@ impl Batch {
         }
     }
 
-    /// The first event and whatever is queued behind it (at most
-    /// [`BATCH`]).
     pub(crate) fn drain(
         first: Result<HubEvent, broadcast::error::RecvError>,
         events: &mut broadcast::Receiver<HubEvent>,
@@ -295,7 +255,6 @@ impl Batch {
     }
 }
 
-/// The message for one (folded) event; `None`: nothing to send.
 fn event_message(hub: &Hub, client: &str, event: HubEvent) -> Option<Message> {
     Some(match event {
         HubEvent::Status { session_id } => status_message(hub, client, &session_id),
@@ -341,8 +300,6 @@ fn sessions_message() -> Message {
     text(json!({ "type": "sessions" }))
 }
 
-/// What ends an events socket besides its client, and how long one write
-/// to it may take (a reader that stopped reading is dropped after it).
 struct Ends {
     shutdown: watch::Receiver<bool>,
     credential: CredentialWatch,
@@ -370,8 +327,6 @@ async fn events_pump(
         hub: Arc::clone(&hub),
         client: client.clone(),
     };
-    // Where this client is in the log: resumed from its cursor when that
-    // is this log's and not too far back, else a snapshot.
     let resumed = after
         .as_deref()
         .and_then(|raw| hub.log_cursor(Some(raw)).ok().flatten())
@@ -398,8 +353,6 @@ async fn events_pump(
     let mut ping = tokio::time::interval(WS_PING_INTERVAL);
     ping.reset();
     let mut recheck = login_recheck();
-    // When the last `sessions` push went out, and whether one waits for
-    // the interval to pass.
     let mut sessions_sent: Option<Instant> = None;
     let mut sessions_due = false;
     loop {
@@ -411,13 +364,9 @@ async fn events_pump(
                 let Ok(batch) = Batch::drain(first, &mut events) else {
                     break;
                 };
-                // Read before the messages are built: what they say is at
-                // least as new as this.
                 let head = log_head(&hub);
                 let mut sent = true;
                 if batch.lagged {
-                    // What was lost: what the log says changed since the
-                    // last cursor; else everything afresh.
                     match seen_at.and_then(|at| resume_messages(&hub, &client, at)) {
                         Some((messages, _, _)) => {
                             for message in messages {
@@ -436,9 +385,6 @@ async fn events_pump(
                     sessions_sent = Some(Instant::now());
                     sessions_due = false;
                 }
-                // A fan-out change can change what the hub grades (a pick,
-                // a cleanup) and what needs you (a grading, a look): every
-                // rollup afresh after it.
                 let fanout = !batch.lagged
                     && batch.events.iter().any(|e| matches!(e, HubEvent::Fanout { .. }));
                 for event in hub.with_parent_statuses(batch.events) {
@@ -453,7 +399,6 @@ async fn events_pump(
                     let cursor = head.as_ref().map(|h| h.1.as_str());
                     sent = write_within(limit, socket.send(snapshot_message(&hub, &client, cursor))).await;
                 }
-                // Where this client now is in the log, now and then.
                 if sent
                     && let Some((at, cursor)) = head
                     && seen_at != Some(at)
@@ -598,7 +543,6 @@ mod tests {
                 },
                 HubEvent::Fanout { id: "f".into() },
                 HubEvent::Plugins,
-                // Suggested commands carry what was added: none folded.
                 added,
             ]
         );
@@ -611,7 +555,6 @@ mod tests {
             tx.send(status(&format!("s{i}"))).unwrap();
             tx.send(status("s0")).unwrap();
         }
-        // 10 sent into 8 slots: the first read reports the overflow.
         let first = rx.try_recv().map_err(|e| match e {
             broadcast::error::TryRecvError::Lagged(n) => broadcast::error::RecvError::Lagged(n),
             other => panic!("{other:?}"),

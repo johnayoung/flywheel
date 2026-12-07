@@ -1,6 +1,3 @@
-//! `fw hub tls ca | rotate`: the local CA built-in TLS (`--tls auto`)
-//! signs with (see [`crate::tls`]).
-
 use crate::cli::{StateDirArg, resolve_state_dir};
 use crate::endpoint::Endpoint;
 use crate::machines::display_fingerprint;
@@ -10,7 +7,6 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// How long a call to the running hub may take.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, clap::Args)]
@@ -65,8 +61,6 @@ pub(crate) fn main(args: &TlsArgs, out: &mut dyn Write, err: &mut dyn Write) -> 
     }
 }
 
-/// Where the hub listens (the running one's address, else hub.toml's) and
-/// its extra TLS names.
 fn hub_listen(state_dir: &Path) -> Result<(SocketAddr, ExtraNames), String> {
     let effective = crate::config::load(
         state_dir,
@@ -129,8 +123,6 @@ fn ca(args: &CaArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32, St
     if created {
         let _ = writeln!(err, "fw hub: made a local CA for this hub's names");
     }
-    // A running hub knows its opt-ins (serve flags included); hub.toml
-    // alone may not.
     let status = running_tls(&state_dir);
     let allowed = status
         .as_ref()
@@ -197,7 +189,6 @@ fn ca(args: &CaArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32, St
     Ok(0)
 }
 
-/// The running hub's TLS status, if one runs and answers.
 fn running_tls(state_dir: &Path) -> Option<serde_json::Value> {
     let hub = Endpoint::running(state_dir).ok()??;
     hub.with_timeout(CLIENT_TIMEOUT)

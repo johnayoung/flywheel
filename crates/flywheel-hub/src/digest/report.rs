@@ -1,13 +1,3 @@
-//! A digest's contents: the journal's rows over its span and who waits on
-//! you now, per workspace, with the top "needs you" items and their links;
-//! and how a push and the CLI say it.
-//!
-//! Only names (sessions, workspaces, fan-outs, folders, autopilot tasks),
-//! counts, and amounts: never terminal output, prompts, commands, what a
-//! blocked agent asks, a gate's instruction, grader output, or paths. The
-//! names come from journal rows (already scrubbed) or live state, which is
-//! scrubbed here the same way ([`crate::activity::scrub`]).
-
 use super::schedule;
 use crate::activity::{Row, scrub};
 use crate::util::dollars;
@@ -17,35 +7,26 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// The most "needs you" items a digest lists.
 pub const NEEDS_YOU: usize = 3;
-/// Longest push message (characters; ntfy takes 4 KiB).
 const PUSH_MAX_CHARS: usize = 1800;
-/// Workspaces a push lists one line each (the rest are counted).
 const PUSH_WORKSPACES: usize = 6;
 
-/// What a digest (or one workspace's share) counts.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Counts {
     pub turns_finished: u64,
-    /// Agents blocked when the digest was made.
     pub blocked_now: u64,
     pub fanouts_graded: u64,
-    /// Pull requests by their latest state in the span.
     pub prs_red: u64,
     pub prs_green: u64,
     pub prs_merged: u64,
     pub autopilot_decisions: u64,
-    /// Manual gates waiting when the digest was made.
     pub gates_waiting: u64,
     pub queue_stalls: u64,
-    /// Agents' list-price spend since local midnight / Monday 00:00.
     pub spend_today_usd: f64,
     pub spend_week_usd: f64,
 }
 
 impl Counts {
-    /// One line of the nonzero counts (`3 turns finished, 1 blocked, ...`).
     pub fn line(&self) -> String {
         let mut parts = Vec::new();
         let mut add = |n: u64, one: &str, many: &str| {
@@ -77,7 +58,6 @@ impl Counts {
     }
 }
 
-/// A session named in a digest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Named {
     pub session_id: String,
@@ -86,7 +66,6 @@ pub struct Named {
     pub since: Option<DateTime<Utc>>,
 }
 
-/// A fan-out graded in the span (its latest grading).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FanoutLine {
     pub fanout_id: String,
@@ -113,7 +92,6 @@ impl FanoutLine {
     }
 }
 
-/// One workspace's share.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceDigest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,18 +99,14 @@ pub struct WorkspaceDigest {
     pub workspace: String,
     #[serde(flatten)]
     pub counts: Counts,
-    /// Blocked now.
     #[serde(default)]
     pub blocked: Vec<Named>,
     #[serde(default)]
     pub fanouts: Vec<FanoutLine>,
 }
 
-/// Where a "needs you" item opens: the hub page's fragment, and the full
-/// URL when the hub has one a phone reaches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Link {
-    /// `#session=<id>`, `#gate=<run id>`, `#digest=<id>`.
     pub hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
@@ -145,10 +119,8 @@ impl Link {
     }
 }
 
-/// Something waiting on a person, most pressing first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NeedsYou {
-    /// `gate`, `blocked`, `pr_red`, `queue_stalled`.
     pub kind: String,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,55 +130,37 @@ pub struct NeedsYou {
     pub link: Link,
 }
 
-/// What a delivery reached.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Delivery {
-    /// `push`, `browser`, `plugin`, as delivered.
     pub channels: Vec<String>,
-    /// Why the push did not go (its host and the failure; never the URL).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push_error: Option<String>,
-    /// Nothing in it and `quiet_if_empty`: not delivered.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet: bool,
-    /// Channels configured that nothing received, each `channel: why`
-    /// (no browser open, no plugin listening, push not set up).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unheard: Vec<String>,
 }
 
-/// One digest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
-    /// `dg-<slot, unix s>` (scheduled), `dg-m<unix ms>` (sent by hand),
-    /// `preview`.
     pub id: String,
-    /// `scheduled`, `manual`, `preview`.
     pub trigger: String,
-    /// `morning`, `afternoon`, `evening` (the slot's local time), or
-    /// `manual`.
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<DateTime<Utc>>,
     pub since: DateTime<Utc>,
     pub until: DateTime<Utc>,
-    /// The IANA zone "today" and "this week" are counted in.
     pub timezone: String,
     pub totals: Counts,
     pub workspaces: Vec<WorkspaceDigest>,
     pub needs_you: Vec<NeedsYou>,
-    /// Nothing happened in the span and nobody waits.
     pub empty: bool,
-    /// The hub page (`<url>/#digest=<id>`), when the hub has a public URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Delivery>,
 }
 
-// --- what the hub has now --------------------------------------------------
-
-/// An agent blocked now.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveBlocked {
     pub session_id: String,
@@ -215,18 +169,15 @@ pub struct LiveBlocked {
     pub since: DateTime<Utc>,
 }
 
-/// A manual gate waiting (a Flywheel folder's run parked on approval).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveGate {
     pub workspace_id: Option<String>,
-    /// The folder's name (never its path).
     pub folder: String,
     pub task_id: String,
     pub run_id: String,
     pub since: Option<DateTime<Utc>>,
 }
 
-/// An open pull request whose checks fail now.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LivePr {
     pub session_id: String,
@@ -235,7 +186,6 @@ pub struct LivePr {
     pub number: u64,
 }
 
-/// A prompt queue stalled now.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveStall {
     pub session_id: String,
@@ -244,13 +194,9 @@ pub struct LiveStall {
     pub at: DateTime<Utc>,
 }
 
-/// The hub's state when the digest is made.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Live {
-    /// Every workspace: (id, name).
     pub workspaces: Vec<(String, String)>,
-    /// Each workspace folder's name and its workspace's id (autopilot rows
-    /// name the folder).
     pub folders: Vec<(String, String)>,
     pub blocked: Vec<LiveBlocked>,
     pub gates: Vec<LiveGate>,
@@ -258,7 +204,6 @@ pub struct Live {
     pub stalled: Vec<LiveStall>,
 }
 
-/// What a digest is made of.
 #[derive(Debug, Clone)]
 pub struct Inputs<'a> {
     pub id: String,
@@ -268,14 +213,11 @@ pub struct Inputs<'a> {
     pub since: DateTime<Utc>,
     pub until: DateTime<Utc>,
     pub tz: Tz,
-    /// Journal rows from [`rows_from`] to `until`, oldest first.
     pub rows: &'a [Row],
     pub live: &'a Live,
     pub hub_url: Option<&'a str>,
 }
 
-/// The earliest row a digest of `since..until` reads: its span, and the
-/// week its spend is counted over.
 pub fn rows_from(tz: &Tz, since: DateTime<Utc>, until: DateTime<Utc>) -> DateTime<Utc> {
     since.min(schedule::week_start(tz, until))
 }
@@ -287,18 +229,14 @@ enum PrState {
     Merged,
 }
 
-/// A pull request's latest state and its workspace (id, name).
 type PrEntry = (PrState, Option<String>, Option<String>);
 
 struct Builder {
     workspaces: Vec<WorkspaceDigest>,
-    /// Activity in the span other than live state (what makes it not
-    /// empty).
     happened: bool,
 }
 
 impl Builder {
-    /// The entry for a workspace by id (else name); created on first use.
     fn entry(&mut self, id: Option<&str>, name: Option<&str>) -> Option<&mut WorkspaceDigest> {
         if id.is_none() && name.is_none() {
             return None;
@@ -350,7 +288,6 @@ fn cents(usd: f64) -> f64 {
     (usd * 10_000.0).round() / 10_000.0
 }
 
-/// Make the digest `inputs` describe.
 pub fn build(inputs: &Inputs<'_>) -> Report {
     let Inputs {
         since,
@@ -375,7 +312,6 @@ pub fn build(inputs: &Inputs<'_>) -> Report {
             .collect(),
         happened: false,
     };
-    // Hub-level counts (autopilot in a folder no workspace has).
     let mut unplaced = Counts::default();
     let folder_ws = |folder: &str| -> Option<String> {
         live.folders
@@ -385,7 +321,6 @@ pub fn build(inputs: &Inputs<'_>) -> Report {
     };
     let today = schedule::day_start(tz, until);
     let week = schedule::week_start(tz, until);
-    // (workspace key, PR number or session) -> (latest state, workspace).
     let mut prs: BTreeMap<(String, String), PrEntry> = BTreeMap::new();
     for row in inputs.rows.iter().filter(|r| r.at < until) {
         let ws_id = row.workspace_id.as_deref();
@@ -502,7 +437,6 @@ pub fn build(inputs: &Inputs<'_>) -> Report {
     for f in &mut b.workspaces {
         f.counts.fanouts_graded = f.fanouts.len() as u64;
     }
-    // Now: blocked agents and waiting gates.
     let mut blocked: Vec<&LiveBlocked> = live.blocked.iter().collect();
     blocked.sort_by_key(|s| s.since);
     for s in &blocked {
@@ -531,8 +465,6 @@ pub fn build(inputs: &Inputs<'_>) -> Report {
             .find(|(w, _)| w == id)
             .map(|(_, name)| scrub(name))
     };
-    // Needs you: gates, then blocked agents (longest waiting first), red
-    // pull requests, stalled queues.
     let mut needs: Vec<NeedsYou> = Vec::new();
     let mut gates: Vec<&LiveGate> = live.gates.iter().collect();
     gates.sort_by_key(|g| g.since.unwrap_or(until));
@@ -579,8 +511,6 @@ pub fn build(inputs: &Inputs<'_>) -> Report {
     }
     let waiting = !needs.is_empty();
     needs.truncate(NEEDS_YOU);
-    // Totals, rounded; workspaces with nothing to say dropped, the ones
-    // waiting on you first.
     let mut totals = unplaced;
     for w in &mut b.workspaces {
         w.counts.spend_today_usd = cents(w.counts.spend_today_usd);
@@ -619,7 +549,6 @@ pub fn build(inputs: &Inputs<'_>) -> Report {
 }
 
 impl WorkspaceDigest {
-    /// `name: 3 turns finished, ...; blocked: a, b; fan-out x: winner b (3/4)`.
     pub fn line(&self) -> String {
         let mut out = format!("{}: ", self.workspace);
         let counts = self.counts.line();
@@ -636,7 +565,6 @@ impl WorkspaceDigest {
 }
 
 impl Report {
-    /// The title a push and a notification carry.
     pub fn title(&self) -> String {
         match self.trigger.as_str() {
             "scheduled" => format!("flywheel {} digest", self.label),
@@ -644,7 +572,6 @@ impl Report {
         }
     }
 
-    /// The headline: every count, or that nothing happened.
     pub fn headline(&self) -> String {
         let line = self.totals.line();
         if line.is_empty() {
@@ -654,8 +581,6 @@ impl Report {
         }
     }
 
-    /// The push for this digest: names and counts, the top items as action
-    /// buttons when the hub has a URL a phone reaches.
     pub fn push(&self) -> crate::notify::Push {
         let mut message = self.headline();
         if !self.needs_you.is_empty() {
@@ -692,9 +617,7 @@ impl Report {
         }
     }
 
-    /// The plain-text digest `fw hub digest` prints (times in `tz`).
     pub fn text(&self, tz: &Tz) -> String {
-        // The year too when the span crosses one.
         let format = if self.since.with_timezone(tz).year() == self.until.with_timezone(tz).year() {
             "%a %d %b %H:%M"
         } else {

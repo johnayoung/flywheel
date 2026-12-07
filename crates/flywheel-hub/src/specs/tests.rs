@@ -107,11 +107,9 @@ fn the_first_ask_creates_the_spec_and_later_ones_open_batches_within_the_cap() {
     assert_eq!(asked.spec.state, SpecState::Asking);
     let id = asked.spec.id.clone();
 
-    // A batch is open: only its questions may be named.
     let err = store.ask("s1", &folder, &more(&["q3"]), 11).unwrap_err();
     assert!(err.to_string().contains("batch 1 is open"), "{err}");
 
-    // Another session cannot take the name.
     let err = store
         .ask("s2", &folder, &first_ask(&["x"]), 12)
         .unwrap_err();
@@ -125,7 +123,6 @@ fn the_first_ask_creates_the_spec_and_later_ones_open_batches_within_the_cap() {
     assert_eq!(q2.answer.as_ref().unwrap().source, "recommended");
     assert_eq!(q2.answer.as_ref().unwrap().choice, Some(1));
 
-    // A submitted question's id is not reused.
     let err = store.ask("s1", &folder, &more(&["q1"]), 40).unwrap_err();
     assert!(err.to_string().contains("earlier batch"), "{err}");
     let asked = store
@@ -138,7 +135,6 @@ fn the_first_ask_creates_the_spec_and_later_ones_open_batches_within_the_cap() {
         .unwrap_err();
     assert!(err.to_string().contains("at most 10"), "{err}");
 
-    // The batches and answers outlive the store.
     drop(store);
     let again = SpecStore::new(dir.path());
     let record = again.get(&id).unwrap();
@@ -163,13 +159,11 @@ fn a_reply_in_the_open_batch_updates_the_question_and_joins_its_discussion() {
     assert_eq!(q.messages.len(), 1);
     assert_eq!(q.messages[0].who, "you");
     assert_eq!(q.messages[0].text, "why not both?");
-    // The discussion leaves the question as it was.
     assert_eq!(q.answer, Some(you(0)));
     let prompt = discussion_prompt(&q, "why not both?");
     assert!(prompt.starts_with("Discussion on spec question q1 (theme q1): why not both?"));
     assert!(prompt.contains("Reply by calling spec_ask"));
 
-    // The reply changes q1's options (its pick goes) and keeps q2's.
     let mut changed = question("q1");
     changed["options"][0]["label"] = json!("both");
     changed["reply"] = json!("both works");
@@ -204,7 +198,6 @@ fn drafts_are_versioned_and_refused_when_a_check_is_missing_or_wrong() {
     let draft = parse_draft(&draft_json()).unwrap();
     assert_eq!(draft.size, "M");
     assert_eq!(draft.milestones[0].risk.as_deref(), Some("risky"));
-    // A batch is open: the draft is kept, the state stays asking.
     let (spec, v1) = store.draft("s1", &draft, 2).unwrap();
     assert_eq!((spec.state, v1), (SpecState::Asking, 1));
     store.submit(&id, 3).unwrap();
@@ -286,7 +279,6 @@ fn edited_answers_are_sent_again_alone_and_approval_locks_the_spec() {
     assert!(markdown.contains("| C1 | M1 | does a | command: cargo test a | held-out |"));
     assert!(markdown.contains("looks \\| right"));
     assert!(markdown.contains("| M1 | all | risky |"));
-    // A draft that arrived after the export makes the approve stale.
     assert!(
         store
             .approved(
@@ -365,7 +357,6 @@ fn a_pick_follows_its_option_when_the_session_reorders_them() {
     };
     let old = serde_json::to_string(&vec![opt("A"), opt("B"), opt("C")]).unwrap();
     let picked_b = r#"{"choice":1,"source":"you"}"#;
-    // Reordered and one added: the pick moves with "B".
     let moved = remap_answer(
         Some(picked_b),
         &old,
@@ -374,15 +365,12 @@ fn a_pick_follows_its_option_when_the_session_reorders_them() {
     let moved: Answer = serde_json::from_str(&moved.expect("kept")).unwrap();
     assert_eq!(moved.choice, Some(2));
     assert_eq!(moved.source, "you");
-    // The picked option is gone: the pick is cleared.
     assert_eq!(
         remap_answer(Some(picked_b), &old, &[opt("A"), opt("C")]),
         None
     );
-    // Own words stand whatever the options become.
     let own = r#"{"own":"mine","source":"you"}"#;
     assert!(remap_answer(Some(own), &old, &[opt("Z")]).is_some());
-    // Nothing saved, nothing to keep.
     assert_eq!(remap_answer(None, &old, &[opt("A")]), None);
 }
 
@@ -407,7 +395,6 @@ fn a_schema_1_specs_db_opens_and_keeps_its_specs() {
     assert_eq!(history.landed, 0);
     store.landed("spec-0000aaaa", 2, 3, 40, 1.5).unwrap();
     assert_eq!(store.history("M").unwrap().landed, 1);
-    // A second open of the migrated file migrates nothing.
     let again = SpecStore::new(dir.path());
     assert_eq!(again.history("M").unwrap().landed, 1);
 }
@@ -469,10 +456,8 @@ fn a_schema_4_specs_db_upgrades_in_place_and_keeps_posters() {
         conn.pragma_update(None, "user_version", 4).unwrap();
     }
     let store = SpecStore::new(dir.path());
-    // A spec from before this change opens with no poster.
     let old = store.get("spec-0000cccc").unwrap().spec;
     assert_eq!((old.name.as_str(), old.posted_by), ("before", None));
-    // A poster kept at start lands on the spec at its first ask, once.
     let poster = Poster::Session {
         id: "s1".into(),
         name: "caller".into(),
@@ -489,7 +474,6 @@ fn a_schema_4_specs_db_upgrades_in_place_and_keeps_posters() {
     second.name = Some("second".into());
     let asked = store.ask("other", Path::new("/tmp"), &second, 6).unwrap();
     assert_eq!(asked.spec.posted_by.as_deref(), Some("you"));
-    // A session that posted nothing (an agent calling spec_ask on its own).
     let mut third = first_ask(&["q1"]);
     third.name = Some("third".into());
     let asked = store.ask("bare", Path::new("/tmp"), &third, 7).unwrap();
@@ -561,8 +545,6 @@ fn a_schema_6_specs_db_opens_and_keeps_its_tasks_with_the_build_columns_added() 
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
         migrate(&conn, 0).unwrap();
-        // The tables as schema 6 left them: tasks without the build
-        // columns, no sessions table.
         conn.execute_batch(
             "DROP TABLE spec_tasks;
              DROP TABLE spec_sessions;
@@ -589,7 +571,6 @@ fn a_schema_6_specs_db_opens_and_keeps_its_tasks_with_the_build_columns_added() 
         ("building", Some("s1"))
     );
     assert!(tasks[0].branch.is_none() && tasks[0].reviewer_id.is_none());
-    // The new columns and table work.
     store
         .set_submission("spec-0000eeee", "six-m1", "b", "base", "head", "done")
         .unwrap();
@@ -601,7 +582,6 @@ fn a_schema_6_specs_db_opens_and_keeps_its_tasks_with_the_build_columns_added() 
         store.tasks("spec-0000eeee").unwrap()[0].head.as_deref(),
         Some("head")
     );
-    // A move names where it comes from: a second one finds it moved.
     assert!(
         store
             .move_task(
@@ -635,7 +615,6 @@ fn a_schema_7_specs_db_opens_and_gains_the_draft_review_table() {
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
         migrate(&conn, 0).unwrap();
-        // As schema 7 left it: no reviews table.
         conn.execute_batch(
             "DROP TABLE spec_reviews;
              INSERT INTO specs (id, name, request, folder, state, size, created_at)
@@ -648,7 +627,6 @@ fn a_schema_7_specs_db_opens_and_gains_the_draft_review_table() {
     let store = SpecStore::new(dir.path());
     assert_eq!(store.get("spec-0000ffff").unwrap().spec.name, "seven");
     assert!(store.draft_reviews("spec-0000ffff").unwrap().is_empty());
-    // The table works: a claim, a link, a report, each from where it stood.
     let conn = rusqlite::Connection::open(&path).unwrap();
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))

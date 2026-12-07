@@ -1,18 +1,3 @@
-//! Multiple machines over HTTP: this hub's side (`/api/machines`, the
-//! `/m/<machine>/api/...` proxy) and the remote side (`/api/peers`,
-//! `/api/peer`, `/api/whoami`). See `machines.rs` and `peers.rs`.
-//!
-//! The proxy forwards a browser's (or the CLI's) API calls and WebSockets
-//! to a registered machine with that machine's peer credential: the
-//! browser authenticates to this hub only, never sees a remote credential,
-//! and never talks to another origin. Only `/api/...` on a registered
-//! machine's base URL is ever reached (`Machine::target`). WebSockets are
-//! relayed frame by frame, each direction awaiting the other side's
-//! write, so a slow browser slows the remote socket down (whose own flow
-//! control then skips ahead with a fresh snapshot) instead of queueing;
-//! a side that stops reading altogether ends the relay after the send
-//! timeout ([`super::ServerOptions::send_timeout`]).
-
 use super::{
     ApiJson, AppState, Client, CredentialWatch, WS_MAX_MESSAGE, WS_PING_INTERVAL, error_response,
     handoff_restarting, login_recheck, origin_ok, upgrade_refused, write_within,
@@ -33,26 +18,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite;
 
-/// Largest request body forwarded to a machine.
 const MAX_FORWARD_BODY: usize = 8 * 1024 * 1024;
-/// Largest response body read from a machine.
 const MAX_FORWARD_RESPONSE: usize = 32 * 1024 * 1024;
-/// On every proxied answer: it is the machine's, served from this hub's
-/// origin, so it may never run as this hub's page (no scripts, no
-/// rendering a navigation).
 const PROXIED_CSP: &str = "sandbox; default-src 'none'; frame-ancestors 'none'";
-/// How long removing a machine waits for it to revoke its credential.
 const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Close code: the machine refused this hub's credential (revoked there).
 pub const WS_CLOSE_MACHINE_REFUSED: u16 = 4010;
-/// Close code: the machine was removed from this hub.
 pub const WS_CLOSE_MACHINE_REMOVED: u16 = 4011;
-/// Close code: the connection to the machine was lost.
 pub const WS_CLOSE_MACHINE_LOST: u16 = 1011;
 
-// --- the remote side: who am I, peers ---------------------------------------
-
-/// `GET /api/whoami`: what the presented credential is here.
 pub(super) async fn whoami(
     State(app): State<AppState>,
     peer: Option<axum::Extension<PeerInfo>>,
@@ -78,8 +51,6 @@ fn peer_error(e: &PeerError) -> Response {
     error_response(status, &e.to_string())
 }
 
-/// `DELETE /api/peer`: a peer credential revokes itself (the other hub
-/// removing this machine).
 pub(super) async fn revoke_self(
     State(app): State<AppState>,
     peer: Option<axum::Extension<PeerInfo>>,
@@ -96,7 +67,6 @@ pub(super) async fn revoke_self(
     }
 }
 
-/// `GET /api/peers`.
 pub(super) async fn list_peers(State(app): State<AppState>) -> Response {
     match app.peers.list() {
         Ok(peers) => {
@@ -123,7 +93,6 @@ pub(super) struct IssuePeer {
     name: String,
 }
 
-/// `POST /api/peers {"name"}` -> 201 `{"peer","credential"}` (shown once).
 pub(super) async fn issue_peer(
     State(app): State<AppState>,
     ApiJson(body): ApiJson<IssuePeer>,
@@ -138,8 +107,6 @@ pub(super) async fn issue_peer(
     }
 }
 
-/// `DELETE /api/peers/{id or name}`: its requests stop at once and its
-/// sockets close (4003).
 pub(super) async fn revoke_peer(
     State(app): State<AppState>,
     Path(which): Path<String>,
@@ -149,8 +116,6 @@ pub(super) async fn revoke_peer(
         Err(e) => peer_error(&e),
     }
 }
-
-// --- this side: machines -------------------------------------------------------
 
 fn machine_error(e: &MachineError) -> Response {
     let status = match e {
@@ -179,7 +144,6 @@ fn link_error(machine: &str, e: &LinkError) -> Response {
         .into_response()
 }
 
-/// `GET /api/machines` -> `{"host","machines":[view]}`.
 pub(super) async fn list_machines(State(app): State<AppState>) -> Response {
     let machines: Vec<_> = app.machines.list().iter().map(|m| m.view()).collect();
     Json(json!({ "host": host_name(), "machines": machines })).into_response()
@@ -190,21 +154,14 @@ pub(super) async fn list_machines(State(app): State<AppState>) -> Response {
 pub(super) struct AddMachine {
     name: String,
     url: String,
-    /// A peer credential minted there (`fw hub peer issue`).
     credential: Option<String>,
-    /// Or the remote hub's token, used once to mint a peer credential
-    /// (never stored).
     token: Option<String>,
-    /// The peer's name on the remote when minting (default: this host).
     peer_name: Option<String>,
     fingerprint: Option<String>,
-    /// Re-pair the machine named `name` in place (a new credential, URL,
-    /// or pin), keeping its name.
     #[serde(default)]
     replace: bool,
 }
 
-/// A peer name for this hub on another: its host name, as a peer name.
 fn default_peer_name() -> String {
     let name: String = host_name()
         .chars()
@@ -214,8 +171,6 @@ fn default_peer_name() -> String {
     if name.is_empty() { "hub".into() } else { name }
 }
 
-/// `POST /api/machines` -> 201 the machine's view, once its credential was
-/// checked to be a peer credential there (`whoami`).
 pub(super) async fn add_machine(
     State(app): State<AppState>,
     ApiJson(body): ApiJson<AddMachine>,
@@ -244,8 +199,6 @@ pub(super) async fn add_machine(
         _ => {}
     }
     let fingerprint = body.fingerprint.as_deref().filter(|f| !f.trim().is_empty());
-    // One hub is registered once: the same URL is refused before anything
-    // is minted there.
     match Machine::new(record(&name, &body.url, "probe", fingerprint)) {
         Ok(probe) => {
             if let Some(other) = app.machines.duplicate_of(&probe, Some(&name)) {
@@ -291,8 +244,6 @@ pub(super) async fn add_machine(
         Ok(m) => m,
         Err(e) => return machine_error(&e),
     };
-    // From here a refusal revokes what was minted for it (a plain retry
-    // then mints afresh instead of finding the peer name taken).
     let discard = |response: Response| {
         let orphan = minted.then(|| record(&name, &body.url, &credential, fingerprint));
         async move {
@@ -339,7 +290,6 @@ pub(super) async fn add_machine(
     if let Some(other) = app.machines.duplicate_of(&machine, Some(&name)) {
         return discard(already_registered(&other)).await;
     }
-    // Carry over what the check learned.
     let _ = machine.whoami().await;
     let outcome = if existing.is_some() {
         app.machines.replace(machine).map(|old| (old, true))
@@ -353,8 +303,6 @@ pub(super) async fn add_machine(
         }
         Ok((old, true)) => {
             app.hub.emit(HubEvent::Sessions);
-            // The old credential, when it differs and still works there,
-            // is revoked (best effort).
             if old.record().credential != credential {
                 let _ = tokio::time::timeout(REVOKE_TIMEOUT, old.revoke_self()).await;
             }
@@ -377,9 +325,6 @@ fn already_registered(other: &str) -> Response {
     )
 }
 
-/// `DELETE /api/machines/{name}`: forget it, and ask it to revoke the
-/// credential (best effort: an unreachable machine keeps the peer until
-/// `fw hub peer revoke` there). Open proxied sockets close (4011).
 pub(super) async fn remove_machine(
     State(app): State<AppState>,
     Path(name): Path<String>,
@@ -405,7 +350,6 @@ pub(super) async fn remove_machine(
     .into_response()
 }
 
-/// `POST /api/machines/{name}/test` -> `{"ok","latency_ms","whoami"|"error","machine"}`.
 pub(super) async fn test_machine(
     State(app): State<AppState>,
     Path(name): Path<String>,
@@ -425,8 +369,6 @@ pub(super) async fn test_machine(
     Json(body).into_response()
 }
 
-// --- the proxy -------------------------------------------------------------------
-
 fn no_machine(name: &str) -> Response {
     error_response(
         StatusCode::NOT_FOUND,
@@ -434,7 +376,6 @@ fn no_machine(name: &str) -> Response {
     )
 }
 
-/// `/m/{machine}/api/...`, any method; WebSocket upgrades too.
 pub(super) async fn forward(
     State(app): State<AppState>,
     client: Client,
@@ -522,8 +463,6 @@ pub(super) async fn forward(
     };
     let mut out = (status, Bytes::from(bytes)).into_response();
     let headers = out.headers_mut();
-    // Only what the API's clients read: never cookies or redirects, and
-    // never a type a browser would render or run from this origin.
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(proxied_type(
@@ -542,8 +481,6 @@ pub(super) async fn forward(
         headers.insert(header::RETRY_AFTER, value);
     }
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    // A 3xx would be followed by a browser to wherever it points: the
-    // machine's API never redirects, so none is passed on.
     if status.is_redirection() {
         return error_response(
             StatusCode::BAD_GATEWAY,
@@ -553,8 +490,6 @@ pub(super) async fn forward(
     out
 }
 
-/// The content type a proxied answer is served with: JSON or plain text
-/// as the machine said, anything else as opaque bytes.
 fn proxied_type(upstream: Option<&str>) -> &'static str {
     let essence = upstream
         .and_then(|v| v.split(';').next())
@@ -584,8 +519,6 @@ async fn forward_socket(
         Err(rejection) => return upgrade_refused(&rejection),
     };
     let name = machine.name().to_owned();
-    // The machine first: its refusal (a gone session, a revoked
-    // credential) becomes this handshake's answer.
     let upstream = match machine.websocket(path_and_query).await {
         Ok(socket) => socket,
         Err(Ok((status, body))) => {
@@ -635,24 +568,14 @@ struct Relay {
     send_timeout: Duration,
 }
 
-/// How a relay ended, and what each side is told.
 enum End {
-    /// The browser closed or went away.
     Browser,
-    /// The browser stopped reading (a write to it timed out).
     BrowserStalled,
-    /// The machine stopped reading (a write to it timed out).
     MachineStalled,
-    /// The machine closed (its close frame) or the link broke (`None`).
     Machine(Option<(u16, String)>),
-    /// This hub ends it (a credential, a removed machine, shutdown).
     Local(CloseFrame),
 }
 
-/// What the browser is told when the machine closed with `code`: the
-/// machine's own credential codes (4001-4003) mean this hub's credential
-/// there, never the browser's sign-in, so they become
-/// [`WS_CLOSE_MACHINE_REFUSED`].
 fn browser_close(name: &str, upstream: Option<(u16, String)>) -> CloseFrame {
     match upstream {
         Some((4001..=4003, _)) => CloseFrame {
@@ -686,12 +609,8 @@ async fn relay(browser: WebSocket, upstream: crate::endpoint::Socket, mut ctx: R
     let (mut to_browser, mut from_browser) = browser.split();
     let (mut to_machine, mut from_machine) = upstream.split();
     let mut recheck = login_recheck();
-    // Each write, either way, within this: a stalled reader on one side
-    // ends the relay (both sockets dropped) instead of holding it.
     let limit = ctx.send_timeout;
     let end = {
-        // Machine -> browser, one frame at a time (each awaits the
-        // browser's write: backpressure all the way to the machine).
         let down = async {
             let mut ping = tokio::time::interval(WS_PING_INTERVAL);
             ping.reset();
@@ -726,7 +645,6 @@ async fn relay(browser: WebSocket, upstream: crate::endpoint::Socket, mut ctx: R
                 }
             }
         };
-        // Browser -> machine.
         let up = async {
             loop {
                 let message = match from_browser.next().await {
@@ -766,9 +684,6 @@ async fn relay(browser: WebSocket, upstream: crate::endpoint::Socket, mut ctx: R
             } => End::Local(CloseFrame { code: 1001, reason: "the hub is shutting down".into() }),
         }
     };
-    // Closing: nothing more is written to a side that stalled, and the
-    // two closes go out together within one more send timeout, so a
-    // stalled relay holds its sockets for at most twice the limit.
     let (browser_frame, browser_open, machine_open) = match end {
         End::Browser => (None, true, true),
         End::BrowserStalled => (None, false, true),

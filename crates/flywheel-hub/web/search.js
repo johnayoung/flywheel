@@ -1,19 +1,3 @@
-// flywheel hub: search across sessions (Ctrl Shift F, the palette, the
-// header's search pill). One query box with literal / regex / case
-// toggles and filters (workspace, session, kind, source); hits come back
-// grouped by session with highlighted snippets. Opening a hit:
-//   scrollback -> attach that session, scroll its terminal to the line and
-//                 select the match (xterm's search addon);
-//   transcript -> the transcript viewer at that message;
-//   commands   -> the Commands drawer at that block.
-// With other machines registered (machines.js) one search asks this hub
-// and every reachable machine at once, each through the proxy
-// (/m/<machine>/api/search) with its own time limit; results come back
-// under a head per machine, and a machine that is offline, refused, or
-// too slow says so there (the answer is then partial). A hit on a
-// machine opens on that machine.
-// app-base.js creates it with its helpers; protocol: GET /api/search,
-// GET /api/sessions/{id}/transcript (crates/flywheel-hub/src/search.rs).
 "use strict";
 
 window.FwHubSearch = function (ctx) {
@@ -22,16 +6,9 @@ window.FwHubSearch = function (ctx) {
   const SOURCES = ["scrollback", "transcript", "commands"];
   const SOURCE_LABEL = { scrollback: "terminal", transcript: "transcript", commands: "command" };
   const PER_SESSION = 8;
-  // Hits per source fetched by each "more" of one session (paged with
-  // the API's offset until the session has none left).
   const MORE_PAGE = 100;
   const DEBOUNCE_MS = 220;
-  // How far from the expected line a terminal hit is looked for, when
-  // output arrived since the search (logical lines).
   const DRIFT = 400;
-  // How long a machine's answer is waited for: its own search answers
-  // within 1.5 s, the rest is the link. Past it the machine is reported
-  // as not searched (this hub's own answer is always waited for).
   const MACHINE_TIMEOUT_MS = 6000;
 
   const ui = {
@@ -47,11 +24,8 @@ window.FwHubSearch = function (ctx) {
     loading: false,
     error: "",
     answer: null,
-    // groupKey -> {group, window, loading}: a session paged past the
-    // first answer (`window`: hits per source fetched so far).
     expanded: {},
     selected: 0,
-    // The parameters the answer shown was asked with.
     answeredFor: "",
   };
 
@@ -60,13 +34,8 @@ window.FwHubSearch = function (ctx) {
   const results = $("#search-results");
   const status = $("#search-status");
 
-  // --- matching in the browser (highlights in the transcript viewer) ----
-
   const escapeRe = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-  // The query as a JS RegExp for highlighting, or null when it is not a
-  // valid one here (Rust regex syntax differs at the edges: then only
-  // the hit's own match is marked).
   function highlighter(query, regex, caseSensitive) {
     if (!query) return null;
     try {
@@ -76,7 +45,6 @@ window.FwHubSearch = function (ctx) {
     }
   }
 
-  // `text` as nodes with every match of `re` (else of `literal`) marked.
   function marked(text, re, literal) {
     const out = [];
     let at = 0;
@@ -106,8 +74,6 @@ window.FwHubSearch = function (ctx) {
     if (at < text.length) out.push(text.slice(at));
     return out;
   }
-
-  // --- the overlay -----------------------------------------------------
 
   function setToggle(id, on) {
     $(id).setAttribute("aria-pressed", String(on));
@@ -200,8 +166,6 @@ window.FwHubSearch = function (ctx) {
     const parts = await Promise.all(targets().map((machine) => ask(machine, p)));
     if (seq !== ui.seq) return;
     ui.loading = false;
-    // This hub's own failure (a bad pattern, a bad filter) is the
-    // search's; so is the only target's. A machine's stays under its head.
     const failed = parts.find((part) => part.error && (!part.machine || parts.length === 1));
     if (failed) {
       ui.answer = null;
@@ -215,8 +179,6 @@ window.FwHubSearch = function (ctx) {
     render();
   }
 
-  // Where a search goes: the hub of the picked session or workspace,
-  // else this hub (null) and every machine.
   function targets() {
     if (ui.session) return [machines.machineOf(ui.session)];
     if (ui.ws) return [machines.machineOf(ui.ws)];
@@ -225,9 +187,6 @@ window.FwHubSearch = function (ctx) {
 
   const searchPath = (machine, p) => `${machines.prefix(machine)}/api/search?${p}`;
 
-  // GET `path` on `machine` (null: this hub), a machine's bounded by
-  // MACHINE_TIMEOUT_MS. {answer} or {missed: why it was not asked or
-  // did not answer} or {error}.
   async function fetchFrom(machine, path) {
     if (machine && !machines.reachable(machine)) return { missed: machines.linkOf(machine) || "offline" };
     const abort = new AbortController();
@@ -244,8 +203,6 @@ window.FwHubSearch = function (ctx) {
     }
   }
 
-  // A machine's groups, each tagged with it; one naming a session it
-  // may not speak for (this hub's, another machine's) is dropped.
   function claimed(machine, answer) {
     const groups = (answer.groups || [])
       .filter((g) => !machine || machines.claims(machine, g.session_id))
@@ -258,9 +215,6 @@ window.FwHubSearch = function (ctx) {
     return got.answer ? { machine, answer: claimed(machine, got.answer) } : { machine, ...got };
   }
 
-  // Every hub's answer as one: groups in machine order (this hub first),
-  // `parts` for the machine heads; partial when a machine was not
-  // searched.
   function merge(parts) {
     const answered = parts.filter((part) => part.answer).map((part) => part.answer);
     const sum = (f) => answered.reduce((n, a) => n + f(a), 0);
@@ -283,11 +237,6 @@ window.FwHubSearch = function (ctx) {
 
   const bySource = (hits) => SOURCES.flatMap((source) => hits.filter((h) => h.source === source));
 
-  // The next page of one session's hits (MORE_PAGE per source). Each
-  // source's hits come newest first and `offset` skips the ones already
-  // shown, so the window is the same for every source -- unless the
-  // first answer cut this group at the request's limit: then it starts
-  // over from the newest.
   async function more(shown) {
     const id = shown.session_id;
     const key = groupKey(shown);
@@ -362,7 +311,6 @@ window.FwHubSearch = function (ctx) {
     return `#${hit.seq} ${hit.lang || (hit.shell ? "shell" : "text")}${hit.line ? ` · line ${hit.line + 1}` : ""}`;
   }
 
-  // Why a machine has no answer, in a word or two.
   function partState(part) {
     if (!part) return "";
     if (part.missed === "timeout") return `no answer in ${MACHINE_TIMEOUT_MS / 1000} s`;
@@ -370,8 +318,6 @@ window.FwHubSearch = function (ctx) {
     return "error";
   }
 
-  // A machine's head over its groups: its link lamp, name, and what its
-  // search did (hits, or why it was not searched).
   function machineHead(part) {
     const a = part.answer;
     let link = "online";
@@ -397,7 +343,6 @@ window.FwHubSearch = function (ctx) {
     );
   }
 
-  // The flat list of hits shown, in order (keyboard navigation).
   let flat = [];
 
   function renderHit(group, hit, i) {
@@ -424,8 +369,6 @@ window.FwHubSearch = function (ctx) {
         extra ? el("span", { className: "search-more", textContent: extra, title: `${hit.matches} matches here` }) : null,
         when ? el("span", { className: "search-when", textContent: when, title: hit.timestamp }) : null,
       ),
-      // The match stays in view: the context before it gives way from
-      // its left end, the rest of the line from its right.
       el(
         "div",
         { className: "search-snippet" },
@@ -498,7 +441,6 @@ window.FwHubSearch = function (ctx) {
         moreButton ? el("div", { className: "search-group-more" }, moreButton) : null,
       ));
     }
-    // Machines with nothing to show still say what their search did.
     if (heads) {
       const shownMachines = new Set(ui.answer.groups.map((g) => g.machine));
       for (const part of ui.answer.parts) {
@@ -521,8 +463,6 @@ window.FwHubSearch = function (ctx) {
     }
     input.setAttribute("aria-activedescendant", `search-hit-${ui.selected}`);
   }
-
-  // --- opening hits ----------------------------------------------------
 
   async function choose(i) {
     const entry = flat[i];
@@ -548,7 +488,6 @@ window.FwHubSearch = function (ctx) {
     }
   }
 
-  // The pane showing session `id` once its terminal has replayed.
   function paneReady(id, timeoutMs = 5000) {
     return new Promise((resolve) => {
       const started = Date.now();
@@ -568,8 +507,6 @@ window.FwHubSearch = function (ctx) {
     });
   }
 
-  // Logical lines of a terminal buffer, newest first, as the server
-  // counts them: soft-wrapped rows joined, trailing blank lines skipped.
   function* logicalLines(buffer) {
     let y = buffer.length - 1;
     let started = false;
@@ -590,9 +527,6 @@ window.FwHubSearch = function (ctx) {
     }
   }
 
-  // The buffer row of the logical line holding the hit: the one
-  // `from_end` lines up when it still holds the match, else the nearest
-  // that does (output arrived since).
   function findLine(buffer, hit) {
     const want = hit.match_text;
     const candidates = [];
@@ -607,8 +541,6 @@ window.FwHubSearch = function (ctx) {
     return candidates[0];
   }
 
-  // Keep toasts off a pane's banner (an exited session's Relaunch and
-  // Close) for `ms`: they sit just above it instead of over it.
   let liftTimer = 0;
   function liftToastsAbove(banner, ms) {
     const toasts = $("#toasts");
@@ -649,11 +581,8 @@ window.FwHubSearch = function (ctx) {
     const addon = pane.search;
     const options = { caseSensitive: true };
     addon.clearDecorations();
-    // Start at the line: the addon finds the next match from the
-    // selection's start, then from each found match's end.
     term.select(0, line.top, 1);
     let found = addon.findNext(hit.match_text, options);
-    // The nth occurrence on its line, when the line is where it was.
     const skip = line.n === hit.from_end ? hit.occurrence : 0;
     for (let k = 0; k < skip && found; k++) found = addon.findNext(hit.match_text, options);
     if (!found) {
@@ -674,12 +603,10 @@ window.FwHubSearch = function (ctx) {
     });
   }
 
-  // --- the transcript viewer ---------------------------------------------
-
   const viewer = {
     session: null,
-    focus: null, // message index opened at
-    messages: new Map(), // index -> message
+    focus: null,
+    messages: new Map(),
     first: 0,
     next: 0,
     re: null,
@@ -690,7 +617,6 @@ window.FwHubSearch = function (ctx) {
   async function loadPage(around, before, after) {
     const p = new URLSearchParams({ before: String(before), after: String(after) });
     if (around !== null) p.set("around", String(around));
-    // On the session's own hub (a machine's through the proxy).
     const page = await rawApi("GET", `${machines.prefix(viewer.session.machine)}/api/sessions/${viewer.session.session_id}/transcript?${p}`);
     viewer.first = page.first;
     viewer.next = page.next;
@@ -732,7 +658,6 @@ window.FwHubSearch = function (ctx) {
       if (earlier) await loadPage(Math.min(...indexes) - 1, 40, 0);
       else await loadPage(Math.max(...indexes) + 1, 0, 40);
       renderTranscript(false);
-      // Keep what was in view in place when older messages went above.
       if (earlier) body.scrollTop += body.scrollHeight - height;
     } catch (error) {
       toast(error.message, { tone: "bad" });
@@ -741,9 +666,6 @@ window.FwHubSearch = function (ctx) {
     }
   }
 
-  // A tool's result (Bash output, a question's answers): a collapsible
-  // block, open, its first RESULT_LINES lines until expanded. The message
-  // a search hit opened on shows whole, its match in view.
   const RESULT_LINES = 8;
   function resultBlock(m) {
     const lines = m.text.split("\n");
@@ -768,10 +690,6 @@ window.FwHubSearch = function (ctx) {
     );
   }
 
-  // What a result answers (parallel calls' results come back in any
-  // order): the call, short as the hub labels it ("Bash: cargo test -p
-  // x"; a hub without labels: the loaded call's first input value), and
-  // its index.
   function callOf(m) {
     let label = m.call || "";
     if (!label && m.call_index != null) {
@@ -806,7 +724,6 @@ window.FwHubSearch = function (ctx) {
           "header",
           { className: "tx-msg-head" },
           el("span", { className: "tx-who", textContent: who }),
-          // As written (a command keeps its case); on hover too, where the row cuts it.
           call ? el("span", { className: "tx-call", textContent: call, title: call }) : null,
           el("span", { className: "tx-index", textContent: `#${m.index}` }),
           m.timestamp ? el("span", { className: "tx-when", textContent: `${age(m.timestamp)} ago`, title: m.timestamp }) : null,
@@ -816,7 +733,6 @@ window.FwHubSearch = function (ctx) {
               type: "button",
               className: "text-btn tx-send",
               textContent: "To agent…",
-              // Nothing to send to: say so here, and keep the transcript open.
               disabled: !canSend,
               title: canSend
                 ? "Send this message (or the part of it selected) to another agent session"
@@ -851,11 +767,8 @@ window.FwHubSearch = function (ctx) {
     }
   }
 
-  // --- events ------------------------------------------------------------
-
   input.addEventListener("input", () => {
     const length = input.value.trim().length;
-    // One character searches only on Enter (too many hits to be useful).
     if (length === 1) {
       clearTimeout(ui.timer);
       return;
@@ -894,8 +807,6 @@ window.FwHubSearch = function (ctx) {
       select(ui.selected - 8);
     } else if (event.key === "Enter" && !event.target.closest("button")) {
       event.preventDefault();
-      // Typed since the results came: search now (a one-character
-      // query too); else open the picked hit.
       if (params().toString() !== ui.answeredFor) run();
       else choose(ui.selected);
     }
@@ -950,14 +861,12 @@ window.FwHubSearch = function (ctx) {
     }
   }
 
-  // Sessions or workspaces changed: keep the pickers current.
   function refreshFilters() {
     if (ui.open) renderFilters();
   }
 
   return {
     open, close, toggle, isOpen: () => ui.open, paletteItems, refreshFilters,
-    // The transcript viewer at message `index` (activity.js: a finished turn).
     openTranscript: (group, index, query) => openTranscript(group, index, query || { text: "", regex: false, caseSensitive: false }),
   };
 };

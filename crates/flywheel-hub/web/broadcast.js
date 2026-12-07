@@ -1,17 +1,3 @@
-// flywheel hub: broadcast -- one prompt to several agent sessions at once.
-// Each target gets it through its prompt queue's own path on the hub that
-// owns it (POST /api/broadcast): typed in now when the agent is at rest
-// and nobody types into it, else queued until its turn is done (never
-// while it is blocked), or refused with why. A selection spanning
-// machines is one call per machine, through this hub's proxy
-// (/m/<machine>/api/broadcast), each carrying every recipient's name for
-// the header; the answers are merged into one result list.
-//
-// Ways in: Ctrl/Cmd-click agent rows in the sidebar (the selection bar
-// under the workspaces sends them), a workspace's "Send to all agents",
-// the sidebar's Broadcast button, and the palette. The dialog (a
-// full-width sheet on a phone) lists every agent session to pick from,
-// grouped by workspace, with its status. app-base.js creates it.
 "use strict";
 
 window.FwHubBroadcast = function (ctx) {
@@ -32,14 +18,12 @@ window.FwHubBroadcast = function (ctx) {
   const bar = $("#bc-bar");
 
   const ui = {
-    picked: new Set(), // the sidebar's selection (session ids)
-    chosen: new Set(), // the dialog's
+    picked: new Set(),
+    chosen: new Set(),
     busy: false,
-    sent: false, // the dialog shows a result list
+    sent: false,
   };
 
-  // Agent sessions a prompt can be broadcast to (not exited), in sidebar
-  // order.
   const candidates = () => state.sessions.filter((s) => isAgent(s) && s.state !== "exited");
   const machineOf = (s) => (s && s.machine) || "";
 
@@ -48,10 +32,6 @@ window.FwHubBroadcast = function (ctx) {
     note.dataset.tone = tone || "";
   }
 
-  // --- the sidebar's selection ----------------------------------------------
-
-  // A Ctrl/Cmd-click on a row: toggle it (agents only; a shell says why).
-  // `true`: handled.
   function toggle(session) {
     if (!session) return false;
     if (!isAgent(session)) {
@@ -71,7 +51,6 @@ window.FwHubBroadcast = function (ctx) {
     ctx.render();
   }
 
-  // The selection bar and the sidebar button follow the session list.
   function render() {
     for (const id of [...ui.picked]) {
       if (!sessionById(id)) ui.picked.delete(id);
@@ -89,14 +68,11 @@ window.FwHubBroadcast = function (ctx) {
     $("#bc-open").hidden = candidates().length === 0;
   }
 
-  // A workspace's tool: its agents, when it has any.
   function workspaceTool(workspace, iconButton) {
     const agents = candidates().filter((s) => s.workspace_id === workspace.id);
     if (!agents.length) return null;
     return iconButton("broadcast", `Send to all agents in ${workspace.name}`, () => openWorkspace(workspace.id));
   }
-
-  // --- the dialog -------------------------------------------------------------
 
   function targetRow(session) {
     const st = statusLook(session);
@@ -183,9 +159,7 @@ window.FwHubBroadcast = function (ctx) {
     sendButton.textContent = shown ? "Send" : "Send another";
   }
 
-  // Open the dialog with `ids` chosen.
   function open(ids) {
-    // A prompt already sent is not left ready to send again.
     if (ui.sent) text.value = "";
     ui.chosen = new Set((ids || []).filter((id) => isAgent(sessionById(id))));
     ui.sent = false;
@@ -207,9 +181,6 @@ window.FwHubBroadcast = function (ctx) {
     open(candidates().filter((s) => s.workspace_id === workspaceId && (!s.machine || machines.reachable(s.machine))).map((s) => s.id));
   }
 
-  // --- sending ----------------------------------------------------------------
-
-  // One call per machine; a machine that fails refuses its targets.
   async function send() {
     if (ui.sent) {
       showForm(true);
@@ -236,12 +207,10 @@ window.FwHubBroadcast = function (ctx) {
       byMachine.get(m).push(s);
     }
     const withHeader = header.checked;
-    // The header names every recipient, not one machine's share.
     const recipients = withHeader ? chosen.map((s) => s.name) : [];
     try {
       localStorage.setItem(HEADER_KEY, withHeader ? "1" : "0");
     } catch (_) {
-      // Private mode: the choice is not kept.
     }
     ui.busy = true;
     renderCount();

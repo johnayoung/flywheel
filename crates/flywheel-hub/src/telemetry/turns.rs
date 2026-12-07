@@ -1,10 +1,3 @@
-//! A session's turns, each read at a glance instead of as its list of
-//! calls: where the turn's time went by kind of work (see
-//! [`super::station`]), a strip of its calls along its own clock, the
-//! files it read and edited, the commands it ran and how they failed, what
-//! it cost, and how it ended. Folded from the turns' events; the agent's
-//! transcript stays the record of what was said.
-
 use super::event::{Event, Outcome, What};
 use super::reduce::{WorkItem, WorkSource, WorkStatus};
 use super::shape;
@@ -12,9 +5,7 @@ use super::station::{self, Station};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Segments a turn's strip keeps; past it, neighbours of one station merge.
 pub const STRIP_MAX: usize = 160;
-/// Files edited and commands listed per turn.
 const LIST_MAX: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -25,37 +16,26 @@ pub struct Turn {
     pub started: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished: Option<i64>,
-    /// Its first events are older than those read: its counts are short.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
     pub calls: u32,
     pub errors: u32,
-    /// Time its finished calls took (parallel calls each count).
     pub tool_ms: u64,
-    /// What it cost, when the session reported its cost before and after.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
-    /// The context window in use as it ended (tokens).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<u64>,
     pub compacted: bool,
-    /// Times it waited on a person (a permission prompt, a question).
     pub waits: u32,
     pub subagents: u32,
-    /// By kind of work, the most time first.
     pub stations: Vec<StationUse>,
     pub strip: Vec<Segment>,
-    /// Distinct files read.
     pub read: u32,
-    /// Distinct files edited, and the most edited of them.
     pub edited: u32,
     pub edits: Vec<FileEdits>,
-    /// Shell commands by shape, the most time first.
     pub commands: Vec<CommandUse>,
-    /// The last call that failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
-    /// The end of its closing message, or the error it failed on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ending: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -70,23 +50,17 @@ pub struct StationUse {
     pub errors: u32,
 }
 
-/// One call (or a run of calls at one station) on the turn's clock.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Segment {
     pub station: Station,
-    /// Milliseconds after the turn started.
     pub at: u64,
-    /// `None`: still running.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ms: Option<u64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,
-    /// Made in a subagent.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sub: bool,
-    /// Calls it stands for.
     pub calls: u32,
-    /// What its (first) call acted on: `name: summary`.
     pub what: String,
 }
 
@@ -113,7 +87,6 @@ pub struct Failure {
     pub error: Option<String>,
 }
 
-/// What one turn is gathering while its events are read.
 #[derive(Default)]
 struct Fold {
     calls: u32,
@@ -127,7 +100,6 @@ struct Fold {
     subagents: HashSet<String>,
     stations: BTreeMap<Station, StationUse>,
     strip: Vec<Segment>,
-    /// Running calls: id to their strip index.
     open: HashMap<String, usize>,
     read: HashSet<String>,
     edits: HashMap<String, u32>,
@@ -138,9 +110,6 @@ struct Fold {
     seen: bool,
 }
 
-/// The turns of `work` (newest first, at most `limit`), folded from the
-/// session's `events` (oldest first). `complete`: the events start at the
-/// session's first, so no turn is partial.
 pub fn fold(work: &[WorkItem], events: &[Event], limit: usize, complete: bool) -> Vec<Turn> {
     let by_id: HashMap<&str, &WorkItem> = work.iter().map(|w| (w.id.as_str(), w)).collect();
     let root_of = |id: &str| -> Option<&str> {
@@ -164,7 +133,6 @@ pub fn fold(work: &[WorkItem], events: &[Event], limit: usize, complete: bool) -
         .take(limit)
         .map(|w| w.id.as_str())
         .collect();
-    // An event naming no work item belongs to the turn running at its time.
     let turn_at = |ts: i64| -> Option<&str> {
         turns
             .iter()
@@ -242,7 +210,6 @@ pub fn fold(work: &[WorkItem], events: &[Event], limit: usize, complete: bool) -
                         segment.failed = failed;
                     }
                     None => {
-                        // Its start is older than the events read.
                         fold.calls += 1;
                         fold.strip.push(Segment {
                             station,
@@ -332,8 +299,6 @@ pub fn fold(work: &[WorkItem], events: &[Event], limit: usize, complete: bool) -
         .take(limit)
         .map(|w| {
             let fold = folds.remove(w.id.as_str()).unwrap_or_default();
-            // Its first events were not read: older than the window, or
-            // (with no events at all) never seen though it made calls.
             let partial =
                 !complete && w.tools > 0 && events.first().is_none_or(|first| first.ts > w.started);
             finish(w, fold, partial)
@@ -390,7 +355,6 @@ fn finish(w: &WorkItem, fold: Fold, partial: bool) -> Turn {
     }
 }
 
-/// `Read: /repo/src/main.rs`.
 fn what(name: &str, summary: Option<&str>) -> String {
     match summary {
         Some(s) if !s.is_empty() => format!("{name}: {s}"),
@@ -402,8 +366,6 @@ fn is_path(text: &str) -> bool {
     !text.contains(' ') || text.starts_with('/')
 }
 
-/// The strip in time order, cut to [`STRIP_MAX`] by merging neighbours at
-/// one station (finished ones; a running call stays its own).
 fn merge(mut strip: Vec<Segment>) -> Vec<Segment> {
     strip.sort_by_key(|s| s.at);
     if strip.len() <= STRIP_MAX {

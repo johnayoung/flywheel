@@ -1,6 +1,3 @@
-//! Sessions in sibling git worktrees: what a worktree holds, the plan
-//! for removing one, and removing a session with its worktree.
-
 use super::{
     Hub, HubError, KILL_GRACE, RemoveOptions, RemoveOutcome, WorktreeInfo, WorktreePlanView,
 };
@@ -10,8 +7,6 @@ use std::path::Path;
 use std::time::Duration;
 
 impl Hub {
-    /// A worktree session's worktree and what removing it would lose
-    /// (runs git now).
     pub fn worktree_info(&self, id: &str) -> Result<WorktreeInfo, HubError> {
         let (record, companions, blocking) = self.worktree_neighbours(id)?;
         let worktree = record.worktree.clone().ok_or_else(|| {
@@ -30,8 +25,6 @@ impl Hub {
         })
     }
 
-    /// `id`'s record, its companions (companion shells and reviewer
-    /// agents: they go with it), and the other sessions in its worktree.
     #[allow(clippy::type_complexity)]
     fn worktree_neighbours(
         &self,
@@ -49,8 +42,6 @@ impl Hub {
             Some(worktree) => store
                 .sessions()
                 .iter()
-                // Stopped ones too: they would restart into a deleted
-                // directory.
                 .filter(|s| {
                     s.id != id
                         && s.companion_of.as_deref() != Some(id)
@@ -65,11 +56,6 @@ impl Hub {
         Ok((record, companions, blocking))
     }
 
-    /// Remove a session; with `remove_worktree`, also its companion shells
-    /// and its worktree (refused, nothing touched, when another session
-    /// runs there, or -- unless `force` -- when it holds uncommitted work
-    /// or commits its base lacks). The branch goes too when it has nothing
-    /// its base lacks.
     pub fn remove_session_with(
         &self,
         id: &str,
@@ -77,8 +63,6 @@ impl Hub {
     ) -> Result<RemoveOutcome, HubError> {
         let (record, companions, _) = self.worktree_neighbours(id)?;
         if !options.remove_worktree {
-            // Companion shells and reviewers belong to their session: they
-            // go with it (none is left pointing at a session that is gone).
             let mut removed: Vec<String> = vec![id.to_owned()];
             removed.extend(companions.into_iter().map(|s| s.id));
             for sid in &removed {
@@ -132,8 +116,6 @@ impl Hub {
         {
             return Err(StateError::Conflict(why.clone()).into());
         }
-        // Nothing may run in a directory being deleted: the companions and
-        // the session go first, each waited for.
         let (_, companions, _) = self.worktree_neighbours(id)?;
         let mut removed: Vec<String> = companions.into_iter().map(|s| s.id).collect();
         removed.push(id.to_owned());
@@ -163,9 +145,6 @@ impl Hub {
         })
     }
 
-    /// For the new-session form: where `folder`'s worktrees go, its
-    /// branches and default base, and -- with `task` -- the worktree that
-    /// would be cut (or why not). Runs git.
     pub fn worktree_plan(
         &self,
         folder: &Path,

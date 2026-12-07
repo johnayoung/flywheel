@@ -1,13 +1,3 @@
-//! Pull requests and CI end to end: a real hub on 127.0.0.1:0, a real git
-//! repository whose branch is pushed to a bare `origin`, a stand-in
-//! `claude` in a real PTY driven by its hook reports, and a scripted `gh`
-//! answering from files the test rewrites (never GitHub). gh missing, not
-//! signed in, rate limited; no pull request, open, failing, passing,
-//! merged; the row badge; logs with a token redacted; asking the agent to
-//! fix CI (pasted at rest, queued while it works); re-run, ready, merge
-//! (refused while failing unless forced with the number); events and
-//! activity rows; the slow timer.
-
 use crate::support;
 
 use flywheel_hub::report::{self, Report};
@@ -43,8 +33,6 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
-/// A stand-in `claude` recording every byte typed into it (`<log>/in`), in
-/// raw mode with bracketed paste on, and its environment (`<log>/env`).
 fn fake_claude(bin: &Path, log: &Path) -> PathBuf {
     let path = bin.join("claude");
     support::write_script(
@@ -58,8 +46,6 @@ fn fake_claude(bin: &Path, log: &Path) -> PathBuf {
     path
 }
 
-/// A scripted `gh`: every call appended to `<dir>/calls.log`; answers
-/// from the files in `<dir>` (see [`Gh`]).
 fn fake_gh(bin: &Path, dir: &Path) -> PathBuf {
     let path = bin.join("gh");
     support::write_script(
@@ -94,7 +80,6 @@ esac
     path
 }
 
-/// What `gh` answers next, written whole (the script never reads half).
 struct Gh {
     dir: PathBuf,
 }
@@ -127,7 +112,6 @@ impl Gh {
         self.put("pr.json", &self.pr(state, draft, review).to_string());
     }
 
-    /// Checks: `(name, bucket)`; failing ones are Actions jobs.
     fn set_checks(&self, checks: &[(&str, &str)]) {
         let list: Vec<Value> = checks
             .iter()
@@ -172,7 +156,6 @@ impl TestHub {
         for sub in ["bin", "log", "gh"] {
             std::fs::create_dir_all(root.join(sub)).unwrap();
         }
-        // main and feat pushed to a bare origin; origin's HEAD is main.
         let repo = root.join("app");
         let bare = root.join("origin.git");
         std::fs::create_dir_all(&repo).unwrap();
@@ -209,8 +192,6 @@ impl TestHub {
                 .to_string_lossy()
                 .into_owned(),
         });
-        // The tests ask; the timer stays out of the way (its own test
-        // turns it up).
         hub.pr_watch().set_timing(flywheel_hub::pr::PrTiming {
             tick: Duration::from_secs(3600),
             pending_every: Duration::from_secs(3600),
@@ -277,7 +258,6 @@ impl TestHub {
         value
     }
 
-    /// A claude session in the repository (on `feat`), its branch read.
     async fn agent(&self) -> String {
         let ws = self
             .post(
@@ -300,7 +280,6 @@ impl TestHub {
         id
     }
 
-    /// A plain shell session in `agent`'s workspace, its branch read.
     async fn shell(&self, agent: &str) -> String {
         let ws = self.session(agent).await["workspace_id"].clone();
         assert!(ws.is_string(), "no workspace");
@@ -333,7 +312,6 @@ impl TestHub {
         self.get(&format!("/api/sessions/{id}/pr?refresh=1")).await
     }
 
-    /// Fire a Claude hook the way Claude Code does.
     async fn hook(&self, event: &str) {
         let env_path = self.root.join("log/env");
         let deadline = Instant::now() + WAIT;
@@ -392,7 +370,6 @@ impl TestHub {
     }
 }
 
-/// The next plugin lifecycle event `name`'s payload.
 async fn lifecycle(events: &mut broadcast::Receiver<HubEvent>, name: &str) -> Value {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -408,7 +385,6 @@ async fn lifecycle(events: &mut broadcast::Receiver<HubEvent>, name: &str) -> Va
     }
 }
 
-/// No `pr.*` event is waiting.
 fn no_pr_event(events: &mut broadcast::Receiver<HubEvent>) {
     while let Ok(event) = events.try_recv() {
         if let HubEvent::Lifecycle { event, .. } = event {
@@ -422,14 +398,12 @@ async fn gh_missing_or_signed_out_says_why_and_no_pr_is_none() {
     let hub = TestHub::start().await;
     let id = hub.agent().await;
 
-    // No pull request for the branch.
     let view = hub.view(&id).await;
     assert!(view["pr"].is_null(), "{view}");
     assert!(view["problem"].is_null(), "{view}");
     assert_eq!(view["branch"], "feat");
     assert!(hub.session(&id).await.get("pr").is_none());
 
-    // Not signed in.
     hub.gh.flag("auth_fail", true);
     let view = hub.view(&id).await;
     assert_eq!(view["problem"]["kind"], "unauthenticated", "{view}");
@@ -441,7 +415,6 @@ async fn gh_missing_or_signed_out_says_why_and_no_pr_is_none() {
     );
     hub.gh.flag("auth_fail", false);
 
-    // Not installed: nothing runs.
     let calls = hub.gh.calls().len();
     hub.hub.pr_watch().set_tools(Tools {
         git: "git".into(),
@@ -468,7 +441,6 @@ async fn gh_missing_or_signed_out_says_why_and_no_pr_is_none() {
         body["refusal"].as_str().unwrap().contains("not installed"),
         "{body}"
     );
-    // Asking the agent says the real cause too, not "no pull request".
     let (status, body) = hub
         .call(
             reqwest::Method::POST,
@@ -479,7 +451,6 @@ async fn gh_missing_or_signed_out_says_why_and_no_pr_is_none() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(body.to_string().contains("not installed"), "{body}");
 
-    // On a default branch: GitHub is not asked at all.
     git(&hub.root.join("app"), &["checkout", "-q", "main"]);
     let deadline = Instant::now() + WAIT;
     while hub.session(&id).await["git"]["branch"] != "main" {
@@ -514,7 +485,6 @@ async fn a_failing_pr_shows_logs_redacted_and_events_follow_its_changes() {
         ),
     );
 
-    // First look: checks running. No event (a first look is not news).
     hub.gh.set_pr("OPEN", false, Some("REVIEW_REQUIRED"));
     hub.gh.set_checks(&[("test", "pending"), ("lint", "pass")]);
     hub.gh.put("checks.exit", "8");
@@ -524,14 +494,11 @@ async fn a_failing_pr_shows_logs_redacted_and_events_follow_its_changes() {
     assert_eq!(view["summary"]["rollup"], "pending");
     assert_eq!(view["checks"][1]["duration_secs"], 90);
     no_pr_event(&mut events);
-    // The row's badge.
     let badge = hub.session(&id).await["pr"].clone();
     assert_eq!(badge["number"], 7, "{badge}");
     assert_eq!(badge["state"], "open");
     assert_eq!(badge["checks"]["pending"], 1);
 
-    // Red, seen from a shell on the same branch: the event names it (the
-    // session looking), not the first session on the branch.
     let shell = hub.shell(&id).await;
     hub.gh.set_checks(&[("test", "fail"), ("lint", "pass")]);
     hub.gh.put("checks.exit", "1");
@@ -542,7 +509,6 @@ async fn a_failing_pr_shows_logs_redacted_and_events_follow_its_changes() {
     hub.gh.set_checks(&[("test", "pending"), ("lint", "pass")]);
     hub.gh.put("checks.exit", "8");
     hub.view(&id).await;
-    // Red again, from the agent's view.
     hub.gh.set_checks(&[("test", "fail"), ("lint", "pass")]);
     hub.gh.put("checks.exit", "1");
     let view = hub.view(&id).await;
@@ -554,7 +520,6 @@ async fn a_failing_pr_shows_logs_redacted_and_events_follow_its_changes() {
     assert_eq!(failed["session"]["id"], id.as_str());
     assert_eq!(hub.session(&id).await["pr"]["checks"]["failing"], 1);
 
-    // The failed log: tidied, its token redacted.
     let log = hub
         .get(&format!("/api/sessions/{id}/pr/log?check=test"))
         .await;
@@ -563,7 +528,6 @@ async fn a_failing_pr_shows_logs_redacted_and_events_follow_its_changes() {
     assert!(text.contains("GITHUB_TOKEN=[redacted]"), "{text}");
     assert!(text.contains("== build / Run tests =="), "{text}");
     assert!(text.contains("retry_backs_off ... FAILED"));
-    // Terminal control from the log never reaches a terminal or an agent.
     assert!(!text.contains('\x1b') && !text.contains('\x07'), "{text:?}");
     assert!(text.contains("evil rm -rf ~  red"), "{text:?}");
     assert_eq!(log["command"], "gh run view --job 20 --log-failed");
@@ -582,7 +546,6 @@ async fn a_failing_pr_shows_logs_redacted_and_events_follow_its_changes() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // Green, then changes requested, then merged.
     hub.gh.set_checks(&[("test", "pass"), ("lint", "pass")]);
     hub.gh.put("checks.exit", "0");
     hub.view(&id).await;
@@ -598,7 +561,6 @@ async fn a_failing_pr_shows_logs_redacted_and_events_follow_its_changes() {
     assert_eq!(merged["pr"]["base"], "main");
     assert_eq!(hub.session(&id).await["pr"]["state"], "merged");
 
-    // Each became an activity row.
     let deadline = Instant::now() + WAIT;
     loop {
         let page = hub.get("/api/activity?kind=pr&limit=50").await;
@@ -627,7 +589,6 @@ async fn a_failing_pr_shows_logs_redacted_and_events_follow_its_changes() {
 async fn asking_the_agent_to_fix_ci_queues_while_it_works_and_pastes_at_rest() {
     let hub = TestHub::start().await;
     let id = hub.agent().await;
-    // Built at runtime so secret scanners do not flag a fake fixture.
     let token = &["xoxb", "1234567890", "abcdefghijklmnop"].join("-");
     hub.gh.put(
         "log.txt",
@@ -640,7 +601,6 @@ async fn asking_the_agent_to_fix_ci_queues_while_it_works_and_pastes_at_rest() {
     hub.gh.set_checks(&[("test", "fail"), ("lint", "pass")]);
     hub.view(&id).await;
 
-    // Dry run: the prompt and who gets it, nothing typed.
     let plan = hub
         .post(
             &format!("/api/sessions/{id}/pr/fix"),
@@ -660,7 +620,6 @@ async fn asking_the_agent_to_fix_ci_queues_while_it_works_and_pastes_at_rest() {
     assert!(!prompt.contains(token), "{prompt}");
     assert!(prompt.contains("secrets redacted by the hub"));
 
-    // Working: queued, typed once the turn is done.
     hub.hook("UserPromptSubmit").await;
     hub.status_is(&id, "working").await;
     let sent = hub
@@ -681,7 +640,6 @@ async fn asking_the_agent_to_fix_ci_queues_while_it_works_and_pastes_at_rest() {
         .await;
     assert!(!hub.typed().contains(token));
 
-    // At rest (its turn on the queued ask done, settled): pasted now.
     let deadline = Instant::now() + WAIT;
     while hub.session(&id).await["queue"]["pending"] != 0 {
         assert!(Instant::now() < deadline, "the delivery was never recorded");
@@ -705,7 +663,6 @@ async fn asking_the_agent_to_fix_ci_queues_while_it_works_and_pastes_at_rest() {
         assert!(Instant::now() < deadline, "never pasted");
         sleep(Duration::from_millis(25)).await;
     }
-    // The same ask again (same check, same head commit): not pasted twice.
     let (status, body) = hub
         .call(
             reqwest::Method::POST,
@@ -716,7 +673,6 @@ async fn asking_the_agent_to_fix_ci_queues_while_it_works_and_pastes_at_rest() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(body.to_string().contains("asked to fix test"), "{body}");
 
-    // A passing check is nothing to fix.
     let (status, body) = hub
         .call(
             reqwest::Method::POST,
@@ -741,7 +697,6 @@ async fn rerun_ready_and_merge_run_as_planned_and_merge_refuses_red_unless_force
     hub.view(&id).await;
     let path = |action: &str| format!("/api/sessions/{id}/pr/{action}");
 
-    // Ready: a draft.
     let plan = hub.post(&path("ready"), json!({ "dry_run": true })).await;
     assert!(plan["refusal"].is_null(), "{plan}");
     assert!(
@@ -751,7 +706,6 @@ async fn rerun_ready_and_merge_run_as_planned_and_merge_refuses_red_unless_force
             .ends_with("gh pr ready 7)"),
         "{plan}"
     );
-    // Merge of a draft: refused outright.
     let merge = hub.post(&path("merge"), json!({ "dry_run": true })).await;
     assert!(
         merge["refusal"].as_str().unwrap().contains("draft"),
@@ -764,12 +718,10 @@ async fn rerun_ready_and_merge_run_as_planned_and_merge_refuses_red_unless_force
     assert_eq!(done["ok"], true, "{done}");
     assert!(hub.gh.calls().iter().any(|c| c == "pr ready 7"));
 
-    // Re-run the failed run.
     hub.gh.set_pr("OPEN", false, None);
     let plan = hub.post(&path("rerun"), json!({ "dry_run": true })).await;
     assert!(plan["refusal"].is_null(), "{plan}");
     assert_eq!(plan["details"], json!(["test"]));
-    // A stale fingerprint runs nothing.
     let (status, _) = hub
         .call(
             reqwest::Method::POST,
@@ -785,7 +737,6 @@ async fn rerun_ready_and_merge_run_as_planned_and_merge_refuses_red_unless_force
     assert_eq!(done["ok"], true, "{done}");
     assert!(hub.gh.calls().iter().any(|c| c == "run rerun 11 --failed"));
 
-    // Merge while a check fails: refused, forcible by the number.
     let plan = hub.post(&path("merge"), json!({ "dry_run": true })).await;
     assert_eq!(plan["forcible"], true, "{plan}");
     assert_eq!(plan["force_word"], "7");
@@ -832,7 +783,6 @@ async fn rerun_ready_and_merge_run_as_planned_and_merge_refuses_red_unless_force
             .any(|c| c == &format!("pr merge 7 --squash --match-head-commit {HEAD_OID}"))
     );
     lifecycle(&mut events, "pr.merged").await;
-    // Merged: nothing more to merge.
     let plan = hub.post(&path("merge"), json!({ "dry_run": true })).await;
     assert!(
         plan["refusal"].as_str().unwrap().contains("merged already"),
@@ -852,10 +802,8 @@ async fn a_rate_limit_pauses_asking_and_the_timer_refreshes_on_its_own() {
     hub.gh.flag("rate_limited", true);
     let view = hub.view(&id).await;
     assert_eq!(view["problem"]["kind"], "rate_limited", "{view}");
-    // What was known stays shown, marked stale.
     assert_eq!(view["pr"]["number"], 7);
     assert!(hub.session(&id).await["pr"]["stale"].is_string());
-    // Paused: asking again calls nothing.
     let calls = hub.gh.calls().len();
     let view = hub.view(&id).await;
     assert_eq!(view["problem"]["kind"], "rate_limited");
@@ -866,7 +814,6 @@ async fn a_rate_limit_pauses_asking_and_the_timer_refreshes_on_its_own() {
             .contains("asks again")
     );
     assert_eq!(hub.gh.calls().len(), calls);
-    // Nothing is acted on while GitHub cannot be read again.
     hub.gh.put(
         "repo.json",
         r#"{"mergeCommitAllowed":true,"squashMergeAllowed":false,"rebaseMergeAllowed":false}"#,
@@ -888,7 +835,6 @@ async fn a_rate_limit_pauses_asking_and_the_timer_refreshes_on_its_own() {
     assert!(body.to_string().contains("could not be read"), "{body}");
     assert!(!hub.gh.calls().iter().any(|c| c.starts_with("pr merge")));
 
-    // A fresh hub with a quick timer: the badge comes on its own.
     let hub = TestHub::start().await;
     hub.gh.set_pr("OPEN", false, None);
     hub.gh.set_checks(&[("test", "pending")]);
@@ -904,7 +850,6 @@ async fn a_rate_limit_pauses_asking_and_the_timer_refreshes_on_its_own() {
         assert!(Instant::now() < deadline, "the timer never asked");
         sleep(Duration::from_millis(50)).await;
     }
-    // Checks running: asked again soon, without anyone asking.
     hub.gh.set_checks(&[("test", "pass")]);
     hub.gh.put("checks.exit", "0");
     while hub.session(&id).await["pr"]["checks"]["passing"] != 1 {
@@ -927,7 +872,6 @@ async fn fix_asks_are_queued_once_and_dropped_when_ci_turns_green() {
     hub.hook("UserPromptSubmit").await;
     hub.status_is(&id, "working").await;
 
-    // Asked twice while it works: one queued ask, the newer text.
     let first = hub
         .post(&format!("/api/sessions/{id}/pr/fix"), json!({}))
         .await;
@@ -946,12 +890,10 @@ async fn fix_asks_are_queued_once_and_dropped_when_ci_turns_green() {
     assert_eq!(second["delivery"]["item"], first["delivery"]["item"]);
     assert_eq!(hub.session(&id).await["queue"]["pending"], 1);
 
-    // CI goes green before the turn ends: the stale ask is dropped.
     hub.gh.set_checks(&[("test", "pass"), ("lint", "pass")]);
     hub.gh.put("checks.exit", "0");
     hub.view(&id).await;
     let deadline = Instant::now() + WAIT;
-    // (An empty queue has no brief at all.)
     while hub.session(&id).await["queue"]["pending"]
         .as_u64()
         .unwrap_or(0)
@@ -979,8 +921,6 @@ async fn a_pruned_head_branch_keeps_its_pr_and_the_merge_is_announced() {
     hub.view(&id).await;
     assert_eq!(hub.session(&id).await["pr"]["state"], "open");
 
-    // Merged on GitHub, which deleted the head branch; a prune dropped the
-    // remote-tracking ref before the hub saw the merge.
     hub.gh.set_pr("MERGED", false, Some("APPROVED"));
     git(
         &hub.root.join("app"),

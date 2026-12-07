@@ -1,6 +1,3 @@
-//! Workspaces: `/api/workspaces` (list, get, create, update, delete) and
-//! a workspace's layout (`GET`/`PUT /api/workspaces/{id}/layout`).
-
 use super::{ApiError, ApiJson, ApiResult, AppState, blocking};
 use crate::hub::HubError;
 use crate::state::{StateError, WorkspaceInput};
@@ -12,13 +9,10 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
-// Both stat every folder (git/missing flags): off the executor.
 pub(super) async fn list_workspaces(State(app): State<AppState>) -> ApiResult<Response> {
     let hub = Arc::clone(&app.hub);
     let (workspaces, templates) =
         blocking(move || Ok((hub.workspaces(), hub.templates(None)?))).await?;
-    // Each workspace with its launch templates (the new-session form and
-    // the palette's quick launch read them from here).
     let workspaces: Vec<serde_json::Value> = workspaces
         .into_iter()
         .map(|workspace| {
@@ -84,8 +78,6 @@ pub(super) struct LayoutInput {
     tabs: Vec<crate::layout::Tab>,
 }
 
-/// Save a layout written against `rev`. A stale `rev` is a 409 carrying
-/// the current layout (`{"error","layout"}`), so the client can rebase.
 pub(super) async fn put_layout(
     State(app): State<AppState>,
     Path(id): Path<String>,

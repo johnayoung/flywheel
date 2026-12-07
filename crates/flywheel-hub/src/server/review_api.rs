@@ -1,8 +1,3 @@
-//! Review from anywhere: `GET /api/sessions/{id}/review`, a file's diff
-//! (`GET .../review/diff`), and the guarded actions (`POST
-//! .../review/{commit,push,pr,rebase,abort,merge}`: `dry_run` plans, `confirm`
-//! runs the plan with that fingerprint) and `POST .../review/ask`.
-
 use super::ApiQuery;
 use super::{ApiJson, ApiResult, AppState, blocking, error_response};
 use crate::hub::HubError;
@@ -20,7 +15,6 @@ pub(super) struct ReviewQuery {
     base: Option<String>,
 }
 
-/// The session's review: branch vs base, commits, files, working tree.
 pub(super) async fn review(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -41,7 +35,6 @@ pub(super) struct DiffQuery {
     offset: Option<usize>,
 }
 
-/// One page of a file's diff.
 pub(super) async fn diff(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -71,16 +64,12 @@ pub(super) async fn diff(
     Ok(Json(page).into_response())
 }
 
-/// Every action's body: `dry_run` (plan only) or `confirm` (the plan's
-/// fingerprint), plus what the action takes.
 #[derive(Deserialize, Default)]
 pub(super) struct ActionBody {
     #[serde(default)]
     dry_run: bool,
     confirm: Option<String>,
     message: Option<String>,
-    /// Commit: the changed paths left out (absent: what looks generated
-    /// or secret).
     exclude: Option<Vec<String>>,
     remote: Option<String>,
     title: Option<String>,
@@ -88,8 +77,6 @@ pub(super) struct ActionBody {
     base: Option<String>,
     #[serde(default)]
     draft: bool,
-    /// Merge: land what looks like a secret, personal settings, or build
-    /// output anyway.
     #[serde(default)]
     include_suspects: bool,
 }
@@ -166,8 +153,6 @@ pub(super) struct AskBody {
     dry_run: bool,
 }
 
-/// Paste a prompt into the session's agent (or, with `dry_run`, say which
-/// prompt and where).
 pub(super) async fn ask(
     State(app): State<AppState>,
     Path(id): Path<String>,

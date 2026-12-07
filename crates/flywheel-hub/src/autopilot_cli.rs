@@ -1,9 +1,3 @@
-//! `fw hub autopilot FOLDER status|start|stop|pause|resume|approve|deny`:
-//! a folder's autopilot through the running hub (see [`crate::autopilot`]
-//! and `server::autopilot_api`). Start and gate decisions are confirmed
-//! (`--yes` skips the question; never asked under `--json` or without a
-//! terminal, where they need `--yes`).
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::util::Canonical;
 use crate::util::{approved, fail, list, print_json, str_field};
@@ -112,9 +106,6 @@ fn endpoint_of(action: &Action) -> &EndpointArgs {
     }
 }
 
-/// The folder as the hub names it: for this machine's hub, absolute and
-/// with symlinks resolved (as workspaces store folders); as given for a
-/// hub elsewhere.
 fn folder_for(raw: &str, endpoint: &EndpointArgs) -> String {
     if endpoint.url.is_some() || endpoint.machine.is_some() {
         return raw.to_owned();
@@ -257,8 +248,6 @@ fn decide(
     let shown = list(&answer["view"], "gates")
         .iter()
         .find(|g| str_field(g, "run_id") == args.run);
-    // Pin the gate shown (as the console does): a decision never lands on
-    // a later gate nobody looked at.
     let gate = args
         .gate
         .or_else(|| shown.and_then(|g| g["gate"].as_u64()).map(|g| g as u32));
@@ -361,8 +350,6 @@ fn print_status(out: &mut dyn Write, answer: &Value) {
     if let Some(problem) = view["problem"].as_str() {
         let _ = writeln!(out, "problem: {problem}");
     }
-    // The newest cycle that decided anything, in full; then the last cycle
-    // when it is a later one (often the queue held at its target).
     let decided = &view["last_decided"];
     let last = &view["decision"];
     let print_decision = |out: &mut dyn Write, label: &str, d: &Value| {
@@ -455,7 +442,6 @@ fn print_status(out: &mut dyn Write, answer: &Value) {
             );
         }
     }
-    // The newest decisions here, from the hub's activity journal.
     let history = list(view, "history");
     if !history.is_empty() {
         let _ = writeln!(out, "decisions (newest first):");

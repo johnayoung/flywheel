@@ -1,62 +1,31 @@
-//! Leases: a named resource (`cpu:test-suite`, `node:desktop:heavy`,
-//! `host:prod-read`) held shared or exclusive by a session, a process, or
-//! the operator, for a time to live. Waiting is first come, first served
-//! per resource and bounded by the asker's deadline: a shared ask behind a
-//! waiting exclusive one waits too (no writer starves). A lease ends when
-//! released, when its time runs out (acquire again to renew), when its
-//! holder ends, or when the operator breaks it.
-//!
-//! [`Book`] is the rules, pure and clocked by its caller; the hub side
-//! (`crate::hub::leases`) keeps one under a lock, writes every change
-//! through to `coord.db`, logs it, wakes blocked callers, and turns a
-//! long wait's grant into a prompt.
-
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-/// Longest a call waits in the call (Codex's tool timeout is 60 s).
 pub const MAX_BLOCK_SECS: u32 = 50;
-/// Longest wait in all (beyond [`MAX_BLOCK_SECS`]: a prompt on grant).
 pub const MAX_WAIT_SECS: u32 = 86_400;
-/// Time to live bounds, and the default.
 pub const MIN_TTL_SECS: u32 = 30;
 pub const MAX_TTL_SECS: u32 = 86_400;
 pub const DEFAULT_TTL_SECS: u32 = 1800;
-/// Leases and waits one holder may have together.
 pub const MAX_PER_HOLDER: usize = 16;
-/// Leases and waits on one hub.
 pub const MAX_HUB: usize = 10_000;
-/// The longest resource name and note.
 pub const MAX_RESOURCE_CHARS: usize = 128;
 pub const MAX_NOTE_CHARS: usize = 200;
-/// How long a granted wait is remembered for a caller to collect.
 const COLLECT_MS: i64 = 10 * 60 * 1000;
 
-/// Fewer released holds of a resource than this, and its typical hold
-/// is not known: [`DEFAULT_STUCK_MS`] stands in for the threshold.
 pub const MIN_SAMPLES: usize = 5;
-/// The stuck threshold of a resource with no history (ms): an hour.
 pub const DEFAULT_STUCK_MS: i64 = 60 * 60 * 1000;
-/// Never stuck before this (ms): ten minutes over the typical hold.
 pub const STUCK_MARGIN_MS: i64 = 10 * 60 * 1000;
 
-/// The 90th percentile of `held` (ms): `None` with fewer than
-/// [`MIN_SAMPLES`].
 pub fn p90(held: &[i64]) -> Option<i64> {
     if held.len() < MIN_SAMPLES {
         return None;
     }
     let mut sorted = held.to_vec();
     sorted.sort_unstable();
-    // Nearest rank: the smallest value at or above 90% of them.
     let rank = (sorted.len() * 9).div_ceil(10).max(1);
     Some(sorted[rank - 1])
 }
 
-/// How long a lease may be held while someone waits before it reads as
-/// stuck (ms): `max(3 x p90, p90 + margin)` (`margin`: normally
-/// [`STUCK_MARGIN_MS`]), or `unknown` (normally [`DEFAULT_STUCK_MS`])
-/// with no typical hold to go by.
 pub fn stuck_after(p90: Option<i64>, margin: i64, unknown: i64) -> i64 {
     match p90 {
         Some(p) => (3 * p).max(p + margin),
@@ -64,7 +33,6 @@ pub fn stuck_after(p90: Option<i64>, margin: i64, unknown: i64) -> i64 {
     }
 }
 
-/// How a lease is held.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
@@ -90,22 +58,15 @@ impl Mode {
     }
 }
 
-/// Who holds (or waits for) a lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Holder {
-    /// An agent session (the `lease` tool).
     Session {
         id: String,
     },
-    /// A process (`fw hub lease`): gone when it exits (on this hub's
-    /// machine) or when its lease's time runs out; with `session`, also
-    /// when that session ends.
     Process {
         host: String,
         pid: u32,
-        /// Its start time (`/proc/<pid>/stat`, clock ticks): a reused
-        /// pid is not it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,7 +77,6 @@ pub enum Holder {
 }
 
 impl Holder {
-    /// The key one holder is known by.
     pub fn key(&self) -> String {
         match self {
             Self::Session { id } => format!("s:{id}"),
@@ -127,7 +87,6 @@ impl Holder {
         }
     }
 
-    /// The session it belongs to, if any.
     pub fn session(&self) -> Option<&str> {
         match self {
             Self::Session { id } => Some(id),
@@ -136,7 +95,6 @@ impl Holder {
         }
     }
 
-    /// In words.
     pub fn label(&self) -> String {
         match self {
             Self::Session { id } => id.chars().take(8).collect(),
@@ -146,20 +104,17 @@ impl Holder {
     }
 }
 
-/// A lease held.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lease {
     pub id: String,
     pub resource: String,
     pub mode: Mode,
     pub holder: Holder,
-    /// Unix ms.
     pub granted_at: i64,
     pub expires_at: i64,
     pub ttl_secs: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// How long it waited before it was granted (ms).
     #[serde(default)]
     pub waited_ms: i64,
 }
@@ -170,7 +125,6 @@ impl Lease {
     }
 }
 
-/// An ask waiting its turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Waiter {
     pub id: String,
@@ -181,10 +135,7 @@ pub struct Waiter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     pub queued_at: i64,
-    /// Given up at (unix ms).
     pub deadline: i64,
-    /// Its grant goes to the holder as a prompt (the call that asked has
-    /// returned).
     #[serde(default)]
     pub wake: bool,
 }
@@ -199,7 +150,6 @@ fn short(id: &str, prefix: char) -> String {
     format!("{prefix}{}", &id[..7.min(id.len())])
 }
 
-/// An ask.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ask {
     pub resource: String,
@@ -208,19 +158,13 @@ pub struct Ask {
     pub ttl_secs: u32,
     pub wait_secs: u32,
     pub note: Option<String>,
-    /// The holder keys ([`Holder::key`]) the asker runs inside: its
-    /// ancestor processes. One of them holding the
-    /// resource makes the ask re-entrant (see [`Book::acquire`]).
     pub within: Vec<String>,
 }
 
-/// What an ask got.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Acquired {
     Granted(Lease),
-    /// The holder had it already: its time starts again.
     Renewed(Lease),
-    /// In line: 1-based place, and who holds it now.
     Waiting {
         waiter: Waiter,
         place: usize,
@@ -228,23 +172,18 @@ pub enum Acquired {
     },
 }
 
-/// Why a lease or a wait ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Gone {
     Released,
     Expired,
-    /// Its holder ended (or its process exited).
     Dropped,
     Broken,
-    /// A wait whose deadline passed.
     TimedOut,
-    /// A wait taken back.
     Cancelled,
 }
 
 impl Gone {
-    /// The event a lease (or wait) ending this way is.
     pub fn event(self) -> &'static str {
         match self {
             Self::Released => "lease.released",
@@ -257,7 +196,6 @@ impl Gone {
     }
 }
 
-/// One change the book made: what the hub writes, logs, and tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     Granted {
@@ -276,19 +214,13 @@ pub enum Change {
     },
 }
 
-/// The leases and waits of one hub.
 #[derive(Debug, Default, Clone)]
 pub struct Book {
-    /// By id.
     leases: BTreeMap<String, Lease>,
-    /// Per resource, in line.
     lines: BTreeMap<String, VecDeque<Waiter>>,
-    /// Waits granted, for their callers to collect: waiter id -> lease
-    /// id, and when.
     granted: HashMap<String, (String, i64)>,
 }
 
-/// A resource name: 1-128 of `a-z 0-9 . _ : / -`, starting alnum.
 pub fn validate_resource(raw: &str) -> Result<String, String> {
     let name = raw.trim().to_ascii_lowercase();
     let ok = name.chars().count() <= MAX_RESOURCE_CHARS
@@ -310,7 +242,6 @@ pub fn validate_resource(raw: &str) -> Result<String, String> {
 }
 
 impl Book {
-    /// A book holding `leases` and `waiters` (as stored; in line order).
     pub fn restore(leases: Vec<Lease>, waiters: Vec<Waiter>) -> Self {
         let mut book = Self::default();
         for lease in leases {
@@ -341,7 +272,6 @@ impl Book {
         self.waiters().find(|w| w.id == id)
     }
 
-    /// The holders of `resource`.
     pub fn holders(&self, resource: &str) -> Vec<Lease> {
         self.leases
             .values()
@@ -350,19 +280,15 @@ impl Book {
             .collect()
     }
 
-    /// A wait granted: its lease (once; `None` while it waits or after it
-    /// ended).
     pub fn collect(&mut self, waiter: &str) -> Option<Lease> {
         let (lease, _) = self.granted.remove(waiter)?;
         self.leases.get(&lease).cloned()
     }
 
-    /// Whether `waiter` still waits.
     pub fn is_waiting(&self, waiter: &str) -> bool {
         self.waiter(waiter).is_some()
     }
 
-    /// Mark a waiter's grant as a prompt to its holder.
     pub fn set_wake(&mut self, waiter: &str) -> Option<Waiter> {
         let found = self.lines.values_mut().flatten().find(|w| w.id == waiter)?;
         found.wake = true;
@@ -381,7 +307,6 @@ impl Book {
         self.leases.len() + self.waiters().count()
     }
 
-    /// Ask for a lease at `now` (unix ms); ids from `new_id`.
     pub fn acquire(
         &mut self,
         ask: Ask,
@@ -429,14 +354,6 @@ impl Book {
                 vec![Change::Renewed(lease)],
             ));
         }
-        // Re-entrant: a process the asker runs inside (an ancestor)
-        // holds it already. Waiting would wait
-        // on itself: the holder cannot release before the asker returns.
-        // Exclusive on either side is an error: two "only one" holders at
-        // once would be a lie, and the ask is nearly always a bug (a test
-        // taking the suite lock its own suite holds), best said at once.
-        // Both shared is granted beside the ancestor's, past the line (an
-        // exclusive ask in line waits on that ancestor too).
         let mut nested = false;
         if let Some(held) = self
             .leases
@@ -461,7 +378,6 @@ impl Book {
                 .enumerate()
                 .find(|(_, w)| w.holder.key() == key)
         }) {
-            // Asked again while in line: the same place, the later deadline.
             waiting.deadline = waiting.deadline.max(now + i64::from(ask.wait_secs) * 1000);
             let waiter = waiting.clone();
             let holders = self.holders(&resource);
@@ -550,7 +466,6 @@ impl Book {
         ))
     }
 
-    /// Whether a `mode` lease on `resource` fits beside its holders.
     fn fits(&self, resource: &str, mode: Mode) -> bool {
         let mut holders = self.leases.values().filter(|l| l.resource == resource);
         match mode {
@@ -559,7 +474,6 @@ impl Book {
         }
     }
 
-    /// Grant from the front of `resource`'s line while each fits.
     fn pump(&mut self, resource: &str, now: i64, changes: &mut Vec<Change>) {
         loop {
             let Some(head) = self.lines.get(resource).and_then(VecDeque::front) else {
@@ -597,7 +511,6 @@ impl Book {
         }
     }
 
-    /// End lease `id` (`why`), then grant what now fits.
     pub fn end(&mut self, id: &str, why: Gone, now: i64) -> Option<Vec<Change>> {
         let lease = self.leases.remove(id)?;
         let resource = lease.resource.clone();
@@ -606,8 +519,6 @@ impl Book {
         Some(changes)
     }
 
-    /// Take a wait out of line (`why`), then grant what now fits (a
-    /// waiting exclusive ask at the front may have held shared ones back).
     pub fn end_wait(&mut self, id: &str, why: Gone, now: i64) -> Option<Vec<Change>> {
         let (resource, at) = self.lines.iter().find_map(|(resource, line)| {
             line.iter()
@@ -620,8 +531,6 @@ impl Book {
         Some(changes)
     }
 
-    /// Everything `gone` says is gone ends: leases `Dropped`, waits
-    /// `Cancelled`.
     pub fn drop_holders(&mut self, gone: impl Fn(&Holder) -> bool, now: i64) -> Vec<Change> {
         let leases: Vec<String> = self
             .leases
@@ -644,7 +553,6 @@ impl Book {
         changes
     }
 
-    /// Expire leases and waits whose time is up at `now`.
     pub fn tick(&mut self, now: i64) -> Vec<Change> {
         let expired: Vec<String> = self
             .leases
@@ -668,7 +576,6 @@ impl Book {
         changes
     }
 
-    /// The soonest time something is due (an expiry or a deadline).
     pub fn next_due(&self) -> Option<i64> {
         self.leases
             .values()
@@ -801,8 +708,6 @@ mod tests {
             );
             assert_eq!(book.waiters().count(), 0, "it never waits");
         }
-        // Both shared: granted beside its ancestor's, even past an
-        // exclusive ask in line (which waits on the ancestor).
         let mut book = Book::default();
         let mut id = ids();
         let mut first = inside(Mode::Shared, &parent);
@@ -825,9 +730,7 @@ mod tests {
         let held: Vec<i64> = (1..=10).map(|m| m * min).collect();
         assert_eq!(p90(&held), Some(9 * min));
         let after = |p| stuck_after(p, STUCK_MARGIN_MS, DEFAULT_STUCK_MS);
-        // Long holds: three of them.
         assert_eq!(after(Some(9 * min)), 27 * min);
-        // Short ones: ten minutes over.
         assert_eq!(after(Some(2 * min)), 12 * min);
         assert_eq!(after(None), DEFAULT_STUCK_MS);
     }

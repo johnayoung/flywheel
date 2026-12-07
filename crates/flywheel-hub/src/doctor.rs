@@ -1,9 +1,3 @@
-//! `fw hub doctor`: check what a hub on this machine depends on and say
-//! how to fix what is off. Read-only: it creates, removes, and rewrites
-//! nothing (a port is bound for a moment to see that it is free, and
-//! programs are asked for `--version` / `--help`; scripts found on `PATH`
-//! are read, never run).
-
 use crate::agent::{self, SessionKind};
 use crate::cli::{DEFAULT_PORT, StateDirArg, resolve_state_dir};
 use crate::util::Canonical;
@@ -37,15 +31,9 @@ use running::hub_holds_lock;
 pub use running::{Running, fdinfo_has_flock};
 use running::{hub_check, running_hub};
 
-/// How long one probed program (`claude --version`, `systemctl`, ...) may
-/// take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Free space below this on the state dir's filesystem fails (logs,
-/// transcripts' commands, recordings would stop being written).
 pub const DISK_FAIL_BYTES: u64 = 512 * 1024 * 1024;
-/// Free space below this warns.
 pub const DISK_WARN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// Ports tried after a taken one, to suggest a free one.
 const PORT_SUGGESTIONS: u16 = 20;
 
 #[derive(Debug, clap::Args)]
@@ -62,16 +50,12 @@ pub(crate) struct DoctorArgs {
     state: StateDirArg,
 }
 
-/// How a check came out (ordered: worst last).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
     Ok,
-    /// Worth knowing; nothing to fix (an optional tool missing).
     Info,
-    /// Works, but something is off or will bite later.
     Warn,
-    /// Broken: the hub (or that part of it) will not work.
     Fail,
 }
 
@@ -86,7 +70,6 @@ impl Level {
     }
 }
 
-/// One finding.
 #[derive(Debug, Clone, Serialize)]
 pub struct Check {
     pub id: &'static str,
@@ -94,7 +77,6 @@ pub struct Check {
     pub summary: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub details: Vec<String>,
-    /// What to do about it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<String>,
 }
@@ -164,13 +146,10 @@ pub(crate) fn doctor(args: &DoctorArgs, out: &mut dyn Write, err: &mut dyn Write
     i32::from(checks.iter().any(|c| c.level == Level::Fail))
 }
 
-/// The text report.
 pub fn render(checks: &[Check]) -> String {
     let width = checks.iter().map(|c| c.id.len()).max().unwrap_or(0);
     let mut text = String::new();
     let pad = " ".repeat(width + 10);
-    // Every line of a multi-line text (a TOML error's caret diagram)
-    // indented under its row.
     let block = |text: &mut String, first: &str, body: &str| {
         let mut lines = body.lines();
         text.push_str(first);
@@ -203,7 +182,6 @@ pub fn render(checks: &[Check]) -> String {
     text
 }
 
-/// Every check, in report order.
 fn run_checks(
     dir: &Path,
     exe: Option<&Path>,
@@ -225,8 +203,6 @@ fn run_checks(
     checks.extend(state_dir_checks(dir));
     let home = crate::config::home_dir();
     checks.extend(config_checks(dir, home.as_deref()));
-    // What the next `fw hub start` would run with: --port, else hub.toml,
-    // else the defaults (a bad file: the defaults).
     let flags = crate::config::Flags {
         port,
         ..crate::config::Flags::default()
@@ -247,8 +223,6 @@ fn run_checks(
     checks.push(tailscale);
     let no_extra = crate::tls::ExtraNames::default();
     let extra = effective.as_ref().map_or(&no_extra, |e| &e.tls_names);
-    // This machine's own names and addresses (not the tailnet's: those
-    // are private anyway): a public one of them is not a warning.
     let own = crate::tls::hub_names(
         std::net::SocketAddr::new(bind, port),
         &crate::machines::host_name(),
@@ -276,9 +250,6 @@ fn run_checks(
     checks
 }
 
-// --- network -------------------------------------------------------------------------
-
-/// Whether the hub can listen on `bind:port`.
 pub fn port_check(bind: IpAddr, port: u16, hub: Option<&Running>) -> Check {
     let id = "port";
     if let Some(hub) = hub {
@@ -337,8 +308,6 @@ pub fn port_check(bind: IpAddr, port: u16, hub: Option<&Running>) -> Check {
     }
 }
 
-/// Whether what listens on `bind:port` answers as a flywheel hub (its web
-/// manifest, served without login).
 fn is_flywheel_hub(bind: IpAddr, port: u16) -> bool {
     use std::net::TcpStream;
     let host = if bind.is_unspecified() {
@@ -413,8 +382,6 @@ fn tailscale_check(port: u16) -> Check {
     }
 }
 
-/// Built-in TLS: off (and whether a phone then gets https any other way),
-/// or the local CA's state (key mode, expiry), or the operator's files.
 fn tls_check(
     dir: &Path,
     mode: &crate::tls::TlsMode,
@@ -582,7 +549,6 @@ fn tls_check(
 
 #[cfg(test)]
 mod tests {
-    // Windows: most of these tests are unix-only (paths, `sh`).
     #![cfg_attr(not(unix), allow(unused_imports))]
     use super::*;
     use crate::test_support::write_script;
@@ -598,7 +564,6 @@ mod tests {
         std::fs::create_dir_all(&venv).unwrap();
         std::fs::create_dir_all(&cargo).unwrap();
         write_script(&venv.join("fw"), "#!/usr/bin/python3\nprint('hi')\n");
-        // "This binary": an executable copy in cargo/bin.
         write_script(&cargo.join("fw"), "#!/bin/sh\nexit 0\n");
         let exe = cargo.join("fw").canonical().unwrap();
         let path = std::env::join_paths([&venv, &cargo]).unwrap();
@@ -617,7 +582,6 @@ mod tests {
             fix.contains("hash -r") && fix.contains("cargo/bin"),
             "{fix}"
         );
-        // A shell script is reported the same way.
         write_script(&venv.join("fw"), "#!/bin/bash\necho hi\n");
         let check = on_path_check("fw", &found, Some(&exe));
         assert_eq!(check.level, Level::Fail);
@@ -632,7 +596,6 @@ mod tests {
             check.details
         );
 
-        // This binary first: ok, the later one noted.
         let path = std::env::join_paths([&cargo, &venv]).unwrap();
         let found = executables_named("fw", Some(&path));
         let check = on_path_check("fw", &found, Some(&exe));
@@ -649,7 +612,6 @@ mod tests {
         let own = hub_names(listen, "box", &interfaces, None, &ExtraNames::default());
         let name = parse_name("hub.example.com").unwrap();
         let allowed = ExtraNames::new(vec![name.clone()], vec![name]).unwrap();
-        // Allowed, no CA yet: a warning before one is made.
         let check = tls_check(dir.path(), &TlsMode::Auto, &allowed, &own, false);
         assert_eq!(check.level, Level::Warn, "{}", check.summary);
         assert!(
@@ -657,7 +619,6 @@ mod tests {
             "{}",
             check.summary
         );
-        // A CA that signs for it: a warning while the opt-in stands ...
         let names = hub_names(listen, "box", &interfaces, None, &allowed);
         LocalCa::load_or_create(dir.path(), &names, &allowed).unwrap();
         let check = tls_check(dir.path(), &TlsMode::Auto, &allowed, &own, false);
@@ -669,7 +630,6 @@ mod tests {
             "{}",
             check.summary
         );
-        // ... and still once it is gone, now pointing at rotation.
         let check = tls_check(
             dir.path(),
             &TlsMode::Auto,
@@ -684,7 +644,6 @@ mod tests {
             check.summary
         );
         assert!(check.fix.unwrap().contains("rotate"));
-        // A private-only CA is fine (the machine's own addresses included).
         LocalCa::rotate(dir.path(), &own, &ExtraNames::default()).unwrap();
         let check = tls_check(
             dir.path(),
@@ -726,7 +685,6 @@ mod tests {
         std::fs::write(&flywheel, vec![2u8; 10_050]).unwrap();
         assert!(installed_together(&fw, &flywheel));
         assert!(installed_together(&flywheel, &fw));
-        // Not a pair: the same name, another name, another directory.
         assert!(!installed_together(&fw, &fw));
         let other = dir.path().join("sub");
         std::fs::create_dir(&other).unwrap();
@@ -734,7 +692,6 @@ mod tests {
         assert!(!installed_together(&other.join("fw"), &flywheel));
         std::fs::write(dir.path().join("fwx"), vec![1u8; 10_000]).unwrap();
         assert!(!installed_together(&dir.path().join("fwx"), &flywheel));
-        // Another build: written an hour apart, or a different size.
         let file = std::fs::File::options().write(true).open(&fw).unwrap();
         file.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
             .unwrap();
@@ -743,7 +700,6 @@ mod tests {
         assert!(!installed_together(&fw, &flywheel));
     }
 
-    // `/proc/<pid>/fd` and `fdinfo`: elsewhere `hub_holds_lock` is `None`.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_held_lock_is_seen_without_taking_it() {
@@ -754,14 +710,11 @@ mod tests {
         assert_eq!(hub_holds_lock(me, &path), Some(false));
         holder.lock().unwrap();
         assert_eq!(hub_holds_lock(me, &path), Some(true));
-        // Looking took nothing: once the holder lets go, an exclusive lock
-        // is granted at once.
         holder.unlock().unwrap();
         assert_eq!(hub_holds_lock(me, &path), Some(false));
         let other = std::fs::File::open(&path).unwrap();
         other.try_lock().unwrap();
         other.unlock().unwrap();
-        // A process without the file open holds nothing.
         assert!(!hub_holds_lock(1, &path).unwrap_or(false));
     }
 
@@ -837,12 +790,6 @@ mod tests {
         assert_eq!(check.level, Level::Fail, "{check:?}");
         assert!(check.fix.unwrap().contains("--port"));
         drop(taken);
-        // A free port is ok. Probed below the ephemeral range: a port
-        // `bind(:0)` handed out and this test freed is at once reusable by
-        // any parallel test's outgoing connection (the kernel picks those
-        // from the same range), so it is not reliably free a moment later.
-        // Nothing in the process auto-assigns these; one skipped here is
-        // held by a long-lived listener on this machine.
         let free = unassigned_ports()
             .map(|port| port_check(IpAddr::V4(Ipv4Addr::LOCALHOST), port, None))
             .find(|check| check.level == Level::Ok)
@@ -851,9 +798,6 @@ mod tests {
         assert!(free.fix.is_none(), "{free:?}");
     }
 
-    /// Ports the kernel never hands out on its own (not to `bind(:0)`, not
-    /// to an outgoing connection): the 2000 just below the ephemeral range
-    /// (Linux reads it; elsewhere it starts at 32768 or above).
     fn unassigned_ports() -> std::ops::Range<u16> {
         let start = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
             .ok()
@@ -887,8 +831,6 @@ mod tests {
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].level, Level::Ok, "{checks:?}");
 
-        // The newer secrets too: share and peer digests, recordings (whole
-        // terminal output), and plugin logs.
         let open = |path: &Path| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
         };
@@ -944,8 +886,6 @@ mod tests {
         assert_eq!(level("settings.json"), Some(Level::Fail), "{checks:?}");
         assert!(checks.iter().all(|c| c.fix.as_deref() != Some("fix it")));
 
-        // A garbage notify.toml readable by others: the mode is the secrets
-        // check's (once), the parse error still shows here.
         std::fs::write(dir.path().join("notify.toml"), "garbage[[\n").unwrap();
         std::fs::set_permissions(
             dir.path().join("notify.toml"),
@@ -1065,7 +1005,6 @@ mod tests {
         let recs = dir.path().join(crate::record::RECORDINGS_DIR);
         std::fs::create_dir_all(&recs).unwrap();
         std::fs::write(recs.join("a-1.cast"), vec![b'x'; 4 * 1024]).unwrap();
-        // Not a recording: not counted.
         std::fs::write(recs.join("active.json"), vec![b'x'; 64 * 1024]).unwrap();
         let check = recordings_check(dir.path(), limits);
         assert_eq!(check.level, Level::Ok, "{check:?}");
@@ -1089,7 +1028,6 @@ mod tests {
             disk_check(dir.path(), u64::MAX, u64::MAX).level,
             Level::Fail
         );
-        // A dir not created yet: its nearest existing parent's filesystem.
         assert_eq!(disk_check(&dir.path().join("a/b"), 0, 0).level, Level::Ok);
         assert_eq!(crate::util::human_bytes(1536), "1.5 KiB");
         assert_eq!(ntp_synchronized("yes\n"), Some(true));
@@ -1130,7 +1068,6 @@ mod tests {
         ];
         let text = render(&checks);
         assert!(text.contains("  FAIL  fw on PATH  bad\n"), "{text}");
-        // A multi-line summary stays in its column.
         let multi = render(&[Check::new(
             "hub.toml",
             Level::Fail,

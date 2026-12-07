@@ -1,7 +1,3 @@
-//! `GET /api/search` (full-text search across sessions) and
-//! `GET /api/sessions/{id}/transcript` (a window of an agent session's
-//! conversation, where a transcript hit opens).
-
 use super::ApiQuery;
 use super::query_flag as flag;
 use super::{ApiResult, AppState, blocking, error_response};
@@ -41,7 +37,6 @@ fn number(name: &str, raw: Option<&str>, default: usize, max: usize) -> Result<u
     }
 }
 
-/// A comma-separated list (empty entries ignored).
 fn list<T>(raw: Option<&str>, parse: impl Fn(&str) -> Result<T, String>) -> Result<Vec<T>, String> {
     raw.unwrap_or_default()
         .split(',')
@@ -95,8 +90,6 @@ fn request_of(query: &SearchQuery) -> Result<SearchRequest, String> {
     Ok(request)
 }
 
-/// Search every session's scrollback, transcript, and suggested commands
-/// (filters narrow it); see `crate::search` for the bounds.
 pub(super) async fn search(
     State(app): State<AppState>,
     ApiQuery(query): ApiQuery<SearchQuery>,
@@ -122,7 +115,6 @@ pub(super) struct TranscriptQuery {
     after: Option<String>,
 }
 
-/// Messages of an agent session's current conversation around one.
 pub(super) async fn transcript(
     State(app): State<AppState>,
     Path(id): Path<String>,

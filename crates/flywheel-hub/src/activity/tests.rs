@@ -45,7 +45,6 @@ fn rows_append_survive_a_reopen_and_page_newest_first() {
     let (page, more) = journal.page(&Filter::default(), Some(3), 4);
     assert_eq!(page.iter().map(|r| r.id).collect::<Vec<_>>(), [2, 1]);
     assert!(!more);
-    // A torn last line (a crash mid-write) loses only that row.
     std::fs::OpenOptions::new()
         .append(true)
         .open(&path)
@@ -76,7 +75,6 @@ fn the_journal_rotates_by_size_keeps_its_files_and_forgets_the_rest() {
     assert!(files.iter().all(|len| *len <= 2_000), "{files:?}");
     assert!(!dir.path().join("activity.3.jsonl").exists());
     assert_eq!(mode(&dir.path().join("activity.2.jsonl")), 0o600);
-    // Memory holds what the files hold, no more.
     let on_disk: usize = [JOURNAL_FILE, "activity.1.jsonl", "activity.2.jsonl"]
         .iter()
         .map(|f| {
@@ -108,10 +106,8 @@ fn the_journal_rotates_by_age_and_drops_rows_past_the_limit() {
     let mut journal = Journal::open(dir.path(), limits, day(0));
     journal.append(draft("turn.finished", "a", "old"), day(0));
     journal.append(draft("turn.finished", "a", "old2"), day(0) + Span::hours(2));
-    // A day on: the first file rotates.
     journal.append(draft("turn.finished", "a", "mid"), day(1) + Span::hours(1));
     assert!(dir.path().join("activity.1.jsonl").exists());
-    // Four days on: the first rows are past the age limit, their file goes.
     journal.append(draft("turn.finished", "a", "new"), day(4));
     assert_eq!(journal.len(), 2, "only rows within 3 days stay");
     let (rows, _) = journal.page(&Filter::default(), None, 10);
@@ -123,7 +119,6 @@ fn the_journal_rotates_by_age_and_drops_rows_past_the_limit() {
     );
     let reopened = Journal::open(dir.path(), limits, day(4) + Span::minutes(30));
     assert_eq!(reopened.len(), 2);
-    // Reopened later still, everything but the newest is too old.
     let later = Journal::open(dir.path(), limits, day(6));
     assert_eq!(later.len(), 1);
 }
@@ -133,7 +128,6 @@ fn the_default_limits_keep_thirty_days_of_a_row_every_few_hours() {
     let dir = tempfile::tempdir().unwrap();
     let start = at(0);
     let mut journal = Journal::open(dir.path(), Limits::default(), start);
-    // Six weeks of a row every four hours (well under the size cap).
     let mut now = start;
     while now < start + Span::days(42) {
         journal.append(draft("turn.finished", "a", "s"), now);
@@ -226,8 +220,6 @@ fn filters_take_workspace_session_kind_prefixes_and_a_span() {
         ..Filter::default()
     };
     assert_eq!(ids(session), [4, 3, 1]);
-    // A name or a 4+ character id prefix picks the same rows (a removed
-    // session's, a machine's workspace); a short prefix picks nothing.
     let by = |ws: Option<&str>, session: Option<&str>| Filter {
         workspace: ws.map(str::to_owned),
         session: session.map(str::to_owned),
@@ -254,7 +246,6 @@ fn times_parse_as_rfc3339_unix_ms_and_ages() {
     assert_eq!(parse_time("90s", now).unwrap(), now - Span::seconds(90));
     assert_eq!(parse_time("7d", now).unwrap(), now - Span::days(7));
     assert_eq!(parse_time("1w", now).unwrap(), now - Span::days(7));
-    // The grammar share expiries take: compound, any case.
     assert_eq!(parse_time("1h30m", now).unwrap(), at(510));
     assert_eq!(parse_time("2H", now).unwrap(), at(480));
     assert_eq!(parse_time("2026-11-03T08:00:00Z", now).unwrap(), at(0));
@@ -295,17 +286,14 @@ fn scrub_redacts_token_shaped_words_and_caps_length() {
     );
     assert_eq!(scrub("token hunter2"), "token [redacted]");
     assert_eq!(scrub("Q2xhdWRlQ29kZTEyMzQ1Njc4OTBhYmNkZWY"), "[redacted]");
-    // A flywheel run id is a name, not a secret.
     let run = "run-b51a35dbed1a4fbcac5197bd689af9c7";
     assert_eq!(scrub(&format!("parked {run}")), format!("parked {run}"));
     assert_eq!(
         scrub("run-B51A35DBED1A4FBCAC5197BD689AF9C7x9"),
         "[redacted]"
     );
-    // The hub's own token: 64 lowercase hex.
     let token = "7f7df99d6fe8ccd92e959f45f54dd2996c108fd931141f408e499a364c30ab27";
     assert_eq!(scrub(&format!("deploy {token}")), "deploy [redacted]");
-    // Names, branches, commits, and the hub's ids are not secrets.
     for keep in [
         "merged hub/41 into main",
         "feature/fix-the-flaky-login-test-2",
@@ -365,7 +353,6 @@ fn lifecycle_events_become_rows_with_whitelisted_facts_only() {
     assert_eq!(merged.workspace.as_deref(), Some("ws"));
     let all = serde_json::to_string(&merged.clone().into_row(1, at(0))).unwrap();
     assert!(!all.contains("/home/me"), "{all}");
-    // A queued prompt's text never reaches the journal.
     let delivered = draft_for(
         "queue.delivered",
         &json!({"session": session, "item": {"id": "q1", "text": "deploy with key hunter2", "bytes": 23}, "pending": 1}),
@@ -373,7 +360,6 @@ fn lifecycle_events_become_rows_with_whitelisted_facts_only() {
     .unwrap();
     let all = serde_json::to_string(&delivered.into_row(2, at(0))).unwrap();
     assert!(!all.contains("hunter2"), "{all}");
-    // Only a change to blocked is a row (turns and the sidebar cover the rest).
     for status in ["working", "done", "idle", "unknown"] {
         assert!(
             draft_for(
@@ -390,7 +376,6 @@ fn lifecycle_events_become_rows_with_whitelisted_facts_only() {
     .unwrap();
     let all = serde_json::to_string(&blocked.into_row(3, at(0))).unwrap();
     assert!(!all.contains("Bearer") && !all.contains("curl"), "{all}");
-    // A fan-out's grader output stays out; its id, winner, counts stay in.
     let graded = draft_for(
         "fanout.finished",
         &json!({"fanout": {"id": "f1", "name": "fix-login", "workspace": "ws", "workspace_id": "w1",
@@ -533,7 +518,6 @@ fn presence_is_per_client_and_a_return_after_a_while_is_reported_once() {
     let dir = tempfile::tempdir().unwrap();
     let away = Span::minutes(10);
     let mut marks = Marks::load(dir.path());
-    // Never seen: no digest on a first visit.
     assert_eq!(marks.set_present("laptop", 1, true, at(0), away), None);
     assert_eq!(
         marks.last_active("laptop", at(5)),
@@ -542,10 +526,8 @@ fn presence_is_per_client_and_a_return_after_a_while_is_reported_once() {
     );
     assert_eq!(marks.set_present("laptop", 1, false, at(30), away), None);
     assert_eq!(marks.last_active("laptop", at(90)), Some(at(30)));
-    // Back 5 minutes later: not away long enough.
     assert_eq!(marks.set_present("laptop", 1, true, at(35), away), None);
     marks.disconnect("laptop", 1, at(40));
-    // A second tab of the same client: present while either is.
     marks.set_present("phone", 7, true, at(40), away);
     marks.set_present("phone", 8, true, at(41), away);
     marks.disconnect("phone", 7, at(42));
@@ -556,15 +538,12 @@ fn presence_is_per_client_and_a_return_after_a_while_is_reported_once() {
     let path = dir.path().join(MARKS_FILE);
     assert_eq!(mode(&path), 0o600);
 
-    // A restart keeps the marks: each client gets its own span back.
     let mut marks = Marks::load(dir.path());
     let laptop = marks.set_present("laptop", 1, true, at(100), away).unwrap();
     assert_eq!((laptop.since, laptop.until), (at(40), at(100)));
     let phone = marks.set_present("phone", 2, true, at(101), away).unwrap();
     assert_eq!(phone.since, at(43), "active until its last tab closed");
-    // Only once: still present, no second return.
     assert_eq!(marks.set_present("laptop", 3, true, at(200), away), None);
-    // The CLI's mark moves only when it says so.
     marks.touch("cli", at(150));
     assert_eq!(marks.last_active("cli", at(300)), Some(at(150)));
 }
@@ -588,7 +567,6 @@ fn rows_written_while_frozen_for_a_handoff_are_held_and_written_if_it_is_called_
     let activity = Activity::open(dir.path());
     let first = activity.record(Draft::new("usage", "before")).unwrap();
     activity.pause();
-    // Frozen: nothing reaches the file the next hub reads.
     assert!(
         activity
             .record(Draft::new("session.exited", "during"))
@@ -601,7 +579,6 @@ fn rows_written_while_frozen_for_a_handoff_are_held_and_written_if_it_is_called_
         "the next hub numbers on from disk"
     );
     assert_eq!(next.len(), 1);
-    // Called off: the held row is written, in order, and writing carries on.
     let replayed = activity.resume();
     assert_eq!(replayed.len(), 1);
     assert_eq!(replayed[0].text, "during");

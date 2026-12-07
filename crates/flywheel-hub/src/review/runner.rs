@@ -1,11 +1,3 @@
-//! The bounded runner every review `git` / `gh` call goes through: argv
-//! only (never a shell), its own session (no controlling terminal, so
-//! nothing can prompt: no passphrase, no credential, no editor), stdin a
-//! given byte string or nothing, stdout and stderr capped, a deadline that
-//! kills the whole process group, and at most [`MAX_RUNNING`] at once.
-//!
-//! Blocking: call off the async executor.
-
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -13,19 +5,12 @@ use std::process::{Command, Stdio};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Review commands running at once, hub-wide; more wait for a slot.
 pub const MAX_RUNNING: usize = 4;
-/// How long a command waits for a slot before giving up.
 const SLOT_WAIT: Duration = Duration::from_secs(30);
-/// stderr kept per command (the rest is drained and dropped).
 const STDERR_LIMIT: usize = 64 * 1024;
-/// How often a running command is checked for exit / its deadline.
 const POLL: Duration = Duration::from_millis(5);
-/// How long output is still read once the program ended.
 const READER_GRACE: Duration = Duration::from_secs(2);
 
-/// Variables that would point git at another repository than the one
-/// asked for (a hub started from inside a git hook inherits them).
 const GIT_ENV_REMOVED: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -37,14 +22,11 @@ const GIT_ENV_REMOVED: &[&str] = &[
     "GIT_PREFIX",
 ];
 
-/// What one run produced.
 #[derive(Debug, Clone)]
 pub struct Output {
-    /// The exit code; `None` when it was killed (deadline or signal).
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: String,
-    /// stdout went past the limit (only the first `limit` bytes are kept).
     pub truncated: bool,
     pub timed_out: bool,
 }
@@ -58,8 +40,6 @@ impl Output {
         String::from_utf8_lossy(&self.stdout).into_owned()
     }
 
-    /// stderr, line by line as git wrote it: `fatal: ` / `error: ` /
-    /// `hint: ` prefixes dropped, blank lines skipped.
     pub fn error_text(&self) -> String {
         let joined = self
             .stderr
@@ -88,25 +68,19 @@ impl Output {
     }
 }
 
-/// One command to run.
 #[derive(Debug, Clone)]
 pub struct Spec<'a> {
     pub program: &'a str,
     pub dir: &'a Path,
     pub args: Vec<String>,
-    /// Bytes written to its stdin (then closed); `None`: stdin is null.
     pub stdin: Option<Vec<u8>>,
     pub timeout: Duration,
-    /// stdout bytes kept.
     pub limit: usize,
 }
 
-/// Why a command could not be run at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunError {
-    /// The program is not installed (not found on `PATH`).
     NotFound(String),
-    /// Every slot stayed busy for [`SLOT_WAIT`].
     Busy,
     Io(String),
 }
@@ -164,9 +138,6 @@ impl Drop for Slot {
     }
 }
 
-/// Read `from` to its end, keeping at most `limit` bytes (the rest is
-/// drained so the child never blocks on a full pipe); whether any was
-/// dropped.
 fn drain(mut from: impl Read, limit: usize) -> (Vec<u8>, bool) {
     let mut kept = Vec::new();
     let mut truncated = false;
@@ -188,7 +159,6 @@ fn drain(mut from: impl Read, limit: usize) -> (Vec<u8>, bool) {
     (kept, truncated)
 }
 
-/// Run `spec` to its end or its deadline.
 pub fn run(spec: &Spec<'_>) -> Result<Output, RunError> {
     let _slot = Slot::take()?;
     let mut command = Command::new(spec.program);
@@ -238,12 +208,9 @@ pub fn run(spec: &Spec<'_>) -> Result<Output, RunError> {
             RunError::Io(format!("cannot run {}: {e}", spec.program))
         }
     })?;
-    // Pipe ends a program handed to something that escaped its group
-    // could stay open: readers are waited on for a short grace only.
     let (done, finished) = std::sync::mpsc::channel::<(u8, Vec<u8>, bool)>();
     if let (Some(mut stdin), Some(bytes)) = (child.stdin.take(), spec.stdin.clone()) {
         std::thread::spawn(move || {
-            // A program that exits without reading it all is not an error.
             let _ = stdin.write_all(&bytes);
         });
     }
@@ -281,8 +248,6 @@ pub fn run(spec: &Spec<'_>) -> Result<Output, RunError> {
             }
         }
     };
-    // Anything the program left running in its group (a credential
-    // helper, ssh) goes too, so the pipes close and the readers finish.
     kill_group(&mut child);
     let (mut stdout, mut stderr, mut truncated) = (Vec::new(), Vec::new(), false);
     let grace = Instant::now() + READER_GRACE;
@@ -305,8 +270,6 @@ pub fn run(spec: &Spec<'_>) -> Result<Output, RunError> {
     })
 }
 
-/// SIGKILL the group the child leads (setsid made it a leader); the
-/// child itself, when that fails.
 fn kill_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     if let Ok(pid) = i32::try_from(child.id())
@@ -318,9 +281,6 @@ fn kill_group(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
-/// `argv` as one line a person can read and paste into a shell
-/// (single-quoted where needed). For showing only: nothing is ever run
-/// through a shell.
 pub fn display(program: &str, args: &[String]) -> String {
     std::iter::once(program)
         .chain(args.iter().map(String::as_str))
@@ -329,7 +289,6 @@ pub fn display(program: &str, args: &[String]) -> String {
         .join(" ")
 }
 
-/// One word, single-quoted for a shell when it needs to be.
 pub use crate::util::shell_quote as quote;
 
 #[cfg(test)]
@@ -351,7 +310,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn output_is_capped_and_the_rest_drained() {
-        // 1 MiB written, 1000 bytes kept; the writer never blocks.
         let out = sh(
             "head -c 1048576 /dev/zero; echo done >&2",
             Duration::from_secs(20),
@@ -368,7 +326,6 @@ mod tests {
     #[test]
     fn a_deadline_kills_the_whole_group() {
         let started = Instant::now();
-        // A background child holding the pipe open dies with the group.
         let out = sh("sleep 30 & sleep 30", Duration::from_millis(300), 100, None);
         assert!(out.timed_out);
         assert_eq!(out.code, None);
@@ -387,7 +344,6 @@ mod tests {
         let text = out.stdout_text();
         assert!(text.starts_with("hello\n"), "{text}");
         assert!(text.contains("not a tty"), "{text}");
-        // Without a given stdin, it reads nothing (null).
         let out = sh("wc -c", Duration::from_secs(10), 100, None);
         assert_eq!(out.stdout_text().trim(), "0");
     }

@@ -1,10 +1,3 @@
-//! Agent permission rules over HTTP (see [`crate::perms`]): `GET
-//! /api/perms` (every source for a folder or session, and a blocked
-//! session's pending request with its proposal), `GET /api/perms/suggest`,
-//! `POST /api/perms/preview`, and `POST /api/perms/allow` (confirm-gated;
-//! dangerous rules typed back). The hub's token or a login only: peers
-//! are refused (`peers::peer_forbidden`).
-
 use super::{ApiJson, ApiQuery, ApiResult, AppState, blocking};
 use crate::perms::{AllowBody, Where};
 use axum::Json;
@@ -26,7 +19,6 @@ pub(super) async fn view(
 pub(super) struct SuggestQuery {
     folder: Option<String>,
     session: Option<String>,
-    /// Look back this many days (default 14).
     days: Option<i64>,
 }
 

@@ -1,8 +1,3 @@
-//! The fleet by workstream (see [`crate::workstreams`]): the hub gathers
-//! each agent session's witnessed state (its status, plan, branch, commits
-//! ahead, uncommitted files, review coverage at its head, cost) and folds
-//! them under their leads.
-
 use super::Hub;
 use crate::state::SessionState;
 use crate::status::State;
@@ -10,9 +5,6 @@ use crate::workstreams::{self, Member, Workstream};
 use std::path::Path;
 
 impl Hub {
-    /// Every agent session on this hub, by workstream. Git counts come
-    /// from the badge cache; reading the board asks for each member's
-    /// badge again, so the next read is current.
     pub fn workstreams(&self) -> Vec<Workstream> {
         let members = self
             .sessions(None)
@@ -51,8 +43,6 @@ impl Hub {
                     state: state.to_owned(),
                     doing,
                     branch: worktree.map(|w| w.branch.clone()),
-                    // Ahead counts against a worktree's base; a plain
-                    // checkout's upstream is no measure of this work.
                     ahead: if worktree.is_some() { ahead } else { 0 },
                     dirty,
                     reviewed,
@@ -69,8 +59,6 @@ impl Hub {
         workstreams::build(members)
     }
 
-    /// How many commits on `head` that `base` lacks a passing review
-    /// covers (quietly: no event, unlike `check_reviewed`).
     fn reviewed_ahead(&self, dir: &Path, base: &str, head: &str) -> Option<u32> {
         let common = crate::git::common_dir(dir).ok()?;
         let base = crate::git::commit_id(dir, base).ok()?;

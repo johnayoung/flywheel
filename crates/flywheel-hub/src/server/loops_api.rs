@@ -1,8 +1,3 @@
-//! Loops over HTTP (see [`crate::loops`]): `GET /api/loops`, `POST
-//! /api/loops` (a draft, or `start: true`), `GET|PATCH|DELETE
-//! /api/loops/{id}` (one; its stops or oracle; forget it), `POST
-//! /api/loops/{id}/{start|pause|stop}`, and `PUT /api/loops/{id}/note`.
-
 use super::{ApiJson, ApiResult, AppState, blocking};
 use crate::hub::loops::{LoopEdit, NewLoop};
 use axum::Json;
@@ -56,7 +51,6 @@ pub(super) async fn remove_loop(
     Ok(Json(removed).into_response())
 }
 
-/// `POST /api/loops/{id}/{action}`: `start`, `pause`, or `stop`.
 pub(super) async fn act_loop(
     State(app): State<AppState>,
     Path((id, action)): Path<(String, String)>,

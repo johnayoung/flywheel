@@ -1,14 +1,6 @@
-/* flywheel hub -- The workspace dialog's folder picker (folders.js): path
- * completion under a folder row, the folder browser sheet, suggestions.
- * Loaded after app-dialogs.css, in index.html's order (the cascade depends on it). */
-
-/* --- folder rows: browse, more ways in ----------------------------------- */
-
 .repo-row .browse { grid-area: browse; }
 .repo-row .browse:hover { color: var(--brass); }
 .repo-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .2rem 1.2rem; }
-
-/* --- completion ---------------------------------------------------------- */
 
 .path-suggest {
   position: fixed;
@@ -43,7 +35,6 @@
   color: var(--ink-2);
   white-space: nowrap;
   text-overflow: ellipsis;
-  /* The end of a long path is the part that matters. */
   direction: rtl;
   text-align: left;
 }
@@ -82,8 +73,6 @@
   color: var(--ink-3);
 }
 .ps-foot kbd { font-size: 9px; }
-
-/* --- suggestions ---------------------------------------------------------- */
 
 .ws-suggest {
   display: grid;
@@ -140,8 +129,6 @@
 }
 .suggest-chip.worktree .sg-why { border-color: var(--rule-2); color: var(--ink-3); }
 #suggest-more { justify-self: start; }
-
-/* --- the folder browser ---------------------------------------------------- */
 
 .folder-sheet { width: min(40rem, calc(100vw - 2rem)); height: min(42rem, calc(100dvh - 3rem)); }
 .folder-sheet form {
@@ -264,7 +251,6 @@
   text-align: right;
 }
 
-/* Touch: no keys to explain, fingers to fit. */
 @media (pointer: coarse) {
   .ps-foot, .fb-keys { display: none; }
   .ps-opt { min-height: 44px; }
@@ -274,8 +260,6 @@
   .suggest-chip { min-height: 44px; }
 }
 
-/* Phone: the browser is the whole screen (above the on-screen keyboard),
-   the suggestions two columns. */
 @media (max-width: 600px) {
   .folder-sheet {
     position: fixed;

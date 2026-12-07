@@ -1,17 +1,3 @@
-//! The reader of a ready draft: one fresh read-only reviewer per draft
-//! version, started under the agent-starts policy, limits, and quota on the
-//! review role's model, reporting once with `spec_review`. Advice only: it
-//! never edits the draft and never blocks Approve. A review that cannot
-//! start reads "no review" on the spec; a newer draft supersedes it.
-//!
-//! Every multi-step part (the claim of a review's start, the start, the
-//! link, the clean-up of a superseded review) runs under the build lock,
-//! as a build's starts do, and each step names the row state it comes
-//! from: the periodic tick and the operator's actions (Approve, Withdraw,
-//! Reopen, approving or declining the start) meet it whole or not at all.
-//! A report and a newer draft are single store writes that decide against
-//! each other.
-
 use super::spec_build::QUIET_MS;
 use super::specs::{BUILD_LOCK, spec_err};
 use super::starts::{Opened, running_agent};
@@ -27,9 +13,6 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, PoisonError};
 
 impl Hub {
-    /// `spec_review` from agent session `session`: only the session the
-    /// hub started as a draft's reviewer, once, while its draft is the
-    /// newest.
     pub(crate) fn agent_spec_review(
         &self,
         session: &str,
@@ -55,8 +38,6 @@ impl Hub {
             .into());
         }
         let report = review::parse_report(args, &stored.body).map_err(StateError::Invalid)?;
-        // Findings go back to the spec's session for one revised draft,
-        // when it has one that runs to take them.
         let author = record.spec.session_id.as_deref().filter(|sid| {
             self.store()
                 .sessions()
@@ -86,8 +67,6 @@ impl Hub {
         Ok("Recorded: the operator reads it beside the draft. End your turn.".into())
     }
 
-    /// What a new session for `record` is told, with the review findings
-    /// its last session was sent and had not yet answered.
     pub(super) fn resume_prompt_with_review(&self, record: &crate::specs::SpecRecord) -> String {
         let mut out = crate::specs::resume_prompt(record);
         let latest = record.draft.as_ref().map(|d| d.version);
@@ -104,12 +83,10 @@ impl Hub {
         out
     }
 
-    /// A draft was written for `spec`: start what its reviews need.
     pub(super) fn draft_reviews_begin(self: &Arc<Self>, spec: &str) {
         self.draft_reviews_drive(spec, now_ms());
     }
 
-    /// The tick's look at every review still being made.
     pub(super) fn draft_reviews_tick(self: &Arc<Self>, now: i64) {
         let Ok(live) = self.specs.live_draft_reviews() else {
             return;
@@ -120,7 +97,6 @@ impl Hub {
         }
     }
 
-    /// Take every active review of `spec` one step, under the build lock.
     fn draft_reviews_drive(self: &Arc<Self>, spec: &str, now: i64) {
         let _one = BUILD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         if self.stopping() {
@@ -137,9 +113,6 @@ impl Hub {
     fn draft_review_step(self: &Arc<Self>, row: &DraftReview, stale: bool, now: i64) {
         let (id, version) = (row.spec_id.as_str(), row.version);
         if stale {
-            // A newer draft: its request is taken back (idempotent), then
-            // the row reads superseded. Its session is not cut off: the
-            // spec cleanup ends it once it is at rest.
             if let Some(start) = row.start_id.as_deref() {
                 self.drop_start_key(start);
             }
@@ -160,8 +133,6 @@ impl Hub {
         ) {
             (review::STARTING, None, _) => self.draft_review_start(row, now),
             (review::STARTING, Some(start), _) => {
-                // The lock is held by every start in flight: a request
-                // that is not there now is gone for good.
                 if !self.start_held(start) {
                     self.end_draft_review(
                         row,
@@ -193,7 +164,6 @@ impl Hub {
         }
     }
 
-    /// `row` is no review, with `reason`.
     fn end_draft_review(
         &self,
         row: &DraftReview,
@@ -213,7 +183,6 @@ impl Hub {
         }
     }
 
-    /// Start the reviewer of `row` (not yet claimed), under the build lock.
     fn draft_review_start(self: &Arc<Self>, row: &DraftReview, now: i64) {
         if self.stopping() {
             return;
@@ -257,8 +226,6 @@ impl Hub {
                 &markdown,
             )),
             folder: Some(folder),
-            // A worktree at the folder's commit: the reviewer runs the
-            // checks there, never in the operator's checkout.
             worktree: Some(WorktreeRequest {
                 task: format!("draft-review-v{}-{}", row.version, &new_id()[..4]),
                 base: None,
@@ -274,10 +241,7 @@ impl Hub {
             spec: false,
         };
         let key = format!("{DRAFT_REVIEWER}:{}", pending.id);
-        // In flight from before the claim to the link.
         let _flying = self.start_flying(&pending.id);
-        // One start per review: another step took it, or a newer draft
-        // came, and then this is not ours to start.
         if !matches!(
             self.specs
                 .claim_review(&row.spec_id, row.version, &key, now_ms()),
@@ -308,9 +272,6 @@ impl Hub {
         }
     }
 
-    /// A reviewer start the hub made (or the operator allowed) linked a
-    /// session: the review it was for reads reviewing, or, when that moved
-    /// on (a newer draft, no review), the session is hung up.
     pub(super) fn draft_review_linked(&self, pending: &PendingStart, view: &SessionView) {
         let key = format!("{DRAFT_REVIEWER}:{}", pending.id);
         if !matches!(self.specs.review_of_start(&key), Ok(Some(_))) {
@@ -327,7 +288,6 @@ impl Hub {
         }
     }
 
-    /// The operator declined a reviewer start: no review.
     pub(super) fn draft_review_declined(&self, removed: &PendingStart) {
         let key = format!("{DRAFT_REVIEWER}:{}", removed.id);
         if let Ok(Some(row)) = self.specs.review_of_start(&key) {
@@ -339,7 +299,6 @@ impl Hub {
         }
     }
 
-    /// Whether pending start `id` is a draft review's.
     pub(super) fn is_draft_review_start(&self, id: &str) -> bool {
         matches!(
             self.specs
@@ -348,8 +307,6 @@ impl Hub {
         )
     }
 
-    /// The draft reviews of a spec as its view lists them: each with the
-    /// session it runs in, and whether a newer draft superseded it.
     pub(super) fn draft_reviews_view(&self, id: &str, latest: Option<i64>) -> Vec<Value> {
         self.specs
             .draft_reviews(id)

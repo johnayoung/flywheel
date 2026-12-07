@@ -1,21 +1,11 @@
-/* flywheel hub -- Other machines (machines.js).
- * Loaded after app.css, in index.html's order (the cascade depends on it). */
-
-/* --- machines (machines.js) ------------------------------------------------
-   With other machines registered, the rail lists each machine's workspaces
-   after this hub's, under its mark; a machine workspace's list opens with a
-   stencilled head: its link lamp (online steady, connecting pulsing,
-   offline hollow, refused in alert red) and its own reconnect. */
 .machine-head {
   position: sticky;
-  /* Flush with the list's scroll edge: no scrolled row shows above it. */
   top: 0;
   z-index: 2;
   display: flex;
   align-items: center;
   gap: .5rem;
   padding: .5rem .8rem .35rem .85rem;
-  /* Opaque: rows scrolled under the sticky head never show through. */
   background: var(--bg-2);
   box-shadow: 0 1px 0 var(--rule);
   font-size: 9.5px;
@@ -60,11 +50,8 @@
 @keyframes machine-pulse { 50% { opacity: .25; } }
 @media (prefers-reduced-motion: reduce) { .machine-dot.link-connecting { animation: none; } }
 .machine-head.link-offline ~ *, .machine-head.link-refused ~ * { opacity: .62; }
-/* What is scrolled into view (the active row, a keyboard move) stops
-   below the sticky head instead of under it. */
 .machine-head ~ .sessions .session { scroll-margin-top: 2.4rem; }
 
-/* A machine's name on its sessions: a stamped tag. */
 .machine-badge {
   flex: none;
   max-width: 6.5rem;
@@ -82,14 +69,11 @@
 }
 .crumb-machine { flex: none; align-self: center; display: inline-flex; }
 .crumb-machine[hidden] { display: none; }
-/* A narrow header: the session name keeps a readable share. */
 @media (max-width: 760px) {
   .crumb-session { flex: 1 1 auto; min-width: 7ch; }
   .crumb-machine .machine-badge { max-width: 4.5rem; }
   .crumbs .agent-pill, .crumbs .why-btn { flex: none; }
 }
-/* A phone: the status pill is its colored dot (its word is the title and
-   the sidebar's), the companion-shell button its icon. */
 @media (max-width: 480px) {
   .crumbs .agent-pill { font-size: 0; gap: 0; padding: .3rem; }
   .crumbs .agent-pill::before { width: .55rem; height: .55rem; }
@@ -100,7 +84,6 @@
   .crumb-machine .machine-badge { max-width: 3.8rem; padding: .05rem .2rem; }
 }
 
-/* The machines dialog. */
 .machines-intro { font-size: 11.5px; }
 .machine-list { list-style: none; margin: .2rem 0 0; padding: 0; display: grid; gap: .4rem; }
 .machine-row {

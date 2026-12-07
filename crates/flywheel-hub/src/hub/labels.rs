@@ -1,7 +1,3 @@
-//! Session labels on the hub (see [`crate::labels`]): set by the operator,
-//! agents, and the hub itself (`fw.*`), each change saved on the session
-//! record and recorded in its telemetry log.
-
 use super::{Hub, HubError, HubEvent};
 use crate::labels::{self, Change, Cond, LabelError, Labels};
 use crate::state::{SessionRecord, StateError};
@@ -16,7 +12,6 @@ impl From<LabelError> for HubError {
     }
 }
 
-/// The `fw.*` labels a new session starts with, from its record.
 pub(super) fn seed(record: &mut SessionRecord) {
     let labels = &mut record.labels;
     labels.insert(labels::KIND.to_owned(), record.kind.as_str().to_owned());
@@ -34,9 +29,6 @@ pub(super) fn seed(record: &mut SessionRecord) {
 }
 
 impl Hub {
-    /// Change session `id`'s labels (`hub`: `fw.*` keys, set by the hub;
-    /// else none of them), when `cond` holds; record what changed. The
-    /// labels it holds after.
     pub fn set_labels(
         &self,
         id: &str,
@@ -61,17 +53,12 @@ impl Hub {
         Ok(after)
     }
 
-    /// Point every session's `fw.parent` at its effective parent (see
-    /// [`super::endings::effective_parent`]): after a give, a successor,
-    /// an end, a removal, and once at open (records from before owners
-    /// or labels existed).
     pub(crate) fn refresh_parents(&self) {
         let stale: Vec<(String, Option<String>)> = {
             let store = self.store();
             let sessions = store.sessions();
             sessions
                 .iter()
-                // A parent on another hub is not one of these sessions.
                 .filter(|record| !record.labels.contains_key(labels::PARENT_HUB))
                 .filter_map(|record| {
                     let parent = super::endings::effective_parent(record, sessions);
@@ -85,8 +72,6 @@ impl Hub {
         }
     }
 
-    /// Set one `fw.*` label of session `id` (the hub's own; `None`
-    /// unsets it), quietly: a session gone or a refused value is logged.
     pub(crate) fn set_hub_label(&self, id: &str, key: &str, value: Option<&str>) {
         let unchanged = self
             .store()
@@ -101,7 +86,6 @@ impl Hub {
         }
     }
 
-    /// Record a label change in the session's telemetry log.
     pub(super) fn record_labels(&self, id: &str, set: Change, before: Change) {
         self.telemetry().record(
             id,
@@ -109,8 +93,6 @@ impl Hub {
         );
     }
 
-    /// The live value of `fw.state` for each of `ids`: its fleet status,
-    /// when its agent has reported anything.
     pub fn fleet_states(&self, ids: &[&str]) -> std::collections::HashMap<String, String> {
         self.telemetry()
             .refinements(ids)
@@ -119,8 +101,6 @@ impl Hub {
             .collect()
     }
 
-    /// The sessions (of `workspace_id`, else all) whose labels hold every
-    /// term, oldest first.
     pub fn sessions_labelled(
         &self,
         workspace_id: Option<&str>,
@@ -147,8 +127,6 @@ impl Hub {
             .collect()
     }
 
-    /// The `label` agent tool: change the labels of session `to` (the
-    /// caller itself when `None`); what to tell the agent.
     pub fn agent_label(
         &self,
         caller: &str,

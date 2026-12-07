@@ -1,35 +1,14 @@
-// flywheel hub: autopilot in the Flywheel panel. A folder's intake daemon
-// (`fw autopilot`): its state with start / stop / pause / resume, what its
-// last cycle decided and why (emitted tasks, dropped findings with their
-// reasons, tier verdicts), the tasks it emitted with their recorded score
-// and latest run, and the manual gates its work waits on with approve /
-// deny -- each confirmed, each the CLI's own code path on the server
-// (`fw autopilot` in a hub session, its pause marker, `fw approve` /
-// `fw reject` pinned to the gate shown; one decision per gate until a
-// worker applies it). The held-out gate
-// and team-mode reviews are shown, never decided here. Another machine's
-// folders are read-only. flywheel.js renders what this returns; protocol:
-// POST /api/flywheel/autopilot/{start,stop,pause,resume,decide}.
 "use strict";
 
 window.FwHubAutopilot = function (ctx) {
   const { el, icon, state, toast, confirmDialog, openSession, post } = ctx;
 
-  // Deny forms open, by run id (their feedback survives re-renders).
   const denying = new Map();
-  // Decisions sent from this page, by gate instance, until the read shows
-  // them queued (or the gate moved on): the gate shows them pending at
-  // once, and a second click sends nothing.
   const sent = new Map();
-  // The tier a tap picked, by folder key (its name and verdict show below
-  // the strip: a phone has no hover).
   const picked = new Map();
-  // Disclosures the operator opened or closed, by folder key and name
-  // (a re-render keeps them as left).
   const disclosed = new Map();
   let busy = false;
 
-  // A <details> whose open state survives re-renders.
   function disclosure(key, name, fallback, className, summary, ...body) {
     const id = `${key}\0${name}`;
     const open = disclosed.has(id) ? disclosed.get(id) : fallback;
@@ -46,7 +25,6 @@ window.FwHubAutopilot = function (ctx) {
 
   const tierLabel = (t) => `T${t}`;
 
-  // The hub sessions running this folder's daemon (this hub's only).
   function sessions(key) {
     const folder = ctx.pathOf(key);
     return state.sessions.filter((s) =>
@@ -54,7 +32,6 @@ window.FwHubAutopilot = function (ctx) {
       Array.isArray(s.command) && s.command[3] === "fw-autopilot" && s.worker && s.worker.running);
   }
 
-  // The gates its work lands through, in words.
   function gates(config) {
     const out = [`submit ${config.submit_strategy || "merge"}`];
     if (config.submit_verify) out.push("submit verify");
@@ -63,7 +40,6 @@ window.FwHubAutopilot = function (ctx) {
     return out;
   }
 
-  // How emitted work lands, in words (autopilot's `landing`).
   function landingWords(landing) {
     if (landing === "pr") return "as pull requests";
     if (landing === "merge") return "merged into the base branch";
@@ -138,10 +114,6 @@ window.FwHubAutopilot = function (ctx) {
     await send(key, gate, approve, feedback);
   }
 
-  // Enqueue the decision (the human's: the caller has confirmed it). The
-  // board's task drawer decides here too, so both show it pending at once.
-  // `gate.gate`/`gate.attempt` may be unknown (the hub then binds the
-  // run's parked gate). The answer, or null when refused (toasted).
   async function send(key, gate, approve, feedback) {
     if (pendingOf(gate)) return null;
     const body = { run: gate.run_id, decision: approve ? "approve" : "deny", confirm: true };
@@ -162,8 +134,6 @@ window.FwHubAutopilot = function (ctx) {
     toast(`${approve ? "Approved" : "Denied"} ${gate.task_id} (command #${done.command_id}): the next worker run applies it.`, { timeout: 5000 });
     return done;
   }
-
-  // --- the daemon row ----------------------------------------------------
 
   function detail(pilot, fallback) {
     if (!pilot) return fallback.detail;
@@ -213,8 +183,6 @@ window.FwHubAutopilot = function (ctx) {
     const daemon = { live: panel.autopilot.live, detail: detail(pilot, panel.autopilot) };
     return daemonRow("autopilot", daemon, actions(key, panel));
   }
-
-  // --- the section ---------------------------------------------------------
 
   function chip(text, cls, title) {
     return el("span", { className: `ap-chip${cls ? ` ${cls}` : ""}`, textContent: text, title });
@@ -288,11 +256,9 @@ window.FwHubAutopilot = function (ctx) {
 
   const gateId = (runId) => `ap-gate-${runId}`;
 
-  // Open a gate's deny form (from a Needs-you row) and bring it into view.
   function openDeny(gate) {
     denying.set(gate.run_id, denying.get(gate.run_id) || "");
     ctx.render();
-    // After the click settles (the drawer takes focus on clicks inside it).
     setTimeout(() => {
       const row = document.getElementById(gateId(gate.run_id));
       if (!row) return;
@@ -342,8 +308,6 @@ window.FwHubAutopilot = function (ctx) {
     );
   }
 
-  // What it decided and why: the newest cycle that decided anything (kept
-  // while later cycles only find the queue full), then the last cycle.
   function decisionBox(pilot) {
     const decided = pilot.last_decided;
     const last = pilot.decision;
@@ -414,10 +378,7 @@ window.FwHubAutopilot = function (ctx) {
         t.dropped ? el("em", { textContent: `\u00d7${t.dropped}`, "aria-hidden": "true" }) : null,
       )),
     );
-    // The tier a tap picked, named, with its verdict.
     const pick = chosen ? el("p", { className: "ap-tier-pick", role: "status", textContent: tierWords(chosen) }) : null;
-    // The verdicts in words: the tiers that found work, each named, then
-    // the rest by verdict.
     const found = tiers.filter((t) => t.verdict === "relevant" || t.emitted || t.dropped);
     const rest = (verdict) => tiers.filter((t) => t.verdict === verdict && !found.includes(t)).map((t) => tierLabel(t.tier));
     const words = found.map((t) => el("li", {}, chip(tierLabel(t.tier), t.preemptive ? "hot" : ""), el("span", { textContent: `${t.name}: ${verdictWords(t)}` })));
@@ -431,7 +392,6 @@ window.FwHubAutopilot = function (ctx) {
       VERDICTS.map(([cls, label]) => el("span", {}, el("span", { className: `ap-swatch ${cls}` }), label)),
       el("span", {}, el("span", { className: "ap-swatch dropped" }), "a finding dropped"),
     );
-    // Every tier by name: the compact key to the numbers.
     const names = disclosure(
       key,
       "tiers",
@@ -453,8 +413,6 @@ window.FwHubAutopilot = function (ctx) {
     );
   }
 
-  // The folder's newest decisions (cycles, gate approvals and denials),
-  // from the hub's activity journal.
   function historyList(key, pilot) {
     const rows = pilot.history || [];
     if (!rows.length) return null;
@@ -476,8 +434,6 @@ window.FwHubAutopilot = function (ctx) {
   function section(key, panel) {
     const pilot = panel.intake;
     if (!pilot) return null;
-    // A decision sent from here is the read's once it shows queued, and
-    // over once its gate is gone (applied, or the task moved on).
     for (const [mark, entry] of sent) {
       if (entry.folder !== key) continue;
       const gate = pilot.gates.find((g) => gateKey(g) === mark);
@@ -514,8 +470,6 @@ window.FwHubAutopilot = function (ctx) {
     return ctx.section("Autopilot", ours.length ? `${ours.length} need${ours.length === 1 ? "s" : ""} you` : pilot.state, ...body);
   }
 
-  // Approve / deny on a Needs-you "awaiting" alert, when its gate is read
-  // (deny opens the gate's form, for its feedback).
   function alertActions(key, panel, alert) {
     if (alert.kind !== "awaiting" || !alert.run_id || ctx.machineOfKey(key) || !panel.intake) return null;
     const gate = panel.intake.gates.find((g) => g.run_id === alert.run_id);

@@ -1,6 +1,3 @@
-//! Deciding: whether a session's head item may go now, from the facts
-//! the hub gathers.
-
 #[cfg(doc)]
 use super::ACK_TIMEOUT;
 use super::{EVENT_TEXT_CHARS, ItemState, QueueItem, SETTLE, SessionQueue, When};
@@ -9,54 +6,31 @@ use crate::status::{AgentStatus, State, StatusView};
 use chrono::{DateTime, Utc};
 use std::time::Duration;
 
-/// Whether the session can take a prompt at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Presence {
-    /// Its agent runs.
     Ready,
-    /// It will (a restore or a launch is under way): wait.
     Starting(&'static str),
-    /// It will not without someone acting: stall.
     Gone(String),
 }
 
-/// What the head item is decided on.
 #[derive(Debug, Clone)]
 pub(crate) struct Facts {
     pub now: DateTime<Utc>,
     pub presence: Presence,
-    /// Its agent status, a finished turn counted as seen once any client
-    /// viewed it.
     pub status: Option<StatusView>,
-    /// Since input was last typed into it.
     pub typed_ago: Option<Duration>,
-    /// Characters typed into its input line and never sent.
     pub draft: usize,
-    /// The head item is open in an editor.
     pub editing: bool,
     pub quiet: Duration,
-    /// How long a delivered prompt may go without starting a turn (see
-    /// [`ACK_TIMEOUT`]).
     pub ack: Duration,
-    /// What holds it now (a review action, a fan-out grading).
     pub owner: Option<String>,
-    /// How its agent takes a message into a running turn (`None`: it
-    /// does not, or it is not working).
     pub steering: Option<Steering>,
-    /// When its agent last took a prompt in, a turn's or one sent into a
-    /// running turn (`None`: not known).
     pub prompted: Option<DateTime<Utc>>,
 }
 
-/// The key that submits a pasted prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Submit {
-    /// Enter: at rest, a turn; mid-turn, Claude Code reads it at the
-    /// turn's next tool call, and Codex steers the turn with it.
     Enter,
-    /// Claude Code's `chat:sendNow` (Ctrl-X Ctrl-S): read now, as the
-    /// operator's own message (a running shell or subagent goes to the
-    /// background; a reply being written is cut short).
     SendNow,
 }
 
@@ -69,21 +43,13 @@ impl Submit {
     }
 }
 
-/// How a working agent takes a message into its running turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Steering {
-    /// Its lead: the session whose messages go in mid-turn.
     pub lead: Option<String>,
-    /// The key for its lead's message (`None`: after the turn only).
     pub plain: Option<Submit>,
-    /// The key for a priority message from any agent.
     pub urgent: Option<Submit>,
 }
 
-/// How `item` goes into its agent's running turn, when it does: an
-/// agent's message, from the session's lead or marked priority, while
-/// the agent can take one. The operator's prompts, watches, and the
-/// rest wait for the turn to finish.
 pub(crate) fn mid_turn_key(item: &QueueItem, facts: &Facts) -> Option<Submit> {
     let steering = facts.steering.as_ref()?;
     if item.when != When::Done || item.watch.is_some() {
@@ -99,9 +65,6 @@ pub(crate) fn mid_turn_key(item: &QueueItem, facts: &Facts) -> Option<Submit> {
     }
 }
 
-/// Whether the agent took up the last delivered prompt: a turn began
-/// after it, or (one sent into a running turn, whose status need not
-/// move) it took a prompt in after it.
 pub(super) fn taken_up(queue: &SessionQueue, facts: &Facts, status: &StatusView) -> bool {
     let Some(last) = queue.last_delivered_at else {
         return true;
@@ -114,19 +77,13 @@ pub(crate) enum Decision {
     Deliver(String),
     Wait(String),
     Stall(String),
-    /// The agent is blocked with this `blocked-cleared` item at the front:
-    /// record when (then wait).
-    NoteBlocked {
-        item: String,
-        at: DateTime<Utc>,
-    },
+    NoteBlocked { item: String, at: DateTime<Utc> },
 }
 
 fn secs(d: Duration) -> u64 {
     d.as_secs() + u64::from(d.subsec_millis() >= 500)
 }
 
-/// What to do about `queue`'s head item now. Pure.
 pub(crate) fn decide(queue: &SessionQueue, facts: &Facts) -> Decision {
     let wait = |why: &str| Decision::Wait(why.to_owned());
     if let Some(stall) = &queue.stalled {
@@ -207,7 +164,6 @@ pub(crate) fn decide(queue: &SessionQueue, facts: &Facts) -> Decision {
     guarded(head, facts)
 }
 
-/// `head` goes unless someone else holds or types into the session.
 fn guarded(head: &QueueItem, facts: &Facts) -> Decision {
     let wait = |why: &str| Decision::Wait(why.to_owned());
     if let Some(owner) = &facts.owner {
@@ -235,11 +191,6 @@ fn guarded(head: &QueueItem, facts: &Facts) -> Decision {
     Decision::Deliver(head.id.clone())
 }
 
-/// The delivered prompt the agent has not taken up within [`Facts::ack`]
-/// (no turn since, while it rests): its item id (`None`: not on record),
-/// for the hub to check the transcript and send it again or stall. `None`
-/// while there is no such prompt, or the queue is stalled or paused (or
-/// mid-delivery), or the agent is not resting where it can take one.
 pub(crate) fn unacked(queue: &SessionQueue, facts: &Facts) -> Option<Option<String>> {
     if queue.stalled.is_some()
         || queue.paused
@@ -288,13 +239,10 @@ fn one_line(text: &str, max: usize) -> String {
     }
 }
 
-/// A prompt as plugin events carry it: one line, capped.
 pub(crate) fn event_text(text: &str) -> String {
     one_line(text, EVENT_TEXT_CHARS)
 }
 
-/// An item in a plugin event (`queue.delivered`, `queue.stalled`): one
-/// shape for both.
 pub(crate) fn event_item(
     item: &QueueItem,
     delivered_at: Option<DateTime<Utc>>,
@@ -309,7 +257,6 @@ pub(crate) fn event_item(
     })
 }
 
-/// Text compared for a reconcile: whitespace runs as one space.
 pub(crate) fn normalized(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }

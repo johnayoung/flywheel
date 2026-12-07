@@ -1,10 +1,3 @@
-//! Plugins end to end: a real hub on 127.0.0.1:0 running the shipped
-//! sample plugin (`crates/flywheel-hub/plugins/hello`) and a probe plugin
-//! as real processes -- events delivered with the right JSON on stdin,
-//! a disabled plugin never run, actions returning a toast and a paste
-//! into a real PTY, the deadline killing a hung run's process group, the
-//! environment scrubbed of the hub's secrets, and `fw hub plugin`.
-
 use crate::support;
 
 use flywheel_hub::plugins::{HostOptions, PluginHost};
@@ -41,7 +34,6 @@ fn state(dir: &Path) -> PathBuf {
     dir.join("state")
 }
 
-/// Copy the shipped sample plugin into the state dir.
 fn install_sample(state: &Path) -> PathBuf {
     let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/hello");
     let to = state.join("plugins/hello");
@@ -54,9 +46,6 @@ fn install_sample(state: &Path) -> PathBuf {
     to
 }
 
-/// A probe plugin: `env` dumps its environment and cwd, `slow` records
-/// its pid and hangs, `toast` answers a toast (on session.removed), `log`
-/// appends the share and record events it gets to `events.jsonl`.
 fn install_probe(state: &Path) -> PathBuf {
     let dir = state.join("plugins/probe");
     std::fs::create_dir_all(&dir).unwrap();
@@ -138,7 +127,6 @@ impl TestHub {
         options.report_command = Some(vec!["/opt/flywheel/bin/fw".into(), "hub".into()]);
         options.claude_config_dir = Some(dir.path().join("claude-config"));
         let hub = support::open_hub(options);
-        // The hub's environment carries secrets plugins must not see.
         let mut base_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
         base_env.push(("FW_HUB_TOKEN".into(), LEAKED_TOKEN.into()));
         base_env.push(("FLYWHEEL_PG_DSN".into(), LEAKED_DSN.into()));
@@ -239,7 +227,6 @@ impl TestHub {
     }
 }
 
-/// The sample plugin's recorded events.
 fn recorded(plugin: &Path) -> Vec<Value> {
     std::fs::read_to_string(plugin.join("events.jsonl"))
         .unwrap_or_default()
@@ -248,7 +235,6 @@ fn recorded(plugin: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// Wait for a recorded event matching `pred`.
 async fn wait_event(plugin: &Path, pred: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -279,11 +265,6 @@ fn fire(env: &HashMap<String, String>, event: &str, payload: Value) {
     .unwrap();
 }
 
-/// Still running. The plugin process itself is the hub's child: it is
-/// alive until the hub reaps it (a zombie means the hub never waited). Its
-/// background child is reparented when the plugin dies, and a zombie left
-/// by a reaper that never waits (a container's PID 1) has not outlived
-/// anything.
 fn alive(pid: i32, hubs_child: bool) -> bool {
     if hubs_child {
         !support::child_reaped(pid)
@@ -292,10 +273,6 @@ fn alive(pid: i32, hubs_child: bool) -> bool {
     }
 }
 
-/// A process this test spawned and has not waited for is a zombie child
-/// of the test process -- the hub's position with its plugins -- and
-/// `alive` must count it alive until it is reaped, or a hub that kills a
-/// plugin and never waits for it would pass the bounded-run tests.
 #[test]
 fn an_unreaped_child_counts_as_alive() {
     let mut child = std::process::Command::new("/bin/sh")
@@ -303,7 +280,6 @@ fn an_unreaped_child_counts_as_alive() {
         .spawn()
         .unwrap();
     let pid = i32::try_from(child.id()).unwrap();
-    // Let it exit without reaping it.
     #[cfg(target_os = "linux")]
     {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -345,7 +321,6 @@ async fn plugins_receive_events_answer_actions_and_are_bounded() {
         .await;
     let ws = workspace["id"].as_str().unwrap().to_owned();
 
-    // Found, and disabled until enabled.
     let (_, listed) = hub.call(reqwest::Method::GET, "/api/plugins", None).await;
     let names: Vec<&str> = listed["plugins"]
         .as_array()
@@ -362,7 +337,6 @@ async fn plugins_receive_events_answer_actions_and_are_bounded() {
             .all(|p| p["enabled"] == false && p["valid"] == true)
     );
 
-    // A disabled plugin is never run.
     hub.post(
         "/api/sessions",
         json!({"workspace_id": ws, "name": "quiet"}),
@@ -380,7 +354,6 @@ async fn plugins_receive_events_answer_actions_and_are_bounded() {
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert!(refused["error"].as_str().unwrap().contains("disabled"));
 
-    // Enabled from the UI's endpoint: the next session is an event.
     let (status, toggled) = hub
         .call(
             reqwest::Method::PUT,
@@ -407,7 +380,6 @@ async fn plugins_receive_events_answer_actions_and_are_bounded() {
         "the disabled-time session never ran"
     );
 
-    // status.changed, filtered to blocked/done.
     let claude = hub
         .post(
             "/api/sessions",
@@ -430,9 +402,6 @@ async fn plugins_receive_events_answer_actions_and_are_bounded() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     };
     fire(&env, "UserPromptSubmit", json!({"prompt": "go"}));
-    // The host reads the status a change notification points at: let it
-    // see "working" before the next change (else two quick reports read as
-    // one change with no previous status).
     let path = format!("/api/sessions/{}", claude["id"].as_str().unwrap());
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -465,8 +434,6 @@ async fn plugins_receive_events_answer_actions_and_are_bounded() {
             .any(|e| e["payload"]["status"] == "working"),
         "working is filtered out"
     );
-    // A turn that ends while a client views the session shows idle at
-    // once (never done), and a "done" subscription still hears it.
     let mut request = format!("ws://{}/api/events?client=watcher", hub.addr)
         .into_client_request()
         .unwrap();
@@ -514,8 +481,6 @@ async fn plugins_receive_events_answer_actions_and_are_bounded() {
     })
     .await;
     assert_eq!(finished["payload"]["previous"], "working", "{finished}");
-    // Deprecated turn_finished marks what the turn shows (the idle that
-    // follows, not delivered here), as it always did.
     assert_eq!(finished["payload"]["turn_finished"], false, "{finished}");
     let (_, view) = hub.call(reqwest::Method::GET, &path, None).await;
     assert_eq!(view["agent"]["status"], "idle", "seen at once: {view}");
@@ -525,8 +490,6 @@ async fn plugins_receive_events_answer_actions_and_are_bounded() {
         before + 1,
         "only the finished turn reached the plugin (not working, not idle)"
     );
-    // Watched from rest (idle, no working reported: a resumed session's
-    // SessionStart, then Stop): idle before and after, still one done.
     let (_, seen) = hub.call(reqwest::Method::GET, &path, None).await;
     fire(&env, "SessionStart", json!({}));
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -552,14 +515,12 @@ async fn plugins_receive_events_answer_actions_and_are_bounded() {
     assert_eq!(recorded(&hello).len(), before + 1);
     drop(watcher);
 
-    // An action's toast.
     let said = hub
         .post("/api/plugins/hello/actions/hello", json!({}))
         .await;
     assert_eq!(said["ok"], true, "{said}");
     assert_eq!(said["toast"]["message"], "hello from the hello plugin");
     assert_eq!(said["toast"]["tone"], "ok");
-    // An action's paste, into a real shell.
     let (status, needs) = hub
         .call(
             reqwest::Method::POST,
@@ -606,10 +567,8 @@ async fn plugins_receive_events_answer_actions_and_are_bounded() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // The probe, enabled from the CLI.
     let (code, out, err) = hub.cli(&["plugin", "enable", "probe"]).await;
     assert_eq!(code, 0, "{out}{err}");
-    // A scrubbed environment, cwd the plugin dir.
     let deadline = Instant::now() + Duration::from_secs(5);
     let dumped = loop {
         let (status, body) = hub
@@ -639,7 +598,6 @@ async fn plugins_receive_events_answer_actions_and_are_bounded() {
         probe.canonicalize().unwrap()
     );
 
-    // The deadline kills a hung run and its children.
     let started = Instant::now();
     let slow = hub.post("/api/plugins/probe/actions/slow", json!({})).await;
     assert!(
@@ -671,7 +629,6 @@ async fn plugins_receive_events_answer_actions_and_are_bounded() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
-    // A malformed response is the run's error.
     let bad = hub.post("/api/plugins/probe/actions/bad", json!({})).await;
     assert_eq!(bad["ok"], false);
     assert!(
@@ -679,7 +636,6 @@ async fn plugins_receive_events_answer_actions_and_are_bounded() {
         "{bad}"
     );
 
-    // An event hook's toast reaches every open UI.
     let mut request = format!("ws://{}/api/events?client=plugin-test", hub.addr)
         .into_client_request()
         .unwrap();
@@ -712,15 +668,12 @@ async fn plugins_receive_events_answer_actions_and_are_bounded() {
     assert_eq!(toast["message"], "a session went away");
     assert_eq!(toast["tone"], "warn");
 
-    // Logs and listing from the CLI.
     let (code, out, _) = hub.cli(&["plugin", "logs", "probe"]).await;
     assert_eq!(code, 0);
     assert!(
         out.contains("action:slow") && out.contains("timed out"),
         "{out}"
     );
-    // A plugin that is not there (and never ran) is an error, as for
-    // enable/disable.
     let (code, _, err) = hub.cli(&["plugin", "logs", "nope"]).await;
     assert_eq!(code, 1);
     assert!(err.contains("no plugin \"nope\""), "{err}");
@@ -743,7 +696,6 @@ async fn plugins_receive_events_answer_actions_and_are_bounded() {
         "{probe_view}"
     );
 
-    // Disabled again: events stop.
     let (code, _, _) = hub.cli(&["plugin", "disable", "hello"]).await;
     assert_eq!(code, 0);
     let before = recorded(&hello).len();
@@ -785,15 +737,12 @@ async fn invalid_manifests_are_listed_not_run() {
     let (code, out, _) = hub.cli(&["plugin", "ls"]).await;
     assert_eq!(code, 0);
     assert!(out.contains("broken  [invalid]"), "{out}");
-    // Enabling it is allowed (it runs once fixed), running it is not.
     let (code, _, err) = hub.cli(&["plugin", "enable", "broken"]).await;
     assert_eq!(code, 0);
     assert!(err.contains("invalid"), "{err}");
     hub.stop().await;
 }
 
-/// A plugin that daemonizes, prints too much, or whose caller hangs up:
-/// every run still ends on time, is killed, and is logged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn runs_are_bounded_whatever_the_plugin_or_its_caller_does() {
     let hub = TestHub::start().await;
@@ -841,8 +790,6 @@ esac
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // A descendant that left the process group keeps the pipes open: the
-    // run still ends right after its command, with its response.
     let started = Instant::now();
     let escaped = hub.post("/api/plugins/esc/actions/escape", json!({})).await;
     let took = started.elapsed();
@@ -865,7 +812,6 @@ esac
         "{escaped}"
     );
 
-    // Output over the cap is said to be, not a JSON parse error.
     let big = hub.post("/api/plugins/esc/actions/big", json!({})).await;
     assert_eq!(big["ok"], false);
     assert!(
@@ -873,8 +819,6 @@ esac
         "{big}"
     );
 
-    // The caller hangs up: the run keeps its deadline, its group dies,
-    // and it is logged.
     let logged = |state: &Path| {
         std::fs::read_to_string(state.join("plugin-logs/esc.jsonl"))
             .unwrap_or_default()
@@ -922,7 +866,6 @@ esac
     hub.stop().await;
 }
 
-/// Wait for the probe's `event` matching `pred`.
 async fn probe_event(probe: &Path, event: &str, pred: impl Fn(&Value) -> bool) -> Value {
     wait_event(probe, |e| e["event"] == event && pred(e)).await
 }
@@ -962,7 +905,6 @@ async fn share_and_record_events_reach_plugins_without_secrets() {
         .await;
     let sid = session["id"].as_str().unwrap().to_owned();
 
-    // share.created: the share and its session, never the credential.
     let made = hub
         .post(
             "/api/shares",
@@ -983,7 +925,6 @@ async fn share_and_record_events_reach_plugins_without_secrets() {
     assert_eq!(created["payload"]["session"]["id"], sid.as_str());
     assert_eq!(created["payload"]["session"]["name"], "taped");
 
-    // share.revoked, one per link.
     let (status, _) = hub
         .call(reqwest::Method::DELETE, "/api/shares/demo-link", None)
         .await;
@@ -992,7 +933,6 @@ async fn share_and_record_events_reach_plugins_without_secrets() {
     assert_eq!(revoked["payload"]["share"]["id"], made["share"]["id"]);
     assert_eq!(revoked["payload"]["session"]["id"], sid.as_str());
 
-    // record.started / record.stopped (stopped by hand).
     let started = hub
         .post(&format!("/api/sessions/{sid}/record/start"), json!({}))
         .await;
@@ -1011,7 +951,6 @@ async fn share_and_record_events_reach_plugins_without_secrets() {
     assert_eq!(event["payload"]["recording"]["active"], false);
     assert!(event["payload"]["recording"]["size"].as_u64().unwrap() > 0);
 
-    // A recording that ends with its process: reason "ended".
     let started = hub
         .post(&format!("/api/sessions/{sid}/record/start"), json!({}))
         .await;
@@ -1031,7 +970,6 @@ async fn share_and_record_events_reach_plugins_without_secrets() {
     .await;
     assert_eq!(event["payload"]["recording"]["name"], second.as_str());
 
-    // Nothing the probe got carries the credential, its secret, or a link.
     let all = std::fs::read_to_string(probe.join("events.jsonl")).unwrap();
     assert!(!all.contains(&credential), "{all}");
     assert!(!all.contains(&secret), "{all}");

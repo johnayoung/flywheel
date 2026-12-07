@@ -1,15 +1,3 @@
-//! The hub's side of telemetry capture: what reaches
-//! [`crate::telemetry`] and from where.
-//!
-//! * Claude Code: every hook is a report ([`Hub::handle_report`]), POSTed
-//!   by the agent to this hub ([`Hub::hook_report`]) or sent by the report
-//!   command; the status line's input arrives the same way.
-//! * Codex: the rollout's lines, as the transcript watcher reads them
-//!   ([`Hub::record_rollout`]).
-//! * A Claude Code session whose status line never reported (an older
-//!   CLI): its context and totals are estimated from the transcript's
-//!   usage instead ([`Hub::record_usage_fallback`]).
-
 use super::Hub;
 use crate::agent::{self, SessionKind};
 use crate::report::{self, Report};
@@ -19,32 +7,18 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-/// What capture knows beside the store.
 #[derive(Default)]
 pub(super) struct Capture {
-    /// Where agent sessions reach this hub over http, once it listens.
     url: RwLock<Option<String>>,
-    /// Sessions whose status line has reported: their context window and
-    /// totals come from it, not from the transcript.
     status_lines: Mutex<HashSet<String>>,
-    /// The Claude Code version a session's status line last showed (kept
-    /// in [`CLAUDE_VERSION_FILE`]): the fallback when the install does not
-    /// name its version. Never asked of the CLI itself: the hub runs no
-    /// agent program on its own.
     claude_version: Mutex<Option<(u32, u32, u32)>>,
-    /// Who is ending each session whose process the hub is about to stop
-    /// (a session's id, or `operator`): noted before the kill, so its exit
-    /// says who even when its record is removed before the exit lands.
     ended_by: Mutex<std::collections::HashMap<String, String>>,
-    /// The capture token, once read or made (see [`super::capture`]).
     pub(super) token: Mutex<Option<String>>,
 }
 
-/// Where the last seen Claude Code version is kept in the state dir.
 pub const CLAUDE_VERSION_FILE: &str = "claude-version";
 
 impl Capture {
-    /// What a previous run of the hub saw.
     pub(super) fn load(state_dir: &Path) -> Self {
         let seen = std::fs::read_to_string(state_dir.join(CLAUDE_VERSION_FILE))
             .ok()
@@ -56,25 +30,18 @@ impl Capture {
     }
 }
 
-/// The context window assumed for a model whose size nobody reported.
 const ASSUMED_WINDOW: u64 = 200_000;
-/// ...and for one already past that.
 const ASSUMED_LONG_WINDOW: u64 = 1_000_000;
 
 impl Hub {
-    /// Everything this hub's sessions do, recorded.
     pub fn telemetry(&self) -> &Arc<Telemetry> {
         &self.telemetry
     }
 
-    /// The watch engine's memory (see [`crate::watch`]).
     pub(crate) fn watch_engine(&self) -> &crate::watch::Engine {
         &self.watches
     }
 
-    /// Tell the hub where it listens (`http://127.0.0.1:7420`): sessions
-    /// started from now on POST their hooks there and get the progress
-    /// tool.
     pub fn set_agent_url(&self, url: String) {
         *self
             .capture
@@ -91,21 +58,12 @@ impl Hub {
             .clone()
     }
 
-    /// How session `record`'s agent takes a message into a running turn
-    /// (see [`crate::queue::Steering`]); `None`: it does not
-    /// (a shell, or a session restored as one). Claude Code: its lead's
-    /// message with Enter (read at the turn's next tool call), a priority
-    /// one with `chat:sendNow` once the CLI has it (else after the turn);
-    /// a Haiku model, which distrusts what Enter brings in (it arrives
-    /// inside a tool result), gets `chat:sendNow` for both or neither.
-    /// Codex: Enter steers the turn. None while it is ending.
     pub(crate) fn steering(
         &self,
         record: &SessionRecord,
         model: Option<&str>,
     ) -> Option<crate::queue::Steering> {
         use crate::queue::{Steering, Submit};
-        // An ending session's final prompt waits for its turn to end.
         if record.fallback_command.is_some() || record.ending.is_some() {
             return None;
         }
@@ -134,10 +92,6 @@ impl Hub {
         })
     }
 
-    /// The Claude Code version a session launching `program` runs: read
-    /// from its install (see [`agent::installed_claude_version`]), else the
-    /// one a session's status line last showed. `None` until either is
-    /// known (a hub's first session ever, on an install of unknown shape).
     pub(crate) fn claude_version_of(&self, program: &str) -> Option<(u32, u32, u32)> {
         agent::which_agent(program)
             .and_then(|path| agent::installed_claude_version(&path))
@@ -150,7 +104,6 @@ impl Hub {
             })
     }
 
-    /// Note the CLI version a status line input names.
     fn note_claude_version(&self, payload: &serde_json::Value) {
         let Some(seen) = payload
             .get("version")
@@ -174,15 +127,10 @@ impl Hub {
         }
     }
 
-    /// Whether `secret` is the running spawn's secret for agent session
-    /// `session` (what the progress tool's requests carry).
     pub fn agent_authenticated(&self, session: &str, secret: &str) -> bool {
         self.board().authenticate(session, secret).is_some()
     }
 
-    /// A Claude Code hook POSTed to the hub: the hook's own JSON, from the
-    /// session that holds `secret`. It is handled as the same report the
-    /// report command would have sent.
     pub fn hook_report(
         &self,
         session: &str,
@@ -210,12 +158,6 @@ impl Hub {
         })
     }
 
-    /// Record what an authenticated report says. True when the report was
-    /// telemetry alone (the status line): nothing else is to be done.
-    /// A plan or an ask an agent declared through the hub's MCP tool
-    /// (`tool`, its `args`): recorded as Claude Code's `PreToolUse` hook
-    /// would carry it, for a harness without that hook (Codex); a Claude
-    /// session's hook already did.
     pub(crate) fn record_declared(&self, session: &str, tool: &str, args: &serde_json::Value) {
         let kind = match self.store().session(session) {
             Ok(record) => record.kind,
@@ -289,8 +231,6 @@ impl Hub {
             .iter()
             .any(|d| matches!(d.what, What::RateLimited { .. }));
         self.telemetry.record(session, drafts);
-        // A turn stopped on a rate limit is woken when the limit resets; a
-        // prompt that reaches it first makes that moot.
         if rate_limited {
             self.arm_rate_limit_resume(session);
         } else if event == "UserPromptSubmit" {
@@ -299,16 +239,11 @@ impl Hub {
         false
     }
 
-    /// Record a Codex rollout's lines for `record` (already mapped by
-    /// [`crate::telemetry::codex`]); a total's cost is priced from the
-    /// session's usage.
     pub(crate) fn record_rollout(&self, record: &SessionRecord, mut drafts: Vec<Draft>) {
         if drafts.is_empty() {
             return;
         }
         name_session(&mut drafts, SessionKind::Codex, record);
-        // A turn's prompt answers what the last one asked (Codex logs
-        // only its title).
         if let Some(title) = drafts.iter().find_map(|d| match &d.what {
             What::TurnStarted { title, .. } => Some(title.clone()),
             _ => None,
@@ -334,9 +269,6 @@ impl Hub {
         self.telemetry.record_log(&record.id, drafts);
     }
 
-    /// A Claude Code session's usage grew and its status line has not
-    /// reported: record the totals and an estimate of the context window
-    /// from the transcript's usage.
     pub(crate) fn record_usage_fallback(&self, record: &SessionRecord) {
         if record.kind != SessionKind::Claude
             || self
@@ -382,7 +314,6 @@ impl Hub {
         self.telemetry.record(&record.id, drafts);
     }
 
-    /// Note that `by` is ending session `id` (see [`Capture::ended_by`]).
     pub(super) fn note_ending(&self, id: &str, by: &crate::state::Actor) {
         self.capture
             .ended_by
@@ -391,7 +322,6 @@ impl Hub {
             .insert(id.to_owned(), by.tag());
     }
 
-    /// Who ended session `id`, as noted before its process was stopped.
     pub(super) fn take_ending(&self, id: &str) -> Option<String> {
         self.capture
             .ended_by
@@ -400,10 +330,6 @@ impl Hub {
             .remove(id)
     }
 
-    /// The session's process exited: its telemetry ends (when the agent
-    /// did not say so itself). Sessions that never reported have none.
-    /// `reason`: [`crate::watch::EXITED`] when it exited on its own or was
-    /// ended (`by` who), else why the hub hung it up.
     pub(super) fn record_exit(&self, id: &str, reason: &str, by: Option<String>) {
         self.capture
             .status_lines
@@ -425,21 +351,15 @@ impl Hub {
     }
 }
 
-/// The fleet in lanes (see [`crate::telemetry::lanes`]).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct LanesView {
-    /// Sessions in the window (captured runs aside).
     pub total: u64,
-    /// How many of them were placed (the most urgent, when there are more
-    /// than one page holds).
     pub placed: u64,
-    /// Captured runs in the window, placed as their batches.
     pub runs: u64,
     pub lanes: Vec<crate::telemetry::lanes::Lane>,
 }
 
 impl Hub {
-    /// Name each batch for the session of this hub it ran under.
     pub fn name_batches(&self, batches: &mut [crate::telemetry::BatchRollup]) {
         let own = self.telemetry.host();
         let store = self.store();
@@ -452,9 +372,6 @@ impl Hub {
         }
     }
 
-    /// The fleet in lanes: sessions active since `since` (of `host`, else
-    /// every hub's this one holds), each placed by its snapshot and by
-    /// whether anyone looked at its finished turn; captured runs by batch.
     pub fn lanes(
         &self,
         host: Option<String>,
@@ -496,9 +413,6 @@ impl Hub {
                     && let Some(view) = self.agent_status(&snap.session)
                 {
                     known.seen = Some(view.status == crate::status::AgentStatus::Idle);
-                    // The state its own hub shows (a dialog or an Esc the
-                    // screen saw), not telemetry's alone; at rest, telemetry
-                    // tells a finished turn from none and `seen` the rest.
                     use crate::status::State;
                     if !matches!(view.state, State::Done | State::Idle | State::Unknown) {
                         view.state.as_str().clone_into(&mut snap.status);
@@ -517,8 +431,6 @@ impl Hub {
     }
 }
 
-/// The context window assumed for a call that used `used` tokens, when
-/// nobody reported its size.
 pub(super) fn assumed_window(used: u64) -> u64 {
     if used > ASSUMED_WINDOW {
         ASSUMED_LONG_WINDOW
@@ -527,7 +439,6 @@ pub(super) fn assumed_window(used: u64) -> u64 {
     }
 }
 
-/// How a session is tied to others, from its record.
 fn links_of(record: &SessionRecord) -> crate::telemetry::SessionLinks {
     crate::telemetry::SessionLinks {
         continues: record.continues.clone(),
@@ -536,11 +447,7 @@ fn links_of(record: &SessionRecord) -> crate::telemetry::SessionLinks {
     }
 }
 
-/// Mark the prompt in `drafts` relayed: it answers nothing the session
-/// asked (see [`Hub::note_prompt`]).
 impl Hub {
-    /// A turn's end among `drafts`: its closing message pinned when the
-    /// operator started it (see `answers`).
     fn note_answer_turn_end(&self, session: &str, drafts: &[Draft]) {
         for draft in drafts {
             match &draft.what {
@@ -555,8 +462,6 @@ impl Hub {
 }
 
 impl Hub {
-    /// Name on the prompt in `drafts` the agent session whose message
-    /// `prompt` is, and whether it said no reply is needed.
     fn mark_sender(&self, drafts: &mut [Draft], prompt: &str) {
         let from = {
             let store = self.store();
@@ -594,10 +499,6 @@ fn mark_relayed(drafts: &mut [Draft]) {
     }
 }
 
-/// Say whose events these are: the session's name on this hub and its
-/// directory, on its start, else ahead of the rest (a session whose start
-/// was not seen, or that was renamed; recording drops it when it says
-/// nothing new).
 fn name_session(drafts: &mut Vec<Draft>, kind: SessionKind, record: &SessionRecord) {
     let Some(first) = drafts.first().map(|d| d.ts) else {
         return;

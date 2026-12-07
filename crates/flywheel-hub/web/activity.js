@@ -1,21 +1,3 @@
-// flywheel hub: the Activity view and "while you were away".
-//
-// Activity (palette, the sidebar's activity chip, the header's activity
-// pill -- the phone's way in): this hub's journal merged with every
-// machine's (GET /api/activity, cursor-paged, machine-labelled), grouped
-// by day and workspace, filterable by workspace, session, and kind. Each
-// row opens what it is about: a finished turn the transcript at its
-// reply, suggested commands the Commands drawer at the block, a review
-// action the Review drawer, a graded fan-out its board, a queue event the
-// queue, a recording its replay; anything else attaches the session. New
-// rows arrive as `activity` pushes on the events socket.
-//
-// While you were away: the events socket sends `away` {since, until} once
-// when this browser (its per-device client id) comes back after a while;
-// the digest of that span (GET /api/activity/digest, every machine
-// merged) shows as a dismissible card: turns finished, agents blocked
-// now, fan-outs graded (winner), commands suggested, cost.
-// app-base.js creates it with its helpers (crates/flywheel-hub/src/activity.rs).
 "use strict";
 
 window.FwHubActivity = function (ctx) {
@@ -39,7 +21,6 @@ window.FwHubActivity = function (ctx) {
     ["hub", "hub"],
     ["build", "build sweeps"],
   ];
-  // The tag each kind's rows carry (the timeline's left column).
   const TAG = {
     "turn.finished": "turn",
     "status.changed": "blocked",
@@ -65,17 +46,12 @@ window.FwHubActivity = function (ctx) {
     machines: [],
     seq: 0,
     sumSeq: 0,
-    // Rows since the view was last open (the pill's count).
     unread: 0,
-    // The newest of this hub's row ids the view has shown (kept per
-    // browser: a reload still counts what came since).
     seenId: store.get("activity-seen", null),
   };
 
   const dialog = $("#dlg-activity");
   const list = $("#act-list");
-
-  // --- fetching -----------------------------------------------------------
 
   function query(cursor) {
     const p = new URLSearchParams({ limit: String(PAGE) });
@@ -110,7 +86,6 @@ window.FwHubActivity = function (ctx) {
     }
   }
 
-  // The view's own digest: what the shown span comes to.
   async function loadSummary() {
     const seq = ++ui.sumSeq;
     const p = new URLSearchParams({ since: ui.since || "24h" });
@@ -141,7 +116,6 @@ window.FwHubActivity = function (ctx) {
     );
   }
 
-  // This hub's newest row shown: counted as seen.
   function markSeen(rows) {
     const newest = rows.reduce((max, r) => (!r.machine && r.id > max ? r.id : max), ui.seenId || 0);
     if (newest !== ui.seenId) {
@@ -150,7 +124,6 @@ window.FwHubActivity = function (ctx) {
     }
   }
 
-  // On load: the rows since this browser last looked (the pill's count).
   async function countUnread() {
     try {
       const page = await rawApi("GET", "/api/activity?machines=none&limit=100");
@@ -162,15 +135,11 @@ window.FwHubActivity = function (ctx) {
       ui.unread = page.rows.filter((r) => r.id > ui.seenId && r.kind !== "usage").length;
       renderPill();
     } catch (_) {
-      // The count is a hint; the view still opens.
     }
   }
 
-  // --- what a row opens ---------------------------------------------------
-
   const sessionOf = (row) => (row.session_id ? sessionById(row.session_id) : null);
 
-  // {label, run} for the row's object, or null when it has none here.
   function target(row) {
     const data = row.data || {};
     const session = sessionOf(row);
@@ -221,8 +190,6 @@ window.FwHubActivity = function (ctx) {
     }
     return attach;
   }
-
-  // --- rendering ----------------------------------------------------------
 
   const clock = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
@@ -279,8 +246,6 @@ window.FwHubActivity = function (ctx) {
     return node;
   }
 
-  // Open what a row is about; a transcript closed (Esc, its x) comes back
-  // here, filters and place kept.
   function follow(go) {
     close();
     go.run();
@@ -296,8 +261,6 @@ window.FwHubActivity = function (ctx) {
     }, { signal: stop.signal });
   }
 
-  // Rows by day, then by hour; in an hour, each workspace (and machine)
-  // under one head, newest first.
   function render() {
     renderFilters();
     renderStatus();
@@ -381,8 +344,6 @@ window.FwHubActivity = function (ctx) {
     count.textContent = ui.unread > 99 ? "99+" : String(ui.unread);
   }
 
-  // --- open / close -------------------------------------------------------
-
   function open(options = {}) {
     if (ctx.onOpen) ctx.onOpen();
     document.body.classList.remove("side-open");
@@ -404,9 +365,6 @@ window.FwHubActivity = function (ctx) {
     if (dialog.open) dialog.close();
   }
 
-  // A pushed row (this hub's, or `machine`'s): on top when it matches the
-  // filters. A row from a machine the view could not reach reloads it:
-  // the machine is back, and what it missed is fetched.
   function onRow(pushed, machine) {
     if (!pushed || typeof pushed !== "object") return;
     const row = machine ? { ...pushed, machine } : pushed;
@@ -431,16 +389,12 @@ window.FwHubActivity = function (ctx) {
     render();
   }
 
-  // A machine's events socket (re)opened: an open view that missed it
-  // asks again.
   function onMachine(name) {
     if (dialog.open && ui.machines.some((m) => m.name === name && !m.ok)) {
       load(false);
       loadSummary();
     }
   }
-
-  // --- while you were away ------------------------------------------------
 
   const card = $("#away");
 
@@ -531,8 +485,6 @@ window.FwHubActivity = function (ctx) {
     store.set("activity-away", null);
   }
 
-  // The events socket's `away`: this browser is back after a while. The
-  // span is kept until dismissed, so a reload shows the card again.
   async function onAway(message) {
     if (typeof message.since !== "string" || typeof message.until !== "string") return;
     store.set("activity-away", { since: message.since, until: message.until });
@@ -553,8 +505,6 @@ window.FwHubActivity = function (ctx) {
   const pending = store.get("activity-away", null);
   if (pending && typeof pending.since === "string" && typeof pending.until === "string") showAway(pending);
   countUnread();
-
-  // --- wiring -------------------------------------------------------------
 
   $("#act-ws").addEventListener("change", (event) => {
     ui.ws = event.target.value;

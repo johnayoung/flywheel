@@ -1,13 +1,3 @@
-// flywheel hub: a watch-only terminal for the share link viewer
-// (viewer.js) and the replay player (player.js). An xterm.js terminal
-// that never takes input, drawn at the size it is told (the session's,
-// never the window's). Two ways to draw it: "fit" scales the font so that
-// size fits the stage's width (the whole screen, however small), "read"
-// keeps the font readable and lets the stage scroll (a phone on a wide
-// PTY). "auto" picks fit unless that would be unreadable; a toggle
-// (`toggleMode`, remembered per browser) overrides it. Resizes are queued
-// behind the output written before them, so nothing is drawn at the wrong
-// size.
 "use strict";
 
 window.FwHubTermView = function (host, stage) {
@@ -30,14 +20,10 @@ window.FwHubTermView = function (host, stage) {
     },
   };
   const MAX_FONT = 15;
-  // Fit mode never goes below this (it would not fit at all).
   const MIN_FONT = 3;
-  // Auto mode reads instead of fitting below this.
   const READABLE = 8;
-  // The font in read mode.
   const READ_FONT = 12;
   const MODE_KEY = "fw-hub-termview-mode";
-  // JetBrains Mono's advance is 0.6 em; the measured width corrects it.
   const ADVANCE = 0.6;
   const light = window.matchMedia("(prefers-color-scheme: light)");
   const palette = () => (light.matches ? THEMES.light : THEMES.dark);
@@ -54,8 +40,6 @@ window.FwHubTermView = function (host, stage) {
     minimumContrastRatio: light.matches ? 4.5 : 1,
   });
   term.open(host);
-  // Nothing typed here goes anywhere; keep the hidden textarea from
-  // popping a phone's keyboard.
   const textarea = host.querySelector("textarea");
   if (textarea) {
     textarea.setAttribute("readonly", "");
@@ -74,13 +58,11 @@ window.FwHubTermView = function (host, stage) {
     const saved = window.localStorage.getItem(MODE_KEY);
     if (saved === "fit" || saved === "read") chosen = saved;
   } catch (_) {
-    // storage unavailable: auto
   }
-  let drawn = "fit"; // what auto resolved to last
+  let drawn = "fit";
   stage.dataset.termMode = drawn;
   const listeners = [];
 
-  // Scale the font so `cols` fit the stage's width, or keep it readable.
   function fit() {
     const style = window.getComputedStyle(host);
     const pad = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
@@ -100,7 +82,6 @@ window.FwHubTermView = function (host, stage) {
       return;
     }
     if (term.options.fontSize !== size) term.options.fontSize = size;
-    // Correct by the width actually drawn (the font's real advance).
     const screen = host.querySelector(".xterm-screen");
     if (screen && screen.offsetWidth > width && size > MIN_FONT) {
       const scaled = Math.max(MIN_FONT, Math.floor(size * (width / screen.offsetWidth) * 10) / 10);
@@ -122,34 +103,26 @@ window.FwHubTermView = function (host, stage) {
 
   return {
     term,
-    // Output, in order.
     write(data, done) {
       term.write(data, done);
     },
-    // Resize once what was written before has been drawn.
     resize(c, r) {
       term.write("", () => applySize(c, r));
     },
-    // Resize at once (nothing written yet, or everything thrown away).
     resizeNow(c, r) {
       applySize(c, r);
     },
-    // Clear everything, in order with the output (RIS).
     reset() {
       term.write("\x1bc");
     },
     size: () => ({ cols, rows }),
     fit,
-    // "fit" or "read", as drawn now.
     mode: () => drawn,
-    // Switch between fitting and reading (remembered); `fn(mode)` hears
-    // every change.
     toggleMode() {
       chosen = drawn === "fit" ? "read" : "fit";
       try {
         window.localStorage.setItem(MODE_KEY, chosen);
       } catch (_) {
-        // not remembered
       }
       fit();
     },

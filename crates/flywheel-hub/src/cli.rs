@@ -1,6 +1,3 @@
-//! The `fw hub <verb>` entry: `serve`, `url`, `token`, and `report` (the
-//! status hook agent sessions run).
-
 use crate::auth::{LOGIN_CODE_TTL, Token};
 use crate::endpoint::Endpoint;
 use crate::flywheel::{FlywheelMonitor, MonitorTiming};
@@ -27,10 +24,8 @@ mod serve;
 pub(crate) use login::*;
 use serve::*;
 
-/// How long the CLI waits for the running hub to answer.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Default listen port.
 pub const DEFAULT_PORT: u16 = 7420;
 
 #[derive(Debug, Parser)]
@@ -323,8 +318,6 @@ enum HubCommand {
     Doctor(crate::doctor::DoctorArgs),
 }
 
-// `--machine` is refused here (a peer credential mints no login codes):
-// hidden from help so help matches what the verb takes.
 #[derive(Debug, clap::Args)]
 #[command(mut_arg("machine", |arg| arg.hide(true)))]
 struct UrlArgs {
@@ -377,21 +370,11 @@ struct RoleArgs {
     json: bool,
 }
 
-/// `fw hub role` exit status: the session is top-level (the operator's).
 pub const ROLE_TOP_LEVEL: i32 = 0;
-/// `fw hub role` exit status: the session works for another session.
 pub const ROLE_WORKER: i32 = 1;
-/// `fw hub role` exit status: the hub did not answer (down, hung past
-/// the report deadline, or refused the session): the role is unknown.
 pub const ROLE_HUB_UNREACHABLE: i32 = 3;
-/// `fw hub role` exit status: not run inside a hub agent session.
 pub const ROLE_NOT_A_SESSION: i32 = 4;
 
-/// `fw hub role`, reading the session's environment through `var`: asks
-/// the hub (over the session's report socket, with its secret) whom the
-/// session answers to now. Prints `top-level` or `worker: answers to
-/// NAME (id ID)` and exits [`ROLE_TOP_LEVEL`] / [`ROLE_WORKER`]; else a
-/// line on stderr and [`ROLE_HUB_UNREACHABLE`] / [`ROLE_NOT_A_SESSION`].
 pub fn role_main(
     json: bool,
     var: &dyn Fn(&str) -> Option<String>,
@@ -612,7 +595,6 @@ pub(crate) struct HubArgs {
 
 fn parse_tls_mode(raw: &str) -> Result<crate::tls::TlsMode, String> {
     Ok(match crate::tls::parse_mode(raw)? {
-        // Absolute: a detached hub runs from `/`.
         crate::tls::TlsMode::Files { cert, key } => crate::tls::TlsMode::Files {
             cert: std::path::absolute(&cert).unwrap_or(cert),
             key: std::path::absolute(&key).unwrap_or(key),
@@ -630,11 +612,7 @@ fn parse_size(raw: &str) -> Result<u64, String> {
 }
 
 impl HubArgs {
-    /// These options as `serve` arguments, with `state_dir` (absolute)
-    /// in place of the one given.
     pub(crate) fn to_argv(&self, state_dir: &Path) -> Vec<String> {
-        // Only what was given: the rest comes from hub.toml (re-read by
-        // the started hub) or the defaults.
         let mut argv = Vec::new();
         if let Some(bind) = self.bind {
             argv.extend(["--bind".to_owned(), bind.to_string()]);
@@ -673,7 +651,6 @@ impl HubArgs {
             argv.push("--no-flywheel".to_owned());
         }
         if let Some(root) = &self.import_root {
-            // Absolute: the detached hub runs from `/`.
             let root = std::path::absolute(root).unwrap_or_else(|_| root.clone());
             argv.extend([
                 "--import-root".to_owned(),
@@ -711,7 +688,6 @@ impl HubArgs {
         argv
     }
 
-    /// What was given on the command line, for [`crate::config`].
     pub(crate) fn flags(&self) -> crate::config::Flags {
         crate::config::Flags {
             bind: self.bind,
@@ -736,7 +712,6 @@ impl HubArgs {
         }
     }
 
-    /// The `--public-url`s as origins (an error names the bad one).
     pub(crate) fn public_url_origins(&self) -> Result<Vec<String>, String> {
         self.public_urls
             .iter()
@@ -755,9 +730,6 @@ pub(crate) fn resolve_state_dir(arg: &StateDirArg) -> Result<PathBuf, String> {
     }
 }
 
-/// Print [`crate::paths::legacy_state_notice`] on `err` when the hub runs
-/// on the default state dir (no `--state-dir`) and a pre-home state dir
-/// exists while the default does not. Call before the state dir is created.
 pub(crate) fn notice_legacy_state(arg: &StateDirArg, err: &mut dyn Write) {
     if arg.state_dir.is_some() {
         return;
@@ -772,29 +744,19 @@ pub(crate) fn notice_legacy_state(arg: &StateDirArg, err: &mut dyn Write) {
     }
 }
 
-/// Most async worker threads the hub runs. Its async work is many small
-/// wakeups (terminal output frames, pushes, short requests; anything slow
-/// runs on the blocking pool): measured with 50 sessions and 3 browsers,
-/// a worker per core (32 here) spent more time parking and waking workers
-/// than serving, and its per-thread malloc arenas grew the RSS.
 pub const MAX_RUNTIME_WORKERS: usize = 4;
 
-/// Async workers for this machine: one per core, at most
-/// [`MAX_RUNTIME_WORKERS`].
 fn runtime_workers() -> usize {
     std::thread::available_parallelism()
         .map_or(2, std::num::NonZeroUsize::get)
         .clamp(1, MAX_RUNTIME_WORKERS)
 }
 
-/// The `fw hub` command tree as clap builds it (the docs drift check walks
-/// it: every verb and flag must be in `docs/hub/reference.md`).
 #[cfg(test)]
 pub(crate) fn command() -> clap::Command {
     <HubCli as clap::CommandFactory>::command()
 }
 
-/// Route `fw hub <args>` (`args` excludes `hub`); returns the exit code.
 pub fn main(args: &[String]) -> i32 {
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();
@@ -804,16 +766,10 @@ pub fn main(args: &[String]) -> i32 {
     code
 }
 
-/// What the embedding binary plugs into `fw hub serve`.
 #[derive(Clone, Default)]
 pub struct HubExtensions {
-    /// Reads flywheel state for the Flywheel panel (`None`: no panel).
     pub flywheel: Option<Arc<dyn crate::flywheel::FlywheelProvider>>,
-    /// Runs verified fan-outs' graders (`None`: fan-outs cannot start or
-    /// grade).
     pub graders: Option<Arc<dyn crate::fanout::GraderRunner>>,
-    /// Records hub actions in the store of the project each touched
-    /// (`None`: no audit rows; see [`crate::audit`]).
     pub audit: Option<Arc<dyn crate::audit::AuditSink>>,
 }
 
@@ -827,12 +783,10 @@ impl std::fmt::Debug for HubExtensions {
     }
 }
 
-/// [`main`] against injected streams.
 pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     run_with(args, out, err, &HubExtensions::default())
 }
 
-/// [`run`] with the embedding binary's [`HubExtensions`].
 pub fn run_with(
     args: &[String],
     out: &mut dyn Write,
@@ -848,7 +802,6 @@ pub fn run_with(
             err,
         );
     }
-    // argv[0] becomes clap's bin name, so usage reads `fw hub ...`.
     let argv = std::iter::once("fw hub".to_owned()).chain(args.iter().cloned());
     let cli = match HubCli::try_parse_from(argv) {
         Ok(cli) => cli,
@@ -863,7 +816,6 @@ pub fn run_with(
             return code;
         }
     };
-    // `serve`'s stderr is the daemon's log: never silenced.
     if matches!(cli.command, HubCommand::Serve(_)) {
         return dispatch(cli.command, out, err, extensions);
     }
@@ -872,8 +824,6 @@ pub fn run_with(
     })
 }
 
-/// Passes stderr through, noting whether a verb said no hub is running
-/// (only the start of the stream is kept to look in).
 struct NoHubWatch<'a> {
     inner: &'a mut dyn Write,
     seen: Vec<u8>,
@@ -901,9 +851,6 @@ impl Write for NoHubWatch<'_> {
     }
 }
 
-/// Run a verb; a failure (exit 1) that said no hub is running exits
-/// [`crate::endpoint::EXIT_NOT_RUNNING`] instead, whichever verb it was,
-/// so a script can tell "no hub" from a real failure.
 fn dispatch(
     command: HubCommand,
     out: &mut dyn Write,
@@ -950,7 +897,6 @@ fn dispatch_verb(
         HubCommand::Review(args) => crate::review_cli::review(&args, out, err),
         HubCommand::Merge(args) => crate::review_cli::merge(&args, out, err),
         HubCommand::Fanout(args) => crate::fanout_cli::main(&args, out, err),
-        // Routed before parsing (see `report_main`); reached only via help.
         HubCommand::Report(_) => 0,
         HubCommand::Role(args) => role_main(args.json, &|name| EnvReport.var(name), out, err),
         HubCommand::Start(args) => lifecycle::start(&args, out, err),
@@ -1001,8 +947,6 @@ fn dispatch_verb(
     }
 }
 
-/// Where `report` finds its session: the environment a hub gives agent
-/// sessions.
 trait ReportEnv {
     fn var(&self, name: &str) -> Option<String>;
 }
@@ -1015,15 +959,6 @@ impl ReportEnv for EnvReport {
     }
 }
 
-/// `fw hub report ...`. Agent hooks run this, so it never prints to stdout
-/// (Claude Code parses hook stdout) and never exits 2 (which would make a
-/// `Stop` hook keep the agent going): failures are exit 1 plus a line on
-/// stderr, which the agent shows as a non-blocking hook error.
-///
-/// The one exception is `--event statusline` (Claude Code's status line
-/// runs it): its stdout is the line Claude Code shows -- the user's own
-/// command's output (`--chain`), else a short default -- and it exits 0
-/// whether or not the hub took the report.
 fn report_main(
     args: &[String],
     stdin: &mut dyn std::io::Read,
@@ -1061,7 +996,6 @@ fn report_main(
     }
     match sent {
         Ok(Some(context)) => {
-            // The hook's output: Claude Code adds it to the agent's context.
             let output = serde_json::json!({
                 "hookSpecificOutput": { "hookEventName": event, "additionalContext": context }
             });
@@ -1076,9 +1010,6 @@ fn report_main(
     }
 }
 
-/// The status line to show for `input` (the JSON Claude Code handed
-/// over): what the user's own command prints for it, else the hub's
-/// default line.
 fn status_line_text(chain: Option<&str>, input: Option<&[u8]>) -> Vec<u8> {
     use std::process::{Command, Stdio};
     let input = input.unwrap_or_default();
@@ -1092,7 +1023,6 @@ fn status_line_text(chain: Option<&str>, input: Option<&[u8]>) -> Vec<u8> {
             .spawn();
         if let Ok(mut child) = child {
             if let Some(mut pipe) = child.stdin.take() {
-                // A command that reads none of it is not an error.
                 let _ = pipe.write_all(input);
             }
             if let Ok(output) = child.wait_with_output() {
@@ -1107,7 +1037,6 @@ fn status_line_text(chain: Option<&str>, input: Option<&[u8]>) -> Vec<u8> {
     line
 }
 
-/// Send the report; `input` is left holding the payload's bytes as read.
 fn send_report(
     args: ReportArgs,
     stdin: &mut dyn std::io::Read,
@@ -1115,7 +1044,6 @@ fn send_report(
     input: &mut Option<Vec<u8>>,
 ) -> Result<Option<String>, String> {
     use crate::report;
-    // Read before anything can fail: a status line shows either way.
     let raw = match (&args.payload, args.stdin) {
         (Some(payload), _) => Some(payload.clone().into_bytes()),
         (None, true) => {
@@ -1136,8 +1064,6 @@ fn send_report(
     let session = need(report::SESSION_ENV)?;
     let socket = need(report::SOCKET_ENV)?;
     let secret = need(report::SECRET_ENV)?;
-    // A payload that is not JSON is dropped, not fatal: the event itself
-    // still carries the status.
     let payload = raw
         .filter(|bytes| !bytes.iter().all(u8::is_ascii_whitespace))
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
@@ -1153,7 +1079,6 @@ fn send_report(
     report::send(std::path::Path::new(&socket), &message).map_err(|e| e.to_string())
 }
 
-/// The argv prefix that reaches this binary's `hub` verb, for agent hooks.
 fn report_command() -> Option<Vec<String>> {
     let exe = std::env::current_exe().ok()?;
     Some(vec![exe.to_string_lossy().into_owned(), "hub".to_owned()])
@@ -1163,8 +1088,6 @@ fn report_command() -> Option<Vec<String>> {
 mod tests {
     use super::*;
 
-    /// Every flag and positional of every verb says what it is in
-    /// `--help` (a blank line there is a doc comment forgotten).
     #[test]
     fn every_argument_has_help_text() {
         fn walk(cmd: &clap::Command, path: &str, blank: &mut Vec<String>) {
@@ -1195,9 +1118,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// Every verb that needs the running hub and finds none exits 3 with
-    /// the one wording, client verbs included; a verb failing otherwise
-    /// keeps exit 1.
     #[test]
     fn no_hub_is_exit_three_for_every_verb_that_needs_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -1225,8 +1145,6 @@ mod tests {
                 "{verb:?}: {said}"
             );
         }
-        // Offline verbs succeed and say so; failures that are not "no
-        // hub" keep exit 1.
         let (code, out, _) = run_args(&["config", "show", "--state-dir", state]);
         assert_eq!(code, 0);
         assert!(out.contains(crate::endpoint::NO_HUB_PREFIX), "{out}");
@@ -1275,7 +1193,6 @@ mod tests {
                 "{url}"
             );
         }
-        // Without the local CA: one QR, the login itself.
         let plain = crate::remote::login_targets_served(
             "0.0.0.0:7600".parse().unwrap(),
             &[],
@@ -1316,7 +1233,6 @@ mod tests {
         let argv = args.hub.to_argv(Path::new("/state"));
         let at = argv.iter().position(|a| a == "--notify-url").unwrap();
         assert_eq!(argv[at + 1], "https://ntfy.sh/topic");
-        // What `start` passes on parses back the same.
         let mut again = vec!["fw hub".to_owned(), "serve".to_owned()];
         again.extend(argv);
         let HubCommand::Serve(reparsed) = HubCli::try_parse_from(again).unwrap().command else {
@@ -1401,7 +1317,6 @@ mod tests {
         assert!(out.contains("serve") && out.contains("token"));
         let (code, _, _) = run_args(&["serve", "--port", "notaport"]);
         assert_eq!(code, 2);
-        // `url` refuses --machine, so its help does not offer it.
         let (code, out, _) = run_args(&["url", "--help"]);
         assert_eq!(code, 0);
         assert!(out.contains("--url") && !out.contains("--machine"), "{out}");
@@ -1441,7 +1356,6 @@ mod tests {
             printed["hookSpecificOutput"],
             serde_json::json!({"hookEventName": "SessionStart", "additionalContext": "Restored."})
         );
-        // No context: nothing on stdout.
         let (code, _) = report_args(&["--source", "claude", "--event", "Stop"], "", &env);
         assert_eq!(code, 0);
     }
@@ -1467,13 +1381,11 @@ mod tests {
     fn a_status_line_report_always_prints_a_line_and_exits_0() {
         let input = r#"{"model": {"display_name": "Fable"}, "cost": {"total_cost_usd": 0.5},
             "context_window": {"used_percentage": 9.6}}"#;
-        // Outside a hub session nothing is sent; the line still shows.
         let none = FakeEnv(Vec::new());
         let args = ["--source", "claude", "--event", "statusline", "--stdin"];
         let (code, out, err) = report_out(&args, input, &none);
         assert_eq!((code, err.as_str()), (0, ""));
         assert_eq!(out, "Fable \u{b7} ctx 10% \u{b7} $0.50\n");
-        // The user's own command gets the same input and its output shows.
         let chained = [
             "--source",
             "claude",
@@ -1540,7 +1452,6 @@ mod tests {
             &env("s3cret"),
         );
         assert_eq!(code, 0);
-        // Payload that is not JSON: the event still goes through.
         let (code, _) = report_args(
             &["--source", "claude", "--event", "Stop", "--stdin"],
             "not json",
@@ -1560,7 +1471,6 @@ mod tests {
             assert_eq!(got[2].payload, None);
         }
 
-        // Refusals, missing env, and usage errors are exit 1, never 2.
         let (code, err) = report_args(
             &["--source", "claude", "--event", "Stop"],
             "",
@@ -1620,15 +1530,12 @@ mod tests {
             err.contains("another hub is already serving") && err.contains("pid 4242"),
             "{err}"
         );
-        // The first hub's runtime file is untouched.
         let info = RuntimeInfo::read(&state).unwrap().unwrap();
         assert_eq!(info.pid, 4242);
     }
 
     #[test]
     fn route_address_is_never_loopback_or_unspecified() {
-        // Offline boxes may have no route; when there is one it is usable
-        // from another device.
         if let Some(ip) = route_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)) {
             assert!(!ip.is_loopback() && !ip.is_unspecified() && ip.is_ipv4());
         }

@@ -1,13 +1,9 @@
-//! Agents: `claude` and `codex` on the hub's `PATH`, and the hook settings
-//! the hub hands Claude.
-
 use super::{Check, Level, PROBE_TIMEOUT};
 use crate::agent::{self, SessionKind};
 use crate::review::runner::{self, Spec};
 use std::ffi::OsStr;
 use std::path::Path;
 
-/// Run `program args` (bounded), from `/`.
 pub(crate) fn bounded(program: &Path, args: &[&str]) -> Option<runner::Output> {
     let program = program.to_string_lossy();
     runner::run(&Spec {
@@ -43,7 +39,6 @@ pub(crate) fn agent_check(
         ),
     };
     let Some(program) = agent::resolve_program(name, path) else {
-        // Codex is optional; Claude Code is the main agent.
         let level = if kind == SessionKind::Codex {
             Level::Info
         } else {
@@ -79,7 +74,6 @@ pub(crate) fn agent_check(
         )
         .fix(format!("reinstall it ({install})")),
     };
-    // The running hub resolves agents with its own environment.
     if let Some(hub_path) = hub_path {
         match agent::resolve_program(name, Some(hub_path)) {
             None => {
@@ -100,8 +94,6 @@ pub(crate) fn agent_check(
     check
 }
 
-/// Whether Claude Code takes the hub's `--settings` (status hooks), and
-/// whether the hooks' command answers.
 pub(crate) fn hooks_check(claude: Option<&Path>, exe: Option<&Path>) -> Check {
     let id = "claude hooks";
     let Some(exe) = exe else {
@@ -136,9 +128,6 @@ pub(crate) fn hooks_check(claude: Option<&Path>, exe: Option<&Path>) -> Check {
         .fix("a flywheel bug: reinstall a released build and report it");
     }
     let events = value["hooks"].as_object().map_or(0, serde_json::Map::len);
-    // `--version` makes claude read --settings as JSON and stop; it checks
-    // hook entries only when a session starts, and has no dry run. So this
-    // shows the JSON is taken and well-formed, not that every hook loads.
     match bounded(claude, &["--settings", &value.to_string(), "--version"]) {
         Some(out) if out.success() => Check::new(
             id,
@@ -167,9 +156,6 @@ pub(crate) fn hooks_check(claude: Option<&Path>, exe: Option<&Path>) -> Check {
     }
 }
 
-/// The shape Claude Code's settings give hooks: `hooks` maps each event to
-/// matcher groups, each a `hooks` list of `{"type":"command","command"}`
-/// or `{"type":"http","url"}`.
 pub fn hooks_shape(settings: &serde_json::Value) -> Result<(), String> {
     let hooks = settings["hooks"]
         .as_object()

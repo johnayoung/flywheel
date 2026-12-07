@@ -1,8 +1,3 @@
-//! What a candidate's worktree holds, read with git (through the review
-//! runner: argv only, no terminal, a deadline, output capped): HEAD, the
-//! status a verdict describes, and the diff against the fan-out's base
-//! commit.
-
 use super::DiffStat;
 use crate::review::Tools;
 use crate::review::runner::{self, Spec};
@@ -13,12 +8,8 @@ use std::time::Duration;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_LIMIT: usize = 16 * 1024 * 1024;
-/// Untracked files are counted as added lines up to this size each.
 const UNTRACKED_READ: u64 = 1024 * 1024;
 
-/// Config a worktree could set to make git report less than is there: an
-/// fsmonitor hook answering "nothing changed", a stale untracked cache.
-/// Overridden on every read (`-c` beats the repo's config).
 const HONEST: [&str; 4] = [
     "-c",
     "core.fsmonitor=false",
@@ -58,20 +49,14 @@ fn git_with(
     Ok(output.stdout)
 }
 
-/// The worktree's state a verdict describes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeState {
     pub head: Option<String>,
-    /// Tracked paths with changes (staged or not, conflicts included).
     pub dirty: u32,
-    /// Untracked paths (ignored ones not counted).
     pub untracked_paths: Vec<String>,
-    /// Digest of HEAD and the full status: equal digests, same tree as
-    /// far as git's status tells (a clean tree is exact: HEAD alone).
     pub fingerprint: String,
 }
 
-/// HEAD (`None`: no commits) and `git status` of `dir`.
 pub fn tree_state(tools: &Tools, dir: &Path) -> Result<TreeState, String> {
     if !dir.is_dir() {
         return Err(format!("{} is gone", dir.display()));
@@ -106,8 +91,6 @@ pub fn tree_state(tools: &Tools, dir: &Path) -> Result<TreeState, String> {
     })
 }
 
-/// `git status --porcelain=v1 -z` -> (changed tracked paths, untracked
-/// paths). A rename or copy entry carries its source as the next field.
 pub fn parse_status(raw: &[u8]) -> (u32, Vec<String>) {
     let mut dirty = 0;
     let mut untracked = Vec::new();
@@ -133,9 +116,6 @@ pub fn parse_status(raw: &[u8]) -> (u32, Vec<String>) {
     (dirty, untracked)
 }
 
-/// What `dir` changed against commit `base_sha`: tracked paths (committed,
-/// staged, and unstaged: the working tree against that commit) plus the
-/// untracked ones; the changed paths, for the protected-path check.
 pub fn diff_against(
     tools: &Tools,
     dir: &Path,
@@ -159,7 +139,6 @@ pub fn diff_against(
     let mut stat = DiffStat::default();
     let mut paths = Vec::new();
     for record in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-        // `added\tdeleted\tpath` (`-\t-\t` for binary files).
         let text = String::from_utf8_lossy(record);
         let mut parts = text.splitn(3, '\t');
         let (Some(added), Some(deleted), Some(path)) = (parts.next(), parts.next(), parts.next())
@@ -180,10 +159,6 @@ pub fn diff_against(
     Ok((stat, paths))
 }
 
-/// Lines in a (text) regular file, reading at most [`UNTRACKED_READ`]; a
-/// binary file, a symlink, a FIFO, or a device counts none. Opened without
-/// following a symlink and without blocking (a FIFO would block an open
-/// for reading until a writer came), then checked to be a regular file.
 fn count_lines(path: &Path) -> u64 {
     let Ok(file) = open_regular(path) else {
         return 0;
@@ -217,10 +192,6 @@ fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }
 
-/// Tracked paths git status and diff skip in `dir`: flagged
-/// assume-unchanged (`git ls-files -v` tag in lower case) or skip-worktree
-/// (tag `S`). Their working-tree contents are invisible to every check
-/// that reads git status, so a grading refuses to run over them.
 pub fn hidden_paths(tools: &Tools, dir: &Path) -> Result<Vec<String>, String> {
     let out = git(tools, dir, &["ls-files", "-v", "-z"])?;
     Ok(out
@@ -231,10 +202,6 @@ pub fn hidden_paths(tools: &Tools, dir: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// The files under `protect` (repo-relative paths) whose working-tree
-/// contents differ from commit `since`, compared by content hash rather
-/// than through git status (which index flags and config can blind): a
-/// file of `since` changed, replaced by another type, or deleted.
 pub fn protected_changes(
     tools: &Tools,
     dir: &Path,
@@ -248,10 +215,8 @@ pub fn protected_changes(
     args.extend(protect.iter().map(String::as_str));
     let listing = git(tools, dir, &args)?;
     let mut changed = Vec::new();
-    // (path, the blob it holds at `since`) of regular files to hash.
     let mut files: Vec<(String, String)> = Vec::new();
     for record in listing.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-        // `<mode> <type> <object>\t<path>`
         let text = String::from_utf8_lossy(record);
         let Some((meta, path)) = text.split_once('\t') else {
             continue;
@@ -308,7 +273,6 @@ pub fn protected_changes(
     Ok(changed)
 }
 
-/// The commit `rev` names in `dir` (`None`: it names none).
 pub fn resolve_commit(tools: &Tools, dir: &Path, rev: &str) -> Option<String> {
     let spec = format!("{rev}^{{commit}}");
     git(tools, dir, &["rev-parse", "--verify", "-q", &spec])
@@ -317,8 +281,6 @@ pub fn resolve_commit(tools: &Tools, dir: &Path, rev: &str) -> Option<String> {
         .filter(|sha| !sha.is_empty())
 }
 
-/// Where `dir`'s HEAD left branch `base` (`None`: no common commit, or
-/// the branch is gone): a rebased candidate's own work starts there.
 pub fn merge_base(tools: &Tools, dir: &Path, base: &str) -> Option<String> {
     let base = format!("refs/heads/{base}");
     git(tools, dir, &["merge-base", "HEAD", &base])
@@ -327,14 +289,11 @@ pub fn merge_base(tools: &Tools, dir: &Path, base: &str) -> Option<String> {
         .filter(|sha| !sha.is_empty())
 }
 
-/// Whether `commit` is on local branch `branch` of the repo at `dir` (its
-/// tip or an ancestor of it); `false` when git cannot tell.
 pub fn on_branch(tools: &Tools, dir: &Path, commit: &str, branch: &str) -> bool {
     let tip = format!("refs/heads/{branch}");
     git(tools, dir, &["merge-base", "--is-ancestor", commit, &tip]).is_ok()
 }
 
-/// The branch checked out in `dir` (`None`: detached HEAD).
 pub fn current_branch(tools: &Tools, dir: &Path) -> Option<String> {
     git(tools, dir, &["symbolic-ref", "--short", "-q", "HEAD"])
         .ok()
@@ -342,7 +301,6 @@ pub fn current_branch(tools: &Tools, dir: &Path) -> Option<String> {
         .filter(|b| !b.is_empty())
 }
 
-/// Whether `name` is a local branch of the repo at `dir`.
 pub fn is_local_branch(tools: &Tools, dir: &Path, name: &str) -> bool {
     git(
         tools,
@@ -393,7 +351,6 @@ mod tests {
         assert!(out.status.success(), "git {args:?}: {out:?}");
     }
 
-    /// A repo with a committed grader script that fails and a test file.
     fn repo() -> (tempfile::TempDir, std::path::PathBuf, String) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonical().unwrap();
@@ -419,10 +376,8 @@ mod tests {
         );
         std::fs::write(root.join("check.sh"), "exit 0\n").unwrap();
         std::fs::write(root.join("tests/a.txt"), "rigged\n").unwrap();
-        // git status sees nothing...
         let state = tree_state(&tools, &root).unwrap();
         assert_eq!((state.dirty, state.untracked_paths.len()), (0, 0));
-        // ...but the flags are found, and the contents compared by hash.
         let mut hidden = hidden_paths(&tools, &root).unwrap();
         hidden.sort();
         assert_eq!(hidden, ["check.sh", "tests/a.txt"]);
@@ -431,7 +386,6 @@ mod tests {
             protected_changes(&tools, &root, &base, &protect).unwrap(),
             ["check.sh", "tests/a.txt"]
         );
-        // Unprotected, unchanged, and deleted files.
         assert!(
             protected_changes(&tools, &root, &base, &["free.txt".to_owned()])
                 .unwrap()

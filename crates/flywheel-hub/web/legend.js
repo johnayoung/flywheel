@@ -1,15 +1,8 @@
-// flywheel hub: the state legend. Every state an agent session shows, in
-// the order one outranks the next (the hub works the state out once:
-// status.rs shown_state), with what it means, what enters and leaves it,
-// and the group its row sits in. Drawn inside the "why?" popover (the
-// attached session's state marked) and in its own popover from the
-// sidebar's Moving heading. app-base.js creates it with its helpers.
 "use strict";
 
 window.FwHubLegend = function (ctx) {
   const { el } = ctx;
 
-  // [key, dot, word, means, enters on, leaves on, group]
   const STATES = [
     ["blocked", "blocked", "blocked", "a permission or question dialog is open",
       "PermissionRequest; a permission or input notice; a known dialog on screen",
@@ -38,7 +31,6 @@ window.FwHubLegend = function (ctx) {
       "SessionEnd, or its process exits", "a relaunch", "Resting"],
   ];
 
-  // The legend as a table; `current` (a key above) marks that row.
   function table(current) {
     const head = el("tr", {}, ["state", "means", "enters on", "leaves on", "group"].map((h) => el("th", { textContent: h })));
     const rows = STATES.map(([key, dot, word, means, enters, leaves, group]) =>
@@ -54,8 +46,6 @@ window.FwHubLegend = function (ctx) {
     return el("table", { className: "legend" }, el("thead", {}, head), el("tbody", {}, rows));
   }
 
-  // The legend key of what a session shows now (its status look:
-  // app-base.js statusLook), else "".
   function keyOf(look) {
     if (!look || !look.state) return "";
     if (look.quiet) return "quiet";
@@ -63,7 +53,6 @@ window.FwHubLegend = function (ctx) {
     return look.state === "unknown" ? "ended" : look.state;
   }
 
-  // Its own popover, under `trigger` (the sidebar's entry).
   const pop = el("div", { className: "why-pop legend-pop", id: "legend-pop", role: "dialog", "aria-label": "What each state means" });
   pop.hidden = true;
   document.body.append(pop);

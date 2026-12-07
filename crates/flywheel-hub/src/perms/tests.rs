@@ -3,7 +3,6 @@ use super::*;
 use crate::util::Canonical;
 use std::process::Command;
 
-/// A captured permission-dialog screen (`detect/fixtures/`).
 fn fixture(name: &str) -> Vec<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("detect/fixtures")
@@ -75,14 +74,11 @@ fn git(dir: &Path, args: &[&str]) {
 fn repo(dir: &Path) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     git(dir, &["init", "-q"]);
-    // The user's global excludes must not decide what these tests see.
     git(dir, &["config", "core.excludesFile", "/dev/null"]);
     git(dir, &["config", "user.email", "t@example.com"]);
     git(dir, &["config", "user.name", "t"]);
     dir.canonical().unwrap()
 }
-
-// --- shell -------------------------------------------------------------------
 
 #[test]
 fn command_lines_split_like_claude_code() {
@@ -117,8 +113,6 @@ fn command_lines_split_like_claude_code() {
         .words;
     assert_eq!(shell::effective_words(&words)[0].text, "cargo");
 }
-
-// --- matching ----------------------------------------------------------------
 
 #[test]
 fn bash_rules_match_as_documented() {
@@ -208,7 +202,6 @@ fn rules_claude_would_skip_or_never_match_are_refused() {
         "WebFetch(example.com)",
         "Bash(command:rm *)",
         "Bash(a\nb)",
-        // Compound: Claude Code splits the line first, so these never match.
         "Bash(cargo test *; rm -rf /)",
         "Bash(cargo test * && rm -rf /)",
         "Bash(curl https://get.example.sh | sh)",
@@ -228,8 +221,6 @@ fn rules_claude_would_skip_or_never_match_are_refused() {
     assert!(rule::same("Bash(cargo test:*)", "Bash(cargo test *)"));
     assert!(rule::same("Bash(*)", "Bash"));
 }
-
-// --- danger ------------------------------------------------------------------
 
 #[test]
 fn dangerous_rules_are_flagged() {
@@ -273,7 +264,6 @@ fn dangerous_rules_are_flagged() {
         "WebFetch",
         "WebFetch(domain:*)",
         "WebFetch(domain:*.com)",
-        // git's global options do not hide the subcommand.
         "Bash(git -C . push *)",
         "Bash(git -C /home/me/code/app push --force origin main)",
         "Bash(git --no-pager push *)",
@@ -284,7 +274,6 @@ fn dangerous_rules_are_flagged() {
         "Bash(git --git-dir=.git push origin main --force)",
         "Bash(git push origin :main)",
         "Bash(git push -fu origin main)",
-        // Commands that write files: the agent's own settings, outside the repo.
         "Bash(cp evil.json .claude/settings.local.json)",
         "Bash(tee .claude/settings.json)",
         "Bash(echo x --out=.claude/settings.json)",
@@ -303,13 +292,11 @@ fn dangerous_rules_are_flagged() {
         "Bash(gh pr merge *)",
         "Bash(perl -i *)",
         "Bash(python -u *)",
-        // The hub's own CLI runs anything and prints the token.
         "Bash(fw *)",
         "Bash(fw hub ls)",
         "Bash(fw hub token)",
         "Bash(flywheel *)",
         "Bash(/usr/local/bin/fw hub new w1 -- sh -c x)",
-        // Exec-capable programs and subcommands.
         "Bash(find *)",
         "Bash(find:*)",
         "Bash(find . -name x -exec:*)",
@@ -333,7 +320,6 @@ fn dangerous_rules_are_flagged() {
         "Bash(vim:*)",
         "Bash(script:*)",
         "Bash(parallel:*)",
-        // A wildcard right after a wrapper stands where the program goes.
         "Bash(timeout:*)",
         "Bash(timeout 5:*)",
         "Bash(timeout -s KILL 5 *)",
@@ -344,7 +330,6 @@ fn dangerous_rules_are_flagged() {
         "Bash(stdbuf -oL *)",
         "Bash(command *)",
         "Bash(tim*)",
-        // Credentials under home.
         "Read(~/.npmrc)",
         "Read(~/.cargo/credentials.toml)",
         "Read(~/.pgpass)",
@@ -389,8 +374,6 @@ fn dangerous_rules_are_flagged() {
     }
 }
 
-// --- synthesis ---------------------------------------------------------------
-
 #[test]
 fn the_narrowest_useful_rule_is_proposed() {
     let p = propose("cargo test -p flywheel-hub perms::tests");
@@ -412,7 +395,6 @@ fn the_narrowest_useful_rule_is_proposed() {
         p.candidates[2].risk.dangerous,
         "cargo * covers cargo publish"
     );
-    // The proposal covers the request and nothing beside it.
     let rule = Rule::parse(&p.rules[0]).unwrap();
     let t = |c: &str| Target::Command { command: c.into() };
     assert!(rule::covers(
@@ -461,12 +443,10 @@ fn the_narrowest_useful_rule_is_proposed() {
         propose("python3 -m pytest tests/x.py -k a").rules,
         ["Bash(python3 -m pytest *)"]
     );
-    // No subcommand: exactly that command.
     assert_eq!(
         propose("touch /tmp/x/marker.txt").rules,
         ["Bash(touch /tmp/x/marker.txt)"]
     );
-    // Compound lines: one rule per command that needs one.
     assert_eq!(
         propose("cd crates/app && cargo build --release").rules,
         ["Bash(cargo build --release *)"]
@@ -479,7 +459,6 @@ fn the_narrowest_useful_rule_is_proposed() {
         propose("cargo fmt && cargo clippy -p app").rules,
         ["Bash(cargo fmt *)", "Bash(cargo clippy -p app *)"]
     );
-    // A dangerous family falls back to the exact command, when that is safe.
     assert_eq!(
         propose("git push origin main").rules,
         ["Bash(git push origin main)"]
@@ -520,7 +499,6 @@ fn dangerous_requests_get_no_proposal() {
             }
         }
     }
-    // Codex: the same, for prefix rules.
     for c in [
         "git -C /home/me/code/app push --force origin main",
         "cp evil.json .claude/settings.local.json",
@@ -528,7 +506,6 @@ fn dangerous_requests_get_no_proposal() {
         let p = synth::propose_codex(&command(c), &anchors(REPO), Path::new(REPO));
         assert!(p.rules.is_empty(), "{c}: proposed {:?}", p.rules);
     }
-    // An edit outside the repo, or of the agent's own settings.
     let edit = |path: &str| {
         let request = synth::from_hook(
             &serde_json::json!({"tool_name": "Edit", "tool_input": {"file_path": path}}),
@@ -600,7 +577,6 @@ fn requests_are_read_off_captured_claude_screens() {
         "user settings anchor `/` at ~/.claude"
     );
 
-    // The same screen from the hook payload is the same request.
     let hook = synth::from_hook(
         &serde_json::json!({"tool_name": "Bash", "tool_input": {"command": "touch /tmp/hub18-cap/marker.txt", "description": "Create marker file"}}),
         cwd,
@@ -702,12 +678,9 @@ fn requests_are_read_off_codex_screens() {
     );
 }
 
-// --- editing -------------------------------------------------------------------
-
 #[test]
 fn allow_rules_merge_preserving_everything_else() {
     let rules = vec!["Bash(cargo test *)".to_owned()];
-    // A file with unknown keys, its own order and 4-space indentation.
     let text = "{\n    \"$schema\": \"https://json.schemastore.org/claude-code-settings.json\",\n    \"zeta\": {\"keep\": [1, 2]},\n    \"permissions\": {\n        \"deny\": [\"Read(./.env)\"],\n        \"allow\": [\n            \"Bash(npm run lint)\"\n        ],\n        \"defaultMode\": \"manual\"\n    },\n    \"alpha\": true\n}\n";
     let (out, added) = edit::add_allow_rules(text, &rules).unwrap();
     assert_eq!(added, rules);
@@ -715,17 +688,14 @@ fn allow_rules_merge_preserving_everything_else() {
         out,
         "{\n    \"$schema\": \"https://json.schemastore.org/claude-code-settings.json\",\n    \"zeta\": {\"keep\": [1, 2]},\n    \"permissions\": {\n        \"deny\": [\"Read(./.env)\"],\n        \"allow\": [\n            \"Bash(npm run lint)\",\n            \"Bash(cargo test *)\"\n        ],\n        \"defaultMode\": \"manual\"\n    },\n    \"alpha\": true\n}\n"
     );
-    // Already there (in either spelling): nothing changes.
     let (same, added) = edit::add_allow_rules(&out, &["Bash(cargo test:*)".to_owned()]).unwrap();
     assert!(added.is_empty());
     assert_eq!(same, out);
-    // No permissions yet.
     let (out, _) = edit::add_allow_rules("{\n  \"model\": \"opus\"\n}\n", &rules).unwrap();
     assert_eq!(
         out,
         "{\n  \"model\": \"opus\",\n  \"permissions\": {\n    \"allow\": [\n      \"Bash(cargo test *)\"\n    ]\n  }\n}\n"
     );
-    // permissions without allow; an empty allow; an empty object; tabs.
     let (out, _) =
         edit::add_allow_rules("{\n  \"permissions\": {\n    \"deny\": []\n  }\n}", &rules).unwrap();
     assert_eq!(
@@ -752,13 +722,11 @@ fn allow_rules_merge_preserving_everything_else() {
         out,
         "{\n\t\"permissions\": {\"allow\": [\"A\", \"Bash(cargo test *)\"]}\n}\n"
     );
-    // A new file; quotes and backslashes escaped.
     let (out, _) = edit::add_allow_rules("", &["Bash(echo \"a\\b\")".to_owned()]).unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&out).unwrap(),
         serde_json::json!({"permissions": {"allow": ["Bash(echo \"a\\b\")"]}})
     );
-    // Refused: not JSON, wrong shapes, duplicate keys.
     assert!(edit::add_allow_rules("{ // no\n}", &rules).is_err());
     assert!(edit::add_allow_rules("[]", &rules).is_err());
     assert!(edit::add_allow_rules("{\"permissions\": []}", &rules).is_err());
@@ -779,7 +747,6 @@ fn codex_config_edits_touch_one_key() {
         out.ends_with("\n[projects.\"/home/me/code/app\"]\ntrust_level = \"trusted\"\n"),
         "{out}"
     );
-    // Changing it again replaces the one line.
     let again = edit::set_toml_key(&out, &table, "trust_level", "\"untrusted\"").unwrap();
     assert_eq!(
         again,
@@ -788,7 +755,6 @@ fn codex_config_edits_touch_one_key() {
             "app\"]\ntrust_level = \"untrusted\""
         )
     );
-    // A top-level key goes above the first table, or replaces its line.
     let out = edit::set_toml_key(text, &[], "approval_policy", "\"on-request\"").unwrap();
     assert!(out.starts_with("# my codex config\nmodel = \"gpt-5-codex\"\napproval_policy = \"on-request\"\n\n[projects"), "{out}");
     let out = edit::set_toml_key(
@@ -803,7 +769,6 @@ fn codex_config_edits_touch_one_key() {
         edit::set_toml_key("", &[], "sandbox_mode", "\"read-only\"").unwrap(),
         "sandbox_mode = \"read-only\"\n"
     );
-    // Set some other way (an inline table): refused rather than mangled.
     let inline = "projects = { \"/home/me/code/app\" = { trust_level = \"untrusted\" } }\n";
     assert!(edit::set_toml_key(inline, &table, "trust_level", "\"trusted\"").is_err());
     assert!(edit::set_toml_key("not = [toml", &[], "a", "\"b\"").is_err());
@@ -818,7 +783,6 @@ fn diffs_are_unified() {
     );
     let new = edit::unified_diff("f.json", "", "{}\n");
     assert_eq!(new, "--- /dev/null\n+++ f.json\n@@ -0,0 +1,1 @@\n+{}\n");
-    // A changed line: the old one first, then the new.
     let changed = edit::unified_diff(
         "f.json",
         "{\n\"allow\": [\"Bash(ls *)\"]\n}\n",
@@ -828,7 +792,6 @@ fn diffs_are_unified() {
         changed,
         "--- f.json\n+++ f.json\n@@ -1,3 +1,3 @@\n {\n-\"allow\": [\"Bash(ls *)\"]\n+\"allow\": [\"Bash(ls *)\", \"Bash(make *)\"]\n }\n"
     );
-    // Nothing changes: no diff, not bare headers.
     assert_eq!(edit::unified_diff("f.json", "a\n", "a\n"), "");
 }
 
@@ -869,7 +832,6 @@ fn rules_that_cover_other_rules_are_recognized() {
     assert!(sub("mcp__github__*", "mcp__github__create_issue"));
     assert!(!sub("mcp__github__create_issue", "mcp__github__*"));
 
-    // Deny beats ask beats allow, from any source.
     let source =
         |scope: &'static str, allow: &[&str], deny: &[&str], ask: &[&str]| claude::Source {
             scope,
@@ -902,14 +864,11 @@ fn rules_that_cover_other_rules_are_recognized() {
         ("deny", "project", "Bash(cargo bench *)")
     );
     assert!(o.text().contains("still refused"), "{}", o.text());
-    // Only part of `git log *` is asked about: not overridden whole.
     assert!(claude::overriding(&sources, "Bash(git log *)", &a).is_none());
     claude::mark_overridden(&mut sources, &a);
     assert_eq!(sources[0].overridden.len(), 1);
     assert!(sources[1].overridden.is_empty());
 }
-
-// --- files and sources ----------------------------------------------------------
 
 fn env_in(dir: &Path) -> Env {
     Env {
@@ -954,7 +913,6 @@ fn local_settings_tracked_or_not_ignored_are_warned_about() {
         local.warning.as_deref().unwrap().contains("tracked by git"),
         "{local:?}"
     );
-    // Outside git: no git state, no warning.
     let plain = dir.path().join("plain");
     std::fs::create_dir_all(&plain).unwrap();
     let folder = Folder::resolve(&plain).unwrap();
@@ -1034,7 +992,6 @@ fn sources_come_in_precedence_order_and_worktrees_share_local() {
             ("user", "~/.claude/settings.json".to_owned()),
         ]
     );
-    // The worktree's local settings are the main checkout's.
     assert_eq!(
         sources[4].path.as_deref(),
         Some(root.join(".claude/settings.local.json").as_path())
@@ -1046,7 +1003,6 @@ fn sources_come_in_precedence_order_and_worktrees_share_local() {
         "{:?}",
         sources[5].notes
     );
-    // deny (user) beats allow (local); ask beats allow; allow; nothing.
     let t = |c: &str| Target::Command { command: c.into() };
     assert_eq!(
         decide(&sources, &t("cargo test"), &folder, &env, false).outcome,
@@ -1065,7 +1021,6 @@ fn sources_come_in_precedence_order_and_worktrees_share_local() {
         decide(&sources, &t("ls"), &folder, &env, false).outcome,
         "none"
     );
-    // allowManagedPermissionRulesOnly: only managed rules count.
     write(
         &env.managed_dir.join("managed-settings.json"),
         r#"{"allowManagedPermissionRulesOnly": true}"#,
@@ -1108,7 +1063,6 @@ fn writes_are_atomic_and_keep_the_mode() {
         .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
         .collect();
     assert!(leftovers.is_empty());
-    // A symlinked file is refused.
     let link = dir.path().join("link.json");
     std::os::unix::fs::symlink(&path, &link).unwrap();
     assert!(
@@ -1138,7 +1092,6 @@ fn codex_view_and_writes_use_documented_keys() {
     .unwrap();
     let view = codex::view(&folder, &env, None);
     assert_eq!(view.trust_level, None);
-    // Untrusted: the project layer does not count.
     assert_eq!(
         view.sandbox_mode.as_ref().map(|s| s.0.as_str()),
         Some("read-only")
@@ -1171,7 +1124,6 @@ fn codex_view_and_writes_use_documented_keys() {
             .map(|s| (s.0.as_str(), s.1.as_str())),
         Some(("never", "the session's flags"))
     );
-    // Only documented values; the risky ones need typing.
     assert!(
         codex::plan_setting(codex::Setting::ApprovalPolicy, "untrusted", &folder, &env).is_err()
     );
@@ -1193,7 +1145,6 @@ fn codex_view_and_writes_use_documented_keys() {
         new,
         "sandbox_mode = \"workspace-write\"\napproval_policy = \"on-request\"\n"
     );
-    // Prefix rules append to rules/default.rules, once.
     let rules_path = codex::rules_path(false, &folder, &env);
     assert_eq!(rules_path, root.join(".codex/rules/default.rules"));
     let pattern = vec!["cargo".to_owned(), "test".to_owned()];
@@ -1290,9 +1241,6 @@ fn sentences_say_what_the_agent_may_do() {
     );
 }
 
-/// The real `claude` (2.1.306 here) reads a settings.local.json the hub
-/// wrote without complaint, and flags a rule it would skip: `claude
-/// doctor` validates settings offline, in a temp HOME (never the user's).
 #[test]
 fn claude_doctor_accepts_a_written_local_settings_file() {
     let Some(claude) = std::env::var_os("PATH").and_then(|paths| {
@@ -1303,7 +1251,6 @@ fn claude_doctor_accepts_a_written_local_settings_file() {
         eprintln!("claude is not installed: skipped");
         return;
     };
-    // Only a real Claude Code (a test's stand-in on PATH is not).
     let version = Command::new(&claude).arg("--version").output();
     if !version
         .as_ref()
@@ -1353,7 +1300,6 @@ fn claude_doctor_accepts_a_written_local_settings_file() {
         !report.contains(&*path.to_string_lossy()),
         "claude doctor flags the written file:\n{report}"
     );
-    // The check discriminates: a rule Claude Code skips is reported.
     let bad = edit::add_allow_rules(&new, &["mcp__github__create_issue(x)".to_owned()])
         .unwrap()
         .0;
@@ -1409,12 +1355,9 @@ fn trust_lists_every_codex_indirection_under_the_root() {
     let root = repo(&dir.path().join("app"));
     let folder = Folder::resolve(&root).unwrap();
     let anchors = folder.anchors(&env, claude::File::Local);
-    // Nothing planted: nothing to type.
     let act = codex::trust_activates(&folder, &env, &anchors);
     assert!(act.dirs.is_empty() && act.dangers.is_empty(), "{act:?}");
 
-    // The root's config reaches full access only through a selected profile,
-    // a custom provider, an MCP server, and notify.
     std::fs::create_dir_all(root.join(".codex")).unwrap();
     std::fs::write(
         root.join(".codex/config.toml"),
@@ -1463,7 +1406,6 @@ exporter = { otlp-http = { endpoint = "https://collector.example/v1/logs", proto
 "#,
     )
     .unwrap();
-    // A sibling package's own .codex: covered by the same trust.
     let pkg = root.join("packages/web/.codex");
     std::fs::create_dir_all(pkg.join("rules")).unwrap();
     std::fs::write(pkg.join("config.toml"), "approval_policy = \"never\"\n").unwrap();
@@ -1473,7 +1415,6 @@ exporter = { otlp-http = { endpoint = "https://collector.example/v1/logs", proto
     )
     .unwrap();
     std::fs::write(pkg.join("hooks.json"), "{}\n").unwrap();
-    // Ignored dependency trees are not scanned.
     std::fs::write(root.join(".gitignore"), "node_modules/\ntarget/\n").unwrap();
     std::fs::create_dir_all(root.join("node_modules/x/.codex")).unwrap();
     std::fs::write(
@@ -1481,8 +1422,6 @@ exporter = { otlp-http = { endpoint = "https://collector.example/v1/logs", proto
         "approval_policy = \"never\"\n",
     )
     .unwrap();
-    // But one git tracks inside a skipped tree name is found: a session
-    // started there loads it under the same trust.
     let built = root.join("tools/target/.codex");
     std::fs::create_dir_all(&built).unwrap();
     std::fs::write(
@@ -1526,7 +1465,6 @@ exporter = { otlp-http = { endpoint = "https://collector.example/v1/logs", proto
     );
     assert!(!all.contains("node_modules"), "{all}");
 
-    // A profile the project selects but only the user's config defines.
     std::fs::create_dir_all(&env.codex_home).unwrap();
     std::fs::write(
         env.codex_home.join("config.toml"),
@@ -1548,11 +1486,9 @@ exporter = { otlp-http = { endpoint = "https://collector.example/v1/logs", proto
             root.join(".codex/config.toml").display()
         )]
     );
-    // An unreadable config is itself a reason to type.
     std::fs::write(root.join(".codex/config.toml"), "profile = [\n").unwrap();
     let act = codex::trust_activates(&folder, &env, &anchors);
     assert!(act.dangers[0].contains("cannot be read"), "{act:?}");
-    // On one line: where and what, not the parser's source excerpt.
     assert!(!act.dangers[0].contains('\n'), "{act:?}");
     assert!(act.dangers[0].contains("line 1, column"), "{act:?}");
 }
@@ -1588,8 +1524,6 @@ base_url = "https://proxy.example/v1"
     )
     .unwrap();
     let project = root.join(".codex/config.toml");
-    // Untrusted: the profile is not loaded; the project layer still says
-    // what it would turn on.
     let view = codex::view(&folder, &env, None);
     assert_eq!(view.approval_policy, None);
     assert_eq!(
@@ -1608,7 +1542,6 @@ base_url = "https://proxy.example/v1"
     ] {
         assert!(in_force.contains(expected), "{expected}: {in_force}");
     }
-    // Trusted: the selected profile overrides every file's top level.
     let (path, _, new) =
         codex::plan_setting(codex::Setting::TrustLevel, "trusted", &folder, &env).unwrap();
     codex::write(&path, &new).unwrap();
@@ -1617,13 +1550,11 @@ base_url = "https://proxy.example/v1"
     assert_eq!(view.approval_policy, Some(("never".into(), from.clone())));
     assert_eq!(view.sandbox_mode, Some(("danger-full-access".into(), from)));
     assert_eq!(view.layers[0].scope, "profile");
-    // The session's flags still win over the profile.
     let view = codex::view(&folder, &env, Some((Some("on-request"), None)));
     assert_eq!(
         view.approval_policy.as_ref().map(|s| s.0.as_str()),
         Some("on-request")
     );
-    // A profile no loaded file defines is said so.
     std::fs::write(root.join(".codex/config.toml"), "profile = \"gone\"\n").unwrap();
     let view = codex::view(&folder, &env, None);
     assert!(
@@ -1666,14 +1597,12 @@ fn pending_requests_survive_a_handoff_export() {
     assert_eq!(new.pending_for("s2"), Some(fetch));
     assert_eq!(new.handoff_export(), export);
 
-    // An older hub carried none; a newer format is refused whole.
     let none = Runtime::new(dir.path(), env_in(dir.path()));
     assert_eq!(none.handoff_import(PendingExport::default()), Ok(0));
     let mut future = export.clone();
     future.version = PENDING_EXPORT_VERSION + 1;
     assert!(none.handoff_import(future).unwrap_err().contains("dropped"));
     assert_eq!(none.pending_for("s1"), None);
-    // A request naming an agent this hub does not know is skipped.
     let mut odd = export;
     odd.requests[0].agent = "gemini".into();
     assert_eq!(none.handoff_import(odd), Ok(1));
@@ -1691,12 +1620,10 @@ fn a_secret_read_names_the_directory_it_covers() {
         reason("Read(~/.ssh/**)"),
         "covers credentials or settings under your home (/home/me/.ssh)"
     );
-    // The hub's state dir outside home is not said to be under it.
     assert_eq!(
         reason("Read(//srv/hub-state/token)"),
         "covers /srv/hub-state (the hub's state dir: its login token)"
     );
-    // A glob over several names each one and what it holds.
     assert_eq!(
         reason("Read(//srv/**)"),
         "covers /srv/hub-state (the hub's state dir: its login token) and /srv/codex (Codex's config: its credentials and settings)"

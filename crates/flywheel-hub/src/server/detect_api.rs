@@ -1,6 +1,3 @@
-//! `GET /api/sessions/{id}/explain`: why a session shows its status (what
-//! set it, and its live screen read with its kind's detection manifest).
-
 use super::{ApiResult, AppState, blocking};
 use axum::Json;
 use axum::extract::{Path, State};

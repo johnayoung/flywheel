@@ -1,13 +1,5 @@
-// The CA onboarding page (/ca): is this device trusting the hub's CA yet?
-// Probe the same host over https; trusted -> offer the hub, else show the
-// steps for this device's OS. No credential ever comes here: this page is
-// plain http, which an active attacker on the LAN could rewrite, so the
-// login code goes only to the https login (its own QR). The page never
-// navigates away by itself, so a trusting device can still compare the
-// fingerprint.
 (function () {
   "use strict";
-  // An older QR carried a code in the fragment: drop it unread.
   if (location.hash) history.replaceState(null, "", location.pathname);
   const httpsBase = "https://" + location.host;
   const status = document.getElementById("status");
@@ -38,8 +30,6 @@
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), 6000);
     try {
-      // An opaque answer is enough: the fetch fails outright when the
-      // certificate is not trusted.
       await fetch(httpsBase + "/ca/probe", { mode: "no-cors", cache: "no-store", signal: abort.signal });
       return true;
     } catch (_) {

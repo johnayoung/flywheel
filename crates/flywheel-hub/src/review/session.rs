@@ -1,8 +1,3 @@
-//! Review for hub sessions: which work tree and base a session's review
-//! reads, its actions run against the session (logged to the hub log),
-//! and asking the session's agent to write a commit message or resolve a
-//! rebase's conflicts.
-
 use super::{
     ActionError, BaseSource, DiffPage, Outcome, Plan, PrRequest, Review, Scope, Target, Tools,
 };
@@ -14,17 +9,12 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
-/// A session's review: the work tree's [`Review`] plus who it is for.
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionReview {
     pub session_id: String,
     pub session: String,
-    /// The agent session "ask the agent" pastes into (`None`: none here).
     pub agent: Option<AgentRef>,
-    /// Merging into the base applies (a worktree session).
     pub mergeable: bool,
-    /// The fan-out this worktree is a candidate of: it lands through the
-    /// fan-out's Pick winner, never this review's merge.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fanout: Option<FanoutRef>,
     #[serde(flatten)]
@@ -37,20 +27,15 @@ pub struct AgentRef {
     pub name: String,
 }
 
-/// A fan-out candidate a review is of.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct FanoutRef {
     pub id: String,
     pub name: String,
-    /// The candidate's label (`c1`, ...).
     pub candidate: String,
-    /// The candidate picked (merged) already, if any.
     pub winner: Option<String>,
 }
 
 impl FanoutRef {
-    /// Why this review's merge refuses: an unpicked fan-out lands only
-    /// through Pick winner, which merges exactly what passed its graders.
     fn merge_refusal(&self) -> Option<String> {
         if self.winner.is_some() {
             return None;
@@ -63,7 +48,6 @@ impl FanoutRef {
         ))
     }
 
-    /// What a merge after the fan-out was decided is worth knowing.
     fn merge_warning(&self) -> Option<String> {
         match &self.winner {
             Some(w) if *w != self.candidate => Some(format!(
@@ -76,20 +60,16 @@ impl FanoutRef {
     }
 }
 
-/// Who asks for a merge: the review (refused on an unpicked fan-out
-/// candidate) or the fan-out's own Pick winner, which checked it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MergeVia {
     Review,
     FanoutPick,
 }
 
-/// An action and what it needs.
 #[derive(Debug, Clone)]
 pub enum Action {
     Commit {
         message: String,
-        /// What is left out (`None`: what looks generated or secret).
         exclude: Option<Vec<String>>,
     },
     Push {
@@ -97,11 +77,8 @@ pub enum Action {
     },
     Pr(PrRequest),
     Rebase,
-    /// Abort a stopped rebase.
     Abort,
     Merge {
-        /// Land what looks like a secret, personal settings, or build
-        /// output anyway.
         include_suspects: bool,
     },
 }
@@ -119,8 +96,6 @@ impl Action {
     }
 }
 
-/// What an action did, and -- after a merge -- whether the worktree can
-/// now be removed without losing work.
 #[derive(Debug, Clone, Serialize)]
 pub struct ActionReport {
     #[serde(flatten)]
@@ -129,22 +104,17 @@ pub struct ActionReport {
     pub worktree: Option<WorktreeInfo>,
 }
 
-/// What to ask the agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AskKind {
-    /// Write a commit message for the uncommitted changes.
     CommitMessage,
-    /// Resolve a stopped rebase's conflicts and continue it.
     ResolveConflicts,
 }
 
-/// The prompt "ask the agent" pastes, and where.
 #[derive(Debug, Clone, Serialize)]
 pub struct AskPlan {
     pub agent: AgentRef,
     pub prompt: String,
-    /// Set once pasted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paste: Option<PasteOutcome>,
 }
@@ -156,7 +126,6 @@ fn action_error(e: ActionError) -> HubError {
     }
 }
 
-/// A base the caller named: a ref-ish word (git checks it resolves).
 fn check_base(raw: &str) -> Result<String, HubError> {
     let base = raw.trim();
     if base.is_empty()
@@ -171,8 +140,6 @@ fn check_base(raw: &str) -> Result<String, HubError> {
 }
 
 impl Hub {
-    /// The work tree, base, and worktree a session's review reads: its
-    /// worktree (a companion shell shares its agent's), else its folder.
     pub(crate) fn review_target(
         &self,
         tools: &Tools,
@@ -227,9 +194,6 @@ impl Hub {
         ))
     }
 
-    /// The agent session asking pastes into: the session itself, its
-    /// agent (a companion shell), else the one agent running in the same
-    /// directory.
     pub(crate) fn review_agent(&self, record: &SessionRecord, dir: &Path) -> Option<AgentRef> {
         let as_ref = |r: &SessionRecord| AgentRef {
             id: r.id.clone(),
@@ -248,7 +212,6 @@ impl Hub {
             .into_iter()
             .map(|v| v.record)
             .filter(|r| {
-                // A reviewer reads the work; it is not who wrote it.
                 r.runs_agent()
                     && r.review_of.is_none()
                     && r.worktree.as_ref().map_or(&r.cwd, |w| &w.path).as_path() == dir
@@ -260,8 +223,6 @@ impl Hub {
         }
     }
 
-    /// The fan-out candidate whose worktree `target` reads, if any (a
-    /// candidate whose worktree was cleaned up is not).
     fn review_fanout(&self, target: &Target) -> Option<FanoutRef> {
         let worktree = target.worktree.as_ref()?;
         self.store().fanouts().iter().find_map(|f| {
@@ -280,7 +241,6 @@ impl Hub {
         })
     }
 
-    /// A session's review (runs git now).
     pub fn review(
         &self,
         tools: &Tools,
@@ -299,7 +259,6 @@ impl Hub {
         })
     }
 
-    /// A page of one file's diff in a session's review.
     #[allow(clippy::too_many_arguments)]
     pub fn review_diff(
         &self,
@@ -316,13 +275,10 @@ impl Hub {
             .map_err(|e| StateError::Invalid(e).into())
     }
 
-    /// What `action` would do (nothing runs).
     pub fn review_plan(&self, tools: &Tools, id: &str, action: &Action) -> Result<Plan, HubError> {
         self.review_plan_via(tools, id, action, MergeVia::Review)
     }
 
-    /// [`Hub::review_plan`], saying who asks: a fan-out candidate's merge
-    /// is refused unless it comes from the fan-out's Pick winner.
     pub(crate) fn review_plan_via(
         &self,
         tools: &Tools,
@@ -359,8 +315,6 @@ impl Hub {
         Ok(plan)
     }
 
-    /// Log a plan's refusal to the hub log, once per session and action
-    /// until it changes (a dialog re-plans as you type).
     fn log_refusal(&self, record: &SessionRecord, action: &str, refusal: Option<&str>) {
         static LAST: Mutex<Option<HashMap<(String, String), String>>> = Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
@@ -382,8 +336,6 @@ impl Hub {
         }
     }
 
-    /// Run `action` as confirmed (`confirm`: the plan's fingerprint).
-    /// Logged to the hub log either way.
     pub fn review_run(
         &self,
         tools: &Tools,
@@ -394,7 +346,6 @@ impl Hub {
         self.review_run_via(tools, id, action, confirm, MergeVia::Review)
     }
 
-    /// [`Hub::review_run`], saying who asks (see [`Hub::review_plan_via`]).
     pub(crate) fn review_run_via(
         &self,
         tools: &Tools,
@@ -404,8 +355,6 @@ impl Hub {
         via: MergeVia,
     ) -> Result<ActionReport, HubError> {
         let (record, target) = self.review_target(tools, id, None)?;
-        // No prompt queue types into an agent of this work tree while git
-        // works on it.
         let _held = self.hold_dir(&target.dir, &format!("a review {}", action.name()));
         if matches!(action, Action::Merge { .. })
             && via == MergeVia::Review
@@ -458,7 +407,6 @@ impl Hub {
         }
         let outcome = result.map_err(action_error)?;
         self.nudge_review_badges(&target);
-        // A push or a new pull request: its checks are looked for soon.
         if outcome.ok && matches!(action, Action::Push { .. } | Action::Pr(_)) {
             self.pr_watch().nudge_dir(&target.dir);
         }
@@ -495,8 +443,6 @@ impl Hub {
         Ok(ActionReport { outcome, worktree })
     }
 
-    /// Re-read the badges of every session in the work tree acted on, and
-    /// (a merge) in the main checkout.
     fn nudge_review_badges(&self, target: &Target) {
         let main = target.worktree.as_ref().map(|w| w.repo.clone());
         for view in self.sessions(None) {
@@ -507,8 +453,6 @@ impl Hub {
         }
     }
 
-    /// What asking the agent would paste, and into which session; with
-    /// `run`, paste it (then Enter) and log it.
     pub fn review_ask(
         &self,
         tools: &Tools,
@@ -547,7 +491,6 @@ impl Hub {
     }
 }
 
-/// A message on one log line.
 fn one_line(text: &str) -> String {
     text.lines()
         .map(str::trim)
@@ -556,7 +499,6 @@ fn one_line(text: &str) -> String {
         .join("; ")
 }
 
-/// The prompt pasted into the agent.
 fn ask_prompt(kind: AskKind, review: &Review) -> Result<String, HubError> {
     match kind {
         AskKind::CommitMessage => {

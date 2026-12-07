@@ -1,38 +1,3 @@
-//! The Flywheel panel's API (see `crate::flywheel`):
-//!
-//! * `GET /api/flywheel` -- `{"enabled", "folders": [summary...]}`;
-//! * `GET /api/flywheel/panel?folder=P` -- one folder's whole panel, its
-//!   pending tasks a running scoped worker will run marked `queued_in`;
-//! * `GET /api/flywheel/run?folder=P&run=R[&since=N]` -- a run's `fw show`
-//!   summary and its transcript from entry `N` on;
-//! * `GET /api/flywheel/history?folder=P&task=T` -- every recorded run of
-//!   task `T` (never windowed) with each attempt's outcome and error, and
-//!   its checks (held-out ones by name only);
-//! * `POST /api/flywheel/worker {"folder", "workspace_id"?, "another"?,
-//!   "tasks"?, "with_prereqs"?, "account"?, "cols"?, "rows"?}` -- start `fw worker`
-//!   (`fw worker --task ID ...` when `tasks` names any, `--account NAME`
-//!   with `account`: 400 unknown, or off the default state dir) in a new hub shell
-//!   session there; 409 (with the running session) while a worker this
-//!   hub started still runs in the folder, unless `another` is true;
-//! * `POST /api/flywheel/reland {"folder", "task", "workspace_id"?,
-//!   "cols"?, "rows"?}` -- start `fw reland <task>` in a new hub shell
-//!   session there (it lands, or re-parks, in the session, never in the
-//!   request); 409 (no session) when the task's latest DONE run has no
-//!   unresolved landing park or a re-land of it already runs, 404 for a
-//!   task the folder does not know;
-//! * `POST /api/flywheel/pauses/clear {"folder", "ids"? | "account"? |
-//!   "all"?, "reason"}` -- clear the matching active session-limit pauses
-//!   (a hub-attributed record, `reason` verbatim): `{"cleared": [id...]}`;
-//!   400 for a blank reason or not exactly one target, 409 when no active
-//!   pause matches (nothing recorded); refused to peers;
-//! * `POST /api/flywheel/steer/say {"folder", "run", "message"}` and
-//!   `POST /api/flywheel/steer/interrupt {"folder", "run"}` -- enqueue one
-//!   `say` / `interrupt` control command for a running or validating run
-//!   (409, nothing enqueued, for any other state); refused to peers;
-//! * `{"type":"flywheel"}` messages on the events socket.
-//!
-//! Only folders of the hub's workspaces are served, and only adopted ones.
-
 use super::ApiQuery;
 use super::{AppState, error_response};
 use crate::flywheel::{
@@ -56,14 +21,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
 
-/// The longest a run-output read may take (a huge transcript on a slow
-/// disk, an unreachable Postgres) before the request gives up.
 const RUN_OUTPUT_TIMEOUT: Duration = Duration::from_secs(20);
-/// The same for a panel read the monitor has not cached yet.
 const PANEL_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// A refused request: its status and message (kept small, unlike a
-/// built `Response`, so `Result`s carrying it stay cheap).
 pub(super) struct Refusal {
     status: StatusCode,
     message: String,
@@ -84,8 +44,6 @@ impl IntoResponse for Refusal {
     }
 }
 
-/// The answer while an earlier read with the same key is still blocked
-/// (on a slow or unreachable store).
 pub(super) fn still_reading(what: &str) -> Response {
     error_response(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -102,8 +60,6 @@ pub(super) fn monitor(app: &AppState) -> Result<Arc<FlywheelMonitor>, Refusal> {
     })
 }
 
-/// `folder` as one of the workspaces' (canonical) folder paths, with the
-/// workspaces that hold it; `Err` answers 404.
 fn workspace_folder(hub: &Hub, folder: &str) -> Result<(PathBuf, Vec<Workspace>), Refusal> {
     let raw = PathBuf::from(folder);
     let workspaces = hub.workspaces();
@@ -149,8 +105,6 @@ pub(super) async fn off_runtime<T: Send + 'static>(
     }
 }
 
-/// Resolve and check `folder` (a workspace folder, adopted) off the
-/// runtime.
 pub(super) async fn adopted_folder(
     app: &AppState,
     monitor: &Arc<FlywheelMonitor>,
@@ -203,8 +157,6 @@ pub(super) async fn panel(
     let panel = match monitor.panel(&path) {
         Some(panel) => (*panel).clone(),
         None => {
-            // Not read yet (the folder was just added): read it for this
-            // answer.
             let Some(guard) = monitor.begin_read(format!("panel\0{}", path.display())) else {
                 return still_reading("panel read");
             };
@@ -222,8 +174,6 @@ pub(super) async fn panel(
             }
         }
     };
-    // Which pending tasks a running scoped worker here will run (read
-    // from its process, so off the runtime).
     let hub = Arc::clone(&app.hub);
     let marked = off_runtime(Duration::from_secs(5), "reading the workers", move || {
         let mut panel = panel;
@@ -331,26 +281,17 @@ pub(super) async fn task_history(
 pub(super) struct WorkerRequest {
     folder: String,
     workspace_id: Option<String>,
-    /// Start one even though a worker this hub started still runs here.
     #[serde(default)]
     another: bool,
-    /// Run only these tasks (`fw worker --task ID ...`); empty drains the
-    /// whole queue.
     #[serde(default)]
     tasks: Vec<String>,
-    /// With `tasks`: also run their not-done prerequisites, first.
     #[serde(default)]
     with_prereqs: bool,
-    /// Run the worker's agents under this Claude account (`fw worker
-    /// --account NAME`); absent or empty is the CLI's own login.
     account: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
 }
 
-/// Why a worker start under `account` is refused (400), or `None`: the
-/// name must be valid and have a token, and the hub's state dir must be
-/// the home default, the only accounts dir `fw worker` reads.
 fn account_refusal(state_dir: &std::path::Path, account: &str) -> Option<String> {
     if let Err(e) = crate::accounts::validate_name(account) {
         return Some(e.to_string());
@@ -372,7 +313,6 @@ fn account_refusal(state_dir: &std::path::Path, account: &str) -> Option<String>
         .then(|| format!("no Claude account {account:?} (`fw hub account ls` lists them)"))
 }
 
-/// Why a worker start did not create a session.
 enum StartRefused {
     Running { id: String, name: String },
     Hub(crate::hub::HubError),
@@ -418,10 +358,7 @@ pub(super) async fn start_worker(
     let hub = Arc::clone(&app.hub);
     let starter = Arc::clone(&monitor);
     let folder = path.clone();
-    // An action, not a read: no timeout. Giving up early would answer
-    // "failed" for a session that still appears, inviting a duplicate.
     let created = tokio::task::spawn_blocking(move || {
-        // Check-then-create under one lock: concurrent starts serialize.
         let _starting = starter.starting();
         let sessions = hub.sessions(None);
         if !request.another
@@ -482,15 +419,12 @@ pub(super) struct RelandRequest {
     rows: Option<u16>,
 }
 
-/// Why a re-land start did not create a session.
 enum RelandStartRefused {
     Refused(RelandRefused),
     Running { id: String, name: String },
     Hub(crate::hub::HubError),
 }
 
-/// The workspace a session in `path` opens under: `requested`, else the
-/// first holding it (`Err` answers 400).
 fn session_workspace(
     path: &Path,
     workspaces: &[Workspace],
@@ -511,9 +445,6 @@ fn session_workspace(
     }
 }
 
-/// Start `fw reland <task>` in a hub session (D-6: the landing runs
-/// there; its outcome is read from the store and the session, never
-/// from this response).
 pub(super) async fn start_reland(
     State(app): State<AppState>,
     super::ApiJson(request): super::ApiJson<RelandRequest>,
@@ -538,9 +469,7 @@ pub(super) async fn start_reland(
     let starter = Arc::clone(&monitor);
     let folder = path.clone();
     let (cols, rows) = (request.cols, request.rows);
-    // An action: no timeout (see `start_worker`).
     let created = tokio::task::spawn_blocking(move || {
-        // Check-then-create under one lock: concurrent starts serialize.
         let _starting = starter.starting();
         let sessions = hub.sessions(None);
         if let Some(running) = sessions.iter().find(|s| runs_reland(s, &folder, &task)) {
@@ -611,7 +540,6 @@ pub(super) struct ClearPausesRequest {
     reason: String,
 }
 
-/// The one target a clear request names; `Err` answers 400.
 fn pause_target(request: &ClearPausesRequest) -> Result<PauseTarget, &'static str> {
     let all = request.all == Some(true);
     match (&request.ids, &request.account, all) {
@@ -623,7 +551,6 @@ fn pause_target(request: &ClearPausesRequest) -> Result<PauseTarget, &'static st
     }
 }
 
-/// Clear session-limit pauses as `fw pauses clear` does, attributed `hub`.
 pub(super) async fn clear_pauses(
     State(app): State<AppState>,
     super::ApiJson(request): super::ApiJson<ClearPausesRequest>,
@@ -646,7 +573,6 @@ pub(super) async fn clear_pauses(
     let provider = Arc::clone(monitor.provider());
     let folder = path.clone();
     let reason = request.reason;
-    // An action: no timeout (see `steer_run`).
     let cleared =
         tokio::task::spawn_blocking(move || provider.clear_pauses(&folder, &target, &reason)).await;
     match cleared {
@@ -704,7 +630,6 @@ pub(super) async fn interrupt(
     steer_run(app, request.folder, request.run, Steer::Interrupt).await
 }
 
-/// Enqueue `steer` for live run `run` of `folder`.
 async fn steer_run(app: AppState, folder: String, run: String, steer: Steer) -> Response {
     let monitor = match monitor(&app) {
         Ok(m) => m,
@@ -722,8 +647,6 @@ async fn steer_run(app: AppState, folder: String, run: String, steer: Steer) -> 
     };
     let provider = Arc::clone(monitor.provider());
     let folder = path.clone();
-    // An action: no timeout (a command enqueued after a give-up would read
-    // as failed, inviting a duplicate).
     let steered =
         tokio::task::spawn_blocking(move || provider.steer_run(&folder, &run, &steer)).await;
     match steered {
@@ -741,15 +664,11 @@ async fn steer_run(app: AppState, folder: String, run: String, steer: Steer) -> 
     }
 }
 
-/// What the events socket relays from the monitor.
 pub(super) enum Relay {
     Event(FlywheelEvent),
-    /// Some events were missed: the browser re-lists.
     Reset,
 }
 
-/// The monitor's next event; pends forever without a monitor (or once
-/// it is gone), so the events pump's `select!` simply never picks it.
 pub(super) async fn next_event(events: &mut Option<broadcast::Receiver<FlywheelEvent>>) -> Relay {
     loop {
         let Some(receiver) = events.as_mut() else {
@@ -793,8 +712,6 @@ fn eval_id_ok(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
-/// `GET /api/flywheel/eval?folder&run[&trial]`: an eval run's report, or
-/// one of its trials.
 pub(super) async fn eval(
     State(app): State<AppState>,
     ApiQuery(query): ApiQuery<EvalQuery>,

@@ -1,9 +1,3 @@
-/* flywheel hub -- The first run (onboarding.js): the start screen's ways in
- * (import a VS Code workspace, start from a folder) and the shortcut tour.
- * Loaded after app-dialogs.css (the tour is a .sheet). */
-
-/* --- the start screen ------------------------------------------------------- */
-
 .first-run {
   position: relative;
   display: grid;
@@ -98,12 +92,9 @@
 .first-run-tour { border-top-color: var(--brass); }
 .first-run-tour h2 svg { color: var(--brass); }
 
-/* The generic start screen's buttons and key list give way to the cards. */
 .empty.first { align-content: start; padding-top: clamp(2rem, 8vh, 5rem); overflow: auto; }
 .empty.first .empty-actions,
 .empty.first .keys { display: none; }
-
-/* --- the tour ---------------------------------------------------------------- */
 
 .tour { padding: 0 1.4rem 1.2rem; }
 

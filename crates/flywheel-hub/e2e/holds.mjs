@@ -1,16 +1,3 @@
-// End-to-end check of Needs you's hold groups in a real browser: three
-// start requests from one lead show as one group (their own rows step
-// aside), one member is left out, "Approve all" starts the others as one
-// decision (one batch in the decision record), and the one left out
-// stays, now a row of its own. Folded in the sidebar until tapped; on
-// the phone's start screen open, and it fits the screen.
-// Opt-in, like layout.mjs:
-//
-//   node crates/flywheel-hub/e2e/holds.mjs [OUT_DIR]
-//
-// Env: FW (default target/debug/fw), PLAYWRIGHT, CHROMIUM, PORT (as
-// layout.mjs). Runs a hub on a temp state dir with a fake `claude` first
-// on PATH; never touches the default state dir or port 7420.
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import fs from "node:fs";
@@ -48,7 +35,6 @@ const bin = path.join(tmp, "bin");
 fs.mkdirSync(bin);
 const claudeConfig = path.join(tmp, "claude-config");
 fs.mkdirSync(claudeConfig);
-// A claude that reads lines forever.
 fs.writeFileSync(path.join(bin, "claude"), "#!/bin/sh\necho 'fake claude'\nprintf '> '\nexec cat >/dev/null\n", { mode: 0o755 });
 const repo = path.join(tmp, "repo");
 fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
@@ -105,7 +91,6 @@ try {
         buttons: group ? [...group.querySelectorAll(".attn-group-answer")].map((b) => b.textContent) : [],
       };
     });
-  // Folded in the sidebar: one line naming who; tapped, it opens.
   const folded = await page.evaluate(() => {
     const group = document.querySelector("#attention .attn-group");
     return group ? { members: group.querySelectorAll(".attn-members li").length, detail: group.querySelector(".attn-detail").textContent, height: group.getBoundingClientRect().height } : null;
@@ -120,7 +105,6 @@ try {
   check(s.buttons.join(",") === "Decline all,Approve all", `desktop: approve and decline all (${s.buttons})`);
   await page.screenshot({ path: path.join(out, "desktop-hold-group.png") });
 
-  // Leave w3 out, answer the rest at once.
   await page.locator("#attention .attn-members li", { hasText: "w3" }).locator("input[type=checkbox]").uncheck();
   check(await page.locator("#attention .attn-members li.out").count() === 1, "desktop: a member left out is struck through");
   await page.locator("#attention .attn-group-answer", { hasText: "Approve all" }).click();
@@ -134,7 +118,6 @@ try {
     `decision record: 2 approved in one batch (${JSON.stringify(kept.map((d) => [d.answer, d.batch, d.by]))})`);
   await page.screenshot({ path: path.join(out, "desktop-hold-group-answered.png") });
 
-  // Two more: a group again; on a phone it fits the screen.
   for (const n of [4, 5]) {
     await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: `w${n}`, prompt: `task ${n}`, opened_by: lead.id, cols: 100, rows: 30 });
   }
@@ -144,7 +127,6 @@ try {
   await pp.waitForURL(`${base}/`);
   await pp.waitForSelector("#empty-attention .attn-group, #attention .attn-group", { timeout: 15000 }).catch(() => {});
   const fit = await pp.evaluate(() => {
-    // The start screen's list (the drawer's copy is off-screen).
     const group = [...document.querySelectorAll(".attn-group")].find((g) => {
       const r = g.getBoundingClientRect();
       return r.width > 0 && r.left >= 0 && r.top < window.innerHeight;

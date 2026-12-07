@@ -1,12 +1,7 @@
-//! The PTY master a session holds, and the pidfd a live handoff passes on
-//! (unix).
-
 use portable_pty::{MasterPty, PtySize};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
-/// The PTY master a session holds: portable-pty's for a session this
-/// process spawned, a plain descriptor for an adopted one.
 pub(crate) enum Master {
     Spawned(Box<dyn MasterPty + Send>),
     #[cfg(unix)]
@@ -49,8 +44,6 @@ pub(crate) fn set_winsize(fd: RawFd, size: PtySize) -> std::io::Result<()> {
     Ok(())
 }
 
-/// A pidfd for process `pid` (Linux 5.3+); `None` elsewhere, on older
-/// kernels, or when the process is gone. Close-on-exec.
 #[cfg(target_os = "linux")]
 pub(crate) fn pidfd_open(pid: u32) -> Option<OwnedFd> {
     use std::os::fd::FromRawFd;

@@ -1,36 +1,15 @@
-//! Token usage and cost of agent sessions, read from their transcripts.
-//!
-//! Claude Code writes each API response's `usage` (uncached input, output,
-//! cache reads, and cache writes by TTL) on the assistant lines of its
-//! transcript, with the model id; several lines of one response repeat it
-//! under one message id, so a repeat replaces rather than adds. Codex
-//! writes `token_count` events (cumulative totals) to its rollout, and the
-//! model on each `turn_context`; the hub counts the growth of the totals.
-//!
-//! Costs come from [`PRICES`], a small table keyed by model id. A model
-//! not in it is counted in tokens only and reported as unpriced: a price
-//! is never guessed. Each session keeps all-time totals and per-day
-//! (local date) totals for [`KEEP_DAYS`] days, saved with its suggested
-//! commands; a removed session's totals move to the hub's archive
-//! ([`UsageArchive`]) so day and week rollups keep them.
-
 use crate::agentlog::{self, Event, Format, Line};
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 
-/// Where [`PRICES`] come from, and as of when.
 pub const PRICE_SOURCE: &str = "Anthropic API pricing (claude-api reference, cached 2026-11-03: per-model input/output/cache-read rates; cache writes 1.25x input for 5-minute TTL, 2x for 1-hour; fast mode 2x) and OpenAI API pricing (openai.com/api/pricing, 2025-11) for GPT-5 models; first-party API list prices, not Bedrock/Vertex or subscription plans";
 pub const PRICE_AS_OF: &str = "2026-10-06";
-/// Per-day totals kept per session (the week rollup needs 7).
 pub const KEEP_DAYS: i64 = 62;
-/// Responses remembered per session to replace a repeated one.
 pub(crate) const RECENT_TURNS: usize = 512;
-/// The archive file in the state dir.
 pub const ARCHIVE_FILE: &str = "usage-archive.json";
 
-/// Tokens of one or more API calls. `input` is the uncached part.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tokens {
     #[serde(default)]
@@ -39,10 +18,8 @@ pub struct Tokens {
     pub output: u64,
     #[serde(default)]
     pub cache_read: u64,
-    /// Written to the 5-minute cache.
     #[serde(default)]
     pub cache_write_5m: u64,
-    /// Written to the 1-hour cache.
     #[serde(default)]
     pub cache_write_1h: u64,
 }
@@ -52,7 +29,6 @@ impl Tokens {
         self.input + self.output + self.cache_read + self.cache_write_5m + self.cache_write_1h
     }
 
-    /// Everything sent as the prompt (what long-context pricing keys on).
     pub fn prompt(&self) -> u64 {
         self.input + self.cache_read + self.cache_write_5m + self.cache_write_1h
     }
@@ -78,9 +54,6 @@ impl Tokens {
     }
 }
 
-// --- prices ------------------------------------------------------------------
-
-/// USD per million tokens.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rate {
     pub input: f64,
@@ -88,14 +61,11 @@ pub struct Rate {
     pub cache_read: f64,
 }
 
-/// One model's prices.
 #[derive(Debug, Clone, Copy)]
 pub struct ModelPrice {
     pub id: &'static str,
     pub base: Rate,
-    /// Prompts larger than this many tokens are billed at the second rate.
     pub long_context: Option<(u64, Rate)>,
-    /// Fast mode's multiplier on every rate (`None`: fast mode unpriced).
     pub fast: Option<f64>,
 }
 
@@ -116,15 +86,9 @@ const fn model(id: &'static str, base: Rate) -> ModelPrice {
     }
 }
 
-/// Cache writes cost this times the input rate (5-minute TTL)...
 pub const CACHE_WRITE_5M: f64 = 1.25;
-/// ...and this for the 1-hour TTL.
 pub const CACHE_WRITE_1H: f64 = 2.0;
 
-/// The price table (see [`PRICE_SOURCE`]). Ids match exactly or with a
-/// dated snapshot suffix (`-YYYYMMDD`); provider-prefixed ids (Bedrock's
-/// `anthropic.`, Vertex's `@date`) are billed differently and stay
-/// unpriced.
 pub const PRICES: &[ModelPrice] = &[
     ModelPrice {
         fast: Some(2.0),
@@ -181,8 +145,6 @@ pub const PRICES: &[ModelPrice] = &[
     model("gpt-5.1-codex-mini", rate(0.25, 2.0, 0.025)),
 ];
 
-/// `model`'s prices: an exact id, or one with a `-YYYYMMDD` snapshot
-/// suffix.
 pub fn price_of(model: &str) -> Option<&'static ModelPrice> {
     PRICES.iter().find(|p| {
         model == p.id
@@ -194,8 +156,6 @@ pub fn price_of(model: &str) -> Option<&'static ModelPrice> {
     })
 }
 
-/// How a bucket of tokens is billed: the model, fast mode, and whether
-/// its prompts were over the model's long-context threshold.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BillingKey {
     pub model: String,
@@ -206,7 +166,6 @@ pub struct BillingKey {
 }
 
 impl BillingKey {
-    /// The key of one call of `model` with these tokens.
     pub fn of(model: &str, fast: bool, tokens: &Tokens) -> Self {
         let long_context = price_of(model)
             .and_then(|p| p.long_context)
@@ -218,7 +177,6 @@ impl BillingKey {
         }
     }
 
-    /// The USD cost of `tokens` billed this way (`None`: no price known).
     pub fn cost(&self, tokens: &Tokens) -> Option<f64> {
         let price = price_of(&self.model)?;
         let rate = if self.long_context {
@@ -235,7 +193,6 @@ impl BillingKey {
         Some(micro * multiplier / 1_000_000.0)
     }
 
-    /// How listings name it: `model`, plus `(fast)` / `(long context)`.
     pub fn label(&self) -> String {
         let mut label = self.model.clone();
         if self.fast {
@@ -248,7 +205,6 @@ impl BillingKey {
     }
 }
 
-/// Tokens by how they are billed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Ledger(Vec<(BillingKey, Tokens)>);
@@ -285,7 +241,6 @@ impl Ledger {
         self.0.is_empty()
     }
 
-    /// Its tokens and cost: the priced part summed, unpriced models named.
     pub fn cost(&self) -> Cost {
         let mut cost = Cost::default();
         for (key, tokens) in &self.0 {
@@ -306,9 +261,6 @@ impl Ledger {
     }
 }
 
-/// Tokens and what they cost. `cost_usd` covers the priced models only;
-/// `priced` is false when some tokens are of a model without a price
-/// (named in `unpriced_models`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Cost {
     pub tokens: Tokens,
@@ -331,12 +283,8 @@ impl Default for Cost {
     }
 }
 
-// --- reading transcripts -----------------------------------------------------
-
-/// One API call's usage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Turn {
-    /// The response's id (Claude's message id): a repeat replaces it.
     pub id: Option<String>,
     pub model: String,
     pub fast: bool,
@@ -351,8 +299,6 @@ fn count(value: &serde_json::Value, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// The usage in a parsed Claude Code transcript line (see
-/// [`crate::agentlog`]): one API response's.
 pub fn claude_usage(line: &Line) -> Option<Turn> {
     line.events.iter().find_map(|event| match event {
         Event::Usage(turn) => Some(turn.clone()),
@@ -360,14 +306,10 @@ pub fn claude_usage(line: &Line) -> Option<Turn> {
     })
 }
 
-/// The usage on a Claude Code transcript line: an `assistant` line with
-/// `message.usage` and a real model (synthetic messages cost nothing).
 pub fn claude_turn(value: &serde_json::Value) -> Option<Turn> {
     claude_usage(&agentlog::parse(Format::Claude, value, 0))
 }
 
-/// Codex's token counts (OpenAI's shape: `input_tokens` includes the
-/// cached ones, `output_tokens` the reasoning ones).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexTotals {
     pub input: u64,
@@ -394,8 +336,6 @@ impl CodexTotals {
         }
     }
 
-    /// What `self` adds over `before`, when it grew from it (else `None`:
-    /// a new count).
     fn since(&self, before: &Self) -> Option<Self> {
         (self.input >= before.input && self.cached >= before.cached && self.output >= before.output)
             .then(|| Self {
@@ -406,12 +346,9 @@ impl CodexTotals {
     }
 }
 
-/// What a Codex rollout line says about usage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodexLine {
-    /// The model of the turns that follow (`turn_context`).
     Model(String),
-    /// A `token_count` event.
     Count {
         total: Option<CodexTotals>,
         last: Option<CodexTotals>,
@@ -419,7 +356,6 @@ pub enum CodexLine {
     },
 }
 
-/// The usage part of a parsed Codex rollout line, if any.
 pub fn codex_usage(line: &Line) -> Option<CodexLine> {
     line.events.iter().find_map(|event| match event {
         Event::Model(model) => Some(CodexLine::Model(model.clone())),
@@ -432,12 +368,10 @@ pub fn codex_usage(line: &Line) -> Option<CodexLine> {
     })
 }
 
-/// The usage part of a Codex rollout line, if any.
 pub fn codex_line(value: &serde_json::Value) -> Option<CodexLine> {
     codex_usage(&agentlog::parse(Format::Codex, value, 0))
 }
 
-/// Where a Codex rollout's counting stands (kept with its tail).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexCursor {
     #[serde(default)]
@@ -446,11 +380,9 @@ pub struct CodexCursor {
     pub total: Option<CodexTotals>,
 }
 
-/// Placeholder model of Codex tokens counted before any `turn_context`.
 pub const CODEX_UNKNOWN_MODEL: &str = "codex (model not recorded)";
 
 impl CodexCursor {
-    /// Feed one rollout line's usage; the turn it completes, if any.
     pub fn feed(&mut self, line: CodexLine) -> Option<Turn> {
         match line {
             CodexLine::Model(model) => {
@@ -463,8 +395,6 @@ impl CodexCursor {
                 timestamp,
             } => {
                 let delta = match (total, self.total) {
-                    // Totals: what they grew by (a repeated event adds
-                    // nothing); a smaller total started a new count.
                     (Some(total), Some(before)) => total.since(&before).unwrap_or(total),
                     (Some(total), None) => total,
                     (None, _) => last?,
@@ -488,9 +418,6 @@ impl CodexCursor {
     }
 }
 
-// --- one session --------------------------------------------------------------
-
-/// A counted response, kept a while so a repeat can replace it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Counted {
     id: String,
@@ -499,7 +426,6 @@ struct Counted {
     tokens: Tokens,
 }
 
-/// The most recent call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastTurn {
     pub model: String,
@@ -509,10 +435,8 @@ pub struct LastTurn {
     pub tokens: Tokens,
 }
 
-/// A session's usage, as saved.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionUsage {
-    /// The workspace it belongs to (rollups after the session is gone).
     #[serde(default)]
     pub workspace_id: Option<String>,
     #[serde(default)]
@@ -527,7 +451,6 @@ pub struct SessionUsage {
     pub last: Option<LastTurn>,
 }
 
-/// The local date of an RFC 3339 timestamp (now when absent or invalid).
 pub fn local_day(timestamp: Option<&str>) -> NaiveDate {
     timestamp
         .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
@@ -535,7 +458,6 @@ pub fn local_day(timestamp: Option<&str>) -> NaiveDate {
         .unwrap_or_else(|| Local::now().date_naive())
 }
 
-/// The Monday starting `day`'s week.
 pub fn week_start(day: NaiveDate) -> NaiveDate {
     day - chrono::Duration::days(i64::from(day.weekday().num_days_from_monday()))
 }
@@ -545,8 +467,6 @@ impl SessionUsage {
         self.turns == 0 && self.total.is_empty()
     }
 
-    /// Count one call. A repeated id (another line of the same response)
-    /// replaces what was counted for it. Returns whether anything changed.
     pub fn observe(&mut self, turn: &Turn) -> bool {
         let key = BillingKey::of(&turn.model, turn.fast, &turn.tokens);
         let day = local_day(turn.timestamp.as_deref());
@@ -595,12 +515,10 @@ impl SessionUsage {
         true
     }
 
-    /// What it used on `today` and since `today`'s Monday.
     pub fn day_and_week(&self, today: NaiveDate) -> (Ledger, Ledger) {
         span(&self.days, today)
     }
 
-    /// The view the API serves.
     pub fn view(&self, today: NaiveDate) -> UsageView {
         let (day, week) = self.day_and_week(today);
         UsageView {
@@ -629,7 +547,6 @@ impl SessionUsage {
     }
 }
 
-/// `today`'s ledger and the week's (Monday to `today`) from day ledgers.
 fn span(days: &BTreeMap<NaiveDate, Ledger>, today: NaiveDate) -> (Ledger, Ledger) {
     let mut day = Ledger::default();
     let mut week = Ledger::default();
@@ -642,17 +559,13 @@ fn span(days: &BTreeMap<NaiveDate, Ledger>, today: NaiveDate) -> (Ledger, Ledger
     (day, week)
 }
 
-/// A session's usage in the API.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UsageView {
-    /// API calls counted.
     pub turns: u64,
-    /// All of it.
     #[serde(flatten)]
     pub total: Cost,
     pub today: Cost,
     pub week: Cost,
-    /// By model (and billing tier).
     pub models: Vec<ModelUsage>,
     pub last_turn: Option<LastTurnView>,
 }
@@ -660,10 +573,8 @@ pub struct UsageView {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ModelUsage {
     pub model: String,
-    /// With its billing tier (`(fast)`, `(long context)`).
     pub label: String,
     pub tokens: Tokens,
-    /// `None`: no price for it.
     pub cost_usd: Option<f64>,
 }
 
@@ -675,10 +586,6 @@ pub struct LastTurnView {
     pub cost_usd: Option<f64>,
 }
 
-// --- removed sessions -----------------------------------------------------------
-
-/// Usage of sessions that were removed, by workspace: what keeps the
-/// day, week, and workspace rollups whole.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageArchive {
     #[serde(default)]
@@ -688,7 +595,6 @@ pub struct UsageArchive {
 }
 
 impl UsageArchive {
-    /// The archive at `path` (empty when absent or unreadable).
     pub fn load(path: &Path) -> Self {
         std::fs::read(path)
             .ok()
@@ -701,8 +607,6 @@ impl UsageArchive {
         crate::auth::write_private(path, &bytes)
     }
 
-    /// Add a removed session's usage (under `workspace_id` when it does
-    /// not know its own).
     pub fn fold(&mut self, usage: &SessionUsage, workspace_id: &str) {
         let workspace = usage.workspace_id.as_deref().unwrap_or(workspace_id);
         if usage.total.is_empty() {
@@ -727,7 +631,6 @@ impl UsageArchive {
     }
 }
 
-/// Today, this week, and all time, for one workspace or the whole hub.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct UsageRollup {
     pub today: Cost,
@@ -735,7 +638,6 @@ pub struct UsageRollup {
     pub total: Cost,
 }
 
-/// Rollups being summed.
 #[derive(Debug, Clone, Default)]
 pub struct RollupBuilder {
     today: Ledger,
@@ -751,7 +653,6 @@ impl RollupBuilder {
         self.total.merge(&usage.total);
     }
 
-    /// Add `workspace`'s share of the archive (`None`: every workspace's).
     pub fn add_archive(
         &mut self,
         archive: &UsageArchive,
@@ -785,13 +686,11 @@ impl RollupBuilder {
     }
 }
 
-/// The hub's usage: everything, then by workspace (`GET /api/usage`).
 #[derive(Debug, Clone, Serialize)]
 pub struct HubUsage {
     #[serde(flatten)]
     pub hub: UsageRollup,
     pub workspaces: Vec<WorkspaceUsage>,
-    /// The local date "today" means, and the Monday "week" starts on.
     pub day: NaiveDate,
     pub week_start: NaiveDate,
     pub price_source: &'static str,
@@ -806,7 +705,6 @@ pub struct WorkspaceUsage {
     pub usage: UsageRollup,
 }
 
-/// The archive's path in `state_dir`.
 pub fn archive_path(state_dir: &Path) -> PathBuf {
     state_dir.join(ARCHIVE_FILE)
 }
@@ -820,9 +718,6 @@ mod tests {
         (a - b).abs() < 1e-12
     }
 
-    /// A short real transcript from claude 2.1.306 (`claude -p --model
-    /// haiku`, one reply), trimmed to the lines that matter; Claude Code's
-    /// own `cost-state` line said `totalCostUSD: 0.00443369`.
     const REAL_TRANSCRIPT: &str = include_str!("../tests/fixtures/claude-usage.jsonl");
 
     #[test]
@@ -861,7 +756,6 @@ mod tests {
                 usage.observe(&turn);
             }
         }
-        // Two lines of one response: counted once.
         assert_eq!(usage.turns, 1);
         let cost = usage.total.cost();
         assert_eq!(
@@ -892,18 +786,14 @@ mod tests {
             cache_write_5m: 1_000_000,
             cache_write_1h: 1_000_000,
         };
-        // Opus 5.5: 4 + 20 + 0.20 + 5 + 8.
         let key = BillingKey::of("claude-opus-5-5", false, &Tokens::default());
         assert!(close(key.cost(&tokens).unwrap(), 37.2));
-        // Fast mode doubles it.
         let fast = BillingKey::of("claude-opus-5-5", true, &Tokens::default());
         assert!(close(fast.cost(&tokens).unwrap(), 74.4));
-        // A model without a fast price: unpriced, not guessed.
         assert_eq!(
             BillingKey::of("claude-opus-4-8", true, &Tokens::default()).cost(&tokens),
             None
         );
-        // Haiku 5.5 over 100K prompt tokens is billed at the long rate.
         let small = Tokens {
             input: 50_000,
             output: 1_000,
@@ -920,13 +810,11 @@ mod tests {
         assert!(close(small_key.cost(&small).unwrap(), 0.005 + 0.0005));
         assert!(close(big_key.cost(&big).unwrap(), 0.075 + 0.0025));
         assert_eq!(big_key.label(), "claude-haiku-5-5 (long context)");
-        // Dated snapshot ids match; provider-prefixed ones do not.
         assert!(price_of("claude-haiku-4-5-20251001").is_some());
         assert!(price_of("claude-haiku-4-5-2025").is_none());
         assert!(price_of("anthropic.claude-haiku-4-5").is_none());
         assert!(price_of("claude-sonnet-5-5").is_some());
         assert!(price_of("claude-fable-5-2").is_some());
-        // GPT-5: cached input at its own rate.
         let gpt = Tokens {
             input: 1_000_000,
             cache_read: 1_000_000,
@@ -966,19 +854,16 @@ mod tests {
         };
         use chrono::TimeZone;
         let first = claude_turn(&assistant("m1", "claude-sonnet-5-5", &ts(2, 9), 10, 5)).unwrap();
-        // No cache split: the write is a 5-minute one.
         assert_eq!(first.tokens.cache_write_5m, 100);
         assert!(usage.observe(&first));
         assert!(
             !usage.observe(&first),
             "the same line again changes nothing"
         );
-        // A later line of the same response with more output replaces it.
         let grown = claude_turn(&assistant("m1", "claude-sonnet-5-5", &ts(2, 9), 10, 50)).unwrap();
         assert!(usage.observe(&grown));
         assert_eq!(usage.turns, 1);
         assert_eq!(usage.total.cost().tokens.output, 50);
-        // Another model, unknown, on Wednesday.
         let other = claude_turn(&assistant("m2", "claude-next-9", &ts(4, 9), 1000, 10)).unwrap();
         usage.observe(&other);
         let wednesday = NaiveDate::from_ymd_opt(2026, 11, 4).unwrap();
@@ -997,14 +882,11 @@ mod tests {
             .unwrap();
         assert_eq!(model.cost_usd, None);
         assert_eq!(view.last_turn.unwrap().model, "claude-next-9");
-        // Next Monday: a new week.
         let next = NaiveDate::from_ymd_opt(2026, 11, 9).unwrap();
         assert!(usage.view(next).week.tokens.is_zero());
-        // Synthetic and zero-usage lines are not calls.
         assert!(claude_turn(&assistant("m3", "<synthetic>", &ts(4, 9), 1, 1)).is_none());
         assert!(claude_turn(&json!({"type": "user", "message": {"usage": {}}})).is_none());
 
-        // Removed: it moves to the archive, which keeps the rollups.
         let mut archive = UsageArchive::default();
         archive.fold(&usage, "w1");
         let mut all = RollupBuilder::default();
@@ -1017,7 +899,6 @@ mod tests {
         let path = archive_path(dir.path());
         archive.save(&path).unwrap();
         assert_eq!(UsageArchive::load(&path), archive);
-        // Saved and loaded, a session's usage is the same.
         let saved = serde_json::to_string(&usage).unwrap();
         assert_eq!(serde_json::from_str::<SessionUsage>(&saved).unwrap(), usage);
     }
@@ -1032,7 +913,6 @@ mod tests {
                 "total_token_usage": {"input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 50, "reasoning_output_tokens": 20, "total_tokens": 1050},
                 "last_token_usage": {"input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 50},
             }}}),
-            // Repeated event: nothing new.
             json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
                 "total_token_usage": {"input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 50},
             }}}),
@@ -1060,8 +940,6 @@ mod tests {
         assert_eq!(turns[1].tokens.input, 1000);
         assert_eq!(turns[1].tokens.cache_read, 1000);
         assert_eq!(turns[1].tokens.output, 30);
-        // Without totals, the last call's counts; before any model, a
-        // placeholder that is never priced.
         let mut fresh = CodexCursor::default();
         let only_last = json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
             "last_token_usage": {"input_tokens": 10, "output_tokens": 1},

@@ -1,17 +1,7 @@
-//! Claude Code's hooks and status line as telemetry events.
-//!
-//! Hooks say what the session does (prompts, tool calls with their
-//! `tool_use_id` and `duration_ms`, subagents, permission prompts, the
-//! plan tools); none of them carries the context window, the cost, or the
-//! rate limits. Those come from the status line's input, the only place
-//! Claude Code hands the 5-hour and 7-day gauges to another program.
-
 use super::event::{AskKind, Draft, HoldKind, ItemStatus, Outcome, PlanStep, WaitReason, What};
 use super::summary;
 use serde_json::Value;
 
-/// The hook events the hub asks Claude Code for, beyond the status hooks
-/// ([`crate::agent`]'s `CLAUDE_HOOKS`), for telemetry alone.
 pub const EXTRA_HOOKS: &[&str] = &[
     "SubagentStart",
     "SubagentStop",
@@ -22,47 +12,32 @@ pub const EXTRA_HOOKS: &[&str] = &[
     "TaskCompleted",
 ];
 
-/// The pseudo-event the status line shim reports under.
 pub const STATUS_LINE_EVENT: &str = "statusline";
 
-/// The hub's own progress tool as Claude Code names it (see
-/// [`super::mcp`]).
 pub const PROGRESS_TOOL: &str = "mcp__flywheel__report_progress";
 
-/// The hub's ask tool as Claude Code names it.
 pub const ASK_TOOL: &str = "mcp__flywheel__ask_operator";
 
-/// The hub's handoff tool as Claude Code names it.
 pub const HANDOFF_TOOL: &str = "mcp__flywheel__handoff";
 
-/// The hub's session list tool as Claude Code names it.
 pub const LIST_TOOL: &str = "mcp__flywheel__list_sessions";
 
-/// The hub's message tool as Claude Code names it.
 pub const MESSAGE_TOOL: &str = "mcp__flywheel__message_session";
 
-/// The hub's start tool as Claude Code names it.
 pub const START_TOOL: &str = "mcp__flywheel__start_session";
 
-/// The hub's session status tool as Claude Code names it.
 pub const STATUS_TOOL: &str = "mcp__flywheel__session_status";
 
-/// The hub's end tool as Claude Code names it.
 pub const END_TOOL: &str = "mcp__flywheel__end_session";
 
-/// The hub's replace tool as Claude Code names it.
 pub const REPLACE_TOOL: &str = "mcp__flywheel__replace_session";
 
-/// The hub's queued-messages tool as Claude Code names it.
 pub const QUEUED_TOOL: &str = "mcp__flywheel__queued_messages";
 
-/// The hub's cancel tool as Claude Code names it.
 pub const CANCEL_TOOL: &str = "mcp__flywheel__cancel_message";
 
-/// The hub's give tool as Claude Code names it.
 pub const GIVE_TOOL: &str = "mcp__flywheel__give_session";
 
-/// Most options an ask keeps.
 const ASK_OPTIONS: usize = 8;
 
 fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -76,8 +51,6 @@ fn owned(value: &Value, key: &str) -> Option<String> {
     str_of(value, key).map(str::to_owned)
 }
 
-/// The steps of a plan declared as a list (`items`, each naming itself by
-/// one of `titles`).
 pub fn steps(items: Option<&Value>, titles: &[&str]) -> Vec<PlanStep> {
     items
         .and_then(Value::as_array)
@@ -102,15 +75,12 @@ pub fn steps(items: Option<&Value>, titles: &[&str]) -> Vec<PlanStep> {
         .unwrap_or_default()
 }
 
-/// What the hook `event` with `payload` (its stdin JSON) says, observed
-/// at `ts`.
 pub fn hook(event: &str, payload: &Value, ts: i64) -> Vec<Draft> {
     let agent = owned(payload, "agent_id");
     let draft = |what: What| Draft::new(ts, what).by(agent.clone());
     let main = |what: What| Draft::new(ts, what);
     let tool_name = str_of(payload, "tool_name").unwrap_or("tool");
     let input = payload.get("tool_input").unwrap_or(&Value::Null);
-    // A call without an id still pairs, by its name (see the reducer).
     let call_id = || owned(payload, "tool_use_id").unwrap_or_else(|| format!("{tool_name}?"));
     match event {
         "SessionStart" => vec![main(What::SessionStarted {
@@ -171,8 +141,6 @@ pub fn hook(event: &str, payload: &Value, ts: i64) -> Vec<Draft> {
                     .and_then(|r| r.get("totalTokens"))
                     .and_then(Value::as_u64),
             })];
-            // A background task stopped: when it is a subagent (its task id
-            // is the agent's id), its run ends here, with no SubagentStop.
             if tool_name == "TaskStop"
                 && let Some(id) = owned(input, "task_id")
             {
@@ -226,8 +194,6 @@ pub fn hook(event: &str, payload: &Value, ts: i64) -> Vec<Draft> {
             }
             _ => Vec::new(),
         },
-        // These name the subagent they are about; they are the main
-        // agent's observations.
         "SubagentStart" => agent
             .clone()
             .map(|id| {
@@ -266,9 +232,6 @@ pub fn hook(event: &str, payload: &Value, ts: i64) -> Vec<Draft> {
     }
 }
 
-/// A turn's title from its prompt. Claude Code also submits prompts of
-/// its own (a background task's result, in a `<task-notification>`
-/// block): those are named for what they are, not shown as markup.
 fn prompt_title(prompt: &str) -> String {
     let prompt = prompt.trim_start();
     if prompt.starts_with("<task-notification>") {
@@ -277,10 +240,8 @@ fn prompt_title(prompt: &str) -> String {
     summary::text(prompt)
 }
 
-/// What a plan tool's call (or the hub's ask tool's) declares.
 fn declared(tool: &str, input: &Value) -> Option<What> {
     match tool {
-        // A refused ask (see `ask_problem`) is no ask: the agent asks again.
         ASK_TOOL if super::ask::ask_problem(input).is_some() => None,
         ASK_TOOL => Some(What::Asked {
             kind: AskKind::parse(str_of(input, "kind").unwrap_or("answer")),
@@ -332,8 +293,6 @@ fn declared(tool: &str, input: &Value) -> Option<What> {
     }
 }
 
-/// What a status line input says: the context window, the totals, the
-/// rate-limit gauges, and the model when it changed.
 pub fn status_line(payload: &Value, ts: i64) -> Vec<Draft> {
     let mut drafts = Vec::new();
     let num = |value: &Value, key: &str| value.get(key).and_then(Value::as_f64);
@@ -371,7 +330,6 @@ pub fn status_line(payload: &Value, ts: i64) -> Vec<Draft> {
         .filter(|c| c.is_finite() && *c >= 0.0);
     let input = num(window, "total_input_tokens");
     let output = num(window, "total_output_tokens");
-    // Before the first response everything reads zero: nothing to say.
     let any = [cost, input, output]
         .iter()
         .any(|n| n.is_some_and(|n| n > 0.0));
@@ -405,8 +363,6 @@ pub fn status_line(payload: &Value, ts: i64) -> Vec<Draft> {
     drafts
 }
 
-/// The line the shim prints when the user has no status line of their
-/// own: the model, the context window, the cost.
 pub fn default_line(payload: &Value) -> String {
     let mut parts = Vec::new();
     if let Some(name) = payload

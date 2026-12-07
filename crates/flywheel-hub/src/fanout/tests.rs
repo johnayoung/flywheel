@@ -309,8 +309,6 @@ fn ranking_puts_passing_first_then_smaller_diffs_then_lower_cost() {
 
 #[test]
 fn a_cost_tie_under_a_cent_is_told_apart_where_it_decides() {
-    // Two real claude:haiku candidates of one fan-out: same 4-line diff,
-    // costs the board rounds to one figure.
     let pass = || grade(true, 4, vec![run("unit", GraderStatus::Passed, Some(0))]);
     let mut views = vec![
         view(
@@ -345,9 +343,6 @@ fn a_cost_tie_under_a_cent_is_told_apart_where_it_decides() {
 
 #[test]
 fn the_leader_follows_the_cost_recorded_with_the_grade_not_late_usage() {
-    // Two real claude:haiku candidates: graded at $0.0059 (c1) and $0.0061
-    // (c2), then usage still arriving put c2's live cost below c1's. The
-    // leader `fanout.finished` named must stay the board's.
     let pass = |cost: f64| {
         let mut g = grade(true, 4, vec![run("unit", GraderStatus::Passed, Some(0))]);
         g.cost_usd = Some(cost);
@@ -502,7 +497,6 @@ fn verdicts_and_phases_follow_the_record() {
         phase_of(&c, Some(("running", true, Some(AgentStatus::Idle)))),
         Phase::Waiting
     );
-    // Restored as a plain shell: no agent will report.
     assert_eq!(phase_of(&c, Some(("running", false, None))), Phase::Ended);
     assert_eq!(phase_of(&c, Some(("exited", true, None))), Phase::Ended);
     assert_eq!(phase_of(&c, None), Phase::Ended);
@@ -610,7 +604,6 @@ fn state_files_from_before_fanouts_load_and_fanouts_round_trip() {
         serde_json::from_slice(&std::fs::read(dir.path().join(crate::state::STATE_FILE)).unwrap())
             .unwrap();
     assert_eq!(written["version"], json!(crate::state::STATE_VERSION));
-    // Fan-outs arrived in schema 4.
     const _: () = assert!(crate::state::STATE_VERSION >= 4);
 
     let fanout = Fanout {
@@ -650,8 +643,6 @@ fn state_files_from_before_fanouts_load_and_fanouts_round_trip() {
     assert_eq!(store.fanout("f1").unwrap().name, "renamed");
     assert!(store.update_fanout("nope", |_| ()).is_err());
 
-    // A fan-out of another workspace is refused; deleting the workspace
-    // drops its fan-outs.
     let mut orphan = fanout.clone();
     orphan.id = "f2".into();
     orphan.workspace_id = "gone".into();
@@ -659,7 +650,6 @@ fn state_files_from_before_fanouts_load_and_fanouts_round_trip() {
     store.delete_workspace("w1").unwrap();
     assert!(store.fanouts().is_empty());
 
-    // A newer hub's file is refused, not rewritten.
     std::fs::write(
         dir.path().join(crate::state::STATE_FILE),
         json!({"version": crate::state::STATE_VERSION + 1}).to_string(),
@@ -731,13 +721,11 @@ fn the_finished_event_carries_the_ranked_board_and_only_a_short_tail() {
     assert_eq!(candidates[1]["graders_passed"], 0);
     assert_eq!(candidates[1]["graders_total"], 1);
     assert_eq!(candidates[1]["failure"], "fails `unit` (exit 1)");
-    // stderr first; the grader's full output never rides along.
     assert_eq!(candidates[1]["tail"], "assertion failed: 41 == 42");
     let text = payload.to_string();
     assert!(!text.contains("line 1\\n"), "{text}");
     assert!(candidates[1].get("grade").is_none());
 
-    // Without stderr the tail is stdout's end, bounded.
     let mut board = board;
     for c in &mut board.candidates {
         if let Some(g) = &mut c.grade {
@@ -800,7 +788,6 @@ fn a_fan_out_needs_you_until_seen_and_grades_its_candidates_until_picked() {
         promoted: Vec::new(),
         seen_graded_at: None,
     };
-    // Nothing graded yet: nothing to look at, but its turns are the hub's.
     assert!(!f.needs_you());
     assert!(!f.mark_seen(Utc::now()));
     assert_eq!(f.graded_sessions().collect::<Vec<_>>(), ["s-c1", "s-c2"]);
@@ -811,12 +798,10 @@ fn a_fan_out_needs_you_until_seen_and_grades_its_candidates_until_picked() {
         ..grade(true, 1, vec![])
     });
     assert!(f.needs_you());
-    // A look that claims a later grading than exists marks only the latest.
     assert!(f.mark_seen(first + chrono::Duration::seconds(60)));
     assert_eq!(f.seen_graded_at, Some(first));
     assert!(!f.needs_you());
 
-    // A later grading needs you again; an older look does not undo it.
     let second = first + chrono::Duration::seconds(5);
     f.candidates[1].grade = Some(Grade {
         finished_at: second,
@@ -828,8 +813,6 @@ fn a_fan_out_needs_you_until_seen_and_grades_its_candidates_until_picked() {
     assert!(f.mark_seen(second));
     assert!(!f.needs_you());
 
-    // A cleaned-up candidate is not graded; after the pick none is, and
-    // an unseen grading no longer needs you.
     f.candidates[1].cleaned = Some(Cleaned {
         at: Utc::now(),
         branch_deleted: true,

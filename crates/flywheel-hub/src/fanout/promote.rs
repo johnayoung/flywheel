@@ -1,55 +1,11 @@
-//! A fan-out and a flywheel task, both ways.
-//!
-//! **Promote** ("Promote to flywheel task", `fw hub fanout promote`):
-//! a fan-out becomes a durable task definition in its repo's directory
-//! work source, `<tasks dir>/active/<phase>/<id>.json`, for `fw worker`
-//! to re-verify through the loop. The hub drafts it ([`draft`]) and the
-//! embedding binary validates and writes it through flywheel-core's task
-//! loader (the provider's `plan_task` / `write_task`, see
-//! `crate::flywheel::FlywheelProvider`), never as hand-rolled JSON here:
-//!
-//! * the goal: the request's, else the seeding task's, else the prompt's
-//!   first line; the whole prompt goes into `context.notes` -- unless the
-//!   fan-out was seeded from a task with its prompt unedited: then that
-//!   task's context, field for field (a seeded fan-out promotes only under
-//!   an explicitly named new id: the task it came from is the durable one,
-//!   which `fw worker` re-verifies as it is);
-//! * the fan-out's graders: command graders, in order (held-out ones stay
-//!   in the held-out registry: a task's graders are shown to its agent);
-//! * protected paths: `context.constraints` lines; what enforces them in
-//!   the loop is the repo-wide `protected_paths` config key (a branch
-//!   touching one is parked, never landed), so the plan says which are not
-//!   covered there (the hub never edits the repo's config);
-//! * the winner's commit (or a named passing candidate's): one
-//!   `context.references` line, offered as prior work to consult, not the
-//!   solution.
-//!
-//! The file is written as an uncommitted change in the fan-out's main
-//! checkout, as `/fw-plan` and `fw init`'s "drop one JSON file per task"
-//! do: the worker reads the working tree, and the hub never commits to
-//! the operator's branch. Dry run first: the exact path and bytes, and a
-//! fingerprint the write must confirm; the write refuses an existing file.
-//!
-//! **Seed** ("Fan out this task", `fw hub fanout new --from-task`): a
-//! fan-out from a task's goal and context plus its command graders and
-//! its held-out graders ([`seeded`]), held to the repo's protected paths.
-//! Held-out graders run like the others but are kept out of what the hub
-//! tells an agent: the prompt must not name them, and "ask to fix" says
-//! only that a held-out check failed (an agent running as the operator's
-//! user could still read them on disk, as with the worker's gate).
-
 use super::{CreateFanout, Fanout, GraderInput, GraderSpec};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// The longest goal a promotion writes (a goal is one or two sentences).
 pub const MAX_GOAL_CHARS: usize = 600;
-/// The tag every promoted task carries.
 pub const PROMOTED_TAG: &str = "hub-fanout";
 
-/// A task's `context`, field for field (what a promotion of a fan-out
-/// seeded from it, prompt unedited, writes back).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeedContext {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -66,78 +22,56 @@ pub struct SeedContext {
     pub notes: String,
 }
 
-/// The flywheel task a fan-out was seeded from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskOrigin {
     pub folder: PathBuf,
     pub task_id: String,
-    /// Its `active/<phase>` directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
     pub goal: String,
-    /// The task definition's content digest when seeded.
     pub digest: String,
-    /// How many of the fan-out's graders are the task's held-out ones.
     #[serde(default)]
     pub held_out: usize,
-    /// The task's graders the hub does not run (rubric, manual,
-    /// transcript): the worker still applies them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_run: Vec<String>,
-    /// The task's context and tags as defined.
     #[serde(default)]
     pub context: SeedContext,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
-    /// The fan-out's prompt is the task's own, unedited: a promotion
-    /// writes the task's context back instead of the prompt.
     #[serde(default)]
     pub prompt_seeded: bool,
-    /// The protected paths that came from the repo's
-    /// `protected_paths` (the loop enforces those already).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repo_protect: Vec<String>,
 }
 
-/// A task file written from a fan-out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Promotion {
     pub task_id: String,
     pub phase: String,
-    /// Absolute.
     pub path: PathBuf,
-    /// The commit offered as a reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
     pub at: DateTime<Utc>,
 }
 
-/// Where a promoted task file is now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromotedState {
-    /// Still under `active/<phase>/`: the loop has not archived it.
     Active,
-    /// Its phase was archived (`archive/<phase>[-N]/`): done and landed.
     Archived,
-    /// Neither: removed or moved by hand.
     Gone,
 }
 
-/// A [`Promotion`] as a board shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PromotedView {
     #[serde(flatten)]
     pub promotion: Promotion,
     pub state: PromotedState,
-    /// Where the file is now.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current: Option<PathBuf>,
 }
 
 impl Promotion {
-    /// Where its file is now: where it was written, else where archiving
-    /// its phase moved it (`<tasks>/archive/<phase>` or `<phase>-N`).
     pub fn view(&self) -> PromotedView {
         let (state, current) = if self.path.is_file() {
             (PromotedState::Active, Some(self.path.clone()))
@@ -186,15 +120,9 @@ impl Promotion {
     }
 }
 
-// --- the provider seam's plain data ------------------------------------------
-
-/// A task definition to write, as the hub drafts it. The provider maps it
-/// onto flywheel's task shape and validates it with the real loader.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDraft {
     pub task_id: String,
-    /// The `active/<phase>` directory; `None`: a new phase after the
-    /// existing ones.
     pub phase: Option<String>,
     pub goal: String,
     pub notes: String,
@@ -207,86 +135,55 @@ pub struct TaskDraft {
     #[serde(default)]
     pub edge_cases: Vec<String>,
     pub tags: Vec<String>,
-    /// Command graders, in order.
     pub graders: Vec<GraderSpec>,
-    /// The fan-out's protected paths (relative to the repo): the provider
-    /// says which the repo's `protected_paths` already refuses at
-    /// landing.
     #[serde(default)]
     pub protect: Vec<String>,
-    /// Task ids this one waits on (the orchestrator's DAG edges): each must
-    /// be defined in the same tasks dir, active or archived.
     #[serde(default)]
     pub prerequisites: Vec<String>,
 }
 
-/// Exactly what a promotion writes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskFilePlan {
     pub folder: PathBuf,
-    /// Absolute.
     pub path: PathBuf,
-    /// Relative to `folder`.
     pub relative: String,
     pub task_id: String,
     pub phase: String,
-    /// The phase directory does not exist yet.
     pub new_phase: bool,
-    /// The active phases there are now (to pick from).
     pub phases: Vec<String>,
-    /// The file's bytes, word for word.
     pub contents: String,
-    /// What else to know (the file stays uncommitted, ...).
     pub notes: Vec<String>,
 }
 
-/// A task file written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskWritten {
     pub path: PathBuf,
     pub relative: String,
     pub task_id: String,
     pub phase: String,
-    /// The directory source lists it now (what `fw worker` and `fw status`
-    /// read).
     pub listed: bool,
-    /// The other active tasks with no done run: `fw worker` drains them
-    /// too (in phase order), not only this one.
     #[serde(default)]
     pub queue: Vec<String>,
 }
 
-/// A flywheel task as a fan-out seed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSeed {
     pub folder: PathBuf,
     pub task_id: String,
     pub phase: Option<String>,
     pub goal: String,
-    /// The task's goal, context, and visible graders as the agents' prompt.
     pub prompt: String,
     pub digest: String,
-    /// Its command graders, in order (what its agent sees too).
     pub graders: Vec<GraderSpec>,
-    /// Its held-out command graders (the project's `held-out/` dir): registered for the
-    /// task id, plus the standing oracles matching it.
     pub held_out: Vec<GraderSpec>,
-    /// Its graders the hub does not run (rubric, manual, transcript).
     pub not_run: Vec<String>,
     pub context: SeedContext,
     pub tags: Vec<String>,
-    /// What a candidate must leave unchanged: the repo's
-    /// `protected_paths` the hub can hold to (literal paths and `dir/**`),
-    /// then the paths its constraints name ([`protected_in_constraint`]).
     pub protect: Vec<String>,
-    /// The part of `protect` from `protected_paths`.
     pub repo_protect: Vec<String>,
-    /// `protected_paths` patterns the hub cannot hold to (globs
-    /// inside a name): the loop still refuses a landing touching them.
     pub protect_skipped: Vec<String>,
 }
 
-/// A protected path as a task constraint line (what a promotion writes).
 pub fn constraint_line(path: &str) -> String {
     format!(
         "Leave `{path}` unchanged: the fan-out this task came from failed any candidate that \
@@ -294,7 +191,6 @@ pub fn constraint_line(path: &str) -> String {
     )
 }
 
-/// The path a [`constraint_line`] protects (`None`: any other constraint).
 pub fn protected_in_constraint(line: &str) -> Option<&str> {
     let rest = line.strip_prefix("Leave `")?;
     let (path, tail) = rest.split_once('`')?;
@@ -302,8 +198,6 @@ pub fn protected_in_constraint(line: &str) -> Option<&str> {
 }
 
 impl TaskSeed {
-    /// What a browser is shown: the held-out graders by name only (it
-    /// never needs their commands; the server re-reads them at launch).
     pub fn redacted(&self) -> serde_json::Value {
         serde_json::json!({
             "folder": self.folder,
@@ -326,22 +220,14 @@ impl TaskSeed {
     }
 }
 
-// --- promote --------------------------------------------------------------------
-
-/// `POST /api/fanouts/{id}/promote`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PromoteRequest {
-    /// Default: the fan-out's name as a slug plus its tag.
     #[serde(default)]
     pub task_id: Option<String>,
-    /// Default: a new phase after the existing ones.
     #[serde(default)]
     pub phase: Option<String>,
-    /// Default: the seeding task's goal, else the prompt's first line.
     #[serde(default)]
     pub goal: Option<String>,
-    /// A candidate label whose passing commit to reference; `""` / `none`
-    /// for none. Default: the winner, else the board's leader.
     #[serde(default)]
     pub reference: Option<String>,
     #[serde(default)]
@@ -350,16 +236,13 @@ pub struct PromoteRequest {
     pub confirm: Option<String>,
 }
 
-/// A drafted promotion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Drafted {
     pub draft: TaskDraft,
-    /// The referenced commit.
     pub reference: Option<String>,
     pub warnings: Vec<String>,
 }
 
-/// `text` as a slug of `[a-z0-9-]`, at most `max` bytes.
 pub fn slug(text: &str, max: usize) -> String {
     let mut slug = String::new();
     for c in text.chars() {
@@ -375,8 +258,6 @@ pub fn slug(text: &str, max: usize) -> String {
     slug.trim_matches('-').to_owned()
 }
 
-/// The prompt's first non-empty line (markdown heading marks dropped),
-/// whitespace folded, cut at a word near [`MAX_GOAL_CHARS`].
 pub fn default_goal(prompt: &str) -> String {
     let line = prompt
         .lines()
@@ -395,8 +276,6 @@ fn cut_words(text: &str) -> String {
     format!("{}...", cut.trim_end())
 }
 
-/// The candidate whose passing commit `request` references: `(label,
-/// commit)`. Default: the winner, else the board's `leader`.
 fn reference_of(
     fanout: &Fanout,
     request: &PromoteRequest,
@@ -441,9 +320,6 @@ fn reference_of(
     }
 }
 
-/// The task a promotion of `fanout` writes, before the provider validates
-/// it (see the module doc). `leader`: the board's leader (the default
-/// reference when no winner was picked).
 pub fn draft(
     fanout: &Fanout,
     request: &PromoteRequest,
@@ -456,8 +332,6 @@ pub fn draft(
         .map(str::trim)
         .filter(|t| !t.is_empty());
     if let (Some(origin), None) = (origin, named_id) {
-        // The task it came from is the durable asset already: a second
-        // task for the same intent is a deliberate choice, never a default.
         return Err(format!(
             "fan-out {:?} came from flywheel task {}, which stays the durable task: to verify \
              it through the loop, run `fw worker` in {} (the Flywheel panel's Start worker); to \
@@ -568,8 +442,6 @@ pub fn draft(
             ));
         }
     }
-    // Seeded from a task, prompt unedited: that task's context, field for
-    // field, instead of the prompt drawn from it.
     let carried = origin.filter(|o| o.prompt_seeded).map(|o| &o.context);
     let mut context = carried.cloned().unwrap_or_default();
     if carried.is_none() {
@@ -643,7 +515,6 @@ pub fn draft(
     })
 }
 
-/// What a write must confirm: the path and the bytes, hashed.
 pub fn fingerprint(plan: &TaskFilePlan) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -658,11 +529,6 @@ pub fn fingerprint(plan: &TaskFilePlan) -> String {
         .collect()
 }
 
-// --- a new task -------------------------------------------------------------------
-
-/// A task written from scratch (`POST /api/flywheel/tasks`, the board's New
-/// task form): validated and written through the same provider seam as a
-/// promotion, dry run first, then confirmed by the plan's fingerprint.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateTaskRequest {
@@ -671,13 +537,10 @@ pub struct CreateTaskRequest {
     pub task_id: String,
     #[serde(default)]
     pub goal: String,
-    /// An active phase, or a new kebab-case one; `None`: a new phase after
-    /// the existing ones.
     #[serde(default)]
     pub phase: Option<String>,
     #[serde(default)]
     pub prerequisites: Vec<String>,
-    /// Command checks, in order.
     #[serde(default)]
     pub checks: Vec<GraderSpec>,
     #[serde(default)]
@@ -686,8 +549,6 @@ pub struct CreateTaskRequest {
     pub confirm: Option<String>,
 }
 
-/// Whether `name` is kebab-case: lowercase letters and digits in
-/// `-`-separated words.
 pub fn kebab_case(name: &str) -> bool {
     !name.is_empty()
         && name.split('-').all(|word| {
@@ -698,9 +559,6 @@ pub fn kebab_case(name: &str) -> bool {
         })
 }
 
-/// `request` as a draft for the provider to plan. Held-out checks are
-/// refused: a task's graders are shown to its agent, so an oracle is
-/// registered outside the task file (`/fw-verify`), never through it.
 pub fn create_draft(request: &CreateTaskRequest) -> Result<TaskDraft, String> {
     let task_id = request.task_id.trim();
     if task_id.is_empty() {
@@ -774,11 +632,6 @@ pub fn create_draft(request: &CreateTaskRequest) -> Result<TaskDraft, String> {
     })
 }
 
-// --- seed -------------------------------------------------------------------------
-
-/// The words of a held-out grader command an agent must never be shown:
-/// the whole command, every absolute path in it (the oracle script), and
-/// those paths' file names (`exact.sh`).
 pub(crate) fn secret_words(run: &str) -> Vec<&str> {
     let mut words = vec![run.trim()];
     for word in run
@@ -795,12 +648,6 @@ pub(crate) fn secret_words(run: &str) -> Vec<&str> {
     words
 }
 
-/// `request` seeded from `seed` (its `from_task`): the task's prompt when
-/// it brings none, its command graders when it brings none, then its
-/// held-out graders (always, marked held out; a request grader running the
-/// same command is replaced by it), and the task's protected paths.
-/// Refused when the prompt names a held-out grader, or nothing is left to
-/// grade with.
 pub fn seeded(mut request: CreateFanout, seed: &TaskSeed) -> Result<CreateFanout, String> {
     let prompt_seeded =
         request.prompt.trim().is_empty() || request.prompt.trim() == seed.prompt.trim();
@@ -808,8 +655,6 @@ pub fn seeded(mut request: CreateFanout, seed: &TaskSeed) -> Result<CreateFanout
         request.prompt.clone_from(&seed.prompt);
     }
     for held in &seed.held_out {
-        // A bare file name the task's own prompt already says is public
-        // to the loop's agent too; a command or path never is.
         if let Some(word) = secret_words(&held.run).into_iter().find(|w| {
             request.prompt.contains(w)
                 && !(!w.contains('/') && *w != held.run.trim() && seed.prompt.contains(w))
@@ -837,7 +682,6 @@ pub fn seeded(mut request: CreateFanout, seed: &TaskSeed) -> Result<CreateFanout
         };
         !held_runs.contains(&run)
     });
-    // Held out is the registry's to say, never the request's.
     for input in &mut request.graders {
         if let GraderInput::Spec(spec) = input {
             spec.held_out = false;

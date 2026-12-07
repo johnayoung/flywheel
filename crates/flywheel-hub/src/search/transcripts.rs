@@ -1,6 +1,3 @@
-//! Transcript messages as search units: what each parsed line yields,
-//! and the bounded per-file index read incrementally.
-
 use super::scan::Corpus;
 use super::{MAX_MESSAGE_BYTES, MAX_TRANSCRIPT_BYTES, MessageKind};
 use crate::agentlog::{self, Event, Format, JsonlTail, Line, Read, Role};
@@ -10,9 +7,6 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Instant;
 
-// --- transcripts ------------------------------------------------------
-
-/// One searchable message pulled out of a transcript line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Extracted {
     pub id: String,
@@ -21,11 +15,8 @@ pub struct Extracted {
     pub tool: Option<String>,
     pub timestamp: Option<String>,
     pub text: String,
-    /// A tool call's or result's call id (pairs them up).
     pub call: Option<String>,
-    /// A tool result that reports a failure.
     pub error: bool,
-    /// A tool call: what it is about (see [`agentlog::tool_subject`]).
     pub subject: Option<String>,
 }
 
@@ -54,11 +45,6 @@ fn tool_message(
     }
 }
 
-/// The searchable messages in a parsed transcript line (see
-/// [`crate::agentlog`]): its text as one message (Claude's parts joined
-/// by blank lines, Codex's by newlines; blank text left out), each tool
-/// call as another, and each tool result (its tool named by the index
-/// that pairs it with its call). Thinking and images are left out.
 pub fn messages_of(format: Format, line: Line) -> Vec<Extracted> {
     let joiner = match format {
         Format::Claude => "\n\n",
@@ -125,23 +111,14 @@ pub fn messages_of(format: Format, line: Line) -> Vec<Extracted> {
     out
 }
 
-/// The messages in a Claude Code transcript line: a user or assistant
-/// line of the main conversation (not a subagent's sidechain) -- its text
-/// parts as one message, each `tool_use` and `tool_result` part as
-/// another. Thinking and images are left out.
 pub fn claude_messages(value: &Value) -> Vec<Extracted> {
     messages_of(Format::Claude, agentlog::parse(Format::Claude, value, 0))
 }
 
-/// The messages in a Codex rollout line (`response_item`, or the bare
-/// item older rollouts write): user and assistant messages, and function,
-/// custom tool, and local shell calls. `offset` (the line's byte offset)
-/// names items without an id.
 pub fn codex_messages(value: &Value, offset: u64) -> Vec<Extracted> {
     messages_of(Format::Codex, agentlog::parse(Format::Codex, value, offset))
 }
 
-/// A message as indexed (its text is the corpus unit).
 #[derive(Debug, Clone, Serialize)]
 pub struct MessageMeta {
     pub index: u64,
@@ -151,38 +128,23 @@ pub struct MessageMeta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
     pub timestamp: Option<String>,
-    /// Its text was cut at [`MAX_MESSAGE_BYTES`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
-    /// A tool result reporting a failure.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub error: bool,
-    /// A tool result: the index of the call it answers (parallel calls'
-    /// results come back in any order).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call_index: Option<u64>,
-    /// A tool result: its call, short (`Bash: cargo test -p x`; see
-    /// [`call_label`]), so parallel calls' results tell apart even when
-    /// the call itself is not loaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
 }
 
-/// Longest [`call_label`] input part, in characters.
 const CALL_LABEL_CHARS: usize = 80;
 
-/// A tool call, short: its tool and what it is about -- `subject` (the
-/// call's input value that says what it does, see
-/// [`agentlog::tool_subject`]), else for input that is not key-value a
-/// patch's file or the first line -- cut to [`CALL_LABEL_CHARS`]. A path
-/// is cut from its start, so its file name stays. `text` is the call's
-/// message text: the tool's name, then its input.
 pub fn call_label(text: &str, subject: Option<&str>) -> String {
     let mut lines = text.lines();
     let name = lines.next().unwrap_or_default().trim();
     let value = subject.map(argv_text).unwrap_or_else(|| {
         let input: Vec<&str> = lines.filter(|l| !l.trim().is_empty()).collect();
-        // Not key-value: a patch names its file; else the first line.
         input
             .iter()
             .find_map(|l| l.strip_prefix("*** ").and_then(|l| l.split_once("File: ")))
@@ -212,8 +174,6 @@ pub fn call_label(text: &str, subject: Option<&str>) -> String {
     }
 }
 
-/// A command written as a JSON argv (`["bash","-lc","cargo test"]`, as
-/// Codex's shell takes it) as the line it runs; anything else as is.
 fn argv_text(value: &str) -> String {
     let Ok(argv) = serde_json::from_str::<Vec<String>>(value) else {
         return value.to_owned();
@@ -229,7 +189,6 @@ fn argv_text(value: &str) -> String {
     }
 }
 
-/// Cut `text` to at most `max` bytes, on a character boundary.
 fn cut_to(text: &mut String, max: usize) -> bool {
     if text.len() <= max {
         return false;
@@ -242,7 +201,6 @@ fn cut_to(text: &mut String, max: usize) -> bool {
     true
 }
 
-/// One transcript file's messages, read incrementally.
 #[derive(Debug)]
 pub(crate) struct TranscriptIndex {
     tail: JsonlTail,
@@ -250,23 +208,14 @@ pub(crate) struct TranscriptIndex {
     pub(crate) messages: VecDeque<MessageMeta>,
     pub(crate) corpus: Corpus,
     pub(crate) next_index: u64,
-    /// Why the file could not be read last time.
     pub(crate) error: Option<String>,
-    /// Heap held by `messages` (see [`meta_cost`]).
     pub(crate) meta_bytes: usize,
-    /// Most bytes it holds ([`MAX_TRANSCRIPT_BYTES`]).
     pub(crate) cap: usize,
-    /// The newest tool calls (id, tool name, index, [`call_label`]), to
-    /// name their results.
     calls: VecDeque<(String, String, u64, String)>,
 }
 
-/// Tool calls remembered to name their results (results follow their
-/// calls closely; parallel calls are a handful).
 const CALLS_KEPT: usize = 64;
 
-/// Memory one message's metadata takes, counted toward
-/// [`MAX_TRANSCRIPT_BYTES`] with its text.
 pub(crate) fn meta_cost(meta: &MessageMeta) -> usize {
     std::mem::size_of::<MessageMeta>()
         + meta.message_id.len()
@@ -290,7 +239,6 @@ impl TranscriptIndex {
         }
     }
 
-    /// Forget every message (the file is read again from the start).
     fn clear(&mut self) {
         self.messages.clear();
         self.corpus = Corpus::default();
@@ -300,8 +248,6 @@ impl TranscriptIndex {
         self.calls.clear();
     }
 
-    /// Read what the file has new, until `deadline`; returns whether it
-    /// was read to its end.
     pub(crate) fn update(&mut self, deadline: Instant) -> bool {
         let mut tail = std::mem::take(&mut self.tail);
         let read = tail.read(Some(deadline), &mut |read| match read {
@@ -365,7 +311,6 @@ impl TranscriptIndex {
             self.next_index += 1;
         }
         if self.footprint() > self.cap {
-            // Drop the oldest down to three quarters, so trimming is rare.
             let excess = self.footprint() - self.cap * 3 / 4;
             let (mut freed, mut n) = (0, 0);
             while freed < excess && n < self.messages.len() {
@@ -379,7 +324,6 @@ impl TranscriptIndex {
         }
     }
 
-    /// Memory message `unit` takes: its text, separator, start, metadata.
     fn unit_cost(&self, unit: usize) -> usize {
         self.corpus.unit(unit).len()
             + 1
@@ -387,8 +331,6 @@ impl TranscriptIndex {
             + meta_cost(&self.messages[unit])
     }
 
-    /// Memory the index holds (text, unit starts, message metadata, the
-    /// incomplete last line), as counted toward [`MAX_TRANSCRIPT_BYTES`].
     pub(crate) fn footprint(&self) -> usize {
         self.corpus.text.len()
             + self.corpus.starts.len() * std::mem::size_of::<usize>()
@@ -396,7 +338,6 @@ impl TranscriptIndex {
             + self.tail.pending_len()
     }
 
-    /// Oldest index still held.
     pub(crate) fn first_index(&self) -> u64 {
         self.messages.front().map_or(self.next_index, |m| m.index)
     }

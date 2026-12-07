@@ -1,6 +1,3 @@
-//! The hub's queue calls: typing and holds, views, and the edits the API
-//! and CLI make.
-
 use super::deciding::{Decision, Facts, Presence, decide, exit_text, mid_turn_key};
 use super::input_line::unsent_on_screen;
 use super::runtime::{SessionHold, lock};
@@ -13,16 +10,9 @@ use crate::state::{SessionRecord, SessionState, StateError, new_id};
 use crate::status::AgentStatus;
 use chrono::Utc;
 
-/// What a stall for a gone agent ends with.
 const RELAUNCH_HINT: &str = ": relaunch it and the queue carries on";
 
 impl Hub {
-    /// Record that input was typed into session `id` (a browser, `fw hub
-    /// attach`, `fw hub send`, Compose, any paste the hub makes): its time,
-    /// and what it leaves unsent in the agent's input line -- except keys
-    /// answering a prompt the agent blocked on (a permission dialog), which
-    /// never reach that line. A lone focus report is not typing. Call it
-    /// only for a session that exists.
     pub fn note_typing(&self, id: &str, bytes: &[u8]) {
         if bytes.is_empty() || bytes == b"\x1b[I" || bytes == b"\x1b[O" {
             return;
@@ -33,13 +23,6 @@ impl Hub {
         self.queue_runtime().note(id, bytes, !blocked);
     }
 
-    /// Characters sitting unsent in `record`'s input line. Its screen
-    /// says, when the input line can be read off it: text there holds
-    /// every delivery, and an empty line holds none and resets the typed
-    /// count. The typed bytes are wrong both ways around a blocked prompt
-    /// (keys typed while the hub takes the agent for blocked are left out
-    /// of them, yet can reach the line or send it), so they count only
-    /// when the screen shows no input line to read.
     pub(crate) fn unsent_input(&self, record: &SessionRecord) -> usize {
         let shown = record
             .runs_agent()
@@ -57,10 +40,6 @@ impl Hub {
         }
     }
 
-    /// Paste a prompt the hub wrote (a handoff, review findings, a fix
-    /// request) into agent session `id`, then Enter: refused while its
-    /// input line holds unsent text, which the Enter would send glued to
-    /// the prompt.
     pub(crate) fn paste_prompt(
         &self,
         id: &str,
@@ -80,8 +59,6 @@ impl Hub {
         self.paste_turn_held(id, text, true, true)
     }
 
-    /// Keep pending item `item` of session `id` back while an editor has
-    /// it open (renewed by the editor; it lapses after [`EDIT_LEASE`]).
     pub fn queue_editing(&self, id: &str, item: &str, editing: bool) -> Result<(), HubError> {
         self.queue_record(id)?;
         let item_id = {
@@ -93,8 +70,6 @@ impl Hub {
         Ok(())
     }
 
-    /// Hold sessions `ids` for `what` (a review action) until the guard
-    /// drops: their queues deliver nothing meanwhile.
     pub fn hold_sessions(&self, ids: Vec<String>, what: &str) -> SessionHold<'_> {
         let runtime = self.queue_runtime();
         let mut holds = lock(&runtime.holds);
@@ -104,7 +79,6 @@ impl Hub {
         SessionHold { runtime, key }
     }
 
-    /// Hold every agent session working in `dir` (or under it).
     pub fn hold_dir(&self, dir: &std::path::Path, what: &str) -> SessionHold<'_> {
         let ids = self
             .store()
@@ -116,8 +90,6 @@ impl Hub {
         self.hold_sessions(ids, what)
     }
 
-    /// A session's queue summary (`None`: nothing queued, delivered, or
-    /// stalled).
     pub(crate) fn queue_brief(&self, id: &str) -> Option<QueueBrief> {
         let store = self.store();
         let queue = store.queue(id)?;
@@ -143,8 +115,6 @@ impl Hub {
         Ok(record)
     }
 
-    /// Whether the session is one of a fan-out's candidates with a grading
-    /// queued or running.
     fn grading_owns(&self, id: &str) -> bool {
         self.store().fanouts().iter().any(|f| {
             f.candidates
@@ -187,9 +157,6 @@ impl Hub {
         }
     }
 
-    /// What `queue`'s head is decided on. A session about to be relaunched
-    /// after an upgrade (or being relaunched) takes nothing until its new
-    /// process runs.
     pub(crate) fn queue_facts(&self, record: &SessionRecord, queue: &SessionQueue) -> Facts {
         let mut facts = self.rest_facts(record, queue);
         if facts.presence == Presence::Ready
@@ -200,7 +167,6 @@ impl Hub {
         facts
     }
 
-    /// [`Hub::queue_facts`] without a relaunch's hold.
     pub(crate) fn rest_facts(&self, record: &SessionRecord, queue: &SessionQueue) -> Facts {
         let runtime = self.queue_runtime();
         let owner = runtime.holder(&record.id).or_else(|| {
@@ -212,8 +178,6 @@ impl Hub {
         } else {
             None
         };
-        // What telemetry knows of its prompts: read only when a delivery
-        // waits on it, or a message could go into a running turn.
         let working = status
             .as_ref()
             .is_some_and(|s| s.status == AgentStatus::Working);
@@ -244,7 +208,6 @@ impl Hub {
         }
     }
 
-    /// Session `id`'s queue.
     pub fn queue_view(&self, id: &str) -> Result<QueueView, HubError> {
         let record = self.queue_record(id)?;
         let queue = self.store().queue(id).cloned().unwrap_or_default();
@@ -286,7 +249,6 @@ impl Hub {
         })
     }
 
-    /// Every session with a queue.
     pub fn queue_views(&self) -> Vec<QueueView> {
         let ids: Vec<String> = self.store().queues().keys().cloned().collect();
         ids.iter()
@@ -294,16 +256,11 @@ impl Hub {
             .collect()
     }
 
-    /// A queue changed: tell clients, and wake the delivery thread (an
-    /// item may be ready to go).
     pub(crate) fn queue_changed(&self) {
         self.queue_runtime().wakeup.nudge();
         self.emit(HubEvent::Sessions);
     }
 
-    /// Queue `item` at the end of session `id`'s queue.
-    /// With a topic, the operator's waiting item on it is replaced in
-    /// place instead (see [`super::Supersede`]); the item returned is it.
     pub fn queue_add(&self, id: &str, item: &NewItem) -> Result<(QueueItem, QueueView), HubError> {
         let Some(topic) = item.topic.as_deref() else {
             return self.queue_add_from(id, item, None, false);
@@ -355,9 +312,6 @@ impl Hub {
         Ok(added)
     }
 
-    /// Announce that a message on `topic` superseded an earlier one in
-    /// session `id`'s queue (`replaced`: in place, unread; `read`: the
-    /// agent had read the earlier one).
     pub(crate) fn note_superseded(
         &self,
         id: &str,
@@ -380,9 +334,6 @@ impl Hub {
         );
     }
 
-    /// Queue `item` for session `id`, sent by agent session `from`
-    /// (`None`: the operator); `priority`: ahead of every waiting item
-    /// that is not. Refused while the session is ending.
     pub(crate) fn queue_add_from(
         &self,
         id: &str,
@@ -423,9 +374,6 @@ impl Hub {
             added.when.as_str(),
             added.text.len()
         );
-        // An agent that is not there (exited, or back as a plain shell
-        // after a restart) stalls the queue now, so the answer says why
-        // nothing will be sent, rather than on the next tick.
         let (stalled, head) = self.store().queue(id).map_or((false, None), |q| {
             (q.stalled.is_some(), q.head().map(|i| i.id.clone()))
         });
@@ -436,8 +384,6 @@ impl Hub {
         Ok((added, self.queue_view(id)?))
     }
 
-    /// Resolve an item reference: an id or unique id prefix (4+ chars), or
-    /// a 1-based position among the pending items.
     fn queue_item_id(queue: &SessionQueue, reference: &str) -> Result<String, StateError> {
         let reference = reference.trim().trim_start_matches('#');
         if !reference.is_empty()
@@ -475,7 +421,6 @@ impl Hub {
         }
     }
 
-    /// Edit pending item `reference`'s text and/or trigger.
     pub fn queue_edit(
         &self,
         id: &str,
@@ -512,7 +457,6 @@ impl Hub {
         self.queue_view(id)
     }
 
-    /// Remove item `reference` (pending or delivered; not one being sent).
     pub fn queue_remove(&self, id: &str, reference: &str) -> Result<QueueView, HubError> {
         self.queue_record(id)?;
         self.store().update_queue(id, |queue| {
@@ -541,7 +485,6 @@ impl Hub {
         self.queue_view(id)
     }
 
-    /// Remove every pending item (`all`: the delivered history too).
     pub fn queue_clear(&self, id: &str, all: bool) -> Result<QueueView, HubError> {
         self.queue_record(id)?;
         self.store().update_queue(id, |queue| {
@@ -556,8 +499,6 @@ impl Hub {
         self.queue_view(id)
     }
 
-    /// Move pending item `reference` to 1-based `position` among the
-    /// pending items (clamped; never ahead of one being sent).
     pub fn queue_move(
         &self,
         id: &str,
@@ -577,7 +518,6 @@ impl Hub {
             }
             let old_head = queue.head().map(|i| i.id.clone());
             let item = queue.items.remove(from);
-            // Pending slots start after the delivered and sending items.
             let first = queue
                 .items
                 .iter()
@@ -587,7 +527,6 @@ impl Hub {
             let at = first + position.saturating_sub(1).min(pending);
             queue.items.insert(at, item);
             queue.settle_order();
-            // An item that lost the front: a block it saw no longer counts.
             if let Some(old) = old_head
                 && queue.head().is_some_and(|h| h.id != old)
                 && let Some(item) = queue.item_mut(&old)
@@ -600,8 +539,6 @@ impl Hub {
         self.queue_view(id)
     }
 
-    /// Pause (`true`) or resume session `id`'s queue. Resuming a stalled
-    /// queue tries the next item again ([`SessionQueue::retry`]).
     pub fn queue_set_paused(&self, id: &str, paused: bool) -> Result<QueueView, HubError> {
         self.queue_record(id)?;
         self.store().update_queue(id, |queue| {
@@ -619,46 +556,25 @@ impl Hub {
     }
 }
 
-/// How [`Hub::send_or_queue`] delivered a prompt.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "delivery", rename_all = "snake_case")]
 pub enum Delivery {
-    /// Typed in now (bracketed paste, then Enter).
     Pasted {
         paste: crate::transcript::PasteOutcome,
-        /// Into the agent's running turn (see [`super::deciding::mid_turn_key`]).
         mid_turn: bool,
     },
-    /// Queued: the agent is busy (or prompts are queued before it); it
-    /// goes once the queue's rules let it.
     Queued {
         item: String,
-        /// Why it did not go now.
         why: String,
         pending: usize,
     },
 }
 
 impl Hub {
-    /// Type `text` into agent session `id` now when its queue would
-    /// deliver it now (at rest, nobody typing, nothing half-typed, nothing
-    /// queued before it, no review or grading using it); else queue it
-    /// (`done`), so it goes after the agent's turn. Refused when the
-    /// agent is gone (exited, or a plain shell after a restart).
-    ///
-    /// The decision and the paste run under the paste turn, and a paste
-    /// counts as a delivery (`last_delivered_at`), so of several sent at
-    /// once to one agent at rest only the first is typed in: the rest wait
-    /// in its queue until the agent has taken it up and finished.
     pub fn send_or_queue(&self, id: &str, text: &str) -> Result<Delivery, HubError> {
         self.send_or_queue_from(id, text, None, false)
     }
 
-    /// [`Hub::send_or_queue_from`] for a message on `topic` (`None`: as
-    /// that): `head` (the sender line) and `body` make the prompt. A
-    /// waiting message from `from` on the topic takes the new text in its
-    /// place (same id, same place: it is not sent now); else, if the agent
-    /// read one, the new one says it supersedes it after `head`.
     pub(crate) fn send_or_queue_topic(
         &self,
         id: &str,
@@ -739,8 +655,6 @@ impl Hub {
         }
     }
 
-    /// An ending session takes nothing more (its final prompt is queued
-    /// apart from this).
     fn refuse_if_ending(record: &SessionRecord) -> Result<(), HubError> {
         match &record.ending {
             Some(ending) => Err(StateError::Conflict(format!(
@@ -752,9 +666,6 @@ impl Hub {
         }
     }
 
-    /// [`Hub::send_or_queue`] for agent session `from` (`None`: the
-    /// operator); `priority`: queued ahead of every waiting item that is
-    /// not, when it cannot go now.
     pub(crate) fn send_or_queue_from(
         &self,
         id: &str,
@@ -769,8 +680,6 @@ impl Hub {
         self.send_or_queue_held(&record, text, from, priority, None, turn)
     }
 
-    /// [`Hub::send_or_queue_from`] under the paste turn `_turn`, for a
-    /// message on `topic` (kept on its item, noted when it is typed in).
     fn send_or_queue_held(
         &self,
         record: &SessionRecord,
@@ -802,7 +711,6 @@ impl Hub {
         });
         let facts = self.queue_facts(record, &alone);
         if let Presence::Gone(why) = &facts.presence {
-            // Refused, not queued: a relaunch will not bring it.
             let why = why.strip_suffix(RELAUNCH_HINT).unwrap_or(why);
             return Err(StateError::Conflict(format!(
                 "{}: {why}: not queued (relaunch it, then send again)",
@@ -831,7 +739,6 @@ impl Hub {
         };
         match why {
             None => {
-                // Taken before the paste: the turn it starts reports after.
                 let at = Utc::now();
                 let mid_turn = facts
                     .status
@@ -843,9 +750,6 @@ impl Hub {
                     super::Submit::Enter
                 };
                 let paste = self.paste_submit(id, &text, Some(submit), false)?;
-                // Kept in memory even when the save fails: the paste went.
-                // On record as delivered, so a paste the agent never takes
-                // up is sent again (see the queue's ack tick).
                 let mut item = alone.items.remove(0);
                 item.state = ItemState::Delivered {
                     delivered_at: at,
@@ -869,8 +773,6 @@ impl Hub {
                 Ok(Delivery::Pasted { paste, mid_turn })
             }
             Some(why) => {
-                // An agent's plain message joins its own unread one: one
-                // prompt for a burst, one item per sender.
                 if let Some(sender) = from.filter(|_| topic.is_none() && !priority) {
                     let joined = self
                         .store()

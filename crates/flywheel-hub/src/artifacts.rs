@@ -1,42 +1,24 @@
-//! Session artifacts dirs (`<state>/artifacts/<id>`, made at spawn, see
-//! [`crate::reports`]): what each session wrote outside the repo. The
-//! dir itself is the index -- listed when asked, so it never drifts from
-//! the files -- and a dir whose session is gone is pruned after
-//! [`KEEP_AFTER_REMOVAL`] (reviews and final reports live on in
-//! `reports/`, copied when recorded).
-
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Most files one listing returns (newest first).
 pub const MAX_LISTED: usize = 500;
-/// How deep a listing walks.
 const MAX_DEPTH: usize = 8;
-/// Written into a session's dir when it is removed from the hub; its age
-/// is how long the dir has been orphaned.
 pub const REMOVED_STAMP: &str = ".removed";
-/// How long a removed session's dir is kept.
 pub const KEEP_AFTER_REMOVAL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-/// How often the hub prunes.
 pub const PRUNE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// One file in a session's artifacts dir.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Artifact {
-    /// Relative to the dir.
     pub path: String,
     pub size: u64,
-    /// Unix ms.
     pub modified: i64,
 }
 
-/// A session's artifacts.
 #[derive(Debug, Clone, Serialize)]
 pub struct Listing {
     pub dir: PathBuf,
     pub files: Vec<Artifact>,
-    /// Files and bytes in all (also past [`MAX_LISTED`]).
     pub count: usize,
     pub bytes: u64,
     pub truncated: bool,
@@ -47,9 +29,6 @@ fn millis(time: SystemTime) -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// Every regular file under `dir` (symlinks not followed, dot entries
-/// skipped), newest first, capped at [`MAX_LISTED`]. A missing dir lists
-/// empty.
 pub fn list(dir: &Path) -> Listing {
     let mut files = Vec::new();
     walk(dir, dir, 0, &mut files);
@@ -99,7 +78,6 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Artifact>) {
     }
 }
 
-/// Stamp session `id`'s dir as removed (when it has one); best effort.
 pub fn mark_removed(state_dir: &Path, id: &str) {
     let dir = crate::reports::artifacts_dir(state_dir, id);
     if dir.is_dir()
@@ -109,8 +87,6 @@ pub fn mark_removed(state_dir: &Path, id: &str) {
     }
 }
 
-/// A session id as the hub makes them (32 lowercase hex): only such dirs
-/// are ever pruned, never one the operator put there (an `_archive`).
 fn is_session_id(name: &str) -> bool {
     name.len() == 32
         && name
@@ -118,8 +94,6 @@ fn is_session_id(name: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The newest file anywhere under `dir` (dot files too, any depth up to
-/// a bound, symlinks not followed), unix ms: an orphan's age.
 fn newest_anywhere(dir: &Path, depth: usize) -> Option<i64> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut newest: Option<i64> = None;
@@ -140,8 +114,6 @@ fn newest_anywhere(dir: &Path, depth: usize) -> Option<i64> {
     newest
 }
 
-/// When the dir was last of use: its removed stamp, else its newest file
-/// (or the dir itself when empty).
 fn last_used(dir: &Path) -> Option<SystemTime> {
     if let Ok(stamp) = std::fs::metadata(dir.join(REMOVED_STAMP)) {
         return stamp.modified().ok();
@@ -159,8 +131,6 @@ fn last_used(dir: &Path) -> Option<SystemTime> {
     }
 }
 
-/// Delete the artifacts dirs of sessions `exists` no longer knows that
-/// were last of use more than `keep` before `now`. The ids pruned.
 pub fn prune(
     state_dir: &Path,
     exists: &dyn Fn(&str) -> bool,
@@ -174,7 +144,6 @@ pub fn prune(
     let mut pruned = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        // Not a symlink, not a file: a session's own dir.
         let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
         if !is_dir || !is_session_id(&name) || exists(&name) {
             continue;
@@ -194,7 +163,6 @@ pub fn prune(
     pruned
 }
 
-/// Prune now and every [`PRUNE_EVERY`] while the hub lives.
 pub fn spawn_pruner(hub: &std::sync::Arc<crate::hub::Hub>) {
     let weak = std::sync::Arc::downgrade(hub);
     let _ = std::thread::Builder::new()
@@ -265,7 +233,6 @@ mod tests {
     fn only_old_dirs_of_gone_sessions_are_pruned() {
         let state = tempfile::tempdir().unwrap();
         let month = Duration::from_secs(31 * 24 * 60 * 60);
-        // A: gone, removed a month ago. B: gone, removed just now.
         for id in [A, B] {
             let dir = crate::reports::ensure_artifacts_dir(state.path(), id).unwrap();
             std::fs::write(dir.join("x.md"), "x").unwrap();
@@ -275,12 +242,10 @@ mod tests {
             &crate::reports::artifacts_dir(state.path(), A).join(REMOVED_STAMP),
             month,
         );
-        // Still on the hub, old files: kept.
         let live = "11111111111111111111111111111111";
         let dir = crate::reports::ensure_artifacts_dir(state.path(), live).unwrap();
         std::fs::write(dir.join("old.md"), "x").unwrap();
         set_old(&dir.join("old.md"), month);
-        // The operator's own dir: never touched.
         let archive = state
             .path()
             .join(crate::reports::ARTIFACTS_DIR)
@@ -304,11 +269,9 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("keep.md"), "x").unwrap();
         let month = Duration::from_secs(31 * 24 * 60 * 60);
-        // A session-id-named symlink in artifacts/: not a dir of ours.
         let root = state.path().join(crate::reports::ARTIFACTS_DIR);
         std::fs::create_dir_all(&root).unwrap();
         std::os::unix::fs::symlink(outside.path(), root.join(B)).unwrap();
-        // An old orphan holding a link out: the dir goes, the target stays.
         let dir = crate::reports::ensure_artifacts_dir(state.path(), A).unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.join("out")).unwrap();
         std::fs::write(dir.join(REMOVED_STAMP), "").unwrap();

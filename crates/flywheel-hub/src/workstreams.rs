@@ -1,48 +1,26 @@
-//! The fleet by workstream (backlog #16, #37): each lead with every agent
-//! session under it, one card, so "where do we stand?" is on screen. A
-//! card's headline is built from evidence the hub witnessed, never from
-//! what an agent says of itself: how many sessions are in each state,
-//! how many have commits on their branch, how many of those are reviewed
-//! at their head, uncommitted work, what it cost, and what the lead is on
-//! (its declared plan's current step, else its turn's title).
-//!
-//! Pure: the hub gathers [`Member`]s (`hub::workstreams`), this folds them.
-
 use serde::Serialize;
 
-/// One agent session, as the board needs it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Member {
     pub id: String,
     pub name: String,
-    /// The session it hangs under (its effective parent), if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
-    /// Its state: working, asking, blocked, failed, done, idle, ended.
     pub state: String,
-    /// What it is on: its plan's current step, else its turn's title.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doing: Option<String>,
-    /// Its worktree branch, when it works on one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// Commits on its branch its base lacks.
     pub ahead: u32,
-    /// Changed and untracked files not committed.
     pub dirty: u32,
-    /// Of `ahead`, how many a passing review covers (`None`: not looked
-    /// up: no branch, or nothing ahead).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reviewed: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
-    /// When it last did anything (unix ms).
     pub last: i64,
 }
 
 impl Member {
-    /// How far its work has come, witnessed: `uncommitted`, `committed`,
-    /// `reviewed` (every commit ahead covered), or `none`.
     pub fn step(&self) -> &'static str {
         match (self.ahead, self.reviewed) {
             (0, _) if self.dirty > 0 => "uncommitted",
@@ -53,27 +31,19 @@ impl Member {
     }
 }
 
-/// A lead and every session under it (a session with none under it and
-/// no parent is a workstream of one).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Workstream {
     pub lead: Member,
-    /// Everyone under the lead, the most urgent first.
     pub members: Vec<Member>,
-    /// The one line that says where it stands.
     pub headline: String,
-    /// Sessions in it (the lead too) by state.
     pub states: Vec<(String, u32)>,
-    /// Sessions with commits ahead, and of those, fully reviewed.
     pub committed: u32,
     pub reviewed: u32,
-    /// Sessions with uncommitted work.
     pub uncommitted: u32,
     pub cost_usd: f64,
     pub last: i64,
 }
 
-/// The order states are told in, the most urgent first.
 const STATE_ORDER: [&str; 7] = [
     "blocked", "asking", "failed", "working", "done", "idle", "ended",
 ];
@@ -85,9 +55,6 @@ fn rank(state: &str) -> usize {
         .unwrap_or(STATE_ORDER.len())
 }
 
-/// Fold `members` into workstreams: one per root (a member whose parent
-/// is not among them), with every member under it; the one needing the
-/// operator most first, then the most recently active.
 pub fn build(members: Vec<Member>) -> Vec<Workstream> {
     let ids: std::collections::HashSet<&str> = members.iter().map(|m| m.id.as_str()).collect();
     let root_of = |member: &Member| -> String {
@@ -167,8 +134,6 @@ fn fold(lead: Member, members: Vec<Member>) -> Workstream {
     }
 }
 
-/// "On: <the lead's step>. 4 sessions: 1 asking, 2 working, 1 done; 3
-/// with commits (1 reviewed), 1 uncommitted."
 fn headline(
     lead: &Member,
     members: &[Member],
@@ -248,7 +213,6 @@ mod tests {
         let mut r = member("rev", Some("w2"), "working");
         r.dirty = 1;
         let solo = member("solo", None, "idle");
-        // A parent no longer listed: a root of its own.
         let orphan = member("orphan", Some("gone"), "done");
         let streams = build(vec![solo, w1, lead, w2, r, orphan]);
         assert_eq!(streams.len(), 3);

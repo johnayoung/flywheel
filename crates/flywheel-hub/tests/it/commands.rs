@@ -1,10 +1,3 @@
-//! Suggested commands end to end: a real hub on 127.0.0.1:0 with scripted
-//! stand-ins for the agent CLIs in real PTYs. The test writes the agent's
-//! transcript the way the agent does (appending JSONL lines), then reads
-//! the blocks back over REST, the events WebSocket, and `fw hub
-//! commands`; pastes go into a real terminal that records the exact bytes
-//! it received.
-
 use crate::support;
 
 use flywheel_hub::agent::claude_project_dir_name;
@@ -47,8 +40,6 @@ impl TestHub {
         Self::reopen(dir, true).await.0
     }
 
-    /// A hub on `dir`'s state, restoring what a previous one there stopped
-    /// (agents resume their conversations only with `agent_resume`).
     async fn reopen(dir: tempfile::TempDir, agent_resume: bool) -> (Self, Vec<RestoreOutcome>) {
         let mut options = HubOptions::new(dir.path().join("state"));
         options.default_shell = vec!["/bin/sh".into()];
@@ -67,7 +58,6 @@ impl TestHub {
         let token = hub.token().expose().to_owned();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        // What `fw hub serve` records, so the CLI finds this server.
         RuntimeInfo {
             pid: std::process::id(),
             listen: addr,
@@ -156,7 +146,6 @@ impl TestHub {
     }
 }
 
-/// A stand-in agent CLI: dumps its environment, then echoes its input.
 fn fake_agent(dir: &Path, name: &str) -> PathBuf {
     let path = dir.join(name);
     let env = dir.join(format!("{name}.env"));
@@ -252,7 +241,6 @@ async fn claude_transcript_blocks_reach_rest_events_and_the_cli_exactly() {
     let empty = hub.get(&format!("/api/sessions/{sid}/commands")).await;
     assert_eq!(empty["commands"], json!([]));
 
-    // Claude Code writes its transcript where the hub expects it.
     let project = hub
         .dir
         .path()
@@ -275,7 +263,6 @@ async fn claude_transcript_blocks_reach_rest_events_and_the_cli_exactly() {
             ]},
         }),
     );
-    // The running session's transcript is picked up within a poll.
     let event = next_commands(&mut events).await;
     assert_eq!(event["session_id"], sid.as_str());
     assert_eq!(event["fresh"], true);
@@ -329,7 +316,6 @@ async fn claude_transcript_blocks_reach_rest_events_and_the_cli_exactly() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // `/clear`: the hooks name the new conversation and its transcript.
     let env = agent_env(&hub, "claude").await;
     let cleared = "11111111-2222-4333-8444-555555555555";
     let new_transcript = project.join(format!("{cleared}.jsonl"));
@@ -354,7 +340,6 @@ async fn claude_transcript_blocks_reach_rest_events_and_the_cli_exactly() {
     assert_eq!(event["commands"][0]["text"], "echo after clear");
     assert_eq!(event["commands"][0]["conversation"], cleared);
 
-    // The CLI prints the newest exactly; and the older one by --json.
     let state = hub.state_dir();
     let args = |extra: &[&str]| {
         let mut v = vec![
@@ -458,7 +443,6 @@ async fn paste_is_bracketed_never_runs_unasked_and_refuses_unsafe_multiline() {
         .await;
     let wid = ws["id"].as_str().unwrap();
     let got = hub.dir.path().join("got.bin");
-    // A program that enables bracketed paste and records its raw input.
     let script = format!(
         "stty raw -echo; printf '\\033[?2004h'; exec cat > '{}'",
         got.display()
@@ -470,7 +454,6 @@ async fn paste_is_bracketed_never_runs_unasked_and_refuses_unsafe_multiline() {
         )
         .await;
     let bid = bracketed["id"].as_str().unwrap().to_owned();
-    // Wait for the mode to be set.
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let screen = hub.get(&format!("/api/sessions/{bid}/screen")).await;
@@ -515,8 +498,6 @@ async fn paste_is_bracketed_never_runs_unasked_and_refuses_unsafe_multiline() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
-    // A plain `cat` (no bracketed paste): one line is typed, not run;
-    // several lines are refused unless the user asked to run them.
     let plain = hub
         .post(
             "/api/sessions",
@@ -557,7 +538,6 @@ async fn paste_is_bracketed_never_runs_unasked_and_refuses_unsafe_multiline() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    // An ended session takes no paste.
     hub.post(&format!("/api/sessions/{pid}/kill"), json!({}))
         .await;
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -581,8 +561,6 @@ async fn paste_is_bracketed_never_runs_unasked_and_refuses_unsafe_multiline() {
     hub.shutdown().await;
 }
 
-/// Wait for `sid`'s commands list (all blocks) to read `want`, newest
-/// first.
 async fn wait_for_commands(hub: &TestHub, sid: &str, want: &[&str]) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -638,9 +616,6 @@ async fn commands_survive_a_restart_and_resume_but_a_fallback_shell_is_not_follo
     append(&transcript, &reply("a1", "echo before restart"));
     wait_for_commands(&hub, &sid, &["echo before restart"]).await;
 
-    // Restart: the agent resumes its conversation, its blocks are still
-    // listed, and the watcher follows the same transcript on from where
-    // it stopped (nothing listed twice).
     let (hub, restored) = TestHub::reopen(hub.shutdown().await, true).await;
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].result, Ok(RestoreHow::Resume));
@@ -669,9 +644,6 @@ async fn commands_survive_a_restart_and_resume_but_a_fallback_shell_is_not_follo
     .unwrap();
     assert_eq!((code, out.as_str()), (0, "echo after resume\n"), "{err}");
 
-    // Restored without resume, it runs a fallback shell: its blocks stay
-    // listed, but the shell is not an agent and its transcript is not
-    // followed.
     let (hub, restored) = TestHub::reopen(hub.shutdown().await, false).await;
     assert_eq!(restored[0].result, Ok(RestoreHow::Shell));
     let session = hub.get(&format!("/api/sessions/{sid}")).await;
@@ -683,8 +655,6 @@ async fn commands_survive_a_restart_and_resume_but_a_fallback_shell_is_not_follo
     hub.shutdown().await;
 }
 
-/// Claude Code 2.1.306's real Stop hook payload (captured from a hub
-/// session; its paths and ids are replaced per test).
 const STOP_HOOK: &str = include_str!("../fixtures/claude-stop-hook.json");
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -705,7 +675,6 @@ async fn a_finished_turn_s_commands_are_in_before_it_reads_done() {
     let sid = claude["id"].as_str().unwrap().to_owned();
     let conversation = claude["agent_session_id"].as_str().unwrap().to_owned();
     let env = agent_env(&hub, "claude").await;
-    // Where only the hook names it, so nothing reads it unasked.
     let elsewhere = hub.dir.path().join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
     let transcript = elsewhere.join(format!("{conversation}.jsonl"));
@@ -731,8 +700,6 @@ async fn a_finished_turn_s_commands_are_in_before_it_reads_done() {
     let socket = PathBuf::from(&env[report::SOCKET_ENV]);
     let mut events = hub.events().await;
 
-    // As Claude Code 2.1.306 does it: the Stop hook runs ~100 ms before
-    // the reply's transcript line is on disk; the hook carries the reply.
     append(
         &transcript,
         &json!({"type": "user", "uuid": "u0", "message": {"role": "user", "content": "suggest"}}),
@@ -743,7 +710,6 @@ async fn a_finished_turn_s_commands_are_in_before_it_reads_done() {
         .await
         .unwrap()
         .unwrap();
-    // On the events socket the reply's commands come before `done`.
     let mut seen_commands = false;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -768,16 +734,13 @@ async fn a_finished_turn_s_commands_are_in_before_it_reads_done() {
             break;
         }
     }
-    // Whoever waited for done reads them at once...
     let list = hub.get(&format!("/api/sessions/{sid}/commands")).await;
     assert_eq!(list["commands"][0]["command"], "echo probe-one");
-    // ...and once the transcript line lands, it adds nothing again.
     append(&transcript, &reply);
     tokio::time::sleep(Duration::from_millis(2500)).await;
     let list = hub.get(&format!("/api/sessions/{sid}/commands")).await;
     assert_eq!(list["commands"].as_array().unwrap().len(), 1, "{list}");
 
-    // A turn whose line is on disk already: read from the transcript.
     let second = json!({
         "type": "assistant", "uuid": "a2", "timestamp": chrono::Utc::now().to_rfc3339(),
         "sessionId": conversation,
@@ -799,10 +762,6 @@ async fn a_finished_turn_s_commands_are_in_before_it_reads_done() {
     hub.shutdown().await;
 }
 
-/// A Stop hook whose reply is not exactly the transcript's (cut to fit a
-/// report, or a different text): read already when it is a prefix of the
-/// last transcript reply; else added once, and what is left of it never
-/// swallows a later turn's identical block.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_hook_reply_that_differs_from_the_transcript_adds_nothing_twice() {
     let hub = TestHub::start().await;
@@ -863,7 +822,6 @@ async fn a_stop_hook_reply_that_differs_from_the_transcript_adds_nothing_twice()
             .collect()
     };
 
-    // Three blocks on disk; the hook's copy was cut inside the third.
     let full = "```bash\necho one\n```\n```bash\necho two\n```\n```bash\necho three\n```";
     append(&transcript, &line("a1", full));
     stop("```bash\necho one\n```\n```bash\necho two\n```\n```bash\necho thr").await;
@@ -874,12 +832,9 @@ async fn a_stop_hook_reply_that_differs_from_the_transcript_adds_nothing_twice()
         "a cut hook reply added again: {list}"
     );
 
-    // The hook's reply is not what the transcript writes: added once from
-    // the hook; the transcript's line adds its own block.
     stop("```bash\necho hooked\n```").await;
     append(&transcript, &line("a2", "```bash\necho written\n```"));
     tokio::time::sleep(Duration::from_millis(2500)).await;
-    // A later turn suggests the hook's block again: a new command.
     append(&transcript, &line("a3", "```bash\necho hooked\n```"));
     tokio::time::sleep(Duration::from_millis(2500)).await;
     let list = hub.get(&format!("/api/sessions/{sid}/commands")).await;

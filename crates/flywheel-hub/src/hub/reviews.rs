@@ -1,9 +1,3 @@
-//! Review records on the hub (see [`crate::reviews`]): recorded by an
-//! agent (`record_review`) or the operator (`fw hub review record`),
-//! read by SHA, and checked for coverage (`check_reviewed`, `fw hub
-//! review check`). Each record, retraction, and check is a `verdict.*`
-//! event in the log.
-
 use super::{Hub, HubError};
 use crate::git;
 use crate::reviews::{Coverage, Findings, NewReview, Review, ReviewQuery, Verdict};
@@ -13,13 +7,10 @@ use crate::util::Canonical;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Reviewed commits looked at for patch twins.
 const TWIN_CANDIDATES: usize = 500;
 
-/// A review to record, as the tool, API, and CLI give it.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct ReviewInput {
-    /// Any path inside the repo (an agent's default: its directory).
     #[serde(default)]
     pub repo: String,
     pub base: String,
@@ -27,12 +18,10 @@ pub struct ReviewInput {
     pub verdict: String,
     #[serde(default)]
     pub findings: Findings,
-    /// A path to the full review.
     #[serde(default)]
     pub report: Option<String>,
     #[serde(default)]
     pub follow_up_of: Option<String>,
-    /// For a subagent the caller ran: its label (recorded `agent:<label>`).
     #[serde(default)]
     pub reviewer: Option<String>,
     #[serde(default)]
@@ -44,8 +33,6 @@ impl Hub {
         &self.reviews
     }
 
-    /// The directories agent session `caller` works in (reports and repos
-    /// it may name).
     fn work_roots(&self, caller: &SessionRecord) -> Vec<PathBuf> {
         let folders: Vec<PathBuf> = self
             .store()
@@ -60,8 +47,6 @@ impl Hub {
         )
     }
 
-    /// `raw` as a repo for `caller` (`None`: the operator): relative to its
-    /// cwd, inside the directories it works in; the repo's common dir.
     fn review_repo(
         &self,
         caller: Option<&SessionRecord>,
@@ -97,10 +82,6 @@ impl Hub {
         Ok((dir, common))
     }
 
-    /// The session whose worktree branch holds `head` in repo `common`
-    /// (its tip first). A requested reviewer (or its successor) holds the
-    /// head it reviews from its cut, not its own work: never the author of
-    /// that head or what it holds.
     fn review_author(&self, common: &Path, head: &str) -> Option<String> {
         let sessions: Vec<SessionRecord> = self
             .store()
@@ -112,8 +93,6 @@ impl Hub {
         let mut containing = None;
         for session in sessions {
             let worktree = session.worktree.as_ref()?;
-            // Same repo: its folder's .git is the common dir (no git run per
-            // session).
             if worktree.repo.join(".git").canonical().ok().as_deref() != Some(common) {
                 continue;
             }
@@ -135,8 +114,6 @@ impl Hub {
         containing
     }
 
-    /// Record a review. `caller`: the agent session recording it (`None`:
-    /// the operator).
     pub fn record_review(
         &self,
         caller: Option<&str>,
@@ -255,7 +232,6 @@ impl Hub {
         Ok(review)
     }
 
-    /// Records `query` names (its repo, if a path, resolved to the repo).
     pub fn reviews(&self, query: &ReviewQuery) -> Result<Vec<Review>, HubError> {
         let mut query = query.clone();
         if let Some(repo) = &query.repo {
@@ -270,8 +246,6 @@ impl Hub {
         self.reviews.query(&query).map_err(HubError::Internal)
     }
 
-    /// Coverage of `range` (`BASE..HEAD`) in the repo `repo` names, for
-    /// `caller` (`None`: the operator).
     pub fn check_reviewed(
         &self,
         caller: Option<&str>,
@@ -340,7 +314,6 @@ impl Hub {
         Ok(coverage)
     }
 
-    /// Retract a record (the operator).
     pub fn retract_review(&self, id: &str, reason: &str) -> Result<Review, HubError> {
         if reason.trim().is_empty() {
             return Err(StateError::Invalid("say why it is retracted".into()).into());
@@ -357,14 +330,12 @@ impl Hub {
         Ok(review)
     }
 
-    /// The `record_review` agent tool.
     pub fn agent_record_review(
         self: &std::sync::Arc<Self>,
         caller: &str,
         input: &ReviewInput,
     ) -> Result<String, HubError> {
         let review = self.record_review(Some(caller), input)?;
-        // The review of a spec build's branch decides its task.
         self.spec_review_recorded(caller, &review);
         let round = self.reviews.round(&review).unwrap_or(1);
         Ok(format!(
@@ -390,7 +361,6 @@ impl Hub {
         ))
     }
 
-    /// The `check_reviewed` agent tool.
     pub fn agent_check_reviewed(
         &self,
         caller: &str,
@@ -403,31 +373,21 @@ impl Hub {
     }
 }
 
-/// A review an agent asks for (the `request_review` tool).
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct ReviewRequest {
-    /// Any path inside one of the caller's repos (default: its directory).
     #[serde(default)]
     pub repo: String,
     pub base: String,
     pub head: String,
-    /// What the change claims to do, and what to check hardest.
     #[serde(default)]
     pub focus: Option<String>,
-    /// The reviewer session's name (default `review-<head>`).
     #[serde(default)]
     pub name: Option<String>,
-    /// A round past [`crate::reviews::MAX_ROUNDS`], once the operator
-    /// ruled to go on.
     #[serde(default)]
     pub extra_round: bool,
 }
 
 impl Hub {
-    /// The `request_review` agent tool: start a reviewer for `base..head`
-    /// as `caller`'s child, in a fresh worktree at `head`, told to record
-    /// its verdict and end its turn with it, so `caller` reads the verdict
-    /// (through its children watch) and never the diff.
     pub fn agent_request_review(
         self: &std::sync::Arc<Self>,
         caller: &str,
@@ -448,8 +408,6 @@ impl Hub {
         let commits = git::range_commits(&dir, &base, &head, crate::reviews::MAX_COMMITS)
             .map_err(StateError::Invalid)?
             .len();
-        // A change already reviewed and sent back: this is its next round,
-        // which checks the fixes and the commits since, not the whole range.
         let prior = self.unfinished_review(&dir, &common, &base, &head);
         let round = match &prior {
             Some(p) => self.reviews.round(p).unwrap_or(1) + 1,
@@ -473,8 +431,6 @@ impl Hub {
         let author = self
             .review_author(&common, &head)
             .and_then(|id| self.store().session(&id).ok().map(|s| s.name.clone()));
-        // The reviewer's worktree is cut in the workspace folder holding
-        // this repo (the caller's own when that is it).
         let workspace = self.workspace(&record.workspace_id)?;
         let own = git::common_dir(&record.cwd).ok();
         let folder = (own.as_deref() != Some(common.as_path()))
@@ -548,9 +504,6 @@ impl Hub {
 }
 
 impl Hub {
-    /// The newest review of the change `base..head` grows from (same base,
-    /// its head at or before `head`), when it sent the change back (does
-    /// not pass): the review the next round answers.
     fn unfinished_review(
         &self,
         dir: &Path,
@@ -575,8 +528,6 @@ impl Hub {
     }
 }
 
-/// What a recorded review means for its change: a pass owing follow-ups,
-/// or how many rounds are left.
 fn round_text(review: &Review, round: u32) -> String {
     let max = crate::reviews::MAX_ROUNDS;
     if review.passes_with_follow_ups() {
@@ -601,7 +552,6 @@ fn round_text(review: &Review, round: u32) -> String {
     }
 }
 
-/// What a follow-up round's reviewer is told beyond the first prompt.
 fn follow_up_prompt(prior: &Review, head: &str, round: u32) -> String {
     let report = prior.report.as_ref().map_or_else(String::new, |r| {
         format!(" Its full review: {}.", r.stored.display())
@@ -626,7 +576,6 @@ fn follow_up_prompt(prior: &Review, head: &str, round: u32) -> String {
     )
 }
 
-/// A reviewer's first prompt for `base..head`.
 pub(super) fn review_prompt(
     base: &str,
     head: &str,
@@ -664,7 +613,6 @@ pub(super) fn review_prompt(
     )
 }
 
-/// Coverage in words.
 pub fn coverage_text(coverage: &Coverage) -> String {
     use crate::reviews::Uncovered;
     if coverage.ok {

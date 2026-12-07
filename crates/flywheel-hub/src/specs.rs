@@ -1,14 +1,3 @@
-//! Specs: an operator's request turned into an approved spec by an agent
-//! session that asks the operator questions (`spec_ask`) in batches and
-//! writes structured drafts (`spec_draft`), kept in `<state-dir>/specs.db`.
-//!
-//! A spec is bound to one agent session at a time (`session_id`); its
-//! state runs `asking` (a batch is open) -> `writing` (answers sent) ->
-//! `ready` (a draft and no open batch) -> `approved` (exported; nothing
-//! changes it after). [`SpecStore`] is the rules and the file; the hub
-//! side (`crate::hub::specs`) resolves sessions, delivers prompts, and
-//! raises the `spec:<id>` hold.
-
 use crate::sqlite_store::LazyDb;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -20,32 +9,20 @@ pub mod build;
 pub mod cleanup;
 pub mod review;
 
-/// The spec store's file in the state dir.
 pub const SPECS_FILE: &str = "specs.db";
-/// 3 was the removed build stage's tables; 4 drops them, so a store a hub
-/// with that stage wrote still opens.
 const SCHEMA: i64 = 9;
-/// Questions one `spec_ask` call may open.
 pub const MAX_BATCH: usize = 5;
-/// Questions over a spec's life.
 pub const MAX_QUESTIONS: usize = 10;
-/// Options per question.
 pub const MIN_OPTIONS: usize = 2;
 pub const MAX_OPTIONS: usize = 4;
-/// The longest text field (characters).
 pub const MAX_FIELD_CHARS: usize = 4000;
-/// The longest request (characters).
 pub const MAX_REQUEST_CHARS: usize = 8000;
-/// The longest draft, as JSON (bytes).
 pub const MAX_DRAFT_BYTES: usize = 64 * 1024;
-/// The longest spec name (a kebab slug).
 pub const MAX_NAME_CHARS: usize = 64;
 
-/// What `spec_ask` tells the session.
 pub const ASK_RECORDED: &str =
     "Recorded. End your turn now; the operator's answers arrive as your next prompt.";
 
-/// Schema 1: the tables M1 shipped.
 const V1_DDL: &str = "CREATE TABLE IF NOT EXISTS specs (
                  id          TEXT PRIMARY KEY,
                  name        TEXT NOT NULL UNIQUE,
@@ -105,8 +82,6 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
         conn.execute_batch(V1_DDL)?;
     }
     if from < 2 {
-        // What a landed spec actually took (M3 fills these at landing);
-        // `history` reads them per size.
         conn.execute_batch(
             "ALTER TABLE specs ADD COLUMN landed_at INTEGER;
              ALTER TABLE specs ADD COLUMN actual_sessions INTEGER;
@@ -124,8 +99,6 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
         )?;
     }
     if from < 5 {
-        // Who posted the request: kept per spec session from its start
-        // until its first `spec_ask` creates the spec row, then on the row.
         for column in ["posted_by", "posted_by_session", "posted_by_name"] {
             let have: i64 = conn.query_row(
                 "SELECT count(*) FROM pragma_table_info('specs') WHERE name = ?1",
@@ -146,7 +119,6 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
         )?;
     }
     if from < 6 {
-        // An approved spec's tasks and where each stands (see `build`).
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS spec_tasks (
                  spec_id      TEXT NOT NULL,
@@ -168,7 +140,6 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
         )?;
     }
     if from < 7 {
-        // Review, landing, and the sessions a build started (see `build`).
         for column in [
             "branch",
             "base",
@@ -200,7 +171,6 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
         )?;
     }
     if from < 8 {
-        // One read-only review per ready draft version (see `review`).
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS spec_reviews (
                  spec_id       TEXT NOT NULL,
@@ -221,14 +191,11 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
         )?;
     }
     if from < 9 {
-        // What the flow started that still exists, and why (see `cleanup`).
         conn.execute_batch(cleanup::DDL)?;
     }
     Ok(())
 }
 
-/// Who posted a spec request: the operator, or a session (its id, and
-/// its name when it posted).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Poster {
     You,
@@ -244,7 +211,6 @@ impl Poster {
     }
 }
 
-/// Where a spec is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpecState {
@@ -252,13 +218,10 @@ pub enum SpecState {
     Writing,
     Ready,
     Approved,
-    /// Approved, then withdrawn: no build, no new draft.
     Withdrawn,
 }
 
 impl SpecState {
-    /// Approved or withdrawn: the spec takes no more questions, answers,
-    /// or drafts.
     pub fn is_locked(self) -> bool {
         matches!(self, Self::Approved | Self::Withdrawn)
     }
@@ -284,7 +247,6 @@ impl SpecState {
     }
 }
 
-/// One spec's row.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Spec {
     pub id: String,
@@ -298,50 +260,39 @@ pub struct Spec {
     pub approved_at: Option<i64>,
     pub export_path: Option<String>,
     pub export_sha: Option<String>,
-    /// `you` or `session`; none for a spec from before posters were kept.
     pub posted_by: Option<String>,
     pub posted_by_session: Option<String>,
-    /// The posting session's name when it posted.
     pub posted_by_name: Option<String>,
-    /// When its last task landed: the spec reads built.
     pub landed_at: Option<i64>,
-    /// What the build took (see [`SpecStore::landed`]).
     pub actual_sessions: Option<i64>,
     pub actual_minutes: Option<i64>,
     pub actual_cost_usd: Option<f64>,
 }
 
-/// One option of a question.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionOption {
     pub label: String,
     pub detail: String,
-    /// What the operator will see under this option, in a line.
     #[serde(default)]
     pub effect: Option<String>,
 }
 
-/// An answer to a question.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own: Option<String>,
-    /// `you` or `recommended`.
     pub source: String,
 }
 
-/// One message of a question's discussion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Message {
-    /// `you` or `agent`.
     pub who: String,
     pub text: String,
     pub at: i64,
 }
 
-/// A question as kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Question {
     pub qid: String,
@@ -361,8 +312,6 @@ pub struct Question {
 }
 
 impl Question {
-    /// Its answer in words, and who gave it (`you`, `your own words`,
-    /// `recommended`).
     pub fn answer_words(&self) -> Option<(String, &'static str)> {
         let answer = self.answer.as_ref()?;
         if let Some(own) = &answer.own {
@@ -381,7 +330,6 @@ impl Question {
     }
 }
 
-/// A batch of questions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Batch {
     pub batch: i64,
@@ -389,7 +337,6 @@ pub struct Batch {
     pub submitted_at: Option<i64>,
 }
 
-/// A stored draft.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StoredDraft {
     pub version: i64,
@@ -397,7 +344,6 @@ pub struct StoredDraft {
     pub body: Draft,
 }
 
-/// Everything about one spec.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SpecRecord {
     pub spec: Spec,
@@ -407,12 +353,10 @@ pub struct SpecRecord {
 }
 
 impl SpecRecord {
-    /// The batch not yet submitted, if any.
     pub fn open_batch(&self) -> Option<&Batch> {
         self.batches.iter().find(|b| b.submitted_at.is_none())
     }
 
-    /// Questions of the open batch with no answer.
     pub fn open_unanswered(&self) -> usize {
         self.open_batch().map_or(0, |open| {
             self.questions
@@ -422,7 +366,6 @@ impl SpecRecord {
         })
     }
 
-    /// When anything in it last changed (unix ms).
     pub fn updated(&self) -> i64 {
         let mut at = self.spec.created_at.max(self.spec.approved_at.unwrap_or(0));
         for b in &self.batches {
@@ -441,7 +384,6 @@ impl SpecRecord {
     }
 }
 
-/// One question as `spec_ask` gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskQuestion {
     pub id: String,
@@ -454,7 +396,6 @@ pub struct AskQuestion {
     pub reply: Option<String>,
 }
 
-/// `spec_ask`'s arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ask {
     pub name: Option<String>,
@@ -462,14 +403,11 @@ pub struct Ask {
     pub questions: Vec<AskQuestion>,
 }
 
-/// What `spec_ask` did.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Asked {
     pub spec: Spec,
     pub batch: i64,
-    /// It answered a discussion in the open batch (no new batch).
     pub updated: bool,
-    /// This call created the spec.
     pub created: bool,
 }
 
@@ -505,8 +443,6 @@ fn optional_text(value: &Value, key: &str, field: &str) -> Result<Option<String>
     }
 }
 
-/// Whether `name` is a kebab slug: lowercase letters, digits, and single
-/// dashes, starting with a letter or digit.
 pub fn valid_slug(name: &str) -> bool {
     !name.is_empty()
         && name.chars().count() <= MAX_NAME_CHARS
@@ -526,7 +462,6 @@ fn valid_qid(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
 }
 
-/// `spec_ask`'s arguments, checked; errors name the field.
 pub fn parse_ask(args: &Value) -> Result<Ask, String> {
     let name = optional_text(args, "name", "name")?;
     if let Some(name) = &name
@@ -625,17 +560,14 @@ pub fn parse_ask(args: &Value) -> Result<Ask, String> {
     })
 }
 
-/// How a criterion is checked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
-    /// `command` or `manual`.
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
     pub how: String,
 }
 
-/// One done-when criterion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Criterion {
     #[serde(default)]
@@ -644,41 +576,34 @@ pub struct Criterion {
     pub text: String,
     #[serde(default)]
     pub check: Option<Check>,
-    /// `visible` or `held-out`.
     #[serde(default)]
     pub visibility: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub milestone: Option<String>,
-    /// It states the limits: two clients, two writers, max sizes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub limits: bool,
 }
 
-/// One decision and where it came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decision {
     pub text: String,
     pub source: String,
 }
 
-/// One milestone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Milestone {
     pub name: String,
     pub what: String,
-    /// Why it is risky (its start waits on the operator); absent: safe.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "risk_of"
     )]
     pub risk: Option<String>,
-    /// Parts built in parallel, each by its own builder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<Part>,
 }
 
-/// What a part provides to and uses from the other parts of its milestone.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interfaces {
     #[serde(default)]
@@ -694,28 +619,22 @@ impl Interfaces {
     }
 }
 
-/// One part of a milestone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Part {
     pub name: String,
     pub what: String,
-    /// The criterion ids it delivers.
     #[serde(default)]
     pub criteria: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interfaces: Option<Interfaces>,
 }
 
-/// One interaction the mockup shows, mapped to the criterion that checks
-/// it or to `out` (not built by this spec).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interaction {
     pub what: String,
     pub criterion: String,
 }
 
-/// The effort a spec takes: a structured guess, or (drafts written before
-/// the structured shape) free text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Estimate {
@@ -723,7 +642,6 @@ pub enum Estimate {
     Text(String),
 }
 
-/// A structured estimate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EstimatePlan {
@@ -745,7 +663,6 @@ impl std::fmt::Display for Estimate {
     }
 }
 
-/// `risk` as a reason: a string, `true` (risky, no reason), or nothing.
 fn risk_of<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     Ok(match Value::deserialize(d)? {
         Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
@@ -754,11 +671,9 @@ fn risk_of<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::
     })
 }
 
-/// A structured spec draft (`spec_draft`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
     pub name: String,
-    /// `S`, `M`, or `L`.
     pub size: String,
     pub outcome: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -773,17 +688,14 @@ pub struct Draft {
     pub decisions: Vec<Decision>,
     #[serde(default)]
     pub milestones: Vec<Milestone>,
-    /// A mockup of what the operator sees (a path or a URL).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mockup: Option<String>,
-    /// Every interaction the mockup shows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interactions: Vec<Interaction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate: Option<Estimate>,
 }
 
-/// `spec_draft`'s `draft`, checked; errors name the criterion.
 pub fn parse_draft(raw: &Value) -> Result<Draft, String> {
     if raw.is_null() {
         return Err("draft is missing".into());
@@ -875,11 +787,8 @@ pub fn parse_draft(raw: &Value) -> Result<Draft, String> {
     Ok(draft)
 }
 
-/// The decision prefix that excuses an L draft from a limits criterion.
 pub const NO_LIMITS: &str = "No limits:";
 
-/// Parts: a criterion they name exists; with 2+ parts in a milestone,
-/// every part states its interfaces.
 fn check_parts(draft: &mut Draft, ids: &std::collections::HashSet<String>) -> Result<(), String> {
     for m in &mut draft.milestones {
         let several = m.parts.len() >= 2;
@@ -915,7 +824,6 @@ fn check_parts(draft: &mut Draft, ids: &std::collections::HashSet<String>) -> Re
     Ok(())
 }
 
-/// A mockup lists its interactions, each mapped to a criterion or `out`.
 fn check_mockup(draft: &mut Draft, ids: &std::collections::HashSet<String>) -> Result<(), String> {
     draft.mockup = draft
         .mockup
@@ -947,14 +855,10 @@ fn check_mockup(draft: &mut Draft, ids: &std::collections::HashSet<String>) -> R
     Ok(())
 }
 
-/// What the store refuses or fails with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpecError {
-    /// Nothing by that id (or the session has no spec).
     NotFound(String),
-    /// Not allowed now, or malformed.
     Invalid(String),
-    /// The file.
     Store(String),
 }
 
@@ -968,7 +872,6 @@ impl std::fmt::Display for SpecError {
 
 type Res<T> = Result<T, SpecError>;
 
-/// A refusal raised inside a transaction (carried out through rusqlite).
 #[derive(Debug)]
 struct Refuse(SpecError);
 
@@ -992,7 +895,6 @@ fn not_found(m: impl Into<String>) -> rusqlite::Error {
     refuse(SpecError::NotFound(m.into()))
 }
 
-/// A new spec id: `spec-` and 8 hex.
 pub fn new_spec_id() -> String {
     format!("spec-{}", &crate::state::new_id()[..8])
 }
@@ -1136,9 +1038,6 @@ fn set_state(tx: &Transaction<'_>, id: &str, state: SpecState) -> rusqlite::Resu
     Ok(())
 }
 
-/// The saved answer after a question's options are replaced: an own-words
-/// answer stands, a picked option follows its label to its new index, and a
-/// pick whose option is gone is cleared.
 fn remap_answer(
     answer_json: Option<&str>,
     old_options_json: &str,
@@ -1175,7 +1074,6 @@ fn add_message(
     Ok(())
 }
 
-/// The specs of one hub.
 #[derive(Debug)]
 pub struct SpecStore {
     db: LazyDb,
@@ -1192,7 +1090,6 @@ impl SpecStore {
         self.db.with(f).map_err(SpecError::Store)
     }
 
-    /// Run `f` in one transaction; a refusal it raises comes back as such.
     fn transaction<T>(&self, f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>) -> Res<T> {
         let mut refused = None;
         let out = self.db.transaction(|tx| {
@@ -1216,7 +1113,6 @@ impl SpecStore {
         }
     }
 
-    /// The spec `session` is bound to (its newest), if any.
     pub fn bound(&self, session: &str) -> Res<Option<Spec>> {
         self.with(|c| {
             c.query_row(
@@ -1231,13 +1127,11 @@ impl SpecStore {
         })
     }
 
-    /// One spec with its batches, questions, and latest draft.
     pub fn get(&self, id: &str) -> Res<SpecRecord> {
         self.with(|c| read_record(c, id))?
             .ok_or_else(|| SpecError::NotFound(format!("spec {id}")))
     }
 
-    /// Every spec, newest first.
     pub fn list(&self) -> Res<Vec<SpecRecord>> {
         self.with(|c| {
             let ids: Vec<String> = c
@@ -1254,8 +1148,6 @@ impl SpecStore {
         })
     }
 
-    /// Keep who posted the request that started spec session `session`,
-    /// until its first `spec_ask` copies it onto the spec.
     pub fn post(&self, session: &str, poster: &Poster) -> Res<()> {
         let (by, by_session, by_name) = poster.columns();
         self.with(|c| {
@@ -1269,9 +1161,6 @@ impl SpecStore {
         })
     }
 
-    /// `spec_ask` from `session` (its repo folder `folder`): a new spec on
-    /// the first call, a new batch, or the open batch's questions updated
-    /// in place (answering a discussion).
     pub fn ask(&self, session: &str, folder: &Path, ask: &Ask, now: i64) -> Res<Asked> {
         self.transaction(|tx| {
             let bound: Option<Spec> = tx
@@ -1364,9 +1253,6 @@ impl SpecStore {
                         params![spec.id, q.id],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )?;
-                    // A pick follows its option by label when the session
-                    // reorders or adds options; it is cleared only when the
-                    // picked option is gone.
                     let answer = remap_answer(old_answer.as_deref(), &old_options, &q.options);
                     let cleared = old_answer.is_some() && answer.is_none();
                     tx.execute(
@@ -1460,8 +1346,6 @@ impl SpecStore {
         })
     }
 
-    /// `spec_draft` from `session`: version N+1; `ready` unless a batch is
-    /// open.
     pub fn draft(&self, session: &str, draft: &Draft, now: i64) -> Res<(Spec, i64)> {
         let body = serde_json::to_string(draft).map_err(|e| SpecError::Invalid(e.to_string()))?;
         self.transaction(|tx| {
@@ -1511,16 +1395,12 @@ impl SpecStore {
             )?;
             if !open {
                 set_state(tx, &spec.id, SpecState::Ready)?;
-                // The draft is ready: it gets one review, and every older
-                // one is superseded by this very write.
                 review::begin_in(tx, &spec.id, version, now)?;
             }
             Ok((read_spec(tx, &spec.id)?.expect("exists"), version))
         })
     }
 
-    /// The operator's answer to `qid`: one in the open batch, or (editing)
-    /// one already sent, while the spec is not approved.
     pub fn answer(&self, id: &str, qid: &str, answer: &Answer, now: i64) -> Res<()> {
         self.transaction(|tx| {
             let spec = read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))?;
@@ -1567,8 +1447,6 @@ impl SpecStore {
         })
     }
 
-    /// The operator's discussion message on `qid` (in the open batch);
-    /// the spec and the question as they are now.
     pub fn discuss(&self, id: &str, qid: &str, text: &str, now: i64) -> Res<(Spec, Question)> {
         let text = text.trim();
         if text.is_empty() {
@@ -1614,11 +1492,6 @@ impl SpecStore {
         })
     }
 
-    /// Send the answers: the open batch's unanswered questions take their
-    /// recommendation, the batch closes, state `writing`. With no batch
-    /// open, the answers edited since their batch was sent (refused when
-    /// none). The spec, the batch number (`None`: edits), and the
-    /// questions to tell the session.
     pub fn submit(&self, id: &str, now: i64) -> Res<(Spec, Option<i64>, Vec<Question>)> {
         self.transaction(|tx| {
             let record = read_record(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))?;
@@ -1697,8 +1570,6 @@ impl SpecStore {
         })
     }
 
-    /// The spec and its latest draft, when it may be approved: a draft and
-    /// no open batch, not approved yet.
     pub fn approvable(&self, id: &str) -> Res<(SpecRecord, StoredDraft)> {
         let record = self.get(id)?;
         if record.spec.state.is_locked() {
@@ -1726,9 +1597,6 @@ impl SpecStore {
         Ok((record, draft))
     }
 
-    /// Mark `id` approved, exported to `path` with content hash `sha`,
-    /// as exported from draft `version`; refused when a
-    /// newer draft arrived meanwhile (the export is then stale).
     pub fn approved(&self, id: &str, version: i64, path: &Path, sha: &str, now: i64) -> Res<Spec> {
         self.transaction(|tx| {
             let latest: Option<i64> = tx.query_row(
@@ -1756,7 +1624,6 @@ impl SpecStore {
         })
     }
 
-    /// Bind `id` to `session` (a resumed session).
     pub fn rebind(&self, id: &str, session: &str) -> Res<Spec> {
         self.transaction(|tx| {
             tx.execute(
@@ -1767,8 +1634,6 @@ impl SpecStore {
         })
     }
 
-    /// Record that approved spec `id` landed at `at`, and what it took:
-    /// agent sessions, wall minutes, and cost (from telemetry).
     pub fn landed(&self, id: &str, at: i64, sessions: i64, minutes: i64, cost_usd: f64) -> Res<()> {
         if sessions < 0 || minutes < 0 || !(cost_usd.is_finite() && cost_usd >= 0.0) {
             return Err(SpecError::Invalid(format!(
@@ -1792,8 +1657,6 @@ impl SpecStore {
         })
     }
 
-    /// What landed specs of `size` actually took: how many landed, and
-    /// their median once there are at least [`HISTORY_MIN`].
     pub fn history(&self, size: &str) -> Res<History> {
         let rows: Vec<(i64, i64, f64)> = self.with(|c| {
             c.prepare_cached(
@@ -1821,19 +1684,15 @@ impl SpecStore {
     }
 }
 
-/// Landed specs of one size needed before their median is shown.
 pub const HISTORY_MIN: usize = 3;
 
-/// What landed specs of one size took (`GET /api/specs/{id}` `history`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct History {
     pub size: String,
     pub landed: usize,
-    /// Present once `landed` >= [`HISTORY_MIN`].
     pub median: Option<Median>,
 }
 
-/// The median actuals of landed specs.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Median {
     pub sessions: f64,
@@ -1841,7 +1700,6 @@ pub struct Median {
     pub cost_usd: f64,
 }
 
-/// The median of a non-empty list (the mean of the middle two when even).
 fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(f64::total_cmp);
     let n = values.len();
@@ -1852,7 +1710,6 @@ fn median(mut values: Vec<f64>) -> f64 {
     }
 }
 
-/// `text` on one line, `|` escaped (a table cell).
 fn cell(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
@@ -1860,7 +1717,6 @@ fn cell(text: &str) -> String {
         .replace('|', "\\|")
 }
 
-/// The answers prompt for `name`: round `batch`, or (`None`) edits.
 pub fn answers_prompt(name: &str, batch: Option<i64>, questions: &[Question]) -> String {
     let mut out = match batch {
         Some(n) => format!("Spec answers for {name}, round {n}:\n"),
@@ -1878,7 +1734,6 @@ pub fn answers_prompt(name: &str, batch: Option<i64>, questions: &[Question]) ->
     out
 }
 
-/// The discussion prompt for `qid`.
 pub fn discussion_prompt(question: &Question, text: &str) -> String {
     format!(
         "Discussion on spec question {} ({}): {}\nReply by calling spec_ask with that question id \
@@ -1890,7 +1745,6 @@ pub fn discussion_prompt(question: &Question, text: &str) -> String {
     )
 }
 
-/// How the spec session is told to work (`POST /api/specs`).
 pub fn start_prompt(request: &str) -> String {
     format!(
         "You are the spec session for this request from the operator:\n\n{request}\n\n\
@@ -1928,13 +1782,9 @@ pub fn start_prompt(request: &str) -> String {
     )
 }
 
-/// Discussion messages per question carried into a resume prompt, newest kept.
 const RESUME_MESSAGES: usize = 4;
-/// Characters kept of each of them.
 const RESUME_MESSAGE_CHARS: usize = 600;
 
-/// What a command check is, told to the spec session at start and resume;
-/// spec_draft refuses what does not parse as shell.
 const COMMAND_CHECK_PROMPT: &str = "A command check is one shell command line whose exit status is \
      the result, with no words of explanation, no <placeholders>, and no text like \"exits 0 and \
      ...\" or \"Fails today ...\" (explanation goes in the criterion text). Good: `cargo test -p \
@@ -1944,8 +1794,6 @@ const COMMAND_CHECK_PROMPT: &str = "A command check is one shell command line wh
      `scripts/x.sh; exit 0 and output has a row`. A check that needs several steps is a script \
      or test the work adds, called by one command.";
 
-/// What the spec session is told once its spec is approved: its part is
-/// over.
 pub fn approved_prompt(name: &str, version: i64) -> String {
     format!(
         "From the flywheel hub: the operator approved spec {name} (draft v{version}). It is \
@@ -1955,9 +1803,6 @@ pub fn approved_prompt(name: &str, version: i64) -> String {
     )
 }
 
-/// What the spec session is told when the operator reopens its approved
-/// spec: it writes a new draft; the export and tasks are rewritten when the
-/// operator approves it.
 pub fn reopen_prompt(name: &str, version: Option<i64>) -> String {
     let last = version.map_or_else(String::new, |v| format!(" Its last draft was v{v}."));
     format!(
@@ -1967,8 +1812,6 @@ pub fn reopen_prompt(name: &str, version: Option<i64>) -> String {
     )
 }
 
-/// What a new session for `record` is told: the request, every saved
-/// answer and the latest discussion, the latest draft, and where it stands.
 pub fn resume_prompt(record: &SpecRecord) -> String {
     let spec = &record.spec;
     let mut out = format!(
@@ -2013,7 +1856,6 @@ pub fn resume_prompt(record: &SpecRecord) -> String {
                 }
                 None => out.push_str("  answer: none yet\n"),
             }
-            // Bounded: discussion is unbounded in the store, the prompt is not.
             let skip = q.messages.len().saturating_sub(RESUME_MESSAGES);
             if skip > 0 {
                 let _ = writeln!(out, "  ({skip} earlier discussion messages omitted)");
@@ -2056,7 +1898,6 @@ pub fn resume_prompt(record: &SpecRecord) -> String {
     out
 }
 
-/// The approved spec as markdown (what the project specs dir keeps).
 pub fn render_markdown(spec: &Spec, draft: &StoredDraft, approved_at: i64) -> String {
     let d = &draft.body;
     let date = chrono::DateTime::from_timestamp_millis(approved_at)
@@ -2164,7 +2005,6 @@ pub fn render_markdown(spec: &Spec, draft: &StoredDraft, approved_at: i64) -> St
     out
 }
 
-/// A list row (`GET /api/specs`).
 pub fn summary(record: &SpecRecord) -> Value {
     json!({
         "id": record.spec.id,

@@ -1,40 +1,24 @@
-// flywheel hub: Settings (palette "Settings", the sidebar's gear, Alt ,):
-// preferences the hub keeps for you (GET/PUT /api/settings, so they follow
-// you to every device) with per-device overrides (this browser's local
-// storage), every keyboard shortcut rebindable with conflict checks (the
-// server's: POST /api/settings/keys/check), plugins (enable, run, logs;
-// never installed from here), and a read-only view of the hub's own
-// settings file (GET /api/config: hub.toml with each value's source).
-//
-// The server owns the schema: each preference's type and default, and
-// every shortcut with its default, come from GET /api/settings (cached
-// here for the next page load). The keymap matching (match / matchPrefix)
-// is what app-keyboard.js dispatches on.
 "use strict";
 
 window.FwHubSettings = function (ctx) {
   const { $, el, icon, store, rawApi, IS_MAC } = ctx;
   const toast = (...args) => ctx.toast(...args);
 
-  const SERVER_KEY = "prefs.server"; // the last GET /api/settings
-  const DEVICE_KEY = "prefs.device"; // id -> value (this device only)
-  // Per hub (`@<hub id>`): another hub served later on this origin does
-  // not inherit them.
-  const DEVICE_KEYS = "keys.device"; // action -> [bindings] (this device only)
-  const KEYS_SCOPE = "keys.scope"; // "user" | "device": where key edits go
+  const SERVER_KEY = "prefs.server";
+  const DEVICE_KEY = "prefs.device";
+  const DEVICE_KEYS = "keys.device";
+  const KEYS_SCOPE = "keys.scope";
 
   let server = store.get(SERVER_KEY, null) || { rev: 0, values: {}, keys: {}, keymap: {}, prefs: [], actions: [], rules: {} };
   let device = store.get(DEVICE_KEY, {}) || {};
   const perHub = (name) => `${name}@${server.hub_id || "?"}`;
   let deviceKeys = (server.hub_id && store.get(perHub(DEVICE_KEYS), {})) || {};
-  let config = null; // last GET /api/config
-  let plugins = null; // last GET /api/plugins
-  let configError = ""; // the hub.toml error last toasted
+  let config = null;
+  let plugins = null;
+  let configError = "";
   const listeners = new Set();
   let index = { global: new Map(), prefix: new Map() };
 
-  // Per-browser choices made before Settings existed become this
-  // device's overrides (nothing changes for them).
   if (!store.get("prefs.migrated", false)) {
     const legacy = [
       ["theme", "appearance.theme"],
@@ -53,15 +37,12 @@ window.FwHubSettings = function (ctx) {
   }
 
   const spec = (id) => (server.prefs || []).find((p) => p.id === id);
-  // What hub.toml (or a flag) sets for `id` ([agents.*] share the
-  // preferences' ids): what a launch naming none gets. null: unset.
   function hubDefault(id) {
     const entry = config && (config.values || []).find((v) => v.key === id);
     return entry && entry.value !== null && entry.value !== "" ? entry.value : null;
   }
   const action = (id) => (server.actions || []).find((a) => a.id === id);
 
-  // The value in force: this device's, else the hub's, else the default.
   function get(id, fallback) {
     if (Object.prototype.hasOwnProperty.call(device, id)) return device[id];
     if (server.values && Object.prototype.hasOwnProperty.call(server.values, id)) return server.values[id];
@@ -71,7 +52,6 @@ window.FwHubSettings = function (ctx) {
   }
   const isDevice = (id) => Object.prototype.hasOwnProperty.call(device, id);
 
-  // fn(ids): the preferences whose value in force may have changed.
   const onChange = (fn) => listeners.add(fn);
   function changed(ids) {
     for (const fn of listeners) {
@@ -83,18 +63,12 @@ window.FwHubSettings = function (ctx) {
     }
   }
 
-  // --- the keymap ----------------------------------------------------------
-
-  // Every action's bindings in force (device ones over the hub's).
   function keymap() {
     const map = { ...(server.keymap || {}) };
     for (const [id, keys] of Object.entries(deviceKeys)) if (action(id)) map[id] = keys;
     return map;
   }
 
-  // Key hints in the page (index.html: data-key="<action>" shows the
-  // action's first binding, hidden when unbound; data-key-title="<action>"
-  // with data-title: the title plus the key).
   function renderHints() {
     for (const node of document.querySelectorAll("[data-key]")) {
       const text = keyOf(node.dataset.key);
@@ -130,7 +104,6 @@ window.FwHubSettings = function (ctx) {
     renderHints();
   }
 
-  // The key name a binding uses for this physical key ("" for none).
   const NAMED = {
     ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down",
     PageUp: "pageup", PageDown: "pagedown", Home: "home", End: "end", Insert: "insert",
@@ -149,8 +122,6 @@ window.FwHubSettings = function (ctx) {
   }
   const MODIFIER_KEYS = ["Shift", "Control", "Alt", "Meta", "CapsLock", "AltGraph", "OS"];
 
-  // Whether Alt+key reports the key itself (Alt+7 -> "7"), not a
-  // character the layout made of it (then it is the terminal's).
   function typesItself(event, name) {
     if (IS_MAC) return true;
     if (/^[a-z0-9]$/.test(name)) return event.key.length === 1 && event.key.toLowerCase() === name;
@@ -158,8 +129,6 @@ window.FwHubSettings = function (ctx) {
     return true;
   }
 
-  // The bindings this event could be, most specific first. macOS: the
-  // hub chord `alt` is Ctrl+Option (Option alone types characters).
   function candidates(event) {
     const name = keyName(event.code);
     if (!name) return [];
@@ -173,7 +142,7 @@ window.FwHubSettings = function (ctx) {
       out.push(`alt+${shift}${name}`);
       return out;
     }
-    if (IS_MAC && event.altKey) return []; // Option alone: a character
+    if (IS_MAC && event.altKey) return [];
     const ctrl = event.ctrlKey;
     const cmd = IS_MAC && event.metaKey;
     if (ctrl && !cmd) out.push(`ctrl+${shift}${name}`);
@@ -182,7 +151,6 @@ window.FwHubSettings = function (ctx) {
     return out;
   }
 
-  // The global action this key event is bound to: {id, index} or null.
   function match(event) {
     for (const key of candidates(event)) {
       const hit = index.global.get(key);
@@ -191,7 +159,6 @@ window.FwHubSettings = function (ctx) {
     return null;
   }
 
-  // The pane-prefix action for the key typed after the prefix.
   function matchPrefix(event) {
     const name = keyName(event.code);
     const tries = [];
@@ -207,7 +174,6 @@ window.FwHubSettings = function (ctx) {
     return null;
   }
 
-  // The canonical binding a key event captures as, or {error}.
   function capture(event, scope) {
     if (MODIFIER_KEYS.includes(event.key)) return null;
     const name = keyName(event.code);
@@ -233,7 +199,6 @@ window.FwHubSettings = function (ctx) {
     return { key: [...mods, name].join("+") };
   }
 
-  // "alt+shift+n" as the UI writes it ("Alt Shift N"; macOS "Ctrl Opt Shift N").
   const KEY_LABEL = {
     left: "←", right: "→", up: "↑", down: "↓", pageup: "PgUp", pagedown: "PgDn",
     home: "Home", end: "End", insert: "Ins", delete: "Del", backspace: "Bksp", tab: "Tab",
@@ -259,13 +224,10 @@ window.FwHubSettings = function (ctx) {
       })
       .join(" ");
   }
-  // An action's first binding, labelled ("" when unbound).
   const keyOf = (id) => {
     const keys = keymap()[id] || [];
     return keys.length ? label(keys[0]) : "";
   };
-
-  // --- loading and saving ----------------------------------------------------
 
   function adopt(view) {
     const before = { values: server.values || {}, keymap: JSON.stringify(keymap()) };
@@ -299,8 +261,6 @@ window.FwHubSettings = function (ctx) {
     }
   }
 
-  // Save a patch on the hub; a stale write is re-applied once on the
-  // fresh settings. Returns the answer, or throws (422: .errors).
   async function save(patch) {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
@@ -318,8 +278,6 @@ window.FwHubSettings = function (ctx) {
     return null;
   }
 
-  // Set a preference: this device only (`device`, or device-only ones),
-  // else on the hub for every device.
   async function set(id, value, opts = {}) {
     const s = spec(id);
     if (opts.device || (s && s.device_only) || isDevice(id)) {
@@ -338,8 +296,6 @@ window.FwHubSettings = function (ctx) {
     }
   }
 
-  // Move a preference to this device (keeping its value) or back to
-  // the hub's.
   function setDeviceScope(id, on) {
     if (on) device[id] = get(id);
     else delete device[id];
@@ -349,13 +305,10 @@ window.FwHubSettings = function (ctx) {
 
   const keysScope = () => (store.get(perHub(KEYS_SCOPE), "user") === "device" ? "device" : "user");
 
-  // Ask the hub whether a keymap (overrides) is valid.
   async function checkKeys(overrides) {
     return rawApi("POST", "/api/settings/keys/check", { keys: overrides });
   }
 
-  // Overrides as they would be with `id` set to `keys` (null: default),
-  // where key edits go now.
   function proposed(id, keys) {
     const user = { ...(server.keys || {}) };
     if (keysScope() === "device") {
@@ -366,11 +319,9 @@ window.FwHubSettings = function (ctx) {
     }
     if (keys === null) delete user[id];
     else user[id] = keys;
-    // Device keys still override on this device: check what is in force.
     return { ...user, ...deviceKeys };
   }
 
-  // Bind `id` to `keys` (null: its default). Returns {ok, errors, warnings}.
   async function bind(id, keys) {
     const overrides = proposed(id, keys);
     let check;
@@ -395,8 +346,6 @@ window.FwHubSettings = function (ctx) {
       return { ok: false, errors: error.errors || [{ action: id, key: "", message: error.message }], warnings: [] };
     }
   }
-
-  // --- server state: hub.toml and plugins --------------------------------------
 
   async function loadConfig() {
     try {
@@ -424,10 +373,6 @@ window.FwHubSettings = function (ctx) {
     if (dialog.open && view.section === "plugins") renderSection();
   }
 
-  // --- Claude accounts (Agents) ------------------------------------------------------
-
-  // Tokens from `claude setup-token`, stored by the hub (0600 files) and
-  // never shown again: the list has names only.
   const accounts = { list: null, error: "", busy: false, note: "" };
 
   async function loadAccounts() {
@@ -469,8 +414,6 @@ window.FwHubSettings = function (ctx) {
     await loadAccounts();
   }
 
-  // A row of inputs and its button (not a <form>: Settings is one already,
-  // and a nested one is invalid): Enter in an input runs it too.
   function inputGroup(className, inputs, button, run) {
     button.addEventListener("click", run);
     for (const input of inputs) {
@@ -595,7 +538,6 @@ window.FwHubSettings = function (ctx) {
     gear.title = configError ? `Settings: hub.toml is invalid -- ${configError}` : `Settings (${keyOf("settings.open") || "palette"})`;
   }
 
-  // An events push.
   function onPush(message) {
     if (message.type === "settings" && message.rev !== server.rev) load();
     else if (message.type === "config") loadConfig();
@@ -627,8 +569,6 @@ window.FwHubSettings = function (ctx) {
     }
     if (dialog.open && view.section === "plugins") loadPlugins();
   }
-
-  // --- the dialog -------------------------------------------------------------
 
   const SECTIONS = [
     ["appearance", "Appearance"],
@@ -932,8 +872,6 @@ window.FwHubSettings = function (ctx) {
     renderSection();
   }
 
-  // `replace`: the key a click on its chip changes (else the new key is
-  // added).
   function startCapture(a, replace = null) {
     view.capturing = { id: a.id, scope: a.scope, indexed: a.indexed, replace, pending: null, errors: [], warnings: [] };
     renderSection();
@@ -943,8 +881,6 @@ window.FwHubSettings = function (ctx) {
     renderSection();
   }
 
-  // While capturing, every key goes here first (before the hub's
-  // shortcuts and the dialog's own Esc).
   window.addEventListener(
     "keydown",
     async (event) => {
@@ -1191,8 +1127,6 @@ window.FwHubSettings = function (ctx) {
   dialog.addEventListener("close", () => {
     view.capturing = null;
   });
-
-  // --- the keys reference (#dlg-keys), from the keymap in force -------------------
 
   function renderKeysHelp() {
     const list = $("#keys-list");

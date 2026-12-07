@@ -1,41 +1,13 @@
-// flywheel hub: the attention list. Every agent that needs you, across all
-// workspaces, heading the sidebar's Everything list (and the phone's
-// start screen):
-// blocked ones first (longest waiting first), then handoffs agents
-// proposed (each its own row, oldest first, whatever the agent's status
-// and whoever watches it; kept on the session until started or
-// dismissed), then sessions agents asked to start (the same, until
-// started or declined), then sessions agents asked to end or replace
-// (a session they do not own, or a replacement their start policy asks
-// about; the same, until approved or declined), then agents whose turn
-// ended asking you something (telemetry's `asking`: a reply, a decision,
-// or a command only you can run; answered in the row: the reply goes
-// through POST /api/broadcast, typed in now or queued), then prompt queues that
-// stalled (queue.js: the agent exited, a paste was refused), then fan-outs whose graders
-// finished since this browser looked (fanout.js; their candidates' own
-// finished turns are not listed), then finished turns this browser has
-// not looked at (newest first), then flywheel tasks that failed,
-// stranded, stopped, or wait on a gate (flywheel.js; a folder with many
-// is one row, and alerts marked seen in its panel drop out). Tap one to open it (a flywheel row opens its folder's
-// Flywheel panel, a fan-out row its board).
-// Holds (GET /api/holds) of one kind and cause, two or more, are one
-// group row answered at once (POST /api/holds/answer); tapped (always on
-// the start screen) it lists its members, each one can be left out or
-// answered its own way. Their own rows step aside while it shows.
 "use strict";
 
 window.FwHubAttention = function (ctx) {
   const { $, el, morph, icon, age, state, workspaceById, agentStatus, openSession, flywheel, fanout } = ctx;
 
-  // What an asking session's telemetry says it asks (else null).
   function askOf(session, agent) {
     const snap = ctx.telemetryOf ? ctx.telemetryOf(session.id) : null;
     return agent.state === "asking" && snap && snap.ask ? snap.ask : null;
   }
 
-  // What a row says it needs, its kind first, the rest quieter:
-  // "permission: Bash  rm -rf build", "decide: which parser API?",
-  // "done: fix the failing test".
   function needLine(session, agent, ask) {
     const snap = ctx.telemetryOf ? ctx.telemetryOf(session.id) : null;
     const said = (kind, rest) => [`${kind}: `, el("span", { className: "muted", textContent: rest || "" })];
@@ -51,16 +23,10 @@ window.FwHubAttention = function (ctx) {
     return said("done", (snap && snap.turn_title) || "finished its turn");
   }
   const ASK_WORD = { answer: "asks", decide: "decide", run: "run this", handoff: "hand off" };
-  // Lines of a pending handoff's prompt its row shows.
   const HANDOFF_PREVIEW = 4;
-  // Handoff prompts being edited, by session.
   const handoffs = new Map();
-  // Replies being typed, by session: a re-render keeps them.
   const drafts = new Map();
 
-  // Agents that need this browser, most urgent first. A fan-out
-  // candidate's finished turn is not one: the hub grades it, and its
-  // fan-out's row says when the verdicts are in.
   function entries() {
     const out = [];
     const graded = fanout ? fanout.candidateSessions() : new Set();
@@ -68,21 +34,16 @@ window.FwHubAttention = function (ctx) {
       const agent = agentStatus(session);
       if (!agent || (agent.status !== "blocked" && agent.status !== "done")) continue;
       if (agent.status === "done" && graded.has(session.id)) continue;
-      // A handoff accepted: its successor carries the work on, so the
-      // turn that ended asking for it needs nobody.
       const snap = agent.status === "done" && ctx.telemetryOf ? ctx.telemetryOf(session.id) : null;
       if (snap && snap.continued_by) continue;
       const ask = agent.status === "done" ? askOf(session, agent) : null;
       out.push({ session, agent, ask, level: agent.status === "blocked" ? 0 : ask ? 1 : 2 });
     }
     const time = (e) => (e.ask ? e.ask.since : Date.parse(e.agent.since)) || 0;
-    // Blocked and asking: longest waiting first; finished: newest first.
     out.sort((a, b) => a.level - b.level || (a.level < 2 ? time(a) - time(b) : time(b) - time(a)));
     return out;
   }
 
-  // Every pending handoff, oldest first (a new one goes last: the rows
-  // above it never move).
   function handoffEntries() {
     const out = [];
     for (const session of state.sessions) {
@@ -92,8 +53,6 @@ window.FwHubAttention = function (ctx) {
     return out;
   }
 
-  // Every agent start waiting on the operator, oldest first (like
-  // handoffs: a new one goes last).
   function startEntries() {
     const out = [];
     for (const session of state.sessions) {
@@ -103,7 +62,6 @@ window.FwHubAttention = function (ctx) {
     return out;
   }
 
-  // Every agent end or replacement waiting on the operator, oldest first.
   function endEntries() {
     const out = [];
     for (const session of state.sessions) {
@@ -113,35 +71,22 @@ window.FwHubAttention = function (ctx) {
     return out;
   }
 
-  // --- hold groups -------------------------------------------------------
-
   const KIND_WORD = { needs_input: "needs input", awaiting_approval: "approval", permission: "permission", gate: "gate", spec: "spec" };
-  // Groups of two or more holds, as the hub last listed them.
   let holdGroups = [];
-  // Stuck leases (holds `lease:...`): a row each, whatever their count.
   let leaseHolds = [];
-  // Specs with questions open (holds `spec:<id>`): a row each, answered
-  // in the Specs view.
   let specHolds = [];
   const isCred = (h) => /^cred:/.test(h.id);
-  // The operator's earlier answer to a like ask, by hold id (any group,
-  // one hold or more: the hub's `previous`).
   let previousByHold = new Map();
-  // Holds snoozed on the hub (every device): out of the list until then.
   let snoozedHolds = [];
   const snoozedIds = () => new Set(snoozedHolds.map((h) => h.id));
   let holdsSig = "";
   let holdsAt = 0;
   let holdsBusy = false;
-  // Members left out of their group's answer, and members answered their
-  // own way, by hold id; a group's reply being typed, by group key.
   const leftOut = new Set();
   const ownAnswer = new Map();
   const groupDrafts = new Map();
   const groupKey = (g) => `${g.kind}\u0000${g.cause}`;
 
-  // Re-read the holds when what this browser sees waiting changes (and at
-  // most every 20 s otherwise); repaint only when the groups changed.
   function refreshHolds(sig) {
     if (holdsBusy || (sig === holdsSig && Date.now() - holdsAt < 20000)) return;
     holdsBusy = true;
@@ -149,7 +94,6 @@ window.FwHubAttention = function (ctx) {
     ctx
       .api("GET", "/api/holds")
       .then((listed) => {
-        // Holds no session row stands for: stuck leases, lapsed credentials.
         const isLease = (h) => /^(lease|cred):/.test(h.id);
         const isSpec = (h) => /^spec(-build)?:/.test(h.id);
         const leases = (listed.groups || []).flatMap((g) => (g.holds || []).filter(isLease));
@@ -181,7 +125,6 @@ window.FwHubAttention = function (ctx) {
       });
   }
 
-  // Hold ids (and permission-blocked sessions) a group stands for.
   function grouped() {
     const ids = new Set();
     const blocked = new Set();
@@ -194,8 +137,6 @@ window.FwHubAttention = function (ctx) {
     return { ids, blocked };
   }
 
-  // The line saying how the operator answered a like ask before, with
-  // the one step that gives that answer again (`give`).
   function previousLine(previous, give) {
     if (!previous) return null;
     const who = previous.session_name ? ` for ${previous.session_name}` : "";
@@ -207,7 +148,6 @@ window.FwHubAttention = function (ctx) {
     );
   }
 
-  // Snooze holds for an hour (minutes 0: wake them), then re-read.
   async function snooze(ids, minutes = 60) {
     try {
       await ctx.api("POST", "/api/holds/snooze", { holds: ids, minutes });
@@ -224,7 +164,6 @@ window.FwHubAttention = function (ctx) {
   const laterButton = (ids) =>
     el("button", { type: "button", className: "chip attn-later", textContent: "Later", title: "Snooze for an hour, on every device", onclick: () => snooze(ids) });
 
-  // The line for what is snoozed: how many, and the step that wakes them.
   function snoozedRow() {
     const n = snoozedHolds.length;
     return el(
@@ -271,7 +210,6 @@ window.FwHubAttention = function (ctx) {
     }
   }
 
-  // A member's own answer: approvals and gates pick, asks type.
   function memberChoice(g, h) {
     if (g.kind === "permission") return null;
     if (g.kind === "needs_input") {
@@ -296,27 +234,17 @@ window.FwHubAttention = function (ctx) {
     );
   }
 
-  // What tells a member from the rest: its session (when they differ)
-  // and its question without the asker's name or the start's kind
-  // ("\"w1\": task 1").
   function memberText(g, h) {
     const sessions = new Set(g.holds.map((m) => m.session || m.folder || ""));
     const name = sessions.size > 1 ? h.session_name || (h.folder || "").split("/").pop() : null;
     let text = h.question || "";
     if (h.session_name && text.startsWith(`${h.session_name} asks to `)) text = text.slice(`${h.session_name} asks to `.length);
-    // A start's kind is the same down the group: what tells them apart is
-    // the name and the task.
     text = text.replace(/^start an? \S+ session /, "");
     return { name, text };
   }
 
-
-  // Groups opened in the sidebar (the start screen shows every group open).
   const groupOpen = new Set();
 
-  // One group: a line like the others (its count, its cause, its kind,
-  // since when; who it is under it), then, once tapped (always on the
-  // start screen), its members and the answer for them all.
   function groupRow(g, full) {
     const key = groupKey(g);
     const open = full || groupOpen.has(key);
@@ -427,8 +355,6 @@ window.FwHubAttention = function (ctx) {
     return el("li", { dataset: { id: `group:${key}` }, className: "attn-group open" }, head, el("div", { className: "attn-ask attn-pending" }, members, actions));
   }
 
-  // A worktree session's branch (the badge cache's, else the one it was
-  // cut on): which of an agent's parallel tasks this is.
   const branchOf = (session) =>
     session.worktree ? (session.git && session.git.branch) || session.worktree.branch : null;
 
@@ -452,11 +378,6 @@ window.FwHubAttention = function (ctx) {
     }
   }
 
-  // Start a handoff: a new session in the same directory continues the
-  // work; it opens. `pending`: the kept handoff (its prompt and name
-  // unless `edits` change them); none: a handoff from before they were
-  // kept, from `edits.prompt`. A successor that still runs makes the hub
-  // refuse (409); the operator may start another anyway.
   async function startSuccessor(session, pending, edits, button) {
     if (button) button.disabled = true;
     try {
@@ -481,7 +402,6 @@ window.FwHubAttention = function (ctx) {
       }
       handoffs.delete(session.id);
       ctx.toast(`Started ${next.name}, continuing ${session.name}`);
-      // The new session is listed before it is opened.
       if (ctx.refresh) await ctx.refresh();
       openSession(next.id);
       return true;
@@ -514,8 +434,6 @@ window.FwHubAttention = function (ctx) {
     }
   }
 
-  // The review sheet (shared by handoffs and agent starts), worded for
-  // one of them.
   function sheet(kicker, title, startTitle) {
     const dialog = $("#dlg-successor");
     if (!dialog) return null;
@@ -525,8 +443,6 @@ window.FwHubAttention = function (ctx) {
     return dialog;
   }
 
-  // Review a handoff in a large editor: its name and whole prompt, then
-  // Start.
   function review(session, pending) {
     const dialog = sheet("handoff", "Start the new session", "Start it here with this prompt; it continues the old session's work");
     if (!dialog) return;
@@ -557,8 +473,6 @@ window.FwHubAttention = function (ctx) {
     text.scrollTop = 0;
   }
 
-  // Start a session an agent asked for (limits are checked again); the
-  // agent is told. `edits`: a changed prompt or name from Review.
   async function approveStart(session, pending, edits, button) {
     if (button) button.disabled = true;
     try {
@@ -598,7 +512,6 @@ window.FwHubAttention = function (ctx) {
     }
   }
 
-  // Where a requested session runs, in a few words.
   function startWhere(session, pending) {
     const dir = (path) => String(path || "").split("/").filter(Boolean).pop() || path;
     const bits = [pending.folder ? `in ${dir(pending.folder)}` : `in ${session.name}'s folder`];
@@ -632,8 +545,6 @@ window.FwHubAttention = function (ctx) {
     text.scrollTop = 0;
   }
 
-  // A waiting agent start's row: who asks, the new session's name, where
-  // it runs, the prompt's first lines, and Decline / Review / Start.
   function startRow({ session, start: pending }) {
     const workspace = workspaceById(session.workspace_id);
     const active = state.attached === session.id;
@@ -710,10 +621,6 @@ window.FwHubAttention = function (ctx) {
     );
   }
 
-  // A lease held past its stuck threshold while sessions wait: who holds
-  // it, for how long, what its process is doing, who waits; Keep waiting
-  // or Release (confirmed: it breaks the lease and sends SIGTERM to the
-  // holder's process group).
   function leaseRow(h) {
     const resource = h.cause.replace(/^lease /, "").replace(/ stuck$/, "");
     const keep = el("button", {
@@ -765,8 +672,6 @@ window.FwHubAttention = function (ctx) {
     );
   }
 
-  // A spec with questions open: its row opens the Specs view on it (the
-  // questions are answered there, one at a time, not inline).
   function specRow(h) {
     const id = h.id.replace(/^spec:/, "");
     const open = parseInt(h.question, 10);
@@ -798,8 +703,6 @@ window.FwHubAttention = function (ctx) {
     );
   }
 
-  // A spec whose build stopped: the reason, and Retry (a fresh builder for
-  // that task) or Withdraw (no further task starts).
   function buildRow(h) {
     const id = h.id.replace(/^spec-build:/, "");
     const withdraw = el("button", {
@@ -861,9 +764,6 @@ window.FwHubAttention = function (ctx) {
     );
   }
 
-  // A check watch whose output says its credentials expired: only the
-  // operator can log in again. Logged in runs the check at once (the row
-  // goes when it reads clean); Stop watching disarms it.
   function credRow(h) {
     const stop = el("button", {
       type: "button",
@@ -926,7 +826,6 @@ window.FwHubAttention = function (ctx) {
     } finally {
       if (button) button.disabled = false;
       holdsAt = 0;
-      // The check runs within a second; read again after it.
       setTimeout(() => {
         holdsAt = 0;
         refreshHolds(holdsSig);
@@ -994,10 +893,6 @@ window.FwHubAttention = function (ctx) {
     }
   }
 
-  // An end (or replacement) an agent asks for: who asks, which session,
-  // why it waits on you, the final prompt's first lines, and Decline /
-  // Approve. Approving starts the end: it still waits for the session's
-  // turn to finish and nothing to run.
   function endRow({ session, end: pending }) {
     const workspace = workspaceById(session.workspace_id);
     const active = state.attached === session.id;
@@ -1068,8 +963,6 @@ window.FwHubAttention = function (ctx) {
     );
   }
 
-  // A pending handoff's row: who proposes it, the new session's name, why,
-  // the prompt's first lines, and Start / Review / Dismiss.
   function handoffRow({ session, handoff: pending }) {
     const workspace = workspaceById(session.workspace_id);
     const active = state.attached === session.id;
@@ -1146,9 +1039,6 @@ window.FwHubAttention = function (ctx) {
     );
   }
 
-  // A handoff from before they were kept on the session (its telemetry
-  // ask): the new session's prompt, editable, and the button that starts
-  // it.
   function handoffBox(session, ask) {
     const area = el("textarea", {
       className: "attn-handoff-text",
@@ -1168,8 +1058,6 @@ window.FwHubAttention = function (ctx) {
     return el("div", { className: "attn-handoff attn-reply" }, area, start);
   }
 
-  // An ask answered in place: its command to copy, its options to pick,
-  // and a one-line reply.
   function askBox(session, ask) {
     const field = el("input", {
       type: "text",
@@ -1191,9 +1079,6 @@ window.FwHubAttention = function (ctx) {
       field,
       el("button", { type: "submit", className: "slab attn-send", textContent: "Send" }),
     );
-    // What it concerns, said on the card itself: the question in full,
-    // the session it is about, the context it gave (else the closing
-    // message of the turn that asked), and what it recommends.
     const aboutSession = ask.about
       ? state.sessions.find((s) => s.id === ask.about || s.name === ask.about)
       : null;
@@ -1242,7 +1127,6 @@ window.FwHubAttention = function (ctx) {
           )
         : null,
       ask.kind === "handoff" && ask.prompt ? handoffBox(session, ask) : null,
-      // Its choices, then Later (snooze it an hour).
       el(
         "div",
         { className: "attn-options" },
@@ -1261,11 +1145,6 @@ window.FwHubAttention = function (ctx) {
     );
   }
 
-  // One agent that needs you: its dot, its name, what it needs and since
-  // when; what it asks under it (two lines at most). Its reply box opens
-  // under the attached one in the sidebar, under every ask on the start
-  // screen (`full`). Its other facts are the inspector's (hover, the row's
-  // I, `fw hub ls`).
   function row({ session, agent, ask }, full) {
     const active = state.attached === session.id;
     const look = ctx.statusLook ? ctx.statusLook(session) : { dot: ask ? "asking" : agent.state };
@@ -1310,8 +1189,6 @@ window.FwHubAttention = function (ctx) {
     );
   }
 
-  // Finished turns nobody here has looked at: one quiet line (newest
-  // first), their rows under it once tapped.
   let finishedOpen = false;
   function finishedRows(done, full) {
     if (!done.length) return [];
@@ -1336,7 +1213,6 @@ window.FwHubAttention = function (ctx) {
     ];
   }
 
-  // A flywheel task that needs you: opens its folder's panel.
   function flywheelRow({ folder, label, alert, count }) {
     return el(
       "li",
@@ -1372,27 +1248,15 @@ window.FwHubAttention = function (ctx) {
     );
   }
 
-  // The sidebar's list, and the phone's start screen (no session open:
-  // the drawer is closed, so the list is the screen; app.css shows it on
-  // narrow screens only).
-  // A reply being typed is never torn down under the user: the render
-  // waits for the field to lose focus.
   let held = false;
-  // The sessions the list shows now (frozen with it while a reply is
-  // typed): the Everything list leaves out exactly these, so a session is
-  // never in both.
   let shown = new Set();
-  // Pending handoffs and agent starts the list shows now (rows of their
-  // own: their sessions stay in the Everything list).
   let pendingCount = 0;
   const typing = () => !!(document.activeElement && document.activeElement.closest(".attn-reply"));
   document.addEventListener("focusout", (event) => {
     if (!held || !event.target.closest || !event.target.closest(".attn-reply")) return;
-    // Focus moving to the row's own Send button is not leaving it.
     setTimeout(() => {
       if (held && !typing()) {
         held = false;
-        // The whole sidebar: the list below follows what this shows.
         if (ctx.rerender) ctx.rerender();
         else render();
       }
@@ -1409,23 +1273,17 @@ window.FwHubAttention = function (ctx) {
     const passed = handoffEntries();
     const allStarts = startEntries();
     const allEnds = endEntries();
-    // What waits changed: re-read the holds (their groups).
     refreshHolds(
       [
         ...all.filter((e) => e.level < 2).map((e) => `${e.session.id}:${e.ask ? e.ask.since : e.agent.since}`),
         ...allStarts.map((e) => e.start.id),
         ...allEnds.map((e) => e.end.id),
-        // A lease turning stuck (or not) shows on its sessions' views.
         ...state.sessions.flatMap((s) => ((s.leases && s.leases.stuck) || []).map((x) => x.lease.id)),
-        // So does a check's login lapsing (or coming back).
         ...state.sessions.flatMap((s) => s.lapsed || []),
         flywheel ? flywheel.attention().length : 0,
-        // A spec asking (or done asking) is a hold too.
         ctx.specSignature ? ctx.specSignature() : "",
       ].join(","),
     );
-    // Rows a group stands for step aside.
-    // So do the snoozed ones.
     const inGroup = grouped();
     const asleep = snoozedIds();
     const away = (id) => inGroup.ids.has(id) || asleep.has(id);
@@ -1445,7 +1303,6 @@ window.FwHubAttention = function (ctx) {
       if (!root) continue;
       const any = leaseHolds.length || specHolds.length || groups.length || list.length || passed.length || starts.length || ends.length || loop.length || graded.length || queues.length || snoozedHolds.length;
       const full = root.id === "empty-attention";
-      // The start screen says so when nothing waits; the sidebar hides.
       root.hidden = !any && !full;
       morph(
         root,
@@ -1463,7 +1320,6 @@ window.FwHubAttention = function (ctx) {
     const asking = list.filter((e) => e.level === 1).length;
     const failed = list.filter((e) => e.level === 2 && e.agent.state === "failed").length;
     const alerts = loop.reduce((n, e) => n + (e.count || 1), 0);
-    // The heading's counts, on one line.
     const said = [
       specs.filter((h) => !/^spec-build:/.test(h.id)).length ? `${specs.filter((h) => !/^spec-build:/.test(h.id)).length} spec${specs.filter((h) => !/^spec-build:/.test(h.id)).length === 1 ? "" : "s"} asking` : "",
       specs.filter((h) => /^spec-build:/.test(h.id)).length ? `${specs.filter((h) => /^spec-build:/.test(h.id)).length} build${specs.filter((h) => /^spec-build:/.test(h.id)).length === 1 ? "" : "s"} stopped` : "",
@@ -1490,8 +1346,6 @@ window.FwHubAttention = function (ctx) {
         el("span", { className: "attn-title", textContent: "Needs you" }),
         el("span", { className: "attn-count", textContent: said, title: said }),
       ),
-      // Blocked agents, handoffs, asks, then fan-out verdicts, then
-      // finished turns.
       el(
         "ul",
         { className: "attn-list" },
@@ -1505,7 +1359,6 @@ window.FwHubAttention = function (ctx) {
         list.filter((e) => e.level === 1).map((e) => row(e, full)),
         queues.map((s) => ctx.queue().attentionRow(s)),
         graded.map((f) => fanout.attentionRow(f)),
-        // A failed turn is acted on: a row of its own, not folded.
         list.filter((e) => e.level === 2 && e.agent.state === "failed").map((e) => row(e, full)),
         finishedRows(list.filter((e) => e.level === 2 && e.agent.state !== "failed"), full),
         loop.map(flywheelRow),
@@ -1514,7 +1367,6 @@ window.FwHubAttention = function (ctx) {
     ];
   }
 
-  // Ages tick while the list shows.
   setInterval(() => {
     if (document.visibilityState === "visible" && !$("#attention").hidden) {
       if (ctx.tick) ctx.tick();

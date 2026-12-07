@@ -1,17 +1,3 @@
-//! Leases over HTTP (see [`crate::leases`]): `GET /api/leases` (every
-//! lease and wait, `?resource=` one's), `POST /api/leases` (ask; waits in
-//! the call up to `wait_secs`, at most `block_secs` (50 s): 200 granted or renewed, 202
-//! still in line with its waiter, 409 busy when it would not wait),
-//! `GET /api/leases/waiters/{id}?wait=` (collect a wait's grant: 200,
-//! 202 still waiting, 404 gone), `DELETE /api/leases/waiters/{id}` (take
-//! a wait back), `POST /api/leases/{id}/renew` `{holder?, ttl_secs?}`,
-//! and `POST /api/leases/{id}/release` `{holder?, break?}` (break: the
-//! operator ends another's).
-//!
-//! The caller is the operator (the hub token) or, with `holder`, a
-//! process it names (`fw hub lease`): its host, pid, start time, and the
-//! session it runs in (`FLYWHEEL_HUB_SESSION`), whose end drops it.
-
 use super::{ApiJson, ApiQuery, ApiResult, AppState, blocking};
 use crate::hub::leases::Outcome;
 use crate::leases::{Ask, DEFAULT_TTL_SECS, Holder, MAX_BLOCK_SECS, Mode};
@@ -28,7 +14,6 @@ pub(super) struct LeaseFilter {
     resource: Option<String>,
 }
 
-/// A process holding leases, as `fw hub lease` names itself.
 #[derive(Deserialize, Clone)]
 pub(super) struct ProcessHolder {
     host: String,
@@ -43,8 +28,6 @@ pub(super) struct ProcessHolder {
 
 impl ProcessHolder {
     fn holder(&self, hub: &crate::hub::Hub) -> Result<Holder, crate::hub::HubError> {
-        // A session of another hub (the process runs inside one, and asks
-        // this hub) is not one this hub can wait on: the process alone.
         let session = self
             .session
             .as_deref()
@@ -77,8 +60,6 @@ pub(super) struct NewLease {
     note: Option<String>,
     #[serde(default)]
     holder: Option<ProcessHolder>,
-    /// How long to wait inside this call (default and most: 50 s); the
-    /// rest of `wait_secs` is waited by collecting the waiter.
     #[serde(default)]
     block_secs: Option<u32>,
 }
@@ -94,7 +75,6 @@ pub(super) struct ByHolder {
     holder: Option<ProcessHolder>,
     #[serde(default)]
     ttl_secs: Option<u32>,
-    /// Release: the operator ends another's lease.
     #[serde(default, rename = "break")]
     break_it: bool,
 }

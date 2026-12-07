@@ -1,9 +1,3 @@
-/* flywheel hub -- fw eval (evals.js): the Flywheel drawer's Evals rows and
- * the run board. Built on the fan-out sheet (.fo-*) and the drawer's run
- * rows and lights (.fw-*); the marks reuse the lifecycle colors: pass =
- * the loop's green, fail = alert, suspect = brass, contaminated / voided
- * = alert outlined, infra = muted, pending = an empty ring. */
-
 .ev-run .ev-bar { margin: .35rem 0 0 7.2rem; height: 4px; }
 
 .ev-sheet {
@@ -13,7 +7,6 @@
   overflow: hidden;
 }
 .ev-sheet[open] { display: flex; flex-direction: column; }
-/* One column that never grows past the sheet: wide tables scroll inside. */
 .ev-body { grid-template-columns: minmax(0, 1fr); }
 .ev-scroll { overflow-x: auto; scrollbar-width: thin; }
 .ev-block h3 { margin: 0 0 .4rem; color: var(--ink-2); font-size: 10.5px; font-weight: 600; letter-spacing: .12em; text-transform: uppercase; }
@@ -119,7 +112,6 @@
   .ev-run .ev-bar { margin-left: 0; }
 }
 
-/* The empty state: the drawer's empty text, with copyable commands. */
 .ev-empty p { margin: 0 0 .35rem; }
 .ev-steps { margin: 0 0 .35rem; padding-left: 1.2rem; display: grid; gap: .3rem; }
 .ev-copy {

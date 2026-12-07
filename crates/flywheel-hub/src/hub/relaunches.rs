@@ -1,28 +1,3 @@
-//! Relaunch on upgrade: a live `fw hub upgrade` keeps every session's
-//! process, so an agent keeps the MCP tools and hooks its old hub gave it.
-//! The new hub marks each agent session it took over stale
-//! ([`Hub::mark_stale`]) and relaunches it in place, resuming its
-//! conversation (same id, name, and folder), once it is safe:
-//!
-//! * never mid-flight: only at rest ([`Hub::at_rest`] with its shown
-//!   state done, idle, or failed: not working, compacting, asking,
-//!   blocked, or with subagents in the background), its last turn ended
-//!   (an `idle_prompt` inside a turn is not its end), nothing it started
-//!   still running, and no prompt sent to it still unstarted;
-//! * one at a time, the next once the last one's new process reported;
-//! * before its queue delivers again: the queue holds while a relaunch is
-//!   due or under way ([`Hub::relaunch_hold`]), so the next prompt reaches
-//!   the new process.
-//!
-//! Never relaunched (the note stays): a session opted out (`fw hub
-//! relaunch --never`), an upgrade with `--relaunch off`, one whose
-//! conversation cannot be resumed, one ending. With `--relaunch idle` only
-//! sessions at rest right after the upgrade go. A relaunch that fails
-//! leaves the session exited with the reason on its note and timeline; it
-//! never starts a blank conversation. A session busy for hours just keeps
-//! its note. Driven from the queue's thread ([`Hub::relaunch_tick`]),
-//! before the queue's own tick.
-
 use super::{Hub, HubEvent};
 use crate::agent::SessionKind;
 use crate::state::{RelaunchMode, SessionRecord, Stale};
@@ -31,31 +6,17 @@ use crate::telemetry::{Draft, What, now_ms};
 use chrono::{DateTime, Utc};
 use std::time::{Duration, Instant};
 
-/// With `--relaunch idle`: how long after the upgrade a session may come
-/// to rest and still be relaunched.
 const IDLE_GRACE: Duration = Duration::from_secs(10);
-/// How long a hung-up session may take to exit before the relaunch is
-/// given up (its kill escalates to SIGKILL after [`super::KILL_GRACE`]).
 const EXIT_WAIT: Duration = Duration::from_secs(30);
-/// The longest the next relaunch waits for the last one's new process to
-/// report.
 const PACE: Duration = Duration::from_secs(30);
-/// How long a look at the processes an agent started stands (the look
-/// walks `/proc`).
 const PROCESS_LOOK: Duration = Duration::from_secs(10);
 
-/// What relaunching after an upgrade remembers between ticks (in memory:
-/// the record keeps what must survive a handoff).
 #[derive(Debug, Default)]
 pub(crate) struct RelaunchRuntime {
-    /// The last relaunch: its session and when.
     last: Option<(String, Instant)>,
-    /// Per session, the last look at the processes its agent started:
-    /// the rest it was taken in (status since), when, and what ran.
     processes: std::collections::HashMap<String, (DateTime<Utc>, Instant, Option<String>)>,
 }
 
-/// The note a stale session carries, for people (`ls`, `session_status`).
 pub fn stale_note(stale: &Stale) -> String {
     match &stale.held {
         Some(why) => format!("relaunch pending (not automatic: {why})"),
@@ -67,7 +28,6 @@ pub fn stale_note(stale: &Stale) -> String {
     }
 }
 
-/// What the timeline says of a relaunch.
 fn why_text(stale: &Stale) -> String {
     match &stale.cause {
         Some(cause) => cause.clone(),
@@ -82,9 +42,6 @@ impl Hub {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Mark every running agent session stale: its process was taken over
-    /// from the hub at flywheel `from` (a live upgrade). Returns how many,
-    /// and the mode they relaunch by.
     pub fn mark_stale(&self, from: &str) -> (usize, RelaunchMode) {
         let mode = self.options.relaunch_on_upgrade;
         let marked = self.mark(from, None, mode, (&[], &[]), false).len();
@@ -98,11 +55,6 @@ impl Hub {
         (marked, mode)
     }
 
-    /// Relaunch the running agent sessions `ids` (empty: every one, of
-    /// `kinds`; empty: every kind) in place at their next safe point, the
-    /// way an upgrade does, `cause` on each one's timeline. Returns each
-    /// session marked: its name and why it is not relaunched on its own
-    /// (`None`: it is).
     pub fn relaunch_all(
         &self,
         kinds: &[SessionKind],
@@ -125,9 +77,6 @@ impl Hub {
         marked
     }
 
-    /// Mark the running agent sessions `ids` (empty: all) of `kinds`
-    /// (empty: every kind) stale; returns each one marked, by name, with
-    /// why it is held.
     fn mark(
         &self,
         from: &str,
@@ -152,7 +101,6 @@ impl Hub {
             let saved = self
                 .store()
                 .update_session(&record.id, |r| match r.stale.as_mut() {
-                    // A relaunch under way carries on.
                     Some(stale) if stale.hung_up_at.is_some() => {}
                     _ => {
                         r.stale = Some(Stale {
@@ -180,8 +128,6 @@ impl Hub {
         marked
     }
 
-    /// Why stale `record` is never relaunched on its own (`None`: it is,
-    /// at its next safe point).
     fn relaunch_held(&self, record: &SessionRecord, mode: RelaunchMode) -> Option<String> {
         if record.never_relaunch {
             return Some("opted out: `fw hub relaunch --auto` opts it back in".to_owned());
@@ -201,8 +147,6 @@ impl Hub {
         None
     }
 
-    /// Opt session `id` out of relaunches after upgrades (`never`), or
-    /// back in.
     pub fn set_never_relaunch(
         &self,
         id: &str,
@@ -217,12 +161,9 @@ impl Hub {
         Ok(self.view(record))
     }
 
-    /// Why stale `record` cannot be relaunched right now (it is not at a
-    /// safe point), else `Ok`.
     fn relaunch_ready(&self, record: &SessionRecord) -> Result<(), String> {
         self.at_rest(record, true)?;
         if record.stale.as_ref().is_some_and(|s| s.now) {
-            // "Relaunch now": what its agent started goes with it.
             return Ok(());
         }
         let since = self
@@ -250,8 +191,6 @@ impl Hub {
         }
     }
 
-    /// Why session `record`'s queue holds for a relaunch after an upgrade:
-    /// one is under way, or due now (it is stale and at a safe point).
     pub(crate) fn relaunch_hold(&self, record: &SessionRecord) -> Option<&'static str> {
         let stale = record.stale.as_ref()?;
         if stale.hung_up_at.is_some() {
@@ -275,9 +214,6 @@ impl Hub {
         }
     }
 
-    /// One look at every stale session; whether to look again in a tick
-    /// (one may be relaunched yet). Runs on the queue's thread, before
-    /// its tick.
     pub(crate) fn relaunch_tick(self: &Arc<Self>) -> bool {
         let stale: Vec<SessionRecord> = self
             .store()
@@ -300,7 +236,6 @@ impl Hub {
         let mut candidates = Vec::new();
         for record in stale {
             if !record.state.is_running() || !record.runs_agent() {
-                // Exited or restored meanwhile: its next process is new.
                 let _ = self.store().update_session(&record.id, |r| r.stale = None);
                 changed = true;
                 continue;
@@ -361,8 +296,6 @@ impl Hub {
         true
     }
 
-    /// Record why stale `record` waits for its relaunch; whether that
-    /// changed.
     fn note_wait(&self, record: &SessionRecord, why: &str) -> bool {
         let stale = record.stale.as_ref();
         if stale.and_then(|s| s.waits.as_deref()) == Some(why) {
@@ -372,8 +305,6 @@ impl Hub {
         true
     }
 
-    /// Whether the last relaunch's new process has yet to report (the next
-    /// waits for it, at most [`PACE`]).
     fn pacing(&self) -> bool {
         let last = self.relaunches().last.clone();
         let Some((id, at)) = last else {
@@ -389,8 +320,6 @@ impl Hub {
         true
     }
 
-    /// Hang stale `record` up for its relaunch, looked at again under the
-    /// paste turn (nothing types into it meanwhile).
     fn begin_relaunch(&self, record: &SessionRecord) {
         let runtime = self.queue_runtime();
         let _turn = runtime.paste_turn();
@@ -409,8 +338,6 @@ impl Hub {
             fresh.id,
             fresh.stale.as_ref().map(why_text).unwrap_or_default()
         );
-        // What its agent started goes with it, outside its terminal too:
-        // a "relaunch now" must not leave a server holding its port.
         let processes = self.end_processes(&fresh);
         if let Err(e) = self.hang_up_with_its_work(&fresh, &processes) {
             let why = format!("it could not be hung up: {e}");
@@ -423,8 +350,6 @@ impl Hub {
         self.emit(HubEvent::Sessions);
     }
 
-    /// The relaunch of `record` under way: once its process exited, start
-    /// it again resuming its conversation; give up when it does not exit.
     fn finish_relaunch(self: &Arc<Self>, record: &SessionRecord) {
         let Some(stale) = record.stale.clone() else {
             return;
@@ -450,8 +375,6 @@ impl Hub {
             return;
         }
         let size = self.live_session(&record.id).map(|pty| pty.size());
-        // Its conversation is looked for again: a relaunch never starts a
-        // blank one.
         let result = if self.conversation_exists(record) {
             self.restart_in_place(&record.id, size.map(|s| s.0), size.map(|s| s.1), true)
                 .map_err(|e| e.to_string())
@@ -499,32 +422,21 @@ impl Hub {
     }
 }
 
-/// How long an agent CLI's own update may take.
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(300);
-/// How long `PROGRAM --version` may take.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
-/// How much of an update's output is kept (its tail).
 const UPDATE_TAIL: usize = 2000;
 
-/// An agent CLI updated before a relaunch of every session.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AgentUpdate {
-    /// `claude`.
     pub kind: String,
-    /// The program run, resolved on `PATH`.
     pub program: String,
-    /// `PROGRAM --version` before and after (`None`: unknown).
     pub before: Option<String>,
     pub after: Option<String>,
-    /// Whether the update exited 0.
     pub ok: bool,
-    /// The tail of its output, or why it did not run.
     pub output: String,
 }
 
 impl AgentUpdate {
-    /// One line for people: `Claude Code 2.1.3 -> 2.1.5`, `... already
-    /// at 2.1.5`, `... update failed: WHY`.
     pub fn summary(&self) -> String {
         let name = if self.kind == "claude" {
             "Claude Code"
@@ -554,8 +466,6 @@ impl AgentUpdate {
 }
 
 impl Hub {
-    /// Update Claude Code (`claude update`, the program sessions launch) on
-    /// this machine; running sessions keep their process until relaunched.
     pub fn update_claude(&self) -> AgentUpdate {
         let program = self
             .options
@@ -590,17 +500,11 @@ impl Hub {
     }
 }
 
-/// What a relaunch of every session did (`fw hub relaunch --all`).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RelaunchAll {
-    /// The agent CLIs updated first (`--update`).
     pub updates: Vec<AgentUpdate>,
-    /// Whether sessions were marked: not when an update failed.
     pub relaunched: bool,
-    /// Each session marked: its name, and why it is not relaunched on its
-    /// own (`None`: at its next safe point).
     pub sessions: Vec<RelaunchAllSession>,
-    /// One line for people.
     pub message: String,
 }
 
@@ -612,10 +516,6 @@ pub struct RelaunchAllSession {
 }
 
 impl Hub {
-    /// Update Claude Code first when `update`, then relaunch the running
-    /// agent sessions `ids` (empty: every one, of `kinds`; empty: every
-    /// kind) at their next safe point. A failed update relaunches nothing;
-    /// an id that is not a running agent session refuses them all.
     pub fn relaunch_every(
         &self,
         update: bool,
@@ -696,7 +596,6 @@ impl Hub {
     }
 }
 
-/// The `major.minor.patch` `PROGRAM --version` prints.
 fn version_of(program: &std::path::Path, out: &std::path::Path) -> Option<String> {
     let (ok, output) = run_capped(program, &["--version"], out, VERSION_TIMEOUT).ok()?;
     if !ok {
@@ -708,8 +607,6 @@ fn version_of(program: &std::path::Path, out: &std::path::Path) -> Option<String
     Some(format!("{major}.{minor}.{patch}"))
 }
 
-/// Run `program args` (stdin closed, output into `out`), killed at
-/// `timeout`: whether it exited 0, and the tail of its output.
 fn run_capped(
     program: &std::path::Path,
     args: &[&str],

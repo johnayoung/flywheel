@@ -1,9 +1,3 @@
-//! Session labels end to end over a real hub on 127.0.0.1:0: labels given
-//! at creation, the hub's `fw.*` keys, set and unset, conditional sets
-//! (a claim: the first wins, the rest get 409 and change nothing), the
-//! sessions list filtered by label, each change in the session's
-//! telemetry log, and a broadcast routed by label.
-
 use crate::support;
 
 use flywheel_hub::{Hub, HubOptions, ServerOptions, serve};
@@ -129,7 +123,6 @@ async fn labels_are_set_claimed_filtered_logged_and_route_a_broadcast() {
         assert_eq!(made["labels"]["fw.kind"], kind, "the hub's own key");
         ids.push(made["id"].as_str().unwrap().to_owned());
     }
-    // fw.* keys and bad values are refused at creation and later.
     let (status, _) = t
         .call(
             Method::POST,
@@ -152,19 +145,16 @@ async fn labels_are_set_claimed_filtered_logged_and_route_a_broadcast() {
     assert_eq!(t.labelled("team=web|api,fw.kind=shell").await, ["a", "b"]);
     assert_eq!(t.labelled("owner").await, Vec::<String>::new());
 
-    // A claim: the first wins; the second is refused and changes nothing.
     let claim = |who: &str| json!({ "labels": { "owner": who }, "if_unset": true });
     let won = t.ok(Method::PATCH, &a, Some(claim("lead-1"))).await;
     assert_eq!(won["labels"]["owner"], "lead-1");
     let (status, lost) = t.call(Method::PATCH, &a, Some(claim("lead-2"))).await;
     assert_eq!(status, StatusCode::CONFLICT, "{lost}");
     assert_eq!(lost["error"], "owner is already lead-1");
-    // Handed on only by whoever holds it.
     let pass = json!({ "labels": { "owner": "lead-2" }, "if": "lead-1" });
     t.ok(Method::PATCH, &a, Some(pass.clone())).await;
     let (status, _) = t.call(Method::PATCH, &a, Some(pass)).await;
     assert_eq!(status, StatusCode::CONFLICT);
-    // Unset.
     let unset = t
         .ok(
             Method::PATCH,
@@ -175,7 +165,6 @@ async fn labels_are_set_claimed_filtered_logged_and_route_a_broadcast() {
     assert!(unset["labels"].get("team").is_none());
     assert_eq!(t.labelled("team=web").await, ["c"]);
 
-    // Each change is in the session's telemetry log.
     t.hub.telemetry().flush();
     let events = t
         .ok(
@@ -196,7 +185,6 @@ async fn labels_are_set_claimed_filtered_logged_and_route_a_broadcast() {
     assert_eq!(changes[2]["body"]["before"]["owner"], "lead-1");
     assert_eq!(changes[3]["body"]["set"]["team"], Value::Null);
 
-    // A broadcast by label reaches the labelled agents only.
     let sent = t
         .ok(
             Method::POST,

@@ -1,8 +1,3 @@
-//! Session recording end to end: a real hub on 127.0.0.1:0, real PTYs.
-//! Recordings parse back as asciinema v2 with monotonic times, resize
-//! events, and the output in order; they rotate at their per-file cap,
-//! the directory keeps to its cap, and a recording ends with its process.
-
 use crate::support;
 
 use flywheel_hub::record::{RecordLimits, parse_cast};
@@ -136,8 +131,6 @@ impl TestHub {
         }
     }
 
-    /// Wait until the newest part of recording `base` holds `needle`
-    /// (written out: the recorder flushes once it has caught up).
     async fn recorded(&self, base: &str, needle: &str) {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -203,7 +196,6 @@ fn monotonic(events: &[(f64, String, String)]) -> bool {
     events.windows(2).all(|w| w[0].0 <= w[1].0) && events.iter().all(|e| e.0 >= 0.0)
 }
 
-/// The time of the first output event containing `needle`.
 fn time_of(events: &[(f64, String, String)], needle: &str) -> f64 {
     events
         .iter()
@@ -229,18 +221,15 @@ async fn a_recording_is_valid_asciinema_with_timing_and_resizes() {
         "{name}"
     );
     assert_eq!(started["recording"]["active"], true);
-    // Starting again is the same recording.
     let (status, again) = hub
         .post(&format!("/api/sessions/{sid}/record/start"), json!({}))
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(again["recording"]["name"], name.as_str());
     assert_eq!(again["started"], false);
-    // The session says so; a recorder is not a client.
     let session = hub.get(&format!("/api/sessions/{sid}")).await;
     assert_eq!(session["recording"], name.as_str());
     assert_eq!(session["live"]["clients"], 0, "{session}");
-    // The file is private.
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(hub.recordings_dir().join(&name))
@@ -253,7 +242,6 @@ async fn a_recording_is_valid_asciinema_with_timing_and_resizes() {
     hub.type_line(&sid, "echo first-$((2+3))").await;
     hub.screen_shows(&sid, "first-5").await;
     tokio::time::sleep(Duration::from_millis(400)).await;
-    // A viewer resizes: recorded in order with the output.
     let mut request = format!("ws://{}/api/sessions/{sid}/ws", hub.addr)
         .into_client_request()
         .unwrap();
@@ -281,10 +269,8 @@ async fn a_recording_is_valid_asciinema_with_timing_and_resizes() {
     }
     hub.type_line(&sid, "echo second-$((3+4))").await;
     hub.screen_shows(&sid, "second-7").await;
-    // Mid-recording, the download is what was written so far.
     let partial = parse_cast(&hub.download(&name).await).unwrap();
     assert!(partial.output().contains("first-5"));
-    // A recording being written cannot be deleted.
     let (status, _) = hub
         .call(
             reqwest::Method::DELETE,
@@ -320,7 +306,6 @@ async fn a_recording_is_valid_asciinema_with_timing_and_resizes() {
     assert_eq!(cast.header["x_fw_hub"]["session_id"], sid.as_str());
     assert!(cast.header["timestamp"].as_u64().unwrap() > 1_700_000_000);
     assert!(monotonic(&cast.events), "{:?}", cast.events);
-    // It opens on the screen as it was (a snapshot: the earlier output).
     assert_eq!(cast.events[0].0, 0.0);
     assert!(cast.events[0].2.contains("before-2"));
     let output = cast.output();
@@ -341,7 +326,6 @@ async fn a_recording_is_valid_asciinema_with_timing_and_resizes() {
     assert!(cast.events[resize].0 >= time_of(&cast.events, "first-5"));
     assert!(cast.events[resize].0 <= time_of(&cast.events, "second-7"));
 
-    // Listed; deleted once finished; bad names refused.
     let listed = hub.get("/api/recordings").await;
     assert_eq!(listed["recordings"][0]["name"], name.as_str());
     assert_eq!(listed["recordings"][0]["title"], "rec/taped");
@@ -390,10 +374,6 @@ async fn recordings_rotate_at_their_cap_keep_the_directory_bounded_and_end_with_
         .await;
     assert_eq!(status, StatusCode::CREATED, "{started}");
     let first = started["recording"]["name"].as_str().unwrap().to_owned();
-    // Output in bursts, each recorded before the next, until the oldest
-    // part made room: how much a burst records depends on how far the
-    // recorder falls behind (it carries on from the screen), so the
-    // bursts are counted, not assumed.
     let base = first.trim_end_matches(".cast").to_owned();
     let mut round = 0;
     while hub.recordings_dir().join(&first).exists() {
@@ -415,8 +395,6 @@ async fn recordings_rotate_at_their_cap_keep_the_directory_bounded_and_end_with_
         .map(|r| r["part"].as_u64().unwrap())
         .collect();
     assert!(parts.iter().any(|p| *p >= 3), "rotated: {parts:?}");
-    // The oldest parts made room: the first is gone, and the directory
-    // holds at most its cap plus the part being written.
     assert!(
         !recordings.iter().any(|r| r["name"] == first.as_str()),
         "{listed}"
@@ -431,11 +409,9 @@ async fn recordings_rotate_at_their_cap_keep_the_directory_bounded_and_end_with_
         total <= limits.max_total_bytes + limits.max_file_bytes + 128 * 1024,
         "{total}"
     );
-    // Every part is a recording of its own, opening on a fresh screen.
     for rec in &recordings {
         let name = rec["name"].as_str().unwrap();
         assert!(name.starts_with(&base), "{name}");
-        // Its cap holds, the marker ending it included.
         assert!(
             rec["size"].as_u64().unwrap() <= limits.max_file_bytes,
             "{name}: {rec}"
@@ -448,7 +424,6 @@ async fn recordings_rotate_at_their_cap_keep_the_directory_bounded_and_end_with_
             "{name} opens on a snapshot"
         );
     }
-    // The process exits: the recording ends by itself, with a marker.
     hub.type_line(&sid, "exit 3").await;
     let deadline = Instant::now() + Duration::from_secs(30);
     while hub
@@ -464,7 +439,6 @@ async fn recordings_rotate_at_their_cap_keep_the_directory_bounded_and_end_with_
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     let listed = hub.get("/api/recordings").await;
-    // Listed together, in part order: the last part is the newest.
     let rows = listed["recordings"].as_array().unwrap();
     let parts: Vec<u64> = rows.iter().map(|r| r["part"].as_u64().unwrap()).collect();
     assert!(parts.windows(2).all(|w| w[0] < w[1]), "{parts:?}");
@@ -473,7 +447,6 @@ async fn recordings_rotate_at_their_cap_keep_the_directory_bounded_and_end_with_
     let cast = parse_cast(&hub.download(newest["name"].as_str().unwrap()).await).unwrap();
     let last = cast.events.last().unwrap();
     assert_eq!((last.1.as_str(), last.2.as_str()), ("m", "exit: 3"));
-    // Nothing to record on an ended session.
     let (status, _) = hub
         .post(&format!("/api/sessions/{sid}/record/start"), json!({}))
         .await;
@@ -494,7 +467,6 @@ async fn stopping_the_hub_closes_recordings_and_a_restart_does_not_resume_them()
     let active = hub.recordings_dir().join("active.json");
     assert!(active.exists());
     let dir = hub.shutdown().await;
-    // Written out and closed: no recording left marked active.
     assert!(!dir.path().join("state/recordings/active.json").exists());
     let text = std::fs::read_to_string(dir.path().join("state/recordings").join(&name)).unwrap();
     let cast = parse_cast(&text).unwrap();

@@ -1,8 +1,3 @@
-//! `fw hub fleet [SESSION]`: the fleet board in a terminal (see
-//! [`crate::telemetry`]): every agent session's status, what it is doing,
-//! its progress, context window, and cost, most urgent first; with a
-//! session, that session's plan and work tree.
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::{find_session, query_escape};
 use crate::util::{dollars, fail, print_json, str_field};
@@ -74,7 +69,6 @@ fn run(args: &FleetArgs, out: &mut dyn Write) -> Result<(), String> {
         .as_deref()
         .map(|h| format!("host={}", query_escape(h)));
     if let Some(query) = &args.session {
-        // Another hub's session is known here by its id alone.
         let id = match &host {
             Some(_) => query.clone(),
             None => find_session(&conn, query)?.0,
@@ -168,8 +162,6 @@ fn run(args: &FleetArgs, out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-/// Text from the hub, safe to print: control bytes shown as spaces, cut
-/// to `max` characters.
 fn shown(text: &str, max: usize) -> String {
     let clean: String = text
         .chars()
@@ -183,7 +175,6 @@ fn shown(text: &str, max: usize) -> String {
     cut
 }
 
-/// A span of milliseconds in the hub's short form (`42s`, `5m`, `3h`).
 fn span(ms: i64) -> String {
     let seconds = (ms / 1000).max(0);
     match seconds {
@@ -194,7 +185,6 @@ fn span(ms: i64) -> String {
     }
 }
 
-/// `4/7 Wire the route` for a declared plan; else what was observed.
 fn progress(session: &Value) -> String {
     let plan = &session["plan"];
     if plan.is_object() {
@@ -329,9 +319,6 @@ fn print_board(out: &mut dyn Write, page: &Value) {
     print_batches(out, batches, sessions, now);
 }
 
-/// What a batch is called: its launcher's label, the hub session it ran
-/// under (by name when that session is on the page), or the runs from
-/// outside the hub.
 fn batch_name(batch: &Value, sessions: &[Value]) -> String {
     if let Some(label) = batch["label"].as_str() {
         return label.to_owned();
@@ -353,8 +340,6 @@ fn batch_name(batch: &Value, sessions: &[Value]) -> String {
     }
 }
 
-/// The captured runs, counted per batch: how many, in what status, what
-/// they spent against the budget, and the key that lists them.
 fn print_batches(out: &mut dyn Write, batches: &[Value], sessions: &[Value], now: i64) {
     if batches.is_empty() {
         return;
@@ -401,8 +386,6 @@ fn print_batches(out: &mut dyn Write, batches: &[Value], sessions: &[Value], now
     let _ = writeln!(out, "runs of one batch: fw hub fleet --batch KEY");
 }
 
-/// Workstreams: a lead per block, its headline and cost, then each
-/// session under it with its state, branch, and how far its work came.
 fn print_work(out: &mut dyn Write, view: &Value) {
     let streams = view["workstreams"]
         .as_array()
@@ -451,8 +434,6 @@ fn print_work(out: &mut dyn Write, view: &Value) {
     }
 }
 
-/// The fleet in lanes: a line of counts, then each lane but idle with its
-/// cards grouped by project (idle: how many per project).
 fn print_lanes(out: &mut dyn Write, view: &Value) {
     let now = view["now"].as_i64().unwrap_or(0);
     let own = str_field(view, "host");
@@ -541,15 +522,9 @@ pub(crate) struct InboxArgs {
     endpoint: EndpointArgs,
 }
 
-/// The most asks listed.
 const INBOX_LIMIT: u32 = 1000;
-/// Lines of a handoff's prompt the inbox shows.
 const HANDOFF_PREVIEW: usize = 6;
 
-/// `fw hub inbox`: everything that waits on the operator: this hub's
-/// pending handoffs (oldest first), then sessions most urgent first:
-/// harness dialogs (`blocked`), then turns that ended asking for an
-/// answer, a decision, or a command run (`asking`), with what to do.
 pub(crate) fn inbox(args: &InboxArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let mut run = || -> Result<(), String> {
         let conn = Endpoint::resolve(&args.endpoint)?;
@@ -567,7 +542,6 @@ pub(crate) fn inbox(args: &InboxArgs, out: &mut dyn Write, err: &mut dyn Write) 
             None,
         )?;
         let mut page = page;
-        // Handoffs wait on this hub's session records, not its telemetry.
         if args.host.as_deref().is_none_or(|h| h == "local") {
             let listed = conn.blocking_call("GET", "/api/sessions", None)?;
             page["handoffs"] = Value::Array(pending_handoffs(&listed));
@@ -585,8 +559,6 @@ pub(crate) fn inbox(args: &InboxArgs, out: &mut dyn Write, err: &mut dyn Write) 
     }
 }
 
-/// Every pending handoff in a `/api/sessions` listing, oldest first:
-/// each with its session's id (`session`) and name (`label`).
 fn pending_handoffs(listed: &Value) -> Vec<Value> {
     let mut found = Vec::new();
     for session in listed["sessions"].as_array().into_iter().flatten() {
@@ -601,7 +573,6 @@ fn pending_handoffs(listed: &Value) -> Vec<Value> {
     found
 }
 
-/// The prompt's first lines, then how many more.
 fn print_prompt(out: &mut dyn Write, prompt: &str) {
     let lines: Vec<&str> = prompt.lines().collect();
     for line in lines.iter().take(HANDOFF_PREVIEW) {
@@ -695,9 +666,6 @@ fn print_inbox(out: &mut dyn Write, page: &Value) {
                 shown(option.as_str().unwrap_or_default(), 200)
             );
         }
-        // A dialog is answered in the session; an ask, by the next prompt
-        // (another hub's session: on that hub; a captured run: where it
-        // runs).
         if session["links"]["captured"] == true {
             let _ = writeln!(out, "  a captured run: answer it where it runs");
         } else if ask["kind"] == "handoff" && host == own {
@@ -720,7 +688,6 @@ fn mark(status: &str) -> &'static str {
     }
 }
 
-/// A session's turns, newest first: one block each.
 pub(crate) fn print_turns(out: &mut dyn Write, found: &Value) {
     let now = found["now"].as_i64().unwrap_or(0);
     let turns = found["turns"].as_array().map_or(&[][..], Vec::as_slice);
@@ -855,7 +822,6 @@ pub(crate) fn print_turns(out: &mut dyn Write, found: &Value) {
         if let Some(error) = turn["error"].as_str() {
             let _ = writeln!(out, "  error  {}", shown(error, 160));
         } else if let Some(ending) = turn["ending"].as_str() {
-            // Its last line of prose (a table row says little alone).
             let last = ending
                 .lines()
                 .rev()
@@ -1077,7 +1043,6 @@ mod tests {
         assert!(inbox.starts_with("3 need you\n"), "{inbox}");
         assert!(inbox.contains("blocked 1m (permission)  claude 3 (flywheel)\n  permission: Bash\n  answer: fw hub attach s1"), "{inbox}");
         assert!(inbox.contains("asking 3m (run)  claude 4 (infrared)\n  Restart the relay; it needs sudo.\n    $ sudo systemctl restart rh-relay\n    $ systemctl status rh-relay\n  reply: fw hub broadcast s2 'TEXT'"), "{inbox}");
-        // Another hub's ask is answered there.
         assert!(
             inbox.contains("s3@11111111\n  Which plan?\n    1. A\n    2. B\n"),
             "{inbox}"
@@ -1131,8 +1096,6 @@ mod tests {
             "{board}"
         );
         assert!(lines[2].ends_with("Bash: cargo test"), "{board}");
-        // Another hub's session is tagged; nothing declared, so no
-        // fraction: what was observed; an estimate is marked.
         assert!(lines[3].contains("s2@11111111"), "{board}");
         assert!(
             lines[3].contains("14 calls, 1/3 subagents running"),
@@ -1174,7 +1137,6 @@ mod tests {
         assert!(board.contains("1 working, 1 ended"), "{board}");
         assert!(board.contains("$2.50 of $2.00 OVER"), "{board}");
         assert!(board.contains("batch:analysts"), "{board}");
-        // A parent on the page is named.
         assert!(board.contains("under lead"), "{board}");
         assert!(board.contains("fw hub fleet --batch KEY"), "{board}");
     }

@@ -1,12 +1,5 @@
-// flywheel hub web client: the stage -- the active tab's tree of splits
-// and panes, pane focus, zoom, moves, and splitting.
 "use strict";
 
-// --- the stage -------------------------------------------------------
-
-// Build the stage for the viewed workspace: the active tab's tree on a
-// desktop (panes of other tabs are closed: no sockets, no rendering),
-// or the solo pane on a phone.
 function renderStage() {
   const host = $("#terminal");
   if (phone()) {
@@ -27,8 +20,6 @@ function renderStage() {
     state.solo.dispose();
     state.solo = null;
   }
-  // Asked before any pane goes: a closed pane takes its focused xterm
-  // with it, and the keys typed next must reach the pane that took over.
   const refocus = mayTakeFocus();
   const tab = activeTab();
   const leaves = tab ? L.panes(tab.root) : [];
@@ -55,8 +46,6 @@ function renderStage() {
   }
   const zoom = zoomedIn(tab);
   const tree = !tab ? null : zoom ? { type: "pane", id: zoom } : tab.root;
-  // Rebuild only when the shape changed (a moved xterm loses focus);
-  // a ratio alone is restyled in place.
   const key = JSON.stringify([state.view, tab && tab.id, shape(tree)]);
   state.stageView = state.view;
   if (key !== state.stageKey) {
@@ -73,7 +62,6 @@ function renderStage() {
     renderPaneHead(pane);
   }
   if (refocus) focusTerminal();
-  // The header's link pill is the focused pane's, whoever changed focus.
   syncLink();
   renderTabs();
   history.replaceState(null, "", state.attached ? `#session=${state.attached}` : window.location.pathname);
@@ -82,9 +70,6 @@ function renderStage() {
   sendView();
 }
 
-// A pane stands empty until its session is known here (a layout saved
-// elsewhere can arrive before the session list): once it is, the shape
-// changes and the stage is rebuilt with its terminal.
 const shape = (node) => (!node ? null : node.type === "pane"
   ? (node.session === null || !state.panes.has(node.id) ? `${node.id}:empty` : node.id)
   : [node.dir, shape(node.a), shape(node.b)]);
@@ -131,22 +116,16 @@ function restyle(node, path) {
   restyle(node.b, path + "b");
 }
 
-// A pane with no session (its session was closed, or a new tab): the
-// empty stage stands in for it when it is the tab's only pane.
 function emptyPane(id) {
   return el("section", { className: "pane empty-pane", dataset: { pane: id } });
 }
 
-// Dividers: drag (pointer) or arrow keys; saved when the drag ends.
 function bindDivider(divider, path, dir) {
   const ratioAt = (event) => {
     const box = divider.parentElement.getBoundingClientRect();
     const r = dir === "right" ? (event.clientX - box.left) / box.width : (event.clientY - box.top) / box.height;
     return L.clampRatio(r);
   };
-  // Restyled only: the layout changes (and is saved) on commit. While a
-  // divider is held the panes keep their terminal size (panes.js refit);
-  // letting go fits them once.
   const preview = (ratio) => styleSplit(divider.parentElement, { ratio });
   const hold = () => {
     state.dividerHeld.add(divider);
@@ -231,7 +210,6 @@ function bindDivider(divider, path, dir) {
   });
 }
 
-// Pointer, menus, and drops on a pane.
 function wirePane(pane) {
   pane.el.addEventListener("pointerdown", () => {
     if (pane.id !== state.focusId && !phone()) focusPane(pane.id, { fromTerminal: true });
@@ -246,9 +224,6 @@ function wirePane(pane) {
   bindDrop(pane.el, () => pane.id);
 }
 
-// The answer to the operator's last prompt (the session's `answer`),
-// pinned over its terminal until dismissed on this device (a newer answer
-// comes back): one line folded, the whole kept text open.
 const ANSWER_SEEN = "answer.dismissed.";
 function renderPaneAnswer(pane, session) {
   const answer = session && session.answer;
@@ -327,8 +302,6 @@ function renderPaneHead(pane) {
   ].filter(Boolean));
 }
 
-// A live shell's "send output" target: its own agent for a companion
-// shell, else any agent that can take a paste (null when none can).
 function outputTarget(session) {
   const pool = session && !isAgent(session) && session.live ? handoff.targets(session.id) : [];
   if (!pool.length) return null;
@@ -349,7 +322,6 @@ function splitTool(button) {
   return button;
 }
 
-// The phone's one pane.
 function showSolo(id) {
   if (!state.solo) {
     state.solo = panes.create("solo");
@@ -366,8 +338,6 @@ function showSolo(id) {
   sendView();
 }
 
-// Focus a pane of the active tab (this browser only). It claims the
-// PTY size; the one that had focus may go back to following.
 function focusPane(paneId, { fromTerminal } = {}) {
   const tab = activeTab();
   if (!tab || !L.findPane(tab.root, paneId)) return;
@@ -396,7 +366,6 @@ function focusPane(paneId, { fromTerminal } = {}) {
   sendView();
 }
 
-// Focus the pane next to the focused one, by where they are on screen.
 function focusToward(direction) {
   const current = focusedPane();
   if (!current || phone()) return;
@@ -414,7 +383,6 @@ function focusToward(direction) {
     if (!ok) continue;
     const dx = r.left + r.width / 2 - cx;
     const dy = r.top + r.height / 2 - cy;
-    // Prefer panes in line with this one.
     const along = direction === "left" || direction === "right" ? Math.abs(dx) : Math.abs(dy);
     const across = direction === "left" || direction === "right" ? Math.abs(dy) : Math.abs(dx);
     const score = along + across * 2;
@@ -446,7 +414,6 @@ function toggleZoom(paneId = state.focusId) {
   if (pane) requestAnimationFrame(() => pane.claim());
 }
 
-// Resize the focused pane from the keyboard: move its nearest divider.
 function nudgePane(direction) {
   const tab = activeTab();
   const paneId = state.focusId;
@@ -459,8 +426,6 @@ function nudgePane(direction) {
   });
 }
 
-// Take a pane out of the tab; its session keeps running. The last pane
-// of a tab closes the tab (an only tab is left empty).
 function closePane(paneId = state.focusId) {
   const tab = activeTab();
   if (!tab || !paneId || phone()) return;
@@ -486,9 +451,6 @@ function closePane(paneId = state.focusId) {
   });
 }
 
-// A new shell beside a pane: an agent's companion (in its directory,
-// worktree included) unless that is on screen already, else a shell in
-// the session's folder.
 async function splitWithShell(pane, side) {
   const session = sessionById(pane && pane.sessionId);
   if (!session) return;
@@ -519,8 +481,6 @@ async function splitWithShell(pane, side) {
   }
 }
 
-// Alt+` between an agent and its companion shell: side by side on a
-// wide screen (palette "Companion shell" turns that off), else in place.
 const companionBeside = () => settings.get("keyboard.companion", "split") !== "swap";
 function flipTo(id, from) {
   const tab = activeTab();
@@ -532,7 +492,6 @@ function flipTo(id, from) {
   const zoomed = zoomedIn(tab);
   if (shown) {
     if (zoomed && zoomed !== shown.id) {
-      // Zoomed: flip the zoom over to it rather than unzoom the tab.
       const view = viewOf(state.view);
       view.zoom[tab.id] = shown.id;
       view.focus[tab.id] = shown.id;
@@ -546,20 +505,14 @@ function flipTo(id, from) {
   }
   const at = L.paneShowing(tab.root, from);
   const target = sessionById(id);
-  // The agent goes back to the left of its shell; with no room for that
-  // it takes the pane's place, as on a narrow screen.
   const side = target && target.companion_of ? "right" : "left";
   const place = { split: side, fallback: "swap", keepZoom: true };
   openSession(id, at ? { ...place, pane: at.id } : place);
 }
 
-// Smallest pane a split may leave (tmux-like "no space for new pane"):
-// an agent's TUI, and the hub's own footer reading, need about this.
 const MIN_PANE = { cols: 40, rows: 8 };
 const DIVIDER_PX = 7;
 
-// The terminal grid a pane box of `w` x `h` px holds, measured from a
-// live pane (cell size, and the title bar and padding around the grid).
 function gridOf(w, h) {
   for (const pane of state.panes.values()) {
     const dims = pane.fit && pane.el.isConnected ? pane.fit.proposeDimensions() : null;
@@ -572,13 +525,10 @@ function gridOf(w, h) {
       rows: Math.floor((h - (box.height - pane.host.clientHeight)) / cellH),
     };
   }
-  // Nothing on screen to measure: the terminal font's usual cell.
   const size = mobile.fontSize();
   return { cols: Math.floor((w - 12) / (size * 0.6)), rows: Math.floor((h - 34) / (size * 1.3)) };
 }
 
-// Whether splitting pane `paneId` of `tab` toward `side` leaves both
-// halves at least MIN_PANE (laid out unzoomed, as other browsers see it).
 function roomToSplit(tab, paneId, side, ratio = 0.5) {
   const stage = $("#terminal").getBoundingClientRect();
   if (!stage.width || !stage.height) return true;
@@ -593,7 +543,6 @@ function roomToSplit(tab, paneId, side, ratio = 0.5) {
   return grid.cols >= MIN_PANE.cols && grid.rows >= MIN_PANE.rows;
 }
 
-// The focused terminal's size: a reasonable first size for a new one.
 function sizeHint() {
   const term = focusedTerm();
   return term ? { cols: term.cols, rows: term.rows } : {};

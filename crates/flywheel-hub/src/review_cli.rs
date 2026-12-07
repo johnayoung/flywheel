@@ -1,9 +1,3 @@
-//! `fw hub review <session>` (a session's branch against its base, and
-//! its working tree; `--diff PATH` one file's diff) and `fw hub merge
-//! <session>` (fast-forward the base onto a worktree session's branch in
-//! the main checkout, after showing exactly what runs), over the running
-//! hub's review API.
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::{query_escape, session_label};
 use crate::util::{approved, list, str_field, write_json};
@@ -11,7 +5,6 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::time::Duration;
 
-/// Review actions can run commit hooks and push to a slow remote.
 const ACTION_TIMEOUT: Duration = Duration::from_secs(330);
 
 #[derive(Debug, clap::Args)]
@@ -79,7 +72,6 @@ fn find(conn: &Endpoint, query: &str) -> Result<(String, String), String> {
     Ok((id, session_label(&session)))
 }
 
-/// Run `fw hub review`.
 pub fn review(args: &ReviewArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let result = (|| -> Result<(), String> {
         let conn = Endpoint::resolve(&args.endpoint)?;
@@ -179,7 +171,6 @@ fn file_line(f: &Value) -> String {
     format!("  {status} {:>12}  {path}{flag}", counts(f))
 }
 
-/// What a suspect kind means, as the commit dialog words it.
 fn suspect_label(kind: &str) -> &str {
     match kind {
         "generated" => "build output",
@@ -250,7 +241,6 @@ fn render_review(r: &Value, out: &mut dyn Write) -> std::io::Result<()> {
         )?,
     }
     if base_is_upstream {
-        // The line above is the upstream comparison already.
     } else if let Some(up) = r.get("upstream").filter(|u| !u.is_null()) {
         writeln!(
             out,
@@ -336,7 +326,6 @@ pub(crate) fn render_plan(plan: &Value, out: &mut dyn Write) -> std::io::Result<
     Ok(())
 }
 
-/// Run `fw hub merge`.
 pub fn merge(args: &MergeArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match merge_inner(args, out, err) {
         Ok(code) => code,
@@ -500,7 +489,6 @@ fn merge_inner(args: &MergeArgs, out: &mut dyn Write, err: &mut dyn Write) -> Re
     Ok(0)
 }
 
-/// `fw hub merge --abort-rebase`: show the plan, confirm, run.
 fn abort_rebase(
     args: &MergeArgs,
     conn: &Endpoint,

@@ -1,26 +1,3 @@
-//! Autopilot from the hub (see `crate::autopilot`):
-//!
-//! * `GET /api/flywheel/autopilot?folder=P` -- `{"folder", "view",
-//!   "sessions"}`: the folder's [`AutopilotView`] (with its decision
-//!   history from the activity journal) and the hub sessions running its
-//!   daemon;
-//! * `POST /api/flywheel/autopilot/start {"folder", "confirm": true,
-//!   "workspace_id"?, "cols"?, "rows"?}` -- `fw autopilot` in a new hub
-//!   shell session (201, the session); 409 while one runs there (this
-//!   hub's session, or a daemon started elsewhere: its record is live);
-//!   400 without `confirm` (it writes the base branch unattended);
-//! * `POST .../stop {"folder"}` -- Ctrl-C to this hub's autopilot sessions
-//!   there (202); 409 when only a daemon started elsewhere runs;
-//! * `POST .../pause|resume {"folder"}` -- the pause marker, as `fw
-//!   autopilot --pause|--resume` (`{"paused", "changed"}`);
-//! * `POST .../decide {"folder", "run", "decision": "approve"|"deny",
-//!   "confirm": true, "gate"?, "attempt"?, "feedback"?}` -- `fw approve` /
-//!   `fw reject` bound to the gate shown (200, the enqueued command, and an
-//!   `autopilot.approved` / `autopilot.denied` event); 409 when that gate is not the one
-//!   parked or already has a decision queued, 404 for an unknown run.
-//!
-//! Actions are refused to peers (`peers::peer_forbidden`): read-only.
-
 use super::flywheel_api::{Refusal, adopted_folder, monitor, off_runtime, still_reading};
 use super::{ApiJson, ApiQuery, AppState, error_response};
 use crate::autopilot::{
@@ -46,7 +23,6 @@ pub(super) struct FolderQuery {
     folder: String,
 }
 
-/// `folder`'s autopilot view: the monitor's latest read, else a fresh one.
 async fn current_view(
     monitor: &Arc<FlywheelMonitor>,
     path: &Path,
@@ -69,8 +45,6 @@ async fn current_view(
     Ok(panel.intake.unwrap_or_else(AutopilotView::absent))
 }
 
-/// This hub's sessions running `fw autopilot` in `folder` (read from the
-/// processes, so off the runtime).
 async fn pilot_sessions(app: &AppState, folder: &Path) -> Result<Vec<(String, String)>, Refusal> {
     let hub = Arc::clone(&app.hub);
     let folder = folder.to_path_buf();
@@ -93,7 +67,6 @@ fn session_list(sessions: &[(String, String)]) -> serde_json::Value {
     )
 }
 
-/// Resolve `folder` (an adopted folder of a workspace) or answer why not.
 async fn resolve(
     app: &AppState,
     folder: String,
@@ -130,24 +103,15 @@ pub(super) async fn view(
 pub(super) struct StartRequest {
     folder: String,
     workspace_id: Option<String>,
-    /// The operator confirmed: autopilot writes the base branch unattended.
     #[serde(default)]
     confirm: bool,
     cols: Option<u16>,
     rows: Option<u16>,
 }
 
-/// Why a start did not create a session.
 enum StartRefused {
-    /// This hub's session runs it.
-    Running {
-        id: String,
-        name: String,
-    },
-    /// A daemon this hub did not start runs (its record is live).
-    Elsewhere {
-        pid: Option<i64>,
-    },
+    Running { id: String, name: String },
+    Elsewhere { pid: Option<i64> },
     Hub(crate::hub::HubError),
 }
 
@@ -178,8 +142,6 @@ pub(super) async fn start(
         },
         None => workspaces[0].clone(),
     };
-    // A daemon started elsewhere (the console, a shell) is adopted, never
-    // duplicated -- as the console supervisor does with a live record.
     let view = match current_view(&monitor, &path).await {
         Ok(view) => view,
         Err(response) => return response,
@@ -187,7 +149,6 @@ pub(super) async fn start(
     let hub = Arc::clone(&app.hub);
     let starter = Arc::clone(&monitor);
     let folder = path.clone();
-    // An action, not a read: no timeout (see `flywheel_api::start_worker`).
     let created = tokio::task::spawn_blocking(move || {
         let _starting = starter.starting();
         let sessions = hub.sessions(None);
@@ -287,9 +248,6 @@ pub(super) async fn stop(
         };
         return error_response(StatusCode::CONFLICT, &message);
     }
-    // Ctrl-C, as at the terminal: the daemon's SIGINT handler stops it
-    // gracefully (its agent sessions' process groups are swept) and the
-    // session's wrapper survives it and becomes a shell.
     for (id, _) in &sessions {
         if let Some(live) = app.hub.live_session(id) {
             live.write(vec![0x03]);
@@ -344,7 +302,6 @@ pub(super) async fn resume(
 pub(super) struct DecideRequest {
     folder: String,
     run: String,
-    /// `approve` or `deny`.
     decision: String,
     #[serde(default)]
     confirm: bool,
@@ -410,17 +367,12 @@ pub(super) async fn decide(
     };
     let provider = Arc::clone(monitor.provider());
     let folder = path.clone();
-    // An action: no timeout (a decision enqueued after a give-up would
-    // read as failed).
     let decided =
         tokio::task::spawn_blocking(move || provider.decide_gate(&folder, &decision)).await;
     match decided {
         Ok(Ok(done)) => {
-            // The hub's own audit trail of the human's decision (the store
-            // has the command; this is the timeline's and plugins' copy).
             let (event, payload) = gate_decided_event(&path, &done, with_feedback);
             app.hub.emit_lifecycle(event, payload);
-            // The decision record keeps the gate as it was shown.
             let shown = monitor.panel(&path).and_then(|panel| {
                 panel.intake.as_ref().and_then(|i| {
                     i.gates

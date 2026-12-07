@@ -1,18 +1,9 @@
-/* flywheel hub -- The flywheel panel and run viewer, the review drawer, the agent
- * launcher, and the token usage meter.
- * Loaded after app.css, in index.html's order (the cascade depends on it). */
-
-/* --- flywheel panel ------------------------------------------------------- */
-/* Verified work beside the terminals (flywheel.js). One more ink: a
-   verified green, tuned per theme like the rest. */
-
 :root, :root[data-theme="dark"] { --fw-ok: #8cc265; --fw-ok-ink: #0b1406; }
 :root[data-theme="light"] { --fw-ok: #3d7a22; --fw-ok-ink: #f6fbf1; }
 @media (prefers-color-scheme: light) {
   :root[data-theme="auto"] { --fw-ok: #3d7a22; --fw-ok-ink: #f6fbf1; }
 }
 
-/* A sidebar folder chip of an adopted repo: opens its panel. */
 .ws-repos .fw-chip {
   display: inline-flex;
   align-items: center;
@@ -57,7 +48,6 @@
 .fw-pill[data-tone="alert"] { border-color: var(--alert); }
 .fw-pill b { background: var(--alert); color: #fff; }
 
-/* The drawer: the commands drawer's frame, wider, verified green edge. */
 .fw-drawer { border-left-color: var(--fw-ok); }
 .fw-drawer .cmd-head { border-bottom: 1px solid var(--rule-2); padding-bottom: .7rem; }
 .fw-drawer .sheet-kicker { color: var(--fw-ok); }
@@ -185,7 +175,6 @@
 .fw-bar { display: flex; gap: 2px; height: 4px; margin: 0 .6rem .35rem; background: var(--rule); }
 .fw-seg { display: block; height: 100%; min-width: 4px; }
 
-/* One color per lifecycle light, shared by the bar and the pills. */
 .fw-seg.verified, .fw-light.verified { background: var(--fw-ok); color: var(--fw-ok-ink); }
 .fw-seg.running, .fw-light.running { background: var(--signal); color: var(--signal-ink); }
 .fw-seg.failed, .fw-light.failed { background: var(--alert); color: #fff; }
@@ -204,7 +193,6 @@
 }
 .fw-light, .fw-kind, .fw-status {
   justify-self: start;
-  /* Never over the task name beside it: a long word is cut. */
   max-width: 100%;
   box-sizing: border-box;
   overflow: hidden;
@@ -281,14 +269,12 @@
 .fw-claim.live b, .fw-claim.live span { color: var(--ink); }
 .fw-claim small { font-size: 10px; font-variant-numeric: tabular-nums; }
 
-/* Needs you: flywheel rows beside the agents. */
 .attn-row.fw { border-left-color: var(--alert); }
 .attn-row.fw.awaiting, .attn-row.fw.stopped, .attn-row.fw.blocked { border-left-color: var(--brass); }
 .attn-row .glyph.fw svg { width: .85rem; height: .85rem; color: var(--fw-ok); }
 .attn-status.fw { background: var(--alert); }
 .attn-status.fw.awaiting, .attn-status.fw.stopped, .attn-status.fw.blocked { background: var(--brass); }
 
-/* The run output viewer. */
 .fw-run-sheet {
   width: min(64rem, calc(100vw - 2rem));
   height: calc(100dvh - 4rem);
@@ -325,14 +311,11 @@
   padding: .7rem 1.4rem 1.4rem;
   background: var(--bg);
   font: 400 12px/1.5 var(--term);
-  /* Exact text: no ligatures turning "<!--" or "->" into arrows. */
   font-variant-ligatures: none;
   font-feature-settings: "liga" 0, "calt" 0;
   scrollbar-width: thin;
   scrollbar-color: var(--rule-2) transparent;
 }
-/* The file viewer (files.js): line numbers stay put while long lines
-   scroll sideways; the line a link named is marked. */
 .fv-tools { display: flex; align-items: center; gap: .4rem; flex: none; }
 .fv-meta { display: block; overflow-wrap: anywhere; }
 .fv-body { padding: 0; }
@@ -396,8 +379,6 @@
   .run-ts { display: none; }
 }
 
-/* Thumbs: the panel's and the run viewer's controls get full-size targets
-   on touch and phone-sized screens. */
 @media (pointer: coarse), (max-width: 760px) {
   .fw-out, .fw-seen, .fw-more > summary { min-height: 44px; min-width: 44px; padding: 0 .6rem; display: inline-flex; align-items: center; justify-content: center; }
   .fw-more > summary { display: flex; justify-content: flex-start; }
@@ -405,10 +386,6 @@
   .run-tabs [role="tab"] { min-height: 44px; }
 }
 
-/* --- phone tap targets ------------------------------------------------------ */
-/* Every control a thumb uses is at least 44px tall (Apple HIG / WCAG 2.5.5);
-   icon-only ones 44px wide too. Kept last so it wins over the compact
-   desktop sizes above. */
 @media (max-width: 760px) {
   .pane-chip, .qa-esc, .cmd-pill, .menu-toggle,
   .commands .cmd-head > .icon, .cmd-list .slab, .compose-actions .slab, .fw-start, .why-btn {
@@ -417,27 +394,16 @@
   .why-btn { min-width: 44px; border-style: solid; border-color: var(--rule-2); color: var(--ink); font-size: 11px; }
   .cmd-pill, .menu-toggle, .commands .cmd-head > .icon, .qa-esc { min-width: 44px; }
   .qa-esc { display: inline-flex; align-items: center; justify-content: center; }
-  /* A long name is cut at its end; the status dot stays in view. */
   .pane-chip { display: inline-flex; align-items: center; justify-content: flex-start; }
   .cmd-pill { justify-content: center; }
   .kb-primary .kb-key { height: 44px; }
-  /* Long answers wrap (up to three lines) instead of losing the words that
-     tell "Yes" from "Yes, and don't ask again ...". */
   .qa { white-space: normal; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; line-height: 1.3; }
-  /* With a description: the label on top, the description clamped. */
   .qa:has(.qa-detail) { display: block; }
   .qa-detail { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 }
-/* The narrowest phones: the session name needs the header more than the
-   kind tag does (the glyph in the sidebar and chips still says it). */
 @media (max-width: 420px) {
   .crumbs .kind-tag { display: none; }
 }
-
-/* --- review (review.js) ------------------------------------------------------ */
-/* A drawer over the terminal (never resizes the PTY), wider than the
-   others; a full-screen sheet on phones. Diffs: added / removed lines on
-   the verified green / alert red, a few token colours. */
 
 #confirm-body { white-space: pre-line; overflow-wrap: anywhere; }
 
@@ -631,7 +597,6 @@
 .rv-actions .slab { padding: .45rem .75rem; }
 .rv-actions .slab:disabled { opacity: .4; }
 
-/* The action sheet. */
 .rv-sheet { width: min(40rem, calc(100vw - 2rem)); }
 .rva-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: .8rem; }
 .rva-body > * { min-width: 0; }
@@ -667,7 +632,6 @@
 .rva-details .more { color: var(--ink-3); }
 .rva-warn { margin: 0; color: var(--brass); font-size: 11.5px; line-height: 1.5; }
 .rva-warn::before { content: "\26A0  "; }
-/* Commit all: files to leave out (build output, secrets, large files). */
 .rva-suspects { margin: 0; padding: .45rem .6rem .5rem; border: 1px solid var(--rule-2); border-radius: 2px; display: grid; gap: .3rem; min-width: 0; }
 .rva-suspects legend { padding: 0 .3rem; }
 .rva-suspect { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: .5rem; font-size: 11.5px; cursor: pointer; min-height: 1.6rem; }
@@ -698,13 +662,10 @@
   -webkit-user-select: text;
 }
 .rva-ran { min-width: 0; }
-/* As the plan's commands: one line, cut (the full line is in the title). */
 .rva-ran summary { cursor: pointer; color: var(--ink-2); font: 400 11.5px var(--term); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rva-ran .rva-cmd { margin-top: .35rem; max-height: 14rem; }
 .rva-url { color: var(--signal); font: 500 12px var(--term); overflow-wrap: anywhere; }
 
-/* Phones: the review is a full-screen sheet (as every drawer is),
-   unified diffs, actions in a thumb row at the bottom. */
 @media (max-width: 760px) {
   .rv-drawer { border-top-color: var(--brass); }
   .rv-drawer .cmd-head { padding: .6rem .8rem .35rem; }
@@ -728,7 +689,6 @@
   .rva-row { flex-direction: column; align-items: stretch; }
 }
 
-/* --- Agent launcher: templates, first prompt, model, permissions. --- */
 .tpl-line { display: flex; align-items: center; gap: .6rem; }
 .tpl-line select { flex: 1; }
 .text-btn.danger { color: var(--alert); }
@@ -803,7 +763,6 @@
 .tpl-save input:focus { outline: none; border-color: var(--signal); }
 .sheet-foot .tpl-save-toggle { margin-right: auto; }
 
-/* --- Token usage and cost. --- */
 .meter.usage { color: var(--brass); cursor: help; }
 .session-cost {
   font-size: 9.5px;
@@ -837,11 +796,9 @@
 .spend .spend-here { color: var(--ink-2); max-width: 9rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-right: .2rem; }
 #from-template { grid-column: 1 / -1; }
 #from-template[hidden] { display: none; }
-/* A button (a tap shows the breakdown on touch screens). */
 button.meter.usage { border: 0; padding: 0; background: none; font: inherit; font-size: 10.5px; }
 button.meter.usage[hidden] { display: none; }
 .meter.usage .usage-model { color: var(--ink-3); }
-/* Phone: the cost alone stays in the header. */
 @media (max-width: 760px) {
   button.meter.usage:not([hidden]) { display: inline; font-size: 10px; }
   .meter.usage .usage-tok, .meter.usage .usage-model { display: none; }
@@ -851,16 +808,12 @@ button.meter.usage[hidden] { display: none; }
 .tpl-note:empty { display: none; }
 .text-btn.armed, .slab.armed { color: var(--alert); }
 .slab.ghost.armed { border-color: var(--alert); }
-/* Quick launch of a template with its checks off. */
 .palette-item.warn .hint { color: var(--alert); }
-/* Narrow: an item's hint goes under its label, so names are never cut. */
 @media (max-width: 640px) {
   .palette-item { grid-template-columns: 1.1rem 1fr; row-gap: .1rem; }
   .palette-item .hint { grid-column: 2; white-space: normal; overflow-wrap: anywhere; }
 }
 
-/* Shared by the fleet board, the work view, and the session rows: a thin
-   progress bar with its count, and a two-column list of facts. */
 .prog { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .5rem; }
 .prog-bar { height: 3px; overflow: hidden; background: var(--rule); }
 .prog-bar i { display: block; height: 100%; background: var(--ink-3); }
@@ -870,7 +823,6 @@ button.meter.usage[hidden] { display: none; }
 .facts-grid dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .facts-grid .text-btn { padding: 0; }
 
-/* --- run viewer: the live run's message bar ---------------------------------- */
 .run-say { display: grid; gap: .35rem; padding: .7rem 1.4rem .6rem; border-top: 1px solid var(--rule); background: var(--bg-3); }
 .run-say[hidden] { display: none; }
 .run-say-row { display: flex; gap: .5rem; align-items: center; }

@@ -115,7 +115,6 @@ fn a_draft_maps_prompt_graders_protect_and_the_winner() {
     assert!(none.draft.references.is_empty());
     assert_eq!(none.draft.tags, vec![PROMOTED_TAG.to_owned()]);
 
-    // No winner: the board's leader is the default reference.
     let led = draft(&f, &PromoteRequest::default(), Some("c1")).unwrap();
     assert_eq!(led.reference.as_deref(), Some("1111111111111111"));
     assert!(
@@ -287,8 +286,6 @@ fn a_seed_brings_the_task_graders_and_hides_its_held_out_ones() {
     let origin = r.origin.unwrap();
     assert_eq!((origin.task_id.as_str(), origin.held_out), ("answer", 1));
 
-    // An edited grader list keeps the held-out ones (and replaces a
-    // copy of one), never drops them.
     let edited = seeded(
         request(
             "my words",
@@ -315,7 +312,6 @@ fn a_seed_brings_the_task_graders_and_hides_its_held_out_ones() {
     .unwrap_err();
     assert!(leak.contains("never shown to the agents"), "{leak}");
 
-    // Not seeded by the server: refused.
     assert!(
         request("x", vec![GraderInput::Run("true".into())])
             .validated()
@@ -337,7 +333,6 @@ fn a_client_cannot_mark_a_grader_held_out() {
         graders.iter().all(|g| !g.held_out),
         "only the registry makes a grader held out: {graders:?}"
     );
-    // Through a seed too: a request's own held-out mark is dropped.
     let s = seed();
     let marked = seeded(
         request(
@@ -381,7 +376,6 @@ fn a_seed_brings_the_task_protected_paths_and_says_when_nothing_runs() {
             .prompt_seeded
     );
 
-    // The oracle's file name alone is a leak too.
     let named = seeded(request("make oracle.py happy", Vec::new()), &s).unwrap_err();
     assert!(named.contains("oracle.py"), "{named}");
 
@@ -409,7 +403,6 @@ fn promoting_a_seeded_fan_out_keeps_the_task_structure() {
     ];
     f.origin = r.origin.clone();
 
-    // The task it came from is the durable one: no duplicate by default.
     let refused = draft(&f, &PromoteRequest::default(), None).unwrap_err();
     assert!(
         refused.contains("came from flywheel task answer") && refused.contains("fw worker"),
@@ -437,7 +430,6 @@ fn promoting_a_seeded_fan_out_keeps_the_task_structure() {
     assert!(!d.notes.contains("# Goal"), "{}", d.notes);
     assert_eq!(d.tags, ["core", PROMOTED_TAG]);
 
-    // An edited prompt is what the agents got: it becomes the notes.
     f.origin.as_mut().unwrap().prompt_seeded = false;
     f.prompt = "Do it my way.".into();
     let edited = draft(&f, &named, None).unwrap().draft;
@@ -490,15 +482,12 @@ fn a_broken_held_out_pin_never_names_the_oracle_to_the_agent() {
     assert!(why.contains("1 held-out grader script"), "{why}");
     assert!(!why.contains("secret-oracle"), "{why}");
 
-    // Whatever an error says, ask-to-fix strips a held-out grader from it.
     let mut grade = candidate("c1", false, "1").grade.unwrap();
     grade.error = Some(format!("grader script {} changed", oracle.display()));
     grade.graders = vec![crate::fanout::GraderRun::skipped(&held)];
     let prompt = crate::fanout::fix_prompt(&grade).unwrap();
     assert!(!prompt.contains("secret-oracle"), "{prompt}");
     assert!(prompt.contains("[held-out]"), "{prompt}");
-    // A broken pin is the operator's: the agent is asked nothing (and
-    // so never hears that a held-out grader exists).
     grade.error = Some(why);
     grade.operator = true;
     assert_eq!(crate::fanout::fix_prompt(&grade), None);

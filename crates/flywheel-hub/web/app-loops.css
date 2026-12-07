@@ -1,8 +1,3 @@
-/* flywheel hub -- loops (loops.js): the loop drawer, at the right beside
- * the session view. Built on the sheet and the fan-out head (.fo-*);
- * outcomes reuse the lifecycle colors: kept = the loop's green, negative
- * = muted, reverted = alert outlined, failed = alert, running = signal. */
-
 .lp-sheet {
   position: fixed;
   inset: 0 0 0 auto;

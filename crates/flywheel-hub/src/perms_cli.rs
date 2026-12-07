@@ -1,9 +1,3 @@
-//! `fw hub perms show|allow|suggest|codex`: agent permission rules through
-//! the running hub (see [`crate::perms`]). A target is a folder (a path)
-//! or a session (id, unique id prefix, or name). Writes preview first and
-//! need a confirmation (`--yes`), a dangerous rule its text typed back on
-//! a terminal.
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::find_session;
 use crate::util::Canonical;
@@ -41,8 +35,6 @@ enum PermsCommand {
     Codex(CodexArgs),
 }
 
-// `--machine` is refused (permission writes are this hub's own): hidden
-// from help so help matches what the verb takes.
 #[derive(Debug, clap::Args)]
 #[command(mut_arg("machine", |arg| arg.hide(true)))]
 struct ShowArgs {
@@ -146,10 +138,6 @@ fn connect(endpoint: &EndpointArgs) -> Result<Endpoint, String> {
     Endpoint::resolve(endpoint)
 }
 
-/// The target as API fields: `{"folder": ...}` or `{"session": id}`. A
-/// folder is an absolute path (resolved by the hub, on its machine), a
-/// local relative path to this machine's hub, or a workspace folder's
-/// label or directory name; anything else names a session.
 fn target(conn: &Endpoint, raw: &str) -> Result<(String, Value), String> {
     let folder = |abs: String| {
         (
@@ -164,7 +152,6 @@ fn target(conn: &Endpoint, raw: &str) -> Result<(String, Value), String> {
         return Ok(folder(abs.to_string_lossy().into_owned()));
     }
     if path.is_absolute() {
-        // The hub resolves it where it runs (another machine for --url).
         return Ok(folder(raw.to_owned()));
     }
     let session = match find_session(conn, raw) {
@@ -419,7 +406,6 @@ fn print_preview(out: &mut dyn Write, preview: &Value) {
     }
 }
 
-/// Ask on the terminal (`None`: stdin is not one).
 fn ask(err: &mut dyn Write, prompt: &str) -> Option<String> {
     if !std::io::stdin().is_terminal() {
         return None;
@@ -431,7 +417,6 @@ fn ask(err: &mut dyn Write, prompt: &str) -> Option<String> {
     Some(line.trim().to_owned())
 }
 
-/// Preview `body`, then write it once confirmed.
 fn preview_then_write(
     conn: &Endpoint,
     mut body: Value,
@@ -509,8 +494,6 @@ fn preview_then_write(
     Ok(0)
 }
 
-/// For a session target blocked on a prompt: ask the write to answer it
-/// (only while it still shows the request the rules are for).
 fn answer_pending(conn: &Endpoint, query: &str, body: &mut Value) -> Result<(), String> {
     if body.get("session").is_none() {
         return Ok(());

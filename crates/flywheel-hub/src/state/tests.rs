@@ -58,7 +58,6 @@ fn templates_are_saved_replaced_removed_and_go_with_their_workspace() {
     store
         .save_template(&ws.id, template("Audit", "sonnet"), false)
         .unwrap();
-    // Same name: refused unless replacing, then replaced, not added.
     assert!(matches!(
         store.save_template(&ws.id, template("fix ", "haiku"), false),
         Err(StateError::Conflict(_))
@@ -81,7 +80,6 @@ fn templates_are_saved_replaced_removed_and_go_with_their_workspace() {
             ("fix".to_owned(), Some("haiku".to_owned()))
         ]
     );
-    // Checked like a launch.
     let mut bad = template("bad", "opus");
     bad.kind = SessionKind::Shell;
     bad.prompt = None;
@@ -100,7 +98,6 @@ fn templates_are_saved_replaced_removed_and_go_with_their_workspace() {
         store.save_template("nope", template("x", "opus"), false),
         Err(StateError::NotFound(_))
     ));
-    // Persisted (the current schema), and loaded back.
     drop(store);
     let raw: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.path().join(STATE_FILE)).unwrap()).unwrap();
@@ -114,7 +111,6 @@ fn templates_are_saved_replaced_removed_and_go_with_their_workspace() {
         Err(StateError::NotFound(_))
     ));
     assert_eq!(names(&store).len(), 1);
-    // Deleting the workspace deletes its templates.
     store.delete_workspace(&ws.id).unwrap();
     assert!(store.all_templates().is_empty());
 }
@@ -292,7 +288,6 @@ fn running_sessions_block_workspace_delete_and_load_as_stopped() {
     let session = running_session(&ws.id, &repo);
     store.insert_session(session.clone()).unwrap();
     match store.delete_workspace(&ws.id) {
-        // Named for the operator, not by its id.
         Err(StateError::Conflict(message)) => {
             assert_eq!(
                 message,
@@ -331,7 +326,6 @@ fn repo_changes_may_not_strand_a_running_session() {
         Err(StateError::Conflict(_))
     ));
     assert_eq!(store.workspace(&ws.id).unwrap().folders.len(), 2);
-    // Dropping a repo no running session uses is fine.
     let updated = store
         .update_workspace(&ws.id, repos(vec![a.clone()]))
         .unwrap();
@@ -376,19 +370,15 @@ fn plain_directories_are_folders_flagged_not_git_and_rechecked_on_load() {
             },
         ]
     );
-    // Persisted with a legacy `repos` mirror of every folder.
     let raw: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.path().join(STATE_FILE)).unwrap()).unwrap();
     assert_eq!(
         raw["workspaces"][0]["repos"],
         serde_json::json!([repo, plain])
     );
-    // The flag follows the disk on the next load.
     fs::create_dir(plain.join(".git")).unwrap();
     let reopened = HubStore::open(dir.path()).unwrap();
     assert!(reopened.workspaces()[0].folders.iter().all(|f| f.git));
-    // An update that names a path without a label keeps its label;
-    // an empty label clears it.
     let mut store = reopened;
     let kept = store
         .update_workspace(
@@ -428,15 +418,12 @@ fn a_folder_gone_from_disk_is_flagged_missing_and_may_stay_in_an_edit() {
         .unwrap();
     assert!(ws.folders.iter().all(|f| !f.missing));
     fs::rename(&b, dir.path().join("b-moved")).unwrap();
-    // Not mistaken for a plain folder: flagged on load and on refresh.
     let mut listed = ws.clone();
     listed.refresh_disk();
     assert!(listed.folders[1].missing && !listed.folders[1].git);
     let mut store2 = HubStore::open(dir.path()).unwrap();
     assert!(store2.workspaces()[0].folders[1].missing);
     assert!(!store2.workspaces()[0].folders[0].missing);
-    // An edit that keeps it (and changes the rest) is accepted; adding
-    // a different missing path is not.
     let kept = store2
         .update_workspace(&ws.id, input("w2", vec![b.clone()]))
         .unwrap();
@@ -490,7 +477,6 @@ fn import_creates_or_with_update_replaces_folders() {
         Err(StateError::Conflict(_))
     ));
     store.insert_session(running_session(&ws.id, &a)).unwrap();
-    // Update may not drop the folder a running session is in.
     assert!(matches!(
         store.import_workspace("proj", vec![FolderSpec::Path(b.clone())], true),
         Err(StateError::Conflict(_))
@@ -548,12 +534,10 @@ fn only_a_clean_shutdown_makes_sessions_restorable() {
     let crashed = running_session(&ws.id, &repo);
     store.insert_session(crashed.clone()).unwrap();
     drop(store);
-    // Found running on load: the hub died without recording it.
     let mut store = HubStore::open(dir.path()).unwrap();
     assert!(!store.session(&crashed.id).unwrap().state.is_restorable());
     let raw = fs::read_to_string(dir.path().join(STATE_FILE)).unwrap();
     assert!(!raw.contains("\"clean\""), "{raw}");
-    // Says why it was not restored.
     assert!(matches!(
         &store.session(&crashed.id).unwrap().state,
         SessionState::Stopped { restore_error: Some(e), .. } if e == UNCLEAN_STOP
@@ -588,14 +572,12 @@ fn only_a_clean_shutdown_makes_sessions_restorable() {
         .mark_restored(&clean.id, Some(vec!["/bin/bash".into()]))
         .unwrap();
     assert!(restored.state.is_running());
-    // What it is stays recorded; what runs in its place is separate.
     assert_eq!(restored.command, vec!["/bin/sh".to_owned()]);
     assert_eq!(restored.kind, SessionKind::Shell);
     assert_eq!(
         restored.fallback_command,
         Some(vec!["/bin/bash".to_owned()])
     );
-    // Same place in the session order.
     assert_eq!(store.sessions()[1].id, clean.id);
     assert!(matches!(
         store.set_restore_error(&clean.id, "x"),
@@ -617,7 +599,6 @@ fn forgoing_restore_keeps_sessions_stopped_on_later_starts() {
     store.set_restore_error(&session.id, "cwd gone").unwrap();
     assert_eq!(store.forgo_restore().unwrap(), 1);
     assert_eq!(store.forgo_restore().unwrap(), 0);
-    // A later clean shutdown (nothing running) leaves it alone.
     store.mark_all_stopped(&HashMap::new()).unwrap();
     let store = HubStore::open(dir.path()).unwrap();
     assert!(matches!(
@@ -722,7 +703,6 @@ fn session_exit_and_removal_persist() {
     let mut store = reopened;
     store.remove_session(&session.id).unwrap();
     assert!(HubStore::open(dir.path()).unwrap().sessions().is_empty());
-    // Unknown workspace is rejected.
     let mut orphan = running_session("nope", &repo);
     orphan.workspace_id = "nope".into();
     assert!(matches!(
@@ -851,7 +831,6 @@ fn validate_folder_explains_each_failure() {
     let plain = dir.path().join("plain");
     fs::create_dir(&plain).unwrap();
     assert_eq!(validate_folder(&repo).unwrap(), repo.canonical().unwrap());
-    // Plain directories are folders too.
     assert_eq!(validate_folder(&plain).unwrap(), plain.canonical().unwrap());
     assert!(!is_git_root(&plain));
     let message = |p: &Path| validate_folder(p).unwrap_err().to_string();
@@ -908,12 +887,10 @@ fn layouts_persist_per_workspace_with_revisions() {
         )
         .unwrap();
     assert_eq!(saved.rev, 1);
-    // Written against an old revision: refused, nothing changes.
     assert!(matches!(
         store.set_layout(&ws.id, 0, Vec::new()),
         Err(StateError::Conflict(_))
     ));
-    // Another workspace's session is not this layout's to show.
     assert!(matches!(
         store.set_layout(
             &ws.id,
@@ -925,8 +902,6 @@ fn layouts_persist_per_workspace_with_revisions() {
     assert_eq!(store.layout(&ws.id).unwrap(), saved);
     drop(store);
 
-    // Survives a restart (running sessions load as stopped; layouts
-    // keep naming them, so a restore re-attaches in place).
     let mut store = HubStore::open(dir.path()).unwrap();
     assert_eq!(store.layout(&ws.id).unwrap(), saved);
     let raw: serde_json::Value =
@@ -934,16 +909,13 @@ fn layouts_persist_per_workspace_with_revisions() {
     assert_eq!(raw["version"], STATE_VERSION);
     assert_eq!(raw["layouts"][&ws.id]["rev"], 1);
 
-    // Removing a session closes its pane and bumps the revision.
     assert_eq!(
         store.remove_session(&s2.id).unwrap(),
         Some((ws.id.clone(), 2))
     );
     let layout = store.layout(&ws.id).unwrap();
     assert_eq!(layout.tabs[0].root, pane("t1a", Some(&s1.id)));
-    // A session no pane shows leaves the layout alone.
     assert_eq!(store.remove_session(&foreign.id).unwrap(), None);
-    // Deleting the workspace drops its layout.
     store
         .mark_exited(
             &s1.id,
@@ -989,14 +961,12 @@ fn board_tabs_an_older_hub_saved_are_dropped_on_load_and_refused_anew() {
             folder: repo.to_str().unwrap().into(),
         },
     };
-    // No layout may hold one any more.
     assert!(matches!(
         store.set_layout(&ws.id, saved.rev, vec![board.clone()]),
         Err(StateError::Invalid(_))
     ));
     drop(store);
 
-    // The file as a hub with the flywheel board left it.
     let path = dir.path().join(STATE_FILE);
     let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     raw["layouts"][&ws.id]["tabs"]
@@ -1036,7 +1006,6 @@ fn version_1_files_migrate_and_stale_layout_entries_are_pruned_on_load() {
         "rewritten as the current version"
     );
 
-    // A layout naming a gone session or workspace (hand edit, crash).
     raw["layouts"] = serde_json::json!({
         "w1": {"rev": 4, "tabs": [{"id": "t1", "name": "a", "root":
             {"type": "split", "dir": "down", "ratio": 0.5,
@@ -1121,8 +1090,6 @@ fn a_version_4_file_with_promoted_fanouts_migrates_to_queues_losing_neither() {
     store.insert_fanout(fanout.clone()).unwrap();
     drop(store);
 
-    // Rewrite it as a schema-4 hub (fan-outs and their promotion fields,
-    // no queues) left it.
     let path = dir.path().join(STATE_FILE);
     let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     raw["version"] = 4.into();
@@ -1191,8 +1158,6 @@ fn a_queue_edit_that_records_what_happened_survives_a_failed_save() {
             });
         })
         .unwrap();
-    // Every save fails from here: its temp file cannot be created (the
-    // directory is read-only; root ignores that, so the test checks).
     let writable = |on: bool| {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(
@@ -1212,16 +1177,13 @@ fn a_queue_edit_that_records_what_happened_survives_a_failed_save() {
             reconciled: false,
         };
     };
-    // The ordinary update rolls back (still `sending`) ...
     assert!(store.update_queue(&session.id, delivered).is_err());
     assert!(matches!(
         store.queue(&session.id).unwrap().items[0].state,
         ItemState::Sending { .. }
     ));
-    // ... the keeping one reports the failure but is not stuck there.
     assert!(store.update_queue_keeping(&session.id, delivered).is_err());
     assert!(store.queue(&session.id).unwrap().items[0].is_delivered());
-    // The next save that works writes it.
     writable(true);
     store
         .update_queue(&session.id, |q| q.paused = true)
@@ -1255,7 +1217,6 @@ fn pending_handoffs_persist_until_removed_and_go_with_their_session() {
         store.add_handoff("missing", handoff("h3")),
         Err(StateError::NotFound(_))
     ));
-    // On disk, and loaded back.
     let mut store = HubStore::open(dir.path()).unwrap();
     let kept = &store.session(&session.id).unwrap().handoffs;
     assert_eq!(
@@ -1263,14 +1224,12 @@ fn pending_handoffs_persist_until_removed_and_go_with_their_session() {
         ["h1", "h2"]
     );
     assert_eq!(kept[1].prompt, "Goal: h2");
-    // Removing one leaves the other.
     assert_eq!(store.remove_handoff(&session.id, "h1").unwrap().id, "h1");
     assert!(matches!(
         store.remove_handoff(&session.id, "h1"),
         Err(StateError::NotFound(_))
     ));
     assert_eq!(store.session(&session.id).unwrap().handoffs.len(), 1);
-    // A bounded number wait.
     for n in 0..MAX_PENDING_HANDOFFS - 1 {
         store
             .add_handoff(&session.id, handoff(&format!("x{n}")))
@@ -1280,7 +1239,6 @@ fn pending_handoffs_persist_until_removed_and_go_with_their_session() {
         store.add_handoff(&session.id, handoff("over")),
         Err(StateError::Invalid(_))
     ));
-    // The session's removal takes them.
     store.remove_session(&session.id).unwrap();
     assert!(store.session(&session.id).is_err());
 }

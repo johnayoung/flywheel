@@ -1,29 +1,16 @@
-//! A session's saved working state (the `save_state` tool): what only its
-//! agent knows about the work (decisions taken, what is in flight, what
-//! comes next), kept by the hub as one snapshot that each save replaces.
-//! Notes files an agent appends to grow until they are cut on read; this
-//! stays the size of the current state. The hub says it again after each
-//! compaction, and a successor (handoff or replacement) inherits it.
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// Longest saved state (characters).
 pub const MAX_CHARS: usize = 6000;
-/// Most past saves read back at once.
 pub const HISTORY_MAX: usize = 20;
 
-/// The snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkState {
     pub text: String,
-    /// The session that saved it (its name): a successor's names its
-    /// predecessor until it saves its own.
     pub by: String,
     pub at: DateTime<Utc>,
 }
 
-/// `text` as a snapshot to save, or why not.
 pub fn validate(text: &str) -> Result<String, String> {
     let text = text.trim();
     if text.is_empty() {
@@ -40,7 +27,6 @@ pub fn validate(text: &str) -> Result<String, String> {
     Ok(text.to_owned())
 }
 
-/// How long ago `at` was, in words ("4 min ago").
 pub fn ago(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let secs = (now - at).num_seconds().max(0);
     match secs {

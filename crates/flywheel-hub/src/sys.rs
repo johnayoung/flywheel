@@ -1,7 +1,3 @@
-//! The native Windows hub's process, disk, host, and console calls: what
-//! the unix code reaches through `libc` (kill, statvfs, gethostname,
-//! termios). Unix keeps its own calls at their call sites.
-
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
@@ -11,7 +7,6 @@ use windows_sys::Win32::System::Threading::{
     TerminateProcess,
 };
 
-/// An open process handle, closed on drop.
 struct Process(HANDLE);
 
 impl Process {
@@ -32,8 +27,6 @@ impl Drop for Process {
     }
 }
 
-/// Whether `pid` names a running process. One this user may not query
-/// (access denied) exists, so it counts as running.
 pub fn process_alive(pid: u32) -> bool {
     let Some(process) = Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
         return std::io::Error::last_os_error().raw_os_error()
@@ -45,8 +38,6 @@ pub fn process_alive(pid: u32) -> bool {
     ok && code == STILL_ACTIVE as u32
 }
 
-/// End `pid` at once (exit code 1). Windows has no catchable termination
-/// signal for a console-less process: this is both SIGTERM and SIGKILL.
 pub fn terminate(pid: u32) -> std::io::Result<()> {
     let process =
         Process::open(pid, PROCESS_TERMINATE).ok_or_else(std::io::Error::last_os_error)?;
@@ -57,10 +48,6 @@ pub fn terminate(pid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Every process descended from `pid` (children, their children, ...),
-/// from one snapshot of the process table. Parent ids are recycled on
-/// Windows, so a process whose parent exited before it started can be
-/// listed under a later process of that id; callers end trees they own.
 pub fn descendants(pid: u32) -> Vec<u32> {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -97,8 +84,6 @@ pub fn descendants(pid: u32) -> Vec<u32> {
     found
 }
 
-/// End `pid` and everything descended from it, deepest first. Returns
-/// whether anything was ended.
 pub fn terminate_tree(pid: u32) -> bool {
     let mut ended = false;
     for child in descendants(pid).into_iter().rev() {
@@ -107,7 +92,6 @@ pub fn terminate_tree(pid: u32) -> bool {
     ended | terminate(pid).is_ok()
 }
 
-/// How long ago this process was created (`GetProcessTimes`).
 pub fn process_age() -> Option<std::time::Duration> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
@@ -133,12 +117,10 @@ pub fn process_age() -> Option<std::time::Duration> {
         GetSystemTimeAsFileTime(&raw mut now);
     }
     let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
-    // FILETIME counts 100 ns intervals.
     let age = ticks(now).checked_sub(ticks(created))?;
     Some(std::time::Duration::from_nanos(age.saturating_mul(100)))
 }
 
-/// This machine's DNS host name.
 pub fn hostname() -> Option<String> {
     use windows_sys::Win32::System::SystemInformation::{
         ComputerNameDnsHostname, GetComputerNameExW,
@@ -153,17 +135,13 @@ pub fn hostname() -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// A volume's space, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub struct DiskSpace {
-    /// Free to this user (quotas applied).
     pub available: u64,
     pub total: u64,
-    /// Free on the volume.
     pub total_free: u64,
 }
 
-/// The space of the volume holding `path`.
 pub fn disk_space(path: &Path) -> Option<DiskSpace> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -184,13 +162,10 @@ pub fn disk_space(path: &Path) -> Option<DiskSpace> {
     })
 }
 
-/// Bytes free to this user on the volume holding `path`.
 pub fn free_bytes(path: &Path) -> Option<u64> {
     disk_space(path).map(|space| space.available)
 }
 
-/// Turn the console's input echo off (`false`) or back on; returns the
-/// previous mode to restore, or `None` when stdin is not a console.
 pub fn set_stdin_echo(on: bool) -> Option<u32> {
     use windows_sys::Win32::System::Console::{
         ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
@@ -213,7 +188,6 @@ pub fn set_stdin_echo(on: bool) -> Option<u32> {
     }
 }
 
-/// Put back a console input mode [`set_stdin_echo`] returned.
 pub fn restore_stdin_mode(mode: u32) {
     use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode};
     // SAFETY: as in `set_stdin_echo`.

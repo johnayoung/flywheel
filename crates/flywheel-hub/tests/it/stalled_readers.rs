@@ -1,10 +1,3 @@
-//! A reader that stops reading is dropped after the send timeout, and
-//! what it held is freed, while healthy clients carry on: the events
-//! socket, and the `/m/<machine>/` proxy's relay in both directions (a
-//! browser that stops reading, a machine that stops reading). A real hub
-//! on 127.0.0.1:0 with a 1 s send timeout; the machine is a real
-//! WebSocket server on 127.0.0.1 that floods, or never reads.
-
 use crate::support;
 
 use flywheel_hub::{Hub, HubOptions, ServerOptions, serve};
@@ -20,18 +13,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-/// The hub's send timeout here.
 const SEND_TIMEOUT: Duration = Duration::from_secs(1);
-/// A socket buffer small enough that a reader that stops reading stalls
-/// the writer after a few frames: the stalled readers' receive buffers,
-/// and the hub's send buffers (set on its listener, so every connection
-/// it accepts has it). Without the latter, the hub's send buffer
-/// autotunes to megabytes on loopback, and filling it with answers to a
-/// flood of small messages takes a flood the kernel may never deliver:
-/// past a few megabytes in flight, the hub's receive window can stay shut
-/// with nothing left to read (Linux 6.18 drops the sender's retransmits as
-/// beyond the window, `TcpExtBeyondWindow`), and a hub with nothing to
-/// read and room to write never stalls.
 const SMALL_BUFFER: u32 = 4096;
 
 type Ws = WebSocketStream<TcpStream>;
@@ -46,7 +28,6 @@ struct TestHub {
 }
 
 impl TestHub {
-    /// A hub whose state dir holds `machines` (name, url) as registered.
     async fn start(machines: &[(&str, String)]) -> Self {
         flywheel_hub::install_crypto_provider();
         let dir = tempfile::tempdir().unwrap();
@@ -94,8 +75,6 @@ impl TestHub {
         }
     }
 
-    /// A WebSocket to `path`, its receive buffer `SMALL_BUFFER` when
-    /// `small`.
     async fn ws(&self, path: &str, small: bool) -> Ws {
         let socket = TcpSocket::new_v4().unwrap();
         if small {
@@ -138,15 +117,6 @@ impl TestHub {
     }
 }
 
-/// Write `message` over and over until `done` resolves; returns how many
-/// went out. A write that does not finish within a while is retried, not
-/// taken as the end: a write held up for some other reason than the hub
-/// having stopped reading (this process starved of CPU on a loaded runner)
-/// looks the same from here, and stopping there could leave the hub too
-/// little to answer to ever stall. Only `done` -- what the test waits for
-/// the hub to do -- says enough went out. After a write fails (the hub
-/// dropped the socket), only `done` is awaited. Panics with `kept` if
-/// `done` has not resolved within `within`.
 async fn write_until<S>(
     sink: &mut S,
     message: Message,
@@ -177,8 +147,6 @@ where
     }
 }
 
-/// Read what is left until the socket ends; panics if it is still open
-/// after `within`. Returns how many messages were left.
 async fn ends_within(ws: &mut Ws, within: Duration) -> usize {
     let deadline = Instant::now() + within;
     let mut left = 0;
@@ -192,7 +160,6 @@ async fn ends_within(ws: &mut Ws, within: Duration) -> usize {
     }
 }
 
-/// The next text message of `kind`, within a few seconds.
 async fn next_of(ws: &mut Ws, kind: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -216,7 +183,6 @@ async fn a_stalled_events_reader_is_dropped_and_frees_its_viewer() {
     let mut healthy = hub.ws("/api/events?client=healthy", false).await;
     next_of(&mut healthy, "snapshot").await;
     let mut stalled = hub.ws("/api/events?client=stalled", true).await;
-    // Someone is at it (its presence is held while its socket is) ...
     stalled
         .send(Message::text(
             json!({ "type": "view", "session_id": null, "present": true }).to_string(),
@@ -234,10 +200,6 @@ async fn a_stalled_events_reader_is_dropped_and_frees_its_viewer() {
         assert!(Instant::now() < deadline, "the view never arrived");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // ... then every message it sends is answered (an error for one it
-    // cannot parse), and it never reads the answers. Past the send timeout
-    // of a write that cannot finish, the hub drops it: its connection, and
-    // with it its presence, are gone (when it left stays put).
     let gone = async {
         while present(&hub) {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -252,7 +214,6 @@ async fn a_stalled_events_reader_is_dropped_and_frees_its_viewer() {
     )
     .await;
     assert!(wrote > 0);
-    // The healthy client carries on ...
     let repo = hub._dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     let made = hub
@@ -263,22 +224,15 @@ async fn a_stalled_events_reader_is_dropped_and_frees_its_viewer() {
         .await;
     assert!(made["id"].is_string(), "{made}");
     next_of(&mut healthy, "sessions").await;
-    // ... and the stalled one gets what it had not read, then the end.
     ends_within(&mut stalled, Duration::from_secs(10)).await;
     hub.shutdown().await;
 }
 
-/// What a stand-in machine saw of one connection.
 #[derive(Debug)]
 enum Seen {
-    /// The hub closed it (or it broke): `wrote` frames went out first.
     Ended { path: String, wrote: usize },
 }
 
-/// A WebSocket server standing in for a machine (its own TCP receive
-/// buffer `SMALL_BUFFER`): `/api/flood` writes 16 KiB frames as fast as it
-/// is read and reads what comes; `/api/deaf` never reads until `listen`
-/// fires, then reads to the end. Each connection's end is sent on `seen`.
 async fn stand_in_machine(
     mut listen: mpsc::Receiver<()>,
 ) -> (String, mpsc::UnboundedReceiver<Seen>) {
@@ -352,7 +306,6 @@ async fn the_machine_proxy_drops_a_stalled_side_either_way() {
     let (url, mut seen) = stand_in_machine(listen_rx).await;
     let hub = TestHub::start(&[("box", url)]).await;
 
-    // Machine -> browser: one browser stops reading, one keeps reading.
     let mut healthy = hub.ws("/m/box/api/flood", false).await;
     let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (stop_reading, mut stopped) = oneshot::channel::<()>();
@@ -374,10 +327,6 @@ async fn the_machine_proxy_drops_a_stalled_side_either_way() {
         }
     });
     let mut stalled = hub.ws("/m/box/api/flood", true).await;
-    // The relay stalls on the stalled browser, then gives up on it: its
-    // machine connection is closed, the other's goes on.
-    // Within the stall plus one bounded close (no more writes to the side
-    // that stalled), with room for the buffers to fill.
     let ended = timeout(SEND_TIMEOUT * 6, seen.recv())
         .await
         .expect("the stalled relay was kept")
@@ -405,11 +354,7 @@ async fn the_machine_proxy_drops_a_stalled_side_either_way() {
         Ok(Some(Seen::Ended { .. }))
     ));
 
-    // Browser -> machine: the machine stops reading; the relay gives up on
-    // it and tells the browser the link was lost.
     let (mut to_machine, mut from_machine) = hub.ws("/m/box/api/deaf", false).await.split();
-    // Its close (1011) reaches the browser unless what the browser sent
-    // and the hub never read turned the close into a reset.
     let lost = async {
         loop {
             match from_machine.next().await {
@@ -431,7 +376,6 @@ async fn the_machine_proxy_drops_a_stalled_side_either_way() {
     )
     .await;
     assert!(wrote > 0);
-    // The machine's connection was dropped too: reading now, it ends.
     listen.send(()).await.unwrap();
     assert!(matches!(
         timeout(Duration::from_secs(10), seen.recv()).await,

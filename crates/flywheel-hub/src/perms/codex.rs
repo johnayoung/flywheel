@@ -1,26 +1,15 @@
-//! Codex's approval and sandbox settings for one folder: `approval_policy`
-//! and `sandbox_mode` from the session's flags, the project's
-//! `.codex/config.toml` layers (read only when the project is trusted),
-//! and `$CODEX_HOME/config.toml` with its `[projects."<path>"]
-//! trust_level`; the `prefix_rule`s in `rules/*.rules` beside each layer.
-//! The hub writes only those documented keys and rules files.
-
 use super::claude::{read_for_edit, write_atomic};
 use super::edit;
 use super::{Env, Folder};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-/// `approval_policy` values the hub writes (`untrusted` is unsupported
-/// and `on-failure` deprecated in current Codex).
 pub const APPROVAL_POLICIES: &[&str] = &["on-request", "never"];
 pub const SANDBOX_MODES: &[&str] = &["read-only", "workspace-write", "danger-full-access"];
 pub const TRUST_LEVELS: &[&str] = &["trusted", "untrusted"];
 
-/// One `config.toml` layer.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Layer {
-    /// `project` or `user`.
     pub scope: &'static str,
     pub path: PathBuf,
     pub exists: bool,
@@ -30,23 +19,16 @@ pub struct Layer {
     pub approval_policy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox_mode: Option<String>,
-    /// The `profile` this layer selects (`profile` scope: the profile
-    /// whose values these are).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
-    /// What this layer turns on that runs a program, sends data, or
-    /// disables a safeguard (MCP servers, notify, providers, hooks, the
-    /// selected profile's values, ...).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub in_force: Vec<String>,
 }
 
-/// One rules file and the prefix rules read from it.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RulesFile {
     pub scope: &'static str,
     pub path: PathBuf,
-    /// Each `prefix_rule(...)`: its pattern words and decision.
     pub rules: Vec<PrefixRule>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -58,23 +40,15 @@ pub struct PrefixRule {
     pub decision: String,
 }
 
-/// Codex's settings as they apply to a folder.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct View {
     pub home: PathBuf,
-    /// The project key trust is recorded under (the folder's git top, else
-    /// the folder).
     pub project: PathBuf,
-    /// `trusted`, `untrusted`, or none recorded (Codex asks).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trust_level: Option<String>,
-    /// Which `[projects."..."]` entry it came from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trust_from: Option<String>,
-    /// Highest precedence first: the session's flags (as a pseudo-layer
-    /// with no path), the project layers, the user's config.
     pub layers: Vec<Layer>,
-    /// The values in force and where each came from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_policy: Option<(String, String)>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,8 +65,6 @@ fn value_text(value: &toml::Value) -> String {
     }
 }
 
-/// A TOML parse error on one line: where and what (the parser's own
-/// rendering spans several lines with a source excerpt).
 fn toml_error(text: &str, e: &toml::de::Error) -> String {
     let message = e.message().trim().replace('\n', " ");
     match e.span() {
@@ -132,8 +104,6 @@ fn read_layer(scope: &'static str, path: PathBuf) -> (Layer, Option<toml::Table>
     (layer, Some(table))
 }
 
-/// The `prefix_rule(...)` calls in a rules file (patterns of plain string
-/// literals; anything else is listed raw).
 pub fn parse_rules(text: &str) -> Vec<PrefixRule> {
     let mut out = Vec::new();
     let mut rest = text;
@@ -191,8 +161,6 @@ fn read_rules(scope: &'static str, dir: &Path, out: &mut Vec<RulesFile>) {
     }
 }
 
-/// The project directories whose `.codex/` layers apply, outermost first:
-/// the git top down to the folder.
 fn project_dirs(folder: &Folder) -> Vec<PathBuf> {
     let top = folder.top.clone().unwrap_or_else(|| folder.dir.clone());
     let mut dirs = vec![folder.dir.clone()];
@@ -210,21 +178,13 @@ fn project_dirs(folder: &Folder) -> Vec<PathBuf> {
     dirs
 }
 
-/// What trusting a project turns on: every `.codex/` directory under the
-/// trusted root (each applies once a session runs in or below its folder)
-/// and, of those, what the hub writes only after a typed confirmation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Activation {
-    /// The `.codex/` directories trust would load, outermost first.
     pub dirs: Vec<PathBuf>,
-    /// One line per setting that disables a safeguard, runs a program,
-    /// or sends data or credentials somewhere; any line means typing.
     pub dangers: Vec<String>,
 }
 
 impl Activation {
-    /// A digest of everything listed: a preview's base covers it, so a
-    /// `.codex/` that changes after the preview is not trusted unseen.
     pub fn digest(&self) -> String {
         let mut text = String::new();
         for d in &self.dirs {
@@ -240,18 +200,10 @@ impl Activation {
     }
 }
 
-/// Directories the walk does not enter: git's own data and
-/// dependency/build trees. A `.codex/` under one is still found when git
-/// tracks it or would add it ([`codex_dirs_in_git`]); only an untracked,
-/// ignored one there is not.
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target"];
-/// Bounds on the walk: past either, the preview says the scan stopped
-/// (which itself needs the typed confirmation).
 const SCAN_MAX_DEPTH: usize = 12;
 const SCAN_MAX_DIRS: usize = 20_000;
 
-/// Every `.codex/` directory under `root` (not following symlinks),
-/// sorted; `Err` carries the ones found when a bound stopped the walk.
 fn codex_dirs_under(root: &Path) -> Result<Vec<PathBuf>, (Vec<PathBuf>, String)> {
     let mut found = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
@@ -292,8 +244,6 @@ fn codex_dirs_under(root: &Path) -> Result<Vec<PathBuf>, (Vec<PathBuf>, String)>
     }
 }
 
-/// The `.codex/` directories (or symlinks) git tracks or would add under
-/// `root`, wherever they sit -- including the trees the walk skips.
 fn codex_dirs_in_git(root: &Path) -> Vec<PathBuf> {
     let Ok(out) = std::process::Command::new("git")
         .arg("-C")
@@ -342,7 +292,6 @@ fn str_list(value: Option<&toml::Value>) -> Option<String> {
     })
 }
 
-/// `K=V, ...` for a table of strings.
 fn pairs(table: &toml::Table) -> String {
     table
         .iter()
@@ -351,7 +300,6 @@ fn pairs(table: &toml::Table) -> String {
         .join(", ")
 }
 
-/// The first `endpoint` anywhere in `value`.
 fn find_endpoint(value: &toml::Value) -> Option<String> {
     let table = value.as_table()?;
     if let Some(e) = table.get("endpoint") {
@@ -360,9 +308,6 @@ fn find_endpoint(value: &toml::Value) -> Option<String> {
     table.values().find_map(find_endpoint)
 }
 
-/// The dangers in one table of a Codex config: the top level (`scope`
-/// empty) or a `[profiles.<name>]` table. `providers` resolves a
-/// `model_provider` to its `[model_providers.<id>]` entry.
 fn table_dangers(
     scope: &str,
     table: &toml::Table,
@@ -439,10 +384,6 @@ fn table_dangers(
     }
 }
 
-/// Everything in one `.codex/config.toml` that runs a program, sends
-/// data, or disables a safeguard. `user` (the user's config) resolves a
-/// `profile` or `model_provider` the file names but does not define;
-/// `every_profile` also lists profiles only `--profile` selects.
 fn config_dangers(
     table: &toml::Table,
     user: Option<&toml::Table>,
@@ -573,13 +514,6 @@ fn config_dangers(
     out
 }
 
-/// What trusting `folder`'s project turns on: the `.codex/` directories
-/// from the git top down to the folder and every other one under the
-/// trusted root (the same trust covers a session started there), with the
-/// dangerous settings, program-running and data-sending entries
-/// (`profile`/`[profiles.*]`, `model_provider`/`[model_providers.*]`,
-/// `[mcp_servers.*]` and their env, `notify`, hooks,
-/// `shell_environment_policy`, `[otel]`), and dangerous allow rules.
 pub fn trust_activates(folder: &Folder, env: &Env, anchors: &super::rule::Anchors) -> Activation {
     let root = project_key(folder);
     let (_, user) = read_layer("user", env.codex_home.join("config.toml"));
@@ -673,13 +607,10 @@ pub fn trust_activates(folder: &Folder, env: &Env, anchors: &super::rule::Anchor
     act
 }
 
-/// The project key trust is recorded under.
 pub fn project_key(folder: &Folder) -> PathBuf {
     folder.top.clone().unwrap_or_else(|| folder.dir.clone())
 }
 
-/// Codex's settings for `folder` (`launch`: the session's
-/// `--ask-for-approval` and `--sandbox`).
 pub fn view(folder: &Folder, env: &Env, launch: Option<(Option<&str>, Option<&str>)>) -> View {
     let mut view = View {
         home: env.codex_home.clone(),
@@ -687,7 +618,6 @@ pub fn view(folder: &Folder, env: &Env, launch: Option<(Option<&str>, Option<&st
         ..View::default()
     };
     let (user, user_table) = read_layer("user", env.codex_home.join("config.toml"));
-    // Trust: the nearest recorded entry for the project or a folder above it.
     if let Some(projects) = user_table
         .as_ref()
         .and_then(|t| t.get("projects"))
@@ -723,7 +653,6 @@ pub fn view(folder: &Folder, env: &Env, launch: Option<(Option<&str>, Option<&st
             ..Layer::default()
         });
     }
-    // Project layers: the one closest to the folder wins.
     let mut project_layers: Vec<(Layer, Option<toml::Table>)> = project_dirs(folder)
         .into_iter()
         .map(|dir| read_layer("project", dir.join(".codex/config.toml")))
@@ -743,9 +672,6 @@ pub fn view(folder: &Folder, env: &Env, launch: Option<(Option<&str>, Option<&st
             layer.in_force = config_dangers(table, user_table.as_ref(), false);
         }
     }
-    // The selected profile overrides every file's top level (not the
-    // session's flags): the highest loaded `profile` key names it, the
-    // highest loaded file defining `[profiles.<name>]` gives its values.
     let loaded: Vec<&(Layer, Option<toml::Table>)> = files
         .iter()
         .filter(|(l, t)| t.is_some() && (l.scope != "project" || trusted))
@@ -806,14 +732,10 @@ pub fn view(folder: &Folder, env: &Env, launch: Option<(Option<&str>, Option<&st
     view
 }
 
-/// A Codex setting the hub can change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Setting {
-    /// `[projects."<project>"] trust_level` in the user's config.
     TrustLevel,
-    /// `approval_policy` in the project's `.codex/config.toml`.
     ApprovalPolicy,
-    /// `sandbox_mode` in the project's `.codex/config.toml`.
     SandboxMode,
 }
 
@@ -837,7 +759,6 @@ impl Setting {
         }
     }
 
-    /// Why a value needs a typed confirmation (`None`: a confirm is enough).
     pub fn danger(self, value: &str) -> Option<&'static str> {
         match (self, value) {
             (Self::ApprovalPolicy, "never") => {
@@ -877,7 +798,6 @@ impl Setting {
     }
 }
 
-/// The file and table a setting is written in.
 pub fn setting_place(
     setting: Setting,
     folder: &Folder,
@@ -905,7 +825,6 @@ pub fn setting_place(
     }
 }
 
-/// The edit setting `setting` to `value` makes: `(path, old, new)`.
 pub fn plan_setting(
     setting: Setting,
     value: &str,
@@ -933,8 +852,6 @@ pub fn plan_setting(
     Ok((path, old, new))
 }
 
-/// Refuse a project path reached through a symlink (`.codex -> ~/.codex`
-/// would turn a project write into a user-wide one).
 pub fn no_symlink_in_project(folder: &Folder, path: &Path) -> Result<(), String> {
     let root = project_key(folder);
     let Ok(rest) = path.strip_prefix(&root) else {
@@ -950,8 +867,6 @@ pub fn no_symlink_in_project(folder: &Folder, path: &Path) -> Result<(), String>
     Ok(())
 }
 
-/// Where a prefix rule goes: the project's (`project`) or the user's
-/// (`user`) `rules/default.rules` -- the file Codex itself writes.
 pub fn rules_path(user: bool, folder: &Folder, env: &Env) -> PathBuf {
     if user {
         env.codex_home.join("rules/default.rules")
@@ -960,8 +875,6 @@ pub fn rules_path(user: bool, folder: &Folder, env: &Env) -> PathBuf {
     }
 }
 
-/// The edit appending `lines` (prefix rules) to the rules file at `path`
-/// makes: `(old, new, lines added)`; a rule already there is skipped.
 pub fn plan_rules(
     path: &Path,
     rules: &[(Vec<String>, String)],

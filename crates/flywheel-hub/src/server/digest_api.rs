@@ -1,9 +1,3 @@
-//! Scheduled digests over HTTP (see [`crate::digest`]): `GET /api/digest`
-//! (the schedule, next slots, recent digests), `GET /api/digest/preview`,
-//! `POST /api/digest/send`, `GET /api/digests/{id}` (a kept digest), and
-//! `PUT /api/digest/config` (Settings > Digest: hub.toml's `[digest]`).
-//! A peer may read; sending and configuring are the hub owner's.
-
 use super::{ApiJson, ApiQuery, AppState, error_response};
 use crate::activity::parse_time;
 use crate::config::WriteError;
@@ -17,7 +11,6 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
-/// A request refused: its status and why.
 struct Refused(StatusCode, String);
 
 impl IntoResponse for Refused {
@@ -45,7 +38,6 @@ fn owner_only(peer: Option<&axum::Extension<PeerInfo>>, what: &str) -> Result<()
     }
 }
 
-/// `since` as asked: not after now (a digest ends now).
 fn since_of(raw: Option<&str>) -> Result<Option<chrono::DateTime<chrono::Utc>>, Refused> {
     let now = chrono::Utc::now();
     let since = raw
@@ -67,8 +59,6 @@ fn since_of(raw: Option<&str>) -> Result<Option<chrono::DateTime<chrono::Utc>>, 
     Ok(since)
 }
 
-/// `GET /api/digest`'s answer: the service's view, whether Settings may
-/// write it, and the hub.toml `rev` a write must name.
 async fn full_view(app: &AppState, digest: Arc<DigestService>) -> Response {
     let config = app.options.config.clone();
     match tokio::task::spawn_blocking(move || {
@@ -98,7 +88,6 @@ pub(super) struct SinceQuery {
     since: Option<String>,
 }
 
-/// The digest since the last one (or `since`), neither sent nor kept.
 pub(super) async fn preview(
     State(app): State<AppState>,
     ApiQuery(query): ApiQuery<SinceQuery>,
@@ -124,7 +113,6 @@ pub(super) struct SendBody {
     since: Option<String>,
 }
 
-/// Send a digest now: 200 with it (its `delivery` says where it went).
 pub(super) async fn send(
     State(app): State<AppState>,
     peer: Option<axum::Extension<PeerInfo>>,
@@ -147,7 +135,6 @@ pub(super) async fn send(
     }
 }
 
-/// A kept digest (the recent ones: [`crate::digest::KEEP_RECENT`]).
 pub(super) async fn get_one(State(app): State<AppState>, Path(id): Path<String>) -> Response {
     let digest = match service(&app) {
         Ok(digest) => digest,
@@ -166,9 +153,6 @@ pub(super) async fn get_one(State(app): State<AppState>, Path(id): Path<String>)
     }
 }
 
-/// `PUT /api/digest/config`: the keys given replace the file's (an
-/// omitted one is kept; `timezone: ""` removes it: the system's zone),
-/// written against `rev` (`GET /api/digest`) when given.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ConfigPatch {
@@ -198,7 +182,6 @@ impl ConfigPatch {
     }
 }
 
-/// Rewrite hub.toml's `[digest]` (Settings > Digest); reloaded at once.
 pub(super) async fn put_config(
     State(app): State<AppState>,
     peer: Option<axum::Extension<PeerInfo>>,

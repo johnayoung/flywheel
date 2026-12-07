@@ -1,11 +1,3 @@
-/* flywheel hub -- Verified fan-out (fanout.js): the board, its candidate
- * cards, the launch form, and the action sheet. A scoreboard: big rank
- * numerals, a verdict stripe per card (pass = the loop's green, fail =
- * alert, pending = brass), grader receipts as an instrument row.
- * Loaded last (after app-priority.css), in index.html's order. */
-
-/* --- the board ---------------------------------------------------------- */
-
 .fo-sheet {
   width: min(70rem, calc(100vw - 2rem));
   height: calc(100dvh - 4rem);
@@ -74,8 +66,6 @@
 .fo-banner.lost { border-left-color: var(--alert); color: var(--ink-2); }
 .fo-banner.warn { border-left-color: var(--brass); color: var(--ink-2); }
 .fo-banner.warn p { margin: 0; }
-
-/* --- candidate cards ---------------------------------------------------- */
 
 .fo-cards { list-style: none; margin: 0; padding: 0; display: grid; gap: .6rem; }
 .fo-card {
@@ -170,8 +160,6 @@
 .fo-foot { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .5rem; padding-top: .4rem; border-top: 1px solid var(--rule); }
 .text-btn.danger { color: var(--alert); }
 
-/* --- the action sheet and losers --------------------------------------- */
-
 .fo-act { width: min(36rem, calc(100vw - 2rem)); }
 .fo-act form > *, .fo-act-body > * { min-width: 0; }
 .fo-act-body { display: grid; gap: .6rem; min-width: 0; }
@@ -192,8 +180,6 @@
 .fo-loser-state { color: var(--fw-ok); font-size: 10.5px; }
 .fo-loser-state.keep { color: var(--brass); }
 .fo-force, .fo-check { display: flex; align-items: flex-start; gap: .5rem; color: var(--ink-2); font-size: 11.5px; line-height: 1.45; }
-
-/* --- the launch form ---------------------------------------------------- */
 
 .fo-new { width: min(46rem, calc(100vw - 2rem)); }
 .fo-two { display: grid; grid-template-columns: 1fr 1fr; gap: .8rem; }
@@ -234,17 +220,11 @@
 .fo-more summary { cursor: pointer; color: var(--ink-3); font-size: 10.5px; letter-spacing: .14em; text-transform: uppercase; }
 .fo-more[open] { display: grid; gap: .8rem; }
 
-/* --- Needs you ---------------------------------------------------------- */
-
 .attn-row.fo { border-left-color: var(--alert); }
 .attn-row.fo.pass { border-left-color: var(--fw-ok); }
 .attn-row .glyph.fo svg { width: .85rem; height: .85rem; color: var(--fw-ok); }
 .attn-status.fo { background: var(--alert); color: #fff; }
 .attn-status.fo.pass { background: var(--fw-ok); color: var(--fw-ok-ink); }
-
-/* The sidebar's buttons: Fan-out shares the second row. */
-
-/* --- phones ------------------------------------------------------------- */
 
 @media (max-width: 760px) {
   .fo-sheet, .fo-new { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; border-radius: 0; }
@@ -265,8 +245,6 @@
   .fo-rcpt summary { min-height: 32px; display: flex; align-items: center; }
   .fo-cand-row .icon, .fo-grader-row .icon { min-height: 44px; min-width: 44px; }
 }
-
-/* --- flywheel tasks (fanout-task.js) ------------------------------------ */
 
 .fo-grader.held { border-style: dashed; border-color: var(--brass); color: var(--ink-2); }
 .fo-origin { flex-basis: 100%; }

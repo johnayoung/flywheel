@@ -1,16 +1,10 @@
-// flywheel hub web client: session actions (create, relaunch, stop,
-// close, rename) and the sidebar of workspaces and sessions, with the
-// header it keeps in step.
 "use strict";
-
-// --- session actions -------------------------------------------------
 
 function rememberWorkspace(id) {
   state.currentWorkspace = id;
   store.set("workspace", id);
 }
 
-// `place`: where it shows (see openSession); the focused pane by default.
 async function createSession(body, place) {
   const created = await api("POST", "/api/sessions", { ...body, ...sizeHint() });
   await refresh();
@@ -18,8 +12,6 @@ async function createSession(body, place) {
   return created;
 }
 
-// Relaunch in place: same record (name, place in the sidebar), a fresh
-// process and scrollback; every pane showing it re-attaches.
 async function relaunch(id) {
   if (!sessionById(id)) return;
   const showing = livePanes().filter((p) => p.sessionId === id);
@@ -37,7 +29,6 @@ async function relaunch(id) {
     render();
   } catch (error) {
     if (error.status === 409) {
-      // Relaunched already (another browser, the CLI): attach that one.
       await refresh().catch(() => {});
       const session = sessionById(id);
       if (session && session.state === "running" && session.live) {
@@ -64,8 +55,6 @@ async function stopSession(id) {
   }
 }
 
-// A session dragged onto an agent's row goes under that agent (it owns it
-// now: hears its reports, may end or replace it); Undo puts it back.
 const canNestUnder = (lead, id) =>
   !!id && id !== lead.id && lead.kind !== "shell" && lead.state === "running" && !!sessionById(id);
 
@@ -99,12 +88,7 @@ async function closeSession(id) {
   const session = sessionById(id);
   if (!session) return;
   let query = "";
-  // A companion shell shares its agent's worktree: closing it never
-  // removes that (the agent's close does).
-  // Its reviewers go with it too (the server closes them along).
   const companions = state.sessions.filter((s) => s.companion_of === id || s.review_of === id);
-  // An agent, or a session in a worktree of its own: the close checklist,
-  // run as `fw hub close` runs it.
   if ((isAgent(session) || session.worktree) && !session.companion_of && !session.review_of) {
     const how = await worktrees.closeChecklist(session);
     if (!how) return;
@@ -136,7 +120,6 @@ async function closeSession(id) {
   }
   state.closing.add(id);
   try {
-    // Closing an agent also closes its companion shells.
     const closing = companions.map((s) => s.id);
     closing.forEach((c) => state.closing.add(c));
     try {
@@ -144,7 +127,6 @@ async function closeSession(id) {
     } finally {
       closing.forEach((c) => setTimeout(() => state.closing.delete(c), 3000));
     }
-    // The hub closed the panes that showed them; refresh follows.
     await refresh();
   } catch (error) {
     flagError(id, error);
@@ -153,8 +135,6 @@ async function closeSession(id) {
   }
 }
 
-// `refocus`: the user finished with Enter/Esc (not by clicking away), so
-// the keyboard goes back to the terminal.
 async function renameSession(id, name, refocus) {
   state.renaming = null;
   const session = sessionById(id);
@@ -171,8 +151,6 @@ async function renameSession(id, name, refocus) {
   if (refocus) focusTerminal();
 }
 
-// On a phone the focus is quiet (inputmode=none): closing a drawer or
-// a dialog does not raise the on-screen keyboard; `kbd` does (mobile.js).
 function focusTerminal() {
   const term = focusedTerm();
   if (!term || document.querySelector("dialog[open]") || paletteOpen() || search.isOpen() || $("#ctx-menu")) return;
@@ -180,22 +158,15 @@ function focusTerminal() {
   term.focus();
 }
 
-// Something over the terminal that owns the keys: a dialog, the
-// palette, a menu, the Commands drawer, the Flywheel panel, Compose.
 function overlayOpen() {
   return !!document.querySelector("dialog[open]") || paletteOpen() || search.isOpen() || !!$("#ctx-menu") ||
     commands.isOpen() || flywheel.isOpen() || review.isOpen() || !$("#compose").hidden;
 }
 
-// Whether focus may move to the terminal by itself (an attach, a stage
-// rebuild): not out of an overlay or a field the user is in -- only from
-// the stage, or from nowhere (the page itself, as after a closed pane).
 function mayTakeFocus() {
   if (overlayOpen()) return false;
   const active = document.activeElement;
   if ($("#terminal").contains(active) || $("#pane-park").contains(active)) return true;
-  // From nowhere only with a hardware keyboard: on a touch screen focus
-  // would raise the on-screen keyboard unasked.
   return (!active || active === document.body) && !window.matchMedia("(pointer: coarse)").matches;
 }
 
@@ -238,7 +209,6 @@ async function deleteWorkspace(workspace) {
     ok: running.length ? `Kill ${running.length} and delete` : "Delete",
   });
   if (!ok) return;
-  // This browser removes them: no "removed elsewhere" notice.
   sessions.forEach((s) => state.closing.add(s.id));
   try {
     for (const session of running) {
@@ -258,15 +228,8 @@ async function deleteWorkspace(workspace) {
   }
 }
 
-// --- sidebar ---------------------------------------------------------
-
-// A row says one thing at its right end: what its dot alone cannot.
-// Working: its plan's count, else how long its step has run; background:
-// how many agents still run; quiet: for how long; resting: since when;
-// ended: how. Everything else is the inspector's (app-inspector.js).
 function rowFact(session, st) {
   if (session.ending) return { text: "ending", tone: "brass" };
-  // A relaunch under way or due (one held is the inspector's).
   const stale = session.state === "running" && session.stale;
   if (stale && stale.hung_up_at) return { text: "relaunching", tone: "brass" };
   if (stale && !stale.held) return { text: stale.waits ? "relaunch waits" : "to relaunch", tone: "brass" };
@@ -294,9 +257,6 @@ function rowFact(session, st) {
   return { text: st.dot === "live" ? "" : st.label, tone: st.tone };
 }
 
-// The one line a row adds under its name, only when it is acted on: what
-// a blocked agent waits on, a failed turn's error, a context window
-// nearly full.
 const CTX_WARN = 85;
 function rowAlert(session, st) {
   const t = sessionTelemetry.get(session.id);
@@ -312,8 +272,6 @@ function rowAlert(session, st) {
   return null;
 }
 
-// A family's rollup on its lead's row: what its children are, at most
-// three glyphs with counts (needs you, moving, quiet).
 const ROLL_NEEDS = ["blocked", "asking", "bad"];
 function rollup(children) {
   const looks = children.map((c) => statusLook(c));
@@ -339,13 +297,9 @@ function rollup(children) {
   return el("span", { className: "session-roll", title: `its sessions: ${said.join(", ")}` }, parts);
 }
 
-// `opts.kids`: the sessions this one started (a lead's children, its
-// companion shell, its reviewer), listed under it; `opts.child`: it is
-// one of them.
 function renderSession(session, opts = {}) {
   const st = statusLook(session);
   const active = state.attached === session.id;
-  // In another pane on screen.
   const shown = !active && livePanes().some((p) => p.sessionId === session.id && onStage(p));
   const nameNode = state.renaming === session.id
     ? el("input", {
@@ -391,7 +345,6 @@ function renderSession(session, opts = {}) {
       role: "button",
       "aria-current": active ? "true" : undefined,
       "aria-label": `${session.name}, ${kind}, ${st.title || st.label}${fact.text ? `, ${fact.text}` : ""}`,
-      // Drag onto a pane: its edge splits that way, its middle shows it there.
       draggable: !window.matchMedia(NARROW).matches,
       ondragstart: (e) => {
         dragged = session.id;
@@ -400,7 +353,6 @@ function renderSession(session, opts = {}) {
         e.dataTransfer.setData("text/plain", session.name);
         e.dataTransfer.effectAllowed = "copyMove";
       },
-      // Dropped on an agent's row: it goes under that agent.
       ondragover: (e) => {
         if (!canNestUnder(session, dragged)) return;
         e.preventDefault();
@@ -419,11 +371,8 @@ function renderSession(session, opts = {}) {
         dragged = null;
         nestUnder(id, session);
       },
-      // The inspector floats beside the row it is over (never in the
-      // list: no row moves for it).
       onmouseenter: (e) => inspector.hover(session.id, e.currentTarget),
       onmouseleave: () => inspector.leave(),
-      // Ctrl/Cmd-click picks agents for a broadcast (broadcast.js).
       onclick: (e) => {
         if ((e.ctrlKey || e.metaKey) && !e.target.closest("button") && broadcast.toggle(session)) return;
         openSession(session.id);
@@ -451,8 +400,6 @@ function renderSession(session, opts = {}) {
         }
       },
     },
-    // One state channel: the dot. Its kind is in the title and the
-    // inspector; a restored-as-shell agent's dot is dimmed.
     el(
       "span",
       { className: `glyph state${session.fallback_command ? " as-shell" : ""}`, title: `${kind}: ${st.title || st.label}` },
@@ -470,10 +417,6 @@ function renderSession(session, opts = {}) {
   );
 }
 
-// What the Everything list may be grouped by: state (its own groups:
-// Needs you, Moving, Resting), workspace, lead, or a label key any
-// session holds (the hub's fw.* keys after the rest). `state.groupBy`:
-// "" (state), "@workspace", "@lead", or the label key.
 const GROUP_WORKSPACE = "@workspace";
 const GROUP_LEAD = "@lead";
 function groupKeys() {
@@ -489,7 +432,6 @@ function setGroupBy(key) {
   render();
 }
 
-// The group-by picker in the list head (Everything only).
 function groupByPicker() {
   const keys = groupKeys();
   return el(
@@ -509,9 +451,6 @@ function groupByPicker() {
   );
 }
 
-// Where a session runs, as its workspace names it: the folder it was
-// opened in (and the subdirectory, if deeper), for a worktree the folder
-// it was cut from. A cwd outside every folder shows its last component.
 function sessionFolder(session) {
   const trim = (path) => String(path || "").replace(/\/+$/, "") || "/";
   const cwd = trim(session.cwd);
@@ -536,7 +475,6 @@ function sessionFolder(session) {
   return { label: rest ? `${label}/${rest}` : label, outside: !folder };
 }
 
-// A session being recorded says so on its row.
 function recBadge(session) {
   if (!session.recording) return null;
   return el("span", { className: "rec-dot row-rec", title: `Recording to ${session.recording}`, "aria-label": "recording" });
@@ -544,25 +482,17 @@ function recBadge(session) {
 
 const machineBadge = (name) => el("span", { className: "machine-badge", textContent: name, title: `on machine ${name}` });
 
-// --- the rail and the list --------------------------------------------
-
-// A workspace's rail initials: the first letters of its first two words
-// ("infrared-rust" -> IR), else its first two letters.
 function initials(name) {
   const words = String(name || "").split(/[\s_\-./]+/).filter(Boolean);
   const out = words.length > 1 ? words[0][0] + words[1][0] : (words[0] || "?").slice(0, 2);
   return out.toUpperCase();
 }
 
-// An agent whose turn ended asking you something (telemetry's `asking`).
 function askingNow(session) {
   const agent = agentStatus(session);
   return !!(agent && agent.state === "asking");
 }
 
-// What agents need, in one workspace (or all, `null`), counted as Needs
-// you counts them: blocked or asking; finished turns nobody here has
-// looked at (an open fan-out's candidates are its one row); working.
 function workspaceNeeds(workspaceId) {
   const graded = fanout.candidateSessions();
   const out = { blocked: 0, done: 0, working: 0 };
@@ -586,8 +516,6 @@ function needsText({ blocked, done, working }) {
   ].filter(Boolean).join(", ");
 }
 
-// A tile's marker: a count of what needs you, else a pip for a finished
-// turn, else one for work under way.
 function railMarker(needs, badgeId) {
   if (needs.blocked) return el("span", { className: "rail-badge", id: badgeId, textContent: String(needs.blocked) });
   if (needs.done) return el("span", { className: "rail-pip done", id: badgeId });
@@ -595,15 +523,10 @@ function railMarker(needs, badgeId) {
   return null;
 }
 
-// The workspace the list shows, or null for Everything. A scope whose
-// workspace is not listed (yet: a machine's lists load later) reads as
-// Everything without being forgotten.
 function scopedWorkspace() {
   return state.scope === "all" ? null : workspaceById(state.scope) || null;
 }
 
-// A tile picked: its list. The picked one again folds the list away (a
-// desktop's rail alone), and back.
 function pickScope(scope) {
   if (state.scope === scope && !window.matchMedia(NARROW).matches) {
     state.listHidden = !state.listHidden;
@@ -616,8 +539,6 @@ function pickScope(scope) {
   render();
 }
 
-// A session about to be acted on in the list (a rename): its row on
-// screen -- its workspace's list, or Everything with Resting unfolded.
 function revealInList(session) {
   if (state.scope !== "all" && state.scope !== session.workspace_id) {
     state.scope = session.workspace_id;
@@ -633,8 +554,6 @@ function revealInList(session) {
   }
 }
 
-// A session opened from elsewhere (Alt 1-9, the palette, a link) while
-// the list shows another workspace: the list follows it there.
 function followAttached() {
   const session = sessionById(state.attached);
   if (!session || state.scopeFollows === session.id) return;
@@ -667,8 +586,6 @@ function railTile(workspace) {
   );
 }
 
-// This hub's workspaces, then each machine's under its own mark (its
-// link's colour; a tap opens Machines).
 function renderRail() {
   const tiles = state.workspaces.filter((w) => !w.machine).map(railTile);
   for (const name of machines.names()) {
@@ -715,8 +632,6 @@ function renderListHead(workspace) {
       launcher.workspaceChip(workspace.id) || "",
     );
   } else {
-    // How the list is grouped, beside its count: the picker says it and
-    // changes it (morphed: an open picker survives a repaint).
     morph(sub, [groupByPicker()]);
   }
   $("#list-tools").replaceChildren(...(workspace
@@ -731,16 +646,9 @@ function renderListHead(workspace) {
   add.setAttribute("aria-label", add.title);
 }
 
-// A small heading inside the list.
 const listGroup = (name, count) =>
   el("div", { className: "list-group" }, el("span", { className: "list-group-name", textContent: name }), el("span", { className: "list-group-n", textContent: String(count) }));
 
-// --- families: a lead and the sessions it started -------------------------
-
-// The listed session this one hangs under: its lead (the hub's `parent`:
-// who it was given to, else who started it), the agent a companion shell
-// belongs to, the author a reviewer reviews, the spec session a spec's
-// builder builds for.
 function parentOf(session, listed) {
   const spec = session.labels && session.labels["fw.spec_session"];
   for (const id of [session.parent, session.companion_of, session.review_of, spec]) {
@@ -749,8 +657,6 @@ function parentOf(session, listed) {
   return null;
 }
 
-// `sessions` as families, in their order: each root with every session
-// under it (a child's own children list under the root too).
 function families(sessions) {
   const listed = new Map(sessions.map((s) => [s.id, s]));
   const rootOf = (session) => {
@@ -772,9 +678,6 @@ function families(sessions) {
 
 const endedSession = (s) => s.state !== "running";
 
-// A family's rows: the root, then its children on a guide rule; ended
-// children fold into one line (a tap lists them), children Needs you
-// shows are one line pointing there.
 function familyRows({ root, kids }, needs = new Set()) {
   const ended = kids.filter((k) => !needs.has(k.id) && endedSession(k));
   const waiting = kids.filter((k) => needs.has(k.id));
@@ -808,13 +711,6 @@ function familyRows({ root, kids }, needs = new Set()) {
   return rows;
 }
 
-// --- the filter -----------------------------------------------------------
-
-// Words a session is found by: its name (every plain word a part of it),
-// `ws:NAME` its workspace, `is:STATE` its state as the legend names it
-// (blocked, asking, working, quiet, background, done, resting, ended, ...),
-// `label:KEY` a label it holds, `label:KEY=VALUE` (a value's start) its value.
-// `fw hub ls --filter` reads the same words.
 function filterTerms(query) {
   return String(query || "").toLowerCase().split(/\s+/).filter(Boolean);
 }
@@ -855,7 +751,6 @@ filterBox.addEventListener("keydown", (event) => {
     render();
     focusTerminal();
   } else if (event.key === "ArrowDown" || event.key === "Enter") {
-    // Into the matches: the first row.
     const first = $("#workspaces li.session");
     if (first) {
       event.preventDefault();
@@ -864,7 +759,6 @@ filterBox.addEventListener("keydown", (event) => {
     }
   }
 });
-// Dense rows: more of a big fleet on screen.
 const densityToggle = $("#list-density");
 function applyDensity() {
   $("#sidebar").classList.toggle("dense", state.dense);
@@ -878,7 +772,6 @@ densityToggle.addEventListener("click", () => {
 });
 applyDensity();
 
-// Matches across every list, flat (a family's members each on their own).
 function renderMatches(sessions) {
   const terms = filterTerms(state.filter);
   const found = sessions.filter((s) => matchesFilter(s, terms));
@@ -886,19 +779,10 @@ function renderMatches(sessions) {
   return [listGroup("Matches", found.length), el("ul", { className: "sessions", dataset: { id: "group:matches" } }, found.map((s) => renderSession(s)))];
 }
 
-// --- Everything -------------------------------------------------------------
-
-// Everything: Needs you (attention.js, above this list) first, then the
-// agents at work, then the rest folded into one line. A session is listed
-// once, in its most urgent group; a family (a lead and the sessions it
-// started) sits together in its most urgent member's group.
-// An agent that stops working stays in Moving this long: a pause between
-// two steps does not bounce its row to Resting and back.
 const MOVING_HOLD_MS = 20000;
-const lastWorking = new Map(); // session id -> ms it was last seen working
+const lastWorking = new Map();
 let movingTimer = 0;
 
-// Newest first: when it came to rest (its status's change, its end).
 function restedAt(family) {
   const s = family.root;
   const agent = agentStatus(s);
@@ -906,7 +790,6 @@ function restedAt(family) {
 }
 
 function renderAllList() {
-  // What Needs you shows above (held while a reply is typed there).
   const needs = attention.shownIds();
   const now = Date.now();
   let nextExpiry = Infinity;
@@ -940,20 +823,16 @@ function renderAllList() {
   const moving = [];
   const resting = [];
   for (const family of families(orderedSessions())) {
-    // A root Needs you shows: its children list on their own.
     const groups = needs.has(family.root.id) ? family.kids.map((k) => ({ root: k, kids: [] })) : [family];
     for (const f of groups) {
       if (needs.has(f.root.id)) continue;
       const members = [f.root, ...f.kids.filter((k) => !needs.has(k.id))];
-      // Every member's hold is kept (or ended) whichever group it lands in.
       const flags = members.map(movingNow);
       (flags.some(Boolean) ? moving : resting).push(f);
     }
   }
-  // Settle a held row once its hold ends.
   clearTimeout(movingTimer);
   if (nextExpiry !== Infinity) movingTimer = setTimeout(() => backgroundRender(), nextExpiry - now + 50);
-  // Keyed by group, so a repaint keeps each group's rows (morph).
   const rows = (list, group) => el("ul", { className: "sessions", dataset: { id: `group:${group}` } }, list.flatMap((f) => familyRows(f, needs)));
   const count = (list) => list.reduce((n, f) => n + 1 + f.kids.filter((k) => !needs.has(k.id) && !endedSession(k)).length, 0);
   if (state.groupBy && state.sessions.length) return groupedList([...moving, ...resting], rows, count);
@@ -963,7 +842,6 @@ function renderAllList() {
   }
   if (moving.length) {
     const heading = listGroup("Moving", count(moving));
-    // What each state means (legend.js), the attached session's marked.
     heading.append(el("button", {
       type: "button",
       className: "list-group-legend",
@@ -1000,7 +878,6 @@ function renderAllList() {
       el("span", { className: "list-group-n", textContent: String(count(resting)) }),
       open ? null : el("span", { className: "list-group-names", textContent: resting.map((f) => f.root.name).join(", ") }),
     ));
-    // Folded, the attached session's family still shows.
     const attachedIn = (f) => f.root.id === state.attached || f.kids.some((k) => k.id === state.attached);
     const shown = open ? resting : resting.filter(attachedIn);
     if (shown.length) out.push(rows(shown, "resting"));
@@ -1008,15 +885,9 @@ function renderAllList() {
   return out;
 }
 
-// Everything grouped other than by state (Needs you stays above, as
-// always), most sessions first:
-// - workspace: one group a workspace, in rail order;
-// - lead: one group a lead with what it started, then the rest;
-// - a label key: one group a value, then those without it.
-// A family goes by its lead's workspace and labels.
 function groupedList(families, rows, count) {
   const by = state.groupBy;
-  const groups = new Map(); // key -> { title, list, rank }
+  const groups = new Map();
   const add = (key, title, f, rank = 0) => {
     if (!groups.has(key)) groups.set(key, { title, list: [], rank });
     groups.get(key).list.push(f);
@@ -1042,8 +913,6 @@ function groupedList(families, rows, count) {
   return out;
 }
 
-// One workspace: its machine (when another's), a way back when agents
-// elsewhere need you, its folders, its sessions (families together).
 function renderWorkspaceList(workspace) {
   const sessions = state.sessions.filter((s) => s.workspace_id === workspace.id);
   const error = state.wsErrors[workspace.id];
@@ -1101,11 +970,6 @@ function renderWorkspaceList(workspace) {
   ].flat().filter(Boolean);
 }
 
-// A press on the sidebar or a pane head holds background repaints (status
-// and telemetry pushes, timers, the periodic refresh) until its release:
-// a row that moved (to another group, or down the list) between the two
-// would take the click with it, or leave it on whatever slid under the
-// pointer. A press is never held longer than PRESS_HOLD_MS.
 const PRESS_HOLD_MS = 4000;
 let pressed = 0;
 let pressTimer = 0;
@@ -1125,14 +989,10 @@ document.addEventListener("pointerdown", (event) => {
   clearTimeout(pressTimer);
   pressTimer = setTimeout(release, PRESS_HOLD_MS);
 }, { capture: true });
-// After the click the release makes (same task), not before it.
 for (const type of ["pointerup", "pointercancel"]) {
   window.addEventListener(type, () => setTimeout(release, 0), { capture: true });
 }
 
-// A pointer moving over the lists is aiming at a row: a repaint then
-// could slide another row under it (a session changing group). Such
-// repaints wait until it has been still for AIM_MS.
 const AIM_MS = 700;
 let aimedAt = 0;
 let aimTimer = 0;
@@ -1140,8 +1000,6 @@ document.addEventListener("pointermove", (event) => {
   if (event.pointerType === "mouse" && event.target.closest && event.target.closest("#side-scroll")) aimedAt = Date.now();
 }, { capture: true, passive: true });
 
-// A repaint nobody asked for: held while a press is down or a pointer
-// aims at a row.
 function backgroundRender() {
   if (pressed) {
     missedRender = true;
@@ -1157,10 +1015,6 @@ function backgroundRender() {
 }
 
 function render() {
-  // An inline rename being typed is never torn down under the user, by
-  // any repaint (a status push, a timer, a refresh): rebuilding the list
-  // would drop the field's focus, and its blur ends the rename. The list
-  // repaints when the rename ends (renameSession).
   if (state.renaming && $(".session .rename")) {
     attention.render();
     renderMain();
@@ -1173,7 +1027,6 @@ function render() {
   $("#sidebar").classList.toggle("scope-ws", !!workspace);
   renderRail();
   renderListHead(workspace);
-  // Needs you first: the Everything list below leaves out what it shows.
   attention.render();
   const root = $("#workspaces");
   morph(root, (!state.workspaces.length && !machines.any()
@@ -1201,7 +1054,6 @@ function render() {
   inspector.refresh();
 }
 
-// The header's agent / companion-shell flip (Alt+`, which phones lack).
 function renderFlip(session) {
   const button = $("#flip-toggle");
   const parent = session && session.companion_of ? sessionById(session.companion_of) : null;
@@ -1211,8 +1063,6 @@ function renderFlip(session) {
   const running = agent ? state.sessions.find((s) => s.companion_of === session.id && s.state === "running") : null;
   button.querySelector("use").setAttribute("href", parent ? `#i-${parent.kind}` : "#i-shell");
   $("#flip-label").textContent = parent ? "agent" : "shell";
-  // On the companion shell: the agent's status rides on the way back
-  // (it can turn blocked while you are in its shell).
   const agentState = parent ? statusLook(parent) : null;
   let dot = button.querySelector(".flip-dot");
   if (agentState && !dot) dot = button.appendChild(el("span", { className: "flip-dot", "aria-hidden": "true" }));
@@ -1226,8 +1076,6 @@ function renderFlip(session) {
   button.setAttribute("aria-label", button.title);
 }
 
-// The header's "to agent" on a shell: its last output, to an agent (its
-// own, for a companion shell), editable first.
 function renderSendOutput(session) {
   const button = $("#out-toggle");
   const target = outputTarget(session);
@@ -1240,30 +1088,23 @@ function renderSendOutput(session) {
 
 function renderMain() {
   const session = sessionById(state.attached);
-  // An empty tab of a workspace that is open (a new tab, its sessions
-  // closed): the stage offers that workspace's sessions.
   const emptyTab = !session && !phone() && state.view && workspaceById(state.view) && activeTab() ? focusedLeaf() : null;
   const workspace = session ? workspaceById(session.workspace_id) : emptyTab ? workspaceById(state.view) : null;
   $("#empty").hidden = !!session;
   $("#crumb-workspace").textContent = workspace ? workspace.name : "";
-  // Its own element: it stays when a phone hides the workspace name.
   const onMachine = workspace && workspace.machine;
   $("#crumb-machine").hidden = !onMachine;
   $("#crumb-machine").replaceChildren(...(onMachine ? [machineBadge(workspace.machine)] : []));
-  // A hub with nothing yet: the start screen, not a missing session.
   const nothingYet = !session && !emptyTab && !state.workspaces.length && !machines.any();
   $("#crumb-session").textContent = session ? session.name : emptyTab ? "Empty pane" : nothingYet ? "Get started" : "No session";
-  // Without a session the header's session controls mean nothing.
   $("#cmd-toggle").hidden = !session;
   $("#link").hidden = !session;
   const kind = $("#crumb-kind");
   kind.hidden = !session;
   if (session) {
-    // A restore that could not bring it back as itself runs a shell.
     kind.textContent = window.FwHubFmt.kindLabel(session);
     kind.className = `kind-tag ${session.kind || "shell"}`;
   }
-  // Cut from its start (the .path-tail styling).
   $("#meter-cwd").textContent = session ? window.FwHubFmt.pathTail(session.cwd) : "";
   $("#meter-cwd").title = session ? session.cwd : "";
   launcher.renderHeader(session);
@@ -1276,8 +1117,6 @@ function renderMain() {
   const counts = attentionCounts();
   document.title = `${titlePrefix(counts)}${session ? `${session.name} · flywheel hub` : "flywheel hub"}`;
   drawFavicon(counts);
-  // The phone's only view of other sessions: a badge on the drawer
-  // button for the agents elsewhere that need you.
   const elsewhere = attentionCounts(session ? session.id : null);
   const badge = $("#menu-badge");
   const urgent = elsewhere.blocked ? "blocked" : elsewhere.done ? "done" : null;
@@ -1290,8 +1129,6 @@ function renderMain() {
     "aria-label",
     urgent ? `Show sessions (${titlePrefix(elsewhere).slice(1, -2)} elsewhere)` : "Show sessions",
   );
-  // An agent whose status is not known yet still gets a pill and why?:
-  // that is when the explanation is wanted most.
   const pushed = session && state.agent[session.id];
   const agent = session
     ? agentStatus(session) ||
@@ -1302,7 +1139,6 @@ function renderMain() {
   const pill = $("#crumb-status");
   pill.hidden = !agent;
   if (agent) {
-    // The state's word, and what it does beside it ("2 agents · 6m").
     const st = agent.state ? statusLook(session) : null;
     const word = st ? st.label : agent.status;
     const doing = st && !st.quiet ? doingOf(session, agent) : null;
@@ -1315,8 +1151,6 @@ function renderMain() {
 
   commands.render();
   net.defer("commands", () => commands.prefetch());
-  // Copy last reply copies at the key press: the attached agent's replies
-  // are kept at hand.
   const replying = replies.agentOf(session);
   if (replying) net.defer("replies", () => replies.ensure(replying.id));
   flywheel.render();
@@ -1324,7 +1158,6 @@ function renderMain() {
   mobile.render();
 
   const actions = $("#empty-actions");
-  // No workspace yet (and no machine's): the first run's cards.
   let first = false;
   if (!session && emptyTab && !state.notice) {
     const others = state.sessions.filter((s) => s.workspace_id === workspace.id && s.live);
@@ -1348,8 +1181,6 @@ function renderMain() {
   } else if (!session) {
     const hasWorkspace = state.workspaces.length > 0;
     first = !hasWorkspace && !machines.any();
-    // Sessions running but none on screen (a phone's start screen, a
-    // fresh browser): say so, not "nothing".
     const running = state.sessions.filter(runningNow).length;
     const narrow = window.matchMedia(NARROW).matches;
     $("#empty-title").textContent = state.noticeTitle ||
@@ -1386,7 +1217,6 @@ function updateMeters() {
   $("#meter-size").textContent = session && term ? `${term.cols}×${term.rows}` : "";
   const viewers = session && session.live ? session.live.clients : 0;
   const links = session && session.live ? session.live.link_viewers || 0 : 0;
-  // Link viewers are the share pill's count.
   $("#meter-viewers").textContent = viewers > 1 ? `${viewers} viewers` : "";
   $("#meter-viewers").title = links ? `${links} more through a share link` : "";
 }
@@ -1395,9 +1225,6 @@ function showError(error) {
   showBanner(`Error: ${error.message}`, [], false);
 }
 
-// The rail's More: the rarer actions and the utilities, in a popover off
-// the rail. Picking one closes it, except the theme and alerts toggles,
-// which are tapped through their states.
 const moreOpen = () => $("#side-foot").classList.contains("more-open");
 function setMore(open) {
   $("#side-foot").classList.toggle("more-open", open);

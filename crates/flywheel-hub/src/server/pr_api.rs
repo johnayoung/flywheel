@@ -1,10 +1,3 @@
-//! Pull requests and CI (`crate::pr`): `GET /api/sessions/{id}/pr`
-//! (`?refresh=1` asks GitHub now), a failing check's log (`GET .../pr/log
-//! ?check=`), asking the agent to fix CI (`POST .../pr/fix`), and the
-//! guarded actions (`POST .../pr/{rerun,ready,merge}`: `dry_run` plans,
-//! `confirm` runs the plan with that fingerprint; merge's `force` is the
-//! typed-back pull request number a forcible refusal needs).
-
 use super::ApiQuery;
 use super::{ApiJson, ApiResult, AppState, blocking};
 use crate::hub::HubError;
@@ -73,8 +66,6 @@ pub(super) struct ActionBody {
     #[serde(default)]
     dry_run: bool,
     confirm: Option<String>,
-    /// Merge: the pull request's number, typed back to override checks
-    /// failing or a review missing.
     force: Option<String>,
 }
 

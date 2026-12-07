@@ -1,6 +1,3 @@
-//! The read model: a work tree's review (branch against base, commits,
-//! files, working tree, remotes) and a file's diff, one page at a time.
-
 use super::{
     BaseSource, DIFF_PAGE_LINES, Git, MAX_COMMITS, MAX_DIFF_BYTES, MAX_FILES, READ_LIMIT, Target,
     Tools,
@@ -16,7 +13,6 @@ pub struct Commit {
     pub sha: String,
     pub short: String,
     pub author: String,
-    /// Author date, ISO 8601.
     pub date: String,
     pub subject: String,
 }
@@ -26,16 +22,10 @@ pub struct FileChange {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub old_path: Option<String>,
-    /// `added`, `modified`, `deleted`, `renamed`, `copied`, `type`
-    /// (file type changed), `unmerged`.
     pub status: String,
-    /// Lines added / removed; `None` for a binary file.
     pub insertions: Option<u32>,
     pub deletions: Option<u32>,
     pub binary: bool,
-    /// What commit all would flag it as (`secret`, `personal`, `junk`,
-    /// `generated`, `build`, `large`; see `review::suspects`), for a file
-    /// the change adds (committed, staged, or unstaged).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suspect: Option<&'static str>,
 }
@@ -45,7 +35,6 @@ pub struct FileSet {
     pub files: Vec<FileChange>,
     pub insertions: u64,
     pub deletions: u64,
-    /// More files changed than [`MAX_FILES`]; `files` lists the first.
     pub truncated: bool,
 }
 
@@ -53,17 +42,13 @@ pub struct FileSet {
 pub struct BaseView {
     pub name: String,
     pub source: BaseSource,
-    /// What `name` resolves to now (`None`: it no longer does).
     pub sha: Option<String>,
-    /// Where the branch left it: the diff of committed work starts here.
     pub merge_base: Option<String>,
-    /// `name` is a local branch (merging into it is possible).
     pub is_branch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UpstreamView {
-    /// `origin/feat`.
     pub name: String,
     pub remote: String,
     pub ahead: u32,
@@ -73,50 +58,36 @@ pub struct UpstreamView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Remote {
     pub name: String,
-    /// The push URL, any credential in it masked.
     pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Untracked {
     pub path: String,
-    /// What commit all would flag it as (see [`FileChange::suspect`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suspect: Option<&'static str>,
 }
 
-/// A work tree's review.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Review {
     pub dir: PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorktreeRef>,
-    /// The checked-out branch (`None`: detached HEAD).
     pub branch: Option<String>,
-    /// HEAD's commit (`None`: no commits yet).
     pub head: Option<String>,
     pub base: Option<BaseView>,
-    /// Commits on HEAD not in the base, and the other way round.
     pub ahead: u32,
     pub behind: u32,
     pub upstream: Option<UpstreamView>,
     pub remotes: Vec<Remote>,
-    /// HEAD's commits the base lacks, newest first (at most
-    /// [`MAX_COMMITS`]; `ahead` counts them all).
     pub commits: Vec<Commit>,
-    /// Committed changes: the base's merge base to HEAD.
     pub committed: FileSet,
     pub staged: FileSet,
     pub unstaged: FileSet,
     pub untracked: Vec<Untracked>,
     pub untracked_truncated: bool,
-    /// Paths with unresolved conflicts.
     pub conflicts: Vec<String>,
-    /// An operation stopped half-way: `rebase`, `merge`, `cherry-pick`,
-    /// `revert`.
     pub operation: Option<String>,
-    /// The branch a stopped rebase is rebasing (HEAD is detached
-    /// meanwhile).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rebasing: Option<String>,
 }
@@ -130,7 +101,6 @@ impl Review {
     }
 }
 
-/// Mask the credential in a remote URL (`https://user:token@host/...`).
 pub(super) fn mask_url(url: &str) -> String {
     if let Some((scheme, rest)) = url.split_once("://")
         && let Some((auth, host)) = rest.split_once('@')
@@ -141,12 +111,9 @@ pub(super) fn mask_url(url: &str) -> String {
     url.to_owned()
 }
 
-/// The host a remote URL names (`github.com` from `git@github.com:o/r` or
-/// `https://github.com/o/r`).
 pub(super) fn url_host(url: &str) -> Option<String> {
     let rest = match url.split_once("://") {
         Some((_, rest)) => rest,
-        // scp-like `user@host:path`.
         None if !url.starts_with('/') && url.contains(':') => url,
         None => return None,
     };
@@ -167,10 +134,8 @@ fn status_word(code: &str) -> &'static str {
     }
 }
 
-/// Parse `git diff --numstat -z` and `--name-status -z` of one range.
 fn parse_changes(numstat: &[u8], name_status: &[u8]) -> Vec<FileChange> {
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
-    // name-status: STATUS \0 path \0, or STATUS \0 old \0 new \0 (R/C).
     let mut statuses: Vec<(String, Option<String>, String)> = Vec::new();
     let mut tokens = name_status.split(|b| *b == 0).filter(|t| !t.is_empty());
     while let Some(code) = tokens.next() {
@@ -185,7 +150,6 @@ fn parse_changes(numstat: &[u8], name_status: &[u8]) -> Vec<FileChange> {
             statuses.push((code, None, text(path)));
         }
     }
-    // numstat: ADD \t DEL \t path \0, or ADD \t DEL \t \0 old \0 new \0.
     let mut counts: HashMap<String, (Option<u32>, Option<u32>)> = HashMap::new();
     let mut tokens = numstat.split(|b| *b == 0);
     while let Some(head) = tokens.next() {
@@ -226,8 +190,6 @@ fn parse_changes(numstat: &[u8], name_status: &[u8]) -> Vec<FileChange> {
         .collect()
 }
 
-/// Mark the files a branch adds (renames and copies included: a new path
-/// either way) that commit all would flag, with the same classifier.
 fn mark_suspects(dir: &Path, set: &mut FileSet) {
     let added: Vec<&str> = set
         .files
@@ -247,8 +209,6 @@ fn mark_suspects(dir: &Path, set: &mut FileSet) {
     }
 }
 
-/// `path`'s suspect kind: its own entry, or a directory entry (`dist/`)
-/// standing for its files.
 fn suspect_of(found: &[super::suspects::Suspect], path: &str) -> Option<&'static str> {
     found
         .iter()
@@ -258,7 +218,6 @@ fn suspect_of(found: &[super::suspects::Suspect], path: &str) -> Option<&'static
 
 const DIFF_FLAGS: &[&str] = &["--no-color", "--no-ext-diff", "--no-textconv", "-M"];
 
-/// The changes of `range` (`["--cached"]`, `[]`, `[from, to]`).
 fn file_set(git: &Git<'_>, range: &[&str]) -> Result<FileSet, String> {
     let run = |what: &str| -> Result<Vec<u8>, String> {
         let mut args = vec!["diff", what, "-z"];
@@ -297,8 +256,6 @@ pub(super) fn nul_list(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// The operation stopped half-way in the work tree whose git dir is
-/// `git_dir`.
 pub(super) fn operation(git_dir: &Path) -> Option<String> {
     if git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir() {
         Some("rebase".into())
@@ -313,8 +270,6 @@ pub(super) fn operation(git_dir: &Path) -> Option<String> {
     }
 }
 
-/// The branch a rebase stopped in the work tree whose git dir is
-/// `git_dir` is rebasing.
 fn rebasing(git_dir: &Path) -> Option<String> {
     ["rebase-merge", "rebase-apply"].iter().find_map(|d| {
         let name = std::fs::read_to_string(git_dir.join(d).join("head-name")).ok()?;
@@ -324,7 +279,6 @@ fn rebasing(git_dir: &Path) -> Option<String> {
     })
 }
 
-/// `git rev-list --left-right --count a...b` as (left, right).
 pub(super) fn left_right(git: &Git<'_>, range: &str) -> (u32, u32) {
     git.maybe(&["rev-list", "--left-right", "--count", range])
         .map(|counts| {
@@ -376,8 +330,6 @@ fn upstream(git: &Git<'_>) -> Option<UpstreamView> {
     })
 }
 
-/// The work tree's own state: what is staged, unstaged, untracked, and
-/// conflicted (independent of the base).
 struct WorkTreeState {
     staged: FileSet,
     unstaged: FileSet,
@@ -385,8 +337,6 @@ struct WorkTreeState {
     conflicts: Vec<String>,
 }
 
-/// Read [`WorkTreeState`]: its four reads run at once (each is a
-/// read-only git command, `--no-optional-locks`).
 fn work_tree_state(git: &Git<'_>) -> Result<WorkTreeState, String> {
     std::thread::scope(|scope| {
         let staged = scope.spawn(|| file_set(git, &["--cached"]));
@@ -413,9 +363,6 @@ fn work_tree_state(git: &Git<'_>) -> Result<WorkTreeState, String> {
     })
 }
 
-/// Read the review of `target`. The work tree's state is read alongside
-/// the branch and base (independent git commands, run at once: a review
-/// is a dozen git processes, and its latency their sum otherwise).
 pub fn read(tools: &Tools, target: &Target) -> Result<Review, String> {
     let git = Git::new(tools, &target.dir);
     let (review, work_tree) = std::thread::scope(|scope| {
@@ -427,7 +374,6 @@ pub fn read(tools: &Tools, target: &Target) -> Result<Review, String> {
     let work_tree = work_tree?;
     review.staged = work_tree.staged;
     review.unstaged = work_tree.unstaged;
-    // What commit all would take is marked as it would mark it.
     mark_suspects(&target.dir, &mut review.staged);
     mark_suspects(&target.dir, &mut review.unstaged);
     let mut untracked = work_tree.untracked;
@@ -445,8 +391,6 @@ pub fn read(tools: &Tools, target: &Target) -> Result<Review, String> {
         })
         .collect();
     review.conflicts = work_tree.conflicts;
-    // An unmerged path shows in both sets; it is listed once, as a
-    // conflict.
     let conflicted: HashSet<&String> = review.conflicts.iter().collect();
     review
         .unstaged
@@ -459,15 +403,12 @@ pub fn read(tools: &Tools, target: &Target) -> Result<Review, String> {
     Ok(review)
 }
 
-/// A scoped git read's result (a panic in it is an error, not a crash).
 fn join<T>(handle: std::thread::ScopedJoinHandle<'_, Result<T, String>>) -> Result<T, String> {
     handle
         .join()
         .unwrap_or_else(|_| Err("a git read panicked".to_owned()))
 }
 
-/// The review's branch half: HEAD, branch, upstream, remotes, and the
-/// base with its commits and committed changes (work-tree sets empty).
 fn read_branch(git: &Git<'_>, target: &Target) -> Result<Review, String> {
     let head = git.maybe(&["rev-parse", "--verify", "-q", "HEAD^{commit}"]);
     let branch = git.maybe(&["symbolic-ref", "-q", "--short", "HEAD"]);
@@ -566,7 +507,6 @@ fn read_branch(git: &Git<'_>, target: &Target) -> Result<Review, String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
-    /// The branch's commits (merge base to HEAD).
     Committed,
     Staged,
     Unstaged,
@@ -596,23 +536,18 @@ impl Scope {
     }
 }
 
-/// One page of a file's unified diff.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiffPage {
     pub path: String,
     pub scope: Scope,
     pub binary: bool,
-    /// Patch lines (headers included), from `offset`.
     pub lines: Vec<String>,
     pub offset: usize,
-    /// The next page's offset; `None` on the last.
     pub next: Option<usize>,
     pub total_lines: usize,
-    /// The diff was longer than [`MAX_DIFF_BYTES`] and was cut there.
     pub truncated: bool,
 }
 
-/// A path as the review listed it: relative, inside the work tree.
 fn check_path(raw: &str) -> Result<&str, String> {
     let bad = raw.is_empty()
         || raw.contains('\0')
@@ -625,8 +560,6 @@ fn check_path(raw: &str) -> Result<&str, String> {
     Ok(raw)
 }
 
-/// Page `offset` of the diff of `path` (`old_path`: a rename's source) in
-/// `scope`.
 pub fn diff(
     tools: &Tools,
     target: &Target,
@@ -651,8 +584,6 @@ pub fn diff(
     args.extend(DIFF_FLAGS.iter().map(|f| (*f).to_owned()));
     let any_exit = scope == Scope::Untracked;
     let path = if scope == Scope::Untracked {
-        // The file must be untracked and in the tree (not through a
-        // symlinked directory to elsewhere).
         let full = target.dir.join(path);
         let parent_ok = full
             .parent()
@@ -684,8 +615,6 @@ pub fn diff(
         ]);
         path.to_owned()
     } else {
-        // The path must be one the scope changes; a rename is diffed as
-        // one (asked by either name), as the file list shows it.
         let mut list: Vec<String> = vec!["diff".into(), "--name-status".into(), "-z".into()];
         list.extend(DIFF_FLAGS.iter().map(|f| (*f).to_owned()));
         list.extend(range.iter().cloned());
@@ -714,7 +643,6 @@ pub fn diff(
     };
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = git.raw(&refs, MAX_DIFF_BYTES)?;
-    // --no-index exits 1 when the files differ.
     let failed = if any_exit {
         !matches!(output.code, Some(0 | 1))
     } else {
@@ -729,7 +657,6 @@ pub fn diff(
         all.pop();
     }
     if output.truncated {
-        // A line cut half-way is dropped.
         all.pop();
     }
     let binary = all
@@ -751,21 +678,14 @@ pub fn diff(
     })
 }
 
-/// A branch's committed change as one patch: `git diff <merge base>
-/// HEAD` (what `git diff <base>...HEAD` prints), optionally of one path
-/// (and a rename's source).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BranchDiff {
-    /// The base it is compared against (a branch, commit, or upstream).
     pub base: String,
     pub merge_base: String,
-    /// The patch (lossy UTF-8), at most [`MAX_DIFF_BYTES`].
     pub text: String,
-    /// git wrote more than [`MAX_DIFF_BYTES`]; `text` is its start.
     pub truncated: bool,
 }
 
-/// `target`'s branch against its base as one patch (see [`BranchDiff`]).
 pub fn branch_diff(
     tools: &Tools,
     target: &Target,
@@ -804,8 +724,6 @@ pub fn branch_diff(
     })
 }
 
-/// The base committed work is compared against: the target's, else the
-/// branch's upstream.
 fn base_name(git: &Git<'_>, target: &Target) -> Result<String, String> {
     match &target.base {
         Some(base) => Ok(base.clone()),
@@ -820,7 +738,6 @@ fn base_name(git: &Git<'_>, target: &Target) -> Result<String, String> {
     }
 }
 
-/// The merge base committed work is diffed from.
 fn read_base_only(git: &Git<'_>, target: &Target) -> Result<String, String> {
     let base = match &target.base {
         Some(base) => base.clone(),

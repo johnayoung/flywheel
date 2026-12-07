@@ -1,35 +1,4 @@
-//! What `fw hub attach` passes from a session to the real terminal.
-//!
-//! Output goes through byte for byte, except:
-//!
-//! * **Terminal queries are dropped** (device attributes, cursor position
-//!   and status reports, mode and setting requests, colour and clipboard
-//!   reads, size reports, ENQ, kitty keyboard flags). The hub's emulator
-//!   answers every query once per session; were the real terminal to
-//!   answer too, its reply would arrive as typed input. Kitty keyboard
-//!   pushes are dropped with the query: the hub does not emulate the
-//!   protocol, so keys must stay legacy-encoded for every viewer.
-//! * **With the status bar on**, the session's PTY is one row shorter than
-//!   the terminal and the bar's row sits below a scroll region. Sequences
-//!   that would reach past the session's rows are clamped to them
-//!   (`DECSTBM` bottoms, `CUP`/`HVP`/`VPA` rows), a full or soft reset is
-//!   followed by the scroll region again, and anything that may have
-//!   erased the bar (erase in display, reset, alternate screen switches,
-//!   `DECALN`, `DECCOLM`) marks it damaged so it is redrawn.
-//!
-//! The filter is a streaming parser: a sequence split across reads is held
-//! until it completes, and so is a trailing partial UTF-8 character. Held
-//! bytes are bounded: an over-long CSI or escape sequence is consumed and
-//! dropped (no real one is that long, and passing its tail would let a
-//! padded query through), an over-long control string is dropped when it
-//! may be a query (colour and clipboard reads, DCS headers) and passed
-//! through as it comes otherwise (a large clipboard write, a title). So
-//! between feeds the terminal is always at a character boundary -- where
-//! the bar can be drawn.
-
-/// Longest CSI / escape sequence held (longer: consumed and dropped).
 const MAX_SEQUENCE: usize = 512;
-/// Longest control string (OSC, DCS header) held to decide on it.
 const MAX_STRING: usize = 4096;
 
 const ESC: u8 = 0x1b;
@@ -47,30 +16,15 @@ enum Str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Ground,
-    /// After ESC (with any intermediates in `held`).
     Escape,
     Csi,
-    /// Holding a control string to decide on it.
     Held(Str),
-    /// Inside a control string being passed through (`drop`: discarded).
-    Passing {
-        drop: bool,
-    },
-    /// ESC seen inside a passed-through string: `\` ends it.
-    PassingEsc {
-        drop: bool,
-    },
-    /// ESC seen inside a held string.
+    Passing { drop: bool },
+    PassingEsc { drop: bool },
     HeldEsc(Str),
-    /// An over-long CSI (`csi`) or escape sequence, consumed to its final
-    /// byte and dropped.
-    Discard {
-        csi: bool,
-    },
+    Discard { csi: bool },
 }
 
-/// The bytes to write, and whether the status bar's row may have been
-/// overwritten.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Filtered {
     pub out: Vec<u8>,
@@ -81,15 +35,11 @@ pub struct Filtered {
 pub struct OutputFilter {
     state: State,
     held: Vec<u8>,
-    /// A trailing partial UTF-8 character from the last feed.
     carry: Vec<u8>,
-    /// The session's rows when the status bar is below them.
     rows: Option<u16>,
 }
 
 impl OutputFilter {
-    /// A filter for a terminal whose status bar (when `rows` is set) sits
-    /// below the session's `rows`.
     pub fn new(rows: Option<u16>) -> Self {
         Self {
             state: State::Ground,
@@ -99,18 +49,14 @@ impl OutputFilter {
         }
     }
 
-    /// The session's rows above the bar, or `None` without a bar.
     pub fn set_rows(&mut self, rows: Option<u16>) {
         self.rows = rows.filter(|r| *r > 0);
     }
 
-    /// Whether nothing is held: the terminal is between sequences and
-    /// characters.
     pub fn at_boundary(&self) -> bool {
         self.state == State::Ground && self.carry.is_empty()
     }
 
-    /// Forget anything held (a new snapshot follows).
     pub fn reset(&mut self) {
         self.state = State::Ground;
         self.held.clear();
@@ -148,8 +94,6 @@ impl OutputFilter {
                 b']' if self.held.len() == 1 => self.hold_string(byte, Str::Osc),
                 b'P' if self.held.len() == 1 => self.hold_string(byte, Str::Dcs),
                 b'X' | b'^' | b'_' if self.held.len() == 1 => {
-                    // SOS / PM / APC (kitty graphics, ...): not inspected,
-                    // passed through as they come.
                     self.held.push(byte);
                     f.out.append(&mut self.held);
                     self.state = State::Passing { drop: false };
@@ -168,7 +112,6 @@ impl OutputFilter {
                     f.out.push(byte);
                     self.state = State::Ground;
                 }
-                // C0 controls inside a sequence act at once.
                 _ => f.out.push(byte),
             },
             State::Csi => match byte {
@@ -205,7 +148,6 @@ impl OutputFilter {
                 _ => {
                     self.held.push(byte);
                     if kind == Str::Dcs && (0x40..=0x7e).contains(&byte) && self.held.len() > 2 {
-                        // The DCS header is complete: decide now.
                         let drop = dcs_is_query(&self.held[2..]);
                         if drop {
                             self.held.clear();
@@ -229,7 +171,6 @@ impl OutputFilter {
                     self.held.push(byte);
                     self.string_done(kind, f);
                 } else {
-                    // The string was cut off by a new sequence.
                     self.held.pop();
                     f.out.append(&mut self.held);
                     self.state = State::Ground;
@@ -274,7 +215,6 @@ impl OutputFilter {
                     self.state = State::Ground;
                 } else {
                     if !drop {
-                        // ESC ends the string; what follows is a sequence.
                         f.out.extend_from_slice(b"\x1b\\");
                     }
                     self.state = State::Ground;
@@ -296,7 +236,6 @@ impl OutputFilter {
         self.state = State::Held(kind);
     }
 
-    /// Add to a held sequence; one grown absurdly long is dropped.
     fn hold(&mut self, byte: u8) {
         self.held.push(byte);
         if self.held.len() > MAX_SEQUENCE {
@@ -312,12 +251,10 @@ impl OutputFilter {
         self.state = State::Ground;
         f.out.extend_from_slice(&seq);
         match &seq[1..] {
-            // RIS: everything reset, the scroll region included.
             b"c" => {
                 f.bar_damaged = true;
                 self.region(f);
             }
-            // DECALN fills the screen.
             b"#8" => f.bar_damaged = true,
             _ => {}
         }
@@ -342,7 +279,6 @@ impl OutputFilter {
             return;
         };
         match (csi.prefix, csi.intermediates, csi.finale) {
-            // DECSTBM: keep the bottom margin above the bar.
             (None, b"", b'r') => {
                 let top = csi.param(0).unwrap_or(1).max(1);
                 let bottom = match csi.param(1) {
@@ -352,7 +288,6 @@ impl OutputFilter {
                 f.out
                     .extend_from_slice(format!("\x1b[{top};{bottom}r").as_bytes());
             }
-            // CUP / HVP: no row below the session's.
             (None, b"", b'H' | b'f') => match csi.param(0) {
                 Some(row) if row > u32::from(rows) => {
                     let col = csi.param(1).map(|c| format!(";{c}")).unwrap_or_default();
@@ -362,21 +297,18 @@ impl OutputFilter {
                 }
                 _ => f.out.extend_from_slice(&seq),
             },
-            // VPA.
             (None, b"", b'd') => match csi.param(0) {
                 Some(row) if row > u32::from(rows) => {
                     f.out.extend_from_slice(format!("\x1b[{rows}d").as_bytes());
                 }
                 _ => f.out.extend_from_slice(&seq),
             },
-            // ED / DECSED (all but "to the cursor").
             (None | Some(b'?'), b"", b'J') => {
                 f.out.extend_from_slice(&seq);
                 if csi.param(0) != Some(1) {
                     f.bar_damaged = true;
                 }
             }
-            // Alternate screens, DECCOLM.
             (Some(b'?'), b"", b'h' | b'l') => {
                 f.out.extend_from_slice(&seq);
                 if csi
@@ -386,7 +318,6 @@ impl OutputFilter {
                     f.bar_damaged = true;
                 }
             }
-            // DECSTR (soft reset) resets the margins.
             (None, b"!", b'p') => {
                 f.out.extend_from_slice(&seq);
                 f.bar_damaged = true;
@@ -410,7 +341,6 @@ impl OutputFilter {
     }
 }
 
-/// A control string's content between its introducer and terminator.
 fn string_body(seq: &[u8]) -> &[u8] {
     let body = &seq[2.min(seq.len())..];
     body.strip_suffix(b"\x1b\\")
@@ -418,8 +348,6 @@ fn string_body(seq: &[u8]) -> &[u8] {
         .unwrap_or(body)
 }
 
-/// OSC colour or clipboard reads: 4 (`index;?` pairs), 10-19 (`?` specs),
-/// 52 (`selection;?`).
 fn osc_is_query(body: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(body) else {
         return false;
@@ -441,10 +369,6 @@ fn osc_is_query(body: &[u8]) -> bool {
     }
 }
 
-/// Whether an OSC too long to hold (`body` after `ESC ]`, so far) may be a
-/// colour or clipboard read: codes 4 and 10-19 (sets are short; a long one
-/// is dropped), and 52 unless its data has begun (`52;sel;` then base64,
-/// which never holds the `?` of a read).
 fn long_osc_may_query(body: &[u8]) -> bool {
     let code_end = body.iter().position(|b| *b == b';').unwrap_or(body.len());
     let code = std::str::from_utf8(&body[..code_end])
@@ -456,18 +380,14 @@ fn long_osc_may_query(body: &[u8]) -> bool {
             let rest = body.get(code_end + 1..).unwrap_or_default();
             match rest.iter().position(|b| *b == b';') {
                 Some(at) => rest.get(at + 1) == Some(&b'?'),
-                // Still in the selection field.
                 None => true,
             }
         }
-        // Unparsed so far (all digits, or no code): it may yet be one.
         None => body[..code_end].iter().all(u8::is_ascii_digit),
         Some(_) => false,
     }
 }
 
-/// DECRQSS (`DCS $ q`) and XTGETTCAP (`DCS + q`); `header` starts after
-/// `ESC P`.
 fn dcs_is_query(header: &[u8]) -> bool {
     let rest: Vec<u8> = header
         .iter()
@@ -477,7 +397,6 @@ fn dcs_is_query(header: &[u8]) -> bool {
     rest.starts_with(b"$q") || rest.starts_with(b"+q")
 }
 
-/// One parsed CSI sequence (after `ESC [`).
 struct Csi<'a> {
     prefix: Option<u8>,
     params: &'a [u8],
@@ -504,7 +423,6 @@ impl<'a> Csi<'a> {
         }
     }
 
-    /// Each `;`-separated parameter (`None`: empty or not a number).
     fn params(&self) -> impl Iterator<Item = Option<u32>> + '_ {
         self.params
             .split(|b| *b == b';')
@@ -517,23 +435,14 @@ impl<'a> Csi<'a> {
 
     fn is_query(&self) -> bool {
         match (self.prefix, self.intermediates, self.finale) {
-            // DA1 / DA2 / DA3.
             (None | Some(b'>') | Some(b'='), b"", b'c') => true,
-            // DSR (status, cursor position) / DEC DSR.
             (None | Some(b'?'), b"", b'n') => true,
-            // DECRQM (ANSI and DEC modes).
             (None | Some(b'?'), b"$", b'p') => true,
-            // XTVERSION.
             (Some(b'>'), b"", b'q') => true,
-            // Kitty keyboard: query, push, pop, set.
             (Some(b'?' | b'>' | b'<' | b'='), b"", b'u') => true,
-            // XTQMODKEYS.
             (Some(b'?'), b"", b'm') => true,
-            // DECRQCRA (checksum of a rectangle).
             (None, b"*", b'y') => true,
-            // DECREQTPARM.
             (None, b"", b'x') => true,
-            // Window and size reports.
             (None, b"", b't') => matches!(
                 self.param(0),
                 Some(11 | 13 | 14 | 15 | 16 | 18 | 19 | 20 | 21)
@@ -543,13 +452,12 @@ impl<'a> Csi<'a> {
     }
 }
 
-/// How many trailing bytes of `out` are an incomplete UTF-8 character.
 fn partial_utf8_tail(out: &[u8]) -> usize {
     let n = out.len();
     for back in 1..=3.min(n) {
         let b = out[n - back];
         if b & 0b1100_0000 == 0b1000_0000 {
-            continue; // continuation byte: keep looking for the lead
+            continue;
         }
         let need = match b {
             0xc0..=0xdf => 2,
@@ -585,7 +493,6 @@ mod tests {
         let expected = b"a\x1b[22;0t\x1b]52;c;aGk=\x07b".to_vec();
         let mut whole = OutputFilter::new(None);
         assert_eq!(run(&mut whole, input), expected);
-        // Byte at a time: the same.
         let mut split = OutputFilter::new(None);
         let mut out = Vec::new();
         for b in input {
@@ -618,7 +525,6 @@ mod tests {
         assert!(!f.feed(b"\x1b[1J").bar_damaged);
         assert!(f.feed(b"\x1b[?1049h").bar_damaged);
         assert!(!f.feed(b"\x1b[?25l").bar_damaged);
-        // Without a bar nothing is rewritten.
         f.set_rows(None);
         assert_eq!(run(&mut f, b"\x1b[r\x1b[999;1H"), b"\x1b[r\x1b[999;1H");
     }
@@ -645,7 +551,6 @@ mod tests {
         input.extend(b"\x07after");
         assert_eq!(run(&mut f, &input), input);
         assert!(f.at_boundary());
-        // An APC (kitty graphics) is never inspected.
         let apc = b"\x1b_Gf=24;AAAA\x1b\\x";
         assert_eq!(run(&mut f, apc), apc);
     }
@@ -653,41 +558,34 @@ mod tests {
     #[test]
     fn padded_queries_are_dropped_not_passed() {
         let mut f = OutputFilter::new(None);
-        // A DSR (cursor position) padded past the sequence limit.
         let mut dsr = b"a\x1b[".to_vec();
         dsr.extend(std::iter::repeat_n(b'0', MAX_SEQUENCE + 100));
         dsr.extend(b"6nb");
         assert_eq!(run(&mut f, &dsr), b"ab");
         assert!(f.at_boundary());
-        // The same split byte by byte.
         let mut out = Vec::new();
         for b in &dsr {
             out.extend(run(&mut f, std::slice::from_ref(b)));
         }
         assert_eq!(out, b"ab");
-        // An escape sequence with absurd intermediates.
         let mut esc = b"\x1b".to_vec();
         esc.extend(std::iter::repeat_n(b' ', MAX_SEQUENCE + 10));
         esc.extend(b"Fz");
         assert_eq!(run(&mut f, &esc), b"z");
-        // An OSC 4 colour read longer than a held string.
         let mut osc = b"\x1b]4".to_vec();
         while osc.len() <= MAX_STRING + 10 {
             osc.extend(b";1;?");
         }
         osc.extend(b"\x07c");
         assert_eq!(run(&mut f, &osc), b"c");
-        // An OSC 52 read with a padded selection.
         let mut clip = b"\x1b]52;".to_vec();
         clip.extend(std::iter::repeat_n(b'c', MAX_STRING + 10));
         clip.extend(b";?\x1b\\d");
         assert_eq!(run(&mut f, &clip), b"d");
-        // An over-long DCS header.
         let mut dcs = b"\x1bP".to_vec();
         dcs.extend(std::iter::repeat_n(b'1', MAX_STRING + 10));
         dcs.extend(b"$qm\x1b\\e");
         assert_eq!(run(&mut f, &dcs), b"e");
-        // A long title still goes through.
         let mut title = b"\x1b]0;".to_vec();
         title.extend(std::iter::repeat_n(b't', MAX_STRING + 10));
         title.extend(b"\x07");

@@ -1,26 +1,12 @@
-//! The telemetry store: one SQLite file (`telemetry.db`, WAL) in the state
-//! dir holding the event log and each session's folded state.
-//!
-//! `events` is append-only and keyed `(host, session, seq)`, so a batch
-//! delivered twice changes nothing; its row id is the order events reached
-//! this hub, which is the forwarder's cursor. `sessions` holds one row per
-//! session: the reducer's state (to resume from), its snapshot (what the
-//! fleet board lists), and the few columns the board sorts and filters by,
-//! so listing ten thousand sessions never reads an event.
-
 use super::event::{Event, What};
 use super::reduce::{SessionState, Snapshot};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::path::Path;
 
-/// The store's file in the state dir.
 pub const DB_FILE: &str = "telemetry.db";
-/// The schema this build reads and writes (`PRAGMA user_version`).
 const SCHEMA: i64 = 5;
-/// Most sessions one fleet page returns.
 pub const FLEET_PAGE_MAX: usize = 1000;
-/// Most events one page returns.
 pub const EVENTS_PAGE_MAX: usize = 1000;
 
 #[derive(Debug, thiserror::Error)]
@@ -35,30 +21,18 @@ pub enum StoreError {
     Newer { path: String, found: i64 },
 }
 
-/// What the fleet board asks for.
 #[derive(Debug, Clone, Default)]
 pub struct FleetQuery {
-    /// Only these statuses (empty: all).
     pub statuses: Vec<String>,
-    /// Only this host.
     pub host: Option<String>,
-    /// Only sessions with an event at or after this (unix ms).
     pub active_since: Option<i64>,
     pub limit: usize,
     pub offset: usize,
-    /// Captured runs are counted in their rollups ([`FleetPage::batches`])
-    /// rather than listed one by one.
     pub rollup: bool,
-    /// Only the runs of this rollup (a [`BatchRollup::key`]).
     pub batch: Option<String>,
-    /// Only sessions whose labels hold every term (`fw.state` terms
-    /// match the status).
     pub labels: Vec<crate::labels::Term>,
 }
 
-/// SQL true when the `sessions` row's labels hold every term of the JSON
-/// array parameter `?N` (`[{"key","values"?}]`): no statement is built
-/// from a request.
 fn labels_clause(n: usize) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM json_each(?{n}) t WHERE NOT EXISTS (
@@ -70,8 +44,6 @@ fn labels_clause(n: usize) -> String {
     )
 }
 
-/// A query's statuses with its `fw.state` terms folded in, and its other
-/// label terms as the JSON array [`labels_clause`] reads.
 fn status_and_labels(statuses: &[String], terms: &[crate::labels::Term]) -> (Vec<String>, String) {
     let mut statuses = statuses.to_vec();
     for term in terms.iter().filter(|t| t.key == crate::labels::STATE) {
@@ -84,7 +56,6 @@ fn status_and_labels(statuses: &[String], terms: &[crate::labels::Term]) -> (Vec
                 .collect()
         };
         if statuses.is_empty() {
-            // Terms no status satisfies: none matches.
             statuses.push(String::new());
         }
     }
@@ -96,7 +67,6 @@ fn status_and_labels(statuses: &[String], terms: &[crate::labels::Term]) -> (Vec
     (statuses, json)
 }
 
-/// How many sessions are in a status, and what they cost.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StatusCount {
     pub status: String,
@@ -104,43 +74,29 @@ pub struct StatusCount {
     pub cost_usd: f64,
 }
 
-/// One page of the fleet.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FleetPage {
-    /// Most urgent first: blocked, failed, working, done, idle, ended;
-    /// the latest event first within a status.
     pub sessions: Vec<Snapshot>,
-    /// Sessions matching the query, all pages.
     pub total: u64,
-    /// Every status's count under the same host and time filter.
     pub counts: Vec<StatusCount>,
     pub hosts: u64,
-    /// With [`FleetQuery::rollup`]: the captured runs' rollups, the latest
-    /// active first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub batches: Vec<BatchRollup>,
 }
 
-/// Captured runs counted together: one launcher's batch, the runs under
-/// one hub session, or those from outside the hub.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BatchRollup {
-    /// `batch:LABEL`, `under:SESSION`, or `outside`.
     pub key: String,
     pub host: String,
-    /// The launcher's label (`batch:`), or the parent session (`under:`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
-    /// The parent's name on its hub (filled in by the hub that has it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_name: Option<String>,
     pub sessions: u64,
-    /// How many are in each status, most urgent first.
     pub counts: Vec<StatusCount>,
     pub cost_usd: f64,
-    /// The most any run in it was given to spend (USD).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget_usd: Option<f64>,
     pub over_budget: bool,
@@ -148,7 +104,6 @@ pub struct BatchRollup {
     pub last_ts: i64,
 }
 
-/// Most rollups one fleet page returns.
 pub const ROLLUPS_MAX: usize = 200;
 
 pub struct Store {
@@ -156,7 +111,6 @@ pub struct Store {
 }
 
 impl Store {
-    /// The connection, for the queries kept beside the store.
     pub(super) fn connection(&self) -> &Connection {
         &self.conn
     }
@@ -208,7 +162,6 @@ impl Store {
                  at   INTEGER NOT NULL
              ) WITHOUT ROWID;",
         )?;
-        // Schema 2: the rollup a captured run is counted in.
         let has_batch: bool = conn.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'batch'",
             [],
@@ -220,8 +173,6 @@ impl Store {
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS sessions_batch ON sessions (batch, last_ts)",
         )?;
-        // Schema 3: finished tool calls counted per day, session, and
-        // shape (see `super::insights`), from the events already kept.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS tool_use (
                  day        INTEGER NOT NULL,
@@ -239,8 +190,6 @@ impl Store {
              ) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS tool_use_ts ON tool_use (last_ts);",
         )?;
-        // Schema 4: each session's labels, for filters in SQL (the fleet,
-        // the event log), kept from its `labels.changed` events.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS session_labels (
                  host    TEXT NOT NULL,
@@ -251,8 +200,6 @@ impl Store {
              ) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS session_labels_value ON session_labels (key, value);",
         )?;
-        // Schema 5: the event log (see `super::log`): the status an event
-        // moved its session to, and indexes for the log's filters.
         let has_state: bool = conn.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('events') WHERE name = 'state'",
             [],
@@ -266,8 +213,6 @@ impl Store {
              CREATE INDEX IF NOT EXISTS events_state ON events (state, id) WHERE state IS NOT NULL;
              CREATE INDEX IF NOT EXISTS events_kind ON events (kind, id);",
         )?;
-        // The log's epoch: cursors from another store (a wiped one) are
-        // told apart, never read as this one's rows.
         conn.execute(
             "INSERT OR IGNORE INTO cursors (name, at) VALUES ('log.epoch', ABS(RANDOM() % 4294967295) + 1)",
             [],
@@ -280,7 +225,6 @@ impl Store {
         Ok(store)
     }
 
-    /// Append `events` and save `states`, in one transaction.
     pub fn write(&mut self, events: &[Event], states: &[SessionState]) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         {
@@ -331,7 +275,6 @@ impl Store {
                         };
                     }
                 }
-                // A finished call is counted once, as its event is kept.
                 if new == 1
                     && let Some(call) = Call::of(event)
                 {
@@ -350,8 +293,6 @@ impl Store {
                      cost = excluded.cost, snap = excluded.snap, state = excluded.state,
                      batch = excluded.batch",
             )?;
-            // A session only the hub recorded (a labelled shell) is not
-            // on the board.
             for state in states.iter().filter(|s| s.observed()) {
                 let snap = state.snapshot();
                 let (snap_json, state_json) =
@@ -382,7 +323,6 @@ impl Store {
         Ok(())
     }
 
-    /// A session's saved state.
     pub fn state(&self, host: &str, session: &str) -> Result<Option<SessionState>, StoreError> {
         let raw: Option<String> = self
             .conn
@@ -401,7 +341,6 @@ impl Store {
         }
     }
 
-    /// The log's last row (0: none).
     pub fn head(&self) -> Result<i64, StoreError> {
         Ok(self
             .conn
@@ -410,8 +349,6 @@ impl Store {
             })?)
     }
 
-    /// The highest `seq` kept for a session (0: none): where a session
-    /// whose state was never saved goes on numbering.
     pub fn max_seq(&self, host: &str, session: &str) -> Result<u64, StoreError> {
         let seq: Option<i64> = self.conn.query_row(
             "SELECT MAX(seq) FROM events WHERE host = ?1 AND session = ?2",
@@ -421,7 +358,6 @@ impl Store {
         Ok(seq.unwrap_or(0).max(0) as u64)
     }
 
-    /// A session's labels as kept.
     pub fn labels(&self, host: &str, session: &str) -> Result<crate::labels::Labels, StoreError> {
         let mut query = self.conn.prepare_cached(
             "SELECT key, value FROM session_labels WHERE host = ?1 AND session = ?2",
@@ -432,8 +368,6 @@ impl Store {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
-    /// A session's events after `after` (a `seq`), oldest first; with
-    /// `newest`, the last `limit` of them instead.
     pub fn events(
         &self,
         host: &str,
@@ -463,8 +397,6 @@ impl Store {
         Ok(events)
     }
 
-    /// The newest `limit` hub events `kind` of one session, newest first,
-    /// as (ts, body).
     pub fn hub_events(
         &self,
         host: &str,
@@ -487,8 +419,6 @@ impl Store {
         Ok(rows)
     }
 
-    /// The newest `limit` leases released (`lease.released` events), as
-    /// (resource, how long it was held in ms).
     pub fn lease_holds(&self, limit: usize) -> Result<Vec<(String, i64)>, StoreError> {
         let mut query = self.conn.prepare_cached(
             "SELECT json_extract(body, '$.resource'), ts - json_extract(body, '$.granted_at')
@@ -507,8 +437,6 @@ impl Store {
             .collect())
     }
 
-    /// Each host's newest hub-scoped `kind` event at or after `since`
-    /// (unix ms), as (host, ts, body), by host.
     pub fn latest_per_host(
         &self,
         kind: &str,
@@ -536,8 +464,6 @@ impl Store {
             .collect())
     }
 
-    /// A session's events at or after `from` (unix ms), oldest first: the
-    /// last `cap` of them.
     pub fn events_from(
         &self,
         host: &str,
@@ -562,8 +488,6 @@ impl Store {
         Ok(events)
     }
 
-    /// Events `host` observed that reached this store after row `after`,
-    /// in that order, with the row each is at (the forwarder's cursor).
     pub fn outbox(
         &self,
         host: &str,
@@ -603,7 +527,6 @@ impl Store {
         Ok(())
     }
 
-    /// One page of the fleet board.
     pub fn fleet(&self, query: &FleetQuery) -> Result<FleetPage, StoreError> {
         let since = query.active_since.unwrap_or(i64::MIN);
         let host = query.host.as_deref();
@@ -629,12 +552,8 @@ impl Store {
             params![since],
             |row| row.get(0),
         )?;
-        // The statuses are matched in SQL through a JSON array: no
-        // statement is built from the request.
         let any = statuses.is_empty();
         let statuses = serde_json::to_string(&statuses).unwrap_or_else(|_| "[]".to_owned());
-        // Which rows: one rollup's runs, else (rolled up) the hub's own
-        // sessions only, else all.
         let batch = query.batch.as_deref();
         let own_only = query.rollup && batch.is_none();
         let total: i64 = self.conn.query_row(
@@ -688,7 +607,6 @@ impl Store {
         })
     }
 
-    /// The captured runs' rollups active since `since`, the latest first.
     fn rollups(&self, since: i64, host: Option<&str>) -> Result<Vec<BatchRollup>, StoreError> {
         let mut query = self.conn.prepare_cached(
             "SELECT host, batch, status, COUNT(*), SUM(cost), MIN(last_ts), MAX(last_ts),
@@ -781,11 +699,8 @@ impl Store {
         Ok(rollups)
     }
 
-    /// Forget events and sessions with nothing since `before` (unix ms).
     pub fn prune(&mut self, before: i64) -> Result<usize, StoreError> {
         let tx = self.conn.transaction()?;
-        // A session labelled `eval` or `fw.eval` (an eval run's trial) is
-        // kept past the window: its trace is the eval's evidence.
         let pinned = |table: &str| {
             format!(
                 "NOT EXISTS (SELECT 1 FROM session_labels p WHERE p.key IN ('{key}', '{run}')
@@ -830,7 +745,6 @@ const TOOL_USE_UPSERT: &str = "INSERT INTO tool_use
          last_error = COALESCE(excluded.last_error, last_error),
          last_ts = MAX(last_ts, excluded.last_ts), project = excluded.project";
 
-/// One finished tool call, as counted.
 struct Call<'a> {
     tool: &'a str,
     shape: String,
@@ -840,7 +754,6 @@ struct Call<'a> {
 }
 
 impl<'a> Call<'a> {
-    /// The call a `tool.finished` event closes (a denied one never ran).
     fn of(event: &'a Event) -> Option<Self> {
         let What::ToolFinished {
             name,
@@ -886,13 +799,9 @@ impl<'a> Call<'a> {
     }
 }
 
-/// A day in milliseconds (`tool_use` counts by UTC day).
 pub const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 impl Store {
-    /// Count the finished calls of the events already kept (a store from
-    /// before `tool_use`): each finish paired with its start, as the
-    /// reducer pairs them, session by session.
     fn backfill_tool_use(&mut self) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         {
@@ -939,8 +848,6 @@ impl Store {
                         ..
                     } => {
                         let started = open.remove(id.as_str()).or_else(|| {
-                            // A finish without a known id: the oldest call of
-                            // its name.
                             let by_name = open
                                 .iter()
                                 .filter(|(_, (n, _, _))| name.is_empty() || n == name)
@@ -976,7 +883,6 @@ impl Store {
     }
 }
 
-/// A status's place on the board: what needs a person first.
 fn rank(status: &str) -> i64 {
     match status {
         "blocked" => 0,
@@ -990,8 +896,6 @@ fn rank(status: &str) -> i64 {
     }
 }
 
-/// The kinds an agent's own timeline reads (every telemetry kind; hub
-/// events are the log's), as the JSON array the queries take.
 fn own_kinds() -> &'static str {
     static KINDS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     KINDS.get_or_init(|| serde_json::to_string(super::event::KINDS).unwrap_or_default())
@@ -1001,8 +905,6 @@ pub(super) fn read_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Eve
     read_event_at(row, 0)
 }
 
-/// An event from a row whose event columns start at `at`; `None` for a
-/// kind this build does not know (a newer hub's event on a collector).
 pub(super) fn read_event_at(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Option<Event>> {
     let kind: String = row.get(at + 4)?;
     let body: String = row.get(at + 8)?;

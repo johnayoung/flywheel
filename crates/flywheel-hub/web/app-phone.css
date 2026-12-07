@@ -1,14 +1,6 @@
-/* flywheel hub -- Tablets, narrow screens, and phones: the viewport, the attention
- * list, the alerts chip, the key bar, the selection popover, touch.
- * Loaded after app.css, in index.html's order (the cascade depends on it). */
-
-/* --- tablets: a narrower sidebar ------------------------------------------ */
-
 @media (min-width: 761px) and (max-width: 1100px) {
   :root { --side: 16.5rem; }
 }
-
-/* --- narrow screens ------------------------------------------------------ */
 
 .scrim { display: none; }
 
@@ -47,11 +39,6 @@
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
 
-/* --- phone: viewport ------------------------------------------------------ */
-
-/* Pinned to the visual viewport (mobile.js sets the variables): the
-   on-screen keyboard shrinks the app instead of covering it, and the page
-   never scrolls under it. */
 #app {
   position: fixed;
   left: 0;
@@ -61,11 +48,7 @@
   padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
 }
 
-/* Swipes, long-presses, and pinches on the terminal are the hub's
-   (scrollback, selection, text size), never the page's pan or zoom. */
 #terminal { touch-action: none; -webkit-touch-callout: none; }
-
-/* --- attention list ---------------------------------------------------- */
 
 .attention {
   margin: .55rem .7rem .2rem;
@@ -132,8 +115,6 @@
 .attn-status.done { background: var(--brass); }
 .attn-age { font-size: 10px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
 
-/* --- alerts chip ------------------------------------------------------- */
-
 .alerts-dot {
   width: .5rem;
   height: .5rem;
@@ -143,12 +124,8 @@
 .chip.alerts.on { color: var(--signal); border-color: var(--signal-soft); background: var(--signal-soft); }
 .chip.alerts.on .alerts-dot { background: currentColor; }
 
-/* --- the bar under the terminal: quick answers, compose, keys -------------- */
-
 .mobilebar {
   flex: none;
-  /* A short screen without a detected keyboard (a phone in landscape)
-     scrolls the bar rather than push its keys off the screen. */
   max-height: 72%;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -207,8 +184,6 @@ body.kb-open .mobilebar { padding-bottom: .35rem; }
   font: 500 12px/1.2 var(--mono);
   touch-action: manipulation;
 }
-/* An option's label (the answer), then its description (AskUserQuestion's)
-   on a quieter line under it: never one string. */
 .qa-label { display: block; overflow: hidden; text-overflow: ellipsis; }
 .qa-detail {
   display: block;
@@ -232,7 +207,6 @@ body.kb-open .mobilebar { padding-bottom: .35rem; }
   text-transform: uppercase;
   touch-action: manipulation;
 }
-/* Phones: one answer per row, so each reads in full. */
 @media (max-width: 600px) {
   .qa-options { display: grid; grid-template-columns: minmax(0, 1fr); }
 }
@@ -256,8 +230,6 @@ body.kb-open .mobilebar { padding-bottom: .35rem; }
 .compose-actions #compose-close { margin-left: auto; }
 .compose-pos { font-size: 10px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .compose-pos:empty { display: none; }
-/* Close, Paste, Queue, and Send beside the recall arrows: tighter on a
-   phone, and never past its edge (they wrap before they would). */
 .compose-actions { flex-wrap: wrap; min-width: 0; }
 @media (max-width: 480px) {
   .compose-actions { gap: .25rem; }
@@ -266,8 +238,6 @@ body.kb-open .mobilebar { padding-bottom: .35rem; }
 
 .keybar { display: grid; gap: .3rem; min-width: 0; }
 .kb-row { display: flex; gap: .3rem; min-width: 0; }
-/* Always fits: seven keys share the width, each at least 44px even at
-   360px (8 would not: 8 x 44 plus gaps is wider than a 375px row). */
 .kb-primary .kb-key { flex: 1 1 0; min-width: 2.75rem; padding: 0; }
 .kb-primary .kb-key.wide { flex-grow: 1.3; }
 @media (max-width: 480px) { .kb-primary .kb-key { font-size: 11px; letter-spacing: 0; } .kb-primary .kb-key.wide { flex-grow: 1; } .kb-primary { gap: .2rem; } }
@@ -286,7 +256,6 @@ body.kb-open .mobilebar { padding-bottom: .35rem; }
 }
 .kb-keys::-webkit-scrollbar { display: none; }
 .kb-tools { flex: none; display: flex; gap: .3rem; }
-/* One look for every key: lowercase monospace labels. */
 .kb-key {
   flex: none;
   min-width: 2.55rem;
@@ -312,21 +281,14 @@ body.kb-open .mobilebar { padding-bottom: .35rem; }
 .kb-key.mod.locked { background: var(--signal); border-color: var(--signal); color: var(--signal-ink); }
 .kb-key.tool { color: var(--ink-2); }
 .kb-key.compose-btn { color: var(--signal-ink); background: var(--signal); border-color: var(--signal); }
-/* Compose is open: the key reads as "on", not as disabled. */
 body.composing .kb-key.compose-btn { color: var(--signal); background: var(--bg-3); box-shadow: inset 0 0 0 1px var(--signal); }
 
-
-/* Keyboard up: everything under the terminal gets compact. Composing,
-   only the text area and its buttons stay; else the quick answers are a
-   single sideways row without the question. */
 body.kb-open.composing #quick, body.kb-open.composing #keybar { display: none; }
 body.kb-open .qa-head { display: none; }
 body.kb-open .quick { padding: .3rem .4rem; }
 body.kb-open .qa-options { display: flex; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
 body.kb-open .qa { flex: none; max-width: 75vw; min-height: 2.75rem; }
 body.kb-open .compose textarea { min-height: 3rem; max-height: 30vh; }
-
-/* --- selection popover ------------------------------------------------- */
 
 .sel-pop {
   position: absolute;
@@ -341,10 +303,7 @@ body.kb-open .compose textarea { min-height: 3rem; max-height: 30vh; }
 }
 .sel-pop .slab { padding: .6rem .8rem; }
 
-/* --- touch screens ----------------------------------------------------- */
-
 @media (pointer: coarse) {
-  /* iOS zooms into focused fields under 16px. */
   input, select, textarea, .xterm .xterm-helper-textarea { font-size: 16px !important; }
   button { touch-action: manipulation; }
   .session { min-height: 2.75rem; }
@@ -352,7 +311,6 @@ body.kb-open .compose textarea { min-height: 3rem; max-height: 30vh; }
   .rail-machine { min-height: 44px; }
   .list-elsewhere { min-height: 44px; }
   .side-more .chip { min-height: 44px; }
-  /* No keyboard here: the chips are their names, not chords. */
   .side-more .chip kbd { display: none; }
   .icon { min-width: 2.2rem; min-height: 2.2rem; }
 }
@@ -372,24 +330,18 @@ body.kb-open .compose textarea { min-height: 3rem; max-height: 30vh; }
   .banner-actions { width: 100%; }
   .empty h1 { font-size: clamp(2.6rem, 13vw, 4rem); }
   .empty .keys { display: none; }
-  /* The start screen's actions are 44px targets too. */
   .empty-actions button, .empty .first-run button { min-height: 44px; }
   .empty:has(.empty-attention:not([hidden])) { align-content: start; padding-top: .6rem; overflow-y: auto; }
-  /* The wheel stays out of the scroller: no sideways overflow to pan. */
   .empty:has(.empty-attention:not([hidden])) .empty-wheel { position: fixed; }
   .empty-attention { display: block; position: relative; z-index: 1; width: 100%; margin: 0; }
   .empty-attention .attn-list { max-height: none; }
   .empty:has(.empty-attention:not([hidden])) h1 { font-size: clamp(1.8rem, 9vw, 2.6rem); }
-  /* --bar-above: the height of the bar under the terminal (mobile.js). */
   .toasts { bottom: calc(.6rem + max(var(--bar-above, 0px), env(safe-area-inset-bottom))); }
-  /* The sessions drawer open: no toast over its footer (commands.js holds
-     their clocks until it closes). */
   body.side-open .toasts { display: none; }
 }
 
 @media (max-width: 480px) {
   #term-header { min-height: 3rem; padding: .35rem .5rem; }
-  /* The session name gets the room: the commands pill is its icon. */
   .cmd-pill { font-size: 0; gap: 0; padding: .45rem; }
   .cmd-pill svg { width: .95rem; height: .95rem; }
   .cmd-pill b { font-size: 10px; margin-left: .3rem; }
@@ -399,7 +351,6 @@ body.kb-open .compose textarea { min-height: 3rem; max-height: 30vh; }
   #stage { margin: .25rem .2rem .2rem; }
 }
 
-/* An asking agent (attention.js): its ask answered in the row. */
 .attn-row.asking { border-left-color: var(--alert); }
 .attn-status.asking { background: var(--alert); }
 .attn-row.failed { border-left-color: var(--alert); }
@@ -471,8 +422,6 @@ body.kb-open .compose textarea { min-height: 3rem; max-height: 30vh; }
 }
 .attn-handoff-text:focus { outline: none; border-color: var(--brass); }
 .attn-start { justify-self: end; padding: .3rem .65rem; font-size: 10px; }
-/* A pending handoff (attention.js): its own row, the prompt's first
-   lines, and Dismiss / Review / Start. */
 .attn-row.handoff { border-left-color: var(--alert); }
 .attn-status.handoff { background: var(--alert); }
 .attn-next { color: var(--ink-2); font: 600 10.5px var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -488,10 +437,8 @@ body.kb-open .compose textarea { min-height: 3rem; max-height: 30vh; }
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-/* Less indent than an ask's: the prompt and three buttons get the room. */
 .attn-ask.attn-pending { grid-template-columns: minmax(0, 1fr); padding-left: calc(.7rem + 3px); }
 .attn-handoff-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .3rem; }
-/* A group of like holds, answered as one; members can be left out. */
 .attn-row.group { border-left-color: var(--signal); }
 .attn-group:not(.open) .attn-row.group { cursor: pointer; }
 .attn-row .glyph.count { width: auto; min-width: 1rem; font: 700 10px/1 var(--mono); color: var(--signal); }

@@ -1,42 +1,20 @@
-//! Review records: who reviewed which commits of a repo (`base..head`),
-//! with what verdict, findings by severity, and the full report, kept in
-//! `<state-dir>/reviews.db` once and never changed (a re-review is a new
-//! record, `follow_up_of` the one it answers; the operator may retract
-//! one, which keeps the row and its event). A record is the reviewer's
-//! claim: the hub checks only that the commits exist and says who
-//! claimed what.
-//!
-//! **Review coverage** (`check_reviewed`, `fw hub review check`) answers
-//! whether every commit of a range is covered: some review whose range
-//! holds it ends, through its follow-ups, READY; no review of it ends
-//! NOT_READY later than that; and the READY one is not by the session
-//! whose branch the commit is on (its author).
-
 use crate::sqlite_store::LazyDb;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// Per commit, other commits with the same patch.
 pub type Twins = HashMap<String, Vec<String>>;
-/// Records relevant to some commits, and per commit those holding it.
 type Relevant = (Vec<Review>, HashMap<String, Vec<String>>);
 
-/// The review store's file in the state dir.
 pub const REVIEWS_FILE: &str = "reviews.db";
 const SCHEMA: i64 = 1;
-/// Commits one review may cover.
 pub const MAX_COMMITS: usize = 5000;
-/// Uncovered commits an answer lists (the rest counted).
 pub const MAX_LISTED: usize = 200;
-/// The longest note, reviewer label, or retraction reason.
 pub const NOTE_CHARS: usize = 2000;
 const LABEL_CHARS: usize = 120;
-/// Records one query returns at most.
 pub const QUERY_MAX: usize = 1000;
 
-/// A reviewer's verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Verdict {
@@ -66,7 +44,6 @@ impl Verdict {
     }
 }
 
-/// Findings counted by severity.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Findings {
     #[serde(default)]
@@ -86,12 +63,10 @@ impl Findings {
         self.critical + self.high + self.medium + self.low + self.info
     }
 
-    /// Findings worth another round: critical, high, or medium.
     pub fn blocking(&self) -> u32 {
         self.critical + self.high + self.medium
     }
 
-    /// `critical=0,high=1,...` (any order, any subset).
     pub fn parse(raw: &str) -> Result<Self, String> {
         let mut found = Self::default();
         for part in raw.split([',', ' ']).filter(|p| !p.trim().is_empty()) {
@@ -119,28 +94,20 @@ impl Findings {
     }
 }
 
-/// Who took a record back, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Retraction {
     pub at: i64,
     pub reason: String,
 }
 
-/// A review record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Review {
-    /// `r` and 15 hex.
     pub id: String,
-    /// The repo's common git dir (one repo, all its worktrees).
     pub repo: PathBuf,
     pub base: String,
     pub head: String,
-    /// The session that reviewed (its id), or `agent:<label>` for a
-    /// subagent a session recorded it for, or `operator`.
     pub reviewer: String,
-    /// The session (id) or `operator` that recorded it.
     pub recorded_by: String,
-    /// The session whose branch `head` is on, when the hub knows one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     pub verdict: Verdict,
@@ -151,9 +118,7 @@ pub struct Review {
     pub follow_up_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// Commits it covers.
     pub commits: u32,
-    /// Unix ms.
     pub at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retracted: Option<Retraction>,
@@ -164,9 +129,6 @@ impl Review {
         self.id.chars().take(8).collect()
     }
 
-    /// Ready to land: READY, or READY_WITH_CHANGES whose counted findings
-    /// are all low or info (its fixes are follow-ups, not another round).
-    /// A READY_WITH_CHANGES with no counts is not: its severity is unknown.
     pub fn passes(&self) -> bool {
         match self.verdict {
             Verdict::Ready => true,
@@ -175,22 +137,17 @@ impl Review {
         }
     }
 
-    /// Passes only through low findings (follow-ups owed).
     pub fn passes_with_follow_ups(&self) -> bool {
         self.verdict == Verdict::ReadyWithChanges && self.passes()
     }
 }
 
-/// Review rounds one change gets before its lead must bring the decision
-/// to the operator.
 pub const MAX_ROUNDS: u32 = 3;
 
-/// Which records to read: newest first.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ReviewQuery {
     #[serde(default)]
     pub repo: Option<PathBuf>,
-    /// A commit the record covers.
     #[serde(default)]
     pub sha: Option<String>,
     #[serde(default)]
@@ -201,41 +158,27 @@ pub struct ReviewQuery {
     pub limit: Option<usize>,
 }
 
-/// Why a commit is not covered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "why", rename_all = "snake_case")]
 pub enum Uncovered {
     NoReview,
-    /// A review of it ends NOT_READY (its chain's tip).
-    NotReady {
-        review: String,
-    },
-    /// A review of it ends READY_WITH_CHANGES with no READY follow-up.
-    ReadyWithChanges {
-        review: String,
-    },
-    /// Only its author's own review says READY.
-    SelfReview {
-        review: String,
-    },
+    NotReady { review: String },
+    ReadyWithChanges { review: String },
+    SelfReview { review: String },
 }
 
-/// One commit's answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommitCoverage {
     pub sha: String,
     pub subject: String,
-    /// The READY review (chain tip) that covers it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review: Option<String>,
-    /// Covered through a reviewed commit with the same patch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", flatten)]
     pub uncovered: Option<Uncovered>,
 }
 
-/// A range's coverage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Coverage {
     pub repo: PathBuf,
@@ -244,12 +187,10 @@ pub struct Coverage {
     pub ok: bool,
     pub commits: u32,
     pub covered: u32,
-    /// Uncovered commits, oldest first (at most [`MAX_LISTED`]).
     pub uncovered: Vec<CommitCoverage>,
     pub uncovered_count: u32,
 }
 
-/// What [`ReviewStore::record`] stores.
 #[derive(Debug, Clone)]
 pub struct NewReview {
     pub repo: PathBuf,
@@ -263,7 +204,6 @@ pub struct NewReview {
     pub report: Option<crate::reports::ReportRef>,
     pub follow_up_of: Option<String>,
     pub note: Option<String>,
-    /// The commits `base..head` (oldest first).
     pub commits: Vec<String>,
     pub at: i64,
 }
@@ -293,7 +233,6 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// The review records of one hub.
 #[derive(Debug)]
 pub struct ReviewStore {
     db: LazyDb,
@@ -314,7 +253,6 @@ impl ReviewStore {
         }
     }
 
-    /// Keep `new` (its id from `id`); the record as kept.
     pub fn record(&self, new: NewReview, id: String) -> Result<Review, String> {
         if new.commits.len() > MAX_COMMITS {
             return Err(format!(
@@ -371,7 +309,6 @@ impl ReviewStore {
         Ok(review)
     }
 
-    /// A record by id or unique id prefix (4+).
     pub fn get(&self, reference: &str) -> Result<Option<Review>, String> {
         let reference = reference.trim();
         if reference.len() < 4 {
@@ -396,9 +333,6 @@ impl ReviewStore {
         }
     }
 
-    /// Records `query` names, newest first.
-    /// Which round of its change `review` is: 1, plus one per review it
-    /// follows up, up its chain.
     pub fn round(&self, review: &Review) -> Result<u32, String> {
         let mut round = 1;
         let mut seen = HashSet::from([review.id.clone()]);
@@ -445,7 +379,6 @@ impl ReviewStore {
         })
     }
 
-    /// Mark `id` retracted (the row stays).
     pub fn retract(&self, id: &str, reason: &str, at: i64) -> Result<Review, String> {
         let mut review = self.get(id)?.ok_or_else(|| format!("no review {id}"))?;
         if review.retracted.is_some() {
@@ -465,8 +398,6 @@ impl ReviewStore {
         Ok(review)
     }
 
-    /// The newest `limit` commits reviews of `repo` hold (patch twins'
-    /// candidates).
     pub fn reviewed_shas(&self, repo: &Path, limit: usize) -> Result<Vec<String>, String> {
         let repo = repo.to_string_lossy().into_owned();
         self.db.with(|conn| {
@@ -482,7 +413,6 @@ impl ReviewStore {
         })
     }
 
-    /// Whether `id` exists, and its repo.
     pub fn repo_of(&self, id: &str) -> Result<Option<String>, String> {
         self.db.with(|conn| {
             conn.query_row(
@@ -494,8 +424,6 @@ impl ReviewStore {
         })
     }
 
-    /// Every record of `repo` that covers one of `shas`, and every
-    /// follow-up below them (not retracted).
     fn relevant(&self, repo: &str, shas: &[String]) -> Result<Relevant, String> {
         self.db.with(|conn| {
             let mut covering: HashMap<String, Vec<String>> = HashMap::new();
@@ -510,7 +438,6 @@ impl ReviewStore {
                 ids.extend(reviews.iter().cloned());
                 covering.insert(sha.clone(), reviews);
             }
-            // Follow-up chains, any depth.
             let mut follow =
                 conn.prepare_cached("SELECT id FROM reviews WHERE follow_up_of = ?1")?;
             let mut frontier: Vec<String> = ids.iter().cloned().collect();
@@ -540,8 +467,6 @@ impl ReviewStore {
         })
     }
 
-    /// Each of `shas`: the READY review (chain tip) covering it, or why
-    /// none does.
     fn judge(
         &self,
         repo: &str,
@@ -555,7 +480,6 @@ impl ReviewStore {
                 children.entry(parent).or_default().push(r);
             }
         }
-        // A chain's tip: the newest follow-up, followed down.
         let tip = |start: &Review| -> Review {
             let mut at = start;
             let mut seen = HashSet::new();
@@ -615,10 +539,6 @@ impl ReviewStore {
         Ok(out)
     }
 
-    /// Coverage of `commits` (oldest first, with subjects) of `repo`'s
-    /// `base..head`. `same_patch`: for commits no review holds, the
-    /// reviewed commits with the same patch (the caller computes them
-    /// only when asked; a covered one covers it too, `via`).
     pub fn coverage(
         &self,
         repo: &Path,
@@ -720,8 +640,6 @@ mod tests {
             }
         }
 
-        /// Record `verdict` over `commits` (by `reviewer`, of `author`'s
-        /// branch), following `follows`; its id.
         fn review(
             &self,
             commits: &[&str],
@@ -740,7 +658,6 @@ mod tests {
             )
         }
 
-        /// [`Self::review`] with findings counted.
         fn review_found(
             &self,
             commits: &[&str],

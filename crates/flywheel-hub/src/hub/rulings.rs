@@ -1,8 +1,3 @@
-//! Operator rulings on the hub (see [`crate::rulings`]): recorded and
-//! retired by a session's agent (`record_ruling`), each change logged as a
-//! hub event (`ruling.recorded`, `ruling.retired`), said again in the
-//! compaction and handoff briefs.
-
 use super::{Hub, HubError};
 use crate::rulings::{self, Ruling, RulingAction, RulingError};
 use crate::state::StateError;
@@ -14,7 +9,6 @@ impl From<RulingError> for HubError {
 }
 
 impl Hub {
-    /// Session `id`'s rulings, oldest first (none for a session gone).
     pub fn rulings(&self, id: &str) -> Vec<Ruling> {
         self.store()
             .session(id)
@@ -22,8 +16,6 @@ impl Hub {
             .unwrap_or_default()
     }
 
-    /// The `record_ruling` agent tool: `action` on the caller's own
-    /// rulings; what to tell the agent.
     pub fn agent_ruling(&self, caller: &str, action: RulingAction) -> Result<String, HubError> {
         let name = self.store().session(caller)?.name.clone();
         let said = match action {
@@ -80,8 +72,6 @@ impl Hub {
         })
     }
 
-    /// The rulings block of a brief for session `id`: a heading and one
-    /// line per ruling; empty when it holds none.
     pub(crate) fn ruling_lines(&self, id: &str, heading: &str) -> Vec<String> {
         let held = self.rulings(id);
         if held.is_empty() {
@@ -92,8 +82,6 @@ impl Hub {
         lines
     }
 
-    /// Give `to` the rulings of `from` it does not already hold (a
-    /// handoff); best effort.
     pub(crate) fn inherit_rulings(&self, from: &str, to: &str) {
         let inherited = self.rulings(from);
         if inherited.is_empty() {

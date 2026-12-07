@@ -1,7 +1,3 @@
-//! `fw hub verdict record|ls|check|retract`: review records (see
-//! [`crate::reviews`]) through the running hub. `check` exits 1 when a
-//! commit of the range is not covered by a READY review.
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::query_escape;
 use crate::util::Canonical;
@@ -118,8 +114,6 @@ pub(crate) fn main(args: &VerdictArgs, out: &mut dyn Write, err: &mut dyn Write)
     }
 }
 
-/// A path the hub can read: absolute (the hub may run elsewhere in the
-/// tree than this CLI).
 fn absolute(path: &str) -> String {
     std::path::Path::new(path)
         .canonical()

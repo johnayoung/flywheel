@@ -1,17 +1,3 @@
-// End-to-end check of a stuck lease in a real browser: a lease held past
-// its stuck threshold while a session waits is a "lease R stuck" row in
-// Needs you (holder, its process tree, who waits) and STUCK in the
-// waiting session's inspector. Release asks first (cancel keeps it),
-// Keep waiting puts it away for another threshold, and Release confirmed
-// breaks the lease, ends the holder's process group, and grants the
-// waiter. hub.toml's [leases] stuck_after makes the threshold seconds.
-// Opt-in, like layout.mjs:
-//
-//   node crates/flywheel-hub/e2e/leases.mjs [OUT_DIR]
-//
-// Env: FW (default target/debug/fw), PLAYWRIGHT, CHROMIUM, PORT (as
-// layout.mjs). Runs a hub on a temp state dir with a fake `claude` first
-// on PATH; never touches the default state dir or port 7420.
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import fs from "node:fs";
@@ -62,7 +48,6 @@ const repo = path.join(tmp, "repo");
 fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
 const state = path.join(tmp, "state");
 fs.mkdirSync(state, { recursive: true, mode: 0o700 });
-// Stuck after 3 s with no history (a real hub: 1 h).
 fs.writeFileSync(path.join(state, "hub.toml"), '[leases]\nstuck_margin = "2s"\nstuck_after = "3s"\n');
 const port = process.env.PORT ? Number(process.env.PORT) : await freePort();
 const base = `http://127.0.0.1:${port}`;
@@ -70,7 +55,6 @@ const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", String(po
   env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SHELL: "/bin/sh", CLAUDE_CONFIG_DIR: claudeConfig, FW_BIN: fw },
   stdio: ["ignore", "ignore", "inherit"],
 });
-// The holder: a suite runner with a child, in its own process group.
 const holder = spawn("sh", ["-c", "sleep 300 & wait"], { detached: true, stdio: "ignore" });
 const waiterProc = spawn("sleep", ["300"], { detached: true, stdio: "ignore" });
 
@@ -130,7 +114,6 @@ try {
 
   const calm = await page.evaluate(() => [...document.querySelectorAll(".list-calm")].some((n) => n.offsetParent && /Nothing needs you/.test(n.textContent)));
   check(!calm, "the list does not also say nothing needs you");
-  // The inspector of the waiting session says STUCK (it rests: unfold).
   const fold = page.locator(".list-group.fold:not(.open)");
   if (await fold.count()) await fold.first().click();
   await page.locator(`.session[data-id="${waiter.id}"] .session-name`).hover();
@@ -141,7 +124,6 @@ try {
   await page.keyboard.press("Escape");
   await page.mouse.move(1400, 880);
 
-  // Release asks first; cancelled, nothing changes.
   await row().locator("button", { hasText: "Release" }).click();
   await page.waitForSelector("#dlg-confirm[open]", { timeout: 5000 }).catch(() => {});
   const title = await page.evaluate(() => document.querySelector("#dlg-confirm[open] #confirm-title")?.textContent || "");
@@ -152,14 +134,12 @@ try {
   let leases = await api("GET", "/api/leases?resource=cpu:test-suite");
   check(leases.leases.length === 1 && alive(holder.pid), "cancelled: the lease and its holder stay");
 
-  // Keep waiting: away until another threshold passes, then back.
   await row().locator("button", { hasText: "Keep waiting" }).click();
   await page.waitForFunction(() => !document.querySelector('#attention li[data-hold^="lease:"]'), null, { timeout: 5000 }).catch(() => {});
   check((await row().count()) === 0, "Keep waiting: the row goes");
   await page.waitForSelector('#attention li[data-hold^="lease:"]', { timeout: 30000 }).catch(() => {});
   check((await row().count()) === 1, "past another threshold: the row is back");
 
-  // Release, confirmed.
   await row().locator("button", { hasText: "Release" }).click();
   await page.waitForSelector("#dlg-confirm[open]", { timeout: 5000 }).catch(() => {});
   await page.locator("#confirm-ok").click();

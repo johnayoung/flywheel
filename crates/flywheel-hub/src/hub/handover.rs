@@ -1,19 +1,10 @@
-//! Handing a lead's work to its successor: the sessions it controls and
-//! the watches it armed pass to the new session, and the new session's
-//! first prompt carries a brief of what it takes over, so it starts
-//! knowing its children instead of rediscovering them.
-
 use super::Hub;
 use crate::state::SessionState;
 
-/// At most this many children are listed in a brief.
 const BRIEF_CHILDREN: usize = 20;
-/// A child's line says at most this many characters of what it is on.
 const BRIEF_TITLE_CHARS: usize = 120;
 
 impl Hub {
-    /// Running sessions that agent session `from` controls (see
-    /// [`super::endings::effective_owner`]).
     fn controlled_by(&self, from: &str) -> Vec<crate::state::SessionRecord> {
         let store = self.store();
         let sessions = store.sessions();
@@ -25,10 +16,6 @@ impl Hub {
             .collect()
     }
 
-    /// The brief for a session taking over `from`'s work: each running
-    /// session `from` controls (name, id, state, what it is on), what
-    /// `from` still asks the operator, its rulings and saved state, and how
-    /// reports reach the new session. `None` when there is nothing to hand over.
     pub(crate) fn handover_brief(&self, from: &str) -> Option<String> {
         let name = self.store().session(from).ok()?.name.clone();
         let children = self.controlled_by(from);
@@ -69,8 +56,6 @@ impl Hub {
         Some(lines.join("\n"))
     }
 
-    /// One line per child (name, id, state, what it is on), at most
-    /// [`BRIEF_CHILDREN`] and a count of the rest.
     fn child_lines(&self, children: &[crate::state::SessionRecord]) -> Vec<String> {
         let mut lines = Vec::new();
         for child in children.iter().take(BRIEF_CHILDREN) {
@@ -98,9 +83,6 @@ impl Hub {
         lines
     }
 
-    /// The agent session a report restores state to: a Claude Code
-    /// `SessionStart` whose source is `compact` (its context was just
-    /// compacted). `None` for any other report.
     pub(crate) fn restores_on(&self, report: &crate::report::Report) -> Option<String> {
         let compacted = report.source == crate::agent::SessionKind::Claude.as_str()
             && report.event == "SessionStart"
@@ -113,12 +95,6 @@ impl Hub {
         compacted.then(|| report.session.clone())
     }
 
-    /// What the hub puts back into agent session `id`'s context after a
-    /// compaction (a `SessionStart` hook's additional context): the hub's
-    /// tools to load again, the sessions it leads, its watches, what it
-    /// still asks the operator, the operator's rulings it recorded, and its saved
-    /// state. Compaction keeps the task and drops how
-    /// to work; this is the state the hub owns, so it is said exactly.
     pub(crate) fn compaction_brief(&self, id: &str) -> Option<String> {
         self.store().session(id).ok()?;
         let prefix = format!("mcp__{}", crate::telemetry::mcp::SERVER_NAME);
@@ -184,11 +160,6 @@ impl Hub {
         Some(lines.join("\n"))
     }
 
-    /// Pass agent session `from`'s children and watches to `to` (a
-    /// session continuing its work while `from` stays on the hub): each
-    /// session `from` controls is given to `to`, and its watches move
-    /// (a watch on its children then watches `to`'s), and so do its
-    /// rulings. Best effort.
     pub(crate) fn hand_over(&self, from: &str, to: &str) {
         self.inherit_rulings(from, to);
         self.inherit_state(from, to);
@@ -220,11 +191,9 @@ impl Hub {
             }
             Err(e) => eprintln!("fw hub: watches of {from}: not passed on: {e}"),
         }
-        // Children it had but no watch on them: the successor hears them.
         if !self.controlled_by(to).is_empty() {
             self.ensure_children_watch(to);
         }
-        // What waited in its queue was meant for the work: it goes on too.
         let waiting = self
             .store()
             .update_queue(from, |q| {
@@ -241,9 +210,6 @@ impl Hub {
         self.emit(super::HubEvent::Sessions);
     }
 
-    /// Queue `items` (taken from `from`'s queue) for `to`, in order, as
-    /// waiting; past [`crate::queue::MAX_PENDING`] the rest are dropped,
-    /// and their senders told. Each passed one is a `queue.passed` event.
     pub(crate) fn pass_queue(&self, from: &str, to: &str, items: Vec<crate::queue::QueueItem>) {
         if items.is_empty() {
             return;

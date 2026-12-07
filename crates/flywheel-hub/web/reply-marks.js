@@ -1,54 +1,24 @@
-// flywheel hub: copy buttons on an agent's replies inside its terminal.
-// Claude Code starts each message with "● " (older versions "⏺ "), Codex
-// with "• ", and indents the rest of it by two spaces. While the pointer
-// is over an agent pane, the rows around it are read from xterm's buffer
-// (soft wraps joined), each message's rows found from its bullet to the
-// next row that is not indented, and a marker kept on each; the message
-// under the pointer gets a copy button (an xterm decoration) at its first
-// visible row's right edge. Tool calls ("● Bash(ls)" with "  ⎿" output,
-// Codex's "• Ran ..." with "  └") get none.
-//
-// Copy takes the matching reply from the transcript (replies.js; the
-// rows' letters and digits against the reply's match_key), exactly as
-// written. A message with no match (its line not written yet) is copied
-// as drawn: bullet and hanging indent removed, wrapped lines joined.
-//
-// Nothing is trusted across redraws: Claude Code reflows on resize and
-// ctrl+o, so any write, scroll, or resize marks the found messages stale
-// and the next pointer move reads the rows again (at most every
-// RESCAN_MS, a bounded window: the viewport and LOOKBACK rows above it).
-// Panes not hovered, hidden, or not an agent's do no work.
 "use strict";
 
 window.FwHubReplyMarks = function (ctx) {
   const { el, icon, sessionById } = ctx;
-  // Rows above the viewport read to find where a message begins.
   const LOOKBACK = 200;
-  // Least time between two reads of the rows.
   const RESCAN_MS = 250;
-  // Messages tracked at once (the newest kept).
   const MAX_MARKS = 64;
   const BULLETS = { claude: /^[●⏺] (?=\S)/, codex: /^• (?=\S)/ };
-  // A Claude Code tool call: a tool name and its argument list.
   const CLAUDE_TOOL = /^[●⏺] [A-Za-z][\w:.-]*(?: - [^(]*)?\(/;
-  // A tool's output row, under its call.
   const TOOL_OUTPUT = /^ {2}[⎿└]/;
-  // Rows that end a message though indented: a collapsed tool call
-  // ("Read 1 file (ctrl+o to expand)"), a turn's footer, a rule.
   const NOT_TEXT = /\(ctrl\+o to expand\)$|^\s*(?:─{3,}|Worked for \d)/;
-  // A list item's start (a wrapped line before it is not joined to it).
   const LIST_ITEM = /^\s*(?:[-*+•◦▪]|\d{1,9}[.)])\s/;
 
-  // Follow `pane` (panes.js): `refresh()` after anything that may move or
-  // redraw its rows, `reset()` when it shows another session, `dispose()`.
   function attach(pane) {
     const host = pane.host;
-    let marks = []; // [{marker, rows, text, rendered}]
+    let marks = [];
     let stale = true;
     let scannedAt = 0;
     let scanTimer = 0;
-    let pointer = null; // the last pointer position over the pane {x, y}
-    let shown = null; // {mark, line, decoration}
+    let pointer = null;
+    let shown = null;
     let frame = 0;
 
     const term = () => pane.term;
@@ -68,11 +38,8 @@ window.FwHubReplyMarks = function (ctx) {
       marks = [];
     }
 
-    // The rows of the active buffer from `from` to `to` (exclusive), soft
-    // wraps joined: [{y, rows, text}].
     function logicalRows(buffer, from, to) {
       const out = [];
-      // A row continuing one above the window: start at its first row.
       while (from > 0) {
         const line = buffer.getLine(from);
         if (!line || !line.isWrapped) break;
@@ -94,7 +61,6 @@ window.FwHubReplyMarks = function (ctx) {
       return out;
     }
 
-    // Read the rows around the viewport and keep a marker per message.
     function scan() {
       const t = term();
       const kind = kindOf();
@@ -131,9 +97,6 @@ window.FwHubReplyMarks = function (ctx) {
       while (marks.length > MAX_MARKS) marks.shift().marker.dispose();
     }
 
-    // The wrapped lines of a message joined back: a line goes on the one
-    // before it when that one had no room left for its first word (a hard
-    // wrap at the pane's width) and it is not a new list item.
     function asDrawn(mark) {
       const width = Math.max(10, (term() ? term().cols : 80) - 2);
       const out = [];
@@ -158,7 +121,6 @@ window.FwHubReplyMarks = function (ctx) {
       if (pane.focus) pane.focus();
     }
 
-    // The buffer row under the pointer, or null.
     function rowAt(point) {
       const t = term();
       const screen = t && t.element && t.element.querySelector(".xterm-screen");
@@ -168,7 +130,6 @@ window.FwHubReplyMarks = function (ctx) {
       return t.buffer.active.viewportY + Math.floor(((point.y - box.top) / box.height) * t.rows);
     }
 
-    // Put the button on the message under the pointer (or take it away).
     function place() {
       frame = 0;
       const t = term();
@@ -179,7 +140,6 @@ window.FwHubReplyMarks = function (ctx) {
       if (stale) {
         const wait = RESCAN_MS - (performance.now() - scannedAt);
         if (wait > 0) {
-          // The button stays where it is until the rows are read again.
           clearTimeout(scanTimer);
           scanTimer = setTimeout(() => {
             scanTimer = 0;
@@ -197,7 +157,6 @@ window.FwHubReplyMarks = function (ctx) {
         clearShown();
         return;
       }
-      // Its first row in view: the button stays on screen for a long one.
       const buffer = t.buffer.active;
       const line = Math.max(mark.marker.line, buffer.viewportY);
       if (shown && shown.mark === mark && shown.line === line) return;
@@ -222,7 +181,6 @@ window.FwHubReplyMarks = function (ctx) {
               className: "reply-mark-btn",
               title: matched ? "Copy this reply (its Markdown, from the transcript)" : "Copy this reply as drawn (its transcript line is not read yet)",
               "aria-label": "Copy this reply",
-              // Keep the terminal's focus and selection.
               onmousedown: (event) => {
                 event.preventDefault();
                 event.stopPropagation();
@@ -257,7 +215,6 @@ window.FwHubReplyMarks = function (ctx) {
     host.addEventListener("mouseleave", onLeave);
 
     return {
-      // The rows may have changed: read them again before the next use.
       refresh() {
         stale = true;
         if (pointer) schedule();

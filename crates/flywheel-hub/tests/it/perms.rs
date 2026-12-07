@@ -1,10 +1,3 @@
-//! Agent permission rules end to end: a real hub on 127.0.0.1:0, real
-//! PTYs running stand-ins for Claude Code and Codex that draw their
-//! permission dialogs (and record the key that answers them), a real git
-//! repo, the HTTP API, and the CLI. Claude Code's hooks are played by
-//! sending the reports `fw hub report` sends. Everything lives in a temp
-//! dir: the user's ~/.claude and ~/.codex are never read or written.
-
 use crate::support;
 
 use flywheel_hub::report::{self, Report};
@@ -44,9 +37,6 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
-/// A stand-in agent: dumps its environment, draws `<dir>/<name>.screen`,
-/// then records the first key it is sent in `<dir>/<name>.answer` (written to a
-/// temp file and renamed, so a reader never sees it half-written).
 fn fake_agent(dir: &Path, name: &str) -> PathBuf {
     let path = dir.join(name);
     let d = dir.join(name);
@@ -74,7 +64,6 @@ impl TestHub {
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q"]);
-        // The user's global excludes must not decide what the test sees.
         git(&repo, &["config", "core.excludesFile", "/dev/null"]);
         let claude = fake_agent(dir.path(), "claude");
         let codex = fake_agent(dir.path(), "codex");
@@ -149,7 +138,6 @@ impl TestHub {
         answer
     }
 
-    /// The folder's suggestions, once there are `n` of them.
     async fn suggestions(&self, folder: &Path, n: usize) -> Value {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -167,9 +155,6 @@ impl TestHub {
         }
     }
 
-    /// The `perms` activity page, once it holds `n` rows. Rows are
-    /// journaled by the activity task off the request's thread, so a read
-    /// right after a write may not include it yet.
     async fn perms_activity(&self, n: usize) -> Value {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -184,7 +169,6 @@ impl TestHub {
         }
     }
 
-    /// `body` with the base of its preview (as every client sends it).
     async fn based(&self, mut body: Value) -> Value {
         let (status, preview) = self
             .call(
@@ -348,7 +332,6 @@ async fn always_allow_from_a_blocked_claude_prompt() {
     );
     hub.status_is(&sid, "blocked").await;
 
-    // The view: every source in order, the pending request, its proposal.
     let view = hub.get(&format!("/api/perms?session={sid}")).await;
     let scopes: Vec<&str> = view["claude"]["sources"]
         .as_array()
@@ -376,8 +359,6 @@ async fn always_allow_from_a_blocked_claude_prompt() {
             .contains("not git-ignored")
     );
 
-    // Suggested from the journal before anything is allowed (journaled
-    // off the report's thread).
     let suggested = hub.suggestions(&repo, 1).await;
     assert_eq!(
         suggested["suggestions"][0]["rules"][0]["rule"],
@@ -385,7 +366,6 @@ async fn always_allow_from_a_blocked_claude_prompt() {
     );
     assert_eq!(suggested["suggestions"][0]["count"], 1);
 
-    // Preview: the file, the diff, the sentence. Nothing written yet.
     let body = json!({ "session": sid, "rules": ["Bash(cargo test -p flywheel-hub *)"] });
     let preview = hub.post("/api/perms/preview", body.clone()).await;
     assert_eq!(preview["path"], json!(local));
@@ -404,7 +384,6 @@ async fn always_allow_from_a_blocked_claude_prompt() {
         )
     );
     assert!(!local.exists());
-    // Unconfirmed: refused.
     let (status, refused) = hub
         .call(
             reqwest::Method::POST,
@@ -415,7 +394,6 @@ async fn always_allow_from_a_blocked_claude_prompt() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
     assert!(!local.exists());
 
-    // Confirmed: written, then the prompt answered "1" (Yes).
     let mut confirmed = body.clone();
     confirmed["confirm"] = json!(true);
     confirmed["base"] = preview["base"].clone();
@@ -431,14 +409,11 @@ async fn always_allow_from_a_blocked_claude_prompt() {
         json!({ "permissions": { "allow": ["Bash(cargo test -p flywheel-hub *)"] } })
     );
 
-    // Now already allowed: the suggestion is gone.
     let suggested = hub
         .get(&format!("/api/perms/suggest?folder={}", repo.display()))
         .await;
     assert_eq!(suggested["suggestions"], json!([]));
 
-    // Logged to activity (journaled off the request's thread), without
-    // the rule's command text.
     let activity = hub.perms_activity(1).await;
     let row = &activity["rows"][0];
     assert_eq!(row["kind"], "perms.allowed", "{activity}");
@@ -448,7 +423,6 @@ async fn always_allow_from_a_blocked_claude_prompt() {
     );
     assert!(!activity.to_string().contains("cargo test"));
 
-    // A stale preview is refused.
     let (status, stale) = hub
         .call(
             reqwest::Method::POST,
@@ -458,7 +432,6 @@ async fn always_allow_from_a_blocked_claude_prompt() {
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{stale}");
 
-    // Dangerous: written only after it is typed back.
     let danger = hub
         .based(json!({ "folder": repo, "rules": ["Bash(rm:*)"], "confirm": true }))
         .await;
@@ -496,7 +469,6 @@ async fn always_allow_from_a_blocked_claude_prompt() {
         "allowed 1 permission rule for claude (local settings), typed-confirmed as dangerous"
     );
 
-    // Folders outside every workspace are refused.
     let elsewhere = tempfile::tempdir().unwrap();
     let (status, _) = hub
         .call(
@@ -507,7 +479,6 @@ async fn always_allow_from_a_blocked_claude_prompt() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // A peer credential is refused, reads and writes alike.
     let issued = hub.post("/api/peers", json!({ "name": "laptop" })).await;
     let peer = issued["credential"].as_str().unwrap();
     for (method, path) in [
@@ -525,8 +496,6 @@ async fn always_allow_from_a_blocked_claude_prompt() {
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
     }
 
-    // The CLI: show, allow (--yes), suggest; a dangerous rule without a
-    // terminal is refused.
     let (code, out, err) = run_cli(&hub, &["perms", "show", repo.to_str().unwrap()]).await;
     assert_eq!(code, 0, "{err}");
     assert!(
@@ -598,8 +567,6 @@ async fn codex_prompts_rules_and_settings() {
     );
     assert_eq!(view["codex"]["trust_level"], Value::Null);
 
-    // Journaled on the screen's blocked status (the journal is written off
-    // the status path, so wait for it rather than race it).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let suggested = loop {
         let suggested = hub.get(&format!("/api/perms/suggest?session={sid}")).await;
@@ -610,7 +577,6 @@ async fn codex_prompts_rules_and_settings() {
     };
     assert_eq!(suggested["suggestions"][0]["agent"], "codex", "{suggested}");
 
-    // A prefix rule in the project's rules file, then the prompt answered y.
     let body = json!({
         "session": sid, "patterns": [["cargo", "test", "-p", "parser"]],
         "confirm": true, "answer": true, "request_key": pending["request"]["key"],
@@ -628,7 +594,6 @@ async fn codex_prompts_rules_and_settings() {
         "prefix_rule(pattern = [\"cargo\", \"test\", \"-p\", \"parser\"], decision = \"allow\", justification = \"allowed from fw hub\")\n"
     );
 
-    // Trust in the user's (temp) CODEX_HOME config, with other keys kept.
     std::fs::create_dir_all(&codex_home).unwrap();
     std::fs::write(codex_home.join("config.toml"), "model = \"gpt-5-codex\"\n").unwrap();
     let trust =
@@ -646,7 +611,6 @@ async fn codex_prompts_rules_and_settings() {
         config["projects"][repo.to_str().unwrap()]["trust_level"].as_str(),
         Some("trusted")
     );
-    // Full access needs the value typed back; undocumented values are refused.
     let full = hub.based(json!({ "folder": repo, "setting": "sandbox_mode", "value": "danger-full-access", "confirm": true })).await;
     let (status, _) = hub
         .call(
@@ -695,12 +659,9 @@ async fn codex_trust_and_symlinks_keep_the_typed_gate() {
     let hub = TestHub::start().await;
     let repo = hub.repo();
     hub.agent("codex").await;
-    // A workspace folder by its directory name (resolved by the hub, as
-    // for another machine's).
     let (code, out, err) = run_cli(&hub, &["perms", "show", "repo"]).await;
     assert_eq!(code, 0, "{err}");
     assert!(out.contains(&format!("folder {}", repo.display())), "{out}");
-    // A planted project config: trusting it turns these on.
     std::fs::create_dir_all(repo.join(".codex/rules")).unwrap();
     std::fs::write(
         repo.join(".codex/config.toml"),
@@ -712,7 +673,6 @@ async fn codex_trust_and_symlinks_keep_the_typed_gate() {
         "prefix_rule(pattern = [\"bash\"], decision = \"allow\")\n",
     )
     .unwrap();
-    // A nested package reaching full access through a selected profile.
     std::fs::create_dir_all(repo.join("tools/gen/.codex")).unwrap();
     std::fs::write(
         repo.join("tools/gen/.codex/config.toml"),
@@ -723,7 +683,6 @@ async fn codex_trust_and_symlinks_keep_the_typed_gate() {
     let preview = hub.post("/api/perms/preview", trust.clone()).await;
     assert_eq!(preview["type_to_confirm"], "trusted", "{preview}");
     let warning = preview["warning"].as_str().unwrap();
-    // The warning counts them; the notes list each once.
     assert!(warning.contains("turns on 5 .codex/ settings"), "{warning}");
     let listed: Vec<&str> = preview["notes"]
         .as_array()
@@ -746,8 +705,6 @@ async fn codex_trust_and_symlinks_keep_the_typed_gate() {
         listed.contains("loads ") && listed.contains("tools/gen/.codex"),
         "{listed}"
     );
-    // A .codex/ that gains an entry after the preview (an agent in the
-    // repo can write one) is not trusted unseen: the base covers it.
     let mut stale = hub.based(trust.clone()).await;
     stale["confirm"] = json!(true);
     stale["typed"] = json!("trusted");
@@ -788,7 +745,6 @@ async fn codex_trust_and_symlinks_keep_the_typed_gate() {
     body["typed"] = json!("trusted");
     assert_eq!(hub.post("/api/perms/allow", body).await["written"], true);
 
-    // A project .codex that is a symlink (to the user's) is refused.
     let elsewhere = hub.dir.path().join("elsewhere-codex");
     std::fs::create_dir_all(&elsewhere).unwrap();
     std::fs::remove_dir_all(repo.join(".codex")).unwrap();
@@ -815,8 +771,6 @@ async fn writes_race_safely_and_answers_check_the_screen() {
     let (sid, env) = hub.agent("claude").await;
     hub.screen_shows(&sid, "Do you want to proceed?").await;
 
-    // Concurrent writes from one preview: one lands, the others are told
-    // the file changed; no rule a response reports written is lost.
     for round in 0..6 {
         std::fs::create_dir_all(local.parent().unwrap()).unwrap();
         std::fs::write(&local, "{}\n").unwrap();
@@ -873,7 +827,6 @@ async fn writes_race_safely_and_answers_check_the_screen() {
         assert!(wrote >= 1);
     }
     std::fs::remove_file(&local).unwrap();
-    // Without the preview's base: refused.
     let (status, refused) = hub
         .call(
             reqwest::Method::POST,
@@ -883,7 +836,6 @@ async fn writes_race_safely_and_answers_check_the_screen() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
 
-    // A deny elsewhere overrides the allow: said before writing, marked after.
     std::fs::write(
         repo.join(".claude/settings.json"),
         "{\"permissions\":{\"deny\":[\"Bash(cargo bench *)\"]}}\n",
@@ -916,7 +868,6 @@ async fn writes_race_safely_and_answers_check_the_screen() {
         "{local_source}"
     );
 
-    // A hook request that is not the dialog on screen is never answered.
     hook(
         &env,
         "PermissionRequest",
@@ -945,18 +896,14 @@ async fn writes_race_safely_and_answers_check_the_screen() {
         "a key was typed"
     );
 
-    // The CLI on a session answers the prompt its rule covers.
     let command = "cargo test -p flywheel-hub --lib perms::x";
     hook(
         &env,
         "PermissionRequest",
         json!({ "tool_name": "Bash", "tool_input": { "command": command } }),
     );
-    // Journaled: one suggestion more than the stale request's.
     let suggested = hub.suggestions(&repo, 2).await;
     assert!(suggested.to_string().contains("--lib"), "{suggested}");
-    // The screen shows the session's original command; make the hook's
-    // request match it (the dialog is what gets answered).
     hook(
         &env,
         "PermissionRequest",
@@ -977,13 +924,11 @@ async fn writes_race_safely_and_answers_check_the_screen() {
     assert!(out.contains("answered the pending prompt: Yes"), "{out}");
     assert_eq!(hub.answer("claude").await, "1");
 
-    // A broader rule now covers the `--lib` request: no longer suggested.
     let found = hub
         .get(&format!("/api/perms/suggest?folder={}", repo.display()))
         .await;
     assert!(!found.to_string().contains("--lib"), "{found}");
 
-    // --gitignore: the local file is added to the checkout's .gitignore.
     let (code, out, err) = run_cli(
         &hub,
         &[
@@ -1012,7 +957,6 @@ async fn writes_race_safely_and_answers_check_the_screen() {
     hub.shutdown().await;
 }
 
-/// Run every call at once and collect the answers in order.
 async fn futures_join<F>(calls: impl Iterator<Item = F>) -> Vec<F::Output>
 where
     F: std::future::Future + Send + 'static,

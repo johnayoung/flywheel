@@ -1,9 +1,3 @@
-//! Who a request is and what it may reach: the client address and proxy
-//! trust ([`Client`]), credential checks (token, login cookie, peer
-//! credential), the auth / origin / security-header middleware, what ends a
-//! WebSocket's credential ([`CredentialWatch`]), and the public pages that
-//! sign a browser in and out.
-
 use super::{
     ApiResult, AppState, PageForm, PageQuery, Peer, ServerOptions, WS_CLOSE_PEER_REVOKED,
     WS_CLOSE_ROTATED, WS_CLOSE_SIGNED_OUT, blocking, error_response, header_str,
@@ -28,20 +22,11 @@ use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-/// Who sent a request: the client address the failure limiter keys on,
-/// whether the TCP peer is a proxy we trust (loopback -- e.g.
-/// `tailscale serve` -- or a `trusted_proxies` address: its
-/// `X-Forwarded-For` / `-Host` / `-Proto` are believed), and whether the
-/// request comes straight from this machine (no proxy in between).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Client {
     pub(super) ip: IpAddr,
     pub(super) trusted_peer: bool,
-    /// A process on this machine talking to the hub directly (the CLI, a
-    /// local browser): exempt from the failure lockout, which guards
-    /// against the network.
     pub(super) same_machine: bool,
-    /// Over the hub's own TLS (`--tls`).
     pub(super) tls: bool,
 }
 
@@ -51,10 +36,6 @@ impl Client {
         headers: &HeaderMap,
         options: &ServerOptions,
     ) -> Self {
-        // `router` used without connect info (an in-process caller) is
-        // this machine. Under a dual-stack (`::`) bind IPv4 peers arrive
-        // IPv4-mapped (`::ffff:127.0.0.1`): fold them, or a local proxy
-        // would not count as loopback.
         let (peer, local) = match extensions.get::<ConnectInfo<Peer>>() {
             Some(ConnectInfo(p)) => (
                 p.remote.ip().to_canonical(),
@@ -63,8 +44,6 @@ impl Client {
             None => (IpAddr::V4(Ipv4Addr::LOCALHOST), None),
         };
         let trusted_peer = peer.is_loopback() || options.trusted_proxies.contains(&peer);
-        // The proxy appends the address it saw: the last entry is the one
-        // a client cannot forge.
         let forwarded_for = trusted_peer
             .then(|| header_str(headers, header::HeaderName::from_static("x-forwarded-for")))
             .flatten();
@@ -72,8 +51,6 @@ impl Client {
             .and_then(|v| v.rsplit(',').next())
             .and_then(|v| v.trim().parse::<IpAddr>().ok())
             .map(|ip| ip.to_canonical());
-        // From this machine: loopback, or our own address as the source
-        // (a connection to a LAN bind from this host).
         let from_here = peer.is_loopback() || local == Some(peer);
         Self {
             ip: forwarded.unwrap_or(peer),
@@ -95,25 +72,15 @@ impl FromRequestParts<AppState> for Client {
     }
 }
 
-/// The outcome of checking a request's credentials.
 pub(super) enum Auth {
-    /// Admitted: by a login cookie (its secret) or by the token (`None`).
     Granted(Option<String>),
-    /// Admitted with a peer credential (another hub): the API only, within
-    /// the peer scope (`peers::peer_forbidden`).
     Peer(crate::peers::PeerInfo),
-    /// A share link's credential, presented outside its `/share/` path:
-    /// it reaches nothing else (403).
     View,
-    /// No credential presented.
     Anonymous,
-    /// A wrong credential (counted against the client).
     Denied,
-    /// The client failed too often; nothing it presents is checked.
     Limited(Duration),
 }
 
-/// The login cookie values a request carries for the current token.
 pub(super) fn login_cookies<'a>(headers: &'a HeaderMap, name: &str) -> Vec<&'a str> {
     headers
         .get_all(header::COOKIE)
@@ -123,13 +90,6 @@ pub(super) fn login_cookies<'a>(headers: &'a HeaderMap, name: &str) -> Vec<&'a s
         .collect()
 }
 
-/// Check a request's login cookie and bearer token.
-///
-/// A live login cookie is accepted even from a locked-out address: it is a
-/// 256-bit secret the hub issued (guessing one is hopeless at any rate),
-/// and refusing it would let one attacker sharing a NAT or proxy address
-/// with real users lock them all out. Everything else from a locked-out
-/// address is refused unchecked.
 pub(super) fn authenticate(app: &AppState, headers: &HeaderMap, client: Client) -> Auth {
     let token = app.hub.token();
     let cookies = login_cookies(headers, &cookie_name(token.expose()));
@@ -139,8 +99,6 @@ pub(super) fn authenticate(app: &AppState, headers: &HeaderMap, client: Client) 
     }
     let bearer_ok = || bearer.is_some_and(|b| token.matches(b));
     if let Some(login) = cookies.iter().find(|c| app.hub.login_valid(c)) {
-        // A valid bearer alongside makes the token the credential: it
-        // outlives the login.
         return Auth::Granted((!bearer_ok()).then(|| (*login).to_owned()));
     }
     let check = || {
@@ -183,8 +141,6 @@ pub(super) fn origin_ok(headers: &HeaderMap, client: Client, options: &ServerOpt
         .into_iter()
         .chain(forwarded_host)
         .collect();
-    // Over the hub's own TLS its pages are an https origin: an http page
-    // on the same host and port is another origin.
     let origin = header_str(headers, header::ORIGIN);
     if client.tls
         && forwarded_host.is_none()
@@ -219,15 +175,8 @@ fn insert_retry_after(response: &mut Response, wait: Duration) {
     }
 }
 
-/// How often a WebSocket a login opened re-checks that the login is still
-/// live (expiry is not announced; logout and eviction are).
 const LOGIN_RECHECK: Duration = Duration::from_secs(60);
 
-/// What ends a WebSocket's right to stay open: the credential that opened
-/// it. Subscribed before the credentials were checked, so a socket granted
-/// on a token that rotates at any later moment sees the change and closes;
-/// one a login cookie opened also closes once that login ends (logout,
-/// expiry, eviction).
 #[derive(Clone)]
 pub(super) struct CredentialWatch {
     rotations: watch::Receiver<u64>,
@@ -235,8 +184,6 @@ pub(super) struct CredentialWatch {
     peer: Option<PeerWatch>,
 }
 
-/// A peer credential's socket closes when that peer is revoked (rotating
-/// the token leaves peers alone).
 #[derive(Clone)]
 struct PeerWatch {
     id: String,
@@ -259,8 +206,6 @@ impl CredentialWatch {
         }
     }
 
-    /// `changes` must be subscribed before the credential was verified, so
-    /// a revocation racing the check is still seen.
     pub(super) fn for_peer(
         mut self,
         store: &Arc<crate::peers::PeerStore>,
@@ -283,10 +228,6 @@ impl CredentialWatch {
         self
     }
 
-    /// Resolves with the close frame to send once the credential is no
-    /// longer valid; never while it is. Cancel-safe (each `select!` arm
-    /// re-polls it), with `recheck` kept by the caller so it keeps time
-    /// across polls.
     pub(super) async fn revoked(
         &mut self,
         hub: &Hub,
@@ -321,7 +262,6 @@ impl CredentialWatch {
                             reason: "token rotated: log in again".into(),
                         };
                     }
-                    // The hub is gone: shutdown handles it.
                     std::future::pending::<()>().await;
                 }
                 alive = peer_event => {
@@ -367,13 +307,10 @@ pub(super) async fn require_auth(
     mut request: Request,
     next: Next,
 ) -> Response {
-    // Both subscribed before the check: a rotation or a peer revocation
-    // racing it is still seen by the socket it opens.
     let watch = CredentialWatch::new(&app.hub);
     let peer_changes = app.peers.subscribe();
     match authenticate(&app, request.headers(), client) {
         Auth::Granted(login) => {
-            // A used login slides its expiry; the browser's cookie follows.
             let refresh = login.as_deref().and_then(|secret| {
                 let left = app.hub.renew_login(secret)?;
                 let secure = browser_https(request.headers(), client, &app.options);
@@ -407,14 +344,12 @@ pub(super) async fn require_auth(
     }
 }
 
-/// Add a `Set-Cookie` (a refreshed login cookie) to `response`.
 fn append_cookie(response: &mut Response, cookie: Option<&str>) {
     if let Some(value) = cookie.and_then(|c| HeaderValue::from_str(c).ok()) {
         response.headers_mut().append(header::SET_COOKIE, value);
     }
 }
 
-/// A share link's credential used anywhere but its own view.
 pub(super) fn view_only() -> Response {
     error_response(
         StatusCode::FORBIDDEN,
@@ -422,7 +357,6 @@ pub(super) fn view_only() -> Response {
     )
 }
 
-/// Cross-origin browser requests may not change state.
 pub(super) async fn origin_guard(
     State(app): State<AppState>,
     client: Client,
@@ -445,8 +379,6 @@ pub(super) async fn security_headers(request: Request, next: Next) -> Response {
     let fixed = [
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::X_FRAME_OPTIONS, "DENY"),
-        // Not `no-referrer`: under it browsers send `Origin: null` on
-        // same-origin form posts, which the origin guard must refuse.
         (header::REFERRER_POLICY, "same-origin"),
         (
             header::CONTENT_SECURITY_POLICY,
@@ -463,9 +395,6 @@ pub(super) async fn security_headers(request: Request, next: Next) -> Response {
     response
 }
 
-/// Whether the browser reached the hub over HTTPS: the hub's own TLS, an
-/// `X-Forwarded-Proto: https` from a local proxy, or a `Host` that is one
-/// of the configured `https://` origins.
 fn browser_https(headers: &HeaderMap, client: Client, options: &ServerOptions) -> bool {
     if client.tls {
         return true;
@@ -495,11 +424,8 @@ fn browser_https(headers: &HeaderMap, client: Client, options: &ServerOptions) -
         })
 }
 
-// --- pages ------------------------------------------------------------------
-
 #[derive(Deserialize)]
 pub(super) struct IndexQuery {
-    /// Why the web UI signed out (`rotated`: the token was rotated).
     signed_out: Option<String>,
 }
 
@@ -512,8 +438,6 @@ pub(super) async fn index(
     match authenticate(&app, &headers, client) {
         Auth::Granted(login) => {
             let mut response = no_store(index_page(&headers));
-            // Every page load re-sends the cookie with the login's
-            // (renewed) expiry, so the browser never drops it first.
             if let Some(secret) = login.as_deref() {
                 let left = app
                     .hub
@@ -525,8 +449,6 @@ pub(super) async fn index(
                     append_cookie(&mut response, Some(&cookie));
                 }
             }
-            // The service worker keeps only this page (never the sign-in
-            // page) as the offline app shell.
             response.headers_mut().insert(
                 header::HeaderName::from_static(web::SHELL_HEADER),
                 HeaderValue::from_static("app"),
@@ -550,8 +472,6 @@ pub(super) async fn index(
     }
 }
 
-/// `/login` parameters: the token, or a one-time code (the form's single
-/// field takes either).
 #[derive(Deserialize)]
 pub(super) struct LoginParam {
     token: Option<String>,
@@ -598,12 +518,6 @@ fn login_refused(wait: Duration) -> Response {
     no_store(response)
 }
 
-/// Trade the token or a one-time code for a login cookie carrying a fresh
-/// per-login secret. Success answers with a page that replaces itself with
-/// `/` (keeping any `#session=` fragment) from this origin: a same-site
-/// navigation, so the `SameSite=Strict` cookie is sent even when the login
-/// link was opened from another site (a redirect would stay cross-site),
-/// and the spent credential URL leaves the address bar and history.
 fn login(app: &AppState, headers: &HeaderMap, client: Client, presented: Option<&str>) -> Response {
     let Some(presented) = presented else {
         return no_store(Html(web::login_page(None)).into_response());
@@ -646,7 +560,6 @@ fn login(app: &AppState, headers: &HeaderMap, client: Client, presented: Option<
     no_store(response)
 }
 
-/// Forget this browser's login (server side too) and clear its cookie.
 pub(super) async fn logout(State(app): State<AppState>, headers: HeaderMap) -> Response {
     let token = app.hub.token();
     for secret in login_cookies(&headers, &cookie_name(token.expose())) {
@@ -661,8 +574,6 @@ pub(super) async fn logout(State(app): State<AppState>, headers: HeaderMap) -> R
     response
 }
 
-/// Embedded assets. The app's code needs the token; the fonts and icon the
-/// login page also uses are public.
 pub(super) async fn asset(
     State(app): State<AppState>,
     client: Client,
@@ -686,10 +597,7 @@ pub(super) async fn asset(
     }
 }
 
-/// Whether the request takes gzip (`Accept-Encoding`): named, or `*`
-/// when gzip is not named; never at q=0.
 fn accepts_gzip(headers: &HeaderMap) -> bool {
-    // (named gzip, its verdict), (`*`, its verdict)
     let mut gzip = None;
     let mut any = None;
     for coding in headers
@@ -714,8 +622,6 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
     gzip.or(any).unwrap_or(false)
 }
 
-/// The app page, gzipped when the browser takes it (it is `no-store`:
-/// every load fetches it, and it names everything else by build).
 fn index_page(headers: &HeaderMap) -> Response {
     let mut response = if accepts_gzip(headers) {
         let mut response = (
@@ -736,10 +642,6 @@ fn index_page(headers: &HeaderMap) -> Response {
     response
 }
 
-/// An embedded asset: gzipped when it compresses and the browser takes
-/// it; tagged by build (`ETag`, answered 304 when it matches); and, when
-/// asked for by build (`?v=<build>`, as the app page names its scripts and
-/// styles), cacheable for good -- a new build names new URLs.
 pub(super) fn asset_response(
     headers: &HeaderMap,
     query: Option<&str>,
@@ -797,10 +699,6 @@ pub(super) fn no_store(mut response: Response) -> Response {
     response
 }
 
-// --- credentials ------------------------------------------------------------
-
-/// Mint a one-time login code: `{"code","expires_in"}` (seconds). Open
-/// `/login?code=<code>` once within that time to get the login cookie.
 pub(super) async fn mint_login_code(State(app): State<AppState>) -> ApiResult<Response> {
     let code = app.hub.mint_login_code()?;
     Ok(no_store(
@@ -808,8 +706,6 @@ pub(super) async fn mint_login_code(State(app): State<AppState>) -> ApiResult<Re
     ))
 }
 
-/// Rotate the token: every cookie, code, and socket of the old one stops
-/// working at once.
 pub(super) async fn rotate_token(State(app): State<AppState>) -> ApiResult<Response> {
     let hub = Arc::clone(&app.hub);
     blocking(move || hub.rotate_token()).await?;
@@ -851,9 +747,6 @@ mod tests {
 
     #[test]
     fn ipv4_mapped_loopback_is_a_local_proxy() {
-        // `--bind ::` sees a local proxy (tailscale serve -> 127.0.0.1) as
-        // ::ffff:127.0.0.1: its X-Forwarded-For must be believed, and the
-        // proxied client must not count as this machine.
         let options = ServerOptions::default();
         let proxied = client(
             "[::ffff:127.0.0.1]:5000",
@@ -871,7 +764,6 @@ mod tests {
             &options,
         );
         assert!(direct.same_machine && direct.trusted_peer);
-        // A mapped LAN peer is keyed as plain IPv4 and is not trusted.
         let lan = client(
             "[::ffff:192.168.1.9]:5000",
             "[::ffff:192.168.1.5]:7420",
@@ -904,20 +796,16 @@ mod tests {
         );
         assert!(!untrusted.trusted_peer);
         assert_eq!(untrusted.ip, "10.0.0.3".parse::<IpAddr>().unwrap());
-        // This host connecting to its own LAN address is this machine.
         let own = client("10.0.0.5:5000", "10.0.0.5:7420", None, &options);
         assert!(own.same_machine && !own.trusted_peer);
     }
 
-    /// A peer revoked after its credential was checked but before its
-    /// socket's watch existed still has that socket closed.
     #[tokio::test]
     async fn a_revocation_racing_the_check_still_closes_the_socket() {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::open(crate::HubOptions::new(dir.path().join("state"))).unwrap();
         let store = Arc::new(crate::peers::PeerStore::load(&dir.path().join("state")));
         let (peer, credential) = store.issue("box").unwrap();
-        // As require_auth: subscribe, verify, (revoked here), watch.
         let changes = store.subscribe();
         assert!(store.verify(&credential).is_some());
         store.revoke(&peer.id).unwrap();

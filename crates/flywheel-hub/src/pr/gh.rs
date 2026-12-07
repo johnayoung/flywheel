@@ -1,8 +1,3 @@
-//! What `gh` says about a branch's pull request, its checks, a failed
-//! job's log, and the repository's merge methods -- parsed into plain
-//! data, its failures sorted into why (not installed, not signed in, rate
-//! limited, not a GitHub repository, failed).
-
 use crate::review::Tools;
 use crate::review::runner::{self, Output, RunError, Spec};
 use chrono::{DateTime, Utc};
@@ -10,38 +5,26 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
 
-/// One read (`pr view`, `pr checks`, `repo view`).
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_LIMIT: usize = 1024 * 1024;
-/// A failed job's log: read at most this much (the tail of what was read
-/// is kept).
 const LOG_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const LOG_READ_LIMIT: usize = 16 * 1024 * 1024;
-/// A git read deciding whether to ask GitHub at all.
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Longest reason kept from gh's own words.
 const REASON_CHARS: usize = 300;
 
-/// Why gh could not answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProblemKind {
-    /// gh is not installed.
     Missing,
-    /// gh is not signed in (`gh auth login`).
     Unauthenticated,
-    /// GitHub's API rate limit was hit: the hub waits before asking again.
     RateLimited,
-    /// The repository has no GitHub remote gh knows.
     NotGithub,
-    /// Anything else (a network error, a timeout).
     Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GhProblem {
     pub kind: ProblemKind,
-    /// One or two lines, for a person.
     pub reason: String,
 }
 
@@ -67,7 +50,6 @@ impl std::fmt::Display for GhProblem {
     }
 }
 
-/// gh's words cut to a few lines.
 fn short(text: &str) -> String {
     let text = plain_lines(text);
     let joined = text
@@ -84,12 +66,10 @@ fn short(text: &str) -> String {
     cut
 }
 
-/// [`plain`] per line, the lines kept.
 fn plain_lines(text: &str) -> String {
     text.lines().map(plain).collect::<Vec<_>>().join("\n")
 }
 
-/// Sort a failed gh run into why.
 pub(crate) fn classify(out: &Output) -> GhProblem {
     let said = out.error_text();
     let lower = said.to_ascii_lowercase();
@@ -133,14 +113,12 @@ impl From<RunError> for GhProblem {
     }
 }
 
-/// gh, resolved on `PATH` (or the configured path), in `dir`.
 pub(crate) struct Gh<'a> {
     pub program: String,
     pub dir: &'a Path,
 }
 
 impl<'a> Gh<'a> {
-    /// `None`-free: gh missing is a [`GhProblem`].
     pub(crate) fn find(tools: &Tools, dir: &'a Path) -> Result<Self, GhProblem> {
         let program = crate::agent::which(&tools.gh).ok_or_else(GhProblem::missing)?;
         Ok(Self {
@@ -170,11 +148,6 @@ impl<'a> Gh<'a> {
         self.run(&args, READ_LIMIT, READ_TIMEOUT)
     }
 
-    /// The pull request whose head is `branch` in this repository (open
-    /// first, else the latest closed or merged one); `None`: there is
-    /// none. Listed by head (`gh pr list --head`), never `gh pr view
-    /// BRANCH`: gh reads `123` or `#123` there as a pull request number,
-    /// so a branch named like an issue would bind to another pull request.
     pub(crate) fn pr_view(&self, branch: &str) -> Result<Option<PullRequest>, GhProblem> {
         let out = self.read(&[
             "pr",
@@ -201,7 +174,6 @@ impl<'a> Gh<'a> {
         Ok(pick_pr(raw, branch))
     }
 
-    /// Pull request `number`'s checks (none reported: empty).
     pub(crate) fn checks(&self, number: u64) -> Result<Vec<Check>, GhProblem> {
         let out = self.read(&[
             "pr",
@@ -210,7 +182,6 @@ impl<'a> Gh<'a> {
             "--json",
             "name,state,bucket,link,startedAt,completedAt,workflow,description",
         ])?;
-        // Exit 1 (some failed) and 8 (some pending) still print the list.
         if let Ok(raw) = serde_json::from_slice::<Vec<RawCheck>>(&out.stdout) {
             return Ok(raw.into_iter().map(Check::from).collect());
         }
@@ -227,7 +198,6 @@ impl<'a> Gh<'a> {
         Err(classify(&out))
     }
 
-    /// The repository's allowed merge methods.
     pub(crate) fn merge_methods(&self) -> Result<MergeMethods, GhProblem> {
         let out = self.read(&[
             "repo",
@@ -247,8 +217,6 @@ impl<'a> Gh<'a> {
         Ok(raw.into())
     }
 
-    /// The failed steps' log of `check`'s job (or run): the argv shown,
-    /// the bytes read, and whether more was there than read.
     pub(crate) fn failed_log(&self, check: &Check) -> Result<(String, Vec<u8>, bool), GhProblem> {
         let args = log_args(check).ok_or_else(|| {
             GhProblem::new(
@@ -268,8 +236,6 @@ impl<'a> Gh<'a> {
     }
 }
 
-/// `gh run view` args for a check's failed log (`None`: not an Actions
-/// check).
 pub(crate) fn log_args(check: &Check) -> Option<Vec<String>> {
     let mut args = vec!["run".to_owned(), "view".to_owned()];
     match (check.job_id, check.run_id) {
@@ -283,8 +249,6 @@ pub(crate) fn log_args(check: &Check) -> Option<Vec<String>> {
     args.push("--log-failed".into());
     Some(args)
 }
-
-// --- pull requests ---------------------------------------------------------
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -310,14 +274,10 @@ struct RawPr {
     base_ref_name: String,
     #[serde(default)]
     head_ref_oid: String,
-    /// From a fork: not this checkout's branch (as `gh pr view BRANCH`
-    /// sees it).
     #[serde(default)]
     is_cross_repository: bool,
 }
 
-/// The pull request `branch` heads: exactly that head, in this
-/// repository; open first, else the newest (gh lists newest first).
 fn pick_pr(raw: Vec<RawPr>, branch: &str) -> Option<PullRequest> {
     let mine: Vec<RawPr> = raw
         .into_iter()
@@ -335,22 +295,15 @@ fn pick_pr(raw: Vec<RawPr>, branch: &str) -> Option<PullRequest> {
     Some(chosen.into())
 }
 
-/// A pull request as the hub shows it (GitHub's enum words lowercased).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PullRequest {
     pub number: u64,
     pub title: String,
     pub url: String,
-    /// `open`, `closed`, or `merged`.
     pub state: String,
     pub draft: bool,
-    /// `approved`, `changes_requested`, `review_required`; `None`: no
-    /// review needed or given.
     pub review: Option<String>,
-    /// `mergeable`, `conflicting`, `unknown` (GitHub still computing).
     pub mergeable: Option<String>,
-    /// GitHub's merge state: `clean`, `blocked`, `behind`, `dirty`,
-    /// `unstable`, `draft`, `has_hooks`, `unknown`.
     pub merge_state: Option<String>,
     pub head: String,
     pub base: String,
@@ -385,7 +338,6 @@ impl PullRequest {
         self.state == "open"
     }
 
-    /// `open`, `draft`, `merged`, `closed`: what a badge says.
     pub fn shown_state(&self) -> &str {
         if self.is_open() && self.draft {
             "draft"
@@ -394,8 +346,6 @@ impl PullRequest {
         }
     }
 }
-
-// --- checks ----------------------------------------------------------------
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -418,7 +368,6 @@ struct RawCheck {
     description: String,
 }
 
-/// gh's category of a check's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Bucket {
@@ -437,7 +386,6 @@ impl Bucket {
             "pending" => Self::Pending,
             "skipping" => Self::Skipping,
             "cancel" => Self::Cancel,
-            // An older gh without `bucket`: from the state.
             _ => match state.trim().to_ascii_uppercase().as_str() {
                 "SUCCESS" | "NEUTRAL" => Self::Pass,
                 "SKIPPED" => Self::Skipping,
@@ -449,20 +397,17 @@ impl Bucket {
         }
     }
 
-    /// It counts against the pull request (failed or cancelled).
     pub fn failing(self) -> bool {
         matches!(self, Self::Fail | Self::Cancel)
     }
 }
 
-/// One CI check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Check {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workflow: Option<String>,
     pub bucket: Bucket,
-    /// gh's state word (`SUCCESS`, `FAILURE`, `IN_PROGRESS`, ...).
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
@@ -472,23 +417,19 @@ pub struct Check {
     pub started_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<DateTime<Utc>>,
-    /// Finished: how long it ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_secs: Option<u64>,
-    /// GitHub Actions: the workflow run and job (for logs and re-runs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job_id: Option<u64>,
 }
 
-/// gh gives a never-set time as year 1.
 fn time(raw: Option<&str>) -> Option<DateTime<Utc>> {
     let at = DateTime::parse_from_rfc3339(raw?.trim()).ok()?;
     (at.timestamp() > 0).then(|| at.with_timezone(&Utc))
 }
 
-/// The number after `marker` in `link`.
 fn id_after(link: &str, marker: &str) -> Option<u64> {
     let at = link.find(marker)? + marker.len();
     let digits: String = link[at..]
@@ -530,11 +471,9 @@ impl From<RawCheck> for Check {
     }
 }
 
-/// The checks at a glance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Rollup {
-    /// No checks (or every one skipped).
     None,
     Pending,
     Failing,
@@ -545,12 +484,9 @@ pub enum Rollup {
 pub struct ChecksSummary {
     pub total: usize,
     pub passing: usize,
-    /// Failed or cancelled.
     pub failing: usize,
     pub pending: usize,
     pub skipped: usize,
-    /// Failing when any fails (even with others still running), else
-    /// pending while any runs, else passing.
     pub rollup: Rollup,
 }
 
@@ -580,8 +516,6 @@ impl ChecksSummary {
         }
     }
 }
-
-// --- merge methods -----------------------------------------------------------
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -622,8 +556,6 @@ impl MergeMethod {
     }
 }
 
-/// What the repository allows, and the method its merge button offers
-/// this user first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MergeMethods {
     pub allowed: Vec<MergeMethod>,
@@ -653,7 +585,6 @@ impl From<RawRepo> for MergeMethods {
 }
 
 impl MergeMethods {
-    /// The repository's default when allowed, else the first allowed.
     pub fn pick(&self) -> Option<MergeMethod> {
         self.default
             .filter(|d| self.allowed.contains(d))
@@ -661,10 +592,6 @@ impl MergeMethods {
     }
 }
 
-// --- git: is the branch on a remote ------------------------------------------
-
-/// Whether `branch` is pushed (some remote has it) and whether it is a
-/// remote's default branch (no pull request is opened from it).
 pub(crate) fn remote_facts(tools: &Tools, dir: &Path, branch: &str) -> Option<(bool, bool)> {
     let out = runner::run(&Spec {
         program: &tools.git,
@@ -699,10 +626,6 @@ pub(crate) fn remote_facts(tools: &Tools, dir: &Path, branch: &str) -> Option<(b
     Some((pushed, default))
 }
 
-// --- logs ---------------------------------------------------------------------
-
-/// A failed log made readable: GitHub's `job<TAB>step<TAB>time line`
-/// prefixes become a `== step ==` line per step, timestamps dropped.
 pub(crate) fn tidy_log(raw: &str) -> Vec<String> {
     let mut lines = Vec::new();
     let mut step = String::new();
@@ -720,7 +643,6 @@ pub(crate) fn tidy_log(raw: &str) -> Vec<String> {
             lines.push(format!("== {header} =="));
             step = header;
         }
-        // `2024-05-01T10:00:00.1234567Z message`
         let text = match rest.split_once(' ') {
             Some((stamp, text))
                 if stamp.len() >= 20 && stamp.ends_with('Z') && stamp.as_bytes()[4] == b'-' =>
@@ -734,18 +656,12 @@ pub(crate) fn tidy_log(raw: &str) -> Vec<String> {
     lines
 }
 
-/// `text` without terminal control: ANSI/VT escape sequences (CSI colour
-/// codes, OSC title and clipboard writes, bracketed-paste markers) and
-/// every other control character but a tab are dropped. What gh relays
-/// from GitHub (a log, a check's name) is shown in terminals and pasted
-/// into agents: it must not drive either.
 pub(crate) fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\u{1b}' => match chars.next() {
-                // CSI: parameters and intermediates, then one final byte.
                 Some('[') => {
                     for c in chars.by_ref() {
                         if ('\u{40}'..='\u{7e}').contains(&c) {
@@ -753,7 +669,6 @@ pub(crate) fn plain(text: &str) -> String {
                         }
                     }
                 }
-                // OSC, DCS, SOS, PM, APC: to BEL or ESC \.
                 Some(']' | 'P' | 'X' | '^' | '_') => {
                     while let Some(c) = chars.next() {
                         if c == '\u{7}' {
@@ -767,13 +682,11 @@ pub(crate) fn plain(text: &str) -> String {
                         }
                     }
                 }
-                // ESC + intermediates + one final byte (charset picks).
                 Some(c) if ('\u{20}'..='\u{2f}').contains(&c) => {
                     chars.next();
                 }
                 _ => {}
             },
-            // C1 CSI: parameters then a final byte.
             '\u{9b}' => {
                 for c in chars.by_ref() {
                     if ('\u{40}'..='\u{7e}').contains(&c) {
@@ -789,16 +702,12 @@ pub(crate) fn plain(text: &str) -> String {
     out
 }
 
-/// `link` when it is a web address (`http(s)://`); anything else (a
-/// `javascript:` URL) is not shown as a link.
 fn web_link(link: &str) -> Option<String> {
     let link = plain(link).trim().to_owned();
     let lower = link.to_ascii_lowercase();
     (lower.starts_with("https://") || lower.starts_with("http://")).then_some(link)
 }
 
-/// The last lines of `lines` within `max_lines` and `max_bytes`: the
-/// text and how many lines it holds.
 pub(crate) fn tail(lines: &[String], max_lines: usize, max_bytes: usize) -> (String, usize) {
     let mut taken = Vec::new();
     let mut bytes = 0;
@@ -809,7 +718,6 @@ pub(crate) fn tail(lines: &[String], max_lines: usize, max_bytes: usize) -> (Str
         bytes += line.len() + 1;
         taken.push(line.as_str());
     }
-    // One line longer than the whole budget: its end.
     if taken.is_empty()
         && max_lines > 0
         && let Some(last) = lines.last()

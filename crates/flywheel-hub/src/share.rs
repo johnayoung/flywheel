@@ -1,16 +1,3 @@
-//! Read-only share links: a scoped, expiring, revocable view credential for
-//! one session (`fw hub share SESSION`, the UI's Share action).
-//!
-//! A share credential (`fwview_<id>_<secret>`, 256 random bits) is carried
-//! in its URL's path (`/share/<credential>`) and reaches that path only:
-//! the viewer page, the session's title and status, and a read-only
-//! terminal stream (input, resize, paste, and theme messages are refused;
-//! it never counts as viewing, never sizes the PTY). Presented anywhere
-//! else (a bearer on `/api/...`) it is refused with 403. Only SHA-256
-//! digests are kept, in [`SHARES_FILE`] (0600). Revoking or expiry ends it
-//! at once: its open sockets close. A viewer sees everything that terminal
-//! shows -- nothing is redacted.
-
 use crate::auth::{TokenError, random_hex, unix_now, write_private};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,32 +8,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 use subtle::ConstantTimeEq;
 
-/// The shares file inside the state dir (digests only).
 pub const SHARES_FILE: &str = "shares.json";
-/// Every share credential starts with this.
 pub const CREDENTIAL_PREFIX: &str = "fwview_";
-/// The path a share link opens (`/share/<credential>`).
 pub const SHARE_PATH: &str = "/share/";
-/// Live shares kept at once.
 pub const MAX_SHARES: usize = 128;
-/// How long a share lasts when no expiry is given.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(3600);
-/// The shortest expiry accepted.
 pub const MIN_TTL: Duration = Duration::from_secs(60);
-/// The longest expiry accepted (a share link always ends).
 pub const MAX_TTL: Duration = Duration::from_secs(30 * 86_400);
-/// Viewer sockets one share link may have open at once.
 pub const MAX_VIEWERS_PER_SHARE: usize = 32;
-/// Viewer sockets open at once across every share link.
 pub const MAX_VIEWERS: usize = 256;
-/// Random bytes in a share secret (256 bits).
 const SECRET_BYTES: usize = 32;
-/// Random bytes in a share id.
 const ID_BYTES: usize = 6;
-/// Longest share label, in characters.
 const MAX_NAME: usize = 64;
 
-/// Share store failures.
 #[derive(Debug, thiserror::Error)]
 pub enum ShareError {
     #[error("{0}")]
@@ -65,24 +39,17 @@ pub enum ShareError {
     Token(#[from] TokenError),
 }
 
-/// A share as listed (never its secret).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareInfo {
     pub id: String,
-    /// The one session it shows.
     pub session_id: String,
-    /// Its label (`--name`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Unix seconds.
     pub created: u64,
-    /// Unix seconds; it stops working at this moment.
     pub expires: u64,
 }
 
 impl ShareInfo {
-    /// A share as plugin events carry it: never the credential, its digest, or
-    /// a link (the link is the credential).
     pub fn event(&self) -> serde_json::Value {
         serde_json::json!({
             "id": self.id,
@@ -98,7 +65,6 @@ impl ShareInfo {
 struct ShareEntry {
     #[serde(flatten)]
     info: ShareInfo,
-    /// Hex SHA-256 of the secret.
     digest: String,
 }
 
@@ -107,15 +73,10 @@ struct SharesFile {
     shares: Vec<ShareEntry>,
 }
 
-/// What a presented share credential is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// A live share.
     Live(ShareInfo),
-    /// A share of this hub's that has expired (its secret matched).
     Expired,
-    /// Not a share of this hub's (or revoked): counts as a wrong
-    /// credential.
     Unknown,
 }
 
@@ -129,7 +90,6 @@ fn secret_digest(secret: &str) -> String {
         .collect()
 }
 
-/// Split a presented credential into its id and secret.
 fn parse_credential(presented: &str) -> Option<(&str, &str)> {
     let rest = presented.strip_prefix(CREDENTIAL_PREFIX)?;
     let (id, secret) = rest.split_once('_')?;
@@ -137,14 +97,10 @@ fn parse_credential(presented: &str) -> Option<(&str, &str)> {
     (hex(id, ID_BYTES * 2) && hex(secret, SECRET_BYTES * 2)).then_some((id, secret))
 }
 
-/// Whether `presented` looks like a share credential (a token or peer
-/// credential never does).
 pub fn is_share_credential(presented: &str) -> bool {
     parse_credential(presented.trim()).is_some()
 }
 
-/// The credential a `/share/<credential>[/...]` path carries, and the
-/// rest of the path after it (`""`, `"/ws"`, `"/info"`, ...).
 pub fn credential_in_path(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix(SHARE_PATH)?;
     let end = rest.find('/').unwrap_or(rest.len());
@@ -152,7 +108,6 @@ pub fn credential_in_path(path: &str) -> Option<(&str, &str)> {
     is_share_credential(credential).then_some((credential, tail))
 }
 
-/// A share label: trimmed, 1-64 characters, no control characters.
 pub fn validate_share_name(raw: &str) -> Result<String, ShareError> {
     let name = raw.trim();
     if name.is_empty() || name.chars().count() > MAX_NAME {
@@ -168,8 +123,6 @@ pub fn validate_share_name(raw: &str) -> Result<String, ShareError> {
     Ok(name.to_owned())
 }
 
-/// Parse an expiry: `90s`, `30m`, `1h`, `2d`, `1w`, combinations
-/// (`1h30m`), or plain seconds. Must lie within [`MIN_TTL`]..=[`MAX_TTL`].
 pub fn parse_ttl(raw: &str) -> Result<Duration, String> {
     if raw.trim().is_empty() {
         return Err("an expiry is a duration like 30m, 1h, or 2d".into());
@@ -187,8 +140,6 @@ pub fn parse_ttl(raw: &str) -> Result<Duration, String> {
     Ok(ttl)
 }
 
-/// An expiry written back the way [`parse_ttl`] reads it (`1h`, `30d`,
-/// `1h30m`, `90s`).
 pub fn format_ttl(ttl: Duration) -> String {
     let mut left = ttl.as_secs();
     if left == 0 {
@@ -204,9 +155,6 @@ pub fn format_ttl(ttl: Duration) -> String {
     text
 }
 
-/// How long new share links last: the expiry one gets when it names none,
-/// and the longest one may name (`hub.toml` `[shares]`; both within
-/// [`MIN_TTL`]..=[`MAX_TTL`], the default no longer than the longest).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SharePolicy {
     pub default_ttl: Duration,
@@ -223,8 +171,6 @@ impl Default for SharePolicy {
 }
 
 impl SharePolicy {
-    /// The expiry a new link gets: `asked`, else the default; refused
-    /// past the longest allowed (or under [`MIN_TTL`]).
     pub fn expiry(&self, asked: Option<Duration>) -> Result<Duration, String> {
         let ttl = asked.unwrap_or(self.default_ttl);
         if ttl < MIN_TTL || ttl > self.max_ttl {
@@ -238,15 +184,12 @@ impl SharePolicy {
     }
 }
 
-/// This hub's shares, as on disk.
 #[derive(Debug, Default)]
 struct Shares {
     entries: Vec<ShareEntry>,
 }
 
 impl Shares {
-    /// A missing file is none; an unreadable or malformed one is an error
-    /// (refusing every share rather than starting from someone else's).
     fn load(state_dir: &Path) -> Result<Self, ShareError> {
         let path = state_dir.join(SHARES_FILE);
         let bytes = match fs::read(&path) {
@@ -263,7 +206,6 @@ impl Shares {
         })
     }
 
-    /// Persist (0600, atomic), dropping expired shares.
     fn save(&mut self, state_dir: &Path, now: u64) -> Result<(), ShareError> {
         self.entries.retain(|e| e.info.expires > now);
         let path = state_dir.join(SHARES_FILE);
@@ -299,9 +241,6 @@ impl Shares {
     }
 }
 
-/// The shares as last read, and the file's identity then (re-read when
-/// it changed behind the hub's back: `fw hub share revoke` with no hub
-/// recorded as running, an edit).
 #[derive(Debug)]
 struct Loaded {
     shares: Result<Shares, String>,
@@ -313,22 +252,16 @@ fn file_stamp(state_dir: &Path) -> Option<(SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
-/// A running hub's shares: what share links authenticate against, with a
-/// change signal that closes revoked shares' sockets, and the open viewer
-/// count per share.
 #[derive(Debug)]
 pub struct ShareStore {
     state_dir: PathBuf,
     loaded: Mutex<Loaded>,
     changes: tokio::sync::watch::Sender<u64>,
-    /// Open viewer sockets per share id and per session.
     viewers: Arc<Mutex<Viewers>>,
-    /// Unix seconds a share last opened (this run).
     last_used: Mutex<HashMap<String, u64>>,
 }
 
 impl ShareStore {
-    /// The shares of `state_dir` (an unreadable file is said on stderr).
     pub fn load(state_dir: &Path) -> Self {
         Self {
             state_dir: state_dir.to_owned(),
@@ -348,18 +281,15 @@ impl ShareStore {
         Loaded { shares, stamp }
     }
 
-    /// The shares, re-read first when the file changed since.
     fn lock(&self) -> MutexGuard<'_, Loaded> {
         let mut guard = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
         if file_stamp(&self.state_dir) != guard.stamp {
             *guard = Self::read(&self.state_dir);
-            // Possibly revoked behind the hub's back: sockets re-check.
             self.changes.send_modify(|n| *n += 1);
         }
         guard
     }
 
-    /// What `presented` is, at `now` (unix seconds).
     pub fn verify_at(&self, presented: &str, now: u64) -> Verdict {
         if !is_share_credential(presented) {
             return Verdict::Unknown;
@@ -370,12 +300,10 @@ impl ShareStore {
         }
     }
 
-    /// What `presented` is now.
     pub fn verify(&self, presented: &str) -> Verdict {
         self.verify_at(presented, unix_now())
     }
 
-    /// Whether share `id` is still live (not revoked, not expired).
     pub fn is_live(&self, id: &str) -> bool {
         let now = unix_now();
         self.lock()
@@ -384,16 +312,12 @@ impl ShareStore {
             .is_ok_and(|s| s.live(now).any(|e| e.info.id == id))
     }
 
-    /// Mint (and save) a share of session `session_id` for `ttl`: its
-    /// record and the credential, shown once.
     pub fn issue(
         &self,
         session_id: &str,
         ttl: Duration,
         name: Option<&str>,
     ) -> Result<(ShareInfo, String), ShareError> {
-        // The API and CLI hold expiries to MIN_TTL..=MAX_TTL; the store
-        // takes any whole second up to MAX_TTL.
         if ttl.as_secs() == 0 || ttl > MAX_TTL {
             return Err(ShareError::Invalid(format!(
                 "an expiry is {}s to {} days",
@@ -446,8 +370,6 @@ impl ShareStore {
         Ok((info, format!("{CREDENTIAL_PREFIX}{id}_{secret}")))
     }
 
-    /// Revoke (and save) the share with id `which`, else every live share
-    /// labelled `which`; their sockets close at once.
     pub fn revoke(&self, which: &str) -> Result<Vec<ShareInfo>, ShareError> {
         let which = which.trim();
         self.revoke_where(|info| info.id == which)
@@ -469,7 +391,6 @@ impl ShareStore {
             })
     }
 
-    /// Revoke every share (of `session_id` only, when given).
     pub fn revoke_all(&self, session_id: Option<&str>) -> Result<Vec<ShareInfo>, ShareError> {
         self.revoke_where(|info| session_id.is_none_or(|s| info.session_id == s))
     }
@@ -518,8 +439,6 @@ impl ShareStore {
         Ok(revoked)
     }
 
-    /// Every live share, oldest first, with its open viewer count and when
-    /// it last opened (this run).
     pub fn list(&self) -> Result<Vec<ShareListing>, ShareError> {
         let now = unix_now();
         let guard = self.lock();
@@ -542,15 +461,10 @@ impl ShareStore {
             .collect())
     }
 
-    /// Bumped on every revocation (and on a file changed behind the hub).
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changes.subscribe()
     }
 
-    /// Count an open viewer of `share` until the guard drops; `None` when
-    /// the link already has [`MAX_VIEWERS_PER_SHARE`] open, or every link
-    /// together [`MAX_VIEWERS`] (a link's holder is an outsider: their
-    /// sockets must not exhaust the hub's descriptors).
     pub fn hold_viewer(&self, share: &ShareInfo) -> Option<ViewerHold> {
         {
             let mut viewers = self.viewers.lock().unwrap_or_else(PoisonError::into_inner);
@@ -577,7 +491,6 @@ impl ShareStore {
         })
     }
 
-    /// Share-link viewers of session `session_id` open now.
     pub fn session_viewers(&self, session_id: &str) -> usize {
         self.viewers
             .lock()
@@ -589,7 +502,6 @@ impl ShareStore {
     }
 }
 
-/// Open viewer counts.
 #[derive(Debug, Default)]
 struct Viewers {
     by_share: HashMap<String, usize>,
@@ -605,18 +517,14 @@ fn release(map: &mut HashMap<String, usize>, key: &str) {
     }
 }
 
-/// One live share as listed.
 #[derive(Debug, Clone, Serialize)]
 pub struct ShareListing {
     #[serde(flatten)]
     pub info: ShareInfo,
-    /// Viewer sockets open now.
     pub viewers: usize,
-    /// Unix seconds it last opened a viewer (this run).
     pub last_used: Option<u64>,
 }
 
-/// An open viewer, counted while it lives.
 #[derive(Debug)]
 pub struct ViewerHold {
     share: String,
@@ -632,7 +540,6 @@ impl Drop for ViewerHold {
     }
 }
 
-/// Edit the shares file of a state dir no hub runs for: list.
 pub fn list_offline(state_dir: &Path) -> Result<Vec<ShareInfo>, ShareError> {
     let now = unix_now();
     Ok(Shares::load(state_dir)?
@@ -678,9 +585,7 @@ mod tests {
         assert!(is_share_credential(&credential));
         assert!(!crate::peers::is_peer_credential(&credential));
         assert_eq!(store.verify(&credential), Verdict::Live(info.clone()));
-        // Past its expiry it is recognised but refused.
         assert_eq!(store.verify_at(&credential, info.expires), Verdict::Expired);
-        // Digests only on disk, mode 0600.
         let text = fs::read_to_string(dir.path().join(SHARES_FILE)).unwrap();
         let secret = credential.rsplit('_').next().unwrap();
         assert!(!text.contains(secret));
@@ -693,8 +598,6 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        // A second store (another process) sees it, and a revocation there
-        // is seen here.
         let other = ShareStore::load(dir.path());
         assert!(matches!(other.verify(&credential), Verdict::Live(_)));
         let mut changes = store.subscribe();
@@ -771,7 +674,6 @@ mod tests {
         assert_eq!(store.list().unwrap()[0].viewers, 0);
         assert_eq!(store.session_viewers("s1"), 0);
         assert!(store.list().unwrap()[0].last_used.is_some());
-        // A link's open viewers are capped.
         let holds: Vec<_> = (0..MAX_VIEWERS_PER_SHARE)
             .map(|_| store.hold_viewer(&info).unwrap())
             .collect();

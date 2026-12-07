@@ -1,25 +1,3 @@
-//! Detection manifests: per-kind TOML rules read against the live bottom
-//! of a session's rendered screen (the server's emulator, never a client's
-//! scrolled viewport), each naming the state the screen shows: `working`,
-//! `blocked`, `idle`, or `hold` (the screen cannot be read now -- keep the
-//! current status). Herdr's model.
-//!
-//! * Bundled manifests (`crates/flywheel-hub/detect/<kind>.toml`) are
-//!   embedded in the binary; `<state-dir>/agent-detection/<kind>.toml`
-//!   replaces one wholesale. Overrides are validated at load: an invalid
-//!   one is reported (hub log, `fw hub explain`) and the bundled manifest
-//!   stays in force. Changes are picked up within a second, no restart.
-//! * Rules are tried in file order; the first whose every condition holds
-//!   names the state. No match is no verdict -- never `blocked`: a
-//!   `blocked` rule must match a known approval or question UI.
-//! * Cost is bounded: patterns are compiled once per load (size-limited
-//!   linear-time regexes), a rule reads at most [`MAX_REGION_LINES`]
-//!   lines of at most [`MAX_LINE_CHARS`] characters, and manifests are
-//!   capped in rules and patterns.
-//!
-//! What a verdict does to a session's status (hooks win; the screen fills
-//! the gaps) is [`tracker`]'s business; `fw hub explain` is [`explain`].
-
 use crate::agent::SessionKind;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -28,44 +6,29 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-/// What a screen verdict does to a session's status.
 #[path = "detect/tracker.rs"]
 pub mod tracker;
 
-/// `fw hub explain` and `GET /api/sessions/{id}/explain`.
 #[path = "detect/explain.rs"]
 pub mod explain;
 
-/// The override directory inside the state dir.
 pub const OVERRIDE_DIR: &str = "agent-detection";
-/// Largest manifest file read.
 pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
-/// Most rules in one manifest.
 pub const MAX_RULES: usize = 64;
-/// Most `[[rule.when]]` clauses in one rule.
 pub const MAX_CLAUSES: usize = 8;
-/// Most patterns in one list (`all`, `any`, `none`, `line`, `not_line`).
 pub const MAX_PATTERNS: usize = 16;
-/// Longest pattern (characters).
 pub const MAX_PATTERN_CHARS: usize = 400;
-/// Most lines a clause reads (`lines`).
 pub const MAX_REGION_LINES: usize = 100;
-/// Lines a clause reads when it names none.
 pub const DEFAULT_REGION_LINES: usize = 30;
-/// Characters of each line a rule sees (wider rows are cut).
 pub const MAX_LINE_CHARS: usize = 512;
-/// Longest blocked detail (characters).
 pub const MAX_DETAIL_CHARS: usize = 160;
-/// Compiled size cap per regex (bytes of program).
 const REGEX_SIZE_LIMIT: usize = 256 * 1024;
-/// Least time between two looks at the override directory.
 const RECHECK_EVERY: Duration = Duration::from_secs(1);
 
 const BUNDLED_CLAUDE: &str = include_str!("../detect/claude.toml");
 const BUNDLED_CODEX: &str = include_str!("../detect/codex.toml");
 const BUNDLED_SHELL: &str = include_str!("../detect/shell.toml");
 
-/// The manifest file name for a session kind.
 pub fn file_name(kind: SessionKind) -> &'static str {
     match kind {
         SessionKind::Claude => "claude.toml",
@@ -82,15 +45,12 @@ fn bundled_text(kind: SessionKind) -> &'static str {
     }
 }
 
-/// The state a rule names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScreenState {
     Working,
     Blocked,
     Idle,
-    /// The screen cannot be read now (a transcript viewer over the turn):
-    /// keep the current status and restart any settle timer.
     Hold,
 }
 
@@ -115,17 +75,12 @@ impl ScreenState {
     }
 }
 
-/// Where a manifest came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "origin", rename_all = "snake_case")]
 pub enum Origin {
-    /// Embedded in this binary.
     Bundled,
-    /// `<state-dir>/agent-detection/<kind>.toml`.
     Override { path: PathBuf },
 }
-
-// --- the file format ---------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,7 +142,6 @@ struct RawRule {
     when: Vec<RawClause>,
 }
 
-/// `detail_line = "re"` or `detail_line = ["re", "re"]`.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum OneOrMany {
@@ -204,8 +158,6 @@ impl OneOrMany {
     }
 }
 
-// --- compiled ----------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 struct Pattern {
     source: String,
@@ -215,7 +167,6 @@ struct Pattern {
 #[derive(Debug, Clone)]
 struct Clause {
     lines: usize,
-    /// Lowercased substrings.
     all: Vec<String>,
     any: Vec<String>,
     none: Vec<String>,
@@ -228,13 +179,10 @@ struct Rule {
     id: String,
     state: ScreenState,
     detail: Option<String>,
-    /// Read in turn down the screen, each below the last one's line; the
-    /// pieces found are joined into the detail.
     detail_line: Vec<Pattern>,
     clauses: Vec<Clause>,
 }
 
-/// One kind's rules, compiled.
 #[derive(Debug, Clone)]
 pub struct Manifest {
     pub kind: SessionKind,
@@ -243,7 +191,6 @@ pub struct Manifest {
     rules: Vec<Rule>,
 }
 
-/// A manifest that failed to load.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct ManifestError(pub String);
@@ -322,7 +269,6 @@ fn valid_id(id: &str) -> bool {
 }
 
 impl Manifest {
-    /// Parse and validate `text` as `kind`'s manifest.
     pub fn parse(text: &str, kind: SessionKind, origin: Origin) -> Result<Self, ManifestError> {
         let raw: RawManifest =
             toml::from_str(text).map_err(|e| ManifestError(e.to_string().trim().to_owned()))?;
@@ -422,7 +368,6 @@ impl Manifest {
         })
     }
 
-    /// The manifest embedded in this binary for `kind`.
     pub fn bundled(kind: SessionKind) -> Arc<Self> {
         static BUNDLED: OnceLock<HashMap<SessionKind, Arc<Manifest>>> = OnceLock::new();
         let all = BUNDLED.get_or_init(|| {
@@ -430,7 +375,6 @@ impl Manifest {
                 .into_iter()
                 .map(|kind| {
                     let manifest = Manifest::parse(bundled_text(kind), kind, Origin::Bundled)
-                        // Every bundled manifest is parsed by the unit tests.
                         .expect("bundled detection manifest is valid");
                     (kind, Arc::new(manifest))
                 })
@@ -443,8 +387,6 @@ impl Manifest {
         file_name(self.kind)
     }
 
-    /// The file as a status source names it: `codex.toml` (bundled) or
-    /// `agent-detection/codex.toml` (the state dir's override).
     pub fn source_file(&self) -> String {
         match self.origin {
             Origin::Bundled => self.file().to_owned(),
@@ -453,13 +395,10 @@ impl Manifest {
     }
 
     #[cfg(test)]
-    /// The rule ids, in evaluation order.
     pub fn rule_ids(&self) -> impl Iterator<Item = &str> {
         self.rules.iter().map(|r| r.id.as_str())
     }
 
-    /// The state the screen `rows` (top to bottom) show, by the first rule
-    /// that matches.
     pub fn evaluate(&self, rows: &[String]) -> Verdict {
         let screen = Screen::new(rows);
         for rule in &self.rules {
@@ -470,8 +409,6 @@ impl Manifest {
         Verdict::default()
     }
 
-    /// [`Manifest::evaluate`] plus why every rule up to the match did or
-    /// did not match.
     pub fn trace(&self, rows: &[String]) -> (Verdict, Vec<RuleTrace>) {
         let screen = Screen::new(rows);
         let mut traces = Vec::new();
@@ -509,29 +446,22 @@ impl Manifest {
     }
 }
 
-/// One screen line a rule matched on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Evidence {
-    /// 1-based screen row.
     pub row: usize,
     pub text: String,
-    /// What matched there (a string or regex from the rule).
     pub matched: String,
 }
 
-/// What a manifest read off a screen.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Verdict {
-    /// `None`: no rule matched.
     pub state: Option<ScreenState>,
     pub rule: Option<String>,
-    /// For blocked: what the agent waits on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub evidence: Vec<Evidence>,
 }
 
-/// Why one rule did or did not match.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuleTrace {
     pub id: String,
@@ -541,9 +471,7 @@ pub struct RuleTrace {
     pub reason: Option<String>,
 }
 
-/// The non-empty rows at the bottom of a screen, cut and lowercased once.
 struct Screen {
-    /// `(1-based row, text, lowercase)`, bottom-most last.
     lines: Vec<(usize, String, String)>,
 }
 
@@ -565,7 +493,6 @@ impl Screen {
         Self { lines }
     }
 
-    /// The last `n` non-empty lines.
     fn region(&self, n: usize) -> &[(usize, String, String)] {
         &self.lines[self.lines.len().saturating_sub(n)..]
     }
@@ -651,8 +578,6 @@ impl Rule {
         let mut from = 0;
         let mut pieces: Vec<&str> = Vec::new();
         for (n, pattern) in self.detail_line.iter().enumerate() {
-            // A pattern with a group adds its capture 1; one without only
-            // marks where the next one starts reading.
             let anchor = pattern.regex.captures_len() == 1;
             let hit = region[from..].iter().enumerate().find_map(|(i, l)| {
                 let captures = pattern.regex.captures(&l.1)?;
@@ -667,7 +592,6 @@ impl Rule {
                     from += i + 1;
                     pieces.extend(text);
                 }
-                // The first names the detail; later ones only add to it.
                 None if n == 0 => break,
                 None => {}
             }
@@ -690,39 +614,30 @@ impl Rule {
     }
 }
 
-// --- loading, overrides, hot reload -----------------------------------------
-
-/// A manifest file that is not in force, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Problem {
     pub path: PathBuf,
     pub error: String,
 }
 
-/// A file's identity for change detection.
 type Stamp = (Option<SystemTime>, u64);
 
 #[derive(Debug, Default)]
 struct Loaded {
     active: HashMap<SessionKind, Arc<Manifest>>,
     problems: Vec<Problem>,
-    /// What the override directory held at the last load.
     seen: BTreeMap<String, Stamp>,
     checked: Option<Instant>,
 }
 
-/// The manifests in force: bundled ones, replaced by valid overrides in
-/// `<state-dir>/agent-detection/`, re-read when that directory changes.
 #[derive(Debug)]
 pub struct Detection {
     dir: Option<PathBuf>,
-    /// Log loads and problems to stderr (the hub log).
     log: bool,
     loaded: Mutex<Loaded>,
 }
 
 impl Detection {
-    /// The bundled manifests only.
     pub fn bundled() -> Self {
         Self {
             dir: None,
@@ -731,14 +646,10 @@ impl Detection {
         }
     }
 
-    /// Bundled manifests with `<state_dir>/agent-detection/` overrides.
-    /// Problems are logged (stderr: the hub log) as found.
     pub fn with_overrides(state_dir: &Path) -> Self {
         Self::load(state_dir, true)
     }
 
-    /// [`Detection::with_overrides`] that logs nothing (the CLI shows
-    /// problems itself).
     pub fn with_overrides_quiet(state_dir: &Path) -> Self {
         Self::load(state_dir, false)
     }
@@ -753,13 +664,10 @@ impl Detection {
         detection
     }
 
-    /// The override directory, if any.
     pub fn dir(&self) -> Option<&Path> {
         self.dir.as_deref()
     }
 
-    /// `kind`'s manifest in force (re-reading changed overrides at most
-    /// once a second).
     pub fn manifest(&self, kind: SessionKind) -> Arc<Manifest> {
         self.refresh(false);
         let loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
@@ -770,7 +678,6 @@ impl Detection {
             .unwrap_or_else(|| Manifest::bundled(kind))
     }
 
-    /// Override files not in force (invalid, or for no known kind).
     pub fn problems(&self) -> Vec<Problem> {
         self.refresh(false);
         self.loaded
@@ -830,8 +737,6 @@ impl Detection {
     }
 }
 
-/// The `*.toml` files in `dir` and their stamps (empty when it is
-/// missing).
 fn scan(dir: &Path) -> BTreeMap<String, Stamp> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return BTreeMap::new();

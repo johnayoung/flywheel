@@ -1,8 +1,3 @@
-//! `fw hub upgrade` and `fw hub start --handoff`: replace the running hub
-//! with a new process (a new binary) without ending its sessions, through
-//! a live handoff (see [`crate::handoff`]); and the new process's side of
-//! `fw hub serve --handoff`.
-
 use crate::cli::{HubArgs, StateDirArg, resolve_state_dir, running_hub};
 use crate::daemon::{self, LOG_FILE};
 use crate::handoff::{self, EXIT_BUSY, EXIT_NO_HUB, EXIT_REFUSED, HandoffError, Link, Refusal};
@@ -16,13 +11,8 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long `start --handoff` waits for the old process to exit once the
-/// new one serves.
 const OLD_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How much longer than its `--timeout` `start --handoff` waits: the old
-/// hub gives up on a silent new one after `--timeout` and rolls back.
 const ROLLBACK_GRACE: Duration = Duration::from_secs(10);
-/// How long probing a binary (`hub start --help`) may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn fail(err: &mut dyn Write, message: &str) -> i32 {
@@ -30,22 +20,15 @@ fn fail(err: &mut dyn Write, message: &str) -> i32 {
     1
 }
 
-// --- serve --handoff --------------------------------------------------------
-
-/// A hub built from a handoff, until it has taken over.
 pub(crate) struct TakenOver {
     listener: Option<std::net::TcpListener>,
     link: Link,
     old_pid: u32,
     old_version: String,
     sessions: usize,
-    /// Of `sessions`, those whose process still ran.
     running: usize,
 }
 
-/// Receive the running hub's state and build this one from it (sessions
-/// paused). An error is reported on `err` and comes back as the exit code
-/// (the old hub carries on).
 pub(crate) fn take_over(
     options: HubOptions,
     step: Option<Duration>,
@@ -103,7 +86,6 @@ pub(crate) fn take_over(
 }
 
 impl TakenOver {
-    /// The handed-over listening socket, for the runtime.
     pub(crate) fn listener(
         &mut self,
         runtime: &tokio::runtime::Runtime,
@@ -117,8 +99,6 @@ impl TakenOver {
         tokio::net::TcpListener::from_std(listener)
     }
 
-    /// Complete the handoff: the old hub lets go, this one's sessions
-    /// start. Returns what to tell the operator.
     pub(crate) fn finish(self, hub: &Arc<Hub>) -> Result<String, String> {
         self.link.ready(hub).map_err(|e| e.to_string())?;
         let exited = self.sessions - self.running;
@@ -147,13 +127,6 @@ impl TakenOver {
     }
 }
 
-// --- start --handoff --------------------------------------------------------
-
-/// `fw hub start --handoff`: start this binary detached as a hub taking
-/// over from the running one; returns once it serves and the old process
-/// is gone. Exit codes: 0 handed off, [`EXIT_REFUSED`] refused as
-/// incompatible, [`EXIT_BUSY`] refused for now (nothing changed either
-/// way), [`EXIT_NO_HUB`] no hub running, 1 failed.
 pub(crate) fn start_handoff(
     hub: &HubArgs,
     timeout: Duration,
@@ -203,8 +176,6 @@ fn run_start_handoff(
     let rolled_back =
         || daemon::read_from(&log, offset).is_ok_and(|text| text.contains(&rollback_line));
     let mut gave_up = false;
-    // The old hub gives up on us after `timeout` (rolling back); wait a
-    // little longer to see how it ended.
     let ready = daemon::wait_until(timeout + ROLLBACK_GRACE, || {
         if let Ok(Some(status)) = child.try_wait() {
             exited = Some(status);
@@ -213,7 +184,6 @@ fn run_start_handoff(
         if matches!(RuntimeInfo::read(&dir), Ok(Some(info)) if info.pid == pid) {
             return true;
         }
-        // The old hub rolled back while this one still runs: stuck.
         gave_up = rolled_back();
         gave_up
     }) && !gave_up;
@@ -242,9 +212,6 @@ fn run_start_handoff(
     }
     if !ready {
         if (gave_up || rolled_back()) && handoff::process_alive(old.pid) {
-            // The old hub let go of nothing and thawed: the stuck new hub
-            // holds only copies of its descriptors, so ending it ends no
-            // session.
             kill(pid);
             let _ = child.wait();
             return Err(format!(
@@ -255,7 +222,6 @@ fn run_start_handoff(
                 log.display()
             ));
         }
-        // Never signalled: mid-handoff it may hold the sessions.
         return Err(format!(
             "the handoff to the new hub (pid {pid}) is unresolved after {}s: {}; the new hub may \
              still finish or give up -- check `fw hub status` and {}",
@@ -305,7 +271,6 @@ fn kill(pid: u32) {
     }
 }
 
-/// Who serves `dir` now that a handoff from `old_pid` did not go through.
 fn carries_on(dir: &Path, old_pid: u32) -> String {
     if handoff::process_alive(old_pid) {
         return format!("the running hub (pid {old_pid}) carries on");
@@ -318,8 +283,6 @@ fn carries_on(dir: &Path, old_pid: u32) -> String {
         ),
     }
 }
-
-// --- upgrade ----------------------------------------------------------------
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct UpgradeArgs {
@@ -352,18 +315,13 @@ pub(crate) struct UpgradeArgs {
     state: StateDirArg,
 }
 
-/// What a binary can do, from `<binary> hub start --help`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Support {
-    /// A flywheel with `fw hub start --handoff --relaunch`.
     Relaunch,
-    /// A flywheel with `fw hub start --handoff`.
     Handoff,
-    /// A flywheel with `fw hub`, from before live handoff.
     HubOnly,
 }
 
-/// Run `<binary> hub start --help` (bounded) and read what it supports.
 fn probe(binary: &Path) -> Result<Support, String> {
     let mut child = Command::new(binary)
         .args(["hub", "start", "--help"])
@@ -414,7 +372,6 @@ fn probe(binary: &Path) -> Result<Support, String> {
     })
 }
 
-/// The binary `upgrade` runs, and what it supports.
 fn upgrade_binary(given: Option<&Path>, err: &mut dyn Write) -> Result<(PathBuf, Support), String> {
     let this = || std::env::current_exe().map_err(|e| format!("cannot locate this program: {e}"));
     let resolve = |path: &Path| {
@@ -456,15 +413,10 @@ pub(crate) fn upgrade(args: &UpgradeArgs, out: &mut dyn Write, err: &mut dyn Wri
     }
 }
 
-/// How the old hub runs, for a restart.
 struct OldHub {
     pid: u32,
-    /// Its `serve` options (absolute state dir included).
     serve_args: Vec<String>,
-    /// Its environment (Linux `/proc`), so the new hub resolves programs
-    /// the way the old one did; `None`: this process's.
     env: Option<Vec<(std::ffi::OsString, std::ffi::OsString)>>,
-    /// Its binary, to come back with when a restart's start fails.
     exe: Option<PathBuf>,
 }
 
@@ -488,8 +440,6 @@ fn run_upgrade(
     match handoff::describe(&dir) {
         Ok(description) => {
             if let Some(reason) = description.unsupported {
-                // A systemd unit's hub: a stop + detached start would take
-                // it out of its unit; restarting the unit is the way.
                 let _ = writeln!(
                     err,
                     "fw hub: no live handoff: {reason}; the hub carries on unchanged"
@@ -580,7 +530,6 @@ fn run_upgrade(
             Ok(EXIT_BUSY)
         }
         Some(EXIT_NO_HUB) => Ok(EXIT_NO_HUB),
-        // `start --handoff` said what happened.
         Some(1) => Ok(1),
         status => {
             let _ = writeln!(
@@ -594,10 +543,6 @@ fn run_upgrade(
     }
 }
 
-/// Fall back to stop + start under `--allow-restart`; otherwise refuse
-/// (exit [`EXIT_REFUSED`]: nothing changed). The restart keeps the old
-/// hub's serve options and environment; a start that fails brings the old
-/// binary back.
 fn restart_or_refuse(
     args: &UpgradeArgs,
     binary: &Path,
@@ -638,8 +583,6 @@ fn restart_or_refuse(
         out,
         err,
     )?;
-    // Gone meanwhile (EXIT_NO_HUB; an older binary said 0): start it all
-    // the same.
     if stopped != 0 && stopped != EXIT_NO_HUB {
         return Ok(stopped);
     }
@@ -672,7 +615,6 @@ fn restart_or_refuse(
     Ok(1)
 }
 
-/// Run `<program> hub <verb> <extra>`, passing its output on.
 fn run_hub(
     program: &Path,
     verb: &str,
@@ -698,7 +640,6 @@ fn with_env(command: &mut Command, env: Option<&[(std::ffi::OsString, std::ffi::
     }
 }
 
-/// `--state-dir`'s value in serve options.
 fn state_dir_of(serve_args: &[String]) -> String {
     serve_args
         .iter()
@@ -708,9 +649,6 @@ fn state_dir_of(serve_args: &[String]) -> String {
         .unwrap_or_default()
 }
 
-/// The serve options of a hub that cannot describe itself: its command
-/// line after `serve` (Linux), less what only a detached start adds;
-/// else what its runtime file records (address and public URLs).
 fn old_serve_args(dir: &Path, info: &RuntimeInfo) -> Vec<String> {
     let dir = dir.to_string_lossy().into_owned();
     if let Some(argv) = process_cmdline(info.pid)
@@ -731,10 +669,6 @@ fn old_serve_args(dir: &Path, info: &RuntimeInfo) -> Vec<String> {
     args
 }
 
-/// `fw hub serve <options>` -> the options, without `--log-file`,
-/// `--no-login-code`, `--handoff`, `--handoff-timeout` (a start adds its
-/// own), with `--state-dir <dir>` (absolute) and `--port <port>` (the
-/// one it listens on: `--port 0` would pick another).
 fn serve_args_from_cmdline(argv: &[String], dir: &str, port: u16) -> Option<Vec<String>> {
     let at = argv
         .windows(2)
@@ -839,7 +773,6 @@ mod tests {
                 "/abs/state",
             ])
         );
-        // `--port 0` picked a port: the restart keeps that one.
         let any = strings(&["fw", "hub", "serve", "--port=0"]);
         assert_eq!(
             serve_args_from_cmdline(&any, "/d", 41234).unwrap(),
@@ -875,7 +808,6 @@ mod tests {
 
     #[test]
     fn probing_tells_flywheel_binaries_from_others() {
-        // Echoing its arguments back is not answering `--help`.
         assert!(probe(Path::new("/bin/echo")).is_err());
         let error = probe(Path::new("/bin/false")).unwrap_err();
         assert!(error.contains("not a flywheel binary"), "{error}");

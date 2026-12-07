@@ -1,7 +1,3 @@
-//! VS Code workspace import: `POST /api/workspaces/import` and the
-//! picker's `GET /api/code-workspaces` listing of `*.code-workspace` files
-//! on the hub's machine.
-
 use super::ApiQuery;
 use super::{ApiJson, ApiResult, AppState, blocking, error_response};
 use crate::state::expand_home;
@@ -18,15 +14,12 @@ use std::sync::Arc;
 
 #[derive(Deserialize)]
 pub(super) struct ImportRequest {
-    /// The workspace file on the hub's machine (absolute or `~/...`).
     path: PathBuf,
     name: Option<String>,
     #[serde(default)]
     update: bool,
 }
 
-/// Import a workspace file: 201 with the report when it created the
-/// workspace, 200 when `update` replaced an existing one's folders.
 pub(super) async fn import_workspace(
     State(app): State<AppState>,
     ApiJson(request): ApiJson<ImportRequest>,
@@ -46,14 +39,9 @@ pub(super) async fn import_workspace(
 
 #[derive(Deserialize)]
 pub(super) struct FindQuery {
-    /// Search root (absolute or `~/...`); default the hub's import root.
     root: Option<String>,
 }
 
-/// `{"root","depth","files":[{"path","name","folders","paths","skipped",
-/// "workspace_id"}|{"path","name","error"}],"truncated"}`: the workspace
-/// files under `root`, each with its folder count and the id of the
-/// workspace already named like it (an import would need `update`).
 pub(super) async fn find_code_workspaces(
     State(app): State<AppState>,
     ApiQuery(query): ApiQuery<FindQuery>,
@@ -100,7 +88,6 @@ pub(super) async fn find_code_workspaces(
                     "path": file,
                     "name": parsed.name,
                     "folders": parsed.folders.len(),
-                    // As the hub would store them, for an update's diff.
                     "paths": parsed
                         .folders
                         .iter()

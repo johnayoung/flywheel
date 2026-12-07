@@ -1,48 +1,33 @@
-// flywheel hub: the Commands drawer. Code blocks an agent suggested, read
-// by the hub from the agent's transcript (exact text, no terminal margins
-// or wrapping), with Copy, Send (paste into a shell session, never Enter)
-// and Send + Run. With no shell running where the agent works, "Open shell
-// & send" starts the agent's companion shell (same directory) and pastes
-// once its prompt is up. Its Replies view lists the agent's replies whole
-// (replies.js). app-base.js creates it with its helpers; protocol:
-// GET /api/sessions/{id}/commands, POST /api/sessions/{id}/paste,
-// POST /api/sessions/{id}/companion, and the events socket's
-// {"type":"commands"} pushes.
 "use strict";
 
 window.FwHubCommands = function (ctx) {
   const { $, el, icon, api, state, sessionById, workspaceById, focusTerminal } = ctx;
 
   const MAX_CACHED = 500;
-  // The "send to" pick that opens the agent's companion shell.
   const NEW_COMPANION = "companion:new";
-  const cache = {}; // session id -> commands, newest first
+  const cache = {};
   const ui = {
     open: false,
-    view: "commands", // or "replies" (the agent's replies, replies.js)
-    source: null, // session id whose commands are shown (chosen by the user)
-    target: null, // session id Send pastes into (chosen by the user)
-    all: false, // every block, not only shell commands
-    loading: null, // session id being fetched
+    view: "commands",
+    source: null,
+    target: null,
+    all: false,
+    loading: null,
     error: "",
-    unseen: {}, // agent session id -> shell commands not yet seen in the drawer
-    selected: null, // seq of the card the keyboard acts on
-    wanted: null, // seq to select and show once the list has it (a search hit)
-    focusPending: false, // opened: focus the selected card once it renders
+    unseen: {},
+    selected: null,
+    wanted: null,
+    focusPending: false,
   };
 
   const { isAgent } = ctx;
-  // Shortcut hints follow the keymap ("" when unbound).
   const withKey = (text, id) => window.FwHubFmt.withKey(text, ctx.keyOf(id));
   const flipKey = () => ctx.keyOf("companion.flip");
-  // A shell: a shell session, or an agent restored as a fallback shell.
   const runsShell = (s) => s.kind === "shell" || Array.isArray(s.fallback_command);
   const isRunning = (s) => s && s.live && s.live.pid && s.state === "running";
   const attachedSession = () => sessionById(state.attached);
   const basename = (path) => String(path || "").split("/").filter(Boolean).pop() || String(path || "");
 
-  // A session as the pickers name it: its name, plus the folder it runs in
-  // when its workspace has more than one, and its worktree's branch.
   function sessionLabel(s) {
     const workspace = workspaceById(s.workspace_id);
     const branch = s.worktree ? ` \u00b7 wt ${s.worktree.branch}` : "";
@@ -52,12 +37,9 @@ window.FwHubCommands = function (ctx) {
     return `${s.name} \u00b7 ${folder ? folder.name || basename(folder.path) : basename(home)}${branch}`;
   }
 
-  // An agent's running companion shell.
   const companionOf = (agent) =>
     agent ? state.sessions.find((s) => s.companion_of === agent.id && isRunning(s)) || null : null;
 
-  // Where a session works, for hints: its worktree branch or its folder.
-  // (by its label, as the sidebar names it).
   function placeOf(s) {
     if (s.worktree) return `worktree ${s.worktree.branch}`;
     const workspace = workspaceById(s.workspace_id);
@@ -65,8 +47,6 @@ window.FwHubCommands = function (ctx) {
     return folder && folder.name ? folder.name : basename(s.cwd);
   }
 
-  // Drop what refers to sessions that no longer exist (closed here or
-  // elsewhere, or their workspace deleted): picks, cache, keyboard focus.
   function forgetRemoved() {
     const live = new Set(state.sessions.map((s) => s.id));
     if (ui.source && !live.has(ui.source)) {
@@ -82,18 +62,11 @@ window.FwHubCommands = function (ctx) {
     }
   }
 
-  // --- clipboard -------------------------------------------------------
-
-  // Secure contexts (https, localhost) get the async clipboard API. Plain
-  // http (a LAN bind) has none, so a hidden textarea is selected and copied
-  // with execCommand, which also works in iOS Safari as long as it runs in
-  // the tap's own handler (it does: nothing is awaited before it).
   function legacyCopy(text) {
     const area = document.createElement("textarea");
     area.value = text;
     area.setAttribute("readonly", "");
     area.setAttribute("aria-hidden", "true");
-    // 16px: iOS zooms into smaller focused fields.
     area.style.cssText =
       "position:fixed;top:0;left:0;width:1px;height:1px;padding:0;border:0;opacity:0;font-size:16px;white-space:pre;";
     const active = document.activeElement;
@@ -122,20 +95,8 @@ window.FwHubCommands = function (ctx) {
     return Promise.resolve(legacyCopy(text));
   }
 
-  // --- toasts ----------------------------------------------------------
-
-  // One toast layer for the whole page, newest last, at most three. It is
-  // a manual popover, so it shows in the top layer, over any dialog. A
-  // modal dialog makes everything outside it inert (a toast's buttons
-  // would not take clicks), so while one is open the layer moves into the
-  // topmost and is shown again there; it returns to the page when the
-  // dialogs close. An open dialog or drawer never sits under the toasts
-  // either: while both show, a dialog ends above the stack and a drawer
-  // (Commands, Flywheel, Review, Queue; a full-screen sheet on phones)
-  // keeps its frame but lifts its content and footer above it
-  // (`--toast-room`, read by the rules in app-dialogs.css).
   const toastRoot = $("#toasts");
-  const modals = []; // open modal dialogs, the most recently opened last
+  const modals = [];
 
   const hostWatch = new MutationObserver(() => {
     if (!toastRoot.isConnected) raiseToasts();
@@ -157,8 +118,6 @@ window.FwHubCommands = function (ctx) {
     const showing = typeof toastRoot.showPopover === "function";
     if (toastRoot.parentElement !== host) {
       host.append(toastRoot);
-      // A dialog that redraws itself (replaceChildren) drops the layer:
-      // it is put back.
       hostWatch.disconnect();
       if (host !== document.body) hostWatch.observe(host, { childList: true });
     }
@@ -167,19 +126,11 @@ window.FwHubCommands = function (ctx) {
       if (toastRoot.matches(":popover-open")) toastRoot.hidePopover();
       toastRoot.showPopover();
     } catch (_) {
-      // No popover support: toasts stay in the page.
     }
   }
 
-  // The drawers toasts make room in.
   const drawers = [...document.querySelectorAll("aside.commands")];
 
-  // An open dialog ends above the toast stack only when the stack is in its
-  // way: a toast off to the side of a centred dialog leaves it where it is
-  // (it would jump as each toast came and went). Docking moves a dialog
-  // vertically only, so the side-by-side test is stable either way. A
-  // drawer in the stack's way pads its bottom by the stack's height: its
-  // box does not move, so the test stays stable for it too.
   function dockToasts() {
     let box = null;
     for (const t of toastRoot.children) {
@@ -245,8 +196,6 @@ window.FwHubCommands = function (ctx) {
     while (root.children.length > 3) root.firstElementChild.remove();
     raiseToasts();
     dockToasts();
-    // A phone's open sessions drawer hides the toasts (they would cover
-    // its footer): the clock waits until it closes, so none goes unseen.
     const hiddenNow = () =>
       document.body.classList.contains("side-open") && window.matchMedia("(max-width: 760px)").matches;
     const later = () => (hiddenNow() ? setTimeout(later, 1000) : setTimeout(dismiss, timeout));
@@ -273,8 +222,6 @@ window.FwHubCommands = function (ctx) {
     return ok;
   }
 
-  // --- data --------------------------------------------------------------
-
   function remember(id, incoming) {
     const known = cache[id] || [];
     const seen = new Set(known.map((c) => c.seq));
@@ -292,7 +239,6 @@ window.FwHubCommands = function (ctx) {
       cache[id] = list.commands;
     } catch (error) {
       ui.error = error.message;
-      // Not retried by every repaint; opening the drawer reloads.
       if (!cache[id]) cache[id] = [];
     } finally {
       if (ui.loading === id) ui.loading = null;
@@ -300,8 +246,6 @@ window.FwHubCommands = function (ctx) {
     }
   }
 
-  // Agent sessions the drawer can show: the attached session's workspace
-  // (every workspace when nothing is attached).
   function sources() {
     const attached = attachedSession();
     return state.sessions.filter(
@@ -315,11 +259,6 @@ window.FwHubCommands = function (ctx) {
     return list[0].timestamp || "";
   }
 
-  // The attached agent session; else the user's pick; else (a companion
-  // shell) its own agent; else the agent working in the attached shell's
-  // directory that suggested something most recently; else the one in this
-  // workspace that did. A shell's default never comes from an agent in
-  // another directory (another worktree) while one works here.
   function currentSource() {
     const attached = attachedSession();
     if (isAgent(attached)) return attached;
@@ -333,20 +272,13 @@ window.FwHubCommands = function (ctx) {
     return newest(here) || newest(pool);
   }
 
-  // Running shells of the source's workspace.
   function targets(source) {
     const workspace = source ? source.workspace_id : state.attached && attachedSession().workspace_id;
     return state.sessions.filter((s) => runsShell(s) && isRunning(s) && s.workspace_id === workspace);
   }
 
-  // Whether Send can open the source agent's companion shell.
   const canOpenCompanion = (source) => isAgent(source) && !companionOf(source);
 
-  // Where Send goes: {session} (a running shell) or {open: agent} (start
-  // the agent's companion shell first), or null. The user's pick; else the
-  // agent's companion; else the attached shell; else a shell in the
-  // agent's directory (where its commands were meant to run); else a new
-  // companion there; else any shell of the workspace.
   function currentTarget(source) {
     const pool = targets(source);
     const attached = attachedSession();
@@ -361,7 +293,6 @@ window.FwHubCommands = function (ctx) {
     return pool[0] ? { session: pool[0] } : null;
   }
 
-  // The line under the pickers saying where Send goes.
   function targetHint(source, target) {
     if (!target) {
       return source
@@ -369,7 +300,6 @@ window.FwHubCommands = function (ctx) {
         : "";
     }
     if (target.open) {
-      // The flip's key only where there is a keyboard to press it.
       const flip = flipKey() && !window.matchMedia("(pointer: coarse)").matches ? ` ${flipKey()} flips between them.` : "";
       return `No shell runs in ${placeOf(target.open)} yet. Open shell starts ${target.open.name}'s companion shell there, waits for its prompt, then pastes (Run also presses Enter).${flip}`;
     }
@@ -383,8 +313,6 @@ window.FwHubCommands = function (ctx) {
     const list = (source && cache[source.id]) || [];
     return ui.all ? list : list.filter((c) => c.shell);
   }
-
-  // --- actions -----------------------------------------------------------
 
   async function sendTo(command, run, source) {
     const picked = currentTarget(source);
@@ -412,8 +340,6 @@ window.FwHubCommands = function (ctx) {
     }
   }
 
-  // Start (or reuse) `agent`'s companion shell and paste into it once its
-  // prompt is up.
   async function openAndSend(command, run, agent) {
     const busy = toast(`Opening a shell in ${placeOf(agent)}…`, { timeout: 0 });
     try {
@@ -438,8 +364,6 @@ window.FwHubCommands = function (ctx) {
     }
   }
 
-  // Alt+`: from an agent to its companion shell (started on first use),
-  // and back.
   async function flipCompanion() {
     const attached = attachedSession();
     if (!attached) return;
@@ -470,8 +394,6 @@ window.FwHubCommands = function (ctx) {
     const source = currentSource();
     const list = source ? (cache[source.id] || []).filter((c) => c.shell) : [];
     if (!list.length) {
-      // Nothing cached yet: fetch, then the next press copies (the
-      // clipboard needs the key press itself).
       if (source && !cache[source.id]) load(source.id);
       toast(source ? `${source.name} has suggested no shell commands yet.` : "No agent session here.", {
         timeout: 2500,
@@ -480,8 +402,6 @@ window.FwHubCommands = function (ctx) {
     }
     copyCommand(list[0], source.name);
   }
-
-  // --- drawer ------------------------------------------------------------
 
   function when(timestamp) {
     if (!timestamp) return "";
@@ -539,8 +459,6 @@ window.FwHubCommands = function (ctx) {
             ? el("span", { className: "cmd-note", textContent: "commands only", title: "Copy and Send take the commands without $ prompts, and leave the output lines out" })
             : el("span", { className: "cmd-note", textContent: "prompts stripped", title: "Copy and Send leave out the $ prompts" })
           : null,
-        // Its place in the list (the 1-9 key that copies it); the block's
-        // id in the transcript is the tooltip.
         el("span", { className: "cmd-seq", textContent: position <= 9 ? `${position}` : "", title: `block #${command.seq}${position <= 9 ? `: key ${position} copies it` : ""}` }),
       ),
       el("pre", { className: "cmd-code", tabIndex: -1 }, el("code", { textContent: command.text })),
@@ -570,11 +488,7 @@ window.FwHubCommands = function (ctx) {
     const drawer = $("#commands");
     drawer.hidden = !ui.open;
     const source = currentSource();
-    // What the drawer shows is seen.
     if (ui.open && source) delete ui.unseen[source.id];
-    // The badge counts the drawer's source only: the attached agent's own
-    // blocks, or (from a shell) the workspace agent that suggested last,
-    // named so its count is not taken for this session's.
     const unseen = (source && ui.unseen[source.id]) || 0;
     const attached = attachedSession();
     const count = $("#cmd-count");
@@ -635,8 +549,6 @@ window.FwHubCommands = function (ctx) {
         selected: !!(target && target.session && s.id === target.session.id),
       }));
     if (canOpenCompanion(source)) {
-      // The picker says what it is (a worktree's branch would not fit,
-      // least of all on a phone); the hint under it says where.
       options.push(el("option", {
         value: NEW_COMPANION,
         textContent: "new companion shell",
@@ -658,8 +570,6 @@ window.FwHubCommands = function (ctx) {
       reveal = true;
     }
     if (!items.some((c) => c.seq === ui.selected)) ui.selected = items.length ? items[0].seq : null;
-    // Re-rendering replaces the cards: note where focus was, to put it
-    // back (a lost focus lands on <body>, where no key reaches the drawer).
     const active = document.activeElement;
     const focusedCard = list.contains(active) ? active.closest(".cmd") : null;
     const focusedAction = focusedCard && active.matches("button") ? [...focusedCard.querySelectorAll("button")].indexOf(active) : -1;
@@ -703,8 +613,6 @@ window.FwHubCommands = function (ctx) {
     }
   }
 
-  // Code wider than its card scrolls sideways; mark those so the edge
-  // fades and a hint shows (a cut-off pipeline must not look complete).
   function markOverflow() {
     for (const pre of document.querySelectorAll("#cmd-list .cmd-code")) {
       const update = () => {
@@ -728,7 +636,6 @@ window.FwHubCommands = function (ctx) {
     return shown(source).find((c) => c.seq === ui.selected) || null;
   }
 
-  // Make card `seq` the keyboard's (roving tabindex); `focus` moves focus.
   function select(seq, focus = true) {
     ui.selected = seq;
     for (const card of document.querySelectorAll("#cmd-list .cmd")) {
@@ -756,8 +663,6 @@ window.FwHubCommands = function (ctx) {
     if (open && !wasOpen && ctx.onOpen) ctx.onOpen();
     ui.open = open;
     if (open) {
-      // Keys go to the drawer at once (not the terminal behind it), and
-      // to the selected card once the list has loaded.
       ui.focusPending = true;
       if (!wasOpen) ui.selected = null;
       renderDrawer();
@@ -785,8 +690,6 @@ window.FwHubCommands = function (ctx) {
     $("#cmd-list").scrollTop = 0;
   }
 
-  // Open the drawer on the Replies view (of session `id`'s agent, or the
-  // drawer's own pick).
   function openReplies(id) {
     const agent = id ? ctx.replies().agentOf(sessionById(id)) : null;
     if (agent) ui.source = agent.id;
@@ -795,15 +698,12 @@ window.FwHubCommands = function (ctx) {
     else setOpen(true);
   }
 
-  // `id`'s replies changed (replies.js): redraw when they are shown.
   function repliesChanged(id) {
     if (!ui.open || ui.view !== "replies") return;
     const source = currentSource();
     if (source && source.id === id) renderDrawer();
   }
 
-  // Open the drawer on session `id`'s block `seq` (a search hit; `all`:
-  // it is not a shell block, so every block is listed).
   function openAt(id, seq, all) {
     ui.source = id;
     ui.view = "commands";
@@ -832,14 +732,10 @@ window.FwHubCommands = function (ctx) {
     renderDrawer();
   });
   $("#cmd-close").addEventListener("click", () => setOpen(false));
-  // Tabbing or clicking into a card makes it the keyboard's.
   $("#cmd-list").addEventListener("focusin", (event) => {
     const card = event.target.closest(".cmd[data-seq]");
     if (card && card.dataset.seq !== String(ui.selected)) select(Number(card.dataset.seq), false);
   });
-  // Keys inside the drawer: Esc closes; arrows / j k / Home End pick a
-  // card; Enter or c copies it; 1-9 copy the nth; s sends it, Shift S
-  // sends and runs. Form fields and buttons keep their own keys.
   $("#commands").addEventListener("keydown", (event) => {
     if (event.altKey || event.ctrlKey || event.metaKey) return;
     const done = () => {
@@ -854,7 +750,6 @@ window.FwHubCommands = function (ctx) {
     const field = event.target.closest("select, input, textarea");
     if (field) return;
     if (ui.view === "replies") {
-      // 1-9 copy the nth reply; buttons keep Enter and Space.
       if (/^[1-9]$/.test(event.key) && ctx.replies().copyNth(currentSource(), Number(event.key))) done();
       return;
     }
@@ -890,8 +785,6 @@ window.FwHubCommands = function (ctx) {
     }
   });
 
-  // --- pushes ------------------------------------------------------------
-
   function onEvent(message) {
     const id = message.session_id;
     const added = remember(id, message.commands || []);
@@ -900,7 +793,6 @@ window.FwHubCommands = function (ctx) {
     if (ui.open) renderDrawer();
     const shell = added.filter((c) => c.shell);
     if (!message.fresh || !shell.length || !session) return;
-    // Toast for agents in the workspace in view (any, with none attached).
     const attached = attachedSession();
     if (attached && attached.workspace_id !== session.workspace_id) return;
     const showing = ui.open && source && source.id === id;
@@ -911,7 +803,6 @@ window.FwHubCommands = function (ctx) {
     }
     ui.unseen[id] = (ui.unseen[id] || 0) + shell.length;
     renderDrawer();
-    // Settings: notifications, "Command toasts".
     if (ctx.toastsOn && !ctx.toastsOn()) return;
     const newest = shell[0];
     toast(
@@ -960,14 +851,12 @@ window.FwHubCommands = function (ctx) {
     }
   }
 
-  // The drawer follows the attached session.
   function render() {
     forgetRemoved();
     ctx.replies().forgetRemoved();
     renderDrawer();
   }
 
-  // Keep the cache warm for the source, so Copy last works on first press.
   function prefetch() {
     const source = currentSource();
     if (source && !cache[source.id] && ui.loading !== source.id) load(source.id);

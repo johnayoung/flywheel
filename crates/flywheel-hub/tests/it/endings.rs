@@ -1,9 +1,3 @@
-//! Agents ending, replacing, and handing on agent sessions, end to end:
-//! real hubs on 127.0.0.1:0, a stand-in `claude` per session in a real
-//! PTY that logs every byte typed into it, its status and telemetry
-//! driven by the hooks Claude Code would POST, and the agent tools called
-//! over the hub's MCP endpoint with each session's own credentials.
-
 use crate::support;
 
 use flywheel_hub::agent::{SECRET_HEADER, SESSION_HEADER, claude_project_dir_name};
@@ -20,18 +14,9 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, timeout};
 
 const WAIT: Duration = Duration::from_secs(60);
-/// The quiet window these hubs use (`queue.typing_quiet`).
 const QUIET: Duration = Duration::from_secs(2);
-/// Long enough for the hub to have acted if it were going to: the settle
-/// time, the quiet window after its own paste, and a few looks.
 const WOULD_HAVE: Duration = Duration::from_millis(4500);
 
-/// A stand-in `claude`: per hub session, its argv (`claude-<id>.argv`,
-/// NUL-separated), environment (`.env`), and every byte typed into it
-/// (`.in`), in raw mode with bracketed paste. With `spawn-next` in the
-/// log dir (taken by the next one to start), it first starts a background
-/// job the way Claude Code's Bash tool does (a session of its own, under
-/// a shell-snapshot shell) and writes the job's pid to `.bg`.
 fn fake_claude(bin: &Path, log: &Path) -> PathBuf {
     let path = bin.join("claude");
     support::write_script(
@@ -84,7 +69,6 @@ impl TestHub {
         options.claude_config_dir = Some(root.join("claude-config"));
         options.queue_typing_quiet = QUIET;
         options.lease_block_secs = 1;
-        // A lease with no history is stuck after 3 s while someone waits.
         options.lease_stuck = (Duration::from_secs(1), Duration::from_secs(3));
         options.lease_stuck_look_ms = 200;
         let hub = support::open_hub(options);
@@ -112,8 +96,6 @@ impl TestHub {
         }
     }
 
-    /// Stop gracefully, let `edit` change the state file, and open a new
-    /// hub over the same state dir (its sessions restored).
     async fn restart(mut self, edit: impl FnOnce(&mut Value)) -> Self {
         let dir = self.dir.take().unwrap();
         let root = self.root.clone();
@@ -166,7 +148,6 @@ impl TestHub {
         self.get(&format!("/api/sessions/{sid}")).await
     }
 
-    /// The session named `name`, if any.
     async fn named(&self, name: &str) -> Option<Value> {
         self.get("/api/sessions").await["sessions"]
             .as_array()
@@ -180,8 +161,6 @@ impl TestHub {
         self.get(&format!("/api/sessions/{sid}/queue")).await
     }
 
-    /// A claude session named `name` (opened by `opened_by`), its
-    /// transcript started (so a restart resumes it), and its stand-in up.
     async fn claude(&mut self, name: &str, opened_by: Option<&Agent>, extra: Value) -> Agent {
         if self.workspace.is_none() {
             let ws = self
@@ -207,7 +186,6 @@ impl TestHub {
         agent
     }
 
-    /// The stand-in of session `view`.
     fn agent(&self, view: &Value) -> Agent {
         assert!(view["id"].is_string(), "not a session: {view}");
         let id = view["id"].as_str().unwrap().to_owned();
@@ -238,8 +216,6 @@ impl TestHub {
         assert_eq!(status, StatusCode::OK, "{view}");
     }
 
-    /// Wait until session `sid` is off the hub (ended and removed, as a
-    /// session its starter ends or replaces is).
     async fn gone(&self, sid: &str) {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -254,7 +230,6 @@ impl TestHub {
         }
     }
 
-    /// Wait until session `sid` ended; its view.
     async fn ended(&self, sid: &str) -> Value {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -268,7 +243,6 @@ impl TestHub {
         }
     }
 
-    /// The telemetry event kinds recorded for session `sid`.
     async fn kinds(&self, sid: &str) -> Vec<String> {
         self.get(&format!("/api/telemetry/sessions/{sid}/events?limit=500"))
             .await["events"]
@@ -279,8 +253,6 @@ impl TestHub {
             .collect()
     }
 
-    /// Wait until session `agent` was told `needle`: typed in, or queued
-    /// for when its turn is done.
     async fn told(&self, agent: &Agent, needle: &str) {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -299,7 +271,6 @@ impl TestHub {
     }
 }
 
-/// One stand-in agent session.
 struct Agent {
     name: String,
     id: String,
@@ -314,8 +285,6 @@ impl Agent {
         self.log.join(format!("claude-{}.{ext}", self.id))
     }
 
-    /// The current spawn's environment (a different secret than
-    /// `previous`: a restart's).
     async fn env(&self, previous: Option<&str>) -> HashMap<String, String> {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -349,21 +318,18 @@ impl Agent {
             .unwrap()
     }
 
-    /// POST a Claude Code hook as this session.
     async fn hook(&self, event: &str, mut payload: Value) {
         payload["hook_event_name"] = json!(event);
         let response = self.post_as("/api/telemetry/hook", &payload).await;
         assert_eq!(response.status(), StatusCode::OK, "{event}");
     }
 
-    /// A finished turn: a prompt taken (working), then done.
     async fn turn(&self) {
         self.hook("UserPromptSubmit", json!({"prompt": "go"})).await;
         sleep(Duration::from_millis(50)).await;
         self.hook("Stop", json!({})).await;
     }
 
-    /// Call one of the hub's agent tools: whether it failed, and its text.
     async fn tool(&self, name: &str, arguments: Value) -> (bool, String) {
         let message = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                              "params": {"name": name, "arguments": arguments}});
@@ -383,7 +349,6 @@ impl Agent {
         )
     }
 
-    /// Call a tool that must succeed; its text.
     async fn ok(&self, name: &str, arguments: Value) -> String {
         let (error, said) = self.tool(name, arguments).await;
         assert!(!error, "{} {name}: {said}", self.name);
@@ -408,7 +373,6 @@ impl Agent {
     }
 }
 
-/// The phase of session `sid`'s end in progress.
 async fn phase_is(hub: &TestHub, sid: &str, want: &str) {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -424,7 +388,6 @@ async fn phase_is(hub: &TestHub, sid: &str, want: &str) {
     }
 }
 
-/// The last line of each item waiting in a queue view.
 fn waiting(view: &Value) -> Vec<String> {
     view["items"]
         .as_array()
@@ -448,8 +411,6 @@ async fn an_owner_ends_its_sessions_gracefully_and_never_mid_flight() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
-    // Its agent left a background job running (Claude's Bash tool: a
-    // session of its own, outside the terminal's).
     std::fs::write(hub.root.join("log/spawn-next"), "").unwrap();
     let idle = hub.claude("idle", Some(&lead), json!({})).await;
     let job: u32 = std::fs::read_to_string(idle.path("bg"))
@@ -470,8 +431,6 @@ async fn an_owner_ends_its_sessions_gracefully_and_never_mid_flight() {
         agent.turn().await;
     }
 
-    // Nobody ends itself; force is the operator's; graceful needs its
-    // final prompt.
     let (error, said) = lead
         .tool("end_session", json!({"to": lead.id, "final_prompt": "x"}))
         .await;
@@ -487,8 +446,6 @@ async fn an_owner_ends_its_sessions_gracefully_and_never_mid_flight() {
     let (error, said) = lead.tool("end_session", json!({"to": "idle"})).await;
     assert!(error && said.contains("needs final_prompt"), "{said}");
 
-    // At rest: its final prompt goes now, and once that turn is over it
-    // ends.
     let said = lead
         .ok(
             "end_session",
@@ -512,7 +469,6 @@ async fn an_owner_ends_its_sessions_gracefully_and_never_mid_flight() {
         idle.typed()
     );
     phase_is(&hub, &idle.id, "final_turn").await;
-    // While it ends it takes no more messages.
     let (error, said) = other
         .tool("message_session", json!({"to": "idle", "text": "hi"}))
         .await;
@@ -526,7 +482,6 @@ async fn an_owner_ends_its_sessions_gracefully_and_never_mid_flight() {
     assert_eq!(view["ended"]["mode"], "graceful");
     hub.told(&lead, &format!("idle (id {}) ended", idle.id))
         .await;
-    // The job went with it.
     let deadline = Instant::now() + WAIT;
     while alive(job) {
         assert!(
@@ -547,8 +502,6 @@ async fn an_owner_ends_its_sessions_gracefully_and_never_mid_flight() {
         "the asker's log has it too"
     );
 
-    // Working: its queue is set aside (its other sender told), and it
-    // ends only once its turn is over and no tool call or subagent runs.
     busy.hook("UserPromptSubmit", json!({"prompt": "work"}))
         .await;
     let said = other
@@ -614,8 +567,6 @@ async fn an_owner_ends_its_sessions_gracefully_and_never_mid_flight() {
         "running",
         "a running subagent keeps it"
     );
-    // A background subagent's end wakes its agent for a turn: still not
-    // at rest until that turn is over.
     busy.hook("SubagentStop", json!({"agent_id": "sub1"})).await;
     sleep(WOULD_HAVE).await;
     assert_eq!(hub.session(&busy.id).await["state"], "running");
@@ -627,10 +578,8 @@ async fn an_owner_ends_its_sessions_gracefully_and_never_mid_flight() {
     busy.hook("Stop", json!({})).await;
     let view = hub.ended(&busy.id).await;
     assert_eq!(view["ended"]["by"]["id"], lead.id.as_str());
-    // Ended: the set-aside messages went with it.
     assert!(waiting(&hub.queue(&busy.id).await).is_empty());
 
-    // The operator's kill is recorded as theirs.
     let (status, _) = hub
         .call(
             reqwest::Method::POST,
@@ -650,7 +599,6 @@ async fn senders_see_and_cancel_only_their_own_messages_and_priority_goes_first(
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let other = hub.claude("other", Some(&lead), json!({})).await;
-    // Not the lead's: its messages wait for the turn like the others.
     let worker = hub.claude("worker", None, json!({})).await;
     for agent in [&lead, &other, &worker] {
         agent.turn().await;
@@ -678,7 +626,6 @@ async fn senders_see_and_cancel_only_their_own_messages_and_priority_goes_first(
         )
         .await;
     assert!(said.contains("#2 in its queue"), "{said}");
-    // A topic keeps it its own item (untopical, it would join L1).
     lead.ok(
         "message_session",
         json!({"to": "worker", "text": "L2", "topic": "later"}),
@@ -703,7 +650,6 @@ async fn senders_see_and_cancel_only_their_own_messages_and_priority_goes_first(
         "the sender is recorded"
     );
 
-    // Each sees only its own.
     let mine = lead.ok("queued_messages", json!({"to": "worker"})).await;
     assert!(
         mine.starts_with("3 messages of yours wait for worker"),
@@ -719,7 +665,6 @@ async fn senders_see_and_cancel_only_their_own_messages_and_priority_goes_first(
     let theirs = other.ok("queued_messages", json!({"to": "worker"})).await;
     assert!(theirs.starts_with("2 messages of yours wait"), "{theirs}");
 
-    // Each cancels only its own.
     let (error, said) = other
         .tool(
             "cancel_message",
@@ -745,12 +690,10 @@ async fn senders_see_and_cancel_only_their_own_messages_and_priority_goes_first(
             .any(|k| k == "queue.cancelled")
     );
 
-    // The priority message goes first, at the turn boundary.
     sleep(WOULD_HAVE).await;
     assert!(!worker.typed().contains("OP1"), "never mid-turn");
     worker.hook("Stop", json!({})).await;
     worker.typed_has("OP1").await;
-    // The rest wait for the next turn.
     let deadline = Instant::now() + WAIT;
     while waiting(&hub.queue(&worker.id).await) != ["O1"] {
         assert!(Instant::now() < deadline, "{}", hub.queue(&worker.id).await);
@@ -766,7 +709,6 @@ async fn a_newer_message_on_a_topic_supersedes_the_older_one() {
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let other = hub.claude("other", Some(&lead), json!({})).await;
-    // Not the lead's: its messages wait for the turn like the others.
     let worker = hub.claude("worker", None, json!({})).await;
     for agent in [&lead, &other, &worker] {
         agent.turn().await;
@@ -792,8 +734,6 @@ async fn a_newer_message_on_a_topic_supersedes_the_older_one() {
         .unwrap()
         .to_owned();
 
-    // Unread: replaced in place, same id and place; another sender's
-    // message on the same topic is its own.
     let said = lead
         .ok(
             "message_session",
@@ -802,7 +742,6 @@ async fn a_newer_message_on_a_topic_supersedes_the_older_one() {
         .await;
     assert!(said.starts_with("Replaced your unread message"), "{said}");
     assert!(said.contains("still #1 in its queue"), "{said}");
-    // Its sender sees what the agent will now never read.
     let (_, replaced) = said
         .split_once("--- replaced, unread ---\n")
         .expect("the replaced text is shown");
@@ -831,13 +770,11 @@ async fn a_newer_message_on_a_topic_supersedes_the_older_one() {
     assert_eq!(event["body"]["from"], lead.id.as_str(), "{log}");
     assert_eq!(event["body"]["topic"], "ruling:capture");
     assert_eq!(event["body"]["replaced"], true);
-    // The sender's view lists every target with topics.
     let mine = lead.ok("queued_messages", json!({})).await;
     assert!(mine.starts_with("2 messages of yours wait"), "{mine}");
     assert!(mine.contains("worker (id"), "{mine}");
     assert!(mine.contains("topic ruling:capture, sent"), "{mine}");
 
-    // Read: the next one on the topic says it supersedes it.
     worker.hook("Stop", json!({})).await;
     worker.typed_has("keep capturing until 12:00").await;
     worker
@@ -864,7 +801,6 @@ async fn a_newer_message_on_a_topic_supersedes_the_older_one() {
     assert!(lines[0].starts_with("From lead"), "{text}");
     assert!(lines[2].starts_with("superseded: ruling:capture"), "{text}");
 
-    // A bad topic is refused; no topic is today's message.
     let (error, said) = lead
         .tool(
             "message_session",
@@ -873,7 +809,6 @@ async fn a_newer_message_on_a_topic_supersedes_the_older_one() {
         .await;
     assert!(error && said.contains("topic"), "{said}");
 
-    // The operator's topics are its own, replaced the same way.
     let path = format!("/api/sessions/{}/queue", worker.id);
     for text in ["op first", "op second"] {
         let (status, _) = hub
@@ -894,9 +829,6 @@ async fn a_newer_message_on_a_topic_supersedes_the_older_one() {
     );
 }
 
-/// Wait until the log holds an event of each of `kinds` (`family`: its
-/// filter family); the kinds it holds. Events reach the log at its next
-/// flush, not at once.
 async fn log_has(hub: &TestHub, family: &str, kinds: &[&str]) -> Vec<String> {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -936,7 +868,6 @@ async fn leases_wait_in_line_wake_a_long_wait_and_end_with_their_holder() {
         )
         .await;
     assert!(said.starts_with("Granted l"), "{said}");
-    // Not free, and no wait asked: answered at once.
     let said = w2
         .ok(
             "lease",
@@ -945,7 +876,6 @@ async fn leases_wait_in_line_wake_a_long_wait_and_end_with_their_holder() {
         .await;
     assert!(said.starts_with("Not free: held by l"), "{said}");
     assert!(said.contains("w1"), "{said}");
-    // A wait inside the call that runs out: out of line.
     let said = w2
         .ok(
             "lease",
@@ -959,7 +889,6 @@ async fn leases_wait_in_line_wake_a_long_wait_and_end_with_their_holder() {
             .unwrap()
             .is_empty()
     );
-    // A longer wait goes on after the call: the grant is a prompt.
     let said = w2
         .ok(
             "lease",
@@ -967,7 +896,6 @@ async fn leases_wait_in_line_wake_a_long_wait_and_end_with_their_holder() {
         )
         .await;
     assert!(said.starts_with("Waiting: #1 in line"), "{said}");
-    // Only the holder (or its owner) releases it.
     let (error, said) = w2
         .tool(
             "lease",
@@ -1000,7 +928,6 @@ async fn leases_wait_in_line_wake_a_long_wait_and_end_with_their_holder() {
     let list = lead.ok("lease", json!({"action": "list"})).await;
     assert!(list.contains("cpu:quiet w2 (exclusive"), "{list}");
 
-    // A process holder: the operator's API, ended when its process is.
     let (status, got) = hub
         .call(
             reqwest::Method::POST,
@@ -1020,7 +947,6 @@ async fn leases_wait_in_line_wake_a_long_wait_and_end_with_their_holder() {
         sleep(Duration::from_millis(100)).await;
     }
 
-    // Its holder ends: the lease goes.
     let (status, _) = hub
         .call(
             reqwest::Method::DELETE,
@@ -1068,8 +994,6 @@ async fn a_process_asking_for_a_lease_its_ancestor_holds_fails_at_once() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{got}");
-    // A child of the holder (a test its suite runs) asks for it too,
-    // ready to wait an hour: refused at once, naming the holder.
     let mut child = std::process::Command::new("sleep")
         .arg("30")
         .spawn()
@@ -1172,8 +1096,6 @@ async fn a_stuck_lease_holder_is_on_needs_you_and_released_from_there() {
         json!({"filter": "children kind=lease", "prompt": "a lease your worker waits on is stuck"}),
     )
     .await;
-    // The holder: a suite runner whose child is stuck (in its own process
-    // group, as a shell command is).
     use std::os::unix::process::CommandExt;
     let mut holder = std::process::Command::new("sh")
         .args(["-c", "sleep 61 & wait"])
@@ -1200,8 +1122,6 @@ async fn a_stuck_lease_holder_is_on_needs_you_and_released_from_there() {
         )
         .await;
     assert!(said.starts_with("Waiting"), "{said}");
-    // Past the threshold: a hold on Needs you says who holds it, what its
-    // process does, and who waits.
     let hold = || async {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -1227,7 +1147,6 @@ async fn a_stuck_lease_holder_is_on_needs_you_and_released_from_there() {
         assert!(question.contains(needle), "{needle}: {question}");
     }
     assert_eq!(found["answers"], json!(["release", "keep waiting"]));
-    // The inspector's lease view says so too, and the lead's watch fires.
     let leases = hub.session(&w1.id).await["leases"].clone();
     assert_eq!(
         leases["stuck"][0]["lease"]["resource"], "cpu:test-suite",
@@ -1237,7 +1156,6 @@ async fn a_stuck_lease_holder_is_on_needs_you_and_released_from_there() {
     lead.typed_has("a lease your worker waits on is stuck")
         .await;
 
-    // Keep waiting: gone until another threshold passes.
     let answer = |id: String, answer: &'static str| {
         let hub = &hub;
         async move {
@@ -1255,8 +1173,6 @@ async fn a_stuck_lease_holder_is_on_needs_you_and_released_from_there() {
     assert!(got.to_string().contains("keeping"), "{got}");
     let holds = hub.get("/api/holds").await.to_string();
     assert!(!holds.contains("cpu:test-suite stuck"), "{holds}");
-    // Back after it, then released: the lease is broken, the holder's
-    // process group ends, and the waiter is granted.
     let again = hold().await;
     let (status, got) = answer(again["id"].as_str().unwrap().to_owned(), "release").await;
     assert_eq!(status, StatusCode::OK, "{got}");
@@ -1300,7 +1216,6 @@ async fn leases_and_waits_outlive_a_restart() {
     let view = hub.get("/api/leases").await;
     assert_eq!(view["leases"][0]["id"], first["lease"]["id"], "{view}");
     assert_eq!(view["waiters"][0]["id"], waiter.as_str(), "{view}");
-    // Released by its holder: the wait is granted, collected by its id.
     let (status, _) = hub
         .call(
             reqwest::Method::POST,
@@ -1317,7 +1232,6 @@ async fn leases_and_waits_outlive_a_restart() {
         .await;
     assert_eq!(got["state"], "granted", "{got}");
     assert_eq!(got["lease"]["holder"]["host"], "elsewhere");
-    // Someone else's lease: refused without break, broken with it.
     let id = got["lease"]["id"].as_str().unwrap();
     let (status, _) = hub
         .call(
@@ -1338,7 +1252,6 @@ async fn leases_and_waits_outlive_a_restart() {
     log_has(&hub, "lease", &["lease.broken"]).await;
 }
 
-/// `git` in `dir`, its trimmed output.
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .arg("-C")
@@ -1396,7 +1309,6 @@ async fn a_burst_of_messages_to_a_busy_session_is_one_prompt() {
         "{joined}"
     );
     assert_eq!(joined.matches("From lead").count(), 1, "{joined}");
-    // Its turn ends: the lead's burst goes in as one prompt.
     busy.hook("Stop", json!({})).await;
     busy.typed_has("-- and then, from the same session:").await;
 }
@@ -1404,7 +1316,6 @@ async fn a_burst_of_messages_to_a_busy_session_is_one_prompt() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_requested_review_starts_a_reviewer_child_at_the_head() {
     let mut hub = TestHub::start().await;
-    // The workspace folder itself is the repo the lead works in.
     let repo = hub.root.join("repo");
     std::fs::remove_dir_all(repo.join(".git")).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
@@ -1419,7 +1330,6 @@ async fn a_requested_review_starts_a_reviewer_child_at_the_head() {
     lead.turn().await;
     hub.policy(&lead, "allowed").await;
 
-    // Not a range: refused, nothing started.
     let (error, said) = lead
         .tool("request_review", json!({"base": shas[2], "head": shas[0]}))
         .await;
@@ -1442,10 +1352,8 @@ async fn a_requested_review_starts_a_reviewer_child_at_the_head() {
         .await
         .expect("the reviewer session");
     assert_eq!(reviewer["opened_by"], lead.id.as_str(), "{reviewer}");
-    // Its worktree is checked out at the head under review.
     let dir = PathBuf::from(reviewer["worktree"]["path"].as_str().unwrap());
     assert_eq!(git(&dir, &["rev-parse", "HEAD"]), shas[2]);
-    // Its verdict comes back through the lead's children watch.
     let watches = hub.get(&format!("/api/watches?session={}", lead.id)).await;
     assert_eq!(
         watches["watches"][0]["filter"]["children"],
@@ -1477,8 +1385,6 @@ async fn a_requested_reviewer_is_not_the_author_of_the_head_it_was_cut_at() {
         agent.turn().await;
     }
 
-    // A worker reviewing the commit it made on its own branch is still its
-    // author.
     let wt = PathBuf::from(
         hub.session(&worker.id).await["worktree"]["path"]
             .as_str()
@@ -1495,7 +1401,6 @@ async fn a_requested_reviewer_is_not_the_author_of_the_head_it_was_cut_at() {
         .await;
     assert!(said.contains("you are its author"), "{said}");
 
-    // So is one cut at a commit that commits on top of it.
     let pinned = hub
         .claude(
             "pinned",
@@ -1520,8 +1425,6 @@ async fn a_requested_reviewer_is_not_the_author_of_the_head_it_was_cut_at() {
         .await;
     assert!(said.contains("you are its author"), "{said}");
 
-    // A successor cut at its replaced predecessor's head carries that work
-    // on: still its author, though the predecessor's record is gone.
     lead.ok(
         "replace_session",
         json!({"to": "worker", "name": "worker-2", "prompt": "Carry on.",
@@ -1543,8 +1446,6 @@ async fn a_requested_reviewer_is_not_the_author_of_the_head_it_was_cut_at() {
         .await;
     assert!(said.contains("you are its author"), "{said}");
 
-    // The lead's own commit on main, with no worktree session holding it:
-    // the reviewer it asks for is cut at that head, yet its review covers.
     std::fs::write(repo.join("f"), "1\n").unwrap();
     git(&repo, &["commit", "-q", "-am", "c1"]);
     let head = git(&repo, &["rev-parse", "HEAD"]);
@@ -1574,8 +1475,6 @@ async fn a_requested_reviewer_is_not_the_author_of_the_head_it_was_cut_at() {
         .await;
     assert!(said.starts_with("ok: all 1 commit"), "{said}");
 
-    // A reviewer that hands its review on: its successor, in the same
-    // worktree, is no more the author than it was.
     std::fs::write(repo.join("f"), "2\n").unwrap();
     git(&repo, &["commit", "-q", "-am", "c2"]);
     let next_head = git(&repo, &["rev-parse", "HEAD"]);
@@ -1652,8 +1551,6 @@ async fn a_change_gets_three_review_rounds_then_goes_to_the_operator() {
             .to_owned()
     };
 
-    // Round 1 sends it back; asked again on the same base, the next
-    // reviewer is told it is round 2, about those findings.
     let said = rev
         .ok(
             "record_review",
@@ -1695,7 +1592,6 @@ async fn a_change_gets_three_review_rounds_then_goes_to_the_operator() {
     assert!(said.contains("Round 3 of 3 and still not ready"), "{said}");
     let third = id_of(&said);
 
-    // A fourth round is refused until the operator rules to go on.
     let (error, said) = lead
         .tool(
             "request_review",
@@ -1712,7 +1608,6 @@ async fn a_change_gets_three_review_rounds_then_goes_to_the_operator() {
         .await;
     assert!(said.contains("Round 4 of 3"), "{said}");
 
-    // Low findings alone pass: coverage holds, the fixes are follow-ups.
     let said = rev
         .ok(
             "record_review",
@@ -1763,7 +1658,6 @@ async fn reviews_are_recorded_by_sha_and_coverage_says_what_is_missing() {
         .await;
     assert!(said.starts_with("Recorded review r"), "{said}");
     assert!(said.contains("(2 commits): READY, 2 findings"), "{said}");
-    // A report outside the session's directories is refused.
     let (error, said) = rev
         .tool(
             "record_review",
@@ -1772,7 +1666,6 @@ async fn reviews_are_recorded_by_sha_and_coverage_says_what_is_missing() {
         )
         .await;
     assert!(error && said.contains("outside"), "{said}");
-    // base must be an ancestor of head.
     let (error, said) = rev
         .tool(
             "record_review",
@@ -1800,7 +1693,6 @@ async fn reviews_are_recorded_by_sha_and_coverage_says_what_is_missing() {
         .await;
     assert!(said.starts_with("ok: all 2 commits"), "{said}");
 
-    // By SHA, with the hub's copy of the report.
     let found = hub
         .get(&format!(
             "/api/verdicts?repo={}&sha={}",
@@ -1814,7 +1706,6 @@ async fn reviews_are_recorded_by_sha_and_coverage_says_what_is_missing() {
     let stored = review["report"]["stored"].as_str().unwrap();
     assert!(std::fs::read_to_string(stored).unwrap().contains("fine"));
 
-    // The operator's NOT_READY follow-up uncovers; retracting it covers again.
     let (status, follow) = hub
         .call(
             reqwest::Method::POST,
@@ -1895,7 +1786,6 @@ async fn an_end_closes_its_worktree_only_when_nothing_is_lost() {
     let messy_wt = dir_of(&hub.session(&messy.id).await);
     std::fs::write(messy_wt.join("notes.md"), "unsaved").unwrap();
 
-    // The checklist: nothing ends.
     let said = lead
         .ok(
             "end_session",
@@ -1913,8 +1803,6 @@ async fn an_end_closes_its_worktree_only_when_nothing_is_lost() {
     assert!(said.contains("clean build: allowed"), "{said}");
     assert_eq!(hub.session(&worker.id).await["state"], "running");
 
-    // Ended with cleanups: the report is kept, the build and worktree
-    // go, the branch stays (its commit is nowhere else).
     lead.ok(
         "end_session",
         json!({"to": "worker", "mode": "at_rest",
@@ -1959,8 +1847,6 @@ async fn an_end_closes_its_worktree_only_when_nothing_is_lost() {
     assert!(text.contains("shipped x"), "{text}");
     hub.told(&lead, "closed worker").await;
 
-    // The operator's close: refused while untracked work would be lost,
-    // and the work stays.
     let (status, done) = hub
         .call(
             reqwest::Method::POST,
@@ -2001,7 +1887,6 @@ async fn a_session_starts_and_is_replaced_inside_an_adopted_worktree() {
     lead.turn().await;
     hub.policy(&lead, "allowed").await;
 
-    // Not tracked: a folder outside the workspace is refused.
     let (error, said) = lead
         .tool(
             "start_session",
@@ -2029,7 +1914,6 @@ async fn a_session_starts_and_is_replaced_inside_an_adopted_worktree() {
     w1.env(None).await;
     w1.turn().await;
 
-    // Its replacement, named the same folder, runs there too.
     lead.ok(
         "replace_session",
         json!({"to": "w1", "name": "w2", "prompt": "carry on", "folder": wt,
@@ -2086,7 +1970,6 @@ async fn a_worktree_made_with_plain_git_is_adopted_and_closed_by_the_rules() {
     let lead = hub.claude("lead", None, json!({})).await;
     lead.turn().await;
 
-    // Not tracked yet: listed.
     let view = hub.get("/api/changes?untracked=1").await;
     let untracked: Vec<String> = view["untracked"]
         .as_array()
@@ -2124,8 +2007,6 @@ async fn a_worktree_made_with_plain_git_is_adopted_and_closed_by_the_rules() {
         "{view}"
     );
 
-    // Closed by the rules: untracked work refuses; once clean it goes and
-    // its unmerged branch stays.
     std::fs::write(old.join("notes"), "x").unwrap();
     let path = format!("/api/changes/{}/close", change["id"].as_str().unwrap());
     let remove = || Some(json!({"worktree": "remove"}));
@@ -2134,7 +2015,6 @@ async fn a_worktree_made_with_plain_git_is_adopted_and_closed_by_the_rules() {
     assert_eq!(done["close"]["worktree"]["outcome"], "refused", "{done}");
     assert!(old.join("notes").exists());
     std::fs::remove_file(old.join("notes")).unwrap();
-    // Its linked session still runs: refused too.
     let (_, done) = hub.call(reqwest::Method::POST, &path, remove()).await;
     assert_eq!(
         done["close"]["worktree"]["why"], "lead also work there",
@@ -2189,21 +2069,17 @@ async fn a_replaced_leads_successor_hears_its_children() {
     .await;
     lead.typed_has("Wrap up.").await;
     lead.turn().await;
-    // Its starter replaced it: it ends and leaves the hub.
     hub.gone(&lead.id).await;
     let next = hub.named("lead-2").await.expect("the successor started");
     let next = hub.agent(&next);
     next.env(None).await;
     next.turn().await;
-    // The successor watches the children it took over.
     let watches = hub.get(&mine(&next.id)).await;
     assert_eq!(
         watches["watches"][0]["filter"]["children"],
         next.id.as_str(),
         "{watches}"
     );
-    // The child's report reaches it (a question wakes at once; a plain
-    // finish waits out the watch's pace).
     kid.hook(
         "Stop",
         json!({"last_assistant_message": "Outcome: done, branch kid at abc. Merge it?"}),
@@ -2222,7 +2098,6 @@ async fn what_waits_for_a_lead_goes_to_its_successor() {
     for agent in [&top, &lead, &peer] {
         agent.turn().await;
     }
-    // Replaced while working: the set-aside message goes to the successor.
     lead.hook("UserPromptSubmit", json!({"prompt": "work"}))
         .await;
     let said = peer
@@ -2255,7 +2130,6 @@ async fn what_waits_for_a_lead_goes_to_its_successor() {
     next.turn().await;
     next.typed_has("the schema moved").await;
 
-    // Handed off: what waited for it waits for the session that continues.
     next.hook("UserPromptSubmit", json!({"prompt": "work"}))
         .await;
     peer.ok(
@@ -2303,7 +2177,6 @@ async fn a_turn_stopped_by_a_rate_limit_is_woken_when_it_resets() {
             json!({"error": "rate_limit", "error_details": "5-hour limit reached"}),
         )
         .await;
-    // A one-shot resume, in the fallback's 15 minutes (no window said when).
     let deadline = Instant::now() + WAIT;
     let watch = loop {
         let listed = hub.get(&mine).await;
@@ -2319,12 +2192,10 @@ async fn a_turn_stopped_by_a_rate_limit_is_woken_when_it_resets() {
         .timestamp();
     let ahead = next - chrono::Utc::now().timestamp();
     assert!((14 * 60..=15 * 60).contains(&ahead), "{ahead} s: {watch}");
-    // Hit again: still one.
     agent
         .hook("StopFailure", json!({"error": "rate_limit"}))
         .await;
     assert_eq!(hub.get(&mine).await["watches"].as_array().unwrap().len(), 1);
-    // A prompt reaches it first: the resume is moot.
     agent
         .hook("UserPromptSubmit", json!({"prompt": "go on"}))
         .await;
@@ -2367,13 +2238,11 @@ async fn the_operator_puts_a_session_under_a_lead_and_back() {
         lead.id.as_str(),
         "{watches}"
     );
-    // Not a loop, not itself.
     let (status, said) = put(&lead.id, json!("solo")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
     assert!(said.to_string().contains("loop"), "{said}");
     let (status, _) = put(&solo.id, json!("solo")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    // Undo: back on its own.
     let (status, view) = put(&solo.id, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{view}");
     assert!(view["parent"].is_null(), "{view}");
@@ -2406,14 +2275,12 @@ async fn a_session_its_starter_ends_or_replaces_leaves_the_hub() {
             }
         }
     };
-    // Ended by its starter: off the hub once it ended, the starter told.
     lead.ok("end_session", json!({"to": "done", "mode": "at_rest"}))
         .await;
     gone(done.id.clone()).await;
     hub.told(&lead, "removed it from the hub").await;
     let kinds = hub.kinds(&done.id).await;
     assert!(kinds.iter().any(|k| k == "session.ended"), "{kinds:?}");
-    // Replaced: the old one leaves, its successor carries on.
     lead.ok(
         "replace_session",
         json!({"to": "old", "name": "new", "prompt": "Goal: go on.", "final_prompt": "Stop."}),
@@ -2435,7 +2302,6 @@ async fn a_time_watch_wakes_its_owner_and_passes_to_its_successor() {
     lead.turn().await;
     old.turn().await;
 
-    // Once, soon: it fires, then it is gone.
     let said = old
         .ok(
             "watch",
@@ -2446,7 +2312,6 @@ async fn a_time_watch_wakes_its_owner_and_passes_to_its_successor() {
     assert!(said.contains("survives hub restarts"), "{said}");
     old.typed_has("check the captures are done").await;
     old.typed_has("] due ").await;
-    // (The lead's own children watch, armed when it started old, stays.)
     let deadline = Instant::now() + WAIT;
     while !hub.get(&format!("/api/watches?session={}", old.id)).await["watches"]
         .as_array()
@@ -2457,7 +2322,6 @@ async fn a_time_watch_wakes_its_owner_and_passes_to_its_successor() {
         sleep(Duration::from_millis(100)).await;
     }
 
-    // Refused: both a filter and a time, too short a period, the past.
     for (args, why) in [
         (
             json!({"filter": "children", "at": "+1h", "prompt": "x"}),
@@ -2473,7 +2337,6 @@ async fn a_time_watch_wakes_its_owner_and_passes_to_its_successor() {
         assert!(error && said.contains(why), "{said}");
     }
 
-    // A repeating one survives a restart and passes to the successor.
     old.turn().await;
     old.ok("watch", json!({"every": "6h", "prompt": "rotate the logs"}))
         .await;
@@ -2538,8 +2401,6 @@ async fn ownership_passes_on_and_any_agent_ends_or_gives_any_session() {
         agent.turn().await;
     }
 
-    // Not its own: any agent ends any running agent session at once, and
-    // its owner is told. An operator-started one too.
     let said = lead
         .ok("end_session", json!({"to": "stranger", "mode": "at_rest"}))
         .await;
@@ -2555,8 +2416,6 @@ async fn ownership_passes_on_and_any_agent_ends_or_gives_any_session() {
         .await;
     lead.turn().await;
 
-    // The handoff's successor takes over at once (the old lead stays on
-    // the hub): its children, its watches, and a brief of them.
     let next = hub
         .post(
             &format!("/api/sessions/{}/continue", lead.id),
@@ -2594,7 +2453,6 @@ async fn ownership_passes_on_and_any_agent_ends_or_gives_any_session() {
         "{watches}"
     );
     assert!(argv.contains("no need to tell them you lead now"), "{argv}");
-    // The old lead is fenced: it may only pass things to its successor.
     let (refused, why) = lead
         .tool("message_session", json!({"to": "worker", "text": "stop"}))
         .await;
@@ -2614,7 +2472,6 @@ async fn ownership_passes_on_and_any_agent_ends_or_gives_any_session() {
     .await;
     lead2.typed_has("Notes: the bench is at 41%.").await;
     lead2.turn().await;
-    // A worker's message to the old lead reaches the new one.
     let said = worker
         .ok(
             "message_session",
@@ -2637,8 +2494,6 @@ async fn ownership_passes_on_and_any_agent_ends_or_gives_any_session() {
     assert_eq!(status, StatusCode::ACCEPTED);
     hub.ended(&lead.id).await;
 
-    // Given away by a session that does not own it: the owner is told,
-    // and the new owner hears its reports.
     let helper = hub.claude("helper", Some(&lead2), json!({})).await;
     helper.turn().await;
     let said = helper
@@ -2660,12 +2515,10 @@ async fn ownership_passes_on_and_any_agent_ends_or_gives_any_session() {
             .iter()
             .any(|k| k == "session.owner_changed")
     );
-    // Not into a loop: helper is under lead 2, so lead 2 cannot go under it.
     let (error, said) = helper
         .tool("give_session", json!({"to": "lead 2", "owner": "helper"}))
         .await;
     assert!(error && said.contains("that would be a loop"), "{said}");
-    // Its old owner ends it at once now; its new one is told.
     lead2.turn().await;
     let said = lead2
         .ok("end_session", json!({"to": "worker", "mode": "at_rest"}))
@@ -2708,7 +2561,6 @@ async fn a_session_given_to_the_operator_is_a_root() {
         .tool("give_session", json!({"to": "worker", "owner": "operator"}))
         .await;
     assert!(error && said.contains("the operator's already"), "{said}");
-    // The sidebar's undo puts the same value back, and takes it again.
     let (status, view) = hub
         .call(
             reqwest::Method::PUT,
@@ -2737,7 +2589,6 @@ async fn a_stored_not_owner_end_request_still_approves() {
     asker.turn().await;
     target.turn().await;
     let (asker_id, target_id) = (asker.id.clone(), target.id.clone());
-    // A request parked before ownership stopped gating ends.
     let hub = hub
         .restart(|doc| {
             for session in doc["sessions"].as_array_mut().unwrap() {
@@ -2776,9 +2627,6 @@ async fn a_stored_not_owner_end_request_still_approves() {
     assert_eq!(view["ended"]["by"]["id"], asker.id.as_str());
 }
 
-/// Approving a stored end request whose target was removed answers (not
-/// found, the asker told) and leaves the hub answering: the store is not
-/// held across the telling (it once was, and the hub froze for good).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approving_an_end_of_a_removed_session_drops_it_and_the_hub_answers() {
     let mut hub = TestHub::start().await;
@@ -2814,8 +2662,6 @@ async fn approving_an_end_of_a_removed_session_drops_it_and_the_hub_answers() {
     )
     .await
     .unwrap_or_else(|_| {
-        // A deadlocked hub never lets the runtime shut down: a panic here
-        // would hang the run, so say it on stderr (not captured) and stop.
         use std::io::Write as _;
         let _ = std::io::stderr().write_all(
             b"approving an end of a removed session never answered: the hub deadlocked\n",
@@ -2841,8 +2687,6 @@ async fn approving_an_end_of_a_removed_session_drops_it_and_the_hub_answers() {
     hub.told(&asker, "its session was removed").await;
 }
 
-/// `fw hub role` run with `agent`'s environment (as its helper agents
-/// would): its exit status, stdout, and stderr.
 async fn role_of(env: HashMap<String, String>, json: bool) -> (i32, String, String) {
     tokio::task::spawn_blocking(move || {
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -2858,7 +2702,6 @@ async fn role_of(env: HashMap<String, String>, json: bool) -> (i32, String, Stri
     .unwrap()
 }
 
-/// `agent`'s role once it answers `want` (the hub may be restoring it).
 async fn role_is(agent: &Agent, want: i32) -> String {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -2888,9 +2731,7 @@ async fn a_session_tells_whether_it_is_top_level_or_a_worker_as_its_record_says_
     for agent in [&lead, &worker, &other] {
         agent.turn().await;
     }
-    // A session the operator started: top-level.
     assert_eq!(role_is(&lead, ROLE_TOP_LEVEL).await, "top-level\n");
-    // A session another started: a worker, naming its lead.
     let said = role_is(&worker, ROLE_WORKER).await;
     assert_eq!(said, format!("worker: answers to lead (id {})\n", lead.id));
     let (code, out, _) = role_of(worker.env(None).await, true).await;
@@ -2900,7 +2741,6 @@ async fn a_session_tells_whether_it_is_top_level_or_a_worker_as_its_record_says_
         parsed,
         json!({"role": "worker", "lead": lead.id, "name": "lead"})
     );
-    // Given to another session: still a worker, now of that one.
     other
         .ok("give_session", json!({"to": "worker", "owner": "other"}))
         .await;
@@ -2909,31 +2749,26 @@ async fn a_session_tells_whether_it_is_top_level_or_a_worker_as_its_record_says_
         said,
         format!("worker: answers to other (id {})\n", other.id)
     );
-    // Given to the operator: top-level, at once (no relaunch).
     other
         .ok("give_session", json!({"to": "worker", "owner": "operator"}))
         .await;
     assert_eq!(role_is(&worker, ROLE_TOP_LEVEL).await, "top-level\n");
-    // A wrong secret is not answered: the role is unknown.
     let mut forged = worker.env(None).await;
     forged.insert(report::SECRET_ENV.to_owned(), "not-the-secret".to_owned());
     let (code, out, err) = role_of(forged, false).await;
     assert_eq!((code, out.as_str()), (ROLE_HUB_UNREACHABLE, ""), "{err}");
-    // Outside a hub session.
     let (code, _, err) = role_of(HashMap::new(), false).await;
     assert_eq!(code, ROLE_NOT_A_SESSION, "{err}");
     assert!(
         err.contains("not running inside a hub agent session"),
         "{err}"
     );
-    // The record outlives a restart: still read from it.
     let lead_id = lead.id.clone();
     let hub = hub.restart(|_| {}).await;
     let lead = hub.agent(&hub.session(&lead_id).await);
     let worker = hub.agent(&hub.session(&worker.id).await);
     assert_eq!(role_is(&lead, ROLE_TOP_LEVEL).await, "top-level\n");
     assert_eq!(role_is(&worker, ROLE_TOP_LEVEL).await, "top-level\n");
-    // The hub down: a distinct status, nothing on stdout.
     let env = lead.env(None).await;
     let mut hub = hub;
     let _ = hub.stop.take().unwrap().send(());
@@ -2950,7 +2785,6 @@ async fn a_session_tells_whether_it_is_top_level_or_a_worker_as_its_record_says_
     assert!(err.contains("the hub did not answer"), "{err}");
 }
 
-/// Session `sid`'s view once its `parent` (and `fw.parent`) reads `want`.
 async fn parent_is(hub: &TestHub, sid: &str, want: Option<&str>) -> Value {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -2975,7 +2809,6 @@ async fn a_given_session_moves_under_its_new_owner_and_stays_there() {
     new.turn().await;
     parent_is(&hub, &worker.id, Some(&old.id)).await;
 
-    // Given: its parent is the new owner; who started it stays history.
     old.ok("give_session", json!({"to": "worker", "owner": "new lead"}))
         .await;
     let view = parent_is(&hub, &worker.id, Some(&new.id)).await;
@@ -2989,7 +2822,6 @@ async fn a_given_session_moves_under_its_new_owner_and_stays_there() {
     let theirs = old.ok("list_sessions", json!({"mine": true})).await;
     assert!(!theirs.contains("worker (id"), "{theirs}");
 
-    // The old lead removed: nothing changes for the new one.
     let (status, _) = hub
         .call(
             reqwest::Method::DELETE,
@@ -3010,7 +2842,6 @@ async fn a_given_session_moves_under_its_new_owner_and_stays_there() {
         "{status_text}"
     );
 
-    // Its `children` watch wakes the new lead.
     new.ok(
         "watch",
         json!({"filter": "children state=done", "prompt": "children finished"}),
@@ -3020,7 +2851,6 @@ async fn a_given_session_moves_under_its_new_owner_and_stays_there() {
     hub.told(&new, "children finished").await;
     hub.told(&new, " worker (").await;
 
-    // Its owner removed too, and its opener gone: a root.
     let (status, _) = hub
         .call(
             reqwest::Method::DELETE,
@@ -3044,7 +2874,6 @@ async fn records_from_before_owners_and_labels_get_their_parent() {
     lead.ok("give_session", json!({"to": "given", "owner": "other"}))
         .await;
     parent_is(&hub, &given.id, Some(&other.id)).await;
-    // Their records as an older hub wrote them: no labels; one never given.
     let (worker_id, given_id) = (worker.id.clone(), given.id.clone());
     let hub = hub
         .restart(|doc| {
@@ -3125,7 +2954,6 @@ async fn a_replacement_starts_its_successor_then_ends_the_old_one() {
         .await;
     assert_eq!(snap["session"]["continued_by"], new["id"]);
 
-    // Under an ask start policy the whole replacement is one approval.
     hub.policy(&lead, "ask").await;
     successor.turn().await;
     let said = lead
@@ -3185,7 +3013,6 @@ async fn a_successor_that_does_not_start_leaves_the_old_one_running() {
     )
     .await;
     assert_eq!(waiting(&hub.queue(&old.id).await), ["Stop."]);
-    // Its start becomes impossible meanwhile.
     let made = hub.session(&lead.id).await["starts_made"].as_u64().unwrap();
     let mut tunables = hub.hub.tunables();
     tunables.agent_starts.max_total = usize::try_from(made).unwrap();
@@ -3200,8 +3027,6 @@ async fn a_successor_that_does_not_start_leaves_the_old_one_running() {
     assert!(view["ending"].is_null(), "{view}");
     assert!(view["ended"].is_null(), "{view}");
     assert!(hub.named("new").await.is_none());
-    // The set-aside message is back: waiting, or already typed in (old
-    // rests, so the queue may deliver it before this looks).
     let queue = hub.queue(&old.id).await;
     let kept: Vec<&str> = queue["items"]
         .as_array()
@@ -3244,8 +3069,6 @@ async fn an_end_survives_a_restart_and_one_that_never_settles_is_called_off() {
     .await;
     let request = hub.session(&old.id).await["ending"]["id"].clone();
     let before = old.env(None).await[report::SECRET_ENV].clone();
-    // A restart (a live upgrade's too) carries the end on; its deadline
-    // is brought near here so the test does not wait an hour.
     let soon = (chrono::Utc::now() + chrono::Duration::seconds(8)).to_rfc3339();
     let old_id = old.id.clone();
     let hub = hub
@@ -3263,8 +3086,6 @@ async fn an_end_survives_a_restart_and_one_that_never_settles_is_called_off() {
     old.env(Some(&before)).await;
     let view = hub.session(&old.id).await;
     assert_eq!(view["ending"]["id"], request, "{view}");
-    // It never comes back to rest: the end is called off at the deadline,
-    // the successor never starts, and the set-aside message is back.
     let deadline = Instant::now() + WAIT;
     loop {
         let view = hub.session(&old.id).await;
@@ -3286,11 +3107,8 @@ async fn an_end_survives_a_restart_and_one_that_never_settles_is_called_off() {
     hub.told(&lead, "new was not started").await;
 }
 
-/// Wait until session `agent` runs a new process (a relaunch; the old
-/// secret was `previous`): its environment.
 async fn respawned(hub: &TestHub, agent: &Agent, previous: &str) -> HashMap<String, String> {
     let env = agent.env(Some(previous)).await;
-    // The hub records it running (and no longer stale) once spawned.
     let deadline = Instant::now() + WAIT;
     loop {
         let view = hub.session(&agent.id).await;
@@ -3302,7 +3120,6 @@ async fn respawned(hub: &TestHub, agent: &Agent, previous: &str) -> HashMap<Stri
     }
 }
 
-/// The argv of session `agent`'s current process.
 fn argv(agent: &Agent) -> Vec<String> {
     String::from_utf8_lossy(&std::fs::read(agent.path("argv")).unwrap())
         .split('\0')
@@ -3318,7 +3135,6 @@ async fn an_upgrade_relaunches_agents_at_rest_and_never_interrupts_busy_ones() {
     let busy = hub.claude("busy", None, json!({})).await;
     let kept = hub.claude("kept", None, json!({})).await;
     let fresh = hub.claude("fresh", None, json!({})).await;
-    // `fresh` has no conversation to resume yet.
     std::fs::remove_file(&fresh.transcript).unwrap();
     idle.turn().await;
     busy.hook("UserPromptSubmit", json!({"prompt": "long job"}))
@@ -3342,7 +3158,6 @@ async fn an_upgrade_relaunches_agents_at_rest_and_never_interrupts_busy_ones() {
     };
     let (idle_secret, busy_secret, kept_secret, fresh_secret) =
         (secret(&idle), secret(&busy), secret(&kept), secret(&fresh));
-    // A prompt waits in the busy one's queue for its turn to end.
     hub.post(
         &format!("/api/sessions/{}/queue", busy.id),
         json!({ "text": "AFTER-UPGRADE" }),
@@ -3352,7 +3167,6 @@ async fn an_upgrade_relaunches_agents_at_rest_and_never_interrupts_busy_ones() {
     let (marked, _) = hub.hub.mark_stale("0.0.1");
     assert_eq!(marked, 4);
 
-    // At rest: relaunched at once, resuming its conversation in place.
     respawned(&hub, &idle, &idle_secret).await;
     let args = argv(&idle);
     let conversation = hub.session(&idle.id).await["agent_session_id"].clone();
@@ -3364,7 +3178,6 @@ async fn an_upgrade_relaunches_agents_at_rest_and_never_interrupts_busy_ones() {
     let view = hub.session(&idle.id).await;
     assert_eq!(view["state"], "running", "{view}");
     assert!(view["stale"].is_null(), "{view}");
-    // The timeline says so (recorded once the new process is up).
     let deadline = Instant::now() + WAIT;
     while !hub
         .kinds(&idle.id)
@@ -3377,16 +3190,13 @@ async fn an_upgrade_relaunches_agents_at_rest_and_never_interrupts_busy_ones() {
     }
     idle.hook("SessionStart", json!({})).await;
 
-    // Busy: never interrupted, its prompt still queued.
     sleep(WOULD_HAVE).await;
     assert_eq!(secret(&busy), busy_secret);
     let view = hub.session(&busy.id).await;
     assert!(view["stale"].is_object(), "{view}");
     assert!(view["stale"]["held"].is_null(), "{view}");
-    // It says why it waits.
     assert_eq!(view["stale"]["waits"], "working", "{view}");
     assert!(!busy.typed().contains("AFTER-UPGRADE"));
-    // Opted out, nothing to resume: they keep the note, never relaunched.
     assert_eq!(secret(&kept), kept_secret);
     assert_eq!(secret(&fresh), fresh_secret);
     let view = hub.session(&kept.id).await;
@@ -3406,8 +3216,6 @@ async fn an_upgrade_relaunches_agents_at_rest_and_never_interrupts_busy_ones() {
         "{view}"
     );
 
-    // Its turn ends: relaunched before the queue delivers, so the prompt
-    // reaches the new process once it reports.
     busy.hook("Stop", json!({})).await;
     respawned(&hub, &busy, &busy_secret).await;
     let typed_before = busy.typed();
@@ -3422,9 +3230,6 @@ async fn an_upgrade_relaunches_agents_at_rest_and_never_interrupts_busy_ones() {
     );
 }
 
-/// `fw hub relaunch --all` (and the UI's "relaunch all"): every agent
-/// session relaunches the way an upgrade does it, at its next safe point,
-/// and the busy one says why it relaunches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relaunch_all_relaunches_every_agent_at_its_next_safe_point() {
     let mut hub = TestHub::start().await;
@@ -3461,8 +3266,6 @@ async fn relaunch_all_relaunches_every_agent_at_its_next_safe_point() {
     respawned(&hub, &busy, &busy_before).await;
 }
 
-/// One session or a selection (the UI's details card, palette, and
-/// Ctrl-click bar; `fw hub relaunch S1 S2`): only those relaunch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relaunching_a_selection_relaunches_only_those() {
     let mut hub = TestHub::start().await;
@@ -3473,7 +3276,6 @@ async fn relaunching_a_selection_relaunches_only_those() {
     let picked_before = picked.env(None).await[report::SECRET_ENV].clone();
     let other_before = other.env(None).await[report::SECRET_ENV].clone();
 
-    // Unknown or not running an agent: refused, nothing marked.
     let (status, _) = hub
         .call(
             reqwest::Method::POST,
@@ -3497,9 +3299,6 @@ async fn relaunching_a_selection_relaunches_only_those() {
     assert!(hub.session(&other.id).await["stale"].is_null());
 }
 
-/// An idle agent that left a server running (fw-city-vision's
-/// `python3 -m http.server`, 2026-12-01): a relaunch waits on it, saying
-/// so, and "relaunch now" stops it with the session, still at rest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relaunch_now_stops_what_an_idle_agent_left_running() {
     let mut hub = TestHub::start().await;
@@ -3519,7 +3318,6 @@ async fn relaunch_now_stops_what_an_idle_agent_left_running() {
     assert_eq!(agent.env(None).await[report::SECRET_ENV], before);
     let view = hub.session(&agent.id).await;
     let waits = view["stale"]["waits"].as_str().unwrap_or_default();
-    // Named by what runs (`sleep 300`), not Claude's shell-snapshot shell.
     assert!(
         waits.contains("it started still run")
             && waits.contains(": ")
@@ -3542,10 +3340,6 @@ async fn relaunch_now_stops_what_an_idle_agent_left_running() {
     }
 }
 
-/// The noise-floor session (2026-11-19): a background task's notice
-/// started a turn, its last tool call returned, and while the model was
-/// still thinking Claude reported `idle_prompt`. The hub read that as at
-/// rest and relaunched it mid-turn, so the turn was lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_report_inside_an_open_turn_does_not_relaunch_it() {
     let mut hub = TestHub::start().await;
@@ -3571,7 +3365,6 @@ async fn an_idle_report_inside_an_open_turn_does_not_relaunch_it() {
     let view = hub.session(&agent.id).await;
     assert_eq!(view["stale"]["waits"], "its turn is still open", "{view}");
 
-    // The turn ends: relaunched then.
     agent.hook("Stop", json!({})).await;
     respawned(&hub, &agent, &before).await;
 }
@@ -3597,8 +3390,6 @@ async fn an_agent_asking_the_operator_is_relaunched_only_once_answered() {
     let view = hub.session(&asker.id).await;
     assert_eq!(view["agent"]["state"], "asking", "{view}");
 
-    // The answer reaches the old process (never held back), its turn runs,
-    // and only then is it relaunched.
     hub.post(
         &format!("/api/sessions/{}/input", asker.id),
         json!({ "data": "eu-west\r" }),
@@ -3618,7 +3409,6 @@ async fn an_agent_asking_the_operator_is_relaunched_only_once_answered() {
 async fn subagents_cut_short_by_an_exit_do_not_hold_a_relaunch() {
     let mut hub = TestHub::start().await;
     let agent = hub.claude("leaked", None, json!({})).await;
-    // A turn ends with a subagent still running (background) ...
     agent
         .hook("UserPromptSubmit", json!({"prompt": "go"}))
         .await;
@@ -3629,8 +3419,6 @@ async fn subagents_cut_short_by_an_exit_do_not_hold_a_relaunch() {
         )
         .await;
     agent.hook("Stop", json!({})).await;
-    // ... and the operator relaunches it by hand: the exit cuts the
-    // subagent short, after the last turn ended. It wakes nothing.
     let first = agent.env(None).await[report::SECRET_ENV].clone();
     hub.hub.kill_session(&agent.id).unwrap();
     let deadline = Instant::now() + WAIT;
@@ -3647,8 +3435,6 @@ async fn subagents_cut_short_by_an_exit_do_not_hold_a_relaunch() {
     respawned(&hub, &agent, &second).await;
 }
 
-/// The hold ids of the group of `kind` and `cause` in a `/api/holds`
-/// listing, waiting until it has `n`.
 async fn group_of(hub: &TestHub, kind: &str, cause: &str, n: usize) -> Value {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -3683,8 +3469,6 @@ async fn like_holds_are_answered_as_one_and_every_answer_is_kept() {
     let lead = hub.claude("lead", None, json!({})).await;
     lead.turn().await;
 
-    // Three start requests from one lead: one group, answered at once
-    // with one left to its own answer.
     for n in 1..=3 {
         let said = lead
             .ok(
@@ -3737,8 +3521,6 @@ async fn like_holds_are_answered_as_one_and_every_answer_is_kept() {
             "{d}"
         );
     }
-    // Each is on the bus once (the activity journal's row: kind and who,
-    // never the question or the answer).
     let deadline = Instant::now() + WAIT;
     loop {
         let rows = hub.get("/api/activity?kind=decision.made").await;
@@ -3758,7 +3540,6 @@ async fn like_holds_are_answered_as_one_and_every_answer_is_kept() {
         assert!(Instant::now() < deadline, "no decision rows: {rows:?}");
         sleep(Duration::from_millis(50)).await;
     }
-    // A hold answered is gone; answering it again says so.
     let (status, again) = hub
         .call(
             reqwest::Method::POST,
@@ -3769,12 +3550,8 @@ async fn like_holds_are_answered_as_one_and_every_answer_is_kept() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(again["results"][0]["ok"], false, "{again}");
 
-    // Two agents ask the same thing (the agent's kind, cause, and
-    // recommendation): one group. One is answered with the group, the
-    // other left out and answered in its terminal.
     let a = hub.claude("asker-a", None, json!({})).await;
     let b = hub.claude("asker-b", None, json!({})).await;
-    // The operator puts asker-a under the lead: the lead answers for it.
     let (status, view) = hub
         .call(
             reqwest::Method::PUT,
@@ -3822,7 +3599,6 @@ async fn like_holds_are_answered_as_one_and_every_answer_is_kept() {
     assert!(answered["batch"].is_null(), "one answered: {answered}");
     a.typed_has("eu-west").await;
     assert!(!b.typed().contains("eu-west"));
-    // The prompts arrive (the agents' hooks): each answers its ask.
     a.hook("UserPromptSubmit", json!({"prompt": "eu-west"}))
         .await;
     b.hook(
@@ -3839,7 +3615,6 @@ async fn like_holds_are_answered_as_one_and_every_answer_is_kept() {
     let kept = decisions(&hub, &format!("session={}", b.id)).await;
     assert_eq!(kept[0]["answer"], "us-east, it is cheaper");
     assert_eq!(kept[0]["by"], "operator");
-    // A third asks it again later: its row carries the newest answer.
     let c = hub.claude("asker-c", None, json!({})).await;
     c.hook("UserPromptSubmit", json!({"prompt": "deploy"}))
         .await;
@@ -3865,7 +3640,6 @@ async fn like_holds_are_answered_as_one_and_every_answer_is_kept() {
     assert_eq!(group["previous"]["question"], "Which region?");
     c.hook("UserPromptSubmit", json!({"prompt": "eu-west"}))
         .await;
-    // Its lead's signed message that answers is the lead's.
     a.hook("Stop", json!({"last_assistant_message": "Ship it now?"}))
         .await;
     a.hook(
@@ -3876,8 +3650,6 @@ async fn like_holds_are_answered_as_one_and_every_answer_is_kept() {
     let kept = decisions(&hub, "session=asker-a&kind=needs_input").await;
     assert_eq!(kept[0]["by"], "agent:lead", "{kept:?}");
     assert_eq!(kept[0]["question"], "Ship it now?");
-    // Anything else that arrives while it asks answers nothing: a
-    // background task's result, a watch, a session that does not lead it.
     a.hook(
         "Stop",
         json!({"last_assistant_message": "Restart live now?"}),
@@ -3896,7 +3668,6 @@ async fn like_holds_are_answered_as_one_and_every_answer_is_kept() {
     assert_eq!(kept.len(), 1, "a relay answered it: {kept:?}");
     let waiting = hub.get("/api/holds").await.to_string();
     assert!(waiting.contains("Restart live now?"), "{waiting}");
-    // The operator's reply does.
     a.hook("UserPromptSubmit", json!({"prompt": "yes, restart"}))
         .await;
     let kept = decisions(&hub, "session=asker-a&kind=needs_input").await;
@@ -3909,7 +3680,6 @@ async fn like_holds_are_answered_as_one_and_every_answer_is_kept() {
             &json!("operator")
         )
     );
-    // Newest first, all kinds, and only since a time.
     let all = decisions(&hub, "").await;
     assert_eq!(all.len(), 8);
     let newest = all[0]["at"].as_i64().unwrap();
@@ -3940,7 +3710,6 @@ async fn a_leads_rulings_survive_its_compaction_and_pass_to_its_successor() {
         json!({"text": "Never merge without a review.", "note": "covers workers too"}),
     )
     .await;
-    // A later ruling on a topic replaces the earlier one.
     let said = lead
         .ok(
             ruling,
@@ -3963,7 +3732,6 @@ async fn a_leads_rulings_survive_its_compaction_and_pass_to_its_successor() {
     let status = top.ok("session_status", json!({"to": "lead"})).await;
     assert!(status.contains("operator rulings it holds: 2"), "{status}");
 
-    // After a compaction the hub says them again, verbatim.
     let env = lead.env(None).await;
     let compacted = report::send(
         std::path::Path::new(&env[report::SOCKET_ENV]),
@@ -3992,7 +3760,6 @@ async fn a_leads_rulings_survive_its_compaction_and_pass_to_its_successor() {
     );
     assert!(!compacted.contains("old schema"), "{compacted}");
 
-    // Its successor is told them and holds them.
     top.ok(
         "replace_session",
         json!({"to": "lead", "name": "lead-2", "prompt": "Carry on.", "final_prompt": "Wrap up."}),
@@ -4028,7 +3795,6 @@ async fn a_saved_state_is_one_snapshot_restored_after_compaction_and_inherited()
         .ok(save, json!({"text": "Decided: v1 schema. Next: migrate."}))
         .await;
     assert!(said.starts_with("Saved (34 of 6000 chars)."), "{said}");
-    // Each save replaces the last.
     let said = lead
         .ok(
             save,
@@ -4042,7 +3808,6 @@ async fn a_saved_state_is_one_snapshot_restored_after_compaction_and_inherited()
     let read = lead.ok(save, json!({})).await;
     assert!(read.contains("In flight: w1 migrates."), "{read}");
     assert!(!read.contains("v1 schema."), "{read}");
-    // ...but every save is kept: history reads them back, newest first.
     let past = lead.ok(save, json!({"history": 5})).await;
     assert!(
         past.starts_with("Your last 2 saves, newest first:"),
@@ -4071,7 +3836,6 @@ async fn a_saved_state_is_one_snapshot_restored_after_compaction_and_inherited()
         "{status}"
     );
 
-    // After a compaction the hub says it again.
     let env = lead.env(None).await;
     let compacted = report::send(
         std::path::Path::new(&env[report::SOCKET_ENV]),
@@ -4092,7 +3856,6 @@ async fn a_saved_state_is_one_snapshot_restored_after_compaction_and_inherited()
     );
     assert!(compacted.contains("In flight: w1 migrates."), "{compacted}");
 
-    // Its successor is told it and holds it, until it saves its own.
     top.ok(
         "replace_session",
         json!({"to": "lead", "name": "lead-2", "prompt": "Carry on.", "final_prompt": "Wrap up."}),
@@ -4113,7 +3876,6 @@ async fn a_saved_state_is_one_snapshot_restored_after_compaction_and_inherited()
     next.turn().await;
     let held = next.ok(save, json!({})).await;
     assert!(held.contains("by lead):\nDecided: v2 schema"), "{held}");
-    // Its history goes on from its predecessor's.
     next.ok(save, json!({"text": "Landed v2."})).await;
     let past = next.ok(save, json!({"history": 20})).await;
     assert!(
@@ -4185,7 +3947,6 @@ async fn the_answer_to_the_operators_last_prompt_stays_pinned() {
         answer["text"].as_str().unwrap().ends_with("3. C"),
         "{answer}"
     );
-    // A relayed turn (a hub notice, a watch) does not replace it.
     agent
         .hook(
             "UserPromptSubmit",
@@ -4197,7 +3958,6 @@ async fn the_answer_to_the_operators_last_prompt_stays_pinned() {
         .await;
     sleep(WOULD_HAVE).await;
     assert_eq!(pinned_answer(&hub, &agent.id).await, answer);
-    // The operator's next prompt's answer does.
     agent
         .hook("UserPromptSubmit", json!({"prompt": "And step 2?"}))
         .await;
@@ -4228,7 +3988,6 @@ async fn a_worker_that_dies_wakes_its_lead_and_one_it_ended_does_not() {
     for agent in [&lead, &ended, &dead] {
         agent.turn().await;
     }
-    // Its watch names only turn states; a child's end still wakes it.
     let watches = hub.get(&format!("/api/watches?session={}", lead.id)).await;
     assert!(
         !watches["watches"][0]["filter"]["states"]
@@ -4237,7 +3996,6 @@ async fn a_worker_that_dies_wakes_its_lead_and_one_it_ended_does_not() {
             .contains(&json!("ended")),
         "{watches}"
     );
-    // One that dies (here: killed by the operator): it hears at once.
     let (status, _) = hub
         .call(
             reqwest::Method::POST,
@@ -4249,7 +4007,6 @@ async fn a_worker_that_dies_wakes_its_lead_and_one_it_ended_does_not() {
     lead.typed_has("session.finished").await;
     assert!(lead.typed().contains("dead-kid"), "{}", lead.typed());
     lead.turn().await;
-    // One it ends itself: no news to it beyond the hub's own word.
     lead.ok("end_session", json!({"to": "ended-kid", "mode": "at_rest"}))
         .await;
     lead.typed_has("ended-kid (id").await;
@@ -4258,7 +4015,6 @@ async fn a_worker_that_dies_wakes_its_lead_and_one_it_ended_does_not() {
     sleep(Duration::from_secs(4)).await;
     let typed = lead.typed();
     assert_eq!(typed.matches("session.finished").count(), 1, "{typed}");
-    // Its exit says who ended it, even with its record removed first.
     let log = hub.get("/api/log?limit=1000").await;
     let finished: Vec<&Value> = log["events"]
         .as_array()
@@ -4371,8 +4127,6 @@ async fn a_leads_message_goes_into_its_workers_running_turn_and_a_peers_waits() 
     }
     kid.hook("UserPromptSubmit", json!({"prompt": "work"}))
         .await;
-    // Its lead's message: typed in with Enter while the turn runs (Claude
-    // Code reads it at the turn's next tool call).
     let said = lead
         .ok(
             "message_session",
@@ -4381,7 +4135,6 @@ async fn a_leads_message_goes_into_its_workers_running_turn_and_a_peers_waits() 
         .await;
     assert!(said.contains("Delivered to kid mid-turn"), "{said}");
     kid.typed_has("Rebase first.").await;
-    // The next waits until the agent took that one in.
     let said = lead
         .ok(
             "message_session",
@@ -4408,8 +4161,6 @@ async fn a_leads_message_goes_into_its_workers_running_turn_and_a_peers_waits() 
     assert!(!kid.typed().contains('\u{18}'), "Enter, not send-now");
     kid.hook("UserPromptSubmit", json!({"prompt": "Then run the tests."}))
         .await;
-    // A priority message on a CLI with send-now: Ctrl-X Ctrl-S, ahead of
-    // the peer's plain one, which still waits for the turn.
     kid.hook("statusline", json!({"version": "2.1.330"})).await;
     peer.ok(
         "message_session",
@@ -4433,10 +4184,6 @@ async fn a_leads_message_goes_into_its_workers_running_turn_and_a_peers_waits() 
     kid.typed_has("FYI the bench moved.").await;
 }
 
-/// The board (#16, #37): a lead and the sessions under it are one
-/// workstream, its headline built from what the hub witnessed: states,
-/// commits on each worker's branch, their review coverage, uncommitted
-/// files, and the lead's declared step.
 #[tokio::test]
 async fn a_lead_and_its_workers_are_one_workstream_told_from_evidence() {
     let mut hub = TestHub::start().await;
@@ -4486,7 +4233,6 @@ async fn a_lead_and_its_workers_are_one_workstream_told_from_evidence() {
     )
     .await;
     std::fs::write(dir_of(&hub.session(&messy.id).await).join("new.txt"), "x").unwrap();
-    // Badges refresh on activity: a turn each, then wait for them.
     done.turn().await;
     messy.turn().await;
 
@@ -4524,9 +4270,6 @@ async fn a_lead_and_its_workers_are_one_workstream_told_from_evidence() {
     assert_eq!(streams[1]["headline"], "On: go. 1 done.");
 }
 
-/// The living map (vision M6): components and imports from the code at
-/// HEAD, and each agent session's work bound to the components it changed,
-/// at its witnessed stage; two sessions on one component are contested.
 #[tokio::test]
 async fn the_map_is_read_from_the_code_and_binds_each_sessions_work() {
     let mut hub = TestHub::start().await;
@@ -4581,7 +4324,6 @@ async fn the_map_is_read_from_the_code_and_binds_each_sessions_work() {
     let wb = dir_of(&hub.session(&b.id).await);
     std::fs::write(wb.join("crates/core/src/cache.rs"), "pub struct Cache;\n").unwrap();
     std::fs::write(wb.join("crates/cli/src/main.rs"), "fn main() {}\n").unwrap();
-    // The main checkout's change is both main-checkout sessions': shared.
     std::fs::write(repo.join("crates/core/src/extra.rs"), "pub struct X;\n").unwrap();
     a.turn().await;
     b.turn().await;
@@ -4675,7 +4417,6 @@ async fn the_map_is_read_from_the_code_and_binds_each_sessions_work() {
         ]
     );
     assert_eq!(work[1]["shared"], true, "{view}");
-    // Drift: what worker-a's commit did to the structure.
     assert_eq!(
         work[0]["drift"]["added_edges"],
         json!(["cli/(root) -> core/store"]),
@@ -4701,11 +4442,6 @@ async fn the_map_is_read_from_the_code_and_binds_each_sessions_work() {
     assert_eq!(missing.status(), 404);
 }
 
-/// Loops (vision M7): the hub drives each iteration as a fresh session in
-/// the loop's own worktree, runs the oracle itself (held-out checks never
-/// shown), keeps or reverts each iteration's tree, records receipts from
-/// telemetry, and stops when every deliverable passes, with no prompt
-/// from anyone in between.
 #[tokio::test]
 async fn a_loop_runs_to_its_stop_with_receipts_and_no_prompt_in_between() {
     let mut hub = TestHub::start().await;
@@ -4737,7 +4473,6 @@ async fn a_loop_runs_to_its_stop_with_receipts_and_no_prompt_in_between() {
     let id = created["id"].as_str().unwrap().to_owned();
     assert_eq!(created["state"], "running", "{created}");
 
-    // Each iteration: wait for its session, act as its agent, end the turn.
     let mut seen = 0;
     let mut prompts = Vec::new();
     for (n, text) in [(1, Some("one\n")), (2, None), (3, Some("one two three\n"))] {
@@ -4806,14 +4541,12 @@ async fn a_loop_runs_to_its_stop_with_receipts_and_no_prompt_in_between() {
         json!(["https://example.com/1"]),
         "{lp}"
     );
-    // A negative iteration's tree is reverted; kept work stays.
     let wt = PathBuf::from(lp["worktree"]["path"].as_str().unwrap());
     assert!(!wt.join("scratch.md").exists());
     assert_eq!(
         std::fs::read_to_string(wt.join("found.md")).unwrap(),
         "one two three\n"
     );
-    // Held-out checks are never shown; a visible failure is.
     for prompt in &prompts {
         assert!(prompt.contains("Write found.md naming three things."));
         assert!(
@@ -4822,10 +4555,8 @@ async fn a_loop_runs_to_its_stop_with_receipts_and_no_prompt_in_between() {
         );
     }
     assert!(prompts[1].contains("iteration 1: kept"), "{}", prompts[1]);
-    // Nothing was sent to the lead or any session but the iterations'.
     let queue = hub.get(&format!("/api/sessions/{}/queue", lead.id)).await;
     assert_eq!(queue["items"].as_array().map_or(0, Vec::len), 0, "{queue}");
-    // Its sessions are ended, labelled with the loop.
     let view = hub.session(rows[2]["session"].as_str().unwrap()).await;
     assert_eq!(view["labels"]["loop"], "research", "{view}");
 }
@@ -4861,7 +4592,6 @@ async fn a_loop_carries_claude_trust_to_its_worktree_and_stops_on_an_untrusted_r
         assert!(Instant::now() < deadline, "{lp}");
         sleep(Duration::from_millis(100)).await;
     };
-    // An untrusted repo: no session starts.
     assert_eq!(lp["state"], "stopped", "{lp}");
     assert!(
         lp["stop_reason"]
@@ -4871,7 +4601,6 @@ async fn a_loop_carries_claude_trust_to_its_worktree_and_stops_on_an_untrusted_r
         "{lp}"
     );
     assert_eq!(lp["iterations"][0]["session"], "", "{lp}");
-    // Once the operator trusts the repo, its worktree is trusted for them.
     std::fs::write(
         &claude_json,
         json!({"projects": {repo.to_str().unwrap(): {"hasTrustDialogAccepted": true}}}).to_string(),
@@ -4930,7 +4659,6 @@ async fn a_loop_that_could_never_run_an_iteration_is_refused_at_create() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.to_string().contains("claude loops"), "{body}");
-    // A leftover worktree of the same name would refuse every iteration.
     std::fs::create_dir_all(hub.root.join("repo.worktrees/loop-dup")).unwrap();
     let (status, body) = hub
         .call(
@@ -4940,8 +4668,6 @@ async fn a_loop_that_could_never_run_an_iteration_is_refused_at_create() {
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    // A folder inside a repo, not its root, would have its agent edit the
-    // operator's checkout.
     let (status, body) = hub
         .call(
             reqwest::Method::PATCH,
@@ -4958,7 +4684,6 @@ async fn a_loop_that_could_never_run_an_iteration_is_refused_at_create() {
     assert!(body.to_string().contains("not its root"), "{body}");
 }
 
-/// The `id` of `agent`'s only check watch, once it has run `runs` times.
 async fn check_ran(hub: &TestHub, agent: &Agent, runs: u64) -> Value {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -4979,9 +4704,6 @@ async fn check_ran(hub: &TestHub, agent: &Agent, runs: u64) -> Value {
     }
 }
 
-/// Check watches (#26): the hub runs the command, the first run is the
-/// baseline, and only a changed result (or expired credentials) wakes
-/// the agent; a pass watch wakes once and ends.
 #[tokio::test]
 async fn a_check_watch_wakes_its_agent_only_when_the_result_changes() {
     let mut hub = TestHub::start().await;
@@ -5007,7 +4729,6 @@ async fn a_check_watch_wakes_its_agent_only_when_the_result_changes() {
     let watch = check_ran(&hub, &lead, 1).await;
     assert_eq!(watch["check"]["last"]["output"], "healthy", "{watch}");
     let id = watch["id"].as_str().unwrap().to_owned();
-    // Unchanged: no wake.
     hub.post(&format!("/api/watches/{id}/run"), json!({})).await;
     check_ran(&hub, &lead, 2).await;
     let queue = hub.queue(&lead.id).await;
@@ -5026,7 +4747,6 @@ async fn a_check_watch_wakes_its_agent_only_when_the_result_changes() {
     hub.told(&lead, "output changed: exit 0").await;
     hub.told(&lead, "degraded").await;
 
-    // Expired credentials wake it with what to do, whatever it watches.
     std::fs::write(
         repo.join("state.txt"),
         "An error occurred (ExpiredToken) when calling the GetCallerIdentity operation\n",
@@ -5037,8 +4757,6 @@ async fn a_check_watch_wakes_its_agent_only_when_the_result_changes() {
     hub.told(&lead, "credentials: AWS ExpiredToken").await;
     hub.told(&lead, "only the operator can log in").await;
     hub.told(&lead, "do not ask them yourself").await;
-    // ...and the operator sees it in Needs you; logging in and saying so
-    // runs the check at once, and a clean run clears it.
     let holds = hub.get("/api/holds").await;
     let cred = holds["groups"]
         .as_array()
@@ -5069,7 +4787,6 @@ async fn a_check_watch_wakes_its_agent_only_when_the_result_changes() {
     let decided = hub.get("/api/decisions?cause=credentials").await;
     assert!(decided.to_string().contains("logged in"), "{decided}");
 
-    // A pass watch: nothing until it passes, then once, and it ends.
     lead.ok("unwatch", json!({"id": id})).await;
     lead.ok(
         "watch",
@@ -5096,8 +4813,6 @@ async fn a_check_watch_wakes_its_agent_only_when_the_result_changes() {
     }
 }
 
-/// `agent`'s status line, as Claude Code reports it: its account's
-/// rate-limit windows.
 async fn status_line(agent: &Agent, seven_day: f64) {
     let env = agent.env(None).await;
     let resets = chrono::Utc::now().timestamp() + 3 * 86_400;
@@ -5117,9 +4832,6 @@ async fn status_line(agent: &Agent, seven_day: f64) {
     .unwrap();
 }
 
-/// Quota as a resource: an agent starting a session under an account
-/// whose window is nearly used up is told; past 95% it is refused, with
-/// the reset and the accounts that have room; session_status shows it.
 #[tokio::test]
 async fn an_agents_start_is_refused_when_its_accounts_quota_is_all_but_used() {
     let mut hub = TestHub::start().await;
@@ -5158,7 +4870,6 @@ async fn an_agents_start_is_refused_when_its_accounts_quota_is_all_but_used() {
             break;
         }
         assert!(Instant::now() < deadline, "never refused: {said}");
-        // Started before the reading landed: end it and try again.
         lead.ok("end_session", json!({"to": "w2", "mode": "now"}))
             .await;
         sleep(Duration::from_millis(50)).await;
@@ -5170,9 +4881,6 @@ async fn an_agents_start_is_refused_when_its_accounts_quota_is_all_but_used() {
     );
 }
 
-/// start_session's account: one this hub knows, quota-checked as that
-/// account; an unknown one is refused naming the known ones. top_level
-/// starts a session that answers to the operator.
 #[tokio::test]
 async fn an_agent_starts_under_a_known_account_or_at_the_top_level() {
     let mut hub = TestHub::start().await;
@@ -5194,7 +4902,6 @@ async fn an_agent_starts_under_a_known_account_or_at_the_top_level() {
         "{said}"
     );
 
-    // The caller's own login is all but used: under work it still starts.
     status_line(&lead, 97.0).await;
     let deadline = Instant::now() + WAIT;
     loop {
@@ -5220,7 +4927,6 @@ async fn an_agent_starts_under_a_known_account_or_at_the_top_level() {
     let w2 = hub.named("w2").await.unwrap();
     assert_eq!(w2["account"], "work", "{w2}");
     assert_eq!(w2["parent"], lead.id.as_str(), "{w2}");
-    // An agent's child is told it does one job; a top-level one is not.
     let argv = std::fs::read_to_string(hub.agent(&w2).path("argv")).unwrap();
     assert!(
         argv.contains("you were started by lead for one job. Do it, report it"),
@@ -5246,7 +4952,6 @@ async fn an_agent_starts_under_a_known_account_or_at_the_top_level() {
     let argv = std::fs::read_to_string(hub.agent(&standing).path("argv")).unwrap();
     assert!(argv.contains("you answer to the operator"), "{argv}");
     assert!(!argv.contains("for one job"), "{argv}");
-    // An operator's start is not an agent's: no such line.
     let own = hub
         .claude("own", None, json!({"prompt": "Goal: mine."}))
         .await;
@@ -5254,7 +4959,6 @@ async fn an_agent_starts_under_a_known_account_or_at_the_top_level() {
     assert!(!argv.contains("for one job"), "{argv}");
 }
 
-/// A child's finished turn, delivered to its lead, says to end it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_childs_done_report_asks_its_lead_to_end_it() {
     let mut hub = TestHub::start().await;
@@ -5280,11 +4984,6 @@ async fn a_childs_done_report_asks_its_lead_to_end_it() {
     .await;
 }
 
-/// The hub ends an agent's child that sits finished and idle past
-/// `agent_starts.close_idle_after`, and tells its lead; not before, not
-/// with the key off, and never one that is top-level, has a message
-/// queued, asks the operator, failed, has a session running under it or a
-/// start waiting, holds a lease, keeps a watch, or the operator started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_child_finished_and_idle_too_long_is_ended_for_its_lead() {
     let mut hub = TestHub::start().await;
@@ -5327,7 +5026,6 @@ async fn a_child_finished_and_idle_too_long_is_ended_for_its_lead() {
         json!({"text": "one more thing"}),
     )
     .await;
-    // Ended its turn on an ask to the operator.
     asking
         .hook("UserPromptSubmit", json!({"prompt": "go"}))
         .await;
@@ -5342,14 +5040,12 @@ async fn a_child_finished_and_idle_too_long_is_ended_for_its_lead() {
     asking
         .hook("Stop", json!({"last_assistant_message": "Over to you."}))
         .await;
-    // A turn that died on an API error: to be resumed.
     failed
         .hook("UserPromptSubmit", json!({"prompt": "go"}))
         .await;
     failed
         .hook("StopFailure", json!({"error": "rate_limit"}))
         .await;
-    // Its own child still works.
     grand
         .hook("UserPromptSubmit", json!({"prompt": "go"}))
         .await;
@@ -5377,13 +5073,11 @@ async fn a_child_finished_and_idle_too_long_is_ended_for_its_lead() {
     let kept = [
         &top, &held, &asking, &failed, &mid, &grand, &leased, &watcher, &dragged, &starter,
     ];
-    // Off, and then under its threshold: nothing ends.
     sleep(Duration::from_secs(3)).await;
     assert!(hub.session(&idle.id).await["ending"].is_null());
     set(&hub, Some(Duration::from_secs(3600)));
     sleep(Duration::from_secs(1)).await;
     assert!(hub.session(&idle.id).await["ending"].is_null());
-    // Past it: the finished child ends, and its lead hears it once.
     set(&hub, Some(Duration::from_secs(2)));
     hub.gone(&idle.id).await;
     hub.told(
@@ -5406,7 +5100,6 @@ async fn a_child_finished_and_idle_too_long_is_ended_for_its_lead() {
     assert_eq!(died["agent"]["state"], "failed", "{died}");
 }
 
-/// Accounts list names only, and say what an account session lacks.
 #[tokio::test]
 async fn the_account_list_says_an_account_lacks_the_logins_connectors() {
     let hub = TestHub::start().await;
@@ -5420,18 +5113,12 @@ async fn the_account_list_says_an_account_lacks_the_logins_connectors() {
     assert!(flywheel_hub::accounts::CONNECTOR_NOTE.contains("claude.ai connectors"));
 }
 
-/// Codex gets the hub's tools (its MCP server, headers from the
-/// session's environment) and the sentence asking for them; its plan and
-/// its ask, declared through those tools, are recorded as Claude's hooks
-/// would record them, so the board and Needs you show them alike.
 #[tokio::test]
 async fn a_codex_session_has_the_hubs_tools_and_its_plan_and_ask_are_recorded() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;
     lead.turn().await;
-    // As `fw hub serve` sets it: agents reach the hub here.
     hub.hub.set_agent_url(format!("http://{}", hub.addr));
-    // The hub's codex is the stand-in too (resolved at spawn).
     std::os::unix::fs::symlink(hub.root.join("bin/claude"), hub.root.join("bin/no-codex")).unwrap();
     let view = hub
         .post(
@@ -5489,7 +5176,6 @@ async fn a_codex_session_has_the_hubs_tools_and_its_plan_and_ask_are_recorded() 
                "recommendation": "drop", "context": "The old grammar has had no callers since v2; keeping it doubles the parser tests, dropping it removes 800 lines with nothing depending on them."}),
     )
     .await;
-    // Codex's rollout ends the turn; its notify names the thread.
     let now = chrono::Utc::now();
     let ts = |s: i64| (now + chrono::Duration::seconds(s)).to_rfc3339();
     let day = hub.root.join("codex-home/sessions/2026/11/29");
@@ -5530,9 +5216,6 @@ async fn a_codex_session_has_the_hubs_tools_and_its_plan_and_ask_are_recorded() 
     }
 }
 
-/// A lead hears a worker's report but not its acknowledgement of a
-/// no-reply message, hears a worker's own check firing (its long job
-/// moved), and sees in session_status what a worker has armed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lead_hears_reports_and_job_checks_but_not_acknowledgements() {
     let mut hub = TestHub::start().await;
@@ -5553,7 +5236,6 @@ async fn a_lead_hears_reports_and_job_checks_but_not_acknowledgements() {
     )
     .await;
 
-    // A no-reply message says so to its reader.
     lead.ok(
         "message_session",
         json!({"to": "w1", "text": "merged, carry on", "fyi": true}),
@@ -5562,14 +5244,12 @@ async fn a_lead_hears_reports_and_job_checks_but_not_acknowledgements() {
     w1.typed_has("No reply needed: for your information.").await;
     let fyi = "From lead: a message from that agent session\n\n\
                No reply needed: for your information.\n\nmerged, carry on";
-    // Acknowledged with no work: the lead is not woken.
     w1.hook("UserPromptSubmit", json!({"prompt": fyi})).await;
     w1.hook(
         "Stop",
         json!({"last_assistant_message": "Noted, carrying on."}),
     )
     .await;
-    // Worked on (a call of its own), then reported: the lead hears it.
     w1.hook("UserPromptSubmit", json!({"prompt": fyi})).await;
     w1.hook(
         "PreToolUse",
@@ -5598,7 +5278,6 @@ async fn a_lead_hears_reports_and_job_checks_but_not_acknowledgements() {
         "an acknowledgement woke the lead"
     );
 
-    // Nothing armed, then its check: session_status says which.
     let status = lead.ok("session_status", json!({"to": "w1"})).await;
     assert!(status.contains("watches: none armed"), "{status}");
     w1.ok(
@@ -5612,7 +5291,6 @@ async fn a_lead_hears_reports_and_job_checks_but_not_acknowledgements() {
         status.contains("check `cat job.txt` every 1m, last exit 0"),
         "{status}"
     );
-    // The job dies: the worker is woken, and so is its lead.
     std::fs::write(repo.join("job.txt"), "dead\n").unwrap();
     let id = watch["id"].as_str().unwrap();
     hub.post(&format!("/api/watches/{id}/run"), json!({})).await;
@@ -5646,7 +5324,6 @@ async fn a_sessions_artifacts_are_listed_readable_and_stamped_when_it_is_removed
     paths.sort_unstable();
     assert_eq!(paths, ["notes/log.txt", "review-abc.md"]);
 
-    // The file viewer reads them, by absolute path, as for any of its files.
     let path = dir.join("review-abc.md");
     let file = hub
         .get(&format!(
@@ -5657,7 +5334,6 @@ async fn a_sessions_artifacts_are_listed_readable_and_stamped_when_it_is_removed
         .await;
     assert_eq!(file["text"], "# Review of abc\nREADY\n", "{file}");
 
-    // Removed from the hub: the dir is kept, stamped, for the pruner.
     let (status, _) = hub
         .call(
             reqwest::Method::DELETE,

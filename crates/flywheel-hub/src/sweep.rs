@@ -1,24 +1,3 @@
-//! The build sweep (`[build_sweep]` in `hub.toml`, `fw hub sweep`): the
-//! `target/` dirs of worktrees nobody uses any more, deleted -- only
-//! `target/`, never the worktree, a branch, or any other file, and never
-//! in a repo's main checkout.
-//!
-//! Candidates are the linked worktrees (`git worktree list`) of the repos
-//! the hub knows. One is eligible only when all hold:
-//! 1. no hub session that has not exited works in it;
-//! 2. no keep marker ([`KEEP_FILE`] at its root; an RFC 3339 first line
-//!    is its expiry, and an expired one does not count);
-//! 3. no process uses it ([`procs`]: cwd, root, exe, open or mapped
-//!    files, a mount);
-//! 4. its HEAD is in the repo's default branch and its `target/` is
-//!    untouched for `merged_idle`, or untouched for `stale_idle`.
-//!
-//! Anything uncertain (an unreadable `/proc` entry, a git error, an
-//! unreadable build dir or marker) keeps the worktree. 1-3 are checked
-//! again right before each deletion. Oldest first: by the watermark
-//! rule, on each filesystem past `high_watermark` until it is under
-//! `low_watermark`; with `all`, every eligible one.
-
 pub mod disk;
 pub mod procs;
 
@@ -30,25 +9,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// The keep marker at a worktree's root.
 pub const KEEP_FILE: &str = ".fw-keep-build";
-/// The least time between two automatic looks at the disks.
 pub const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
-/// The hub event (telemetry) and activity kind of one deletion.
 pub const SWEPT_EVENT: &str = "build.swept";
-/// The hub event and activity kind of a sweep that ran out of candidates
-/// with a disk still past its high watermark.
 pub const SHORT_EVENT: &str = "build.sweep_short";
-/// How long a shared build dir or a cache must sit untouched before it may
-/// go: one written minutes ago belongs to someone between two builds.
 pub const CACHE_IDLE: Duration = Duration::from_secs(3600);
-/// The last sweep, in the state dir.
 pub const LAST_FILE: &str = "build-sweep.json";
 
-/// `[build_sweep]` resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SweepConfig {
-    /// Automatic sweeps; `fw hub sweep` works either way.
     pub enabled: bool,
     pub high_watermark: u8,
     pub low_watermark: u8,
@@ -69,8 +38,6 @@ impl Default for SweepConfig {
 }
 
 impl SweepConfig {
-    /// The defaults with automatic sweeps off (a hub not started from
-    /// `hub.toml`).
     pub fn off() -> Self {
         Self {
             enabled: false,
@@ -79,19 +46,12 @@ impl SweepConfig {
     }
 }
 
-/// Why a candidate's `target/` may go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Why {
-    /// Its HEAD is in the default branch, idle for `merged_idle`.
     Merged,
-    /// Idle for `stale_idle`, whatever its branch.
     Stale,
-    /// A repo's shared build dir (`budget::shared`) no process uses: only
-    /// a rebuild is lost, so it may go whenever a disk needs the room.
     Shared,
-    /// A Cargo cache dir (`CACHEDIR.TAG`) under `build_sweep.roots` no
-    /// process uses: the same.
     Cache,
 }
 
@@ -106,44 +66,33 @@ impl Why {
     }
 }
 
-/// Why a worktree is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
-    /// No `target/` of its own to delete (none, a symlink, not a Cargo
-    /// project, or not ignored by git).
     NoBuild,
-    /// Not a linked worktree (a main checkout).
     NotLinked,
     Session,
     KeepMarker,
     Process,
-    /// Touched too recently.
     Fresh,
-    /// Something could not be read: nothing is concluded.
     Uncertain,
 }
 
-/// A worktree whose `target/` may go.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Candidate {
     pub path: PathBuf,
-    /// The repo's main checkout.
     pub repo: PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     pub target: PathBuf,
     pub bytes: u64,
-    /// When anything under `target/` last changed.
     pub newest: DateTime<Utc>,
     pub why: Why,
-    /// Picked by this sweep's rule (the watermark, or `all`).
     pub delete: bool,
     #[serde(skip)]
     pub dev: u64,
 }
 
-/// A worktree kept, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Kept {
     pub path: PathBuf,
@@ -151,51 +100,38 @@ pub struct Kept {
     pub detail: String,
 }
 
-/// A `target/` deleted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Deleted {
     pub path: PathBuf,
-    /// The repo's main checkout.
     pub repo: PathBuf,
     pub target: PathBuf,
     pub bytes: u64,
     pub why: Why,
 }
 
-/// What a sweep found and did.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Report {
     pub at: DateTime<Utc>,
     pub dry_run: bool,
     pub all: bool,
-    /// The filesystems looked at, before.
     pub disks: Vec<DiskUse>,
-    /// Oldest first.
     pub candidates: Vec<Candidate>,
     pub kept: Vec<Kept>,
     pub deleted: Vec<Deleted>,
-    /// Picked, but kept by the check right before deleting.
     pub skipped: Vec<Kept>,
-    /// Picked, but deleting failed (part of it may be gone).
     pub failed: Vec<Kept>,
     pub reclaimed_bytes: u64,
-    /// Repos whose worktrees could not be listed.
     pub errors: Vec<String>,
-    /// Processes checked only by their command line and mounts.
     pub opaque_processes: usize,
-    /// A filesystem is still past its high watermark with no candidate
-    /// left on it (predicted, in a dry run).
     pub short: bool,
 }
 
-/// A keep marker's state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Marker {
     None,
     Forever,
     Until(DateTime<Utc>),
     Expired(DateTime<Utc>),
-    /// Unreadable or unparsable: it keeps.
     Bad(String),
 }
 
@@ -215,7 +151,6 @@ impl Marker {
     }
 }
 
-/// The keep marker of the worktree at `dir`, as of `now`.
 pub fn marker(dir: &Path, now: DateTime<Utc>) -> Marker {
     let path = dir.join(KEEP_FILE);
     match std::fs::symlink_metadata(&path) {
@@ -244,9 +179,6 @@ pub fn marker(dir: &Path, now: DateTime<Utc>) -> Marker {
     }
 }
 
-/// Write the keep marker at the root of the worktree `dir` (`until`:
-/// its expiry; none keeps it until the file is removed). `dir` must be
-/// the top of a git work tree.
 pub fn write_keep(dir: &Path, until: Option<DateTime<Utc>>) -> Result<PathBuf, String> {
     let dir = dir
         .canonical()
@@ -276,20 +208,15 @@ pub fn write_keep(dir: &Path, until: Option<DateTime<Utc>>) -> Result<PathBuf, S
     Ok(path)
 }
 
-/// A linked worktree found to look at.
 #[derive(Debug, Clone)]
 struct Tree {
     path: PathBuf,
     repo: PathBuf,
     branch: Option<String>,
     head: String,
-    /// The repo's default branch as a ref; `Err`: git failed finding it.
     default: Result<Option<String>, String>,
 }
 
-/// The default branch of the repo whose main checkout is `main`, as a
-/// ref: `origin/HEAD`'s branch (local when it exists), else the branch
-/// the main checkout has out; `None` when neither names one.
 fn default_branch(main: &Path) -> Result<Option<String>, String> {
     use crate::git::git_answer;
     if let (true, remote) = git_answer(main, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])? {
@@ -308,14 +235,11 @@ fn default_branch(main: &Path) -> Result<Option<String>, String> {
     }
 }
 
-/// Whether `head` is in `default` (in the repo at `main`).
 fn merged(main: &Path, head: &str, default: &str) -> Result<bool, String> {
     crate::git::git_answer(main, &["merge-base", "--is-ancestor", head, default])
         .map(|(yes, _)| yes)
 }
 
-/// Every linked worktree of `repos` (each repo once, by its main
-/// checkout), and the repos that could not be listed.
 fn trees(repos: &[PathBuf]) -> (Vec<Tree>, Vec<PathBuf>, Vec<String>) {
     let mut mains: Vec<PathBuf> = Vec::new();
     let mut errors = Vec::new();
@@ -346,7 +270,6 @@ fn trees(repos: &[PathBuf]) -> (Vec<Tree>, Vec<PathBuf>, Vec<String>) {
         let default = default_branch(main);
         for entry in listed {
             let Ok(path) = entry.path.canonical() else {
-                // Gone from disk (prunable): nothing to delete.
                 continue;
             };
             if mains.contains(&path) || out.iter().any(|t| t.path == path) {
@@ -364,15 +287,8 @@ fn trees(repos: &[PathBuf]) -> (Vec<Tree>, Vec<PathBuf>, Vec<String>) {
     (out, mains, errors)
 }
 
-/// Whether `dir` is a linked worktree's top: its `.git` is a file.
-/// What Cargo (and any tool following the cache-directory-tag spec)
-/// writes first in `CACHEDIR.TAG`: everything beside it is regenerable.
 const CACHEDIR_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
 
-/// Cache dirs under `roots`: each root, or a directory one or two levels
-/// below it, holding a `CACHEDIR.TAG` with the spec's signature, not a
-/// symlink, and not a Cargo project's own `target/` (worktree rules cover
-/// those, and a main checkout's is never taken).
 pub fn caches(roots: &[PathBuf]) -> Vec<PathBuf> {
     fn tagged(dir: &Path) -> bool {
         std::fs::read_to_string(dir.join("CACHEDIR.TAG"))
@@ -413,8 +329,6 @@ fn is_linked(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.file_type().is_file())
 }
 
-/// Checks 1-3 (sessions, marker, processes) on `dir`: why it is kept,
-/// if it is.
 fn in_use(
     dir: &Path,
     scan: &procs::Scan,
@@ -440,24 +354,16 @@ fn ago(t: SystemTime, now: SystemTime) -> String {
     crate::share::format_ttl(Duration::from_secs(secs - secs % 60))
 }
 
-/// What to look at and how.
 pub struct Look<'a> {
-    /// The repos (any folder in each) whose worktrees are candidates.
     pub repos: &'a [PathBuf],
-    /// Folders whose filesystems count for the watermark besides the
-    /// candidates' own (the workspace folders).
     pub folders: &'a [PathBuf],
     pub config: SweepConfig,
-    /// The hub session (not exited) working in a directory, named.
     pub sessions: &'a dyn Fn(&Path) -> Option<String>,
-    /// The repos' shared build dirs (`budget::shared::all`).
     pub shared: &'a [PathBuf],
-    /// Cargo cache dirs found under `build_sweep.roots` ([`caches`]).
     pub caches: &'a [PathBuf],
     pub all: bool,
 }
 
-/// Find the candidates and pick the ones this sweep's rule deletes.
 pub fn survey(look: &Look<'_>) -> Report {
     let now = Utc::now();
     let wall = SystemTime::now();
@@ -642,10 +548,6 @@ pub fn survey(look: &Look<'_>) -> Report {
     report
 }
 
-/// Mark what this sweep's rule takes: every candidate with `all`, else
-/// oldest first on each filesystem past the high watermark, until its
-/// predicted use is under the low one. `short`: a filesystem would stay
-/// past the high watermark.
 fn pick(report: &mut Report, config: SweepConfig) {
     let mut used: HashMap<u64, (u64, u64)> = report
         .disks
@@ -683,10 +585,6 @@ fn pick(report: &mut Report, config: SweepConfig) {
     });
 }
 
-/// Delete what `report` picked, oldest first, checking 1-3 again right
-/// before each; by the watermark rule, a filesystem is left once it is
-/// under the low watermark. `deleted` is told of each deletion as it
-/// happens.
 pub fn execute(
     report: &mut Report,
     config: SweepConfig,
@@ -751,8 +649,6 @@ pub fn execute(
     report.short = !report.all && now_short;
 }
 
-/// Right before deleting `c`'s `target/`: still a linked worktree with
-/// that build dir, and checks 1-3 against a fresh look at every process.
 fn recheck(c: &Candidate, sessions: &dyn Fn(&Path) -> Option<String>) -> Option<(Reason, String)> {
     if matches!(c.why, Why::Shared | Why::Cache) {
         return match procs::Scan::take().user_of(&c.path) {
@@ -772,7 +668,6 @@ fn recheck(c: &Candidate, sessions: &dyn Fn(&Path) -> Option<String>) -> Option<
     in_use(&c.path, &procs::Scan::take(), sessions, Utc::now())
 }
 
-/// A sweep in one line: `deleted 3 target/ dirs, 12.4 GiB`.
 pub fn summary(report: &Report) -> String {
     let gib = |b: u64| format!("{:.1} GiB", b as f64 / f64::from(1u32 << 30));
     if report.dry_run {
@@ -792,12 +687,9 @@ pub fn summary(report: &Report) -> String {
     }
 }
 
-/// The last sweep that deleted or was asked for, as kept in the state
-/// dir and shown in the budget reading.
 #[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct LastSweep {
     pub at: DateTime<Utc>,
-    /// `auto` (the watermark) or `manual`.
     pub by: String,
     pub deleted: usize,
     pub reclaimed_bytes: u64,

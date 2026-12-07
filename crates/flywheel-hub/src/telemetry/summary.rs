@@ -1,21 +1,9 @@
-//! What a tool call acts on, in one short scrubbed line.
-//!
-//! The telemetry store keeps a summary of each call (a path, the start of
-//! a command, a pattern), never the call's whole input and never its
-//! output: those stay in the agent's transcript. Every summary passes
-//! [`crate::activity::redact`] (token-shaped words, `KEY=value` secrets,
-//! URL passwords) and is capped at [`SUMMARY_CAP`] characters.
-
 use serde_json::Value;
 
-/// Longest summary kept (characters).
 pub const SUMMARY_CAP: usize = 200;
 
-/// Longest turn ending kept (characters): enough for a closing question
-/// or a command handed to the operator, never the whole reply.
 pub const ENDING_CAP: usize = 1500;
 
-/// The input fields that say what a call acts on, most telling first.
 const TELLING: &[&str] = &[
     "command",
     "file_path",
@@ -32,9 +20,7 @@ const TELLING: &[&str] = &[
     "name",
 ];
 
-/// One line of free text: scrubbed, whitespace collapsed, capped.
 pub fn text(raw: &str) -> String {
-    // Bounded before it is scrubbed: a pasted megabyte is not walked.
     let head: String = raw.chars().take(SUMMARY_CAP * 8).collect();
     let scrubbed = crate::activity::redact(&head);
     let mut out = String::with_capacity(scrubbed.len().min(SUMMARY_CAP * 4));
@@ -58,9 +44,6 @@ pub fn text(raw: &str) -> String {
     out
 }
 
-/// The end of a turn's closing message: its last [`ENDING_CAP`]
-/// characters (a cut start is marked with an ellipsis), scrubbed, line
-/// breaks kept (a fenced command stays runnable), blank runs collapsed.
 pub fn ending(raw: &str) -> Option<String> {
     let total = raw.chars().count();
     let skip = total.saturating_sub(ENDING_CAP);
@@ -90,9 +73,7 @@ pub fn ending(raw: &str) -> Option<String> {
     })
 }
 
-/// What the call `name` with `input` acts on (`None`: nothing telling).
 pub fn tool(name: &str, input: &Value) -> Option<String> {
-    // Codex hands a call's arguments over as a JSON string.
     let parsed;
     let input = match input {
         Value::String(raw) => match serde_json::from_str::<Value>(raw) {
@@ -111,7 +92,6 @@ pub fn tool(name: &str, input: &Value) -> Option<String> {
             (Some(pattern), None) => pattern.to_owned(),
             _ => return None,
         },
-        // Codex's shell: an argv, the script last (`bash -lc SCRIPT`).
         "shell" | "local_shell" | "exec_command" | "shell_command" => match input.get("command") {
             Some(Value::Array(argv)) => argv
                 .iter()
@@ -123,10 +103,7 @@ pub fn tool(name: &str, input: &Value) -> Option<String> {
             _ => str_of("cmd")?.to_owned(),
         },
         "apply_patch" => patch_files(str_of("input").or_else(|| str_of("patch"))?),
-        // A command run in the background ends its line with `&`, as in
-        // a shell: its call returns at once, the work goes on.
         "Bash" if input.get("run_in_background") == Some(&Value::Bool(true)) => {
-            // Cut first, so the `&` survives the summary's cap.
             let command: String = first_line(str_of("command")?)
                 .chars()
                 .take(SUMMARY_CAP.saturating_sub(4))
@@ -146,7 +123,6 @@ fn first_line(raw: &str) -> &str {
     raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("")
 }
 
-/// The files a Codex patch touches (`*** Update File: path`).
 fn patch_files(patch: &str) -> String {
     let files: Vec<&str> = patch
         .lines()

@@ -1,25 +1,3 @@
-//! The Flywheel panel: verified work beside the terminals.
-//!
-//! For every workspace folder that is a flywheel project (a git repo whose
-//! project id the flywheel home knows) the hub shows what the loop is
-//! doing there -- active phases and their tasks with lifecycle status,
-//! recent runs with their grader receipts, worker / autopilot liveness,
-//! claims, and the stop / strand alerts `fw status` surfaces -- read-only.
-//!
-//! The data comes from a [`FlywheelProvider`] the embedding binary
-//! injects (`flywheel::hub_flywheel` in the `flywheel` crate, which
-//! reuses the console's store and snapshot code): this crate stays a
-//! terminal workspace with no dependency on the loop's crates, and the
-//! seam is plain data.
-//!
-//! [`FlywheelMonitor`] keeps one cached [`FlywheelPanel`] per adopted
-//! folder, recomputed off the async runtime on a dedicated thread per
-//! folder (a slow store never stalls the others or the hub) when the
-//! provider's cheap fingerprint changes, and at least every
-//! [`MonitorTiming::refresh`] (liveness is a matter of time, not files).
-//! Changes reach browsers as `{"type":"flywheel"}` messages on
-//! `/api/events`.
-
 use crate::autopilot::{AutopilotView, GateDecided, GateDecision, GateRefused};
 use crate::fanout::promote::{TaskDraft, TaskFilePlan, TaskSeed, TaskWritten};
 use crate::hub::{Hub, SessionView};
@@ -32,13 +10,6 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
-/// A task's state in the panel's vocabulary.
-///
-/// Mapped from the orchestrator's task states: never attempted is
-/// `pending`; an active lifecycle is `running`; a DONE lifecycle (its
-/// graders passed) is `verified` unless its landing parked (`parked`); a
-/// failed latest run is `failed`; a manual gate is `awaiting`; a pause on
-/// unmet predicates is `blocked`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskLight {
@@ -75,108 +46,71 @@ impl TaskLight {
     }
 }
 
-/// A `{kind, detail}` pair: a landing park or a pre-run stop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Note {
     pub kind: String,
     pub detail: String,
 }
 
-/// One task of an active phase.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PanelTask {
     pub id: String,
     pub state: TaskLight,
-    /// The orchestrator's own state name (`fresh`, `in_progress`,
-    /// `retryable`, ...), as `fw status` prints it.
     pub flywheel_state: String,
     pub run_id: Option<String>,
     pub run_status: Option<String>,
-    /// The latest run's error, if any.
     #[serde(default)]
     pub error: String,
     pub worker_id: Option<String>,
     #[serde(default)]
     pub prerequisites: Vec<String>,
-    /// The DONE run's landing parked (it never landed).
     pub stranded: Option<Note>,
-    /// A pre-run stop keyed to the task.
     pub stopped: Option<Note>,
-    /// The parked manual gate's instruction.
     pub awaiting: Option<String>,
-    /// The predicates an interrupted run waits on (`type=name, ...`).
     pub blocked_on: Option<String>,
-    /// The latest DONE run has an unresolved landing park, so `fw reland`
-    /// has a landing to re-drive (the `stranded` rule of `fw status`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relandable: bool,
-    /// The DONE-but-unlanded prerequisites this task is held on, in
-    /// prerequisite order (`fw status --json` `unlanded_prerequisites`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_on: Vec<String>,
-    /// Its live landing-queue entry: `fw status --json`'s `landing` object
-    /// (`{state, position, queued_at, batch}`), passed through unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing: Option<serde_json::Value>,
-    /// A pending task a running scoped worker this hub started will run
-    /// (the hub fills it in per answer; see [`mark_queued`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_in: Option<QueuedIn>,
 }
 
-/// The worker session a pending task is queued in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedIn {
     pub session_id: String,
     pub name: String,
 }
 
-/// An active phase (a directory under `tasks/active/`) and its tasks in
-/// listing order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PanelPhase {
     pub name: String,
     pub tasks: Vec<PanelTask>,
 }
 
-/// A plan (a phase directory under `tasks/active/` or `tasks/archive/`)
-/// and its progress, folded from every run of its tasks (never the
-/// recent-run window).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PanelPlan {
     pub name: String,
-    /// Only under `tasks/archive/`.
     pub archived: bool,
-    /// Its task files.
     pub total: usize,
-    /// Its tasks whose latest run is DONE.
     pub verified: usize,
-    /// Every recorded attempt cost of its tasks.
     pub spend_usd: f64,
-    /// Its verified tasks whose verifying run ended in the 24 hours before
-    /// the read (`generated_at`).
     pub verified_24h: usize,
-    /// Its tasks failed, parked, or awaiting approval.
     pub needs: usize,
-    /// Its tasks with a run in flight.
     pub running: usize,
-    /// Its tasks, in task-file id order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<PlanTask>,
 }
 
-/// One task of a plan: its light and its latest run's lifecycle status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanTask {
     pub id: String,
     pub state: TaskLight,
-    /// The latest run's lifecycle status (`running`, `validating`, ...);
-    /// none before its first run.
     pub status: Option<String>,
 }
 
-/// An in-flight run (RUNNING / VALIDATING / AWAITING_APPROVAL), as the
-/// console's live rows show it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveRun {
     pub run_id: String,
@@ -191,23 +125,17 @@ pub struct LiveRun {
     pub last_detail: String,
     pub worker_id: Option<String>,
     pub awaiting: Option<String>,
-    /// The most recent tool call in its transcript; `None` before the
-    /// first (or without a transcript).
     #[serde(default)]
     pub last_tool: Option<ToolCall>,
 }
 
-/// One tool call from a run's (redacted) transcript.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCall {
-    /// The tool's name (`Bash`, `Edit`, ...).
     pub tool: String,
-    /// Its primary argument (a command, a path, a pattern, ...).
     pub argument: String,
     pub ts: DateTime<Utc>,
 }
 
-/// One grader's receipt on a run's latest attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraderOutcome {
     pub name: String,
@@ -216,17 +144,14 @@ pub struct GraderOutcome {
     pub duration_ms: u64,
 }
 
-/// A recent run (newest first) with its latest attempt's grader receipts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecentRun {
     pub run_id: String,
     pub task_id: String,
     pub status: String,
-    /// The latest attempt's outcome (`succeeded`, `failed_validation`, ...).
     pub outcome: Option<String>,
     pub attempts: u32,
     pub started_at: Option<DateTime<Utc>>,
-    /// The latest recorded lifecycle transition.
     pub updated_at: Option<DateTime<Utc>>,
     pub tokens: u64,
     pub cost_usd: f64,
@@ -235,128 +160,90 @@ pub struct RecentRun {
     pub graders: Vec<GraderOutcome>,
 }
 
-/// Every recorded run of one task (newest first), never windowed, and
-/// its checks by name.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskHistory {
     pub task_id: String,
-    /// Its task file's goal; `None` when no task file defines the id.
     #[serde(default)]
     pub goal: Option<String>,
     pub runs: Vec<TaskRun>,
-    /// Its task file's graders, then its held-out ones (by name only:
-    /// never a held-out command or oracle path); empty when no task file
-    /// defines the id.
     pub checks: Vec<TaskCheck>,
-    /// Why the checks could not be read (the runs still are).
     #[serde(default)]
     pub problem: Option<String>,
 }
 
-/// One run of a task with every attempt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskRun {
     pub run_id: String,
     pub status: String,
     pub started_at: Option<DateTime<Utc>>,
-    /// The latest recorded lifecycle transition.
     pub updated_at: Option<DateTime<Utc>>,
-    /// The run's error, if any.
     pub error: String,
     pub tokens: u64,
     pub cost_usd: f64,
-    /// In order.
     pub attempts: Vec<RunAttempt>,
 }
 
-/// One attempt of a run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunAttempt {
     pub number: u32,
-    /// `succeeded`, `failed_validation`, ...; `None` while in flight.
     pub outcome: Option<String>,
     pub error: String,
-    /// Why it stopped, as `fw show --json` reports it
-    /// (`{"kind": ..., ...detail}`); `None` when not recorded.
     pub stop_reason: Option<serde_json::Value>,
     pub started_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
     pub tokens: u64,
     pub cost_usd: f64,
-    /// Its grader receipts.
     pub graders: Vec<GraderOutcome>,
-    /// Every check, as `fw show --json` reports it.
     #[serde(default)]
     pub checks: Vec<serde_json::Value>,
 }
 
-/// One check of a task, by name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskCheck {
     pub name: String,
-    /// `command`, `rubric`, `manual`, `transcript`.
     pub kind: String,
-    /// From the project's held-out registry.
     pub held_out: bool,
 }
 
-/// A daemon's liveness, read from what it leaves in the store or on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonState {
     pub live: bool,
     pub detail: String,
 }
 
-/// A task claim in the orchestrator's `task_claims`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelClaim {
     pub task_id: String,
     pub worker_id: String,
     pub claimed_at: DateTime<Utc>,
     pub lease_expires_at: DateTime<Utc>,
-    /// The lease has not lapsed.
     pub live: bool,
 }
 
-/// Why a folder needs the operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertKind {
-    /// The task's latest run failed.
     Failed,
-    /// A DONE run's landing parked: verified work that never landed.
     Stranded,
-    /// A pre-run stop (the orchestrator refused to start it).
     Stopped,
-    /// Parked on a manual gate.
     Awaiting,
-    /// Interrupted on unmet predicates.
     Blocked,
 }
 
-/// One entry of the folder's "needs you" list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alert {
     pub kind: AlertKind,
-    /// The task id (or the stop's subject).
     pub subject: String,
     pub detail: String,
     pub run_id: Option<String>,
 }
 
-/// The folder's committed `.flywheel.toml` is not approved on this machine:
-/// its settings do not apply, and workers and the autopilot refuse to run
-/// it until the operator runs `command` in a terminal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UntrustedRepoFile {
     pub file: PathBuf,
-    /// The exact command that approves it (`cd <folder> && fw trust`).
     pub command: String,
 }
 
-/// One active session-limit pause, exactly as `fw pauses --json` reports
-/// it (times RFC 3339 UTC; `account` `None` = a pre-account row holding
-/// back every account, `""` = the CLI login).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelPause {
     pub id: i64,
@@ -369,7 +256,6 @@ pub struct PanelPause {
     pub cleared: Option<PanelPauseClear>,
 }
 
-/// A pause's clear record (`via` is `cli` or `hub`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelPauseClear {
     pub at: String,
@@ -377,23 +263,16 @@ pub struct PanelPauseClear {
     pub reason: String,
 }
 
-/// Which active pauses a clear targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PauseTarget {
-    /// These pause ids.
     Ids(Vec<i64>),
-    /// Pauses recorded under exactly this account (`""` = the CLI login).
     Account(String),
-    /// Every active pause, pre-account rows included.
     All,
 }
 
-/// Why a pause clear recorded nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PauseClearRefused {
-    /// No active pause matched the target.
     NoMatch(String),
-    /// The store could not be read or written.
     Store(String),
 }
 
@@ -405,32 +284,20 @@ impl std::fmt::Display for PauseClearRefused {
     }
 }
 
-/// Everything the panel shows for one adopted folder.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlywheelPanel {
     pub folder: PathBuf,
     pub generated_at: DateTime<Utc>,
-    /// Where tasks come from (`directory <project>/tasks`, `github`, ...).
     pub source: String,
-    /// The store read (`sqlite <project>/flywheel.sqlite`, `postgres`).
     pub store: String,
-    /// The main checkout, when the folder is a linked git worktree: flywheel
-    /// keeps a store per checkout, so this panel reads the worktree's own
-    /// (not the main checkout's).
     #[serde(default)]
     pub worktree_of: Option<PathBuf>,
-    /// Why some of the panel is missing (no store yet, a policy or store
-    /// error); what could be read is still shown.
     pub problem: Option<String>,
-    /// Set while the folder's `.flywheel.toml` awaits `fw trust`.
     #[serde(default)]
     pub untrusted: Option<UntrustedRepoFile>,
     pub phases: Vec<PanelPhase>,
-    /// Every plan, active and archived: those needing someone first, then
-    /// by name.
     #[serde(default)]
     pub plans: Vec<PanelPlan>,
-    /// Said instead of tasks when the source is not listed here.
     pub tasks_note: Option<String>,
     pub live: Vec<LiveRun>,
     pub runs: Vec<RecentRun>,
@@ -438,21 +305,15 @@ pub struct FlywheelPanel {
     pub autopilot: DaemonState,
     pub claims: Vec<PanelClaim>,
     pub alerts: Vec<Alert>,
-    /// The autopilot's intake (see [`crate::autopilot`]); absent from a
-    /// hub that predates it.
     #[serde(default)]
     pub intake: Option<AutopilotView>,
-    /// The active session-limit pauses (the active entries of `fw pauses
-    /// --json`), newest first.
     #[serde(default)]
     pub pauses: Vec<PanelPause>,
-    /// `fw eval` runs, newest first (each `fw eval runs --json` row).
     #[serde(default)]
     pub evals: Vec<serde_json::Value>,
 }
 
 impl FlywheelPanel {
-    /// A panel with nothing read yet (for `problem`-only answers).
     pub fn empty(folder: PathBuf, generated_at: DateTime<Utc>) -> Self {
         Self {
             folder,
@@ -483,15 +344,11 @@ impl FlywheelPanel {
         }
     }
 
-    /// The small form pushed to every browser (sidebar badges, the
-    /// attention list).
     pub fn summary(&self) -> FlywheelSummary {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for task in self.phases.iter().flat_map(|p| &p.tasks) {
             *counts.entry(task.state.as_str().to_owned()).or_default() += 1;
         }
-        // A gate with a decision queued no longer needs anyone: it waits
-        // on a worker to apply it (the panel still shows it, marked).
         let decided: HashSet<&str> = self
             .intake
             .iter()
@@ -527,9 +384,6 @@ impl FlywheelPanel {
         }
     }
 
-    /// The same panel ignoring when it was read: two reads that differ
-    /// only in `generated_at` (and the ages of in-flight runs) are not a
-    /// change worth pushing.
     fn same_content(&self, other: &FlywheelPanel) -> bool {
         let strip = |panel: &FlywheelPanel| {
             let mut copy = panel.clone();
@@ -544,91 +398,64 @@ impl FlywheelPanel {
     }
 }
 
-/// A folder's panel in brief.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlywheelSummary {
     pub folder: PathBuf,
     pub generated_at: DateTime<Utc>,
     pub phases: Vec<String>,
-    /// See [`FlywheelPanel::plans`].
     #[serde(default)]
     pub plans: Vec<PanelPlan>,
-    /// Tasks per [`TaskLight`] name (absent states have none).
     pub counts: BTreeMap<String, usize>,
     pub alerts: Vec<Alert>,
     pub live_runs: usize,
     pub worker_live: bool,
     pub autopilot_live: bool,
-    /// Its pause marker is set.
     #[serde(default)]
     pub autopilot_paused: bool,
-    /// Manual gates parked on work autopilot emitted.
     #[serde(default)]
     pub autopilot_gates: usize,
     pub problem: Option<String>,
-    /// See [`FlywheelPanel::worktree_of`].
     #[serde(default)]
     pub worktree_of: Option<PathBuf>,
 }
 
-/// One line of a run's agent transcript (redacted), in order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunEntry {
     pub ts: DateTime<Utc>,
-    /// `agent_text`, `tool_call`, `tool_result`, `user_text`,
-    /// `operator_say`, `system`, `result`, `lifecycle`, `gate`.
     pub kind: String,
     pub header: String,
     pub body: String,
-    /// An erroring tool result or a failed control command.
     pub error: bool,
 }
 
-/// A run's output: its `fw show` summary and its transcript from entry
-/// `from` on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunOutput {
     pub run_id: String,
     pub task_id: Option<String>,
     pub status: Option<String>,
-    /// Still in flight: more output may come (poll again with `since =
-    /// next`).
     pub active: bool,
-    /// What `fw show <run>` prints (lifecycle, attempts, grader receipts,
-    /// decisions, final agent output).
     pub summary: String,
-    /// The index of `entries[0]` in the whole transcript (entries older
-    /// than the retained window are dropped).
     pub from: usize,
     pub entries: Vec<RunEntry>,
-    /// The cursor for the next poll.
     pub next: usize,
-    /// Every attempt (in order) with its `checks`, identical to `fw show
-    /// --json`'s.
     #[serde(default)]
     pub attempts: Vec<AttemptChecks>,
 }
 
-/// One attempt's `checks` list, as `fw show --json` reports it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AttemptChecks {
     pub number: u32,
     pub checks: Vec<serde_json::Value>,
 }
 
-/// A steering command for a live run, as `fw say` / `fw interrupt`
-/// enqueue it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Steer {
-    /// One operator message, injected as a user turn.
     Say { text: String },
-    /// Drive the run to INTERRUPTED.
     Interrupt,
 }
 
 impl Steer {
-    /// The control command kind (`say` / `interrupt`).
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Say { .. } => "say",
@@ -637,25 +464,18 @@ impl Steer {
     }
 }
 
-/// A steering command enqueued for the run's worker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Steered {
     pub run_id: String,
     pub task_id: String,
-    /// `say` or `interrupt`.
     pub kind: String,
-    /// The control command's id in the store.
     pub command_id: i64,
 }
 
-/// Why a steering command was not enqueued (nothing was).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SteerRefused {
-    /// No such run in this folder's store.
     UnknownRun(String),
-    /// The run is not running or validating.
     NotLive(String),
-    /// The store could not be read or written.
     Store(String),
 }
 
@@ -667,15 +487,10 @@ impl std::fmt::Display for SteerRefused {
     }
 }
 
-/// Why a re-land was not started (no session was created).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelandRefused {
-    /// The folder neither lists the task nor records a strand for it.
     UnknownTask(String),
-    /// The task's latest DONE run has no unresolved landing park (never
-    /// done, failed, landed, or its park was resolved).
     NothingToReland(String),
-    /// The store or the listing could not be read.
     Store(String),
 }
 
@@ -687,56 +502,27 @@ impl std::fmt::Display for RelandRefused {
     }
 }
 
-/// The longest message a say carries (characters).
 pub const MAX_SAY_CHARS: usize = 4000;
 
-/// Reads flywheel state for a folder. Implemented by the embedding binary
-/// (see the module doc); every method may block (filesystem, store) and is
-/// only ever called off the async runtime.
 pub trait FlywheelProvider: Send + Sync + 'static {
-    /// Whether `folder` is a flywheel-adopted repo. Cheap (a few stats):
-    /// called for every workspace folder on every monitor tick.
     fn adopted(&self, folder: &Path) -> bool;
 
-    /// A cheap digest of the files the panel derives from (policy, store
-    /// files, task tree, daemon records); a change triggers a re-read.
     fn fingerprint(&self, folder: &Path) -> u64;
 
-    /// Read the folder's panel. Never fails: what could not be read is
-    /// named in [`FlywheelPanel::problem`].
     fn panel(&self, folder: &Path) -> FlywheelPanel;
 
-    /// A run's output, its transcript from entry `since` on.
     fn run_output(&self, folder: &Path, run_id: &str, since: usize) -> Result<RunOutput, String>;
 
-    /// Every run `folder`'s store records for task `task_id` (newest
-    /// first, never windowed) with each attempt, and the task's checks
-    /// (held-out ones by name only).
     fn task_history(&self, folder: &Path, task_id: &str) -> Result<TaskHistory, String>;
 
-    /// The argv that runs a worker for `folder` (run with `folder` as the
-    /// working directory), e.g. `[/path/to/fw, worker]`; restricted to
-    /// `scope`'s tasks when it names any (`[.., worker, --task=ID]`).
     fn worker_command(&self, folder: &Path, scope: &WorkerScope) -> Vec<String>;
 
-    /// `Ok` when task `task_id` of `folder` has a landing to re-drive: its
-    /// latest DONE run has an unresolved landing park, read fresh as `fw
-    /// status` reads `stranded`.
     fn relandable(&self, folder: &Path, task_id: &str) -> Result<(), RelandRefused>;
 
-    /// The argv that re-lands task `task_id` of `folder` (run there), e.g.
-    /// `[/path/to/fw, reland, ID]`.
     fn reland_command(&self, folder: &Path, task_id: &str) -> Vec<String>;
 
-    /// The argv that lands `branch`'s current head as task `task_id` of
-    /// `folder` through reland's landing path (run there), e.g.
-    /// `[/path/to/fw, land, BRANCH, --task, ID]`.
     fn land_command(&self, folder: &Path, branch: &str, task_id: &str) -> Vec<String>;
 
-    /// Clear the active session-limit pauses of `folder` that `target`
-    /// matches as `fw pauses clear` does, attributed `hub` with `reason`
-    /// verbatim; the cleared ids, ascending. Nothing matching records
-    /// nothing ([`PauseClearRefused::NoMatch`]).
     fn clear_pauses(
         &self,
         folder: &Path,
@@ -744,19 +530,10 @@ pub trait FlywheelProvider: Send + Sync + 'static {
         reason: &str,
     ) -> Result<Vec<i64>, PauseClearRefused>;
 
-    /// Drop whatever is kept open for `folder` (stores, listings,
-    /// transcripts): it left every workspace. A later read reopens.
     fn forget(&self, folder: &Path);
 
-    /// What writing `draft` as a task of `folder`'s directory work source
-    /// would write: the path and the exact bytes, validated through the
-    /// loop's own task loader. Refused for a non-directory source, an
-    /// invalid definition, or a task id already in use there.
     fn plan_task(&self, folder: &Path, draft: &TaskDraft) -> Result<TaskFilePlan, String>;
 
-    /// Write `draft` (as [`FlywheelProvider::plan_task`] plans it, which
-    /// must still produce exactly `contents`) as a new file -- never over
-    /// an existing one -- and read it back through the work source.
     fn write_task(
         &self,
         folder: &Path,
@@ -764,19 +541,13 @@ pub trait FlywheelProvider: Send + Sync + 'static {
         contents: &str,
     ) -> Result<TaskWritten, String>;
 
-    /// Task `task_id` of `folder`'s directory work source as a fan-out
-    /// seed, with its held-out graders (failing closed: a configured
-    /// held-out registry that cannot be read is an error, never "none").
     fn task_seed(&self, folder: &Path, task_id: &str) -> Result<TaskSeed, String>;
 
-    /// `fw eval report RUN --json` for `folder`'s run `run_id`.
     fn eval_report(&self, folder: &Path, run_id: &str) -> Result<serde_json::Value, String> {
         let _ = (folder, run_id);
         Err("this hub reads no eval runs".into())
     }
 
-    /// One eval trial of `folder`'s run `run_id`: its row, checks, review,
-    /// record, final diff, and oracle log.
     fn eval_trial(
         &self,
         folder: &Path,
@@ -787,34 +558,21 @@ pub trait FlywheelProvider: Send + Sync + 'static {
         Err("this hub reads no eval runs".into())
     }
 
-    /// Write an approved spec's `markdown` into `folder`'s project specs
-    /// dir as `NNNNN-FEATURE-<slug>.md` (the next free number; never over
-    /// an existing file); the path written.
     fn export_spec(&self, folder: &Path, slug: &str, markdown: &str) -> Result<PathBuf, String> {
         let _ = (folder, slug, markdown);
         Err("this hub exports no specs".into())
     }
 
-    /// The argv that runs the autopilot daemon for `folder` (run there),
-    /// e.g. `[/path/to/fw, autopilot]`: never `--once`.
     fn autopilot_command(&self, folder: &Path) -> Vec<String>;
 
-    /// Pause (`true`) or resume `folder`'s autopilot as `fw autopilot
-    /// --pause` / `--resume` do; whether anything changed.
     fn set_autopilot_paused(&self, folder: &Path, paused: bool) -> Result<bool, String>;
 
-    /// Enqueue `decision` on its run's parked manual gate as `fw approve`
-    /// / `fw reject` do (bound to the gate parked now, refused when the
-    /// pinned gate or attempt is not that one).
     fn decide_gate(
         &self,
         folder: &Path,
         decision: &GateDecision,
     ) -> Result<GateDecided, GateRefused>;
 
-    /// Enqueue `steer` for live run `run_id` as `fw say` / `fw interrupt`
-    /// do, refused (nothing enqueued) unless the run is running or
-    /// validating.
     fn steer_run(
         &self,
         folder: &Path,
@@ -823,23 +581,15 @@ pub trait FlywheelProvider: Send + Sync + 'static {
     ) -> Result<Steered, SteerRefused>;
 }
 
-/// What a browser hears about a folder.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FlywheelEvent {
-    /// The folder's panel changed (or was read for the first time).
     Changed(Box<FlywheelSummary>),
-    /// The folder left every workspace (or stopped being adopted).
     Removed(PathBuf),
 }
 
-/// How often the monitor looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MonitorTiming {
-    /// How often each folder's fingerprint is checked (and the workspace
-    /// list is re-read for added / removed folders).
     pub poll: Duration,
-    /// The longest a panel goes without a re-read (leases and daemon
-    /// records lapse with time, not with a file change).
     pub refresh: Duration,
 }
 
@@ -854,10 +604,8 @@ impl Default for MonitorTiming {
 
 const EVENT_DEPTH: usize = 64;
 
-/// A folder's watcher thread and its latest panel.
 struct FolderSlot {
     stop: AtomicBool,
-    /// Poked to stop (or re-read) without waiting out the poll.
     wake: (Mutex<bool>, Condvar),
     panel: Mutex<Option<Arc<FlywheelPanel>>>,
 }
@@ -877,7 +625,6 @@ impl FolderSlot {
         cvar.notify_all();
     }
 
-    /// Sleep up to `timeout`; true when poked (and clears the poke).
     fn sleep(&self, timeout: Duration) -> bool {
         let (lock, cvar) = &self.wake;
         let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -895,28 +642,21 @@ impl FolderSlot {
     }
 }
 
-/// Keeps every adopted workspace folder's panel current (see the module
-/// doc).
 pub struct FlywheelMonitor {
     provider: Arc<dyn FlywheelProvider>,
     timing: MonitorTiming,
     folders: Mutex<HashMap<PathBuf, Arc<FolderSlot>>>,
     events: broadcast::Sender<FlywheelEvent>,
-    /// Held while a worker start checks for a running one and creates its
-    /// session, so two starts cannot both pass the check.
     starting: Mutex<()>,
-    /// Blocking reads still running (see [`FlywheelMonitor::begin_read`]).
     reads: Arc<ReadGate>,
 }
 
-/// The keys of blocking reads in flight.
 #[derive(Debug, Default)]
 pub struct ReadGate {
     keys: Mutex<HashSet<String>>,
 }
 
 impl ReadGate {
-    /// Claim `key`; `None` while an earlier claim of it is held.
     pub fn begin(self: &Arc<Self>, key: String) -> Option<ReadGuard> {
         let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         keys.insert(key.clone()).then(|| ReadGuard {
@@ -926,8 +666,6 @@ impl ReadGate {
     }
 }
 
-/// A blocking read in flight; its key is released on drop (when the read
-/// really finishes, not when the request that asked for it gave up).
 pub struct ReadGuard {
     gate: Arc<ReadGate>,
     key: String,
@@ -964,16 +702,10 @@ impl FlywheelMonitor {
         })
     }
 
-    /// Claim the read named `key`; `None` while an earlier one with that
-    /// key is still running. A read that outlives its request's timeout
-    /// keeps its blocking thread until the store answers: refusing a
-    /// repeat (a run dialog polls every 2s) bounds those threads to one per
-    /// key instead of one per poll.
     pub fn begin_read(&self, key: String) -> Option<ReadGuard> {
         self.reads.begin(key)
     }
 
-    /// Serialize worker starts (held across check-then-create).
     pub fn starting(&self) -> std::sync::MutexGuard<'_, ()> {
         self.starting.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -982,22 +714,18 @@ impl FlywheelMonitor {
         &self.provider
     }
 
-    /// Panel changes, for the events socket.
     pub fn subscribe(&self) -> broadcast::Receiver<FlywheelEvent> {
         self.events.subscribe()
     }
 
-    /// Whether `folder` is watched (an adopted folder of some workspace).
     pub fn watches(&self, folder: &Path) -> bool {
         self.folders().contains_key(folder)
     }
 
-    /// The latest panel read for `folder`, if it is watched and was read.
     pub fn panel(&self, folder: &Path) -> Option<Arc<FlywheelPanel>> {
         self.folders().get(folder).and_then(|slot| slot.panel())
     }
 
-    /// Every watched folder's latest panel, by folder.
     pub fn panels(&self) -> Vec<(PathBuf, Arc<FlywheelPanel>)> {
         let mut out: Vec<(PathBuf, Arc<FlywheelPanel>)> = self
             .folders()
@@ -1008,7 +736,6 @@ impl FlywheelMonitor {
         out
     }
 
-    /// Every watched folder's latest summary, by folder.
     pub fn summaries(&self) -> Vec<FlywheelSummary> {
         let mut out: Vec<FlywheelSummary> = self
             .folders()
@@ -1019,8 +746,6 @@ impl FlywheelMonitor {
         out
     }
 
-    /// Ask `folder`'s watcher to re-read now (after an action that changes
-    /// what it shows).
     pub fn refresh(&self, folder: &Path) {
         if let Some(slot) = self.folders().get(folder) {
             slot.poke();
@@ -1031,9 +756,6 @@ impl FlywheelMonitor {
         self.folders.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Start watching `hub`'s workspaces: a coordinator thread re-reads
-    /// the workspace list every poll and starts / stops one watcher thread
-    /// per adopted folder. Everything stops once the hub is dropped.
     pub fn watch(self: &Arc<Self>, hub: &Arc<Hub>) -> std::io::Result<()> {
         let weak = Arc::downgrade(hub);
         let monitor = Arc::clone(self);
@@ -1068,14 +790,9 @@ impl FlywheelMonitor {
         }
     }
 
-    /// Watch exactly `adopted`: start watchers for new folders, stop (and
-    /// announce) the ones that left.
     fn reconcile(self: &Arc<Self>, adopted: &BTreeSet<PathBuf>, hub: &Weak<Hub>) {
         let mut added = Vec::new();
         {
-            // Removals are announced under the map lock: a watcher sends
-            // its `Changed` under the same lock after re-checking its stop
-            // flag, so no `Changed` can follow a folder's `Removed`.
             let mut folders = self.folders();
             folders.retain(|path, slot| {
                 let keep = adopted.contains(path);
@@ -1102,7 +819,6 @@ impl FlywheelMonitor {
                 .name("fw-hub-flywheel-folder".into())
                 .spawn(move || monitor.watch_folder(&watched, &slot, &hub));
             if spawned.is_err() {
-                // Out of threads: try again on the next tick.
                 self.folders().remove(&path);
             }
         }
@@ -1122,8 +838,6 @@ impl FlywheelMonitor {
                 if slot.stop.load(Ordering::SeqCst) {
                     break;
                 }
-                // A first read announces the parked gates no hub run
-                // announced before (the journal remembers them).
                 let first = slot
                     .panel
                     .lock()
@@ -1163,8 +877,6 @@ impl FlywheelMonitor {
                     }
                 }
                 if let Some(summary) = changed {
-                    // The event log indexes the orchestrator's ledger (the
-                    // project store keeps it): what changed, and where.
                     if let Some(hub) = hub.upgrade() {
                         hub.log_hub_event(
                             "flywheel.changed",
@@ -1188,17 +900,12 @@ impl FlywheelMonitor {
             }
             forced = slot.sleep(self.timing.poll);
         }
-        // Gone from every workspace (unless it was re-added meanwhile):
-        // close what the provider keeps open for it.
         if !self.watches(folder) {
             self.provider.forget(folder);
         }
     }
 }
 
-/// The gates of `folder` the activity journal says an `approval_needed`
-/// was raised for: (run id, (gate, attempt)), `None` for a row that does
-/// not name them (any gate of that run).
 fn announced_gates(
     activity: &crate::activity::Activity,
     folder: &Path,
@@ -1228,28 +935,14 @@ fn announced_gates(
         .collect()
 }
 
-/// The argv a hub shell session runs to start a worker: `worker` (the
-/// provider's argv) under `/bin/sh`, then the user's shell once it exits,
-/// so the terminal stays open on the worker's last words. Restored after
-/// a hub restart it comes back as a plain shell (a one-off command is
-/// never re-run; see `restore`). The wrapper traps Ctrl-C/Ctrl-\ with a
-/// no-op rather than ignoring them, so the worker (which execs with default
-/// handlers) still gets the signal while the wrapper -- in the same
-/// foreground group -- survives it and goes on to the shell. The shell
-/// is exec'd with [`WORKER_EXIT_ENV`] set to the worker's exit status, so
-/// the hub can read how it ended from the process (see [`worker_run`]).
 pub fn worker_session_command(worker: &[String]) -> Vec<String> {
     daemon_session_command(WORKER_MARKER, "fw worker", worker)
 }
 
-/// [`worker_session_command`] for `fw reland <task>` (`reland`, the
-/// provider's argv): one landing attempt, then the user's shell.
 pub fn reland_session_command(reland: &[String]) -> Vec<String> {
     daemon_session_command(RELAND_MARKER, "fw reland", reland)
 }
 
-/// [`worker_session_command`] for any daemon verb: `marker` names it in
-/// the wrapper's argv, `label` in its last words.
 pub(crate) fn daemon_session_command(marker: &str, label: &str, argv: &[String]) -> Vec<String> {
     let script = format!(
         "trap : INT QUIT; \"$@\"; status=$?; printf '\\n[{label} exited with status %s]\\n' \"$status\"; \
@@ -1265,20 +958,11 @@ pub(crate) fn daemon_session_command(marker: &str, label: &str, argv: &[String])
     command
 }
 
-/// The marker argv[0] of `$@` in [`worker_session_command`]'s script.
 pub const WORKER_MARKER: &str = "fw-worker";
-/// The same for an autopilot session (`crate::autopilot`).
 pub const AUTOPILOT_MARKER: &str = "fw-autopilot";
-/// The same for a re-land session ([`reland_session_command`]).
 pub const RELAND_MARKER: &str = "fw-reland";
-/// The variable the shell a finished worker leaves behind carries its
-/// exit status in.
 pub const WORKER_EXIT_ENV: &str = "FLYWHEEL_WORKER_EXIT";
 
-/// How a "Start worker here" / "Run <id>" session's worker stands: still
-/// running, or exited (with its status when the platform shows it). The
-/// panel counts only running ones; the sidebar shows how a finished one
-/// ended instead of `live`. An autopilot session reports the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct WorkerRun {
     pub running: bool,
@@ -1286,8 +970,6 @@ pub struct WorkerRun {
     pub exit_status: Option<i32>,
 }
 
-/// The daemon marker of a worker or autopilot session (started by the
-/// hub, not a plain shell restored after a restart).
 fn daemon_marker(record: &crate::state::SessionRecord) -> Option<&'static str> {
     if record.fallback_command.is_some() {
         return None;
@@ -1300,15 +982,10 @@ fn daemon_marker(record: &crate::state::SessionRecord) -> Option<&'static str> {
     }
 }
 
-/// Whether `record` is a worker session (started by the hub, not a plain
-/// shell restored after a restart).
 fn is_worker_session(record: &crate::state::SessionRecord) -> bool {
     daemon_marker(record) == Some(WORKER_MARKER)
 }
 
-/// The daemon state of a worker or autopilot session whose process is
-/// `pid` (`None` once the session's process is gone); `None` for any
-/// other session.
 pub fn worker_run(record: &crate::state::SessionRecord, pid: Option<u32>) -> Option<WorkerRun> {
     let marker = daemon_marker(record)?;
     Some(match pid {
@@ -1327,7 +1004,6 @@ pub fn worker_run(record: &crate::state::SessionRecord, pid: Option<u32>) -> Opt
     })
 }
 
-/// The exit status a finished worker's shell was exec'd with.
 #[cfg(target_os = "linux")]
 fn process_worker_exit(pid: u32) -> Option<i32> {
     let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
@@ -1343,14 +1019,8 @@ fn process_worker_exit(pid: u32) -> Option<i32> {
 fn process_worker_exit(_pid: u32) -> Option<i32> {
     None
 }
-/// The name a started worker's session gets (numbered when taken).
 pub const WORKER_SESSION_NAME: &str = "fw worker";
 
-/// Which tasks a started worker runs: empty `tasks` drains the whole
-/// queue (`fw worker`); else only those (`fw worker --task ID ...`),
-/// plus their not-done prerequisites with `with_prereqs`. `account`
-/// names the Claude account its agents run under (`--account NAME`; the
-/// worker reads the token itself, never from argv or the environment).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkerScope {
     pub tasks: Vec<String>,
@@ -1359,16 +1029,9 @@ pub struct WorkerScope {
 }
 
 impl WorkerScope {
-    /// The longest task id a scope accepts.
     pub const MAX_ID: usize = 200;
-    /// The most tasks one scoped start names.
     pub const MAX_TASKS: usize = 50;
 
-    /// A scope over `tasks` (validated: non-empty printable ids without
-    /// whitespace that do not start with `-`, deduplicated, bounded), or
-    /// why it is refused. The flags spell `--task=<id>` anyway; refusing a
-    /// dash-led id here answers 400 instead of starting a worker that only
-    /// exits 2 on an id like `--once`.
     pub fn new(tasks: Vec<String>, with_prereqs: bool) -> Result<Self, String> {
         if with_prereqs && tasks.is_empty() {
             return Err("with_prereqs needs at least one task".into());
@@ -1396,17 +1059,12 @@ impl WorkerScope {
         })
     }
 
-    /// This scope run under Claude account `account` (a name
-    /// [`crate::accounts::validate_name`] accepts; the caller checks it
-    /// exists).
     pub fn with_account(mut self, account: &str) -> Result<Self, String> {
         crate::accounts::validate_name(account).map_err(|e| e.to_string())?;
         self.account = Some(account.to_owned());
         Ok(self)
     }
 
-    /// The `fw worker` flags for this scope (the `=` spelling, so an id
-    /// can never read as an option).
     pub fn flags(&self) -> Vec<String> {
         let mut flags: Vec<String> = self.tasks.iter().map(|t| format!("--task={t}")).collect();
         if self.with_prereqs {
@@ -1418,9 +1076,6 @@ impl WorkerScope {
         flags
     }
 
-    /// The scope a worker session's argv (from
-    /// [`worker_session_command`]) runs: `None` for an unscoped worker or
-    /// any other argv.
     pub fn of_command(command: &[String]) -> Option<Self> {
         let at = command.iter().position(|a| a == WORKER_MARKER)?;
         let mut scope = Self::default();
@@ -1439,10 +1094,6 @@ impl WorkerScope {
         (!scope.tasks.is_empty()).then_some(scope)
     }
 
-    /// The tasks of `panel` this scope runs: its own, and with
-    /// prerequisites their unmet ones, transitively (as `fw worker
-    /// --with-prereqs` plans: a prerequisite verified or parked is met, and
-    /// one the panel does not list is archived, so done).
     pub fn members(&self, panel: &FlywheelPanel) -> Vec<String> {
         let tasks: HashMap<&str, &PanelTask> = panel
             .phases
@@ -1473,7 +1124,6 @@ impl WorkerScope {
         members
     }
 
-    /// The session-name base: `fw worker`, or `fw worker <ids>`.
     fn session_base(&self) -> String {
         if self.tasks.is_empty() {
             return WORKER_SESSION_NAME.to_owned();
@@ -1488,12 +1138,6 @@ impl WorkerScope {
     }
 }
 
-/// Whether `view` is a "Start worker here" session in `folder` whose
-/// worker is still running (not yet the shell it leaves behind). On Linux
-/// that is read from the session process's argv: its `/bin/sh` keeps the
-/// worker marker until it execs the shell (and a session still between
-/// fork and exec counts as starting one). Elsewhere a running session
-/// counts.
 pub fn runs_worker(view: &SessionView, folder: &Path) -> bool {
     let record = &view.record;
     if record.cwd != folder || !is_worker_session(record) {
@@ -1505,8 +1149,6 @@ pub fn runs_worker(view: &SessionView, folder: &Path) -> bool {
     process_runs(pid, WORKER_MARKER)
 }
 
-/// Whether `view` is a hub autopilot session in `folder` whose `fw
-/// autopilot` still runs (see [`runs_worker`]).
 pub fn runs_autopilot(view: &SessionView, folder: &Path) -> bool {
     let record = &view.record;
     if record.cwd != folder || daemon_marker(record) != Some(AUTOPILOT_MARKER) {
@@ -1518,8 +1160,6 @@ pub fn runs_autopilot(view: &SessionView, folder: &Path) -> bool {
     process_runs(pid, AUTOPILOT_MARKER)
 }
 
-/// Whether `view` is a hub re-land session for task `task_id` in `folder`
-/// whose `fw reland` still runs (see [`runs_worker`]).
 pub fn runs_reland(view: &SessionView, folder: &Path, task_id: &str) -> bool {
     let record = &view.record;
     if record.cwd != folder
@@ -1534,8 +1174,6 @@ pub fn runs_reland(view: &SessionView, folder: &Path, task_id: &str) -> bool {
     process_runs(pid, RELAND_MARKER)
 }
 
-/// The name a re-land session for `task_id` gets: `fw reland <id>`,
-/// numbered when taken.
 pub fn reland_session_name<'a>(task_id: &str, taken: impl IntoIterator<Item = &'a str>) -> String {
     let taken: HashSet<&str> = taken.into_iter().map(str::trim).collect();
     let base = format!("fw reland {task_id}");
@@ -1548,8 +1186,6 @@ pub fn reland_session_name<'a>(task_id: &str, taken: impl IntoIterator<Item = &'
         .expect("an unbounded range has a free name")
 }
 
-/// Whether session process `pid` is still the daemon wrapper carrying
-/// `marker` (not yet the shell it leaves behind).
 #[cfg(target_os = "linux")]
 fn process_runs(pid: u32, marker: &str) -> bool {
     let Ok(argv) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
@@ -1558,8 +1194,6 @@ fn process_runs(pid: u32, marker: &str) -> bool {
     if argv.split(|b| *b == 0).any(|arg| arg == marker.as_bytes()) {
         return true;
     }
-    // Forked but not yet exec'd (a session created a moment ago): still
-    // this binary, about to become the worker's `/bin/sh`.
     let exe = |path: String| std::fs::read_link(path).ok();
     exe(format!("/proc/{pid}/exe")).is_some_and(|e| Some(e) == exe("/proc/self/exe".into()))
 }
@@ -1569,9 +1203,6 @@ fn process_runs(_pid: u32, _marker: &str) -> bool {
     true
 }
 
-/// Mark each pending task of `panel` (the panel of `folder`) that a
-/// running scoped worker there will run with that worker's session (the
-/// first one, in `sessions` order, when several would).
 pub fn mark_queued(panel: &mut FlywheelPanel, folder: &Path, sessions: &[SessionView]) {
     let mut queued: HashMap<String, QueuedIn> = HashMap::new();
     for view in sessions {
@@ -1596,9 +1227,6 @@ pub fn mark_queued(panel: &mut FlywheelPanel, folder: &Path, sessions: &[Session
     }
 }
 
-/// A worker session name no session has: [`WORKER_SESSION_NAME`], else
-/// `fw worker 2`, `fw worker 3`, ... (names address sessions in `fw hub`
-/// verbs, so they stay unique).
 pub fn worker_session_name<'a>(
     scope: &WorkerScope,
     taken: impl IntoIterator<Item = &'a str>,
@@ -1614,8 +1242,6 @@ pub fn worker_session_name<'a>(
         .expect("an unbounded range has a free name")
 }
 
-/// A run id the transcript reader accepts: `[A-Za-z0-9_-]`, 1..=128 (it
-/// names a file under the logs dir).
 pub fn valid_run_id(run_id: &str) -> bool {
     !run_id.is_empty()
         && run_id.len() <= 128
@@ -1756,7 +1382,6 @@ mod tests {
         assert!(a.same_content(&b));
         b.live[0].tokens = 11;
         assert!(!a.same_content(&b));
-        // A new tool call is a change worth pushing.
         let mut c = a.clone();
         c.live[0].last_tool = Some(ToolCall {
             tool: "Bash".into(),
@@ -1784,7 +1409,6 @@ mod tests {
         let argv = worker_session_command(&["/opt/fw".into(), "worker".into()]);
         assert_eq!(argv[..2], ["/bin/sh", "-c"]);
         assert_eq!(argv[3..], ["fw-worker", "/opt/fw", "worker"]);
-        // Through a real shell: "$@" is the worker argv, verbatim.
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("ran");
         let script = argv[2].replace("exec \"${SHELL:-/bin/sh}\"", "true");
@@ -1937,8 +1561,6 @@ mod tests {
                 with("x", TaskLight::Pending, &[]),
             ],
         }];
-        // Verified, parked and archived prerequisites are met; the rest
-        // come along, transitively.
         assert_eq!(scoped.members(&panel), ["d", "e", "a"]);
         let alone = WorkerScope::new(vec!["d".into()], false).unwrap();
         assert_eq!(alone.members(&panel), ["d"]);
@@ -1964,7 +1586,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_worker_session_counts_as_running_until_its_shell_takes_over() {
-        // Kills the session process however the test ends.
         struct Reap(std::process::Child);
         impl Drop for Reap {
             fn drop(&mut self) {
@@ -1979,8 +1600,6 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
-        // The real session script with a worker that waits on a file (the
-        // test says when it "exits"), and a shell that stays up after.
         let dir = tempfile::tempdir().unwrap();
         let gate = dir.path().join("go");
         let shell = dir.path().join("shell");
@@ -2002,14 +1621,9 @@ mod tests {
         until("the shell to take over", &|| {
             !process_runs(pid, WORKER_MARKER)
         });
-        // The same live process becomes the shell (whose script then execs
-        // `sleep`: wait for that second exec, not just the first), and is
-        // no longer a worker.
         let comm = || std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
         until("the shell to exec its sleep", &|| comm().trim() == "sleep");
         assert!(!process_runs(pid, WORKER_MARKER));
-        // The shell carries the worker's exit status (the sleep it exec'd
-        // inherited it).
         assert_eq!(process_worker_exit(pid), Some(0));
         drop(child);
         assert!(

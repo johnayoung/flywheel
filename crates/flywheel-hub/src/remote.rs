@@ -1,8 +1,3 @@
-//! Reaching the hub from other devices: where it listens (the runtime file
-//! `fw hub serve` leaves in the state dir), the URLs a phone or laptop can
-//! log in at -- public URLs, `tailscale serve`, the tailnet, LAN
-//! interfaces, loopback -- and the terminal QR code that carries one.
-
 use crate::agent::which;
 use crate::auth::write_private;
 use serde::{Deserialize, Serialize};
@@ -12,19 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The runtime file inside the state dir: present while a hub serves.
 pub const RUNTIME_FILE: &str = "server.json";
-/// The lock file inside the state dir: a serving hub holds an exclusive
-/// lock on it, so one state dir has at most one hub, and a runtime file
-/// nobody holds the lock for is stale.
 pub const LOCK_FILE: &str = "serve.lock";
-/// How long a `tailscale` CLI call may take before it is abandoned.
 pub const TAILSCALE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Where this machine's own agent sessions reach a hub listening on
-/// `local`, over plain http: loopback when it listens everywhere, else
-/// the address it bound (plain http from this machine passes the TLS
-/// policy either way).
 pub fn agent_url(local: SocketAddr) -> String {
     let ip = match local.ip() {
         IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -34,28 +20,21 @@ pub fn agent_url(local: SocketAddr) -> String {
     format!("http://{}", SocketAddr::new(ip, local.port()))
 }
 
-/// What a running hub records about itself for the CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeInfo {
     pub pid: u32,
-    /// The bound address (`0.0.0.0` / `::` when listening everywhere).
     pub listen: SocketAddr,
-    /// Configured public URLs (`--public-url`), normalized origins.
     #[serde(default)]
     pub public_urls: Vec<String>,
-    /// When it started serving (`fw hub status` uptime).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// Where its output goes when it runs detached (`fw hub start`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_file: Option<PathBuf>,
-    /// Built-in TLS in force (`--tls`): `auto` (a local CA) or `files`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<String>,
 }
 
 impl RuntimeInfo {
-    /// Where a client on this machine connects.
     pub fn connect_addr(&self) -> SocketAddr {
         let ip = match self.listen.ip() {
             IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -65,7 +44,6 @@ impl RuntimeInfo {
         SocketAddr::new(ip, self.listen.port())
     }
 
-    /// How its own port serves browsers.
     pub fn served(&self) -> Served {
         match self.tls.as_deref() {
             Some("auto") => Served::Https { ca_page: true },
@@ -74,14 +52,11 @@ impl RuntimeInfo {
         }
     }
 
-    /// Record `self` (0600) in `state_dir`.
     pub fn write(&self, state_dir: &Path) -> std::io::Result<()> {
         let json = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         write_private(&state_dir.join(RUNTIME_FILE), &json)
     }
 
-    /// The runtime file in `state_dir`, if any (a malformed one is an
-    /// error).
     pub fn read(state_dir: &Path) -> std::io::Result<Option<Self>> {
         match std::fs::read(state_dir.join(RUNTIME_FILE)) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -92,8 +67,6 @@ impl RuntimeInfo {
         }
     }
 
-    /// Remove the runtime file if it is still `pid`'s (a newer hub on the
-    /// same state dir may have replaced it).
     pub fn remove_if_owned(state_dir: &Path, pid: u32) {
         if let Ok(Some(info)) = Self::read(state_dir)
             && info.pid == pid
@@ -103,8 +76,6 @@ impl RuntimeInfo {
     }
 }
 
-/// The exclusive serve lock on a state dir, held while a hub serves it
-/// (released when dropped or when the process dies, however it dies).
 #[derive(Debug)]
 pub struct ServeLock {
     _file: std::fs::File,
@@ -122,20 +93,13 @@ fn open_lock_file(state_dir: &Path) -> std::io::Result<std::fs::File> {
 }
 
 impl ServeLock {
-    /// The lock file's descriptor (a live handoff passes it on: the lock
-    /// belongs to the open file, so the next hub process holds it too).
     #[cfg(unix)]
     pub(crate) fn raw_fd(&self) -> std::os::fd::RawFd {
         use std::os::fd::AsRawFd;
         self._file.as_raw_fd()
     }
 
-    /// Hold the lock through a descriptor another hub process passed over.
-    /// Refused when it is not locked by this open file (taking it would
-    /// race a third hub).
     pub(crate) fn adopt(file: std::fs::File) -> std::io::Result<Self> {
-        // Locking an open file that holds the lock already succeeds; one
-        // that does not (and the lock is someone else's) would block.
         match file.try_lock() {
             Ok(()) => Ok(Self { _file: file }),
             Err(std::fs::TryLockError::WouldBlock) => Err(std::io::Error::other(
@@ -145,7 +109,6 @@ impl ServeLock {
         }
     }
 
-    /// Take the lock; `None` when another hub holds it.
     pub fn acquire(state_dir: &Path) -> std::io::Result<Option<Self>> {
         let file = open_lock_file(state_dir)?;
         match file.try_lock() {
@@ -156,10 +119,6 @@ impl ServeLock {
     }
 }
 
-/// The hub serving `state_dir`, if one does: its runtime file, trusted only
-/// while the serve lock is held. A runtime file left by a hub that died
-/// without cleaning up is removed (under the lock, so a hub starting
-/// meanwhile cannot lose its own).
 pub fn running_hub(state_dir: &Path) -> std::io::Result<Option<RuntimeInfo>> {
     if !state_dir.join(RUNTIME_FILE).exists() {
         return Ok(None);
@@ -177,9 +136,6 @@ pub fn running_hub(state_dir: &Path) -> std::io::Result<Option<RuntimeInfo>> {
     }
 }
 
-/// Normalize a `--public-url` to its origin: `http(s)://host[:port]`,
-/// lowercase, no trailing slash. Paths, queries, and credentials are
-/// refused (the hub is served from `/`).
 pub fn normalize_public_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let (scheme, authority) = trimmed
@@ -204,18 +160,13 @@ pub fn normalize_public_url(raw: &str) -> Result<String, String> {
     Ok(format!("{scheme}://{authority}"))
 }
 
-/// What the local `tailscale` reports.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tailscale {
-    /// This node's MagicDNS name (`box.tail1234.ts.net`), when enabled.
     pub dns_name: Option<String>,
-    /// This node's tailnet addresses (100.x, fd7a:...).
     pub ips: Vec<IpAddr>,
-    /// `tailscale serve` URLs whose root proxies to the hub's port.
     pub serve_urls: Vec<String>,
 }
 
-/// The `tailscale` CLI: on `PATH`, else the macOS app bundle.
 pub fn tailscale_program() -> Option<PathBuf> {
     which("tailscale").or_else(|| {
         let app = Path::new("/Applications/Tailscale.app/Contents/MacOS/Tailscale");
@@ -223,9 +174,6 @@ pub fn tailscale_program() -> Option<PathBuf> {
     })
 }
 
-/// Ask `program` (the `tailscale` CLI) about this node and its serve
-/// config for `port`. `None` when it fails, times out, or the node is not
-/// connected.
 pub fn detect_tailscale(program: &Path, port: u16) -> Option<Tailscale> {
     let status = run_json(program, &["status", "--json"])?;
     let mut tailscale = parse_status(&status)?;
@@ -235,8 +183,6 @@ pub fn detect_tailscale(program: &Path, port: u16) -> Option<Tailscale> {
     Some(tailscale)
 }
 
-/// Run `program args`, returning its stdout parsed as JSON, within
-/// [`TAILSCALE_TIMEOUT`].
 fn run_json(program: &Path, args: &[&str]) -> Option<serde_json::Value> {
     let mut child = Command::new(program)
         .args(args)
@@ -272,7 +218,6 @@ fn run_json(program: &Path, args: &[&str]) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// `tailscale status --json` -> this node, if it is connected.
 pub fn parse_status(status: &serde_json::Value) -> Option<Tailscale> {
     if status.get("BackendState").and_then(|v| v.as_str()) != Some("Running") {
         return None;
@@ -299,9 +244,6 @@ pub fn parse_status(status: &serde_json::Value) -> Option<Tailscale> {
     })
 }
 
-/// `tailscale serve status --json` -> the URLs whose `/` handler proxies
-/// to `127.0.0.1:<port>` (or `localhost`), background and foreground
-/// configs alike.
 pub fn serve_urls_for_port(serve: &serde_json::Value, port: u16) -> Vec<String> {
     let mut configs = vec![serve];
     if let Some(foreground) = serve.get("Foreground").and_then(|v| v.as_object()) {
@@ -325,8 +267,6 @@ pub fn serve_urls_for_port(serve: &serde_json::Value, port: u16) -> Vec<String> 
             let Some((host, listen_port)) = host_port.rsplit_once(':') else {
                 continue;
             };
-            // A port listed under TCP with HTTP (not HTTPS) serves plain
-            // HTTP (`tailscale serve --http`); everything else is HTTPS.
             let tcp = config.get("TCP").and_then(|t| t.get(listen_port));
             let http = tcp.and_then(|t| t.get("HTTP")).and_then(|v| v.as_bool()) == Some(true)
                 && tcp.and_then(|t| t.get("HTTPS")).and_then(|v| v.as_bool()) != Some(true);
@@ -353,9 +293,6 @@ fn proxies_to_port(target: &str, port: u16) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]") && target_port.parse() == Ok(port)
 }
 
-/// Up IPv4 addresses of this machine's non-loopback interfaces, with the
-/// interface name, skipping container/VM bridges (`docker0`, `br-*`,
-/// `veth*`, `virbr*`, `cni*`).
 pub fn interface_addresses() -> Vec<(String, IpAddr)> {
     let skip = |name: &str| {
         ["docker", "br-", "veth", "virbr", "cni", "flannel"]
@@ -419,34 +356,21 @@ fn raw_interface_addresses() -> Vec<(String, IpAddr)> {
     Vec::new()
 }
 
-/// How the hub's own port serves browsers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Served {
     Http,
-    /// Built-in TLS: https for other devices (loopback keeps http, a
-    /// secure context already); `ca_page`: a local CA they install from
-    /// `/ca` over plain http first.
-    Https {
-        ca_page: bool,
-    },
+    Https { ca_page: bool },
 }
 
-/// A URL to log in at, and where it reaches from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginTarget {
-    /// `public`, `tailnet https`, `tailnet`, `lan (eth0)`, `this machine`.
     pub label: String,
-    /// The origin (`scheme://host[:port]`).
     pub base: String,
-    /// Reachable from another device (QR-worthy).
     pub remote: bool,
-    /// Served by the hub's own TLS with a local CA: a device that does not
-    /// trust it yet starts at `/ca` (over http, [`LoginTarget::ca_base`]).
     pub ca_page: bool,
 }
 
 impl LoginTarget {
-    /// The plain-http origin of a [`LoginTarget::ca_page`] target.
     pub fn ca_base(&self) -> Option<String> {
         self.ca_page
             .then(|| self.base.strip_prefix("https://"))
@@ -466,9 +390,6 @@ fn ip_host(ip: IpAddr) -> String {
     }
 }
 
-/// Every URL the hub listening on `listen` can be logged into at, most
-/// remote-friendly first: public URLs, `tailscale serve` URLs, tailnet
-/// addresses and MagicDNS name, LAN addresses, then loopback.
 pub fn login_targets(
     listen: SocketAddr,
     public_urls: &[String],
@@ -478,8 +399,6 @@ pub fn login_targets(
     login_targets_served(listen, public_urls, tailscale, interfaces, Served::Http)
 }
 
-/// [`login_targets`] for a hub serving its port as `served`: with TLS, the
-/// tailnet and LAN addresses are https.
 pub fn login_targets_served(
     listen: SocketAddr,
     public_urls: &[String],
@@ -492,8 +411,6 @@ pub fn login_targets_served(
         Served::Https { ca_page } => ("https", ca_page),
     };
     let mut targets: Vec<LoginTarget> = Vec::new();
-    // `own`: served by the hub's own port (with TLS, its own certificate),
-    // not a proxy in front of it.
     let mut push = |label: String, base: String, remote: bool, own: bool| {
         if !targets.iter().any(|t| t.base == base) {
             targets.push(LoginTarget {
@@ -524,9 +441,6 @@ pub fn login_targets_served(
         let mut candidates: Vec<(String, IpAddr)> = Vec::new();
         if ip.is_unspecified() {
             candidates.extend(interfaces.iter().cloned());
-            // A tailnet address no interface carries is not reachable here
-            // (userspace-networking tailscale): only listed when the
-            // interfaces could not be enumerated at all.
             if interfaces.is_empty() {
                 candidates.extend(
                     tailnet_ips
@@ -576,8 +490,6 @@ pub fn login_targets_served(
         } else {
             IpAddr::V4(Ipv4Addr::LOCALHOST)
         };
-        // Loopback keeps http: a secure context already, and it needs no
-        // trust in the CA.
         push(
             "this machine".into(),
             origin("http", &ip_host(local), port),
@@ -588,9 +500,6 @@ pub fn login_targets_served(
     targets
 }
 
-/// `text` as a QR code drawn with Unicode half blocks, two modules per
-/// character cell, with explicit black-on-white colours so it scans on dark
-/// and light terminals alike. One string per terminal line.
 pub fn qr_lines(text: &str) -> Result<Vec<String>, String> {
     use qrcode::{Color, QrCode};
     const QUIET: usize = 4;
@@ -667,8 +576,6 @@ mod tests {
             log_file: None,
             tls: None,
         };
-        // A runtime file nobody holds the lock for is stale: ignored and
-        // removed (a crashed hub, even if its pid was reused).
         info.write(dir.path()).unwrap();
         assert_eq!(running_hub(dir.path()).unwrap(), None);
         assert!(!dir.path().join(RUNTIME_FILE).exists());
@@ -682,11 +589,6 @@ mod tests {
         });
     }
 
-    /// `probe` until it yields, within 5s. A lock just released here --
-    /// by a drop, or by `running_hub`'s own probe -- stays held until every
-    /// child forked meanwhile by another test in this process (PTY spawns)
-    /// has exec'd and so closed its inherited copy of the descriptor (it
-    /// is close-on-exec): a flock belongs to the open file, not the fd.
     fn eventually<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -828,8 +730,6 @@ esac
         assert_eq!(everywhere[4].label, "lan (eth0)");
         assert!(!everywhere[5].remote);
 
-        // Tailscale reports 100.64.0.9 but no interface has it (userspace
-        // networking): not reachable on the bind, not listed.
         let lan_only = login_targets(
             "0.0.0.0:7420".parse().unwrap(),
             &[],
@@ -895,7 +795,6 @@ esac
         assert_eq!(
             bases,
             [
-                // A proxy in front has its own certificate: no CA page.
                 ("https://hub.example.com", false),
                 ("https://box.t.ts.net:7600", true),
                 ("https://100.64.0.5:7600", true),
@@ -908,7 +807,6 @@ esac
             Some("http://192.168.1.5:7600")
         );
         assert_eq!(targets[0].ca_base(), None);
-        // The operator's certificate: https, no CA page.
         let files = login_targets_served(
             "192.168.1.5:7600".parse().unwrap(),
             &[],
@@ -946,8 +844,6 @@ esac
         let width = strip(&lines[0]);
         assert!(lines.iter().all(|l| strip(l) == width));
         assert_eq!(lines.len(), width.div_ceil(2));
-        // Scan it: rebuild the module grid from the half blocks, draw it
-        // at 4 px per module, and decode.
         let text = "http://192.168.1.5:7420/login?code=0123456789abcdefghjk";
         let mut modules = vec![vec![false; width]; lines.len() * 2];
         for (row, line) in lines.iter().enumerate() {

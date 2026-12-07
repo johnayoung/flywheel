@@ -1,12 +1,3 @@
-// flywheel hub web client: the session inspector. A card beside a
-// sidebar row with everything the row leaves out (a row is a dot, a name,
-// and one fact): what it is doing, its plan, context, cost, where it
-// runs, its account, who started it and what it started, its queue, PR,
-// review pair, its saved state and artifacts, a pending relaunch or end. It floats (fixed, beside the
-// sidebar), so no row moves for it. Opened by hovering a row, by I on a
-// focused row, or by a row's Details button (touch: the attached row's);
-// on a phone it is a sheet. `fw hub ls --filter NAME` and `fw hub fleet
-// NAME` print the same facts.
 "use strict";
 
 const inspector = (() => {
@@ -18,8 +9,6 @@ const inspector = (() => {
   let pinned = false;
   let showTimer = 0;
   let hideTimer = 0;
-  // A pointer resting on a row this long opens its card; one moving on
-  // from a card's row to another row swaps it at once.
   const HOVER_MS = 450;
   const LEAVE_MS = 220;
   const hovers = () => window.matchMedia("(hover: hover)").matches;
@@ -37,7 +26,6 @@ const inspector = (() => {
   const muted = (text) => (text ? el("span", { className: "muted", textContent: text }) : null);
   const nameOf = (id) => (sessionById(id) || {}).name || String(id || "").slice(0, 8);
 
-  // What it does now: its state, then the step or what it waits on.
   function nowLine(session, st) {
     const agent = agentStatus(session);
     const doing = agent ? doingOf(session, agent) : null;
@@ -65,8 +53,6 @@ const inspector = (() => {
     return el("span", { className: pct >= CTX_WARN ? "hot" : "", textContent: `${t.context.exact === false ? "~" : ""}${pct}% used` });
   }
 
-  // Started by (and led by, once given), companion of, the sessions it
-  // leads (live), its review pair.
   function familyLine(session) {
     const out = [];
     const started = session.opened_by ? `started by ${nameOf(session.opened_by)}` : "";
@@ -81,8 +67,6 @@ const inspector = (() => {
     return out.length ? out.join("; ") : null;
   }
 
-  // A process from before the hub's last upgrade, or one the operator
-  // relaunches with every session: relaunched at its next rest.
   function relaunchLine(session) {
     const s = session.stale;
     if (!s || session.state !== "running") return null;
@@ -91,8 +75,6 @@ const inspector = (() => {
     return `${s.hung_up_at ? "relaunching" : "pending"} (${why})${s.waits ? `; waits: ${s.waits}` : ""}`;
   }
 
-  // "Relaunch now": a relaunch that waits on processes its agent started
-  // (a dev server, a watcher) stops them instead; still never mid-turn.
   function relaunchNow(session) {
     const s = session.stale;
     if (!s || s.held || s.now || s.hung_up_at || !s.waits || !/process/.test(s.waits) || session.state !== "running") return null;
@@ -121,7 +103,6 @@ const inspector = (() => {
     }));
   }
 
-  // An end in progress, or how it ended.
   function endLine(session) {
     const byName = (by) => (by && by.kind === "session" ? nameOf(by.id) : "you");
     if (session.ending) {
@@ -131,8 +112,6 @@ const inspector = (() => {
     return endedHow(session);
   }
 
-  // How its directory was closed, and its final report (opens the hub's
-  // copy).
   function closeLine(session) {
     const close = session.ended && session.ended.close;
     if (!close) return "";
@@ -147,9 +126,6 @@ const inspector = (() => {
     })];
   }
 
-  // Review coverage of its worktree's branch (fw hub verdict check
-  // BASE..BRANCH): every commit covered by a READY review, or how many
-  // are and why the rest are not. Read on open, kept 30 s.
   const coverage = new Map();
   function reviewsLine(session) {
     const wt = session.worktree;
@@ -180,8 +156,6 @@ const inspector = (() => {
     ];
   }
 
-  // Its saved working state (save_state): when and by whom, its first
-  // line, and every save on record in a tab.
   function stateLine(session) {
     const ws = session.work_state;
     if (!ws) return null;
@@ -200,8 +174,6 @@ const inspector = (() => {
     ];
   }
 
-  // What it wrote outside the repo (its artifacts dir), newest first; a
-  // name opens the file viewer. Read on open, kept 30 s.
   const artifactLists = new Map();
   const ARTIFACTS_SHOWN = 8;
   function artifactsLine(session) {
@@ -241,7 +213,6 @@ const inspector = (() => {
     ];
   }
 
-  // Leases it holds (resource, mode, time left) and waits for.
   function leasesLine(session) {
     const view = session.leases;
     if (!view) return "";
@@ -250,17 +221,11 @@ const inspector = (() => {
     const held = (view.leases || []).map((l) =>
       `${l.resource} ${l.mode === "shared" ? "shared" : "excl"} ${mins(l.expires_at - now)} left`);
     const waits = (view.waiters || []).map((w) => `waiting ${w.resource} ${mins(now - w.queued_at)}`);
-    // Held past its stuck threshold while someone waits (Needs you has
-    // its Release / Keep waiting).
     const stuck = (view.stuck || []).map((s) =>
       `STUCK ${s.lease.resource}: held ${mins(s.held_ms)} by ${s.holder}${s.typical_ms ? ` (typical ${mins(s.typical_ms)})` : ""}${s.doing && s.doing.length ? `; doing: ${s.doing[s.doing.length - 1].trim()}` : ""}`);
     return [...stuck, ...held, ...waits].join(", ");
   }
 
-  // Its labels (key=value): the operator's first, then the hub's fw.*
-  // keys a row above does not already say (fw.kind: the kind tag;
-  // fw.parent: family; fw.change: branch; fw.pr: pr; fw.state: now). A
-  // value naming a session reads as its name.
   const SHOWN_ELSEWHERE = new Set(["fw.kind", "fw.parent", "fw.change", "fw.pr", "fw.state"]);
   function labelsLine(session) {
     const labels = Object.entries(session.labels || {})
@@ -272,8 +237,6 @@ const inspector = (() => {
     });
   }
 
-  // Its actions (the row's, which a desktop row shows only to the
-  // keyboard): rename, stop or relaunch, close.
   function actions(session) {
     const act = (label, title, run, danger) => el("button", {
       type: "button",
@@ -380,7 +343,6 @@ const inspector = (() => {
     pinned = false;
   }
 
-  // A pointer over a row (mouse only: touch has no hover).
   function hover(id, node) {
     if (!hovers()) return;
     clearTimeout(hideTimer);
@@ -408,7 +370,6 @@ const inspector = (() => {
   });
   document.addEventListener("pointerdown", (event) => {
     if (card.hidden || card.contains(event.target)) return;
-    // A press on another row opens that session: the card goes with it.
     if (pinned && event.target.closest && event.target.closest(".session-actions")) return;
     close();
   });
@@ -426,7 +387,6 @@ const inspector = (() => {
     close,
     isOpen: () => !card.hidden,
     shown: () => shownId,
-    // After a repaint: the open card follows its session's facts and row.
     refresh: () => {
       if (!card.hidden) draw();
     },

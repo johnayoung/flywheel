@@ -1,32 +1,19 @@
-//! `<state-dir>/permission-requests.jsonl` (0600): one line each time an
-//! agent blocked on a permission the hub could read -- when, which repo,
-//! which agent and tool, and the narrow rules proposed for it (never the
-//! full command or file content). Read back as suggestions: the requests
-//! a repo blocks on most.
-
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 pub const FILE: &str = "permission-requests.jsonl";
-/// Kept this long.
 pub const KEEP_DAYS: i64 = 30;
-/// Past this size the file is rewritten with only what is kept.
 const TRIM_BYTES: u64 = 512 * 1024;
-/// Most entries kept by a trim.
 const KEEP_ENTRIES: usize = 2000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
-    /// Unix seconds.
     pub at: i64,
-    /// The repo (main checkout) or folder.
     pub folder: String,
     pub agent: String,
     pub tool: String,
-    /// Claude Code rules (strings) or Codex prefix-rule patterns (lists of
-    /// words): the default proposal.
     pub rules: Vec<serde_json::Value>,
     pub session: String,
 }
@@ -37,14 +24,12 @@ pub struct Journal {
     lock: Mutex<()>,
 }
 
-/// A request a repo blocks on, with how often.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Suggestion {
     pub agent: String,
     pub tool: String,
     pub rules: Vec<serde_json::Value>,
     pub count: usize,
-    /// Distinct sessions it blocked.
     pub sessions: usize,
     pub last_at: i64,
 }
@@ -61,8 +46,6 @@ impl Journal {
         &self.path
     }
 
-    /// Append one entry (errors go to the hub log: a missed entry only
-    /// thins out suggestions).
     pub fn append(&self, entry: &Entry) {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         if let Err(e) = self.append_locked(entry) {
@@ -98,8 +81,6 @@ impl Journal {
         Ok(())
     }
 
-    /// Entries younger than [`KEEP_DAYS`] at `now`, the newest
-    /// [`KEEP_ENTRIES`].
     fn kept(&self, now: i64) -> Vec<Entry> {
         let mut all = self.read();
         all.retain(|e| now - e.at <= KEEP_DAYS * 86_400);
@@ -107,7 +88,6 @@ impl Journal {
         all.split_off(skip)
     }
 
-    /// Every readable entry, oldest first.
     pub fn read(&self) -> Vec<Entry> {
         let Ok(text) = std::fs::read_to_string(&self.path) else {
             return Vec::new();
@@ -117,8 +97,6 @@ impl Journal {
             .collect()
     }
 
-    /// The requests `folder` blocked on since `since` (unix seconds), most
-    /// frequent first; `keep` drops ones already handled.
     pub fn suggestions(
         &self,
         folder: &str,

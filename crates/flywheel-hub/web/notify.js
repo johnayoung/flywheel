@@ -1,12 +1,3 @@
-// flywheel hub: browser notifications. When an agent becomes blocked or
-// finishes a turn while this page is hidden or unfocused, this device
-// shows a system notification; clicking it opens that session. Off until
-// turned on per device (the "alerts" chip or the palette), which asks the
-// browser's permission from that tap.
-//
-// Server push (ntfy-style webhook, `fw hub serve --notify-url`) is the
-// hub's own and works with every browser closed; GET /api/notify says
-// whether it is on, POST /api/notify/test sends a test.
 "use strict";
 
 window.FwHubNotify = function (ctx) {
@@ -15,16 +6,12 @@ window.FwHubNotify = function (ctx) {
   const supported = "Notification" in window;
   const IS_IOS = /iphone|ipad|ipod/i.test(navigator.userAgent) ||
     (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-  // One notification per session and status at most this often; a new
-  // spell inside the window is held until it ends, then shown if it still
-  // stands (back-to-back permission prompts each reach you).
   const DEBOUNCE_MS = 15000;
-  const recent = new Map(); // "id:status" -> ms
-  const held = new Map(); // id -> timer
-  let push = undefined; // the hub's webhook push: null (off) or {host, events}
+  const recent = new Map();
+  const held = new Map();
+  let push = undefined;
 
   const permission = () => (supported ? Notification.permission : "unsupported");
-  // Per device (a browser permission): Settings' notifications.alerts.
   const isOn = () => supported && ctx.prefs.get("notifications.alerts", false) === true && permission() === "granted";
 
   function renderChip() {
@@ -38,7 +25,6 @@ window.FwHubNotify = function (ctx) {
     const label = on ? "alerts on" : denied ? "alerts blocked" : "alerts off";
     $("#alerts-label").textContent = label;
     const server = push ? `; push to ${push.host} (${push.events.join(", ")}) is on for the hub` : "";
-    // The title leads with the state: a desktop sidebar shows only the dot.
     chip.title = on
       ? `Alerts on: this device is notified when an agent is blocked or done while the hub is in the background${server}`
       : denied
@@ -82,17 +68,14 @@ window.FwHubNotify = function (ctx) {
     toast("Alerts on: this device hears about blocked and finished agents while the hub is in the background.");
   }
 
-  // Someone is at the page right now (visible, focused, not idle).
   const looking = () => (present ? present() : document.visibilityState === "visible" && document.hasFocus());
 
-  // A pushed status change (`before`/`after`: {status, detail, since}).
   function onStatus(sessionId, before, after) {
     clearTimeout(held.get(sessionId));
     held.delete(sessionId);
     if (!after || !isOn()) return;
     const status = after.status;
     if (status !== "blocked" && status !== "done") return;
-    // The same spell again (a detail or rollup update): already handled.
     if (before && before.status === status && before.since === after.since) return;
     consider(sessionId, after);
   }
@@ -113,9 +96,6 @@ window.FwHubNotify = function (ctx) {
     show(sessionId, agent).catch(() => {});
   }
 
-  // Another kind of news about a session (a pull request's CI): shown
-  // like a status, under the same switch, debounce, and "not while
-  // looking" rule.
   function alert(sessionId, title, body, urgent) {
     if (!isOn() || looking() || !sessionById(sessionId)) return;
     const key = `${sessionId}:${title}`;
@@ -146,9 +126,6 @@ window.FwHubNotify = function (ctx) {
       data: { session: sessionId },
       requireInteraction: !!urgent,
     };
-    // Mobile Chrome allows notifications only through the service worker
-    // (its click is relayed back as a message); desktop browsers without
-    // one get a page notification.
     const registration = await pwa.register();
     if (registration && registration.showNotification) {
       await registration.showNotification(title, options);
@@ -166,8 +143,6 @@ window.FwHubNotify = function (ctx) {
     if (typeof sessionId === "string" && sessionById(sessionId)) openSession(sessionId);
   }
 
-  // Autopilot work in `folder` newly waits on a manual gate: a
-  // notification that opens its Flywheel panel (where approve / deny are).
   async function gate(folder, label, count) {
     if (!isOn() || looking()) return;
     const key = `gate:${folder}`;
@@ -195,7 +170,6 @@ window.FwHubNotify = function (ctx) {
         ctx.openFolder(folder);
       };
     } catch (_) {
-      // A browser that refuses this one: the Needs-you list still has it.
     }
   }
 

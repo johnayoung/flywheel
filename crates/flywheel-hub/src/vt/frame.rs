@@ -1,9 +1,3 @@
-//! Screen frames ([`Emulator::frame`]): what changed on the screen since
-//! a viewer's last frame, as escape sequences -- the rows that differ,
-//! history rows that scrolled in meanwhile, and the cursor and modes --
-//! instead of every byte the program wrote. A viewer on a slow link gets a
-//! bounded number of these a second (see `server/terminal_ws.rs`).
-
 use super::Emulator;
 use super::snapshot::Writer;
 use super::text::{fingerprint, row_address, row_text, wrapped};
@@ -12,16 +6,9 @@ use alacritty_terminal::index::Line;
 use std::hash::{Hash, Hasher};
 use std::io::Write as _;
 
-/// History rows one frame sends at most (newest first): output faster
-/// than this per frame leaves a gap in the viewer's scrollback (the hub
-/// keeps every row; a reattach replays them).
 pub const FRAME_HISTORY_ROWS: usize = 500;
-/// History bytes one frame sends at most.
 const FRAME_HISTORY_BYTES: usize = 64 * 1024;
 
-/// What a viewer's terminal shows, as far as frames know: the state the
-/// last frame left it in. A fresh one (or [`FrameCursor::forget`]) knows
-/// nothing, so the next frame repaints every row.
 #[derive(Debug, Clone, Default)]
 pub struct FrameCursor {
     known: bool,
@@ -30,25 +17,18 @@ pub struct FrameCursor {
     epoch: u64,
     scrolls: u64,
     history: usize,
-    /// The newest history row's cells' address and fingerprint.
     anchor: usize,
     anchor_print: u64,
-    /// Each screen row's rendered bytes, hashed.
     rows: Vec<u64>,
-    /// Saved cursor and modes, hashed.
     modes: u64,
-    /// Cursor, pen, region, hashed.
     cursor: u64,
 }
 
 impl FrameCursor {
-    /// Whether the viewer's screen is known (the next frame is a diff).
     pub fn known(&self) -> bool {
         self.known
     }
 
-    /// Know nothing of the viewer's screen any more (it drew something
-    /// else): the next frame repaints it.
     pub fn forget(&mut self) {
         self.known = false;
     }
@@ -60,32 +40,20 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
-/// Puts a viewer's terminal in a known drawing state: synchronized update
-/// on, default pen, no link, no origin mode, full scroll region (cursor
-/// home), replace mode, ASCII charsets, SI.
 const PREFIX: &[u8] =
     b"\x1b[?2026h\x1b[0m\x1b]8;;\x1b\\\x1b[?6l\x1b[r\x1b[4l\x1b(B\x1b)B\x1b*B\x1b+B\x0f";
-/// Ends the synchronized update.
 const SUFFIX: &[u8] = b"\x1b[?2026l";
-/// Every mode a frame's mode part may set, back at its reset value (the
-/// part then sets those in force), plus the default cursor style, an empty
-/// title, and the default palette.
 const MODES_RESET: &[u8] = b"\x1b[?1l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\
 \x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?7h\x1b>\x1b[20l\x1b[0 q\x1b]2;\x07\x1b]104\x07\
 \x1b]110\x07\x1b]111\x07\x1b]112\x07";
 
 impl Emulator {
-    /// One screen row as escape sequences (from column 1, default pen at
-    /// both ends, no line break).
     fn row_bytes(&self, line: Line) -> Vec<u8> {
         let mut w = Writer::default();
         w.screen_row(self.term.grid(), line);
         w.out
     }
 
-    /// Rows scrolled into the primary screen's history since `cursor`'s
-    /// frame, when that can be told (else `None`: more than history holds,
-    /// or the rows were rewritten).
     fn scrolled_since(&self, cursor: &FrameCursor) -> Option<usize> {
         let grid = self.term.grid();
         let history = grid.history_size();
@@ -94,7 +62,6 @@ impl Emulator {
             return Some(0);
         }
         if cursor.history == 0 {
-            // Nothing was in history: everything there now is new.
             return Some(history);
         }
         let bound = usize::try_from(bound).unwrap_or(usize::MAX);
@@ -105,17 +72,6 @@ impl Emulator {
         })
     }
 
-    /// What changed since `cursor`'s last frame, as escape sequences that
-    /// bring a viewer showing that frame to this terminal's screen, cursor
-    /// and modes; `None` when nothing did. Updates `cursor`. A cursor that
-    /// knows nothing (or a switch of screens, a resize, a reset) repaints
-    /// every row without clearing the viewer's scrollback.
-    ///
-    /// Rows that scrolled into history since are sent too, so they reach
-    /// the viewer's scrollback (at most [`FRAME_HISTORY_ROWS`]); what
-    /// leaves the screen otherwise (a full-screen program redrawing) is
-    /// only repainted. Soft wraps across rows are not carried (each row is
-    /// drawn alone): a viewer that resizes gets a full repaint anyway.
     pub fn frame(&mut self, cursor: &mut FrameCursor) -> Option<Vec<u8>> {
         self.flush();
         let (cols, rows) = self.size();
@@ -151,7 +107,6 @@ impl Emulator {
         if blind {
             out.extend_from_slice(if alt { b"\x1b[?1049h" } else { b"\x1b[?1049l" });
             if cursor.known && !alt && !cursor.alt && history == 0 && cursor.history > 0 {
-                // Its history was cleared (a reset, ED 3): so is theirs.
                 out.extend_from_slice(b"\x1b[3J");
             }
             for (r, bytes) in row_bytes.iter().enumerate() {
@@ -165,12 +120,9 @@ impl Emulator {
             } else {
                 self.scrolled_since(cursor)
             };
-            // Unknown: everything in history may be new.
             let scrolled = scrolled.unwrap_or(history);
             if scrolled > 0 {
                 let send = scrolled.min(FRAME_HISTORY_ROWS).min(history);
-                // The rows that scrolled off are the ones the viewer has
-                // at the top: scroll them into its history in place.
                 let in_place = scrolled == send
                     && scrolled <= rows
                     && (0..scrolled).all(|i| {
@@ -184,8 +136,6 @@ impl Emulator {
                     cursor.rows.drain(..scrolled);
                     cursor.rows.extend(std::iter::repeat_n(blank, scrolled));
                 } else {
-                    // Written from the top, the history rows then the
-                    // screen scroll the former into the viewer's history.
                     let mut lines: Vec<Vec<u8>> = Vec::new();
                     let mut spent = 0;
                     for back in 1..=send {
@@ -256,8 +206,6 @@ impl Emulator {
         Some(out)
     }
 
-    /// Bring `cursor` to this terminal's state without drawing: the viewer
-    /// got there by other means (every output byte since its last frame).
     pub fn sync_cursor(&mut self, cursor: &mut FrameCursor) {
         let _ = self.frame(cursor);
     }

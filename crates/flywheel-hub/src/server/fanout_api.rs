@@ -1,21 +1,3 @@
-//! Verified fan-outs (see `crate::fanout`):
-//!
-//! * `GET /api/fanouts` -- `{"enabled","runner","fanouts":[view...]}`,
-//!   newest first; `POST` launches one (201 its view);
-//! * `GET /api/fanouts/{id}` -- the ranked board; `DELETE` forgets it;
-//! * `POST /api/fanouts/{id}/grade {"candidate"}` -- grade again now;
-//! * `POST .../fix {"candidate","dry_run"?}` -- paste what failed into the
-//!   candidate's agent (dry run: the prompt);
-//! * `POST .../pick {"candidate","dry_run"|"confirm"}` -- merge the winner
-//!   through the review merge path (dry run: the plan and its fingerprint);
-//! * `POST .../rebase {"candidate","dry_run"|"confirm"}` -- rebase onto
-//!   the base (it is graded again);
-//! * `POST .../cleanup {"candidates"?,"remove_worktrees"?,"force"?,"dry_run"?}`;
-//! * `POST .../seen {"graded_at"}` -- that grading was looked at: the
-//!   fan-out leaves Needs you and its workspace's done count;
-//! * `POST .../promote` -- write it as a flywheel task (`promote_api`);
-//! * `{"type":"fanout","id"}` on the events socket when one changes.
-
 use super::{ApiJson, ApiResult, AppState, blocking, error_response};
 use crate::fanout::{CleanupRequest, CreateFanout, Fanouts};
 use crate::hub::HubError;
@@ -39,7 +21,6 @@ fn off() -> Response {
     )
 }
 
-/// Every fan-out, newest first.
 pub(super) async fn list(State(app): State<AppState>) -> ApiResult<Response> {
     let Some(engine) = app.options.fanouts.clone() else {
         return Ok(
@@ -51,7 +32,6 @@ pub(super) async fn list(State(app): State<AppState>) -> ApiResult<Response> {
     Ok(Json(json!({ "enabled": true, "runner": runner, "fanouts": fanouts })).into_response())
 }
 
-/// Launch a fan-out.
 pub(super) async fn create(
     State(app): State<AppState>,
     ApiJson(body): ApiJson<CreateFanout>,
@@ -59,7 +39,6 @@ pub(super) async fn create(
     let Some(engine) = engine(&app) else {
         return Ok(off());
     };
-    // "Fan out this task": the task and its held-out graders, read now.
     let body = super::promote_api::seed_request(&app, body).await?;
     let view = blocking(move || engine.create(body)).await?;
     Ok((StatusCode::CREATED, Json(view)).into_response())
@@ -92,7 +71,6 @@ pub(super) struct SeenBody {
     graded_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// The board's grading of `graded_at` was looked at.
 pub(super) async fn seen(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -111,8 +89,6 @@ pub(super) struct CandidateBody {
     #[serde(default)]
     dry_run: bool,
     confirm: Option<String>,
-    /// Pick: land what looks like a secret, personal settings, or build
-    /// output anyway.
     #[serde(default)]
     include_suspects: bool,
 }

@@ -1,19 +1,3 @@
-//! Sessions tied to sessions: a handoff's successor ([`Hub::continue_session`]),
-//! a message from one agent to another ([`Hub::agent_message`]), and the
-//! list an agent picks a recipient from ([`Hub::agent_sessions`]).
-//!
-//! An agent proposes a handoff with the hub's `handoff` tool
-//! ([`Hub::propose_handoff`]): its prompt for a fresh session is kept on
-//! its session record and waits on the operator's Needs-you list until it
-//! is started or dismissed (never cleared by a prompt or a view; a newer
-//! handoff with the same name replaces it); continuing starts that session
-//! in the same directory (worktree, model, account) with that prompt,
-//! linked both ways, and is refused while an earlier successor still runs
-//! unless the operator asks for another. A message is typed into
-//! the recipient the way a broadcast is, under a provenance line naming
-//! its sender: now when the recipient is at rest, else queued for when
-//! its turn is done.
-
 use super::{Hub, HubError, HubEvent};
 use crate::agent::{self, SessionKind};
 use crate::queue::Delivery;
@@ -26,18 +10,13 @@ use std::sync::Arc;
 
 use super::SessionView;
 
-/// Most sessions [`Hub::agent_sessions`] lists.
 const LIST_MAX: usize = 200;
 
-/// A handoff successor's name: its predecessor's, numbered on (`docs` ->
-/// `docs 2`, `docs 2` -> `docs 3`), the first one free across the hub, so
-/// the pair reads as one line of work and the name still addresses it.
 fn successor_name(parent: &str, taken: &[&str]) -> String {
     let base = match parent.rsplit_once(' ') {
         Some((stem, n)) if !stem.is_empty() && n.parse::<u32>().is_ok() => stem,
         _ => parent,
     };
-    // Session names are at most 100 characters; leave room for the number.
     let base: String = base.chars().take(90).collect();
     let base = base.trim_end();
     (2u32..)
@@ -46,7 +25,6 @@ fn successor_name(parent: &str, taken: &[&str]) -> String {
         .unwrap_or_else(|| base.to_owned())
 }
 
-/// A pending handoff in an error's list: its id, and its name if any.
 fn described(handoff: &PendingHandoff) -> String {
     match &handoff.name {
         Some(name) => format!("{} ({name:?})", handoff.id),
@@ -55,11 +33,6 @@ fn described(handoff: &PendingHandoff) -> String {
 }
 
 impl Hub {
-    /// Agent session `id` proposes continuing its work in a fresh session
-    /// from `prompt` (the `handoff` tool): kept on its record until the
-    /// operator starts or dismisses it, in place of any pending one with
-    /// the same name (a revision). The kept handoff and the ones it
-    /// replaced.
     pub fn propose_handoff(
         &self,
         id: &str,
@@ -98,21 +71,12 @@ impl Hub {
         Ok((handoff, replaced))
     }
 
-    /// Drop session `id`'s pending handoff `handoff` unstarted.
     pub fn dismiss_handoff(&self, id: &str, handoff: &str) -> Result<(), HubError> {
         self.store().remove_handoff(id, handoff)?;
         self.emit(HubEvent::Sessions);
         Ok(())
     }
 
-    /// Start a new session that continues agent session `id`'s work: its
-    /// directory, worktree, kind, model, permission options, and account.
-    /// The prompt is `prompt` when given, else that of its pending handoff
-    /// `handoff` (default: the only one pending). The name is `name`, else
-    /// the handoff's, made unique, else the predecessor's numbered on. The
-    /// two are linked, and the handoff it started is no longer pending.
-    /// While a successor of `id` still runs, another is refused (a
-    /// conflict naming it) unless `another` says to start one anyway.
     pub fn continue_session(
         self: &Arc<Self>,
         id: &str,
@@ -121,7 +85,6 @@ impl Hub {
         name: Option<&str>,
         another: bool,
     ) -> Result<SessionView, HubError> {
-        // Held through the launch: two starts at once see each other.
         let _gate = self
             .start_gate
             .lock()
@@ -163,8 +126,6 @@ impl Hub {
                 }
             },
         };
-        // A handoff proposed before handoffs were kept on the session: its
-        // telemetry ask.
         let legacy = || {
             self.telemetry()
                 .snapshot(&from.id)
@@ -181,7 +142,6 @@ impl Hub {
                 ))
             })?,
         };
-        // What it takes over, said by the hub: its children and open ask.
         let prompt = match self.handover_brief(&from.id) {
             Some(brief) => format!("{}\n\n{brief}", prompt.trim_end()),
             None => prompt,
@@ -203,7 +163,6 @@ impl Hub {
             ))
             .into());
         }
-        // The request is sound; one successor at a time, unless asked.
         if !another {
             let store = self.store();
             let running: Vec<&str> = store
@@ -250,7 +209,6 @@ impl Hub {
             created_at: Utc::now(),
             state: SessionState::Running,
             fallback_command: None,
-            // Its directory is the same worktree, as a companion's is.
             worktree: from.worktree.clone(),
             companion_of: None,
             launch: from.launch.clone(),
@@ -277,8 +235,6 @@ impl Hub {
             no_build_budget: from.no_build_budget,
             labels: Default::default(),
         };
-        // Taken before the launch, so two starts of one handoff start one
-        // session; put back if the launch fails.
         if let Some(chosen) = &chosen {
             self.store().remove_handoff(&from.id, &chosen.id)?;
         }
@@ -286,7 +242,6 @@ impl Hub {
             Ok(view) => view,
             Err(failed) => {
                 if let Some(chosen) = chosen {
-                    // The session may be gone meanwhile: nothing to put back.
                     let _ = self.store().add_handoff(&from.id, chosen);
                     self.emit(HubEvent::Sessions);
                 }
@@ -302,17 +257,10 @@ impl Hub {
                 },
             )],
         );
-        // Its children and watches go on with the work.
         self.hand_over(&from.id, &view.record.id);
         Ok(view)
     }
 
-    /// Agent session `from` sends `text` to the session `to` names (id, id
-    /// prefix, or name) on this hub: typed in now, or queued (`priority`:
-    /// ahead of the waiting messages that are not). With a `topic`, it
-    /// supersedes `from`'s earlier message on it (see
-    /// [`crate::queue::Supersede`]). What became of it, in words for the
-    /// sender.
     pub fn agent_message(
         &self,
         from: &str,
@@ -344,7 +292,6 @@ impl Hub {
             })?;
             (sender, found)
         };
-        // A session whose work passed on: its successor hears it.
         let named = target.name.clone();
         let (target, passed_on) = self.message_target(target, &sender.id);
         let text = match &passed_on {
@@ -382,7 +329,6 @@ impl Hub {
             "a message from that agent session",
         );
         let topic = topic.map(str::trim).filter(|t| !t.is_empty());
-        // Its lead's message, or a priority one, goes into a running turn.
         let steers = priority || {
             let store = self.store();
             super::endings::effective_parent(&target, store.sessions()).as_deref()
@@ -447,10 +393,6 @@ impl Hub {
         })
     }
 
-    /// The running agent sessions on this hub, one line each: name, id,
-    /// folder, status, who started it, and what it is doing. `except`
-    /// (the asker) is left out; `mine`: only the sessions it started,
-    /// exited ones too.
     pub fn agent_sessions(&self, except: &str, mine: bool) -> String {
         type Listed = (SessionRecord, Option<String>);
         let (records, names): (Vec<Listed>, Vec<(String, String)>) = {
@@ -536,9 +478,6 @@ impl Hub {
     }
 }
 
-/// Who started a session and who leads it now, in words: "started by X",
-/// "started by X, now led by Y" when control moved, "led by Y" when its
-/// starter is unknown or gone.
 pub(crate) fn lineage_words(starter: Option<String>, parent: Option<String>) -> Option<String> {
     match (starter, parent) {
         (Some(s), Some(p)) if s != p => Some(format!("started by {s}, now led by {p}")),
@@ -548,8 +487,6 @@ pub(crate) fn lineage_words(starter: Option<String>, parent: Option<String>) -> 
     }
 }
 
-/// The texts a superseded message held, for its sender: oldest first,
-/// at most [`REPLACED_SHOWN`] chars in all.
 fn replaced_text(was: &[String]) -> String {
     let all = was.join("\n---\n");
     match all.char_indices().nth(REPLACED_SHOWN) {
@@ -562,7 +499,6 @@ fn replaced_text(was: &[String]) -> String {
     }
 }
 
-/// How much of a superseded message's text its sender is shown.
 const REPLACED_SHOWN: usize = 2000;
 
 #[cfg(test)]
@@ -577,12 +513,10 @@ mod successor_name_tests {
             successor_name("claude 1", &["claude 1", "claude 2"]),
             "claude 3"
         );
-        // A taken number is skipped, hub-wide.
         assert_eq!(
             successor_name("docs", &["docs", "docs 2", "docs 3"]),
             "docs 4"
         );
-        // A trailing word that is not a number is part of the name.
         assert_eq!(successor_name("fix v2", &["fix v2"]), "fix v2 2");
     }
 

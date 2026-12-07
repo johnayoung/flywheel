@@ -1,41 +1,12 @@
-//! Per-workspace pane layouts: named tabs, each a binary tree of splits
-//! whose leaves are panes showing one session (or none yet).
-//!
-//! The server only stores and validates layouts so every browser sees the
-//! same tabs and splits; which tab is active, which pane has focus, and
-//! zoom are each client's own. Writes carry the revision they were made
-//! against (`rev`): a stale one is refused, so two browsers editing at once
-//! never silently undo each other.
-//!
-//! JSON shape (`GET/PUT /api/workspaces/{id}/layout`):
-//!
-//! ```json
-//! {"rev": 3, "tabs": [{"id": "t1", "name": "agents", "root":
-//!   {"type": "split", "dir": "right", "ratio": 0.5,
-//!    "a": {"type": "pane", "id": "p1", "session": "<session id>"},
-//!    "b": {"type": "pane", "id": "p2", "session": null}}}]}
-//! ```
-//!
-//! Hubs before the fleet board wrote a third node, a flywheel board as a
-//! tab's root (`{"type": "board", "id": "b1", "folder": "/abs/path"}`).
-//! It still reads, so their state files load; such tabs are dropped on
-//! load ([`Layout::drop_boards`]) and refused in a new layout.
-
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-/// Most tabs one workspace layout holds.
 pub const MAX_TABS: usize = 12;
-/// Most panes one tab holds.
 pub const MAX_PANES: usize = 12;
-/// Longest tab name, in characters.
 pub const MAX_TAB_NAME: usize = 32;
-/// Longest tab / pane id.
 pub const MAX_ID: usize = 32;
-/// The narrowest share a split gives either side.
 pub const MIN_RATIO: f64 = 0.05;
 
-/// One workspace's layout. `rev` 0 with no tabs: never saved.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Layout {
     pub rev: u64,
@@ -43,7 +14,6 @@ pub struct Layout {
     pub tabs: Vec<Tab>,
 }
 
-/// A named arrangement of panes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tab {
     pub id: String,
@@ -51,40 +21,34 @@ pub struct Tab {
     pub root: Node,
 }
 
-/// Which way a split lays out its two sides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SplitDir {
-    /// Side by side: `a` left, `b` right.
     Right,
-    /// Stacked: `a` above, `b` below.
     Down,
 }
 
-/// A tab's tree: a pane, or a split of two subtrees.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Node {
     Pane {
         id: String,
-        /// The session shown; `None`: an empty pane waiting for one.
         #[serde(default)]
         session: Option<String>,
     },
     Split {
         dir: SplitDir,
-        /// `a`'s share of the space, in `[MIN_RATIO, 1 - MIN_RATIO]`.
         ratio: f64,
         a: Box<Node>,
         b: Box<Node>,
     },
-    /// A flywheel board tab as older hubs saved it: read, never kept
-    /// (see the module doc).
-    Board { id: String, folder: String },
+    Board {
+        id: String,
+        folder: String,
+    },
 }
 
 impl Node {
-    /// Every pane, left to right / top to bottom.
     pub fn panes(&self) -> Vec<(&str, Option<&str>)> {
         let mut out = Vec::new();
         self.collect(&mut out);
@@ -102,8 +66,6 @@ impl Node {
         }
     }
 
-    /// Close every pane showing `session_id` (its sibling takes the
-    /// split's place).
     fn prune(&mut self, session_id: &str) -> Pruned {
         match self {
             Self::Pane { session, .. } => {
@@ -137,7 +99,6 @@ impl Node {
 enum Pruned {
     Unchanged,
     Changed,
-    /// Every pane of this subtree showed the session: remove it.
     Closed,
 }
 
@@ -149,11 +110,6 @@ fn placeholder() -> Node {
 }
 
 impl Layout {
-    /// Close every pane showing `session_id`: its sibling takes the
-    /// split's place, and a tab left without panes closes -- as closing
-    /// its last pane does in the UI -- unless it is the workspace's only
-    /// tab, which stays as one empty pane. Returns whether the layout
-    /// changed (the caller bumps `rev`).
     pub fn prune_session(&mut self, session_id: &str) -> bool {
         let mut changed = false;
         let mut emptied = Vec::new();
@@ -174,8 +130,6 @@ impl Layout {
                 }
             }
         }
-        // Emptied tabs go, the first one staying when no other pane tab
-        // would.
         let keep_one = emptied.len() == self.tabs.len();
         for index in emptied.into_iter().skip(usize::from(keep_one)).rev() {
             self.tabs.remove(index);
@@ -183,15 +137,12 @@ impl Layout {
         changed
     }
 
-    /// Drop the board tabs an older hub saved (the flywheel board is
-    /// gone). Returns whether the layout changed.
     pub fn drop_boards(&mut self) -> bool {
         let before = self.tabs.len();
         self.tabs.retain(|t| !matches!(t.root, Node::Board { .. }));
         self.tabs.len() != before
     }
 
-    /// Whether any pane shows `session_id`.
     pub fn shows(&self, session_id: &str) -> bool {
         self.tabs
             .iter()
@@ -207,9 +158,6 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Check `tabs` (as a client sent them) and normalize tab names (trimmed).
-/// `sessions`: the ids of the workspace's sessions; a pane may show only
-/// one of those, and a session at most once per tab.
 pub fn validate(tabs: &mut [Tab], sessions: &HashSet<&str>) -> Result<(), String> {
     if tabs.len() > MAX_TABS {
         return Err(format!("at most {MAX_TABS} tabs per workspace"));
@@ -453,13 +401,10 @@ mod tests {
         assert!(!layout.prune_session("s9"));
         assert!(layout.prune_session("s2"));
         assert!(!layout.shows("s2"));
-        // p2 closed (its sibling, an empty pane made on purpose, takes
-        // its place); the lone root pane of t2 empties.
         assert_eq!(
             layout.tabs[0].root.panes(),
             vec![("p1", Some("s1")), ("p3", None)]
         );
-        // t2 showed only s2: it closes, like its last pane closed in the UI.
         assert_eq!(layout.tabs.len(), 1);
         assert!(layout.prune_session("s1"));
         assert_eq!(layout.tabs[0].root, pane("p3", None));
@@ -491,14 +436,12 @@ mod tests {
         assert!(!layout.drop_boards());
         assert_eq!(layout.tabs.len(), 1);
         assert_eq!(layout.tabs[0].id, "t1");
-        // A layout of boards alone becomes the empty (default) layout.
         let mut only = Layout {
             rev: 1,
             tabs: vec![tab("t1", "board", board("b1", "/w/one"))],
         };
         assert!(only.drop_boards());
         assert!(only.tabs.is_empty());
-        // No client may save one again, as a root or inside a split.
         let sessions: HashSet<&str> = HashSet::new();
         let err = |tabs: Vec<Tab>| {
             let mut tabs = tabs;

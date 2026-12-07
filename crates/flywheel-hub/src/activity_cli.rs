@@ -1,7 +1,3 @@
-//! `fw hub activity`: the "while you were away" digest and the activity
-//! timeline of the running hub (and its machines), as the web UI's
-//! Activity view shows them.
-
 use crate::endpoint::{Endpoint, EndpointArgs, stable_client_id};
 use crate::script::query_escape;
 use crate::util::str_field;
@@ -39,7 +35,6 @@ pub struct ActivityArgs {
     endpoint: EndpointArgs,
 }
 
-/// Run `fw hub activity`.
 pub fn run(args: &ActivityArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match fetch(args).and_then(|(digest, activity)| render(args, &digest, &activity, out)) {
         Ok(()) => 0,
@@ -54,14 +49,10 @@ fn fetch(args: &ActivityArgs) -> Result<(Value, Value), String> {
     let conn = Endpoint::resolve(&args.endpoint)?;
     let last_seen = args.since == "last-seen";
     let client = stable_client_id("cli");
-    // One `until` for both answers, so the timeline is the digest's span.
     let until = match &args.until {
         Some(until) => until.clone(),
         None => chrono::Utc::now().to_rfc3339(),
     };
-    // The hub resolves a workspace or session (id, id prefix, or name)
-    // against its own and asks each machine to resolve it against its
-    // own: a machine's workspace is filtered to by its name too.
     let mut scope = format!("&until={}", query_escape(&until));
     if let Some(ws) = &args.workspace {
         scope.push_str(&format!("&ws={}", query_escape(ws)));
@@ -82,7 +73,6 @@ fn fetch(args: &ActivityArgs) -> Result<(Value, Value), String> {
     if !args.kind.is_empty() {
         timeline_path.push_str(&format!("&kind={}", query_escape(&args.kind.join(","))));
     }
-    // At once: a machine that does not answer costs one timeout, not two.
     let (digest, activity) = conn.block_on(async {
         let timeline = async {
             if args.limit == 0 {
@@ -104,8 +94,6 @@ fn fetch(args: &ActivityArgs) -> Result<(Value, Value), String> {
     Ok((digest, activity))
 }
 
-/// A string safe for a terminal (agent- or user-typed control bytes as
-/// spaces).
 fn plain(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -127,7 +115,6 @@ fn plural(n: u64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// The digest as a few lines.
 pub fn digest_lines(digest: &Value) -> Vec<String> {
     let first_look = if digest.get("last_seen").and_then(Value::as_bool) == Some(false) {
         " (first look from here: the last 24 hours)"
@@ -216,7 +203,6 @@ pub fn digest_lines(digest: &Value) -> Vec<String> {
         if machine.get("ok").and_then(Value::as_bool) == Some(false) {
             let name = plain(str_field(machine, "name"));
             let error = plain(str_field(machine, "error"));
-            // The error often names the machine already.
             lines.push(if error.starts_with(&format!("machine {name} ")) {
                 format!("  {error} (not included)")
             } else {
@@ -227,7 +213,6 @@ pub fn digest_lines(digest: &Value) -> Vec<String> {
     lines
 }
 
-/// One timeline row.
 pub fn row_line(row: &Value) -> String {
     let machine = row
         .get("machine")

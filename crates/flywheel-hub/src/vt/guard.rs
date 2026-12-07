@@ -1,6 +1,3 @@
-//! The parser's bounded view of the terminal ([`Guarded`]) and the state
-//! `alacritty_terminal` keeps private, mirrored ([`OscScan`], [`Tracked`]).
-
 use super::colors::ViewerColors;
 use super::text::HistoryWatch;
 use super::{
@@ -19,20 +16,6 @@ use alacritty_terminal::vte::ansi::{
 };
 use unicode_width::UnicodeWidthChar;
 
-/// The parser's view of the terminal: `Term` with what output can make it
-/// retain bounded, and colour queries answered.
-///
-/// * titles are cut to [`MAX_TITLE_BYTES`] and the title stack is kept here,
-///   [`TITLE_STACK_DEPTH`] deep (`Term`'s is 4096 deep, each entry a clone of
-///   the title: output could make it allocate thousands of times its size);
-/// * combining characters beyond [`MAX_ZEROWIDTH`] on one cell are dropped
-///   (`Term` keeps every one);
-/// * over-long hyperlinks are dropped;
-/// * OSC 4/10/11/12 queries are answered from the palette, falling back to
-///   the viewer's [`ViewerColors`] (`Term` would ask a renderer for colours
-///   it does not know).
-///
-/// Everything else is forwarded unchanged.
 pub(crate) struct Guarded<'a> {
     pub(crate) term: &'a mut Term<Listener>,
     pub(crate) titles: &'a mut Vec<Option<String>>,
@@ -99,7 +82,6 @@ impl Handler for Guarded<'_> {
     fn clear_screen(&mut self, mode: ClearMode) {
         match mode {
             ClearMode::Saved => self.history.epoch += 1,
-            // On the primary screen, ED 2 scrolls the screen into history.
             _ => self.history.scrolled(self.term.screen_lines()),
         }
         <Term<Listener> as Handler>::clear_screen(self.term, mode);
@@ -110,7 +92,6 @@ impl Handler for Guarded<'_> {
             self.history.scrolled(1);
         }
         if c.width() == Some(0) {
-            // The cell `Term::input` attaches a zero-width character to.
             let grid = self.term.grid();
             let cursor = &grid.cursor;
             let mut column = cursor.point.column;
@@ -213,23 +194,16 @@ impl Handler for Guarded<'_> {
     }
 }
 
-/// Where the byte stream is relative to an OSC string, so an endless one
-/// can be cut off before the parsers buffer it (`vte` with `std` buffers OSC
-/// strings without limit). Mirrors `vte`'s transitions: ESC enters the
-/// escape state from anywhere, `]` there starts an OSC string, and BEL,
-/// CAN, SUB or ESC ends one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum OscScan {
     #[default]
     Other,
     Escape,
     Osc(usize),
-    /// Past [`MAX_OSC_BYTES`]: bytes are dropped until the terminator.
     Discard,
 }
 
 impl OscScan {
-    /// Advance over `byte`; returns whether the parsers should see it.
     pub(crate) fn keep(&mut self, byte: u8) -> bool {
         match *self {
             Self::Other => {
@@ -241,8 +215,6 @@ impl OscScan {
             Self::Escape => {
                 *self = match byte {
                     b']' => Self::Osc(0),
-                    // C0 controls (but CAN/SUB) execute without leaving the
-                    // escape state; DEL is ignored there.
                     0x00..=0x17 | 0x19 | 0x1b..=0x1f | 0x7f => Self::Escape,
                     _ => Self::Other,
                 };
@@ -275,13 +247,9 @@ impl OscScan {
     }
 }
 
-/// State `alacritty_terminal` does not expose, tracked from the same byte
-/// stream with its rules: DECSTBM (`CSI top;bottom r`, reset by RIS and by a
-/// resize) and the SI/SO-selected charset (reset by RIS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Tracked {
     rows: usize,
-    /// Scroll region rows, 0-based, end exclusive.
     pub(crate) region: (usize, usize),
     pub(crate) shifted_out: bool,
 }

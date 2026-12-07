@@ -1,17 +1,3 @@
-// End-to-end check of the hub's layout in a real browser: tabs + split
-// panes, the desktop sidebar, popovers, toasts over dialogs, long paths,
-// and phone tap targets (opt-in; not part of scripts/check.sh, which has
-// no node step).
-//
-//   node crates/flywheel-hub/e2e/layout.mjs [OUT_DIR]
-//
-// Env: FW (the fw binary; default target/debug/fw), PLAYWRIGHT (path to
-// the playwright package; default: resolved from node's paths), CHROMIUM
-// (a browser executable, when playwright's own is not installed), PORT (the
-// hub's port; default: a free one). Runs a hub on a temp state dir and a
-// port with a fake `claude` first on PATH (and git for one real repo);
-// never touches the default state dir or port 7420. Screenshots go to
-// OUT_DIR (default: a temp dir, printed). Exit 0 = every check passed.
 import { execFileSync, spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import fs from "node:fs";
@@ -47,29 +33,9 @@ function freePort() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// The drawers over the terminal (Commands, Review, Queue, Flywheel: this
-// hub runs --no-flywheel, so its drawer opens on the attached session's
-// folder and says it cannot read it, which is enough for its box): on
-// desktop one width and one edge; on a phone a
-// full-screen sheet no terminal shows around; and a toast never covers a
-// drawer's controls (the drawer lifts them above the stack, its frame
-// stays put, and drops the room once the toasts go).
-// Every character real Claude Code sessions print (tests/fixtures/
-// claude-glyphs.txt), and every non-ASCII one on the live rows, is drawn
-// by the vendored terminal fonts (the stack's "FW ..." faces: JetBrains
-// Mono, then the JuliaMono "FW Symbols"), never a device font or a tofu
-// box. Asked of the fonts alone, on a canvas (Chromium's platform-font
-// report names the stack's first font even for a box, and a device font
-// can fill any gap): a character the vendored faces lack draws the same
-// with them in front of a reference font as the reference alone (serif,
-// and again monospace), and one no font has draws the .notdef box of an
-// unassigned codepoint (U+0378). Characters known to be in no vendored
-// face must be caught, or the check is blind.
 const GLYPHS = fs.readFileSync(path.join(root, "crates/flywheel-hub/tests/fixtures/claude-glyphs.txt"), "utf8")
   .split("\n").filter((l) => l.startsWith("U+")).map((l) => parseInt(l.slice(2).split(" ")[0], 16))
   .filter((cp) => cp !== 0xa0);
-// CJK, an emoji, Cyrillic: in no vendored face (the subsets are Latin and
-// symbols), whatever the device has.
 const ABSENT = [0x4e2d, 0x1f916, 0x0436];
 async function glyphChecks(page, label) {
   const { stack, vendored, missing, caught, probes } = await page.evaluate(async ({ cps, absent }) => {
@@ -79,7 +45,6 @@ async function glyphChecks(page, label) {
     const live = [...new Set(rows.textContent)].filter((ch) => ch.codePointAt(0) > 0x7f && ch !== "\u00a0");
     const probes = [...new Set([...cps.map((cp) => String.fromCodePoint(cp)), ...live])];
     const all = probes.join("") + absent.map((cp) => String.fromCodePoint(cp)).join("");
-    // Every face a probe needs (the lazy symbols one by unicode-range).
     await document.fonts.load(`24px ${vendored}`, all);
     await document.fonts.ready;
     const canvas = document.createElement("canvas");
@@ -110,14 +75,6 @@ async function glyphChecks(page, label) {
   check(!missing.length, `${label}: all ${probes} characters (${GLYPHS.length} Claude Code + live rows) drawn by ${vendored} (missing ${JSON.stringify(missing)})`);
 }
 
-// Text shown exactly as written: JetBrains Mono's contextual forms and
-// ligatures are off where terminals, transcripts, suggested commands,
-// and the handoff text are drawn: "```", "->", "!=" stay their
-// characters. Each place's computed features say so, and that text drawn
-// in the terminal's own style matches it drawn with the features off,
-// not on (on, JetBrains Mono joins "->" and "!=").
-// A workspace list's head: its count never under its shown tools, never
-// clipped.
 async function listHeadClear(page) {
   return page.evaluate(() => {
     const bad = [];
@@ -149,8 +106,6 @@ async function exactTextChecks(page, label, selectors) {
   const loose = styles.filter(([, style]) => !style || !/^none\b/.test(style) || !/"calt" 0/.test(style) || !/"liga" 0/.test(style));
   check(!loose.length, `${label}: no ligatures or contextual forms in ${selectors.join(" ")} (${JSON.stringify(loose)})`);
   if (!selectors.includes(".xterm-rows")) return;
-  // Drawn over everything, in the terminal rows' font and (null) their
-  // computed features, or the features given.
   const probe = async (features) => {
     await page.evaluate((f) => {
       const cs = getComputedStyle(document.querySelector(".xterm-rows"));
@@ -206,8 +161,6 @@ async function drawerChecks(page, label, phone) {
         const hit = document.elementFromPoint(t.left + t.width / 2, t.top + t.height / 2);
         if (!hit || !hit.closest(".toast")) bad.push(`toast under ${hit ? hit.id || hit.className : "nothing"}`);
       }
-      // Every part of the drawer (head, body, footer) ends above any toast
-      // over it: nothing inside can be under one.
       for (const part of d.children) {
         const p = part.getBoundingClientRect();
         if (!p.width || !p.height) continue;
@@ -230,8 +183,6 @@ async function drawerChecks(page, label, phone) {
     }, { w: which, phone });
     await page.screenshot({ path: path.join(out, `${label}-drawer-${which}-toast.png`) });
     if (which === "commands") {
-      // The pickers show their choice whole, and a phone's hint names no
-      // keyboard shortcut.
       const fit = await page.evaluate(() => [...document.querySelectorAll("#commands .cmd-field select")].map((select) => {
         const cs = getComputedStyle(select);
         const g = document.createElement("canvas").getContext("2d");
@@ -265,10 +216,6 @@ async function drawerChecks(page, label, phone) {
   }
 }
 
-// A fake Claude Code: prints a banner and a prompt, then echoes input.
-// Asked to "polish", it also writes a transcript with usage (the header's
-// meter) and reports itself blocked (the why? button). A fan-out's "do it"
-// finishes its turn at once (the hub then grades it).
 const bin = path.join(tmp, "bin");
 fs.mkdirSync(bin);
 const claudeConfig = path.join(tmp, "claude-config");
@@ -345,7 +292,6 @@ try {
   }
   const pane = (id, session) => ({ type: "pane", id, session });
   const split = (dir, ratio, a, b) => ({ type: "split", dir, ratio, a, b });
-  // Tab 1: claude | (shell / shell); tab 2: the claude again, alone.
   await api("PUT", `/api/workspaces/${ws.id}/layout`, {
     rev: 0,
     tabs: [
@@ -354,9 +300,6 @@ try {
     ],
   });
 
-  // A second workspace with one shell, laid out on its own: jumping to it
-  // and back must show its pane, never an empty one (the stage once kept
-  // the other workspace's panes and skipped the rebuild).
   const repo2 = path.join(tmp, "repo2");
   fs.mkdirSync(path.join(repo2, ".git"), { recursive: true });
   const ws2 = await api("POST", "/api/workspaces", { name: "e2e-two", folders: [repo2] });
@@ -364,13 +307,22 @@ try {
   await api("PUT", `/api/workspaces/${ws2.id}/layout`, { rev: 0, tabs: [{ id: "w1", name: "main", root: pane("q1", other.id) }] });
 
   browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
+  const newContext = browser.newContext.bind(browser);
+  browser.newContext = async (...args) => {
+    const ctx = await newContext(...args);
+    ctx.on("page", (pg) => {
+      pg.on("console", (m) => {
+        if (m.type() === "error" && !m.text().startsWith("Failed to load resource")) check(false, `console error: ${m.text()}`);
+      });
+      pg.on("pageerror", (e) => check(false, `uncaught page error: ${e.message}`));
+    });
+    return ctx;
+  };
 
-  // --- desktop 1440x900 ---------------------------------------------------
   const desk = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await desk.newPage();
   await page.goto(`${base}/login?token=${token}`);
   await page.waitForURL(`${base}/`);
-  // No #session: the last (only) workspace's layout comes back by itself.
   await page.waitForSelector("#terminal .pane .xterm", { timeout: 15000 });
   const stage = () => page.evaluate(() => {
     const host = document.querySelector("#terminal");
@@ -391,13 +343,10 @@ try {
   check(s.floored === 0, "desktop: no pane held at the phone row floor");
   await glyphChecks(page, "desktop");
   await exactTextChecks(page, "desktop", [".xterm-rows", "#cmd-list", "#tx-body", "#ho-text"]);
-  // Session and workspace names in a face that tells 1 from l and 0 from
-  // O ("c1" and "cl" read alike in the condensed display face).
   const nameFaces = await page.evaluate(() => ["#rail-tiles .rail-initials", ".session-name", ".crumb-session", ".crumb-ws", ".pane-name", ".tab-list [role=tab]", "#rv-title", "#q-title", "#tx-title"]
     .map((sel) => [sel, document.querySelector(sel) && getComputedStyle(document.querySelector(sel)).fontFamily]));
   const displayed = nameFaces.filter(([, face]) => !face || !/^"FW (Mono|Term)"/.test(face));
   check(!displayed.length, `desktop: names in the UI mono (${JSON.stringify(displayed)})`);
-  // The shells' prompts (top rows) are on screen, not clipped under the title.
   await page.waitForTimeout(800);
   const prompts = await page.evaluate(() => [...document.querySelectorAll("#terminal .pane-term")].map((host) => {
     const xt = host.querySelector(".xterm");
@@ -406,7 +355,6 @@ try {
     return b.top >= a.top - 1;
   }));
   check(prompts.every(Boolean), `desktop: every terminal's top row is inside its pane (${prompts})`);
-  // Status dot rings stay their own size (they once covered whole panes).
   const ring = await page.evaluate(() => {
     const dots = [...document.querySelectorAll(".pane-head .dot")];
     return Math.max(0, ...dots.map((d) => parseFloat(getComputedStyle(d, "::after").width) || 0));
@@ -414,8 +362,6 @@ try {
   check(ring < 20, `desktop: status ring stays dot-sized (${ring}px)`);
   await page.screenshot({ path: path.join(out, "desktop-3-panes.png") });
 
-  // A split never leaves a pane under 40 columns: p2 (a quarter of the
-  // stage) halved would; the new shell gets its own tab instead.
   await page.locator('#terminal .pane[data-pane="p2"] .xterm').click();
   const tabsBefore = await page.evaluate(() => document.querySelectorAll(".tab-list [role=tab]").length);
   await page.keyboard.press("Alt+\\");
@@ -425,7 +371,6 @@ try {
     toast: [...document.querySelectorAll(".toast")].map((t) => t.textContent).join(" "),
   }));
   check(narrow.tabs === tabsBefore + 1 && /No room to split/.test(narrow.toast), `desktop: no split below the minimum pane size (${JSON.stringify(narrow)})`);
-  // Drop that tab and its shell again (the checks below count sessions).
   const extra = await page.evaluate(() => /#session=([0-9a-f]+)/.exec(location.hash)?.[1]);
   await page.keyboard.press("Alt+x");
   await page.waitForTimeout(800);
@@ -433,7 +378,6 @@ try {
   await page.locator(".tab-list [role=tab]", { hasText: "agents" }).click();
   await page.waitForFunction(() => document.querySelectorAll("#terminal .pane").length === 3);
 
-  // Zoom one pane: the others are not "viewed" any more.
   await page.locator('#terminal .pane[data-pane="p1"] .xterm').click();
   await page.keyboard.press("Alt+z");
   await page.waitForFunction(() => document.querySelectorAll("#terminal .pane").length === 1);
@@ -442,7 +386,6 @@ try {
   await page.keyboard.press("Alt+z");
   await page.waitForFunction(() => document.querySelectorAll("#terminal .pane").length === 3);
 
-  // Jumps between the two workspaces (Alt 1-9 and the sidebar).
   const header = () => page.evaluate(() => ({
     crumb: document.querySelector("#crumb-session").textContent,
     ws: document.querySelector("#crumb-workspace").textContent,
@@ -456,7 +399,6 @@ try {
     const want = key === "Alt+4" ? h.ws === "e2e-two" && h.panes === 1 : h.ws === "e2e" && h.panes === 3;
     if (!want || /Empty pane/.test(h.crumb)) jumps.push(`${key}: ${JSON.stringify(h)}`);
   }
-  // Its rail tile, then its row (a shell rests, folded, in Everything).
   await page.locator(`#rail-tiles .rail-tile[data-id="${ws2.id}"]`).click();
   await page.locator(`#workspaces .session[data-id="${other.id}"]`).click();
   await page.waitForTimeout(600);
@@ -466,12 +408,10 @@ try {
   await page.keyboard.press("Alt+1");
   await page.waitForFunction(() => document.querySelectorAll("#terminal .pane .xterm").length === 3, null, { timeout: 5000 });
 
-  // Reload restores the same layout.
   await page.reload();
   await page.waitForFunction(() => document.querySelectorAll("#terminal .pane .xterm").length === 3, null, { timeout: 15000 });
   s = await stage();
   check(s.panes === 3 && s.tabs === 2, `desktop: reload restores 3 panes + 2 tabs (${s.panes}/${s.tabs})`);
-  // The second tab shows its one pane.
   await page.locator(".tab-list [role=tab]", { hasText: "logs" }).click();
   await page.waitForFunction(() => document.querySelectorAll("#terminal .pane").length === 1);
   check(true, "desktop: switching to tab 'logs' shows its 1 pane");
@@ -479,9 +419,6 @@ try {
   await page.locator(".tab-list [role=tab]", { hasText: "agents" }).click();
   await page.waitForFunction(() => document.querySelectorAll("#terminal .pane").length === 3);
 
-  // A second, smaller browser: sh 2 is zoomed (and so sized) by the
-  // first, so here it follows that bigger size, clipped. Its cursor (the
-  // prompt, on a top row) stays in view, and narrow title bars keep names.
   await page.locator('#terminal .pane[data-pane="p2"] .xterm').click();
   await page.keyboard.press("Alt+z");
   await page.waitForFunction(() => document.querySelectorAll("#terminal .pane").length === 1);
@@ -511,21 +448,18 @@ try {
   await page.keyboard.press("Alt+z");
   await page.waitForFunction(() => document.querySelectorAll("#terminal .pane").length === 3);
 
-  // A new tab offers the workspace's sessions instead of the generic hero.
   await page.keyboard.press("Alt+t");
   await page.waitForFunction(() => document.querySelectorAll(".tab-list [role=tab]").length === 3, null, { timeout: 5000 });
   await page.waitForFunction(() => document.querySelector("#empty-title").textContent === "Empty pane.", null, { timeout: 5000 })
     .then(() => check(true, "desktop: a new tab offers this workspace's sessions"), () => check(false, "desktop: a new tab offers this workspace's sessions"));
   const offered = await page.locator("#empty-actions button").count();
   check(offered === 4, `desktop: New shell + 3 sessions offered (${offered})`);
-  // Default names count per program (claude 1, sh 1, sh 2): pick the last shell.
   const lastShell = (await api("GET", `/api/sessions/${sids[2]}`)).name;
   await page.locator("#empty-actions button", { hasText: lastShell }).click();
   await page.waitForFunction(() => document.querySelectorAll("#terminal .pane .xterm").length === 1 && document.querySelector("#empty").hidden, null, { timeout: 10000 })
     .then(() => check(true, "desktop: picking one shows it in the new tab"), () => check(false, "desktop: picking one shows it in the new tab"));
   await page.screenshot({ path: path.join(out, "desktop-new-tab.png") });
 
-  // Narrowing the window to phone width keeps the session on screen.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(500);
   const narrowed = await page.evaluate(() => ({
@@ -539,8 +473,6 @@ try {
   check(widened >= 1, `phone -> desktop width restores the layout (${widened} panes)`);
   await desk.close();
 
-  // --- desktop 1440x900: sidebar, popovers, toasts, long paths --------------
-  // A real git repo at a long path: a worktree agent and a fan-out.
   const repo3 = path.join(tmp, "code", "a-really-quite-long-repository-directory-name-to-see-truncation");
   fs.mkdirSync(repo3, { recursive: true });
   const git = (...args) => execFileSync("git", ["-C", repo3, ...args], {
@@ -554,8 +486,6 @@ try {
   const ws3 = await api("POST", "/api/workspaces", { name: "polish", folders: [repo3] });
   const task = "another-deliberately-long-task-name-for-the-path-check";
   const agent = await api("POST", "/api/sessions", { workspace_id: ws3.id, kind: "claude", prompt: "polish", worktree: { task }, cols: 100, rows: 30 });
-  // The fan-out in a workspace of its own (another real repo), so its
-  // rollup is the candidates' alone.
   const repo4 = path.join(tmp, "code", "fanned");
   fs.mkdirSync(repo4, { recursive: true });
   for (const args of [["init", "-q", "-b", "main"], ["commit", "-q", "--allow-empty", "-m", "init"]]) {
@@ -572,10 +502,6 @@ try {
   await pp.waitForSelector("#terminal .pane .xterm", { timeout: 15000 });
   await pp.waitForFunction(() => !document.querySelector("#crumb-why").hidden && !document.querySelector("#meter-usage").hidden, null, { timeout: 15000 })
     .catch(() => {});
-  // Needs you, the chip, and the hub's own rollup agree on a fan-out
-  // candidate's finished turn: the hub grades it, so none counts it done;
-  // the fan-out's unseen grading is the one done item, until its board is
-  // opened (then it is gone from all three).
   const candidates = new Set(fo.candidates.map((c) => c.session_id));
   for (let i = 0; i < 100; i++) {
     const listed = await api("GET", "/api/fanouts");
@@ -629,7 +555,6 @@ try {
     const r = n.getBoundingClientRect();
     return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
   }, sel);
-  // The rail's tools are whole, named, and not covered.
   const rail = await pp.evaluate(() => {
     const bad = [];
     for (const n of document.querySelectorAll(".rail-tool, .rail-tile")) {
@@ -642,7 +567,6 @@ try {
     return bad;
   });
   check(rail.length === 0, `desktop: every rail tile and tool whole, uncovered and named (${rail.join(", ")})`);
-  // More: a popover of named utilities, each whole and on top; Escape closes it.
   await pp.locator("#side-more-toggle").click();
   await pp.waitForTimeout(250);
   const deskMore = await pp.evaluate(() => {
@@ -661,8 +585,6 @@ try {
   await pp.waitForTimeout(200);
   const deskShut = await pp.evaluate(() => document.querySelector("#side-more-toggle").getAttribute("aria-expanded"));
   check(deskMore.shown >= 7 && deskMore.bad.length === 0 && deskMore.expanded === "true" && deskShut === "false", `desktop: More opens every utility whole and on top, Escape shuts it (${JSON.stringify({ ...deskMore, deskShut })})`);
-  // Everything lists a blocked agent once (in Needs you); its workspace's
-  // list has it too.
   const allListed = await pp.evaluate((id) => ({
     needs: !!document.querySelector(`#attention .attn-row[data-id="${id}"]`),
     again: !!document.querySelector(`#workspaces .session[data-id="${id}"]`),
@@ -674,14 +596,11 @@ try {
     needsHidden: getComputedStyle(document.querySelector("#attention")).display === "none",
   }), agent.id);
   check(allListed.needs && !allListed.again && wsListed.listed && wsListed.needsHidden, `desktop: a blocked agent is listed once in Everything, and in its workspace's list (${JSON.stringify({ allListed, wsListed })})`);
-  // A long session name never squeezes the path or the usage button to
-  // nothing: both keep a readable, clickable width.
   const meters = await pp.evaluate(() => ["#meter-cwd", "#meter-usage", ".crumb-session"].map((sel) => {
     const n = document.querySelector(sel);
     return { sel, hidden: !n || n.hidden, width: n ? Math.round(n.getBoundingClientRect().width) : 0 };
   }));
   check(meters.every((m) => !m.hidden && m.width >= 80), `desktop: a long session name leaves the path and usage readable (${JSON.stringify(meters)})`);
-  // A long folder name in the sidebar ends in an ellipsis inside it.
   const folder = await pp.evaluate(() => {
     const side = document.querySelector("#sidebar").getBoundingClientRect();
     const n = [...document.querySelectorAll(".ws-repos span.git")].find((x) => x.textContent.startsWith("a-really"));
@@ -691,7 +610,6 @@ try {
     return { ok: r.right <= side.right && cs.textOverflow === "ellipsis" && n.scrollWidth > n.clientWidth, right: r.right, side: side.right };
   });
   check(folder.ok, `desktop: a long sidebar folder name is ellipsized inside the sidebar (${JSON.stringify(folder)})`);
-  // why? and usage open under their buttons.
   const anchored = async (trigger, pop) => {
     await pp.locator(trigger).click();
     await pp.waitForTimeout(400);
@@ -706,7 +624,6 @@ try {
     const a = await anchored(trigger, pop);
     check(a.ok, `desktop: ${pop} opens anchored under ${trigger} (${JSON.stringify(a)})`);
   }
-  // A long worktree path is cut from its start: its end (the task) shows.
   const tail = (sel) => pp.evaluate(({ sel, task }) => {
     const n = document.querySelector(sel);
     if (!n) return { ok: false, why: "missing" };
@@ -718,18 +635,15 @@ try {
     const first = at(1);
     const last = at(end);
     return {
-      // The text is the path alone (copying it copies no marks).
       ok: !/[\u200e\u200f]/.test(n.textContent) && n.scrollWidth > n.clientWidth && getComputedStyle(n).textOverflow === "ellipsis" && last.right <= box.right + 1 && last.left >= box.left && first.left < box.left,
       text: text.data.trim().slice(-30),
     };
   }, { sel, task });
   const meterTail = await tail("#meter-cwd");
   check(meterTail.ok, `desktop: the header's worktree path is cut from its start (${JSON.stringify(meterTail)})`);
-  // On desktop a row's actions are in its inspector (hover opens it).
   await pp.locator(`.session[data-id="${agent.id}"] .session-name`).hover();
   await pp.waitForSelector("#inspector:not([hidden])", { timeout: 3000 }).catch(() => {});
   await pp.locator('#inspector [aria-label="Close session"]').click();
-  // An agent's close is the close checklist (dlg-close).
   await pp.waitForSelector("#dlg-close[open] #cl-list .path-tail", { timeout: 5000 });
   await pp.waitForTimeout(300);
   const dialogTail = await tail("#cl-list .path-tail");
@@ -737,8 +651,6 @@ try {
   await pp.screenshot({ path: path.join(out, "desktop-close-worktree.png") });
   await pp.keyboard.press("Escape");
   await pp.waitForTimeout(300);
-  // A toast while the fan-out board is open: above the board, clickable,
-  // and never over it.
   await pp.locator("#side-more-toggle").click();
   await pp.locator('#side-more [data-action="fanouts"]').click();
   await pp.waitForSelector("#dlg-fanout[open] .fo-card, #dlg-fanout[open] button", { timeout: 10000 });
@@ -761,13 +673,11 @@ try {
   await pp.screenshot({ path: path.join(out, "desktop-board-toast.png") });
   await pp.keyboard.press("Escape");
   await pp.waitForTimeout(300);
-  // ... and over a dialog opened while it shows.
   await pp.locator("#list-new").click();
   await pp.waitForSelector("#dlg-session[open]");
   await pp.waitForTimeout(300);
   const sheet = await overBoard("#dlg-session");
   check(sheet.toasts > 0 && sheet.bad.length === 0, `desktop: a toast stays on top of a dialog opened after it, never over it (${JSON.stringify(sheet)})`);
-  // Toasts off to the side of a centred dialog leave it where it is.
   const still = await pp.evaluate(async () => {
     const d = document.querySelector("#dlg-session");
     const before = d.getBoundingClientRect();
@@ -775,8 +685,6 @@ try {
     for (const n of [...root.children]) n.remove();
     await new Promise((r) => setTimeout(r, 200));
     const empty = d.getBoundingClientRect();
-    // The app's own toasts (app-base.js's `commands`), so they are shown
-    // the way every toast is.
     for (let i = 0; i < 3; i++) commands.toast(`side toast ${i}`, { timeout: 0 });
     await new Promise((r) => setTimeout(r, 300));
     const after = d.getBoundingClientRect();
@@ -789,9 +697,6 @@ try {
   await pp.waitForTimeout(300);
   await drawerChecks(pp, "desktop", false);
   await pol.close();
-  // A finished turn is seen by looking at it, even after a long break
-  // with no input (a session link opened, not a click): the page's idle
-  // clock jumps past the 5-minute away mark, then the hash attaches it.
   const wsSeen = await api("POST", "/api/workspaces", { name: "seen", folders: [repo3] });
   const finished = await api("POST", "/api/sessions", { workspace_id: wsSeen.id, kind: "claude", prompt: "do it" });
   for (let i = 0; i < 100 && (await api("GET", `/api/sessions/${finished.id}`)).agent?.status !== "done"; i++) await sleep(100);
@@ -811,17 +716,13 @@ try {
   check(unseen === "done" && seenAs === "idle", `desktop: a done turn opened by link after 6 idle minutes is seen (${unseen} -> ${seenAs})`);
   await away.close();
 
-  // --- labels: in the inspector (never on the row), Everything grouped by a label
   await api("PATCH", `/api/sessions/${sids[0]}/labels`, { labels: { team: "web", area: "db", tier: "a-long-label-value-to-truncate" } });
   await api("PATCH", `/api/sessions/${sids[1]}/labels`, { labels: { team: "api" } });
   const lab = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const lp = await lab.newPage();
   await lp.goto(`${base}/login?token=${token}`);
   await lp.waitForSelector("#rail-all", { timeout: 15000 });
-  // Everything (a fresh browser's scope); a click on it while picked would
-  // hide the list.
   if (!(await lp.evaluate(() => document.querySelector("#rail-all").classList.contains("on")))) await lp.click("#rail-all");
-  // The shells rest: unfold Resting to see their rows.
   const fold = lp.locator(".list-group.fold:not(.open)");
   if (await fold.count()) await fold.first().click();
   await lp.waitForSelector(`.session[data-id="${sids[0]}"]`, { timeout: 10000 });
@@ -845,7 +746,6 @@ try {
   await groupBy.selectOption("");
   const back = await lp.evaluate(() => [...document.querySelectorAll(".side-scroll .list-group .list-group-name")].map((n) => n.textContent));
   check(!back.some((g) => g.startsWith("team=")), `labels: picking state puts the list back by state (${JSON.stringify(back)})`);
-  // The filter reads labels: label:KEY=VALUE.
   await lp.fill("#list-filter", "label:team=web");
   await lp.waitForTimeout(300);
   const byLabel = await lp.evaluate(() => [...document.querySelectorAll("#workspaces li.session")].map((r) => r.dataset.id));
@@ -853,7 +753,6 @@ try {
   check(byLabel.length === 1 && byLabel[0] === sids[0], `labels: the filter's label:team=web finds the one session (${JSON.stringify(byLabel)})`);
   await lab.close();
 
-  // --- watches: the Queue drawer lists what wakes the agent -----------------
   const armed = await api("POST", "/api/watches", { owner: agent.id, filter: "state=done|blocked team=web", prompt: "check" });
   const wa = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const wp = await wa.newPage();
@@ -877,11 +776,8 @@ try {
   check(left === 0 && sectionGone && armed.id, `watches: Stop watching disarms it and the section goes (${left} left, hidden ${sectionGone})`);
   await wa.close();
 
-  // --- phone 390x844 ------------------------------------------------------
   const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
   const mp = await phone.newPage();
-  // Without #session a phone lands on its start screen, not on a pane of
-  // the saved layout (which would mark finished turns seen unasked).
   await mp.goto(`${base}/login?token=${token}`);
   await mp.waitForURL(`${base}/`);
   await mp.waitForTimeout(2500);
@@ -890,16 +786,11 @@ try {
     panes: document.querySelectorAll("#terminal .pane").length,
   }));
   check(landing.empty && landing.panes === 0, `phone: lands on the start screen, no pane opened (${JSON.stringify(landing)})`);
-  // Quick answers offer the prompt lowest on screen: an answered dialog
-  // above a newer (y/n) question is not it.
   const quick = await mp.evaluate(() => window.FwHubPrompt.parse([
     "Do you want to run rm?", "❯ 1. Yes", "  2. Yes, and don't ask again", "  3. No (esc)", "",
     "Overwrite existing file config.toml? (y/n)",
   ]).options.map((o) => o.seq));
   check(quick[0] === "y\r", `phone: quick answers pick the newer y/n prompt (${JSON.stringify(quick)})`);
-  // Claude's folder-trust dialog (captured at a phone's 55 columns) is an
-  // unnumbered cursor menu with "No, exit" marked: Enter alone would exit,
-  // so every option is offered, reached by arrow keys.
   const trustScreen = fs.readFileSync(path.join(root, "crates/flywheel-hub/detect/fixtures/claude-trust-narrow.txt"), "utf8").split("\n");
   const trust = await mp.evaluate((lines) => window.FwHubPrompt.parse(lines), trustScreen);
   check(
@@ -910,8 +801,6 @@ try {
     trust && trust.question === "Quick safety check: Is this a project you created or one you trust?",
     `phone: the trust dialog's question is its question, not the link below it (${JSON.stringify(trust && trust.question)})`,
   );
-  // AskUserQuestion's rule above "Chat about this" is not part of the
-  // option before it (captured at a desktop's width and a phone's).
   for (const name of ["claude-ask-question", "claude-ask-question-narrow"]) {
     const lines = fs.readFileSync(path.join(root, `crates/flywheel-hub/detect/fixtures/${name}.txt`), "utf8").split("\n");
     const asked = await mp.evaluate((l) => window.FwHubPrompt.parse(l), lines);
@@ -919,24 +808,17 @@ try {
     check(typed && /^\d+ {2}Type something\.$/.test(typed.label) && asked.options.every((o) => !/[─━]/.test(o.label)),
       `phone: ${name}: no rule in the quick answers (${JSON.stringify(asked && asked.options.map((o) => o.label))})`);
   }
-  // An option's description is not part of its label (a real phone showed
-  // "2  Green Green"); a wrapped label is (Codex's long "don't ask again").
   const described = await mp.evaluate((l) => window.FwHubPrompt.parse(l),
     fs.readFileSync(path.join(root, "crates/flywheel-hub/detect/fixtures/claude-ask-question-narrow.txt"), "utf8").split("\n"));
   check(described && described.options[0].label === "1  Blue (Recommended)",
     `phone: a question's option label is its label (${JSON.stringify(described && described.options[0])})`);
   check(described && described.options[0].detail === "Neutral and widely readable, a common safe default for UI accents." && described.options[3].detail === "",
     `phone: a question's option description is its detail (${JSON.stringify(described && described.options.map((o) => o.detail))})`);
-  // The real 55-column screen: option 1's description wraps, option 2's
-  // label wraps; read apart from the screen alone.
   const realWrapped = fs.readFileSync(path.join(root, "crates/flywheel-hub/tests/fixtures/claude-ask-question-wrapped.txt"), "utf8").split("\n");
   const fromScreen = await mp.evaluate((l) => window.FwHubPrompt.parse(l), realWrapped);
   check(fromScreen && fromScreen.options[0].label === "1  Red" && fromScreen.options[0].detail === "A warm color that stands out on dark and light backgrounds alike"
     && fromScreen.options[1].label === "2  A calm and deep ocean-like blue that suits documentation headings well" && fromScreen.options[1].detail === "Cool and quiet",
     `phone: a real wrapped label and wrapped description stay apart (${JSON.stringify(fromScreen && fromScreen.options.slice(0, 3))})`);
-  // A whole label the screen cannot tell from a wrapped one (its
-  // description's first word would not have fit after it): the agent's
-  // own options (its status's questions) keep them apart.
   const ambiguous = ["Which config should the setup use?", "", "❯ 1. Use the existing configuration file in the repository root",
     "     Supercalifragilistic defaults stay as they are", "  2. Start fresh", "     Writes a new file", "  3. Type something.",
     "──────────────────────────────────────────────────────────────────────", "  4. Chat about this", "", "Enter to select · ↑/↓ to navigate · Esc to cancel"];
@@ -949,7 +831,6 @@ try {
   check(told && told.options[0].label === "1  Use the existing configuration file in the repository root" && told.options[0].detail === "Supercalifragilistic defaults stay as they are"
     && told.options[1].detail === "Writes a new file" && told.options[2].label === "3  Type something." && told.question === "Which config should the setup use?",
     `phone: the agent's own options keep label and description apart (${JSON.stringify(told)})`);
-  // Several questions with the same options: the one on the screen.
   const twoAsked = [
     { question: "Use Postgres?", options: [{ label: "Yes", description: "A server database" }, { label: "No", description: "Stay on SQLite" }] },
     { question: "Enable TLS?", options: [{ label: "Yes", description: "Serve https" }, { label: "No", description: "Plain http behind a proxy" }] }];
@@ -958,13 +839,10 @@ try {
   const onSecond = await mp.evaluate(([l, q]) => window.FwHubPrompt.parse(l, q), [secondTab, twoAsked]);
   check(onSecond && onSecond.question === "Enable TLS?" && onSecond.options[1].detail === "Plain http behind a proxy",
     `phone: of two questions with the same options, the one on screen is answered (${JSON.stringify(onSecond)})`);
-  // Options alike, question not on the screen (another prompt, or the
-  // agent moved on): the agent's question is not taken for it.
   const otherPrompt = ["Do you want to make this edit to notes.txt?", "", "❯ 1. Yes", "  2. No", "", "Esc to cancel"];
   const notAsked = await mp.evaluate(([l, q]) => window.FwHubPrompt.parse(l, q), [otherPrompt, [twoAsked[0]]]);
   check(notAsked && notAsked.question === "Do you want to make this edit to notes.txt?" && notAsked.options[0].label === "1  Yes" && !notAsked.options[0].detail,
     `phone: a question whose text is not on screen does not answer a prompt with the same options (${JSON.stringify(notAsked)})`);
-  // Its text wrapped by the screen still counts.
   const wrappedQ = [{ question: "Should the migration also rewrite the old rows in place?", options: [{ label: "Yes", description: "One pass" }, { label: "No", description: "New rows only" }] }];
   const wrapScreen = ["Should the migration also rewrite the old", "rows in place?", "", "❯ 1. Yes", "     One pass", "  2. No", "     New rows only", "  3. Type something.", "", "Enter to select · ↑/↓ to navigate · Esc to cancel"];
   const wrappedTold = await mp.evaluate(([l, q]) => window.FwHubPrompt.parse(l, q), [wrapScreen, wrappedQ]);
@@ -976,9 +854,6 @@ try {
   const wrappedAsk = await mp.evaluate((l) => window.FwHubPrompt.parse(l), wrappedLines);
   check(wrappedAsk && wrappedAsk.options[1].label === "2  Yes, and don't ask again for commands that start with `cargo test -p parser`" && wrappedAsk.options[1].seq === "p" && !wrappedAsk.options[1].detail,
     `phone: a wrapped option label stays whole (${JSON.stringify(wrappedAsk && wrappedAsk.options[1])})`);
-  // "Always allow" is offered for every tool permission or approval, as
-  // its status detail reads it (screen-read details do not say
-  // "permission"), and for no trust dialog, question, or MCP form.
   const fixture = (name) => fs.readFileSync(path.join(root, `crates/flywheel-hub/detect/fixtures/${name}.txt`), "utf8").split("\n");
   const allowCases = [
     ["codex-approval-exec", "Would you like to run the following command? $ cargo test -p parser", true],
@@ -1008,9 +883,6 @@ try {
   check(m.panes === 1, `phone: one pane full screen (${m.panes})`);
   check(m.chips.length === 3, `phone: one chip per session, no duplicates (${JSON.stringify(m.chips)})`);
   check(m.keys > 5, `phone: key bar present (${m.keys} keys)`);
-  // The phone's session screen: every tool pill says its word; an
-  // agent's bar is keys over a message field (rarer keys one tap away);
-  // the text view is the terminal as page text, copied exactly.
   await mp.evaluate((id) => { location.hash = `session=${id}`; }, sids[0]);
   await mp.waitForFunction((id) => state.attached === id, sids[0], { timeout: 10000 });
   await mp.waitForTimeout(600);
@@ -1033,11 +905,10 @@ try {
   await mp.tap("#compose-close");
   await mp.tap("#text-toggle");
   await mp.waitForSelector("#textview:not([hidden])", { timeout: 5000 });
-  await mp.waitForTimeout(400); // its rise animation
+  await mp.waitForTimeout(400);
   const tv = await mp.evaluate(() => {
     const box = document.querySelector("#tv-text");
     const text = box.textContent;
-    // (Prose and table runs are separate nodes: the one with the text.)
     const walk = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
     let node = null;
     while (walk.nextNode()) if (walk.currentNode.textContent.includes("fake claude")) { node = walk.currentNode; break; }
@@ -1058,8 +929,6 @@ try {
   check(await mp.evaluate(() => navigator.clipboard.readText()) === "fake claude", "phone: Copy selection copies the text view's selection exactly");
   await mp.tap("#tv-close");
   check(await mp.evaluate(() => document.querySelector("#textview").hidden), "phone: the text view closes");
-  // Touching the terminal (a swipe, a tap) never raises the on-screen
-  // keyboard: a focus it takes is quiet (inputmode=none); `kbd` raises it.
   await mp.evaluate(() => document.activeElement && document.activeElement.blur());
   const screenBox = await mp.locator(".pane-term .xterm-screen").first().boundingBox();
   const touchCdp = await mp.context().newCDPSession(mp);
@@ -1084,8 +953,6 @@ try {
   await mp.evaluate((id) => { location.hash = `session=${id}`; }, sids[1]);
   await mp.waitForFunction((id) => state.attached === id, sids[1], { timeout: 10000 });
   await mp.waitForTimeout(600);
-  // The text view keeps a table's columns (its rows scroll sideways) while
-  // the prose around it wraps, and its text is the terminal's exactly.
   await api("POST", `/api/sessions/${sids[1]}/input`, {
     data: "clear; printf '%s\\n' 'prose before' '| Service | Region | Status | Owner | Notes about the row |' '| api | us-east-1 | healthy | platform | rotated certs on the twentieth |' 'prose after'\r",
   });
@@ -1107,9 +974,6 @@ try {
   check(tables.runs >= 1 && tables.unwrapped && tables.rows === 1 && tables.prose === "pre-wrap" && tables.after,
     `phone: the text view keeps a table's columns and wraps the prose (${JSON.stringify(tables)})`);
   await mp.tap("#tv-close");
-  // Desktop first: with a desktop watching too, the phone does not squeeze
-  // the PTY to its columns; it follows the desktop's, panned by a swipe.
-  // Alone again, it fits itself.
   const both = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const dp = await both.newPage();
   await dp.goto(`${base}/login?token=${token}#session=${sids[1]}`);
@@ -1139,7 +1003,6 @@ try {
   await mp.waitForTimeout(800);
   const alone = { cols: await mp.evaluate(() => state.solo.term.cols), pty: (await liveOf()).cols };
   check(alone.cols < deskCols && alone.pty === alone.cols, `phone: alone again, it fits the PTY to itself (${JSON.stringify(alone)})`);
-  // Every header button and key takes its own taps (nothing overlays them).
   const blocked = await mp.evaluate(() => {
     const targets = [
       ...document.querySelectorAll(".menu-toggle, #cmd-toggle, #keybar .kb-key, .pane-chip"),
@@ -1150,39 +1013,30 @@ try {
       const x = r.left + r.width / 2;
       const y = r.top + r.height / 2;
       if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) continue;
-      // A key scrolled out of its row's view (the row scrolls sideways) is
-      // not covered, just not on screen yet.
       const row = node.closest(".kb-keys");
       if (row) {
         const box = row.getBoundingClientRect();
         if (x < box.left || x > box.right) continue;
       }
       const hit = document.elementFromPoint(x, y);
-      // A key scrolled under the bar's pinned keys (kbd, compose) is fine.
       const ok = hit && (node.contains(hit) || (node.matches(".kb-key") && hit.closest(".kb-key") && !hit.closest(".dot")));
       if (!ok) bad.push(`${node.className}:${node.textContent.trim().slice(0, 12)} under ${hit ? hit.tagName + "." + hit.className : "nothing"} @${Math.round(x)},${Math.round(y)}`);
     }
     return bad;
   });
   check(blocked.length === 0, `phone: no control is covered (${blocked.join(", ")})`);
-  // ... and every one is at least 44px tall (key bar keys share the width).
   const undersized = await mp.evaluate(() => [
     ...document.querySelectorAll(".menu-toggle, #cmd-toggle, #flip-toggle, #fw-toggle, #keybar .kb-primary .kb-key, .pane-chip"),
   ].filter((n) => n.offsetParent !== null)
     .map((n) => [n.className.split(" ")[0] || n.id, Math.round(n.getBoundingClientRect().height)])
     .filter(([, h]) => h < 44));
   check(undersized.length === 0, `phone: tap targets at least 44px tall (${JSON.stringify(undersized)})`);
-  // Icon-only and second-row controls are 44px wide too (the first key row
-  // shares the width so every key stays in view).
   const narrowTargets = await mp.evaluate(() => [
     ...document.querySelectorAll(".menu-toggle, #cmd-toggle, #flip-toggle, #rv-toggle, #keybar .kb-second .kb-key, .qa, .qa-esc"),
   ].filter((n) => n.offsetParent !== null)
     .map((n) => [n.id || n.className.split(" ")[0], Math.round(n.getBoundingClientRect().width), Math.round(n.getBoundingClientRect().height)])
     .filter(([, w, h]) => w < 44 || h < 44));
   check(narrowTargets.length === 0, `phone: icon and second-row targets at least 44x44 (${JSON.stringify(narrowTargets)})`);
-  // The first key row fits the narrowest phones: no key past the row's
-  // edge (nor the screen's), every key 44x44; and the quick answers (shown
-  // here with a stand-in prompt) are 44px targets, keyboard up or down.
   for (const width of [360, 375, 390, 430]) {
     await mp.setViewportSize({ width, height: 844 });
     await mp.waitForTimeout(300);
@@ -1220,9 +1074,6 @@ try {
     if (width === 360) await mp.screenshot({ path: path.join(out, "phone-360-keys.png") });
   }
   await mp.setViewportSize({ width: 390, height: 844 });
-  // The header with a usage meter and a status pill (as an agent with
-  // spend shows): the name, pill and why? keep their room, nothing is
-  // covered or pushed off the screen.
   await mp.evaluate(() => {
     const set = (sel, text) => { const n = document.querySelector(sel); n.hidden = false; if (text) n.textContent = text; };
     set("#meter-usage", "65.0k tok · $0.51 · sonnet-5-5");
@@ -1246,9 +1097,6 @@ try {
     return bad;
   });
   check(headerHits.length === 0, `phone: header with usage keeps name, status and why? whole (${headerHits.join(", ")})`);
-  // Every pill showing at once (share, rec on, flip, suggested, review,
-  // flywheel) at 390 and 430: they wrap under the name rather than paint
-  // over it, and the name keeps readable room.
   await mp.evaluate(() => {
     for (const id of ["share-toggle", "rec-toggle", "flip-toggle", "rv-toggle", "fw-toggle"]) document.getElementById(id).hidden = false;
     document.getElementById("rec-label").textContent = "rec 0:42";
@@ -1257,7 +1105,6 @@ try {
     await mp.setViewportSize({ width, height: 844 });
     await mp.waitForTimeout(300);
     const crowded = await mp.evaluate(() => {
-      // A render may have hidden them again (this is a shell session).
       for (const id of ["share-toggle", "rec-toggle", "flip-toggle", "rv-toggle", "fw-toggle", "crumb-status", "crumb-why"]) document.getElementById(id).hidden = false;
       const bad = [];
       for (const sel of ["#crumb-session", "#crumb-status", "#crumb-why"]) {
@@ -1275,14 +1122,12 @@ try {
   }
   await mp.setViewportSize({ width: 390, height: 844 });
   await mp.screenshot({ path: path.join(out, "phone-solo.png") });
-  // The menu opens the sidebar.
   await mp.locator(".menu-toggle").tap();
   await mp.waitForFunction(() => document.body.classList.contains("side-open"), null, { timeout: 5000 }).then(
     () => check(true, "phone: menu opens the sessions sidebar"),
     () => check(false, "phone: menu opens the sessions sidebar"),
   );
   await mp.screenshot({ path: path.join(out, "phone-sidebar.png") });
-  // Everything lists a session in Needs you once.
   const twice = await mp.evaluate((id) => {
     const needs = [...document.querySelectorAll("#attention .attn-row[data-id]")].map((r) => r.dataset.id);
     return {
@@ -1291,13 +1136,11 @@ try {
     };
   }, agent.id);
   check(twice.needs && twice.again.length === 0, `phone: a session in Needs you is not listed again (${JSON.stringify(twice)})`);
-  // More is a 44px rail tool, its utilities folded away ...
   const folded = await mp.evaluate(() => ({
     toggle: Math.round(document.querySelector("#side-more-toggle").getBoundingClientRect().height),
     shown: [...document.querySelectorAll("#side-more .chip")].filter((n) => n.offsetParent !== null).length,
   }));
   check(folded.toggle >= 44 && folded.shown === 0, `phone: More is one 44px rail tool, folded (${JSON.stringify(folded)})`);
-  // ... unfolding into rows, each whole, uncovered and at least 44px.
   await mp.locator("#side-more-toggle").tap();
   await mp.waitForTimeout(500);
   const unfolded = await mp.evaluate(() => {
@@ -1316,16 +1159,12 @@ try {
   });
   check(unfolded.count >= 7 && unfolded.expanded === "true" && unfolded.bad.length === 0, `phone: More unfolds every utility as a 44px row (${JSON.stringify(unfolded)})`);
   await mp.screenshot({ path: path.join(out, "phone-sidebar-more.png") });
-  // Picking one folds them again.
   await mp.locator('#side-more [data-action="machines"]').tap();
   await mp.waitForTimeout(400);
   const refolded = await mp.evaluate(() => document.querySelector("#side-more-toggle").getAttribute("aria-expanded"));
   check(refolded === "false", `phone: picking a utility folds More again (${refolded})`);
   await mp.keyboard.press("Escape");
   await mp.waitForTimeout(300);
-  // Agents blocked in two workspaces: each tile counts its own; a tile's
-  // list says what needs you elsewhere, and that line goes back to
-  // Everything.
   const crowded = [];
   const crowdWs = {};
   for (const [name, n] of [["crowd", 3], ["stray", 1]]) {
@@ -1360,14 +1199,11 @@ try {
   for (const s of crowded) await api("DELETE", `/api/sessions/${s.id}`);
   for (const id of Object.values(crowdWs)) await api("DELETE", `/api/workspaces/${id}`);
   await mp.waitForTimeout(500);
-  // Drawers on a phone, over an agent in a real repo (Review needs git).
   await mp.goto(`${base}/login?token=${token}#session=${agent.id}`);
   await mp.waitForSelector("#terminal .pane .xterm", { timeout: 15000 });
   await mp.waitForTimeout(800);
   await drawerChecks(mp, "phone", true);
   await glyphChecks(mp, "phone");
-  // The replay player and a share link's view: every control at least
-  // 44x44 (a checkbox counts by its label).
   await api("POST", `/api/sessions/${sids[1]}/record/start`);
   await api("POST", `/api/sessions/${sids[1]}/input`, { data: "echo recorded\r" });
   await sleep(800);
@@ -1401,10 +1237,6 @@ try {
   await viewer.screenshot({ path: path.join(out, "phone-share.png") });
   await phone.close();
 
-  // --- phone-width companion rows -----------------------------------------
-  // With a finger or a mouse: every session row and row action is a 44px
-  // target; a companion's actions stay on its one line, its agent in
-  // Needs you.
   const compAgent = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "comp agent", prompt: "polish", cols: 100, rows: 30 });
   const comp = await api("POST", `/api/sessions/${compAgent.id}/companion`, { cols: 100, rows: 30 });
   for (const touch of [true, false]) {
@@ -1443,8 +1275,6 @@ try {
     await cp.screenshot({ path: path.join(out, `phone-companion-${touch ? "touch" : "mouse"}.png`) });
     await cc.close();
   }
-  // Desktop: the attached row's workspace list (its tools shown, hovered)
-  // keeps its count whole.
   {
     const dc = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const dp = await dc.newPage();
@@ -1463,8 +1293,6 @@ try {
   await api("DELETE", `/api/sessions/${comp.id}`);
   await api("DELETE", `/api/sessions/${compAgent.id}`);
 
-  // Phone-width start screen (nothing attached), finger or mouse: its
-  // buttons are 44px targets.
   for (const touch of [true, false]) {
     const sc = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: touch, hasTouch: touch, deviceScaleFactor: 2 });
     const sp = await sc.newPage();
@@ -1477,11 +1305,6 @@ try {
     await sc.close();
   }
 
-  // --- seen on view: a finished turn someone is looking at is seen -------
-  // On a page that is visible and focused, attached to the agent: a turn
-  // that ends after minutes without input (someone watched it work) is
-  // seen at once; one that started while nobody was here stays done until
-  // someone is back; one watched past WATCH_MS (30 min) counts as away.
   const watch = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "watch", cols: 100, rows: 30 });
   const seenCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const seenPage = await seenCtx.newPage();
@@ -1501,8 +1324,6 @@ try {
     }
     return statusOf();
   };
-  // The page has the push before time jumps (else it hears of the turn
-  // only after its watcher went quiet).
   const pageSees = async (id, want) => {
     for (let i = 0; i < 100; i++) {
       if (await seenPage.evaluate(([s, w]) => (agentStatus(sessionById(s)) || {}).status === w, [id, want])) return;
@@ -1544,8 +1365,6 @@ try {
   await seenPage.evaluate(() => window.dispatchEvent(new Event("focus")));
   got = await until("idle");
   check(got === "idle", `seen: focusing the window counts as back (${got})`);
-  // A split: the watch is per pane. A's turn was watched; B's started
-  // while nobody was here (A still working), so B's end stays done.
   const wsSplit = await api("POST", "/api/workspaces", { name: "e2e-watch", folders: [repo] });
   const pair = [];
   for (const name of ["wa", "wb"]) pair.push(await api("POST", "/api/sessions", { workspace_id: wsSplit.id, kind: "claude", name, cols: 80, rows: 30 }));
@@ -1589,9 +1408,6 @@ try {
   for (const s of pair) await api("DELETE", `/api/sessions/${s.id}`);
   await seenPage.goto(`${base}/#session=${watch.id}`);
   await seenPage.waitForSelector("#terminal .pane.focused .xterm", { timeout: 15000 });
-  // One state everywhere: a turn that ends leaving a subagent running
-  // reads "background" on the API, the row, and the header, and is not in
-  // Needs you; its last subagent ending, it rests.
   await seenPage.waitForTimeout(1500);
   const stateOf = async () => ((await api("GET", `/api/sessions/${watch.id}`)).agent || {}).state;
   const untilState = async (want) => {
@@ -1612,14 +1428,10 @@ try {
   got = await untilState("background");
   await seenPage.waitForTimeout(800);
   let shown = await shownNow();
-  // This page's clock ran ahead (the seen checks above): its last event
-  // is long ago, so a moving row reads quiet; else background.
   const looks = (re) => re.test(shown.dot) && re.test(shown.pill);
   check(got === "background" && shown.state === "background" && !shown.needs &&
     ((looks(/\bbackground\b/) && /agent|background/.test(shown.fact)) || (looks(/\bquiet\b/) && /quiet/.test(shown.fact))),
     `states: subagents outliving their turn read background everywhere (${got}, ${JSON.stringify(shown)})`);
-  // The state legend: from "why?" and from the Moving heading, the
-  // session's state marked, every state's row there.
   await seenPage.click("#crumb-why");
   await seenPage.waitForSelector("#why-pop .why-legend tr.here", { timeout: 10000 }).catch(() => {});
   const whyLegend = await seenPage.evaluate(() => ({
@@ -1651,9 +1463,6 @@ try {
   check((got === "idle" || got === "done") && shown.dot.includes(got === "idle" ? "idle" : "agent-done") && new RegExp(`\\b${rest}\\b`).test(shown.pill),
     `states: the last subagent ending rests it everywhere (${got}, ${JSON.stringify(shown)})`);
 
-  // Transcript viewer: tool results are collapsible blocks under their
-  // calls (named for the call's tool): a long Bash output shows its first
-  // lines until expanded, a question's answers whole.
   const conversation = (await api("GET", `/api/sessions/${watch.id}`)).agent_session_id;
   const bashOut = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join("\n");
   const tline = (o) => JSON.stringify({ sessionId: conversation, timestamp: "2026-11-04T10:00:00.000Z", ...o });
@@ -1665,13 +1474,11 @@ try {
     tline({ type: "user", uuid: "t-u3", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_q", content: 'User has answered your questions: "Which color?"="Red". You can now continue with the user\'s answers in mind.' }] } }),
     tline({ type: "assistant", uuid: "t-a3", message: { id: "m-t3", role: "assistant", content: [{ type: "text", text: "Red it is." }] } }),
   ].join("\n") + "\n");
-  // The hub finds a new conversation's file on its next look.
   for (let i = 0; i < 100 && !(await api("GET", `/api/sessions/${watch.id}/transcript?before=1&after=1`)).transcript; i++) await sleep(100);
   await seenPage.evaluate((id) => search.openTranscript({ session_id: id, session: "watch", workspace: "e2e", kind: "claude", state: "running" }, 0), watch.id);
   await seenPage.waitForSelector("#tx-body .tx-msg.kind-result", { timeout: 10000 });
   const results = () => seenPage.evaluate(() => [...document.querySelectorAll("#tx-body .tx-msg.kind-result")].map((a) => ({
     who: a.querySelector(".tx-who").textContent,
-    // The call it answers, as written (a command keeps its case).
     call: (a.querySelector(".tx-call") || {}).textContent || "",
     callCase: a.querySelector(".tx-call") ? getComputedStyle(a.querySelector(".tx-call")).textTransform : "",
     open: a.querySelector("details.tx-result").open,
@@ -1693,8 +1500,6 @@ try {
   shownResults = await results();
   check(!shownResults[0].open, "transcript: a result block collapses");
   await seenPage.screenshot({ path: path.join(out, "desktop-transcript-results.png") });
-  // Opened from a search hit, a result's match is marked in place (not
-  // the array of nodes stringified).
   await seenPage.evaluate((id) => search.openTranscript({ session_id: id, session: "watch", workspace: "e2e", kind: "claude", state: "running" }, 2, { text: "line 1", regex: false, caseSensitive: false }), watch.id);
   await seenPage.waitForSelector("#tx-body .tx-result pre mark", { timeout: 10000 });
   const markedResult = await seenPage.evaluate(() => {
@@ -1703,8 +1508,6 @@ try {
   });
   check(markedResult.text.startsWith("line 1\nline 2") && !markedResult.text.includes("[object") && markedResult.marks[0] === "line 1",
     `transcript: a search hit's result marks its match (${JSON.stringify(markedResult)})`);
-  // On a phone the call label gets its own line, whole, and the header
-  // stays inside the message.
   await seenPage.setViewportSize({ width: 390, height: 844 });
   await seenPage.waitForTimeout(200);
   const phoneHeads = await seenPage.evaluate(() => [...document.querySelectorAll("#tx-body .tx-msg.kind-result")].map((a) => {
@@ -1718,15 +1521,6 @@ try {
   await seenPage.setViewportSize({ width: 1440, height: 900 });
   await seenCtx.close();
 
-  // --- the sidebar's rows ---------------------------------------------------
-  // A lead lists the sessions it started under it, by their own names,
-  // with its family's rollup; every row is one line with one state dot (no
-  // kind glyph, no workspace chip); a finished turn is one "N finished"
-  // line in Needs you, its row there once tapped; the inspector floats
-  // beside a row (hover, or I on a focused row) and moves no row; the
-  // filter narrows the list (Alt+/ focuses it, Escape clears it); dense
-  // rows are shorter; on a phone the attached row's Details opens it as a
-  // sheet.
   {
     const lead = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "sb-lead", cols: 80, rows: 24 });
     await api("PUT", `/api/sessions/${lead.id}/start-policy`, { policy: "allowed" });
@@ -1774,7 +1568,6 @@ try {
     check(/finished/.test(finished.line) && /sb-finished/.test(finished.line) && !finished.row && !finished.listed && opened,
       `sidebar: a finished turn is one "N finished" line, its row there once tapped (${JSON.stringify({ ...finished, opened })})`);
     await sp.screenshot({ path: path.join(out, "desktop-sidebar-rows.png") });
-    // The inspector, by hover: beside the list, no row moved.
     const tops = () => sp.evaluate(() => [...document.querySelectorAll("#side-scroll li.session")].map((r) => Math.round(r.getBoundingClientRect().top)).join());
     const before = await tops();
     await sp.locator(`#workspaces li.session[data-id="${kids[0].id}"] .session-name`).hover();
@@ -1785,9 +1578,6 @@ try {
       const r = c.getBoundingClientRect();
       return { shown: !c.hidden, beside: r.left >= side.right - 1, name: (c.querySelector(".insp-name") || {}).textContent, keys: [...c.querySelectorAll(".why-key")].map((k) => k.textContent) };
     });
-    // Hovered, the row keeps its name whole (its actions are the
-    // inspector's); the inspector names, never ids, and leaves out the
-    // hub's labels other rows already say.
     const hovered = await sp.evaluate((id) => {
       const r = document.querySelector(`#workspaces li.session[data-id="${id}"]`);
       const name = r.querySelector(".session-name");
@@ -1800,7 +1590,7 @@ try {
         cardActions: [...c.querySelectorAll(".insp-acts button")].map((b) => b.textContent),
       };
     }, kids[0].id);
-    check(hovered.actions === "none" && !hovered.cut && !hovered.ids && !hovered.labels.some((l) => /^fw\.(kind|parent)=/.test(l)) && hovered.cardActions.join() === "rename,stop,close",
+    check(hovered.actions === "none" && !hovered.cut && !hovered.ids && !hovered.labels.some((l) => /^fw\.(kind|parent)=/.test(l)) && hovered.cardActions.join() === "rename,stop,relaunch,close",
       `sidebar: a hovered row keeps its name whole; its inspector holds the actions and names, not ids or repeated fw.* labels (${JSON.stringify(hovered)})`);
     const head = await sp.evaluate(() => {
       const count = document.querySelector("#attention .attn-count");
@@ -1815,7 +1605,6 @@ try {
     const shut = await sp.evaluate(() => document.querySelector("#inspector").hidden);
     check(card.shown && card.beside && card.name === "sb-kid-a" && card.keys.includes("family") && card.keys.includes("where") && before === after && shut,
       `sidebar: hovering a row floats its inspector beside the list, no row moves, Escape shuts it (${JSON.stringify({ ...card, moved: before !== after, shut })})`);
-    // The inspector, by keyboard: I on a focused row.
     await sp.mouse.move(900, 600);
     await sp.focus(`#workspaces li.session[data-id="${lead.id}"]`);
     await sp.keyboard.press("i");
@@ -1828,7 +1617,6 @@ try {
     await sp.keyboard.press("Escape");
     check(keyed.shown && keyed.name === "sb-lead" && /leads 2 running/.test(keyed.family),
       `sidebar: I on a focused row opens its inspector (${JSON.stringify(keyed)})`);
-    // The filter: Alt+/ focuses it; names, is:STATE; Escape clears it.
     await sp.locator(`#workspaces li.session[data-id="${lead.id}"]`).click();
     await sp.waitForTimeout(300);
     await sp.keyboard.press("Alt+/");
@@ -1845,7 +1633,6 @@ try {
     const cleared = await sp.evaluate(() => ({ value: document.querySelector("#list-filter").value, rows: document.querySelectorAll("#workspaces li.session").length }));
     check(focused === "list-filter" && byName.join() === "sb-kid-a,sb-kid-b" && byState.includes("sb-lead") && byState.includes("sb-kid-b") && !byState.includes("sb-finished") && cleared.value === "" && cleared.rows > 2,
       `sidebar: the filter narrows by name and is:STATE, Alt+/ focuses it, Escape clears it (${JSON.stringify({ focused, byName, byState, cleared })})`);
-    // Group by lead, then workspace, then back to state.
     const groupNames = () => sp.evaluate(() => [...document.querySelectorAll("#workspaces .list-group .list-group-name")].map((n) => n.textContent));
     await sp.selectOption("#list-sub select.group-by", "@lead");
     await sp.waitForTimeout(300);
@@ -1864,7 +1651,6 @@ try {
     check(byLead.includes("sb-lead") && byLead.includes("no lead") && leadGroup.join() === "sb-lead,sb-kid-a,sb-kid-b" &&
       byWs.includes("e2e") && /workspace/.test(chip) && backByState.length > 0,
       `sidebar: the group-by picker groups by lead (a lead with what it started), by workspace, and back by state (${JSON.stringify({ byLead, leadGroup, byWs, chip, backByState })})`);
-    // Dense rows.
     const height = () => sp.evaluate((id) => document.querySelector(`#workspaces li.session[data-id="${id}"]`).getBoundingClientRect().height, kids[1].id);
     const roomy = await height();
     await sp.click("#list-density");
@@ -1873,7 +1659,6 @@ try {
     await sp.click("#list-density");
     check(dense < roomy, `sidebar: dense rows are shorter (${roomy} -> ${dense})`);
     await sc.close();
-    // A phone: the attached row's Details opens the inspector as a sheet.
     const pc = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     const ph = await pc.newPage();
     await ph.goto(`${base}/login?token=${token}#session=${kids[0].id}`);
@@ -1891,9 +1676,6 @@ try {
     await ph.screenshot({ path: path.join(out, "phone-sidebar-inspector.png") });
     check(sheet.shown && sheet.sheet && sheet.inside && sheet.name === "sb-kid-a", `phone: a row's Details opens its inspector as a sheet (${JSON.stringify(sheet)})`);
     await pc.close();
-    // Given to another lead, then its old lead removed: the given session
-    // nests under its new lead ("now led by"); one never given has no lead
-    // left and is a root.
     const lead2 = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "sb-lead2", cols: 80, rows: 24 });
     await sleep(1500);
     await type(lead.id, "e2e-give sb-kid-b sb-lead2");

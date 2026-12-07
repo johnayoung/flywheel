@@ -1,24 +1,3 @@
-//! `<state-dir>/hub.toml`: the hub's server-side settings in one file.
-//!
-//! Everything `fw hub serve` takes as a flag can be set here too; a flag
-//! given on the command line wins over the file, the file over the
-//! built-in default (`flag > file > default`, per key; a list flag given
-//! once replaces the file's whole list). The file is validated as a whole
-//! (unknown keys and bad values are errors that name the key), re-read
-//! within a second of a change by the running hub, and an invalid edit
-//! keeps the last good settings in force while the UI and
-//! `fw hub config check` show what is wrong.
-//!
-//! Keys apply either live (new sessions, worktrees, imports, agent
-//! launches, plugins see them at once) or at the next start (the listener,
-//! origins, restore); [`Entry::apply`] says which, and the running hub
-//! lists file edits still waiting for a restart.
-//!
-//! Push notifications keep their own 0600 file (`notify.toml`: it holds
-//! the topic and token, which are secrets) and detection overrides their
-//! own directory (`agent-detection/`); [`Effective`] names both so
-//! `config show` is the one place to look.
-
 use crate::agent::{AgentLaunch, SessionKind};
 use crate::util::path_identity;
 use serde::{Deserialize, Serialize};
@@ -28,25 +7,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
-/// The settings file's name in the state dir.
 pub const CONFIG_FILE: &str = "hub.toml";
-/// Largest settings file read.
 pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
-/// How often the running hub looks at the file.
 pub const POLL: Duration = Duration::from_secs(1);
-/// Default listen port.
 pub const DEFAULT_PORT: u16 = crate::cli::DEFAULT_PORT;
-/// Largest `sessions.scrollback_lines` (the emulator caps cells anyway).
 pub const MAX_SCROLLBACK_LINES: usize = 1_000_000;
-/// Default and bounds of `plugins.max_concurrent`.
 pub const DEFAULT_PLUGIN_CONCURRENCY: usize = 4;
 pub const MAX_PLUGIN_CONCURRENCY: usize = 16;
-/// Upper bound of `agent_starts.max_running`, `max_total`, and `max_hub`.
 pub const MAX_AGENT_STARTS: usize = 1000;
-/// Upper bound of `agent_starts.max_depth`.
 pub const MAX_START_DEPTH: usize = 20;
 
-/// The file as written. Every key is optional; unknown keys are refused.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
@@ -78,7 +48,6 @@ pub struct FileConfig {
     pub agent_starts: AgentStartsSection,
     #[serde(default)]
     pub specs: SpecsSection,
-    /// Scheduled digests (see [`crate::digest`]).
     #[serde(default)]
     pub digest: crate::digest::DigestSection,
     #[serde(default)]
@@ -89,15 +58,12 @@ pub struct FileConfig {
     pub build_sweep: BuildSweepSection,
 }
 
-/// `[specs]`: how the spec flow runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpecsSection {
     pub models: Option<SpecModelsSection>,
 }
 
-/// `[specs.models]`: the model each role of the spec flow starts on, as
-/// the session start takes it (a Claude alias or id).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpecModelsSection {
@@ -106,7 +72,6 @@ pub struct SpecModelsSection {
     pub build: Option<String>,
 }
 
-/// The model of each role of the spec flow (`specs.models.*`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SpecModels {
     pub spec: String,
@@ -124,7 +89,6 @@ impl Default for SpecModels {
     }
 }
 
-/// A role of the spec flow that starts sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecRole {
     Spec,
@@ -142,38 +106,28 @@ impl SpecModels {
     }
 }
 
-/// One compile-job pool for every session (see [`crate::budget`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildBudgetSection {
     pub enabled: Option<bool>,
-    /// The pool's size; default the machine's threads - 2.
     pub jobs: Option<usize>,
-    /// Test threads per session; default max(2, threads / 4).
     pub test_threads: Option<usize>,
 }
 
-/// Finished worktrees' build output reclaimed (see [`crate::sweep`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildSweepSection {
     pub enabled: Option<bool>,
-    /// % used that starts a sweep.
     pub high_watermark: Option<u8>,
-    /// % used a sweep goes down to.
     pub low_watermark: Option<u8>,
     pub merged_idle: Option<DurationSetting>,
     pub stale_idle: Option<DurationSetting>,
-    /// Directories whose Cargo caches (`CACHEDIR.TAG`) a sweep may take.
     pub roots: Option<Vec<String>>,
 }
 
-/// Session telemetry (see [`crate::telemetry`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelemetrySection {
-    /// The registered machine (`fw hub machine add`) this hub sends its
-    /// sessions' events to: the fleet's collector.
     pub upstream: Option<String>,
 }
 
@@ -185,13 +139,9 @@ pub struct ServerSection {
     pub public_urls: Option<Vec<String>>,
     pub allow_origins: Option<Vec<String>>,
     pub trusted_proxies: Option<Vec<String>>,
-    /// `auto`, `off`, or `CERT,KEY` (built-in https, `crate::tls`).
     pub tls: Option<String>,
-    /// Extra names (DNS, IP, or IP/prefix) for the local CA and its leaf.
     pub tls_names: Option<Vec<String>>,
-    /// The public ones among `tls_names` the operator opted in to.
     pub tls_public_names: Option<Vec<String>>,
-    /// Days a browser login lasts after its last use (each use renews).
     pub login_days: Option<u32>,
 }
 
@@ -251,7 +201,6 @@ pub struct PluginsSection {
     pub max_concurrent: Option<usize>,
 }
 
-/// Session recordings' caps: sizes as bytes or with a unit (`"64MiB"`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordingsSection {
@@ -259,7 +208,6 @@ pub struct RecordingsSection {
     pub dir_cap: Option<SizeSetting>,
 }
 
-/// New share links' expiry: durations (`"1h"`, `"7d"`) or seconds.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharesSection {
@@ -267,65 +215,43 @@ pub struct SharesSection {
     pub max_expiry: Option<DurationSetting>,
 }
 
-/// "Ask for a review": which agent kind reviews a session's work.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewSection {
-    /// `other` (default), `same`, `claude`, or `codex`.
     pub reviewer: Option<String>,
 }
 
-/// Prompt queues (see [`crate::queue`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueueSection {
-    /// How long a session must go without typed input before its queue
-    /// delivers: seconds, or `"8s"` / `"1m"`.
     pub typing_quiet: Option<DurationSetting>,
 }
 
-/// Leases (see [`crate::leases`]): when a holder reads as stuck.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LeasesSection {
-    /// A lease held past `max(3 x p90, p90 + stuck_margin)` of its
-    /// resource's typical hold while someone waits is stuck.
     pub stuck_margin: Option<DurationSetting>,
-    /// With no history (fewer than 5 released holds), past this.
     pub stuck_after: Option<DurationSetting>,
 }
 
-/// Agent sessions starting agent sessions (the `start_session` tool, `fw
-/// hub new` inside a session): the default policy and the limits.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentStartsSection {
-    /// `ask` (default), `allowed`, or `off`.
     pub policy: Option<String>,
     pub max_running: Option<usize>,
     pub max_total: Option<usize>,
     pub max_depth: Option<usize>,
     pub max_hub: Option<usize>,
-    /// `"1h"` (default), seconds, or `"off"`.
     pub close_idle_after: Option<DurationSetting>,
 }
 
-/// `[agent_starts]` resolved: whether a session's agent may start
-/// sessions when the session says nothing, and the limits every start
-/// is held to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct AgentStarts {
     pub policy: crate::state::StartPolicy,
-    /// Running sessions one agent started.
     pub max_running: usize,
-    /// Sessions one agent ever started.
     pub max_total: usize,
-    /// Sessions in an opened-by chain above a new one.
     pub max_depth: usize,
-    /// Running agent-started sessions on the hub.
     pub max_hub: usize,
-    /// An agent-started session finished and idle this long is ended by
-    /// the hub (`None`: never).
     pub close_idle_after: Option<Duration>,
 }
 
@@ -342,14 +268,11 @@ impl Default for AgentStarts {
     }
 }
 
-/// Which agent kind "ask for a review" launches, relative to the author's.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewerChoice {
-    /// The other kind (Claude work -> a Codex reviewer, and back).
     #[default]
     Other,
-    /// The author's own kind.
     Same,
     Claude,
     Codex,
@@ -375,9 +298,6 @@ impl ReviewerChoice {
             .ok_or_else(|| format!("{raw:?} is not one of other, same, claude, codex"))
     }
 
-    /// The kind preferred for reviewing `author`'s work (a shell's work
-    /// counts as Claude's for `same`, and gets Claude under `other`'s
-    /// fallback order: Codex first only when the author is Claude).
     pub fn preferred(self, author: SessionKind) -> SessionKind {
         match (self, author) {
             (Self::Claude, _) => SessionKind::Claude,
@@ -390,7 +310,6 @@ impl ReviewerChoice {
     }
 }
 
-/// A size in the file: a number of bytes, or text with a unit.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum SizeSetting {
@@ -407,7 +326,6 @@ impl SizeSetting {
     }
 }
 
-/// A duration in the file: seconds, or text like `1h30m`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum DurationSetting {
@@ -424,8 +342,6 @@ impl DurationSetting {
     }
 }
 
-/// What `fw hub serve` was given on its command line (`None` / empty /
-/// `false`: not given, so the file or the default decides).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Flags {
     pub bind: Option<IpAddr>,
@@ -449,7 +365,6 @@ pub struct Flags {
     pub login_days: Option<u32>,
 }
 
-/// Where an effective value came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
@@ -468,18 +383,13 @@ impl Source {
     }
 }
 
-/// When a changed value takes effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Apply {
-    /// At once (what new sessions, launches, and plugin runs read).
     Live,
-    /// At the next start of the hub.
     Restart,
 }
 
-/// Agent launch defaults per kind: applied to a launch that names none
-/// of a field (`fw hub new`, the API, the web form left blank).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct AgentDefaults {
     pub claude: AgentLaunch,
@@ -487,8 +397,6 @@ pub struct AgentDefaults {
 }
 
 impl AgentDefaults {
-    /// `launch` with every field it leaves unset filled from `kind`'s
-    /// defaults (shells take none).
     pub fn fill(&self, kind: SessionKind, launch: &AgentLaunch) -> AgentLaunch {
         let defaults = match kind {
             SessionKind::Claude => &self.claude,
@@ -512,7 +420,6 @@ impl AgentDefaults {
     }
 }
 
-/// The settings the running hub can change without a restart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tunables {
     pub scrollback_lines: usize,
@@ -522,15 +429,12 @@ pub struct Tunables {
     pub record_limits: crate::record::RecordLimits,
     pub share_policy: crate::share::SharePolicy,
     pub reviewer: ReviewerChoice,
-    /// No typed input for this long before a queue delivers.
     pub queue_typing_quiet: Duration,
-    /// Days a browser login lasts after its last use.
     pub login_days: u32,
     pub agent_starts: AgentStarts,
     pub spec_models: SpecModels,
 }
 
-/// Every setting resolved, with where each came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Effective {
     pub bind: IpAddr,
@@ -539,12 +443,10 @@ pub struct Effective {
     pub allow_origins: Vec<String>,
     pub trusted_proxies: Vec<IpAddr>,
     pub tls: crate::tls::TlsMode,
-    /// `tls_names`, each private or opted in (`tls_public_names`).
     pub tls_names: crate::tls::ExtraNames,
     pub scrollback_lines: usize,
     pub restore: bool,
     pub agent_resume: bool,
-    /// How a live upgrade relaunches the agent sessions it takes over.
     pub relaunch_on_upgrade: crate::state::RelaunchMode,
     pub worktree_branch_prefix: String,
     pub import_root: Option<PathBuf>,
@@ -556,23 +458,18 @@ pub struct Effective {
     pub share_policy: crate::share::SharePolicy,
     pub reviewer: ReviewerChoice,
     pub queue_typing_quiet: Duration,
-    /// A lease is stuck past `max(3 x p90, p90 + .0)`, or `.1` with no
-    /// history.
     pub lease_stuck: (Duration, Duration),
     pub login_days: u32,
     pub agent_starts: AgentStarts,
     pub spec_models: SpecModels,
     pub digest: crate::digest::DigestConfig,
-    /// The machine this hub forwards its telemetry to.
     pub telemetry_upstream: Option<String>,
     pub build_budget: crate::budget::BudgetConfig,
     pub build_sweep: crate::sweep::SweepConfig,
-    /// `build_sweep.roots`, `~` expanded.
     pub build_sweep_roots: Vec<std::path::PathBuf>,
     sources: Vec<(&'static str, Source)>,
 }
 
-/// One row of `fw hub config show`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Entry {
     pub key: &'static str,
@@ -581,7 +478,6 @@ pub struct Entry {
     pub apply: Apply,
 }
 
-/// Every key with when it applies, in file order.
 pub const KEYS: &[(&str, Apply)] = &[
     ("server.bind", Apply::Restart),
     ("server.port", Apply::Restart),
@@ -640,7 +536,6 @@ pub const KEYS: &[(&str, Apply)] = &[
 ];
 
 impl Effective {
-    /// Where `key` came from (`Default` for a key never resolved).
     pub fn source(&self, key: &str) -> Source {
         self.sources
             .iter()
@@ -664,7 +559,6 @@ impl Effective {
         }
     }
 
-    /// The value of `key` as JSON.
     pub fn value(&self, key: &str) -> Value {
         let opt = |v: &Option<String>| v.clone().map_or(Value::Null, Value::String);
         match key {
@@ -764,7 +658,6 @@ impl Effective {
         }
     }
 
-    /// Every key, its value, source, and when it applies.
     pub fn entries(&self) -> Vec<Entry> {
         KEYS.iter()
             .map(|(key, apply)| Entry {
@@ -776,8 +669,6 @@ impl Effective {
             .collect()
     }
 
-    /// Keys whose value differs from `running`'s but apply only at a
-    /// restart: the file says one thing, the hub still does another.
     pub fn pending_restart(&self, running: &Self) -> Vec<&'static str> {
         KEYS.iter()
             .filter(|(key, apply)| {
@@ -788,13 +679,10 @@ impl Effective {
     }
 }
 
-/// Parse a settings file's text. Errors name the key (TOML's own message,
-/// with its line and column).
 pub fn parse(text: &str) -> Result<FileConfig, String> {
     toml::from_str::<FileConfig>(text).map_err(|e| e.to_string().trim_end().to_owned())
 }
 
-/// Read `<state-dir>/hub.toml`: `Ok(None)` when there is none.
 pub fn read_file(path: &Path) -> Result<Option<FileConfig>, String> {
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
@@ -816,8 +704,6 @@ pub fn read_file(path: &Path) -> Result<Option<FileConfig>, String> {
     parse(&text).map(Some)
 }
 
-/// `[build_sweep]` over its defaults; bad values reported as `key: why`.
-/// `build_sweep.roots`: absolute directories (`~` expanded).
 fn resolve_sweep_roots(
     file: &BuildSweepSection,
     sources: &mut Vec<(&'static str, Source)>,
@@ -921,8 +807,6 @@ fn resolve_sweep(
     }
 }
 
-/// Resolve every setting: `flags` over `file` over the defaults. Every
-/// bad value is reported (`key: why`), not just the first.
 pub fn resolve(
     file: &FileConfig,
     flags: &Flags,
@@ -930,7 +814,6 @@ pub fn resolve(
 ) -> Result<Effective, Vec<String>> {
     let mut errors = Vec::new();
     let mut sources: Vec<(&'static str, Source)> = Vec::new();
-    // Pick flag, else file, else default; records the source.
     macro_rules! pick {
         ($key:literal, $flag:expr, $file:expr, $default:expr) => {{
             match ($flag, $file) {
@@ -1266,7 +1149,6 @@ pub fn resolve(
         file_quiet,
         crate::queue::DEFAULT_TYPING_QUIET
     );
-    // 1s-24h each: short for a test hub, long for slow suites.
     let lease_span = |key: &str, setting: &Option<DurationSetting>, errors: &mut Vec<String>| {
         let raw = match setting.as_ref()? {
             DurationSetting::Seconds(n) => n.to_string(),
@@ -1436,7 +1318,6 @@ pub fn resolve(
     })
 }
 
-/// `[specs.models]`: the file over the defaults; a value is not empty.
 fn resolve_spec_models(
     section: Option<&SpecModelsSection>,
     sources: &mut Vec<(&'static str, Source)>,
@@ -1466,7 +1347,6 @@ fn resolve_spec_models(
     }
 }
 
-/// `[agent_starts]`: the file over the defaults, each limit in its bounds.
 fn resolve_agent_starts(
     section: &AgentStartsSection,
     sources: &mut Vec<(&'static str, Source)>,
@@ -1552,9 +1432,6 @@ fn resolve_agent_starts(
     }
 }
 
-/// `[recordings]` and `[shares]`, flag over file over default, each value
-/// in its bounds and the pair consistent (the directory holds at least a
-/// part; the default expiry is no longer than the longest).
 fn resolve_recordings_and_shares(
     file: &FileConfig,
     flags: &Flags,
@@ -1636,7 +1513,6 @@ fn resolve_recordings_and_shares(
             format_size(MAX_DIR_BYTES)
         ));
     }
-    // Each expiry is already within MIN_TTL..=MAX_TTL (parse_ttl).
     if default_ttl > max_ttl {
         errors.push(format!(
             "shares.default_expiry: {} is longer than shares.max_expiry ({})",
@@ -1656,7 +1532,6 @@ fn resolve_recordings_and_shares(
     )
 }
 
-/// A kind's launch defaults, validated as a launch of that kind is.
 fn launch_defaults(
     kind: SessionKind,
     launch: AgentLaunch,
@@ -1671,8 +1546,6 @@ fn launch_defaults(
     }
 }
 
-/// Load and resolve the state dir's file against `flags`; the errors
-/// joined one per line, prefixed with the file's path.
 pub fn load(state_dir: &Path, flags: &Flags, home: Option<&Path>) -> Result<Effective, String> {
     let path = state_dir.join(CONFIG_FILE);
     let file = read_file(&path)
@@ -1687,16 +1560,12 @@ pub fn load(state_dir: &Path, flags: &Flags, home: Option<&Path>) -> Result<Effe
     })
 }
 
-/// The process's home directory.
 pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
 }
 
-// --- the running hub's view -------------------------------------------------
-
-/// Identity, size, and mtime: a changed (or replaced, or removed) file.
 type Fingerprint = Option<((u64, u64), u64, Option<SystemTime>)>;
 
 fn fingerprint(path: &Path) -> Fingerprint {
@@ -1709,18 +1578,13 @@ struct WatchState {
     fingerprint: Fingerprint,
     current: Effective,
     exists: bool,
-    /// Why the file on disk is not in force (the last good one is).
     error: Option<String>,
-    /// Bumped on every reload that changed what is in force or the error.
     rev: u64,
     loaded_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// Applies a reloaded configuration (to the hub, the plugin host).
 pub type ApplyFn = Box<dyn Fn(&Effective) + Send + Sync>;
 
-/// The running hub's settings: what it started with, what is in force
-/// now, and the file's state, re-read every [`POLL`].
 pub struct ConfigWatch {
     path: PathBuf,
     flags: Flags,
@@ -1738,32 +1602,21 @@ impl std::fmt::Debug for ConfigWatch {
     }
 }
 
-/// Why a settings write was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteError {
-    /// The values asked for are invalid (each `key: why`).
     Invalid(Vec<String>),
-    /// The file cannot take them as asked (invalid on disk, unreadable,
-    /// shaped so it cannot be rewritten in place).
     Conflict(String),
-    /// The file changed since the writer read it (`rev` moved on).
     Stale(u64),
 }
 
-/// What reloading the file did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reload {
-    /// Nothing changed on disk.
     Unchanged,
-    /// The new settings are in force.
     Applied,
-    /// The file is invalid; the last good settings stay.
     Invalid(String),
 }
 
 impl ConfigWatch {
-    /// Load `<state-dir>/hub.toml` under `flags`; an invalid file is an
-    /// error (a hub never starts on settings it cannot read).
     pub fn open(state_dir: &Path, flags: Flags, home: Option<PathBuf>) -> Result<Self, String> {
         let path = state_dir.join(CONFIG_FILE);
         let print = fingerprint(&path);
@@ -1789,23 +1642,18 @@ impl ConfigWatch {
         &self.path
     }
 
-    /// What the hub started with (restart-only keys stay these).
     pub fn started(&self) -> &Effective {
         &self.started
     }
 
-    /// What is in force now.
     pub fn current(&self) -> Effective {
         self.lock().current.clone()
     }
 
-    /// The reload counter (bumped when what is in force, or the file's
-    /// error, changed).
     pub fn rev(&self) -> u64 {
         self.lock().rev
     }
 
-    /// Why the file on disk is not in force, if it is not.
     pub fn error(&self) -> Option<String> {
         self.lock().error.clone()
     }
@@ -1814,7 +1662,6 @@ impl ConfigWatch {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Run `apply` on every reload that puts new settings in force.
     pub fn on_apply(&self, apply: ApplyFn) {
         self.appliers
             .lock()
@@ -1822,7 +1669,6 @@ impl ConfigWatch {
             .push(apply);
     }
 
-    /// Re-read the file if it changed on disk.
     pub fn reload(&self) -> Reload {
         let print = fingerprint(&self.path);
         {
@@ -1869,8 +1715,6 @@ impl ConfigWatch {
         }
     }
 
-    /// Poll the file on a thread until `alive` is gone, calling `changed`
-    /// after every reload that changed something (applied or invalid).
     pub fn spawn<T: Send + Sync + 'static>(
         self: &Arc<Self>,
         alive: Weak<T>,
@@ -1905,10 +1749,6 @@ impl ConfigWatch {
             .map(|_| ())
     }
 
-    /// Keep `hub` (its live settings) and `plugins` (on or off) on what
-    /// the file says, re-read every [`POLL`], telling every open UI
-    /// (`HubEvent::Config`) when a reload applied or found the file
-    /// invalid.
     pub fn attach(
         self: &Arc<Self>,
         hub: &Arc<crate::hub::Hub>,
@@ -1933,13 +1773,6 @@ impl ConfigWatch {
         })
     }
 
-    /// Replace the file's `[digest]` table with `section` (Settings >
-    /// Digest): the rest of the file is kept line for line, the whole is
-    /// checked to resolve before it is written (atomically, its mode
-    /// kept), then reloaded. Refused while the file on disk is invalid or
-    /// sets `digest` keys some other way (a dotted key, an inline table).
-    /// `change` makes the new table from the one on disk; `rev`: the
-    /// [`Self::rev`] the writer read, refused as stale once it moved on.
     pub fn write_digest(
         &self,
         rev: Option<u64>,
@@ -1995,7 +1828,6 @@ impl ConfigWatch {
         Ok(())
     }
 
-    /// The `GET /api/config` / `fw hub config show` view.
     pub fn view(&self) -> Value {
         let state = self.lock();
         let current = &state.current;
@@ -2014,8 +1846,6 @@ impl ConfigWatch {
     }
 }
 
-/// `fw hub config show` without a running hub: the file over the defaults
-/// (no flags known).
 pub fn offline_view(state_dir: &Path, home: Option<&Path>) -> Result<Value, String> {
     let path = state_dir.join(CONFIG_FILE);
     let exists = path.exists();
@@ -2028,8 +1858,6 @@ pub fn offline_view(state_dir: &Path, home: Option<&Path>) -> Result<Value, Stri
     }))
 }
 
-/// A commented example of every key, for the docs and `config show`'s
-/// pointer.
 pub const EXAMPLE: &str = r#"[server]
 bind = "127.0.0.1"
 port = 7420
@@ -2145,7 +1973,6 @@ mod tests {
         assert_eq!(effective.source("server.port"), Source::File);
         assert_eq!(effective.agent_starts, AgentStarts::default());
         assert_eq!(effective.source("agent_starts.max_hub"), Source::File);
-        // Every documented key is in the example and in KEYS.
         for (key, _) in KEYS {
             let leaf = key.rsplit('.').next().unwrap();
             assert!(EXAMPLE.contains(&format!("{leaf} =")), "{key}");
@@ -2162,8 +1989,6 @@ mod tests {
             [spec("hub.lan"), spec("192.168.0.0/16")]
         );
         assert!(e.tls_names.public().is_empty());
-        // A public one from the file or a flag: refused, naming the rule
-        // and the opt-in.
         for (file, flags) in [
             (
                 parse("[server]\ntls_names = [\"hub.lan\", \"google.com\"]\n").unwrap(),
@@ -2191,7 +2016,6 @@ mod tests {
             );
             assert!(errors[0].contains("--tls-allow-public-name"), "{errors:?}");
         }
-        // Opted in (file or flag): taken, and shown as public.
         let file = parse(
             "[server]\ntls_names = [\"hub.example.com\"]\ntls_public_names = [\"hub.example.com\"]\n",
         )
@@ -2210,7 +2034,6 @@ mod tests {
         };
         let e = resolve(&FileConfig::default(), &flags, home()).unwrap();
         assert_eq!(e.tls_names.public(), [spec("8.8.8.8")]);
-        // A stray opt-in is an error too.
         let flags = Flags {
             tls_public_names: vec![spec("google.com")],
             ..Flags::default()
@@ -2246,7 +2069,6 @@ mod tests {
             (true, Source::Default)
         );
         assert_eq!(e.source("worktrees.branch_prefix"), Source::Default);
-        // A list flag replaces the file's list.
         let file =
             parse("[server]\npublic_urls = [\"https://a.example\", \"https://b.example\"]\n")
                 .unwrap();
@@ -2426,7 +2248,6 @@ max_hub = 5000
         .unwrap();
         assert_eq!(watch.reload(), Reload::Applied);
         assert_eq!(watch.current().worktree_branch_prefix, "bb/");
-        // The port waits for a restart; the view says so.
         let view = watch.view();
         assert_eq!(view["pending_restart"], json!(["server.port"]));
         std::fs::write(&path, "[worktrees]\nbranch_prefix = \"..\"\n").unwrap();
@@ -2437,7 +2258,6 @@ max_hub = 5000
         assert_eq!(watch.current().worktree_branch_prefix, "bb/");
         assert!(watch.error().is_some());
         assert_eq!(*seen.lock().unwrap(), vec!["bb/".to_owned()]);
-        // Removing the file is the defaults.
         std::fs::remove_file(&path).unwrap();
         assert_eq!(watch.reload(), Reload::Applied);
         assert_eq!(watch.current().worktree_branch_prefix, "");

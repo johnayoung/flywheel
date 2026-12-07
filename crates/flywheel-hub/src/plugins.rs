@@ -1,40 +1,3 @@
-//! Plugins: local executables the hub runs on its events and as palette
-//! actions (herdr's model, local only).
-//!
-//! A plugin is a directory `<state-dir>/plugins/<name>/` with a
-//! `plugin.toml` naming what it subscribes to and what it offers:
-//!
-//! ```toml
-//! description = "Ping me when an agent is stuck"
-//! command = ["./hook.sh"]          # argv, no shell; ./ is the plugin dir
-//! timeout_secs = 10                # 1..=300
-//! [[events]]
-//! on = "status.changed"
-//! statuses = ["blocked", "done"]   # status.changed only
-//! kinds = ["claude"]               # sessions of these kinds only
-//! [[actions]]
-//! id = "summarize"
-//! title = "Summarize this session"
-//! context = "session"              # needs an attached session (else "hub")
-//! command = ["./summarize.py"]     # else the plugin's command
-//! ```
-//!
-//! Each run: the command, never a shell, cwd the plugin dir, a scrubbed
-//! environment (an allowlist: `PATH`, `HOME`, locale, XDG, display; never
-//! the hub's token, peer secrets, report secrets, or database DSNs), one
-//! JSON document on stdin, a deadline (the process group is killed at
-//! it), stdout and stderr capped. Stdout that is a JSON object is the
-//! response: `{"toast": "text" | {"message","tone"}}` shows a toast in
-//! every open UI; an action may also return `{"paste": {"text","run"?,
-//! "session"?}}`, pasted into the session (as `POST /paste`). Every run is
-//! logged to `<state-dir>/plugin-logs/<name>.jsonl` (`fw hub plugin logs`).
-//!
-//! A plugin found on disk is **disabled** until enabled (`fw hub plugin
-//! enable`, or Settings): `<state-dir>/plugins.json`. Plugins run as the
-//! hub's user with everything that user can do -- the hub reviews and
-//! sandboxes nothing; the UI can toggle and run them but never installs
-//! one (there is no download path).
-
 use crate::hub::{Hub, HubEvent};
 use crate::util::path_identity;
 use serde::{Deserialize, Serialize};
@@ -49,15 +12,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 use tokio::sync::broadcast::error::RecvError;
 
-/// The plugins directory in the state dir.
 pub const PLUGINS_DIR: &str = "plugins";
-/// Each plugin's manifest.
 pub const MANIFEST_FILE: &str = "plugin.toml";
-/// Which plugins are enabled.
 pub const ENABLED_FILE: &str = "plugins.json";
-/// Where run logs go.
 pub const LOG_DIR: &str = "plugin-logs";
-/// Every event a plugin can subscribe to.
 pub const EVENTS: &[&str] = &[
     "hub.started",
     "session.created",
@@ -96,37 +54,25 @@ pub const EVENTS: &[&str] = &[
 const STATUSES: &[&str] = &["working", "blocked", "done", "idle", "unknown"];
 const KINDS: &[&str] = &["shell", "claude", "codex"];
 
-/// Default and largest per-run deadline.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_TIMEOUT_SECS: u64 = 300;
-/// Output kept per stream (the rest is read and dropped).
 pub const OUTPUT_CAP: usize = 64 * 1024;
-/// Output kept per stream in a log entry.
 const LOG_OUTPUT: usize = 4 * 1024;
-/// A log file is trimmed to its newest [`LOG_KEEP`] entries past this.
 const LOG_TRIM_BYTES: u64 = 512 * 1024;
 const LOG_KEEP: usize = 200;
-/// Runs waiting for a slot before more are dropped.
 const MAX_QUEUED: usize = 64;
-/// Grace between SIGTERM and SIGKILL at the deadline.
 const KILL_GRACE: Duration = Duration::from_millis(500);
-/// How often the plugins directory is looked at for changes.
 const SCAN_POLL: Duration = Duration::from_secs(2);
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_ARGS: usize = 32;
 const MAX_ARG_CHARS: usize = 4096;
 const MAX_ITEMS: usize = 32;
-/// Toast text kept (characters).
 const MAX_TOAST: usize = 300;
-/// Largest paste a plugin may ask for.
 const MAX_PASTE: usize = 64 * 1024;
 
-/// Environment variables a plugin inherits from the hub (everything else
-/// is dropped, secrets included).
 pub const ENV_ALLOW: &[&str] = &[
     "PATH",
     "HOME",
-    // A plugin that runs `fw` resolves the same flywheel home as the hub.
     "FLYWHEEL_HOME",
     "USER",
     "LOGNAME",
@@ -181,7 +127,6 @@ struct ActionFile {
     command: Option<Vec<String>>,
 }
 
-/// An event subscription.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Subscription {
     pub on: String,
@@ -191,12 +136,6 @@ pub struct Subscription {
 }
 
 impl Subscription {
-    /// Whether an event with `payload` is one this subscription takes:
-    /// its `statuses` (when set) name the payload's `status`, its `kinds`
-    /// the session's kind (`broadcast.sent`: any target session's). (`"done"` hears every finished turn, watched or
-    /// not, once: the `done` each one says. It no longer also takes a
-    /// shown `idle` marked `turn_finished`: that one follows its turn's
-    /// `done`, and taking it too would say the turn twice.)
     pub fn takes(&self, payload: &Value) -> bool {
         let status = payload.get("status").and_then(Value::as_str);
         let wanted = |kind: Option<&str>| kind.is_some_and(|k| self.kinds.iter().any(|w| w == k));
@@ -216,17 +155,13 @@ impl Subscription {
     }
 }
 
-/// What a plugin action needs to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Context {
-    /// Nothing (runs from anywhere).
     Hub,
-    /// A session (the attached one in the UI).
     Session,
 }
 
-/// A palette action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ActionDecl {
     pub id: String,
@@ -235,7 +170,6 @@ pub struct ActionDecl {
     pub command: Vec<String>,
 }
 
-/// A validated manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Manifest {
     pub description: Option<String>,
@@ -245,7 +179,6 @@ pub struct Manifest {
     pub actions: Vec<ActionDecl>,
 }
 
-/// A plugin directory's name: `[a-z0-9][a-z0-9_-]{0,31}`.
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
@@ -281,7 +214,6 @@ fn check_argv(what: &str, argv: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Parse and validate a manifest for plugin `name`.
 pub fn parse_manifest(name: &str, text: &str) -> Result<Manifest, String> {
     let file: ManifestFile =
         toml::from_str(text).map_err(|e| e.to_string().trim_end().to_owned())?;
@@ -386,7 +318,6 @@ pub fn parse_manifest(name: &str, text: &str) -> Result<Manifest, String> {
     })
 }
 
-/// A plugin found on disk.
 #[derive(Debug, Clone)]
 pub struct Plugin {
     pub name: String,
@@ -395,12 +326,10 @@ pub struct Plugin {
     pub enabled: bool,
 }
 
-/// One run, as logged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunLog {
     pub at: chrono::DateTime<chrono::Utc>,
     pub plugin: String,
-    /// `event:<name>` or `action:<id>`.
     pub trigger: String,
     pub duration_ms: u64,
     pub exit_code: Option<i32>,
@@ -414,7 +343,6 @@ pub struct RunLog {
     pub response: Option<Value>,
 }
 
-/// A run's parsed response.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Response {
     pub toast: Option<Toast>,
@@ -434,7 +362,6 @@ pub struct PasteRequest {
     pub session: Option<String>,
 }
 
-/// Control characters (but newlines) out, cut to `max` characters.
 fn clean_text(text: &str, max: usize) -> String {
     text.chars()
         .filter(|c| !c.is_control() || *c == '\n')
@@ -442,8 +369,6 @@ fn clean_text(text: &str, max: usize) -> String {
         .collect()
 }
 
-/// Parse stdout as a response: `Ok(None)` for no JSON object (plain
-/// output is just logged), else the response or why it is malformed.
 pub fn parse_response(stdout: &str) -> Result<Option<Response>, String> {
     let trimmed = stdout.trim();
     if !trimmed.starts_with('{') {
@@ -509,28 +434,21 @@ pub fn parse_response(stdout: &str) -> Result<Option<Response>, String> {
     Ok(Some(response))
 }
 
-/// What running a command produced.
 #[derive(Debug, Clone)]
 struct Ran {
     exit_code: Option<i32>,
     signal: Option<i32>,
     timed_out: bool,
-    /// The command ended but something it started (outside its process
-    /// group, so not killed) kept stdout/stderr open: the run was cut.
     held_open: bool,
     stdout: String,
     stderr: String,
-    /// Stdout went past [`OUTPUT_CAP`] (the rest was dropped).
     stdout_cut: bool,
     truncated: bool,
     spawn_error: Option<String>,
 }
 
-/// What a reader kept: the first bytes, and whether it dropped any.
 type Sink = Arc<Mutex<(Vec<u8>, bool)>>;
 
-/// Read `stream` to its end into `sink`, keeping the first `cap` bytes
-/// (what was read so far stays in `sink` if the read is aborted).
 async fn capped(mut stream: impl tokio::io::AsyncRead + Unpin, cap: usize, sink: Sink) {
     let mut buf = [0u8; 8192];
     loop {
@@ -555,19 +473,13 @@ fn take(sink: &Sink) -> (Vec<u8>, bool) {
 #[cfg(unix)]
 fn signal_group(pid: Option<u32>, signal: libc::c_int) {
     if let Some(pid) = pid.and_then(|p| libc::pid_t::try_from(p).ok()) {
-        // The child leads its own process group (`process_group(0)`).
         unsafe {
             libc::killpg(pid, signal);
         }
     }
 }
 
-/// Kills a run's process group and stops its pipe tasks if the run is
-/// dropped before it finished (the caller went away, the runtime shut
-/// down): nothing a plugin started outlives the run that way.
 struct RunGuard {
-    /// The group to kill; `None` once the child is reaped (its pid may
-    /// then be reused).
     pid: Option<u32>,
     tasks: Vec<tokio::task::AbortHandle>,
 }
@@ -576,17 +488,12 @@ impl Drop for RunGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
         signal_group(self.pid, libc::SIGKILL);
-        // Finished tasks ignore this.
         for task in &self.tasks {
             task.abort();
         }
     }
 }
 
-/// Run `argv` in `dir` with `env`, `input` on stdin, killed at `timeout`.
-/// The whole run is bounded: `timeout` for the command, then a grace for
-/// its group to die and its pipes to close; output still held open past
-/// that (by a process that left the group) is cut, and the run ends.
 async fn run_command(
     dir: &Path,
     argv: &[String],
@@ -627,7 +534,6 @@ async fn run_command(
     let stdin = child.stdin.take();
     let writer = tokio::spawn(async move {
         if let Some(mut stdin) = stdin {
-            // A plugin that never reads stdin is fine (EPIPE ignored).
             let _ = stdin.write_all(&input).await;
             let _ = stdin.shutdown().await;
         }
@@ -679,10 +585,6 @@ async fn run_command(
             child.wait().await.ok()
         }
     };
-    // Whatever is left of the group (a backgrounded grandchild holding
-    // the pipes) goes too, so the readers end. A process that left the
-    // group (setsid) is out of reach: its pipes get a grace, then the
-    // readers are stopped with what they have.
     #[cfg(unix)]
     signal_group(pid, libc::SIGKILL);
     guard.pid = None;
@@ -719,8 +621,6 @@ async fn run_command(
     }
 }
 
-/// `argv[0]`: a path (with a `/`) is the plugin dir's; a bare name is
-/// looked up on the plugin's `PATH`.
 fn resolve_program(dir: &Path, program: &str, env: &[(OsString, OsString)]) -> PathBuf {
     if program.contains('/') {
         return dir.join(program);
@@ -743,14 +643,10 @@ fn cut(text: &str, max: usize) -> String {
     format!("{}...", &text[..end])
 }
 
-/// How the host runs plugins.
 #[derive(Debug, Clone)]
 pub struct HostOptions {
-    /// Runs at once, hub-wide.
     pub max_concurrent: usize,
-    /// The environment plugins draw their allowlist from (the hub's own).
     pub base_env: Vec<(OsString, OsString)>,
-    /// `hub.toml` `plugins.enabled`.
     pub enabled: bool,
 }
 
@@ -772,21 +668,18 @@ struct Scanned {
     plugins: Arc<Vec<Plugin>>,
 }
 
-/// What `enabled` names, from `plugins.json`.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct EnabledFile {
     #[serde(default)]
     enabled: BTreeSet<String>,
 }
 
-/// Why an action did not run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionError {
     NotFound(String),
     Refused(String),
 }
 
-/// What running an action did.
 #[derive(Debug, Clone, Serialize)]
 pub struct ActionResult {
     pub ok: bool,
@@ -795,7 +688,6 @@ pub struct ActionResult {
     pub log: RunLog,
 }
 
-/// The hub's plugins: discovery, enablement, runs, logs.
 pub struct PluginHost {
     state_dir: PathBuf,
     enabled: AtomicBool,
@@ -831,7 +723,6 @@ impl PluginHost {
         self.state_dir.join(PLUGINS_DIR)
     }
 
-    /// `hub.toml` `plugins.enabled` (off: nothing runs).
     pub fn set_master(&self, on: bool) {
         self.enabled.store(on, Ordering::SeqCst);
     }
@@ -863,8 +754,6 @@ impl PluginHost {
         print
     }
 
-    /// The plugins on disk (re-read when anything there changed). Returns
-    /// whether the list changed.
     fn rescan(&self) -> (Arc<Vec<Plugin>>, bool) {
         let print = self.print();
         let mut scanned = self.scanned.lock().unwrap_or_else(PoisonError::into_inner);
@@ -897,7 +786,6 @@ impl PluginHost {
         (Arc::clone(&scanned.plugins), true)
     }
 
-    /// Every plugin found.
     pub fn plugins(&self) -> Arc<Vec<Plugin>> {
         self.rescan().0
     }
@@ -906,15 +794,12 @@ impl PluginHost {
         self.plugins().iter().find(|p| p.name == name).cloned()
     }
 
-    /// Enable or disable `name` (written to `plugins.json`).
     pub fn set_enabled(&self, name: &str, on: bool) -> Result<(), String> {
         set_enabled(&self.state_dir, name, on)?;
         self.rescan();
         Ok(())
     }
 
-    /// `GET /api/plugins`: every plugin with its manifest (or error),
-    /// enabled state, and last run.
     pub fn view(&self) -> Value {
         let plugins: Vec<Value> = self
             .plugins()
@@ -929,8 +814,6 @@ impl PluginHost {
         })
     }
 
-    /// The environment a run gets: the allowlist from the hub's, plus the
-    /// plugin's own variables.
     fn env_for(&self, plugin: &Plugin, trigger: &str) -> Vec<(OsString, OsString)> {
         let mut env: Vec<(OsString, OsString)> = self
             .base_env
@@ -953,9 +836,6 @@ impl PluginHost {
         env
     }
 
-    /// Run one of `plugin`'s commands for `trigger` with `input` on
-    /// stdin, waiting for a slot (the caller logs the run once it acted
-    /// on the response).
     pub async fn run(
         &self,
         plugin: &Plugin,
@@ -1038,9 +918,6 @@ impl PluginHost {
         }
     }
 
-    /// How many enabled subscriptions [`Self::dispatch`] would run for
-    /// `event` with `payload` (0 while plugins are off). Reads the plugin
-    /// directory: call it off the async runtime.
     pub fn listeners(&self, event: &str, payload: &Value) -> usize {
         if !self.master() {
             return 0;
@@ -1054,9 +931,6 @@ impl PluginHost {
             .count()
     }
 
-    /// Run every enabled subscription to `event` (each on its own task;
-    /// waits for a slot). `payload` is the event's data. Returns how many
-    /// runs were started.
     pub fn dispatch(self: &Arc<Self>, hub: &Arc<Hub>, event: &str, payload: Value) -> usize {
         if !self.master() {
             return 0;
@@ -1105,8 +979,6 @@ impl PluginHost {
                             });
                         }
                         if response.paste.is_some() {
-                            // Only an action (someone asked) may type into
-                            // a session.
                             log.ok = false;
                             log.error = Some(
                                 "an event hook's response may not paste (actions only)".into(),
@@ -1129,10 +1001,6 @@ impl PluginHost {
         started
     }
 
-    /// Run `name`'s action `id` (for `session`, when given or needed).
-    /// The run is its own task: a caller that goes away (an HTTP client
-    /// that hung up) does not cut it short -- it still keeps its
-    /// deadline, kills its group, and is logged.
     pub async fn run_action(
         self: &Arc<Self>,
         hub: &Arc<Hub>,
@@ -1256,12 +1124,6 @@ impl PluginHost {
         })
     }
 
-    /// Follow the hub's events and run subscriptions (on the current
-    /// tokio runtime) until the hub goes away; announces `hub.started`
-    /// first (on the bus, so the activity journal hears it too). Re-scans
-    /// the plugins dir every [`SCAN_POLL`] (pushing `plugins` to the UI on
-    /// a change). `status.changed` comes from the hub
-    /// (`Hub::status_changed`), like every other lifecycle event.
     pub fn watch(self: &Arc<Self>, hub: &Arc<Hub>) {
         let mut events = hub.subscribe();
         let weak: Weak<Hub> = Arc::downgrade(hub);
@@ -1327,8 +1189,6 @@ fn read_enabled(state_dir: &Path) -> BTreeSet<String> {
     }
 }
 
-/// Enable or disable plugin `name` in `<state-dir>/plugins.json` (the
-/// plugin must exist on disk to be enabled).
 pub fn set_enabled(state_dir: &Path, name: &str, on: bool) -> Result<(), String> {
     if !valid_name(name) {
         return Err(format!("{name:?} is not a plugin name"));
@@ -1384,7 +1244,6 @@ fn append_log(state_dir: &Path, log: &RunLog) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The newest `limit` runs of plugin `name`, oldest first.
 pub fn read_logs(state_dir: &Path, name: &str, limit: usize) -> Vec<RunLog> {
     let Ok(text) = std::fs::read_to_string(log_path(state_dir, name)) else {
         return Vec::new();
@@ -1397,7 +1256,6 @@ pub fn read_logs(state_dir: &Path, name: &str, limit: usize) -> Vec<RunLog> {
     entries.into_iter().skip(skip).collect()
 }
 
-/// Every plugin on disk, without a running hub (`fw hub plugin ls`).
 pub fn scan(state_dir: &Path) -> Vec<Plugin> {
     let host = PluginHost::new(
         state_dir,
@@ -1409,7 +1267,6 @@ pub fn scan(state_dir: &Path) -> Vec<Plugin> {
     host.plugins().as_ref().clone()
 }
 
-/// A plugin as `GET /api/plugins` and `fw hub plugin ls --json` show it.
 pub fn plugin_view(state_dir: &Path, plugin: &Plugin) -> Value {
     let last = read_logs(state_dir, &plugin.name, 1).pop();
     let last_error = read_logs(state_dir, &plugin.name, 20)
@@ -1453,11 +1310,8 @@ mod tests {
         assert!(!sub(&["blocked"], &[]).takes(&event("working", "claude", false)));
         assert!(!sub(&[], &["codex"]).takes(&event("done", "claude", true)));
         assert!(sub(&["done"], &["claude"]).takes(&event("done", "claude", true)));
-        // A watched turn's idle (turn_finished) follows its done: "done"
-        // takes the done only, "idle" the idle.
         assert!(!sub(&["done"], &[]).takes(&event("idle", "claude", true)));
         assert!(sub(&["idle"], &[]).takes(&event("idle", "claude", true)));
-        // broadcast.sent: a kinds filter matches any target's session.
         let broadcast = serde_json::json!({"targets": [
             {"session": null, "result": "refused"},
             {"session": {"kind": "shell"}, "result": "refused"},

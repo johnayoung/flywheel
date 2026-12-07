@@ -1,31 +1,16 @@
-//! Agent tools across machines (vision M9, spec 00095): a lead's
-//! `start_session {machine}` opens its child on another registered hub;
-//! the lead messages, checks on, and ends that child through the machine
-//! link; the child's messages to its lead go back over the link the other
-//! way. The child's report and every event reach the lead's hub through
-//! telemetry forwarding (`[telemetry] upstream`), so the lead's children
-//! watch hears them as it does a local child's.
-//!
-//! Every call runs on a blocking thread (the agent tools take the hub's
-//! locks), so it drives the async machine link with the runtime's handle.
-
 use crate::hub::{AgentStart, Hub};
 use crate::machines::{Machine, Machines};
 use crate::state::RemoteChild;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long a start there may take (it cuts a worktree, after a fetch).
 const START_TIMEOUT: Duration = Duration::from_secs(120);
-/// A message, a status read, an end request.
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn run<F: std::future::Future>(future: F) -> F::Output {
     tokio::runtime::Handle::current().block_on(future)
 }
 
-/// `method path` on `machine` with a JSON body: the status and the
-/// answer's JSON (an error's `error` text when it has one).
 fn call(
     machine: &Machine,
     method: reqwest::Method,
@@ -52,7 +37,6 @@ fn error_text(json: &serde_json::Value, status: u16) -> String {
         .map_or_else(|| format!("HTTP {status}"), str::to_owned)
 }
 
-/// Running agent sessions on `machine` (its load), or why it cannot say.
 fn load(machine: &Machine) -> Result<usize, String> {
     let (status, json) = call(
         machine,
@@ -75,12 +59,10 @@ fn load(machine: &Machine) -> Result<usize, String> {
         .unwrap_or(0))
 }
 
-/// A session id another hub answered with, safe in a request path.
 fn plain_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// `caller`'s `start_session` on `machine` (a name, or `auto`).
 pub(super) fn start(
     hub: &Arc<Hub>,
     machines: &Machines,
@@ -150,8 +132,6 @@ pub(super) fn start(
             Ok((status, json)) => {
                 refusals.push(format!("{}: {}", m.name(), error_text(&json, status)))
             }
-            // No answer: it may have started there, so it counts, and no
-            // other machine is tried (that could start it twice).
             Err(e) => {
                 hub.remote_start_unknown(request);
                 return Err(format!(
@@ -168,8 +148,6 @@ pub(super) fn start(
     ))
 }
 
-/// The machine `caller`'s child `to` (its id there, or its name) runs on,
-/// among the children it started there: the machine and the child.
 fn child_on(
     hub: &Hub,
     machines: &Machines,
@@ -190,7 +168,6 @@ fn child_on(
     )
 }
 
-/// Queue `text` for session `id` on `machine`, naming who sent it.
 fn queue(
     machine: &Machine,
     id: &str,
@@ -226,8 +203,6 @@ fn sender_line(hub: &Hub, caller: &str) -> String {
     )
 }
 
-/// A lead's `message_session` to its child on another machine; `None`
-/// when `to` is no such child.
 pub(super) fn message_child(
     hub: &Hub,
     machines: &Machines,
@@ -247,9 +222,6 @@ pub(super) fn message_child(
     }))
 }
 
-/// A child's `message_session` to its lead on another hub (`to` its
-/// `fw.parent`); `None` when the caller's parent is on this hub or `to`
-/// is not that parent.
 pub(super) fn message_parent(
     hub: &Hub,
     machines: &Machines,
@@ -278,8 +250,6 @@ pub(super) fn message_parent(
     )
 }
 
-/// A lead's `session_status` of its child on another machine, from the
-/// telemetry forwarded here; `None` when `to` is no such child.
 pub(super) fn status_child(
     hub: &Hub,
     machines: &Machines,
@@ -321,10 +291,6 @@ pub(super) fn status_child(
     }))
 }
 
-/// A lead's `end_session` of its child on another machine. `at_rest`:
-/// closed there now (its worktree and branch kept), refused while it
-/// works. `graceful`: its final prompt queued there; once its report
-/// arrives, end it `at_rest`.
 pub(super) fn end_child(
     hub: &Hub,
     machines: &Machines,

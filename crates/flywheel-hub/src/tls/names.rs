@@ -1,11 +1,6 @@
-//! Names a leaf is issued for and the constraints a local CA carries.
-
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
-/// An extra name for the certificate (`[server] tls_names`, `--tls-name`):
-/// a DNS name, an IP address, or an IP network (`10.0.0.0/8`: the CA may
-/// sign for any address in it; the leaf names none of it by itself).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum NameSpec {
     Dns(String),
@@ -23,7 +18,6 @@ impl fmt::Display for NameSpec {
     }
 }
 
-/// One `tls_names` entry.
 pub fn parse_name(raw: &str) -> Result<NameSpec, String> {
     let raw = raw.trim();
     if let Some((addr, prefix)) = raw.split_once('/') {
@@ -58,16 +52,10 @@ pub fn parse_name(raw: &str) -> Result<NameSpec, String> {
     Ok(NameSpec::Dns(name))
 }
 
-/// Whether a CA may be name-constrained to `name` (and so to every name
-/// under it): anything with a dot, and `localhost` (reserved for loopback,
-/// subdomains included). A single label such as `dev` or `box` would cover
-/// a public TLD.
 pub fn constrainable(name: &str) -> bool {
     name == "localhost" || name.contains('.')
 }
 
-/// `raw` as a lowercase DNS name (letters, digits, hyphens; dot-separated
-/// labels of 1-63), or `None`. No wildcards: a hub has its own names.
 pub fn dns_name(raw: &str) -> Option<String> {
     let name = raw.trim().trim_end_matches('.').to_ascii_lowercase();
     let ok = !name.is_empty()
@@ -81,14 +69,10 @@ pub fn dns_name(raw: &str) -> Option<String> {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
-        // An all-numeric name would read as an address.
         && name.bytes().any(|b| b.is_ascii_alphabetic());
     ok.then_some(name)
 }
 
-/// The DNS suffixes `tls_names` takes without an opt-in: names under them
-/// are private (mDNS, home and internal networks, loopback, a tailnet's
-/// MagicDNS), so a CA constrained to one cannot vouch for a public site.
 pub const PRIVATE_DNS_SUFFIXES: &[&str] = &[
     "local",
     "lan",
@@ -98,9 +82,6 @@ pub const PRIVATE_DNS_SUFFIXES: &[&str] = &[
     "ts.net",
 ];
 
-/// The networks `tls_names` takes without an opt-in: RFC 1918, loopback,
-/// link-local, CGNAT (100.64/10, Tailscale), and IPv6 loopback, link-local
-/// and ULA (fc00::/7, Tailscale's included).
 const PRIVATE_NETS: &[(IpAddr, u8)] = &[
     (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8),
     (IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)), 12),
@@ -113,14 +94,10 @@ const PRIVATE_NETS: &[(IpAddr, u8)] = &[
     (IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7),
 ];
 
-/// The private-namespace rule, as error messages name it.
 pub const PRIVATE_RULE: &str = "names under .local, .lan, .home.arpa, .internal, .localhost or \
      <tailnet>.ts.net, and private (10/8, 172.16/12, 192.168/16), loopback, link-local, CGNAT \
      (100.64/10) or ULA (fc00::/7) addresses and networks";
 
-/// Whether a DNS name is in a private namespace: `localhost`, or at least
-/// one label under a [`PRIVATE_DNS_SUFFIXES`] entry (never `ts.net`
-/// itself: that would cover every tailnet).
 pub fn private_dns(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name == "localhost"
@@ -131,10 +108,8 @@ pub fn private_dns(name: &str) -> bool {
         })
 }
 
-/// Whether the network `ip/prefix` lies wholly inside a private range.
 pub fn private_net(ip: IpAddr, prefix: u8) -> bool {
     let ip = ip.to_canonical();
-    // An IPv4-mapped address stands for its IPv4 one (prefix shifted).
     let prefix = if ip.is_ipv4() && prefix > 32 {
         prefix.saturating_sub(96)
     } else {
@@ -145,7 +120,6 @@ pub fn private_net(ip: IpAddr, prefix: u8) -> bool {
     })
 }
 
-/// Whether `spec` is in a private namespace (see [`PRIVATE_RULE`]).
 pub fn is_private(spec: &NameSpec) -> bool {
     match spec {
         NameSpec::Dns(name) => private_dns(name),
@@ -154,10 +128,6 @@ pub fn is_private(spec: &NameSpec) -> bool {
     }
 }
 
-/// The extra names the local CA and its leaf are for (`--tls-name`,
-/// `[server] tls_names`), checked: each is private (see [`PRIVATE_RULE`])
-/// or opted in by name (`--tls-allow-public-name`, `[server]
-/// tls_public_names`). The only way extra names reach a CA.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExtraNames {
     pub(super) names: Vec<NameSpec>,
@@ -165,8 +135,6 @@ pub struct ExtraNames {
 }
 
 impl ExtraNames {
-    /// `names`, refusing a public one not in `allow_public`, and an
-    /// opt-in for a name that is not in `names`. One message per problem.
     pub fn new(names: Vec<NameSpec>, allow_public: Vec<NameSpec>) -> Result<Self, Vec<String>> {
         let mut errors = Vec::new();
         for spec in &names {
@@ -197,27 +165,21 @@ impl ExtraNames {
         Ok(Self { names, public })
     }
 
-    /// Every extra name.
     pub fn names(&self) -> &[NameSpec] {
         &self.names
     }
 
-    /// The extra names a CA or leaf may take: each private or opted in.
-    /// [`ExtraNames::new`] refuses any other, so this is all of them; the
-    /// filter holds the line should one ever get in some other way.
     fn permitted(&self) -> impl Iterator<Item = &NameSpec> {
         self.names
             .iter()
             .filter(|spec| is_private(spec) || self.public.contains(spec))
     }
 
-    /// The public ones among them (each opted in).
     pub fn public(&self) -> &[NameSpec] {
         &self.public
     }
 }
 
-/// The names a certificate is for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Names {
     pub dns: BTreeSet<String>,
@@ -229,7 +191,6 @@ impl Names {
         self.dns.is_empty() && self.ips.is_empty()
     }
 
-    /// Every name, DNS names first.
     pub fn list(&self) -> Vec<String> {
         self.dns
             .iter()
@@ -239,10 +200,6 @@ impl Names {
     }
 }
 
-/// The names this hub is reached at: loopback and `localhost`, `host` when
-/// it has a dot (`<host>.local` when it has none), every address in `interfaces`, the
-/// bound address when specific, the tailnet's name and addresses, and the
-/// extra names (an extra network adds no name).
 pub fn hub_names(
     listen: SocketAddr,
     host: &str,
@@ -254,9 +211,6 @@ pub fn hub_names(
     names.dns.insert("localhost".to_owned());
     names.ips.insert(IpAddr::V4(Ipv4Addr::LOCALHOST));
     names.ips.insert(IpAddr::V6(Ipv6Addr::LOCALHOST));
-    // A bare single-label host name is left out: as a dNSName constraint it
-    // would cover every name under it -- a whole TLD when the machine is
-    // called `dev` or `box`. `<host>.local` (mDNS, reserved) stands in.
     if let Some(host) = dns_name(host) {
         if host.contains('.') {
             names.dns.insert(host);
@@ -289,8 +243,6 @@ pub fn hub_names(
     names
 }
 
-/// [`hub_names`] for this machine now (asks `tailscale`, so it may take a
-/// few seconds: call it off the async runtime).
 pub fn discover_names(listen: SocketAddr, extra: &ExtraNames) -> Names {
     let tailscale = crate::remote::tailscale_program()
         .and_then(|p| crate::remote::detect_tailscale(&p, listen.port()));
@@ -303,10 +255,6 @@ pub fn discover_names(listen: SocketAddr, extra: &ExtraNames) -> Names {
     )
 }
 
-// --- constraints ------------------------------------------------------------
-
-/// What a CA may sign for: DNS names (each with its subdomains, as X.509
-/// dNSName constraints read) and IP networks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Constraints {
     pub dns: Vec<String>,
@@ -314,8 +262,6 @@ pub struct Constraints {
 }
 
 impl Constraints {
-    /// The constraints a new CA gets for `names` and the extra networks:
-    /// each name, each address exactly, and all of loopback.
     pub fn for_names(names: &Names, extra: &ExtraNames) -> Self {
         let mut dns: BTreeSet<String> = names
             .dns
@@ -346,7 +292,6 @@ impl Constraints {
                 }
             }
         }
-        // An address inside a wider network listed too adds nothing.
         let all: Vec<(IpAddr, u8)> = nets.iter().copied().collect();
         let nets = all
             .iter()
@@ -375,8 +320,6 @@ impl Constraints {
         })
     }
 
-    /// DNS constraints that cover a whole TLD (a single label other than
-    /// `localhost`): a CA made before such names were refused.
     pub fn too_wide(&self) -> Vec<String> {
         self.dns
             .iter()
@@ -385,12 +328,6 @@ impl Constraints {
             .collect()
     }
 
-    /// The constraints outside the private namespaces (see
-    /// [`PRIVATE_RULE`]) other than this machine's own names and addresses
-    /// (its host name, a public address of its own: those in `names` that
-    /// are not `extra` names): what a device installing the CA would trust
-    /// it for beyond this network. Each as the [`NameSpec`] that names it
-    /// (`ip/32` reads as the address).
     pub fn public(&self, names: &Names, extra: &ExtraNames) -> Vec<NameSpec> {
         let mut own = names.clone();
         for spec in extra.names() {
@@ -428,7 +365,6 @@ impl Constraints {
         })
     }
 
-    /// `names` split into those inside and those outside.
     pub fn split(&self, names: &Names) -> (Names, Names) {
         let mut inside = Names::default();
         let mut outside = Names::default();
@@ -451,7 +387,6 @@ impl Constraints {
         (inside, outside)
     }
 
-    /// Every constraint as text (`name`, `ip/prefix`).
     pub fn list(&self) -> Vec<String> {
         self.dns
             .iter()
@@ -476,8 +411,6 @@ impl Constraints {
     }
 }
 
-/// Where a device on the network opens the CA page of a hub listening on
-/// `listen`: its LAN addresses (none on a loopback-only bind).
 pub fn ca_page_urls(listen: SocketAddr) -> Vec<String> {
     let ip = listen.ip().to_canonical();
     let ips: Vec<IpAddr> = if ip.is_loopback() {
@@ -498,7 +431,6 @@ pub fn ca_page_urls(listen: SocketAddr) -> Vec<String> {
         .collect()
 }
 
-/// `ip` with all but its first `prefix` bits cleared.
 fn mask(ip: IpAddr, prefix: u8) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => {
@@ -518,7 +450,6 @@ fn mask(ip: IpAddr, prefix: u8) -> IpAddr {
     }
 }
 
-/// A network's prefix length from its mask bytes (contiguous masks only).
 pub(super) fn prefix_of(mask: &[u8]) -> Option<u8> {
     let ones: u32 = mask.iter().map(|b| b.count_ones()).sum();
     let contiguous = mask

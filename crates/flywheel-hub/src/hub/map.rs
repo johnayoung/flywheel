@@ -1,12 +1,3 @@
-//! The living map (vision M6, see [`crate::map`]): a repo's components and
-//! imports at its main checkout's HEAD, with the work in flight bound to
-//! the components it changed. Work is every agent session whose directory
-//! is in the repo (its own worktree, or the main checkout): the files it
-//! changed against its base (committed or not) name its boxes, and its
-//! stage is witnessed, never claimed: `claimed` (no change yet),
-//! `changing` (uncommitted only), `committed`, `reviewed` (a passing review
-//! covers every commit ahead).
-
 use super::{Hub, HubError};
 use crate::map::{self, Component, Drift, Edge, Model};
 use crate::state::SessionState;
@@ -17,59 +8,42 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-/// A blob larger than this is placed but not read (lines 0, no imports).
 const MAX_BLOB: u64 = 1024 * 1024;
 
-/// A component and the work on it.
 #[derive(Debug, Clone, Serialize)]
 pub struct MapComponent {
     #[serde(flatten)]
     pub component: Component,
-    /// The most advanced work on it (`on-main` when none).
     pub stage: &'static str,
-    /// Sessions working on it, the most advanced first.
     pub work: Vec<String>,
 }
 
-/// One session's work, bound to the map.
 #[derive(Debug, Clone, Serialize)]
 pub struct MapWork {
     pub session: String,
     pub name: String,
-    /// Its state: working, asking, blocked, failed, done, idle, ended.
     pub state: String,
     pub stage: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doing: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// The components it changed (none yet: `claimed`).
     pub components: Vec<String>,
     pub files: Vec<String>,
-    /// It shares its checkout (no worktree of its own) with another
-    /// session: its changes are the checkout's, not shown to be its own,
-    /// so they never make a component contested.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
-    /// What its commits did to the structure (worktree sessions with
-    /// commits): imports added, cycles made.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drift: Option<Drift>,
 }
 
-/// The map of one repo.
 #[derive(Debug, Clone, Serialize)]
 pub struct MapView {
-    /// The main checkout.
     pub repo: PathBuf,
-    /// The commit the structure was read at.
     pub head: String,
     pub components: Vec<MapComponent>,
     pub edges: Vec<Edge>,
-    /// Import cycles between components.
     pub cycles: Vec<Vec<String>>,
     pub work: Vec<MapWork>,
-    /// Components two or more sessions are changing at once.
     pub contested: Vec<Contested>,
 }
 
@@ -79,7 +53,6 @@ pub struct Contested {
     pub sessions: Vec<String>,
 }
 
-/// The stages, least advanced first.
 pub const STAGES: [&str; 5] = ["on-main", "claimed", "changing", "committed", "reviewed"];
 
 fn invalid(message: impl Into<String>) -> HubError {
@@ -90,7 +63,6 @@ fn rank(stage: &str) -> usize {
     STAGES.iter().position(|s| *s == stage).unwrap_or(0)
 }
 
-/// The last model derived per common git dir, with its commit.
 type ModelCache = Mutex<HashMap<PathBuf, (String, Arc<Model>)>>;
 
 fn cache() -> &'static ModelCache {
@@ -99,8 +71,6 @@ fn cache() -> &'static ModelCache {
 }
 
 impl Hub {
-    /// The map of a workspace folder's repo (`folder`: its index, default
-    /// the first). Blocking: runs git.
     pub fn map(&self, workspace: &str, folder: Option<usize>) -> Result<MapView, HubError> {
         let workspace = self.workspace(workspace)?;
         let folder = workspace
@@ -121,8 +91,6 @@ impl Hub {
         Ok(view(repo, head, &model, work))
     }
 
-    /// Every agent session in the repo whose common git dir is `common`,
-    /// with what it changed.
     fn map_work(&self, common: &Path, model: &Model) -> Vec<MapWork> {
         let members: HashMap<String, crate::workstreams::Member> = self
             .workstreams()
@@ -183,7 +151,6 @@ impl Hub {
     }
 }
 
-/// Fold a model and the work on it into the view.
 fn view(repo: PathBuf, head: String, model: &Model, work: Vec<MapWork>) -> MapView {
     let mut on: BTreeMap<&str, Vec<&MapWork>> = BTreeMap::new();
     for item in &work {
@@ -203,7 +170,6 @@ fn view(repo: PathBuf, head: String, model: &Model, work: Vec<MapWork>) -> MapVi
             }
         })
         .collect();
-    // A component only the work has (a new module): placed by its path.
     for (id, here) in &on {
         if components.iter().any(|c| c.component.id == *id) {
             continue;
@@ -251,8 +217,6 @@ fn view(repo: PathBuf, head: String, model: &Model, work: Vec<MapWork>) -> MapVi
     }
 }
 
-/// The files a session in `dir` changed: committed since `base` (its
-/// worktree's), staged, unstaged, and untracked.
 fn changed_files(dir: &Path, base: Option<&str>) -> Vec<String> {
     let mut files: Vec<String> = Vec::new();
     let mut add = |out: Option<String>| {
@@ -262,7 +226,6 @@ fn changed_files(dir: &Path, base: Option<&str>) -> Vec<String> {
             }
         }
     };
-    // Repo-relative and unquoted (`-z`), wherever in the tree `dir` is.
     if let Some(base) = base {
         add(git_text(
             dir,
@@ -297,9 +260,6 @@ fn git_text(dir: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// What `head` (in `dir`'s repo) did to the structure since it left
-/// `base`: the model at their merge base against the model at `head`.
-/// Cached by the two commits.
 pub fn drift_of(dir: &Path, base: &str, head: &str) -> Result<Drift, String> {
     static CACHE: OnceLock<Mutex<HashMap<(String, String), Drift>>> = OnceLock::new();
     let rev = |r: &str| {
@@ -346,7 +306,6 @@ pub fn drift_of(dir: &Path, base: &str, head: &str) -> Result<Drift, String> {
     Ok(drift)
 }
 
-/// The model of `repo` at `commit`, derived once per commit.
 fn model_at(common: &Path, repo: &Path, commit: &str) -> Result<Arc<Model>, String> {
     if let Some((at, model)) = cache()
         .lock()
@@ -368,14 +327,11 @@ fn model_at(common: &Path, repo: &Path, commit: &str) -> Result<Arc<Model>, Stri
     Ok(model)
 }
 
-/// Blob texts already read, by object id (a replay reads each once).
 #[derive(Default)]
 pub struct BlobCache {
     texts: HashMap<String, Option<String>>,
 }
 
-/// Every tracked path at `commit` and its text (`None`: binary or too
-/// large).
 pub fn read_tree(
     repo: &Path,
     commit: &str,
@@ -394,7 +350,6 @@ pub fn read_tree(
             String::from_utf8_lossy(&listing.stderr).trim()
         ));
     }
-    // `<mode> blob <sha> <size>\t<path>`, NUL-separated.
     let mut entries: Vec<(String, String, u64)> = Vec::new();
     for record in listing.stdout.split(|b| *b == 0) {
         let record = String::from_utf8_lossy(record);
@@ -405,7 +360,6 @@ pub fn read_tree(
         if parts.len() < 4 || !matches!(parts[1], "blob" | "commit") {
             continue;
         }
-        // A submodule (`commit`) is placed, never read.
         let size = if parts[1] == "commit" {
             u64::MAX
         } else {
@@ -430,8 +384,6 @@ pub fn read_tree(
         .collect())
 }
 
-/// `git cat-file --batch` over `shas`: each one's text, `None` when it is
-/// not UTF-8.
 fn cat_blobs(repo: &Path, shas: &[String]) -> Result<Vec<(String, Option<String>)>, String> {
     if shas.is_empty() {
         return Ok(Vec::new());
@@ -455,14 +407,12 @@ fn cat_blobs(repo: &Path, shas: &[String]) -> Result<Vec<(String, Option<String>
     if read.is_err() {
         let _ = child.kill();
     }
-    // Reaped and joined either way: a failed read leaves no git behind.
     drop(reader);
     let _ = child.wait();
     let _ = writer.join();
     read
 }
 
-/// The bodies `git cat-file --batch` prints for `shas`, in order.
 fn read_batch(
     reader: &mut impl BufRead,
     shas: &[String],
@@ -490,25 +440,18 @@ fn read_batch(
     Ok(out)
 }
 
-/// One commit of a replay.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReplayStep {
     pub commit: String,
     pub subject: String,
     pub components: usize,
     pub edges: usize,
-    /// Components and edges that appeared or went away with it.
     pub added: Vec<String>,
     pub removed: Vec<String>,
-    /// Paths it changed that the model did not place (empty unless the
-    /// reader drops a tracked path: every one has a component).
     pub unplaced: Vec<String>,
     pub millis: u64,
 }
 
-/// Derive the map at each of the last `count` commits of `repo`'s HEAD
-/// (oldest first): what changed structurally, and that every path each
-/// commit changed is on the map.
 pub fn replay(repo: &Path, count: usize) -> Result<Vec<ReplayStep>, String> {
     let list = git_text(
         repo,

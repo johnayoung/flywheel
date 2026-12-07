@@ -1,10 +1,3 @@
-//! What kind of call a tool call was, for counting where time goes: a
-//! shell command by its program and verb (`cd x && cargo test -p y` is
-//! `cargo test`), a wait loop as `poll`, a background command marked
-//! `&`; a file edit by the file it writes; any other tool by its name
-//! alone.
-
-/// Tools that run a shell command (Claude Code's, Codex's).
 const SHELLS: &[&str] = &[
     "Bash",
     "shell",
@@ -12,9 +5,7 @@ const SHELLS: &[&str] = &[
     "exec_command",
     "shell_command",
 ];
-/// Tools that write a file.
 const WRITES: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch"];
-/// Programs whose first word after the name is a verb worth keeping.
 const VERBED: &[&str] = &[
     "cargo",
     "git",
@@ -38,21 +29,15 @@ const VERBED: &[&str] = &[
     "deno",
     "pytest",
 ];
-/// Programs whose first two words after the name are verbs (`gh run watch`).
 const TWO_VERBS: &[&str] = &["gh", "fw", "flywheel", "az", "gcloud", "aws"];
-/// Interpreters: the script they run is what tells.
 const INTERPRETERS: &[&str] = &[
     "python", "python3", "node", "bash", "sh", "zsh", "ruby", "perl",
 ];
-/// Words that only wrap the command they precede.
 const WRAPPERS: &[&str] = &[
     "timeout", "time", "env", "nice", "sudo", "nohup", "exec", "command",
 ];
-/// Wrappers whose first argument is theirs (`flock LOCKFILE cmd`).
 const WRAPPERS_WITH_ARG: &[&str] = &["flock"];
 
-/// The shape of one finished call of `tool`: empty for a tool told apart
-/// by its name alone.
 pub fn of(tool: &str, summary: Option<&str>) -> String {
     let summary = summary.map(str::trim).unwrap_or_default();
     if SHELLS.contains(&tool) {
@@ -64,15 +49,12 @@ pub fn of(tool: &str, summary: Option<&str>) -> String {
     String::new()
 }
 
-/// Whether a shape is a wait loop.
 pub fn is_poll(shape: &str) -> bool {
     shape == POLL || shape.starts_with("poll ")
 }
 
-/// The shape every wait loop is counted as.
 pub const POLL: &str = "poll";
 
-/// A shell command's shape.
 pub fn command(line: &str) -> String {
     let (line, background) = match line.strip_suffix('&') {
         Some(rest) if !rest.ends_with('&') => (rest.trim_end(), true),
@@ -105,8 +87,6 @@ pub fn command(line: &str) -> String {
                 continue;
             }
             if assignment {
-                // `P="flock x cargo"`: a quoted value runs to its closing
-                // quote.
                 let quote = ['"', '\'']
                     .into_iter()
                     .find(|q| word.matches(*q).count() % 2 == 1);
@@ -121,7 +101,6 @@ pub fn command(line: &str) -> String {
             }
             if WRAPPERS.contains(&word) {
                 at += 1;
-                // `timeout 300 cmd`, `nice -n 5 cmd`: their arguments too.
                 while at < words.len()
                     && (words[at].starts_with('-')
                         || words[at]
@@ -148,7 +127,6 @@ pub fn command(line: &str) -> String {
         ) {
             continue;
         }
-        // Flags are not verbs, nor the value `-C dir` (git, make) takes.
         let mut verbs: Vec<&str> = Vec::new();
         let mut rest = words[at + 1..].iter().copied();
         while let Some(word) = rest.next() {
@@ -181,7 +159,6 @@ pub fn command(line: &str) -> String {
         }
         if INTERPRETERS.contains(&program) || program.starts_with("python3.") {
             let script = words[at + 1..].iter().find(|w| !w.starts_with('-'));
-            // `-c CODE`, `-e CODE`, or a heredoc: code written inline.
             let inline = words[at + 1..]
                 .iter()
                 .any(|w| *w == "-c" || *w == "-e" || w.starts_with("<<") || *w == "-");
@@ -198,7 +175,6 @@ pub fn command(line: &str) -> String {
     mark(String::new())
 }
 
-/// A command that waits by looping or sleeping.
 fn polls(line: &str) -> bool {
     let words: Vec<&str> = line
         .split(|c: char| c.is_whitespace() || c == ';' || c == '&' || c == '|' || c == '(')
@@ -210,7 +186,6 @@ fn polls(line: &str) -> bool {
         || words.contains(&"sleep")
 }
 
-/// The commands of a line, split at `&&`, `||`, `;`, and `|`.
 fn segments(line: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0;

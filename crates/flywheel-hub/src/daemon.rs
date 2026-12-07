@@ -1,21 +1,13 @@
-//! Running the hub detached (`fw hub start` / `stop` / `logs` /
-//! `install-service`): the detached spawn, the rotating log its output goes
-//! to, signalling and waiting on it, and the systemd `--user` unit.
-
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The detached hub's log, inside the state dir.
 pub const LOG_FILE: &str = "hub.log";
-/// A log file is rotated before it would grow past this.
 pub const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
-/// Rotated logs kept (`hub.log.1` newest .. `hub.log.N` oldest).
 pub const LOG_KEEP: usize = 3;
 
-/// Open `path` for appending, creating it 0600.
 fn open_append(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
@@ -27,8 +19,6 @@ fn open_append(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-/// A size-bounded log: `path` plus up to `keep` rotated generations
-/// (`path.1` newest).
 #[derive(Debug)]
 pub struct RotatingLog {
     path: PathBuf,
@@ -39,7 +29,6 @@ pub struct RotatingLog {
 }
 
 impl RotatingLog {
-    /// Open (appending to) `path`.
     pub fn open(path: &Path, max_bytes: u64, keep: usize) -> std::io::Result<Self> {
         let file = open_append(path)?;
         let size = file.metadata()?.len();
@@ -52,7 +41,6 @@ impl RotatingLog {
         })
     }
 
-    /// The `n`th rotated generation of `path`.
     pub fn generation(path: &Path, n: usize) -> PathBuf {
         let mut name = path.as_os_str().to_owned();
         name.push(format!(".{n}"));
@@ -76,8 +64,6 @@ impl RotatingLog {
         Ok(())
     }
 
-    /// Append `bytes`, rotating first when they would push a non-empty
-    /// file past the limit.
     pub fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if self.size > 0 && self.size.saturating_add(len) > self.max_bytes {
@@ -89,11 +75,6 @@ impl RotatingLog {
     }
 }
 
-/// This process's stdout and stderr, redirected into a [`RotatingLog`]
-/// through a pipe (so everything written to fds 1 and 2 -- including
-/// panics -- is captured and rotated). Dropping it flushes, restores
-/// nothing (the fds point at `/dev/null` afterwards), and waits briefly
-/// for the copier to drain.
 #[cfg(unix)]
 pub struct LogRedirect {
     done: std::sync::mpsc::Receiver<()>,
@@ -138,7 +119,6 @@ impl LogRedirect {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            // Nowhere left to report a failing log.
                             let _ = log.write(&buf[..n]);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -169,9 +149,6 @@ impl Drop for LogRedirect {
     }
 }
 
-/// Spawn `program args` detached from this terminal: a new session, stdin
-/// from `/dev/null`, stdout and stderr appended to `log` (until the child
-/// takes them over), working directory `/`.
 pub fn spawn_detached(program: &Path, args: &[String], log: &Path) -> std::io::Result<Child> {
     let out = open_append(log)?;
     let err = out.try_clone()?;
@@ -198,12 +175,6 @@ pub fn spawn_detached(program: &Path, args: &[String], log: &Path) -> std::io::R
     command.spawn()
 }
 
-/// Whether `pid` names a running process: one that exists (this user may
-/// signal it or not) and, on Linux, is not a zombie -- a process that
-/// exited but whose parent never reaped it still answers `kill(pid, 0)`,
-/// and must not read as a hub, worker, or autopilot running forever.
-/// Every liveness check in this crate (and the `flywheel` shell's) goes
-/// through here.
 #[cfg(unix)]
 pub fn process_alive(pid: u32) -> bool {
     let Ok(raw) = libc::pid_t::try_from(pid) else {
@@ -220,15 +191,11 @@ pub fn process_alive(pid: u32) -> bool {
     !is_zombie(pid)
 }
 
-/// Whether `pid` names a running process (see the unix variant).
 #[cfg(windows)]
 pub fn process_alive(pid: u32) -> bool {
     crate::sys::process_alive(pid)
 }
 
-/// Whether `/proc/<pid>/stat` says the process is a zombie (`Z`) or dead
-/// (`X`). Unreadable (gone meanwhile, or `/proc` hidden): not known to be
-/// one, so `kill(pid, 0)`'s answer stands.
 #[cfg(target_os = "linux")]
 fn is_zombie(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
@@ -242,8 +209,6 @@ fn is_zombie(_pid: u32) -> bool {
     false
 }
 
-/// The state field of a `/proc/<pid>/stat` line: the first after the
-/// parenthesised command name, which may itself hold spaces and parens.
 #[cfg(target_os = "linux")]
 fn stat_state(stat: &str) -> Option<char> {
     stat[stat.rfind(')')? + 1..]
@@ -253,7 +218,6 @@ fn stat_state(stat: &str) -> Option<char> {
         .next()
 }
 
-/// Send `signal` to `pid` (never to a group or to every process).
 #[cfg(unix)]
 pub fn send_signal(pid: u32, signal: libc::c_int) -> std::io::Result<()> {
     let pid = libc::pid_t::try_from(pid)
@@ -268,7 +232,6 @@ pub fn send_signal(pid: u32, signal: libc::c_int) -> std::io::Result<()> {
     }
 }
 
-/// Poll `done` every 50 ms until it is true or `timeout` passes.
 pub fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
@@ -282,7 +245,6 @@ pub fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// The last `lines` lines of `text` (all of it for 0).
 pub fn last_lines(text: &str, lines: usize) -> &str {
     if lines == 0 {
         return text;
@@ -300,7 +262,6 @@ pub fn last_lines(text: &str, lines: usize) -> &str {
     text
 }
 
-/// Read `path` from `offset` to its end (lossy UTF-8).
 pub fn read_from(path: &Path, offset: u64) -> std::io::Result<String> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
@@ -310,10 +271,6 @@ pub fn read_from(path: &Path, offset: u64) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Follow `path` like `tail -F` from `offset`, writing what is appended to
-/// `out`. On rotation the old file is read to its end before the new one
-/// is followed from its start; a truncated file is reread from the start.
-/// Returns only when writing to `out` fails (the reader went away).
 pub fn follow(path: &Path, offset: u64, out: &mut dyn Write) -> std::io::Result<()> {
     let mut current: Option<(File, Option<(u64, u64)>)> = None;
     let mut start = offset;
@@ -322,8 +279,6 @@ pub fn follow(path: &Path, offset: u64, out: &mut dyn Write) -> std::io::Result<
         if current.is_none() {
             match File::open(path) {
                 Ok(mut file) => {
-                    // The identity of the file opened, not of whatever the
-                    // path names by now (a rotation may land in between).
                     let meta = file.metadata()?;
                     file.seek(SeekFrom::Start(start.min(meta.len())))?;
                     let identity = crate::util::open_identity(&file)?;
@@ -351,8 +306,6 @@ pub fn follow(path: &Path, offset: u64, out: &mut dyn Write) -> std::io::Result<
                 out.flush()?;
             }
             if crate::util::path_identity(path) != *identity {
-                // Rotated (or replaced): the old file is drained; follow
-                // the new one from its start.
                 current = None;
                 start = 0;
                 continue;
@@ -362,9 +315,6 @@ pub fn follow(path: &Path, offset: u64, out: &mut dyn Write) -> std::io::Result<
     }
 }
 
-/// Quote one word for a systemd `ExecStart=` / `Environment=` line:
-/// double-quoted, `\` and `"` escaped, `%` (specifiers) and `$`
-/// (variable expansion) doubled.
 pub fn systemd_quote(word: &str) -> String {
     let mut quoted = String::with_capacity(word.len() + 2);
     quoted.push('"');
@@ -382,10 +332,6 @@ pub fn systemd_quote(word: &str) -> String {
     quoted
 }
 
-/// A systemd `--user` unit running `argv` (the hub in the foreground) with
-/// `env` set, restarted if it fails. `KillMode=mixed`: `systemctl stop`
-/// sends SIGTERM to the hub alone, which stops its sessions (recording
-/// them for restore) before the rest of the cgroup is killed.
 pub fn systemd_unit(argv: &[String], env: &[(String, String)]) -> String {
     let exec = argv
         .iter()
@@ -420,8 +366,6 @@ pub fn systemd_unit(argv: &[String], env: &[(String, String)]) -> String {
     unit
 }
 
-/// Where systemd looks for user units: `$XDG_CONFIG_HOME/systemd/user`,
-/// else `~/.config/systemd/user`.
 pub fn systemd_user_dir_from(xdg_config_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     if let Some(xdg) = xdg_config_home.filter(|v| Path::new(v).is_absolute()) {
         return Some(Path::new(xdg).join("systemd").join("user"));
@@ -448,13 +392,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&one).unwrap(), "cccccc");
         assert_eq!(std::fs::read_to_string(&two).unwrap(), "bbbbbb");
         assert!(!RotatingLog::generation(&path, 3).exists());
-        // An oversized write into an empty file is kept whole.
         drop(log);
         std::fs::write(&path, "").unwrap();
         let mut log = RotatingLog::open(&path, 4, 2).unwrap();
         log.write(b"0123456789").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "0123456789");
-        // Reopening appends and counts what is there.
         drop(log);
         let mut log = RotatingLog::open(&path, 12, 2).unwrap();
         log.write(b"xyz").unwrap();
@@ -569,12 +511,9 @@ mod tests {
     fn pid_zero_negative_and_out_of_range_are_never_alive() {
         assert!(!process_alive(0));
         assert!(!process_alive(u32::MAX));
-        // Never a group or "every process" probe.
         assert!(!process_alive(u32::try_from(i32::MAX).unwrap() + 1));
     }
 
-    /// A child that exited and was never reaped is a zombie: `kill(pid,
-    /// 0)` still succeeds, but it runs nothing and must read as dead.
     #[cfg(target_os = "linux")]
     #[test]
     fn an_unreaped_zombie_reads_as_dead() {

@@ -1,7 +1,3 @@
-//! `fw hub share SESSION | ls | revoke` (read-only live view links, see
-//! `share.rs`) and `fw hub record start|stop|ls|get|rm` (session
-//! recordings, see `record.rs`).
-
 use crate::cli::{Qr, hub_targets, resolve_state_dir};
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::remote::{LoginTarget, qr_lines};
@@ -13,8 +9,6 @@ use serde_json::json;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
-/// A Unix time in UTC (as recording file names are), with how far off it
-/// is: `2026-11-03 10:59 UTC (in 57m)`.
 fn when(unix: Option<u64>) -> String {
     let Some(at) = unix
         .and_then(|s| i64::try_from(s).ok())
@@ -29,7 +23,6 @@ fn when(unix: Option<u64>) -> String {
     )
 }
 
-/// `in 57m`, `3h ago`, `now`.
 fn relative(delta: i64) -> String {
     let span = delta.unsigned_abs();
     let text = match span {
@@ -49,10 +42,6 @@ use crate::util::human_bytes as size;
 
 /// The session `query` names on `conn`: `(id, record)`.
 
-// --- share ----------------------------------------------------------------------
-
-// `--machine` is refused (a peer credential manages no share links):
-// hidden from help so help matches what the verb takes.
 #[derive(Debug, clap::Args)]
 #[command(
     args_conflicts_with_subcommands = true,
@@ -140,9 +129,6 @@ fn no_machine(endpoint: &EndpointArgs) -> Result<(), String> {
     }
 }
 
-/// The running hub `endpoint` names, or `None` (no `--url` and no hub
-/// running for the state dir): the shares file is read or edited
-/// directly.
 fn share_hub(endpoint: &EndpointArgs) -> Result<(PathBuf, Option<Endpoint>), String> {
     no_machine(endpoint)?;
     let dir = resolve_state_dir(&endpoint.state)?;
@@ -153,8 +139,6 @@ fn share_hub(endpoint: &EndpointArgs) -> Result<(PathBuf, Option<Endpoint>), Str
     Ok((dir, hub))
 }
 
-/// Where a link under `path` is opened: every origin of a hub on this
-/// machine, else the hub's own URL.
 fn link_targets(hub: &Endpoint) -> Vec<LoginTarget> {
     match hub.local_info() {
         Some(info) => hub_targets(info).0,
@@ -351,10 +335,6 @@ fn share_revoke(args: &ShareRevokeArgs, out: &mut dyn Write) -> Result<i32, Stri
     Ok(0)
 }
 
-// --- record ---------------------------------------------------------------------
-
-// `--machine` is refused here too (a peer credential manages no
-// recordings): hidden from help.
 #[derive(Debug, clap::Args)]
 pub(crate) struct RecordArgs {
     #[command(subcommand)]
@@ -517,7 +497,6 @@ fn record_ls(args: &RecordLsArgs, out: &mut dyn Write) -> Result<i32, String> {
         "{} in {} (cap {}, {} per part)",
         size(list["total_bytes"].as_u64().unwrap_or(0)),
         list["dir"].as_str().unwrap_or("-"),
-        // The caps as `config show` and doctor write them.
         crate::record::format_size(list["limits"]["max_total_bytes"].as_u64().unwrap_or(0)),
         crate::record::format_size(list["limits"]["max_file_bytes"].as_u64().unwrap_or(0)),
     );
@@ -548,8 +527,6 @@ fn record_get(
     }
     let mut options = std::fs::OpenOptions::new();
     options.write(true);
-    // A recording holds whatever its terminal showed: as private as the
-    // hub's own copy.
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -569,7 +546,6 @@ fn record_get(
     })?;
     #[cfg(unix)]
     {
-        // An existing file --force overwrites keeps no wider mode.
         use std::os::unix::fs::PermissionsExt;
         let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
     }

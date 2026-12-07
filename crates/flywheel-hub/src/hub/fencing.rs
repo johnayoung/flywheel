@@ -1,18 +1,7 @@
-//! One lead per workstream: once a session's work passes to a running
-//! successor (a handoff or a replacement: the successor `continues` it),
-//! the predecessor is fenced. The hub refuses its calls that act on the
-//! work (messaging others, starting, ending, or giving sessions, reviews,
-//! watches, asks, rulings) and names the successor instead, and messages
-//! agents send it go to the successor. A deposed leader's writes are
-//! refused by the resource, as fencing tokens do in lock services.
-
 use super::Hub;
 use crate::state::{SessionRecord, SessionState};
 use crate::telemetry::mcp;
 
-/// Tools a fenced session may still call: reading, its own plan and
-/// queue, its labels, and proposing another handoff (a split; the
-/// operator starts it or not).
 const OPEN_TOOLS: &[&str] = &[
     mcp::TOOL,
     mcp::HANDOFF_TOOL,
@@ -26,7 +15,6 @@ const OPEN_TOOLS: &[&str] = &[
 ];
 
 impl Hub {
-    /// The running session that took over `id`'s work, newest first.
     pub(crate) fn successor_of(&self, id: &str) -> Option<SessionRecord> {
         self.store()
             .sessions()
@@ -38,9 +26,6 @@ impl Hub {
             .cloned()
     }
 
-    /// Why agent session `caller` may not call `tool` with `args`, when
-    /// its work passed to a running successor: a message to that
-    /// successor and an end of itself still go through.
     pub fn fenced(&self, caller: &str, tool: &str, args: &serde_json::Value) -> Option<String> {
         if OPEN_TOOLS.contains(&tool) {
             return None;
@@ -73,9 +58,6 @@ impl Hub {
         })
     }
 
-    /// Where a message an agent sends to `target` goes: `target`, or the
-    /// running successor that took over its work (unless that successor
-    /// is the sender). With the note to put before it.
     pub(crate) fn message_target(
         &self,
         target: SessionRecord,

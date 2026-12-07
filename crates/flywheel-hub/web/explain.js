@@ -1,9 +1,3 @@
-// flywheel hub: the "why?" beside the attached agent's status pill. Opens
-// a popover with GET /api/sessions/{id}/explain: what set the status (a
-// hook, a detection manifest rule, a heuristic), the rule the live screen
-// matches now with its evidence lines, every rule tried, and the note
-// that idle is not authorization; then the state legend, the session's
-// state marked (legend.js). app-base.js creates it with its helpers.
 "use strict";
 
 window.FwHubExplain = function (ctx) {
@@ -15,10 +9,10 @@ window.FwHubExplain = function (ctx) {
   document.body.append(pop);
 
   const view = {
-    session: null, // the attached session's id
-    stamp: "", // status + since the open popover was drawn for
-    seq: 0, // drops answers to superseded requests
-    timer: 0, // re-reads an open popover (the screen and overrides change without a status change)
+    session: null,
+    stamp: "",
+    seq: 0,
+    timer: 0,
   };
   const REFRESH_MS = 2000;
 
@@ -77,8 +71,6 @@ window.FwHubExplain = function (ctx) {
       legend && data.status
         ? el("div", { className: "why-legend" }, el("span", { className: "why-key", textContent: "states, most urgent first" }), legend.table(here))
         : null,
-      // Blocked on a permission (not a question or a trust dialog: the
-      // quick-answer bar's own test): write the narrowest rule (perms.js).
       status === "blocked" && allowAlways && view.session &&
         window.FwHubPrompt.asksPermission(data.status && data.status.detail, ((screen && screen.evidence) || []).map((e) => e.text))
         ? el("button", {
@@ -96,7 +88,6 @@ window.FwHubExplain = function (ctx) {
     ].filter(Boolean));
   }
 
-  // Under the button, anchored to it.
   function place() {
     window.FwHubFmt.placeUnder(pop, button, 720);
   }
@@ -112,7 +103,6 @@ window.FwHubExplain = function (ctx) {
     try {
       const data = await api("GET", `/api/sessions/${encodeURIComponent(id)}/explain`);
       if (seq !== view.seq || pop.hidden) return;
-      // Keep the rule list's open/closed state across a refresh.
       const rulesOpen = !!pop.querySelector(".why-rules[open]");
       draw(data);
       if (rulesOpen) pop.querySelector(".why-rules")?.setAttribute("open", "");
@@ -159,8 +149,6 @@ window.FwHubExplain = function (ctx) {
     if (!pop.hidden) place();
   });
 
-  // Called on every render: show the button for an agent session; an
-  // open popover follows the attached session and its status changes.
   function render(session, agent) {
     const id = session && agent ? session.id : null;
     button.hidden = !id;

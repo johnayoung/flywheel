@@ -1,9 +1,3 @@
-// flywheel hub: a share link's read-only viewer (`/share/<credential>`).
-// One session's terminal stream (GET .../ws) and its title and status
-// (GET .../info, every few seconds) -- the only things the link reaches.
-// It never sends input or a size: the hub would refuse them anyway.
-// Reconnects after a hub upgrade or a dropped link; stops for good once
-// the link is revoked or expires.
 "use strict";
 
 (function () {
@@ -18,9 +12,9 @@
     socket: null,
     backoff: 500,
     retry: 0,
-    over: false, // revoked, expired, or removed: no more reconnects
-    expires: 0, // unix seconds
-    skew: 0, // this clock minus the hub's, seconds
+    over: false,
+    expires: 0,
+    skew: 0,
     exited: false,
   };
 
@@ -44,7 +38,6 @@
     return `${Math.floor(seconds / 86400)}d ${Math.floor((seconds % 86400) / 3600)}h`;
   }
 
-  // The link is over: nothing on screen may still read as live.
   function end(message) {
     state.over = true;
     clearTimeout(state.retry);
@@ -70,7 +63,7 @@
     try {
       response = await fetch(`${base}/info`, { credentials: "omit", cache: "no-store" });
     } catch (_) {
-      return; // the socket's reconnect says the hub is unreachable
+      return;
     }
     if (response.status === 404 || response.status === 410) {
       end(response.status === 410 ? "This share link has expired." : "This share link was revoked.");
@@ -137,8 +130,6 @@
       }
       switch (message.type) {
         case "snapshot":
-          // A fresh replay: the screen as it is, at its size (an exit, if
-          // it is still over, follows).
           view.reset();
           view.resize(message.cols, message.rows);
           state.exited = false;
@@ -158,7 +149,6 @@
           info();
           break;
         default:
-          // `error`: this view sends nothing, so nothing to refuse.
           break;
       }
     };
@@ -170,8 +160,6 @@
         end(event.reason === "share link expired" ? "This share link has expired." : "This share link was revoked.");
         return;
       }
-      // 1012: the hub is being upgraded; 4005: the session was
-      // relaunched -- back at once. Else back off.
       const now = event.code === 1012 || event.code === 4005;
       const wait = now ? 150 : state.backoff;
       if (!now) state.backoff = Math.min(state.backoff * 2, 15000);
@@ -183,7 +171,6 @@
     };
   }
 
-  // Fit the whole screen to the window, or keep it readable and scroll.
   const fitButton = $("vw-fit");
   fitButton.addEventListener("click", () => view.toggleMode());
   view.onMode((mode) => {

@@ -1,8 +1,3 @@
-//! `GET /api/sessions/{id}/artifacts` and `GET /api/sessions/{id}/state`:
-//! what a session wrote outside the repo (see [`crate::artifacts`]) and
-//! its saved working state with the saves before it (see
-//! [`crate::workstate`]). A file is read through `/api/sessions/{id}/file`.
-
 use super::ApiQuery;
 use super::{ApiResult, AppState, blocking};
 use axum::Json;
@@ -12,8 +7,6 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
-/// `{"dir","files":[{"path","size","modified"}],"count","bytes","truncated"}`,
-/// newest first.
 pub(super) async fn artifacts(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -33,13 +26,9 @@ pub(super) async fn artifacts(
 #[derive(Deserialize)]
 pub(super) struct StateQuery {
     limit: Option<usize>,
-    /// `text`: the saves as plain text, for a browser tab.
     format: Option<String>,
 }
 
-/// `{"current": {"text","by","at"} | null, "history": [...]}`: the saved
-/// state and the saves on record, newest first (`limit`, at most 20);
-/// `format=text`: the saves as plain text.
 pub(super) async fn state(
     State(app): State<AppState>,
     Path(id): Path<String>,

@@ -1,29 +1,10 @@
-//! One Cargo build dir per repo, shared by the sessions working in its
-//! linked worktrees (part of the build budget).
-//!
-//! A session the hub starts inside a linked worktree of a Cargo project
-//! gets `CARGO_BUILD_BUILD_DIR` naming `<state-dir>/builds/<repo>-<hash>`
-//! (cargo 1.91+): its intermediate artifacts go there, its final ones
-//! (binaries, `target/debug/<name>`) stay in the worktree's own
-//! `target/`, so two worktrees never overwrite each other's binaries.
-//! Dependencies are compiled once per repo instead of once per worktree,
-//! and the worktrees' `target/` dirs stay small. Cargo's lock on the build
-//! dir queues compiles that would touch it at once (it is not held while
-//! tests run). The hub owns these dirs: the build sweep reclaims one no
-//! process uses ([`crate::sweep`]). A main checkout keeps its own
-//! `target/`.
-
 use crate::util::Canonical;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-/// The variable a session gets.
 pub const ENV: &str = "CARGO_BUILD_BUILD_DIR";
-/// The shared build dirs' parent, in the state dir.
 pub const DIR: &str = "builds";
 
-/// The shared build dir for a session working in `cwd`: `Some` when `cwd`
-/// is in a linked worktree whose top has a `Cargo.toml`.
 pub fn for_cwd(state_dir: &Path, cwd: &Path) -> Option<PathBuf> {
     let answer = |args: &[&str]| -> Option<PathBuf> {
         match crate::git::git_answer(cwd, args) {
@@ -40,8 +21,6 @@ pub fn for_cwd(state_dir: &Path, cwd: &Path) -> Option<PathBuf> {
     Some(dir_for(state_dir, &common))
 }
 
-/// The shared build dir of the repo whose common git dir is `common`:
-/// named after its main checkout, keyed by the common dir's path.
 pub fn dir_for(state_dir: &Path, common: &Path) -> PathBuf {
     let main = if common.file_name().is_some_and(|n| n == ".git") {
         common.parent().unwrap_or(common)
@@ -67,7 +46,6 @@ pub fn dir_for(state_dir: &Path, common: &Path) -> PathBuf {
     state_dir.join(DIR).join(format!("{name}-{key}"))
 }
 
-/// Every shared build dir the hub has handed out.
 pub fn all(state_dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(state_dir.join(DIR)) else {
         return Vec::new();
@@ -141,7 +119,6 @@ mod tests {
         );
         assert_eq!(shared.parent().unwrap(), state.join(DIR));
 
-        // Not a Cargo project: nothing.
         let plain = root.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         git(&plain, &["init", "-q", "-b", "main"]);

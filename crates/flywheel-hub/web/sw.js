@@ -1,13 +1,3 @@
-// flywheel hub service worker: an offline app shell and notification
-// clicks, nothing else.
-//
-// Never touched: the API, sockets, sign-in and sign-out, and anything not
-// a same-origin GET. The network always comes first: a cached copy is
-// used only when the hub cannot be reached, so auth is decided by the hub
-// on every request that reaches it (a signed-out browser gets the sign-in
-// page, never a cached app). Only the signed-in page (marked by the hub)
-// and its /assets/ are kept, per build: a new hub binary starts a new
-// cache.
 "use strict";
 
 const BUILD = "__FW_HUB_BUILD__";
@@ -81,14 +71,11 @@ self.addEventListener("fetch", (event) => {
   }
 });
 
-// A notification's click opens (or focuses) the hub on its session.
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const data = event.notification.data || {};
   const session = typeof data.session === "string" && /^[0-9a-f]+$/.test(data.session) ? data.session : null;
-  // An autopilot gate's notification opens its folder's Flywheel panel.
   const folder = typeof data.folder === "string" ? data.folder : null;
-  // A digest's opens its card.
   const digest = typeof data.digest === "string" && /^dg-m?[0-9]+$/.test(data.digest) ? data.digest : null;
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
@@ -102,9 +89,6 @@ self.addEventListener("notificationclick", (event) => {
   })());
 });
 
-// The page that loaded before this worker controlled it asks for the
-// shell to be kept (the signed-in page and the /assets/ it uses); signing
-// out empties the cache.
 async function keepShell(urls) {
   const cache = await caches.open(CACHE);
   const page = await fetch("/", { credentials: "same-origin", cache: "no-store" });
@@ -113,7 +97,6 @@ async function keepShell(urls) {
   for (const raw of urls) {
     const url = new URL(raw, self.location.origin);
     if (url.origin !== self.location.origin || !url.pathname.startsWith("/assets/")) continue;
-    // Kept already (this build's cache): not fetched again on every load.
     if (await cache.match(url)) continue;
     const response = await fetch(url, { credentials: "same-origin" });
     if (response.ok) await cache.put(url, response);

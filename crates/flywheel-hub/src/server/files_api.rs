@@ -1,7 +1,3 @@
-//! `GET /api/sessions/{id}/file` and `POST /api/sessions/{id}/files/check`:
-//! the files a session's output names, for the web viewer (see
-//! [`crate::files`]).
-
 use super::ApiQuery;
 use super::{ApiJson, ApiResult, AppState, blocking, error_response};
 use crate::files::{FileError, MAX_CHECK_PATHS, Scope};
@@ -14,9 +10,6 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
-/// Where `id`'s paths resolve: its process's directory now, then the
-/// roots -- the directory it was opened in, its worktree, its workspace's
-/// folders, its artifacts dir.
 fn scope(hub: &Hub, id: &str) -> Result<Scope, crate::hub::HubError> {
     let view = hub.session(id)?;
     let record = view.record;
@@ -27,8 +20,6 @@ fn scope(hub: &Hub, id: &str) -> Result<Scope, crate::hub::HubError> {
     if let Ok(workspace) = hub.workspace(&record.workspace_id) {
         roots.extend(workspace.folders.into_iter().map(|f| f.path));
     }
-    // Its artifacts dir (outside every repo): last, so a relative path
-    // finds the work first.
     roots.push(crate::reports::artifacts_dir(hub.state_dir(), &record.id));
     roots.dedup();
     let now = view.live.and_then(|l| l.cwd);
@@ -55,7 +46,6 @@ pub(super) struct FileQuery {
     path: Option<String>,
 }
 
-/// A file under the session's folders: `{"path","size","text","truncated"}`.
 pub(super) async fn read_file(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -75,8 +65,6 @@ pub(super) struct CheckRequest {
     paths: Vec<String>,
 }
 
-/// Which of `paths` name a file under the session's folders: one entry
-/// each, in order, `{"path","size"}` or `null`.
 pub(super) async fn check_files(
     State(app): State<AppState>,
     Path(id): Path<String>,

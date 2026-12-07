@@ -1,12 +1,8 @@
-//! "While you were away": what the journal's rows over a span come to, plus
-//! who is blocked now; one per hub, merged across machines.
-
 use super::Row;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// A session in a digest (blocked now).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DigestSession {
     pub session_id: String,
@@ -15,14 +11,12 @@ pub struct DigestSession {
     pub workspace_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
-    /// What it waits on (as the sidebar shows it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
 }
 
-/// A fan-out graded in the span (its latest grading).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DigestFanout {
     pub fanout_id: String,
@@ -31,7 +25,6 @@ pub struct DigestFanout {
     pub workspace_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
-    /// The picked winner, else the leader (candidate labels).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub winner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,7 +35,6 @@ pub struct DigestFanout {
     pub machine: Option<String>,
 }
 
-/// One workspace's share of a digest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DigestWorkspace {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,25 +48,17 @@ pub struct DigestWorkspace {
     pub machine: Option<String>,
 }
 
-/// What happened over `since..until`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Digest {
     pub since: DateTime<Utc>,
     pub until: DateTime<Utc>,
-    /// Agent turns that finished.
     pub turns_finished: u64,
-    /// Agents blocked now (not "became blocked": still waiting).
     pub blocked_now: Vec<DigestSession>,
     pub fanouts_graded: Vec<DigestFanout>,
-    /// Code blocks agents suggested.
     pub commands_suggested: u64,
-    /// List-price cost of the agents' usage in the span (priced models).
     pub cost_usd: f64,
-    /// Sessions that exited.
     pub exited: u64,
-    /// Review actions (commit, push, PR, rebase, merge).
     pub reviews: u64,
-    /// Rows in the span.
     pub events: u64,
     pub workspaces: Vec<DigestWorkspace>,
 }
@@ -88,7 +72,6 @@ fn data_str(row: &Row, key: &str) -> Option<String> {
 }
 
 impl Digest {
-    /// The digest of `rows` (oldest first, already within the span).
     pub fn of(rows: &[Row], since: DateTime<Utc>, until: DateTime<Utc>) -> Self {
         let mut digest = Self {
             since,
@@ -124,7 +107,6 @@ impl Digest {
                     let Some(fanout_id) = data_str(row, "fanout_id") else {
                         continue;
                     };
-                    // A later grading of the same fan-out replaces it.
                     digest.fanouts_graded.retain(|f| f.fanout_id != fanout_id);
                     digest.fanouts_graded.push(DigestFanout {
                         fanout_id,
@@ -148,7 +130,6 @@ impl Digest {
             digest.turns_finished += turns;
             digest.commands_suggested += commands;
             digest.cost_usd += cost;
-            // A hub-level row (hub started, a plugin ran) is no workspace's.
             if row.workspace_id.is_none() && row.workspace.is_none() {
                 continue;
             }
@@ -185,12 +166,10 @@ impl Digest {
         digest
     }
 
-    /// Nothing happened and nobody waits.
     pub fn is_empty(&self) -> bool {
         self.events == 0 && self.blocked_now.is_empty()
     }
 
-    /// Fold `other` (machine `machine`'s digest) into this one.
     pub fn merge(&mut self, mut other: Digest, machine: &str) {
         let label = Some(machine.to_owned());
         self.turns_finished += other.turns_finished;
@@ -214,7 +193,6 @@ impl Digest {
     }
 }
 
-/// `usd` to the hundredth of a cent (sums of many small costs drift).
 pub fn round_cents(usd: f64) -> f64 {
     (usd * 10_000.0).round() / 10_000.0
 }

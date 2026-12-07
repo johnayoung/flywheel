@@ -1,7 +1,3 @@
-//! `fw hub pr SESSION` (a session's pull request, review decision,
-//! mergeability, and CI checks), `fw hub pr log|fix-ci|rerun|ready|merge`,
-//! over the running hub's pull request API (see [`crate::pr`]).
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::{query_escape, session_label};
 use crate::util::{approved, fail, list, print_json, str_field};
@@ -9,10 +5,8 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::time::Duration;
 
-/// A check's name column is at most this wide.
 const NAME_WIDTH: usize = 48;
 
-/// gh can be slow (a merge, a long log).
 const CALL_TIMEOUT: Duration = Duration::from_secs(150);
 
 #[derive(Debug, clap::Args)]
@@ -117,7 +111,6 @@ struct MergeArgs {
     endpoint: EndpointArgs,
 }
 
-/// Run `fw hub pr`.
 pub fn main(args: &PrArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let result = match &args.command {
         None => show(args, out),
@@ -166,7 +159,6 @@ fn connect(endpoint: &EndpointArgs, query: &str) -> Result<(Endpoint, String, St
     Ok((conn, id, session_label(&session)))
 }
 
-/// `1m 05s`, `42s`.
 fn duration(secs: u64) -> String {
     match secs {
         0..60 => format!("{secs}s"),
@@ -271,8 +263,6 @@ fn show(args: &PrArgs, out: &mut dyn Write) -> Result<i32, String> {
             },
         )
         .collect();
-    // As wide as the longest name, up to a point: a longer one puts its
-    // link on the next line.
     let width = names
         .iter()
         .map(|n| n.chars().count())
@@ -283,7 +273,6 @@ fn show(args: &PrArgs, out: &mut dyn Write) -> Result<i32, String> {
     for (check, name) in checks.iter().zip(&names) {
         let took = match check.get("duration_secs").and_then(Value::as_u64) {
             Some(secs) => duration(secs),
-            // Running: for how long so far.
             None if str_field(check, "bucket") == "pending" => check
                 .get("started_at")
                 .and_then(Value::as_str)
@@ -368,8 +357,6 @@ fn fix(args: &FixArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32, 
     let io = |e: std::io::Error| e.to_string();
     let agent = str_field(&plan["agent"], "name").to_owned();
     if !args.json {
-        // The agent is the session asked about, or the one running in its
-        // folder.
         let other = if str_field(&plan["agent"], "id") == id {
             String::new()
         } else {

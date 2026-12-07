@@ -1,17 +1,3 @@
-//! Check watches (backlog #26): the hub runs a command on a period and
-//! wakes the watch's owner only when its result calls for it, so an agent
-//! watching production sleeps instead of re-arming a monitor every few
-//! minutes (88% of lead background wakes were those re-arms).
-//!
-//! A run is `sh -c COMMAND` in the owner's directory, in its own process
-//! group, killed at [`TIMEOUT`]; stdout and stderr go to one file in the
-//! state dir (no pipe a stray child can hold open), its tail kept. What
-//! wakes the owner ([`On`]): the result changing (`change`, the default:
-//! exit status or output differ from the last run), the check starting to
-//! fail (`fail`), or passing (`pass`: once, then the watch ends). Output
-//! that says the command's credentials expired ([`expired`]) always wakes
-//! it, once, whatever `on` says.
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,27 +5,18 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// The shortest period: a run costs no tokens, only a process.
 pub const MIN_EVERY_SECS: u32 = 60;
-/// How long one run may take.
 pub const TIMEOUT: Duration = Duration::from_secs(60);
-/// The longest command.
 pub const MAX_COMMAND_BYTES: usize = 2000;
-/// How much of a run's output is kept (its tail).
 pub const TAIL_BYTES: usize = 1500;
-/// After [`TIMEOUT`], how long the group gets between SIGTERM and SIGKILL.
 const KILL_GRACE: Duration = Duration::from_millis(500);
 
-/// What wakes the owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum On {
-    /// The exit status or output differs from the last run's.
     #[default]
     Change,
-    /// It fails (exits non-zero, times out) after passing, or first.
     Fail,
-    /// It passes (exits 0): once, then the watch ends.
     Pass,
 }
 
@@ -62,37 +39,28 @@ impl On {
     }
 }
 
-/// A watch's check: the command, where it runs, and its last result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
     pub command: String,
-    /// Where it runs: the owner's directory when it was armed.
     pub dir: std::path::PathBuf,
     #[serde(default)]
     pub on: On,
-    /// Runs so far.
     #[serde(default)]
     pub runs: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<Run>,
 }
 
-/// One run's result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
-    /// Its exit code; `None`: it timed out, was killed, or did not start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<i32>,
-    /// Why it has no exit code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// The tail of its output (stdout and stderr, interleaved).
     pub output: String,
-    /// The hash of its whole output, so a change past the tail counts.
     pub digest: String,
     pub at: DateTime<Utc>,
     pub took_ms: u64,
-    /// The expired-credentials signature its output matched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expired: Option<String>,
 }
@@ -102,7 +70,6 @@ impl Run {
         self.exit == Some(0)
     }
 
-    /// The same run with `note` after its output.
     #[must_use]
     pub fn with_note(mut self, note: &str) -> Self {
         if !self.output.is_empty() {
@@ -112,7 +79,6 @@ impl Run {
         self
     }
 
-    /// `exit 0`, `exit 3`, `timed out after 60s`.
     pub fn status(&self) -> String {
         match (self.exit, &self.error) {
             (Some(code), _) => format!("exit {code}"),
@@ -122,7 +88,6 @@ impl Run {
     }
 }
 
-/// Validate a check's command.
 pub fn validate(command: &str) -> Result<(), String> {
     let command = command.trim();
     if command.is_empty() || command.len() > MAX_COMMAND_BYTES {
@@ -134,8 +99,6 @@ pub fn validate(command: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Run `command` in `dir` with `env`, its output into `out` (truncated
-/// first), killed at `timeout`.
 pub fn run(
     command: &str,
     dir: &Path,
@@ -214,7 +177,6 @@ pub fn run(
 fn kill_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-        // It leads its own group (`process_group(0)`).
         unsafe {
             libc::killpg(pid, libc::SIGTERM);
         }
@@ -233,8 +195,6 @@ fn kill_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-/// The tail of the file at `path` (whole lines, lossy UTF-8) and the hash
-/// of all of it.
 fn read_output(path: &Path) -> (String, String) {
     let Ok(mut file) = std::fs::File::open(path) else {
         return (String::new(), String::new());
@@ -268,9 +228,6 @@ fn read_output(path: &Path) -> (String, String) {
     (text.trim_end().to_owned(), digest)
 }
 
-/// Signatures of expired or missing credentials in common CLIs' output
-/// (AWS, gcloud, Azure, GitHub, OAuth): what is matched (lowercased), and
-/// its name.
 const EXPIRED: &[(&str, &str)] = &[
     ("expiredtoken", "AWS ExpiredToken"),
     (
@@ -298,7 +255,6 @@ const EXPIRED: &[(&str, &str)] = &[
     ("session has expired", "session expired"),
 ];
 
-/// The expired-credentials signature `output` shows, if any.
 pub fn expired(output: &str) -> Option<&'static str> {
     let lower = output.to_lowercase();
     EXPIRED
@@ -307,8 +263,6 @@ pub fn expired(output: &str) -> Option<&'static str> {
         .map(|(_, name)| *name)
 }
 
-/// Why `run` wakes the owner of a check on `on` whose last run was
-/// `last`, or `None`.
 pub fn wakes(on: On, last: Option<&Run>, run: &Run) -> Option<String> {
     if let Some(sig) = &run.expired
         && last.and_then(|l| l.expired.as_ref()).is_none()
@@ -357,7 +311,6 @@ mod tests {
         let degraded = ran(Some(0), "status: degraded");
         let down = ran(Some(1), "connection refused");
         let hung = ran(None, "");
-        // change: the first run is the baseline.
         assert_eq!(wakes(On::Change, None, &ok), None);
         assert_eq!(wakes(On::Change, Some(&ok), &ok2), None);
         assert_eq!(
@@ -372,15 +325,12 @@ mod tests {
             wakes(On::Change, Some(&down), &hung).as_deref(),
             Some("timed out after 60s (was exit 1)")
         );
-        // fail: on the way into failing, not on every failing run.
         assert_eq!(wakes(On::Fail, None, &down).as_deref(), Some("failed"));
         assert_eq!(wakes(On::Fail, Some(&ok), &down).as_deref(), Some("failed"));
         assert_eq!(wakes(On::Fail, Some(&down), &hung), None);
         assert_eq!(wakes(On::Fail, Some(&down), &ok), None);
-        // pass: the first pass.
         assert_eq!(wakes(On::Pass, Some(&down), &down), None);
         assert_eq!(wakes(On::Pass, Some(&down), &ok).as_deref(), Some("passed"));
-        // Expired credentials wake once, whatever it watches for.
         let lapsed = ran(
             Some(255),
             "An error occurred (ExpiredToken) when calling the DescribeStacks operation",

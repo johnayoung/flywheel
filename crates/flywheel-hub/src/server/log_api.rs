@@ -1,8 +1,3 @@
-//! The event log over HTTP (see [`crate::telemetry::log`]): `GET
-//! /api/log`, one read by cursor and filter, and with `wait=SECS` a long
-//! poll that answers as soon as a matching event is in (or the time is
-//! up, with none and the cursor to go on from).
-
 use super::{ApiQuery, ApiResult, AppState, blocking};
 use crate::eventlog::Filter;
 use crate::hub::HubError;
@@ -14,26 +9,20 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The longest a read waits for a matching event.
 pub const MAX_WAIT: Duration = Duration::from_secs(60);
-/// Rows a read returns when it names no limit.
 const DEFAULT_LIMIT: usize = 100;
 
 #[derive(Deserialize, Default)]
 pub(super) struct LogParams {
     after: Option<String>,
-    /// A whole filter (`state=done children=lead team=web`).
     filter: Option<String>,
-    /// Comma lists, each one field of the filter.
     session: Option<String>,
     ws: Option<String>,
     state: Option<String>,
     kind: Option<String>,
     label: Option<String>,
-    /// One hub's rows (a collector's log holds every hub's).
     host: Option<String>,
     limit: Option<String>,
-    /// Seconds to wait for a match (at most 60).
     wait: Option<String>,
 }
 
@@ -41,7 +30,6 @@ fn invalid(message: String) -> HubError {
     StateError::Invalid(message).into()
 }
 
-/// The params as one filter.
 fn filter_of(params: &LogParams) -> Result<Filter, HubError> {
     let mut filter = Filter::parse(params.filter.as_deref().unwrap_or("")).map_err(invalid)?;
     let list = |raw: &Option<String>| -> Vec<String> {
@@ -103,12 +91,10 @@ pub(super) async fn read_log(
     let deadline = tokio::time::Instant::now() + wait;
     let mut moves = app.hub.telemetry().log_moves();
     loop {
-        // Seen before the read: a commit during it still wakes the wait.
         moves.borrow_and_update();
         let hub = Arc::clone(&app.hub);
         let asked = query.clone();
         let page = blocking(move || hub.read_log(&asked)).await?;
-        // Waiting: only for a read from a cursor that found nothing yet.
         let waiting = !wait.is_zero() && query.after.is_some() && page.events.is_empty();
         if !waiting || page.more || tokio::time::Instant::now() >= deadline {
             return Ok(Json(page).into_response());

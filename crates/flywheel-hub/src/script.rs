@@ -1,11 +1,3 @@
-//! Scripting a running hub from a shell or another agent: `fw hub ls`,
-//! `new`, `send`, `read`, `kill`, `relaunch`, `import`, all over its HTTP
-//! API through the one hub client ([`crate::endpoint`]): the hub running
-//! for the state dir, or any by `--url` (all but `import`, whose files the
-//! hub reads on its own machine).
-//!
-//! Sessions and workspaces are addressed by id, unique id prefix, or name.
-
 use crate::cli::{StateDirArg, resolve_state_dir};
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::util::{fail, print_json, str_field};
@@ -13,11 +5,8 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-/// Characters of an id shown by `ls` (any unique prefix addresses it).
 pub const SHORT_ID: usize = 8;
 
-/// How messages name a session record: `name (id)`, as the hub's own
-/// errors do.
 pub fn session_label(session: &Value) -> String {
     format!(
         "{} ({})",
@@ -26,9 +15,6 @@ pub fn session_label(session: &Value) -> String {
     )
 }
 
-/// Find the item `query` names among `items` (each with `id` and
-/// `name`): an exact id, else an exact name, else a unique id prefix.
-/// Ambiguity is an error listing the candidates (`what` names the kind).
 pub fn resolve<'a>(items: &'a [Value], query: &str, what: &str) -> Result<&'a Value, String> {
     resolve_by(
         items,
@@ -38,8 +24,6 @@ pub fn resolve<'a>(items: &'a [Value], query: &str, what: &str) -> Result<&'a Va
     )
 }
 
-/// [`resolve`] over any items, `key` giving each one's (id, name): the one
-/// resolver every verb (and the hub's own selectors) addresses things by.
 pub fn resolve_by<'a, T>(
     items: &'a [T],
     key: impl Fn(&T) -> (&str, &str),
@@ -54,8 +38,6 @@ pub fn resolve_by<'a, T>(
     })
 }
 
-/// [`resolve_by`], with nothing matching `query` as `None` (for a caller
-/// that looks further, as the hub does across its machines).
 pub fn find_by<'a, T>(
     items: &'a [T],
     key: impl Fn(&T) -> (&str, &str),
@@ -100,14 +82,9 @@ fn short(id: &str) -> &str {
     id.get(..SHORT_ID).unwrap_or(id)
 }
 
-/// A session's state for humans: `running`, `exited 0`, `killed (Hangup)`,
-/// `stopped`, `not restored` (see [`restore_error`]), `gone` (recorded
-/// running but without a terminal on this hub).
 pub fn state_label(session: &Value) -> String {
     match str_field(session, "state") {
         "running" if session.get("live").is_some_and(|l| !l.is_null()) => {
-            // An agent's shown state (working, asking, background, ...;
-            // the one every surface shows), else its status, alongside.
             let agent = session.get("agent");
             match agent
                 .and_then(|a| a.get("state"))
@@ -119,7 +96,6 @@ pub fn state_label(session: &Value) -> String {
             }
         }
         "running" => "gone".into(),
-        // Ended on purpose: who ended it, not the hangup's exit code.
         "exited" if session.get("ended").is_some_and(|e| !e.is_null()) => {
             let ended = &session["ended"];
             let name = |key: &str| ended.get(key).and_then(Value::as_str);
@@ -133,8 +109,6 @@ pub fn state_label(session: &Value) -> String {
         }
         "exited" => match session.get("signal").and_then(Value::as_str) {
             Some(signal) => format!("killed ({signal})"),
-            // No code: a process an earlier hub started (handed over by
-            // an upgrade) is not this hub's child, so its code is unknown.
             None => match session.get("code").and_then(Value::as_i64) {
                 Some(code) => format!("exited {code}"),
                 None => "exited (code unknown)".to_owned(),
@@ -146,8 +120,6 @@ pub fn state_label(session: &Value) -> String {
     }
 }
 
-/// A session's kind, marked when a restore runs a shell in its place:
-/// what it was (an agent, or a shell's own command) "now a shell".
 pub fn kind_label(session: &Value) -> String {
     let kind = str_field(session, "kind");
     if session.get("fallback_command").is_none_or(Value::is_null) {
@@ -168,13 +140,10 @@ pub fn kind_label(session: &Value) -> String {
     format!("{was} (now a shell)")
 }
 
-/// Why a stopped session was not restored, when it was not.
 pub fn restore_error(session: &Value) -> Option<&str> {
     session.get("restore_error").and_then(Value::as_str)
 }
 
-/// Where a session is: its process's directory while that is known, else
-/// the repo it was opened in.
 fn live_cwd(session: &Value) -> &str {
     session
         .get("live")
@@ -183,11 +152,9 @@ fn live_cwd(session: &Value) -> &str {
         .unwrap_or_else(|| str_field(session, "cwd"))
 }
 
-/// One workspace folder as the API lists it.
 struct FolderRow {
     path: PathBuf,
     label: Option<String>,
-    /// `None` from a hub that predates folders (`repos` only).
     git: Option<bool>,
     missing: bool,
 }
@@ -197,14 +164,12 @@ impl FolderRow {
         self.path.file_name().and_then(|n| n.to_str())
     }
 
-    /// The label, when it says more than the directory's name.
     fn distinct_label(&self) -> Option<&str> {
         self.label
             .as_deref()
             .filter(|l| Some(*l) != self.dir_name())
     }
 
-    /// `path`, with its label and plain/missing marks, for `ls`.
     fn shown(&self) -> String {
         let mut notes: Vec<&str> = self.distinct_label().into_iter().collect();
         if self.missing {
@@ -221,8 +186,6 @@ impl FolderRow {
     }
 }
 
-/// A workspace's folders; reads the legacy `repos` list from a hub that
-/// predates folders.
 fn folders_of(workspace: &Value) -> Vec<FolderRow> {
     if let Some(folders) = workspace.get("folders").and_then(Value::as_array) {
         return folders
@@ -252,8 +215,6 @@ fn folders_of(workspace: &Value) -> Vec<FolderRow> {
         .unwrap_or_default()
 }
 
-/// A workspace's folders for `ls`: paths (with labels), plain (non-git)
-/// and missing directories marked.
 fn folder_list(workspace: &Value) -> Vec<String> {
     folders_of(workspace).iter().map(FolderRow::shown).collect()
 }
@@ -262,12 +223,6 @@ fn connect(endpoint: &EndpointArgs) -> Result<Endpoint, String> {
     Endpoint::resolve(endpoint)
 }
 
-// --- ls ---------------------------------------------------------------------
-
-/// A session's git badge for `ls`: ` [branch +ahead -behind vs AGAINST
-/// ~changed ?untracked]` (ahead/behind whenever there is something to
-/// count against, other zero counts left out; a worktree session's
-/// branch before its first read), else empty.
 fn git_label(session: &Value) -> String {
     let count = |git: &Value, field: &str| git.get(field).and_then(Value::as_u64).unwrap_or(0);
     let mut parts: Vec<String> = Vec::new();
@@ -316,7 +271,6 @@ fn git_label(session: &Value) -> String {
     format!(" [{}]", parts.join(" "))
 }
 
-/// ` (companion of AGENT)` for a companion shell, else empty.
 fn companion_label(session: &Value, sessions: &[Value]) -> String {
     match session.get("companion_of").and_then(Value::as_str) {
         Some(agent) => {
@@ -333,7 +287,6 @@ fn companion_label(session: &Value, sessions: &[Value]) -> String {
     }
 }
 
-/// ` (reviewed by R)` / ` (reviews A)` for a review pairing, else empty.
 fn pairing_label(session: &Value, sessions: &[Value]) -> String {
     let name_of = |id: &str| {
         sessions
@@ -351,10 +304,6 @@ fn pairing_label(session: &Value, sessions: &[Value]) -> String {
     label
 }
 
-/// ` (queue: 2)`, ` (queue: 2, paused)`, ` (queue stalled: why)` for a
-/// session with a prompt queue, else empty.
-/// ` (relaunch pending)` for a running agent session whose process
-/// predates the hub's last upgrade.
 fn relaunch_label(session: &Value) -> String {
     let Some(stale) = session.get("stale").filter(|s| s.is_object()) else {
         return String::new();
@@ -390,7 +339,6 @@ fn queue_label(session: &Value) -> String {
     }
 }
 
-/// A token count for humans: `950`, `12.3k`, `4.56M`.
 pub fn tokens_label(n: u64) -> String {
     match n {
         0..1_000 => n.to_string(),
@@ -399,8 +347,6 @@ pub fn tokens_label(n: u64) -> String {
     }
 }
 
-/// A cost for humans: `$0.42`, `$0.0031`; marked `+` when some tokens
-/// are of a model without a known price.
 pub fn cost_label(cost: &Value) -> String {
     let usd = cost.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
     let priced = cost.get("priced").and_then(Value::as_bool) != Some(false);
@@ -414,7 +360,6 @@ pub fn cost_label(cost: &Value) -> String {
     }
 }
 
-/// `  team=web area=db`: its labels but the hub's own, else empty.
 fn labels_label(session: &Value) -> String {
     let shown: Vec<String> = session["labels"]
         .as_object()
@@ -430,7 +375,6 @@ fn labels_label(session: &Value) -> String {
     }
 }
 
-/// ` · 12.3k tok $0.42` for an agent session with usage, else empty.
 fn usage_label(session: &Value) -> String {
     match session.get("usage").filter(|u| u.is_object()) {
         Some(usage) => format!(
@@ -472,7 +416,6 @@ pub(crate) struct LsArgs {
     endpoint: EndpointArgs,
 }
 
-/// Sessions whose labels hold every `--label` term (all: none given).
 pub(crate) fn sessions_labelled(conn: &Endpoint, labels: &[String]) -> Result<Vec<Value>, String> {
     if labels.is_empty() {
         return conn.blocking_sessions();
@@ -486,7 +429,6 @@ pub(crate) fn sessions_labelled(conn: &Endpoint, labels: &[String]) -> Result<Ve
     Ok(listed["sessions"].as_array().cloned().unwrap_or_default())
 }
 
-/// An agent session's shown state (`agent.state`), when it has one.
 fn agent_state(session: &Value) -> Option<&str> {
     session
         .get("agent")
@@ -494,13 +436,10 @@ fn agent_state(session: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-/// Blocked, asking, or failed: what the sidebar's Needs you lists as rows.
 fn needs_you(session: &Value) -> bool {
     matches!(agent_state(session), Some("blocked" | "asking" | "failed"))
 }
 
-/// The words `is:` matches: its shown state and status, `resting` for an
-/// idle agent, `ended` for a session not running, and its state label.
 fn state_words(session: &Value) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
     if let Some(state) = agent_state(session) {
@@ -528,10 +467,6 @@ fn state_words(session: &Value) -> Vec<String> {
     words.into_iter().map(|w| w.to_lowercase()).collect()
 }
 
-/// Whether `session` (in `workspace`, by name) matches the filter's
-/// `words` (lowercase): each a part of its name, `ws:NAME` a part of its
-/// workspace's name, `is:STATE` the start of one of its state words,
-/// `label:KEY` a label it holds, `label:KEY=VALUE` one whose value starts so.
 fn matches_filter(session: &Value, workspace: &str, words: &[String]) -> bool {
     let name = str_field(session, "name").to_lowercase();
     let workspace = workspace.to_lowercase();
@@ -583,7 +518,6 @@ pub(crate) fn ls(args: &LsArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32
         .map(str::to_lowercase)
         .collect();
     let narrowed = args.needs || !words.is_empty() || !args.labels.is_empty();
-    // Finished turns (--needs): counted, not listed.
     let mut finished: Vec<String> = Vec::new();
     if args.needs || !words.is_empty() {
         let ws_name = |s: &Value| {
@@ -603,7 +537,6 @@ pub(crate) fn ls(args: &LsArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32
             !args.needs || needs_you(s)
         });
     }
-    // A hub from before usage has no /api/usage: the listing stands.
     let usage = conn.blocking_call("GET", "/api/usage", None).ok();
     let of = |w: &Value| -> Vec<Value> {
         sessions
@@ -612,7 +545,6 @@ pub(crate) fn ls(args: &LsArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32
             .cloned()
             .collect()
     };
-    // Narrowed: only the workspaces with a session left.
     let workspaces: Vec<Value> = workspaces
         .into_iter()
         .filter(|w| !narrowed || !of(w).is_empty())
@@ -718,7 +650,6 @@ pub(crate) fn ls(args: &LsArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32
                 w2 = widths[2],
                 w3 = widths[3],
             );
-            // What a session that needs you waits on.
             if args.needs
                 && let Some(detail) = session
                     .get("agent")
@@ -753,8 +684,6 @@ pub(crate) fn ls(args: &LsArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32
     0
 }
 
-/// `usage: today $1.20 (310k tok), this week $8.95 (2.1M tok)` when the
-/// hub counted any.
 fn usage_footer(usage: &Value) -> Option<String> {
     let total = usage.get("total")?;
     if total
@@ -784,8 +713,6 @@ fn usage_footer(usage: &Value) -> Option<String> {
         part("total")
     ))
 }
-
-// --- new --------------------------------------------------------------------
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct NewArgs {
@@ -851,8 +778,6 @@ pub(crate) struct NewArgs {
     endpoint: EndpointArgs,
 }
 
-/// `path` made absolute against this process's directory (the hub runs
-/// elsewhere), `~` expanded.
 fn absolute(path: &Path) -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let expanded = crate::state::expand_home(path, home.as_deref());
@@ -865,7 +790,6 @@ pub(crate) fn new(args: &NewArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
             print_json(out, &view);
             0
         }
-        // Run inside an agent session whose starts wait on the operator.
         Ok(view) if view.get("waiting").is_some() => {
             let _ = writeln!(
                 out,
@@ -890,8 +814,6 @@ pub(crate) fn new(args: &NewArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
 
 fn new_session(args: &NewArgs, err: &mut dyn Write) -> Result<Value, String> {
     let conn = connect(&args.endpoint)?;
-    // Names address sessions in every other verb: a duplicate would make
-    // both unreachable by name.
     if let Some(name) = &args.name {
         let sessions = conn.blocking_sessions()?;
         if let Some(taken) = sessions
@@ -919,8 +841,6 @@ fn new_session(args: &NewArgs, err: &mut dyn Write) -> Result<Value, String> {
         }
         Err(_) => {
             let folder = args.folder.as_deref().map(absolute).transpose()?;
-            // Check the worktree first: a refused one must not leave an
-            // empty workspace behind.
             if let (Some(task), Some(folder)) =
                 (&args.worktree, folder.as_ref().filter(|f| f.is_dir()))
             {
@@ -976,8 +896,6 @@ fn new_session(args: &NewArgs, err: &mut dyn Write) -> Result<Value, String> {
             "fw hub: warning: this agent runs every tool (shell, edits, network) without asking"
         );
     }
-    // A template that runs in a worktree gets one named after it, unless
-    // --worktree names it.
     let worktree = args.worktree.clone().or_else(|| {
         template
             .as_ref()
@@ -1010,8 +928,6 @@ fn new_session(args: &NewArgs, err: &mut dyn Write) -> Result<Value, String> {
             .collect();
         body["labels"] = Value::Object(labels);
     }
-    // Run inside an agent session: that session opened this one (the
-    // hub links them when it is one of its own).
     if let Ok(opener) = std::env::var(crate::report::SESSION_ENV)
         && !opener.trim().is_empty()
     {
@@ -1023,7 +939,6 @@ fn new_session(args: &NewArgs, err: &mut dyn Write) -> Result<Value, String> {
         body["resume"] = json!(crate::hub::RESUME_LATEST);
     }
     if body.get("resume").is_some() {
-        // A template's first prompt is for a new conversation.
         if args.launch.prompt_text()?.is_some() {
             return Err("a resumed conversation takes no --prompt: send it once it is up".into());
         }
@@ -1047,10 +962,6 @@ fn new_session(args: &NewArgs, err: &mut dyn Write) -> Result<Value, String> {
     Ok(view)
 }
 
-/// Copy `template`'s launch options into `body`: only those a `kind`
-/// session takes. `--kind` may override the template's kind; then only
-/// the prompt carries over (a Claude model or permission mode is not
-/// Codex's, and a shell takes neither).
 fn template_options(template: &Value, kind: &str, body: &mut Value) {
     let same = template.get("kind").and_then(Value::as_str) == Some(kind);
     let keys: &[&str] = match kind {
@@ -1066,8 +977,6 @@ fn template_options(template: &Value, kind: &str, body: &mut Value) {
     }
 }
 
-/// `raw` percent-escaped for a URL query value (RFC 3986 unreserved
-/// characters kept).
 pub(crate) fn query_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
@@ -1080,12 +989,6 @@ pub(crate) fn query_escape(raw: &str) -> String {
     out
 }
 
-/// The folder of `workspace` that `query` names: a path (relative to this
-/// directory) that is one of its folders, else a folder's label or
-/// directory name (unique). A path naming none of them is passed on for
-/// the hub to refuse.
-/// The folders of this hub's own workspaces (not other machines') whose
-/// label or directory name is `name`.
 pub(crate) fn folders_named(workspaces: &[Value], name: &str) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = workspaces
         .iter()
@@ -1133,8 +1036,6 @@ pub(crate) fn pick_folder(workspace: &Value, query: &Path) -> Result<PathBuf, St
     }
 }
 
-// --- import -----------------------------------------------------------------
-
 #[derive(Debug, clap::Args)]
 pub(crate) struct ImportArgs {
     /// VS Code multi-root workspace files (*.code-workspace).
@@ -1155,7 +1056,6 @@ pub(crate) struct ImportArgs {
     state: StateDirArg,
 }
 
-/// `fw hub import`: every file is tried; exit 1 when any failed.
 pub(crate) fn import(args: &ImportArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if args.name.is_some() && args.files.len() > 1 {
         return fail(err, "--name names one workspace: give a single file");
@@ -1181,7 +1081,6 @@ pub(crate) fn import(args: &ImportArgs, out: &mut dyn Write, err: &mut dyn Write
             Ok(report) => print_import(&report, out, err),
             Err(message) => {
                 failed = true;
-                // Most refusals already name the file.
                 let named = path
                     .as_ref()
                     .is_ok_and(|p| message.contains(&*p.to_string_lossy()));
@@ -1196,8 +1095,6 @@ pub(crate) fn import(args: &ImportArgs, out: &mut dyn Write, err: &mut dyn Write
     i32::from(failed)
 }
 
-/// An import report for humans: what was made, each folder (git or plain),
-/// and every entry skipped with why.
 fn print_import(report: &Value, out: &mut dyn Write, err: &mut dyn Write) {
     let workspace = &report["workspace"];
     let verb = if report["created"].as_bool() == Some(true) {
@@ -1215,7 +1112,6 @@ fn print_import(report: &Value, out: &mut dyn Write, err: &mut dyn Write) {
     let folders = workspace["folders"].as_array().cloned().unwrap_or_default();
     for folder in &folders {
         let path = str_field(folder, "path");
-        // A label that only repeats the directory's name adds nothing.
         let label = match folder.get("name").and_then(Value::as_str) {
             Some(name) if Some(name) != Path::new(path).file_name().and_then(|n| n.to_str()) => {
                 format!("  ({name})")
@@ -1253,17 +1149,12 @@ fn print_import(report: &Value, out: &mut dyn Write, err: &mut dyn Write) {
     }
 }
 
-// --- send / read / kill -----------------------------------------------------
-
 #[derive(Debug, clap::Args)]
 pub(crate) struct SessionArg {
     /// Session id, unique id prefix, or name.
     session: String,
 }
 
-/// The session `query` names, as `(id, record)`.
-/// The session `query` names on `conn` (id, unique id prefix, or name):
-/// `(id, record)`.
 pub(crate) fn find_session(conn: &Endpoint, query: &str) -> Result<(String, Value), String> {
     let sessions = conn.blocking_sessions()?;
     let session = resolve(&sessions, query, "session")?;
@@ -1325,8 +1216,6 @@ pub(crate) fn send(args: &SendArgs, out: &mut dyn Write, err: &mut dyn Write) ->
     }
 }
 
-/// A pasted text's final line break, as the Enter that follows the paste:
-/// inside a bracketed paste it would only add a line to the prompt.
 fn split_final_enter(mut text: String, enter: bool) -> (String, bool) {
     if text.ends_with('\n') {
         text.pop();
@@ -1486,8 +1375,6 @@ pub(crate) struct ConversationsArgs {
     endpoint: EndpointArgs,
 }
 
-/// A folder's past agent conversations: `fw hub new WS --kind K --resume
-/// ID` resumes one.
 pub(crate) fn conversations(
     args: &ConversationsArgs,
     out: &mut dyn Write,
@@ -1625,7 +1512,6 @@ pub(crate) fn relaunch(args: &RelaunchArgs, out: &mut dyn Write, err: &mut dyn W
         }
         return 0;
     }
-    // Running agent sessions wait for a safe point; the rest start now.
     let (running, ended): (Vec<_>, Vec<_>) = found.into_iter().partition(|(_, view)| {
         view["state"] == "running" && matches!(view["kind"].as_str(), Some("claude" | "codex"))
     });
@@ -1654,9 +1540,6 @@ pub(crate) fn relaunch(args: &RelaunchArgs, out: &mut dyn Write, err: &mut dyn W
     relaunch_running(&conn, args, &ids, out, err)
 }
 
-/// Relaunch running agent sessions `ids` (empty: every one) at their next
-/// safe point: update first on --update, and with --wait follow them
-/// until none is left to relaunch.
 fn relaunch_running(
     conn: &Endpoint,
     args: &RelaunchArgs,
@@ -1822,8 +1705,6 @@ pub(crate) struct StartsArgs {
     endpoint: EndpointArgs,
 }
 
-/// `fw hub starts`: a session's start policy and the starts waiting on
-/// the operator; set the policy, or start or decline one.
 pub(crate) fn starts(args: &StartsArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let result = connect(&args.endpoint).and_then(|conn| {
         let (id, session) = find_session(&conn, &args.target.session)?;
@@ -1927,8 +1808,6 @@ pub(crate) struct EndsArgs {
     endpoint: EndpointArgs,
 }
 
-/// `fw hub ends`: the ends an agent session asked for that wait on the
-/// operator, and its own end in progress; approve, decline, or cancel.
 pub(crate) fn ends(args: &EndsArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let result = connect(&args.endpoint).and_then(|conn| {
         let (id, session) = find_session(&conn, &args.target.session)?;
@@ -2066,7 +1945,6 @@ mod tests {
         assert_eq!(id("shell 1").unwrap(), "abc123");
         assert_eq!(id("abc").unwrap(), "abc123");
         assert_eq!(id("ff").unwrap(), "ff0000");
-        // A name wins over an id prefix it also is.
         assert_eq!(id("abd").unwrap(), "e00000");
         let ambiguous = id("build").unwrap_err();
         assert!(
@@ -2095,7 +1973,6 @@ mod tests {
             label(json!({"state": "running", "live": {"pid": 1}, "agent": {"status": "done"}})),
             "running (done)"
         );
-        // The shown state wins over the coarse status.
         assert_eq!(
             label(json!({"state": "running", "live": {"pid": 1},
                          "agent": {"status": "done", "state": "asking"}})),
@@ -2125,7 +2002,6 @@ mod tests {
             "killed (Hangup)"
         );
         assert_eq!(label(json!({"state": "stopped"})), "stopped");
-        // Ended on purpose: by whom, not the hangup.
         let ended = |e: Value| label(json!({"state": "exited", "code": 129, "ended": e}));
         assert_eq!(
             ended(
@@ -2171,8 +2047,6 @@ mod tests {
         ]});
         assert_eq!(folder_list(&ws), ["/code/app", "/notes (Notes, no git)"]);
         assert_eq!(folder_list(&json!({"repos": ["/r"]})), ["/r"]);
-        // A deleted folder is not mistaken for a plain one; a label that
-        // repeats the directory's name is not shown.
         let gone = json!({"folders": [
             {"path": "/code/gone", "git": false, "missing": true, "name": "gone"}
         ]});
@@ -2262,7 +2136,6 @@ mod tests {
         ));
         assert!(!matches_filter(&working, "personal", &words("ws:infra")));
         assert!(!matches_filter(&working, "infrared", &words("is:asking")));
-        // An idle agent rests; a session not running has ended.
         assert!(matches_filter(
             &agent("idle", "idle"),
             "w",

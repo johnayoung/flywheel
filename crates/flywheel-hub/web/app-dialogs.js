@@ -1,11 +1,5 @@
-// flywheel hub web client: the confirm, workspace, and new-session
-// dialogs.
 "use strict";
 
-// --- dialogs: confirm ------------------------------------------------
-
-// `tone: "plain"` for a confirm that destroys nothing (an approval): its
-// button is not styled as a danger.
 function confirmDialog({ kicker, title, body, ok, tone }) {
   const dialog = $("#dlg-confirm");
   $("#confirm-kicker").textContent = kicker || "confirm";
@@ -14,10 +8,6 @@ function confirmDialog({ kicker, title, body, ok, tone }) {
   $("#confirm-ok").textContent = ok || "Confirm";
   $("#confirm-ok").classList.toggle("danger", tone !== "plain");
   dialog.returnValue = "";
-  // Last in the document, as it is in the top layer: opened over another
-  // modal (the Commit dialog's "Ask the agent"), tools that take the
-  // topmost modal from document order (Playwright, some assistive tech)
-  // otherwise treat its buttons as inert.
   if (document.body.lastElementChild !== dialog) document.body.append(dialog);
   dialog.showModal();
   $("#confirm-ok").focus();
@@ -26,16 +16,9 @@ function confirmDialog({ kicker, title, body, ok, tone }) {
   });
 }
 
-// --- dialogs: relaunch ----------------------------------------------
-
-// Relaunch running agent sessions in place at their next safe point
-// (`fw hub relaunch`): `ids` (one, or a sidebar selection, on any
-// machine), else every one on this machine (`--all`); Claude Code updated
-// first on the checkbox (on each one's machine).
 async function relaunchAllDialog(ids) {
   document.body.classList.remove("side-open");
   const dialog = $("#dlg-relaunch-all");
-  // Running its agent (not a plain shell an agent came back as).
   const running = (s) => s && s.state === "running" && isAgent(s) && !s.fallback_command;
   const all = !ids;
   const agents = all
@@ -67,7 +50,6 @@ async function relaunchAllDialog(ids) {
   if (!ok) return;
   const update = $("#rla-update").checked;
   if (update) commands.toast("Updating Claude Code...");
-  // One call per machine, each to the hub that owns its sessions.
   const byMachine = new Map();
   for (const s of agents) {
     const m = s.machine || "";
@@ -87,19 +69,14 @@ async function relaunchAllDialog(ids) {
   refresh();
 }
 
-// Close buttons inside dialogs, and focus return to the terminal.
 document.querySelectorAll("dialog").forEach((dialog) => {
   dialog.addEventListener("click", (event) => {
     if (event.target.closest("[data-close]")) dialog.close("cancel");
-    // A click on the backdrop lands on the dialog element itself.
     if (event.target === dialog) dialog.close("cancel");
   });
   dialog.addEventListener("close", () => returnFocus());
 });
 
-// Where keys go once a dialog closes: back into the drawer it was opened
-// from while that drawer stays open (keys typed into the terminal behind
-// it would go unseen, and Esc must close the drawer), else the terminal.
 function returnFocus() {
   if (document.querySelector("dialog[open]")) return;
   const drawer = review.isOpen() ? $("#review") : flywheel.isOpen() ? $("#flywheel") : commands.isOpen() ? $("#commands") : null;
@@ -107,12 +84,8 @@ function returnFocus() {
   else focusTerminal();
 }
 
-// --- dialogs: workspace ----------------------------------------------
-
 const wsForm = $("#workspace-form");
-// "Import VS Code workspace" (import.js), inside this dialog.
 const importer = window.FwHubImport({ $, el, api, refresh, rememberWorkspace, basename, workspaceById });
-// The first run (onboarding.js): the start screen's ways in, the tour.
 const onboarding = window.FwHubOnboarding({
   $, el, icon, api, refresh, rememberWorkspace, basename,
   prefs: settings,
@@ -125,10 +98,8 @@ const onboarding = window.FwHubOnboarding({
 settings.onChange((ids) => {
   if (ids.includes("keyboard.tour")) renderMain();
 });
-let wsEditing = null; // workspace being edited, or null for create
+let wsEditing = null;
 let checkSeq = 0;
-// Completion, the folder browser, and suggestions (folders.js), over the
-// dialog's machine's directories.
 const folders = window.FwHubFolders({
   $, el, icon, api, basename,
   rows: () => [...$("#repo-rows").children],
@@ -136,7 +107,6 @@ const folders = window.FwHubFolders({
   addFolders: (paths, origin) => addFolders(paths, origin),
 });
 
-// `value`: a path, or a workspace folder {path, name}.
 function repoRow(value) {
   const folder = typeof value === "object" && value ? value : { path: value || "" };
   const input = el("input", {
@@ -183,7 +153,6 @@ function repoRow(value) {
     clearTimeout(timer);
     row.dataset.state = input.value.trim() ? "checking" : "empty";
     setVerdict(row, true);
-    // Drop the previous check too: its answer is for the old text.
     row.result = null;
     row.pending = null;
     row.seq = ++checkSeq;
@@ -221,13 +190,8 @@ function addRepoRow(value) {
   return row;
 }
 
-// Add folder paths (from the browser or a suggestion): the first fills
-// `origin` (the row the browser opened from) when it is empty -- with no
-// origin, the first empty row -- the rest become rows after it. A folder
-// already listed is skipped, and the toast says so.
 function addFolders(paths, origin) {
   const rows = [...$("#repo-rows").children];
-  // "Select this folder" from a row's browser replaces what the row says.
   let empty = origin && (!origin.input.value.trim() || paths.length === 1) ? origin : null;
   if (!origin) empty = rows.find((row) => !row.input.value.trim()) || null;
   const listed = new Set();
@@ -281,8 +245,6 @@ async function checkRow(row) {
   row.pending = api("GET", `/api/folders/check?path=${encodeURIComponent(raw)}`)
     .then((result) => {
       if (row.seq !== seq) return row.pending;
-      // A folder the workspace already has may stay while it is gone
-      // from disk (the hub keeps it, flagged missing).
       const kept = wsEditing && wsEditing.folders.find((f) => f.path === raw);
       if (!result.ok && kept && kept.missing) {
         result = { ok: true, path: raw, git: false, missing: true };
@@ -305,9 +267,6 @@ async function checkRow(row) {
   return row.pending;
 }
 
-// The check answer for exactly what the row says now: the settled
-// result, the in-flight check, or a fresh one -- never an answer for
-// text the user has since changed.
 function currentCheck(row) {
   const raw = row.input.value.trim();
   if (row.result && row.result.raw === raw) return row.result;
@@ -315,8 +274,6 @@ function currentCheck(row) {
   return row.check();
 }
 
-// A good path's note: where it resolved to, and whether it is a plain
-// folder (repo-only features such as worktrees will not apply).
 function okNote(result, raw) {
   if (result.missing) return "missing on disk (moved or deleted?); kept until you remove it";
   const where = result.path !== raw ? result.path : "";
@@ -354,7 +311,6 @@ function openWorkspaceDialog(workspace) {
   $("#workspace-submit").textContent = workspace ? "Save" : "Create";
   wsForm.name.value = workspace ? workspace.name : "";
   $("#repo-rows").replaceChildren();
-  // Which machine it lives on (its folders are paths there).
   const field = $("#ws-machine-field");
   field.hidden = !machines.any();
   const select = $("#ws-machine");
@@ -368,7 +324,6 @@ function openWorkspaceDialog(workspace) {
   if (workspace) workspace.folders.forEach((f) => addRepoRow(f));
   else addRepoRow("");
   importer.reset(!workspace);
-  // VS Code import reads this machine's files: here only.
   $("#ws-import").hidden = !!workspace || !!select.value;
   folders.reset();
   $("#dlg-workspace").showModal();
@@ -380,8 +335,6 @@ $("#add-repo").addEventListener("click", () => addRepoRow("").input.focus());
 $("#browse-repo").addEventListener("click", () => {
   folders.browse([...$("#repo-rows").children].find((row) => !row.input.value.trim()) || null);
 });
-// Another machine: the folder paths are checked again, there, and its
-// directories browsed and suggested.
 $("#ws-machine").addEventListener("change", () => {
   $("#ws-import").hidden = !!$("#ws-machine").value;
   folders.reset();
@@ -389,17 +342,13 @@ $("#ws-machine").addEventListener("change", () => {
   for (const row of $("#repo-rows").children) if (row.input.value.trim()) checkRow(row);
 });
 
-// The machine of the workspace on the stage (a new workspace defaults to it).
 const machineOfView = () => (workspaceById(state.view) || {}).machine || null;
 
-// Calls without an id (kinds, folder checks, worktree plans, a new
-// workspace) go to the machine the open dialog is about.
 machines.setContext(() => {
   if ($("#dlg-workspace").open) return wsEditing ? wsEditing.machine || null : $("#ws-machine").value || null;
   if ($("#dlg-session").open) return (workspaceById($("#session-workspace").value) || {}).machine || null;
   return null;
 });
-// A stale error (name taken, bad path) clears as soon as the form changes.
 wsForm.addEventListener("input", () => {
   $("#workspace-error").textContent = "";
 });
@@ -430,7 +379,6 @@ wsForm.addEventListener("submit", async (event) => {
       bad.input.focus();
       return;
     }
-    // An empty label clears it (the directory name shows).
     const folders = results.map((r, i) => ({ path: r.path, name: rows[i].label.value.trim() }));
     const saved = wsEditing
       ? await api("PATCH", `/api/workspaces/${wsEditing.id}`, { name, folders })
@@ -445,11 +393,8 @@ wsForm.addEventListener("submit", async (event) => {
   }
 });
 
-// --- dialogs: session ------------------------------------------------
-
 const sessionForm = $("#session-form");
 
-// What the dialog's machine can launch (each machine has its own).
 const kindsKey = () => ($("#dlg-session").open ? (workspaceById($("#session-workspace").value) || {}).machine : null) || "";
 async function loadKinds() {
   const key = kindsKey();
@@ -504,14 +449,12 @@ function renderRepoPicker() {
     picker.replaceChildren(legend);
     return;
   }
-  // The folder of the session you are in, then the last one picked here.
   const attached = sessionById(state.attached);
   const paths = workspace.folders.map((f) => f.path);
   const chosen = [
     attached && attached.workspace_id === workspace.id ? (attached.worktree ? attached.worktree.repo : attached.cwd) : null,
     state.repoChoice[workspace.id],
   ].find((path) => path && paths.includes(path)) || paths[0];
-  // Missing folders cannot be opened; they stay listed, disabled.
   const usable = workspace.folders.filter((f) => !f.missing).map((f) => f.path);
   const pick = usable.includes(chosen) ? chosen : usable[0];
   const choices = workspace.folders.map((folder) => {
@@ -533,8 +476,6 @@ function renderRepoPicker() {
     return choice;
   });
   const list = el("div", { className: "repo-list" }, choices);
-  // Many folders (an imported workspace): a filter, and the list scrolls
-  // so the Name field and Launch stay in view.
   const filter = workspace.folders.length > 5
     ? el("input", {
       type: "search",
@@ -552,12 +493,10 @@ function renderRepoPicker() {
           const radio = choice.querySelector("input");
           if (shown && !radio.disabled && !first) first = radio;
         }
-        // Keep the pick among what is shown.
         const checked = choices.find((c) => c.querySelector("input").checked);
         if (first && (!checked || checked.hidden)) first.checked = true;
       },
       onkeydown: (event) => {
-        // Enter launches (the form submits); it must not clear the filter.
         if (event.key === "Escape" && event.target.value) {
           event.preventDefault();
           event.stopPropagation();
@@ -572,7 +511,6 @@ function renderRepoPicker() {
   pickedFolderChanged();
 }
 
-// The worktree fields follow the picked folder (git ones only).
 function pickedFolderChanged() {
   const workspace = workspaceById($("#session-workspace").value);
   const checked = sessionForm.querySelector('input[name="repo"]:checked');
@@ -582,16 +520,11 @@ function pickedFolderChanged() {
   updateSessionPlaceholder();
 }
 
-// The name the hub gives a session started without one (hub.rs
-// default_session_name): its program's file name and the first free
-// number from the workspace's session count + 1.
 function defaultSessionName(workspaceId, kind) {
   const workspace = workspaceById(workspaceId);
   const kinds = (state.kindsBy && state.kindsBy[(workspace && workspace.machine) || ""]) || state.kinds || [];
   const found = kinds.find((k) => k.kind === kind);
   const program = found && found.program ? basename(found.program) : kind;
-  // As the hub numbers them: per program (`claude 1` after two shells),
-  // unique on its machine.
   const machine = (workspace && workspace.machine) || "";
   const sessions = state.sessions.filter((s) => (s.machine || "") === machine);
   let n = sessions.filter((s) => s.workspace_id === workspaceId && s.name.startsWith(`${program} `)).length + 1;
@@ -605,7 +538,6 @@ function updateSessionPlaceholder() {
   $("#session-name").placeholder = worktrees.taskName() || defaultSessionName(workspaceId, kind);
 }
 
-// `place`: preset "Show in" ("pane", "right", "down", "tab").
 async function openSessionDialog(workspaceId, place) {
   if (!state.workspaces.length) {
     openWorkspaceDialog();
@@ -646,8 +578,6 @@ async function openSessionDialog(workspaceId, place) {
   }
 }
 
-// "Show in" means something only for the workspace on the stage, on a
-// screen with splits; another workspace's session opens in its layout.
 function placePickChanged() {
   const usable = !phone() && !!state.view && $("#session-workspace").value === state.view &&
     !!activeTab() && !!focusedPane();
@@ -657,7 +587,6 @@ $("#session-workspace").addEventListener("change", () => {
   launcher.reset($("#session-workspace").value);
   renderRepoPicker();
   placePickChanged();
-  // Another machine launches what is installed there.
   const keep = selectedKind();
   loadKinds().then((kinds) => {
     if ($("#dlg-session").open) renderKinds(kinds, keep);
@@ -668,9 +597,6 @@ $("#repo-picker").addEventListener("input", (event) => {
   if (event.target.matches(".repo-filter")) pickedFolderChanged();
 });
 $("#wt-pick").addEventListener("input", updateSessionPlaceholder);
-// Enter launches from anywhere in the form (radios do not submit on
-// their own).
-// In the prompt, Enter is a new line and Ctrl/Cmd Enter launches.
 sessionForm.addEventListener("keydown", (event) => {
   if (event.key !== "Enter" || event.isComposing || event.target.matches("button, select")) return;
   if (event.target.matches("textarea") && !(event.ctrlKey || event.metaKey)) return;
@@ -681,7 +607,6 @@ sessionForm.addEventListener("keydown", (event) => {
 
 sessionForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  // Enter submits too: the live worktree check's error stands.
   if (worktrees.blocked()) return;
   const workspaceId = $("#session-workspace").value;
   const repoInput = sessionForm.querySelector('input[name="repo"]:checked');

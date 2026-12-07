@@ -1,15 +1,3 @@
-//! https and http on one port: each accepted connection's first byte says
-//! which it is (a TLS ClientHello starts with a handshake record, 0x16; an
-//! HTTP request with a method's letter), so built-in TLS needs no second
-//! listener, and a live handoff passes the one socket it always did.
-//!
-//! With TLS on, plain http from the network reaches only the CA onboarding
-//! page (`/ca`, `server/ca_page.rs`); everything else is redirected to the
-//! same URL over https. This machine (loopback, or its own address as the
-//! source: a local browser, the CLI, `tailscale serve`) and trusted proxies
-//! keep plain http: loopback is already a
-//! secure context, and a proxy terminates TLS itself.
-
 use super::{AppState, Peer};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -24,24 +12,17 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
-/// The first byte of a TLS handshake record.
 const TLS_HANDSHAKE: u8 = 0x16;
 
-/// How a request reached the hub (a request extension the accept loop
-/// sets on every request).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Transport {
-    /// Over the hub's own TLS.
     pub(crate) tls: bool,
 }
 
-/// Whether `request` came over the hub's own TLS.
 pub(crate) fn over_tls(extensions: &axum::http::Extensions) -> bool {
     extensions.get::<Transport>().is_some_and(|t| t.tls)
 }
 
-/// How the listener accepts TLS: the acceptor, and the CA generation
-/// (`TlsServing::ca_epoch`) a connection is bound to.
 #[derive(Clone)]
 pub(crate) struct TlsAccept {
     acceptor: tokio_rustls::TlsAcceptor,
@@ -54,12 +35,8 @@ impl TlsAccept {
     }
 }
 
-/// A TLS connection and the CA generation it was made under: once the CA
-/// rotates, it fails (and so closes) at once, idle or not, so whoever
-/// trusted the old CA must handshake again -- against the new one.
 struct Secured {
     stream: tokio_rustls::server::TlsStream<TcpStream>,
-    /// Resolves when the CA generation moves on from the connection's.
     rotated: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
@@ -68,11 +45,8 @@ impl Secured {
         stream: tokio_rustls::server::TlsStream<TcpStream>,
         mut ca_epoch: watch::Receiver<u64>,
     ) -> Self {
-        // The generation as of now: a rotation between the handshake and
-        // here only costs a reconnect.
         let epoch = *ca_epoch.borrow_and_update();
         let rotated = Box::pin(async move {
-            // A dropped sender (the hub going away) is no rotation.
             if ca_epoch.wait_for(|now| *now != epoch).await.is_err() {
                 std::future::pending::<()>().await;
             }
@@ -80,7 +54,6 @@ impl Secured {
         Self { stream, rotated }
     }
 
-    /// An error once the CA has rotated; otherwise wakes `cx` when it does.
     fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
         match self.rotated.as_mut().poll(cx) {
             Poll::Ready(()) => Err(io::Error::new(
@@ -93,26 +66,19 @@ impl Secured {
 }
 
 enum Stage {
-    /// Waiting for the first byte.
     Sniffing(TcpStream, TlsAccept),
     Handshake(Box<tokio_rustls::Accept<TcpStream>>, watch::Receiver<u64>),
     Plain(TcpStream),
     Tls(Box<Secured>),
-    /// The handshake failed (reported once; every later call fails too).
     Failed,
 }
 
-/// An accepted connection that becomes plain TCP or TLS on its first
-/// read. `secure` is set once that is known, before any request on it is
-/// read.
 pub(crate) struct Sniffed {
     state: Stage,
     secure: Arc<OnceLock<bool>>,
 }
 
 impl Sniffed {
-    /// `stream`, served over TLS when `acceptor` is given and the client
-    /// starts a handshake.
     pub(crate) fn new(
         stream: TcpStream,
         acceptor: Option<TlsAccept>,
@@ -134,7 +100,6 @@ impl Sniffed {
         )
     }
 
-    /// Drive the sniff and the handshake until the stream is usable.
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             match &mut self.state {
@@ -237,8 +202,6 @@ impl AsyncWrite for Sniffed {
     }
 }
 
-/// What plain http from the network may reach when TLS is on: the CA
-/// onboarding page and the static files it uses.
 pub(crate) fn plain_http_allowed(path: &str) -> bool {
     path == "/ca"
         || path.starts_with("/ca/")
@@ -246,9 +209,6 @@ pub(crate) fn plain_http_allowed(path: &str) -> bool {
         || path.starts_with("/assets/vendor/fonts/")
 }
 
-/// Middleware: with TLS on, plain http from a client on the network gets
-/// the CA page or a redirect to https (308: the method and body are kept);
-/// loopback and trusted proxies pass.
 pub(super) async fn plain_http_policy(
     State(app): State<AppState>,
     request: Request,
@@ -266,9 +226,6 @@ pub(super) async fn plain_http_policy(
                 p.local.map(|l| l.ip().to_canonical()),
             )
         });
-    // No connect info: an in-process caller, this machine. Our own address
-    // as the source is this machine too (the CLI reaching a LAN bind): that
-    // traffic never leaves it.
     let local = peer.is_none_or(|(ip, own)| {
         ip.is_loopback() || own == Some(ip) || app.options.trusted_proxies.contains(&ip)
     });
@@ -300,7 +257,6 @@ pub(super) async fn plain_http_policy(
     if let Ok(value) = HeaderValue::from_str(&location) {
         response.headers_mut().insert(header::LOCATION, value);
     }
-    // Not cached: turning TLS off again must not leave browsers bouncing.
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

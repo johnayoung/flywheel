@@ -1,25 +1,9 @@
-// flywheel hub: prompt queues. Per agent session, prompts the hub types in
-// on its own, one finished turn at a time ("when it's done, then do X"):
-// never while the agent is blocked on a prompt, someone types into it, or
-// a fan-out grading or review action uses it. The hub that owns the
-// session keeps the queue (GET/POST /api/sessions/{id}/queue, .../items/
-// {item} PATCH/DELETE, .../move, .../pause|resume|clear); a machine's
-// sessions are reached through this hub's proxy like every session call.
-//
-// Here: the drawer (a full-screen sheet on a phone) with the add form,
-// the waiting items (drag to reorder on desktop, up/down buttons
-// everywhere), edit and remove, pause/resume, and the delivered history
-// with each delivery's time; the header pill and the row chip with the
-// waiting count; Compose's "Queue" button; palette items; and stalled
-// queues as Needs-you rows. app-base.js creates it with its helpers.
 "use strict";
 
 window.FwHubQueue = function (ctx) {
   const { $, el, icon, api, age, state, sessionById, isAgent } = ctx;
   const toast = (...args) => ctx.toast(...args);
 
-  // How often an open drawer re-reads its queue (why the next one waits
-  // changes with time: typing windows, settling).
   const POLL_MS = 2500;
   const NARROW = "(max-width: 760px)";
   const WHEN_LABEL = {
@@ -34,24 +18,22 @@ window.FwHubQueue = function (ctx) {
   const text = $("#q-text");
   const when = $("#q-when");
   const ui = {
-    id: null, // the session whose queue is open
-    view: null, // its last GET
+    id: null,
+    view: null,
     seq: 0,
     timer: 0,
-    editing: null, // item id being edited
-    editFor: null, // the session it belongs to
-    editText: null, // { text, when } typed into the editor so far
-    leasedAt: 0, // when the hub was last told it is open
-    dragged: null, // item id being dragged
-    briefs: new Map(), // session id -> last seen brief (JSON), to refetch on change
+    editing: null,
+    editFor: null,
+    editText: null,
+    leasedAt: 0,
+    dragged: null,
+    briefs: new Map(),
   };
 
   const brief = (session) => (session && session.queue) || null;
   const pendingOf = (session) => (brief(session) ? brief(session).pending || 0 : 0);
   const stalledOf = (session) => (brief(session) && brief(session).stalled) || null;
   const canQueue = (session) => isAgent(session);
-
-  // --- the API ---------------------------------------------------------------
 
   async function load() {
     const id = ui.id;
@@ -68,7 +50,6 @@ window.FwHubQueue = function (ctx) {
     }
   }
 
-  // Run `call` against the open queue; the answer is the new view.
   async function act(call, failure) {
     const id = ui.id;
     try {
@@ -85,7 +66,6 @@ window.FwHubQueue = function (ctx) {
     }
   }
 
-  // Queue `prompt` for session `id` (Compose's "Queue", the drawer's form).
   async function add(id, prompt, trigger) {
     const session = sessionById(id);
     if (!canQueue(session)) {
@@ -110,8 +90,6 @@ window.FwHubQueue = function (ctx) {
 
   const itemPath = (id, item) => `/api/sessions/${id}/queue/items/${item}`;
 
-  // An open editor keeps its item back on the hub (a lease renewed while
-  // it stays open), so the trigger cannot send the text being changed.
   function lease(id, item, editing) {
     if (!id || !item) return;
     if (editing) ui.leasedAt = Date.now();
@@ -138,8 +116,6 @@ window.FwHubQueue = function (ctx) {
   const remove = (item) => act((id) => api("DELETE", itemPath(id, item)), "Not removed");
   const setPaused = (paused, id = ui.id) =>
     act(() => api("POST", `/api/sessions/${id}/queue/${paused ? "pause" : "resume"}`, {}), paused ? "Not paused" : "Not resumed");
-
-  // --- the drawer ------------------------------------------------------------
 
   function isOpen() {
     return !!ui.id;
@@ -347,7 +323,6 @@ window.FwHubQueue = function (ctx) {
     );
   }
 
-  // A stored watch filter as the words that make it (eventlog.rs).
   function filterText(f) {
     const words = [];
     const field = (name, values) => values && values.length && words.push(`${name}=${values.join("|")}`);
@@ -362,8 +337,6 @@ window.FwHubQueue = function (ctx) {
     return words.join(" ");
   }
 
-  // The watches that queue prompts here, each with its filter, how often
-  // it fired, and a way to disarm it.
   function renderWatches(view) {
     const watches = (view && view.watches) || [];
     $("#q-watches").hidden = !watches.length;
@@ -416,8 +389,6 @@ window.FwHubQueue = function (ctx) {
     renderWatches(view);
     const waiting = view.items.filter((i) => i.state !== "delivered");
     const delivered = view.items.filter((i) => i.state === "delivered").reverse();
-    // The item being edited went (sent before the edit was saved, or
-    // removed elsewhere): say so, and keep the edit to queue as new.
     if (ui.editing && !waiting.some((i) => i.id === ui.editing && i.state === "pending")) {
       const was = view.items.find((i) => i.id === ui.editing);
       const edit = ui.editText;
@@ -433,8 +404,6 @@ window.FwHubQueue = function (ctx) {
           : [],
       });
     }
-    // A poll never redraws an open editor under the user's fingers (its
-    // text would go); the list catches up once it is saved or cancelled.
     const active = document.activeElement;
     const typingHere = ui.editing && active && list.contains(active) && !!active.closest(".q-edit") &&
       waiting.some((i) => i.id === ui.editing && i.state === "pending");
@@ -446,7 +415,6 @@ window.FwHubQueue = function (ctx) {
     $("#q-hint").textContent = `Not sent while someone typed in the last ${view.typing_quiet_secs}s.`;
   }
 
-  // Desktop: drop a dragged item before or after the row under it.
   list.addEventListener("dragover", (event) => {
     if (!ui.dragged) return;
     const row = event.target.closest(".q-item");
@@ -468,7 +436,6 @@ window.FwHubQueue = function (ctx) {
     const target = Number(row.dataset.pos);
     if (!from || !target) return;
     const after = row.classList.contains("drop-after");
-    // The position among the waiting items once the dragged one is out.
     let position = target + (after ? 1 : 0);
     if (from.position < position) position -= 1;
     if (position !== from.position) move(dragged, Math.max(1, position));
@@ -501,8 +468,6 @@ window.FwHubQueue = function (ctx) {
       $("#q-form").requestSubmit();
     }
   });
-  // Grows with what is typed (up to its CSS max), so no line scrolls out
-  // of sight above.
   const fit = () => {
     text.style.height = "auto";
     text.style.height = `${text.scrollHeight + 2}px`;
@@ -529,8 +494,6 @@ window.FwHubQueue = function (ctx) {
     }
   });
 
-  // --- the header, rows, palette, Needs you ------------------------------------
-
   function renderPill() {
     const pill = $("#queue-toggle");
     const session = sessionById(state.attached);
@@ -545,8 +508,6 @@ window.FwHubQueue = function (ctx) {
     pill.setAttribute("aria-pressed", ui.id === session.id ? "true" : "false");
   }
 
-  // Called on every render: the pill, and an open drawer re-read when its
-  // session's queue changed on the hub.
   function renderHeader() {
     renderPill();
     for (const session of state.sessions) {
@@ -598,7 +559,6 @@ window.FwHubQueue = function (ctx) {
     }
   }
 
-  // Sessions whose queue stalled (Needs you).
   function attention() {
     return state.sessions.filter((s) => stalledOf(s));
   }

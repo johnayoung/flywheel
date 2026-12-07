@@ -1,36 +1,11 @@
-//! The close checklist: what ending a session leaves behind in its
-//! directory, and the cleanups that lose nothing.
-//!
-//! Before an end (`end_session` with `dry_run`, `fw hub close --dry-run`)
-//! the checklist says whether its branch is merged into its base (by
-//! ancestry, or every patch of it), its uncommitted and untracked files,
-//! its build output, and who else works there. The end may carry choices:
-//!
-//! * **remove** the worktree: only when it has no uncommitted or
-//!   untracked files and no other session works in it; ignored files
-//!   (build output) go with it; its branch is deleted only when its base
-//!   has every commit of it, else kept. Never forced.
-//! * **clean** the build: deletes the worktree's own `target/` (a Cargo
-//!   project's, ignored by git, not a symlink). Never `cargo clean`: that
-//!   follows a shared `CARGO_TARGET_DIR` into every worker's cache.
-//! * **report**: the session's final status file, copied into the hub's
-//!   `reports/` before anything is removed, shown after the end.
-//!
-//! Choices are applied after the session ended (nothing runs then), each
-//! checked again against a fresh checklist: one that no longer holds is
-//! refused, with why, and kept. The outcome is the end record's `close`.
-
 use crate::git;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// How long sizing one directory may take before it answers "at least".
 const SIZE_BUDGET: Duration = Duration::from_secs(60);
-/// Untracked paths a checklist lists (the rest counted).
 const UNTRACKED_LISTED: usize = 20;
 
-/// What to do with a worktree when its session ends.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorktreeChoice {
@@ -39,7 +14,6 @@ pub enum WorktreeChoice {
     Remove,
 }
 
-/// What to do with build output when its session ends.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BuildChoice {
@@ -48,31 +22,22 @@ pub enum BuildChoice {
     Clean,
 }
 
-/// What to do with the session itself once it ended.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionChoice {
-    /// It stays on the hub, exited, its scrollback attachable.
     #[default]
     Keep,
-    /// Removed from the hub (as the operator's close does): its
-    /// conversation stays on disk, resumable from its folder, and its
-    /// history in telemetry.
     Remove,
 }
 
-/// The choices an end carries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloseChoices {
     #[serde(default)]
     pub worktree: WorktreeChoice,
     #[serde(default)]
     pub build: BuildChoice,
-    /// The final status file (absolute).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<PathBuf>,
-    /// The session itself (`None`: unsaid; an agent's end of a session it
-    /// started defaults to remove).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionChoice>,
 }
@@ -85,7 +50,6 @@ impl CloseChoices {
             && self.session != Some(SessionChoice::Remove)
     }
 
-    /// Only the session's removal: nothing to do in its directory.
     pub fn removes_only(&self) -> bool {
         self.worktree == WorktreeChoice::Keep
             && self.build == BuildChoice::Keep
@@ -93,34 +57,25 @@ impl CloseChoices {
     }
 }
 
-/// A path and its size on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SizedPath {
     pub path: PathBuf,
     pub bytes: u64,
-    /// The walk ran out of time: at least `bytes`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
 }
 
-/// Whether a branch is in its base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Merged {
-    /// Every commit is in the base.
     Ancestor,
-    /// Not by ancestry, but every patch is (squashed or rebased in):
-    /// `commits` of them.
     PatchEquivalent { commits: u32 },
-    /// `commits` with patches the base lacks.
     Unmerged { commits: u32 },
 }
 
-/// What a session's directory holds before it is closed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checklist {
     pub path: PathBuf,
-    /// Its own worktree (the hub's), not a shared checkout.
     pub worktree: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -129,25 +84,19 @@ pub struct Checklist {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged: Option<Merged>,
     pub dirty: u32,
-    /// Untracked files and directories at its top, sized (the first
-    /// [`UNTRACKED_LISTED`]).
     pub untracked: Vec<SizedPath>,
     pub untracked_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<SizedPath>,
-    /// Other sessions in the directory or on the branch (names).
     pub shared_with: Vec<String>,
-    /// Why removing it is refused (`None`: it may be removed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cannot_remove: Option<String>,
-    /// Removing it deletes its branch too (it is merged by ancestry).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removes_branch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cannot_clean: Option<String>,
 }
 
-/// What became of one choice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Outcome {
@@ -156,7 +105,6 @@ pub enum Outcome {
     Refused { why: String },
 }
 
-/// How a session's directory was closed (on its end record).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloseRecord {
     pub checklist: Checklist,
@@ -164,15 +112,11 @@ pub struct CloseRecord {
     pub build: Outcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<crate::reports::ReportRef>,
-    /// Why the report was not kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_error: Option<String>,
-    /// Unix ms.
     pub at: i64,
 }
 
-/// Bytes under `path` (not following symlinks), walking for at most
-/// `budget`.
 pub fn size_of(path: &Path, budget: Duration) -> SizedPath {
     let started = Instant::now();
     let mut bytes = 0u64;
@@ -201,8 +145,6 @@ pub fn size_of(path: &Path, budget: Duration) -> SizedPath {
     }
 }
 
-/// The build output a clean may delete in `dir`: its own `target/`, in a
-/// Cargo project, ignored by git, and not a symlink.
 pub fn build_dir(dir: &Path) -> Result<PathBuf, String> {
     let target = dir.join("target");
     let meta = std::fs::symlink_metadata(&target)
@@ -222,8 +164,6 @@ pub fn build_dir(dir: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// The checklist for `dir`. `worktree`: its hub worktree, if it runs in
-/// one; `shared_with`: the other sessions working there or on its branch.
 pub fn checklist(
     dir: &Path,
     worktree: Option<&crate::git::WorktreeRef>,
@@ -293,7 +233,7 @@ pub fn checklist(
 }
 
 fn gib(bytes: u64) -> String {
-    #[allow(clippy::cast_precision_loss)] // a size in words
+    #[allow(clippy::cast_precision_loss)]
     let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     if gib >= 0.1 {
         format!("{gib:.1} GiB")
@@ -303,7 +243,6 @@ fn gib(bytes: u64) -> String {
 }
 
 impl Checklist {
-    /// In words, for an agent or a terminal.
     pub fn text(&self) -> String {
         let mut lines = vec![format!(
             "{}{}",
@@ -376,9 +315,6 @@ impl Checklist {
     }
 }
 
-/// Apply `choices` to `dir` against a fresh checklist (the session has
-/// ended); the report is copied first. `state_dir`, `name`: where the
-/// report copy goes; `roots`: where it may be read from.
 #[allow(clippy::too_many_arguments)]
 pub fn apply(
     choices: &CloseChoices,
@@ -486,8 +422,6 @@ mod tests {
         );
     }
 
-    /// A repo with `main`, and a worktree on `feat` cut from it with one
-    /// commit; the worktree's ref.
     fn fixture(root: &Path) -> crate::git::WorktreeRef {
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -639,7 +573,6 @@ mod tests {
     fn the_report_is_kept_before_the_worktree_goes() {
         let dir = tempfile::tempdir().unwrap();
         let w = fixture(dir.path());
-        // A committed status file: the tree stays clean.
         std::fs::write(w.path.join("STATUS.md"), "# Done\n\nall of it\n").unwrap();
         git(&w.path, &["add", "STATUS.md"]);
         git(&w.path, &["commit", "-q", "-m", "status"]);

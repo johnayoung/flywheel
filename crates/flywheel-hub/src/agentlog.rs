@@ -1,28 +1,3 @@
-//! Reading agent transcripts: one parser and one tail for every consumer.
-//!
-//! Claude Code writes `<config>/projects/<dir>/<conversation>.jsonl`;
-//! Codex writes `<codex home>/sessions/YYYY/MM/DD/rollout-*.jsonl`. Both
-//! are JSON Lines appended to while the agent runs. [`JsonlTail`] reads
-//! such a file incrementally from a byte offset (bounded per line, a
-//! replaced or truncated file read again from the start); [`parse`] turns
-//! one line into typed [`Event`]s. The commands drawer
-//! ([`crate::transcript`]), token usage ([`crate::usage`]), and search and
-//! the transcript viewer ([`crate::search`]) each project the events they
-//! need.
-//!
-//! What the parser decides for every consumer:
-//!
-//! * a Claude line on a sidechain (a subagent's turn) reports only its
-//!   usage, never its text or tool calls;
-//! * a Claude line's id is its `uuid` (else `message.id`); a line with
-//!   neither has no text or tool calls; the usage of one API response is
-//!   keyed by `message.id` (else `uuid`), so repeats replace each other;
-//! * a Codex item's id is its `id` (else `call_id`), else `@<offset>` (the
-//!   line's byte offset: rollouts do not write message ids, and several
-//!   items can share a millisecond);
-//! * context Codex injects as user messages (`<environment_context>`,
-//!   `<user_instructions>`) is not the user's words and is dropped.
-
 mod tail;
 
 pub use tail::{JsonlTail, Read};
@@ -31,13 +6,9 @@ use crate::usage::{CodexTotals, Tokens, Turn};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// A transcript line longer than this is skipped unread (tool output, not
-/// a message worth keeping).
 pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
-/// Read size per syscall.
 pub const READ_CHUNK: usize = 256 * 1024;
 
-/// Which agent's file format a transcript is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Format {
@@ -45,7 +16,6 @@ pub enum Format {
     Codex,
 }
 
-/// Who wrote a transcript message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -53,77 +23,54 @@ pub enum Role {
     Assistant,
 }
 
-/// What kind of text part a message part is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartKind {
-    /// Claude's `text`.
     Text,
-    /// Codex's `input_text`.
     Input,
-    /// Codex's `output_text`.
     Output,
 }
 
-/// One text part of a message, as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Part {
     pub kind: PartKind,
     pub text: String,
 }
 
-/// What one transcript line says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// The conversation the line belongs to: Claude's `sessionId` (on
-    /// every line), Codex's `session_meta`.
     Session(String),
-    /// The model in use: Claude's on each reply, Codex's `turn_context`
-    /// for the turns that follow.
     Model(String),
-    /// A user's or the assistant's message: its text parts, in order.
     Text {
         role: Role,
         id: String,
         parts: Vec<Part>,
     },
-    /// A tool call: the tool's name and its input as text ([`tool_text`]);
-    /// `call` names it for its result (Claude's `tool_use` id, Codex's
-    /// `call_id`).
     ToolCall {
         id: String,
         name: String,
         input: String,
         call: Option<String>,
-        /// What the call is about, from its input as given (see
-        /// [`tool_subject`]): a command, a file, a pattern, a question.
         subject: Option<String>,
     },
-    /// What a tool call returned (Claude's `tool_result`, Codex's
-    /// `function_call_output`): its output as text, for call `call`.
     ToolResult {
         id: String,
         call: String,
         output: String,
         error: bool,
     },
-    /// One Claude API response's usage.
     Usage(Turn),
-    /// A Codex `token_count` event: the conversation's running totals
-    /// and/or the last call's counts.
     TokenCount {
         total: Option<CodexTotals>,
         last: Option<CodexTotals>,
     },
 }
 
-/// One parsed transcript line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Line {
     pub timestamp: Option<String>,
     pub events: Vec<Event>,
 }
 
-/// Parse one transcript line (`offset`: where it starts in its file).
 pub fn parse(format: Format, value: &Value, offset: u64) -> Line {
     let mut line = Line {
         timestamp: str_of(value, "timestamp").map(str::to_owned),
@@ -144,10 +91,6 @@ fn count(value: &Value, key: &str) -> u64 {
     value.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
-/// A tool's input as text: `key: value` lines for an object (strings as
-/// written, scalars and flat arrays as JSON, a list of objects -- an
-/// AskUserQuestion's questions and their options -- as indented `- key:
-/// value` items), a JSON string's content decoded first.
 pub fn tool_text(input: &Value) -> String {
     match input {
         Value::String(text) => match serde_json::from_str::<Value>(text) {
@@ -164,7 +107,6 @@ pub fn tool_text(input: &Value) -> String {
     }
 }
 
-/// The input keys that say what a call does, most telling first.
 const SUBJECT_KEYS: &[&str] = &[
     "command",
     "cmd",
@@ -178,12 +120,6 @@ const SUBJECT_KEYS: &[&str] = &[
     "prompt",
 ];
 
-/// What a tool call is about, read from its input object (a JSON string
-/// of one too): the top-level value of the most telling key in
-/// [`SUBJECT_KEYS`] (a non-string, such as an argv, as JSON), a
-/// question's first question, else the first top-level string. Only the
-/// object's own keys count: a `command:` line inside a file's content is
-/// not the call's command. `None` for input that is not an object.
 pub fn tool_subject(input: &Value) -> Option<String> {
     let fields = match input {
         Value::String(text) => match serde_json::from_str::<Value>(text) {
@@ -218,11 +154,8 @@ pub fn tool_subject(input: &Value) -> Option<String> {
         })
 }
 
-/// Nesting deeper than this is written as JSON.
 const TOOL_TEXT_DEPTH: usize = 4;
 
-/// `fields` as `key: value` lines, the first starting with `first`, the
-/// rest with `indent`.
 fn fields_text(
     fields: &serde_json::Map<String, Value>,
     first: &str,
@@ -251,8 +184,6 @@ fn fields_text(
         }
     }
 }
-
-// --- Claude Code --------------------------------------------------------
 
 fn claude(value: &Value, events: &mut Vec<Event>) {
     if let Some(session) = str_of(value, "sessionId") {
@@ -329,8 +260,6 @@ fn claude(value: &Value, events: &mut Vec<Event>) {
     }
 }
 
-/// A tool result's content as text: a string as written, or its text
-/// parts joined by newlines (an image part says so).
 fn result_text(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
@@ -348,13 +277,10 @@ fn result_text(content: &Value) -> String {
     }
 }
 
-/// A model that bills (synthetic messages are written as `<synthetic>`).
 fn real_model(model: &str) -> bool {
     !model.is_empty() && !model.starts_with('<')
 }
 
-/// The usage on a Claude Code `assistant` line: `message.usage` with a
-/// real model.
 fn claude_usage(value: &Value, message: &Value) -> Option<Turn> {
     let usage = message.get("usage").filter(|u| u.is_object())?;
     let model = str_of(message, "model").filter(|m| real_model(m))?;
@@ -364,7 +290,6 @@ fn claude_usage(value: &Value, message: &Value) -> Option<Turn> {
             count(split, "ephemeral_5m_input_tokens"),
             count(split, "ephemeral_1h_input_tokens"),
         ),
-        // No split: the default (5-minute) TTL.
         _ => (written, 0),
     };
     let tokens = Tokens {
@@ -388,9 +313,6 @@ fn claude_usage(value: &Value, message: &Value) -> Option<Turn> {
     })
 }
 
-// --- Codex --------------------------------------------------------------
-
-/// Context Codex injects as user messages (not the user's words).
 const CODEX_CONTEXT_PREFIXES: &[&str] = &["<environment_context>", "<user_instructions>"];
 
 fn codex(value: &Value, offset: u64, events: &mut Vec<Event>) {
@@ -419,7 +341,6 @@ fn codex(value: &Value, offset: u64, events: &mut Vec<Event>) {
             Some(payload) => payload,
             None => return,
         },
-        // Older rollouts write the item bare.
         _ => value,
     };
     let id = || {
@@ -490,7 +411,6 @@ fn codex(value: &Value, offset: u64, events: &mut Vec<Event>) {
             let Some(call) = str_of(item, "call_id") else {
                 return;
             };
-            // A JSON string `{"output": ..., "metadata": ...}`, or the text.
             let output = match item.get("output") {
                 Some(Value::String(text)) => serde_json::from_str::<Value>(text)
                     .ok()
@@ -511,8 +431,6 @@ fn codex(value: &Value, offset: u64, events: &mut Vec<Event>) {
     events.push(event);
 }
 
-/// Whether a user message is context Codex injected: its text (parts
-/// joined by newlines) starts, after blanks, with a context tag.
 fn injected_context(parts: &[Part]) -> bool {
     let text = parts
         .iter()
@@ -525,7 +443,6 @@ fn injected_context(parts: &[Part]) -> bool {
         .any(|p| trimmed.starts_with(p))
 }
 
-/// A Codex `token_count` event's counts.
 fn codex_token_count(payload: &Value) -> Option<Event> {
     if str_of(payload, "type")? != "token_count" {
         return None;

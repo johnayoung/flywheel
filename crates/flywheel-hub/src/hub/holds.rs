@@ -1,19 +1,3 @@
-//! The hub's holds (see [`crate::holds`]): what its sessions wait on the
-//! operator for, answering them one at a time or a group at once, and
-//! recording every answer where it is given.
-//!
-//! Where each kind's answer is recorded:
-//! * an agent's start or end request: when the operator approves or
-//!   declines it (`hub/starts.rs`, `hub/endings.rs`);
-//! * an ask (`ask_operator`, or a turn that ended on a question): when
-//!   the session's next prompt arrives, whoever typed or sent it (the
-//!   prompt is the answer; an agent's signed message is `agent:<name>`);
-//! * a permission prompt: when the hub answers it "Yes" (here, or after
-//!   writing a rule), or when a Claude Code request the hub was told of
-//!   moves on (answered in the terminal);
-//! * a manual gate: when its decision is enqueued from the hub
-//!   (`server/autopilot_api.rs`, `server/holds_api.rs`).
-
 use super::starts::running_agent;
 use super::{Hub, HubError};
 use crate::holds::{self, Decision, Hold, HoldKind, NewDecision};
@@ -25,7 +9,6 @@ use crate::status::AgentStatus;
 use crate::telemetry::event::AskKind;
 use std::sync::{Arc, PoisonError};
 
-/// A start request as a hold.
 pub(super) fn start_hold(from: &SessionRecord, pending: &PendingStart) -> Hold {
     let first = pending
         .prompt
@@ -58,7 +41,6 @@ pub(super) fn start_hold(from: &SessionRecord, pending: &PendingStart) -> Hold {
     }
 }
 
-/// An end (or replace) request as a hold; `target` its target's name.
 pub(super) fn end_hold(from: &SessionRecord, pending: &PendingEnd, target: &str) -> Hold {
     let verb = if pending.replace.is_some() {
         "replace"
@@ -79,8 +61,6 @@ pub(super) fn end_hold(from: &SessionRecord, pending: &PendingEnd, target: &str)
     }
 }
 
-/// A stuck lease as a hold: `lease:<lease>:<granted>`, held by the first
-/// session that waits (its owner hears it too).
 pub(super) fn stuck_hold(stuck: &super::leases::Stuck, name_of: &dyn Fn(&str) -> String) -> Hold {
     let span = super::starts::span;
     let typical = stuck.typical_ms.map_or_else(
@@ -118,9 +98,6 @@ pub(super) fn stuck_hold(stuck: &super::leases::Stuck, name_of: &dyn Fn(&str) ->
     }
 }
 
-/// A check watch whose last run says its credentials expired, as a hold:
-/// only the operator can log in again. Alike lapses (same signature)
-/// group, so one login answers every check it broke.
 pub(super) fn credentials_hold(
     watch: &crate::watch::Watch,
     name_of: &dyn Fn(&str) -> String,
@@ -151,11 +128,9 @@ pub(super) fn credentials_hold(
     })
 }
 
-/// The answers to a credentials hold.
 const CRED_RETRY: &str = "logged in";
 const CRED_STOP: &str = "stop watching";
 
-/// The decision on an approval hold.
 pub(super) fn approval_decision(hold: Hold, answer: &str) -> NewDecision {
     NewDecision {
         hold: hold.id,
@@ -171,8 +146,6 @@ pub(super) fn approval_decision(hold: Hold, answer: &str) -> NewDecision {
     }
 }
 
-/// What a permission request asks, in one line, and its cause (the tool
-/// and, for a command, its program).
 fn request_text(request: &Request) -> (String, String) {
     match &request.target {
         Target::Command { command } => {
@@ -200,7 +173,6 @@ fn request_text(request: &Request) -> (String, String) {
     }
 }
 
-/// A permission prompt's decision.
 pub(crate) fn permission_decision(
     record: &SessionRecord,
     request: &Request,
@@ -221,19 +193,13 @@ pub(crate) fn permission_decision(
     }
 }
 
-/// The most of an answer the bus carries (the record keeps it whole).
 const EVENT_ANSWER_CAP: usize = 2000;
 
 impl Hub {
-    /// The decision record.
     pub fn decisions(&self) -> &holds::DecisionStore {
         &self.decisions
     }
 
-    /// Keep `new` (its batch filled in when one was registered for its
-    /// hold) and tell the bus (`decision.made`: the answer, capped,
-    /// never the question). A store that cannot be written is logged: the
-    /// answer itself has gone through.
     pub fn record_decision(&self, mut new: NewDecision) -> Option<Decision> {
         if new.batch.is_none() {
             new.batch = self.take_batch(&new.hold);
@@ -273,13 +239,10 @@ impl Hub {
         self.batches.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The batch registered for `hold`, taken.
     fn take_batch(&self, hold: &str) -> Option<String> {
         self.batches().remove(hold)
     }
 
-    /// Everything this hub's sessions wait on the operator for (manual
-    /// gates are the server's to add).
     pub fn session_holds(&self) -> Vec<Hold> {
         let records: Vec<SessionRecord> = self.store().sessions().to_vec();
         let name_of = |id: &str| {
@@ -316,8 +279,6 @@ impl Hub {
         out
     }
 
-    /// A blocked session's hold: its permission prompt, or the question
-    /// dialog it shows (answered there).
     fn blocked_hold(&self, record: &SessionRecord) -> Option<Hold> {
         let status = self.agent_status(&record.id)?;
         if status.status != AgentStatus::Blocked {
@@ -386,7 +347,6 @@ impl Hub {
         ))
     }
 
-    /// An asking session's hold: what its finished turn asks.
     fn ask_hold(&self, record: &SessionRecord) -> Option<Hold> {
         let snap = self.telemetry().snapshot(&record.id)?;
         if snap.status != "asking" || snap.continued_by.is_some() {
@@ -422,8 +382,6 @@ impl Hub {
         })
     }
 
-    /// Answer the session hold `id` with `answer` (`batch`: the group
-    /// answer it is part of): what became of it.
     pub fn answer_session_hold(
         self: &Arc<Self>,
         id: &str,
@@ -517,7 +475,6 @@ impl Hub {
                 } else {
                     let record = self.store().session(session)?.clone();
                     let folder = Folder::resolve(&record.cwd).map_err(StateError::Invalid)?;
-                    // perms_answer records it, under the request's own id.
                     if let (Some(batch), Some(request)) =
                         (batch, self.perms_request(&record, &folder))
                     {
@@ -534,24 +491,18 @@ impl Hub {
                     }
                 }
             }
-            "ask" => {
-                // Its next prompt is the answer, recorded when it arrives
-                // (the batch waits under this ask's id: a later ask never
-                // takes it).
-                self.send_or_queue(session, answer)
-                    .map(|delivery| match delivery {
-                        crate::queue::Delivery::Pasted { .. } => "sent".to_owned(),
-                        crate::queue::Delivery::Queued { .. } => "queued".to_owned(),
-                    })
-            }
+            "ask" => self
+                .send_or_queue(session, answer)
+                .map(|delivery| match delivery {
+                    crate::queue::Delivery::Pasted { .. } => "sent".to_owned(),
+                    crate::queue::Delivery::Queued { .. } => "queued".to_owned(),
+                }),
             _ => Err(StateError::Invalid(format!(
                 "{} shows a question dialog: answer it in the session",
                 current.session_name.as_deref().unwrap_or("the session")
             ))
             .into()),
         };
-        // Whatever a recorded answer did not take (an ask's waits for its
-        // prompt).
         if prefix != "ask" || done.is_err() {
             self.take_batch(id);
         }
@@ -560,12 +511,6 @@ impl Hub {
         done
     }
 
-    /// A prompt arrived in session `session` (call before the prompt
-    /// reaches telemetry): whether it answers what the session asks, the
-    /// operator's or its lead's message, recorded as the ask's answer when
-    /// it was asking. A relayed one (a watch, a hub notice, a background
-    /// task's result, another session's message) answers nothing: the ask
-    /// stays the operator's.
     pub(crate) fn note_prompt(&self, session: &str, prompt: &str) -> bool {
         let (record, by) = {
             let store = self.store();
@@ -591,14 +536,12 @@ impl Hub {
             };
             (record, by)
         };
-        // Asking, or a relayed prompt's turn holds the ask aside.
         let Some(ask) = self.telemetry().snapshot(session).and_then(|snap| snap.ask) else {
             return true;
         };
         let hold = self.ask_hold(&record);
         let id = format!("ask:{session}:{}", ask.since);
         let batch = self.take_batch(&id);
-        // Batches of this session's earlier asks, answered otherwise.
         self.batches()
             .retain(|key, _| !key.starts_with(&format!("ask:{session}:")));
         self.record_decision(NewDecision {
@@ -620,8 +563,6 @@ impl Hub {
         true
     }
 
-    /// A Claude Code permission request the hub was told of moved on
-    /// without the hub answering it: answered in the terminal.
     pub(crate) fn note_permission_moved_on(&self, session: &str, request: &Request) {
         let Ok(record) = self.store().session(session).cloned() else {
             return;

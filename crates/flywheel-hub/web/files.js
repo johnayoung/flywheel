@@ -1,21 +1,9 @@
-// flywheel hub: files a session's terminal names. A path in the output
-// (`src/main.rs:12`, `./run.sh`, `/abs/notes.md`, `Cargo.toml`) is a link
-// once the hub says it is a file under the session's folders; clicking it
-// opens the file viewer at that line. Protocol: POST
-// /api/sessions/{id}/files/check (which candidates are files), GET
-// /api/sessions/{id}/file?path= (the text). app-base.js creates it.
 "use strict";
 
 window.FwHubFiles = function (ctx) {
   const { el, icon, api, toast, copyText } = ctx;
 
-  // --- finding paths in a line ---------------------------------------------
-
-  // A path: an optional `~/`, `./`, `../`, or `/`, then segments, then an
-  // optional `:line[:col]`. Not glued to a word, a dot, or a URL's `//`.
   const PATH = /(?<![\w.~/:@+-])((?:~\/|\.{1,2}\/|\/)?(?:[\w@+-][\w.@+-]*\/)*[\w@+-][\w.@+-]*)(?::(\d+)(?::\d+)?)?/g;
-  // A file name with an extension, or one of the extensionless names
-  // projects keep at their roots.
   const EXT = /\.[A-Za-z][A-Za-z0-9_-]{0,11}$/;
   const NAMES = new Set(["Makefile", "Dockerfile", "Justfile", "Procfile", "Gemfile", "Rakefile", "LICENSE", "Containerfile"]);
 
@@ -23,7 +11,6 @@ window.FwHubFiles = function (ctx) {
     const found = [];
     for (const match of text.matchAll(PATH)) {
       let path = match[1];
-      // A sentence's full stop is not the extension's.
       const dots = path.match(/\.+$/);
       if (dots && !match[2]) path = path.slice(0, -dots[0].length);
       if (!path || /^\d+(\.\d+)*$/.test(path)) continue;
@@ -36,8 +23,6 @@ window.FwHubFiles = function (ctx) {
     return found;
   }
 
-  // The logical line (wrapped rows joined) holding buffer row `y` (1-based),
-  // with the cell of each string index, so a link may span rows.
   function logicalLine(term, y) {
     const buffer = term.buffer.active;
     let first = y - 1;
@@ -52,7 +37,7 @@ window.FwHubFiles = function (ctx) {
       if (!line) break;
       for (let x = 0; x < line.length; x++) {
         line.getCell(x, cell);
-        if (cell.getWidth() === 0) continue; // a wide character's second half
+        if (cell.getWidth() === 0) continue;
         const chars = cell.getChars() || " ";
         for (let i = 0; i < chars.length; i++) {
           text += chars[i];
@@ -63,12 +48,10 @@ window.FwHubFiles = function (ctx) {
     return { text, cells };
   }
 
-  // --- asking the hub which candidates are files ---------------------------
-
   const FOUND_MS = 60_000;
   const MISSING_MS = 10_000;
-  const known = new Map(); // `${session}\0${path}` -> {found, at}
-  const asking = new Map(); // same key -> Promise
+  const known = new Map();
+  const asking = new Map();
 
   async function check(sessionId, paths) {
     const now = Date.now();
@@ -84,7 +67,6 @@ window.FwHubFiles = function (ctx) {
           wanted.forEach((p, i) => known.set(key(p), { found: answer.files[i] || null, at: Date.now() }));
         })
         .catch(() => {
-          // An older hub (no route) or a dropped link: no links for now.
           wanted.forEach((p) => known.set(key(p), { found: null, at: Date.now() }));
         })
         .finally(() => wanted.forEach((p) => asking.delete(key(p))));
@@ -97,8 +79,6 @@ window.FwHubFiles = function (ctx) {
     return new Set(paths.filter((p) => known.get(key(p))?.found));
   }
 
-  // An xterm link provider for the terminal of the pane whose session is
-  // `sessionOf()`.
   function linkProvider(term, sessionOf) {
     return {
       provideLinks(y, callback) {
@@ -126,15 +106,12 @@ window.FwHubFiles = function (ctx) {
     };
   }
 
-  // --- the viewer ------------------------------------------------------------
-
   const dialog = el("dialog", { className: "sheet fw-run-sheet fv-sheet", id: "dlg-file", "aria-labelledby": "fv-title" });
   document.body.append(dialog);
   const title = el("h2", { id: "fv-title" });
   const meta = el("span", { className: "fw-path fv-meta" });
   const body = el("div", { className: "run-body fv-body", tabIndex: 0 });
   let shownPath = "";
-  // What the viewer shows: the file's text, and whether it is cut short.
   let shownText = null;
   let shownTruncated = false;
   dialog.append(

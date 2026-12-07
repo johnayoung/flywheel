@@ -1,7 +1,3 @@
-//! Specs over HTTP (see [`crate::specs`]): `GET|POST /api/specs` (the
-//! list; start a spec session), `GET /api/specs/{id}` (one, whole), and
-//! `POST /api/specs/{id}/{answer|discuss|submit|approve|resume|retry|withdraw|reopen}`.
-
 use super::{ApiJson, ApiResult, AppState, blocking};
 use crate::agent::SessionKind;
 use crate::hub::HubError;
@@ -34,8 +30,6 @@ pub(super) async fn start(
     ApiJson(body): ApiJson<StartBody>,
 ) -> ApiResult<Response> {
     let hub = Arc::clone(&app.hub);
-    // An agent session's own credential makes it the poster; a login, the
-    // hub token, or a peer is the operator.
     let header = |name: &str| {
         headers
             .get(name)
@@ -71,21 +65,16 @@ pub(super) struct ActBody {
     own: Option<String>,
     #[serde(default)]
     text: String,
-    /// `approve`: the task count the operator confirmed.
     #[serde(default)]
     confirm: Option<usize>,
 }
 
-/// `POST /api/specs/{id}/{action}`: `answer` `{qid, choice?|own?}`,
-/// `discuss` `{qid, text}`, `submit`, `approve` `{confirm}`, `resume`, `retry`,
-/// `withdraw`, or `reopen` (no body).
 pub(super) async fn act(
     State(app): State<AppState>,
     Path((id, action)): Path<(String, String)>,
     raw: axum::body::Bytes,
 ) -> ApiResult<Response> {
     let hub = Arc::clone(&app.hub);
-    // submit, approve, and resume take no body.
     let body: ActBody = if raw.iter().all(u8::is_ascii_whitespace) {
         ActBody::default()
     } else {

@@ -1,14 +1,3 @@
-// End-to-end check of a session's artifacts and saved state in the
-// inspector: an agent's files in its artifacts dir (outside the repo) are
-// listed newest first and open in the file viewer; its saved state shows
-// with a history tab holding every save.
-// Opt-in, like layout.mjs:
-//
-//   node crates/flywheel-hub/e2e/artifacts.mjs [OUT_DIR]
-//
-// Env: FW (default target/debug/fw), PLAYWRIGHT, CHROMIUM, PORT (as
-// layout.mjs). Runs a hub on a temp state dir with a fake `claude` first
-// on PATH; never touches the default state dir or port 7420.
 import { execFileSync, spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import fs from "node:fs";
@@ -47,7 +36,6 @@ fs.mkdirSync(bin);
 const claudeConfig = path.join(tmp, "claude-config");
 fs.mkdirSync(claudeConfig);
 const envDump = path.join(tmp, "claude.env");
-// A fake agent that leaves its environment where the script reads it.
 fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh\nenv > '${envDump}'\necho 'fake claude'\nprintf '> '\nexec cat >/dev/null\n`, { mode: 0o755 });
 const repo = path.join(tmp, "repo");
 fs.mkdirSync(repo);
@@ -56,8 +44,6 @@ const state = path.join(tmp, "state");
 const port = process.env.PORT ? Number(process.env.PORT) : await freePort();
 const base = `http://127.0.0.1:${port}`;
 const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", String(port), "--no-flywheel"], {
-  // HOME: an empty one, so nothing from the user's profile reaches the
-  // hub or its sessions.
   env: { ...process.env, HOME: tmp, PATH: `${bin}:${process.env.PATH}`, SHELL: "/bin/sh", CLAUDE_CONFIG_DIR: claudeConfig, FW_BIN: fw },
   stdio: ["ignore", "ignore", "inherit"],
 });
@@ -94,13 +80,11 @@ try {
   const dir = env.FLYWHEEL_ARTIFACTS;
   check(dir && dir.startsWith(state) && !dir.startsWith(repo), `the agent has an artifacts dir outside the repo (${dir})`);
 
-  // Its files: a review, then a newer note.
   fs.mkdirSync(path.join(dir, "notes"), { recursive: true });
   fs.writeFileSync(path.join(dir, "review-abc.md"), "# Review of abc\nREADY\n");
   await sleep(20);
   fs.writeFileSync(path.join(dir, "notes", "log.txt"), "step 1 done\n");
 
-  // Two saves, as its agent makes them.
   const mcp = async (args) => {
     const response = await fetch(`${base}/api/telemetry/mcp`, {
       method: "POST",
@@ -135,14 +119,12 @@ try {
   const history = await page.locator("#inspector [data-wk=state] a").getAttribute("href");
   await page.screenshot({ path: path.join(out, "inspector-artifacts.png") });
 
-  // A name opens the file viewer on it.
   await page.locator("#inspector .insp-artifact", { hasText: "review-abc.md" }).click();
   await page.waitForFunction(() => /Review of abc/.test(document.body.innerText), null, { timeout: 10000 })
     .then(() => check(true, "an artifact opens in the file viewer"))
     .catch(() => check(false, "an artifact opens in the file viewer"));
   await page.screenshot({ path: path.join(out, "artifact-viewer.png") });
 
-  // The history tab: both saves, newest first.
   const text = await (await desk.request.get(base + history)).text();
   const v2 = text.indexOf("Decided: v2"), v1 = text.indexOf("Decided: v1");
   check(v2 >= 0 && v1 > v2 && /by lead ---/.test(text), `the history holds every save, newest first (${JSON.stringify(text.slice(0, 160))})`);

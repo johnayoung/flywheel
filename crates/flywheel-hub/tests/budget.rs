@@ -1,12 +1,3 @@
-//! The build budget reaching sessions (see `flywheel_hub::budget`): each
-//! gets the pool and its test threads, a variable already in the hub's
-//! environment passes through unchanged, and a session started with the
-//! budget off (or on a hub with it off) gets exactly what it would
-//! without the feature.
-//!
-//! One test, alone in its binary: it sets this process's environment
-//! (the hub's), which nothing else may read meanwhile.
-
 #![cfg(unix)]
 
 mod support;
@@ -26,7 +17,6 @@ fn open(dir: &Path, budget: BudgetConfig) -> Arc<Hub> {
     support::open_hub(options)
 }
 
-/// A workspace of `folder`: its id.
 fn workspace(hub: &Hub, folder: &Path) -> String {
     hub.create_workspace(WorkspaceInput {
         name: Some("budget".into()),
@@ -37,8 +27,6 @@ fn workspace(hub: &Hub, folder: &Path) -> String {
     .id
 }
 
-/// A shell session in `workspace` that writes its environment to `out`
-/// and waits; the environment, once written.
 fn session_env(
     hub: &Arc<Hub>,
     workspace: &str,
@@ -78,7 +66,6 @@ fn session_env(
         .collect()
 }
 
-/// `env` without what names the session itself.
 fn sans_ids(mut env: BTreeMap<String, String>) -> BTreeMap<String, String> {
     for key in [
         "FLYWHEEL_HUB_SESSION",
@@ -97,11 +84,7 @@ fn sessions_take_the_budget_unless_the_hub_env_or_the_session_says_otherwise() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("repo");
     std::fs::create_dir_all(&folder).unwrap();
-    // This process's own setting of a variable wins (an agent session
-    // running these tests may cap its test threads already).
     let theirs = |key: &str| std::env::var(key).ok();
-    // A hub session running these tests exports its own hub's pool; the
-    // hubs built here must start without one.
     // SAFETY: the only test in this binary; no other thread reads the
     // environment while it changes.
     unsafe {
@@ -125,7 +108,6 @@ fn sessions_take_the_budget_unless_the_hub_env_or_the_session_says_otherwise() {
         assert_eq!(got.get(*key), Some(&expected), "{key}");
     }
     assert_eq!(got.get("TERM").map(String::as_str), Some("xterm-256color"));
-    // Off for one session: its environment is a budget-free one.
     let opted_out = sans_ids(session_env(
         &hub,
         &ws,
@@ -158,8 +140,6 @@ fn sessions_take_the_budget_unless_the_hub_env_or_the_session_says_otherwise() {
         assert_eq!(plain.get(key), theirs(key).as_ref(), "{key}");
     }
 
-    // Set in the hub's environment: passed through unchanged, and the
-    // jobserver pair is left alone together.
     // SAFETY: the only test in this binary; no other thread reads the
     // environment while it changes.
     unsafe {

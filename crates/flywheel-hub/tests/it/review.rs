@@ -1,10 +1,3 @@
-//! Review from anywhere, end to end: a worktree agent session in a real
-//! git repo, commits made through its companion shell, the review API
-//! (commits, files, diffs, working tree), the guarded actions (commit all,
-//! push to a bare remote, PR refusals, rebase, merge into the base in the
-//! main checkout, then removing the worktree), and `fw hub review` /
-//! `fw hub merge`.
-
 use crate::support;
 
 use flywheel_hub::remote::RuntimeInfo;
@@ -48,8 +41,6 @@ struct TestHub {
 }
 
 impl TestHub {
-    /// `<tmp>/code/app` (main, one commit, a local identity) with a bare
-    /// `origin` at `<tmp>/remote.git`; `gh` is `tools.gh`.
     async fn start(tools: Tools) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -146,7 +137,6 @@ impl TestHub {
         value
     }
 
-    /// Plan `action`, then run it with the plan's fingerprint.
     async fn act(&self, session: &str, action: &str, body: Value) -> (Value, (StatusCode, Value)) {
         let mut dry = body.clone();
         dry["dry_run"] = json!(true);
@@ -190,7 +180,6 @@ async fn run_cli(args: &[&str]) -> (i32, String, String) {
         .unwrap()
 }
 
-/// Wait until the screen text of `session` holds `needle`.
 async fn screen_shows(hub: &TestHub, session: &str, needle: &str) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -217,7 +206,6 @@ async fn screen_shows(hub: &TestHub, session: &str, needle: &str) {
     }
 }
 
-/// Wait until `cond` holds for the review of `session`.
 async fn review_until(
     hub: &TestHub,
     session: &str,
@@ -263,7 +251,6 @@ async fn a_worktree_session_is_reviewed_committed_pushed_merged_and_removed() {
     let agent_id = agent["id"].as_str().unwrap().to_owned();
     let wt = PathBuf::from(agent["worktree"]["path"].as_str().unwrap());
 
-    // A fresh worktree: nothing to review yet.
     let review = hub.get(&format!("/api/sessions/{agent_id}/review")).await;
     assert_eq!(review["branch"], "feat");
     assert_eq!(review["base"]["name"], "main");
@@ -272,8 +259,6 @@ async fn a_worktree_session_is_reviewed_committed_pushed_merged_and_removed() {
     assert_eq!(review["mergeable"], true);
     assert_eq!(review["agent"]["id"], agent_id);
     assert_eq!(review["remotes"][0]["name"], "origin");
-    // A base that names nothing is an error, not "nothing to review"; so
-    // is the diff of a path the review does not list.
     let (status, body) = hub
         .call(
             reqwest::Method::GET,
@@ -295,7 +280,6 @@ async fn a_worktree_session_is_reviewed_committed_pushed_merged_and_removed() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
-    // Commits made through the companion shell show up as the branch's.
     let (status, sent) = hub
         .post(
             &format!("/api/sessions/{agent_id}/companion"),
@@ -312,13 +296,11 @@ async fn a_worktree_session_is_reviewed_committed_pushed_merged_and_removed() {
     assert_eq!(review["commits"][0]["subject"], "feat: main");
     assert_eq!(review["committed"]["files"][0]["path"], "main.rs");
     assert_eq!(review["committed"]["files"][0]["insertions"], 1);
-    // The companion reviews the same worktree, against the same base.
     let from_companion = hub.get(&format!("/api/sessions/{companion}/review")).await;
     assert_eq!(from_companion["base"]["name"], "main");
     assert_eq!(from_companion["agent"]["id"], agent_id);
     assert_eq!(from_companion["commits"], review["commits"]);
 
-    // Working-tree changes, apart from the committed ones.
     std::fs::write(wt.join("README"), "one\nTWO\n").unwrap();
     std::fs::write(wt.join("notes.txt"), "remember\n").unwrap();
     let review = hub.get(&format!("/api/sessions/{agent_id}/review")).await;
@@ -362,7 +344,6 @@ async fn a_worktree_session_is_reviewed_committed_pushed_merged_and_removed() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
 
-    // Asking the agent pastes the prompt into it (the stand-in echoes).
     let (status, ask) = hub
         .post(
             &format!("/api/sessions/{companion}/review/ask"),
@@ -382,8 +363,6 @@ async fn a_worktree_session_is_reviewed_committed_pushed_merged_and_removed() {
     assert_eq!(ask["paste"]["ran"], true);
     screen_shows(&hub, &agent_id, "Write a commit message").await;
 
-    // Commit all names a secret it leaves out by default; `exclude` (here
-    // none) says exactly what is left out.
     std::fs::write(wt.join(".env"), "TOKEN=x\n").unwrap();
     let (status, plan) = hub
         .post(
@@ -408,7 +387,6 @@ async fn a_worktree_session_is_reviewed_committed_pushed_merged_and_removed() {
     assert!(plan.get("excluded").is_none(), "{plan}");
     std::fs::remove_file(wt.join(".env")).unwrap();
 
-    // Commit all: no fingerprint, nothing runs; a stale one is refused.
     let (status, refused) = hub
         .post(
             &format!("/api/sessions/{agent_id}/review/commit"),
@@ -442,7 +420,6 @@ async fn a_worktree_session_is_reviewed_committed_pushed_merged_and_removed() {
     );
     assert_eq!(git(&wt, &["status", "--porcelain"]), "");
 
-    // A PR before pushing, and without gh: both refused, saying why.
     let (status, plan) = hub
         .post(
             &format!("/api/sessions/{agent_id}/review/pr"),
@@ -455,7 +432,6 @@ async fn a_worktree_session_is_reviewed_committed_pushed_merged_and_removed() {
         "{plan}"
     );
 
-    // Push: the exact command, then the branch on the bare remote.
     let (plan, (status, done)) = hub.act(&agent_id, "push", json!({})).await;
     assert_eq!(
         plan["commands"][0]["display"],
@@ -520,7 +496,6 @@ async fn a_worktree_session_is_reviewed_committed_pushed_merged_and_removed() {
     );
     assert_eq!(plan["defaults"]["base"], "main");
 
-    // The base moved on: merge refused until rebased.
     std::fs::write(hub.repo().join("main.txt"), "m\n").unwrap();
     git(&hub.repo(), &["add", "main.txt"]);
     git(&hub.repo(), &["commit", "-q", "-m", "main moves"]);
@@ -539,8 +514,6 @@ async fn a_worktree_session_is_reviewed_committed_pushed_merged_and_removed() {
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
 
-    // `fw hub merge --rebase --yes --remove-worktree` rebases, merges,
-    // and removes the worktree (and the companion) with its merged branch.
     let state = hub.state_dir();
     let (code, out, err) = run_cli(&["review", "feat", "--state-dir", &state]).await;
     assert_eq!(code, 0, "{err}");
@@ -553,7 +526,6 @@ async fn a_worktree_session_is_reviewed_committed_pushed_merged_and_removed() {
         run_cli(&["review", "feat", "--diff", "README", "--state-dir", &state]).await;
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("+TWO"), "{out}");
-    // Without --yes and no terminal: the plan only.
     let (code, out, err) = run_cli(&["merge", "feat", "--state-dir", &state]).await;
     assert_eq!(code, 1, "{out}");
     assert!(err.contains("--rebase"), "{err}");
@@ -654,8 +626,6 @@ async fn merge_is_refused_while_the_main_checkout_is_dirty_or_off_base() {
         git(&hub.repo(), &["rev-parse", "other"])
     );
 
-    // A session in the main checkout (no worktree) reviews against its
-    // upstream; merging is not offered there.
     git(&hub.repo(), &["checkout", "-q", "main"]);
     let (_, shell) = hub
         .post("/api/sessions", json!({ "workspace_id": ws }))
@@ -678,7 +648,6 @@ async fn merge_is_refused_while_the_main_checkout_is_dirty_or_off_base() {
             .contains("worktree sessions"),
         "{plan}"
     );
-    // A named base overrides; a flag-looking one is refused.
     let review = hub
         .get(&format!("/api/sessions/{shell}/review?base=main"))
         .await;

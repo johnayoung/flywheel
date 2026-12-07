@@ -1,6 +1,3 @@
-//! The store: the loaded document, its queries and edits, each saved
-//! atomically (rolled back in memory when the save fails).
-
 use super::{
     FolderSpec, LaunchTemplate, MAX_PENDING_ENDS, MAX_PENDING_HANDOFFS, MAX_PENDING_STARTS,
     MAX_TEMPLATES, PendingEnd, PendingHandoff, PendingStart, STATE_FILE, STATE_VERSION,
@@ -17,25 +14,18 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The persisted hub state.
 #[derive(Debug)]
 pub struct HubStore {
     path: PathBuf,
     doc: StateDoc,
-    /// Changes stay in memory (a live handoff: another hub process owns
-    /// the file from the freeze on).
     read_only: bool,
 }
 
 impl HubStore {
-    /// Load `state.json` from `state_dir` (empty when absent), demoting
-    /// sessions left `running` to `stopped`.
     pub fn open(state_dir: &Path) -> Result<Self, StateError> {
         Self::open_keeping(state_dir, &HashSet::new())
     }
 
-    /// [`HubStore::open`], except that the sessions in `live` stay
-    /// `running`: a live handoff brings their processes along.
     pub fn open_keeping(state_dir: &Path, live: &HashSet<String>) -> Result<Self, StateError> {
         let path = state_dir.join(STATE_FILE);
         let persist_err = |message: String| StateError::Persist {
@@ -59,9 +49,6 @@ impl HubStore {
         }
         let migrated = doc.version != STATE_VERSION;
         doc.version = STATE_VERSION;
-        // A layout must never name a session or workspace that is gone (a
-        // hand-edited file, or one written by a hub that crashed between
-        // the two changes).
         let mut pruned = false;
         {
             let StateDoc {
@@ -86,7 +73,6 @@ impl HubStore {
             fanouts.retain(|f| workspaces.iter().any(|w| w.id == f.workspace_id));
             pruned |= fanouts.len() != before;
             for (workspace_id, layout) in layouts.iter_mut() {
-                // Board tabs an older hub saved: the flywheel board is gone.
                 let boards_gone = layout.drop_boards();
                 let mut stale: Vec<String> = Vec::new();
                 for tab in &layout.tabs {
@@ -110,8 +96,6 @@ impl HubStore {
                 }
             }
         }
-        // A folder may have become (or stopped being) a git repo, or
-        // disappeared, since.
         for workspace in &mut doc.workspaces {
             workspace.refresh_disk();
         }
@@ -139,8 +123,6 @@ impl HubStore {
         Ok(store)
     }
 
-    /// Keep changes in memory only (`true`), or write them again
-    /// (`false`, saving what changed meanwhile).
     pub(crate) fn set_read_only(&mut self, read_only: bool) -> Result<(), StateError> {
         let was = std::mem::replace(&mut self.read_only, read_only);
         if was && !read_only {
@@ -187,7 +169,6 @@ impl HubStore {
             .ok_or_else(|| StateError::NotFound(format!("session {id}")))
     }
 
-    /// Create a workspace; `name` and at least one folder are required.
     pub fn create_workspace(&mut self, input: WorkspaceInput) -> Result<Workspace, StateError> {
         let name = validate_name(input.name.as_deref().unwrap_or(""))?;
         self.ensure_unique_name(&name, None)?;
@@ -205,13 +186,10 @@ impl HubStore {
         Ok(workspace)
     }
 
-    /// The workspace named exactly `name`.
     pub fn workspace_named(&self, name: &str) -> Option<&Workspace> {
         self.doc.workspaces.iter().find(|w| w.name == name)
     }
 
-    /// Rename a workspace and/or replace its folders (refused when that
-    /// drops a folder a running session is in).
     pub fn update_workspace(
         &mut self,
         id: &str,
@@ -258,10 +236,6 @@ impl HubStore {
         Ok(updated)
     }
 
-    /// Create workspace `name` with `folders`, or -- with `update` --
-    /// replace the folders of the one already so named (refused, like
-    /// [`Self::update_workspace`], when that drops a folder a running
-    /// session is in). Returns it and whether it was created.
     pub fn import_workspace(
         &mut self,
         name: &str,
@@ -283,8 +257,6 @@ impl HubStore {
         }
     }
 
-    /// Delete a workspace and its (non-running) session records, returning
-    /// the removed session ids. Refused while any of its sessions is running.
     pub fn delete_workspace(&mut self, id: &str) -> Result<Vec<String>, StateError> {
         let index = self.workspace_index(id)?;
         let running = self
@@ -318,10 +290,6 @@ impl HubStore {
         Ok(removed)
     }
 
-    /// Record a newly spawned session: last, or -- a companion shell or a
-    /// reviewer -- right after the session it belongs to and that one's
-    /// other companions and reviewers, so every listing keeps them
-    /// together.
     pub fn insert_session(&mut self, record: SessionRecord) -> Result<(), StateError> {
         self.workspace(&record.workspace_id)?;
         let at = record
@@ -347,8 +315,6 @@ impl HubStore {
         })
     }
 
-    /// Record a running session's exit. A session already recorded stopped
-    /// (the hub hung it up on shutdown) keeps that state.
     pub fn mark_exited(&mut self, id: &str, exit: ExitInfo) -> Result<(), StateError> {
         let Some(session) = self
             .doc
@@ -356,7 +322,6 @@ impl HubStore {
             .iter_mut()
             .find(|s| s.id == id && s.state.is_running())
         else {
-            // Removed, or stopped by shutdown: nothing to record.
             return Ok(());
         };
         session.state = SessionState::Exited {
@@ -366,8 +331,6 @@ impl HubStore {
         self.save()
     }
 
-    /// Record a relaunched session running again (same id, name, and
-    /// place in its workspace). Refused while it still runs.
     pub fn mark_running(&mut self, id: &str) -> Result<SessionRecord, StateError> {
         let index = self
             .doc
@@ -390,9 +353,6 @@ impl HubStore {
         Ok(self.doc.sessions[index].clone())
     }
 
-    /// Mark every running session stopped by a clean shutdown (restored
-    /// on the next start), with the working directory each was in, where
-    /// known (`last_cwds`, by session id).
     pub fn mark_all_stopped(
         &mut self,
         last_cwds: &HashMap<String, PathBuf>,
@@ -411,11 +371,6 @@ impl HubStore {
         self.save()
     }
 
-    /// Record a session restored after a clean shutdown: running again
-    /// (same id, name, kind, command, and place), as itself or -- with
-    /// `fallback` -- running that in its place (an agent coming back as a
-    /// shell). Its kind and command are never rewritten, so a later
-    /// restore can still bring it back as itself.
     pub fn mark_restored(
         &mut self,
         id: &str,
@@ -437,9 +392,6 @@ impl HubStore {
         Ok(self.doc.sessions[index].clone())
     }
 
-    /// Drop the pending restore of every cleanly stopped session (the hub
-    /// started with restore off): they stay stopped until relaunched, on
-    /// this and every later start. Returns how many there were.
     pub fn forgo_restore(&mut self) -> Result<usize, StateError> {
         let previous = self.doc.sessions.clone();
         let mut count = 0;
@@ -462,8 +414,6 @@ impl HubStore {
         Ok(count)
     }
 
-    /// Record why restoring a cleanly stopped session failed; it stays
-    /// stopped (and restorable, so a later start retries).
     pub fn set_restore_error(&mut self, id: &str, message: &str) -> Result<(), StateError> {
         let index = self.session_index(id)?;
         let SessionState::Stopped { restore_error, .. } = &mut self.doc.sessions[index].state
@@ -486,7 +436,6 @@ impl HubStore {
             .ok_or_else(|| StateError::NotFound(format!("session {id}")))
     }
 
-    /// Rename a session.
     pub fn rename_session(&mut self, id: &str, name: &str) -> Result<SessionRecord, StateError> {
         let name = validate_name(name)?;
         let index = self
@@ -500,8 +449,6 @@ impl HubStore {
         Ok(self.doc.sessions[index].clone())
     }
 
-    /// Record the conversation id an agent reported (Claude Code moves to
-    /// a new one on `/clear`). Returns whether it changed.
     pub fn set_agent_session_id(
         &mut self,
         id: &str,
@@ -523,8 +470,6 @@ impl HubStore {
         Ok(true)
     }
 
-    /// Add a handoff session `id`'s agent proposed. At most
-    /// [`MAX_PENDING_HANDOFFS`] wait per session.
     pub fn add_handoff(&mut self, id: &str, handoff: PendingHandoff) -> Result<(), StateError> {
         let index = self.session_index(id)?;
         let pending = &mut self.doc.sessions[index].handoffs;
@@ -539,10 +484,6 @@ impl HubStore {
         })
     }
 
-    /// Add `handoff` to session `id`'s pending ones in place of any with
-    /// the same name, case aside (two unnamed ones count as the same): a
-    /// revised handoff replaces the one it revises. The replaced ones are
-    /// returned.
     pub fn put_handoff(
         &mut self,
         id: &str,
@@ -565,7 +506,6 @@ impl HubStore {
         Ok(replaced)
     }
 
-    /// Remove session `id`'s pending handoff `handoff`; it is returned.
     pub fn remove_handoff(
         &mut self,
         id: &str,
@@ -583,8 +523,6 @@ impl HubStore {
         Ok(removed)
     }
 
-    /// Add a session start session `id`'s agent asked for. At most
-    /// [`MAX_PENDING_STARTS`] wait per session.
     pub fn add_start_request(&mut self, id: &str, start: PendingStart) -> Result<(), StateError> {
         let index = self.session_index(id)?;
         let pending = &mut self.doc.sessions[index].start_requests;
@@ -599,7 +537,6 @@ impl HubStore {
         })
     }
 
-    /// Remove session `id`'s pending start `start`; it is returned.
     pub fn remove_start_request(
         &mut self,
         id: &str,
@@ -617,8 +554,6 @@ impl HubStore {
         Ok(removed)
     }
 
-    /// Set whether session `id`'s agent may start sessions (`None`: the
-    /// hub's default).
     pub fn set_start_policy(
         &mut self,
         id: &str,
@@ -630,7 +565,6 @@ impl HubStore {
         Ok(self.doc.sessions[index].clone())
     }
 
-    /// Count one more session started by session `id`'s agent.
     pub fn count_start(&mut self, id: &str) -> Result<(), StateError> {
         let index = self.session_index(id)?;
         let previous = self.doc.sessions[index].starts_made;
@@ -638,9 +572,6 @@ impl HubStore {
         self.save_or_rollback(|doc| doc.sessions[index].starts_made = previous)
     }
 
-    /// Change session `id`'s record with `edit` and save (put back as it
-    /// was when the save fails). For the end and ownership fields, which
-    /// change together.
     pub fn update_session<R>(
         &mut self,
         id: &str,
@@ -656,8 +587,6 @@ impl HubStore {
         Ok(result)
     }
 
-    /// Add an end session `id`'s agent asked for. At most
-    /// [`MAX_PENDING_ENDS`] wait per session.
     pub fn add_end_request(&mut self, id: &str, end: PendingEnd) -> Result<(), StateError> {
         let index = self.session_index(id)?;
         let pending = &mut self.doc.sessions[index].end_requests;
@@ -672,7 +601,6 @@ impl HubStore {
         })
     }
 
-    /// Remove session `id`'s pending end `end`; it is returned.
     pub fn remove_end_request(&mut self, id: &str, end: &str) -> Result<PendingEnd, StateError> {
         let index = self.session_index(id)?;
         let at = self.doc.sessions[index]
@@ -686,10 +614,6 @@ impl HubStore {
         Ok(removed)
     }
 
-    /// Pair `author` with the reviewer agent `reviewer` (both records
-    /// say so: the author's `reviewer`, the reviewer's `review_of`). The
-    /// reviewer it replaces, if any, no longer says it reviews `author`:
-    /// its id is returned.
     pub fn set_review_pair(
         &mut self,
         author: &str,
@@ -712,7 +636,6 @@ impl HubStore {
             self.doc.sessions[a].reviewer.clone(),
             self.doc.sessions[r].review_of.clone(),
         );
-        // The replaced reviewer, when it still says it reviews `author`.
         let replaced = before
             .0
             .as_deref()
@@ -735,9 +658,6 @@ impl HubStore {
         Ok(replaced.map(|o| self.doc.sessions[o].id.clone()))
     }
 
-    /// Forget a session record, closing the panes that showed it (and
-    /// unpairing the sessions it reviewed or was reviewed by). Returns
-    /// the workspace whose layout that changed, with its new revision.
     pub fn remove_session(&mut self, id: &str) -> Result<Option<(String, u64)>, StateError> {
         let index = self
             .doc
@@ -789,7 +709,6 @@ impl HubStore {
         Ok(relaid)
     }
 
-    /// A workspace's layout (`rev` 0, no tabs: never saved).
     pub fn layout(&self, workspace_id: &str) -> Result<Layout, StateError> {
         self.workspace(workspace_id)?;
         Ok(self
@@ -800,10 +719,6 @@ impl HubStore {
             .unwrap_or_default())
     }
 
-    /// Replace a workspace's layout, written against revision `rev` (the
-    /// one the client last read): a stale `rev` is a conflict. Panes may
-    /// show only the workspace's own sessions. Returns the saved layout
-    /// (its `rev` one higher).
     pub fn set_layout(
         &mut self,
         workspace_id: &str,
@@ -845,7 +760,6 @@ impl HubStore {
         Ok(layout)
     }
 
-    /// A workspace's launch templates, by name.
     pub fn templates(&self, workspace_id: &str) -> Result<Vec<LaunchTemplate>, StateError> {
         self.workspace(workspace_id)?;
         Ok(self
@@ -857,14 +771,10 @@ impl HubStore {
     }
 
     #[cfg(test)]
-    /// Every workspace's templates (workspace id -> templates).
     pub fn all_templates(&self) -> &BTreeMap<String, Vec<LaunchTemplate>> {
         &self.doc.templates
     }
 
-    /// Save a template. One of the same name is replaced only when
-    /// `replace` (otherwise: a conflict, so a save never silently drops
-    /// another's options).
     pub fn save_template(
         &mut self,
         workspace_id: &str,
@@ -909,7 +819,6 @@ impl HubStore {
         Ok(template)
     }
 
-    /// Remove the workspace's template `name`.
     pub fn remove_template(&mut self, workspace_id: &str, name: &str) -> Result<(), StateError> {
         let workspace = self.workspace(workspace_id)?.name.clone();
         let name = name.trim();
@@ -933,9 +842,6 @@ impl HubStore {
         })
     }
 
-    // --- fan-outs ------------------------------------------------------------
-
-    /// Every fan-out, oldest first.
     pub fn fanouts(&self) -> &[Fanout] {
         &self.doc.fanouts
     }
@@ -948,7 +854,6 @@ impl HubStore {
             .ok_or_else(|| StateError::NotFound(format!("fan-out {id}")))
     }
 
-    /// Record a new fan-out (its workspace must exist).
     pub fn insert_fanout(&mut self, fanout: Fanout) -> Result<(), StateError> {
         self.workspace(&fanout.workspace_id)?;
         if self.doc.fanouts.iter().any(|f| f.id == fanout.id) {
@@ -969,8 +874,6 @@ impl HubStore {
         })
     }
 
-    /// Change fan-out `id` with `edit` and save (put back as it was when
-    /// the save fails).
     pub fn update_fanout<R>(
         &mut self,
         id: &str,
@@ -991,7 +894,6 @@ impl HubStore {
         Ok(result)
     }
 
-    /// Forget fan-out `id` (its sessions and worktrees are left alone).
     pub fn remove_fanout(&mut self, id: &str) -> Result<Fanout, StateError> {
         let index = self
             .doc
@@ -1005,21 +907,14 @@ impl HubStore {
         Ok(removed)
     }
 
-    // --- prompt queues -------------------------------------------------------
-
-    /// Session `id`'s prompt queue (`None`: never queued to).
     pub fn queue(&self, id: &str) -> Option<&SessionQueue> {
         self.doc.queues.get(id)
     }
 
-    /// Every session's queue.
     pub fn queues(&self) -> &BTreeMap<String, SessionQueue> {
         &self.doc.queues
     }
 
-    /// Change session `id`'s queue (created empty) with `edit` and save
-    /// (put back as it was when the save fails). An emptied queue that
-    /// holds nothing worth keeping is dropped.
     pub fn update_queue<R>(
         &mut self,
         id: &str,
@@ -1047,9 +942,6 @@ impl HubStore {
         Ok(result)
     }
 
-    /// [`HubStore::update_queue`] for an edit that records what already
-    /// happened (a paste went, or was refused): a failed save keeps it in
-    /// memory (the next save writes it) and is still reported.
     pub fn update_queue_keeping<R>(
         &mut self,
         id: &str,
@@ -1068,12 +960,10 @@ impl HubStore {
         Ok(result)
     }
 
-    /// Armed watches, oldest first.
     pub fn watches(&self) -> &[crate::watch::Watch] {
         &self.doc.watches
     }
 
-    /// Arm `watch`: at most `per_owner` per session and `per_hub` in all.
     pub fn add_watch(
         &mut self,
         watch: crate::watch::Watch,
@@ -1104,12 +994,10 @@ impl HubStore {
         })
     }
 
-    /// The tracked worktrees (see [`crate::changes`]).
     pub fn changes(&self) -> &[crate::changes::Change] {
         &self.doc.changes
     }
 
-    /// Track `change` (at most `max` on the hub).
     pub fn add_change(
         &mut self,
         change: crate::changes::Change,
@@ -1126,7 +1014,6 @@ impl HubStore {
         })
     }
 
-    /// Stop tracking change `id`.
     pub fn remove_change(&mut self, id: &str) -> Result<crate::changes::Change, StateError> {
         let at = self
             .doc
@@ -1140,8 +1027,6 @@ impl HubStore {
         Ok(removed)
     }
 
-    /// Give watch `id` a new `prompt` and `window_secs` (and `pace_secs`,
-    /// when given), keeping its cursor and anything it has gathered.
     pub fn rearm_watch(
         &mut self,
         id: &str,
@@ -1166,7 +1051,6 @@ impl HubStore {
         Ok(rearmed)
     }
 
-    /// Disarm watch `id`.
     pub fn remove_watch(&mut self, id: &str) -> Result<crate::watch::Watch, StateError> {
         let at = self
             .doc
@@ -1180,7 +1064,6 @@ impl HubStore {
         Ok(removed)
     }
 
-    /// Disarm every watch `owner` has.
     pub fn remove_watches_of(
         &mut self,
         owner: &str,
@@ -1197,8 +1080,6 @@ impl HubStore {
         Ok(gone)
     }
 
-    /// Pass `from`'s time watches to `to` (at most `per_owner` in all):
-    /// the ones passed on.
     pub fn move_time_watches(
         &mut self,
         from: &str,
@@ -1224,9 +1105,6 @@ impl HubStore {
         Ok(moved)
     }
 
-    /// Pass every watch of `from` to `to` (at most `per_owner` in all): a
-    /// watch on `from`'s children then watches `to`'s, and one whose
-    /// filter `to` already has is dropped instead. The ones passed on.
     pub fn move_watches(
         &mut self,
         from: &str,
@@ -1274,8 +1152,6 @@ impl HubStore {
         Ok(moved)
     }
 
-    /// Save how far quiet watches have looked (`(id, row)`); a watch gone
-    /// meanwhile is skipped.
     pub fn set_watch_cursors(&mut self, cursors: &[(String, i64)]) -> Result<(), StateError> {
         let mut changed = false;
         for (id, at) in cursors {
@@ -1289,10 +1165,6 @@ impl HubStore {
         if changed { self.save() } else { Ok(()) }
     }
 
-    /// Queue `lines` (log events) for watch `id`'s owner, and move its
-    /// cursor to `looked`, in one write: into the prompt it has waiting in
-    /// that queue, else a new prompt. Whether a new prompt was queued.
-    /// Make time watch `id` due at `at`.
     pub fn watch_due(
         &mut self,
         id: &str,
@@ -1313,8 +1185,6 @@ impl HubStore {
         Ok(now)
     }
 
-    /// Keep a check watch's run (`keep`; else only count it) and set its
-    /// next run after `now`.
     pub fn record_check(
         &mut self,
         id: &str,
@@ -1344,9 +1214,6 @@ impl HubStore {
         self.save_or_rollback(move |doc| doc.watches[at] = previous)
     }
 
-    /// Each line with its fold key: a line with a key replaces the waiting
-    /// prompt's earlier line of the same key (a child's newer finished
-    /// turn its older one), counted as folded.
     pub fn queue_watch(
         &mut self,
         id: &str,
@@ -1389,7 +1256,6 @@ impl HubStore {
                 to: to.to_owned(),
             },
         };
-        // A batch saved before keys existed: none of its lines fold.
         batch.keys.resize(batch.lines.len(), None);
         for (line, key) in lines {
             let key = key.clone();
@@ -1439,7 +1305,6 @@ impl HubStore {
         watch.events += lines.len() as u64;
         watch.cursor = watch.cursor.max(looked);
         watch.batch = Some(batch);
-        // A time watch moves to its next time; a one-shot is done.
         let done = match (time_now, watch.time.as_mut()) {
             (Some(now), Some(time)) => match time.after(now) {
                 Some(next) => {
@@ -1495,8 +1360,6 @@ impl HubStore {
         Ok(())
     }
 
-    /// Persist; on failure undo the in-memory change so memory and disk
-    /// never diverge.
     fn save_or_rollback(&mut self, undo: impl FnOnce(&mut StateDoc)) -> Result<(), StateError> {
         let result = self.save();
         if result.is_err() {

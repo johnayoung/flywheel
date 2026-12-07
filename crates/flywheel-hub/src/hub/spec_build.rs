@@ -1,10 +1,3 @@
-//! The hub driving an approved spec's build (see [`crate::specs::build`]):
-//! a builder's `build_report`, one branch reviewer through the review flow,
-//! `fw land`, the next task, the stops that wait on the operator (Retry,
-//! Withdraw), and the actuals once the last task lands. Plain code on the
-//! hub: it reacts to reports, review records, and a periodic tick, and
-//! keeps every step in specs.db so a restart goes on from there.
-
 use super::reviews::review_prompt;
 use super::specs::{BUILD_LOCK, spec_err};
 use super::starts::{Opened, refused, running_agent};
@@ -27,89 +20,49 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// A builder or reviewer quiet this long without reporting is stopped.
 pub const QUIET_MS: i64 = 30 * 60 * 1000;
-/// How often the watches thread looks at the builds.
 const TICK_EVERY_MS: i64 = 5_000;
-/// How long a reviewer start may be in flight with nothing recorded.
 const START_GRACE_MS: i64 = 60_000;
-/// How long a builder sits at rest without its report before the hub tells
-/// it, once, what the build waits on.
 const NUDGE_AFTER_MS: i64 = 90_000;
-/// Reviews one builder's work gets: a review that is not READY goes back
-/// to the builder until this many have read it, then the build stops.
 const REVIEW_ROUNDS: i64 = 3;
-/// How a task's reason begins while its builder fixes a review's findings.
 pub(crate) const SENT_BACK: &str = "sent back";
-/// How a task's reason reads while the hub runs its command checks.
 pub(crate) const CHECKING: &str = "running its checks";
-/// How a task's reason begins while its builder fixes checks that failed.
 pub(crate) const CHECKS_FAILED: &str = "checks failed";
-/// Times one builder's branch may fail its command checks before the build
-/// stops.
 const CHECK_ROUNDS: u32 = 5;
-/// The longest one command check may run.
 const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90 * 60);
-/// The tail of a failed check's output sent to the builder.
 const CHECK_TAIL_CHARS: usize = 1200;
-/// The report the hub writes for a builder whose turn ended on committed
-/// work with no report of its own.
 const UNREPORTED: &str = "(no report: the builder's turn ended on committed work, which the hub \
      took as done)";
-/// Tasks of one spec in flight at once (starting to landing).
 pub(super) const MAX_ACTIVE_TASKS: usize = 3;
-/// One landing at a time on this hub: each lands on what the last left.
 static LAND_ONE: Mutex<()> = Mutex::new(());
-/// How long a landing may wait on another `fw land` that holds its task
-/// claim (one the previous hub left running) before it counts as stopped.
 const CLAIM_WAIT_MS: i64 = 2 * 60 * 60 * 1000;
-/// The longest report a builder gives.
 const MAX_REPORT_CHARS: usize = 4000;
-/// The tail of a failed landing's output kept as the stop's reason.
 const LAND_TAIL_CHARS: usize = 1500;
 
-/// What the hub keeps about builds beside the store.
 #[derive(Default)]
 pub(crate) struct BuildRuntime {
-    /// What exports, writes, and lands for the spec flow.
     work: Mutex<Option<Arc<dyn SpecWork>>>,
-    /// Landings running now: (spec, task).
     landing: Mutex<HashSet<(String, String)>>,
-    /// Starts being made now (ids of pending starts): a start approved or
-    /// begun is in flight until its session is linked, so the tick does
-    /// not read the moment between "request taken" and "session linked"
-    /// as a lost request.
     flying: Mutex<HashSet<String>>,
-    /// Sessions told once that their turn ended without the report the
-    /// build waits on.
     nudged: Mutex<HashSet<String>>,
-    /// Tasks whose command checks run now: (spec, task) -> the builder
-    /// session whose head is checked. The tick leaves such a task alone.
     checking: Mutex<std::collections::HashMap<(String, String), String>>,
-    /// Times a task's checks failed since its builder started.
     check_tries: Mutex<std::collections::HashMap<(String, String), u32>>,
     last_tick: AtomicI64,
-    /// Specs whose tasks' branches the cleanup already looked at since this
-    /// hub started.
     swept: Mutex<HashSet<String>>,
-    /// Branch looks to come: (spec, branch) -> (next look, pause after it).
     looks: Mutex<std::collections::HashMap<(String, String), (i64, i64)>>,
 }
 
 impl BuildRuntime {
-    /// Whether this is the first look at spec `id` since the hub started.
     pub(super) fn sweep_once(&self, id: &str) -> bool {
         lock(&self.swept).insert(id.to_owned())
     }
 
-    /// Whether it is time to look at `branch` of spec `id` again.
     pub(super) fn look_due(&self, id: &str, branch: &str, now: i64) -> bool {
         lock(&self.looks)
             .get(&(id.to_owned(), branch.to_owned()))
             .is_none_or(|(next, _)| now >= *next)
     }
 
-    /// `branch` stays: look again after a pause that doubles up to `cap` ms.
     pub(super) fn look_later(&self, id: &str, branch: &str, now: i64, cap: i64) {
         let mut looks = lock(&self.looks);
         let key = (id.to_owned(), branch.to_owned());
@@ -119,13 +72,11 @@ impl BuildRuntime {
         looks.insert(key, (now + gap, gap));
     }
 
-    /// Nothing of `branch` is left.
     pub(super) fn look_done(&self, id: &str, branch: &str) {
         lock(&self.looks).remove(&(id.to_owned(), branch.to_owned()));
     }
 }
 
-/// A pending start counted as in flight while this lives.
 pub(crate) struct Flying<'a> {
     runtime: &'a BuildRuntime,
     id: String,
@@ -141,8 +92,6 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Why the worktree at `dir` does not match its head: uncommitted or
-/// untracked files.
 fn unclean(dir: &std::path::Path) -> Option<String> {
     let st = git::status(dir, None).ok()?;
     (st.dirty + st.untracked > 0).then(|| {
@@ -153,7 +102,6 @@ fn unclean(dir: &std::path::Path) -> Option<String> {
     })
 }
 
-/// The command checks of `task`.
 fn command_checks(task: &SpecTask) -> Vec<build::TaskCheck> {
     task.checks
         .iter()
@@ -162,8 +110,6 @@ fn command_checks(task: &SpecTask) -> Vec<build::TaskCheck> {
         .collect()
 }
 
-/// Whether the work of commit `head` is on the folder's current branch
-/// already (merged, squashed, or rebased in: `git cherry`).
 fn landed_already(folder: &std::path::Path, head: &str) -> bool {
     match git::git_answer(folder, &["cherry", "HEAD", head]) {
         Ok((true, out)) => !out.lines().any(|l| l.starts_with('+')),
@@ -171,7 +117,6 @@ fn landed_already(folder: &std::path::Path, head: &str) -> bool {
     }
 }
 
-/// `findings` in words: `critical 0, high 1, ...`.
 fn counts(r: &Review) -> String {
     let f = &r.findings;
     format!(
@@ -181,8 +126,6 @@ fn counts(r: &Review) -> String {
 }
 
 impl Hub {
-    /// What the build lands with, from now on (the embedding binary's
-    /// provider, once the server runs).
     pub fn set_spec_work(&self, work: Arc<dyn SpecWork>) {
         *lock(&self.builds.work) = Some(work);
     }
@@ -191,12 +134,6 @@ impl Hub {
         lock(&self.builds.work).clone()
     }
 
-    // --- linking a started session to its task -------------------------
-
-    /// A session started by `pending` (the hub's own request): when that
-    /// start was a task's builder or reviewer, link them. Only a start
-    /// of an id the hub noted on the task links: no label or prompt a
-    /// session carries can.
     pub(super) fn spec_linked(&self, pending: &PendingStart, view: &SessionView) {
         self.draft_review_linked(pending, view);
         for role in [build::BUILDER, build::REVIEWER] {
@@ -209,8 +146,6 @@ impl Hub {
             } else {
                 self.link_reviewer(&spec, &task.task_id, &view.record.id)
             };
-            // The spec was withdrawn (or reopened) while this start was
-            // being made: nothing is left for the session to do.
             if !linked && self.task_withdrawn(&spec, &task.task_id) {
                 self.stop_session(&view.record.id);
             }
@@ -225,13 +160,10 @@ impl Hub {
             .is_some_and(|t| t.state == build::WITHDRAWN)
     }
 
-    /// Hang up a session's agent; its worktree and record stay.
     pub(super) fn stop_session(&self, session: &str) {
-        // A session with no process left has nothing to hang up.
         let _ = self.kill_session(session);
     }
 
-    /// Link `session` as the builder of `task`: whether it took.
     pub(super) fn link_builder(&self, spec: &str, task: &str, session: &str) -> bool {
         let now = now_ms();
         let linked =
@@ -268,8 +200,6 @@ impl Hub {
         true
     }
 
-    /// Link `session` as the reviewer of `task`, in one write that holds
-    /// only while the task is in review: whether it took.
     fn link_reviewer(&self, spec: &str, task: &str, session: &str) -> bool {
         let now = now_ms();
         match self.specs.link_reviewer(spec, task, session, now) {
@@ -295,8 +225,6 @@ impl Hub {
         true
     }
 
-    /// The operator declined a start the hub made for a build: its task
-    /// stops.
     pub(super) fn spec_start_declined(&self, removed: &PendingStart) {
         self.draft_review_declined(removed);
         for (role, what) in [(build::BUILDER, "builder"), (build::REVIEWER, "reviewer")] {
@@ -312,15 +240,10 @@ impl Hub {
         }
     }
 
-    /// Stop `task` (from one of `from`) with `reason`: it and the build
-    /// wait for Retry or Withdraw. Whether it moved.
     fn stop_task(&self, spec: &str, task: &str, from: &[&str], reason: &str) -> bool {
         self.stop_task_at(spec, task, from, (None, None), reason)
     }
 
-    /// [`Self::stop_task`], and with `(start, session)` only while those are
-    /// still the task's noted start and its builder or reviewer. The start is forgotten with the move, never
-    /// before it: a task that moved on keeps what it has.
     fn stop_task_at(
         &self,
         spec: &str,
@@ -345,13 +268,6 @@ impl Hub {
         moved
     }
 
-    // --- starting sessions for a spec ------------------------------------
-
-    /// Start `pending` for `spec` as the spec's session would: under its
-    /// start policy, the agent-starts limits, and its account's quota.
-    /// With that session gone nothing is left to hold or count the start,
-    /// so it runs under the hub's own policy (off refuses), quota, and
-    /// hub-wide limit.
     pub(super) fn start_under_spec(
         self: &Arc<Self>,
         spec: &Spec,
@@ -420,11 +336,6 @@ impl Hub {
         self.decide_start(&from, policy, pending)
     }
 
-    // --- a builder's report -----------------------------------------------
-
-    /// `build_report` from session `session`: it is done, or cannot meet
-    /// the spec. Accepted only from the session the hub started as a
-    /// task's builder, once.
     pub(crate) fn agent_build_report(
         self: &Arc<Self>,
         session: &str,
@@ -491,8 +402,6 @@ impl Hub {
         self.submit_done(&spec_id, &task, session, summary)
     }
 
-    /// The builder `session` of `task` is done at its branch's head: the
-    /// hub runs the task's command checks there, and a pass goes to review.
     fn submit_done(
         self: &Arc<Self>,
         spec_id: &str,
@@ -507,8 +416,6 @@ impl Hub {
                 return Err(StateError::Invalid(why).into());
             }
         };
-        // Back from a review or failed checks: the same head would only be
-        // read again.
         let came_back = task
             .reason
             .as_deref()
@@ -526,8 +433,6 @@ impl Hub {
             .session(session)
             .ok()
             .and_then(|s| s.worktree.as_ref().map(|w| w.path.clone()));
-        // The checks run in this worktree: they prove the head only when
-        // nothing in it is uncommitted.
         if let Some(why) = dir.as_deref().and_then(unclean) {
             return Err(StateError::Invalid(format!(
                 "{why}: commit or remove them, then report again (the hub checks and reviews \
@@ -545,8 +450,6 @@ impl Hub {
                 ))
                 .into());
             }
-            // An earlier attempt's run (its builder is not this one) writes
-            // nothing onto this attempt: its writes name its own session.
             checking.insert(key.clone(), session.to_owned());
         }
         let moved = self.specs.move_task(
@@ -595,7 +498,6 @@ impl Hub {
         )
     }
 
-    /// The check run of `session` for task `key` is over.
     fn checks_over(&self, key: &(String, String), session: &str) {
         let mut checking = lock(&self.builds.checking);
         if checking.get(key).map(String::as_str) == Some(session) {
@@ -603,10 +505,6 @@ impl Hub {
         }
     }
 
-    /// Run `commands` for task `key` on their own thread (the marker in
-    /// `checking` is the caller's, and is dropped when the run is over). A
-    /// thread that cannot start leaves the task as it is: the tick runs
-    /// the checks again.
     fn spawn_checks(
         self: &Arc<Self>,
         key: (String, String),
@@ -633,10 +531,6 @@ impl Hub {
         }
     }
 
-    /// A restart cut the checks of `t` short (it reads [`CHECKING`] and no
-    /// run holds it): run them again at the head it reported, asking
-    /// nothing of its builder. False when that head is no longer there to
-    /// check.
     fn resume_checks(self: &Arc<Self>, spec: &str, t: &SpecTask) -> bool {
         let (Some(sid), Some(head)) = (t.session_id.as_deref(), t.head.as_deref()) else {
             return false;
@@ -660,8 +554,6 @@ impl Hub {
             }
             checking.insert(key.clone(), sid.to_owned());
         }
-        // The tick's row may be old: a run that ended since it was read has
-        // decided this head already.
         let still = self.specs.tasks(spec).ok().is_some_and(|all| {
             all.iter().any(|now| {
                 now.task_id == t.task_id
@@ -685,8 +577,6 @@ impl Hub {
         true
     }
 
-    /// Run `checks` in the builder's worktree `dir` at `head`: all pass, the
-    /// task goes to review; else the failures go back to its builder.
     fn run_task_checks(
         self: &Arc<Self>,
         spec_id: &str,
@@ -703,15 +593,12 @@ impl Hub {
         let mut failed: Vec<String> = Vec::new();
         let mut detail = String::new();
         for c in checks {
-            // A hub that stops leaves the task as it is: the next hub runs
-            // the checks again from the builder's rest.
             if self.stopping() {
                 return;
             }
             let how = work
                 .as_ref()
                 .map_or_else(|| c.how.clone(), |w| w.check_command(&c.how));
-            // Checks are bash command lines (the task loader's rule).
             let command = format!("bash -c '{}'", how.replace('\'', "'\\''"));
             let out = out_dir.join(format!("{spec_id}-{task_id}-{}.out", c.id));
             let run = crate::check::run(&command, dir, &env, &out, CHECK_TIMEOUT);
@@ -729,8 +616,6 @@ impl Hub {
                 tail.trim()
             ));
         }
-        // A hub that stops meanwhile begins nothing: the next one runs them
-        // again.
         if self.stopping() {
             return;
         }
@@ -793,16 +678,10 @@ impl Hub {
         }
     }
 
-    /// The checks of `task_id` passed at `head` (or it has none): one
-    /// reviewer reads the branch.
     fn to_review(self: &Arc<Self>, spec_id: &str, task_id: &str, session: &str, head: &str) {
         let Ok(spec) = self.specs.get(spec_id).map(|r| r.spec) else {
             return;
         };
-        // Only what was checked is reviewed: a commit made meanwhile is
-        // taken at the builder's next rest.
-        // (The tree was clean when the checks began; files a check wrote
-        // are not the builder's.)
         let same = matches!(self.branch_of(session), Ok((_, _, now)) if now == head);
         if !same {
             let _ = self.specs.move_checked(
@@ -837,8 +716,6 @@ impl Hub {
         match self.start_reviewer(&spec, &task) {
             Ok(Opened::Started(_)) => {}
             Ok(Opened::Waiting { request, .. }) => {
-                // Only while it is still in review: a withdrawal in between
-                // stands.
                 let waiting = self.specs.move_task(
                     spec_id,
                     task_id,
@@ -850,7 +727,6 @@ impl Hub {
                     )),
                     now_ms(),
                 );
-                // Withdrawn meanwhile: the request just lodged is for nothing.
                 if !matches!(waiting, Ok(true))
                     && let Ok(now) = self.specs.tasks(spec_id)
                     && let Some(t) = now.iter().find(|t| t.task_id == task_id)
@@ -876,8 +752,6 @@ impl Hub {
         self.emit(HubEvent::Sessions);
     }
 
-    /// A builder session's branch, the commit it forked from, and its
-    /// head: refused when it has no worktree or no commit of its own.
     fn branch_of(&self, session: &str) -> Result<(String, String, String), String> {
         let wt = self
             .store()
@@ -886,9 +760,6 @@ impl Hub {
             .and_then(|s| s.worktree.clone())
             .ok_or_else(|| "the builder has no worktree: nothing to review".to_owned())?;
         let head = git::commit_id(&wt.path, "HEAD")?;
-        // The branch the hub will land is the one named on the worktree:
-        // it must be where the builder stands, or what is reviewed and
-        // what lands would differ.
         let tip = git::commit_id(&wt.path, &format!("refs/heads/{}", wt.branch))?;
         if tip != head {
             return Err(format!(
@@ -916,11 +787,6 @@ impl Hub {
         Ok((wt.branch, base, head))
     }
 
-    // --- the branch reviewer ----------------------------------------------
-
-    /// One fresh reviewer for `task`'s branch, through the review flow: it
-    /// reads `base..head` in a worktree at head and records its verdict
-    /// with `record_review`.
     fn start_reviewer(self: &Arc<Self>, spec: &Spec, task: &SpecTask) -> Result<Opened, HubError> {
         let (Some(base), Some(head)) = (task.base.as_deref(), task.head.as_deref()) else {
             return Err(refused("the task has no branch to review"));
@@ -988,9 +854,6 @@ impl Hub {
         self.start_under_spec(spec, SpecRole::Review, pending)
     }
 
-    /// A review recorded by agent session `caller`: when `caller` is the
-    /// reviewer of a task, that decides it: a pass lands the branch, any
-    /// other stops the build with the findings.
     pub(super) fn spec_review_recorded(self: &Arc<Self>, caller: &str, review: &Review) {
         let Ok(Some((spec_id, task))) = self.specs.task_of_reviewer(caller) else {
             return;
@@ -1002,9 +865,6 @@ impl Hub {
         self.decide_review(&spec_id, &task.task_id, Some(caller), review);
     }
 
-    /// Act on the review of `task`'s head: a pass lands the branch, any
-    /// other verdict stops the build. Also the tick's way to finish a
-    /// decision a crash cut between recording the review and acting.
     fn decide_review(
         self: &Arc<Self>,
         spec_id: &str,
@@ -1056,10 +916,6 @@ impl Hub {
         );
     }
 
-    /// A review that is not READY goes back to the task's builder, when it
-    /// still runs and has had fewer than `REVIEW_ROUNDS` reviews: the task
-    /// is building again, the builder is told the findings and reports
-    /// again. Whether it went back (else the build stops).
     fn send_back_to_builder(
         self: &Arc<Self>,
         spec_id: &str,
@@ -1126,10 +982,6 @@ impl Hub {
         true
     }
 
-    // --- landing -----------------------------------------------------------
-
-    /// Run `fw land` for `task` on its own thread (it runs the project's
-    /// gates, which take minutes); one at a time per task.
     fn begin_landing(self: &Arc<Self>, spec: &str, task: &str) {
         if self.stopping() {
             return;
@@ -1163,9 +1015,6 @@ impl Hub {
         let Some(work) = self.spec_work() else {
             return stop("this hub cannot land: it runs without flywheel".into());
         };
-        // One landing at a time; what follows is read after the wait. A hub
-        // that began stopping meanwhile leaves the task landing for the
-        // next one.
         let _one = lock(&LAND_ONE);
         if self.stopping() {
             return;
@@ -1178,7 +1027,6 @@ impl Hub {
             .tasks(spec_id)
             .ok()
             .and_then(|t| t.into_iter().find(|t| t.task_id == task_id));
-        // The tick's row may be old: only a task landing now lands.
         let Some(task) = task.filter(|t| t.state == build::LANDING) else {
             return;
         };
@@ -1187,13 +1035,9 @@ impl Hub {
             return stop("the task has no branch to land".into());
         };
         let folder = &record.spec.folder;
-        // A landing a restart cut short may have finished: do not run it
-        // again, and do not call it failed.
         if landed_already(folder, &head) {
             return self.task_landed(spec_id, task_id, &branch);
         }
-        // Only the reviewed commit lands: anything committed to the branch
-        // since the review has not been read.
         match git::commit_id(folder, &format!("refs/heads/{branch}")) {
             Ok(tip) if tip == head => {}
             Ok(tip) => {
@@ -1224,8 +1068,6 @@ impl Hub {
                 if !stdout.is_empty() {
                     said = format!("{stdout}\n{said}").trim().to_owned();
                 }
-                // Another `fw land` of this task still runs (the last hub's):
-                // stay landing, the next tick looks again.
                 if said.contains("the task claim for")
                     && said.contains("is held by")
                     && now_ms() - entered < CLAIM_WAIT_MS
@@ -1269,8 +1111,6 @@ impl Hub {
         }
     }
 
-    /// When every task landed: the spec reads built, with what the build
-    /// took (the per-size history reads it).
     fn spec_finish(&self, id: &str) {
         let (Ok(record), Ok(tasks)) = (self.specs.get(id), self.specs.tasks(id)) else {
             return;
@@ -1308,8 +1148,6 @@ impl Hub {
         }
     }
 
-    /// What the build of a built spec took beside its estimate, and its
-    /// manual criteria for the operator to try.
     pub(super) fn built_view(&self, record: &specs::SpecRecord) -> Value {
         let manual: Vec<Value> = record
             .draft
@@ -1334,10 +1172,6 @@ impl Hub {
         })
     }
 
-    // --- Retry and Withdraw --------------------------------------------------
-
-    /// Start a fresh builder for the stopped task of spec `id`. One retry
-    /// takes effect: a second finds nothing stopped.
     pub fn spec_retry(self: &Arc<Self>, id: &str) -> Result<Value, HubError> {
         let record = self.specs.get(id).map_err(spec_err)?;
         if record.spec.state != specs::SpecState::Approved {
@@ -1348,7 +1182,6 @@ impl Hub {
             .into());
         }
         let tasks = self.specs.tasks(id).map_err(spec_err)?;
-        // Every stopped task: one left stopped would hold the others back.
         let stopped: Vec<&SpecTask> = tasks.iter().filter(|t| t.state == build::STOPPED).collect();
         if stopped.is_empty() {
             return Err(StateError::Conflict(format!(
@@ -1359,9 +1192,6 @@ impl Hub {
         }
         let mut retried = 0;
         for task in stopped {
-            // Under the build lock: the tick's next-builder start must not
-            // meet the task pending with the last attempt still on it (and
-            // have its fresh start cleared by the reset).
             let _one = BUILD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
             let moved = self.specs.move_task(
                 id,
@@ -1395,16 +1225,6 @@ impl Hub {
         self.spec_view(id)
     }
 
-    /// Withdraw approved spec `id`: it and its unlanded tasks read
-    /// withdrawn, nothing further starts, a running builder or reviewer is
-    /// hung up (its worktree and branch kept), a start still waiting is
-    /// dropped, and the unlanded task files are removed.
-    ///
-    /// The state is written first, in one store write, and under the build
-    /// lock: the tick, Retry, a landing, and a start being made each meet
-    /// the build whole, before or after, never half withdrawn. Only then
-    /// the sessions and files are dealt with; nothing the tick reads
-    /// depends on them. Refused while a task is landing.
     pub fn spec_withdraw(self: &Arc<Self>, id: &str) -> Result<Value, HubError> {
         let _one = BUILD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let record = self.specs.get(id).map_err(spec_err)?;
@@ -1428,8 +1248,6 @@ impl Hub {
             .map_err(spec_err)?
             .map_err(StateError::Conflict)?;
         for t in &tasks {
-            // A task in work: its builder and reviewer stop. A stopped
-            // task's session is the operator's to end.
             if t.state == build::BUILDING || t.state == build::REVIEW {
                 for sid in t.session_id.iter().chain(&t.reviewer_id) {
                     self.stop_session(sid);
@@ -1448,14 +1266,6 @@ impl Hub {
         self.spec_view(id)
     }
 
-    /// Reopen approved spec `id` for a new draft, until its first builder
-    /// starts: its export and task files are removed, a builder start still
-    /// waiting on the operator is dropped, and its spec session is told to
-    /// write the new draft (approving again rewrites both). Refused once a
-    /// builder has started.
-    ///
-    /// As [`Self::spec_withdraw`]: one store write under the build lock
-    /// first, the files and requests after.
     pub fn spec_reopen(self: &Arc<Self>, id: &str) -> Result<Value, HubError> {
         let _one = BUILD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let record = self.specs.get(id).map_err(spec_err)?;
@@ -1467,8 +1277,6 @@ impl Hub {
             ))
             .into());
         }
-        // A builder's start being made is a builder starting: not reopened
-        // under it (the lock makes this rare, the check makes it certain).
         let flying = self.specs.tasks(id).map_err(spec_err)?.iter().any(|t| {
             t.start_id
                 .as_deref()
@@ -1509,16 +1317,12 @@ impl Hub {
         Ok(out)
     }
 
-    /// Take back the start request `task` noted, when its holder still has
-    /// it (a start already taken is linked or killed by [`Self::spec_linked`]).
     fn drop_start(&self, task: &SpecTask) {
         if let Some(start) = task.start_id.as_deref() {
             self.drop_start_key(start);
         }
     }
 
-    /// Take back the start request noted as `start` (`<role>:<id>`), when
-    /// its holder still has it.
     pub(super) fn drop_start_key(&self, start: &str) {
         let held = self.store().sessions().iter().find_map(|s| {
             s.start_requests
@@ -1532,8 +1336,6 @@ impl Hub {
         }
     }
 
-    /// One hold per spec with a stopped task: its reason, Retry or
-    /// Withdraw (answered from Needs you).
     pub(super) fn build_holds(&self) -> Vec<Hold> {
         let Ok(records) = self.specs.list() else {
             return Vec::new();
@@ -1573,7 +1375,6 @@ impl Hub {
         out
     }
 
-    /// The operator's answer to a build hold (`spec-build:<spec>`).
     pub(super) fn answer_build_hold(
         self: &Arc<Self>,
         id: &str,
@@ -1591,15 +1392,10 @@ impl Hub {
         }
     }
 
-    // --- driving: restart and the periodic look --------------------------------
-
-    /// Go on with every build the store holds (after a restart): the same
-    /// look [`Self::spec_build_tick_at`] takes.
     pub fn spec_builds_resume(self: &Arc<Self>) {
         self.spec_build_tick_at(now_ms());
     }
 
-    /// The watches thread's call: look at the builds every few seconds.
     pub(crate) fn spec_build_tick(self: &Arc<Self>) {
         let now = now_ms();
         let last = self.builds.last_tick.load(Ordering::Relaxed);
@@ -1615,13 +1411,10 @@ impl Hub {
         self.spec_build_tick_at(now);
     }
 
-    /// Whether the hub is shutting down: nothing new begins.
     pub(super) fn stopping(&self) -> bool {
         self.queue_runtime().is_stopped()
     }
 
-    /// Why session `sid` no longer counts, when it does not: gone from
-    /// the hub, or its agent ended.
     pub(super) fn session_gone(&self, sid: &str) -> Option<String> {
         match self.store().session(sid) {
             Err(_) => Some(format!("session {sid} no longer exists")),
@@ -1637,9 +1430,6 @@ impl Hub {
         now - since.max(seen)
     }
 
-    /// The builder `sid` of `t` sits at rest with no report: once per rest,
-    /// committed work on a clean worktree is taken as its report; else it
-    /// is told what the build waits on.
     fn rest_without_report(self: &Arc<Self>, spec: &str, t: &SpecTask, sid: &str, now: i64) {
         let Some(status) = self.agent_status(sid) else {
             return;
@@ -1652,7 +1442,6 @@ impl Hub {
             return;
         }
         if self.committed_unreported(t, sid) {
-            // Its own words, when it gave some for an earlier head.
             let summary = t.report.as_deref().filter(|r| !r.trim().is_empty());
             if let Err(e) = self.submit_done(spec, t, sid, summary.unwrap_or(UNREPORTED)) {
                 eprintln!(
@@ -1672,8 +1461,6 @@ impl Hub {
         }
     }
 
-    /// Whether builder `sid` of `t` stands on a commit the hub has not
-    /// taken yet, with nothing uncommitted.
     fn committed_unreported(&self, t: &SpecTask, sid: &str) -> bool {
         let Ok((_, _, head)) = self.branch_of(sid) else {
             return false;
@@ -1687,13 +1474,7 @@ impl Hub {
         t.head.as_deref() != Some(head.as_str()) && clean
     }
 
-    /// Look at every live build as of `now`: stop a task whose builder or
-    /// reviewer is gone, ended, or quiet 30 minutes without reporting, or
-    /// whose start request is gone; re-drive a landing the restart cut
-    /// short; start the next ready task.
     pub fn spec_build_tick_at(self: &Arc<Self>, now: i64) {
-        // A hub that is stopping begins nothing: not here, and each action
-        // below checks again at the point it acts.
         if self.stopping() {
             return;
         }
@@ -1716,8 +1497,6 @@ impl Hub {
         self.spec_cleanup_tick();
     }
 
-    /// The build lock, when pending start `id` is a spec build's builder or
-    /// reviewer start: held by the caller until its session is linked.
     pub(super) fn spec_build_guard(&self, id: &str) -> Option<std::sync::MutexGuard<'_, ()>> {
         let is_build = [build::BUILDER, build::REVIEWER].iter().any(|role| {
             matches!(
@@ -1729,14 +1508,12 @@ impl Hub {
             .then(|| BUILD_LOCK.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Whether pending start `start` is being made now.
     fn start_flying_now(&self, start: &str) -> bool {
         lock(&self.builds.flying)
             .iter()
             .any(|id| start.ends_with(id.as_str()))
     }
 
-    /// Count start `id` as in flight until the guard drops.
     pub(crate) fn start_flying(&self, id: &str) -> Flying<'_> {
         lock(&self.builds.flying).insert(id.to_owned());
         Flying {
@@ -1768,8 +1545,6 @@ impl Hub {
                 let Some(sid) = t.session_id.as_deref() else {
                     return;
                 };
-                // Its checks run: nothing else is its turn. Cut short by a
-                // restart: they run again.
                 let key = (spec.to_owned(), t.task_id.clone());
                 if lock(&self.builds.checking).get(&key).map(String::as_str) == Some(sid) {
                     return;
@@ -1800,8 +1575,6 @@ impl Hub {
             build::STARTING => {
                 let held = t.start_id.as_deref().is_some_and(|s| self.start_held(s));
                 if !held {
-                    // Only the start this row noted: a start linked, replaced,
-                    // or withdrawn since the tick read it is not this one's.
                     self.stop_task_at(
                         spec,
                         &t.task_id,
@@ -1813,7 +1586,6 @@ impl Hub {
                 }
             }
             build::REVIEW if t.review_id.is_some() => {
-                // A review was recorded and the hub went down before it acted.
                 let review = t
                     .review_id
                     .as_deref()
@@ -1852,8 +1624,6 @@ impl Hub {
                         );
                     }
                 }
-                // A start in flight (the session is being made) is not a
-                // lost request: wait the same grace as a start not yet noted.
                 (None, Some(start))
                     if now - t.updated_at > START_GRACE_MS && !self.start_held(start) =>
                 {

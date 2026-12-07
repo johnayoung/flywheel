@@ -1,9 +1,3 @@
-//! End-to-end, the terminal socket on a weak link (protocol 2): lite
-//! pacing (a bounded update rate whose last screen is the emulator's),
-//! resuming from an offset (what was missed equals a full snapshot),
-//! deflated messages, input acks in order, and a raw viewer that fell
-//! behind. A real hub on 127.0.0.1:0, real PTYs running `/bin/sh`.
-
 use crate::support;
 
 use flate2::{Decompress, FlushDecompress};
@@ -94,7 +88,6 @@ impl TestHub {
         self.screen_of(id, "").await
     }
 
-    /// `/screen` with `query` (e.g. `?source=recent&lines=500`).
     async fn screen_of(&self, id: &str, query: &str) -> Vec<String> {
         let screen: Value = self
             .http
@@ -149,28 +142,22 @@ impl TestHub {
     }
 }
 
-/// A protocol-2 viewer: an emulator fed what the socket sends, the
-/// offset it is at, and what it saw.
 struct Viewer {
     ws: Ws,
     term: Emulator,
     seq: u64,
     epoch: String,
     inflate: Option<Decompress>,
-    /// Bytes still owed to a snapshot or frame.
     owed: usize,
-    /// Updates: frames, and raw messages outside one.
     updates: usize,
     update_times: Vec<Instant>,
     frames: usize,
     resumed: bool,
     continued: Option<bool>,
     acks: u64,
-    /// Inputs refused: (id, retry).
     nacks: Vec<(u64, bool)>,
     exits: usize,
     pongs: usize,
-    /// Binary bytes on the wire.
     wire: usize,
 }
 
@@ -225,7 +212,6 @@ impl Viewer {
         }
     }
 
-    /// Take one message; false once the socket ended.
     async fn step(&mut self, wait: Duration) -> Option<bool> {
         let message = match timeout(wait, self.ws.next()).await {
             Err(_) => return None,
@@ -299,7 +285,6 @@ impl Viewer {
         self.term.text(TextSource::Visible).lines
     }
 
-    /// Read until the screen shows `needle` (and nothing is owed).
     async fn until(&mut self, needle: &str) {
         let deadline = Instant::now() + Duration::from_secs(60);
         while !(self.owed == 0 && self.visible().iter().any(|l| l.contains(needle))) {
@@ -313,7 +298,6 @@ impl Viewer {
         }
     }
 
-    /// Read until nothing comes for `quiet`.
     async fn settle(&mut self, quiet: Duration) {
         while let Some(alive) = self.step(quiet).await {
             assert!(alive, "socket ended");
@@ -333,14 +317,10 @@ impl Viewer {
     }
 }
 
-/// Lines a `sh` loop prints `n` of, numbered (`tag-<i>`).
 fn burst(tag: &str, n: usize) -> String {
     format!("i=0; while [ $i -lt {n} ]; do echo \"{tag}-$i\"; i=$((i+1)); done")
 }
 
-/// `n` numbered lines (`tag-<i>`) as fast as the PTY takes them (a
-/// shell loop is slow enough under a loaded test run that a viewer not
-/// reading may never fall behind).
 fn fast_burst(tag: &str, n: usize) -> String {
     format!("seq -f '{tag}-%g' 0 {}", n - 1)
 }
@@ -348,11 +328,6 @@ fn fast_burst(tag: &str, n: usize) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lite_viewer_gets_a_bounded_update_rate_ending_on_the_emulators_screen() {
     let hub = TestHub::start().await;
-    // A status line redrawn as fast as sh can for two seconds (and at
-    // least 100 times, so a slow machine still logs), a log line now and
-    // then, then the end. Each turn redraws it 40 times in one write, more
-    // than a lite update sends as it came (1 KiB): however fast the shell
-    // runs, an update spanning a turn is a frame.
     let burst = "$s".repeat(40);
     let id = hub
         .session(&format!(
@@ -376,13 +351,11 @@ async fn a_lite_viewer_gets_a_bounded_update_rate_ending_on_the_emulators_screen
     viewer.settle(Duration::from_millis(500)).await;
     let elapsed = started.elapsed().as_secs_f64();
     let updates = viewer.updates - before;
-    // At most `fps` a second (the first comes at once: one more).
     assert!(
         updates as f64 <= elapsed * f64::from(fps) + 2.0,
         "{updates} updates in {elapsed:.1}s"
     );
     assert!(viewer.frames > 0, "a busy screen goes by frames");
-    // Updates are at least an interval apart (a little slack for timers).
     for pair in viewer.update_times.windows(2).skip(before) {
         let gap = pair[1] - pair[0];
         assert!(gap >= Duration::from_millis(150), "updates {gap:?} apart");
@@ -392,7 +365,6 @@ async fn a_lite_viewer_gets_a_bounded_update_rate_ending_on_the_emulators_screen
         hub.screen(&id).await,
         "the last screen is the emulator's"
     );
-    // Its history has every log line too.
     let recent = viewer.term.text(TextSource::Recent { lines: 1000 }).lines;
     assert!(
         recent.iter().filter(|l| l.starts_with("log ")).count() >= 1,
@@ -412,7 +384,6 @@ async fn resuming_sends_only_what_was_missed_and_matches_a_full_snapshot() {
     first.until("before-299").await;
     first.settle(Duration::from_millis(200)).await;
     let snapshot_wire = first.wire;
-    // The link drops; the session keeps writing.
     let mut term = std::mem::replace(&mut first.term, Emulator::new(1, 1, 0));
     let (seq, epoch) = first.close().await;
     hub.input(&id, "missed line one\r").await;
@@ -451,8 +422,6 @@ async fn resuming_sends_only_what_was_missed_and_matches_a_full_snapshot() {
     let end = back.seq;
     assert_eq!(end, fresh.seq, "both at the end of the output");
 
-    // Another stream's offset (a relaunched session): a snapshot saying
-    // the session is not the one typed against.
     let mut other = Viewer::new(
         hub.connect(&id, &format!("proto=2&since={end}&epoch=1"))
             .await,
@@ -461,7 +430,6 @@ async fn resuming_sends_only_what_was_missed_and_matches_a_full_snapshot() {
     other.until("missed line two").await;
     assert!(!other.resumed);
     assert_eq!(other.continued, Some(false));
-    // Past the output: the same.
     let mut past = Viewer::new(
         hub.connect(&id, &format!("proto=2&since={}&epoch={epoch}", end + 10))
             .await,
@@ -470,8 +438,6 @@ async fn resuming_sends_only_what_was_missed_and_matches_a_full_snapshot() {
     past.until("missed line two").await;
     assert_eq!(past.continued, Some(false));
 
-    // More output than a lite viewer resumes raw: one frame instead (its
-    // scrollback stays; the rows it missed are not replayed).
     let mut term = std::mem::replace(&mut back.term, Emulator::new(1, 1, 0));
     let (seq, epoch) = back.close().await;
     for i in 0..40 {
@@ -504,7 +470,6 @@ async fn resuming_sends_only_what_was_missed_and_matches_a_full_snapshot() {
 async fn queued_input_is_acknowledged_in_order_and_sent_again_never_typed_twice() {
     let hub = TestHub::start().await;
     let id = hub.session("stty -echo; exec cat").await;
-    // A queue flushed at once after a reconnect: 200 small messages.
     let mut viewer = Viewer::new(hub.connect(&id, "proto=2&z=1&client=pane-1").await, true);
     viewer.settle(Duration::from_millis(300)).await;
     let mut expected = String::new();
@@ -527,8 +492,6 @@ async fn queued_input_is_acknowledged_in_order_and_sent_again_never_typed_twice(
     viewer.settle(Duration::from_millis(300)).await;
     assert_eq!(viewer.acks, 200);
     let (seq, epoch) = viewer.close().await;
-    // The link dropped before the acks of 151.. came: they go again, then
-    // what was typed meanwhile. Only that is new.
     let mut back = Viewer::new(
         hub.connect(
             &id,
@@ -554,7 +517,6 @@ async fn queued_input_is_acknowledged_in_order_and_sent_again_never_typed_twice(
         .join("");
     assert_eq!(all.matches("k151 ").count(), 1, "not typed twice: {all:?}");
     assert!(all.contains(expected.trim_end()), "in order: {all:?}");
-    // Another pane's ids are its own.
     let mut other = Viewer::new(hub.connect(&id, "proto=2&client=pane-2").await, false);
     other.settle(Duration::from_millis(300)).await;
     other
@@ -578,13 +540,11 @@ async fn a_raw_viewer_that_fell_behind_catches_up_by_one_update_then_streams() {
     let mut viewer = Viewer::new(hub.connect(&id, "proto=2").await, false);
     viewer.settle(Duration::from_millis(300)).await;
     hub.input(&id, "go\r").await;
-    // Not reading while the flood fills the socket and the queue behind it.
     tokio::time::sleep(Duration::from_secs(4)).await;
     viewer.until("caught-up-end").await;
     viewer.settle(Duration::from_millis(500)).await;
     assert!(viewer.frames >= 1, "it caught up by a frame");
     assert_eq!(viewer.visible(), hub.screen(&id).await);
-    // Then the raw stream: typed text echoes back as bytes.
     let frames = viewer.frames;
     hub.input(&id, "after\r").await;
     viewer.until("after").await;
@@ -605,7 +565,6 @@ async fn a_raw_viewer_that_fell_behind_still_hears_the_exit() {
     let mut viewer = Viewer::new(hub.connect(&id, "proto=2").await, false);
     viewer.settle(Duration::from_millis(300)).await;
     hub.input(&id, "go\r").await;
-    // Not reading while the flood and the exit queue up behind it.
     tokio::time::sleep(Duration::from_secs(4)).await;
     viewer.until("the-end").await;
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -654,7 +613,6 @@ async fn leaving_lite_as_the_session_ends_says_the_exit_once() {
     hub.shutdown().await;
 }
 
-/// The close code a socket ends with (skipping whatever comes first).
 async fn close_code(ws: &mut Ws) -> Option<u16> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -713,8 +671,6 @@ async fn a_relaunch_closes_every_view_of_the_ended_process_so_it_reattaches() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Every view of the old process is told to reconnect (pane, protocol
-    // 1 client, share link), and a reconnect sees the new stream.
     for ws in [&mut pane, &mut old, &mut link] {
         assert_eq!(close_code(ws).await, Some(4005));
     }
@@ -730,12 +686,6 @@ async fn a_relaunch_closes_every_view_of_the_ended_process_so_it_reattaches() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn input_the_terminal_dropped_is_refused_by_id_never_acknowledged() {
     let hub = TestHub::start().await;
-    // Never reads its input: the queue fills and later input is dropped.
-    // Raw mode, because a canonical-mode line discipline never pushes back:
-    // once its buffer holds a full line with no newline it discards each
-    // further byte, so the PTY stays writable and the queue drains as fast
-    // as the kernel can throw bytes away (how fast is the host's, not the
-    // hub's). Non-canonical, the buffer fills and the writer blocks.
     let id = hub
         .session("stty raw -echo && printf ready && exec sleep 100000")
         .await;
@@ -759,7 +709,6 @@ async fn input_the_terminal_dropped_is_refused_by_id_never_acknowledged() {
         assert_eq!(viewer.step(left).await, Some(true), "socket ended");
     }
     assert!(!viewer.nacks.is_empty(), "the queue never filled");
-    // Acknowledged means taken: a prefix, then refusals (no retry).
     let refused: Vec<_> = (viewer.acks + 1..=8).map(|n| (n, false)).collect();
     assert_eq!(viewer.nacks, refused);
     viewer.close().await;
@@ -772,7 +721,6 @@ async fn a_ping_is_answered_on_protocol_2_only() {
     let id = hub.session("exec cat").await;
     let mut viewer = Viewer::new(hub.connect(&id, "proto=2&lite=1&fps=2").await, false);
     viewer.settle(Duration::from_millis(300)).await;
-    // Paused and quiet: the pong still comes (the link is alive).
     viewer
         .send(json!({ "type": "mode", "lite": true, "fps": 2, "paused": true }))
         .await;
@@ -815,7 +763,6 @@ async fn switching_pace_mid_socket_stays_exact_and_a_paused_viewer_gets_nothing(
         .await;
     hub.input(&id, "lite one\r").await;
     viewer.until("lite one").await;
-    // Paused (a hidden pane): nothing comes, however much is written.
     viewer
         .send(json!({ "type": "mode", "lite": true, "fps": 10, "paused": true }))
         .await;
@@ -830,7 +777,6 @@ async fn switching_pace_mid_socket_stays_exact_and_a_paused_viewer_gets_nothing(
         .send(json!({ "type": "mode", "lite": true, "fps": 10, "paused": false }))
         .await;
     viewer.until("hidden 19").await;
-    // Back to raw: the stream continues exactly.
     viewer.send(json!({ "type": "mode", "lite": false })).await;
     hub.input(&id, "raw again\r").await;
     viewer.until("raw again").await;
@@ -867,7 +813,6 @@ async fn the_app_loads_gzipped_and_a_reload_needs_only_its_page() {
             .unwrap();
         out
     };
-    // Scripts are named by build: cached for good, gzipped.
     let at = html.find("/assets/app.js?v=").expect("app.js by build");
     let url = &html[at..at + html[at..].find('"').unwrap()];
     let script = get(url, true).await.unwrap();
@@ -880,7 +825,6 @@ async fn the_app_loads_gzipped_and_a_reload_needs_only_its_page() {
             .contains("immutable")
     );
     let etag = script.headers()["etag"].to_str().unwrap().to_owned();
-    // Without the build (or gzip): revalidated, and unchanged is a 304.
     let plain = get("/assets/app.js", false).await.unwrap();
     assert_eq!(plain.headers()["cache-control"], "no-cache");
     assert!(plain.headers().get("content-encoding").is_none());
@@ -896,7 +840,6 @@ async fn the_app_loads_gzipped_and_a_reload_needs_only_its_page() {
         .unwrap();
     assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
     assert!(again.bytes().await.unwrap().is_empty());
-    // Fonts are compressed already.
     let font = get("/assets/vendor/fonts/jetbrains-mono.woff2", true)
         .await
         .unwrap();

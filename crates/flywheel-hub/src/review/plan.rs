@@ -1,6 +1,3 @@
-//! Dry runs: a plan's exact commands and the fingerprint of the state it
-//! was planned against; planning a commit and a push.
-
 use super::model::{FileChange, Remote, left_right, read};
 use super::runner;
 use super::suspects::Suspect;
@@ -11,15 +8,11 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// One command an action runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Planned {
-    /// Where it runs.
     pub dir: PathBuf,
     pub program: String,
     pub args: Vec<String>,
-    /// How it reads in a shell (quoted), with what it reads on stdin
-    /// named after `<`.
     pub display: String,
     #[serde(skip)]
     pub(super) stdin: Option<Vec<u8>>,
@@ -59,7 +52,6 @@ impl Planned {
     }
 }
 
-/// `gh` for showing, whatever path it was resolved at.
 fn program_name(program: &str) -> &str {
     Path::new(program)
         .file_name()
@@ -67,45 +59,28 @@ fn program_name(program: &str) -> &str {
         .unwrap_or(program)
 }
 
-/// What an action would do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Plan {
     pub action: &'static str,
-    /// One line: what happens.
     pub summary: String,
-    /// What it touches: files committed, commits pushed or merged.
     pub details: Vec<String>,
-    /// Worth knowing, not stopping it.
     pub warnings: Vec<String>,
-    /// Run in order; the first failure stops the rest.
     pub commands: Vec<Planned>,
-    /// Hand back to run it: the state it was planned against.
     pub fingerprint: String,
-    /// Why it cannot run now (`commands` show what it would run).
     pub refusal: Option<String>,
-    /// Merge: the branch is not a fast-forward of the base; rebase first.
     pub needs_rebase: bool,
-    /// Pull request: the title and body offered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub defaults: Option<PrDefaults>,
-    /// Commit: the changed paths and what each held when planned (not
-    /// the ones left out).
     #[serde(skip)]
     pub contents: Vec<(String, String)>,
-    /// Commit: changed files that look like build output, secrets, or are
-    /// large, each with whether it is left out (`exclude`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub suspects: Vec<Suspect>,
-    /// Commit: the changed paths left out (staged ones unstaged again).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub excluded: Vec<String>,
-    /// Commit: how many files it takes, and how many of them `details`
-    /// names (fewer past the review's [`MAX_FILES`] cut).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<FileCount>,
 }
 
-/// A commit's files: all of them, and those its plan lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct FileCount {
     pub total: usize,
@@ -119,29 +94,22 @@ pub struct PrDefaults {
     pub base: String,
 }
 
-/// One command an action ran.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Ran {
     pub display: String,
     pub code: Option<i32>,
-    /// stdout then stderr, trimmed (at most 8 KiB).
     pub output: String,
 }
 
-/// What an action did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Outcome {
     pub action: &'static str,
-    /// It did what was planned (a rebase stopped on conflicts did not).
     pub ok: bool,
     pub summary: String,
     pub ran: Vec<Ran>,
-    /// A rebase stopped on these; it is left in progress.
     pub conflicts: Vec<String>,
-    /// The pull request opened.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// HEAD of the directory acted on, afterwards.
     pub head: Option<String>,
 }
 
@@ -158,18 +126,10 @@ pub(super) fn fingerprint(parts: &[&str]) -> String {
         .collect()
 }
 
-/// Everything that makes a work tree's state: HEAD, branch, index, every
-/// change (untracked files included) and what each changed file holds
-/// now, so an edit after the review -- even one keeping the same line
-/// counts -- makes the plan stale.
 pub(super) fn tree_state(git: &Git<'_>) -> Result<String, String> {
     Ok(tree_snapshot(git)?.0)
 }
 
-/// [`tree_state`], and the changed paths with what each holds (a commit
-/// checks what it staged against these).
-/// A work tree's state ([`tree_state`]), each changed path with what it
-/// holds, and the `git status` read.
 type Snapshot = (String, Vec<(String, String)>, Vec<u8>);
 
 fn tree_snapshot(git: &Git<'_>) -> Result<Snapshot, String> {
@@ -185,8 +145,6 @@ fn tree_snapshot(git: &Git<'_>) -> Result<Snapshot, String> {
     Ok((state, contents, status))
 }
 
-/// `git status --porcelain=v2 -z` with untracked files, renames off (each
-/// changed path is its own entry, staged or not).
 fn porcelain(git: &Git<'_>, extra: &[&str]) -> Result<Vec<u8>, String> {
     let mut args = vec![
         "status",
@@ -206,14 +164,8 @@ fn porcelain(git: &Git<'_>, extra: &[&str]) -> Result<Vec<u8>, String> {
     Ok(status.stdout)
 }
 
-/// How much of `git status` a plan reads (every changed path, one entry
-/// each): far past the review's cut, bounded all the same.
 const STATUS_LIMIT: usize = 64 * 1024 * 1024;
 
-/// Why a work tree is past planning: its `git status` is over
-/// [`STATUS_LIMIT`]. Names the untracked directories (each one entry in a
-/// collapsed read), which are almost always what holds it: a
-/// `node_modules/` or a build directory with no `.gitignore`.
 pub(super) fn too_many_changes(git: &Git<'_>) -> String {
     let base = format!(
         "too many changes to plan against (git status is over {} MiB)",
@@ -256,7 +208,6 @@ pub(super) fn too_many_changes(git: &Git<'_>) -> String {
     )
 }
 
-/// Each path `status` names, with what the work tree holds there.
 fn path_contents(git: &Git<'_>, status: &[u8]) -> Vec<(String, String)> {
     status_paths(status)
         .into_iter()
@@ -267,10 +218,6 @@ fn path_contents(git: &Git<'_>, status: &[u8]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// After `git add -A`: the index holds exactly what the commit was
-/// planned with -- the same paths changed, each file's content as planned,
-/// nothing left unstaged or untracked. A change landing between the plan
-/// and the staging (an agent still at work) fails this.
 pub(super) fn staged_as_planned(
     git: &Git<'_>,
     planned: &[(String, String)],
@@ -281,7 +228,6 @@ pub(super) fn staged_as_planned(
     let fully_staged = status_entries(&status).into_iter().all(|(entry, path)| {
         left_out(&path)
             || match entry.first() {
-                // "1 XY ...": Y is the work tree against the index.
                 Some(b'1') => entry.get(3) == Some(&b'.'),
                 _ => false,
             }
@@ -289,8 +235,6 @@ pub(super) fn staged_as_planned(
     if !fully_staged {
         return Ok(false);
     }
-    // A left-out path still changed in the work tree: neither staged
-    // (checked above) nor part of the comparison.
     let mut now: Vec<(String, String)> = path_contents(git, &status)
         .into_iter()
         .filter(|(path, _)| !left_out(path))
@@ -301,11 +245,9 @@ pub(super) fn staged_as_planned(
     Ok(now == planned)
 }
 
-/// The paths with a change in the index (`git status --porcelain=v2 -z`).
 fn staged_paths(status: &[u8]) -> Vec<String> {
     status_entries(status)
         .into_iter()
-        // "1 XY ..." / "2 XY ...": X is the index against HEAD.
         .filter(|(entry, _)| {
             matches!(entry.first(), Some(b'1' | b'2')) && entry.get(2) != Some(&b'.')
         })
@@ -313,8 +255,6 @@ fn staged_paths(status: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// The work-tree paths `git status --porcelain=v2 -z` names (changed,
-/// unmerged, untracked).
 pub(super) fn status_paths(status: &[u8]) -> Vec<String> {
     status_entries(status)
         .into_iter()
@@ -322,15 +262,11 @@ pub(super) fn status_paths(status: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// Each entry of `git status --porcelain=v2 -z` (changed, unmerged,
-/// untracked) with its work-tree path.
 fn status_entries(status: &[u8]) -> Vec<(&[u8], String)> {
     let mut paths = Vec::new();
     let mut tokens = status.split(|b| *b == 0).filter(|t| !t.is_empty());
     while let Some(raw) = tokens.next() {
         let entry = String::from_utf8_lossy(raw);
-        // Fields before the path: 1 -> 8, 2 -> 9 (then the source path as
-        // its own token), u -> 10, ? -> 1.
         let (fields, renamed) = match entry.as_bytes().first() {
             Some(b'1') => (8, false),
             Some(b'2') => (9, true),
@@ -348,13 +284,8 @@ fn status_entries(status: &[u8]) -> Vec<(&[u8], String)> {
     paths
 }
 
-/// Files larger than this are known by size and modification time, not
-/// read through.
 const HASH_FILE_LIMIT: u64 = 64 * 1024 * 1024;
 
-/// What a file holds: a SHA-256 of its bytes (a symlink: of its target;
-/// a huge file: its size and modification time), or why it has none
-/// (gone, a directory such as a submodule).
 fn content_hash(path: &Path) -> String {
     use sha2::{Digest, Sha256};
     use std::io::Read;
@@ -408,14 +339,10 @@ fn change_line(prefix: &str, f: &FileChange) -> String {
     }
 }
 
-/// Whether `exclude` (a path, or a directory ending in `/`) leaves `path`
-/// out.
 pub(super) fn covers(exclude: &str, path: &str) -> bool {
     exclude == path || (exclude.ends_with('/') && path.starts_with(exclude))
 }
 
-/// `exclude` as a git pathspec of exactly that path (a directory: every
-/// path under it), from the top, with `magic` added.
 fn literal_spec(magic: &str, exclude: &str) -> String {
     format!(
         ":(top,literal{magic}){}",
@@ -423,8 +350,6 @@ fn literal_spec(magic: &str, exclude: &str) -> String {
     )
 }
 
-/// Why git cannot commit here for want of an author or committer (`None`:
-/// it can): checked before anything is staged.
 pub(super) fn no_identity(git: &Git<'_>) -> Option<String> {
     for var in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
         if git.out(&["var", var]).is_err() {
@@ -438,8 +363,6 @@ pub(super) fn no_identity(git: &Git<'_>) -> Option<String> {
     None
 }
 
-/// `git add -A` of the whole work tree, but for `excluded` (each path
-/// exactly, a directory all of it, from the top).
 fn add_args(excluded: &[String]) -> Vec<String> {
     let mut args = vec!["add".to_owned(), "-A".to_owned()];
     if !excluded.is_empty() {
@@ -450,9 +373,6 @@ fn add_args(excluded: &[String]) -> Vec<String> {
     args
 }
 
-/// Plan committing every change (staged, unstaged, untracked) with
-/// `message`, but for what `exclude` leaves out (`None`: the files that
-/// look generated or secret; see [`Suspect`]).
 pub fn plan_commit(
     tools: &Tools,
     target: &Target,
@@ -481,9 +401,6 @@ pub fn plan_commit(
     } else if let Some(why) = no_identity(&git) {
         refusal = Some(why);
     }
-    // Every changed path, from the full status (the review lists are
-    // cut at MAX_FILES; `git add -A` is not): one entry per path, staged
-    // or not.
     let changed: Vec<&str> = contents.iter().map(|(path, _)| path.as_str()).collect();
     if let Some(unknown) = exclude
         .unwrap_or_default()
@@ -503,8 +420,6 @@ pub fn plan_commit(
     };
     let left_out = |path: &str| excluded.iter().any(|e| covers(e, path));
     let mut details = Vec::new();
-    // The paths the lines name: a rename's line names both its paths,
-    // each a change of its own in `changed` (renames off there).
     let mut named = std::collections::HashSet::new();
     for (prefix, set) in [("staged ", &review.staged), ("", &review.unstaged)] {
         for f in set.files.iter().filter(|f| !left_out(&f.path)) {
@@ -576,8 +491,6 @@ pub fn plan_commit(
         add_args(&excluded),
         COMMIT_TIMEOUT,
     )];
-    // Left out but staged already: unstaged again (no HEAD yet: dropped
-    // from the index), the work tree untouched.
     let staged = staged_paths(&status);
     let staged_out: Vec<String> = excluded
         .iter()
@@ -642,22 +555,14 @@ pub fn plan_commit(
     })
 }
 
-/// Where a branch is pushed.
 pub(super) struct PushTo {
     pub(super) remote: String,
-    /// Always the same-named branch there (`refs/heads/<branch>`): a
-    /// branch tracking another name (`origin/main`) is never pushed onto
-    /// it.
     dest: String,
-    /// The branch tracks exactly `remote`/`dest` already.
     tracked: bool,
-    /// `-u`: it tracks nothing yet, or another branch on the same remote.
     set_upstream: bool,
-    /// What it tracks now when that is not `remote`/`dest`.
     tracking: Option<String>,
 }
 
-/// Which remote, and which branch on it, `branch` is pushed to.
 pub(super) fn push_destination(
     git: &Git<'_>,
     branch: &str,
@@ -706,9 +611,6 @@ pub(super) fn push_destination(
     })
 }
 
-/// Plan pushing the branch (never forced) to the same-named branch on
-/// its push remote, else its upstream's, else `origin`, else the only
-/// remote; `-u` when it tracks nothing there yet.
 pub fn plan_push(tools: &Tools, target: &Target, remote: Option<&str>) -> Result<Plan, String> {
     let git = Git::new(tools, &target.dir);
     let review = read(tools, target)?;
@@ -727,8 +629,6 @@ pub fn plan_push(tools: &Tools, target: &Target, remote: Option<&str>) -> Result
             Err(why) => refusal = Some(why),
             Ok(to) => {
                 let name = &to.remote;
-                // The commit planned, not the branch: one the agent adds
-                // after the plan is not pushed unreviewed.
                 let args = vec![
                     "push".to_owned(),
                     name.clone(),
@@ -736,8 +636,6 @@ pub fn plan_push(tools: &Tools, target: &Target, remote: Option<&str>) -> Result
                 ];
                 commands.push(Planned::new(&tools.git, &target.dir, args, PUSH_TIMEOUT));
                 if to.set_upstream {
-                    // `push -u` sets no upstream for a commit id: the
-                    // branch is pointed at what it was pushed to.
                     commands.push(Planned::new(
                         &tools.git,
                         &target.dir,
@@ -756,7 +654,6 @@ pub fn plan_push(tools: &Tools, target: &Target, remote: Option<&str>) -> Result
                     .map(|r| r.url.clone())
                     .unwrap_or_default();
                 summary = format!("Push {branch} to {name}/{branch} ({url})");
-                // What the remote has of it, as last fetched.
                 let there = format!("{name}/{branch}");
                 let known = git
                     .maybe(&[

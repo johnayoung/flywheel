@@ -1,46 +1,25 @@
-//! Just enough shell lexing for permission rules: a command line split into
-//! the simple commands Claude Code matches rules against one at a time
-//! (`&&`, `||`, `;`, `|`, `|&`, `&`, newlines), each as quote-aware words,
-//! with what makes a prefix rule unsafe to derive flagged (command
-//! substitution, subshells, heredocs, file redirections).
-
-/// One word of a simple command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Word {
-    /// As written (quotes and escapes kept).
     pub raw: String,
-    /// With quotes and escapes removed.
     pub text: String,
-    /// Any part of it was quoted or escaped.
     pub quoted: bool,
 }
 
-/// One simple command of a command line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Part {
-    /// Its words, redirections left out.
     pub words: Vec<Word>,
-    /// The command as written (trimmed).
     pub raw: String,
-    /// `$(...)`, backticks, `(...)`, `{ ...; }`, or `<(...)`: what runs is
-    /// not all in the words.
     pub substitution: bool,
-    /// A heredoc (`<<`): its body is part of the command.
     pub heredoc: bool,
-    /// Redirected to or from a file (not an fd duplication like `2>&1`).
     pub redirect: bool,
 }
 
-/// The lexer's state between characters.
 struct Lexer<'a> {
     line: &'a str,
     parts: Vec<Part>,
     part: Part,
     part_start: usize,
-    /// The word being read: `(start byte, text, quoted)`.
     word: Option<(usize, String, bool)>,
-    /// The previous word was a redirection operator: the next word is its
-    /// target, not an argument.
     want_target: bool,
 }
 
@@ -72,8 +51,6 @@ impl Lexer<'_> {
     }
 }
 
-/// Split `line` into its simple commands. An unterminated quote is an
-/// error (the command cannot be read reliably).
 pub fn split(line: &str) -> Result<Vec<Part>, String> {
     let chars: Vec<(usize, char)> = line.char_indices().collect();
     let end_of = |i: usize| chars.get(i).map_or(line.len(), |c| c.0);
@@ -162,7 +139,6 @@ pub fn split(line: &str) -> Result<Vec<Part>, String> {
                 lx.word_at(at).1.push('`');
             }
             '(' | ')' | '{' | '}' if lx.word.is_none() => {
-                // A subshell or group (`(cd x && y)`, `{ a; }`).
                 lx.part.substitution = true;
             }
             ' ' | '\t' => lx.finish_word(at),
@@ -179,7 +155,6 @@ pub fn split(line: &str) -> Result<Vec<Part>, String> {
             }
             '|' => lx.finish_part(at, end_of(i + 1)),
             '&' if next == Some('>') => {
-                // `&>file`, `&>>file`: both streams to a file.
                 lx.finish_word(at);
                 lx.part.redirect = true;
                 lx.want_target = true;
@@ -191,8 +166,6 @@ pub fn split(line: &str) -> Result<Vec<Part>, String> {
             }
             '&' => lx.finish_part(at, end_of(i + 1)),
             '>' | '<' => {
-                // An fd number right before it (`2>`) belongs to the
-                // operator, not to the words.
                 let fd = matches!(&lx.word, Some((_, text, false))
                     if !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()));
                 if fd {
@@ -205,14 +178,13 @@ pub fn split(line: &str) -> Result<Vec<Part>, String> {
                     lx.part.heredoc = true;
                     j += 1;
                     if chars.get(j).is_some_and(|c| c.1 == '<') {
-                        j += 1; // `<<<` here-string
+                        j += 1;
                     }
                 } else if c == '<' && chars.get(j).is_some_and(|c| c.1 == '(') {
                     lx.part.substitution = true;
                 } else if c == '>' && chars.get(j).is_some_and(|c| c.1 == '>' || c.1 == '|') {
                     j += 1;
                 }
-                // `>&2`, `2>&1`, `<&0`: an fd duplication, no file.
                 if chars.get(j).is_some_and(|c| c.1 == '&') {
                     j += 1;
                     while chars
@@ -239,7 +211,6 @@ pub fn split(line: &str) -> Result<Vec<Part>, String> {
     Ok(lx.parts)
 }
 
-/// `NAME=value`: a variable assignment word.
 pub fn is_assignment(word: &Word) -> bool {
     let Some((name, _)) = word.raw.split_once('=') else {
         return false;
@@ -249,15 +220,10 @@ pub fn is_assignment(word: &Word) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// The leading words Claude Code strips before matching a rule (its fixed
-/// wrapper list: `timeout`, `time`, `nice`, `nohup`, `stdbuf`, `command`,
-/// `builtin`, `noglob`, and bare `xargs`): how many there are.
 pub fn wrapper_len(words: &[Word]) -> usize {
     wrapper_scan(words).0
 }
 
-/// [`wrapper_len`], and whether the next wrapper would take every word
-/// left (so nothing after it is the program).
 fn wrapper_scan(words: &[Word]) -> (usize, bool) {
     let mut at = 0;
     loop {
@@ -266,11 +232,9 @@ fn wrapper_scan(words: &[Word]) -> (usize, bool) {
         };
         let consumed = match word.text.as_str() {
             "time" | "nohup" | "builtin" | "noglob" => 1,
-            // `command -v` looks a command up; it runs nothing.
             "command" if words.get(at + 1).is_some_and(|w| !w.text.starts_with('-')) => 1,
             "xargs" if words.get(at + 1).is_some_and(|w| !w.text.starts_with('-')) => 1,
             "timeout" => {
-                // timeout [OPTION]... DURATION COMMAND
                 let mut j = at + 1;
                 while let Some(w) = words.get(j) {
                     if !w.text.starts_with('-') {
@@ -314,15 +278,10 @@ fn wrapper_scan(words: &[Word]) -> (usize, bool) {
     }
 }
 
-/// The wrapper programs [`wrapper_len`] strips.
 const WRAPPERS: &[&str] = &[
     "time", "nohup", "builtin", "noglob", "command", "xargs", "timeout", "nice", "stdbuf",
 ];
 
-/// Whether `words` (a rule's literal words before its wildcard) are only
-/// wrappers, so the wildcard stands where the program goes: `timeout 5 *`,
-/// `nohup *`, `stdbuf -oL *`, `nice -n 5 *`, `tim*`. `partial`: the last
-/// word is cut short by the wildcard.
 pub fn only_wrappers(words: &[Word], partial: bool) -> bool {
     let Some(first) = words.first() else {
         return false;
@@ -341,8 +300,6 @@ pub fn only_wrappers(words: &[Word], partial: bool) -> bool {
     let Some(last) = rest.first().map(|w| w.text.as_str()) else {
         return true;
     };
-    // The last wrapper and only its own words reach the end (`command -v`
-    // looks a command up; it runs nothing).
     WRAPPERS.contains(&last)
         && rest[1..].iter().all(|w| {
             let w = w.text.as_str();
@@ -351,7 +308,6 @@ pub fn only_wrappers(words: &[Word], partial: bool) -> bool {
         })
 }
 
-/// The words a rule is matched against: leading wrappers stripped.
 pub fn effective_words(words: &[Word]) -> &[Word] {
     &words[wrapper_len(words)..]
 }

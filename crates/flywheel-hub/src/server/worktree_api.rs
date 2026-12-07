@@ -1,8 +1,3 @@
-//! Worktrees and companion shells: `DELETE /api/sessions/{id}` with
-//! `remove_worktree`, `GET /api/sessions/{id}/worktree`,
-//! `POST /api/sessions/{id}/companion`, and the new-session form's
-//! `GET /api/worktrees/plan`.
-
 use super::ApiQuery;
 use super::query_flag;
 use super::{ApiJson, ApiResult, AppState, blocking, error_response};
@@ -22,9 +17,6 @@ pub(super) struct RemoveQuery {
     force: Option<String>,
 }
 
-/// Kill and forget a session: 204. With `remove_worktree=true` its
-/// companion shells and worktree go too (`force=true` even when that
-/// loses work): 200 with what was removed.
 pub(super) async fn remove_session(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -48,8 +40,6 @@ pub(super) async fn remove_session(
             .session(&id)
             .map_or_else(|_| id.clone(), |v| v.record.label());
         let result = hub.remove_session_with(&id, options);
-        // Removing a worktree (and maybe its branch) is logged like the
-        // review actions that lead to it.
         if options.remove_worktree {
             match &result {
                 Ok(done) => {
@@ -80,7 +70,6 @@ pub(super) async fn remove_session(
     }
 }
 
-/// A worktree session's worktree and what removing it would lose.
 pub(super) async fn worktree_info(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -94,17 +83,11 @@ pub(super) async fn worktree_info(
 pub(super) struct CompanionRequest {
     cols: Option<u16>,
     rows: Option<u16>,
-    /// Paste this once the shell is ready.
     text: Option<String>,
-    /// Press Enter after the paste.
     #[serde(default)]
     run: bool,
 }
 
-/// An agent session's companion shell, started on demand (201 when
-/// started now, 200 when it ran already). With `text`, also paste it
-/// (waiting for a new shell's prompt): the session, whether it was
-/// started, how it was judged ready, and the paste.
 pub(super) async fn companion(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -144,9 +127,6 @@ pub(super) struct PlanQuery {
     base: Option<String>,
 }
 
-/// Where a folder's worktrees go, its branches and default base, and --
-/// with `task` -- the worktree that would be cut, or why not. Always 200
-/// once `folder` is given (the form checks as you type).
 pub(super) async fn plan(
     State(app): State<AppState>,
     ApiQuery(query): ApiQuery<PlanQuery>,

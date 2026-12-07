@@ -1,7 +1,3 @@
-//! The build sweep over HTTP (see [`crate::sweep`]): `POST /api/sweep`
-//! `{"all"?, "dry_run"?}` -- the candidates, the worktrees kept and why,
-//! and (unless a dry run) what was deleted.
-
 use super::{ApiJson, ApiResult, AppState, blocking};
 use axum::Json;
 use axum::extract::State;

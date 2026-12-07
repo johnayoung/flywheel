@@ -1,9 +1,3 @@
-//! Session telemetry end to end: real hubs on 127.0.0.1:0, a real PTY
-//! running a stand-in for Claude Code (it records the argv and environment
-//! the hub launched it with), and the HTTP API. Claude Code's hooks are
-//! played by POSTing what it would POST, with the headers it would fill
-//! from that environment. Everything lives in a temp dir.
-
 use crate::support;
 
 use flywheel_hub::{Hub, HubOptions, ServerOptions, serve};
@@ -27,8 +21,6 @@ struct TestHub {
     server: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 }
 
-/// A stand-in Claude Code: records its argv (a line each) and environment
-/// and waits.
 fn fake_claude(dir: &Path) -> PathBuf {
     let path = dir.join("claude");
     support::write_script(
@@ -49,13 +41,10 @@ impl TestHub {
         Self::start_knowing(upstream, Some("2.1.322")).await
     }
 
-    /// A hub that has seen Claude Code `version` in an earlier run (the
-    /// file a status line leaves), or none yet.
     async fn start_knowing(upstream: Option<&str>, version: Option<&str>) -> Self {
         Self::start_with(upstream, version, |_| {}).await
     }
 
-    /// A hub with `tweak` applied to its options.
     async fn start_with(
         upstream: Option<&str>,
         version: Option<&str>,
@@ -133,14 +122,10 @@ impl TestHub {
         answer
     }
 
-    /// Launch a Claude session; its id, the argv it got, and its
-    /// environment.
     async fn claude(&self) -> (String, Vec<String>, HashMap<String, String>) {
         self.claude_with(json!({ "name": "builder" })).await
     }
 
-    /// A claude session in a new workspace over `repo`, `extra` merged
-    /// into its create request.
     async fn claude_with(&self, extra: Value) -> (String, Vec<String>, HashMap<String, String>) {
         let repo = self.dir.path().join("repo").canonicalize().unwrap();
         let ws = self
@@ -178,8 +163,6 @@ impl TestHub {
         (id, args, env)
     }
 
-    /// POST as Claude Code would: no credential but the session's own
-    /// headers, filled from `env` as the hook configuration says.
     async fn as_agent(
         &self,
         path: &str,
@@ -210,7 +193,6 @@ impl TestHub {
     }
 }
 
-/// The value after `flag` in `args`.
 fn arg_after<'a>(args: &'a [String], flag: &str) -> &'a str {
     let at = args.iter().position(|a| a == flag).unwrap_or_else(|| {
         panic!("{flag} missing from {args:?}");
@@ -223,8 +205,6 @@ async fn hooks_posted_to_the_hub_drive_status_and_are_recorded() {
     let hub = TestHub::start(None).await;
     let (sid, args, env) = hub.claude().await;
 
-    // The session was launched with http hooks to this hub, the status
-    // line, and the progress tool, pre-allowed.
     let settings: Value = serde_json::from_str(arg_after(&args, "--settings")).unwrap();
     let pre = &settings["hooks"]["PreToolUse"][0]["hooks"][0];
     assert_eq!(pre["type"], "http", "{settings}");
@@ -260,8 +240,6 @@ async fn hooks_posted_to_the_hub_drive_status_and_are_recorded() {
     let server = &mcp["mcpServers"]["flywheel"];
     assert_eq!(server["url"], format!("{}/api/telemetry/mcp", hub.base()));
     assert!(arg_after(&args, "--append-system-prompt").contains("report_progress"));
-    // Its artifacts dir: outside the repo, made at spawn, in its
-    // environment, writable without a prompt, and named in its prompt.
     let artifacts = env
         .get("FLYWHEEL_ARTIFACTS")
         .expect("FLYWHEEL_ARTIFACTS in env");
@@ -280,7 +258,6 @@ async fn hooks_posted_to_the_hub_drive_status_and_are_recorded() {
         assert!(env.contains_key(var.as_str().unwrap()), "{var} not in env");
     }
 
-    // The hooks, as Claude Code POSTs them: an empty 200 each.
     let hook_path = "/api/telemetry/hook";
     let plays = [
         json!({"hook_event_name": "UserPromptSubmit", "session_id": "conv-1",
@@ -304,11 +281,9 @@ async fn hooks_posted_to_the_hub_drive_status_and_are_recorded() {
         );
     }
 
-    // The same reports drive the session's status...
     let session = hub.get(&format!("/api/sessions/{sid}")).await;
     assert_eq!(session["agent"]["status"], "working", "{session}");
 
-    // ...and are the telemetry.
     let detail = hub.get(&format!("/api/telemetry/sessions/{sid}")).await;
     let state = &detail["session"];
     assert_eq!(state["status"], "working");
@@ -326,8 +301,6 @@ async fn hooks_posted_to_the_hub_drive_status_and_are_recorded() {
         "a token-shaped word is scrubbed: {title}"
     );
 
-    // A blocking prompt, then the call finishing: blocked, then the time
-    // it waited is counted.
     let wait = json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash",
                       "tool_input": {"command": "cargo test -p flywheel-hub"}});
     assert_eq!(
@@ -352,7 +325,6 @@ async fn hooks_posted_to_the_hub_drive_status_and_are_recorded() {
     assert_eq!(
         kinds,
         [
-            // The labels it was created with (fw.kind).
             "labels.changed",
             "session.started",
             "turn.started",
@@ -367,10 +339,8 @@ async fn hooks_posted_to_the_hub_drive_status_and_are_recorded() {
     let finished = events.last().unwrap();
     assert_eq!(finished["body"]["id"], "tu1");
     assert_eq!(finished["body"]["outcome"], "error");
-    // Each call carries the kind of work it is (the live map's station).
     assert_eq!(finished["station"], "shell");
     assert!(events[0].get("station").is_none());
-    // Its turn, folded: the failed shell call on the turn's own clock.
     let turns = hub
         .get(&format!("/api/telemetry/sessions/{sid}/turns"))
         .await;
@@ -385,7 +355,6 @@ async fn hooks_posted_to_the_hub_drive_status_and_are_recorded() {
             .any(|s| s["station"] == "shell" && s["failed"] == true),
         "{turns}"
     );
-    // The call ran under the plan item that was active.
     assert_eq!(events[6]["item"], "p1");
     assert_eq!(events[6]["work"], "t1");
     let after = hub
@@ -396,8 +365,6 @@ async fn hooks_posted_to_the_hub_drive_status_and_are_recorded() {
     assert_eq!(after["events"].as_array().unwrap().len(), 1);
     assert_eq!(after["events"][0]["seq"], 8);
 
-    // The status line's input arrives over the report socket (it is a
-    // command) and is telemetry alone.
     flywheel_hub::report::send(
         Path::new(&env[flywheel_hub::report::SOCKET_ENV]),
         &flywheel_hub::report::Report {
@@ -423,8 +390,6 @@ async fn hooks_posted_to_the_hub_drive_status_and_are_recorded() {
     assert_eq!(row["model"], "claude-fable-5-2");
     assert_eq!(row["tool_errors"], 1);
 
-    // The agent declares what it needs, then ends its turn on it: the
-    // session is asking, first after blocked ones, until the next prompt.
     for play in [
         json!({"hook_event_name": "PreToolUse", "tool_name": "mcp__flywheel__ask_operator",
                "tool_use_id": "tu9", "tool_input": {"kind": "run",
@@ -443,7 +408,6 @@ async fn hooks_posted_to_the_hub_drive_status_and_are_recorded() {
     assert_eq!(ask["source"], "declared");
     assert_eq!(ask["command"], "sudo systemctl restart rh-relay");
 
-    // Who may not: a wrong secret, no headers, no credential.
     let mut forged = env.clone();
     forged.insert(flywheel_hub::report::SECRET_ENV.into(), "nope".into());
     let refused = hub.as_agent(hook_path, &headers, &forged, &plays[0]).await;
@@ -546,7 +510,6 @@ async fn a_hub_forwards_its_events_to_its_collector() {
     let collector = TestHub::start(None).await;
     let edge = TestHub::start(Some("collector")).await;
 
-    // The edge records before it knows its collector: nothing is lost.
     let (sid, args, env) = edge.claude().await;
     let settings: Value = serde_json::from_str(arg_after(&args, "--settings")).unwrap();
     let headers = settings["hooks"]["Stop"][0]["hooks"][0]["headers"].clone();
@@ -564,8 +527,6 @@ async fn a_hub_forwards_its_events_to_its_collector() {
         assert_eq!(sent.status(), StatusCode::OK);
     }
 
-    // Pair them: the collector mints a peer credential, the edge
-    // registers it as the machine its `[telemetry] upstream` names.
     let issued = collector
         .post("/api/peers", json!({ "name": "edge" }))
         .await;
@@ -598,7 +559,6 @@ async fn a_hub_forwards_its_events_to_its_collector() {
     assert_eq!(row["tools"], 1);
     assert_eq!(row["turn_title"], "build it");
 
-    // The collector's copy of the session is the edge's own.
     let theirs = collector
         .get(&format!("/api/telemetry/sessions/{sid}?host={edge_host}"))
         .await;
@@ -609,11 +569,8 @@ async fn a_hub_forwards_its_events_to_its_collector() {
             "/api/telemetry/sessions/{sid}/events?host={edge_host}"
         ))
         .await;
-    // Its creation labels, then what the agent did.
     assert_eq!(events["events"].as_array().unwrap().len(), 6);
     assert_eq!(events["events"][0]["kind"], "labels.changed");
-    // The collector's event log is the fleet's: the edge's hub events
-    // (its session's creation) are in it, under the edge's host.
     let log = collector
         .get(&format!(
             "/api/log?after=start&host={edge_host}&kind=session.created&limit=10"
@@ -624,12 +581,9 @@ async fn a_hub_forwards_its_events_to_its_collector() {
         created.iter().any(|e| e["session"] == sid.as_str()),
         "{log}"
     );
-    // Its own board is unchanged, and it lists two hubs' worth at most.
     let own = collector.get("/api/telemetry/fleet?host=local").await;
     assert_eq!(own["total"], 0);
 
-    // A batch that claims the collector's own sessions, or is not a
-    // batch, is refused; a repeat is taken and ignored.
     let line = serde_json::to_string(&events["events"][0]).unwrap();
     let again = collector
         .http
@@ -682,7 +636,6 @@ async fn a_collector_takes_each_hubs_build_budget_samples() {
     )
     .await;
 
-    // The edge's own reading: its pool, full, and the machine.
     let own = edge.get("/api/budget").await;
     assert_eq!(own["enabled"], true);
     assert_eq!(own["pool"]["jobs"], 4);
@@ -720,7 +673,6 @@ async fn a_collector_takes_each_hubs_build_budget_samples() {
             "{first}"
         );
     }
-    // The collector's own budget view lists the edge.
     let theirs = collector.get("/api/budget").await;
     let fleet = theirs["fleet"].as_array().unwrap();
     assert!(
@@ -729,7 +681,6 @@ async fn a_collector_takes_each_hubs_build_budget_samples() {
             .any(|h| h["host"] == edge_host.as_str() && h["sample"]["pool"]["jobs"] == 4),
         "{theirs}"
     );
-    // Within the period, however the machine moves: no second sample.
     tokio::time::sleep(Duration::from_secs(6)).await;
     assert_eq!(samples().await.len(), 1);
     edge.shutdown().await;
@@ -739,8 +690,6 @@ async fn a_collector_takes_each_hubs_build_budget_samples() {
 #[tokio::test(flavor = "multi_thread")]
 async fn http_hooks_wait_for_a_status_line_to_show_a_new_enough_cli() {
     let hub = TestHub::start_knowing(None, None).await;
-    // The hub's first session ever: it runs no CLI to ask its version, so
-    // every hook is the report command.
     let (sid, args, env) = hub.claude().await;
     let settings: Value = serde_json::from_str(arg_after(&args, "--settings")).unwrap();
     assert_eq!(
@@ -760,13 +709,11 @@ async fn http_hooks_wait_for_a_status_line_to_show_a_new_enough_cli() {
         payload: Some(json!({ "version": version, "cost": {"total_cost_usd": 0.1} })),
     };
     let socket = PathBuf::from(&env[flywheel_hub::report::SOCKET_ENV]);
-    // Too old a CLI changes nothing; a current one is remembered.
     flywheel_hub::report::send(&socket, &status_line("2.1.100")).unwrap();
     let saved = hub.dir.path().join("state/claude-version");
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), "2.1.100\n");
     flywheel_hub::report::send(&socket, &status_line("2.1.322")).unwrap();
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), "2.1.322\n");
-    // Its next launch POSTs.
     std::fs::remove_file(hub.dir.path().join("claude.env")).unwrap();
     hub.post(&format!("/api/sessions/{sid}/kill"), json!({}))
         .await;
@@ -813,8 +760,6 @@ async fn a_handoff_is_continued_in_a_linked_session_and_agents_message_each_othe
     let workspaces = hub.get("/api/workspaces").await;
     let ws = workspaces["workspaces"][0]["id"].clone();
 
-    // Another agent, opened by the first (`fw hub new` inside it, which
-    // its start policy allows).
     let (status, _) = hub
         .call(
             reqwest::Method::PUT,
@@ -830,7 +775,6 @@ async fn a_handoff_is_continued_in_a_linked_session_and_agents_message_each_othe
         )
         .await;
     assert_eq!(other["opened_by"], sid.as_str(), "{other}");
-    // An opener this hub does not know is no link.
     let stray = hub
         .post(
             "/api/sessions",
@@ -839,7 +783,6 @@ async fn a_handoff_is_continued_in_a_linked_session_and_agents_message_each_othe
         .await;
     assert!(stray.get("opened_by").is_none(), "{stray}");
 
-    // The first lists the others and messages one.
     let call = |name: &str, arguments: Value| {
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                "params": {"name": name, "arguments": arguments}})
@@ -893,7 +836,6 @@ async fn a_handoff_is_continued_in_a_linked_session_and_agents_message_each_othe
         .unwrap();
     assert_eq!(to_self["result"]["isError"], true, "{to_self}");
 
-    // The first proposes a handoff: the tool call itself keeps it.
     let proposed: Value = hub
         .as_agent(
             path,
@@ -922,8 +864,6 @@ async fn a_handoff_is_continued_in_a_linked_session_and_agents_message_each_othe
         said.contains(&format!("fw hub continue {sid} --handoff {first_id}")),
         "{said}"
     );
-    // The hook path sees a tool call, not an ask; a new prompt, a view,
-    // and the turn ending clear nothing.
     for play in [
         json!({"hook_event_name": "PreToolUse", "tool_name": "mcp__flywheel__handoff",
                "tool_use_id": "h1", "tool_input": {"prompt": "Goal: finish the route."}}),
@@ -942,7 +882,6 @@ async fn a_handoff_is_continued_in_a_linked_session_and_agents_message_each_othe
         pending(&hub.get(&format!("/api/sessions/{sid}")).await).len(),
         1
     );
-    // A second handoff waits beside the first.
     let again: Value = hub
         .as_agent(
             path,
@@ -958,7 +897,6 @@ async fn a_handoff_is_continued_in_a_linked_session_and_agents_message_each_othe
     let both = pending(&hub.get(&format!("/api/sessions/{sid}")).await);
     assert_eq!(both.len(), 2, "{both:?}");
     let second_id = both[1]["id"].as_str().unwrap().to_owned();
-    // An empty prompt is refused, and kept nowhere.
     let empty: Value = hub
         .as_agent(
             path,
@@ -971,7 +909,6 @@ async fn a_handoff_is_continued_in_a_linked_session_and_agents_message_each_othe
         .await
         .unwrap();
     assert_eq!(empty["result"]["isError"], true, "{empty}");
-    // Two pending: which one must be said.
     let (status, refused) = hub
         .call(
             reqwest::Method::POST,
@@ -983,8 +920,6 @@ async fn a_handoff_is_continued_in_a_linked_session_and_agents_message_each_othe
     let why = refused.to_string();
     assert!(why.contains(&first_id) && why.contains(&second_id), "{why}");
 
-    // Starting the first: a linked session from its prompt, under its
-    // name; the second still waits.
     let (status, next) = hub
         .call(
             reqwest::Method::POST,
@@ -999,7 +934,6 @@ async fn a_handoff_is_continued_in_a_linked_session_and_agents_message_each_othe
     let left = pending(&hub.get(&format!("/api/sessions/{sid}")).await);
     assert_eq!(left.len(), 1, "{left:?}");
     assert_eq!(left[0]["id"], second_id.as_str());
-    // Started once: a second start of it is refused.
     let (status, _) = hub
         .call(
             reqwest::Method::POST,
@@ -1025,7 +959,6 @@ async fn a_handoff_is_continued_in_a_linked_session_and_agents_message_each_othe
     let old = hub.get(&format!("/api/telemetry/sessions/{sid}")).await;
     assert_eq!(old["session"]["status"], "done", "{old}");
     assert_eq!(old["session"]["continued_by"], next_id.as_str());
-    // Nothing proposed: a prompt must be given.
     let (status, _) = hub
         .call(
             reqwest::Method::POST,
@@ -1034,7 +967,6 @@ async fn a_handoff_is_continued_in_a_linked_session_and_agents_message_each_othe
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    // Dismissed: gone, unstarted.
     let (status, _) = hub
         .call(
             reqwest::Method::DELETE,
@@ -1052,7 +984,6 @@ async fn a_handoff_is_continued_in_a_linked_session_and_agents_message_each_othe
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    // The only one pending is the default; a taken name is numbered on.
     let third: Value = hub
         .as_agent(
             path,
@@ -1068,8 +999,6 @@ async fn a_handoff_is_continued_in_a_linked_session_and_agents_message_each_othe
         .await
         .unwrap();
     assert_eq!(third["result"]["isError"], false, "{third}");
-    // Its first successor still runs: a second is refused, naming it, and
-    // the handoff stays; asked for another anyway, it starts.
     assert_eq!(
         hub.get(&format!("/api/sessions/{next_id}")).await["state"],
         "running"
@@ -1097,7 +1026,6 @@ async fn a_handoff_is_continued_in_a_linked_session_and_agents_message_each_othe
     assert_eq!(status, StatusCode::CREATED, "{polished}");
     assert_eq!(polished["name"], "route work 2");
     assert!(pending(&hub.get(&format!("/api/sessions/{sid}")).await).is_empty());
-    // A requested name wins, and is checked as a rename is.
     let fourth: Value = hub
         .as_agent(
             path,
@@ -1114,7 +1042,6 @@ async fn a_handoff_is_continued_in_a_linked_session_and_agents_message_each_othe
         .as_str()
         .unwrap()
         .to_owned();
-    // A revision under the same name (case aside) replaces it, and says so.
     let revised: Value = hub
         .as_agent(
             path,
@@ -1153,9 +1080,6 @@ async fn a_handoff_is_continued_in_a_linked_session_and_agents_message_each_othe
     hub.shutdown().await;
 }
 
-/// POST a capture hook as Claude Code would: the installed hook's
-/// headers, `$VAR` ones filled from `env` (empty when unset), the rest as
-/// written.
 async fn as_captured(
     hub: &TestHub,
     hook: &Value,
@@ -1189,13 +1113,11 @@ async fn captured_runs_report_under_their_parent_and_batch_and_are_priced() {
         format!("{}/api/telemetry/capture", hub.base()),
         "{hook}"
     );
-    // The token is the hub's alone, made once.
     assert_eq!(
         hub.get("/api/telemetry/capture/hooks").await["hooks"]["Stop"][0]["hooks"][0],
         hook
     );
 
-    // A transcript with one priced response.
     let projects = hub.dir.path().join("claude-config/projects/p");
     std::fs::create_dir_all(&projects).unwrap();
     let transcript = |conversation: &str| {
@@ -1214,7 +1136,6 @@ async fn captured_runs_report_under_their_parent_and_batch_and_are_priced() {
                "last_assistant_message": "Report written."})
     };
 
-    // A `claude -p` inside the hub session, in a named batch with a budget.
     let mut child_env = parent_env.clone();
     child_env.insert("FLYWHEEL_BATCH".into(), "post-trade analysts".into());
     child_env.insert("FLYWHEEL_BATCH_BUDGET".into(), "0.01".into());
@@ -1222,7 +1143,6 @@ async fn captured_runs_report_under_their_parent_and_batch_and_are_priced() {
         let sent = as_captured(&hub, &hook, &child_env, &run("c0ffee-1", event)).await;
         assert_eq!(sent.status(), StatusCode::OK);
     }
-    // One with no batch: counted under the hub session it ran in.
     let sent = as_captured(
         &hub,
         &hook,
@@ -1231,7 +1151,6 @@ async fn captured_runs_report_under_their_parent_and_batch_and_are_priced() {
     )
     .await;
     assert_eq!(sent.status(), StatusCode::OK);
-    // One from a plain terminal: outside the hub.
     let sent = as_captured(
         &hub,
         &hook,
@@ -1240,11 +1159,9 @@ async fn captured_runs_report_under_their_parent_and_batch_and_are_priced() {
     )
     .await;
     assert_eq!(sent.status(), StatusCode::OK);
-    // The hub session's own conversation: its own hooks report it.
     let own = arg_after(&args, "--session-id").to_owned();
     let sent = as_captured(&hub, &hook, &parent_env, &run(&own, "UserPromptSubmit")).await;
     assert_eq!(sent.status(), StatusCode::OK);
-    // A wrong token is refused.
     let mut forged = hook.clone();
     forged["headers"]["x-flywheel-capture"] = json!("0".repeat(64));
     let sent = as_captured(
@@ -1282,7 +1199,6 @@ async fn captured_runs_report_under_their_parent_and_batch_and_are_priced() {
     assert_eq!(analysts["over_budget"], true, "{analysts}");
     assert!(analysts["cost_usd"].as_f64().unwrap() > 0.01, "{analysts}");
 
-    // The run itself: linked to its parent, priced, ended.
     let detail = hub
         .get("/api/telemetry/fleet?batch=batch:post-trade%20analysts")
         .await;
@@ -1294,7 +1210,6 @@ async fn captured_runs_report_under_their_parent_and_batch_and_are_priced() {
     assert_eq!(snap["label"], "49");
     assert_eq!(snap["model"], "claude-sonnet-4-5");
     assert_eq!(snap["usage"]["output"], 2000);
-    // The hub session's own conversation made no captured run.
     let all = hub.get("/api/telemetry/fleet").await;
     let own_run = format!("cc-{own}");
     assert!(
@@ -1357,7 +1272,6 @@ async fn lanes_place_sessions_by_what_they_need_grouped_by_workspace() {
             .await;
         assert_eq!(sent.status(), StatusCode::OK);
     }
-    // And a captured run, as its batch.
     let installed = hub.get("/api/telemetry/capture/hooks").await;
     let hook = installed["hooks"]["UserPromptSubmit"][0]["hooks"][0].clone();
     let mut batch_env = HashMap::new();
@@ -1392,8 +1306,6 @@ async fn lanes_place_sessions_by_what_they_need_grouped_by_workspace() {
     hub.shutdown().await;
 }
 
-/// Wait until session `id` was told `needle`: typed in (its screen) or
-/// queued for when its turn is done.
 async fn told(hub: &TestHub, id: &str, needle: &str) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -1411,7 +1323,6 @@ async fn told(hub: &TestHub, id: &str, needle: &str) {
                 None,
             )
             .await;
-        // Pasted text wraps on the screen: compare without line breaks.
         let flat = |v: &Value| v.to_string().replace("\\n", "").replace('\n', "");
         if flat(&screen).contains(needle) || queue.to_string().contains(needle) {
             return;
@@ -1424,7 +1335,6 @@ async fn told(hub: &TestHub, id: &str, needle: &str) {
     }
 }
 
-/// Wait until the newest claude launch's argv holds `needle`.
 async fn launched_with(hub: &TestHub, needle: &str) -> String {
     let args_file = hub.dir.path().join("claude.args");
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -1490,8 +1400,6 @@ async fn agents_start_sessions_within_their_policy_and_limits() {
             .unwrap_or_default()
     };
 
-    // The default is ask: two starts in one turn wait, the agent keeps
-    // working; a folder outside the workspace is refused.
     let lead_view = hub.get(&format!("/api/sessions/{lead}")).await;
     assert_eq!(lead_view["start_policy"], "ask", "{lead_view}");
     let (error, said) = tool(
@@ -1522,7 +1430,6 @@ async fn agents_start_sessions_within_their_policy_and_limits() {
     assert_eq!(waiting.len(), 2, "{waiting:?}");
     assert_eq!(waiting[0]["name"], "worker");
     assert_eq!(waiting[0]["kind"], "claude");
-    // The caller's own launch options; only the model may differ.
     assert_eq!(waiting[0]["launch"]["permission_mode"], "acceptEdits");
     assert_eq!(waiting[0]["launch"]["model"], "opus");
     assert_eq!(waiting[1]["launch"]["model"], "sonnet");
@@ -1532,7 +1439,6 @@ async fn agents_start_sessions_within_their_policy_and_limits() {
         waiting[1]["id"].as_str().unwrap().to_owned(),
     );
 
-    // Declined: gone, and the agent is told.
     let (status, _) = hub
         .call(
             reqwest::Method::DELETE,
@@ -1548,8 +1454,6 @@ async fn agents_start_sessions_within_their_policy_and_limits() {
     )
     .await;
 
-    // Started: linked, named, its prompt under who started it; the agent
-    // is told; a second start of it finds nothing.
     let (status, worker) = hub
         .call(
             reqwest::Method::POST,
@@ -1580,7 +1484,6 @@ async fn agents_start_sessions_within_their_policy_and_limits() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // Allowed: started at once, with its own model.
     let view = set_policy("allowed").await;
     assert_eq!(view["start_sessions"], "allowed");
     let (error, said) = tool(
@@ -1603,7 +1506,6 @@ async fn agents_start_sessions_within_their_policy_and_limits() {
     assert_eq!(docs["opened_by"], lead.as_str());
     assert_eq!(docs["launch"]["model"], "sonnet");
     assert_eq!(docs["launch"]["permission_mode"], "acceptEdits");
-    // A taken name is made unique.
     let (error, said) = tool(
         "start_session",
         json!({"name": "docs", "prompt": "Goal: more docs."}),
@@ -1612,7 +1514,6 @@ async fn agents_start_sessions_within_their_policy_and_limits() {
     assert!(!error, "{said}");
     assert!(said.starts_with("Started docs 2 (id "), "{said}");
 
-    // Its status, read without messaging it; the caller's own list.
     let (error, status_text) = tool("session_status", json!({"to": "docs"})).await;
     assert!(!error, "{status_text}");
     assert!(status_text.starts_with("docs (id "), "{status_text}");
@@ -1628,8 +1529,6 @@ async fn agents_start_sessions_within_their_policy_and_limits() {
     }
     assert!(mine.contains("started by you"), "{mine}");
 
-    // `fw hub new` inside the agent obeys the same policy: allowed opens,
-    // ask waits, off refuses; a shell is not an agent start.
     let (status, made) = hub
         .call(
             reqwest::Method::POST,
@@ -1676,8 +1575,6 @@ async fn agents_start_sessions_within_their_policy_and_limits() {
         .await;
     assert_eq!(status, StatusCode::CREATED, "{shell}");
 
-    // Each limit refuses by name. Four starts made (worker, docs, docs 2,
-    // cli-made); removing one gives nothing back.
     set_policy("default").await;
     set_policy("allowed").await;
     let limit = |change: fn(&mut flywheel_hub::config::AgentStarts)| {
@@ -1713,7 +1610,6 @@ async fn agents_start_sessions_within_their_policy_and_limits() {
         .await;
     assert!(status.is_success(), "{status}");
     refused_by("agent_starts.max_total").await;
-    // Three of its sessions still run: worker, docs 2, cli-made.
     limit(|l| {
         l.max_total = 40;
         l.max_running = 3;
@@ -1729,7 +1625,6 @@ async fn agents_start_sessions_within_their_policy_and_limits() {
         l.max_depth = 0;
     });
     refused_by("agent_starts.max_depth").await;
-    // Under ask a start over a limit is refused at once, not kept.
     set_policy("ask").await;
     refused_by("agent_starts.max_depth").await;
     hub.shutdown().await;

@@ -1,7 +1,3 @@
-//! Push notifications end to end: a real hub on 127.0.0.1:0 with a
-//! scripted Claude Code stand-in reporting over the real report socket,
-//! and a real HTTP server standing in for ntfy that records every POST.
-
 use crate::support;
 
 use axum::body::Bytes;
@@ -26,7 +22,6 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 const REPORT_PROGRAM: &str = "/opt/flywheel/bin/fw";
 const TOPIC: &str = "s3cret-topic-7f3a";
 
-/// One POST the stand-in ntfy received.
 #[derive(Debug, Clone)]
 struct Received {
     path: String,
@@ -34,7 +29,6 @@ struct Received {
     body: String,
 }
 
-/// A real HTTP server recording POSTs; answers `status`.
 struct Webhook {
     addr: SocketAddr,
     received: Arc<Mutex<Vec<Received>>>,
@@ -79,7 +73,6 @@ impl Webhook {
         self.received.lock().unwrap().clone()
     }
 
-    /// Wait for the `n`th push (1-based).
     async fn nth(&self, n: usize) -> Received {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -180,7 +173,6 @@ impl TestHub {
         response.json().await.unwrap_or(Value::Null)
     }
 
-    /// A claude session in a fresh workspace: (session id, its hook env).
     async fn claude(&self) -> (String, HashMap<String, String>) {
         let repo = self.dir.path().join("repo").canonicalize().unwrap();
         let workspace = self
@@ -235,7 +227,6 @@ fn fake_claude(dir: &Path) -> PathBuf {
     path
 }
 
-/// Send the report Claude's hook for `event` sends.
 fn fire(env: &HashMap<String, String>, event: &str, detail: Option<&str>, payload: Value) {
     report::send(
         Path::new(&env[report::SOCKET_ENV]),
@@ -295,7 +286,6 @@ async fn blocked_and_done_push_once_with_names_and_detail_only() {
         blocked.body,
         "infrared / fixer (claude) waits on you: permission to use Bash"
     );
-    // Nothing from the prompt, the tool input, or the hub's secrets.
     for secret in [
         "secret-dir",
         "id_rsa",
@@ -312,8 +302,6 @@ async fn blocked_and_done_push_once_with_names_and_detail_only() {
     assert_eq!(done.headers["priority"], "default");
     assert_eq!(done.body, "infrared / fixer (claude) finished its turn.");
 
-    // Debounced: the same statuses again within the window send nothing
-    // (they would be held until the window ends).
     fire(&env, "UserPromptSubmit", None, json!({}));
     fire(
         &env,
@@ -326,7 +314,6 @@ async fn blocked_and_done_push_once_with_names_and_detail_only() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(webhook.all().len(), 2, "{:?}", webhook.all());
 
-    // The notify API shows the host only, and a test push goes out.
     let status: Value = hub
         .authed(reqwest::Method::GET, "/api/notify")
         .send()
@@ -359,7 +346,6 @@ async fn a_watched_session_or_a_spell_shorter_than_settle_does_not_push() {
     .await;
     let (sid, env) = hub.claude().await;
 
-    // Approved within the settle time: no push.
     fire(&env, "UserPromptSubmit", None, json!({}));
     fire(
         &env,
@@ -371,7 +357,6 @@ async fn a_watched_session_or_a_spell_shorter_than_settle_does_not_push() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(webhook.all().is_empty(), "{:?}", webhook.all());
 
-    // A browser looking at the session: neither blocked nor done pushes.
     let mut request = format!("ws://{}/api/events?client=laptop", hub.addr)
         .into_client_request()
         .unwrap();
@@ -391,7 +376,6 @@ async fn a_watched_session_or_a_spell_shorter_than_settle_does_not_push() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(webhook.all().is_empty(), "{:?}", webhook.all());
 
-    // It looks away: the next blocked spell pushes.
     look_at(&mut events, None).await;
     fire(&env, "UserPromptSubmit", None, json!({}));
     fire(
@@ -408,7 +392,6 @@ async fn a_watched_session_or_a_spell_shorter_than_settle_does_not_push() {
     hub.shutdown().await;
 }
 
-/// An events socket for client `client` looking at `session` (or nothing).
 async fn viewer(
     hub: &TestHub,
     client: &str,
@@ -422,10 +405,6 @@ async fn viewer(
     tokio_tungstenite::connect_async(request).await.unwrap().0
 }
 
-/// Tell the hub this client looks at `session` (or nothing), and return
-/// once the hub has applied it: the hub handles a socket's messages in
-/// order, answering a ping only when it reads the next frame after it, so
-/// the pong for a ping sent behind the view proves the view landed.
 async fn look_at<S>(events: &mut S, session: Option<&str>)
 where
     S: futures_util::Sink<Message>
@@ -469,7 +448,6 @@ async fn a_spell_blocked_while_watched_pushes_once_the_last_viewer_leaves() {
     .await;
     let (sid, env) = hub.claude().await;
 
-    // Two tabs watch it block, and stay past the settle time: no push.
     let mut laptop = viewer(&hub, "laptop").await;
     let mut desk = viewer(&hub, "desk").await;
     look_at(&mut laptop, Some(&sid)).await;
@@ -484,13 +462,10 @@ async fn a_spell_blocked_while_watched_pushes_once_the_last_viewer_leaves() {
     tokio::time::sleep(Duration::from_millis(1600)).await;
     assert!(webhook.all().is_empty(), "{:?}", webhook.all());
 
-    // One looks away: the other still watches.
     look_at(&mut laptop, None).await;
     tokio::time::sleep(Duration::from_millis(1400)).await;
     assert!(webhook.all().is_empty(), "{:?}", webhook.all());
 
-    // The last one goes (its socket drops): the still-blocked spell
-    // pushes, once.
     drop(desk);
     let pushed = webhook.nth(1).await;
     assert_eq!(pushed.headers["title"], "fixer is blocked");
@@ -520,7 +495,6 @@ async fn a_new_block_inside_the_debounce_window_pushes_when_it_ends() {
     );
     let first = webhook.nth(1).await;
     assert!(first.body.ends_with("permission to use Bash"), "{first:?}");
-    // Approved, then the next prompt: held, not dropped.
     fire(&env, "PostToolUse", None, json!({}));
     fire(
         &env,
@@ -536,7 +510,6 @@ async fn a_new_block_inside_the_debounce_window_pushes_when_it_ends() {
         "{second:?}"
     );
     assert!(started.elapsed() >= Duration::from_millis(2900));
-    // A held spell answered before the window ends never pushes.
     fire(&env, "PostToolUse", None, json!({}));
     fire(
         &env,
@@ -619,10 +592,6 @@ async fn redirects_are_not_followed_and_errors_never_name_the_topic() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(target.all().is_empty(), "the redirect was followed");
 
-    // Nothing listens: the error names the host only. The port is held by
-    // a socket bound but never listening -- connecting is refused, and no
-    // parallel test can be handed the port meanwhile (a dropped listener's
-    // port can be, and then answers).
     let closed = tokio::net::TcpSocket::new_v4().unwrap();
     closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let dead = closed.local_addr().unwrap();
@@ -648,7 +617,6 @@ async fn url_credentials_are_sent_as_basic_auth_only() {
     notifier.send_test().await.unwrap();
     let got = webhook.nth(1).await;
     assert_eq!(got.path, format!("/{TOPIC}"));
-    // "me:p@ss"
     assert_eq!(
         got.headers.get("authorization").map(String::as_str),
         Some("Basic bWU6cEBzcw==")

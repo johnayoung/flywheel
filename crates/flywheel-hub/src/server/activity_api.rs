@@ -1,12 +1,3 @@
-//! The activity journal over HTTP (see [`crate::activity`]): `GET
-//! /api/activity` (the timeline, cursor-paged), `GET
-//! /api/activity/digest` ("while you were away"), and `POST
-//! /api/activity/seen`. A full-scope request also asks every registered
-//! machine (its own `/api/activity...` with `machines=none`, each within
-//! [`MACHINE_TIMEOUT`]) and merges the answers, machine-labelled; a
-//! machine that does not answer is named in `machines` and makes the
-//! answer `partial`. A peer's request is answered from this hub alone.
-
 use super::{ApiJson, ApiQuery, ApiResult, AppState, error_response};
 use crate::activity::{
     Cursor, DEFAULT_LIMIT, Digest, Filter, LOCAL, MAX_LIMIT, Row, known_kind, parse_time,
@@ -24,9 +15,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long one machine's answer is waited for.
 pub const MACHINE_TIMEOUT: Duration = Duration::from_secs(4);
-/// The most a machine's answer may hold.
 const MAX_MACHINE_BODY: usize = 8 * 1024 * 1024;
 
 #[derive(Deserialize, Default, Clone)]
@@ -38,9 +27,7 @@ pub(super) struct ActivityQuery {
     kind: Option<String>,
     limit: Option<String>,
     cursor: Option<String>,
-    /// `none`: this hub only (what a merging hub asks a machine).
     machines: Option<String>,
-    /// The digest's client (`since=last-seen` reads its mark).
     client: Option<String>,
 }
 
@@ -48,7 +35,6 @@ fn bad(message: &str) -> Response {
     error_response(StatusCode::BAD_REQUEST, message)
 }
 
-/// A client id: 1..=64 of `[A-Za-z0-9_-]` (as the events socket's).
 fn valid_client(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -57,9 +43,6 @@ fn valid_client(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// The filter `query` asks for, as given (the selectors a machine
-/// resolves itself), and whether `since=last-seen` found its client's mark
-/// (`None`: not asked; never seen: the last 24 hours stand in).
 fn filter_of(
     app: &AppState,
     query: &ActivityQuery,
@@ -118,7 +101,6 @@ fn filter_of(
     ))
 }
 
-/// What a request's selectors found on this hub.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct Matched {
     workspace: bool,
@@ -126,7 +108,6 @@ struct Matched {
 }
 
 impl Matched {
-    /// The first selector of `filter` nothing found, as an error.
     fn error(self, filter: &Filter) -> Option<String> {
         let none = |what: &str, query: &str| {
             format!("no {what} matches {query:?} (id, id prefix, or name)")
@@ -142,8 +123,6 @@ impl Matched {
         json!({ "workspace": self.workspace, "session": self.session })
     }
 
-    /// What machine `answer` says its selectors found (a hub from before
-    /// `matched` is taken to have found them).
     fn of_answer(answer: &Value) -> Self {
         let found = |key: &str| {
             answer
@@ -166,11 +145,6 @@ impl Matched {
     }
 }
 
-/// `filter` with its workspace and session resolved against this hub by
-/// the one resolver ([`crate::script::find_by`]): a live one becomes its
-/// id. One naming nothing live stays as given (rows outlive what they
-/// name; a machine resolves it for itself) and is found only if a row
-/// here names it. One naming several is an error.
 fn localize(app: &AppState, filter: &Filter) -> Result<(Filter, Matched), String> {
     let mut local = filter.clone();
     let mut matched = Matched::default();
@@ -215,9 +189,6 @@ fn localize(app: &AppState, filter: &Filter) -> Result<(Filter, Matched), String
     Ok((local, matched))
 }
 
-/// For a request that asks its machines (`asked`), the error when a
-/// selector found nothing here nor on any machine that answered: none
-/// when one did, or when a machine did not answer (it might have).
 fn unmatched_anywhere(
     filter: &Filter,
     here: Matched,
@@ -233,7 +204,6 @@ fn unmatched_anywhere(
     found.error(filter)
 }
 
-/// The query string asking a machine for the same rows.
 fn machine_query(filter: &Filter, limit: usize, before: Option<u64>) -> String {
     let mut q = format!("machines=none&limit={limit}");
     if let Some(since) = filter.since {
@@ -257,7 +227,6 @@ fn machine_query(filter: &Filter, limit: usize, before: Option<u64>) -> String {
     q
 }
 
-/// `GET path` on `machine` as JSON, or why not.
 async fn machine_get(machine: &Machine, path: &str) -> Result<Value, String> {
     let response = machine
         .send(reqwest::Method::GET, path, None, MACHINE_TIMEOUT)
@@ -278,15 +247,10 @@ async fn machine_get(machine: &Machine, path: &str) -> Result<Value, String> {
     serde_json::from_slice(&body).map_err(|e| format!("unexpected answer: {e}"))
 }
 
-/// Whether this hub answers for another (a peer, or a merging hub's
-/// `machines=none`): its selectors finding nothing here is no error, only
-/// said in `matched`.
 fn for_another(query: &ActivityQuery, peer: bool) -> bool {
     peer || query.machines.as_deref() == Some("none")
 }
 
-/// For a request answered here alone (no machines to ask, and not for
-/// another), the error when a selector found nothing.
 fn unmatched_alone(
     query: &ActivityQuery,
     peer: bool,
@@ -304,7 +268,6 @@ fn not_found(message: &str) -> Response {
     error_response(StatusCode::NOT_FOUND, message)
 }
 
-/// The machines a request fans out to (none for a peer or `machines=none`).
 fn targets(app: &AppState, query: &ActivityQuery, peer: bool) -> Vec<Arc<Machine>> {
     if peer || query.machines.as_deref() == Some("none") {
         return Vec::new();
@@ -312,7 +275,6 @@ fn targets(app: &AppState, query: &ActivityQuery, peer: bool) -> Vec<Arc<Machine
     app.machines.list()
 }
 
-/// Ask each of `machines` for `path_of(machine)` at once: (name, answer).
 async fn ask_all(
     machines: Vec<Arc<Machine>>,
     path_of: impl Fn(&str) -> Option<String>,
@@ -347,9 +309,6 @@ fn machine_status(name: &str, answer: &Result<Value, String>) -> Value {
     }
 }
 
-/// The first `limit` rows of machine `name`'s answer, labelled with it:
-/// only what parses as a row, written out again from the parse (serde
-/// takes an array in field order as a row too).
 fn machine_rows(answer: &Value, name: &str, limit: usize) -> Vec<Value> {
     answer
         .get("rows")
@@ -366,15 +325,12 @@ fn machine_rows(answer: &Value, name: &str, limit: usize) -> Vec<Value> {
         .collect()
 }
 
-/// `GET /api/activity`: rows newest first across this hub and its
-/// machines; `next` pages on (`cursor=`), `null` at the end.
 pub(super) async fn list(
     State(app): State<AppState>,
     peer: Option<axum::Extension<PeerInfo>>,
     ApiQuery(query): ApiQuery<ActivityQuery>,
 ) -> ApiResult<Response> {
     let now = Utc::now();
-    // As asked (what each machine resolves for itself), and resolved here.
     let (filter, local, matched) = match filter_of(&app, &query, now)
         .and_then(|(filter, _)| Ok((localize(&app, &filter)?, filter)))
     {
@@ -399,7 +355,6 @@ pub(super) async fn list(
             Err(message) => return Ok(bad(&message)),
         },
     };
-    // (source, rows newest first, more past them)
     let mut sources: Vec<(String, Vec<Value>, bool)> = Vec::new();
     let local_before = cursor.before(LOCAL);
     if local_before != Some(0) {
@@ -433,7 +388,6 @@ pub(super) async fn list(
             Err(_) => failed.push(name),
         }
     }
-    // Merge: newest first; the same instant in source order.
     let mut merged: Vec<(usize, &Value)> = sources
         .iter()
         .enumerate()
@@ -461,8 +415,6 @@ pub(super) async fn list(
         }
     }
     let rows: Vec<Value> = merged.into_iter().map(|(_, r)| r.clone()).collect();
-    // The end: every source that answered is spent (one that did not is
-    // only named; paging on would ask it again).
     let spent = sources
         .iter()
         .all(|(name, _, _)| cursor.before(name) == Some(0));
@@ -477,9 +429,6 @@ pub(super) async fn list(
     .into_response())
 }
 
-/// `GET /api/activity/digest`: what happened over `since..until`
-/// (`since=last-seen` with `client`: since that client was last active;
-/// default the last 24 hours), merged across machines.
 pub(super) async fn digest(
     State(app): State<AppState>,
     peer: Option<axum::Extension<PeerInfo>>,
@@ -555,7 +504,6 @@ pub(super) async fn digest(
     body["machines"] = json!(statuses);
     body["matched"] = matched.json();
     if let Some(seen_before) = seen_before {
-        // Never seen: the last 24 hours stand in.
         body["last_seen"] = json!(seen_before);
     }
     Ok(Json(body).into_response())
@@ -566,8 +514,6 @@ pub(super) struct SeenRequest {
     client: String,
 }
 
-/// `POST /api/activity/seen` `{"client"}`: that client saw everything up
-/// to now (its next `since=last-seen` digest starts here).
 pub(super) async fn seen(
     State(app): State<AppState>,
     ApiJson(request): ApiJson<SeenRequest>,
@@ -625,8 +571,6 @@ mod tests {
         );
         assert!(unmatched_anywhere(&filter, here, &[]).is_some());
         assert!(unmatched_anywhere(&filter, here, &[missed("a"), found]).is_none());
-        // A hub from before `matched`, or one that did not answer, might
-        // have it.
         assert!(unmatched_anywhere(&filter, here, &[missed("a"), old]).is_none());
         assert!(unmatched_anywhere(&filter, here, &[missed("a"), down]).is_none());
         let here_found = Matched {

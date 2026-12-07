@@ -1,21 +1,3 @@
-//! The one hub client: every `fw hub` verb that talks to a running hub
-//! (`ls`, `new`, `send`, `read`, `kill`, `relaunch`, `import`, `commands`,
-//! `review`, `merge`,
-//! `open`, `url`, `token --rotate`, `status`, `wait`, `attach`) resolves
-//! it here and speaks to it through [`Endpoint`].
-//!
-//! A hub is either the one running for this machine's state dir (address
-//! from its runtime file, token from its token file), or, for the verbs
-//! that take [`EndpointArgs`], any hub by `--url` and token (a remote one
-//! behind `tailscale serve`, over https). The state dir's token is never
-//! sent to a `--url` host unless that URL is the state dir's own running
-//! hub; any other needs `--token` / FW_HUB_TOKEN.
-//!
-//! Speaks the same API the browser does: bearer-authenticated JSON over
-//! HTTP and the `/api/sessions/{id}/ws` and `/api/events` WebSockets. No
-//! `Origin` is sent: the hub's cross-origin checks are for browsers. The
-//! transport is async; the scripting verbs use its `blocking_*` forms.
-
 use crate::auth::Token;
 use crate::cli::{StateDirArg, resolve_state_dir, running_hub};
 use crate::paths::default_state_dir;
@@ -27,14 +9,9 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 use url::Url;
 
-/// How long connecting (TCP, TLS, WebSocket handshake) may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long one REST call may take by default (session spawns included);
-/// [`Endpoint::with_timeout`] changes it.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// Largest WebSocket message accepted (the hub sends at most 256 KiB).
 const WS_MAX_MESSAGE: usize = 4 * 1024 * 1024;
-/// The environment variable holding a hub's token (for `--url`).
 pub const TOKEN_ENV: &str = "FW_HUB_TOKEN";
 
 /// Which hub to talk to.
@@ -65,17 +42,13 @@ pub(crate) struct EndpointArgs {
     pub(crate) state: StateDirArg,
 }
 
-/// What an https hub is trusted by.
 #[derive(Debug, Clone, Default)]
 struct Trust {
-    /// A pinned fingerprint (lowercase hex).
     pin: Option<String>,
-    /// Roots trusted beside the system's (this state dir's local CA).
     extra: Vec<rustls::pki_types::CertificateDer<'static>>,
 }
 
 impl Trust {
-    /// The system roots plus `state_dir`'s local CA (when it has one).
     fn local(state_dir: &Path) -> Self {
         let extra = crate::tls::LocalCa::load(state_dir)
             .ok()
@@ -88,30 +61,20 @@ impl Trust {
 
 pub use crate::net::{Io, Socket};
 
-/// A resolved hub: base URL and credential.
 pub struct Endpoint {
     base: Url,
-    /// `/m/<machine>` when a machine is reached through this hub's proxy,
-    /// else empty.
     prefix: String,
     token: RwLock<String>,
-    /// The state dir the token was read from (re-read after a rotation);
-    /// `None` for a token given by hand.
     token_dir: Option<PathBuf>,
-    /// The hub running for this machine's state dir, when that is the one
-    /// reached.
     local: Option<RuntimeInfo>,
-    /// Per-call limit of REST calls.
     timeout: Duration,
     tls: Option<Arc<rustls::ClientConfig>>,
     http: reqwest::Client,
-    /// Drives the `blocking_*` calls (built on first use).
     blocking: OnceLock<tokio::runtime::Runtime>,
 }
 
 impl std::fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never the token.
         f.debug_struct("Endpoint")
             .field("base", &self.base.as_str())
             .field("local", &self.local.as_ref().map(|info| info.pid))
@@ -120,10 +83,6 @@ impl std::fmt::Debug for Endpoint {
 }
 
 impl Endpoint {
-    /// Resolve `args`: `--url` (with `--token` or FW_HUB_TOKEN; the state
-    /// dir's token only when the URL is that state dir's running hub), else
-    /// the hub running for the state dir (`--token` / FW_HUB_TOKEN, else
-    /// its token file).
     pub(crate) fn resolve(args: &EndpointArgs) -> Result<Self, String> {
         let endpoint = Self::resolve_hub(args)?;
         match &args.machine {
@@ -132,14 +91,12 @@ impl Endpoint {
         }
     }
 
-    /// The same hub, its calls going to machine `name` through its proxy.
     pub fn via_machine(mut self, name: &str) -> Result<Self, String> {
         let name = crate::machines::validate_machine_name(name).map_err(|e| e.to_string())?;
         self.prefix = format!("/m/{name}");
         Ok(self)
     }
 
-    /// The machine reached through the proxy, if any.
     pub fn machine(&self) -> Option<&str> {
         self.prefix.strip_prefix("/m/")
     }
@@ -172,8 +129,6 @@ impl Endpoint {
         if let Some(token) = explicit {
             return Self::new(base, token, None, None, trust);
         }
-        // Never hand this machine's credential to another host: the local
-        // token only goes to the local hub.
         let dir = resolve_state_dir(&args.state)?;
         let Some(info) =
             running_hub(&dir)?.filter(|info| is_local_hub(&base, info.listen, info.tls.is_some()))
@@ -189,27 +144,18 @@ impl Endpoint {
         Self::new(base, token, Some(dir), Some(info), trust)
     }
 
-    /// The hub running for `state_dir` with its own token, or why there is
-    /// none (how to start one).
     pub fn local(state_dir: &Path) -> Result<Self, String> {
         Self::running(state_dir)?.ok_or_else(|| no_hub_message(state_dir))
     }
 
-    /// The hub running for `state_dir` with its own token, or `None` when
-    /// none runs.
     pub fn running(state_dir: &Path) -> Result<Option<Self>, String> {
         Self::for_state_dir(state_dir, None)
     }
 
-    /// The hub running for `state_dir`, with `token` or the state dir's.
     fn for_state_dir(state_dir: &Path, token: Option<String>) -> Result<Option<Self>, String> {
         let Some(info) = running_hub(state_dir)? else {
             return Ok(None);
         };
-        // Plain http even under built-in TLS: the address is loopback or
-        // this machine's own (a specific --bind), which the hub serves
-        // plain http to as it never leaves the machine -- whatever names
-        // the served certificate carries, and across a CA rotation.
         let addr = info.connect_addr();
         let base =
             Url::parse(&format!("http://{addr}")).map_err(|e| format!("bad hub address: {e}"))?;
@@ -227,23 +173,15 @@ impl Endpoint {
         Ok(Some(endpoint))
     }
 
-    /// The same hub, each REST call waited on for at most `timeout` (a
-    /// probe of a hub that may be wedged).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
-    /// The hub running for this machine's state dir, when that is the one
-    /// reached (its pid, listen address, public URLs).
     pub fn local_info(&self) -> Option<&RuntimeInfo> {
         self.local.as_ref()
     }
 
-    /// Re-read a token that came from the state dir (the hub rotated it):
-    /// `None` when it was given by hand (or the file is unreadable), else
-    /// whether it changed. Several connections may race to re-read it;
-    /// each then uses the file's current token.
     pub fn reload_token(&self) -> Option<bool> {
         let dir = self.token_dir.as_ref()?;
         let fresh = Token::load(dir).ok()??.expose().trim().to_owned();
@@ -304,7 +242,6 @@ impl Endpoint {
         })
     }
 
-    /// The hub's base URL (for messages; carries no credential).
     pub fn base(&self) -> &str {
         self.base.as_str().trim_end_matches('/')
     }
@@ -320,7 +257,6 @@ impl Endpoint {
             .map_err(|e| format!("bad API path {path:?}: {e}"))
     }
 
-    /// Why the hub could not be reached: `why`, naming the hub.
     fn unreachable(&self, why: &str) -> String {
         if let Some(machine) = self.machine() {
             return format!(
@@ -338,8 +274,6 @@ impl Endpoint {
         }
     }
 
-    /// `method path` with an optional JSON body: the parsed JSON response
-    /// (`null` when empty) on 2xx, else the API's error.
     pub async fn request(
         &self,
         method: &str,
@@ -377,8 +311,6 @@ impl Endpoint {
             .map_err(|e| format!("the hub sent invalid JSON for {path}: {e}"))
     }
 
-    /// `GET path`: the answer's raw bytes on 2xx (a download), else the
-    /// API's error.
     pub async fn download(&self, path: &str) -> Result<Vec<u8>, String> {
         let response = self
             .http
@@ -399,12 +331,10 @@ impl Endpoint {
         Ok(body.to_vec())
     }
 
-    /// [`Endpoint::download`], blocking.
     pub fn blocking_download(&self, path: &str) -> Result<Vec<u8>, String> {
         self.block_on(self.download(path))?
     }
 
-    /// `GET /api/{what}` -> its `what` array.
     async fn list(&self, what: &str) -> Result<Vec<Value>, String> {
         let mut value = self.request("GET", &format!("/api/{what}"), None).await?;
         match value.get_mut(what).map(Value::take) {
@@ -413,21 +343,14 @@ impl Endpoint {
         }
     }
 
-    /// Every session record (`GET /api/sessions`).
     pub async fn sessions(&self) -> Result<Vec<Value>, String> {
         self.list("sessions").await
     }
 
-    /// Every workspace (`GET /api/workspaces`).
     pub async fn workspaces(&self) -> Result<Vec<Value>, String> {
         self.list("workspaces").await
     }
 
-    /// Run `future` to completion on this endpoint's own runtime (never
-    /// from inside an async context). Every call on one endpoint must use
-    /// this runtime: its HTTP client pools connections that are bound to
-    /// the runtime that opened them (another runtime's call reusing one
-    /// hangs until its timeout).
     pub fn block_on<F: std::future::Future>(&self, future: F) -> Result<F::Output, String> {
         let runtime = match self.blocking.get() {
             Some(runtime) => runtime,
@@ -442,7 +365,6 @@ impl Endpoint {
         Ok(runtime.block_on(future))
     }
 
-    /// [`Endpoint::request`], blocking.
     pub fn blocking_call(
         &self,
         method: &str,
@@ -452,18 +374,14 @@ impl Endpoint {
         self.block_on(self.request(method, path, body))?
     }
 
-    /// [`Endpoint::sessions`], blocking.
     pub fn blocking_sessions(&self) -> Result<Vec<Value>, String> {
         self.block_on(self.sessions())?
     }
 
-    /// [`Endpoint::workspaces`], blocking.
     pub fn blocking_workspaces(&self) -> Result<Vec<Value>, String> {
         self.block_on(self.workspaces())?
     }
 
-    /// Open the WebSocket at `path` (`/api/events?client=...`,
-    /// `/api/sessions/{id}/ws`).
     pub async fn websocket(&self, path: &str) -> Result<Socket, String> {
         use crate::net::WsError;
         let url = self.url(path)?;
@@ -503,9 +421,6 @@ fn ws_error(error: &tokio_tungstenite::tungstenite::Error) -> String {
     }
 }
 
-/// An API failure for humans: a bad token says so; a request the hub
-/// refused (4xx) says why in its own words; anything else keeps the HTTP
-/// status to go on.
 fn api_error(status: u16, message: &str) -> String {
     match (status, message.is_empty()) {
         (401, false) => format!("the hub refused the token ({message})"),
@@ -516,7 +431,6 @@ fn api_error(status: u16, message: &str) -> String {
     }
 }
 
-/// The state dir's token (for its own running hub).
 fn local_token(state_dir: &Path) -> Result<String, String> {
     Token::load(state_dir)
         .map_err(|e| e.to_string())?
@@ -524,25 +438,15 @@ fn local_token(state_dir: &Path) -> Result<String, String> {
         .ok_or_else(|| "the running hub's token file is missing".to_owned())
 }
 
-/// The exit code of every verb that needs the running hub and finds none:
-/// the LSB "not running". The lifecycle verbs return it themselves; for a
-/// client verb that fails with [`no_hub_message`], `fw hub`'s dispatch
-/// turns its exit 1 into this one.
 pub const EXIT_NOT_RUNNING: i32 = 3;
 
-/// How [`no_hub_message`] starts: what the dispatch looks for.
 pub const NO_HUB_PREFIX: &str = "no hub is running for state dir ";
 
-/// Say on `to` that no hub runs for `state_dir` (the one wording every verb
-/// uses) and return [`EXIT_NOT_RUNNING`].
 pub fn not_running(state_dir: &Path, to: &mut dyn std::io::Write) -> i32 {
     let _ = writeln!(to, "fw hub: {}", no_hub_message(state_dir));
     EXIT_NOT_RUNNING
 }
 
-/// What a verb that needs the running hub says when there is none: how to
-/// start one for the same state dir (`--state-dir` spelled out unless it
-/// is the default).
 pub fn no_hub_message(state_dir: &Path) -> String {
     let flag = if default_state_dir().as_deref() == Some(state_dir) {
         String::new()
@@ -555,7 +459,6 @@ pub fn no_hub_message(state_dir: &Path) -> String {
     )
 }
 
-/// `--url`: an http(s) origin, no path, query, or credentials.
 fn parse_base(raw: &str) -> Result<Url, String> {
     let url = Url::parse(raw.trim()).map_err(|e| format!("--url {raw:?}: {e}"))?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -577,9 +480,6 @@ fn parse_base(raw: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-/// Whether `base` (a `--url`) is the hub listening on `listen` here: http
-/// (or https, when it serves `tls`) to its port at its address, or at
-/// loopback when it listens on loopback or every address.
 fn is_local_hub(base: &Url, listen: SocketAddr, tls: bool) -> bool {
     let scheme_ok = base.scheme() == "http" || (tls && base.scheme() == "https");
     if !scheme_ok || base.port_or_known_default() != Some(listen.port()) {
@@ -600,8 +500,6 @@ fn is_local_hub(base: &Url, listen: SocketAddr, tls: bool) -> bool {
     host == listen || (host.is_loopback() && (listen.is_loopback() || listen.is_unspecified()))
 }
 
-/// rustls on ring for an https hub: its pin, else the system roots and
-/// the local CA.
 fn tls_config(trust: &Trust) -> Result<rustls::ClientConfig, String> {
     crate::net::pinned_config(
         trust.pin.as_deref(),
@@ -611,21 +509,15 @@ fn tls_config(trust: &Trust) -> Result<rustls::ClientConfig, String> {
     )
 }
 
-/// A fresh client id for the events socket (`[A-Za-z0-9_-]`, unique per
-/// process): its own `done`/`idle` view of every session.
 pub fn client_id(prefix: &str) -> String {
     format!("{prefix}-{}", sanitize_id(&crate::state::new_id()))
 }
 
-/// The same client id every run for this user on this machine (as a
-/// browser keeps one): a turn seen in one `fw hub attach` stays seen in
-/// the next.
 pub fn stable_client_id(prefix: &str) -> String {
     let host = crate::machines::host_name();
     // SAFETY: getuid cannot fail.
     #[cfg(unix)]
     let uid = unsafe { libc::getuid() };
-    // Windows: the account name stands in for the uid.
     #[cfg(windows)]
     let uid = sanitize_id(&std::env::var("USERNAME").unwrap_or_default());
     let host: String = sanitize_id(&host).chars().take(40).collect();
@@ -699,7 +591,6 @@ mod tests {
         assert!(!is_local_hub(&url("http://other-box:7420"), lo, false));
         assert!(!is_local_hub(&url("http://10.0.0.9:7420"), any, false));
         assert!(!is_local_hub(&url("https://127.0.0.1:7420"), lo, false));
-        // A hub serving its own TLS is the local one over https too.
         assert!(is_local_hub(&url("https://192.168.1.5:7420"), lan, true));
         assert!(is_local_hub(&url("https://127.0.0.1:7420"), any, true));
         assert!(!is_local_hub(&url("https://10.0.0.9:7420"), any, true));

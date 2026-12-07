@@ -1,10 +1,3 @@
-//! Adopted worktrees over HTTP (see [`crate::changes`]): `GET
-//! /api/changes[?untracked=1]` (tracked changes with their counts; with
-//! `untracked`, also the workspaces' worktrees nothing tracks), `POST
-//! /api/changes/adopt` `{"path","base"?,"session"?}` (201 new, 200
-//! tracked already), and `POST /api/changes/{id}/close`
-//! `{"worktree"?,"build"?,"report"?,"dry_run"?}`.
-
 use super::{ApiJson, ApiQuery, ApiResult, AppState, blocking};
 use crate::close::CloseChoices;
 use crate::hub::changes::Adopt;

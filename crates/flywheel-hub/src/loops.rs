@@ -1,49 +1,19 @@
-//! Loops (vision M7): a goal pursued in iterations that the hub drives,
-//! judged by an oracle no iteration can see all of or change.
-//!
-//! The hub owns the loop, not an agent: it starts each iteration as a
-//! fresh agent session (in the loop's own worktree when its folder is a
-//! git repo), waits for the turn to end, ends the session, commits what it
-//! left, and runs the oracle itself. The oracle is a list of shell checks
-//! kept in the hub's state (never in the tree the agent edits); some are
-//! **held out** (counted, never shown to the agent), and a **deliverable**
-//! check counts toward done while a **form** check only shows. An
-//! iteration is **kept** when more deliverables pass than ever before, a
-//! **negative** result when no more do (logged, its tree reverted), and
-//! **reverted** when fewer do or it changed a file a check names. The
-//! **stops** are enforced by the hub: every deliverable passes (done), the
-//! iteration cap, the share of the weekly quota the loop may spend, or
-//! `stall` iterations in a row with nothing kept. Each iteration keeps
-//! **receipts**: the oracle's output and what its session did (pages
-//! fetched, files edited, commands run), read from the hub's telemetry.
-//!
-//! This module is the model and its file (`loops.json` in the state dir);
-//! the driver is `hub/loops.rs`.
-
 use crate::agent::{AgentLaunch, SessionKind};
 use crate::git::WorktreeRef;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// The file loops live in (the state dir).
 pub const FILE: &str = "loops.json";
-/// Loops on one hub.
 pub const MAX_LOOPS: usize = 100;
-/// Checks in one oracle.
 pub const MAX_CHECKS: usize = 20;
-/// The longest goal, note, and check command.
 pub const MAX_GOAL_BYTES: usize = 4000;
 pub const MAX_NOTE_BYTES: usize = 2000;
 pub const MAX_COMMAND_BYTES: usize = 2000;
-/// The most iterations a loop may be given.
 pub const MAX_ITERATIONS: u32 = 100;
-/// Receipts kept per kind per iteration.
 pub const MAX_RECEIPTS: usize = 60;
-/// Output kept per check run (its tail).
 pub const CHECK_TAIL_BYTES: usize = 1500;
 
-/// Default stops.
 pub const DEFAULT_ITERATIONS: u32 = 12;
 pub const DEFAULT_QUOTA_PCT: f64 = 25.0;
 pub const DEFAULT_STALL: u32 = 3;
@@ -53,10 +23,8 @@ pub const DEFAULT_CHECK_SECS: u32 = 600;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CheckKind {
-    /// Counts toward done.
     #[default]
     Deliverable,
-    /// Shown apart; never counts toward done.
     Form,
 }
 
@@ -70,21 +38,16 @@ impl CheckKind {
     }
 }
 
-/// One check of an oracle: a shell command that passes when it exits 0,
-/// run in the loop's directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OracleCheck {
     pub id: String,
     #[serde(default)]
     pub kind: CheckKind,
     pub command: String,
-    /// Run and counted, never shown to the agent.
     #[serde(default)]
     pub held_out: bool,
 }
 
-/// A loop's oracle: changed only by the operator, each change a new
-/// version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Oracle {
     pub version: u32,
@@ -92,8 +55,6 @@ pub struct Oracle {
 }
 
 impl Oracle {
-    /// Validated checks (ids unique, `[A-Za-z0-9_-]`, at least one
-    /// deliverable).
     pub fn new(version: u32, checks: Vec<OracleCheck>) -> Result<Self, String> {
         if checks.is_empty() || checks.len() > MAX_CHECKS {
             return Err(format!("an oracle has 1-{MAX_CHECKS} checks"));
@@ -132,7 +93,6 @@ impl Oracle {
         Ok(Self { version, checks })
     }
 
-    /// Deliverable checks: what done is.
     pub fn deliverables(&self) -> usize {
         self.checks
             .iter()
@@ -140,7 +100,6 @@ impl Oracle {
             .count()
     }
 
-    /// Parse `ID=COMMAND` (the CLI's `--check`).
     pub fn parse_check(raw: &str, kind: CheckKind, held_out: bool) -> Result<OracleCheck, String> {
         let (id, command) = raw
             .split_once('=')
@@ -154,17 +113,12 @@ impl Oracle {
     }
 }
 
-/// When the hub stops a loop.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Stops {
     pub iterations: u32,
-    /// Percentage points of the weekly quota the loop may use.
     pub quota_pct: f64,
-    /// Iterations in a row with nothing kept.
     pub stall: u32,
-    /// How long one iteration's session may work.
     pub minutes: u32,
-    /// How long one check may run.
     #[serde(default = "default_check_secs")]
     pub check_secs: u32,
 }
@@ -209,14 +163,10 @@ impl Stops {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LoopState {
-    /// Saved, not started.
     Draft,
     Running,
-    /// Started, held after the current iteration.
     Paused,
-    /// Stopped by a stop or the operator before every deliverable passed.
     Stopped,
-    /// Every deliverable passed.
     Done,
 }
 
@@ -235,14 +185,9 @@ impl LoopState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Outcome {
-    /// More deliverables pass than ever before: its tree is kept.
     Kept,
-    /// No more pass: logged, its tree reverted (a result, not a waste).
     Negative,
-    /// Fewer pass, or it changed a file a check names: reverted.
     Reverted,
-    /// The iteration did not run to a result (its session did not start,
-    /// or the operator stopped it). A timed-out one is still judged.
     Failed,
 }
 
@@ -257,24 +202,18 @@ impl Outcome {
     }
 }
 
-/// One check's result in one iteration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckResult {
     pub id: String,
     pub passed: bool,
-    /// `exit 1`, `timed out after 600s`.
     pub status: String,
-    /// The tail of its output.
     pub output: String,
     pub took_ms: u64,
 }
 
-/// What an iteration's session did, from the hub's telemetry (not the
-/// agent's account of it).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipts {
     pub calls: u32,
-    /// Pages fetched and searches run (their targets).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fetched: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -283,7 +222,6 @@ pub struct Receipts {
     pub commands: Vec<String>,
 }
 
-/// A finished iteration: one row of the ledger.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Iteration {
     pub n: u32,
@@ -292,28 +230,21 @@ pub struct Iteration {
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
     pub outcome: Outcome,
-    /// Why, in a line.
     pub why: String,
     pub oracle_version: u32,
     pub results: Vec<CheckResult>,
-    /// Deliverable checks that passed.
     pub delivered: u32,
-    /// The commit its tree was kept at (a kept iteration in a git loop).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
-    /// Files it changed (git loops).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
-    /// The weekly quota used (percent) when it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_pct: Option<f64>,
     pub receipts: Receipts,
-    /// The operator's note it ran under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// The end of its closing message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ending: Option<String>,
 }
@@ -321,13 +252,10 @@ pub struct Iteration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Phase {
-    /// Its session works.
     Working,
-    /// The hub runs the oracle on what it left.
     Checking,
 }
 
-/// The iteration under way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Current {
     pub n: u32,
@@ -335,12 +263,10 @@ pub struct Current {
     pub session_name: String,
     pub phase: Phase,
     pub started_at: DateTime<Utc>,
-    /// The commit it started from (git loops).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// Why its session's work ended early (timed out, its process died).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut: Option<String>,
 }
@@ -351,14 +277,12 @@ pub struct Loop {
     pub name: String,
     pub goal: String,
     pub workspace_id: String,
-    /// The workspace folder it works in.
     pub folder: PathBuf,
     pub kind: SessionKind,
     #[serde(default, skip_serializing_if = "AgentLaunch::is_empty")]
     pub launch: AgentLaunch,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
-    /// Its own worktree (a git folder), cut when it starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorktreeRef>,
     pub oracle: Oracle,
@@ -371,16 +295,12 @@ pub struct Loop {
     pub started_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<DateTime<Utc>>,
-    /// The weekly quota used (percent) when it started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_base: Option<f64>,
-    /// The operator's note for the next iteration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// The most deliverables any iteration passed.
     #[serde(default)]
     pub best: u32,
-    /// Iterations in a row with nothing kept.
     #[serde(default)]
     pub stall: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -390,23 +310,18 @@ pub struct Loop {
 }
 
 impl Loop {
-    /// Where its iterations work.
     pub fn dir(&self) -> &Path {
         self.worktree.as_ref().map_or(&self.folder, |w| &w.path)
     }
 
-    /// The next iteration's number.
     pub fn next_n(&self) -> u32 {
         self.iterations.last().map_or(1, |i| i.n + 1)
     }
 
-    /// Weekly quota the loop has used (percentage points), as of `now_pct`.
     pub fn quota_used(&self, now_pct: Option<f64>) -> Option<f64> {
         Some((now_pct? - self.quota_base?).max(0.0))
     }
 
-    /// Why it must stop now (between iterations), if it must: every
-    /// deliverable passed, the iteration cap, the stall cap, the quota.
     pub fn due_stop(&self, quota_now: Option<f64>) -> Option<(LoopState, String)> {
         let total = u32::try_from(self.oracle.deliverables()).unwrap_or(u32::MAX);
         if self.best >= total && !self.iterations.is_empty() {
@@ -446,7 +361,6 @@ impl Loop {
     }
 }
 
-/// Deliverable checks among `results` that passed.
 pub fn delivered(oracle: &Oracle, results: &[CheckResult]) -> u32 {
     let n = oracle
         .checks
@@ -457,9 +371,6 @@ pub fn delivered(oracle: &Oracle, results: &[CheckResult]) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-/// The verdict on an iteration: its outcome and why. `touched`: a file a
-/// check names that it changed. `revertible`: its tree can be put back
-/// (a git loop).
 pub fn judge(
     best: u32,
     delivered: u32,
@@ -498,8 +409,6 @@ pub fn judge(
     )
 }
 
-/// A file the oracle runs (a check's program or script, not the files it
-/// inspects, which are the deliverables) that `changed` holds.
 pub fn touched_oracle(oracle: &Oracle, changed: &[String]) -> Option<String> {
     const INTERPRETERS: [&str; 12] = [
         "sh", "bash", "zsh", "python", "python3", "node", "deno", "bun", "ruby", "perl", "uv",
@@ -534,9 +443,6 @@ pub fn touched_oracle(oracle: &Oracle, changed: &[String]) -> Option<String> {
     None
 }
 
-/// The prompt an iteration's session starts with: the goal, the visible
-/// checks and how they last ran, the ledger so far, the operator's note,
-/// and the rules. Held-out checks are counted, never shown.
 pub fn prompt(lp: &Loop, n: u32, note: Option<&str>) -> String {
     let visible: Vec<&OracleCheck> = lp.oracle.checks.iter().filter(|c| !c.held_out).collect();
     let held = lp.oracle.checks.len() - visible.len();
@@ -620,17 +526,12 @@ pub fn prompt(lp: &Loop, n: u32, note: Option<&str>) -> String {
          - Close with a short report: what you did, what you found, what the next iteration \
          should try.\n",
     );
-    // Check output may hold a NUL, which cannot travel in argv.
     out.replace('\0', "")
 }
 
-/// The most of one check's line (command and last failure) a prompt
-/// shows, and of one ledger line: with the goal and note at their
-/// largest, 20 checks and 8 rows stay under an initial prompt's limit.
 const PROMPT_CHECK_BYTES: usize = 900;
 const PROMPT_LEDGER_BYTES: usize = 250;
 
-/// The first `max` bytes of `text`, cut at a char boundary.
 fn clip(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;
@@ -642,10 +543,6 @@ fn clip(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
-/// Whether the operator trusts `dir` in Claude Code's global config
-/// (`.claude.json`): `dir` or a folder above it has its trust dialog
-/// accepted. Claude itself asks again in a new folder (a worktree) even
-/// under a trusted one: see [`trust_in_claude`].
 pub fn claude_trusts(config: &serde_json::Value, dir: &std::path::Path) -> bool {
     let projects = &config["projects"];
     dir.ancestors().any(|d| {
@@ -654,8 +551,6 @@ pub fn claude_trusts(config: &serde_json::Value, dir: &std::path::Path) -> bool 
     })
 }
 
-/// Mark `dir` trusted in Claude Code's global config, as accepting its
-/// trust dialog there would (its other fields kept). `false`: it was.
 pub fn trust_in_claude(config: &mut serde_json::Value, dir: &str) -> bool {
     if config["projects"][dir]["hasTrustDialogAccepted"].as_bool() == Some(true) {
         return false;
@@ -671,7 +566,6 @@ pub fn trust_in_claude(config: &mut serde_json::Value, dir: &str) -> bool {
     true
 }
 
-/// The last `max` bytes of `text`, cut at a char boundary.
 pub fn tail(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;
@@ -683,7 +577,6 @@ pub fn tail(text: &str, max: usize) -> &str {
     &text[start..]
 }
 
-/// Receipts from a session's tool calls: `(tool name, its target)`.
 pub fn receipts<'a>(calls: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> Receipts {
     let mut out = Receipts::default();
     let push = |list: &mut Vec<String>, item: &str| {
@@ -708,7 +601,6 @@ pub fn receipts<'a>(calls: impl IntoIterator<Item = (&'a str, Option<&'a str>)>)
     out
 }
 
-/// Every loop on the hub, as saved.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LoopsDoc {
     #[serde(default)]
@@ -716,7 +608,6 @@ pub struct LoopsDoc {
 }
 
 impl LoopsDoc {
-    /// Read `dir/loops.json` (none: empty).
     pub fn load(dir: &Path) -> Result<Self, String> {
         let path = dir.join(FILE);
         match std::fs::read(&path) {
@@ -728,7 +619,6 @@ impl LoopsDoc {
         }
     }
 
-    /// Write it whole (a temp file renamed over the old one).
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let path = dir.join(FILE);

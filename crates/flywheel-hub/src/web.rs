@@ -1,55 +1,20 @@
-//! The embedded web app: every asset is compiled into the binary, so a hub
-//! is a single static executable with no build step and no files on disk.
-//!
-//! Vendored third-party code lives under `web/vendor/<package>/` with its
-//! license file (xterm.js 6.0.0, @xterm/addon-fit 0.11.0,
-//! @xterm/addon-web-links 0.12.0, @xterm/addon-search 0.16.0; sourcemap
-//! comments stripped) and the
-//! UI fonts under `web/vendor/fonts/`, all SIL OFL 1.1: Big Shoulders
-//! Display and Martian Mono (latin variable subsets from
-//! @fontsource-variable 5.3.0); JetBrains Mono 2.304 (the release's
-//! variable font, `pyftsubset --no-hinting --layout-features='*'` to
-//! U+0000-024F, U+02B0-036F, U+2000-2BFF, U+E0A0-E0D4 (powerline),
-//! U+FEFF, U+FFFD: 82 KiB) and JuliaMono 0.063 Regular for the symbols it
-//! lacks (same 0.6 em advance; subset to exactly the ranges in the
-//! stylesheets' "FW Symbols" unicode-range, `--no-hinting
-//! --layout-features=''`: 71 KiB for arrows, technical, box/blocks,
-//! geometric, misc symbols, dingbats, braille; 50 KiB, fetched only when
-//! drawn, for letterlike, math, supplemental arrows, U+2B00-2BFF and
-//! legacy computing). woff2 is brotli already: served as is.
-//!
-//! The PWA icons (`icon-192.png`, `icon-512.png`, `icon-maskable-512.png`,
-//! `apple-touch-icon.png`) are `icon.svg`'s wheel rasterized by headless
-//! Chromium: rounded for `any`, full bleed (wheel inside the 80% safe
-//! circle) for `maskable` and iOS.
-
-/// The app shell (served at `/` once logged in).
 pub const INDEX_HTML: &str = include_str!("../web/index.html");
 
-/// Answer to a successful login: `login.js` replaces it with `/` (keeping
-/// the URL fragment) from this origin; without scripts, a meta refresh.
 pub const LOGGED_IN_HTML: &str = "<!doctype html><html lang=\"en\" data-signed-in><head><meta charset=\"utf-8\">\
 <title>flywheel hub</title><script src=\"/assets/login.js\"></script>\
 <noscript><meta http-equiv=\"refresh\" content=\"0;url=/\"></noscript></head>\
 <body><p>Signed in. <a href=\"/\">Continue to the hub</a>.</p></body></html>";
 
-/// The web app manifest (served at `/manifest.webmanifest`).
 pub const MANIFEST: &str = include_str!("../web/manifest.webmanifest");
 
-/// The service worker's source; [`service_worker`] stamps it.
 const SERVICE_WORKER: &str = include_str!("../web/sw.js");
 
-/// Header the hub sets on the signed-in app page: the only page the
-/// service worker keeps as the offline app shell.
 pub const SHELL_HEADER: &str = "x-fw-hub-shell";
 
-/// The service worker, stamped with [`build_id`] (a new binary's worker
-/// replaces the old one and drops its cache).
 pub fn service_worker() -> String {
     SERVICE_WORKER.replace("__FW_HUB_BUILD__", build_id())
 }
 
-/// A digest of every embedded page and asset.
 pub fn build_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ID.get_or_init(|| {
@@ -70,7 +35,6 @@ pub fn build_id() -> &'static str {
 
 const JS: &str = "text/javascript; charset=utf-8";
 
-/// Every embedded asset under `/assets/`: `(path, bytes, content type)`.
 const ASSETS: &[(&str, &[u8], &str)] = &[
     ("app.js", include_bytes!("../web/app.js"), JS),
     ("app-base.js", include_bytes!("../web/app-base.js"), JS),
@@ -378,7 +342,6 @@ const ASSETS: &[(&str, &[u8], &str)] = &[
     ),
 ];
 
-/// Look up an embedded asset by its path under `/assets/`.
 pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
     ASSETS
         .iter()
@@ -386,15 +349,12 @@ pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
         .map(|(_, bytes, content_type)| (*bytes, *content_type))
 }
 
-/// An embedded asset, with its gzip form when it compresses (text:
-/// scripts, styles, SVG); fonts and PNGs are compressed already.
 pub struct Asset {
     pub bytes: &'static [u8],
     pub content_type: &'static str,
     pub gzip: Option<&'static [u8]>,
 }
 
-/// [`asset`] with its gzip form (made on first use, then kept).
 pub fn asset_entry(path: &str) -> Option<Asset> {
     static GZIP: std::sync::OnceLock<Vec<std::sync::OnceLock<Option<Vec<u8>>>>> =
         std::sync::OnceLock::new();
@@ -415,35 +375,26 @@ fn compressible(content_type: &str) -> bool {
     content_type.starts_with("text/") || content_type.starts_with("image/svg")
 }
 
-/// `bytes` gzipped (best compression: done once per asset).
 pub fn gzip(bytes: &[u8]) -> Vec<u8> {
     use std::io::Write as _;
     let mut encoder = flate2::write::GzEncoder::new(
         Vec::with_capacity(bytes.len() / 3),
         flate2::Compression::best(),
     );
-    // Writing to a Vec cannot fail.
     let _ = encoder.write_all(bytes);
     encoder.finish().unwrap_or_default()
 }
 
-/// The app shell with its scripts and stylesheets addressed by build
-/// (`/assets/app.js?v=<build>`): those URLs can be cached for good, so a
-/// reload fetches only this page. Fonts and icons keep their plain URLs
-/// (the stylesheets name them) and revalidate.
 pub fn index_html() -> &'static str {
     static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PAGE.get_or_init(|| stamp_assets(INDEX_HTML, build_id()))
 }
 
-/// [`index_html`] gzipped.
 pub fn index_html_gzip() -> &'static [u8] {
     static PAGE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     PAGE.get_or_init(|| gzip(index_html().as_bytes()))
 }
 
-/// Every `"/assets/<path>.js"` and `.css` URL in `html`, with
-/// `?v=<build>` appended.
 fn stamp_assets(html: &str, build: &str) -> String {
     let mut out = String::with_capacity(html.len() + 2048);
     let mut rest = html;
@@ -463,9 +414,6 @@ fn stamp_assets(html: &str, build: &str) -> String {
     out
 }
 
-/// Assets served without the token: what the login page uses -- the fonts,
-/// the icons (the manifest, fetched without cookies, names them), and
-/// `login.js` (no app code).
 pub fn is_public_asset(path: &str) -> bool {
     matches!(
         path,
@@ -480,9 +428,6 @@ pub fn is_public_asset(path: &str) -> bool {
         .is_some_and(|f| f.ends_with(".woff2") && !f.contains('/'))
 }
 
-/// What a share link's viewer page loads under
-/// `/share/<credential>/assets/`: its own script and styles and the
-/// terminal emulator -- none of the app's code.
 pub fn is_viewer_asset(path: &str) -> bool {
     matches!(
         path,
@@ -494,8 +439,6 @@ pub fn is_viewer_asset(path: &str) -> bool {
     )
 }
 
-/// The page a share link opens: a terminal, its title and status, nothing
-/// else. `credential` is a validated share credential (hex and `_`).
 pub fn viewer_page(credential: &str) -> String {
     let base = format!("/share/{}/assets", escape_html(credential));
     format!(
@@ -540,7 +483,6 @@ pub fn viewer_page(credential: &str) -> String {
     )
 }
 
-/// A share link that opens nothing (invalid, revoked, expired).
 pub fn share_refused_page(message: &str) -> String {
     notice(
         Some("Share link"),
@@ -549,8 +491,6 @@ pub fn share_refused_page(message: &str) -> String {
     )
 }
 
-/// A page saying what went wrong: `heading`, the `message` under it, and
-/// a link labelled `back` to the hub's start page.
 pub fn notice_page(heading: &str, message: &str, back: &str) -> String {
     notice(
         None,
@@ -563,8 +503,6 @@ pub fn notice_page(heading: &str, message: &str, back: &str) -> String {
     )
 }
 
-/// The notice page: titled `what` (plain text) before the hub's name,
-/// with `heading_html` and `body_html` (already escaped).
 fn notice(what: Option<&str>, heading_html: &str, body_html: &str) -> String {
     let title = match what {
         Some(what) => format!("{what} - flywheel hub"),
@@ -603,8 +541,6 @@ fn notice(what: Option<&str>, heading_html: &str, body_html: &str) -> String {
     )
 }
 
-/// The replay player (served at `/replay#<recording>` to a signed-in
-/// browser).
 pub const PLAYER_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
@@ -675,7 +611,6 @@ pub(crate) fn escape_html(text: &str) -> String {
     out
 }
 
-/// The token login page, optionally with an error line.
 pub fn login_page(error: Option<&str>) -> String {
     let error = error
         .map(|e| format!("<p class=\"err\">{}</p>", escape_html(e)))
@@ -762,7 +697,6 @@ mod tests {
             }
         }
         assert!(stamped > 40, "{stamped}");
-        // Otherwise the page is the file.
         assert_eq!(page.replace(&format!("?v={build}"), ""), INDEX_HTML);
     }
 
@@ -808,9 +742,6 @@ mod tests {
         }
     }
 
-    /// The app's split scripts and stylesheets share one scope and one
-    /// cascade: index.html loads every embedded part, the base first and
-    /// the booting `app.js` last.
     #[test]
     fn index_loads_every_app_part_in_order() {
         let loaded = |prefix: &str, suffix: &str| -> Vec<String> {
@@ -836,7 +767,6 @@ mod tests {
         assert_eq!(scripts.last().unwrap(), "app.js");
         let sheets: Vec<_> = sheets.iter().filter(|p| p.starts_with("app")).collect();
         assert_eq!(sheets.first().unwrap().as_str(), "app.css");
-        // The service worker keeps at most 96 of the shell's URLs.
         let shell = INDEX_HTML.matches("=\"/assets/").count();
         assert!(shell <= 96, "{shell} shell assets");
         assert!(
@@ -845,8 +775,6 @@ mod tests {
         );
     }
 
-    /// The names a classic script declares at its top level (column 0):
-    /// what it adds to the page's one global scope.
     fn top_level_names(js: &str) -> Vec<&str> {
         js.lines()
             .filter_map(|line| {
@@ -871,11 +799,6 @@ mod tests {
             .collect()
     }
 
-    /// The app's parts share the page's global scope, so a top-level name
-    /// in one is a page global: no two scripts may declare the same name
-    /// (a redeclared const/let is a SyntaxError that stops the boot), the
-    /// feature modules and vendor scripts declare none, and no app name
-    /// takes a browser global's (window.status, window.name, ...).
     #[test]
     fn page_scripts_keep_the_global_scope_clean() {
         const WINDOW: &[&str] = &[
@@ -982,9 +905,6 @@ mod tests {
         assert!(seen.len() > 100, "found only {} app names", seen.len());
     }
 
-    /// Shortcut hints come from the keymap (`keyHint`/`withKey`, or a
-    /// module's `ctx.keyOf`): a key spelled into a hint (`${MOD} G`) would
-    /// go on showing the default after a rebind or unbind in Settings.
     #[test]
     fn shortcut_hints_follow_the_keymap() {
         for (path, bytes, kind) in ASSETS {
@@ -1048,7 +968,6 @@ mod tests {
         ] {
             assert!(!is_public_asset(private), "{private}");
         }
-        // Every public asset referenced by the login page exists.
         let page = login_page(None);
         for reference in page.split("/assets/").skip(1) {
             let path = reference.split([')', '"']).next().unwrap();
@@ -1072,7 +991,6 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, 5);
-        // Other assets it names are public (the icon).
         for reference in page.split("\"/assets/").skip(1) {
             let path = reference.split('"').next().unwrap();
             assert!(is_public_asset(path), "{path}");
@@ -1142,7 +1060,6 @@ mod tests {
             let (bytes, kind) = asset(path).unwrap();
             assert_eq!(kind, "image/png");
             assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "{path}");
-            // IHDR: width and height, big-endian, at bytes 16..24.
             let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
             let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
             assert_eq!((width, height), (size, size), "{path}");
@@ -1156,7 +1073,6 @@ mod tests {
         assert!(sw.contains(build_id()));
         assert_eq!(build_id().len(), 16);
         assert!(sw.contains(SHELL_HEADER));
-        // Only same-origin GETs of `/` and `/assets/` are intercepted.
         assert!(sw.contains(r#"request.method !== "GET""#));
         assert!(!sw.contains("/api/"));
     }

@@ -1,6 +1,3 @@
-//! Writing a screen as escape sequences ([`Writer`]): what a snapshot
-//! replays into a freshly reset terminal.
-
 use super::text::{printable, sanitize, wrapped};
 use super::{STYLE_FLAGS, VISIBLE_BLANK_FLAGS};
 use alacritty_terminal::grid::{Dimensions, Grid};
@@ -9,7 +6,6 @@ use alacritty_terminal::term::cell::{Cell, Flags, Hyperlink};
 use alacritty_terminal::vte::ansi::{CharsetIndex, Color, NamedColor, StandardCharset};
 use std::io::Write as _;
 
-/// The SGR state a cell is drawn with.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Pen {
     fg: Color,
@@ -40,8 +36,6 @@ impl Pen {
     }
 }
 
-/// Whether a trailing cell can be dropped from a row (a reset terminal's
-/// erased cell looks the same).
 pub(crate) fn is_blank(cell: &Cell) -> bool {
     (cell.c == ' ' || cell.c == '\t')
         && Pen::of(cell).bg == Pen::default().bg
@@ -50,7 +44,6 @@ pub(crate) fn is_blank(cell: &Cell) -> bool {
         && cell.hyperlink().is_none()
 }
 
-/// Accumulates snapshot bytes, emitting SGR / OSC 8 only on change.
 #[derive(Default)]
 pub(crate) struct Writer {
     pub(crate) out: Vec<u8>,
@@ -63,7 +56,6 @@ impl Writer {
         self.out.extend_from_slice(bytes);
     }
 
-    /// Absolute cursor position.
     pub(crate) fn cup(&mut self, point: Point) {
         let row = usize::try_from(point.line.0).unwrap_or(0);
         let _ = write!(self.out, "\x1b[{};{}H", row + 1, point.column.0 + 1);
@@ -157,8 +149,6 @@ impl Writer {
         }
     }
 
-    /// Back to the default pen and no link (before a line break, so a
-    /// scroll does not fill the new line with the pen's background).
     pub(crate) fn plain(&mut self) {
         self.link(None);
         if self.pen != Pen::default() {
@@ -182,16 +172,8 @@ impl Writer {
         }
     }
 
-    /// Rows `from..=bottom` of `grid`, written from the cursor's current
-    /// position (with the default pen and no link) in logical lines:
-    /// soft-wrapped rows continue by autowrap (so the client keeps them as
-    /// one line), and lines end in CR LF. Lines entirely above the screen
-    /// are included newest first while they fit in `history_budget` bytes.
     pub(crate) fn rows(&mut self, grid: &Grid<Cell>, from: Line, history_budget: usize) {
         debug_assert!(self.pen == Pen::default() && self.link.is_none());
-        // Each logical line ends with the default pen and no link (see
-        // `plain`), so lines render independently: bottom up, to stop at
-        // the budget.
         let mut lines: Vec<Vec<u8>> = Vec::new();
         let mut spent = 0usize;
         let mut last = grid.bottommost_line();
@@ -223,7 +205,6 @@ impl Writer {
         }
     }
 
-    /// Rows `first..=last` (one logical line), then the default pen.
     fn logical_line(&mut self, grid: &Grid<Cell>, first: Line, last: Line) {
         let mut line = first;
         while line <= last {
@@ -245,9 +226,6 @@ impl Writer {
 }
 
 impl Writer {
-    /// One screen row drawn alone (a frame's row): like a one-row logical
-    /// line, but a wide character's leading spacer (it did not fit at the
-    /// end, so it starts the next row) is drawn as the blank it shows.
     pub(crate) fn screen_row(&mut self, grid: &Grid<Cell>, line: Line) {
         let row = &grid[line];
         for col in 0..row_end(grid, line) {
@@ -268,8 +246,6 @@ impl Writer {
     }
 }
 
-/// Cells of a row worth writing: all of a soft-wrapped row, else up to the
-/// last non-blank one.
 fn row_end(grid: &Grid<Cell>, line: Line) -> usize {
     let cols = grid.columns();
     if wrapped(grid, line) {
@@ -286,18 +262,13 @@ fn named_index(named: NamedColor) -> Option<u8> {
     let n = named as usize;
     match n {
         0..=15 => u8::try_from(n).ok(),
-        // Dim variants are a rendering of the base colour.
         _ if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&n) => {
             u8::try_from(n - NamedColor::DimBlack as usize).ok()
         }
-        // Foreground/background/cursor and the bright/dim foregrounds are
-        // the default colour.
         _ => None,
     }
 }
 
-/// `;<sgr>` for a foreground (`base` 30, `bright` 90, `ext` 38) or
-/// background (40/100/48) colour; nothing for the default.
 pub(crate) fn color(out: &mut Vec<u8>, color: Color, base: u8, bright: u8, ext: u8) {
     match color {
         Color::Named(named) => {

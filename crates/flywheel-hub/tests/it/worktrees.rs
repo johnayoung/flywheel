@@ -1,7 +1,3 @@
-//! Agent sessions in sibling git worktrees and companion shells, end to
-//! end: real git repos in temp dirs, a real server on 127.0.0.1:0, real
-//! PTYs.
-
 use crate::support;
 
 use flywheel_hub::hub::RestoreOutcome;
@@ -43,7 +39,6 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-/// A stand-in agent CLI that just reads its input.
 fn fake_agent(dir: &Path) -> PathBuf {
     let path = dir.join("claude");
     support::write_script(&path, "#!/bin/sh\nexec cat\n");
@@ -51,8 +46,6 @@ fn fake_agent(dir: &Path) -> PathBuf {
 }
 
 impl TestHub {
-    /// A hub over `<tmp>/code/app` (a git repo with one commit on main)
-    /// and `<tmp>/notes` (a plain folder).
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("code/app");
@@ -203,7 +196,6 @@ async fn agent_in_a_new_worktree_gets_a_companion_shell_that_runs_commands_there
     let hub = TestHub::start().await;
     let ws = hub.workspace().await;
 
-    // The form's live check: where it goes, the branches, the default base.
     let plan = hub
         .get(&format!(
             "/api/worktrees/plan?folder={}&task=fix-login",
@@ -242,7 +234,6 @@ async fn agent_in_a_new_worktree_gets_a_companion_shell_that_runs_commands_there
         "{plain}"
     );
 
-    // Plain folders cannot host worktrees; nothing is created.
     let (status, refused) = hub
         .post(
             "/api/sessions",
@@ -260,7 +251,6 @@ async fn agent_in_a_new_worktree_gets_a_companion_shell_that_runs_commands_there
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
 
-    // An agent in a new worktree, cut from `dev`.
     let (status, agent) = hub
         .post(
             "/api/sessions",
@@ -280,10 +270,8 @@ async fn agent_in_a_new_worktree_gets_a_companion_shell_that_runs_commands_there
         git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]),
         "fix-login"
     );
-    // Not nested: the repo does not see it as untracked content.
     assert_eq!(git(&hub.repo(), &["status", "--porcelain"]), "");
 
-    // The badge arrives from the background reader.
     let deadline = Instant::now() + Duration::from_secs(60);
     let badge = loop {
         let view = hub.session(&agent_id).await;
@@ -300,7 +288,6 @@ async fn agent_in_a_new_worktree_gets_a_companion_shell_that_runs_commands_there
         (Some(0), Some(0))
     );
 
-    // Only agents have companions.
     let (status, plain_shell) = hub
         .post("/api/sessions", json!({ "workspace_id": ws }))
         .await;
@@ -316,8 +303,6 @@ async fn agent_in_a_new_worktree_gets_a_companion_shell_that_runs_commands_there
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
 
-    // "Open shell & run": a companion shell starts in the worktree, its
-    // prompt is waited for, and the command runs there.
     let (status, sent) = hub
         .post(
             &format!("/api/sessions/{agent_id}/companion"),
@@ -341,7 +326,6 @@ async fn agent_in_a_new_worktree_gets_a_companion_shell_that_runs_commands_there
     })
     .await;
 
-    // Again: the same companion, already running; no wait.
     let (status, again) = hub
         .post(
             &format!("/api/sessions/{agent_id}/companion"),
@@ -357,7 +341,6 @@ async fn agent_in_a_new_worktree_gets_a_companion_shell_that_runs_commands_there
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(plain["id"], json!(companion_id));
-    // Bad pastes start nothing.
     let (status, _) = hub
         .post(
             &format!("/api/sessions/{agent_id}/companion"),
@@ -366,7 +349,6 @@ async fn agent_in_a_new_worktree_gets_a_companion_shell_that_runs_commands_there
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Listed right after its agent (the plain shell was created between).
     let list = hub.get(&format!("/api/sessions?workspace_id={ws}")).await;
     let order: Vec<&str> = list["sessions"]
         .as_array()
@@ -383,8 +365,6 @@ async fn agent_in_a_new_worktree_gets_a_companion_shell_that_runs_commands_there
         ]
     );
 
-    // Closing with removal: the untracked file is work, so it is refused
-    // (nothing closed) until forced.
     let info = hub.get(&format!("/api/sessions/{agent_id}/worktree")).await;
     assert_eq!(info["untracked"], 1, "{info}");
     assert_eq!(info["companions"], json!(["fix-login shell"]));
@@ -457,8 +437,6 @@ async fn unmerged_worktrees_keep_their_branch_and_another_session_blocks_removal
             .contains("1 commit not in main")
     );
 
-    // A session opened in the worktree as a workspace folder of its own
-    // (not a companion) blocks removal, even forced.
     let (status, _) = hub
         .call(
             reqwest::Method::PATCH,
@@ -516,7 +494,6 @@ async fn unmerged_worktrees_keep_their_branch_and_another_session_blocks_removal
             .contains("1 commit not in main")
     );
 
-    // A malformed flag is refused, nothing removed.
     let (status, removed) = hub
         .call(
             reqwest::Method::DELETE,
@@ -526,7 +503,6 @@ async fn unmerged_worktrees_keep_their_branch_and_another_session_blocks_removal
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{removed}");
 
-    // The CLI: refused without --force, then forced; the branch is kept.
     let short = &agent_id[..8];
     let state = hub.state_dir();
     let (code, _, err) = run_cli(&[
@@ -554,7 +530,6 @@ async fn unmerged_worktrees_keep_their_branch_and_another_session_blocks_removal
     assert!(out.contains("branch feat kept"), "{out}");
     assert!(!wt.exists());
     assert_eq!(git(&hub.repo(), &["branch", "--list", "feat"]), "feat");
-    // --remove-worktree on a session that has none says so.
     let (_, shell) = hub
         .post("/api/sessions", json!({ "workspace_id": ws }))
         .await;
@@ -598,7 +573,6 @@ async fn cli_new_worktree_and_restore_keeps_sessions_in_their_worktree() {
     let id = out.trim().to_owned();
     let wt = hub.worktrees().join("spike");
     assert_eq!(hub.session(&id).await["cwd"], json!(wt));
-    // A plain folder refuses --worktree.
     let (code, _, err) = run_cli(&[
         "new",
         "w",
@@ -613,7 +587,6 @@ async fn cli_new_worktree_and_restore_keeps_sessions_in_their_worktree() {
     assert_eq!(code, 1);
     assert!(err.contains("not a git repository"), "{err}");
 
-    // ls shows the branch badge once read.
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let (_, out, _) = run_cli(&["ls", "--state-dir", &state]).await;
@@ -624,7 +597,6 @@ async fn cli_new_worktree_and_restore_keeps_sessions_in_their_worktree() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // A restart brings it back in its worktree, still a worktree session.
     let dir = hub.shutdown().await;
     let (hub, restored) = TestHub::reopen(dir).await;
     let outcome = restored.iter().find(|o| o.id == id).expect("restored");
@@ -635,7 +607,6 @@ async fn cli_new_worktree_and_restore_keeps_sessions_in_their_worktree() {
     assert_eq!(view["worktree"]["branch"], "spike");
     assert_eq!(view["live"]["cwd"], json!(wt));
 
-    // Its worktree deleted while the hub was down: not restored, and why.
     let dir = hub.shutdown().await;
     git(
         &dir.path().join("code/app"),
@@ -654,8 +625,6 @@ async fn companions_close_with_their_agent_and_never_remove_its_worktree() {
     let ws = hub.workspace().await;
     let state = hub.state_dir();
 
-    // A plain agent (no worktree) closed without --remove-worktree takes
-    // its companion with it: none is left pointing at a gone session.
     let (status, agent) = hub
         .post(
             "/api/sessions",
@@ -684,8 +653,6 @@ async fn companions_close_with_their_agent_and_never_remove_its_worktree() {
     assert!(!ids.contains(&companion_id.as_str()), "{sessions}");
     assert!(!ids.contains(&agent_id.as_str()), "{sessions}");
 
-    // A worktree agent: its companion cannot remove the worktree, even
-    // with the agent stopped.
     let (status, agent) = hub
         .post(
             "/api/sessions",

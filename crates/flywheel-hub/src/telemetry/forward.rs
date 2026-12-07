@@ -1,14 +1,3 @@
-//! Sending this hub's events upstream: many hubs report into one
-//! collector (`[telemetry] upstream` in `hub.toml` names a registered
-//! machine; its peer credential and certificate pin are the link).
-//!
-//! Events leave in the order they reached the store, [`BATCH_EVENTS`] at a
-//! time, as deflated NDJSON to `POST /api/telemetry/batch`. The cursor
-//! moves only when the collector accepted a batch, so a collector that is
-//! down costs nothing but delay: events wait in the local store (for
-//! [`super::RETENTION_DAYS`]) and are sent when it is back. Delivery is
-//! at-least-once; the collector ignores what it already has.
-
 use super::{Event, Telemetry};
 use crate::machines::Machines;
 use std::io::Write;
@@ -16,20 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
-/// Events in one batch.
 pub const BATCH_EVENTS: usize = 2000;
-/// How long to wait for more when a batch came up empty.
 const IDLE: Duration = Duration::from_secs(1);
-/// One batch's request.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
-/// The longest pause after failures.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
-/// A batch's content type.
 pub const NDJSON: &str = "application/x-ndjson";
-/// The header saying a batch's body is deflated (zlib).
 pub const DEFLATED: &str = "deflate";
 
-/// One batch's body: an event a line, deflated.
 pub fn encode(events: &[Event]) -> std::io::Result<Vec<u8>> {
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
     for event in events {
@@ -39,8 +21,6 @@ pub fn encode(events: &[Event]) -> std::io::Result<Vec<u8>> {
     encoder.finish()
 }
 
-/// A batch's events back from its body (`deflated`: as [`encode`] wrote
-/// it; else plain NDJSON). At most `max_bytes` are inflated.
 pub fn decode(body: &[u8], deflated: bool, max_bytes: usize) -> Result<Vec<Event>, String> {
     let text = if deflated {
         use std::io::Read;
@@ -61,8 +41,6 @@ pub fn decode(body: &[u8], deflated: bool, max_bytes: usize) -> Result<Vec<Event
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        // A kind this build does not know is a newer hub's: skipped, so
-        // one new event kind never stalls a fleet's forwarding.
         let value: serde_json::Value = serde_json::from_slice(line)
             .map_err(|e| format!("line {} of the batch is not JSON: {e}", at + 1))?;
         if let Ok(event) = serde_json::from_value::<Event>(value) {
@@ -72,8 +50,6 @@ pub fn decode(body: &[u8], deflated: bool, max_bytes: usize) -> Result<Vec<Event
     Ok(events)
 }
 
-/// Forward until `shutdown` flips: the task `fw hub serve` runs when an
-/// upstream is configured.
 pub async fn run(
     telemetry: Arc<Telemetry>,
     machines: Arc<Machines>,
@@ -117,9 +93,6 @@ pub async fn run(
     }
 }
 
-/// Send the next batch; how many events the collector took.
-/// `event` as a collector gets it: a saved state's text stays on this
-/// hub (its size and author go up; what the agent wrote does not).
 fn for_collector(mut event: Event) -> Event {
     if let super::What::Hub { event: name, data } = &mut event.what
         && name == "state.saved"

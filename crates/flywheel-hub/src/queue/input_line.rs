@@ -1,8 +1,3 @@
-//! The agent's input line as its screen shows it: the fail-safe under the
-//! typed-bytes draft model, which cannot know everything that reaches the
-//! line (text typed while a dialog was up and kept by the agent after it
-//! closed, history recall, a draft from before a hub restart).
-
 use crate::agent::SessionKind;
 
 fn is_rule(row: &str) -> bool {
@@ -10,7 +5,6 @@ fn is_rule(row: &str) -> bool {
     row.chars().count() >= 20 && row.chars().all(|c| c == '─')
 }
 
-/// A dialog's footer is on the last rows: the input line is not shown.
 fn dialog_up(rows: &[&str]) -> bool {
     rows.iter()
         .rev()
@@ -19,15 +13,11 @@ fn dialog_up(rows: &[&str]) -> bool {
         .any(|r| r.to_lowercase().contains("esc to cancel"))
 }
 
-/// Characters of `rows` as one text, whitespace runs as one space.
 fn chars<'a>(rows: impl IntoIterator<Item = &'a str>) -> usize {
     let words: Vec<&str> = rows.into_iter().flat_map(str::split_whitespace).collect();
     words.join(" ").chars().count()
 }
 
-/// Claude Code's prompt box: the last two rule lines on screen with a
-/// `❯` row right under the first; what follows the `❯` (and the rows
-/// down to the second rule) is the unsent text.
 fn claude(rows: &[&str]) -> Option<usize> {
     let bottom = rows.iter().rposition(|r| is_rule(r))?;
     let top = rows[..bottom].iter().rposition(|r| is_rule(r))?;
@@ -38,8 +28,6 @@ fn claude(rows: &[&str]) -> Option<usize> {
     ))
 }
 
-/// Codex's composer: the last `›` row (an approval overlay's `› 1. Yes`
-/// option is not one).
 fn codex(rows: &[&str]) -> Option<usize> {
     let text = rows.iter().rev().find_map(|r| r.strip_prefix('›'))?.trim();
     let digits = text.chars().take_while(char::is_ascii_digit).count();
@@ -49,9 +37,6 @@ fn codex(rows: &[&str]) -> Option<usize> {
     Some(chars([text]))
 }
 
-/// Characters sitting unsent in the input line of a `kind` agent whose
-/// screen shows `rows` (dim text left out: a placeholder is not typed
-/// text). `None`: the screen does not show an input line this reads.
 pub(crate) fn unsent_on_screen(kind: SessionKind, rows: &[String]) -> Option<usize> {
     let rows: Vec<&str> = rows.iter().map(|r| r.trim_end()).collect();
     if dialog_up(&rows) {
@@ -131,7 +116,6 @@ mod tests {
 
     #[test]
     fn codexs_composer_is_read_empty_or_holding_text() {
-        // Its placeholder is dim: left out of the rows read.
         let empty = rows("  /status - show current session configuration\n›\n  ? for shortcuts\n");
         assert_eq!(unsent_on_screen(SessionKind::Codex, &empty), Some(0));
         let held = rows("• Done.\n› fix the tests\n  ? for shortcuts\n");

@@ -1,20 +1,3 @@
-// flywheel hub: verified fan-out. One prompt to 2-6 agents (claude and/or
-// codex, a model each), each in its own sibling worktree cut from one base
-// commit; grader commands the hub runs itself in every worktree once its
-// agent reports a finished turn (the agents never see them). The board
-// ranks the candidates -- every grader passing first, then the smaller
-// diff, then the lower cost -- and says why; from it: open a candidate or
-// its review drawer, re-grade, ask a failing one to fix (its grader output
-// is pasted into the agent), pick the winner (merged into the base through
-// the review merge path; a rebase is offered when the base moved, which
-// grades again), then remove the losers' worktrees (refused where unique
-// work would be lost unless forced) or just stop their sessions. A
-// fan-out whose graders finished joins Needs you until its board is
-// viewed. Promote to a flywheel task and the task-seeded launch live in
-// fanout-task.js (ctx.task). app-base.js creates it with its helpers;
-// protocol: /api/fanouts* and the events socket's {"type":"fanout"}
-// pushes. This hub's fan-outs only (machines' are reached on their own
-// hub).
 "use strict";
 
 window.FwHubFanout = function (ctx) {
@@ -51,30 +34,24 @@ window.FwHubFanout = function (ctx) {
     enabled: true,
     runner: null,
     list: [],
-    open: null, // id of the fan-out the board shows
-    full: null, // its full board (GET /api/fanouts/{id}); the list holds summaries
+    open: null,
+    full: null,
     error: "",
-    busy: new Set(), // "<id>/<label>/<action>" running now
+    busy: new Set(),
     seq: 0,
   };
 
-  // Seen gradings live on the hub now (POST .../seen), shared by every
-  // client: drop this browser's old marks.
   try {
     window.localStorage.removeItem("fw-hub.fanout-seen");
   } catch (_) {
-    // Private mode: nothing kept.
   }
 
   const byId = (id) => ui.list.find((f) => f.id === id) || null;
-  // The board's fan-out: its full view once fetched, else its summary.
   const shownFanout = () => (ui.full && ui.full.id === ui.open ? ui.full : byId(ui.open));
   const short = (sha) => (sha || "").slice(0, 10);
   const { tokens, dollars, pathTail } = window.FwHubFmt;
   const money = (usd) => (usd === null || usd === undefined ? null : dollars(usd));
   const agentLabel = (c) => (c.model ? `${c.kind}:${c.model}` : c.kind);
-
-  // --- dialogs (built once) -------------------------------------------
 
   function sheet(id, className, label) {
     const dialog = el("dialog", { id, className: `sheet ${className}`, "aria-label": label });
@@ -98,8 +75,6 @@ window.FwHubFanout = function (ctx) {
   const closeButton = (what) =>
     el("button", { type: "button", className: "icon", "data-close": true, title: "Close (Esc)", "aria-label": `Close ${what}` }, icon("x"));
 
-  // A confirmation over the board: `body` nodes, then buttons; resolves
-  // with the button's value ("" on cancel).
   function ask({ kicker, title, body, buttons }) {
     act.replaceChildren(
       el(
@@ -134,8 +109,6 @@ window.FwHubFanout = function (ctx) {
         : null,
     );
 
-  // --- data -----------------------------------------------------------
-
   async function reload() {
     const seq = ++ui.seq;
     let listed;
@@ -161,7 +134,6 @@ window.FwHubFanout = function (ctx) {
     ctx.onChange();
   }
 
-  // The open board's full view (grader output, fresh worktree reads).
   async function loadFull(id) {
     if (!id || !byId(id)) return;
     let full;
@@ -185,15 +157,10 @@ window.FwHubFanout = function (ctx) {
     if (message.type === "fanout") reloadSoon();
   }
 
-  // --- Needs you ------------------------------------------------------
-
-  // The board shows this grading: the hub drops the fan-out from Needs
-  // you and its workspace's done count, for every client.
   function markSeen(f) {
     if (!f.needs_you || !f.graded_at) return;
     f.needs_you = false;
     api("POST", `/api/fanouts/${f.id}/seen`, { graded_at: f.graded_at }).catch(() => {
-      // Still listed by the hub: the next reload shows it again.
     });
   }
 
@@ -207,15 +174,10 @@ window.FwHubFanout = function (ctx) {
     return [lead, `${c.passing}/${c.candidates} pass`, ...rest].filter(Boolean).join(" · ");
   }
 
-  // Fan-outs with no winner yet whose latest grading nobody has looked
-  // at (the hub's `needs_you`), newest first. Each is one done.
   function attention() {
     return ui.list.filter((f) => f.needs_you);
   }
 
-  // Sessions the hub grades: candidates of a fan-out with no winner yet,
-  // worktree kept. Their finished turns are not done (Needs you lists the
-  // fan-out instead); once a winner is picked they are ordinary sessions.
   function candidateSessions() {
     const ids = new Set();
     for (const f of ui.list) {
@@ -254,8 +216,6 @@ window.FwHubFanout = function (ctx) {
       ),
     );
   }
-
-  // --- the board ------------------------------------------------------
 
   function open(id) {
     const target = byId(id) || ui.list[0];
@@ -333,15 +293,11 @@ window.FwHubFanout = function (ctx) {
   }
 
   const whenText = (at, rest) => `graded ${age(at)} ago${rest || ""}`;
-  // Ages on the board tick (without a re-render, which would fold open
-  // grader output).
   setInterval(() => {
     if (!board.open || document.visibilityState !== "visible") return;
     for (const node of board.querySelectorAll(".fo-when[data-at]")) node.textContent = whenText(node.dataset.at, node.dataset.rest);
   }, 10000);
 
-  // Why a passing candidate cannot be picked (the hub says exactly why
-  // when asked; this is the button's hint).
   function unpickable(c) {
     const g = c.grade;
     if (!g) return "it has not been graded";
@@ -372,15 +328,12 @@ window.FwHubFanout = function (ctx) {
     }
 
     const actions = [];
-    // Why a passing candidate's Pick winner is off, on the card.
     let blocked = "";
     if (c.phase !== "removed") {
       if (session && session.live) actions.push(actionButton("Open", "Show its terminal", () => { board.close(); openSession(c.session_id); }));
       if (session) actions.push(actionButton("Review", "Its commits and diffs (review drawer)", () => { board.close(); ctx.openReview(c.session_id); }));
       if (!f.winner) {
         actions.push(actionButton("Re-grade", "Run the graders again now", () => regrade(f, c), { pending: isBusy(f, c, "grade"), disabled: c.verdict === "pending" || !ui.runner }));
-        // An operator-side failure (a changed grader script) is not the
-        // agent's to fix: the card's error says what to do instead.
         if (g && !g.passed && !g.operator && session && session.state === "running" && c.verdict !== "pending") {
           actions.push(actionButton("Ask to fix", "Paste what failed into its agent; it is graded again when it finishes", () => fix(f, c), { pending: isBusy(f, c, "fix") }));
         }
@@ -525,8 +478,6 @@ window.FwHubFanout = function (ctx) {
     );
   }
 
-  // --- actions --------------------------------------------------------
-
   const post = (f, what, body) => api("POST", `/api/fanouts/${f.id}/${what}`, body);
 
   function regrade(f, c) {
@@ -571,8 +522,6 @@ window.FwHubFanout = function (ctx) {
   function pick(f, c) {
     return busy(f, c, "pick", async () => {
       let plan = await post(f, "pick", { candidate: c.label, dry_run: true });
-      // What the candidate adds that looks like a secret, personal
-      // settings, or build output: landed only on purpose.
       const held = ((plan.merge && plan.merge.suspects) || []).filter((s) => s.excluded);
       let include = false;
       if (plan.refusal && !plan.needs_rebase && held.length) {
@@ -590,7 +539,6 @@ window.FwHubFanout = function (ctx) {
         plan = await post(f, "pick", { candidate: c.label, dry_run: true, include_suspects: true });
       }
       if (plan.needs_rebase) {
-        // One confirm: the rebase's own commands are shown here.
         const rebasing = (await post(f, "rebase", { candidate: c.label, dry_run: true })).plan;
         if (rebasing.refusal) {
           await ask({ kicker: "pick winner", title: `${c.label} cannot be rebased now`, body: [el("p", { className: "sheet-body", textContent: rebasing.refusal })], buttons: [] });
@@ -647,7 +595,6 @@ window.FwHubFanout = function (ctx) {
     await runRebase(f, c, plan);
   }
 
-  // Run the rebase `plan` (confirmed by its fingerprint).
   async function runRebase(f, c, plan) {
     const done = await post(f, "rebase", { candidate: c.label, confirm: plan.fingerprint });
     await reload();
@@ -655,7 +602,6 @@ window.FwHubFanout = function (ctx) {
     else toast(`The rebase stopped: ${(done.rebase && done.rebase.summary) || "see Review"}. Ask the agent to resolve it from its review drawer.`, { tone: "bad", timeout: 9000 });
   }
 
-  // Remove (or stop) the losers: each with a box; unique work needs force.
   function cleanupWinner(f, winner) {
     return busy(f, null, "cleanup", async () => {
       const items = (await post(f, "cleanup", { candidates: [winner.label], dry_run: true })).items;
@@ -715,8 +661,6 @@ window.FwHubFanout = function (ctx) {
     ctx.refresh();
     const carried = candidates.length - kept.length;
     if (kept.length) {
-      // Said in a dialog of its own: the reasons matter, and the board
-      // is modal.
       await ask({
         kicker: "clean up",
         title: `Kept ${kept.map((i) => i.candidate).join(", ")}`,
@@ -754,8 +698,6 @@ window.FwHubFanout = function (ctx) {
     else board.close();
   }
 
-  // --- the launch form ------------------------------------------------
-
   const kindAvailable = (kind) => {
     const kinds = state.kinds || [];
     const k = kinds.find((x) => x.kind === kind);
@@ -775,7 +717,6 @@ window.FwHubFanout = function (ctx) {
     const listId = `fo-models-${Math.random().toString(36).slice(2, 8)}`;
     const models = el("datalist", { id: listId });
     const modelInput = el("input", { type: "text", value: model || "", placeholder: "model (CLI default)", spellcheck: false, autocomplete: "off", "aria-label": "Model" });
-    // `list` is a read-only property: set as the attribute.
     modelInput.setAttribute("list", listId);
     const fill = () => models.replaceChildren(...(MODELS[kindSelect.value] || []).map((m) => el("option", { value: m })));
     kindSelect.addEventListener("change", fill);
@@ -840,7 +781,6 @@ window.FwHubFanout = function (ctx) {
     loadBases();
   }
 
-  // `seed`: a flywheel task (GET /api/flywheel/task) to fan out.
   function openLaunch(workspaceId, seed) {
     const usable = state.workspaces.filter((w) => !w.machine && w.folders.some((x) => x.git && !x.missing));
     if (!usable.length) {
@@ -885,7 +825,6 @@ window.FwHubFanout = function (ctx) {
       el("header", { className: "sheet-head" }, el("span", { className: "sheet-kicker", textContent: "verified fan-out" }), el("h2", { textContent: seed ? `Fan out flywheel task ${seed.task_id}` : "One prompt, several agents" })),
       el("p", { className: "sheet-body", textContent: "Each agent works in its own sibling worktree cut from the same commit. When one reports a finished turn the hub runs your graders in its worktree; the board ranks them: graders passing first, then the smaller diff, then the lower cost." }),
       el("div", { className: "fo-two" }, field("Workspace", "", workspace), field("Folder", "git", folder)),
-      // Only this hub's workspaces: say where the machines' are.
       state.workspaces.some((w) => w.machine)
         ? el("p", { className: "fo-note", textContent: "Fan-outs on another machine: fw hub fanout new --machine NAME, or open that machine's hub." })
         : null,
@@ -984,7 +923,6 @@ window.FwHubFanout = function (ctx) {
     open(view.id);
   }
 
-  // What a task-seeded launch adds and leaves out.
   function seedNote(seed) {
     const held = seed.held_out || [];
     return el("div", { className: "fo-seed" },
@@ -1005,7 +943,6 @@ window.FwHubFanout = function (ctx) {
     for (const f of ui.list) cmd(`Fan-out: ${f.name}`, headline(f), () => open(f.id), "branch");
   }
 
-  // Ages tick while the board shows.
   setInterval(() => {
     if (board.open && document.visibilityState === "visible" && !act.open) renderBoard();
   }, 30000);

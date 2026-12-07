@@ -1,11 +1,3 @@
-//! A lead on one hub works with a child on another (vision M9, spec
-//! 00095), end to end: two real hubs on 127.0.0.1:0, each with its own
-//! clone of one bare origin, registered as each other's machines, the
-//! child's hub forwarding its telemetry to the lead's. The lead starts the
-//! child there, the child messages the lead, the child's report wakes the
-//! lead through its children watch, and the lead reads its status and ends
-//! it.
-
 use crate::support;
 
 use flywheel_hub::agent::{SECRET_HEADER, SESSION_HEADER};
@@ -47,7 +39,6 @@ struct Machine {
 }
 
 impl Machine {
-    /// A hub in `root` with one workspace: a clone of `origin`.
     async fn start(root: &Path, origin: &Path, upstream: Option<&str>) -> Self {
         flywheel_hub::install_crypto_provider();
         for sub in ["bin", "log"] {
@@ -125,8 +116,6 @@ impl Machine {
         serde_json::from_str(&text).unwrap_or(Value::Null)
     }
 
-    /// Register `other` here as machine `name` (a peer credential minted
-    /// there with its token).
     async fn add_machine(&self, name: &str, other: &Machine) {
         self.api(
             reqwest::Method::POST,
@@ -202,7 +191,6 @@ impl Agent {
         self.post("/api/telemetry/hook", &payload).await;
     }
 
-    /// A finished turn ending with `said` as its last words.
     async fn turn(&self, said: &str) {
         self.hook("UserPromptSubmit", json!({"prompt": "go"})).await;
         sleep(Duration::from_millis(50)).await;
@@ -271,9 +259,6 @@ async fn a_lead_starts_hears_and_ends_a_child_on_another_machine() {
 
     let lead = a.agent("lead").await;
     lead.turn("ready").await;
-    // An agent's own credential is a credential: its connection is kept
-    // (a slow tool call is not cut at the unauthenticated deadline); a
-    // wrong secret is not.
     let keep = |secret: &str| {
         lead.http
             .post(format!("{}/api/telemetry/mcp", lead.hub))
@@ -286,7 +271,6 @@ async fn a_lead_starts_hears_and_ends_a_child_on_another_machine() {
     assert!(kept.headers().get("connection").is_none(), "{kept:?}");
     let wrong = keep(&"0".repeat(lead.secret.len())).await.unwrap();
     assert_eq!(wrong.headers()["connection"], "close");
-    // A start elsewhere cannot wait on the operator here: allowed only.
     let (refused, said) = lead
         .tool(
             "start_session",
@@ -304,7 +288,6 @@ async fn a_lead_starts_hears_and_ends_a_child_on_another_machine() {
     )
     .await;
 
-    // An unpushed branch is refused: the other machine cuts from origin.
     let repo_a = root.join("a/repo");
     git(&repo_a, &["checkout", "--quiet", "-b", "feature"]);
     let (refused, said) = lead
@@ -329,8 +312,6 @@ async fn a_lead_starts_hears_and_ends_a_child_on_another_machine() {
         .and_then(|r| r.split(')').next())
         .unwrap()
         .to_owned();
-    // It runs on b, in a worktree cut from the pushed branch, linked to
-    // its lead on a.
     let view = b
         .api(
             reqwest::Method::GET,
@@ -347,8 +328,6 @@ async fn a_lead_starts_hears_and_ends_a_child_on_another_machine() {
     );
     let kid = b.agent_by_id(&kid_id).await;
     kid.turn("starting").await;
-    // A child of a lead elsewhere starts nothing, even allowed: no depth
-    // limit would hold across machines.
     b.api(
         reqwest::Method::PUT,
         &format!("/api/sessions/{kid_id}/start-policy"),
@@ -366,7 +345,6 @@ async fn a_lead_starts_hears_and_ends_a_child_on_another_machine() {
         "{said}"
     );
 
-    // The child messages its lead across the link.
     let said = kid
         .ok(
             "message_session",
@@ -377,7 +355,6 @@ async fn a_lead_starts_hears_and_ends_a_child_on_another_machine() {
     lead.typed_has("Which schema version?").await;
     lead.turn("answered").await;
 
-    // The lead sees it through the forwarded telemetry: status, message.
     let deadline = Instant::now() + WAIT;
     let status = loop {
         let (error, said) = lead.tool("session_status", json!({"to": kid_id})).await;
@@ -388,8 +365,6 @@ async fn a_lead_starts_hears_and_ends_a_child_on_another_machine() {
         sleep(Duration::from_millis(200)).await;
     };
     assert!(status.contains("on machine b"), "{status}");
-    // By name too, even when a session here has the same name: the lead
-    // reaches the child it started.
     let _namesake = a.agent("kid").await;
     lead.ok(
         "message_session",
@@ -398,11 +373,9 @@ async fn a_lead_starts_hears_and_ends_a_child_on_another_machine() {
     .await;
     kid.typed_has("Use version 3.").await;
 
-    // Its report reaches the lead through its children watch.
     kid.turn("REPORT: done, branch kid pushed. Merge it?").await;
     lead.typed_has("REPORT: done, branch kid pushed").await;
 
-    // The lead ends it at rest: closed on b.
     let said = lead
         .ok(
             "end_session",
@@ -410,7 +383,6 @@ async fn a_lead_starts_hears_and_ends_a_child_on_another_machine() {
         )
         .await;
     assert!(said.contains("Dry run"), "{said}");
-    // Just after its turn it settles: B refuses until it is at rest.
     let deadline = Instant::now() + WAIT;
     let said = loop {
         let (error, said) = lead
@@ -426,11 +398,9 @@ async fn a_lead_starts_hears_and_ends_a_child_on_another_machine() {
         sleep(Duration::from_millis(200)).await;
     };
     assert!(said.contains("Ended"), "{said}");
-    // Ended: no longer the lead's to reach.
     let (error, said) = lead.tool("session_status", json!({"to": kid_id})).await;
     assert!(error, "{said}");
 
-    // auto: the least busy registered machine that answers.
     let said = lead
         .ok(
             "start_session",

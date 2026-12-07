@@ -1,15 +1,3 @@
-//! The loop driver (vision M7; the model is [`crate::loops`]): the hub,
-//! not an agent, runs each loop. Every [`TICK`] it looks at the running
-//! loops: one between iterations either stops (a stop is due) or starts
-//! its next iteration as a fresh session; one whose session finished its
-//! turn (or ran out of time) moves to checking, where a thread ends the
-//! session, commits what it left, runs the oracle, keeps or reverts the
-//! tree, and writes the ledger row with the iteration's receipts.
-//!
-//! A hub that stops mid-iteration carries on after it starts again: a
-//! working iteration's session is restored like any other, and a checking
-//! one runs its oracle again.
-
 use super::{Hub, HubError};
 use crate::loops::{
     CheckResult, Current, Iteration, Loop, LoopState, LoopsDoc, MAX_GOAL_BYTES, MAX_LOOPS,
@@ -24,19 +12,11 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-/// How often the driver looks at the loops.
 pub const TICK: Duration = Duration::from_secs(2);
-/// Where check runs write their output (in the state dir).
 const LOOPS_DIR: &str = "loops";
-/// How long an iteration's ended session gets to exit before its commit
-/// (the kill escalates to SIGKILL within it).
 const EXIT_WAIT: Duration = Duration::from_secs(super::KILL_GRACE.as_secs() + 2);
-/// How long an iteration may wait on a dialog (no one answers it) before
-/// it is cut.
 const BLOCKED_GRACE: chrono::Duration = chrono::Duration::seconds(60);
-/// Telemetry events read per page for an iteration's receipts.
 const EVENTS_PAGE: usize = 1000;
-/// The identity of the commits the hub makes for an iteration.
 const COMMITTER: [&str; 4] = [
     "-c",
     "user.name=flywheel loop",
@@ -44,21 +24,17 @@ const COMMITTER: [&str; 4] = [
     "user.email=loop@flywheel.invalid",
 ];
 
-/// The driver's memory: the loops as saved, and the iterations whose
-/// oracle runs now.
 #[derive(Default)]
 pub struct Runtime {
     doc: Mutex<Option<LoopsDoc>>,
     checking: Mutex<HashSet<String>>,
 }
 
-/// A new loop, as the API and the CLI give it.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct NewLoop {
     pub name: String,
     pub goal: String,
     pub workspace_id: String,
-    /// One of the workspace's folders; default: its first.
     #[serde(default)]
     pub folder: Option<PathBuf>,
     #[serde(default)]
@@ -70,12 +46,10 @@ pub struct NewLoop {
     pub checks: Vec<OracleCheck>,
     #[serde(default)]
     pub stops: Option<Stops>,
-    /// Start it at once (else it is a draft).
     #[serde(default)]
     pub start: bool,
 }
 
-/// A change to a loop: its stops, its oracle (a new version).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct LoopEdit {
     #[serde(default)]
@@ -97,8 +71,6 @@ impl Hub {
         &self.loops
     }
 
-    /// Read the loops, then change them with `edit` and save: the change
-    /// stands only once it is on disk.
     fn loops_edit<R>(
         &self,
         edit: impl FnOnce(&mut LoopsDoc) -> Result<R, HubError>,
@@ -119,7 +91,6 @@ impl Hub {
         Ok(out)
     }
 
-    /// Every loop, oldest first.
     pub fn loops(&self) -> Result<Vec<Loop>, HubError> {
         let mut held = self
             .loop_runtime()
@@ -132,7 +103,6 @@ impl Hub {
         Ok(held.as_ref().map(|d| d.loops.clone()).unwrap_or_default())
     }
 
-    /// A loop by id, unique id prefix, or name.
     pub fn loop_named(&self, reference: &str) -> Result<Loop, HubError> {
         let loops = self.loops()?;
         crate::script::find_by(
@@ -146,7 +116,6 @@ impl Hub {
         .ok_or_else(|| HubError::State(StateError::NotFound(format!("loop {reference:?}"))))
     }
 
-    /// Save a new loop (a draft unless `start`).
     pub fn loop_create(&self, new: NewLoop) -> Result<Loop, HubError> {
         let name = new.name.trim().to_owned();
         if name.is_empty()
@@ -197,8 +166,6 @@ impl Hub {
             )));
         }
         if crate::state::is_git_root(&folder) {
-            // A leftover `loop-NAME` worktree or branch (a removed loop's)
-            // would refuse every iteration: refuse the name now instead.
             crate::git::plan(
                 &folder,
                 &format!("loop-{name}"),
@@ -257,7 +224,6 @@ impl Hub {
         Ok(saved)
     }
 
-    /// Change loop `id` with `edit` (it sees the saved loop).
     fn loop_update(
         &self,
         id: &str,
@@ -274,8 +240,6 @@ impl Hub {
         })
     }
 
-    /// Run it (a draft, a paused or stopped loop). A stopped loop resumes
-    /// with a fresh stall count; a stop still due stops it again.
     pub fn loop_start(&self, reference: &str) -> Result<Loop, HubError> {
         let id = self.loop_named(reference)?.id;
         self.loop_update(&id, |lp| {
@@ -300,7 +264,6 @@ impl Hub {
         })
     }
 
-    /// Hold it after the iteration under way.
     pub fn loop_pause(&self, reference: &str) -> Result<Loop, HubError> {
         let id = self.loop_named(reference)?.id;
         self.loop_update(&id, |lp| {
@@ -316,7 +279,6 @@ impl Hub {
         })
     }
 
-    /// Stop it now: an iteration still working is ended and not judged.
     pub fn loop_stop(&self, reference: &str) -> Result<Loop, HubError> {
         let id = self.loop_named(reference)?.id;
         let mut working = None;
@@ -348,7 +310,6 @@ impl Hub {
         Ok(stopped)
     }
 
-    /// The operator's note for the next iteration (empty: none).
     pub fn loop_note(&self, reference: &str, note: &str) -> Result<Loop, HubError> {
         let note = note.trim();
         if note.len() > MAX_NOTE_BYTES {
@@ -361,8 +322,6 @@ impl Hub {
         })
     }
 
-    /// Change its stops, or its oracle (the next iteration runs the new
-    /// version; earlier rows keep the version they ran under).
     pub fn loop_edit(&self, reference: &str, edit: LoopEdit) -> Result<Loop, HubError> {
         if let Some(stops) = &edit.stops {
             stops.validate().map_err(invalid)?;
@@ -374,7 +333,6 @@ impl Hub {
             }
             if let Some(checks) = edit.checks {
                 lp.oracle = Oracle::new(lp.oracle.version + 1, checks).map_err(invalid)?;
-                // `best` counted the old checks: the next iteration sets it anew.
                 lp.best = 0;
                 lp.stall = 0;
             }
@@ -382,7 +340,6 @@ impl Hub {
         })
     }
 
-    /// Forget a loop that is not mid-iteration (its worktree stays).
     pub fn loop_remove(&self, reference: &str) -> Result<Loop, HubError> {
         let id = self.loop_named(reference)?.id;
         self.loops_edit(|doc| {
@@ -401,7 +358,6 @@ impl Hub {
         })
     }
 
-    /// The weekly quota used (percent) under `lp`'s account, if read.
     fn loop_quota(&self, lp: &Loop) -> Option<f64> {
         self.account_quota(lp.kind, lp.account.as_deref())
             .into_iter()
@@ -409,7 +365,6 @@ impl Hub {
             .map(|w| w.used_pct)
     }
 
-    /// One look at every loop (see the module doc).
     pub(crate) fn loops_tick(self: &Arc<Self>) {
         let Ok(loops) = self.loops() else {
             return;
@@ -424,7 +379,6 @@ impl Hub {
         }
     }
 
-    /// Between iterations: stop, or start the next.
     fn loop_between(self: &Arc<Self>, lp: &Loop) {
         let quota = self.loop_quota(lp);
         let stop = lp.due_stop(quota);
@@ -450,8 +404,6 @@ impl Hub {
         }
     }
 
-    /// Start iteration `lp.next_n()`: cut the loop's worktree the first
-    /// time, then a fresh session with the iteration's prompt.
     fn loop_begin(self: &Arc<Self>, lp: &Loop) {
         let n = lp.next_n();
         let mut worktree = lp.worktree.clone();
@@ -503,11 +455,9 @@ impl Hub {
         let session = started.as_ref().ok().map(|c| c.session.clone());
         let id = lp.id.clone();
         let saved = self.loop_update(&id, |saved| {
-            // Stopped, paused, or begun elsewhere while the session spawned.
             if saved.current.is_some() || saved.state != LoopState::Running {
                 return Err(conflict("moved on"));
             }
-            // A cut worktree is the loop's even when its session failed.
             if worktree.is_some() {
                 saved.worktree = worktree;
             }
@@ -533,7 +483,6 @@ impl Hub {
                         &format!("its session did not start: {e}"),
                     ));
                     saved.stall += 1;
-                    // Every iteration would stop on the same dialog.
                     if e.starts_with(UNTRUSTED) {
                         saved.state = LoopState::Stopped;
                         saved.stop_reason = Some(e);
@@ -546,13 +495,10 @@ impl Hub {
         if saved.is_err()
             && let Some(session) = session
         {
-            // No loop owns it: never leave an agent working unattended.
             let _ = self.kill_session(&session);
         }
     }
 
-    /// A working iteration: on to checking once its session's turn ended,
-    /// it exited, or its time ran out.
     fn loop_watch(self: &Arc<Self>, lp: &Loop, cur: &Current) {
         let record = self.store().session(&cur.session).ok().cloned();
         let snap = self.telemetry().snapshot(&cur.session);
@@ -572,7 +518,6 @@ impl Hub {
         });
         let late =
             Utc::now() - cur.started_at > chrono::Duration::minutes(i64::from(lp.stops.minutes));
-        // A dialog waiting on a person: no one is watching an iteration.
         let stuck = self.agent_status(&cur.session).filter(|v| {
             v.state == crate::status::State::Blocked && Utc::now() - v.since > BLOCKED_GRACE
         });
@@ -604,7 +549,6 @@ impl Hub {
         }
     }
 
-    /// Run iteration `n`'s oracle on a thread, once.
     fn loop_check(self: &Arc<Self>, id: &str, n: u32) {
         let key = format!("{id}/{n}");
         {
@@ -641,8 +585,6 @@ impl Hub {
         }
     }
 
-    /// End iteration `n`: end its session, commit what it left, run the
-    /// oracle, keep or revert, and write its ledger row.
     fn loop_finish(&self, id: &str, n: u32) {
         let Ok(lp) = self.loop_named(id) else { return };
         let Some(cur) = lp
@@ -657,7 +599,6 @@ impl Hub {
             .is_some_and(|s| s.exit_info().is_none())
         {
             let _ = self.kill_session(&cur.session);
-            // Its last writes land before the commit: wait out the kill.
             let deadline = std::time::Instant::now() + EXIT_WAIT;
             while std::time::Instant::now() < deadline
                 && self
@@ -708,7 +649,6 @@ impl Hub {
         let total = u32::try_from(lp.oracle.deliverables()).unwrap_or(u32::MAX);
         let delivered = crate::loops::delivered(&lp.oracle, &results);
         let touched = crate::loops::touched_oracle(&lp.oracle, &changed);
-        // A cut-short iteration is judged on what it left, like any other.
         let (outcome, mut why) =
             crate::loops::judge(lp.best, delivered, total, touched.as_deref(), git);
         if let Some(cut) = &cur.cut {
@@ -744,7 +684,6 @@ impl Hub {
         let mut calls = Vec::new();
         for event in &events {
             match &event.what {
-                // Its subagents' calls are its work too.
                 crate::telemetry::event::What::ToolStarted { name, summary, .. } => {
                     calls.push((name.as_str(), summary.as_deref()));
                 }
@@ -793,7 +732,6 @@ impl Hub {
         });
     }
 
-    /// Start the driver's thread (once per hub, with the queues).
     pub(crate) fn start_loops(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         let spawned = std::thread::Builder::new()
@@ -805,7 +743,6 @@ impl Hub {
                     if hub.queue_runtime().is_stopped() {
                         break;
                     }
-                    // Frozen for a live handoff: the next hub goes on.
                     if !hub.queue_runtime().is_paused() {
                         hub.loops_tick();
                     }
@@ -817,7 +754,6 @@ impl Hub {
     }
 }
 
-/// The ledger row of an iteration that came to no result.
 fn failed_row(lp: &Loop, cur: &Current, why: &str) -> Iteration {
     Iteration {
         n: cur.n,
@@ -868,17 +804,8 @@ fn git_lines(dir: &Path, args: &[&str]) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The start of a session error that stops the loop: Claude Code would
-/// open every iteration on its folder-trust dialog.
 const UNTRUSTED: &str = "untrusted folder";
 
-/// Make sure Claude Code opens `dir` (the loop's worktree of `folder`)
-/// without its trust dialog, which no one answers in a loop: the
-/// operator's trust of `folder` (or a folder above it) is carried to the
-/// worktree, as accepting the dialog there would. An untrusted folder is
-/// an [`UNTRUSTED`] error. Claude's global config sits beside its config
-/// dir (`~/.claude.json` for `~/.claude`, else
-/// `$CLAUDE_CONFIG_DIR/.claude.json`); unreadable: not judged.
 fn claude_trust(config_dir: Option<&Path>, folder: &Path, dir: &Path) -> Result<(), String> {
     let Some(config_dir) = config_dir else {
         return Ok(());
@@ -906,7 +833,6 @@ fn claude_trust(config_dir: Option<&Path>, folder: &Path, dir: &Path) -> Result<
     if !crate::loops::trust_in_claude(&mut config, key) {
         return Ok(());
     }
-    // Beside it, then renamed over it: Claude reads a whole file or the old one.
     let text = serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?;
     let tmp = path.with_extension(format!("json.fw-hub-{}", std::process::id()));
     let written = std::fs::write(&tmp, text)
@@ -926,7 +852,6 @@ fn claude_trust(config_dir: Option<&Path>, folder: &Path, dir: &Path) -> Result<
     Ok(())
 }
 
-/// The root of the git repo holding `dir`, if any.
 fn toplevel(dir: &Path) -> Option<String> {
     git(dir, &["rev-parse", "--show-toplevel"])
         .filter(|o| o.status.success())
@@ -939,7 +864,6 @@ fn head(dir: &Path) -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
 }
 
-/// Commit everything in `dir` (nothing to commit: no commit).
 fn commit_all(dir: &Path, message: &str) {
     if !git_status(dir, &["add", "-A"]) {
         return;

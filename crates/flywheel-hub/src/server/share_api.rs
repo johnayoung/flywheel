@@ -1,11 +1,3 @@
-//! Read-only share links (see [`crate::share`]): `/api/shares` (mint, list,
-//! revoke; the hub's token or a login), and what a share link reaches --
-//! `/share/<credential>` (the viewer page), `/share/<credential>/info`
-//! (the session's title and status), `/share/<credential>/ws` (its
-//! terminal, read-only), and the viewer's own assets. Nothing else: any
-//! other path under it is 403, and the credential presented anywhere else
-//! is refused by `require_auth` (403).
-
 use super::ApiQuery;
 use super::terminal_ws::{Viewer, attach, close_for_relaunch, handoff_restarting, relaunched};
 use super::{
@@ -40,22 +32,15 @@ impl From<ShareError> for HubError {
     }
 }
 
-// --- /api/shares ------------------------------------------------------------
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NewShare {
-    /// Session id (or a unique prefix / name, as the CLI resolves it
-    /// first).
     session_id: String,
-    /// Seconds it lasts.
     expires_in: Option<u64>,
-    /// Or as a duration (`30m`, `1h`, `2d`).
     expires: Option<String>,
     name: Option<String>,
 }
 
-/// A share as the API lists it: plus its session's name.
 fn share_view(hub: &Hub, info: &ShareInfo, viewers: usize, last_used: Option<u64>) -> Value {
     let session = hub.session(&info.session_id).ok();
     json!({
@@ -88,7 +73,6 @@ pub(super) async fn create(
         },
         (None, None) => None,
     };
-    // hub.toml `[shares]`: the default and the longest allowed.
     let ttl = match app.hub.tunables().share_policy.expiry(asked) {
         Ok(ttl) => ttl,
         Err(message) => return Ok(error_response(StatusCode::BAD_REQUEST, &message)),
@@ -102,7 +86,6 @@ pub(super) async fn create(
         Ok((view, info, credential))
     })
     .await?;
-    // Plugins hear of it without the credential or any link to it.
     app.hub.emit_lifecycle(
         "share.created",
         json!({
@@ -127,12 +110,10 @@ pub(super) async fn create(
     Ok(response)
 }
 
-/// A share as plugin events carry it (see [`ShareInfo::event`]).
 fn share_event(info: &ShareInfo) -> Value {
     info.event()
 }
 
-/// `share.revoked` for each of `revoked`.
 fn announce_revoked(hub: &Hub, revoked: &[ShareInfo]) {
     for info in revoked {
         hub.emit_lifecycle(
@@ -177,7 +158,6 @@ pub(super) async fn revoke(
 
 #[derive(Deserialize)]
 pub(super) struct RevokeAll {
-    /// Only this session's shares.
     session: Option<String>,
 }
 
@@ -198,9 +178,6 @@ pub(super) async fn revoke_all(
     Ok(Json(json!({ "revoked": revoked })))
 }
 
-// --- what a share link reaches ----------------------------------------------
-
-/// A share link's refusal, as a page (the viewer's URL) or as JSON.
 fn refused(status: StatusCode, message: &str, page: bool) -> Response {
     let mut response = if page {
         let mut response = Html(web::share_refused_page(message)).into_response();
@@ -215,10 +192,6 @@ fn refused(status: StatusCode, message: &str, page: bool) -> Response {
     response
 }
 
-/// Check the credential in a share path: the live share, or the answer.
-/// A wrong credential counts against the client like a wrong token
-/// (expired ones do not: their secret matched); a locked-out client is
-/// refused unchecked.
 fn share_auth(
     app: &AppState,
     client: Client,
@@ -278,7 +251,6 @@ pub(super) async fn viewer_page(
     response
 }
 
-/// The viewer page's scripts and styles (and nothing else the app has).
 pub(super) async fn viewer_asset(
     State(app): State<AppState>,
     client: Client,
@@ -297,7 +269,6 @@ pub(super) async fn viewer_asset(
     }
 }
 
-/// Anything else under a share path: a valid link reaches nothing more.
 pub(super) async fn elsewhere(
     State(app): State<AppState>,
     client: Client,
@@ -318,8 +289,6 @@ fn unix_now_f64() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// The shared session's title and status: `{"share":{"name","expires",
-/// "now"},"session":{...}|null}` (`null`: the session was removed).
 pub(super) async fn info(
     State(app): State<AppState>,
     client: Client,
@@ -378,8 +347,6 @@ pub(super) async fn viewer_ws(
     gate: Option<axum::Extension<crate::gate::Gate>>,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
-    // Subscribed before the check: a revocation racing it still closes
-    // the socket.
     let changes = app.hub.shares().subscribe();
     let share = match share_auth(&app, client, &credential, false) {
         Ok(share) => share,
@@ -418,7 +385,6 @@ pub(super) async fn viewer_ws(
         })
 }
 
-/// When `share` expires, as an instant.
 fn expiry(share: &ShareInfo) -> tokio::time::Instant {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -434,8 +400,6 @@ fn ended(reason: &str) -> CloseFrame {
     }
 }
 
-/// Resolves once share `id` is no longer live (revoked here or in the
-/// file); never while it is. Cancel-safe.
 async fn revoked(changes: &mut watch::Receiver<u64>, hub: &Hub, id: &str) {
     loop {
         if changes.changed().await.is_err() {
@@ -447,12 +411,8 @@ async fn revoked(changes: &mut watch::Receiver<u64>, hub: &Hub, id: &str) {
     }
 }
 
-/// What a read-only viewer is told about anything it sends.
 const READ_ONLY: &str = "read-only view: input, resize, and paste are refused";
 
-/// The share link's terminal stream: the snapshot, then output, size
-/// changes, and the exit -- never input, resizes, or theme reports (each
-/// answered with an error), and never counted as viewing.
 async fn read_only_pump(
     socket: WebSocket,
     session: &Arc<PtySession>,

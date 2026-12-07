@@ -1,15 +1,3 @@
-//! "Ask for a review": one action launches (or reuses) a reviewer agent of
-//! the other kind -- Claude Code work gets a Codex reviewer and back
-//! (`review.reviewer` in hub.toml; the same kind when the other is not
-//! installed) -- in the author's directory, read-only (Claude
-//! `--permission-mode plan`; Codex `-s read-only -a never`), with a prompt
-//! carrying `git diff <base>...HEAD` (capped; the agent is told how to read
-//! the rest itself). The pairing is kept on both records (`reviewer`,
-//! `review_of`), so it survives restarts and the sidebar and `fw hub ls`
-//! show it. The reviewer's answer comes back as its findings: its latest
-//! reply and the code blocks in it, which "send findings" pastes into the
-//! author under a provenance header.
-
 use super::{DEFAULT_CONTENT_BYTES, Delivered, Delivery, Provenance, assemble, branch_of, header};
 use crate::agent::{self, AgentLaunch, SessionKind};
 use crate::agentlog::Role;
@@ -21,70 +9,44 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// Diff bytes put in a review prompt (the agent's first turn is at most
-/// [`agent::MAX_PROMPT_BYTES`] with the instructions around it).
 pub const REVIEW_DIFF_BYTES: usize = 24 * 1024;
-/// Transcript messages read back for the reviewer's latest reply.
 const FINDINGS_MESSAGES: usize = 200;
 
-/// A review request.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ReviewRequest {
-    /// The reviewer's kind (default: `review.reviewer` relative to the
-    /// author's kind).
     #[serde(default)]
     pub kind: Option<SessionKind>,
-    /// Compare against this instead of the session's base.
     #[serde(default)]
     pub base: Option<String>,
-    /// The reviewer's model (default: the author's when both are the same
-    /// kind of agent, else hub.toml `agents.<kind>.model`, else the CLI's
-    /// own).
     #[serde(default)]
     pub model: Option<String>,
-    /// Say what would happen; launch nothing.
     #[serde(default)]
     pub dry_run: bool,
 }
 
-/// One side of a pairing.
 #[derive(Debug, Clone, Serialize)]
 pub struct PairRef {
     pub id: String,
     pub name: String,
     pub kind: SessionKind,
-    /// Its agent CLI runs now.
     pub running: bool,
-    /// Its agent status (`working`, `done`, ...), when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<&'static str>,
 }
 
-/// What asking for a review did (or, dry, would do).
 #[derive(Debug, Clone, Serialize)]
 pub struct ReviewLaunch {
     pub author: PairRef,
-    /// The reviewer session (absent on a dry run that would launch one).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<SessionView>,
     pub kind: SessionKind,
-    /// The running reviewer was asked again instead of a new one started.
     pub reused: bool,
-    /// Why the reviewer is not the kind asked for (the other is not
-    /// installed).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
-    /// The earlier reviewer this one replaces (stopped, or of another
-    /// kind): closed, so one reviewer is paired with the author.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replaced: Option<PairRef>,
-    /// The model alias it was given and what it runs instead: Claude
-    /// Code's plan mode runs a bare alias (`haiku`) on a larger model
-    /// (`claude-sonnet-5-5`, ~13x the cost), so the alias is pinned to the
-    /// id the author ran, or this says it could not be.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_note: Option<String>,
-    /// The read-only flags it runs with.
     pub flags: Vec<String>,
     pub base: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -95,37 +57,28 @@ pub struct ReviewLaunch {
     pub dry_run: bool,
 }
 
-/// A code block of the reviewer's reply.
 #[derive(Debug, Clone, Serialize)]
 pub struct FindingBlock {
     pub lang: Option<String>,
     pub shell: bool,
-    /// Exactly as written.
     pub text: String,
-    /// What Copy / Send paste (`$ ` prompts stripped, see
-    /// [`crate::commands::copyable`]).
     pub command: String,
 }
 
-/// The reviewer's findings so far.
 #[derive(Debug, Clone, Serialize)]
 pub struct Findings {
     pub author: PairRef,
     pub reviewer: PairRef,
-    /// Its latest reply (the text after its last prompt), when written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
     pub blocks: Vec<FindingBlock>,
-    /// What "send findings" pastes into the author (absent: nothing to
-    /// send yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     pub truncated: bool,
 }
 
-/// The read-only launch of a reviewer of `kind`.
 pub fn read_only_launch(kind: SessionKind) -> AgentLaunch {
     match kind {
         SessionKind::Claude => AgentLaunch {
@@ -141,10 +94,6 @@ pub fn read_only_launch(kind: SessionKind) -> AgentLaunch {
     }
 }
 
-/// The model a `kind` reviewer of `author` is asked to run: the one named,
-/// else the author's own when it is the same kind of agent (a haiku
-/// session's reviewer is not launched on the user's default model, which
-/// may cost many times more); `None` leaves it to hub.toml and the CLI.
 fn reviewer_model(
     request: &ReviewRequest,
     author: &SessionRecord,
@@ -166,18 +115,12 @@ fn reviewer_model(
     }
 }
 
-/// A Claude model alias (`haiku`, `sonnet[1m]`, `opus`): not a full id.
 fn claude_alias(model: &str) -> Option<&str> {
     let family = model.split('[').next().unwrap_or(model).trim();
     (!family.is_empty() && !family.starts_with("claude-") && !family.contains('-'))
         .then_some(family)
 }
 
-/// A Claude plan-mode `launch` whose model is a bare alias: Claude Code
-/// (2.1.306, verified) runs plan mode on a larger model than the alias
-/// names unless the model is a full id. The alias is pinned to the one
-/// model of its family the author's transcript shows (`models`); else the
-/// launch keeps it and the note says what it may cost.
 fn pin_plan_model(
     kind: SessionKind,
     launch: &mut AgentLaunch,
@@ -216,8 +159,6 @@ fn other(kind: SessionKind) -> SessionKind {
     }
 }
 
-/// The review prompt: what to review and how, then the diff (cut to
-/// `max` bytes, with where to read the rest).
 pub fn review_prompt(
     author: &SessionRecord,
     branch: Option<&str>,
@@ -249,7 +190,6 @@ pub fn review_prompt(
              `git diff HEAD`).",
         );
     }
-    // A NUL would make the prompt no argument at all.
     let diff = diff.replace('\0', "");
     let diff = diff.trim_end_matches(['\n', '\r']);
     let (kept, truncated) = super::cut(diff, max);
@@ -275,7 +215,6 @@ pub fn review_prompt(
     (prompt, kept, truncated)
 }
 
-/// `reply` as the prompt "send findings" pastes into the author.
 fn findings_prompt(reviewer: &SessionView, author: &SessionRecord, reply: &str) -> (String, bool) {
     let from = Provenance {
         session_id: reviewer.record.id.clone(),
@@ -318,18 +257,12 @@ impl Hub {
         }
     }
 
-    /// Ask an agent of the other kind to review session `id`'s work (its
-    /// agent's, for a companion shell; the reviewed session's, for a
-    /// reviewer). Blocking (runs git, may spawn).
     pub fn request_review(
         self: &Arc<Self>,
         tools: &Tools,
         id: &str,
         request: &ReviewRequest,
     ) -> Result<ReviewLaunch, HubError> {
-        // One request at a time: a second one (a double click, two CLIs)
-        // sees the reviewer the first paired and asks it again instead of
-        // starting another.
         let _one = self
             .review_lock
             .lock()
@@ -341,8 +274,6 @@ impl Hub {
             Some(agent) => self.session(&agent.id)?,
             None => self.session(&record.id)?,
         };
-        // Neither the author's nor its reviewer's prompt queue types in
-        // while the review is set up and asked.
         let mut held = vec![author.record.id.clone()];
         held.extend(author.record.reviewer.clone());
         let _held = self.hold_sessions(held, "asking for a review");
@@ -416,7 +347,6 @@ impl Hub {
             author.usage.as_ref().map_or(&[][..], |u| &u.models[..]),
         );
         let flags = launch.args(kind);
-        // The paired reviewer, running as the kind wanted: asked again.
         let reusable = author
             .record
             .reviewer
@@ -427,7 +357,6 @@ impl Hub {
                     && r.record.review_of.as_deref() == Some(author.record.id.as_str())
                     && self.pair_ref(r).running
             });
-        // A paired reviewer not asked again is replaced (and closed).
         let replaced = match &reusable {
             Some(_) => None,
             None => author
@@ -494,8 +423,6 @@ impl Hub {
         Ok(outcome)
     }
 
-    /// Start a reviewer agent in `author`'s directory (and worktree), paired
-    /// with it.
     fn launch_reviewer(
         self: &Arc<Self>,
         author: &SessionRecord,
@@ -531,7 +458,6 @@ impl Hub {
             reviewer: None,
             review_of: Some(author.id.clone()),
             reviewing: None,
-            // A Claude reviewer of a Claude author bills the same account.
             account: author
                 .account
                 .clone()
@@ -560,8 +486,6 @@ impl Hub {
         let replaced = match paired {
             Ok(replaced) => replaced,
             Err(e) => {
-                // Not paired: the reviewer just started goes again, so a
-                // retry does not leave a second agent running.
                 if let Err(undo) = self.remove_session(&view.record.id) {
                     eprintln!(
                         "fw hub: review {}: closing unpaired reviewer {}: {undo}",
@@ -573,8 +497,6 @@ impl Hub {
             }
         };
         if let Some(old) = replaced {
-            // One reviewer per author: the one replaced is closed (its
-            // transcript stays where its CLI wrote it).
             match self.remove_session(&old) {
                 Ok(()) | Err(HubError::State(StateError::NotFound(_))) => {}
                 Err(e) => eprintln!(
@@ -587,8 +509,6 @@ impl Hub {
         self.session(&view.record.id)
     }
 
-    /// The (author, reviewer) pairing session `id` is part of: as either
-    /// side, or as the author's companion shell.
     fn review_pair(&self, id: &str) -> Result<(SessionView, SessionView), HubError> {
         let view = self.session(id)?;
         let record = &view.record;
@@ -610,12 +530,9 @@ impl Hub {
         Ok((author, self.session(&reviewer)?))
     }
 
-    /// The reviewer's findings so far (its latest reply and the code
-    /// blocks in it). Blocking (reads its transcript).
     pub fn review_findings(&self, id: &str) -> Result<Findings, HubError> {
         let (author, reviewer) = self.review_pair(id)?;
         let page = self.transcript_page(&reviewer.record.id, None, FINDINGS_MESSAGES, 0)?;
-        // The reply: every text it wrote after the last prompt.
         let last_prompt = page
             .messages
             .iter()
@@ -633,8 +550,6 @@ impl Hub {
         });
         let mut timestamp = replies.last().and_then(|m| m.meta.timestamp.clone());
         if reply.is_none() && page.transcript.is_none() {
-            // No transcript (a Codex turn known from its notify only):
-            // the blocks of its newest reply.
             let list = self.commands(
                 &reviewer.record.id,
                 crate::transcript::CommandFilter {
@@ -699,8 +614,6 @@ impl Hub {
         })
     }
 
-    /// Paste the reviewer's findings (or `edited`, the user's version of
-    /// them) into the author agent, then Enter.
     pub fn send_findings(&self, id: &str, edited: Option<&str>) -> Result<Delivered, HubError> {
         let findings = self.review_findings(id)?;
         let prompt = match edited.filter(|p| !p.trim().is_empty()) {
@@ -759,9 +672,6 @@ mod tests {
 
     #[test]
     fn a_plan_mode_reviewer_s_model_alias_is_pinned_to_the_author_s_id() {
-        // Claude Code 2.1.306: `--model haiku --permission-mode plan` ran
-        // every turn on claude-sonnet-5-5; `--model claude-haiku-5-5` kept
-        // haiku.
         let plan = |model: &str| AgentLaunch {
             model: Some(model.to_owned()),
             ..read_only_launch(SessionKind::Claude)
@@ -779,7 +689,6 @@ mod tests {
             ["--model", "claude-haiku-5-5", "--permission-mode", "plan"]
         );
 
-        // Nothing to pin it to: kept, and said.
         let mut launch = plan("haiku");
         let note = pin_plan_model(
             SessionKind::Claude,
@@ -789,7 +698,6 @@ mod tests {
         assert_eq!(launch.model.as_deref(), Some("haiku"));
         assert!(note.unwrap().contains("name a full id"));
 
-        // A full id, no model, or not plan mode: untouched.
         let mut launch = plan("claude-haiku-5-5");
         assert_eq!(pin_plan_model(SessionKind::Claude, &mut launch, &[]), None);
         let mut launch = read_only_launch(SessionKind::Claude);

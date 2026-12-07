@@ -1,16 +1,9 @@
-/* The Specs view (specs.js). Layout glue only: every visual is a hub
-   class (rv-tabs, pm-choice, slab, text-btn, chip, field, agent-pill,
-   crumbs) and hub tokens. Nothing moves on hover or keyboard highlight:
-   only colours change. */
-
-/* ---- the view switch, under the brand ---- */
 .sp-switch { padding: 0 .7rem 0 .95rem; align-items: center; flex: none; }
 .sp-switch .rv-tab { padding: .6rem .55rem; }
 .sp-n { display: inline-grid; place-items: center; min-width: 1.15rem; height: 1.05rem; padding: 0 .3rem; border-radius: .55rem; background: var(--bg-4); color: var(--ink-2); font: 600 9.5px/1 var(--mono); letter-spacing: 0; }
 .sp-n.hot { background: var(--alert); color: #fff; }
 @media (max-width: 760px) { .sp-switch { display: none; } }
 
-/* ---- which view shows ---- */
 #sp-side, #sp-main { display: none; }
 body.sp-specs #side-scroll, body.sp-specs .list-find, body.sp-specs #bc-bar { display: none !important; }
 body.sp-specs .list-sub { visibility: hidden; }
@@ -19,14 +12,12 @@ body.sp-specs #main > :not(#sp-main) { display: none !important; }
 body.sp-specs #sp-main { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 #sp-side .attention { margin: 0; }
 
-/* ---- header ---- */
 .sp-head { display: flex; align-items: center; gap: 1rem; min-height: 3.6rem; padding: .6rem 1.2rem .5rem; border-bottom: 1px solid var(--rule); }
 .sp-head .crumbs { flex: 1; min-width: 0; }
 .sp-head-r { display: flex; gap: .5rem; align-items: center; }
 .sp-trouble { display: flex; gap: .6rem; align-items: center; padding: .35rem .6rem; border: 1px solid var(--alert); background: var(--bg-3); font: 400 11px/1.45 var(--mono); color: var(--ink-2); }
 .sp-trouble b { color: var(--ink); }
 
-/* ---- one centered column ---- */
 .sp-flow { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
 .sp-col { width: 100%; max-width: 46rem; margin: 0 auto; padding: 2.4rem 1.6rem 3rem; display: grid; gap: 1.6rem; align-content: start; flex: 1; }
 .sp-request { margin: 0; font: 400 12px/1.5 var(--mono); color: var(--ink-2); }
@@ -37,7 +28,6 @@ body.sp-specs #sp-main { display: flex; flex-direction: column; flex: 1; min-hei
 .sp-note code { font: 400 11px var(--term); color: var(--ink-2); }
 .sp-p { margin: 0; font: 400 12px/1.55 var(--mono); color: var(--ink); }
 
-/* new spec */
 .sp-new { padding-top: 2rem; display: grid; gap: .9rem; }
 .sp-new .sheet-body { font: 400 12.5px/1.6 var(--mono); }
 .sp-req { font-size: 14px !important; resize: vertical; }
@@ -45,7 +35,6 @@ body.sp-specs #sp-main { display: flex; flex-direction: column; flex: 1; min-hei
 .sp-ws { flex: 1; }
 .sp-ws select { width: 100%; }
 
-/* the question */
 .sp-q { display: grid; gap: 1rem; }
 .sp-qtext { margin: 0; font: 800 2rem/1.05 var(--display); letter-spacing: .01em; color: var(--ink); }
 .sp-why { margin: -.4rem 0 0; font: 400 12px/1.5 var(--mono); color: var(--ink-2); }
@@ -62,7 +51,6 @@ body.sp-specs #sp-main { display: flex; flex-direction: column; flex: 1; min-hei
 .sp-opt b { display: block; font: 600 13px var(--mono); color: var(--ink); }
 .sp-opt small { display: block; margin-top: .2rem; font: 400 11.5px/1.45 var(--mono); color: var(--ink-2); }
 .sp-rec { margin-left: .7rem; font: 600 9.5px var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--signal); }
-/* Always present, so nothing moves: only its colours follow the pick. */
 .sp-effect { display: block; margin-top: .35rem; padding: .3rem .45rem; border-left: 2px solid var(--rule-2); font: 400 11px/1.45 var(--mono); color: var(--ink-2); transition: color .12s, border-color .12s, background-color .12s; }
 .sp-flow .pm-kind, .sp-flow .field-hint { color: var(--ink-2); opacity: 1; }
 .sp-effect .pm-kind { margin-right: .5rem; }
@@ -75,7 +63,6 @@ body.sp-specs #sp-main { display: flex; flex-direction: column; flex: 1; min-hei
 .sp-endnote { margin: -.4rem 0 0; text-align: right; }
 .sp-wait-line { margin: 0; display: flex; gap: .7rem; align-items: center; font: 400 12.5px/1.5 var(--mono); color: var(--ink-2); }
 
-/* discussion */
 .sp-thread { border: 1px solid var(--rule-2); border-left: 3px solid var(--brass); background: var(--bg); padding: .7rem .8rem; display: grid; gap: .6rem; }
 .sp-thread header { display: flex; gap: .8rem; align-items: baseline; }
 .sp-thread ol { list-style: none; margin: 0; padding: 0; display: grid; gap: .55rem; }
@@ -89,7 +76,6 @@ body.sp-specs #sp-main { display: flex; flex-direction: column; flex: 1; min-hei
 .sp-starters { display: flex; gap: .4rem; flex-wrap: wrap; }
 .sp-starters .chip { text-transform: none; letter-spacing: .02em; font-size: 10.5px; }
 
-/* the fold: answers so far, what the session settled */
 .sp-more { display: grid; gap: .8rem; padding-top: 1.2rem; border-top: 1px solid var(--rule); }
 .sp-more summary { cursor: pointer; font: 400 11.5px var(--mono); color: var(--ink-2); }
 .sp-settled, .sp-sum { list-style: none; margin: 0; padding: 0; display: grid; gap: .25rem; }
@@ -97,7 +83,6 @@ body.sp-specs #sp-main { display: flex; flex-direction: column; flex: 1; min-hei
 .sp-settled b { color: var(--ink); font-weight: 600; }
 .sp-sum b { display: block; margin-top: .15rem; color: var(--ink); font-weight: 600; }
 
-/* the spec */
 .sp-doc { display: grid; gap: 1.6rem; }
 .sp-doc > section { display: grid; gap: .5rem; }
 .sp-doc h3 { margin: 0; }
@@ -117,14 +102,12 @@ body.sp-specs #sp-main { display: flex; flex-direction: column; flex: 1; min-hei
 .sp-crit-dl b { color: var(--ink); }
 .sp-risk { color: var(--alert); }
 .sp-foot { display: grid; gap: .7rem; padding-top: .4rem; }
-/* the plan: milestones with their parts, mockup interactions, estimate */
 .sp-ms + .sp-ms { margin-top: .35rem; }
 .sp-part { margin: .2rem 0 0 .9rem; }
 .sp-part-io { display: block; color: var(--ink-2); }
 .sp-to { color: var(--ink-2); }
 .sp-plan .pm-kind { margin-left: .4rem; }
 
-/* the build: one row per task, two fixed lines whatever its state */
 .sp-tasks { list-style: none; margin: 0; padding: 0; }
 .sp-task { display: grid; grid-template-columns: minmax(0, 1fr) 7rem minmax(0, 1.2fr); grid-template-rows: auto 1.5em; gap: .15rem .6rem; align-items: center; padding: .6rem 0; border-top: 1px solid var(--rule); font: 400 12px/1.45 var(--mono); }
 .sp-task:last-child { border-bottom: 1px solid var(--rule); }
@@ -133,7 +116,6 @@ body.sp-specs #sp-main { display: flex; flex-direction: column; flex: 1; min-hei
 .sp-task-sess, .sp-task-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); font-size: 11px; }
 .sp-task-note { grid-column: 1 / -1; }
 .sp-task-open { display: block; width: 100%; padding: 0; border: 0; background: none; font-family: inherit; text-align: left; cursor: pointer; }
-/* the draft review: one fixed line beside Approve; findings open in a dialog */
 .sp-review { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr); grid-template-rows: 1.5em 1.5em; gap: .1rem .6rem; align-items: center; font: 400 12px/1.45 var(--mono); }
 .sp-review .sp-task-sess { grid-column: 2; }
 .sp-review .sp-task-note { grid-column: 2; }

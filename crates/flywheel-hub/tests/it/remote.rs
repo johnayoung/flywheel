@@ -1,8 +1,3 @@
-//! Remote access end to end: one-time login codes, per-client failure
-//! limits, token rotation on a running hub, proxy origins, the viewer theme
-//! behind colour queries, and the `fw hub url` / `fw hub token --rotate`
-//! verbs against a real server on 127.0.0.1:0.
-
 use crate::support;
 
 use flywheel_hub::auth::{MAX_FAILURES, cookie_name};
@@ -134,7 +129,6 @@ impl TestHub {
         tokio_tungstenite::connect_async(request).await.unwrap().0
     }
 
-    /// Stop the server; the state dir lives as long as the returned guard.
     async fn shutdown(mut self) -> tempfile::TempDir {
         let _ = self.stop.take().unwrap().send(());
         timeout(Duration::from_secs(15), self.server.take().unwrap())
@@ -146,7 +140,6 @@ impl TestHub {
     }
 }
 
-/// The `name=value` of a login response's cookie.
 fn cookie_pair(response: &reqwest::Response) -> String {
     let set = response.headers()[SET_COOKIE].to_str().unwrap();
     set.split(';').next().unwrap().to_owned()
@@ -155,7 +148,6 @@ fn cookie_pair(response: &reqwest::Response) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_time_codes_log_in_once() {
     let hub = TestHub::start(ServerOptions::default()).await;
-    // Minting needs the credential.
     let anonymous = hub
         .http
         .post(hub.url("/api/login-codes"))
@@ -172,15 +164,11 @@ async fn one_time_codes_log_in_once() {
         .await
         .unwrap();
     assert_eq!(ok.status(), StatusCode::OK);
-    // The cookie carries a fresh per-login secret: never the code, and
-    // never the long-lived token.
     let pair = cookie_pair(&ok);
     let (name, value) = pair.split_once('=').unwrap();
     assert_eq!(name, cookie_name(&hub.token()));
     assert_eq!(value.len(), 64);
     assert!(value != hub.token() && value != code, "{pair}");
-    // The signed-in page replaces itself (and the spent code URL in
-    // history) with the hub, keeping the URL fragment.
     let page = ok.text().await.unwrap();
     assert!(page.contains("data-signed-in") && page.contains("/assets/login.js"));
     let script = hub
@@ -219,7 +207,6 @@ async fn one_time_codes_log_in_once() {
     assert_eq!(again.status(), StatusCode::UNAUTHORIZED, "single use");
     assert!(again.headers().get(SET_COOKIE).is_none());
 
-    // The form's one field takes a code too (typed in upper case, grouped).
     let typed = hub.mint().await.to_uppercase();
     let typed = format!("{}-{}", &typed[..10], &typed[10..]);
     let form = hub
@@ -232,7 +219,6 @@ async fn one_time_codes_log_in_once() {
         .unwrap();
     assert_eq!(form.status(), StatusCode::OK);
     assert!(form.headers().get(SET_COOKIE).is_some());
-    // A code is not a bearer credential.
     let code = hub.mint().await;
     let bearer = hub
         .http
@@ -252,8 +238,6 @@ async fn failed_attempts_are_limited_per_client() {
     let attempt = |xff: Option<&str>, token: String| {
         let mut request = hub.http.get(hub.url(&format!("/login?token={token}")));
         if let Some(xff) = xff {
-            // The local proxy appends the address it saw: only the last
-            // entry counts, so a client cannot pick its own bucket.
             request = request.header("x-forwarded-for", format!("10.9.9.9, {xff}"));
         }
         request.send()
@@ -262,7 +246,6 @@ async fn failed_attempts_are_limited_per_client() {
         let wrong = attempt(Some(attacker), format!("wrong{i}")).await.unwrap();
         assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED, "attempt {i}");
     }
-    // Locked: even the right token is refused, and says when to retry.
     let locked = attempt(Some(attacker), hub.token()).await.unwrap();
     assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
     let retry: u64 = locked.headers()[RETRY_AFTER]
@@ -290,12 +273,8 @@ async fn failed_attempts_are_limited_per_client() {
     assert_eq!(api.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(api.headers().get(RETRY_AFTER).is_some());
 
-    // Other clients are unaffected.
     let other = attempt(Some("198.51.100.4"), hub.token()).await.unwrap();
     assert_eq!(other.status(), StatusCode::OK);
-    // A live login cookie still works from the locked-out address: an
-    // attacker sharing a proxy or NAT address with a signed-in user cannot
-    // lock the user out (and cannot guess a 256-bit login secret).
     let signed_in = cookie_pair(&other);
     for path in ["/api/workspaces", "/"] {
         let response = hub
@@ -320,8 +299,6 @@ async fn failed_attempts_are_limited_per_client() {
         .await
         .unwrap();
     assert_eq!(guess.status(), StatusCode::TOO_MANY_REQUESTS);
-    // Direct connections from this machine (the CLI, a local browser) are
-    // never locked out: the limit guards against the network.
     for i in 0..=MAX_FAILURES {
         let wrong = attempt(None, format!("local{i}")).await.unwrap();
         assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
@@ -329,7 +306,6 @@ async fn failed_attempts_are_limited_per_client() {
     let direct = attempt(None, hub.token()).await.unwrap();
     assert_eq!(direct.status(), StatusCode::OK);
 
-    // Wrong bearers count too.
     for _ in 0..MAX_FAILURES {
         let wrong = hub
             .http
@@ -343,7 +319,6 @@ async fn failed_attempts_are_limited_per_client() {
     }
     let locked = attempt(Some("198.51.100.77"), hub.token()).await.unwrap();
     assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
-    // Requests with no credential are not failures: the login page stays.
     let page = hub
         .http
         .get(hub.url("/"))
@@ -355,7 +330,6 @@ async fn failed_attempts_are_limited_per_client() {
     hub.shutdown().await;
 }
 
-/// The close frame `socket` ends with (skipping data before it).
 async fn close_code(socket: &mut Ws) -> u16 {
     loop {
         match timeout(Duration::from_secs(10), socket.next())
@@ -393,10 +367,8 @@ async fn logging_out_closes_the_sockets_that_login_opened() {
         .await
         .unwrap();
     assert_eq!(logout.status(), StatusCode::NO_CONTENT);
-    // Both of that login's sockets close with 4002; no input gets through.
     assert_eq!(close_code(&mut ws).await, 4002);
     assert_eq!(close_code(&mut events).await, 4002);
-    // Another browser's login keeps its terminal.
     other
         .send(Message::text(
             json!({ "type": "input", "data": "echo still-$((6*7))\r" }).to_string(),
@@ -413,7 +385,6 @@ async fn logging_out_closes_the_sockets_that_login_opened() {
             end => panic!("the other login's socket ended: {end:?}"),
         }
     }
-    // Where the UI lands after a 4002 close: the login page says why.
     let notice = hub
         .http
         .get(hub.url("/?signed_out=ended"))
@@ -458,7 +429,6 @@ async fn rotating_the_token_signs_everyone_out_without_a_restart() {
         new
     );
 
-    // The open terminal and events connections are closed with 4001.
     for socket in [&mut ws, &mut events] {
         let close = loop {
             match timeout(Duration::from_secs(10), socket.next())
@@ -473,7 +443,6 @@ async fn rotating_the_token_signs_everyone_out_without_a_restart() {
         assert_eq!(u16::from(close.unwrap().code), 4001);
     }
 
-    // The old cookie, bearer, and code are dead; the new token works.
     for request in [
         hub.http
             .get(hub.url("/api/workspaces"))
@@ -503,7 +472,6 @@ async fn rotating_the_token_signs_everyone_out_without_a_restart() {
         app.text().await.unwrap().contains("action=\"/login\""),
         "the old cookie gets the login page"
     );
-    // Where the UI lands after a 4001 close: the login page says why.
     let notice = hub
         .http
         .get(hub.url("/?signed_out=rotated"))
@@ -520,7 +488,6 @@ async fn rotating_the_token_signs_everyone_out_without_a_restart() {
         .await
         .unwrap();
     assert_eq!(fresh.status(), StatusCode::OK);
-    // The session itself kept running.
     let session: Value = hub
         .authed(reqwest::Method::GET, &format!("/api/sessions/{sid}"))
         .send()
@@ -551,7 +518,6 @@ async fn proxy_origins_and_https_cookies() {
         }
         request.send()
     };
-    // Past the origin guard means a 400 for the empty body, not a 403.
     assert_eq!(
         post(&public, None).await.unwrap().status(),
         StatusCode::BAD_REQUEST
@@ -561,7 +527,6 @@ async fn proxy_origins_and_https_cookies() {
         post(proxied, None).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
-    // A local proxy's forwarded host is same-origin.
     assert_eq!(
         post(proxied, Some("other.tail1234.ts.net"))
             .await
@@ -577,7 +542,6 @@ async fn proxy_origins_and_https_cookies() {
         StatusCode::FORBIDDEN
     );
 
-    // Logins arriving under the https public URL get Secure cookies.
     let code = hub.mint().await;
     let login = hub
         .http
@@ -612,8 +576,6 @@ async fn proxy_origins_and_https_cookies() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn colour_queries_answer_with_the_viewers_theme() {
     let hub = TestHub::start(ServerOptions::default()).await;
-    // Wait for a go line, then ask for the background colour in raw mode
-    // and show the reply.
     let script = "read _; stty raw -echo min 0 time 5; printf '\\033]11;?\\007'; sleep 1; \
                   r=$(dd bs=256 count=1 2>/dev/null); stty sane; \
                   printf '\\nreply:'; printf '%s' \"$r\" | od -An -c | tr -s ' '; echo end; \
@@ -632,7 +594,6 @@ async fn colour_queries_answer_with_the_viewers_theme() {
     ws.send(Message::Text(theme.to_string().into()))
         .await
         .unwrap();
-    // A malformed report is refused with an error, the last good one kept.
     let bad = json!({ "type": "theme", "foreground": "red", "background": "#000000",
                       "cursor": "#000000", "ansi": ansi });
     ws.send(Message::Text(bad.to_string().into()))
@@ -666,14 +627,12 @@ async fn colour_queries_answer_with_the_viewers_theme() {
         error.as_deref().is_some_and(|e| e.contains("foreground")),
         "{error:?}"
     );
-    // ESC ] 1 1 ; r g b : f 2 f 2 / e e e e / e 4 e 4 BEL
     let reply = output.split("reply:").nth(1).unwrap().replace("\r\n", " ");
     let reply: String = reply.split_whitespace().collect();
     assert!(reply.starts_with("033]11;rgb:f2f2/eeee/e4e4\\a"), "{reply}");
     hub.shutdown().await;
 }
 
-/// Run `fw hub <args>` in-process.
 fn cli(args: &[&str]) -> (i32, String, String) {
     let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -690,15 +649,12 @@ async fn url_and_rotate_verbs_drive_the_running_hub() {
     let hub = TestHub::start(ServerOptions::default()).await;
     let state = hub.state_dir.to_str().unwrap().to_owned();
 
-    // No runtime file: no running hub to ask.
     let (code, _, err) = tokio::task::spawn_blocking(move || cli(&["url", "--state-dir", &state]))
         .await
         .unwrap();
     assert_eq!(code, 3, "no hub: the not-running exit");
     assert!(err.contains("no hub is running"), "{err}");
 
-    // The hub holds the serve lock; `fw hub serve` records this. Do it for
-    // the test server (this process is its pid).
     assert!(
         ServeLock::acquire(&hub.state_dir).unwrap().is_none(),
         "the open hub holds the serve lock"
@@ -746,7 +702,6 @@ async fn url_and_rotate_verbs_drive_the_running_hub() {
     assert_eq!(login.status(), StatusCode::OK);
     let cookie = cookie_pair(&login);
 
-    // Rotate through the running hub: the old login stops at once.
     let state = hub.state_dir.to_str().unwrap().to_owned();
     let (code, out, err) =
         tokio::task::spawn_blocking(move || cli(&["token", "--rotate", "--state-dir", &state]))
@@ -771,12 +726,6 @@ async fn url_and_rotate_verbs_drive_the_running_hub() {
             .unwrap();
     assert_eq!(printed.trim(), hub.token());
 
-    // A runtime file whose hub died without cleaning up (its lock is
-    // gone) means no hub -- even when the recorded pid is alive again (here
-    // this very process) and something listens at the recorded address
-    // (here the hub, still up): nothing is sent there, rotation edits the
-    // file, and the stale file is removed. The dead hub's state dir is a
-    // copy of the live one's token with no lock holder.
     let dead_dir = tempfile::tempdir().unwrap();
     let dead = dead_dir.path().join("state");
     flywheel_hub::paths::ensure_private_dir(&dead).unwrap();

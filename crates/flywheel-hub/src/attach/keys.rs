@@ -1,36 +1,22 @@
-//! What `fw hub attach` does with typed bytes: everything goes to the
-//! session verbatim (escape sequences, bracketed pastes, mouse reports)
-//! except the prefix key (Ctrl+B by default, tmux-like) and the command
-//! key after it. Inside a bracketed paste the prefix is just pasted.
-
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 
-/// A command the user typed after the prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
-    /// `d`: leave the session running and exit.
     Detach,
-    /// `s`: pick another session.
     Switch,
-    /// `t`: status bar on / off.
     ToggleBar,
-    /// `r`: re-attach for a fresh snapshot (a garbled screen).
     Redraw,
-    /// `?`: show the key help.
     Help,
-    /// Anything else (the byte).
     Unbound(u8),
 }
 
-/// One step of typed input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Send(Vec<u8>),
     Run(Command),
 }
 
-/// The prefix key: a control character, written `C-b`, `^b`, or `Ctrl-b`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prefix {
     pub byte: u8,
@@ -71,7 +57,6 @@ impl Prefix {
         Ok(Self { byte })
     }
 
-    /// `C-b`.
     pub fn label(self) -> String {
         match self.byte {
             0x00 => "C-@".into(),
@@ -85,13 +70,11 @@ impl Prefix {
     }
 }
 
-/// Splits typed bytes into what the session gets and prefix commands.
 #[derive(Debug)]
 pub struct Keys {
     prefix: Prefix,
     armed: bool,
     in_paste: bool,
-    /// The last few bytes seen (paste markers split across reads).
     recent: Vec<u8>,
 }
 
@@ -105,7 +88,6 @@ impl Keys {
         }
     }
 
-    /// Whether the prefix was typed and the command key is awaited.
     pub fn armed(&self) -> bool {
         self.armed
     }
@@ -186,9 +168,7 @@ mod tests {
                 Action::Send(b"cd".to_vec()),
             ]
         );
-        // The prefix twice sends one.
         assert_eq!(k.feed(b"\x02\x02x"), vec![Action::Send(b"\x02x".to_vec())]);
-        // Split across reads.
         assert_eq!(k.feed(b"\x02"), vec![]);
         assert!(k.armed());
         assert_eq!(k.feed(b"s"), vec![Action::Run(Command::Switch)]);
@@ -200,7 +180,6 @@ mod tests {
         let mut k = keys();
         let paste = b"\x1b[200~a\x02db\x1b[201~";
         assert_eq!(k.feed(paste), vec![Action::Send(paste.to_vec())]);
-        // Markers split across reads count too.
         let mut k = keys();
         assert_eq!(k.feed(b"\x1b[20"), vec![Action::Send(b"\x1b[20".to_vec())]);
         assert_eq!(k.feed(b"0~\x02d"), vec![Action::Send(b"0~\x02d".to_vec())]);

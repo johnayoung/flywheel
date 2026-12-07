@@ -1,25 +1,14 @@
-// flywheel hub: the first run. With no workspace yet, the start screen
-// offers the two ways in -- import a VS Code workspace found under the
-// import root (GET /api/code-workspaces, POST /api/workspaces/import), or
-// make one from a folder (POST /api/workspaces) -- and a 30-second tour of
-// the key shortcuts (each shown with its binding in force). The tour is
-// offered while the `keyboard.tour` preference is on; finishing or
-// dismissing it turns that off (kept by the hub, so every device knows).
-// app-dialogs.js creates it with its helpers.
 "use strict";
 
 window.FwHubOnboarding = function (ctx) {
   const { $, el, icon, api, refresh, rememberWorkspace, basename, prefs, openWorkspaceDialog, toast } = ctx;
 
   const TOUR_PREF = "keyboard.tour";
-  // Each step stays this long unless paused (pointer over the card, or a
-  // key or click in it); six steps: the 30 seconds.
   const STEP_MS = 5000;
-  // Files offered on the start screen (the dialog lists them all).
   const SHOWN_FILES = 4;
 
   const ui = {
-    scan: null, // the last GET /api/code-workspaces answer
+    scan: null,
     scanning: false,
     scanError: "",
     busy: false,
@@ -28,12 +17,8 @@ window.FwHubOnboarding = function (ctx) {
   };
 
   const { plural } = window.FwHubFmt;
-  // A touch-only device has no keys to learn (palette "Shortcut tour"
-  // still plays it).
   const touchOnly = window.matchMedia("(hover: none) and (pointer: coarse)");
   const tourOffered = () => prefs.get(TOUR_PREF, true) !== false;
-
-  // --- the start screen ---------------------------------------------------
 
   async function scan() {
     if (ui.scanning) return;
@@ -68,8 +53,6 @@ window.FwHubOnboarding = function (ctx) {
     }
   }
 
-  // Every listed file not imported yet, one after another (each its own
-  // workspace); stops at the first failure, which stays shown.
   async function importAll(paths) {
     if (ui.busy || !paths.length) return;
     ui.busy = true;
@@ -266,9 +249,6 @@ window.FwHubOnboarding = function (ctx) {
     );
   }
 
-  // The start screen's content for a hub with no workspace (into `root`),
-  // rebuilt only when what it shows changed (the start screen repaints
-  // on every push), keeping a half-typed folder path.
   let shownKey = "";
   function render(root) {
     if (!ui.scan && !ui.scanning && !ui.scanError) scan();
@@ -279,7 +259,6 @@ window.FwHubOnboarding = function (ctx) {
     const typed = root.querySelector("#first-run-folder");
     const value = typed ? typed.value : "";
     const hadFocus = typed && document.activeElement === typed;
-    // replaceChildren takes nodes only (a null would show as "null").
     root.replaceChildren(importCard(), folderCard(), ...(tour ? [tourCard()] : []));
     const input = root.querySelector("#first-run-folder");
     if (input) {
@@ -288,9 +267,6 @@ window.FwHubOnboarding = function (ctx) {
     }
   }
 
-  // --- the tour ---------------------------------------------------------------
-
-  // `keys`: the actions whose bindings in force show (each one's first).
   const STEPS = [
     {
       keys: ["palette.open"],
@@ -343,7 +319,6 @@ window.FwHubOnboarding = function (ctx) {
       e.preventDefault();
       endTour(false);
     });
-    // Over the card (not its backdrop, which is the dialog's too).
     dialog.addEventListener("pointermove", (e) => {
       const r = dialog.getBoundingClientRect();
       pause(e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom);
@@ -419,7 +394,6 @@ window.FwHubOnboarding = function (ctx) {
     tour.timer = 0;
   }
 
-  // The bar shows the step's time; it runs while not paused.
   function restartTimer() {
     stopTimer();
     tour.left = STEP_MS;
@@ -434,7 +408,6 @@ window.FwHubOnboarding = function (ctx) {
     const done = 1 - tour.left / STEP_MS;
     bar.style.transition = "none";
     bar.style.transform = `scaleX(${done})`;
-    // Next frame: animate the rest of the step.
     requestAnimationFrame(() => {
       bar.style.transition = `transform ${tour.left}ms linear`;
       bar.style.transform = "scaleX(1)";
@@ -470,7 +443,6 @@ window.FwHubOnboarding = function (ctx) {
     renderStep();
   }
 
-  // Seen to the end or closed: either way it is not offered again.
   function endTour(finished) {
     stopTimer();
     if (tour.dialog && tour.dialog.open) tour.dialog.close();

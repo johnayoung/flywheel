@@ -1,8 +1,3 @@
-/* flywheel hub -- prompt queues (queue.js): the drawer (a full-screen
- * sheet on phones), the header pill, the row chip, Needs-you rows.
- * Loaded after app-handoff.css, in index.html's order. */
-
-/* --- the pill and the row chip --------------------------------------------- */
 .queue-pill b { background: var(--signal); color: #fff; }
 .queue-pill[data-tone="bad"] { border-color: var(--alert); }
 .queue-pill[data-tone="bad"] b { background: var(--alert); }
@@ -28,7 +23,6 @@
 .q-chip.paused { border-style: dashed; color: var(--brass); }
 .q-chip.stalled { border-color: var(--alert); color: var(--alert); text-transform: uppercase; }
 
-/* --- the drawer ---------------------------------------------------------------- */
 .q-drawer { border-left-color: var(--brass); }
 .q-drawer .sheet-kicker { color: var(--brass); }
 .q-drawer .cmd-head { gap: .6rem; }
@@ -151,7 +145,6 @@
 .q-actions .icon { width: 1.7rem; height: 1.7rem; font: 600 13px var(--mono); }
 .q-actions .icon:disabled { opacity: .3; }
 
-/* Watches that queue prompts here (watch.rs): filter, how often fired. */
 .q-watches { margin: 0 1rem .6rem; border-top: 1px solid var(--rule-2); }
 .q-watches-head { margin: 0; padding: .5rem 0 .2rem; color: var(--ink-3); font-size: 10px; font-weight: 400; letter-spacing: .12em; text-transform: uppercase; }
 .q-watch {
@@ -196,10 +189,8 @@
   font-size: 10.5px;
 }
 
-/* Needs you: a stalled queue. */
 .attn-row.queue-stalled .glyph { color: var(--alert); }
 
-/* --- phones: a full-screen sheet, thumb-sized controls ------------------------- */
 @media (max-width: 760px) {
   .q-drawer { border-top-color: var(--brass); }
   .q-drawer .cmd-head { padding: .6rem .8rem .35rem; }

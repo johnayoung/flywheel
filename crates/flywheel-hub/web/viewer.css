@@ -1,6 +1,3 @@
-/* flywheel hub: the share link viewer (viewer.js) and the replay player
- * (player.js). Standalone: neither page loads the app's styles. */
-
 @font-face {
   font-family: "FW Display";
   src: url(/assets/vendor/fonts/big-shoulders-display.woff2) format("woff2");
@@ -20,11 +17,6 @@
   font-weight: 100 800;
   font-display: swap;
 }
-/* Symbols JetBrains Mono lacks (Claude Code's U+23BF tool-result corner,
- * U+23F5/U+23F8 mode marks, dingbat spinners, braille, ballot boxes,
- * arrows, geometric shapes, ...): JuliaMono, the same 0.6 em advance, so
- * they keep the cell grid. Each face's unicode-range is its subset's
- * cmap, so the browser fetches a face only for text it draws. */
 @font-face {
   font-family: "FW Symbols";
   src: url(/assets/vendor/fonts/juliamono-symbols.woff2) format("woff2");
@@ -172,8 +164,6 @@ a.vw-pill::before, .vw-btn::before { display: none; }
 }
 .vw-term { padding: .5rem; width: max-content; min-width: 100%; }
 .vw-term .xterm { cursor: default; }
-/* Exact text, as in the hub's terminals: no ligatures or contextual forms
-   (JetBrains Mono raises a run of backticks into Claude's prompt bar). */
 .vw-term .xterm-rows {
   font-variant-ligatures: none;
   font-feature-settings: "liga" 0, "calt" 0;
@@ -204,7 +194,6 @@ a.vw-pill::before, .vw-btn::before { display: none; }
 }
 .vw-meta { text-align: right; }
 
-/* The replay player's controls. */
 .pl-bar {
   display: flex;
   align-items: center;
@@ -229,7 +218,6 @@ a.vw-pill::before, .vw-btn::before { display: none; }
 .pl-btn:disabled { opacity: .5; cursor: default; }
 .pl-track { position: relative; flex: 1 1 12rem; min-width: 8rem; display: flex; align-items: center; }
 .pl-seek { flex: 1; width: 100%; accent-color: var(--signal); margin: 0; }
-/* Markers (resync, exit, next part) over the bar; a click seeks there. */
 .pl-marks { position: absolute; inset: 0 .45rem; pointer-events: none; }
 .pl-mark {
   position: absolute;
@@ -269,9 +257,6 @@ a.vw-pill::before, .vw-btn::before { display: none; }
   .vw-head h1 { min-width: 0; }
 }
 
-/* Touch screens: every control at least 44px tall (WCAG 2.5.5), fields
-   at 16px (iOS zooms into a focused field under that), a thumb-sized
-   seek handle and a checkbox label the whole height of the bar. */
 @media (pointer: coarse) {
   .vw-btn, a.vw-pill, .pl-btn { min-height: 44px; }
   .vw-btn, a.vw-pill { min-width: 44px; justify-content: center; }

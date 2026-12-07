@@ -1,72 +1,30 @@
-//! Agent replies: the assistant's text messages of an agent session, as
-//! the agent wrote them (Markdown, without the terminal's margins, hard
-//! wraps, or bullet), for copying out whole or block by block.
-//!
-//! What a reply is: one assistant text message of the transcript -- a
-//! Claude Code line's text (its text parts joined by a blank line), or a
-//! Codex `output_text` message. A turn that talks between its tool calls
-//! writes several; each is a reply of its own, and the newest is the "last
-//! reply" (once the turn ends, its final text). Thinking and tool calls
-//! are not replies.
-//!
-//! The hub reads them in the same tail as suggested commands
-//! ([`crate::transcript`]), with the same fallbacks: a Claude Code Stop
-//! hook's `last_assistant_message` and a Codex `notify` payload's
-//! `last-assistant-message` stand in until the transcript line is read,
-//! and that line then takes their place (same `seq`; the fallback may have
-//! been cut short to fit a report) rather than being added again. A reply
-//! is known by its conversation and message id, so a file read again adds
-//! nothing twice. Each session keeps its newest [`MAX_REPLIES`], each cut
-//! at [`MAX_REPLY_BYTES`] (`truncated`), saved with its commands.
-//!
-//! This module is the pure part: [`ReplyLog`] (the bounded, deduplicated
-//! list), [`blocks`] (a reply split into Markdown blocks for per-block
-//! copy), and [`match_key`] (what the web client matches a reply's
-//! rendering in a terminal against).
-
 use crate::commands::{CommandSource, closes, fenced_blocks, opening_fence};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 
-/// Replies kept per session (oldest dropped first).
 pub const MAX_REPLIES: usize = 100;
-/// Longest reply kept whole; a longer one is cut (at a character
-/// boundary) and marked `truncated`.
 pub const MAX_REPLY_BYTES: usize = 64 * 1024;
-/// Reply keys remembered per session against re-reading a replaced file.
 const MAX_KEYS: usize = 4096;
-/// Letters and digits in a [`match_key`].
 pub const MATCH_KEY_CHARS: usize = 64;
 
-/// One assistant reply of an agent session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentReply {
-    /// Per-session sequence number, increasing in arrival order (a
-    /// fallback replaced by its transcript line keeps its own).
     pub seq: u64,
-    /// The agent conversation it came from.
     pub conversation: Option<String>,
-    /// Claude's line `uuid`, Codex's message id (else `@<offset>`), or the
-    /// fallback's turn id.
     pub message_id: String,
-    /// When the agent wrote it (RFC 3339, as the agent recorded it).
     pub timestamp: Option<String>,
-    /// The reply's Markdown exactly as written.
     pub text: String,
-    /// `text` was cut at [`MAX_REPLY_BYTES`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
     pub source: CommandSource,
 }
 
 impl AgentReply {
-    /// A fallback (hook or notify payload) its transcript line replaces.
     fn is_fallback(&self) -> bool {
         matches!(self.source, CommandSource::Hook | CommandSource::Notify)
     }
 }
 
-/// A reply as the API gives it: with its blocks and match key.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReplyView {
     #[serde(flatten)]
@@ -85,7 +43,6 @@ impl From<AgentReply> for ReplyView {
     }
 }
 
-/// One session's replies: the newest [`MAX_REPLIES`], oldest first.
 #[derive(Debug, Default)]
 pub struct ReplyLog {
     entries: VecDeque<AgentReply>,
@@ -95,7 +52,6 @@ pub struct ReplyLog {
 }
 
 impl ReplyLog {
-    /// The log saved as `entries` (oldest first) and `next_seq`.
     pub fn restore(entries: Vec<AgentReply>, next_seq: u64) -> Self {
         let mut log = Self::default();
         let skip = entries.len().saturating_sub(MAX_REPLIES);
@@ -108,12 +64,10 @@ impl ReplyLog {
         log
     }
 
-    /// What to save: the entries (oldest first) and the next `seq`.
     pub fn saved(&self) -> (Vec<AgentReply>, u64) {
         (self.entries.iter().cloned().collect(), self.next_seq)
     }
 
-    /// The newest `limit` replies, newest first.
     pub fn newest(&self, limit: usize) -> impl Iterator<Item = &AgentReply> {
         self.entries.iter().rev().take(limit)
     }
@@ -126,14 +80,6 @@ impl ReplyLog {
         self.entries.is_empty()
     }
 
-    /// Add reply `message_id` of `conversation`; returns the entry added,
-    /// or the fallback it replaced (updated, same `seq`), or `None` when it
-    /// is known already or empty.
-    ///
-    /// A transcript or rollout reply replaces the oldest fallback of its
-    /// conversation whose text it begins with. A fallback is not added
-    /// when the newest reply of its conversation was read from the
-    /// transcript and begins with its text (the line came first).
     pub fn add(
         &mut self,
         conversation: Option<&str>,
@@ -208,8 +154,6 @@ impl ReplyLog {
     }
 }
 
-/// Keep at most [`MAX_REPLIES`] of `added` and `more` (the newest); an
-/// entry updated again replaces its earlier copy.
 pub fn push_bounded(added: &mut Vec<AgentReply>, more: AgentReply) {
     added.retain(|r| r.seq != more.seq);
     added.push(more);
@@ -218,7 +162,6 @@ pub fn push_bounded(added: &mut Vec<AgentReply>, more: AgentReply) {
     }
 }
 
-/// A reply's identity: conversation and message.
 fn key_of(conversation: Option<&str>, message_id: &str) -> (String, String) {
     (
         conversation.unwrap_or_default().to_owned(),
@@ -226,8 +169,6 @@ fn key_of(conversation: Option<&str>, message_id: &str) -> (String, String) {
     )
 }
 
-/// `text` cut to [`MAX_REPLY_BYTES`] at a character boundary, and whether
-/// it was cut.
 fn cap(text: &str) -> (String, bool) {
     if text.len() <= MAX_REPLY_BYTES {
         return (text.to_owned(), false);
@@ -239,45 +180,32 @@ fn cap(text: &str) -> (String, bool) {
     (text[..cut].to_owned(), true)
 }
 
-/// Whether `text` begins with `start` (trailing whitespace aside: a
-/// payload's text may be trimmed or cut).
 fn begins_with(text: &str, start: &str) -> bool {
     let start = start.trim_end();
     !start.is_empty() && text.starts_with(start)
 }
 
-/// What kind of Markdown block a [`Block`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockKind {
     Paragraph,
     Heading,
-    /// A bullet or numbered list (its items, nested lists, and code
-    /// blocks indented under them; blank lines between items included).
     List,
-    /// A fenced code block.
     Code,
     Table,
     Quote,
 }
 
-/// One Markdown block of a reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Block {
     pub kind: BlockKind,
-    /// The block's Markdown exactly as written: its lines, without the
-    /// newline after the last.
     pub text: String,
-    /// A code block's language (its info string's first word).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,
-    /// A code block's content without its fence lines (what its Copy
-    /// takes).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
 }
 
-/// The block a line starts (or belongs to).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineKind {
     Blank,
@@ -286,7 +214,6 @@ enum LineKind {
     ListItem,
     Table,
     Quote,
-    /// A thematic break (`---`): ends a block, is none.
     Rule,
     Text,
 }
@@ -295,8 +222,6 @@ fn indent_of(line: &str) -> usize {
     line.len() - line.trim_start_matches(' ').len()
 }
 
-/// Whether `line` (indentation removed) starts a list item: `-`, `*`, or
-/// `+`, or 1-9 digits and `.` or `)`, then a space or the line's end.
 fn is_list_item(line: &str) -> bool {
     let bytes = line.as_bytes();
     let after = match bytes.first() {
@@ -313,7 +238,6 @@ fn is_list_item(line: &str) -> bool {
     matches!(bytes.get(after), None | Some(b' ' | b'\t'))
 }
 
-/// `---`, `***`, `___` (three or more, spaces between allowed).
 fn is_rule(line: &str) -> bool {
     let trimmed = line.trim();
     let Some(ch) = trimmed
@@ -356,21 +280,15 @@ fn classify(line: &str) -> LineKind {
     }
 }
 
-/// A block being gathered: its kind and byte range in the text.
 struct Open {
     kind: BlockKind,
     start: usize,
     end: usize,
 }
 
-/// `markdown` split into blocks, in order: paragraphs, headings, lists,
-/// fenced code (never split at a blank line inside it), tables, and quotes.
-/// Blank lines and thematic breaks separate blocks and belong to none.
 pub fn blocks(markdown: &str) -> Vec<Block> {
     let mut out = Vec::new();
     let mut open: Option<Open> = None;
-    // The fence the current block is inside of (a code block, or one
-    // indented under a list item).
     let mut fence = None;
     let mut blank_before = false;
     let mut offset = 0;
@@ -400,8 +318,6 @@ pub fn blocks(markdown: &str) -> Vec<Block> {
         let kind = classify(line);
         if kind == LineKind::Blank {
             blank_before = true;
-            // A list goes on past a blank line (a loose list); nothing
-            // else does.
             if open.as_ref().is_some_and(|b| b.kind != BlockKind::List) {
                 flush(&mut open, &mut out);
             }
@@ -413,12 +329,8 @@ pub fn blocks(markdown: &str) -> Vec<Block> {
             None | Some(BlockKind::Heading | BlockKind::Code) => false,
             Some(BlockKind::List) => {
                 if blank_before {
-                    // After a blank: another item, or something indented
-                    // under one.
                     indent >= 2 || kind == LineKind::ListItem
                 } else {
-                    // Lazy continuation, nested items, indented fences;
-                    // a heading, a rule, or a fence at the margin ends it.
                     let ends = matches!(kind, LineKind::Heading | LineKind::Rule)
                         || (kind == LineKind::Fence && indent < 2);
                     !ends
@@ -460,8 +372,6 @@ pub fn blocks(markdown: &str) -> Vec<Block> {
 fn block_of(markdown: &str, open: Open) -> Block {
     let text = markdown[open.start..open.end].to_owned();
     let (lang, code) = if open.kind == BlockKind::Code {
-        // An unclosed fence still being written reads as no block: its
-        // content is what is there so far.
         match fenced_blocks(&text).into_iter().next() {
             Some(fenced) => (fenced.lang, Some(fenced.text)),
             None => (None, Some(String::new())),
@@ -477,12 +387,6 @@ fn block_of(markdown: &str, open: Open) -> Block {
     }
 }
 
-/// What a reply's rendering in a terminal is matched against: the first
-/// [`MATCH_KEY_CHARS`] letters and digits of its text, leaving out what
-/// agents do not draw (fence lines, a link's target). Markup, bullets,
-/// indentation, and wrapping are not letters or digits, so a terminal's
-/// rows (bullet and hanging indent included, joined in order) reduced the
-/// same way begin with the same characters.
 pub fn match_key(text: &str) -> String {
     let mut key = String::new();
     let mut count = 0;
@@ -505,7 +409,6 @@ pub fn match_key(text: &str) -> String {
         }
         let mut rest = line;
         while !rest.is_empty() {
-            // `[text](target)`: the target is skipped.
             let (shown, after) = match rest.find("](") {
                 Some(at) => {
                     let target = &rest[at + 2..];
@@ -598,7 +501,6 @@ mod tests {
                 (BlockKind::Paragraph, "end".into()),
             ]
         );
-        // Not list items or headings: emphasis, a hashtag, a year.
         assert_eq!(
             kinds("**bold** start\n#tag\n2026 was long")[0].0,
             BlockKind::Paragraph
@@ -621,8 +523,6 @@ mod tests {
     fn match_keys_ignore_markup_wrapping_fences_and_link_targets() {
         let markdown = "Hey **team**, see [the docs](https://example.com/x) and:\n\n```bash\nls -la\n```\n- one";
         assert_eq!(match_key(markdown), "Heyteamseethedocsandlslaone");
-        // How Claude Code draws it: bullet, hanging indent, hard wraps at
-        // the pane's width, emphasis and fences gone.
         let rendered = "● Hey team, see the docs\n  and:\n\n  ls -la\n\n  - one";
         let reduced: String = rendered.chars().filter(|c| c.is_alphanumeric()).collect();
         assert_eq!(reduced, match_key(markdown));
@@ -644,7 +544,6 @@ mod tests {
         );
         assert_eq!(add(&mut log, "a", "first", CommandSource::Transcript), None);
         assert_eq!(add(&mut log, "b", "  \n", CommandSource::Transcript), None);
-        // Another conversation's same id is another reply.
         assert!(
             log.add(Some("c2"), "a", None, "x", CommandSource::Transcript)
                 .is_some()
@@ -667,7 +566,6 @@ mod tests {
             .unwrap();
         assert!(reply.truncated);
         assert_eq!(reply.text.len(), MAX_REPLY_BYTES - 1);
-        // Restored, it keeps its seqs and still knows what it read.
         let (entries, next) = log.saved();
         let mut back = ReplyLog::restore(entries, next);
         assert_eq!(
@@ -684,12 +582,10 @@ mod tests {
     fn a_fallback_is_replaced_by_its_transcript_line_or_skipped_after_it() {
         let mut log = ReplyLog::default();
         add(&mut log, "u1", "Looking.", CommandSource::Transcript);
-        // The Stop hook's reply (cut short) comes before its line...
         assert_eq!(
             add(&mut log, "stop-1", "Done: all", CommandSource::Hook),
             Some(1)
         );
-        // ...which takes its place.
         let line = log
             .add(
                 Some("c1"),
@@ -702,7 +598,6 @@ mod tests {
         assert_eq!((line.seq, line.source), (1, CommandSource::Transcript));
         assert_eq!(line.text, "Done: all green.");
         assert_eq!(log.len(), 2);
-        // A hook after its line adds nothing.
         assert_eq!(
             add(
                 &mut log,
@@ -712,8 +607,6 @@ mod tests {
             ),
             None
         );
-        // A notify reply for another turn is added; the rollout's line for
-        // it replaces it.
         assert_eq!(
             add(&mut log, "turn-9", "Next.", CommandSource::Notify),
             Some(2)
@@ -723,7 +616,6 @@ mod tests {
             Some(2)
         );
         assert_eq!(log.len(), 3);
-        // A fallback of another conversation is not this one's line.
         log.add(Some("c2"), "stop-3", None, "Same", CommandSource::Hook);
         assert_eq!(
             add(&mut log, "u5", "Same", CommandSource::Transcript),

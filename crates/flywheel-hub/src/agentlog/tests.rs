@@ -6,7 +6,6 @@ use std::io::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Every line of `path`, parsed, as (start, line).
 fn parse_file(path: &Path, format: Format) -> Vec<(u64, Line)> {
     let mut tail = JsonlTail::new(path.to_path_buf());
     let mut out = Vec::new();
@@ -95,7 +94,6 @@ fn claude_lines_name_their_conversation_and_model_and_keep_sidechains_to_usage()
             _ => None,
         })
         .collect();
-    // Every line but the summary names the conversation.
     assert_eq!(sessions.len(), lines.len() - 1);
     assert!(
         sessions
@@ -110,7 +108,6 @@ fn claude_lines_name_their_conversation_and_model_and_keep_sidechains_to_usage()
             .any(|e| matches!(e, Event::Text { .. } | Event::ToolCall { .. })),
         "a sidechain's text is a subagent's: {side:?}"
     );
-    // A synthetic message has text but no model and no usage.
     let synthetic = &lines[6].1.events;
     assert!(synthetic.iter().any(|e| matches!(e, Event::Text { .. })));
     assert!(
@@ -140,13 +137,11 @@ fn codex_lines_give_session_model_and_count_events_and_drop_injected_context() {
         .iter()
         .filter(|e| matches!(e, Event::TokenCount { .. }))
         .count();
-    // `info: null` is no count.
     assert_eq!(counts, 3);
     assert!(
         !events.iter().any(|e| matches!(e,
         Event::Text { parts, .. } if parts.iter().any(|p| p.text.contains("environment_context"))))
     );
-    // A developer message is neither the user's nor the assistant's.
     assert!(
         !events
             .iter()
@@ -159,7 +154,6 @@ fn ids_fall_back_in_order() {
     let claude = |line: Value| parse(Format::Claude, &line, 0).events;
     let by_message = claude(json!({"type": "user", "message": {"id": "m", "content": "hi"}}));
     assert!(matches!(&by_message[0], Event::Text { id, .. } if id == "m"));
-    // Neither: no text (nothing to name it by).
     assert!(claude(json!({"type": "user", "message": {"content": "hi"}})).is_empty());
     let codex = |line: Value| parse(Format::Codex, &line, 9).events;
     let call = codex(json!({"type": "function_call", "call_id": "c", "name": "shell"}));
@@ -187,7 +181,6 @@ fn tool_inputs_read_as_key_value_lines() {
     assert_eq!(tool_text(&json!("plain")), "plain");
     assert_eq!(tool_text(&Value::Null), "");
     assert_eq!(tool_text(&json!([1, 2])), "[1,2]");
-    // A question tool's input: its questions and options as items.
     let asked = json!({"questions": [{
         "question": "Which color?",
         "options": [
@@ -202,8 +195,6 @@ fn tool_inputs_read_as_key_value_lines() {
     );
 }
 
-// --- the tail -----------------------------------------------------------
-
 fn append(path: &Path, bytes: &[u8]) {
     std::fs::OpenOptions::new()
         .create(true)
@@ -214,7 +205,6 @@ fn append(path: &Path, bytes: &[u8]) {
         .unwrap();
 }
 
-/// What a read hands out, owned.
 fn drain(tail: &mut JsonlTail) -> Vec<(Option<u64>, String)> {
     let mut out = Vec::new();
     tail.read(None, &mut |read| match read {
@@ -242,7 +232,6 @@ fn tails_hold_the_incomplete_line_and_resume_from_a_line_start() {
         [(Some(4), "two".to_owned()), (Some(8), "three".to_owned())]
     );
     assert_eq!(tail.position(), 14);
-    // Resumed where it stopped (mid-line bytes are read again).
     append(&path, b"fo");
     drain(&mut tail);
     let mut resumed = JsonlTail::resume(path.clone(), tail.position(), tail.identity());
@@ -258,18 +247,15 @@ fn replaced_or_truncated_files_restart_and_over_long_lines_are_skipped() {
     append(&path, b"a\nb\n");
     let mut tail = JsonlTail::new(path.clone());
     assert_eq!(drain(&mut tail).len(), 2);
-    // Truncated (same file, shorter).
     std::fs::write(&path, b"c\n").unwrap();
     assert_eq!(
         drain(&mut tail),
         [(None, "restart".to_owned()), (Some(0), "c".to_owned())]
     );
-    // Replaced (a new file at the path, longer than what was read).
     let other = dir.path().join("new.jsonl");
     std::fs::write(&other, b"d\ne\nf\n").unwrap();
     std::fs::rename(&other, &path).unwrap();
     assert_eq!(drain(&mut tail)[0], (None, "restart".to_owned()));
-    // An over-long line is dropped whole; the next one reads.
     let mut long = vec![b'x'; MAX_LINE_BYTES + 10];
     long.extend_from_slice(b"\ng\n");
     append(&path, &long);

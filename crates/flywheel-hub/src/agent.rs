@@ -1,23 +1,14 @@
-//! Session kinds -- a plain shell, or one of the agent CLIs the hub
-//! launches (Claude Code, Codex) -- resolving their programs on `PATH`, the
-//! extra arguments that wire their status reporting back to the hub, and
-//! what each report means.
-
 use crate::status::Signal;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-/// What a session runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionKind {
-    /// The hub's shell, or an explicit argv.
     #[default]
     Shell,
-    /// The `claude` CLI (Claude Code).
     Claude,
-    /// The `codex` CLI.
     Codex,
 }
 
@@ -37,7 +28,6 @@ impl SessionKind {
     }
 }
 
-/// The agent CLIs the hub launches, by program name or path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentPrograms {
     pub claude: String,
@@ -54,7 +44,6 @@ impl Default for AgentPrograms {
 }
 
 impl AgentPrograms {
-    /// The configured program for an agent kind (`None` for shells).
     pub fn program(&self, kind: SessionKind) -> Option<&str> {
         match kind {
             SessionKind::Shell => None,
@@ -64,9 +53,6 @@ impl AgentPrograms {
     }
 }
 
-/// Resolve `program` the way a shell would: a name containing `/` is used
-/// as is (when it is an executable file), a bare name is searched for in
-/// `path` (a `PATH`-style list).
 pub fn resolve_program(program: &str, path: Option<&OsStr>) -> Option<PathBuf> {
     if program.is_empty() {
         return None;
@@ -81,19 +67,12 @@ pub fn resolve_program(program: &str, path: Option<&OsStr>) -> Option<PathBuf> {
         .find(|candidate| is_executable(candidate))
 }
 
-/// Resolve against this process's `PATH`.
 pub fn which(program: &str) -> Option<PathBuf> {
     resolve_program(program, std::env::var_os("PATH").as_deref())
 }
 
-/// Where per-user installs put agent CLIs, under the home dir: Claude
-/// Code's native installer and `uv`/`pipx` use `~/.local/bin`, its old
-/// local install `~/.claude/local`. A hub started outside a login shell
-/// (at boot, by a service manager) often has none of them on `PATH`.
 const USER_BIN_DIRS: [&str; 2] = [".local/bin", ".claude/local"];
 
-/// Resolve an agent CLI: on `PATH`, else (a bare name) in the per-user
-/// install dirs under `home` ([`USER_BIN_DIRS`]).
 pub fn resolve_agent_program(
     program: &str,
     path: Option<&OsStr>,
@@ -111,7 +90,6 @@ pub fn resolve_agent_program(
     })
 }
 
-/// [`resolve_agent_program`] against this process's `PATH` and `HOME`.
 pub fn which_agent(program: &str) -> Option<PathBuf> {
     resolve_agent_program(
         program,
@@ -131,14 +109,6 @@ fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
-// --- agent launch arguments -------------------------------------------------
-
-/// Variables an enclosing agent session sets for everything it runs. A hub
-/// started from inside Claude Code or Codex would hand them to its own
-/// sessions, which would then believe they are nested in that agent
-/// (Claude Code, for one, stops saving transcripts -- and `--resume` with
-/// them). Session-scoped markers only; user configuration such as
-/// `CLAUDE_CONFIG_DIR` or `ANTHROPIC_*` passes through.
 pub const INHERITED_AGENT_ENV: &[&str] = &[
     "CLAUDECODE",
     "CLAUDE_CODE_ENTRYPOINT",
@@ -156,8 +126,6 @@ pub const INHERITED_AGENT_ENV: &[&str] = &[
     "CODEX_SANDBOX_NETWORK_DISABLED",
 ];
 
-/// The Claude Code hook events the hub listens to, the signal each means,
-/// and (for `Notification`) the notification types that matter.
 const CLAUDE_HOOKS: &[(&str, Option<&str>)] = &[
     ("SessionStart", None),
     ("UserPromptSubmit", None),
@@ -175,78 +143,38 @@ const CLAUDE_HOOKS: &[(&str, Option<&str>)] = &[
     ("SessionEnd", None),
 ];
 
-/// Seconds Claude Code waits on one status hook (a report takes
-/// milliseconds; this only bounds a wedged hub).
 pub const CLAUDE_HOOK_TIMEOUT_SECS: u64 = 10;
 
-/// The Claude Code release the hub's http hooks were verified on. Until
-/// a session's status line has shown a CLI at or past it, sessions get a
-/// command hook per event instead (the same reports, one process each).
 pub const CLAUDE_HTTP_HOOKS_SINCE: (u32, u32, u32) = (2, 1, 322);
 
-/// The Claude Code release whose `chat:sendNow` (Ctrl-X Ctrl-S) reads a
-/// message into a running turn without cancelling it (a running shell or
-/// subagent goes to the background); before it, it interrupts the turn.
 pub const CLAUDE_SEND_NOW_SINCE: (u32, u32, u32) = (2, 1, 281);
 
-/// The Claude Code release `--autocompact` was verified on: sessions get
-/// [`CLAUDE_AUTOCOMPACT_WINDOW`] once a status line has shown a CLI at or
-/// past it.
 pub const CLAUDE_AUTOCOMPACT_SINCE: (u32, u32, u32) = (2, 1, 330);
-/// The context a Claude Code session compacts at, instead of the ~967k
-/// default of a 1M window: per-call cost grows with context (measured on
-/// the hub's lead sessions; the optimum sat at 300-400k), and 400k is what
-/// the Claude Code team recommends. `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in
-/// the session's environment still wins.
 pub const CLAUDE_AUTOCOMPACT_WINDOW: &str = "400k";
 
-/// The path agent hooks POST to on their hub.
 pub const HOOK_PATH: &str = "/api/telemetry/hook";
-/// The path of the hub's progress tool (an MCP server over http).
 pub const MCP_PATH: &str = "/api/telemetry/mcp";
-/// The request headers a session names itself with on those two paths
-/// (Claude Code fills them from the session's environment).
 pub const SESSION_HEADER: &str = "x-flywheel-session";
 pub const SECRET_HEADER: &str = "x-flywheel-secret";
 
-/// The path the user-level capture hooks POST to (see
-/// [`capture_settings`]).
 pub const CAPTURE_PATH: &str = "/api/telemetry/capture";
-/// The capture token's header, and the headers a captured run's launcher
-/// fills from [`BATCH_ENV`] and [`BUDGET_ENV`].
 pub const CAPTURE_HEADER: &str = "x-flywheel-capture";
 pub const BATCH_HEADER: &str = "x-flywheel-batch";
 pub const BUDGET_HEADER: &str = "x-flywheel-budget";
-/// The batch a launcher counts its runs in, and what the batch may spend
-/// (USD).
 pub const BATCH_ENV: &str = "FLYWHEEL_BATCH";
 pub const BUDGET_ENV: &str = "FLYWHEEL_BATCH_BUDGET";
-/// How long a capture hook may wait on the hub (seconds): it runs in
-/// every Claude Code process on the machine, so it gives up quickly.
 const CAPTURE_TIMEOUT_SECS: u64 = 3;
 
-/// How a Claude Code session is wired to its hub.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClaudeWiring<'a> {
-    /// The argv prefix of this binary's `hub` verb (`[/path/to/fw, hub]`).
     pub report: Option<&'a [String]>,
-    /// The hub's own http address (`http://127.0.0.1:7420`), once it
-    /// listens: where the progress tool is.
     pub hub_url: Option<&'a str>,
-    /// Hooks POST to `hub_url` instead of running a process per event.
     pub http_hooks: bool,
-    /// The user's own `statusLine` setting: its command runs after the
-    /// hub's, and its other fields are kept.
     pub status_line: Option<&'a serde_json::Value>,
-    /// `--autocompact` this window (a CLI that takes the flag).
     pub autocompact: Option<&'a str>,
-    /// The session's artifacts dir: writable without a prompt.
     pub artifacts: Option<&'a Path>,
 }
 
-/// One hook handler: a POST to the hub when the wiring allows it for
-/// `event`, else the report command. `SessionStart` is always a command
-/// (Claude Code runs no http hook for it).
 fn claude_hook(
     wiring: &ClaudeWiring<'_>,
     event: &str,
@@ -282,14 +210,10 @@ fn claude_hook(
     }))
 }
 
-/// A word quoted for `sh`.
 pub fn sh_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 
-/// The hub's status line: the report command, told to run the user's own
-/// command (`--chain`) for what is shown. The user's other fields (its
-/// padding, its refresh interval) are kept.
 fn claude_status_line(wiring: &ClaudeWiring<'_>) -> Option<serde_json::Value> {
     let report = wiring.report.filter(|r| !r.is_empty())?;
     let mut words: Vec<String> = report.iter().map(|w| sh_quote(w)).collect();
@@ -324,12 +248,6 @@ fn claude_status_line(wiring: &ClaudeWiring<'_>) -> Option<serde_json::Value> {
     Some(serde_json::Value::Object(line))
 }
 
-/// `--settings` JSON that makes Claude Code tell its hub what it does:
-/// every status-relevant hook ([`CLAUDE_HOOKS`]) and the telemetry-only
-/// ones ([`crate::telemetry::claude::EXTRA_HOOKS`]) as a POST to the hub
-/// (or `report --source claude --event E [--detail D] --stdin`, spawned
-/// directly with no shell, where http is not wired), and the status line
-/// that carries the context window, cost, and rate limits.
 pub fn claude_settings(wiring: &ClaudeWiring<'_>) -> serde_json::Value {
     let mut hooks = serde_json::Map::new();
     let extra = crate::telemetry::claude::EXTRA_HOOKS
@@ -355,13 +273,6 @@ pub fn claude_settings(wiring: &ClaudeWiring<'_>) -> serde_json::Value {
         settings["statusLine"] = line;
     }
     if wiring.hub_url.is_some() {
-        // The hub's own tools that only declare or read never wait on a
-        // permission prompt, nor do start_session (the hub's own
-        // agent_starts setting governs it), the end, replace, and give
-        // tools (the hub's ownership rules and the operator's approval
-        // govern them), or the ones that touch only the caller's own
-        // queued messages; message_session types into another agent, so it
-        // asks like any tool until the operator allows it.
         settings["permissions"] = serde_json::json!({ "allow": [
             crate::telemetry::claude::PROGRESS_TOOL,
             crate::telemetry::claude::ASK_TOOL,
@@ -383,11 +294,6 @@ pub fn claude_settings(wiring: &ClaudeWiring<'_>) -> serde_json::Value {
     settings
 }
 
-/// The user-level hooks `fw hub capture install` adds to Claude Code's
-/// settings: every hook the hub's own sessions send (but `SessionStart`,
-/// which Claude Code runs no http hook for), POSTed to `hub_url`'s
-/// [`CAPTURE_PATH`] with the capture `token`. The run's environment fills
-/// in the hub session it runs under and its launcher's batch.
 pub fn capture_settings(hub_url: &str, token: &str) -> serde_json::Value {
     let handler = serde_json::json!({
         "type": "http",
@@ -427,9 +333,6 @@ pub fn capture_settings(hub_url: &str, token: &str) -> serde_json::Value {
     serde_json::json!({ "hooks": hooks })
 }
 
-/// `--mcp-config` JSON giving a session the hub's progress tool
-/// ([`crate::telemetry::mcp`]); Claude Code fills the headers from the
-/// session's environment.
 pub fn claude_mcp_config(hub_url: &str) -> serde_json::Value {
     serde_json::json!({
         "mcpServers": {
@@ -445,10 +348,6 @@ pub fn claude_mcp_config(hub_url: &str) -> serde_json::Value {
     })
 }
 
-/// Extra argv for a Claude Code session: its conversation id (`--resume`
-/// when a transcript for it already exists, so a relaunch continues the
-/// conversation) and, when the hub can take reports, its hooks, status
-/// line, and progress tool.
 pub fn claude_args(session_id: &str, resume: bool, wiring: &ClaudeWiring<'_>) -> Vec<String> {
     let flag = if resume { "--resume" } else { "--session-id" };
     let mut args = vec![flag.to_owned(), session_id.to_owned()];
@@ -459,7 +358,6 @@ pub fn claude_args(session_id: &str, resume: bool, wiring: &ClaudeWiring<'_>) ->
         args.push("--settings".to_owned());
         args.push(claude_settings(wiring).to_string());
         if let Some(url) = wiring.hub_url {
-            // `--mcp-config` takes several values: a flag follows it.
             args.push("--mcp-config".to_owned());
             args.push(claude_mcp_config(url).to_string());
             args.push("--append-system-prompt".to_owned());
@@ -476,19 +374,12 @@ pub fn claude_args(session_id: &str, resume: bool, wiring: &ClaudeWiring<'_>) ->
     args
 }
 
-/// What the user's own Claude Code settings say that the hub's wiring
-/// must respect.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ClaudeUserSettings {
-    /// Their `statusLine` (the most specific file's).
     pub status_line: Option<serde_json::Value>,
-    /// Some settings file lists `allowedHttpHookUrls`: only those URLs'
-    /// http hooks run, so the hub keeps to command hooks.
     pub restricts_http_hooks: bool,
 }
 
-/// Read the settings files Claude Code would for a session in `cwd`: the
-/// user's, the project's, the project's local ones, and managed policy.
 pub fn claude_user_settings(config_dir: Option<&Path>, cwd: &Path) -> ClaudeUserSettings {
     let mut found = ClaudeUserSettings::default();
     let files = [
@@ -497,7 +388,6 @@ pub fn claude_user_settings(config_dir: Option<&Path>, cwd: &Path) -> ClaudeUser
         Some(cwd.join(".claude").join("settings.json")),
         Some(cwd.join(".claude").join("settings.local.json")),
     ];
-    // Least specific first: a later file's status line wins.
     for file in files.into_iter().flatten() {
         let Some(settings) = std::fs::read(&file)
             .ok()
@@ -515,10 +405,6 @@ pub fn claude_user_settings(config_dir: Option<&Path>, cwd: &Path) -> ClaudeUser
     found
 }
 
-/// The version of the Claude Code CLI at `program`, read from where it is
-/// installed, never by running it: a native install's binary is
-/// `.../versions/<version>`, an npm install's script sits beside the
-/// `@anthropic-ai/claude-code` package.json. `None` for anything else.
 pub fn installed_claude_version(program: &Path) -> Option<(u32, u32, u32)> {
     let real = crate::util::canonical(program).ok()?;
     if real.parent().and_then(Path::file_name) == Some(OsStr::new("versions")) {
@@ -533,7 +419,6 @@ pub fn installed_claude_version(program: &Path) -> Option<(u32, u32, u32)> {
     })
 }
 
-/// The `major.minor.patch` in a `claude --version` line.
 pub fn parse_claude_version(text: &str) -> Option<(u32, u32, u32)> {
     let word = text
         .split_whitespace()
@@ -548,10 +433,6 @@ pub fn parse_claude_version(text: &str) -> Option<(u32, u32, u32)> {
     Some((parts.next()??, parts.next()??, parts.next()??))
 }
 
-// --- launch options -----------------------------------------------------------
-
-/// Claude Code's `--permission-mode` choices (claude 2.1.306). Omitted:
-/// the CLI's own default (its settings, else asking before edits).
 pub const CLAUDE_PERMISSION_MODES: &[&str] = &[
     "manual",
     "acceptEdits",
@@ -560,45 +441,29 @@ pub const CLAUDE_PERMISSION_MODES: &[&str] = &[
     "dontAsk",
     "bypassPermissions",
 ];
-/// The permission mode that skips every check (the UI warns about it).
 pub const CLAUDE_BYPASS_MODE: &str = "bypassPermissions";
-/// Codex's `--ask-for-approval` policies.
 pub const CODEX_APPROVALS: &[&str] = &["untrusted", "on-failure", "on-request", "never"];
-/// Codex's `--sandbox` policies.
 pub const CODEX_SANDBOXES: &[&str] = &["read-only", "workspace-write", "danger-full-access"];
-/// Longest model id accepted.
 pub const MAX_MODEL_CHARS: usize = 100;
-/// Largest initial prompt (it travels as one argv element; Linux caps
-/// one at 128 KiB).
 pub const MAX_PROMPT_BYTES: usize = 32 * 1024;
 
-/// How an agent CLI is started, beyond the hub's own wiring: its model and
-/// permission policy. Recorded with the session, so a relaunch or restore
-/// runs it the same way.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AgentLaunch {
-    /// `claude --model` / `codex -m`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Claude Code's `--permission-mode`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
-    /// Codex's `--ask-for-approval`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
-    /// Codex's `--sandbox`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<String>,
 }
 
 impl AgentLaunch {
-    /// Nothing set (the CLI's defaults).
     pub fn is_empty(&self) -> bool {
         self == &Self::default()
     }
 
-    /// Blank fields dropped, every value checked against `kind`: a shell
-    /// takes none, Claude no Codex policy and the other way round.
     pub fn validated(&self, kind: SessionKind) -> Result<Self, String> {
         let clean = |v: &Option<String>| {
             v.as_deref()
@@ -659,7 +524,6 @@ impl AgentLaunch {
         Ok(launch)
     }
 
-    /// The CLI flags for these options (after the hub's own wiring).
     pub fn args(&self, kind: SessionKind) -> Vec<String> {
         let mut args = Vec::new();
         let mut push = |flag: &str, value: &Option<String>| {
@@ -683,7 +547,6 @@ impl AgentLaunch {
         args
     }
 
-    /// Whether these options switch the agent's safety checks off.
     pub fn bypasses_permissions(&self) -> bool {
         self.permission_mode.as_deref() == Some(CLAUDE_BYPASS_MODE)
             || (self.approval.as_deref() == Some("never")
@@ -691,8 +554,6 @@ impl AgentLaunch {
     }
 }
 
-/// A model id: letters, digits and `.-_:/@[]`, not starting with `-` (it
-/// is a flag's value; never another flag).
 pub fn validate_model(model: &str) -> Result<(), String> {
     if model.chars().count() > MAX_MODEL_CHARS {
         return Err(format!("model is longer than {MAX_MODEL_CHARS} characters"));
@@ -709,8 +570,6 @@ pub fn validate_model(model: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// An initial prompt as given: `None` when blank; refused when too large
-/// or holding a NUL (it cannot travel in argv).
 pub fn validate_prompt(prompt: Option<&str>) -> Result<Option<String>, String> {
     let Some(prompt) = prompt.filter(|p| !p.trim().is_empty()) else {
         return Ok(None);
@@ -726,10 +585,6 @@ pub fn validate_prompt(prompt: Option<&str>) -> Result<Option<String>, String> {
     Ok(Some(prompt.trim_end().to_owned()))
 }
 
-/// argv that hands an agent CLI its first user turn: both take the prompt
-/// as their positional argument (`claude [options] [prompt]`, `codex
-/// [OPTIONS] [PROMPT]`), after `--` so a prompt starting with `-` (or
-/// naming a Codex subcommand) stays the prompt. Goes last.
 pub fn prompt_args(kind: SessionKind, prompt: &str) -> Vec<String> {
     match kind {
         SessionKind::Claude | SessionKind::Codex => vec!["--".to_owned(), prompt.to_owned()],
@@ -737,13 +592,6 @@ pub fn prompt_args(kind: SessionKind, prompt: &str) -> Vec<String> {
     }
 }
 
-/// Extra argv for a Codex session: its turn-complete notifier runs
-/// `report --source codex --event notify <payload-json>`; when the hub
-/// serves agents (`hub_url`), the hub's MCP server too (its headers from
-/// the session's environment, so the secret is never in argv) and the
-/// sentence asking for its tools' use, after the user's own
-/// `developer_instructions` (`theirs`), which `-c` would otherwise
-/// replace.
 pub fn codex_args(
     report: Option<&[String]>,
     hub_url: Option<&str>,
@@ -789,7 +637,6 @@ pub fn codex_args(
     args
 }
 
-/// The user's own `developer_instructions` in `<codex_home>/config.toml`.
 pub fn codex_user_instructions(codex_home: Option<&Path>) -> Option<String> {
     let text = std::fs::read_to_string(codex_home?.join("config.toml")).ok()?;
     let doc: toml::Table = text.parse().ok()?;
@@ -798,10 +645,6 @@ pub fn codex_user_instructions(codex_home: Option<&Path>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `-c` argv that adds `dir` (a session's artifacts dir) to Codex's
-/// workspace-write sandbox roots, keeping the user's own
-/// `sandbox_workspace_write.writable_roots` from `<codex_home>/config.toml`
-/// (a `-c` value replaces the key, it does not extend it).
 pub fn codex_writable_root_args(codex_home: Option<&Path>, dir: &Path) -> Vec<String> {
     let mut roots: Vec<String> = codex_home
         .and_then(|home| std::fs::read_to_string(home.join("config.toml")).ok())
@@ -832,7 +675,6 @@ pub fn codex_writable_root_args(codex_home: Option<&Path>, dir: &Path) -> Vec<St
     ]
 }
 
-/// A TOML basic string (`-c key=value` values are TOML).
 pub fn toml_string(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('"');
@@ -851,7 +693,6 @@ pub fn toml_string(raw: &str) -> String {
     out
 }
 
-/// Claude Code's config dir: `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
 pub fn claude_config_dir(config_dir: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
     if let Some(dir) = config_dir.filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir));
@@ -860,8 +701,6 @@ pub fn claude_config_dir(config_dir: Option<&OsStr>, home: Option<&OsStr>) -> Op
         .map(|h| Path::new(h).join(".claude"))
 }
 
-/// The project-directory name Claude Code files a `cwd`'s transcripts
-/// under: every character but ASCII letters and digits becomes `-`.
 pub fn claude_project_dir_name(cwd: &Path) -> String {
     cwd.to_string_lossy()
         .chars()
@@ -869,9 +708,6 @@ pub fn claude_project_dir_name(cwd: &Path) -> String {
         .collect()
 }
 
-/// The transcript (`<id>.jsonl`) of conversation `session_id`, if one
-/// exists: first where Claude Code files `cwd`'s conversations, then in any
-/// project dir (long paths get a hashed name).
 pub fn claude_transcript(config_dir: &Path, cwd: &Path, session_id: &str) -> Option<PathBuf> {
     let file = format!("{session_id}.jsonl");
     let projects = config_dir.join("projects");
@@ -886,14 +722,10 @@ pub fn claude_transcript(config_dir: &Path, cwd: &Path, session_id: &str) -> Opt
         .find(|candidate| candidate.is_file())
 }
 
-/// Extra argv that resumes Codex conversation `thread_id` (`codex resume
-/// <id>`); goes after [`codex_args`], whose `-c` overrides are top-level
-/// options.
 pub fn codex_resume_args(thread_id: &str) -> Vec<String> {
     vec!["resume".to_owned(), thread_id.to_owned()]
 }
 
-/// Codex's home: `$CODEX_HOME`, else `~/.codex`.
 pub fn codex_home(codex_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
     if let Some(dir) = codex_home.filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir));
@@ -902,13 +734,8 @@ pub fn codex_home(codex_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<Pa
         .map(|h| Path::new(h).join(".codex"))
 }
 
-/// Codex day directories searched for a rollout, newest first.
 pub const MAX_ROLLOUT_DAYS: usize = 400;
 
-/// The rollout (`sessions/YYYY/MM/DD/rollout-<timestamp>-<id>.jsonl`) of
-/// Codex conversation `thread_id`, if one exists: searched newest day
-/// first (a live conversation is found at once), at most
-/// [`MAX_ROLLOUT_DAYS`] days back.
 pub fn codex_rollout(codex_home: &Path, thread_id: &str) -> Option<PathBuf> {
     if !is_conversation_id(thread_id) {
         return None;
@@ -949,9 +776,6 @@ pub fn codex_rollout(codex_home: &Path, thread_id: &str) -> Option<PathBuf> {
     None
 }
 
-// --- reports -> signals ------------------------------------------------------
-
-/// What a Claude Code hook event means for the session's status.
 pub fn claude_signal(event: &str, detail: Option<&str>) -> Option<Signal> {
     Some(match event {
         "SessionStart" => Signal::Ready,
@@ -971,9 +795,6 @@ pub fn claude_signal(event: &str, detail: Option<&str>) -> Option<Signal> {
     })
 }
 
-/// Whether a Claude Code hook payload is a subagent's (it names the
-/// agent it ran in): its tool calls are that agent's work, not the
-/// session's turn.
 pub fn claude_subagent(payload: &serde_json::Value) -> bool {
     payload
         .get("agent_id")
@@ -981,8 +802,6 @@ pub fn claude_subagent(payload: &serde_json::Value) -> bool {
         .is_some_and(|id| !id.is_empty())
 }
 
-/// A human line for a blocked Claude Code session, from its hook payload
-/// (a notification without a message: from its type, `qualifier`).
 pub fn claude_detail(
     event: &str,
     qualifier: Option<&str>,
@@ -1012,7 +831,6 @@ pub fn claude_detail(
         }),
         "PermissionRequest" => {
             let tool = text("tool_name")?;
-            // A question tool asks its question; the permission is moot.
             let question = payload
                 .pointer("/tool_input/questions/0/question")
                 .and_then(|q| q.as_str())
@@ -1026,7 +844,6 @@ pub fn claude_detail(
     }
 }
 
-/// What a Codex `notify` payload means for the session's status.
 pub fn codex_signal(payload: &serde_json::Value) -> Option<Signal> {
     match payload.get("type").and_then(|t| t.as_str())? {
         "agent-turn-complete" => Some(Signal::Done),
@@ -1034,8 +851,6 @@ pub fn codex_signal(payload: &serde_json::Value) -> Option<Signal> {
     }
 }
 
-/// The conversation id an agent report carries (Claude's `session_id`
-/// changes on `/clear`; Codex's notify names its `thread-id`).
 pub fn reported_conversation(kind: SessionKind, payload: &serde_json::Value) -> Option<String> {
     let key = match kind {
         SessionKind::Claude => "session_id",
@@ -1049,8 +864,6 @@ pub fn reported_conversation(kind: SessionKind, payload: &serde_json::Value) -> 
         .map(str::to_owned)
 }
 
-/// A plausible agent conversation id: a short token of letters, digits,
-/// `-` and `_` (UUIDs in practice).
 pub fn is_conversation_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -1058,9 +871,6 @@ pub fn is_conversation_id(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
-
-// Screen detection (Claude Code's interrupts and trust dialog, Codex's
-// turns and approvals) lives in `crate::detect`.
 
 #[cfg(test)]
 mod tests {
@@ -1108,12 +918,10 @@ mod tests {
         std::fs::create_dir_all(&local).unwrap();
         let native = script(&local, "claude", 0o755);
         let path = std::env::join_paths([on_path.path()]).unwrap();
-        // A hub started at boot: PATH without ~/.local/bin.
         assert_eq!(
             resolve_agent_program("claude", Some(&path), Some(home.path())),
             Some(native)
         );
-        // PATH still wins.
         let first = script(on_path.path(), "claude", 0o755);
         assert_eq!(
             resolve_agent_program("claude", Some(&path), Some(home.path())),
@@ -1123,7 +931,6 @@ mod tests {
             resolve_agent_program("codex", Some(&path), Some(home.path())),
             None
         );
-        // An explicit path is never searched for elsewhere.
         assert_eq!(
             resolve_agent_program("/nowhere/claude", Some(&path), Some(home.path())),
             None
@@ -1139,7 +946,6 @@ mod tests {
         let exe_str = exe.to_str().unwrap();
         assert_eq!(resolve_program(exe_str, None), Some(exe.clone()));
         assert_eq!(resolve_program(plain.to_str().unwrap(), None), None);
-        // A slash means "do not search", even when PATH has a match.
         let path = std::env::join_paths([dir.path()]).unwrap();
         assert_eq!(resolve_program("./agent-missing", Some(&path)), None);
     }
@@ -1158,7 +964,6 @@ mod tests {
         vec!["/usr/local/bin/fw".into(), "hub".into()]
     }
 
-    /// Wired with the report command alone (no hub address yet).
     fn wired(report: &[String]) -> ClaudeWiring<'_> {
         ClaudeWiring {
             report: Some(report),
@@ -1261,8 +1066,6 @@ mod tests {
                 "--stdin"
             ])
         );
-        // Every status hook maps to a signal (nothing registered is
-        // ignored); the telemetry-only ones change no status.
         for (event, groups) in hooks {
             if crate::telemetry::claude::EXTRA_HOOKS.contains(&event.as_str()) {
                 assert!(claude_signal(event, None).is_none(), "{event}");
@@ -1286,7 +1089,6 @@ mod tests {
             claude_args(id, true, &wiring),
             ["--resume", id, "--autocompact", "400k"]
         );
-        // A CLI not known to take the flag gets none (it would refuse it).
         let none = claude_args(id, false, &ClaudeWiring::default());
         assert!(!none.iter().any(|a| a == "--autocompact"), "{none:?}");
     }
@@ -1320,15 +1122,11 @@ mod tests {
             artifacts: Some(Path::new("/state/artifacts/s1")),
         };
         let settings = claude_settings(&wiring);
-        // The artifacts dir is writable without a prompt, next to the
-        // hub tools' allowlist.
         assert_eq!(
             settings["permissions"]["additionalDirectories"],
             serde_json::json!(["/state/artifacts/s1"])
         );
         assert!(settings["permissions"]["allow"].is_array());
-        // No process per event: every hook but SessionStart is a POST
-        // that names its session from the environment.
         let pre = &settings["hooks"]["PreToolUse"][0]["hooks"][0];
         assert_eq!(pre["type"], "http");
         assert_eq!(pre["url"], "http://127.0.0.1:7420/api/telemetry/hook");
@@ -1353,7 +1151,6 @@ mod tests {
             5,
             "the matchers stay"
         );
-        // The user's status line still shows: the hub's runs it.
         let line = &settings["statusLine"];
         assert_eq!(line["padding"], 0);
         assert_eq!(sh_quote("a'b"), r"'a'\''b'");
@@ -1392,8 +1189,6 @@ mod tests {
             ]),
             "the hub's tools never prompt"
         );
-        // Without http hooks (an older CLI, a restricting policy) the
-        // same events run the report command.
         let commands = claude_settings(&ClaudeWiring {
             http_hooks: false,
             ..wiring
@@ -1506,7 +1301,6 @@ mod tests {
                 "workspace-write"
             ]
         );
-        // Blank fields are no fields; nothing set is no flags.
         let blank = AgentLaunch {
             model: Some("  ".into()),
             ..AgentLaunch::default()
@@ -1597,7 +1391,6 @@ mod tests {
             Some("http://127.0.0.1:7420"),
             Some("Always answer in French.\n"),
         );
-        // Every -c value is TOML, as Codex reads it.
         fn merge(into: &mut toml::Table, from: toml::Table) {
             for (k, v) in from {
                 match (into.get_mut(&k), v) {
@@ -1678,7 +1471,6 @@ mod tests {
             Some("permission to use Bash")
         );
         assert_eq!(claude_detail("Stop", None, &payload), None);
-        // No message: the notification type says what it is.
         let bare = serde_json::json!({});
         assert_eq!(
             claude_detail("Notification", Some("permission_prompt"), &bare).as_deref(),
@@ -1759,7 +1551,6 @@ mod tests {
         let file = day.join(format!("rollout-2026-11-02T10-00-00-{id}.jsonl"));
         std::fs::write(&file, "{}").unwrap();
         assert_eq!(codex_rollout(home.path(), id), Some(file));
-        // Never a path built from an id that is not one.
         assert_eq!(codex_rollout(home.path(), "../x"), None);
         assert_eq!(
             codex_home(None, Some(OsStr::new("/home/u"))),

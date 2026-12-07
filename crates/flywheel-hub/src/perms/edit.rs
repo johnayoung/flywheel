@@ -1,21 +1,10 @@
-//! Format-preserving edits of agent config files: rules appended to a
-//! Claude Code settings file's `permissions.allow`, and keys set in a
-//! Codex `config.toml`. Each edit splices text into the file as written
-//! (key order, indentation, other keys untouched) and is then checked by
-//! parsing both versions: the result must equal the original with exactly
-//! that change, else nothing is written.
-
 use serde_json::Value;
 
-// --- JSON -----------------------------------------------------------------------
-
-/// A JSON value's place in the text.
 #[derive(Debug)]
 enum Node {
     Object {
         start: usize,
         end: usize,
-        /// `(key, key start, value)`.
         members: Vec<(String, usize, Node)>,
     },
     Array {
@@ -180,15 +169,12 @@ impl Scanner<'_> {
     }
 }
 
-/// The whitespace a line starts with, for the line holding byte `at`.
 fn indent_at(text: &str, at: usize) -> &str {
     let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
     let line = &text[line_start..];
     &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
 }
 
-/// The file's indent unit: its first nested line's indentation, else two
-/// spaces.
 fn indent_unit(text: &str, root: &Node) -> String {
     if let Node::Object { members, .. } = root
         && let Some((_, key_start, _)) = members.first()
@@ -215,8 +201,6 @@ fn find<'a>(
     Ok(first)
 }
 
-/// Insert member text `member` (`"key": value`) into the object at
-/// `node`, indented one level past `outer`.
 fn insert_member(
     text: &str,
     node: &Node,
@@ -244,16 +228,12 @@ fn insert_member(
             }
         }
         None => {
-            // `{}` (or `{ }`): fill the inside.
             let _ = end;
             (start + 1, format!("\n{inner}{member}\n{outer}"))
         }
     }
 }
 
-/// `text` with `rules` appended to `permissions.allow` (creating either as
-/// needed). Rules already in the list are skipped; returns the new text
-/// and the rules added.
 pub fn add_allow_rules(text: &str, rules: &[String]) -> Result<(String, Vec<String>), String> {
     let original: Value = if text.trim().is_empty() {
         Value::Object(Default::default())
@@ -369,7 +349,6 @@ pub fn add_allow_rules(text: &str, rules: &[String]) -> Result<(String, Vec<Stri
                                 (last.end(), joined)
                             }
                             None => {
-                                // `[]`: rewrite it as a block.
                                 let level = indent.len() / unit.len().max(1);
                                 let new_block = block(level);
                                 let mut out = String::with_capacity(text.len() + new_block.len());
@@ -393,8 +372,6 @@ pub fn add_allow_rules(text: &str, rules: &[String]) -> Result<(String, Vec<Stri
     Ok((checked, added))
 }
 
-/// `new_text` parses to `original` plus `added` at the end of
-/// `permissions.allow`, and nothing else changed.
 fn verify_json(original: &Value, new_text: &str, added: &[String]) -> Result<String, String> {
     let mut expected = original.clone();
     let root = expected.as_object_mut().expect("checked an object");
@@ -418,15 +395,10 @@ fn verify_json(original: &Value, new_text: &str, added: &[String]) -> Result<Str
     Ok(new_text.to_owned())
 }
 
-// --- TOML -----------------------------------------------------------------------
-
-/// A TOML basic string.
 pub fn toml_string(s: &str) -> String {
     toml::Value::String(s.to_owned()).to_string()
 }
 
-/// A table header line's dotted key (`[projects."/a/b"]` -> `["projects",
-/// "/a/b"]`); `None` for a line that is not one (or an array of tables).
 fn header_key(line: &str) -> Option<Vec<String>> {
     let t = line.trim();
     let inner = t.strip_prefix('[')?;
@@ -451,7 +423,6 @@ fn header_key(line: &str) -> Option<Vec<String>> {
     }
 }
 
-/// Whether a line assigns `key` (`key = ...`, quoted or bare).
 fn assigns(line: &str, key: &str) -> bool {
     let t = line.trim_start();
     let quoted = toml_string(key);
@@ -462,9 +433,6 @@ fn assigns(line: &str, key: &str) -> bool {
     rest.is_some_and(|r| r.trim_start().starts_with('='))
 }
 
-/// `text` with `key = value` set in table `table` (`[]`: the top level).
-/// `value` is TOML (`"on-request"`). The result is checked: the parsed
-/// file must equal the original with that one value set.
 pub fn set_toml_key(
     text: &str,
     table: &[String],
@@ -512,7 +480,6 @@ pub fn set_toml_key(
     }
     let (from, to, insert_at) = if table.is_empty() {
         let end = headers.first().map_or(lines.len(), |(i, _)| *i);
-        // Before the first table, after the top level's last line.
         let mut at = end;
         while at > 0 && out[at - 1].trim().is_empty() {
             at -= 1;
@@ -572,26 +539,19 @@ pub fn set_toml_key(
     Ok(new_text)
 }
 
-// --- diff ------------------------------------------------------------------------
-
-/// Lines of context around a change.
 const CONTEXT: usize = 3;
-/// Larger files get a whole-file diff.
 const MAX_DIFF_CELLS: usize = 4_000_000;
 
-/// A unified diff of `old` -> `new` with `label` in its headers.
 pub fn unified_diff(label: &str, old: &str, new: &str) -> String {
     let a: Vec<&str> = old.lines().collect();
     let b: Vec<&str> = new.lines().collect();
     if a == b {
-        // Nothing changes: no diff at all (not bare headers).
         return String::new();
     }
     let mut out = format!(
         "--- {}\n+++ {label}\n",
         if old.is_empty() { "/dev/null" } else { label }
     );
-    // Edit script by LCS (settings files are small).
     let ops: Vec<(char, &str)> = if a.len().saturating_mul(b.len()) > MAX_DIFF_CELLS {
         a.iter()
             .map(|l| ('-', *l))
@@ -617,7 +577,6 @@ pub fn unified_diff(label: &str, old: &str, new: &str) -> String {
                 i += 1;
                 j += 1;
             } else if i < n && (j == m || lcs[i + 1][j] >= lcs[i][j + 1]) {
-                // Removals before additions, as unified diffs show them.
                 ops.push(('-', a[i]));
                 i += 1;
             } else {
@@ -627,7 +586,6 @@ pub fn unified_diff(label: &str, old: &str, new: &str) -> String {
         }
         ops
     };
-    // Group into hunks.
     let changed: Vec<usize> = ops
         .iter()
         .enumerate()

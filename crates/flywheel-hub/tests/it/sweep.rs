@@ -1,13 +1,3 @@
-//! The build sweep end to end over a real hub on 127.0.0.1:0 and the
-//! `fw hub sweep` CLI: a fixture repo with worktrees in every state is
-//! listed exactly (candidates, and the reason each other one is kept),
-//! then swept, and every byte outside the deleted `target/` dirs is
-//! unchanged (gitignored files included). Deletions reach the activity
-//! journal, the event log, and the budget reading.
-//!
-//! Everything lives in a temp dir (repos and the hub's state, given
-//! explicitly to the hub and every CLI call); its automatic sweeps are off.
-
 use crate::support;
 
 use flywheel_hub::remote::RuntimeInfo;
@@ -42,7 +32,6 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
-/// Set the modification time of everything under `dir` to `secs` ago.
 fn age(dir: &Path, secs: u64) {
     let when = SystemTime::now() - Duration::from_secs(secs);
     let mut stack = vec![dir.to_path_buf()];
@@ -59,8 +48,6 @@ fn age(dir: &Path, secs: u64) {
     }
 }
 
-/// A worktree `name` with a `target/` aged `idle` seconds and an ignored
-/// cache; `unmerged`: a commit `main` lacks.
 fn worktree(repo: &Path, name: &str, unmerged: bool, idle: u64) -> PathBuf {
     let path = repo.parent().unwrap().join("repo.worktrees").join(name);
     git(
@@ -81,7 +68,6 @@ fn worktree(repo: &Path, name: &str, unmerged: bool, idle: u64) -> PathBuf {
     path.canonicalize().unwrap()
 }
 
-/// Every file and symlink under `root` with its bytes.
 fn contents(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut all = BTreeMap::new();
     let mut stack = vec![root.to_path_buf()];
@@ -128,7 +114,6 @@ async fn a_sweep_lists_exactly_the_idle_worktrees_and_deletes_only_their_target_
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
 
-    // The repo (its control checkout has an old target/ of its own).
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
@@ -156,15 +141,12 @@ async fn a_sweep_lists_exactly_the_idle_worktrees_and_deletes_only_their_target_
     let busy = worktree(&repo, "busy", false, 3 * DAY);
     let in_session = worktree(&repo, "in-session", false, 3 * DAY);
 
-    // A process working in `busy`.
     let mut sleeper = Command::new("sleep")
         .arg("600")
         .current_dir(busy.join(".cache"))
         .spawn()
         .unwrap();
 
-    // A process this user cannot inspect (non-dumpable) whose command
-    // line names a file in `named`: seen by its command line.
     let named = worktree(&repo, "named", false, 3 * DAY);
     let mut opaque = Command::new("python3")
         .args([
@@ -176,8 +158,6 @@ async fn a_sweep_lists_exactly_the_idle_worktrees_and_deletes_only_their_target_
         .spawn()
         .expect("python3 runs the uninspectable process");
 
-    // The hub: a workspace of the repo and the session's worktree, a
-    // live session in it.
     flywheel_hub::install_crypto_provider();
     let state = root.join("state");
     let mut options = HubOptions::new(state.clone());
@@ -225,8 +205,6 @@ async fn a_sweep_lists_exactly_the_idle_worktrees_and_deletes_only_their_target_
     ));
     let state_arg = state.to_string_lossy().into_owned();
 
-    // Grader 1: the dry run lists exactly the candidates, and each kept
-    // worktree's reason.
     let (code, out, err) = run_cli(&[
         "sweep",
         "--all",
@@ -314,8 +292,6 @@ async fn a_sweep_lists_exactly_the_idle_worktrees_and_deletes_only_their_target_
     assert!(text.contains("would delete 3 of 3 target/ dirs"), "{text}");
     assert!(text.contains("session: session"), "{text}");
 
-    // Grader 2: the sweep deletes exactly those target/ dirs; every other
-    // byte is unchanged.
     let before: BTreeMap<PathBuf, Vec<u8>> = contents(&root.join("repo.worktrees"))
         .into_iter()
         .chain(contents(&repo))
@@ -356,7 +332,6 @@ async fn a_sweep_lists_exactly_the_idle_worktrees_and_deletes_only_their_target_
     assert!(after == expected_after, "bytes outside target/ changed");
     assert!(repo.join("target/release/fw").exists());
 
-    // Recorded: activity rows, log events, and the budget reading.
     let wait_until = Instant::now() + Duration::from_secs(10);
     let rows = loop {
         let (code, out, err) = run_cli(&[
@@ -403,7 +378,6 @@ async fn a_sweep_lists_exactly_the_idle_worktrees_and_deletes_only_their_target_
     assert!(text.contains("last build sweep"), "{text}");
     assert!(text.contains("% used"), "{text}");
 
-    // Grader 5 through the CLI: --keep --until writes the marker.
     let (code, out, err) = run_cli(&[
         "sweep",
         "--keep",

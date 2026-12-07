@@ -1,9 +1,3 @@
-//! `fw hub fanout new|ls|show|wait|grade|fix|pick|promote|cleanup|rm`: verified
-//! fan-outs over the running hub's API (see `crate::fanout`).
-//!
-//! Fan-outs are named by id, unique id prefix, or name; candidates by
-//! label (`c1`) or session name.
-
 use crate::endpoint::{Endpoint, EndpointArgs, client_id};
 use crate::review_cli::render_plan;
 use crate::script::{pick_folder, resolve, tokens_label};
@@ -14,11 +8,8 @@ use std::io::{Read, Write};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
-/// Exit code of `wait` past `--timeout` (as `timeout(1)`).
 pub const TIMED_OUT: i32 = 124;
-/// A launch cuts worktrees and starts agents; a pick merges.
 const ACTION_TIMEOUT: Duration = Duration::from_secs(330);
-/// How long `wait` keeps reconnecting while the hub restarts.
 const RECONNECT_WINDOW: Duration = Duration::from_secs(120);
 
 #[derive(Debug, clap::Args)]
@@ -274,7 +265,6 @@ struct CleanupArgs {
     endpoint: EndpointArgs,
 }
 
-/// Run `fw hub fanout`.
 pub(crate) fn main(args: &FanoutArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let result = match &args.command {
         FanoutCommand::New(a) => new(a, out, err),
@@ -299,7 +289,6 @@ fn short(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
 }
 
-/// The fan-out `query` names: `(id, view)`.
 fn find(conn: &Endpoint, query: &str) -> Result<(String, Value), String> {
     let listed = conn.blocking_call("GET", "/api/fanouts", None)?;
     if listed.get("enabled").and_then(Value::as_bool) == Some(false) {
@@ -310,7 +299,6 @@ fn find(conn: &Endpoint, query: &str) -> Result<(String, Value), String> {
     Ok((str_field(found, "id").to_owned(), found.clone()))
 }
 
-/// A candidate of `view` by label or session name.
 fn candidate(view: &Value, query: &str) -> Result<String, String> {
     let candidates = list(view, "candidates");
     let q = query.trim();
@@ -339,7 +327,6 @@ fn agent_label(c: &Value) -> String {
     }
 }
 
-/// `--agent claude:opus` -> `{"kind","model"?}` plus the kind's options.
 fn agent_spec(raw: &str, args: &NewArgs) -> Result<Value, String> {
     let (kind, model) = match raw.split_once(':') {
         Some((kind, model)) => (kind.trim(), Some(model.trim()).filter(|m| !m.is_empty())),
@@ -356,8 +343,6 @@ fn agent_spec(raw: &str, args: &NewArgs) -> Result<Value, String> {
     Ok(spec)
 }
 
-/// `--grader 'unit=cargo test'` -> `{"name","run"}`; anything else (an
-/// uppercase `VAR=1 cmd` included) is the command as is.
 fn grader_spec(raw: &str) -> Value {
     if let Some((name, run)) = raw.split_once('=')
         && !name.is_empty()
@@ -478,7 +463,6 @@ fn render(view: &Value, verbose: bool, out: &mut dyn Write) -> std::io::Result<(
         str_field(view, "id"),
         str_field(view, "base"),
         short(str_field(view, "base_sha")),
-        // `repo` from a hub older than `folder`.
         Some(str_field(view, "folder"))
             .filter(|f| !f.is_empty())
             .unwrap_or_else(|| str_field(view, "repo")),
@@ -645,7 +629,6 @@ fn show(args: &ShowArgs, out: &mut dyn Write) -> Result<i32, String> {
     Ok(0)
 }
 
-/// What the wait's event loop came to.
 enum WaitEnd {
     Settled(Value),
     TimedOut,
@@ -660,7 +643,6 @@ async fn wait_settled(
     let path = format!("/api/events?client={}", client_id("fanout-wait"));
     let mut reconnect_until: Option<tokio::time::Instant> = None;
     loop {
-        // Subscribe first, then read: no change falls between the two.
         let attempt = async {
             let socket = conn.websocket(&path).await?;
             let view = conn
@@ -701,8 +683,6 @@ async fn wait_settled(
                     let Ok(event) = serde_json::from_str::<Value>(text.as_str()) else {
                         continue;
                     };
-                    // A `snapshot` after the first follows missed events:
-                    // read it again then too.
                     let relevant = match event.get("type").and_then(Value::as_str) {
                         Some("fanout") => str_field(&event, "id") == id,
                         Some("snapshot") => true,
@@ -746,7 +726,6 @@ async fn wait_settled(
 fn wait(args: &WaitArgs, out: &mut dyn Write) -> Result<i32, String> {
     let conn = Endpoint::resolve(&args.endpoint)?;
     let (id, _) = find(&conn, &args.fanout)?;
-    // On the endpoint's runtime: `find` left a pooled connection bound to it.
     let end = conn.block_on(async {
         let deadline = args
             .timeout
@@ -1123,7 +1102,6 @@ fn cleanup(args: &CleanupArgs, out: &mut dyn Write, err: &mut dyn Write) -> Resu
     if args.json {
         write_json(out, &done).map_err(|e| e.to_string())?;
     } else if !carried.is_empty() {
-        // The refused ones were listed above, reasons and all.
         writeln!(out).map_err(io)?;
         render_cleanup(&carried, out).map_err(io)?;
     }
@@ -1166,7 +1144,6 @@ mod tests {
             grader_spec("unit=cargo test -p x"),
             json!({"name": "unit", "run": "cargo test -p x"})
         );
-        // An environment assignment stays part of the command.
         assert_eq!(
             grader_spec("RUST_LOG=1 make test"),
             json!({"run": "RUST_LOG=1 make test"})

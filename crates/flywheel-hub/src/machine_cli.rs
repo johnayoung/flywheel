@@ -1,12 +1,3 @@
-//! `fw hub machine add|ls|rm|test` (the other hubs this one shows and
-//! proxies to) and `fw hub peer issue|ls|revoke` (the credentials other
-//! hubs hold to reach this one). See `machines.rs` and `peers.rs`.
-//!
-//! Secrets never go on argv (`/proc/*/cmdline` is world-readable): `machine
-//! add` reads the peer credential (or, with `--mint`, the remote's token)
-//! from FW_HUB_MACHINE_SECRET, else stdin -- prompted without echo on a
-//! terminal.
-
 use crate::cli::{StateDirArg, resolve_state_dir};
 use crate::endpoint::Endpoint;
 use crate::machines::MACHINES_FILE;
@@ -18,7 +9,6 @@ use serde_json::{Value, json};
 use std::io::{BufRead, IsTerminal, Write};
 use std::time::Duration;
 
-/// Where `machine add` reads the secret from before stdin.
 pub const SECRET_ENV: &str = "FW_HUB_MACHINE_SECRET";
 
 fn when(unix: Option<u64>) -> String {
@@ -29,8 +19,6 @@ fn when(unix: Option<u64>) -> String {
             |t| t.format("%Y-%m-%d %H:%M").to_string(),
         )
 }
-
-// --- machine --------------------------------------------------------------------
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct MachineArgs {
@@ -132,12 +120,9 @@ pub(crate) fn machine(args: &MachineArgs, out: &mut dyn Write, err: &mut dyn Wri
 
 fn local_hub(state: &StateDirArg) -> Result<Endpoint, String> {
     let dir = resolve_state_dir(state)?;
-    // Probes and mints wait on the other machine.
     Ok(Endpoint::local(&dir)?.with_timeout(Duration::from_secs(60)))
 }
 
-/// Read a secret: `env` when set, else one line of stdin (no echo on a
-/// terminal).
 pub(crate) fn read_secret(
     env: Option<&str>,
     prompt: &str,
@@ -174,11 +159,9 @@ pub(crate) fn read_secret(
     Ok(secret)
 }
 
-/// Terminal echo off while it lives.
 #[cfg(unix)]
 struct EchoOff(libc::termios);
 
-/// Console input echo off while it lives (the saved mode).
 #[cfg(windows)]
 struct EchoOff(u32);
 
@@ -323,9 +306,6 @@ fn print_machine(out: &mut dyn Write, view: &Value, probe: Option<&Value>) {
     }
 }
 
-/// Where the peer credentials are kept: always the state dir's plaintext
-/// machines file (no OS keyring; docs/hub/security.md says why), with its mode
-/// when it exists.
 fn credential_store(state: &StateDirArg) -> Result<Value, String> {
     let path = resolve_state_dir(state)?.join(MACHINES_FILE);
     #[cfg(unix)]
@@ -335,7 +315,6 @@ fn credential_store(state: &StateDirArg) -> Result<Value, String> {
             .ok()
             .map(|m| format!("{:04o}", m.permissions().mode() & 0o7777))
     };
-    // Windows: no mode bits; the file's ACL is the user profile's.
     #[cfg(windows)]
     let mode: Option<String> = None;
     Ok(json!({ "kind": "file", "path": path.display().to_string(), "mode": mode }))
@@ -457,8 +436,6 @@ fn test(args: &TestArgs, out: &mut dyn Write) -> Result<i32, String> {
     Ok(i32::from(failed))
 }
 
-// --- peer -----------------------------------------------------------------------
-
 #[derive(Debug, clap::Args)]
 pub(crate) struct PeerArgs {
     #[command(subcommand)]
@@ -518,8 +495,6 @@ pub(crate) fn peer(args: &PeerArgs, out: &mut dyn Write, err: &mut dyn Write) ->
     }
 }
 
-/// The running hub for the state dir (so its live store changes), or
-/// `None`: the file is edited directly.
 fn running(state: &StateDirArg) -> Result<(std::path::PathBuf, Option<Endpoint>), String> {
     let dir = resolve_state_dir(state)?;
     crate::paths::ensure_private_dir(&dir)

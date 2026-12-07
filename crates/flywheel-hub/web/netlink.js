@@ -1,48 +1,24 @@
-// flywheel hub: how good the link to the hub is, and lite mode.
-//
-// Lite mode is for a weak link (a phone on cellular): terminal sockets
-// ask the hub for at most FPS updates a second (screen diffs once output
-// outruns the link; protocol: docs/hub/api.md), hidden panes get none,
-// and fetches nothing on screen needs (usage rollups, the flywheel panel's
-// summaries, session re-lists beyond one per RELIST_MS) wait. The setting
-// (Settings > Terminal, the header's lite pill) is auto, on, or off,
-// per device; auto turns lite on when the browser says the connection is
-// slow (Network Information API, where there is one) or what this page
-// measures is: round trips (input acknowledged, a socket's first answer)
-// and transfer rates (snapshots, the page itself), with hysteresis. One
-// stall is not a slow link: acks arriving together count once, round
-// trips alone need MIN_RTT_SAMPLES, and a fast transfer rate outvotes them.
 "use strict";
 
 window.FwHubNet = function (ctx) {
   const FPS = 4;
-  // Round trips: slow from SLOW_RTT_MS (median of the last few), fast
-  // again under FAST_RTT_MS.
   const SLOW_RTT_MS = 300;
   const FAST_RTT_MS = 150;
-  // Transfers of at least MIN_SAMPLE bytes: slow under SLOW_BPS bytes a
-  // second, fast again over FAST_BPS.
   const MIN_SAMPLE = 24 * 1024;
   const SLOW_BPS = 64 * 1024;
   const FAST_BPS = 256 * 1024;
   const SAMPLES = 7;
   const MIN_RTT_SAMPLES = 3;
-  // Round trips ending within this of the one before are one sample
-  // (what a stall acknowledges at once when it ends).
   const BURST_MS = 100;
-  // Deferred fetches run at most this often while lite.
   const DEFERRED_MS = 60000;
-  // While lite, session lists are re-read at most this often.
   const RELIST_MS = 3000;
 
-  // A link measured slow is assumed slow for a while after a reload.
   const REMEMBER_MS = 10 * 60 * 1000;
   const REMEMBER_KEY = "fw-hub-net-slow";
 
   const rtts = [];
-  let rate = null; // bytes a second, the last transfer measured
+  let rate = null;
   let rateAt = 0;
-  // A transfer rate measured longer ago than this no longer counts.
   const RATE_FOR_MS = 5 * 60 * 1000;
   let measuredSlow = (() => {
     try {
@@ -56,11 +32,10 @@ window.FwHubNet = function (ctx) {
       if (measuredSlow) localStorage.setItem(REMEMBER_KEY, String(Date.now()));
       else localStorage.removeItem(REMEMBER_KEY);
     } catch (_) {
-      // Private mode: measured afresh on every load.
     }
   }
   const listeners = new Set();
-  const deferred = new Map(); // key -> fn, run when lite ends (or every DEFERRED_MS)
+  const deferred = new Map();
   let shown = null;
 
   const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection || null;
@@ -92,7 +67,6 @@ window.FwHubNet = function (ctx) {
     changed();
   }
 
-  // "auto" | "on" | "off" (this device's choice; Settings > Terminal).
   function pref() {
     const value = ctx.prefs.get("terminal.lite", "auto");
     return ["auto", "on", "off"].includes(value) ? value : "auto";
@@ -134,8 +108,6 @@ window.FwHubNet = function (ctx) {
     if (deferred.size && lite()) flushDeferred();
   }, DEFERRED_MS);
 
-  // Run `fn` now, or (lite) once lite ends or the next DEFERRED_MS tick;
-  // a later `fn` with the same key replaces a waiting one.
   function defer(key, fn) {
     if (!lite()) {
       fn();
@@ -144,7 +116,6 @@ window.FwHubNet = function (ctx) {
     deferred.set(key, fn);
   }
 
-  // A session re-list: at once, or (lite) at most one per RELIST_MS.
   let relistAt = 0;
   let relistTimer = 0;
   function relist(fn) {
@@ -180,8 +151,6 @@ window.FwHubNet = function (ctx) {
     remeasure();
   }
 
-  // The page itself: how long its first answer took (a round trip), and
-  // how fast the larger assets came (when they came over the network).
   function measurePage() {
     try {
       const [nav] = performance.getEntriesByType("navigation");
@@ -191,7 +160,6 @@ window.FwHubNet = function (ctx) {
         if (entry.transferSize >= MIN_SAMPLE && ms > 0) noteTransfer(entry.transferSize, ms);
       }
     } catch (_) {
-      // No timing API: the sockets' measures still count.
     }
   }
 
@@ -200,8 +168,6 @@ window.FwHubNet = function (ctx) {
     if (ids.includes("terminal.lite")) changed();
   });
 
-  // Lite on or off for this device from the header pill: the opposite of
-  // what is in force (auto's measure stays for when it is set back).
   function toggle() {
     ctx.prefs.set("terminal.lite", lite() ? "off" : "on", { device: true });
     changed();
@@ -233,9 +199,7 @@ window.FwHubNet = function (ctx) {
     relist,
     noteRtt,
     noteTransfer,
-    // Fetches waiting for lite to end (or the next DEFERRED_MS tick).
     pending: () => deferred.size,
-    // Whether auto would pick lite (what was measured, or the browser says).
     slowLink: autoSlow,
     onChange: (fn) => listeners.add(fn),
   };

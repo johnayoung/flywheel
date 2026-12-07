@@ -1,22 +1,11 @@
-//! The answer to the operator's last prompt, pinned (backlog #17): a turn
-//! the operator started (their prompt, not a relay, a watch, or another
-//! agent's message) leaves its closing message on the session's record
-//! (`answer`), so the reply to what they asked stays in view instead of
-//! scrolling away under later turns. The session view shows it in a strip
-//! the operator can fold or dismiss; `fw hub ls --json` and the session API
-//! carry it.
-
 use super::Hub;
 use crate::holds::{self, Sender};
 use crate::state::LastAnswer;
 use std::sync::PoisonError;
 
-/// The pinned prompt is kept to this many characters.
 const PROMPT_CHARS: usize = 200;
 
 impl Hub {
-    /// Session `session` took prompt `prompt`: its turn is the operator's
-    /// (its closing message becomes the pinned answer) or not.
     pub(crate) fn note_answer_prompt(&self, session: &str, prompt: &str) {
         let operator = {
             let store = self.store();
@@ -38,8 +27,6 @@ impl Hub {
         }
     }
 
-    /// Session `session`'s turn ended with `ending` (its closing message,
-    /// scrubbed and capped): pinned when the operator started that turn.
     pub(crate) fn note_answer_end(&self, session: &str, ending: Option<&str>) {
         let prompt = self
             .operator_turns
@@ -63,7 +50,6 @@ impl Hub {
         }
     }
 
-    /// The turn ended without an answer (it failed): nothing to pin.
     pub(crate) fn note_answer_failed(&self, session: &str) {
         self.operator_turns
             .lock()

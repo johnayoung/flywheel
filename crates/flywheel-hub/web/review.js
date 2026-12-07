@@ -1,40 +1,25 @@
-// flywheel hub: Review -- a session's git work from anywhere. The branch
-// against its base (commits; changed files with +/- counts and per-file
-// diffs, unified or side by side), the working tree apart (conflicts,
-// staged, unstaged, untracked), and guarded actions: commit all, push,
-// open a pull request (gh), rebase onto the base, merge into the base in
-// the main checkout, then remove the worktree. Every action is planned
-// first (dry run: the exact commands, what they touch, why not) and runs
-// only with that plan's fingerprint. A drawer over the terminal on
-// desktop, a full-screen sheet on phones. app-base.js creates it with its
-// helpers; protocol: GET /api/sessions/{id}/review, .../review/diff,
-// POST .../review/{commit,push,pr,rebase,merge,ask}.
 "use strict";
 
 window.FwHubReview = function (ctx) {
   const { $, el, icon, api, state, sessionById, toast, age } = ctx;
 
-  // Diff lines shown before a file's card is collapsed by default.
   const LARGE_LINES = 400;
-  // Cards opened at once when a tab opens (desktop), by changed lines.
   const AUTO_OPEN_LINES = 600;
   const MODE_KEY = "fw-hub.review-mode";
   const DRAFT_KEY = "fw-hub.review-drafts";
-  // After asking the agent for a message: how long its answer is waited
-  // for, and how often its suggested blocks are checked.
   const ASK_WAIT_MS = 180000;
   const ASK_POLL_MS = 2000;
 
   const ui = {
-    id: null, // the session whose review is open
-    attachedAt: null, // the attached session when it opened
+    id: null,
+    attachedAt: null,
     data: null,
     error: "",
     loading: false,
     seq: 0,
-    tab: null, // "commits" | "changes" | "work"
-    files: new Map(), // key -> {open, page, lines, next, loading, error, total, truncated, binary}
-    badge: "", // the session's git badge when last read
+    tab: null,
+    files: new Map(),
+    badge: "",
     refreshTimer: null,
     mode: (() => {
       try {
@@ -47,18 +32,13 @@ window.FwHubReview = function (ctx) {
 
   const phone = () => window.matchMedia("(max-width: 760px)").matches;
   const wide = () => window.matchMedia("(min-width: 1000px)").matches;
-  // replaceChildren, skipping the null / false a conditional child gives.
   const fill = (node, ...children) => node.replaceChildren(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
   const { plural } = window.FwHubFmt;
-  // Shortcut hints follow the keymap ("" when unbound).
   const withKey = (text, id) => window.FwHubFmt.withKey(text, ctx.keyOf(id));
   const drawer = $("#review");
   const body = $("#rv-body");
 
-  // --- data --------------------------------------------------------------
-
   function badgeOf(session) {
-    // Its pull request's number and state too: Open PR follows it.
     const pr = session && session.pr ? [session.pr.number, session.pr.state] : null;
     return session && session.git ? JSON.stringify([session.git, pr]) : "";
   }
@@ -76,7 +56,6 @@ window.FwHubReview = function (ctx) {
       ui.data = data;
       ui.error = "";
       ui.badge = badgeOf(sessionById(id));
-      // A changed tree: diffs read before are stale.
       if (!before || JSON.stringify(fileKeys(before)) !== JSON.stringify(fileKeys(data)) || before.head !== data.head) {
         for (const [key, file] of ui.files) {
           if (file.open) ui.files.set(key, { open: true });
@@ -111,14 +90,10 @@ window.FwHubReview = function (ctx) {
     return "commits";
   }
 
-  // --- open / close ---------------------------------------------------------
-
   function reviewable(session) {
     return !!session && (!!session.git || !!session.worktree);
   }
 
-  // `follow`: re-targeted to the newly attached session (keep the focus
-  // where it is).
   function open(id, follow = false) {
     const session = sessionById(id);
     if (!reviewable(session)) return;
@@ -128,9 +103,6 @@ window.FwHubReview = function (ctx) {
       ui.files = new Map();
     }
     ui.id = id;
-    // What was attached when it opened: leaving that for the start screen
-    // closes it (opened with nothing attached, from a fan-out board, it
-    // stays).
     ui.attachedAt = state.attached;
     ui.error = "";
     ctx.onOpen();
@@ -180,15 +152,9 @@ window.FwHubReview = function (ctx) {
     pill.title = withKey(`Review ${git && git.branch ? git.branch : "this branch"}${git && git.against ? ` against ${git.against}` : ""}`, "review.toggle");
   }
 
-  // The session's badge moved (a commit, an edit): read the review again,
-  // a moment later so a burst coalesces.
   function render() {
     renderPill();
     if (!ui.id) return;
-    // The attached session changed under the drawer (a hash link, a
-    // notification, the palette, a companion flip): its actions must
-    // never act on a session the user has left. A phone's full-screen
-    // sheet closes; the desktop drawer follows the new session.
     if (state.attached && state.attached !== ui.id) {
       if (!phone() && reviewable(sessionById(state.attached))) open(state.attached, true);
       else close();
@@ -210,8 +176,6 @@ window.FwHubReview = function (ctx) {
       ui.refreshTimer = setTimeout(() => load(true), 400);
     }
   }
-
-  // --- drawer ---------------------------------------------------------------
 
   function renderDrawer() {
     drawer.hidden = !ui.id;
@@ -253,7 +217,6 @@ window.FwHubReview = function (ctx) {
     renderActions(data);
     const scroll = body.scrollTop;
     const peer = ctx.handoff && (data.mergeable || data.base) ? ctx.handoff().reviewPanel(session) : null;
-    // A branch: its pull request and CI (pr.js).
     const pr = ctx.pr && data.branch ? ctx.pr().panel(session) : null;
     fill(body, pr, peer, ...renderTab(data));
     body.scrollTop = scroll;
@@ -299,7 +262,6 @@ window.FwHubReview = function (ctx) {
                 try {
                   localStorage.setItem(MODE_KEY, mode);
                 } catch (_) {
-                  // Private mode: the choice lasts this page.
                 }
                 renderDrawer();
               },
@@ -424,13 +386,10 @@ window.FwHubReview = function (ctx) {
     return out;
   }
 
-  // --- file cards and diffs ---------------------------------------------------
-
   const keyOf = (scope, f) => `${scope}:${f.old_path || ""}:${f.path}`;
   const changed = (f) => (f.insertions || 0) + (f.deletions || 0);
   const large = (f) => f.binary || changed(f) > LARGE_LINES;
 
-  // Open the first small files of a list (desktop, once per key).
   function autoOpen(scope, files) {
     if (phone()) return;
     let budget = AUTO_OPEN_LINES;
@@ -484,7 +443,6 @@ window.FwHubReview = function (ctx) {
       icon("chev"),
     );
     const card = el("article", { className: `rv-file${file.open ? " open" : ""}`, dataset: { key } }, head);
-    // Open but unread (just opened, or the tree changed under it).
     if (file.open && !file.lines && !file.loading && !file.error) fetchDiff(scope, f, 0);
     if (file.open) card.append(renderDiff(scope, f, file));
     if (file.open && scope === "committed" && ctx.handoff && !f.binary) {
@@ -571,11 +529,6 @@ window.FwHubReview = function (ctx) {
     return box;
   }
 
-  // Patch lines -> meta notes and rows {kind: hunk|ctx|add|del|note, old, new, text}.
-  // A conflicted file comes as git's combined diff (`diff --cc`, `@@@`
-  // hunks, one marker column per side): a line any side adds is an add,
-  // one the result drops a del; line numbers are the first side's and the
-  // result's.
   function parse(lines) {
     const meta = [];
     const rows = [];
@@ -636,7 +589,6 @@ window.FwHubReview = function (ctx) {
     return out;
   }
 
-  // Side by side: deletions beside the additions that replace them.
   function splitView(rows, lang) {
     const out = el("div", { className: "rv-code rv-split" });
     const half = (kind, no, text) =>
@@ -668,8 +620,6 @@ window.FwHubReview = function (ctx) {
     }
     return out;
   }
-
-  // --- syntax colouring (cheap: one regex pass per line) -----------------------
 
   const KEYWORDS = {
     rust: "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while",
@@ -739,8 +689,6 @@ window.FwHubReview = function (ctx) {
     return out;
   }
 
-  // --- actions -----------------------------------------------------------------
-
   function renderActions(data) {
     const worktree = data.mergeable;
     const button = (label, action, opts = {}) =>
@@ -755,8 +703,6 @@ window.FwHubReview = function (ctx) {
       });
     const pushed = data.upstream && !data.upstream.ahead && !data.upstream.behind;
     const noRemote = Array.isArray(data.remotes) && !data.remotes.length;
-    // A pull request open (or merged) from this branch already: another
-    // would be a duplicate.
     const brief = (sessionById(ui.id) || {}).pr;
     const hasPr = !!brief && (brief.state === "open" || brief.state === "draft" || brief.state === "merged");
     const prTitle = noRemote
@@ -777,8 +723,6 @@ window.FwHubReview = function (ctx) {
       list.push(button("Rebase onto base…", "rebase", { ghost: true, disabled: !data.behind || !!data.operation, title: data.behind ? `Replay onto ${data.base && data.base.name}` : "Already on top of the base" }));
       const fo = data.fanout;
       if (fo && !fo.winner) {
-        // A fan-out candidate lands through Pick winner (it merges only
-        // the commit that passed the graders), never this merge.
         list.push(el("button", {
           type: "button",
           className: "slab rv-act",
@@ -805,12 +749,10 @@ window.FwHubReview = function (ctx) {
         onclick: () => ctx.handoff().sendDiff(ui.id),
       }));
     }
-    // Phones: what can run now comes first.
     if (phone()) list.sort((x, y) => Number(x.disabled) - Number(y.disabled));
     fill($("#rv-actions"), ...list);
   }
 
-  // The action sheet.
   const sheet = $("#dlg-review");
   const sheetBody = $("#rva-body");
   const okButton = $("#rva-ok");
@@ -823,9 +765,9 @@ window.FwHubReview = function (ctx) {
     done: false,
     timer: null,
     fields: {},
-    after: null, // the button the outcome offers next
-    then: null, // the action to plan after this one succeeds (rebase, then merge)
-    stay: false, // `after` plans in this sheet instead of closing it
+    after: null,
+    then: null,
+    stay: false,
   };
 
   sheet.addEventListener("close", () => {
@@ -858,14 +800,11 @@ window.FwHubReview = function (ctx) {
     try {
       localStorage.setItem(DRAFT_KEY, JSON.stringify(all));
     } catch (_) {
-      // Storage full or off: the draft lives in the field only.
     }
   }
 
   function requestBody(action) {
     const f = act.fields;
-    // `exclude` once a box was changed; until then the hub's defaults
-    // (what looks generated or secret is left out).
     if (action === "commit") return { message: f.message ? f.message.value : "", exclude: act.exclude || undefined };
     if (action === "push") return { remote: f.remote && f.remote.value ? f.remote.value : undefined };
     if (action === "pr") {
@@ -945,8 +884,6 @@ window.FwHubReview = function (ctx) {
       return out;
     }
     if (action === "pr") {
-      // The plan (and its fingerprint) covers the title, body, base and
-      // draft: what runs is what is shown.
       f.title = el("input", { type: "text", maxLength: 256, oninput: () => replan(400), autocomplete: "off" });
       f.body = el("textarea", { rows: 6, className: "rva-text", oninput: () => replan(400) });
       f.base = el("input", { type: "text", placeholder: "the base branch", oninput: () => replan(400), autocomplete: "off", spellcheck: false });
@@ -974,9 +911,6 @@ window.FwHubReview = function (ctx) {
     return [];
   }
 
-  // A field changed: the plan shown (and its fingerprint, which covers the
-  // fields) is stale at once, so Confirm never sends it; the new one is
-  // fetched after `delay`.
   function replan(delay) {
     clearTimeout(act.timer);
     act.seq++;
@@ -988,8 +922,6 @@ window.FwHubReview = function (ctx) {
     }, delay);
   }
 
-  // Confirm from the keyboard (Ctrl Enter) right after typing: plan the
-  // fields as they are now, then confirm that plan.
   async function confirmNow() {
     if (act.timer) {
       clearTimeout(act.timer);
@@ -1018,7 +950,6 @@ window.FwHubReview = function (ctx) {
     if (seq !== act.seq || act.action !== action) return;
     act.plan = plan;
     if (action === "pr" && plan.defaults && !act.prFilled) {
-      // The offered title and body, once; the user's edits are kept.
       const f = act.fields;
       act.prFilled = true;
       f.title.value = plan.defaults.title;
@@ -1034,7 +965,6 @@ window.FwHubReview = function (ctx) {
     const details = plan.details || [];
     const shown = details.slice(0, 40);
     const commands = plan.commands.map((c) => c.display).join("\n");
-    // A summary that only repeats the dialog's title says nothing.
     const title = TITLES[act.action] && TITLES[act.action][1];
     fill(box,
       plan.summary && plan.summary !== title ? el("p", { className: "rva-summary", textContent: plan.summary }) : null,
@@ -1063,9 +993,6 @@ window.FwHubReview = function (ctx) {
     );
   }
 
-  // Commit all: files that look like build output or secrets (left out
-  // unless unchecked) or may be build output (dist/, build/) or are large
-  // (kept unless checked), one box each.
   const SUSPECT = { generated: "build output", build: "maybe build output", secret: "secret", personal: "personal agent settings", junk: "OS or log file", large: "5 MiB or more" };
   function suspectList(plan) {
     const suspects = plan.suspects || [];
@@ -1080,10 +1007,6 @@ window.FwHubReview = function (ctx) {
           replan(0);
         },
       });
-      // The tail of a long path tells rows apart: the directory part
-      // gives way from its start ("…/deep/dir/"), the name stays whole.
-      // (Right-to-left only to put the cut at the start; generated marks
-      // keep its slashes in place, and out of a copy.)
       const cut = s.path.replace(/\/$/, "").lastIndexOf("/") + 1;
       const kind = (SUSPECT[s.kind] || s.kind) + (s.files > 1 ? ` · ${s.files} files` : "");
       const path = el(
@@ -1102,8 +1025,6 @@ window.FwHubReview = function (ctx) {
     );
   }
 
-  // Merge: what the branch adds that looks like a secret, personal
-  // settings, or build output is refused unless landed on purpose.
   function landSuspects(suspects) {
     const held = suspects.filter((s) => s.excluded);
     if (!held.length) return null;
@@ -1127,12 +1048,9 @@ window.FwHubReview = function (ctx) {
   }
 
   function planLater(action) {
-    // From inside the sheet: replace its content with the new action, and
-    // come back to this one once it succeeds.
     plan(action, act.action);
   }
 
-  // The commit dialog, nothing typed yet: a hint, not an error.
   function emptyMessage(plan) {
     const f = act.fields;
     return act.action === "commit" && f.message && !f.message.value.trim() && /commit message/.test(plan.refusal || "");
@@ -1179,7 +1097,6 @@ window.FwHubReview = function (ctx) {
         const box = $("#rva-plan");
         const shown = el("p", { className: "rva-refusal", textContent: error.message });
         box.append(shown);
-        // Below the plan: brought into view, not left under the fold.
         shown.scrollIntoView({ block: "nearest" });
         syncOk();
       }
@@ -1202,7 +1119,6 @@ window.FwHubReview = function (ctx) {
     if (report.ok && act.then) {
       const next = act.then;
       okButton.textContent = `${TITLES[next][1]}…`;
-      // Planned in the same sheet (closing it would cancel the new plan).
       act.after = () => plan(next);
       act.stay = true;
     }
@@ -1228,8 +1144,6 @@ window.FwHubReview = function (ctx) {
       okButton.textContent = `Ask ${ui.data.agent.name} to resolve…`;
       act.after = () => askAgent("resolve_conflicts");
     }
-    // Done is the only way out, unless the outcome offers a next step
-    // (then Close declines it; a merge's "Keep it" already does).
     const declined = offer.some((n) => n.tagName === "BUTTON");
     if (act.after && !declined) {
       cancelButton.hidden = false;
@@ -1257,8 +1171,6 @@ window.FwHubReview = function (ctx) {
     okButton.focus();
   }
 
-  // --- asking the agent -----------------------------------------------------------
-
   const watch = { timer: null, until: 0, since: 0, agent: null };
 
   function stopAskWatch() {
@@ -1266,8 +1178,6 @@ window.FwHubReview = function (ctx) {
     watch.timer = null;
   }
 
-  // The agent's newest code block that is not a shell command (a commit
-  // message is prose: a ```sh block is never one).
   async function newestBlock(agentId) {
     const list = await api("GET", `/api/sessions/${agentId}/commands?all=true&limit=20`);
     return (list.commands || []).find((c) => !c.shell) || null;
@@ -1299,7 +1209,6 @@ window.FwHubReview = function (ctx) {
       return;
     }
     if (kind === "commit_message") {
-      // Fill the message in once the agent answers with a new block.
       watch.agent = plan.agent.id;
       watch.since = before ? before.seq : -1;
       watch.until = Date.now() + ASK_WAIT_MS;
@@ -1323,7 +1232,6 @@ window.FwHubReview = function (ctx) {
         return;
       }
     } catch (_) {
-      // Retried on the next tick.
     }
     watch.timer = setTimeout(pollAgent, ASK_POLL_MS);
   }
@@ -1348,8 +1256,6 @@ window.FwHubReview = function (ctx) {
       toast(error.message, { tone: "bad" });
     }
   }
-
-  // --- palette ---------------------------------------------------------------------
 
   function paletteItems(cmd) {
     const session = sessionById(state.attached);

@@ -22,7 +22,6 @@ pub(crate) fn git(dir: &Path, args: &[&str]) {
     );
 }
 
-/// A Cargo repo at `root/repo` on `main` with `target/` ignored.
 pub(crate) fn repo(root: &Path) -> PathBuf {
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -34,8 +33,6 @@ pub(crate) fn repo(root: &Path) -> PathBuf {
     repo.canonical().unwrap()
 }
 
-/// A worktree `name` of `repo` with a `target/` of `bytes` and an ignored
-/// cache; `unmerged`: one commit `main` lacks.
 pub(crate) fn worktree(repo: &Path, name: &str, unmerged: bool, bytes: usize) -> PathBuf {
     let path = repo.parent().unwrap().join("repo.worktrees").join(name);
     git(
@@ -54,7 +51,6 @@ pub(crate) fn worktree(repo: &Path, name: &str, unmerged: bool, bytes: usize) ->
     path.canonical().unwrap()
 }
 
-/// Set the modification time of everything under `dir` to `secs` ago.
 pub(crate) fn age(dir: &Path, secs: u64) {
     let when = SystemTime::now() - Duration::from_secs(secs);
     let mut stack = vec![dir.to_path_buf()];
@@ -147,7 +143,6 @@ fn a_process_that_starts_in_a_candidate_before_deletion_keeps_it() {
     let mut report = survey(&look(&repos, &nobody, true));
     let listed: Vec<&Path> = report.candidates.iter().map(|c| c.path.as_path()).collect();
     assert_eq!(listed, [b.as_path(), a.as_path()], "oldest first");
-    // Between the listing and the deletion, a process starts in `a`.
     let mut child = Command::new("sleep")
         .arg("60")
         .current_dir(a.join(".cache"))
@@ -166,7 +161,6 @@ fn a_process_that_starts_in_a_candidate_before_deletion_keeps_it() {
     assert_eq!(report.skipped[0].path, a);
     assert_eq!(report.skipped[0].reason, Reason::Process);
     assert!(report.skipped[0].detail.contains("sleep"), "{report:#?}");
-    // A session that appears in `a` is seen the same way.
     let a2 = a.clone();
     let in_a = move |p: &Path| (p == a2).then(|| "late (s1)".to_owned());
     let mut report = survey(&look(&repos, &nobody, true));
@@ -275,12 +269,9 @@ fn a_keep_until_keeps_the_worktree_until_then_and_not_after() {
     let report = survey(&look(&repos, &nobody, true));
     assert_eq!(report.candidates.len(), 1, "{report:#?}");
     assert_eq!(report.candidates[0].path, w);
-    // Not the top of a work tree: refused.
     assert!(write_keep(&w.join(".cache"), None).is_err());
 }
 
-/// The tmpfs a watermark sweep runs on is mounted in a user and mount
-/// namespace of its own: this test runs the inner one there.
 #[test]
 fn the_watermark_sweep_deletes_oldest_first_until_under_the_low_mark() {
     let has_unshare = Command::new("unshare")
@@ -335,10 +326,8 @@ fn watermark_on_a_small_tmpfs() {
         .map(|n| worktree(&repo, n, false, 200 * 1024))
         .collect();
     for (i, w) in trees.iter().enumerate() {
-        // w1 the oldest.
         age(&w.join("target"), (10 - i as u64) * DAY);
     }
-    // Fill the disk to 92% used.
     let d = disk::disk_use(&root).unwrap();
     let all = d.used_bytes + d.free_bytes;
     let want = all * 92 / 100;
@@ -365,7 +354,6 @@ fn watermark_on_a_small_tmpfs() {
     let after = disk::disk_use(&root).unwrap();
     assert!(after.used_pct < 85.0, "{after:?}");
     assert!(trees[2].join("target").exists() && trees[3].join("target").exists());
-    // Past the high mark with nothing left: short.
     std::fs::write(root.join("filler2"), vec![1u8; 400 * 1024]).unwrap();
     for w in &trees[2..] {
         write_keep(w, None).unwrap();

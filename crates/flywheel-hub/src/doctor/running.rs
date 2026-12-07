@@ -1,6 +1,3 @@
-//! The running hub: read the state dir's serve lock without taking it, and
-//! whether that hub is this binary.
-
 use super::{Check, Level};
 #[cfg(unix)]
 use std::ffi::OsStr;
@@ -10,7 +7,6 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::time::Duration;
 
-/// The hub serving the state dir, read without touching anything.
 #[derive(Debug, Clone)]
 pub struct Running {
     pub pid: u32,
@@ -18,25 +14,18 @@ pub struct Running {
     pub port: u16,
     pub version: Option<String>,
     pub binary: Option<PathBuf>,
-    /// Its environment's `PATH` (what its sessions resolve agents with).
     pub path: Option<OsString>,
 }
 
-/// The hub serving `dir`: its runtime file, believed only while its serve
-/// lock is held. Observed, never taken: a probe lock (even a shared one)
-/// would make a `fw hub start` racing it think another hub holds the dir.
 pub(crate) fn running_hub(dir: &Path) -> Option<Running> {
     let info = crate::remote::RuntimeInfo::read(dir).ok().flatten()?;
     let held = match hub_holds_lock(info.pid, &dir.join(crate::remote::LOCK_FILE)) {
         Some(held) => held,
-        // No `/proc` to read: the recorded process being alive.
         None => crate::daemon::process_alive(info.pid),
     };
     if !held {
-        // A stale file from a hub that died.
         return None;
     }
-    // How it runs comes over the handoff socket (unix); unknown elsewhere.
     #[cfg(unix)]
     let (version, binary) = crate::handoff::describe_within(dir, Duration::from_secs(2))
         .map_or((None, None), |d| (Some(d.version), d.binary));
@@ -52,10 +41,6 @@ pub(crate) fn running_hub(dir: &Path) -> Option<Running> {
     })
 }
 
-/// Whether process `pid` holds a `flock` on `path`: one of its open files
-/// is `path` and its `fdinfo` lists a lock (Linux). `None` where `/proc`
-/// cannot tell. (`/proc/locks` will not do: it hides a lock whose taker
-/// has exited, and a handed-off hub holds the lock its predecessor took.)
 #[cfg(not(unix))]
 pub(crate) fn hub_holds_lock(_pid: u32, _path: &Path) -> Option<bool> {
     None
@@ -85,7 +70,6 @@ pub(crate) fn hub_holds_lock(pid: u32, path: &Path) -> Option<bool> {
     Some(false)
 }
 
-/// Whether an `fdinfo` text lists a `flock` (`lock:\t1: FLOCK ...`).
 pub fn fdinfo_has_flock(info: &str) -> bool {
     info.lines().any(|line| {
         line.strip_prefix("lock:")
@@ -93,13 +77,11 @@ pub fn fdinfo_has_flock(info: &str) -> bool {
     })
 }
 
-/// `PATH` of another process: unknown off unix.
 #[cfg(not(unix))]
 fn process_path(_pid: u32) -> Option<OsString> {
     None
 }
 
-/// `PATH` from `/proc/<pid>/environ` (Linux; same user).
 #[cfg(unix)]
 fn process_path(pid: u32) -> Option<OsString> {
     use std::os::unix::ffi::OsStrExt;

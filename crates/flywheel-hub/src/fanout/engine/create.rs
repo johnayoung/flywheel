@@ -1,6 +1,3 @@
-//! Launching a fan-out: one base commit, a worktree and an agent per
-//! candidate, all or nothing.
-
 use super::{Fanouts, conflict, invalid};
 use crate::fanout::facts::{self};
 use crate::fanout::{Candidate, CreateFanout, Fanout, FanoutView, task_name};
@@ -10,9 +7,6 @@ use crate::util::Canonical;
 use chrono::Utc;
 
 impl Fanouts {
-    /// Launch a fan-out: every candidate's worktree cut from one commit of
-    /// the base branch, its agent started on the prompt. All or nothing:
-    /// a failure removes what was started.
     pub fn create(&self, request: CreateFanout) -> Result<FanoutView, HubError> {
         let hub = self.hub()?;
         let valid = request.validated().map_err(invalid)?;
@@ -97,10 +91,6 @@ impl Fanouts {
         let sent = super::sent_prompt(&valid.prompt, request.commit_instruction);
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut started: Vec<SessionView> = Vec::new();
-        // A launch that fails part-way takes back everything it started:
-        // the sessions, their worktrees, and the branches cut for them
-        // (whatever an agent committed there in the meantime is not any
-        // fan-out's work).
         let undo = |started: &[SessionView]| {
             for view in started {
                 let _ = hub.remove_session_with(
@@ -122,7 +112,6 @@ impl Fanouts {
         for (i, (kind, launch)) in valid.candidates.iter().enumerate() {
             let label = format!("c{}", i + 1);
             let task = task_name(&named, tag, &label);
-            // The label first: a sidebar cuts long names at the end.
             let session_name = format!(
                 "{label}-{}",
                 task.strip_suffix(&format!("-{label}")).unwrap_or(&task)
@@ -138,8 +127,6 @@ impl Fanouts {
                 worktree: Some(NewWorktree {
                     task,
                     base: Some(base.clone()),
-                    // Cut at the commit read above, whatever the base does
-                    // meanwhile: every candidate starts from it.
                     at: Some(base_sha.clone()),
                 }),
                 prompt: Some(sent.clone()),
@@ -173,8 +160,6 @@ impl Fanouts {
                 label,
                 session_id: view.record.id.clone(),
                 kind: *kind,
-                // As launched: hub.toml's [agents.*] defaults fill what the
-                // request left unset.
                 launch: view.record.launch.clone().unwrap_or_default(),
                 worktree,
                 pending: None,
@@ -184,8 +169,6 @@ impl Fanouts {
                 cleaned: None,
             });
         }
-        // Names resolve fan-outs (`fw hub fanout show NAME`): a second
-        // fan-out of the same task or prompt gets `<name>-2`, and so on.
         let name = {
             let store = hub.store();
             let taken: Vec<&str> = store.fanouts().iter().map(|f| f.name.as_str()).collect();
@@ -211,8 +194,6 @@ impl Fanouts {
             promoted: Vec::new(),
             seen_graded_at: None,
         };
-        // Bound first: an `if let` keeps its scrutinee's store guard through
-        // the block, and the undo removes sessions (it takes the store).
         let inserted = hub.store().insert_fanout(fanout.clone());
         if let Err(e) = inserted {
             undo(&started);
@@ -241,7 +222,6 @@ impl Fanouts {
                 .join(", ")
         );
         hub.emit(HubEvent::Fanout { id: id.clone() });
-        // A fast agent may have finished before the record existed.
         for candidate in &fanout.candidates {
             self.on_turn(&candidate.session_id);
         }

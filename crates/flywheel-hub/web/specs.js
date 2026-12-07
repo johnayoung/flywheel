@@ -1,14 +1,3 @@
-// flywheel hub: the Specs view (spec 00096 M1). A second top-level view
-// beside Sessions (the tabs under the brand; ` switches): type a request,
-// a spec session reads the code and asks what it cannot settle
-// (spec_ask), one question at a time; your answers go back to it as its
-// next prompt; it writes the spec (spec_draft), shown inline; Approve
-// locks and exports it. Everything shown comes from the hub: the page
-// keeps only what you are looking at (which spec, which question, an open
-// discussion). A session that stopped shows as one line in the header,
-// with Resume. Protocol: GET/POST /api/specs, GET /api/specs/{id},
-// POST /api/specs/{id}/{answer|discuss|submit|approve|resume}; the
-// events socket's {type:"spec", id} says one changed.
 "use strict";
 
 window.FwHubSpecs = function (ctx) {
@@ -18,22 +7,15 @@ window.FwHubSpecs = function (ctx) {
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
   const ui = {
-    // Sessions first on every load: a restored session opens there.
     view: "sessions",
-    // The spec shown: its id, `pending:<session>` (started, no question
-    // yet), or null (a new spec).
     active: store.get("specs-active", null),
     list: [],
     records: new Map(),
-    // Per spec: answers given here and not yet saved (qid -> answer).
     saving: new Map(),
-    // Specs started from this browser whose session has not asked yet.
     pending: store.get("specs-pending", []),
-    // Per spec: the question showing, spec or questions, editing answers.
     tab: {},
     pane: {},
     edit: {},
-    // Per spec: the last delivery to its session that failed (its error).
     undelivered: {},
     discuss: null,
     cursor: null,
@@ -42,8 +24,6 @@ window.FwHubSpecs = function (ctx) {
     folder: null,
     busy: false,
   };
-
-  // --- mount ------------------------------------------------------------
 
   const tabs = document.createElement("nav");
   tabs.className = "rv-tabs sp-switch";
@@ -65,8 +45,6 @@ window.FwHubSpecs = function (ctx) {
   };
   const paint = (root, html) => morph(root, frag(html));
 
-  // --- data -------------------------------------------------------------
-
   const pendingKey = (p) => `pending:${p.session}`;
   const pendingOf = (key) => ui.pending.find((p) => pendingKey(p) === key) || null;
   const savePending = () => store.set("specs-pending", ui.pending);
@@ -82,7 +60,6 @@ window.FwHubSpecs = function (ctx) {
     } catch (_) {
       return;
     }
-    // A started spec's first question makes its row: the pending entry goes.
     const before = ui.pending.length;
     ui.pending = ui.pending.filter((p) => {
       const row = ui.list.find((s) => s.session === p.session);
@@ -91,8 +68,6 @@ window.FwHubSpecs = function (ctx) {
     });
     if (ui.pending.length !== before) savePending();
     if (ui.active && !ui.active.startsWith("pending:") && !ui.list.some((s) => s.id === ui.active)) setActive(null);
-    // A spec shown that this page has not read yet (a pending one that
-    // just asked): read it.
     if (ui.active && !ui.active.startsWith("pending:") && !ui.records.has(ui.active)) loadRecord(ui.active);
     render();
     if (ctx.rerender) ctx.rerender();
@@ -108,9 +83,6 @@ window.FwHubSpecs = function (ctx) {
     render();
   }
 
-  // Store a spec as the hub sent it, over the answers still queued to
-  // save (so a reply to an earlier answer never blanks a later pick), and
-  // keeping the size's landed-spec history if a verb's reply omits it.
   function keep(id, out) {
     const prev = ui.records.get(id);
     if (out.history === undefined && prev && prev.history !== undefined) out.history = prev.history;
@@ -131,14 +103,11 @@ window.FwHubSpecs = function (ctx) {
     const b = (r.batches || []).find((x) => x.batch === q.batch);
     return b ? b.submitted_at : null;
   };
-  // The questions on the card: the open batch's, or every answered one
-  // while you edit answers.
   function current(r) {
     if (ui.edit[r.spec.id]) return questions(r).filter((q) => q.answer);
     const b = openBatch(r);
     return b ? questions(r).filter((q) => q.batch === b.batch) : [];
   }
-  // Answers changed since their batch was sent: what Send changes sends.
   const changed = (r) => questions(r).filter((q) => q.answer && submittedAt(r, q) != null && q.answered_at > submittedAt(r, q));
   const answerText = (q) => {
     const a = q.answer;
@@ -161,7 +130,6 @@ window.FwHubSpecs = function (ctx) {
     if (s) return s.state === "running";
     return !!fallback;
   }
-  // A spec's session gone from the list (removed) is not running either.
   const live = (r) => sessionLive(r.spec.session_id, false);
   const needsYou = (row) => row.state === "asking" && row.open > 0;
 
@@ -169,8 +137,6 @@ window.FwHubSpecs = function (ctx) {
     const hit = (ctx.folders() || []).find((f) => f.path === path);
     return hit ? hit.workspace : String(path || "").replace(/\/+$/, "").split("/").pop();
   }
-
-  // --- view switch --------------------------------------------------------
 
   function setView(view) {
     if (view === "specs" && window.matchMedia(ctx.NARROW).matches) view = "sessions";
@@ -194,8 +160,6 @@ window.FwHubSpecs = function (ctx) {
         }</button>`,
     );
   }
-
-  // --- rendering ----------------------------------------------------------
 
   function render() {
     renderSwitch();
@@ -278,13 +242,11 @@ window.FwHubSpecs = function (ctx) {
     }
   }
 
-  // Who posted the request; none for a spec from before posters were kept.
   function postedBy(spec) {
     if (spec.posted_by === "you") return `<span class="sp-posted">Posted by you</span>`;
     if (spec.posted_by !== "session") return "";
     const id = spec.posted_by_session;
     const name = esc(spec.posted_by_name || id);
-    // The name opens the session while it exists, plain text after.
     const who = id && sessionById(id) ? `<button type="button" class="text-btn" data-sp-poster="${esc(id)}">${name}</button>` : name;
     return `<span class="sp-posted">Posted by session ${who}</span>`;
   }
@@ -297,7 +259,6 @@ window.FwHubSpecs = function (ctx) {
     </header>`;
   }
 
-  // Session health is invisible while it is fine; one line when it is not.
   function trouble(r, ph) {
     if (ph === "approved" || ph === "withdrawn") return "";
     const failed = ui.undelivered[r.spec.id];
@@ -411,8 +372,6 @@ window.FwHubSpecs = function (ctx) {
     </div>`;
   }
 
-  // Closed by default: what you answered before, and what the session
-  // settled from the code (its draft's decisions not sourced to you).
   function context(r) {
     const shown = new Set(current(r).map((q) => q.qid));
     const done = questions(r).filter((q) => q.answer && !shown.has(q.qid));
@@ -431,8 +390,6 @@ window.FwHubSpecs = function (ctx) {
     </details>`;
   }
 
-  // A milestone, then its parts (each with its criteria and what it
-  // provides to and uses from the others).
   function milestoneHtml(m) {
     const parts = (m.parts || [])
       .map((p) => {
@@ -448,10 +405,6 @@ window.FwHubSpecs = function (ctx) {
     return `<div class="sp-ms"><b>${esc(m.name)}</b> ${esc(m.what)}${m.risk ? ` <span class="sp-risk">risk: ${esc(m.risk)}</span>` : ""}${parts}</div>`;
   }
 
-  // The tasks an approved spec was written as, and where each stands.
-  // Every row is two fixed lines (its note slot is always there), and the
-  // actions and actuals lines are always there too, so a task changing
-  // state moves nothing.
   const TASK_STATE = {
     pending: ["idle", "waiting"],
     starting: ["asking", "needs you"],
@@ -463,17 +416,13 @@ window.FwHubSpecs = function (ctx) {
     withdrawn: ["idle", "withdrawn"],
   };
   const sessionLink = (s) => (s ? `<button type="button" class="text-btn" data-sp-session="${esc(s.id)}">${esc(s.name)}</button> <span class="pm-kind">${esc(s.model || "default model")}</span>` : "");
-  // What the review of a task's branch found, in a line.
   const reviewText = (v) => {
     const f = v.findings || {};
     const found = ["critical", "high", "medium", "low", "info"].filter((k) => f[k]).map((k) => `${f[k]} ${k}`).join(", ");
     return `review ${v.verdict}${found ? `: ${found}` : ""}`;
   };
-  // The read-only reviewer of the latest draft, in one line beside Approve
-  // (its findings open in a dialog, so nothing on the view moves).
   const FINDING_KIND = { already_passes: "already passes", manual_could_be_command: "manual, could be a command", not_runnable: "not runnable", wrong_fact: "wrong fact" };
   const reviewOf = (r) => (r.draft_reviews || []).filter((x) => !x.superseded).pop();
-  // The latest draft's findings are with the spec session for a revised draft.
   const revising = (r) => {
     const v = reviewOf(r);
     return !!v && r.spec.state === "writing" && v.state === "done" && v.reason === "revising";
@@ -501,7 +450,6 @@ window.FwHubSpecs = function (ctx) {
     const sess = v && v.session && v.state !== "none" ? sessionLink(v.session) : "";
     return `<div class="sp-review"><span class="field-label">Draft review</span>${line}<span class="sp-task-sess">${sess}</span></div>`;
   }
-  // What the cleanup kept: its kind, the task (or draft) it belonged to, why.
   function keptList(rows) {
     if (!rows || !rows.length) return "";
     const who = (x) => (x.role === "spec" ? "spec" : x.role === "draft_reviewer" ? `draft ${x.task}` : x.task || "");
@@ -523,8 +471,6 @@ window.FwHubSpecs = function (ctx) {
       .join("");
     const stopped = tasks.some((t) => t.state === "stopped");
     const approved = r.spec.state === "approved";
-    // Withdraw: any unlanded task, but not while one lands (fw land runs to
-    // its end). Reopen: only while no builder has started.
     const open = approved && !r.built && tasks.some((t) => t.state !== "landed" && t.state !== "withdrawn") && !tasks.some((t) => t.state === "landing");
     const fresh = !!r.reopenable;
     const off = (ok) => (ok && !ui.busy ? "" : " disabled");
@@ -532,8 +478,6 @@ window.FwHubSpecs = function (ctx) {
     return `<section><h3 class="field-label">Build</h3><ol class="sp-tasks">${rows}</ol>${actions}${builtHtml(r)}</section>`;
   }
 
-  // What the build took beside the estimate, and the manual criteria to
-  // try, once the last task landed (the line is there, reading "--", before).
   function builtHtml(r) {
     const b = r.built;
     const est = r.draft && r.draft.body && r.draft.body.estimate;
@@ -545,8 +489,6 @@ window.FwHubSpecs = function (ctx) {
     return line + manual;
   }
 
-  // The estimate: structured (or an old draft's sentence), a guess unless
-  // 3+ landed specs of this size give a median of what they really took.
   const num = (n) => String(Math.round(Number(n) * 10) / 10);
   const sessions = (n) => `${num(n)} session${Number(n) === 1 ? "" : "s"}`;
   const usd = (n) => `$${Number(n) >= 10 ? Math.round(Number(n)) : Number(n).toFixed(2)}`;
@@ -557,7 +499,6 @@ window.FwHubSpecs = function (ctx) {
     return `${text}<div>similar specs (${history.landed} landed): median ${sessions(median.sessions)}, ${num(median.minutes)} min, ${usd(median.cost_usd)}</div>`;
   }
 
-  // Where the spec stands and whether it waits on the operator, in one line.
   function whatNow(r, ph) {
     if (ph === "withdrawn") return "Withdrawn";
     if (ph === "approved") {
@@ -589,7 +530,6 @@ window.FwHubSpecs = function (ctx) {
     return `Draft v${r.draft.version}, revised after your next answers`;
   }
 
-  // The spec, as the session last wrote it (spec_draft).
   function specDoc(r, ph) {
     const d = (r.draft && r.draft.body) || {};
     const crit = d.criteria || [];
@@ -607,7 +547,6 @@ window.FwHubSpecs = function (ctx) {
     const interactions = d.interactions || [];
     const plan = [
       milestones.length ? `<dt>milestones</dt><dd>${milestones.map(milestoneHtml).join("")}</dd>` : "",
-      // The mockup, then what each of its interactions maps to.
       d.mockup || interactions.length
         ? `<dt>mockup</dt><dd>${esc(d.mockup || "")}${interactions.map((x) => `<div class="sp-part">${esc(x.what)} <span class="sp-to">&rarr;</span> <b>${esc(x.criterion)}</b></div>`).join("")}</dd>`
         : "",
@@ -646,11 +585,7 @@ window.FwHubSpecs = function (ctx) {
     </article>`;
   }
 
-  // --- actions ------------------------------------------------------------
-
   const specPath = (r, verb) => `/api/specs/${encodeURIComponent(r.spec.id)}${verb ? `/${verb}` : ""}`;
-  // Every verb answers with the spec as it now is; discuss and submit
-  // also say whether the session got the prompt.
   async function act(r, verb, body, done) {
     const id = r.spec.id;
     try {
@@ -670,8 +605,6 @@ window.FwHubSpecs = function (ctx) {
     loadList();
   }
 
-  // Typed own words save after a pause; leaving the question saves them
-  // first, so a quick Next or Send answers never drops them.
   function flushOwn(r) {
     clearTimeout(ownTimer);
     const input = main.querySelector("[data-sp-owntext]");
@@ -684,8 +617,6 @@ window.FwHubSpecs = function (ctx) {
     return save(r, q, { qid: q.qid, own });
   }
 
-  // Answer saves run one after another, in the order given; Send waits
-  // for the whole chain, so no quick answer is dropped or overtaken.
   let answering = Promise.resolve();
   function save(r, q, body) {
     const id = r.spec.id;
@@ -703,7 +634,6 @@ window.FwHubSpecs = function (ctx) {
   }
 
   function pick(r, q, answer) {
-    // An explicit pick wins over own words still waiting to save.
     if (answer.choice != null) clearTimeout(ownTimer);
     q.answer = { ...answer, source: "you" };
     q.answered_at = Math.max(Date.now(), (submittedAt(r, q) || 0) + 1);
@@ -790,8 +720,6 @@ window.FwHubSpecs = function (ctx) {
     if (flow) flow.scrollTop = 0;
   }
 
-  // --- events -------------------------------------------------------------
-
   tabs.addEventListener("click", (e) => {
     const b = e.target.closest("[data-view]");
     if (b) setView(b.dataset.view);
@@ -823,7 +751,6 @@ window.FwHubSpecs = function (ctx) {
     }
   });
 
-  // The new-session button is New spec in this view.
   $("#list-new").addEventListener(
     "click",
     (e) => {
@@ -1061,15 +988,11 @@ window.FwHubSpecs = function (ctx) {
   }
   document.addEventListener("keydown", onKey);
 
-  // --- public -------------------------------------------------------------
-
-  // A spec changed on the hub (the events socket).
   function onEvent(message) {
     loadList();
     if (message.id && (ui.records.has(message.id) || ui.active === message.id)) loadRecord(message.id);
   }
 
-  // Open one spec in the Specs view (a Needs-you row).
   function open(id) {
     setActive(id);
     ui.edit[id] = false;
@@ -1078,15 +1001,12 @@ window.FwHubSpecs = function (ctx) {
     setView("specs");
   }
 
-  // What waits on the operator, for the Needs-you list's re-read.
   const signature = () => ui.list.map((s) => `${s.id}:${s.state}:${s.open}`).join(",");
   const nameOf = (id) => {
     const row = ui.list.find((s) => s.id === id);
     return row ? row.name : null;
   };
 
-  // A `#spec=<id>` link opens that spec, `#specs` the view as it was
-  // left; the hash is dropped once followed.
   function follow() {
     const link = /^#specs?(?:=([\w-]{1,64}))?$/.exec(window.location.hash);
     if (!link) return;
@@ -1096,7 +1016,6 @@ window.FwHubSpecs = function (ctx) {
   }
   window.addEventListener("hashchange", follow);
 
-  // After the boot: the list, and the view a link asks for.
   function begin() {
     loadList();
     follow();

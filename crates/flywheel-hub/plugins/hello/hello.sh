@@ -1,13 +1,8 @@
 #!/bin/sh
-# flywheel hub sample plugin. stdin: one JSON document,
-# {"version":1,"type":"event"|"action","plugin","event"|"action","at","hub","payload"}.
-# stdout: nothing, plain text (logged), or a JSON response:
-# {"toast":"text"|{"message","tone"}} and, for actions, {"paste":{"text","run"}}.
 set -eu
 input=$(cat)
 case "$FW_HUB_PLUGIN_TRIGGER" in
   event:*)
-    # One line per event (grows without bound: a sample, not a logger).
     printf '%s\n' "$input" >> "$FW_HUB_PLUGIN_DIR/events.jsonl"
     ;;
   action:hello)

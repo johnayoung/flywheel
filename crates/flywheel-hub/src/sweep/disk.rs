@@ -1,7 +1,3 @@
-//! How full a filesystem is (`statvfs`; on Windows the volume's free
-//! space), and what a build dir holds: its
-//! size on disk and when anything under it last changed.
-
 use serde::Serialize;
 #[cfg(unix)]
 use std::collections::HashSet;
@@ -11,32 +7,24 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// One filesystem's use, as `df` reports it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DiskUse {
-    /// A folder on it (the first one looked at).
     pub path: PathBuf,
-    /// Its mount point, when this process can see it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mount: Option<PathBuf>,
     pub total_bytes: u64,
     pub used_bytes: u64,
-    /// Free to an unprivileged user.
     pub free_bytes: u64,
-    /// `used / (used + free)`, as `df` computes it.
     pub used_pct: f64,
     #[serde(skip)]
     pub dev: u64,
 }
 
-/// The device `path` lives on.
 #[cfg(unix)]
 pub fn device(path: &Path) -> io::Result<u64> {
     std::fs::metadata(path).map(|m| m.dev())
 }
 
-/// Windows: the volume `path` lives on, as a digest of its root (`C:\`,
-/// `\\server\share\`): what tells two folders' volumes apart.
 #[cfg(windows)]
 pub fn device(path: &Path) -> io::Result<u64> {
     use sha2::{Digest, Sha256};
@@ -53,7 +41,6 @@ pub fn device(path: &Path) -> io::Result<u64> {
     Ok(u64::from_le_bytes(first))
 }
 
-/// Windows: the volume holding `path`, now.
 #[cfg(windows)]
 pub fn disk_use(path: &Path) -> io::Result<DiskUse> {
     let space = crate::sys::disk_space(path).ok_or_else(io::Error::last_os_error)?;
@@ -69,7 +56,6 @@ pub fn disk_use(path: &Path) -> io::Result<DiskUse> {
     })
 }
 
-/// The filesystem holding `path`, now.
 #[cfg(unix)]
 pub fn disk_use(path: &Path) -> io::Result<DiskUse> {
     use std::os::unix::ffi::OsStrExt;
@@ -102,7 +88,6 @@ pub fn disk_use(path: &Path) -> io::Result<DiskUse> {
     })
 }
 
-/// `used` as a percentage of `used + free`.
 pub fn pct(used: u64, free: u64) -> f64 {
     let all = used.saturating_add(free);
     if all == 0 {
@@ -112,7 +97,6 @@ pub fn pct(used: u64, free: u64) -> f64 {
     }
 }
 
-/// The longest mount point holding `path`, from this process's table.
 #[cfg(unix)]
 fn mount_point(path: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
@@ -123,21 +107,13 @@ fn mount_point(path: &Path) -> Option<PathBuf> {
         .max_by_key(|p| p.as_os_str().len())
 }
 
-/// What a build dir holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Measured {
-    /// On disk (blocks; each hard-linked file once).
     pub bytes: u64,
-    /// The newest modification time of anything under it, itself too.
     pub newest: SystemTime,
-    /// `false`: the walk stopped at something newer than its cutoff, so
-    /// `bytes` is a lower bound.
     pub complete: bool,
 }
 
-/// Walk `dir` (never following symlinks), stopping at the first entry
-/// modified after `stop_after`. Anything unreadable is an error: what it
-/// holds, and how new, is unknown.
 pub fn measure(dir: &Path, stop_after: SystemTime) -> Result<Measured, String> {
     let mut bytes = 0u64;
     let mut newest = SystemTime::UNIX_EPOCH;
@@ -161,8 +137,6 @@ pub fn measure(dir: &Path, stop_after: SystemTime) -> Result<Measured, String> {
         if meta.nlink() < 2 || meta.is_dir() || linked.insert((meta.dev(), meta.ino())) {
             bytes = bytes.saturating_add(meta.blocks().saturating_mul(512));
         }
-        // Windows: file lengths (no block counts or inode numbers in
-        // std; a hard-linked file counts once per name).
         #[cfg(windows)]
         if !meta.is_dir() {
             bytes = bytes.saturating_add(meta.len());
@@ -184,7 +158,6 @@ pub fn measure(dir: &Path, stop_after: SystemTime) -> Result<Measured, String> {
 
 #[cfg(test)]
 mod tests {
-    // Windows: most of these tests are unix-only (paths, `sh`).
     #![cfg_attr(not(unix), allow(unused_imports))]
     use super::*;
     use std::time::Duration;

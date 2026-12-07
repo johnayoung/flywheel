@@ -1,20 +1,3 @@
-//! `fw hub open`: sign a browser on this machine into the running hub (or
-//! the one `--url` names) with a fresh one-time code (optionally straight
-//! onto a session) and open it.
-//!
-//! The code never goes on an opener's command line (any local user can
-//! read `/proc/<pid>/cmdline`, and a browser keeps its argv for life): the
-//! opener is given a 0600 redirect page in the state dir instead, which
-//! sends the browser on to the login URL (Jupyter's approach).
-//!
-//! The opener: `$BROWSER` when set; on WSL `wslview`, else Windows'
-//! `cmd.exe /c start` (given the page's `\\wsl.localhost\...` path), else
-//! `xdg-open`; on macOS `open`; elsewhere `xdg-open`. Only an opener that
-//! cannot be started is skipped for the next: one that ran and failed may
-//! still have opened a tab, and a second would only find the code spent.
-//! The URL is always printed too, so a failed opener still leaves
-//! something to click.
-
 use crate::auth::{LOGIN_CODE_TTL, write_private};
 use crate::cli::{browse_host, resolve_state_dir};
 use crate::endpoint::{Endpoint, EndpointArgs};
@@ -24,12 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
-/// How long an opener may take before it is left running and taken as
-/// having worked (`xdg-open` can stay until the browser exits).
 const OPENER_WAIT: Duration = Duration::from_secs(10);
-/// Where WSL keeps Windows' `cmd.exe` when Windows' PATH is not appended.
 const WSL_CMD: &str = "/mnt/c/Windows/System32/cmd.exe";
-/// Redirect pages are `open-<id>.html` in the state dir.
 const PAGE_PREFIX: &str = "open-";
 const PAGE_SUFFIX: &str = ".html";
 
@@ -56,7 +35,6 @@ pub(crate) fn open(args: &OpenArgs, out: &mut dyn Write, err: &mut dyn Write) ->
     };
     let _ = writeln!(out, "{url}");
     let _ = out.flush();
-    // A `--url` hub's page still goes in this machine's state dir.
     let written = crate::paths::ensure_private_dir(&state_dir)
         .and_then(|()| write_redirect_page(&state_dir, &url));
     let page = match written {
@@ -104,9 +82,6 @@ pub(crate) fn open(args: &OpenArgs, out: &mut dyn Write, err: &mut dyn Write) ->
     1
 }
 
-/// Write the page that forwards a browser to `url`: 0600 in `state_dir`
-/// (a private directory), under a fresh random name. Pages from earlier
-/// runs whose codes have expired are removed first.
 pub(crate) fn write_redirect_page(state_dir: &Path, url: &str) -> std::io::Result<PathBuf> {
     remove_expired_pages(state_dir);
     let page = state_dir.join(format!(
@@ -149,8 +124,6 @@ fn remove_expired_pages(state_dir: &Path) {
     }
 }
 
-/// `path` as a `file://` URL (bytes outside the unreserved set and `/`
-/// percent-escaped).
 pub(crate) fn file_url(path: &Path) -> String {
     let mut url = String::from("file://");
     for byte in path.to_string_lossy().bytes() {
@@ -163,8 +136,6 @@ pub(crate) fn file_url(path: &Path) -> String {
     url
 }
 
-/// The Windows (`\\wsl.localhost\<distro>\...`) path of a WSL file, from
-/// `wslpath -w`.
 fn windows_path(path: &Path) -> Option<String> {
     let output = Command::new("wslpath")
         .arg("-w")
@@ -178,9 +149,6 @@ fn windows_path(path: &Path) -> Option<String> {
     (output.status.success() && !text.is_empty()).then(|| text.to_owned())
 }
 
-/// A one-time login URL for `conn` (the hub on this machine: loopback
-/// when it listens everywhere; else its `--url`), onto `--session` when
-/// given.
 fn login_url(conn: &Endpoint, args: &OpenArgs) -> Result<String, String> {
     let fragment = match &args.session {
         Some(query) => {
@@ -197,17 +165,12 @@ fn login_url(conn: &Endpoint, args: &OpenArgs) -> Result<String, String> {
     Ok(format!("{}{fragment}", code_login_url(&base, &code)))
 }
 
-/// What choosing an opener looks at.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Host {
-    /// `$BROWSER`.
     browser: Option<String>,
-    /// Running under WSL.
     wsl: bool,
     macos: bool,
-    /// Programs found on `PATH` (by name), as resolved paths.
     found: Vec<(String, PathBuf)>,
-    /// `cmd.exe` at its usual WSL mount when not on `PATH`.
     wsl_cmd: Option<PathBuf>,
 }
 
@@ -229,7 +192,6 @@ impl Host {
         }
     }
 
-    /// Running under WSL.
     pub(crate) fn wsl(&self) -> bool {
         self.wsl
     }
@@ -242,7 +204,6 @@ impl Host {
     }
 }
 
-/// Running under Windows Subsystem for Linux.
 fn is_wsl() -> bool {
     if std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some() {
         return true;
@@ -251,13 +212,9 @@ fn is_wsl() -> bool {
         .is_ok_and(|release| release.to_ascii_lowercase().contains("microsoft"))
 }
 
-/// The commands to try, in order, to open the redirect `page` (and, on
-/// WSL, its Windows path for `cmd.exe`).
 pub(crate) fn openers(page: &Path, windows_page: Option<&str>, host: &Host) -> Vec<Vec<String>> {
     let url = file_url(page);
     let mut candidates = Vec::new();
-    // `$BROWSER`: a `:`-separated list of commands, each taking the URL as
-    // its last argument or at `%s`.
     if let Some(browser) = &host.browser {
         for command in browser.split(':').filter(|c| !c.trim().is_empty()) {
             let mut argv: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
@@ -272,7 +229,6 @@ pub(crate) fn openers(page: &Path, windows_page: Option<&str>, host: &Host) -> V
         }
     }
     if host.wsl {
-        // wslview translates a Linux path for Windows itself.
         if let Some(wslview) = host.has("wslview") {
             candidates.push(vec![wslview, page.to_string_lossy().into_owned()]);
         }
@@ -284,8 +240,6 @@ pub(crate) fn openers(page: &Path, windows_page: Option<&str>, host: &Host) -> V
             }),
             windows_page,
         ) {
-            // `start`'s first quoted argument is a window title, so the
-            // path goes unquoted -- with cmd's metacharacters escaped.
             candidates.push(vec![
                 cmd,
                 "/c".into(),
@@ -305,9 +259,6 @@ pub(crate) fn openers(page: &Path, windows_page: Option<&str>, host: &Host) -> V
     candidates
 }
 
-/// `text` safe as one unquoted `cmd.exe` word: `& | < > ^ ( ) %` and `!`
-/// caret-escaped, so `a=1&b=2` reaches `start` whole instead of running
-/// `b=2` as a second command.
 pub(crate) fn cmd_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
     for c in text.chars() {
@@ -319,18 +270,12 @@ pub(crate) fn cmd_escape(text: &str) -> String {
     out
 }
 
-/// Why an opener did not work.
 #[derive(Debug)]
 enum OpenerError {
-    /// It could not be started (not installed, not executable): the next
-    /// may be tried.
     NotStarted(String),
-    /// It ran and reported failure.
     Failed(String),
 }
 
-/// Run one opener: success when it exits 0, or is still running after
-/// [`OPENER_WAIT`] (it is left to finish).
 fn run_opener(argv: &[String]) -> Result<(), OpenerError> {
     let mut command = Command::new(&argv[0]);
     command
@@ -338,7 +283,6 @@ fn run_opener(argv: &[String]) -> Result<(), OpenerError> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // cmd.exe warns about (and cannot start in) a Linux working directory.
     if Path::new(&argv[0])
         .file_name()
         .is_some_and(|n| n.eq_ignore_ascii_case("cmd.exe"))
@@ -394,13 +338,10 @@ mod tests {
         assert_eq!(all[0], ["/bin/wslview", PAGE]);
         assert_eq!(all[1], ["/bin/cmd.exe", "/c", "start", WIN]);
         assert_eq!(all[2], ["/bin/xdg-open", URL]);
-        // cmd.exe off PATH: its usual mount.
         let mut mounted = host(true, &[]);
         mounted.wsl_cmd = Some(PathBuf::from(WSL_CMD));
         assert_eq!(openers(page(), Some(WIN), &mounted)[0][0], WSL_CMD);
-        // No Windows path for the page: cmd.exe cannot be given it.
         assert!(openers(page(), None, &mounted).is_empty());
-        // Not WSL: Windows openers are never tried.
         assert_eq!(
             openers(
                 page(),

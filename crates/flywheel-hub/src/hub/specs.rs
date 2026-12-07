@@ -1,9 +1,3 @@
-//! Specs on the hub (see [`crate::specs`] for the store and its rules):
-//! the `spec_ask` / `spec_draft` tools of a session, the operator's
-//! answers and discussion delivered to it as prompts, approval and its
-//! export to the project's specs dir, a resumed session, and the
-//! `spec:<id>` hold while a batch waits on the operator.
-
 use super::starts::{Opened, running_agent};
 use super::{CreateSession, Hub, HubError, HubEvent, SessionView};
 use crate::agent::{AgentLaunch, SessionKind};
@@ -24,33 +18,21 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// What approving a spec writes into its folder: the exported spec and
-/// the tasks of its directory work source (the [`FlywheelProvider`] seam).
 pub trait SpecWork: Send + Sync {
-    /// The spec's markdown in the project's specs dir as
-    /// `NNNNN-FEATURE-<slug>.md`; the path written.
     fn export_spec(&self, folder: &Path, slug: &str, markdown: &str) -> Result<PathBuf, String>;
-    /// What writing `draft` as a task would write (see
-    /// [`FlywheelProvider::plan_task`]).
     fn plan_task(&self, folder: &Path, draft: &TaskDraft) -> Result<TaskFilePlan, String>;
-    /// Write `draft` as a new task file (see [`FlywheelProvider::write_task`]).
     fn write_task(
         &self,
         folder: &Path,
         draft: &TaskDraft,
         contents: &str,
     ) -> Result<TaskWritten, String>;
-    /// The argv that lands `branch` as task `task` of `folder` (run in
-    /// `folder`; see [`FlywheelProvider::land_command`]).
     fn land_command(&self, folder: &Path, branch: &str, task: &str) -> Vec<String>;
-    /// The command the hub runs for a task's command check `how` in its
-    /// builder's worktree: the check itself.
     fn check_command(&self, how: &str) -> String {
         how.to_owned()
     }
 }
 
-/// A flywheel provider as the spec flow's writer.
 pub struct ViaProvider<'a>(pub &'a dyn FlywheelProvider);
 
 impl SpecWork for ViaProvider<'_> {
@@ -73,8 +55,6 @@ impl SpecWork for ViaProvider<'_> {
     }
 }
 
-/// A flywheel provider the hub keeps, as the spec flow's writer once
-/// the request that approved a spec is long over (landing, later tasks).
 pub struct OwnedProvider(pub Arc<dyn FlywheelProvider>);
 
 impl SpecWork for OwnedProvider {
@@ -97,32 +77,20 @@ impl SpecWork for OwnedProvider {
     }
 }
 
-/// What a command check must be, said wherever one is refused.
 const COMMAND_CHECK_RULE: &str = "a command check is one shell command line whose exit status is \
      the result; put any explanation in the criterion text, not in the check; a check that \
      needs several steps is a script or test the work adds, called by one command";
 
-/// Why a draft's tasks do not plan.
 enum CheckFailure {
-    /// Command checks the loader rejects, one line per criterion.
     Checks(Vec<String>),
-    /// A task that does not plan for a reason no check explains.
     Task { id: String, why: String },
 }
 
-/// The label the hub puts on a builder session once it is linked to its
-/// task: `<spec id>/<task id>`. A hub label (`fw.`): only the hub sets it,
-/// and the link itself is the start the hub made (see
-/// [`crate::specs::SpecStore::task_of_start`]), never this label.
 pub const SPEC_TASK_LABEL: &str = "fw.spec_task";
-/// On a spec build's builder: the spec's session (its id), which the
-/// sidebar lists it under. The builder stays the operator's.
 pub const SPEC_SESSION_LABEL: &str = "fw.spec_session";
 
-/// One build step at a time: starting a builder, withdrawing, reopening.
 pub(super) static BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The task draft for `task` of `spec`, exported to `export`.
 fn task_draft(spec: &Spec, task: &PlannedTask, export: &Path) -> TaskDraft {
     let mut tags = vec![
         format!("spec-{}", spec.name),
@@ -174,7 +142,6 @@ pub(super) fn spec_err(e: SpecError) -> HubError {
     }
 }
 
-/// What became of a prompt to the spec session.
 fn delivered(result: Result<crate::queue::Delivery, HubError>) -> Value {
     match result {
         Ok(crate::queue::Delivery::Pasted { .. }) => json!({ "delivered": "sent" }),
@@ -183,11 +150,8 @@ fn delivered(result: Result<crate::queue::Delivery, HubError>) -> Value {
     }
 }
 
-/// What `spec_start` names a new spec session until its first `spec_ask`.
 const SPEC_SESSION_NAME: &str = "spec";
 
-/// Whether `name` is the one `spec_start` gave: `spec`, or `spec N` when
-/// `spec` was taken at the start.
 fn is_start_name(name: &str) -> bool {
     name.strip_prefix(SPEC_SESSION_NAME).is_some_and(|rest| {
         rest.is_empty()
@@ -197,7 +161,6 @@ fn is_start_name(name: &str) -> bool {
     })
 }
 
-/// A spec session's name: `spec-<slug>`.
 fn spec_session_name(slug: &str) -> String {
     format!("spec-{slug}")
 }
@@ -208,7 +171,6 @@ impl Hub {
         self.emit(HubEvent::Spec { id: id.to_owned() });
     }
 
-    /// `spec_ask` from agent session `session`.
     pub(crate) fn agent_spec_ask(&self, session: &str, args: &Value) -> Result<String, HubError> {
         let ask = specs::parse_ask(args).map_err(StateError::Invalid)?;
         let folder = self.store().session(session)?.folder().to_path_buf();
@@ -216,10 +178,6 @@ impl Hub {
             .specs
             .ask(session, &folder, &ask, now_ms())
             .map_err(spec_err)?;
-        // Named by its spec from now on, but only a session spec_start
-        // named (`spec`, or `spec N`): any agent may call spec_ask, and an
-        // operator-named session keeps its name.
-        // The ask is already recorded, so a failed lookup only skips the rename.
         let named_by_start = self
             .store()
             .session(session)
@@ -244,9 +202,6 @@ impl Hub {
         ))
     }
 
-    /// The poster of a request that came with `agent` (session id and
-    /// secret) or without: the session when its credential holds, else
-    /// the operator.
     pub fn spec_poster(&self, agent: Option<(&str, &str)>) -> Poster {
         agent
             .filter(|(session, secret)| self.agent_authenticated(session, secret))
@@ -261,8 +216,6 @@ impl Hub {
             .unwrap_or(Poster::You)
     }
 
-    /// `spec_start` from agent session `session`: a spec session for
-    /// `request` in `folder` (default the caller's), posted by the caller.
     pub(crate) fn agent_spec_start(
         self: &Arc<Self>,
         session: &str,
@@ -297,7 +250,6 @@ impl Hub {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|f| !f.is_empty())
-            // An absolute folder replaces the caller's; a relative one is under it.
             .map_or_else(|| from.folder().to_path_buf(), |f| from.folder().join(f));
         let (workspace_id, folder) = self.spec_workspace(&folder)?;
         let pending = PendingStart {
@@ -314,7 +266,6 @@ impl Hub {
             created_at: Utc::now(),
             labels: Default::default(),
             build_budget: from.no_build_budget.then_some(false),
-            // The operator's session: it answers to them in the Specs view.
             top_level: true,
             reviewing: None,
             spec: true,
@@ -336,14 +287,12 @@ impl Hub {
         })
     }
 
-    /// A started spec session's request: the starter posted it.
     pub(super) fn spec_posted(
         &self,
         from: &SessionRecord,
         pending: &PendingStart,
         view: &SessionView,
     ) {
-        // A build's start the operator allowed or the hub made.
         self.spec_linked(pending, view);
         if !pending.spec {
             return;
@@ -363,7 +312,6 @@ impl Hub {
         );
     }
 
-    /// `spec_draft` from agent session `session`.
     pub fn agent_spec_draft(
         self: &Arc<Self>,
         session: &str,
@@ -384,8 +332,6 @@ impl Hub {
             Some(session),
             json!({ "spec": spec.id, "version": version }),
         );
-        // A ready draft gets its one read-only review (and supersedes the
-        // older ones); a spec with questions open waits for its answers.
         if spec.state == specs::SpecState::Ready {
             self.draft_reviews_begin(&spec.id);
         }
@@ -395,15 +341,12 @@ impl Hub {
         ))
     }
 
-    /// Refuse a draft whose command check the task loader rejects, before
-    /// anything is recorded: the last good draft and its review stay.
     fn draft_checks_load(
         &self,
         session: &str,
         draft: &specs::Draft,
         work: &dyn SpecWork,
     ) -> Result<(), HubError> {
-        // No spec, or a locked one, is the store's refusal to give.
         let Some(spec) = self
             .specs
             .bound(session)
@@ -426,21 +369,16 @@ impl Hub {
         }
     }
 
-    /// Every spec, newest first, as list rows.
     pub fn specs_list(&self) -> Result<Vec<Value>, HubError> {
         let records = self.specs.list().map_err(spec_err)?;
         Ok(records.iter().map(specs::summary).collect())
     }
 
-    /// One spec, whole: its row, batches, questions, latest draft, and
-    /// its session.
     pub fn spec_view(&self, id: &str) -> Result<Value, HubError> {
         let record = self.specs.get(id).map_err(spec_err)?;
         Ok(self.view_of(&record))
     }
 
-    /// A session of a spec as the view lists it: its name, whether it
-    /// runs, and the model it runs on (as it reports, else as launched).
     pub(super) fn session_ref(&self, sid: &str) -> Value {
         let (name, live, launched) = {
             let store = self.store();
@@ -464,7 +402,6 @@ impl Hub {
             .session_id
             .as_deref()
             .map(|sid| self.session_ref(sid));
-        // A reopened spec has no tasks until it is approved again.
         let tasks: Vec<Value> = self
             .specs
             .tasks(&record.spec.id)
@@ -498,19 +435,16 @@ impl Hub {
             .landed_at
             .is_some()
             .then(|| self.built_view(record));
-        // What approving writes, for the confirmation: only while it can.
         let build = record
             .draft
             .as_ref()
             .filter(|_| !record.spec.state.is_locked())
             .map(|d| json!({ "tasks": build::plan(&record.spec.name, &d.body).len() }));
-        // What landed specs of this size took; null with no size yet.
         let history = record
             .spec
             .size
             .as_deref()
             .and_then(|size| self.specs.history(size).ok());
-        // Whether Reopen would be taken: approved, nothing past a start.
         let reopenable = record.spec.state == specs::SpecState::Approved
             && self
                 .specs
@@ -545,7 +479,6 @@ impl Hub {
         })
     }
 
-    /// The operator's answer to `qid` (an option, or their own words).
     pub fn spec_answer(
         &self,
         id: &str,
@@ -566,8 +499,6 @@ impl Hub {
         self.spec_view(id)
     }
 
-    /// The operator's discussion on `qid`: kept, and sent to the spec
-    /// session as discussion (the question stays open).
     pub fn spec_discuss(&self, id: &str, qid: &str, text: &str) -> Result<Value, HubError> {
         let (spec, question) = self
             .specs
@@ -586,8 +517,6 @@ impl Hub {
         Ok(out)
     }
 
-    /// Send the answers (see [`specs::SpecStore::submit`]) to the spec
-    /// session.
     pub fn spec_submit(&self, id: &str) -> Result<Value, HubError> {
         let (spec, batch, questions) = self.specs.submit(id, now_ms()).map_err(spec_err)?;
         let prompt = specs::answers_prompt(&spec.name, batch, &questions);
@@ -610,8 +539,6 @@ impl Hub {
         }
     }
 
-    /// How many tasks approving `id` writes, once `confirm` (what the
-    /// operator was told) matches it; refused before anything is done.
     pub fn spec_approve_check(&self, id: &str, confirm: Option<usize>) -> Result<usize, HubError> {
         let (record, draft) = self.specs.approvable(id).map_err(spec_err)?;
         let count = build::plan(&record.spec.name, &draft.body).len();
@@ -626,16 +553,12 @@ impl Hub {
         Ok(count)
     }
 
-    /// Approve `id` once `confirm` names its task count: its latest draft
-    /// exported and one task per milestone part written through `work`,
-    /// then the first ready task's builder started.
     pub fn spec_approve(
         self: &Arc<Self>,
         id: &str,
         confirm: Option<usize>,
         work: &dyn SpecWork,
     ) -> Result<Value, HubError> {
-        // One approve at a time: two at once would both export.
         static APPROVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = APPROVING
             .lock()
@@ -650,7 +573,6 @@ impl Hub {
             .export_spec(&record.spec.folder, &record.spec.name, &markdown)
             .map_err(|e| StateError::Invalid(format!("exporting the spec: {e}")))?;
         let mut written: Vec<(PlannedTask, String)> = Vec::new();
-        // Nothing approved: what was written must not stay behind.
         let undo = |written: &[(PlannedTask, String)]| {
             for (_, file) in written {
                 let _ = std::fs::remove_file(file);
@@ -704,7 +626,6 @@ impl Hub {
         if let Err(e) = self.spec_build_next(id) {
             eprintln!("fw hub: spec {}: starting its builder: {e}", spec.name);
         }
-        // Its session's part is over: say so, so it asks nothing more.
         let _ = self.to_spec_session(
             spec.session_id.as_deref(),
             &specs::approved_prompt(&spec.name, draft.version),
@@ -712,9 +633,6 @@ impl Hub {
         self.spec_view(id)
     }
 
-    /// Refuse, before anything is written, a command check the task loader
-    /// would reject (each one alone, as the grader of a task of its own),
-    /// naming its criterion.
     fn checks_load(
         work: &dyn SpecWork,
         spec: &Spec,
@@ -734,9 +652,6 @@ impl Hub {
         }
     }
 
-    /// The command checks of `planned` the task loader rejects, every one
-    /// named with its criterion; else the first task that does not plan
-    /// for a reason no check explains.
     fn check_failures(
         work: &dyn SpecWork,
         spec: &Spec,
@@ -746,15 +661,11 @@ impl Hub {
         let mut lines = Vec::new();
         let mut task_failure = None;
         for task in planned {
-            // Prerequisites are written by now only on approval, not here.
             let mut bare = task.clone();
             bare.prerequisites = Vec::new();
             let Err(whole) = work.plan_task(&spec.folder, &task_draft(spec, &bare, export)) else {
                 continue;
             };
-            // The task does not plan: blame a criterion only when its check
-            // is what fails (and the same task plans with that check made
-            // a plain command), otherwise report the failure as it is.
             let before = lines.len();
             for check in task.checks.iter().filter(|c| c.kind == "command") {
                 let probe = |how: &str| {
@@ -787,12 +698,6 @@ impl Hub {
         task_failure.map_or(Ok(()), Err)
     }
 
-    /// Start the builders of the ready tasks of approved spec `id`, up to
-    /// the cap of tasks in flight (none while a task is stopped): a task is
-    /// ready when every prerequisite has landed. The start goes through the
-    /// agent-starts policy, limits, and quota as the spec session's (the
-    /// hub's own policy once that session is gone); a refusal stops the
-    /// task with its reason.
     pub fn spec_build_next(self: &Arc<Self>, id: &str) -> Result<(), HubError> {
         let _one = BUILD_LOCK
             .lock()
@@ -805,7 +710,6 @@ impl Hub {
             return Ok(());
         }
         let tasks = self.specs.tasks(id).map_err(spec_err)?;
-        // A stopped task waits on the operator: nothing new starts beside it.
         if tasks.iter().any(|t| t.state == build::STOPPED) {
             return Ok(());
         }
@@ -821,8 +725,6 @@ impl Hub {
                 .contains(&t.state.as_str())
             })
             .count();
-        // Every task whose prerequisites landed builds beside the others, in
-        // its own worktree; their landings go one at a time.
         let ready: Vec<&SpecTask> = tasks
             .iter()
             .filter(|t| {
@@ -885,12 +787,9 @@ impl Hub {
         Ok(())
     }
 
-    /// Ask for `task`'s builder as the spec's session would.
     fn start_builder(self: &Arc<Self>, spec: &Spec, task: &SpecTask) -> Result<Opened, HubError> {
         let export = spec.export_path.as_deref().unwrap_or_default();
         let (workspace_id, folder) = self.spec_workspace(&spec.folder)?;
-        // A fresh worktree and branch per attempt: a retry never meets the
-        // last one's.
         let attempt = 1 + self
             .specs
             .build_sessions(&spec.id)
@@ -921,7 +820,6 @@ impl Hub {
             created_at: Utc::now(),
             labels: Default::default(),
             build_budget: None,
-            // An ordinary session of the operator's, in the sidebar.
             top_level: true,
             reviewing: None,
             spec: false,
@@ -937,8 +835,6 @@ impl Hub {
         self.start_under_spec(spec, SpecRole::Build, pending)
     }
 
-    /// The launch options a session of `role` starts with: its model
-    /// (`specs.models.*`), for the agent kind that takes these names.
     pub(crate) fn role_launch(&self, kind: SessionKind, role: SpecRole) -> Option<AgentLaunch> {
         (kind == SessionKind::Claude).then(|| AgentLaunch {
             model: Some(self.tunables().spec_models.of(role).to_owned()),
@@ -946,8 +842,6 @@ impl Hub {
         })
     }
 
-    /// The workspace holding `folder` (as given, or canonical), and the
-    /// folder as it lists it.
     pub(super) fn spec_workspace(&self, folder: &Path) -> Result<(String, PathBuf), HubError> {
         let workspaces = self.workspaces();
         let canonical = folder.canonicalize().ok();
@@ -993,7 +887,6 @@ impl Hub {
         Ok(view.record.id)
     }
 
-    /// `request` trimmed, refused when empty or too long.
     fn checked_request(request: &str) -> Result<&str, HubError> {
         let request = request.trim();
         if request.is_empty() {
@@ -1009,9 +902,6 @@ impl Hub {
         Ok(request)
     }
 
-    /// Start a spec session for `request` in `folder` (`kind`: claude
-    /// when not given), posted by `poster`; the spec appears on its first
-    /// `spec_ask`.
     pub fn spec_start(
         self: &Arc<Self>,
         request: &str,
@@ -1032,8 +922,6 @@ impl Hub {
         Ok(json!({ "session": session }))
     }
 
-    /// Start a new session for `id` where it stands (refused while its
-    /// session still runs), bound to it from now on.
     pub fn spec_resume(self: &Arc<Self>, id: &str) -> Result<Value, HubError> {
         let record = self.specs.get(id).map_err(spec_err)?;
         if record.spec.state.is_locked() {
@@ -1078,7 +966,6 @@ impl Hub {
         self.spec_view(id)
     }
 
-    /// One hold per spec whose open batch has questions unanswered.
     pub(super) fn spec_holds(&self) -> Vec<Hold> {
         let Ok(records) = self.specs.list() else {
             return Vec::new();

@@ -1,5 +1,3 @@
-//! The transcript viewer: a window of a session's current conversation.
-
 use super::transcripts::MessageMeta;
 use super::{MAX_PAGE_MESSAGES, TIME_BUDGET};
 use crate::hub::{Hub, HubError};
@@ -8,7 +6,6 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::time::Instant;
 
-/// One transcript message with its text (the transcript page).
 #[derive(Debug, Clone, Serialize)]
 pub struct PageMessage {
     #[serde(flatten)]
@@ -16,18 +13,13 @@ pub struct PageMessage {
     pub text: String,
 }
 
-/// A window of a session's current conversation.
 #[derive(Debug, Clone, Serialize)]
 pub struct TranscriptPage {
     pub session_id: String,
     pub conversation: Option<String>,
-    /// The file read (`null`: none found yet).
     pub transcript: Option<PathBuf>,
-    /// Oldest message index still held (older ones were dropped).
     pub first: u64,
-    /// One past the newest message index.
     pub next: u64,
-    /// The file was read to its end.
     pub complete: bool,
     pub messages: Vec<PageMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -35,10 +27,6 @@ pub struct TranscriptPage {
 }
 
 impl Hub {
-    /// Messages of session `id`'s current conversation: `before` up to
-    /// and including message `around` and `after` after it (the newest
-    /// `before` when `around` is `None`). Reads what the file has new
-    /// first, within [`TIME_BUDGET`]. Blocking.
     pub fn transcript_page(
         &self,
         id: &str,

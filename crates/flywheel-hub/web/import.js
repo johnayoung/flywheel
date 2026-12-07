@@ -1,20 +1,13 @@
-// flywheel hub: "Import VS Code workspace" in the new-workspace dialog.
-// Lists the *.code-workspace files the hub finds under a search root
-// (GET /api/code-workspaces[?root=]), or takes a pasted path, and imports
-// one (POST /api/workspaces/import): its folders, git repos or plain
-// directories, with their names. What could not be imported (missing
-// folders, remote ones) is listed, never dropped silently. app-dialogs.js
-// creates it with its helpers.
 "use strict";
 
 window.FwHubImport = function (ctx) {
   const { $, el, api, refresh, rememberWorkspace, basename, workspaceById } = ctx;
 
   const ui = {
-    root: "", // the search root last scanned (as the hub resolved it)
+    root: "",
     scanned: false,
     busy: false,
-    seq: 0, // drops answers to superseded scans
+    seq: 0,
   };
 
   const section = $("#ws-import");
@@ -35,8 +28,6 @@ window.FwHubImport = function (ctx) {
     if (open && !ui.scanned) scan();
   }
 
-  // Back to the closed panel (the dialog opened again); hidden entirely
-  // when editing an existing workspace.
   function reset(creating) {
     section.hidden = !creating;
     report.hidden = true;
@@ -117,8 +108,6 @@ window.FwHubImport = function (ctx) {
     list.replaceChildren(...rows);
   }
 
-  // Update replaces a workspace's folders and labels: say what changes
-  // and ask first.
   function confirmUpdate(file, row) {
     list.querySelectorAll(".import-confirm").forEach((c) => c.remove());
     const ws = workspaceById(file.workspace_id);
@@ -166,7 +155,6 @@ window.FwHubImport = function (ctx) {
     }
   }
 
-  // What the import made, every folder and every skipped entry.
   function showReport(done) {
     const ws = done.workspace;
     const plain = ws.folders.filter((f) => !f.git).length;
@@ -233,7 +221,6 @@ window.FwHubImport = function (ctx) {
     }
     importFile(path, $("#import-update").checked);
   });
-  // Enter in the panel's fields acts on them, not on the workspace form.
   rootInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.isComposing) {
       event.preventDefault();

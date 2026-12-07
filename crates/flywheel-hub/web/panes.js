@@ -1,65 +1,26 @@
-// flywheel hub: one pane = one xterm attached to one session over its own
-// WebSocket (protocol: crates/flywheel-hub/src/server.rs, docs/hub/api.md),
-// with its own fit, reconnect-with-backoff, banner, and link state.
-// app-stage.js lays panes out (tabs, splits) and decides which one has
-// focus.
-//
-// Weak links (protocol 2): the pane knows the output offset its screen
-// reflects, so a dropped socket comes back with what it missed instead of
-// a snapshot; keystrokes typed while the link is down wait, in order, and
-// go once it is back (each carries an id the hub acknowledges and drops
-// when it has it already) -- unless the session changed underneath (the
-// hub no longer has that output: relaunched, another hub), which the
-// banner then says. Typed text is never echoed locally (the program owns
-// the screen): input unacknowledged for SENDING_MS shows "sending". A
-// link that went silent without closing is found by a ping/pong watchdog.
-// Binary messages may come deflated (z=1, one DecompressionStream per
-// socket); messages are then handled strictly in order. Lite mode
-// (netlink.js) asks for paced updates, and none while the pane is hidden.
-//
-// Sizing: a session's PTY has one size, the last one a viewer asked for.
-// A pane asks (fits the terminal to its box and resizes the PTY) only
-// while it "claims" the size -- it has focus, or this page is the only
-// viewer of its session. Any other pane follows the PTY's size (the server
-// pushes it) and is clipped to its box, so a small unfocused pane never
-// shrinks a session someone else is looking at.
 "use strict";
 
 window.FwHubPanes = function (ctx) {
   const { el, state, sessionById } = ctx;
-  // Unacknowledged input older than this shows "sending".
   const SENDING_MS = 500;
-  // Keystrokes kept while the link is down (beyond: refused, and said).
   const QUEUE_MAX = 4096;
   const QUEUE_BYTES = 256 * 1024;
-  // Input the hub refused mid-handoff goes again after this (or at the
-  // reconnect the handoff ends in).
   const RETRY_INPUT_MS = 500;
-  // Reconnect attempts back off to RETRY_FAST_MS for the first
-  // RETRY_FAST_FOR of a drop (a cellular blip), then to 10 s.
   const RETRY_FAST_MS = 2000;
   const RETRY_FAST_FOR = 30000;
-  // A link can die without closing (a cellular handover, a NAT rebind):
-  // the hub is asked for a pong when input waits UNACKED_PING_MS for its
-  // ack or nothing came for QUIET_PING_MS; nothing at all for PONG_WAIT_MS
-  // after that and the link is treated as lost (reconnected; what was not
-  // acknowledged goes again).
   const UNACKED_PING_MS = 2000;
   const QUIET_PING_MS = 20000;
   const PONG_WAIT_MS = 6000;
 
-  // Deflated binary messages: whether this browser inflates raw deflate.
   const canInflate = (() => {
     try {
-      new DecompressionStream("deflate-raw"); // eslint-disable-line no-new
+      new DecompressionStream("deflate-raw");
       return true;
     } catch (_) {
       return false;
     }
   })();
 
-  // One socket's inflater: messages tagged 0 (as is) or 1 (u32 length,
-  // then deflate data flushed at the message's end).
   function makeInflater() {
     const stream = new DecompressionStream("deflate-raw");
     const writer = stream.writable.getWriter();
@@ -100,8 +61,6 @@ window.FwHubPanes = function (ctx) {
     return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
   };
 
-  // The server's emulator answers terminal queries for every session, so
-  // the browser must not: a second viewer would answer twice.
   function muteQueries(term) {
     const answered = () => true;
     for (const id of [{ final: "c" }, { prefix: ">", final: "c" }, { final: "n" },
@@ -110,7 +69,6 @@ window.FwHubPanes = function (ctx) {
       term.parser.registerCsiHandler(id, answered);
     }
     term.parser.registerDcsHandler({ intermediates: "$", final: "q" }, answered);
-    // OSC 4 is "index;spec" pairs, OSC 10-12 a spec list; "?" asks.
     const onlyQueries = (specs) => specs.length > 0 && specs.every((spec) => spec === "?");
     term.parser.registerOscHandler(4, (data) => onlyQueries(data.split(";").filter((_, i) => i % 2 === 1)));
     for (const osc of [10, 11, 12]) {
@@ -118,16 +76,6 @@ window.FwHubPanes = function (ctx) {
     }
   }
 
-  // Terminal keys a browser terminal would otherwise lose. Returning false
-  // keeps the key from xterm (it would send ^C, ^V, or a plain Enter):
-  // - Shift+Enter: a newline (^J), which Claude Code and Codex insert in
-  //   the prompt instead of submitting it; a shell runs the line as Enter.
-  // - Ctrl+C with a selection (Ctrl+Insert): copy it, as in Windows
-  //   Terminal; with none, ^C (interrupt) as always.
-  // - Ctrl+V (Shift+Insert): the browser's paste, which xterm sends as one
-  //   (bracketed) paste.
-  // On a Mac, Cmd+C/Cmd+V already copy and paste, so Ctrl keeps its
-  // terminal meaning.
   function clipboardKey(term, event) {
     const key = event.key;
     const ctrl = event.ctrlKey && !event.altKey && !event.metaKey;
@@ -155,7 +103,6 @@ window.FwHubPanes = function (ctx) {
     }
     const paste = (!ctx.IS_MAC && ctrl && !event.shiftKey && (key === "v" || key === "V")) ||
       (event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey && key === "Insert");
-    // No preventDefault: the browser's paste event is the paste.
     if (paste) return false;
     return true;
   }
@@ -164,12 +111,9 @@ window.FwHubPanes = function (ctx) {
     const head = el("header", { className: "pane-head" });
     const host = el("div", { className: "pane-term" });
     const bannerText = el("span", { className: "banner-text" });
-    // "sending" / "N queued": input not yet with the hub.
     const pendingBadge = el("span", { className: "pane-pending", hidden: true, role: "status" });
     const bannerActions = el("span", { className: "banner-actions" });
     const banner = el("div", { className: "banner pane-banner", hidden: true, role: "status" }, bannerText, bannerActions);
-    // The answer to the operator's last prompt, pinned above the terminal
-    // (app-stage.js fills it); folded to one line, dismissable.
     const answer = el("div", { className: "pane-answer", hidden: true });
     const root = el("section", { className: "pane", dataset: { pane: paneId } }, head, answer, el("div", { className: "pane-body" }, host, pendingBadge), banner);
 
@@ -184,61 +128,51 @@ window.FwHubPanes = function (ctx) {
       term: null,
       fit: null,
       socket: null,
-      exited: null, // exit info of its process ({gone:true}: no terminal on this hub)
-      replaying: false, // a snapshot is being replayed at the session's size
-      drawn: false, // this connection's snapshot has been replayed
-      search: null, // xterm's search addon (search.js jumps to hits with it)
-      size: null, // {cols, rows} the PTY has, as the server last said
-      following: false, // sized to the PTY, not to its box (another viewer's size)
+      exited: null,
+      replaying: false,
+      drawn: false,
+      search: null,
+      size: null,
+      following: false,
       retry: 0,
       retryTimer: null,
       countdown: null,
       tick: null,
       link: { kind: "idle", text: "idle" },
       disposed: false,
-      // Protocol 2 (the hub said so in its first message): the output
-      // offset the screen reflects, in the hub's stream `epoch`.
       v2: false,
       seq: null,
       epoch: null,
-      ready: false, // this socket's first message (snapshot or resume) handled
-      queue: [], // [{id, data}] typed while the link was not ready, in order
-      inflight: [], // [{id, data, at}] sent, not acknowledged yet
+      ready: false,
+      queue: [],
+      inflight: [],
       nextId: 1,
-      key: randomKey(), // names this pane's input ids to the hub
-      refused: 0, // keystrokes refused (queue full) during this drop
-      lite: false, // the socket's pacing, as last asked
+      key: randomKey(),
+      refused: 0,
+      lite: false,
       paused: false,
-      lostAt: 0, // when the current drop began
+      lostAt: 0,
     };
 
     function makeTerm() {
       const term = new window.Terminal({
         lineHeight: 1.12,
-        // Font, size, cursor, scrollback: Settings (appearance, terminal).
         ...ctx.termPrefs(),
-        // Decorations (reply-marks.js's copy buttons) are proposed API.
         allowProposedApi: true,
         ...ctx.termTheme(),
       });
       const fit = new window.FitAddon.FitAddon();
       term.loadAddon(fit);
       term.loadAddon(new window.WebLinksAddon.WebLinksAddon());
-      // Paths of files under the session's folders open in the viewer.
       if (ctx.fileLinks) term.registerLinkProvider(ctx.fileLinks(term, () => pane.sessionId));
       const search = new window.SearchAddon.SearchAddon();
       term.loadAddon(search);
       pane.search = search;
       term.open(host);
       muteQueries(term);
-      // Copy buttons on an agent's replies: re-read after anything that
-      // may move or redraw the rows.
       pane.marks = ctx.replyMarks ? ctx.replyMarks.attach(pane) : null;
       if (pane.marks) term.onWriteParsed(() => pane.marks.refresh());
       term.attachCustomKeyEventHandler((event) => clipboardKey(term, event));
-      // A paste without text (an image on the clipboard): ^V, so an agent
-      // that reads the clipboard itself (Claude Code) attaches the image.
-      // Capture phase, ahead of xterm's own listener on its textarea.
       host.addEventListener(
         "paste",
         (event) => {
@@ -252,27 +186,21 @@ window.FwHubPanes = function (ctx) {
       );
       term.onData((data) => pane.input(ctx.transformInput(data)));
       term.onBinary((data) => {
-        // Legacy mouse reports only: sent when the link is up, never queued.
         const bytes = new Uint8Array(data.length);
         for (let i = 0; i < data.length; i++) bytes[i] = data.charCodeAt(i) & 0xff;
         if (pane.ready) pane.send(bytes);
       });
       term.onResize(({ cols, rows }) => {
-        // Only a claiming pane's own fit resizes the PTY; following the
-        // server's size must not echo it back.
         if (!pane.following && pane.claims()) pane.send(JSON.stringify({ type: "resize", cols, rows }));
         ctx.onResize(pane);
         scheduleClip();
         if (pane.marks) pane.marks.refresh();
       });
-      // The cursor moving or the view scrolling only moves the clip
-      // window: the box and terminal heights measured last still hold.
       term.onCursorMove(() => scheduleClip(true));
       term.onScroll(() => {
         scheduleClip(true);
         if (pane.marks) pane.marks.refresh();
       });
-      // Typing or clicking in a pane focuses it (its xterm took the focus).
       term.textarea.addEventListener("focus", () => ctx.onFocusIn(pane));
       pane.term = term;
       pane.fit = fit;
@@ -288,18 +216,8 @@ window.FwHubPanes = function (ctx) {
 
     pane.claims = () => ctx.claims(pane);
 
-    // A terminal taller than its box (following another viewer's size, or
-    // a phone's row floor) is clipped. The clip window follows the cursor:
-    // a prompt at the top of a fresh shell stays in view as well as one at
-    // the bottom of a busy agent. Rows cut off are flagged above/below.
     let clipFrame = 0;
-    // The box's usable height and the terminal's, measured by the last
-    // clip; `null`: measure again. Measuring forces a layout, and the
-    // cursor moves on nearly every write of a busy session: only a resize
-    // or a size/class change (every other caller) measures anew.
     let clipGeom = null;
-    // What the last clip wrote (unchanged writes are skipped, so a clip
-    // leaves the layout clean for the next pane's).
     let clipShown = { el: null };
     function scheduleClip(cursorOnly) {
       if (!cursorOnly) clipGeom = null;
@@ -309,11 +227,7 @@ window.FwHubPanes = function (ctx) {
         placeClip();
       });
     }
-    // A terminal wider than its box (a phone following a desktop's
-    // columns) is panned sideways: `pan` px from its left edge (panBy).
     let pan = 0;
-    // Pan by `dx` px (positive: toward the right edge). False when there
-    // is nothing (more) to pan that way.
     pane.panBy = (dx) => {
       if (!clipGeom || !(clipGeom.wide > 0)) return false;
       const next = Math.max(0, Math.min(clipGeom.wide, pan + dx));
@@ -322,7 +236,6 @@ window.FwHubPanes = function (ctx) {
       placeClip();
       return true;
     };
-    // How wide the hidden part is (0: the terminal fits its box).
     pane.panRoom = () => (clipGeom && clipGeom.wide) || 0;
     function placeClip() {
       const xt = pane.term && pane.term.element;
@@ -372,13 +285,8 @@ window.FwHubPanes = function (ctx) {
       clipShown = shown;
     }
 
-    // Size the terminal: to the box while claiming (the PTY follows),
-    // else to the PTY's size (clipped, bottom rows in view).
     pane.refit = () => {
       if (!pane.term || pane.replaying || pane.disposed) return;
-      // A divider is being dragged: fit once on release (app-stage.js), not on
-      // every pointer move -- each fit would resize the PTY, and every
-      // SIGWINCH makes the shell or agent redraw.
       if (ctx.holdFit()) return;
       if (pane.claims() || !pane.size) {
         pane.following = false;
@@ -397,8 +305,6 @@ window.FwHubPanes = function (ctx) {
       scheduleClip();
     };
 
-    // This pane now claims the size (it got focus): fit and tell the PTY,
-    // even when the fit itself did not change the terminal's size.
     pane.claim = () => {
       if (!pane.term) return;
       pane.refit();
@@ -416,12 +322,9 @@ window.FwHubPanes = function (ctx) {
       return false;
     };
 
-    // Typed text (or a key bar key, a compose box's paste): to the hub
-    // now, or queued while the link is not ready (see the module docs).
     pane.input = (data) => {
       if (!pane.sessionId || pane.exited || !data) return;
       const item = { id: pane.nextId++, data };
-      // Behind what waits (a retry pending): in order, after it.
       if (pane.ready && !pane.queue.length && pane.socket && pane.socket.readyState === WebSocket.OPEN) {
         transmit(item);
       } else if (pane.queue.length < QUEUE_MAX && queuedBytes() + data.length <= QUEUE_BYTES) {
@@ -432,7 +335,6 @@ window.FwHubPanes = function (ctx) {
       renderPending();
       if (pane.tick) pane.tick();
     };
-    // A `{"type":"input","data"}` message (key bar, prefix keys).
     pane.sendInput = (message) => {
       let parsed = null;
       try {
@@ -452,7 +354,6 @@ window.FwHubPanes = function (ctx) {
       if (pane.v2) pane.inflight.push({ ...item, at: performance.now() });
     }
 
-    // The hub has every input up to `id`.
     function acked(id) {
       let last = null;
       while (pane.inflight.length && pane.inflight[0].id <= id) last = pane.inflight.shift();
@@ -460,9 +361,6 @@ window.FwHubPanes = function (ctx) {
       renderPending();
     }
 
-    // The hub refused input `id`: mid-handoff (`retry`) it and what came
-    // after go again shortly -- or, the socket closing for the handoff,
-    // once reconnected; else it was dropped (the hub says why).
     let retryTimer = 0;
     function refused(id, retry) {
       if (!retry) {
@@ -482,7 +380,6 @@ window.FwHubPanes = function (ctx) {
       }, RETRY_INPUT_MS);
     }
 
-    // Send what waited, in order (the link is back on the same output).
     function flushQueue() {
       const waiting = pane.queue;
       pane.queue = [];
@@ -491,7 +388,6 @@ window.FwHubPanes = function (ctx) {
       renderPending();
     }
 
-    // What waited was typed against a screen the session no longer has.
     function dropQueue(why) {
       const n = pane.queue.length + pane.refused;
       pane.queue = [];
@@ -501,8 +397,6 @@ window.FwHubPanes = function (ctx) {
       if (n) showBanner(`${n} keystroke${n === 1 ? "" : "s"} not sent: ${why}.`, [], true);
     }
 
-    // The link went: what was sent but not acknowledged may not have
-    // arrived; it goes again first (the hub drops what it has).
     function requeueInflight() {
       if (!pane.inflight.length) return;
       pane.queue = [...pane.inflight.map(({ id, data }) => ({ id, data })), ...pane.queue];
@@ -533,8 +427,6 @@ window.FwHubPanes = function (ctx) {
       }
     }
 
-    // Lite pacing for this socket: asked when it opens and whenever lite
-    // mode or the pane's visibility changes.
     pane.syncMode = () => {
       const lite = !!(ctx.net && ctx.net.lite());
       const paused = lite && ctx.paneHidden(pane);
@@ -584,7 +476,6 @@ window.FwHubPanes = function (ctx) {
       endReplay();
     }
 
-    // Forget the link's state: another session (or none) is shown.
     function forgetLink() {
       pane.seq = null;
       pane.epoch = null;
@@ -597,18 +488,11 @@ window.FwHubPanes = function (ctx) {
       renderPending();
     }
 
-    // xterm draws no cursor at all -- not even the inactive outline --
-    // until it has had focus or a key once; a pane attached unfocused (a
-    // tab switch, a reload) would show none. Its own "show the cursor"
-    // step (internal, so guarded; no focus event reaches the program)
-    // marks it drawn. Whether it is hidden is still the program's call.
     function initCursor() {
       const core = pane.term && pane.term._core;
       if (core && typeof core._showCursor === "function") core._showCursor();
     }
 
-    // Stop holding the terminal at a snapshot's size (the replay finished
-    // or its socket went away) and size it by the rules again.
     function endReplay() {
       if (!pane.replaying) return;
       pane.replaying = false;
@@ -623,8 +507,6 @@ window.FwHubPanes = function (ctx) {
     }
     pane.endedActions = endedActions;
 
-    // Show session `id` here: attach its terminal, or say why it has none.
-    // `keepScreen` (no terminal): keep the last screen drawn.
     pane.show = (id, keepScreen) => {
       const session = sessionById(id);
       if (!session) return;
@@ -649,7 +531,6 @@ window.FwHubPanes = function (ctx) {
       }
     };
 
-    // Let go of the session (the pane stays, empty).
     pane.clear = () => {
       closeSocket();
       if (pane.marks) pane.marks.reset();
@@ -662,8 +543,6 @@ window.FwHubPanes = function (ctx) {
       setLink("idle");
     };
 
-    // The socket's URL: protocol 2 options, lite pacing, and the offset
-    // to resume from when this pane has the session's screen.
     function socketUrl(id) {
       const scheme = window.location.protocol === "https:" ? "wss" : "ws";
       const path = ctx.socketPath ? ctx.socketPath(id) : `/api/sessions/${id}/ws`;
@@ -680,9 +559,6 @@ window.FwHubPanes = function (ctx) {
       return `${scheme}://${window.location.host}${path}${path.includes("?") ? "&" : "?"}${params}`;
     }
 
-    // Open (or re-open) the socket: a snapshot of the session's terminal
-    // (the terminal is reset for it), or -- back on the same output -- what
-    // it missed, drawn on the screen it has.
     function connect(id) {
       stopRetry();
       setLink("connecting", pane.retry ? `retry ${pane.retry}` : "connecting");
@@ -696,8 +572,6 @@ window.FwHubPanes = function (ctx) {
       pane.paused = false;
       const term = pane.term;
       let openedAt = 0;
-      // Liveness (see PONG_WAIT_MS): when anything last came, and when a
-      // ping went unanswered so far.
       let heardAt = 0;
       let pingAt = 0;
       const watchdog = setInterval(() => {
@@ -716,9 +590,7 @@ window.FwHubPanes = function (ctx) {
             try {
               socket.close(4000);
             } catch (_) {
-              // Closing a dead socket may throw nothing or anything.
             }
-            // Not a close code (4003 is the hub's "peer revoked"): this side's verdict.
             closed({ code: "silent", reason: "no answer" });
           }
           return;
@@ -737,14 +609,11 @@ window.FwHubPanes = function (ctx) {
         pane.sendTheme();
         pane.hideBanner();
         ctx.onAttached(pane);
-        // Typing when the hub restarted: carry on typing here.
         if (pane.refocus) {
           pane.refocus = false;
           if (!document.querySelector("dialog[open]")) term.focus();
         }
       };
-      // The link is usable: what waited goes (or, the session having
-      // changed underneath, is dropped and said), pacing is asked.
       const settle = (why) => {
         pane.ready = true;
         pane.lostAt = 0;
@@ -753,10 +622,6 @@ window.FwHubPanes = function (ctx) {
         pane.attachedOnce = true;
         pane.syncMode();
       };
-      // A snapshot is drawn at the session's size: replay exactly its
-      // bytes at that size, then size the terminal by the rules (a
-      // claiming pane resizes the session; the program redraws). A frame
-      // (lite) is drawn at the size it names.
       let owed = 0;
       let owedDone = null;
       let snapshotWire = 0;
@@ -803,7 +668,6 @@ window.FwHubPanes = function (ctx) {
           return;
         }
         if (message.type === "snapshot" || message.type === "resume") {
-          // The first message says which protocol the hub speaks.
           if (!pane.ready && openedAt && ctx.net) ctx.net.noteRtt(performance.now() - openedAt);
           const v2 = message.type === "resume" || typeof message.seq === "number";
           if (v2 && canInflate && !pane.inflater) pane.inflater = makeInflater();
@@ -811,8 +675,6 @@ window.FwHubPanes = function (ctx) {
         if (message.type === "snapshot") {
           const v2 = typeof message.seq === "number";
           const wasReady = pane.ready;
-          // The stream this pane last had (kept across a drop even when
-          // its offset was not: a snapshot cut short).
           const before = pane.epoch;
           term.reset();
           pane.v2 = v2;
@@ -829,7 +691,6 @@ window.FwHubPanes = function (ctx) {
           snapshotWire = 0;
           snapshotAt = performance.now();
           if (!(owed > 0)) replayed();
-          // (A snapshot mid-socket: a v1 hub's catch-up after `reset`.)
           if (!wasReady) {
             const changed = v2 && (message.continued === false || (before && message.epoch !== before));
             settle(
@@ -853,15 +714,11 @@ window.FwHubPanes = function (ctx) {
           owed = message.bytes;
           owedDone = () => scheduleClip(true);
         } else if (message.type === "pong") {
-          // Liveness only (heardAt).
         } else if (message.type === "ack") {
           acked(message.id);
         } else if (message.type === "nack") {
           refused(message.id, !!message.retry);
         } else if (message.type === "size") {
-          // Another viewer (or this pane) resized the PTY: what follows is
-          // drawn at that size. Panes that do not claim it follow; a
-          // claiming one too (last resizer wins) until it fits again.
           follow(message.cols, message.rows);
         } else if (message.type === "reset") {
           term.reset();
@@ -871,8 +728,6 @@ window.FwHubPanes = function (ctx) {
           showBanner(message.message, [], true);
         }
       };
-      // Strictly in order: an inflated message resolves later than a
-      // text one after it would otherwise run.
       let chain = Promise.resolve();
       socket.onmessage = (event) => {
         heardAt = performance.now();
@@ -881,8 +736,6 @@ window.FwHubPanes = function (ctx) {
         chain = chain
           .then(() => (pane.socket !== socket ? null : typeof data === "string" ? onText(data) : onBinary(data)))
           .catch((error) => {
-            // A message that does not decode: this link's state is lost;
-            // a fresh socket starts over with a snapshot.
             if (pane.socket !== socket) return;
             console.error(error);
             pane.seq = null;
@@ -900,10 +753,7 @@ window.FwHubPanes = function (ctx) {
         renderPending();
         if (!pane.lostAt) pane.lostAt = Date.now();
         endReplay();
-        // A snapshot or frame cut short: the screen is not at `seq`.
         if (owed > 0) pane.seq = null;
-        // 4001: the hub's token was rotated; 4002: this browser's login
-        // ended (signed out elsewhere, expired). Either way: sign in again.
         if (event.code === 4001 || event.code === 4002) {
           const why = event.code === 4001 ? "rotated" : "ended";
           window.location.replace("/?signed_out=" + why + window.location.hash);
@@ -911,8 +761,6 @@ window.FwHubPanes = function (ctx) {
         }
         if (pane.sessionId !== id || pane.disposed) return;
         if (event.code === 4005) {
-          // Relaunched in place (here, elsewhere, or by the CLI): a new
-          // process and stream; attach it.
           ctx.refresh().catch(() => {}).finally(() => {
             if (pane.sessionId === id && !pane.socket && !pane.disposed) pane.show(id);
           });
@@ -920,8 +768,6 @@ window.FwHubPanes = function (ctx) {
         }
         if (pane.exited) return;
         if (event.code === 1012) {
-          // A live handoff (`fw hub upgrade`): the session carries on in
-          // the next hub process; reconnect at once, quietly.
           pane.refocus = host.contains(document.activeElement);
           setLink("connecting", "hub restarting");
           showBanner("The hub is restarting (upgrade); the session keeps running. Reconnecting…", [], true);
@@ -929,15 +775,10 @@ window.FwHubPanes = function (ctx) {
           return;
         }
         if (event.code === 4011 && ctx.machineLink && ctx.machineLink(id)) {
-          // Its machine was re-paired (still registered): reconnect
-          // through the new registration.
           scheduleReconnect(id, event.code);
           return;
         }
         if (event.code === 4010 || event.code === 4011) {
-          // A machine's session: that machine refused this hub's
-          // credential (revoked there) or was removed from this hub. The
-          // last screen stays; retrying waits for a fix.
           setLink("lost", event.code === 4010 ? "machine refused" : "machine removed");
           showBanner(
             event.code === 4010
@@ -955,8 +796,6 @@ window.FwHubPanes = function (ctx) {
     }
 
     function onExit(id, message) {
-      // Ended on purpose (its end record is saved before the hangup):
-      // say how, not the hangup's exit code.
       const purposeful = ctx.endedHow ? ctx.endedHow(sessionById(id)) : null;
       const how = purposeful || ctx.exitHow(message);
       pane.exited = message;
@@ -972,8 +811,6 @@ window.FwHubPanes = function (ctx) {
 
     function scheduleReconnect(id, code) {
       pane.retry += 1;
-      // A blip first: retried every RETRY_FAST_MS or sooner for a while,
-      // then backing off to 10 s.
       const fast = Date.now() - (pane.lostAt || Date.now()) < RETRY_FAST_FOR;
       const cap = fast ? RETRY_FAST_MS : 10000;
       const delay = Math.min(cap, 500 * 2 ** Math.min(pane.retry - 1, 5));
@@ -1011,8 +848,6 @@ window.FwHubPanes = function (ctx) {
       if (!id || pane.socket || pane.disposed) return;
       const known = sessionById(id);
       if (state.offline === 0 && known && known.live) {
-        // Live when last listed: the socket at once (a round trip saved
-        // on a slow link); the re-list settles a session gone meanwhile.
         ctx.refresh().catch(() => {});
         connect(id);
         return;
@@ -1020,9 +855,7 @@ window.FwHubPanes = function (ctx) {
       try {
         await ctx.refresh();
       } catch (_) {
-        // Hub unreachable: try the socket anyway; its failure reschedules.
       }
-      // The refresh may have settled it already (session gone or closed).
       if (pane.sessionId !== id || pane.exited || pane.socket || pane.disposed) return;
       const session = sessionById(id);
       if (state.offline === 0 && !session) {
@@ -1036,7 +869,6 @@ window.FwHubPanes = function (ctx) {
       connect(id);
     };
 
-    // A dropped link comes back now (network back, tab visible again).
     pane.wake = () => {
       if (pane.sessionId && !pane.socket && !pane.exited) pane.reconnectNow();
     };

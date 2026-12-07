@@ -1,17 +1,8 @@
-//! A Codex rollout's lines as telemetry events.
-//!
-//! Codex has no hooks: what a session does is read from the rollout the
-//! hub already tails ([`crate::transcript`]). A line carries its own time,
-//! so durations are measured between a call and its output, and a rollout
-//! read again from the start records nothing twice (the recorder skips
-//! lines older than the session's last event).
-
 use super::claude::steps;
 use super::event::{Draft, Outcome, What};
 use super::summary;
 use serde_json::Value;
 
-/// The markers of a line worth parsing (a cheap filter before JSON).
 const MARKERS: &[&[u8]] = &[
     b"\"function_call",
     b"\"custom_tool_call",
@@ -26,7 +17,6 @@ const MARKERS: &[&[u8]] = &[
     b"\"user_message\"",
 ];
 
-/// Whether a rollout line may say something [`line`] reads.
 pub fn relevant(bytes: &[u8]) -> bool {
     MARKERS
         .iter()
@@ -44,7 +34,6 @@ fn count(value: &Value, key: &str) -> u64 {
     value.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
-/// What one rollout line says (`now`: the time of a line without one).
 pub fn line(value: &Value, now: i64) -> Vec<Draft> {
     let ts = str_of(value, "timestamp")
         .and_then(super::ms_of)
@@ -77,7 +66,6 @@ pub fn line(value: &Value, now: i64) -> Vec<Draft> {
             .collect(),
         Some("event_msg") => event_msg(payload, ts),
         Some("response_item") => response_item(payload, ts),
-        // Older rollouts write the item bare.
         _ => response_item(value, ts),
     }
 }
@@ -85,7 +73,6 @@ pub fn line(value: &Value, now: i64) -> Vec<Draft> {
 fn event_msg(payload: &Value, ts: i64) -> Vec<Draft> {
     let draft = |what: What| Draft::new(ts, what);
     match str_of(payload, "type") {
-        // The prompt's text follows in its own line and titles the turn.
         Some("task_started") => vec![draft(What::TurnStarted {
             title: String::new(),
             relayed: false,
@@ -144,7 +131,6 @@ fn token_count(payload: &Value, ts: i64) -> Vec<Draft> {
         drafts.push(Draft::new(
             ts,
             What::Usage {
-                // Codex counts cached input inside its input.
                 input: count(total, "input_tokens").saturating_sub(cached),
                 output: count(total, "output_tokens"),
                 cache_read: cached,
@@ -257,7 +243,6 @@ fn response_item(item: &Value, ts: i64) -> Vec<Draft> {
             vec![draft(What::ToolFinished {
                 summary: None,
                 id: call_id.to_owned(),
-                // The output names no tool: the reducer pairs it by id.
                 name: String::new(),
                 outcome: if failed { Outcome::Error } else { Outcome::Ok },
                 duration_ms: None,
@@ -269,11 +254,8 @@ fn response_item(item: &Value, ts: i64) -> Vec<Draft> {
     }
 }
 
-/// The exit code a tool output reports (`"exit_code":N`, in its text or
-/// its parts' texts).
 fn exit_code(output: &Value) -> Option<i64> {
     fn in_text(text: &str) -> Option<i64> {
-        // Escaped inside a JSON string, or bare.
         let at = text.find("exit_code")?;
         let rest = text[at + "exit_code".len()..].trim_start_matches(['\\', '"', ':', ' ']);
         let digits: String = rest

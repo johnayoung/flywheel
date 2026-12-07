@@ -1,28 +1,3 @@
-//! Agent permission rules from the hub: fewer interruptions without
-//! handing agents more than they asked for.
-//!
-//! * **View**: per folder (or session) every Claude Code settings source
-//!   in precedence order (managed > command line > local > project >
-//!   user) with the rules each holds, and Codex's approval policy, sandbox
-//!   mode, project trust, and prefix rules ([`view`]).
-//! * **Always allow**: for a blocked agent's pending request (the
-//!   `PermissionRequest` hook payload, else its permission dialog read off
-//!   the screen) the narrowest rule that covers it ([`synth`]); a preview
-//!   names the file, shows the diff and what the rule lets the agent do;
-//!   the write is confirm-gated, atomic, and format-preserving
-//!   ([`edit`]), then the pending prompt is answered.
-//! * **Never auto-proposed**: rules covering every command, `rm`, `sudo`,
-//!   `curl`, interpreters, `git push`, pipes into a shell, edits outside
-//!   the repo or of `.claude/`, ... ([`rule::risk`]) are written only after
-//!   the rule is typed back.
-//! * **Suggestions**: the requests a repo blocked on most over the last
-//!   days ([`journal`]).
-//!
-//! Rules are agent-controlling config: writes take the hub's token or a
-//! login, are logged to the hub log, and land in the activity journal
-//! (`perms.allowed`). Peers are refused as defense in depth only: a peer
-//! runs any command in a session, so it can edit a settings file anyway.
-
 pub mod claude;
 pub mod codex;
 pub mod edit;
@@ -46,26 +21,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use synth::Request;
 
-/// Where the agents' config lives on this machine.
 #[derive(Debug, Clone)]
 pub struct Env {
     pub home: PathBuf,
-    /// `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
     pub claude_dir: PathBuf,
-    /// `$CODEX_HOME`, else `~/.codex`.
     pub codex_home: PathBuf,
-    /// The managed settings directory (`/etc/claude-code` on Linux and
-    /// WSL, `/Library/Application Support/ClaudeCode` on macOS).
     pub managed_dir: PathBuf,
-    /// The hub's state dir (its token): a secret root wherever it lives.
     pub state_dir: Option<PathBuf>,
-    /// Neither `$HOME` nor `$CLAUDE_CONFIG_DIR` / `$CODEX_HOME` is set:
-    /// there is no user layer to write (the paths above are placeholders).
     pub no_claude_user: bool,
     pub no_codex_user: bool,
 }
 
-/// The managed settings directory Claude Code reads on this OS.
 pub fn managed_dir() -> PathBuf {
     if cfg!(target_os = "macos") {
         PathBuf::from("/Library/Application Support/ClaudeCode")
@@ -75,9 +41,6 @@ pub fn managed_dir() -> PathBuf {
 }
 
 impl Env {
-    /// `home`: `$HOME`, `None` when unset; the config dirs as
-    /// [`crate::agent::claude_config_dir`] and [`crate::agent::codex_home`]
-    /// resolve them (`None`: neither they nor `$HOME` is set).
     pub fn new(
         home: Option<PathBuf>,
         claude_dir: Option<PathBuf>,
@@ -96,7 +59,6 @@ impl Env {
         }
     }
 
-    /// Refuse a write to a user layer that has no home.
     pub fn user_layer(&self, codex: bool) -> Result<(), String> {
         let (missing, var) = if codex {
             (self.no_codex_user, "CODEX_HOME")
@@ -112,14 +74,10 @@ impl Env {
     }
 }
 
-/// A folder the rules are for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Folder {
-    /// The session's directory (canonical): its primary working directory.
     pub dir: PathBuf,
-    /// Its git top (a worktree's own), if in git.
     pub top: Option<PathBuf>,
-    /// The main checkout, if in git (worktrees share its local settings).
     pub main: Option<PathBuf>,
 }
 
@@ -152,8 +110,6 @@ impl Folder {
         Ok(Self { dir, top, main })
     }
 
-    /// Where Claude Code keeps this folder's local settings: the main
-    /// checkout's root, except outside git or when that root is home.
     pub fn local_root(&self, env: &Env) -> PathBuf {
         match &self.main {
             Some(main) if *main != env.home => main.clone(),
@@ -161,13 +117,10 @@ impl Folder {
         }
     }
 
-    /// The repo a rule must stay inside (the git top, else the folder).
     pub fn repo(&self) -> &Path {
         self.top.as_deref().unwrap_or(&self.dir)
     }
 
-    /// The key requests are journaled under: the main checkout (worktrees
-    /// roll up to their repo), else the folder.
     pub fn key(&self) -> String {
         self.main
             .as_deref()
@@ -176,7 +129,6 @@ impl Folder {
             .into_owned()
     }
 
-    /// Anchors for a rule written to `file`.
     pub fn anchors(&self, env: &Env, file: claude::File) -> Anchors {
         Anchors {
             cwd: self.dir.clone(),
@@ -206,19 +158,14 @@ impl Folder {
     }
 }
 
-/// The format of [`PendingExport`]; bump it on any change a hub reading
-/// the previous one would misread.
 pub const PENDING_EXPORT_VERSION: u32 = 1;
 
-/// Pending permission requests handed to the next hub process.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingExport {
-    /// [`PENDING_EXPORT_VERSION`] (0: none carried, an older hub).
     pub version: u32,
     pub requests: Vec<PendingRequestExport>,
 }
 
-/// One session's pending request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingRequestExport {
     pub session: String,
@@ -226,22 +173,15 @@ pub struct PendingRequestExport {
     pub tool: String,
     pub target: rule::Target,
     pub source: String,
-    /// Already journaled (the next hub must not journal it again).
     pub journaled: bool,
 }
 
-/// The hub's permissions state: each blocked session's pending request
-/// (from its hook) and the request journal.
 #[derive(Debug)]
 pub struct Runtime {
     env: Env,
     pending: Mutex<HashMap<String, Request>>,
-    /// The request each session was last journaled for (one entry per
-    /// blocked prompt).
     journaled: Mutex<HashMap<String, String>>,
     journal: journal::Journal,
-    /// Held from reading a file to writing it: two writes at once must not
-    /// lose one's rule.
     writes: Mutex<()>,
 }
 
@@ -257,7 +197,6 @@ impl Runtime {
         }
     }
 
-    /// Serializes read-plan-write of a settings or rules file.
     pub fn write_lock(&self) -> std::sync::MutexGuard<'_, ()> {
         self.writes.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -286,8 +225,6 @@ impl Runtime {
         self.pending().get(session).cloned()
     }
 
-    /// Every blocked session's pending request, for the next hub process
-    /// (a live handoff); sorted by session.
     pub fn handoff_export(&self) -> PendingExport {
         let journaled = self
             .journaled
@@ -313,10 +250,6 @@ impl Runtime {
         }
     }
 
-    /// Take over what [`Runtime::handoff_export`] carried. An export in
-    /// another format is refused whole (its sessions fall back to their
-    /// screens, as after a restart); a request this hub cannot read is
-    /// skipped. Returns how many were taken.
     pub fn handoff_import(&self, export: PendingExport) -> Result<usize, String> {
         if export.version != PENDING_EXPORT_VERSION {
             if export.version == 0 && export.requests.is_empty() {
@@ -346,7 +279,6 @@ impl Runtime {
         Ok(taken)
     }
 
-    /// Record `request` (once per prompt) with its default proposal.
     fn journal_request(&self, session: &str, folder: &Folder, request: &Request) {
         {
             let mut journaled = self
@@ -390,12 +322,8 @@ impl Runtime {
     }
 }
 
-// --- the view ----------------------------------------------------------------
-
-/// How Claude Code's merged rules decide a request.
 #[derive(Debug, Clone, Serialize)]
 pub struct Decision {
-    /// `deny`, `ask`, `allow`, or `none` (no rule: the mode decides).
     pub outcome: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
@@ -404,8 +332,6 @@ pub struct Decision {
     pub text: String,
 }
 
-/// Evaluate `target` against `sources` in Claude Code's order: deny, then
-/// ask, then allow, from any source.
 pub fn decide(
     sources: &[claude::Source],
     target: &Target,
@@ -472,7 +398,6 @@ pub fn decide(
     }
 }
 
-/// A session, as the view names it.
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionInfo {
     pub id: String,
@@ -482,7 +407,6 @@ pub struct SessionInfo {
     pub status: Option<crate::status::AgentStatus>,
 }
 
-/// A pending request with what the hub offers for it.
 #[derive(Debug, Clone, Serialize)]
 pub struct Pending {
     pub request: Request,
@@ -491,22 +415,17 @@ pub struct Pending {
     pub claude: Option<synth::Proposal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codex: Option<synth::CodexProposal>,
-    /// Claude Code: how the rules in force decide it now.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision: Option<Decision>,
 }
 
-/// Claude Code's side of the view.
 #[derive(Debug, Clone, Serialize)]
 pub struct ClaudeView {
     pub sources: Vec<claude::Source>,
     pub managed_only: bool,
-    /// The files the hub can write (local is the default; user only when
-    /// asked for by name).
     pub targets: Vec<claude::Target>,
 }
 
-/// `fw hub perms show` / `GET /api/perms`.
 #[derive(Debug, Clone, Serialize)]
 pub struct View {
     pub folder: PathBuf,
@@ -520,7 +439,6 @@ pub struct View {
     pub pending: Option<Pending>,
 }
 
-/// The pending request with its proposals and decision.
 pub fn pending_view(
     request: Request,
     folder: &Folder,
@@ -553,9 +471,6 @@ pub fn pending_view(
     }
 }
 
-// --- preview and write ---------------------------------------------------------
-
-/// One rule as a preview shows it.
 #[derive(Debug, Clone, Serialize)]
 pub struct RuleView {
     pub rule: String,
@@ -563,13 +478,9 @@ pub struct RuleView {
     pub sentence: String,
 }
 
-/// What a write would do (`POST /api/perms/preview`), and what it did
-/// (`POST /api/perms/allow`, with `written`).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Preview {
     pub agent: &'static str,
-    /// `local`, `project`, `user` (Claude), `project`/`user` rules or
-    /// config (Codex).
     pub file: String,
     pub path: PathBuf,
     pub exists: bool,
@@ -580,36 +491,25 @@ pub struct Preview {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
     pub rules: Vec<RuleView>,
-    /// What is new (rules already there are not written again).
     pub added: Vec<String>,
     pub diff: String,
-    /// "This lets the agent ... without asking, ...".
     pub sentence: String,
-    /// The digest of the file the diff was made from: `allow` refuses if
-    /// the file changed since.
     pub base: String,
-    /// The local settings file is neither ignored nor tracked: `allow`
-    /// with `gitignore: true` also adds it to the checkout's .gitignore.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub can_gitignore: bool,
-    /// After a write: the .gitignore line was added there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gitignored: Option<PathBuf>,
-    /// A dangerous rule or setting: the exact text to type to confirm.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub type_to_confirm: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
-    /// After a write: it happened.
     pub written: bool,
-    /// After a write: the pending prompt was answered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answered: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer_note: Option<String>,
 }
 
-/// "This lets the agent X, Y, and Z without asking, <reach>."
 pub fn sentence(parts: &[String], reach: &str) -> String {
     let list = match parts {
         [] => return String::new(),

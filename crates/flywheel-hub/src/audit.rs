@@ -1,19 +1,3 @@
-//! Hub actions as audit rows in the store of the project they touched.
-//!
-//! The hub knows no store: the embedding binary plugs in an [`AuditSink`]
-//! (`fw` implements it against each project's store, the same seam shape
-//! as [`crate::flywheel::FlywheelProvider`]). The hub turns the lifecycle
-//! events it already emits ([`crate::plugins::EVENTS`]) into
-//! [`AuditRecord`]s ([`from_lifecycle`]) -- one path, never a second
-//! emission site -- and hands them to an [`AuditRecorder`]: a channel and
-//! one thread, so a store write never blocks a hub action, and a failed
-//! write is logged and dropped, never surfaced to the action.
-//!
-//! Each record names the folder it touched (a session's worktree, else
-//! its start directory; a review's directory; a fan-out's folder). The
-//! sink resolves that folder's project; a folder in no known project
-//! records nothing. Kinds: [`KINDS`].
-
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
@@ -21,28 +5,15 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-/// A session was opened.
 pub const KIND_SESSION_START: &str = "hub.session.start";
-/// A session's process exited (exit status, and the agent's last reply
-/// in short as `summary`).
 pub const KIND_SESSION_END: &str = "hub.session.end";
-/// A session's worktree branch was merged into its base.
 pub const KIND_MERGE: &str = "hub.merge";
-/// A review action: a reviewer asked for, or a commit, push, or rebase
-/// (`action`).
 pub const KIND_REVIEW: &str = "hub.review";
-/// A pull request was opened.
 pub const KIND_PR: &str = "hub.pr";
-/// A verified fan-out finished grading.
 pub const KIND_FANOUT: &str = "hub.fanout";
-/// Text was handed off into a session.
 pub const KIND_HANDOFF: &str = "hub.handoff";
-/// A gate approved from the hub (a run's manual gate not of autopilot's
-/// work, or an agent's tool permission).
 pub const KIND_APPROVE: &str = "hub.approve";
-/// A run's manual gate (not of autopilot's work) denied from the hub.
 pub const KIND_DENY: &str = "hub.deny";
-/// Every hub audit kind.
 pub const KINDS: &[&str] = &[
     KIND_SESSION_START,
     KIND_SESSION_END,
@@ -55,47 +26,29 @@ pub const KINDS: &[&str] = &[
     KIND_DENY,
 ];
 
-/// Longest `summary` kept (characters, on one line).
 pub const SUMMARY_CHARS: usize = 280;
-/// How long a shutdown waits for queued records to be written.
 pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// One hub action to record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditRecord {
-    /// One of [`KINDS`].
     pub kind: &'static str,
     pub at: DateTime<Utc>,
-    /// The folder the action touched: whose project's store records it.
     pub folder: PathBuf,
-    /// The row's fields (`session_id`, `session_kind`, `cwd`, `worktree`,
-    /// and the action's own: `branch`, `commit`, `url`, ...).
     pub fields: Map<String, Value>,
 }
 
-/// What became of a record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recorded {
-    /// Appended to this project's store.
     Project(String),
-    /// The folder is in no project the home knows: nothing written.
     NoProject,
 }
 
-/// Writes hub actions to the store of the project they touched.
-/// Implemented by the embedding binary; called only on the recorder's own
-/// thread (it may block on the store).
 pub trait AuditSink: Send + Sync + 'static {
-    /// Append `record` to the store of the project `record.folder` is in.
-    /// Must not create a project (no project dir, no repo config write)
-    /// for a folder that is not one already.
     fn record(&self, record: &AuditRecord) -> Result<Recorded, String>;
 }
 
-/// The queue between hub actions and the sink.
 pub struct AuditRecorder {
     sender: Mutex<Option<mpsc::Sender<AuditRecord>>>,
-    /// Signalled once every queued record was handed to the sink.
     drained: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
@@ -106,7 +59,6 @@ impl std::fmt::Debug for AuditRecorder {
 }
 
 impl AuditRecorder {
-    /// Start the recording thread.
     pub fn start(sink: Arc<dyn AuditSink>) -> std::io::Result<Self> {
         let (sender, records) = mpsc::channel::<AuditRecord>();
         let (done, drained) = mpsc::channel::<()>();
@@ -124,7 +76,6 @@ impl AuditRecorder {
         })
     }
 
-    /// Queue `record` (never blocks; dropped with a log line once closed).
     pub fn submit(&self, record: AuditRecord) {
         let sender = self.sender.lock().unwrap_or_else(PoisonError::into_inner);
         match sender.as_ref() {
@@ -140,8 +91,6 @@ impl AuditRecorder {
         }
     }
 
-    /// Stop taking records and wait (up to `timeout`) for the queued ones
-    /// to be written. Idempotent.
     pub fn close(&self, timeout: Duration) {
         drop(
             self.sender
@@ -166,7 +115,6 @@ impl AuditRecorder {
 }
 
 fn write(sink: &dyn AuditSink, record: &AuditRecord) {
-    // A sink that panics loses that row, never the recorder.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink.record(record)));
     match result {
         Ok(Ok(_)) => {}
@@ -183,8 +131,6 @@ fn write(sink: &dyn AuditSink, record: &AuditRecord) {
     }
 }
 
-/// `text` on one line, at most [`SUMMARY_CHARS`] characters (`None` when
-/// blank).
 pub fn summary(text: &str) -> Option<String> {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() {
@@ -202,8 +148,6 @@ fn text(value: Option<&Value>) -> Option<&str> {
     value.and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-/// A session's own fields (`session_id`, `session_name`, `session_kind`,
-/// `workspace`, `cwd`, `worktree`, `branch`) and the folder it touched.
 fn session_fields(session: &Value, fields: &mut Map<String, Value>) -> Option<PathBuf> {
     let id = text(session.get("id"))?;
     fields.insert("session_id".into(), Value::from(id));
@@ -244,9 +188,6 @@ fn copy(payload: &Value, keys: &[(&str, &str)], fields: &mut Map<String, Value>)
     }
 }
 
-/// The audit record of lifecycle event `event` (`None`: not a hub action
-/// the audit record keeps, or a payload naming no folder). `summary` is
-/// the ended session's last agent reply, for `session.exited`.
 pub fn from_lifecycle(
     event: &str,
     payload: &Value,
@@ -644,7 +585,6 @@ mod tests {
             *sink.0.lock().unwrap(),
             vec![KIND_SESSION_START, KIND_SESSION_END]
         );
-        // Closed: later records are dropped, a second close is a no-op.
         recorder.submit(AuditRecord {
             kind: KIND_MERGE,
             at: at(),

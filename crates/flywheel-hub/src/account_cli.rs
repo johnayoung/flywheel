@@ -1,7 +1,3 @@
-//! `fw hub account ls | add | rm`: Claude Code accounts (see
-//! [`crate::accounts`]). Local to the state dir: no running hub needed,
-//! and a running one sees a change at the next launch.
-
 use crate::accounts;
 use crate::cli::{StateDirArg, resolve_state_dir};
 use crate::util::print_json;

@@ -17,8 +17,6 @@ fn fed(bytes: &[u8]) -> Emulator {
     e
 }
 
-/// What a client that reset itself and replayed `source`'s snapshot
-/// holds.
 fn replayed(source: &mut Emulator) -> Emulator {
     let (cols, rows) = source.size();
     let mut client = Emulator::new(
@@ -52,13 +50,10 @@ fn cell_key(cell: &Cell) -> CellKey {
         cell.flags & (STYLE_FLAGS | layout | Flags::WRAPLINE),
         cell.zerowidth().map(<[char]>::to_vec).unwrap_or_default(),
         cell.underline_color(),
-        // Ids without an explicit one come from a process-wide counter.
         cell.hyperlink().map(|l| l.uri().to_owned()),
     ))
 }
 
-/// Everything a client-visible difference could come from, on the
-/// active screen.
 fn assert_same(a: &mut Emulator, b: &mut Emulator) {
     a.flush();
     b.flush();
@@ -99,14 +94,11 @@ fn rich_shell_output() -> Vec<u8> {
     for i in 0..30 {
         out.extend(format!("line {i} \x1b[1;31mred\x1b[0m \x1b[38;5;208mindexed\x1b[0m \x1b[48;2;10;20;30mrgb bg\x1b[0m\r\n").as_bytes());
     }
-    // Soft-wrapped long line, wide chars, a combining mark, a tab.
     out.extend("w".repeat(95).as_bytes());
     out.extend("\r\n\u{4f60}\u{597d} e\u{301} a\tb\r\n".as_bytes());
-    // Underline styles + colour, italic, dim, inverse, strike, hidden.
     out.extend(
         b"\x1b[4:3;58;2;255;0;0mcurly\x1b[0m \x1b[3;2mit\x1b[7minv\x1b[9mst\x1b[8mhid\x1b[0m\r\n",
     );
-    // Hyperlink, background-coloured trailing blanks, then a prompt.
     out.extend(b"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ \x1b[44m   \x1b[0m\r\n$ ");
     out.extend(b"\x1b[1;32m");
     out
@@ -118,7 +110,6 @@ fn a_replayed_primary_screen_matches_cell_for_cell() {
     assert!(source.history_lines() > 0);
     let mut client = replayed(&mut source);
     assert_same(&mut source, &mut client);
-    // And keeps matching as output continues (pen carried over).
     for e in [&mut source, &mut client] {
         e.process(b"green\x1b[0m\r\nmore\r\n");
     }
@@ -128,14 +119,12 @@ fn a_replayed_primary_screen_matches_cell_for_cell() {
 fn full_screen_app() -> Vec<u8> {
     let mut out = rich_shell_output();
     out.extend(b"\x1b[0mvim file\r\n");
-    // Enter the alternate screen and set what a TUI typically does.
     out.extend(b"\x1b[?1049h\x1b[?1h\x1b=\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[?1004h");
     out.extend(b"\x1b]2;vim - file\x07\x1b[6 q\x1b]4;1;rgb:12/34/56\x07\x1b]11;rgb:00/00/20\x07");
     out.extend(b"\x1b[H\x1b[2J\x1b[44;37m title bar \x1b[K\x1b[0m");
     for row in 2..ROWS {
         out.extend(format!("\x1b[{row};1H~ row {row}").as_bytes());
     }
-    // A scroll region, origin mode, a saved cursor, line drawing.
     out.extend(b"\x1b[3;8r\x1b[?6h\x1b[2;5H\x1b7\x1b[4;2H\x1b(0lqqk\x1b(B\x1b[?25l");
     out.extend(b"\x1b[1;35m");
     out
@@ -150,8 +139,6 @@ fn a_replayed_alternate_screen_matches_and_restores_the_primary() {
     let text = client.text(TextSource::Visible);
     assert_eq!(text.title.as_deref(), Some("vim - file"));
     assert!(text.modes.contains(&"bracketed_paste"), "{:?}", text.modes);
-    // Continue identically: scroll inside the region (origin-relative),
-    // restore the saved cursor, then leave the alternate screen.
     let tail: &[u8] = b"\x1b[6;1Hx\n\n\nscrolled\x1b8saved\x1b[?6l\x1b[r\x1b[?1049lback\r\n";
     for e in [&mut source, &mut client] {
         e.process(tail);
@@ -175,7 +162,6 @@ fn snapshotting_does_not_perturb_the_session() {
         e.process(tail);
     }
     assert_same(&mut snapshotted, &mut control);
-    // The primary screen survived the snapshot's screen swap intact.
     let text = snapshotted.text(TextSource::Recent { lines: 3 });
     assert_eq!(text.lines, ["link", "$ vim file", "after"]);
 }
@@ -234,7 +220,6 @@ fn search_text_holds_every_primary_line_also_under_the_alternate_screen() {
     for i in 0..20 {
         e.process(format!("row {i}\r\n").as_bytes());
     }
-    // A soft-wrapped line is one logical line.
     e.process(b"0123456789abcdef\r\n");
     let text = e.search_text();
     assert_eq!(text.alternate, None);
@@ -246,7 +231,6 @@ fn search_text_holds_every_primary_line_also_under_the_alternate_screen() {
     assert_eq!(text.primary.len(), 21);
     assert_eq!(&text.primary[20], "0123456789abcdef");
     assert_eq!(text.alternate.unwrap()[0], "full screen app");
-    // Reading it changed nothing on screen.
     assert_eq!(
         e.text(TextSource::Visible).lines[..2],
         ["full scree", "n app"]
@@ -256,7 +240,6 @@ fn search_text_holds_every_primary_line_also_under_the_alternate_screen() {
     assert_eq!(e.search_text().primary.len(), 21);
 }
 
-/// [`Emulator::search_text`] read from scratch (no reuse).
 fn search_text_afresh(e: &mut Emulator) -> SearchText {
     e.flush();
     if !e.alt_screen() {
@@ -283,7 +266,6 @@ fn search_text_afresh(e: &mut Emulator) -> SearchText {
 
 #[test]
 fn search_text_reuses_history_and_matches_a_fresh_read_through_any_output() {
-    // A fixed xorshift: the same run every time.
     let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut next = move |n: u64| {
         seed ^= seed << 13;
@@ -298,7 +280,6 @@ fn search_text_reuses_history_and_matches_a_fresh_read_through_any_output() {
         let op = next(100);
         let mut out = String::new();
         match op {
-            // Lines: short, wrapping, wide, blank.
             0..=49 => {
                 for _ in 0..=next(12) {
                     counter += 1;
@@ -314,7 +295,6 @@ fn search_text_reuses_history_and_matches_a_fresh_read_through_any_output() {
                     }
                 }
             }
-            // A partial line, then an overwrite of it.
             50..=57 => out.push_str(&format!("part {counter}\rPART")),
             58..=61 => out.push_str(&format!("\x1b[{}S", 1 + next(8))),
             62..=64 => out.push_str(&format!("\x1b[H\x1b[{}M", 1 + next(4))),
@@ -333,7 +313,6 @@ fn search_text_reuses_history_and_matches_a_fresh_read_through_any_output() {
                 let (cols, rows) = (8 + next(8) as u16, 3 + next(5) as u16);
                 e.resize(cols, rows);
             }
-            // A flood: more than the history holds.
             89..=90 => {
                 for _ in 0..40 {
                     counter += 1;
@@ -354,7 +333,6 @@ fn search_text_reuses_history_and_matches_a_fresh_read_through_any_output() {
             assert_eq!(reused, fresh, "step {step} (op {op}, {out:?})");
         }
     }
-    // Both paths ran, many times.
     assert!(
         reused_reads > 200 && full_reads > 50,
         "{reused_reads} reused, {full_reads} full"
@@ -373,7 +351,6 @@ fn search_text_reads_only_rows_scrolled_in_since_the_last_read() {
         first.primary.last().unwrap(),
         "line 5999 of a long build log"
     );
-    // Nothing new: nothing read (the screen is always read).
     e.search_text();
     assert_eq!(e.history_text.read, 0);
     for i in 6000..6010 {
@@ -382,17 +359,12 @@ fn search_text_reads_only_rows_scrolled_in_since_the_last_read() {
     let text = e.search_text();
     assert_eq!(e.history_text.read, 10);
     assert_eq!(text, search_text_afresh(&mut e));
-    // 5000 history rows plus 23 screen rows above the empty cursor row.
     assert_eq!(&text.primary[0], "line 987 of a long build log");
-    // A resize reflows: everything is read again.
     e.resize(100, 24);
     e.search_text();
     assert!(e.history_text.read > 4000, "{}", e.history_text.read);
 }
 
-/// Timing of a search read over a full scrollback, from scratch and
-/// reused: `cargo test --release -p flywheel-hub --lib
-/// bench_search_text -- --ignored --nocapture`.
 #[test]
 #[ignore = "a benchmark: run by hand in release"]
 fn bench_search_text() {
@@ -415,7 +387,6 @@ fn bench_search_text() {
     let mut i = 6000;
     let started = Instant::now();
     for _ in 0..rounds {
-        // About what a chatty build prints between two searches.
         for _ in 0..100 {
             e.process(line(i).as_bytes());
             i += 1;
@@ -445,7 +416,6 @@ fn history_is_bounded_by_lines_and_by_cells() {
         e.process(format!("{i}\r\n").as_bytes());
     }
     assert_eq!(e.history_lines(), 50);
-    // Wide enough that the cell budget, not the line count, binds.
     let mut wide = Emulator::new(1000, ROWS, 5000);
     for i in 0..3000 {
         wide.process(format!("{i}\r\n").as_bytes());
@@ -453,8 +423,6 @@ fn history_is_bounded_by_lines_and_by_cells() {
     assert_eq!(wide.history_lines(), HISTORY_CELL_BUDGET / 1000);
     wide.resize(2000, ROWS);
     assert!(wide.history_lines() <= HISTORY_CELL_BUDGET / 2000);
-    // What docs/hub/reference.md sizes memory by (24 B a cell): a session's grid
-    // stays under the budget's bytes whatever it prints.
     assert_eq!(std::mem::size_of::<Cell>(), 24);
 }
 
@@ -465,8 +433,6 @@ fn growing_taller_pulls_scrollback_only_with_the_cursor_on_the_bottom_row() {
     for i in 0..30 {
         lines.push_str(&format!("line {i}\r\n"));
     }
-    // An inline TUI: its cursor sits above a footer row, not at the
-    // bottom. xterm.js adds blank rows below; the screen must match.
     let mut e = emulator();
     e.process(lines.as_bytes());
     e.process(b"\x1b[3;1H");
@@ -487,8 +453,6 @@ fn growing_taller_pulls_scrollback_only_with_the_cursor_on_the_bottom_row() {
         "{:#?}",
         visible(&mut e)
     );
-    // Cursor on the bottom row (a shell prompt): scrollback comes
-    // back above, as in xterm.js.
     let mut e = emulator();
     e.process(lines.as_bytes());
     let before = visible(&mut e);
@@ -497,7 +461,6 @@ fn growing_taller_pulls_scrollback_only_with_the_cursor_on_the_bottom_row() {
     assert_eq!(after[5..], before[..], "{after:#?}");
     assert_eq!(after[0], "line 16");
     assert_eq!(e.history_lines(), history - 5);
-    // Taller and wider at once keeps the same rows.
     let mut e = emulator();
     e.process(lines.as_bytes());
     e.process(b"\x1b[3;1H");
@@ -512,7 +475,7 @@ fn resize_resets_the_tracked_scroll_region() {
     assert_eq!(e.tracked.region, (1, 5));
     e.resize(COLS, 20);
     assert_eq!(e.tracked.region, (0, 20));
-    e.process(b"\x1b[4;3r"); // invalid: ignored, like the terminal
+    e.process(b"\x1b[4;3r");
     assert_eq!(e.tracked.region, (0, 20));
     e.process(b"\x1b[3r\x1bc");
     assert_eq!(e.tracked.region, (0, 20));
@@ -529,8 +492,6 @@ fn a_title_cannot_inject_control_sequences() {
 
 #[test]
 fn kitty_keyboard_pushes_are_inert_and_cannot_panic() {
-    // `Term` 0.26 removes from the (empty) title stack once the kitty
-    // stack is 4096 deep: a panic on the reader thread.
     let mut e = emulator();
     e.process(&b"\x1b[>1u".repeat(5000));
     e.process(b"\x1b[?u\x1b[?1049h\x1b[>1u\x1b[=3;1u");
@@ -551,7 +512,6 @@ fn titles_and_the_title_stack_are_bounded() {
     assert_eq!(e.titles.len(), TITLE_STACK_DEPTH);
     let kept: usize = e.titles.iter().flatten().map(String::len).sum();
     assert!(kept <= TITLE_STACK_DEPTH * MAX_TITLE_BYTES, "{kept}");
-    // The stack still works: push, retitle, pop restores.
     e.process(b"\x1b]2;one\x07\x1b[22t\x1b]2;two\x07");
     assert_eq!(e.title().as_deref(), Some("two"));
     e.process(b"\x1b[23t");
@@ -569,7 +529,6 @@ fn an_endless_osc_string_is_cut_off_and_output_resumes_after_it() {
     assert_eq!(scan, OscScan::Discard);
     assert!(scan.keep(0x07));
     assert_eq!(scan, OscScan::Other);
-    // Escape-state controls and CSI bytes do not start an OSC.
     for b in b"\x1b\x05]" {
         scan.keep(*b);
     }
@@ -593,7 +552,6 @@ fn combining_marks_per_cell_are_bounded() {
     let mut e = emulator();
     let mut bytes = b"a".to_vec();
     bytes.extend("\u{301}".repeat(200_000).as_bytes());
-    // Wide-char spacer target, and a cursor parked in pending wrap.
     bytes.extend("\r\n\u{4f60}".as_bytes());
     bytes.extend("\u{302}".repeat(100).as_bytes());
     e.process(&bytes);
@@ -636,7 +594,6 @@ fn queries_are_answered_by_the_emulator() {
         "\x1b[1;4R\x1b[0n\x1b[?6c\x1b[?2004;2$y"
     );
     assert!(e.take_replies().is_empty(), "drained");
-    // Colours: the web theme until the program sets one.
     e.process(b"\x1b]11;?\x07\x1b]4;1;?\x1b\\\x1b]4;100;?\x07");
     assert_eq!(
         String::from_utf8(e.take_replies()).unwrap(),
@@ -658,7 +615,6 @@ fn queries_are_answered_by_the_emulator() {
             b: 255
         }
     );
-    // Snapshots carry no queries, so replaying one asks nothing.
     let mut client = replayed(&mut e);
     assert!(client.take_replies().is_empty());
 }
@@ -676,7 +632,6 @@ fn colour_queries_follow_the_viewer_theme() {
          \x1b]12;rgb:e2e2/4747/0c0c\x07\x1b]4;3;rgb:0000/0000/0303\x07\
          \x1b]4;16;rgb:0000/0000/0000\x07"
     );
-    // A colour the program set still wins over the viewer's.
     e.process(b"\x1b]11;rgb:12/34/56\x07\x1b]11;?\x07");
     assert_eq!(
         String::from_utf8(e.take_replies()).unwrap(),
@@ -713,7 +668,6 @@ fn the_snapshot_keeps_the_newest_history_within_its_budget() {
             client.text(TextSource::Visible),
             source.text(TextSource::Visible)
         );
-        // Whole logical lines, newest kept.
         let recent = client.text(TextSource::Recent { lines: 1000 }).lines;
         let all = source.text(TextSource::Recent { lines: 1000 }).lines;
         assert_eq!(recent[..], all[all.len() - recent.len()..]);
@@ -723,11 +677,6 @@ fn the_snapshot_keeps_the_newest_history_within_its_budget() {
     assert_same(&mut source, &mut client);
 }
 
-// --- frames -----------------------------------------------------------------
-
-/// The screen as a viewer sees it: every cell of the active screen (soft
-/// wraps aside: frames draw rows alone), the cursor, pen, modes, region,
-/// cursor style, title (empty is none), and palette.
 fn assert_same_view(a: &mut Emulator, b: &mut Emulator) {
     a.flush();
     b.flush();
@@ -781,9 +730,6 @@ fn assert_same_view(a: &mut Emulator, b: &mut Emulator) {
     }
 }
 
-/// Feed `steps` to a source, sending a frame to a viewer after each; the
-/// viewer must show what the source does after every frame. Returns both
-/// and the frame bytes sent.
 fn framed(steps: &[Vec<u8>]) -> (Emulator, Emulator, usize) {
     let mut source = Emulator::new(COLS, ROWS, 1000);
     let mut viewer = Emulator::new(COLS, ROWS, 1000);
@@ -809,8 +755,6 @@ fn recent(e: &mut Emulator) -> Vec<String> {
 
 #[test]
 fn frames_carry_scrolling_output_into_the_viewers_history() {
-    // A log a line or a few at a time (the rows scroll in place), then
-    // bursts taller than the screen (written out whole).
     let mut steps = Vec::new();
     for i in 0..60 {
         steps.push(format!("\x1b[32mline {i}\x1b[0m tail\r\n").into_bytes());
@@ -845,7 +789,6 @@ fn an_unchanged_screen_sends_no_frame_and_a_spinner_one_row() {
         viewer.process(&frame);
         assert_same_view(&mut source, &mut viewer);
     }
-    // The prefix, one row and the cursor: far less than the screen.
     assert!(sizes.iter().all(|&n| n < 200), "{sizes:?}");
 }
 
@@ -853,18 +796,14 @@ fn an_unchanged_screen_sends_no_frame_and_a_spinner_one_row() {
 fn frames_follow_screens_modes_regions_titles_and_resets() {
     let steps: Vec<Vec<u8>> = vec![
         b"prompt $ ls\r\nfile1 file2\r\n".to_vec(),
-        // A full-screen program: alternate screen, modes, a title.
         b"\x1b[?1049h\x1b[?1h\x1b=\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b]2;vim\x07\x1b[H\x1b[2Jvim buffer\x1b[5;3H\x1b[7mstatus\x1b[0m".to_vec(),
         b"\x1b[2;10r\x1b[10;1Hscrolled\nin region\n".to_vec(),
         b"\x1b[?25l\x1b[3 q\x1b]4;1;rgb:12/34/56\x07".to_vec(),
-        // Back: modes off again, the primary screen as it was.
         b"\x1b[r\x1b[?25h\x1b[0 q\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b>\x1b[?1l\x1b[?1049l\x1b]104\x07\x1b]2;shell\x07".to_vec(),
         b"\x1b7\x1b[4;4H\x1b[31msaved\x1b8 after\r\n".to_vec(),
         b"\x1b(0lqqk\x1b(B \x0e\x0f done\r\n".to_vec(),
         b"\x1b[4hinsert\x1b[4l".to_vec(),
-        // A full-width row leaves the cursor pending a wrap.
         "x".repeat(usize::from(COLS)).into_bytes(),
-        // A reset clears history too.
         b"\x1bcafter reset\r\n".to_vec(),
         "\u{4f60}\u{597d} e\u{301} \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\r\n".as_bytes().to_vec(),
     ];
@@ -885,8 +824,6 @@ fn a_frame_after_a_resize_or_a_forgotten_viewer_repaints_without_a_reset() {
         source.process(format!("old {i}\r\n").as_bytes());
     }
     viewer.process(&source.snapshot(SNAPSHOT_HISTORY_BYTES));
-    // The viewer has the screen by a snapshot: a cursor that never drew
-    // repaints it, keeping the history the viewer had.
     source.process(b"new\r\n");
     viewer.process(&source.frame(&mut cursor).expect("repaint"));
     assert_same_view(&mut source, &mut viewer);
@@ -904,8 +841,6 @@ fn a_frame_after_a_resize_or_a_forgotten_viewer_repaints_without_a_reset() {
 
 #[test]
 fn raw_bytes_then_a_synced_cursor_keep_frames_exact() {
-    // A viewer that got the raw bytes (a quiet link): the cursor is
-    // brought along without drawing, and later frames diff against it.
     let mut source = Emulator::new(COLS, ROWS, 1000);
     let mut viewer = Emulator::new(COLS, ROWS, 1000);
     let mut cursor = FrameCursor::default();
@@ -926,8 +861,6 @@ fn raw_bytes_then_a_synced_cursor_keep_frames_exact() {
 
 #[test]
 fn frames_track_random_output() {
-    // Pseudo-random mixes of text, colours, cursor moves, erases, scroll
-    // regions, inserts and deletes, wide characters and line feeds.
     let mut seed: u64 = 0x5eed_f00d;
     let mut next = move |n: u64| {
         seed = seed
@@ -983,8 +916,6 @@ fn frames_track_random_output() {
 
 #[test]
 fn frames_of_a_busy_screen_cost_less_than_its_bytes() {
-    // An agent redrawing its status line many times between frames: the
-    // frame carries the last state only.
     let mut steps = Vec::new();
     for i in 0..20 {
         let mut step = Vec::new();
@@ -998,13 +929,6 @@ fn frames_of_a_busy_screen_cost_less_than_its_bytes() {
     assert!(sent * 10 < raw, "frames {sent} B vs raw {raw} B");
 }
 
-/// Narrowing reflows the primary screen the way `alacritty_terminal`
-/// does: each logical line is re-wrapped, the cursor keeps its screen row,
-/// and the rows that no longer fit go to scrollback -- so the screen's top
-/// row can be the tail of a line whose head is now history ("torn"). That
-/// is the emulator's behavior, not a snapshot fault: pinned here exactly,
-/// with the snapshot (any history budget, 0 included) starting that line
-/// at its head so a client re-wraps it to the same rows.
 #[test]
 fn a_shrink_can_leave_a_wrapped_lines_tail_on_the_top_row() {
     let screen = |e: &mut Emulator| -> Vec<String> {
@@ -1028,9 +952,6 @@ fn a_shrink_can_leave_a_wrapped_lines_tail_on_the_top_row() {
     }
     e.process(b"$ ");
     e.resize(13, 6);
-    // `+`: the row wraps into the next. Line 0 (the screen's top) is the
-    // tail of "2abc...": its head went to scrollback, the cursor stayed on
-    // row 4.
     assert_eq!(
         screen(&mut e),
         [
@@ -1054,16 +975,11 @@ fn a_shrink_can_leave_a_wrapped_lines_tail_on_the_top_row() {
         e.term.grid().cursor.point,
         alacritty_terminal::index::Point::new(Line(4), Column(2))
     );
-    // The rows read for status rules and `read` are the screen's: the
-    // fragment first; logical lines join the head back.
     assert_eq!(e.text(TextSource::Visible).lines[0], "fghij");
     let recent = e.text(TextSource::Recent { lines: 3 });
     assert_eq!(recent.lines[0], format!("2{}", "abcdefghij".repeat(3)));
-    // A replay is the same, cell for cell.
     let mut client = replayed(&mut e);
     assert_same(&mut e, &mut client);
-    // With no history budget the torn line still arrives whole: its head
-    // rows are the client's only history, and its screen rows match.
     let mut bare = Emulator::new(13, 6, 200);
     bare.process(&e.snapshot(0));
     assert_eq!(
@@ -1079,7 +995,6 @@ fn a_shrink_can_leave_a_wrapped_lines_tail_on_the_top_row() {
             "  5",
         ]
     );
-    // Narrowing a line that already wrapped tears it the same way.
     let mut e = Emulator::new(40, 6, 200);
     for i in 0..3 {
         e.process(format!("{i}{}\r\n", "x".repeat(55)).as_bytes());

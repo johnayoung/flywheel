@@ -1,9 +1,3 @@
-//! An approved spec as tasks: one per milestone part (one per milestone
-//! without parts), each naming the criteria it delivers and carrying
-//! their command checks, every task of milestone N waiting on all tasks
-//! of milestone N-1. [`plan`] is the pure plan; [`SpecStore`] keeps each
-//! task's state; [`brief`] is what a builder session is first told.
-
 use super::{
     Criterion, Draft, Res, Spec, SpecError, SpecState, SpecStore, not_found, params, read_spec,
     set_state,
@@ -11,42 +5,29 @@ use super::{
 use serde::Serialize;
 use std::fmt::Write as _;
 
-/// A task not started: waiting for a builder slot or an earlier milestone.
 pub const PENDING: &str = "pending";
-/// Its builder's start waits for the operator to allow it.
 pub const STARTING: &str = "starting";
-/// Its builder session runs.
 pub const BUILDING: &str = "building";
-/// Its builder reported done: one reviewer reads the branch.
 pub const REVIEW: &str = "in_review";
-/// Reviewed ready: `fw land` runs.
 pub const LANDING: &str = "landing";
-/// Landed: what a task waits on in each of its prerequisites.
 pub const LANDED: &str = "landed";
-/// Stopped, with the reason.
 pub const STOPPED: &str = "stopped";
-/// Withdrawn (or its spec reopened): never starts, its task file removed.
 pub const WITHDRAWN: &str = "withdrawn";
 
-/// The role of a session a build started.
 pub const BUILDER: &str = "builder";
 pub const REVIEWER: &str = "reviewer";
 
-/// A criterion a task delivers, with how it is checked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct TaskCheck {
     pub id: String,
     pub text: String,
-    /// `command` or `manual`.
     pub kind: String,
     pub how: String,
 }
 
-/// One task of the plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedTask {
     pub id: String,
-    /// The milestone's name.
     pub milestone: String,
     pub part: Option<String>,
     pub goal: String,
@@ -56,14 +37,11 @@ pub struct PlannedTask {
 }
 
 impl PlannedTask {
-    /// The criteria ids it delivers.
     pub fn criteria(&self) -> Vec<String> {
         self.checks.iter().map(|c| c.id.clone()).collect()
     }
 }
 
-/// Whether criterion `c` names milestone `name` (its whole name, or its
-/// leading word: `M1` names `M1 Tasks and first builder`).
 fn names(c: &Criterion, name: &str) -> bool {
     let Some(m) = c
         .milestone
@@ -99,13 +77,7 @@ fn part_slug(name: &str) -> String {
     if s.is_empty() { "part".into() } else { s }
 }
 
-/// The tasks of `draft` for spec `name`, in build order.
-///
-/// A criterion goes to the part that names it (the last of several, which
-/// then waits for the others), else to the milestone that names it (a milestone with parts: to its first part); one that names
-/// neither goes to the last task. A draft with no milestones is one task.
 pub fn plan(name: &str, draft: &Draft) -> Vec<PlannedTask> {
-    // (milestone name, part name, what, notes, part criteria ids)
     struct Slot {
         milestone: String,
         index: usize,
@@ -167,8 +139,6 @@ pub fn plan(name: &str, draft: &Draft) -> Vec<PlannedTask> {
     let mut assigned: Vec<Vec<&Criterion>> = vec![Vec::new(); slots.len()];
     let last = slots.len() - 1;
     for c in &draft.criteria {
-        // Named by several parts: it gates the last of them, which waits
-        // for the others (it can only pass once all are done).
         let slot = slots
             .iter()
             .rposition(|s| s.grouped && s.ids.contains(&c.id))
@@ -177,10 +147,7 @@ pub fn plan(name: &str, draft: &Draft) -> Vec<PlannedTask> {
                     .iter()
                     .position(|s| !s.grouped && names(c, &s.milestone))
             })
-            .or_else(|| {
-                // Parts of the milestone it names: its first part.
-                slots.iter().position(|s| names(c, &s.milestone))
-            })
+            .or_else(|| slots.iter().position(|s| names(c, &s.milestone)))
             .unwrap_or(last);
         assigned[slot].push(c);
     }
@@ -209,7 +176,6 @@ pub fn plan(name: &str, draft: &Draft) -> Vec<PlannedTask> {
                 .map(|(t, _)| t.id.clone())
                 .collect()
         };
-        // Earlier parts that share one of this part's criteria come first.
         for (t, earlier) in tasks.iter().zip(&slots) {
             let shares = earlier.grouped
                 && criteria.iter().any(|c| earlier.ids.contains(&c.id))
@@ -240,7 +206,6 @@ pub fn plan(name: &str, draft: &Draft) -> Vec<PlannedTask> {
     tasks
 }
 
-/// One stored task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SpecTask {
     pub task_id: String,
@@ -250,26 +215,17 @@ pub struct SpecTask {
     pub goal: String,
     pub checks: Vec<TaskCheck>,
     pub prerequisites: Vec<String>,
-    /// The task file written.
     pub path: String,
-    /// [`PENDING`], [`STARTING`], [`BUILDING`], [`REVIEW`], [`LANDING`],
-    /// [`LANDED`], [`STOPPED`], or [`WITHDRAWN`].
     pub state: String,
-    /// The current builder's session.
     pub session_id: Option<String>,
     pub reason: Option<String>,
     pub updated_at: i64,
-    /// What the builder reported done: its branch, the commit it forked
-    /// from, its head, and its words.
     pub branch: Option<String>,
     pub base: Option<String>,
     pub head: Option<String>,
     pub report: Option<String>,
-    /// The branch reviewer's session, and the review it recorded.
     pub reviewer_id: Option<String>,
     pub review_id: Option<String>,
-    /// The pending start (the hub's own id) that makes this task's next
-    /// builder: only a start of this id is linked to the task.
     #[serde(skip)]
     pub start_id: Option<String>,
 }
@@ -280,8 +236,6 @@ impl SpecTask {
     }
 }
 
-/// What a builder session is first told for `task` of `spec`, whose
-/// approved spec was exported to `export`.
 pub fn brief(spec: &Spec, task: &SpecTask, export: &str) -> String {
     let mut out = format!(
         "You are the builder of one task of spec {} (started by the flywheel hub).\n\n\
@@ -329,7 +283,6 @@ fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SpecTask> {
     task_row_at(row, 0)
 }
 
-/// The task whose columns start at column `at` of `row`.
 fn task_row_at(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<SpecTask> {
     let json = |s: String| serde_json::from_str(&s).unwrap_or_default();
     Ok(SpecTask {
@@ -360,8 +313,6 @@ const TASK_COLUMNS: &str = "task_id, ord, milestone, part, goal, checks_json, pr
                             reviewer_id, review_id, report, start_id";
 
 impl SpecStore {
-    /// Keep `tasks` (planned, written at `paths`) as spec `id`'s tasks,
-    /// all pending, in place of any it had.
     pub fn set_tasks(&self, id: &str, tasks: &[(PlannedTask, String)], now: i64) -> Res<()> {
         self.transaction(|tx| {
             tx.execute("DELETE FROM spec_tasks WHERE spec_id = ?1", params![id])?;
@@ -389,7 +340,6 @@ impl SpecStore {
         })
     }
 
-    /// Forget spec `id`'s tasks.
     pub fn clear_tasks(&self, id: &str) -> Res<()> {
         self.with(|c| {
             c.execute("DELETE FROM spec_tasks WHERE spec_id = ?1", params![id])
@@ -397,15 +347,10 @@ impl SpecStore {
         })
     }
 
-    /// Spec `id`'s tasks, in build order.
     pub fn tasks(&self, id: &str) -> Res<Vec<SpecTask>> {
         self.with(|c| read_tasks(c, id))
     }
 
-    /// Withdraw approved spec `id` in one write: every task not landed
-    /// reads withdrawn and the spec reads withdrawn, so nothing that reads
-    /// either sees half of it. The tasks as they were, or why not (a task
-    /// is landing: `fw land` cannot be cut short).
     pub fn withdraw(&self, id: &str, now: i64) -> Res<Result<Vec<SpecTask>, String>> {
         self.transaction(|tx| {
             let spec = read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))?;
@@ -447,10 +392,6 @@ impl SpecStore {
         })
     }
 
-    /// Reopen approved spec `id` for a new draft in one write: its tasks
-    /// read withdrawn and the spec reads `writing`, its export forgotten.
-    /// Only before a builder started. The spec as it was and its tasks, or
-    /// why not.
     pub fn reopen(&self, id: &str, now: i64) -> Res<Result<(Spec, Vec<SpecTask>), String>> {
         self.transaction(|tx| {
             let spec = read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))?;
@@ -499,11 +440,6 @@ impl SpecStore {
         })
     }
 
-    /// Stop `task` of spec `id` from one of `from` (and, with `start` or
-    /// `session`, only while that is its noted start, or its builder or
-    /// reviewer) with `reason`, forgetting its start in
-    /// the same write: whether it moved. A task that moved on keeps its
-    /// start.
     pub fn stop_task(
         &self,
         id: &str,
@@ -529,8 +465,6 @@ impl SpecStore {
         Ok(changed > 0)
     }
 
-    /// Make `session` the reviewer of `task` while it is in review, noting
-    /// its start done, in one write: false when the task moved on.
     pub fn link_reviewer(&self, id: &str, task: &str, session: &str, now: i64) -> Res<bool> {
         self.with(|c| {
             c.execute(
@@ -542,8 +476,6 @@ impl SpecStore {
         })
     }
 
-    /// Move task `task` of spec `id` to `state`, with its builder session
-    /// and the reason (a stop's), when it is not in `state` already.
     pub fn set_task(
         &self,
         id: &str,
@@ -566,9 +498,6 @@ impl SpecStore {
         Ok(())
     }
 
-    /// Move task `task` of spec `id` from one of `from` to `to`, with its
-    /// reason, only when it is in one of them now: whether it moved. The
-    /// one place two clients acting at once are told apart.
     pub fn move_task(
         &self,
         id: &str,
@@ -592,9 +521,6 @@ impl SpecStore {
         Ok(changed > 0)
     }
 
-    /// As [`Self::move_task`] from [`BUILDING`], only while `session` is
-    /// still the task's builder and `head` the head it reported: what a
-    /// check run of that head decides is not written onto a later attempt.
     pub fn move_checked(
         &self,
         id: &str,
@@ -615,17 +541,14 @@ impl SpecStore {
         })
     }
 
-    /// The task (of which spec) whose pending start is `start`.
     pub fn task_of_start(&self, start: &str) -> Res<Option<(String, SpecTask)>> {
         self.task_where("start_id = ?1", start)
     }
 
-    /// The task (of which spec) `session` builds now.
     pub fn task_of_builder(&self, session: &str) -> Res<Option<(String, SpecTask)>> {
         self.task_where("session_id = ?1", session)
     }
 
-    /// The task (of which spec) `session` reviews now.
     pub fn task_of_reviewer(&self, session: &str) -> Res<Option<(String, SpecTask)>> {
         self.task_where("reviewer_id = ?1", session)
     }
@@ -645,11 +568,6 @@ impl SpecStore {
         })
     }
 
-    /// Send `task` back from review to its builder `session` with `reason`,
-    /// forgetting the reviewer and review of this round (its branch and
-    /// head stay, so the next report is told apart from this one): the
-    /// round just ended, or `None` when the task moved on, has another
-    /// builder, or its builder has had `max` reviews already.
     pub fn send_back(
         &self,
         id: &str,
@@ -660,7 +578,6 @@ impl SpecStore {
         now: i64,
     ) -> Res<Option<i64>> {
         self.transaction(|tx| {
-            // Reviews of this builder's work: reviewers linked since it was.
             let rounds: i64 = tx.query_row(
                 "SELECT count(*) FROM spec_sessions r WHERE r.spec_id = ?1 AND r.task_id = ?2 \
                  AND r.role = ?3 AND r.at >= COALESCE((SELECT MAX(b.at) FROM spec_sessions b \
@@ -681,8 +598,6 @@ impl SpecStore {
         })
     }
 
-    /// Forget what the last attempt at `task` left (its branch, report,
-    /// reviewer, and review): a retry starts clean.
     pub fn reset_task(&self, id: &str, task: &str) -> Res<()> {
         self.with(|c| {
             c.execute(
@@ -695,8 +610,6 @@ impl SpecStore {
         })
     }
 
-    /// Make `session` the builder of `task` (from `from`), state and
-    /// session in one write; false when the task moved on.
     pub fn link_builder(
         &self,
         id: &str,
@@ -719,12 +632,10 @@ impl SpecStore {
         })
     }
 
-    /// Note the pending start that makes the next builder of `task`.
     pub fn set_start(&self, id: &str, task: &str, start: Option<&str>) -> Res<()> {
         self.set_column(id, task, "start_id", start)
     }
 
-    /// Note task `task`'s branch reviewer, and (once recorded) its review.
     pub fn set_reviewer(&self, id: &str, task: &str, session: Option<&str>) -> Res<()> {
         self.set_column(id, task, "reviewer_id", session)
     }
@@ -743,8 +654,6 @@ impl SpecStore {
         })
     }
 
-    /// What a builder reported done: its branch, the commit it forked
-    /// from, its head, and its words.
     pub fn set_submission(
         &self,
         id: &str,
@@ -764,12 +673,10 @@ impl SpecStore {
         })
     }
 
-    /// Keep a builder's words without a branch (it reported blocked).
     pub fn set_report(&self, id: &str, task: &str, report: &str) -> Res<()> {
         self.set_column(id, task, "report", Some(report))
     }
 
-    /// Note that `session` (of `role`) was started for `task`.
     pub fn note_session(
         &self,
         id: &str,
@@ -788,7 +695,6 @@ impl SpecStore {
         })
     }
 
-    /// The sessions spec `id`'s build started: (session, task, role).
     pub fn build_sessions(&self, id: &str) -> Res<Vec<(String, String, String)>> {
         self.with(|c| {
             c.prepare_cached(
@@ -800,8 +706,6 @@ impl SpecStore {
         })
     }
 
-    /// Every approved spec with a task not landed, withdrawn, or stopped:
-    /// the builds the hub still drives.
     pub fn live_builds(&self) -> Res<Vec<String>> {
         self.with(|c| {
             c.prepare_cached(

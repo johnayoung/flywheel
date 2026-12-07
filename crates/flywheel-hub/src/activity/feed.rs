@@ -1,9 +1,3 @@
-//! The hub's activity feed: one thread follows the event bus and writes a
-//! row per thing that happened (see [`draft_for`]), then announces it on
-//! the bus (`HubEvent::Activity`, the events socket's `activity`).
-//! Usage growth is gathered per session and written as one `usage` row
-//! when its turn settles (or every [`SPEND_FLUSH`] during a long one).
-
 use super::{Digest, DigestSession, Draft, Filter, Journal, Limits, Marks, Return, Row};
 use crate::hub::{Hub, HubEvent};
 use crate::status::AgentStatus;
@@ -16,18 +10,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::RecvError;
 
-/// How often pending usage and presence are looked at.
 const TICK: Duration = Duration::from_secs(5);
-/// A working session's gathered usage is written at least this often.
 pub const SPEND_FLUSH: Duration = Duration::from_secs(300);
-/// Usage arriving after a turn ended (the transcript is read a moment
-/// later) still counts toward its row within this.
 const SPEND_SETTLE: Duration = Duration::from_secs(15);
-/// Suggested commands older than this when read (a transcript re-read
-/// after a restart) are not "suggested now".
 const COMMANDS_FRESH: chrono::Duration = chrono::Duration::minutes(15);
 
-/// Usage gathered for one session, not yet written.
 #[derive(Debug)]
 struct Pending {
     about: Value,
@@ -39,35 +26,24 @@ struct Pending {
 
 #[derive(Debug, Default)]
 struct Spend {
-    /// Each session's usage totals as last seen: (cost, tokens).
     seen: HashMap<String, (f64, u64)>,
     pending: HashMap<String, Pending>,
 }
 
-/// The most rows held while a live handoff has the hub frozen.
 const HELD_MAX: usize = 1000;
 
-/// The journal, and the rows held while a live handoff froze the hub
-/// (`Some`): written in order if the handoff is called off. One lock, so
-/// no row is written after [`Activity::pause`] returns -- the next hub
-/// numbers its rows from what is on disk then.
 #[derive(Debug)]
 struct Book {
     journal: Journal,
     held: Option<Vec<(Draft, DateTime<Utc>)>>,
 }
 
-/// The hub's activity journal, presence marks, and usage gathering.
 #[derive(Debug)]
 pub struct Activity {
     book: Mutex<Book>,
     marks: Mutex<Marks>,
     spend: Mutex<Spend>,
-    /// The hub is stopping: the sessions it hangs up did not end of
-    /// their own (no `session.exited` rows for them).
     stopping: AtomicBool,
-    /// This hub took over from another (`fw hub upgrade`): its
-    /// `hub.started` row says so.
     handed_over: AtomicBool,
 }
 
@@ -93,18 +69,14 @@ impl Activity {
         }
     }
 
-    /// Rows matching `filter`, newest first, before `before`; and whether
-    /// more match.
     pub fn page(&self, filter: &Filter, before: Option<u64>, limit: usize) -> (Vec<Row>, bool) {
         lock(&self.book).journal.page(filter, before, limit)
     }
 
-    /// The rows over `filter`'s span, oldest first.
     pub fn rows(&self, filter: &Filter) -> Vec<Row> {
         lock(&self.book).journal.matching(filter)
     }
 
-    /// Write `draft` now; `None` while frozen for a handoff (it is held).
     pub fn record(&self, draft: Draft) -> Option<Row> {
         let now = Utc::now();
         let mut book = lock(&self.book);
@@ -117,20 +89,16 @@ impl Activity {
         Some(book.journal.append(draft, now))
     }
 
-    /// When `client` was last active (now while present).
     pub fn last_active(&self, client: &str) -> Option<DateTime<Utc>> {
         lock(&self.marks).last_active(client, Utc::now())
     }
 
-    /// Connection `conn` of `client` reports whether someone is at it;
-    /// a return after [`super::AWAY_MIN`] away gives the span missed.
     pub fn set_present(&self, client: &str, conn: u64, present: bool) -> Option<Return> {
         let away = chrono::Duration::from_std(super::AWAY_MIN).unwrap_or(chrono::Duration::MAX);
         let mut marks = lock(&self.marks);
         let was = marks.is_present(client);
         let back = marks.set_present(client, conn, present, Utc::now(), away);
         if was && !marks.is_present(client) {
-            // Gone: when it left is what its next digest starts from.
             marks.save(Utc::now(), true);
         }
         back
@@ -145,16 +113,12 @@ impl Activity {
         }
     }
 
-    /// `client` saw everything up to now (`fw hub activity --since
-    /// last-seen`).
     pub fn mark_seen(&self, client: &str) {
         let mut marks = lock(&self.marks);
         marks.touch(client, Utc::now());
         marks.save(Utc::now(), true);
     }
 
-    /// The digest of `filter`'s span (its `since`..`until`, workspace, and
-    /// session), with the agents of `hub` blocked now.
     pub fn digest(&self, hub: &Hub, filter: &Filter) -> Digest {
         let now = Utc::now();
         let since = filter.since.unwrap_or(now - chrono::Duration::days(1));
@@ -197,8 +161,6 @@ impl Activity {
         digest
     }
 
-    /// Stop writing for a live handoff: gathered usage is written first,
-    /// then rows are held (the journal on disk is the next hub's).
     pub fn pause(&self) {
         let drafts = self.take_spend(|_| false, true);
         let mut book = lock(&self.book);
@@ -210,8 +172,6 @@ impl Activity {
         lock(&self.marks).save(Utc::now(), true);
     }
 
-    /// The handoff was called off: the rows held meanwhile are written
-    /// (returned, to announce), and writing carries on.
     pub fn resume(&self) -> Vec<Row> {
         let mut book = lock(&self.book);
         let held = book.held.take().unwrap_or_default();
@@ -220,13 +180,10 @@ impl Activity {
             .collect()
     }
 
-    /// This hub took over from another (see [`Activity::handed_over`]).
     pub fn mark_handed_over(&self) {
         self.handed_over.store(true, Ordering::SeqCst);
     }
 
-    /// The hub is stopping and hangs up its `sessions` running ones: write
-    /// what was gathered and one row saying so, save the marks.
     pub fn shutdown(&self, sessions: usize) {
         self.stopping.store(true, Ordering::SeqCst);
         let drafts = self.take_spend(|_| false, true);
@@ -242,13 +199,10 @@ impl Activity {
         lock(&self.marks).save(Utc::now(), true);
     }
 
-    /// The hub is stopping (see [`Activity::shutdown`]).
     pub fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    /// Remember every session's usage as it stands (growth from here on
-    /// is new).
     fn seed(&self, hub: &Hub) {
         let mut spend = lock(&self.spend);
         for view in hub.sessions(None) {
@@ -261,8 +215,6 @@ impl Activity {
         }
     }
 
-    /// Session `id`'s usage now stands at `cost`/`tokens`: gather the
-    /// growth.
     fn note_usage(&self, id: &str, about: Value, cost: f64, tokens: u64) {
         let mut spend = lock(&self.spend);
         let (was_cost, was_tokens) = spend.seen.get(id).copied().unwrap_or((0.0, 0));
@@ -285,8 +237,6 @@ impl Activity {
         pending.last = now;
     }
 
-    /// The `usage` rows due: a settled session's (not `working`, quiet for
-    /// [`SPEND_SETTLE`]), one gathering for [`SPEND_FLUSH`], or all.
     fn take_spend(&self, working: impl Fn(&str) -> bool, all: bool) -> Vec<Draft> {
         let mut spend = lock(&self.spend);
         let due: Vec<String> = spend
@@ -317,7 +267,6 @@ impl Activity {
             .collect()
     }
 
-    /// A session was removed: its gathered usage is written now.
     fn forget(&self, id: &str) -> Option<Draft> {
         let mut spend = lock(&self.spend);
         spend.seen.remove(id);
@@ -342,7 +291,6 @@ impl Activity {
         lock(&self.marks).save(Utc::now(), false);
     }
 
-    /// Rows held.
     pub fn len(&self) -> usize {
         lock(&self.book).journal.len()
     }
@@ -353,8 +301,6 @@ impl Activity {
 }
 
 impl Hub {
-    /// Follow the event bus into the activity journal (a thread of its own,
-    /// until the hub is gone).
     pub(crate) fn start_activity(self: &Arc<Self>) {
         let mut events = self.subscribe();
         self.activity().seed(self);
@@ -399,7 +345,6 @@ impl Hub {
         }
     }
 
-    /// Write `draft` and announce the row.
     pub(crate) fn write_activity(&self, draft: Draft) {
         if let Some(row) = self.activity().record(draft) {
             self.emit(HubEvent::Activity {
@@ -425,8 +370,6 @@ impl Hub {
     fn on_activity_event(&self, event: HubEvent) {
         match event {
             HubEvent::Lifecycle { event, payload } => {
-                // Hung up by the hub stopping: not an exit of their own
-                // (the `hub.stopped` row says it).
                 if event == "session.exited"
                     && ["hub_stopping", "relaunching"]
                         .iter()
@@ -449,8 +392,6 @@ impl Hub {
                     );
                     return;
                 }
-                // The digest service writes its own row, whatever its
-                // channels (see `digest_row`).
                 if event == "digest.ready" {
                     return;
                 }
@@ -468,7 +409,6 @@ impl Hub {
                 let Some(about) = self.event_session(&session_id) else {
                     return;
                 };
-                // The newest transcript message: the reply that ended it.
                 let message = self
                     .transcript_page(&session_id, None, 0, 0)
                     .ok()
@@ -550,9 +490,6 @@ fn str_at<'a>(payload: &'a Value, pointer: &str) -> Option<&'a str> {
     payload.pointer(pointer).and_then(Value::as_str)
 }
 
-/// The row a plugin lifecycle event makes (`None`: not one the timeline
-/// keeps -- a status change other than to `blocked`, which finished turns
-/// and the live sidebar cover).
 pub(crate) fn draft_for(event: &str, payload: &Value) -> Option<Draft> {
     let session = payload.get("session").unwrap_or(&Value::Null);
     let draft = |text: String| Draft::new(event, text).about(session);
@@ -574,7 +511,6 @@ pub(crate) fn draft_for(event: &str, payload: &Value) -> Option<Draft> {
         }
         "session.exited" => {
             let code = payload.pointer("/exit/code").and_then(Value::as_i64);
-            // The signal's name (`Hangup`), as `fw hub ls` shows it.
             let signal = str_at(payload, "/exit/signal");
             let how = match (code, signal) {
                 (Some(code), _) => format!("exited with code {code}"),
@@ -585,7 +521,6 @@ pub(crate) fn draft_for(event: &str, payload: &Value) -> Option<Draft> {
         }
         "session.removed" => draft("was removed".to_owned()),
         "decision.made" => {
-            // Kind, who, and the batch: never the question or the answer.
             let kind = str_at(payload, "/kind").unwrap_or("needs_input");
             let by = str_at(payload, "/by").unwrap_or("operator");
             let text = format!("{} hold answered by {by}", kind.replace('_', " "));
@@ -645,7 +580,6 @@ pub(crate) fn draft_for(event: &str, payload: &Value) -> Option<Draft> {
                 .with("source", str_at(payload, "/source"))
         }
         "broadcast.sent" => {
-            // Counts and the workspace: never the prompt.
             let count = |key: &str| {
                 payload
                     .pointer(&format!("/broadcast/counts/{key}"))
@@ -726,8 +660,6 @@ pub(crate) fn draft_for(event: &str, payload: &Value) -> Option<Draft> {
             .with_id("share_id", str_at(payload, "/share/id"))
         }
         "perms.allowed" => {
-            // Kind, agent, file scope, and a count: never the rules (they
-            // are command text) or paths.
             let agent = str_at(payload, "/agent").unwrap_or("an agent");
             let file = str_at(payload, "/file").unwrap_or("a settings file");
             let n = payload
@@ -796,9 +728,6 @@ pub(crate) fn draft_for(event: &str, payload: &Value) -> Option<Draft> {
                     let emitted = payload.get("emitted").and_then(Value::as_i64).unwrap_or(0);
                     let dropped = payload.get("dropped").and_then(Value::as_i64).unwrap_or(0);
                     let reason = str_at(payload, "/reason").unwrap_or("");
-                    // Why each finding was dropped, and the tier verdicts:
-                    // the row keeps the explanation the next cycle's record
-                    // no longer carries.
                     let drops: Vec<String> = payload
                         .get("dropped_findings")
                         .and_then(Value::as_array)
@@ -905,8 +834,6 @@ pub(crate) fn draft_for(event: &str, payload: &Value) -> Option<Draft> {
     })
 }
 
-/// The row a digest sent makes: its label, headline counts, and how many
-/// items need you (never the items' text).
 pub(crate) fn digest_row(digest: &Value) -> Draft {
     let label = str_at(digest, "/label").unwrap_or("manual");
     let needs = digest
@@ -934,7 +861,6 @@ pub(crate) fn digest_row(digest: &Value) -> Draft {
     .with("needs_you", needs)
 }
 
-/// `n` as the sidebar and `fw hub ls` show counts (`950`, `110.0k`, `2.3M`).
 pub(crate) fn short_count(n: u64) -> String {
     match n {
         0..1_000 => n.to_string(),

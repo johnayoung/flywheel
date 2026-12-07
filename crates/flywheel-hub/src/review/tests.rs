@@ -1,6 +1,3 @@
-//! Review against real git repositories in temp dirs (a bare repository
-//! as the push remote; scripted stand-ins for `gh`).
-// Windows: most of these tests are unix-only (paths, `sh`).
 #![cfg_attr(not(unix), allow(unused_imports))]
 
 use super::*;
@@ -43,8 +40,6 @@ fn commit_file(dir: &Path, file: &str, text: &str, message: &str) {
     run_git(dir, &["commit", "-q", "-m", message]);
 }
 
-/// `<tmp>/code/app` (main, one commit; a local identity so the hub's own
-/// commits work without a global one) and a worktree `feat` cut from main.
 struct Fixture {
     _tmp: tempfile::TempDir,
     root: PathBuf,
@@ -81,7 +76,6 @@ impl Fixture {
         }
     }
 
-    /// A bare repository as `origin`.
     fn remote(&self) -> PathBuf {
         let bare = self.root.join("remote.git");
         run_git(
@@ -112,7 +106,6 @@ fn a_review_lists_commits_files_and_the_working_tree_apart() {
     std::fs::write(wt.join("blob.bin"), [0u8, 1, 2, 0, 255, 0]).unwrap();
     run_git(wt, &["add", "blob.bin"]);
     run_git(wt, &["commit", "-qm", "chore: binary"]);
-    // Working tree: one staged, one unstaged, one untracked.
     write(wt, "staged.txt", "s\n");
     run_git(wt, &["add", "staged.txt"]);
     write(wt, "README", "one\n2\nthree\nfour\nfive\n");
@@ -135,8 +128,6 @@ fn a_review_lists_commits_files_and_the_working_tree_apart() {
     assert_eq!(base.name, "main");
     assert!(base.is_branch);
     assert_eq!(base.source, BaseSource::Worktree);
-    // Committed: the branch against its merge base (the rename collapses
-    // into one added file, as base..HEAD sees it).
     let by_path: HashMap<_, _> = r
         .committed
         .files
@@ -154,7 +145,6 @@ fn a_review_lists_commits_files_and_the_working_tree_apart() {
     assert_eq!(by_path["blob.bin"].insertions, None);
     assert_eq!(r.committed.insertions, 4);
     assert_eq!(r.committed.deletions, 1);
-    // Working tree, apart.
     assert_eq!(r.staged.files.len(), 1);
     assert_eq!(r.staged.files[0].path, "staged.txt");
     assert_eq!(r.staged.files[0].status, "added");
@@ -239,7 +229,6 @@ fn diffs_page_and_cover_every_scope() {
     let binary = diff(&tools(), &t, Scope::Untracked, "raw.bin", None, 0).unwrap();
     assert!(binary.binary, "{:?}", binary.lines);
 
-    // Nothing outside the work tree, nothing that is no path.
     for bad in ["../code/app/README", "/etc/passwd", "", "a/../../x"] {
         assert!(
             diff(&tools(), &t, Scope::Unstaged, bad, None, 0).is_err(),
@@ -250,11 +239,8 @@ fn diffs_page_and_cover_every_scope() {
             "{bad:?}"
         );
     }
-    // A pathspec-looking name is taken literally: no file is named `*`.
     let none = diff(&tools(), &t, Scope::Unstaged, "*", None, 0).unwrap_err();
     assert!(none.contains("has no unstaged change"), "{none}");
-    // A path the scope does not change is an error, not an empty diff;
-    // so is a tracked file asked for as untracked.
     let err = diff(&tools(), &t, Scope::Committed, "nonexistent", None, 0).unwrap_err();
     assert!(err.contains("has no committed change"), "{err}");
     assert!(diff(&tools(), &t, Scope::Staged, "README", None, 0).is_err());
@@ -316,12 +302,10 @@ fn commit_all_runs_what_was_confirmed_and_refuses_a_moved_tree() {
         ]
     );
     assert_eq!(plan.details.len(), 2, "{:?}", plan.details);
-    // No fingerprint, or another one: nothing runs.
     assert!(matches!(
         commit(&tools(), &t, "feat: change things\n\nBody line.", None, ""),
         Err(ActionError::Invalid(_))
     ));
-    // The tree moves after the plan: stale.
     write(wt, "late.txt", "late\n");
     let stale = commit(
         &tools(),
@@ -334,8 +318,6 @@ fn commit_all_runs_what_was_confirmed_and_refuses_a_moved_tree() {
     assert!(stale.to_string().contains("changed since"), "{stale}");
     assert_eq!(run_git(wt, &["rev-list", "--count", "main..HEAD"]), "0");
 
-    // An edit keeping the same files and line counts, and an untracked
-    // file rewritten, after the plan: stale too (contents are hashed).
     let plan = plan_commit(&tools(), &t, "feat: change things\n\nBody line.", None).unwrap();
     write(wt, "README", "chanGED\n");
     let stale = commit(
@@ -397,7 +379,6 @@ fn push_goes_to_the_bare_remote_with_upstream_and_is_never_forced() {
     let plan = plan_push(&tools(), &t, None).unwrap();
     assert_eq!(plan.refusal, None);
     let head = run_git(wt, &["rev-parse", "HEAD"]);
-    // The planned commit, then the upstream (push -u sets none for an id).
     assert_eq!(
         plan.commands[0].display,
         format!("git -C {} push origin {head}:refs/heads/feat", wt.display())
@@ -429,12 +410,9 @@ fn push_goes_to_the_bare_remote_with_upstream_and_is_never_forced() {
         ("origin/feat", 0, 0)
     );
 
-    // Up to date: nothing to push.
     let again = plan_push(&tools(), &t, None).unwrap();
     assert!(again.refusal.as_deref().unwrap().contains("up to date"));
 
-    // Tracked now: no -u. The remote moved on meanwhile: the push is
-    // refused by git (never forced) and says so.
     commit_file(wt, "b.txt", "b\n", "feat: b");
     let other = f.root.join("other");
     run_git(
@@ -471,7 +449,6 @@ fn push_goes_to_the_bare_remote_with_upstream_and_is_never_forced() {
             .any(|a| a.contains("force") || a.starts_with('+'))
     }));
 
-    // An unknown remote is refused before git runs.
     let plan = plan_push(&tools(), &t, Some("nope")).unwrap();
     assert!(plan.refusal.unwrap().contains("no remote named"));
 }
@@ -485,8 +462,6 @@ fn push_needs_a_remote() {
     assert!(plan.commands.is_empty());
 }
 
-/// A stand-in `gh`: `auth status` exits `auth` ; `pr create` records its
-/// argv and stdin and prints a URL.
 fn fake_gh(dir: &Path, auth: u8) -> String {
     let path = dir.join("gh");
     let log = dir.join("gh.log");
@@ -514,7 +489,6 @@ fn a_pull_request_needs_gh_signed_in_and_the_branch_pushed() {
     commit_file(wt, "a.txt", "a\n", "feat: one thing");
     let request = PrRequest::default();
 
-    // No remote at all: said so (never "not pushed to  yet").
     let plan = plan_pr(&tools(), &t, &request).unwrap();
     assert!(
         plan.refusal.as_deref().unwrap().contains("no remotes"),
@@ -523,7 +497,6 @@ fn a_pull_request_needs_gh_signed_in_and_the_branch_pushed() {
     );
     f.remote();
     let t = f.target();
-    // An option-looking base is no branch name.
     let dashed = PrRequest {
         base: Some("--help".into()),
         ..PrRequest::default()
@@ -538,20 +511,16 @@ fn a_pull_request_needs_gh_signed_in_and_the_branch_pushed() {
         plan.refusal
     );
 
-    // Not pushed yet.
     let plan = plan_pr(&tools(), &t, &request).unwrap();
     assert!(plan.refusal.unwrap().contains("not pushed"));
     run_git(wt, &["push", "-q", "-u", "origin", "feat"]);
-    // A remote that is a local path has no host for gh.
     let plan = plan_pr(&tools(), &t, &request).unwrap();
     assert!(plan.refusal.unwrap().contains("not on a host"));
-    // Pretend it is on GitHub (the tracking ref stays).
     run_git(
         &f.repo,
         &["remote", "set-url", "origin", "https://github.com/o/r.git"],
     );
 
-    // gh not installed.
     let missing = Tools {
         gh: f.root.join("no-such-gh").to_string_lossy().into_owned(),
         ..Tools::default()
@@ -564,7 +533,6 @@ fn a_pull_request_needs_gh_signed_in_and_the_branch_pushed() {
     );
     assert!(pr(&missing, &t, &request, &plan.fingerprint).is_err());
 
-    // gh installed, not signed in.
     let bin = f.root.join("bin-noauth");
     std::fs::create_dir_all(&bin).unwrap();
     let noauth = Tools {
@@ -578,7 +546,6 @@ fn a_pull_request_needs_gh_signed_in_and_the_branch_pushed() {
         plan.refusal
     );
 
-    // Signed in: the defaults, the exact command, the URL.
     let bin = f.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let authed = Tools {
@@ -645,7 +612,6 @@ fn a_pull_request_needs_gh_signed_in_and_the_branch_pushed() {
         std::fs::read_to_string(bin.join("gh.log.stdin")).unwrap(),
         "Why.\n"
     );
-    // A multi-line title is refused before anything runs.
     let bad = PrRequest {
         title: Some("a\nb".into()),
         ..PrRequest::default()
@@ -668,13 +634,11 @@ fn merge_fast_forwards_the_base_in_the_main_checkout() {
     commit_file(wt, "a.txt", "a\n", "feat: a");
     commit_file(wt, "b.txt", "b\n", "feat: b");
 
-    // The main checkout off its base: refused.
     run_git(&f.repo, &["checkout", "-q", "-b", "side"]);
     let plan = plan_merge(&tools(), &t, false).unwrap();
     assert!(plan.refusal.unwrap().contains("is on side, not main"));
     run_git(&f.repo, &["checkout", "-q", "main"]);
 
-    // Dirty main checkout: refused (untracked files alone are not dirt).
     write(&f.repo, "README", "local edit\n");
     let plan = plan_merge(&tools(), &t, false).unwrap();
     assert!(plan.refusal.unwrap().contains("1 uncommitted change"));
@@ -693,7 +657,6 @@ fn merge_fast_forwards_the_base_in_the_main_checkout() {
         )
     );
     assert_eq!(plan.details.len(), 2);
-    // The main checkout moves meanwhile: stale.
     std::fs::remove_file(f.repo.join("scratch")).unwrap();
     commit_file(&f.repo, "moved.txt", "m\n", "main moves first");
     let stale = merge(&tools(), &t, false, &plan.fingerprint);
@@ -703,7 +666,6 @@ fn merge_fast_forwards_the_base_in_the_main_checkout() {
         "2"
     );
 
-    // Base moved on: not a fast-forward, rebase first.
     commit_file(&f.repo, "main.txt", "m\n", "main moves");
     let plan = plan_merge(&tools(), &t, false).unwrap();
     assert!(plan.needs_rebase);
@@ -730,7 +692,6 @@ fn merge_fast_forwards_the_base_in_the_main_checkout() {
         run_git(&f.repo, &["rev-parse", "main"]),
         run_git(wt, &["rev-parse", "HEAD"])
     );
-    // Nothing lost by removing it now.
     let check = git::removal_check(&f.wt).unwrap();
     assert_eq!(check.refusal(), None);
 }
@@ -740,8 +701,6 @@ fn a_rebase_says_which_commits_the_base_already_had() {
     let f = Fixture::new();
     let wt = &f.wt.path;
     let t = f.target();
-    // The branch's change is in the base already, inside a larger commit
-    // (not the same patch): the replayed commit is empty, and git drops it.
     commit_file(wt, "same.txt", "x\n", "edit 1");
     write(&f.repo, "other.txt", "y\n");
     run_git(&f.repo, &["add", "--", "other.txt"]);
@@ -781,7 +740,6 @@ fn a_rebase_stops_on_conflict_and_is_left_for_the_agent() {
     let r = read(&tools(), &t).unwrap();
     assert_eq!(r.operation.as_deref(), Some("rebase"));
     assert_eq!(r.conflicts, ["README"]);
-    // Committing is refused mid-rebase; so is another rebase.
     let commit_plan = plan_commit(&tools(), &t, "x", None).unwrap();
     assert!(
         commit_plan
@@ -821,7 +779,6 @@ fn merging_is_for_worktree_sessions_on_a_branch_base() {
             .unwrap()
             .contains("worktree sessions")
     );
-    // A detached base (a commit) has no branch to merge into.
     let sha = run_git(&f.repo, &["rev-parse", "HEAD"]);
     let wt = WorktreeRef {
         base: sha.clone(),
@@ -840,7 +797,6 @@ fn merging_is_for_worktree_sessions_on_a_branch_base() {
             .unwrap()
             .contains("is a commit, not a branch")
     );
-    // Without a base or upstream, the review still shows the working tree.
     let r = read(&tools(), &plain).unwrap();
     assert!(r.base.is_none());
     assert!(r.commits.is_empty());
@@ -868,7 +824,6 @@ fn credentials_in_remote_urls_are_masked_and_hosts_found() {
 fn one_action_at_a_time_per_repository() {
     let f = Fixture::new();
     let lock = RepoLock::take(&tools(), &f.wt.path).unwrap();
-    // The main checkout shares the worktree's repository.
     let again = RepoLock::take(&tools(), &f.repo);
     assert!(matches!(again, Err(ActionError::Conflict(_))));
     drop(lock);
@@ -901,7 +856,6 @@ fn a_branch_tracking_another_name_is_pushed_to_its_own_name() {
     run_git(&f.repo, &["push", "-q", "origin", "main"]);
     run_git(&f.repo, &["fetch", "-q", "origin"]);
     let main_before = run_git(&bare, &["rev-parse", "refs/heads/main"]);
-    // A worktree cut from origin/main does not track it.
     let plan = git::plan(&f.repo, "task", "", Some("origin/main")).unwrap();
     let task = git::create(&f.repo, &plan).unwrap();
     assert!(
@@ -919,7 +873,6 @@ fn a_branch_tracking_another_name_is_pushed_to_its_own_name() {
             != Some(0),
         "a new worktree branch tracks nothing"
     );
-    // A branch that does track origin/main (git checkout -b x origin/main).
     let wt = &f.wt.path;
     run_git(wt, &["branch", "--set-upstream-to", "origin/main"]);
     commit_file(wt, "a.txt", "a\n", "feat: a");
@@ -956,7 +909,6 @@ fn a_branch_tracking_another_name_is_pushed_to_its_own_name() {
         "origin/feat"
     );
 
-    // Another remote: pushed to its same-named branch, the upstream kept.
     let backup = f.root.join("backup.git");
     run_git(&f.root, &["init", "-q", "--bare", backup.to_str().unwrap()]);
     run_git(
@@ -1019,7 +971,6 @@ fn a_pull_request_opens_from_the_same_named_branch_as_confirmed() {
         .position(|x| x == "--head")
         .unwrap();
     assert_eq!(plan.commands[0].args[head + 1], "feat");
-    // Confirming another title or draft than the plan showed: stale.
     for other in [
         PrRequest {
             title: Some("Title B".into()),
@@ -1084,9 +1035,6 @@ fn status_paths_cover_every_entry_kind() {
     );
 }
 
-/// A change landing after the confirm's re-plan but before `git add -A`
-/// (an agent still writing) is not committed: the index goes back as it
-/// was and nothing is committed.
 #[test]
 fn a_change_racing_the_staging_is_never_committed() {
     let f = Fixture::new();
@@ -1098,7 +1046,6 @@ fn a_change_racing_the_staging_is_never_committed() {
     let plan = plan_commit(&tools(), &t, "feat: reviewed", None).unwrap();
     assert_eq!(plan.refusal, None, "{plan:?}");
     let index_before = run_git(wt, &["write-tree"]);
-    // The race: after the plan was checked, before staging.
     write(wt, "README", "unreviewed\n");
     let err = run_staged_as_planned(&tools(), &t, &plan).unwrap_err();
     assert!(err.to_string().contains("nothing was committed"), "{err}");
@@ -1108,13 +1055,11 @@ fn a_change_racing_the_staging_is_never_committed() {
         index_before,
         "the index is put back"
     );
-    // A file appearing meanwhile is caught the same way.
     write(wt, "README", "reviewed\n");
     let plan = plan_commit(&tools(), &t, "feat: reviewed", None).unwrap();
     write(wt, "late.txt", "late\n");
     assert!(run_staged_as_planned(&tools(), &t, &plan).is_err());
     assert_eq!(run_git(wt, &["rev-list", "--count", "main..HEAD"]), "0");
-    // Unraced, the plan commits exactly what it named.
     std::fs::remove_file(wt.join("late.txt")).unwrap();
     let plan = plan_commit(&tools(), &t, "feat: reviewed", None).unwrap();
     run_staged_as_planned(&tools(), &t, &plan).unwrap();
@@ -1122,8 +1067,6 @@ fn a_change_racing_the_staging_is_never_committed() {
     assert_eq!(run_git(wt, &["status", "--porcelain"]), "");
 }
 
-/// A commit landing on the branch after the merge plan is not merged:
-/// the plan fast-forwards to the commit it named.
 #[test]
 fn merge_runs_the_planned_commit_not_the_moving_branch() {
     let f = Fixture::new();
@@ -1134,7 +1077,6 @@ fn merge_runs_the_planned_commit_not_the_moving_branch() {
     let plan = plan_merge(&tools(), &t, false).unwrap();
     assert_eq!(plan.refusal, None, "{plan:?}");
     commit_file(wt, "b.txt", "b\n", "unreviewed");
-    // Run the plan as planned (what a confirm racing the commit runs).
     run_plan(&plan.commands).unwrap();
     assert_eq!(run_git(&f.repo, &["rev-parse", "HEAD"]), planned);
 }
@@ -1153,7 +1095,6 @@ fn commit_all_leaves_out_build_output_and_secrets_unless_told() {
         vec![7u8; usize::try_from(LARGE_FILE_BYTES).unwrap()],
     )
     .unwrap();
-    // A key someone staged by hand is left out too.
     write(wt, "certs/server.pem", "-----BEGIN PRIVATE KEY-----\n");
     run_git(wt, &["add", "--", "certs/server.pem"]);
 
@@ -1214,13 +1155,11 @@ fn commit_all_leaves_out_build_output_and_secrets_unless_told() {
         "{shown:?}"
     );
 
-    // Another exclusion than planned: another fingerprint.
     let none: Vec<String> = Vec::new();
     let all = plan_commit(&tools(), &t, "feat: add", Some(&none)).unwrap();
     assert_ne!(all.fingerprint, plan.fingerprint);
     assert!(all.suspects.iter().all(|s| !s.excluded));
     assert!(commit(&tools(), &t, "feat: add", Some(&none), &plan.fingerprint).is_err());
-    // A path with no change cannot be left out.
     let odd = plan_commit(&tools(), &t, "feat: add", Some(&["README.md".to_owned()])).unwrap();
     assert!(
         odd.refusal
@@ -1237,7 +1176,6 @@ fn commit_all_leaves_out_build_output_and_secrets_unless_told() {
     let mut committed: Vec<&str> = committed.lines().collect();
     committed.sort_unstable();
     assert_eq!(committed, [".env.example", "big.bin", "calc.py"]);
-    // Left in the work tree, untracked: nothing lost.
     let status = run_git(wt, &["status", "--porcelain", "--untracked-files=all"]);
     for path in [
         "__pycache__/calc.cpython-313.pyc",
@@ -1247,7 +1185,6 @@ fn commit_all_leaves_out_build_output_and_secrets_unless_told() {
         assert!(status.contains(&format!("?? {path}")), "{path}: {status}");
     }
 
-    // Everything left out: nothing to commit.
     let only = plan_commit(
         &tools(),
         &t,
@@ -1308,14 +1245,11 @@ fn commit_all_classifies_every_change_past_the_review_cut() {
     let wt = &f.wt.path;
     let t = f.target();
     write(wt, "app.js", "console.log(1)\n");
-    // More generated files than the review lists hold, and a secret and
-    // a Cargo target sorted after all of them.
     for i in 0..(MAX_FILES + 200) {
         write(wt, &format!("node_modules/pkg/dist/m{i:05}.js"), "x");
     }
     write(wt, "zz/.env", "TOKEN=1\n");
     write(wt, "zz/target/x86_64-unknown-linux-musl/release/app", "elf");
-    // Cargo tags every target directory it makes.
     write(
         wt,
         "zz/target/CACHEDIR.TAG",
@@ -1349,7 +1283,6 @@ fn commit_all_classifies_every_change_past_the_review_cut() {
         run_git(wt, &["show", "--name-only", "--format=", "HEAD"]),
         "app.js"
     );
-    // A directory named for leaving out is checked against every change.
     let named = plan_commit(&tools(), &t, "x", Some(&["zz/target/".to_owned()])).unwrap();
     assert_eq!(named.refusal, None, "{:?}", named.refusal);
     assert_eq!(named.excluded, ["zz/target/"]);
@@ -1381,8 +1314,6 @@ fn commit_all_past_the_review_cut_says_what_it_lists_and_leaves_a_late_secret_ou
     let f = Fixture::new();
     let wt = &f.wt.path;
     let t = f.target();
-    // 1500 plain source files (none generated): the review lists cut at
-    // MAX_FILES, and a .env sorted after every one of them.
     for i in 0..1500 {
         write(wt, &format!("src/m{i:04}.rs"), "pub fn f() {}\n");
     }
@@ -1435,7 +1366,6 @@ fn a_listed_rename_past_a_cut_set_is_not_called_missing() {
     let t = f.target();
     commit_file(wt, "a.rs", "pub fn a() {}\n", "add a");
     run_git(wt, &["mv", "a.rs", "b.rs"]);
-    // Untracked past the cut, every one of them left out.
     for i in 0..(MAX_FILES + 200) {
         write(wt, &format!("node_modules/p{i:04}.js"), "x\n");
     }
@@ -1476,7 +1406,6 @@ fn merge_refuses_suspect_files_unless_landed_on_purpose() {
     let t = f.target();
     commit_file(wt, "src/a.rs", "fn a() {}\n", "feat: a");
     commit_file(wt, ".env", "API_KEY=x\n", "oops: env");
-    // Forced: a global excludes file may ignore it.
     write(wt, ".claude/settings.local.json", "{}\n");
     run_git(wt, &["add", "-f", "--", ".claude/settings.local.json"]);
     run_git(wt, &["commit", "-q", "-m", "oops: perms"]);
@@ -1487,10 +1416,7 @@ fn merge_refuses_suspect_files_unless_landed_on_purpose() {
         "{why}"
     );
     assert!(!why.contains("src/a.rs"), "{why}");
-    // Named as the review sheet and the fan-out pick both label it.
     assert!(why.contains("\"Land them anyway\""), "{why}");
-    // A removal commit on top still lands the adding one: the advice is to
-    // rewrite the branch, not to commit a removal.
     assert!(why.contains("git rebase -i"), "{why}");
     assert!(!why.contains("(git rm --cached, commit)"), "{why}");
     let refused = merge(&tools(), &t, false, &plan.fingerprint);
@@ -1502,7 +1428,6 @@ fn merge_refuses_suspect_files_unless_landed_on_purpose() {
             .iter()
             .any(|w| w.contains("they land anyway, as asked"))
     );
-    // A fingerprint from the refusing plan does not run the other.
     let done = merge(&tools(), &t, true, &plan.fingerprint).unwrap();
     assert!(done.ok);
 }
@@ -1528,7 +1453,6 @@ fn a_failed_commit_puts_the_index_back_and_no_identity_is_refused_first() {
     let err = commit(&tools(), &t, "feat: new", None, &plan.fingerprint).unwrap_err();
     assert!(err.to_string().contains("put back"), "{err}");
     assert_eq!(run_git(wt, &["status", "--porcelain"]), "?? new.txt");
-    // No identity: refused before anything is staged.
     std::fs::remove_file(f.repo.join(".git/hooks/pre-commit")).unwrap();
     run_git(wt, &["config", "user.name", ""]);
     let plan = plan_commit(&tools(), &t, "feat: new", None).unwrap();
@@ -1540,7 +1464,6 @@ fn committed_files_carry_commit_alls_suspect_marks() {
     let f = Fixture::new();
     let wt = &f.wt.path;
     commit_file(wt, "src/lib.rs", "fn a() {}\n", "feat: lib");
-    // Forced: a global excludes file may ignore these.
     for (file, text) in [
         (".env", "TOKEN=x\n"),
         (".claude/settings.local.json", "{}\n"),
@@ -1569,13 +1492,10 @@ fn committed_files_carry_commit_alls_suspect_marks() {
     assert_eq!(marks[".env"], Some("secret"));
     assert_eq!(marks[".claude/settings.local.json"], Some("personal"));
     assert_eq!(marks["node_modules/x/index.js"], Some("generated"));
-    // A machine's leftovers: their own kind, not build output.
     assert_eq!(marks[".DS_Store"], Some("junk"));
     assert_eq!(marks["debug.log"], Some("junk"));
-    // What commit all would take is marked too: staged, untracked.
     write(wt, "id_rsa", "x\n");
     run_git(wt, &["add", "-f", "id_rsa"]);
-    // The user's global excludes must not hide it.
     run_git(wt, &["config", "core.excludesFile", "/dev/null"]);
     write(wt, ".env.local", "TOKEN=y\n");
     write(wt, "notes.txt", "plain\n");

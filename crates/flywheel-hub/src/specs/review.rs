@@ -1,57 +1,30 @@
-//! The read-only reviewer of a ready draft: one row per draft version that
-//! became ready, from the write of that draft to the reviewer's findings
-//! (or the reason there is no review). The row is created in the same
-//! transaction as the draft, so a newer draft supersedes every older
-//! review in one write; every later step names where it comes from and
-//! fails when the row moved on. Advice only: nothing here gates approval.
-
 use super::{Draft, Res, SpecError, SpecStore, optional_text, params, required_text, too_long};
 use rusqlite::OptionalExtension;
 use serde::Serialize;
 use serde_json::Value;
 
-/// The role a start noted for a draft review carries (`draftreview:<id>`).
 pub const DRAFT_REVIEWER: &str = "draftreview";
 
-/// The row exists: its reviewer is not linked yet (start not made, or its
-/// request waits for the operator).
 pub const STARTING: &str = "starting";
-/// The reviewer session runs.
 pub const REVIEWING: &str = "reviewing";
-/// The reviewer reported.
 pub const DONE: &str = "done";
-/// No review: the start was refused, declined, or the reviewer vanished.
 pub const NONE: &str = "none";
-/// A newer draft came; this review is moot.
 pub const SUPERSEDED: &str = "superseded";
 
-/// The reviewer found nothing to say.
 pub const NO_FINDINGS: &str = "no_findings";
-/// The reviewer lists findings.
 pub const FINDINGS: &str = "findings";
 
-/// A check that passes on today's code, before any work exists.
 pub const ALREADY_PASSES: &str = "already_passes";
-/// A manual check that a command could do.
 pub const COULD_BE_COMMAND: &str = "manual_could_be_command";
-/// A command check that is not runnable as written.
 pub const NOT_RUNNABLE: &str = "not_runnable";
-/// A statement about the code that is wrong.
 pub const WRONG_FACT: &str = "wrong_fact";
 
-/// Findings one review may list.
 pub const MAX_FINDINGS: usize = 30;
-/// The longest finding text, evidence, or summary (characters).
 const MAX_TEXT: usize = 2000;
 
-/// The reason a finished review carries while its findings are with the
-/// spec session for a revised draft.
 pub const REVISING: &str = "revising";
-/// How many drafts in a row the hub sends back to the spec session with
-/// their review's findings; the next one's findings wait on the operator.
 pub const REVISE_ROUNDS: i64 = 2;
 
-/// One finding of a draft review.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct ReviewFinding {
     pub kind: String,
@@ -60,7 +33,6 @@ pub struct ReviewFinding {
     pub evidence: Option<String>,
 }
 
-/// What a reviewer reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewReport {
     pub verdict: String,
@@ -68,8 +40,6 @@ pub struct ReviewReport {
     pub summary: Option<String>,
 }
 
-/// `spec_review`'s arguments, checked; errors name the field. `ids` are the
-/// draft's criterion ids.
 pub fn parse_report(args: &Value, draft: &Draft) -> Result<ReviewReport, String> {
     let verdict = required_text(args, "verdict", "verdict")?;
     if verdict != NO_FINDINGS && verdict != FINDINGS {
@@ -144,11 +114,9 @@ pub fn parse_report(args: &Value, draft: &Draft) -> Result<ReviewReport, String>
     })
 }
 
-/// One draft review.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DraftReview {
     pub spec_id: String,
-    /// The draft version it reads.
     pub version: i64,
     pub state: String,
     #[serde(skip)]
@@ -163,7 +131,6 @@ pub struct DraftReview {
 }
 
 impl DraftReview {
-    /// Whether the review is still being made.
     pub fn active(&self) -> bool {
         self.state == STARTING || self.state == REVIEWING
     }
@@ -191,7 +158,6 @@ fn review_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DraftReview> {
     })
 }
 
-/// The row of draft `version`, in the transaction that writes that draft.
 pub(super) fn begin_in(
     tx: &rusqlite::Transaction<'_>,
     spec: &str,
@@ -207,7 +173,6 @@ pub(super) fn begin_in(
 }
 
 impl SpecStore {
-    /// Spec `id`'s draft reviews, oldest draft first.
     pub fn draft_reviews(&self, id: &str) -> Res<Vec<DraftReview>> {
         self.with(|c| {
             c.prepare_cached(&format!(
@@ -218,7 +183,6 @@ impl SpecStore {
         })
     }
 
-    /// Every review still being made, with whether a newer draft exists.
     pub fn live_draft_reviews(&self) -> Res<Vec<(DraftReview, bool)>> {
         self.with(|c| {
             c.prepare_cached(&format!(
@@ -233,12 +197,10 @@ impl SpecStore {
         })
     }
 
-    /// The review whose pending start is `start`.
     pub fn review_of_start(&self, start: &str) -> Res<Option<DraftReview>> {
         self.review_where("start_id = ?1", start)
     }
 
-    /// The review `session` was started for.
     pub fn review_of_session(&self, session: &str) -> Res<Option<DraftReview>> {
         self.review_where("session_id = ?1", session)
     }
@@ -254,9 +216,6 @@ impl SpecStore {
         })
     }
 
-    /// Note the pending start `start` as the one that makes the reviewer
-    /// of draft `version`, while that row is the newest, starting, and
-    /// has no start yet: whether it took (one start per review).
     pub fn claim_review(&self, id: &str, version: i64, start: &str, now: i64) -> Res<bool> {
         self.with(|c| {
             c.execute(
@@ -269,7 +228,6 @@ impl SpecStore {
         })
     }
 
-    /// Say what the start of a claimed review waits on.
     pub fn note_review(&self, id: &str, version: i64, start: &str, reason: &str) -> Res<()> {
         self.with(|c| {
             c.execute(
@@ -281,9 +239,6 @@ impl SpecStore {
         })
     }
 
-    /// Make `session` the reviewer of the review whose start is `start`,
-    /// in one write that holds only while the row is still starting that
-    /// start and is the newest draft's: the row it linked.
     pub fn link_review(&self, start: &str, session: &str, now: i64) -> Res<Option<DraftReview>> {
         self.transaction(|tx| {
             let changed = tx.execute(
@@ -305,9 +260,6 @@ impl SpecStore {
         })
     }
 
-    /// End review `version` of `id` as no review, with `reason`: only from
-    /// an active state and, when given, only while `start` or `session` is
-    /// still the row's. Whether it moved.
     pub fn end_review(
         &self,
         id: &str,
@@ -319,8 +271,6 @@ impl SpecStore {
         self.settle_review(id, version, NONE, (start, session), reason, now)
     }
 
-    /// Mark review `version` of `id` superseded, while a newer draft
-    /// exists and the row is still active.
     pub fn supersede_review(&self, id: &str, version: i64, now: i64) -> Res<bool> {
         self.with(|c| {
             c.execute(
@@ -355,9 +305,6 @@ impl SpecStore {
         })
     }
 
-    /// Keep what `session` reported, in one write that holds only while
-    /// its review is running and its draft is still the newest: the
-    /// review, or why not.
     pub fn finish_review(
         &self,
         session: &str,
@@ -402,10 +349,6 @@ impl SpecStore {
                     row.reason.as_deref().unwrap_or(&row.state)
                 )));
             }
-            // With findings on a draft still waiting on Approve, the spec
-            // goes back to its session in this same write (so an Approve
-            // meets one state or the other), unless the last
-            // `REVISE_ROUNDS` drafts went back already.
             let ready = super::read_spec(tx, &row.spec_id)?
                 .is_some_and(|s| s.state == super::SpecState::Ready);
             let sent_back: i64 = tx.query_row(
@@ -449,8 +392,6 @@ impl SpecStore {
 }
 
 impl SpecStore {
-    /// The findings of draft `version` could not be handed to the spec
-    /// session: the draft waits on the operator again, findings beside it.
     pub fn revise_undelivered(&self, spec: &str, version: i64) -> Res<()> {
         self.transaction(|tx| {
             let marked = tx.execute(
@@ -473,8 +414,6 @@ impl SpecStore {
     }
 }
 
-/// Whether draft `version` of `spec` is with its session for a revised
-/// draft after its review.
 pub(super) fn revising_in(
     conn: &rusqlite::Connection,
     spec: &str,
@@ -489,7 +428,6 @@ pub(super) fn revising_in(
     .map(|n| n > 0)
 }
 
-/// Why a draft with its session for a revision is not approved.
 pub(super) fn revising_refusal(spec: &str, version: i64) -> String {
     format!(
         "spec {spec} is being revised: its session is answering the review of draft v{version} \
@@ -497,8 +435,6 @@ pub(super) fn revising_refusal(spec: &str, version: i64) -> String {
     )
 }
 
-/// What the spec session is told when its draft's review found something:
-/// answer every finding in one revised draft.
 pub fn revise_prompt(name: &str, review: &DraftReview) -> String {
     use std::fmt::Write as _;
     let mut out = format!(
@@ -533,8 +469,6 @@ pub fn revise_prompt(name: &str, review: &DraftReview) -> String {
     out
 }
 
-/// What a draft reviewer is first told: read-only, the draft as the export
-/// will read it, and what to report with `spec_review`.
 pub fn prompt(name: &str, version: i64, folder: &std::path::Path, markdown: &str) -> String {
     format!(
         "You are the read-only reviewer of draft v{version} of spec {name} for the code in \

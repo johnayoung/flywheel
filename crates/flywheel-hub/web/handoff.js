@@ -1,28 +1,10 @@
-// flywheel hub: cross-agent handoff and review pairing. "Send to agent"
-// composes a prompt from part of one session -- selected terminal text, a
-// shell's last output, a transcript message, a suggested block, its
-// branch diff -- on the hub
-// that owns it (POST /api/sessions/{from}/handoff/compose: the content
-// the user picked under a "From <session> on <branch>:" header, capped
-// with a notice), lets the user pick the agent and edit the prompt, and
-// delivers it on the hub that owns the target (POST
-// /api/sessions/{to}/handoff: bracketed paste, then Enter). Either hub
-// may be a machine: calls naming a session go to its machine through
-// this hub's proxy. "Ask for a review" launches (or asks again) a
-// read-only reviewer of the other kind in the session's worktree (POST
-// .../review/reviewer); the Review drawer shows the pair and the
-// reviewer's findings (GET .../review/findings) with "Send findings to
-// <author>" (POST .../review/findings/send). The sidebar's pair chips
-// link author and reviewer. app-base.js creates it with its helpers.
 "use strict";
 
 window.FwHubHandoff = function (ctx) {
   const { $, el, icon, api, age, state, sessionById, workspaceById, isAgent } = ctx;
   const toast = (...args) => ctx.toast(...args);
 
-  // How often an open findings panel re-reads the reviewer's answer.
   const FINDINGS_POLL_MS = 4000;
-  // The target last sent to (picked first next time).
   const LAST_TARGET_KEY = "fw-hub.handoff-target";
 
   const dialog = $("#dlg-handoff");
@@ -31,13 +13,13 @@ window.FwHubHandoff = function (ctx) {
   const note = $("#ho-note");
   const sendButton = $("#ho-send");
   const ui = {
-    mode: "handoff", // "handoff" | "findings"
-    from: null, // source session id
-    source: null, // the compose request's source
-    composed: null, // the hub's answer
-    findingsFor: null, // author id (findings mode)
-    composedText: "", // the prompt as composed (edited when it differs)
-    composingCross: null, // the cross-machine flag of the newest compose
+    mode: "handoff",
+    from: null,
+    source: null,
+    composed: null,
+    findingsFor: null,
+    composedText: "",
+    composingCross: null,
     seq: 0,
     busy: false,
   };
@@ -55,7 +37,6 @@ window.FwHubHandoff = function (ctx) {
     ].filter(Boolean).join(" · ");
   }
 
-  // Agent sessions that can take a paste now.
   function targets(fromId) {
     return state.sessions.filter(
       (s) => isAgent(s) && s.id !== fromId && s.state === "running" && s.live && !s.fallback_command,
@@ -70,12 +51,8 @@ window.FwHubHandoff = function (ctx) {
     }
   }
 
-  // The likeliest target: a companion shell's agent, the last one used, the
-  // source's review partner,
-  // an agent of the other kind in its workspace, any agent in it.
   function defaultTarget(from, pool) {
     const has = (id) => id && pool.some((s) => s.id === id);
-    // A companion shell's output goes back to its own agent.
     if (from && has(from.companion_of)) return from.companion_of;
     if (has(lastTarget())) return lastTarget();
     if (from) {
@@ -107,11 +84,6 @@ window.FwHubHandoff = function (ctx) {
     $("#ho-size").textContent = `${bytes(n)}${edited ? " · edited" : ""}`;
   }
 
-  // --- the dialog ----------------------------------------------------------
-
-  // Open "Send to agent" for `source` of session `from`. With `probe`,
-  // the prompt is composed before the dialog opens: a source that may
-  // have nothing (the last command) is a toast, not an empty dialog.
   async function open(from, source, probe) {
     const session = sessionById(from);
     if (!session) return;
@@ -150,7 +122,6 @@ window.FwHubHandoff = function (ctx) {
     sendButton.disabled = true;
     sendButton.textContent = "Paste & send";
     if (!dialog.open) dialog.showModal();
-    // The probe's prompt holds unless the target moved machines since.
     if (early && early.cross === crossNow()) {
       ui.seq++;
       ui.composingCross = early.cross;
@@ -160,14 +131,12 @@ window.FwHubHandoff = function (ctx) {
     }
   }
 
-  // Whether the picked target is on another machine than the source.
   function crossNow() {
     const from = sessionById(ui.from);
     const to = sessionById(pick.value);
     return !!from && !!to && machineOf(to) !== machineOf(from);
   }
 
-  // The prompt shows from its first line: the provenance header.
   function showFromTop() {
     text.focus();
     text.setSelectionRange(0, 0);
@@ -176,7 +145,6 @@ window.FwHubHandoff = function (ctx) {
 
   function applyComposed(composed, cross) {
     ui.composed = { ...composed, cross };
-    // Never over what the user typed.
     if (!ui.composedText || text.value === ui.composedText) text.value = composed.prompt;
     ui.composedText = composed.prompt;
     renderSize();
@@ -195,7 +163,6 @@ window.FwHubHandoff = function (ctx) {
     if (!from) return;
     const seq = ++ui.seq;
     const cross = crossNow();
-    // Composed for one machine, never sent to another: Send waits.
     ui.composingCross = cross;
     sendButton.disabled = true;
     try {
@@ -215,10 +182,7 @@ window.FwHubHandoff = function (ctx) {
     try {
       localStorage.setItem(LAST_TARGET_KEY, pick.value);
     } catch (_) {
-      // Private mode: the pick lasts this dialog.
     }
-    // The header names this machine only for a target elsewhere: a
-    // compose (done or still running) for the other side is redone.
     if (ui.mode === "handoff" && crossNow() !== ui.composingCross) compose();
   });
   text.addEventListener("input", renderSize);
@@ -275,9 +239,6 @@ window.FwHubHandoff = function (ctx) {
     }
   }
 
-  // --- entry points ------------------------------------------------------------
-
-  // The focused terminal's selection, to the agent picked.
   function sendSelection(sessionId, selected) {
     const id = sessionId || state.attached;
     const textNow = selected !== undefined ? selected : ctx.selection();
@@ -290,8 +251,6 @@ window.FwHubHandoff = function (ctx) {
   }
 
   const sendLastCommand = (id) => open(id, { kind: "last_command" }, true);
-  // What a shell printed last: the last command's output, else its last
-  // lines (composed first: an empty one is a toast).
   function sendOutput(id) {
     const session = sessionById(id || state.attached);
     if (!session || isAgent(session) || !session.live) return false;
@@ -300,15 +259,11 @@ window.FwHubHandoff = function (ctx) {
   }
   const sendCommand = (id, seq) => open(id, { kind: "command", seq });
   const sendDiff = (id, path, oldPath) => open(id, { kind: "diff", path: path || null, old_path: oldPath || null });
-  // A transcript message, or the part of it selected in the viewer.
   function sendTranscript(id, index, selected) {
     if (selected && selected.trim()) open(id, { kind: "selection", text: selected, from: "transcript" });
     else open(id, { kind: "transcript", index });
   }
 
-  // --- review pairing ----------------------------------------------------------
-
-  // The author whose review `session` is part of.
   function authorOf(session) {
     if (!session) return null;
     if (session.review_of) return sessionById(session.review_of) || null;
@@ -316,7 +271,6 @@ window.FwHubHandoff = function (ctx) {
     return session;
   }
 
-  // Authors with a review request in flight (one at a time each).
   const asking = new Set();
 
   async function askReview(id, kind) {
@@ -344,8 +298,7 @@ window.FwHubHandoff = function (ctx) {
     return true;
   }
 
-  // Findings panels, one per author (kept across drawer re-renders).
-  const panels = new Map(); // author id -> {node, data, error, loading, at, timer}
+  const panels = new Map();
 
   async function loadFindings(authorId) {
     const panel = panels.get(authorId);
@@ -395,13 +348,10 @@ window.FwHubHandoff = function (ctx) {
     );
   }
 
-  // The reply's lines outside code fences and its fenced blocks, in
-  // order (the fences as commands.rs reads them; blocks with nothing in
-  // them are dropped, as the hub drops them).
   function splitReply(reply) {
     const parts = [];
     let prose = [];
-    let open = null; // {ch, len, indent, lines}
+    let open = null;
     const flush = () => {
       if (prose.join("\n").trim()) parts.push({ prose: prose.join("\n").replace(/^\n+|\n+$/g, "") });
       prose = [];
@@ -437,9 +387,6 @@ window.FwHubHandoff = function (ctx) {
     return parts.filter((p) => p.prose !== undefined || p.text.trim());
   }
 
-  // The reply as prose with its code blocks as cards in place (each block
-  // once); the raw reply and the cards below it when the split does not
-  // match the hub's blocks.
   function replyView(data, author) {
     const parts = splitReply(data.reply);
     const blocks = parts.filter((p) => p.prose === undefined);
@@ -469,12 +416,10 @@ window.FwHubHandoff = function (ctx) {
       el("option", { value: "claude", textContent: "claude" }),
       el("option", { value: "codex", textContent: "codex" }),
     );
-    // "Ask again" asks the paired reviewer unless another kind is picked.
     kindPick.value = panel.kind || (reviewer ? reviewer.kind : "");
     kindPick.addEventListener("change", () => {
       panel.kind = kindPick.value;
     });
-    // Its pushed status, else the one the findings read.
     const status = reviewer
       ? ctx.agentStatus(reviewer) || (data && data.reviewer && data.reviewer.status ? { status: data.reviewer.status } : null)
       : null;
@@ -541,9 +486,6 @@ window.FwHubHandoff = function (ctx) {
     panel.node.replaceChildren(...parts);
   }
 
-  // A status push: a shown panel whose reviewer's status changed is
-  // repainted now (its chip matches the sidebar), and re-reads the
-  // findings once the reviewer has finished.
   function onStatus() {
     for (const [authorId, panel] of panels) {
       if (!panel.node.isConnected) continue;
@@ -557,7 +499,6 @@ window.FwHubHandoff = function (ctx) {
     }
   }
 
-  // The panel for the Review drawer of `session` (null: nothing to pair).
   function reviewPanel(session) {
     const author = authorOf(session);
     if (!author) return null;
@@ -581,8 +522,6 @@ window.FwHubHandoff = function (ctx) {
     return panel.node;
   }
 
-  // "Send findings": the composed findings (or one block of them),
-  // editable, into the author.
   async function openFindings(authorId, block) {
     const author = sessionById(authorId);
     if (!author) return;
@@ -620,10 +559,6 @@ window.FwHubHandoff = function (ctx) {
     showFromTop();
   }
 
-  // --- the sidebar ---------------------------------------------------------------
-
-  // A row's pair chip: "reviews A" on a reviewer, "reviewed by R" on its
-  // author; a click opens the other.
   function pairChip(session) {
     const peerId = session.review_of || session.reviewer;
     if (!peerId) return null;
@@ -645,8 +580,6 @@ window.FwHubHandoff = function (ctx) {
       el("span", { textContent: reviews ? `reviews ${peer.name}` : `reviewed by ${peer.name}` }),
     );
   }
-
-  // --- palette ---------------------------------------------------------------------
 
   function paletteItems(cmd) {
     const session = sessionById(state.attached);

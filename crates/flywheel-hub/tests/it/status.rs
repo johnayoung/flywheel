@@ -1,13 +1,3 @@
-//! Agent status end to end: a real hub on 127.0.0.1:0, real PTYs running
-//! scripted stand-ins for the agent CLIs, reports over the real report
-//! socket, and the hub-wide events WebSocket.
-//!
-//! The stand-ins record the argv the hub launched them with; the test then
-//! plays the agent's part exactly as the real CLI would: it runs the hook
-//! the hub's `--settings` JSON registered for an event (Claude Code), or
-//! the `-c notify=[...]` program (Codex) -- here by sending the report
-//! those `fw hub report` invocations send.
-
 use crate::support;
 
 use flywheel_hub::report::{self, Report, ReportError};
@@ -28,14 +18,12 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Stand-in for `fw hub`: hooks are parsed, not run, so it need not exist.
 const REPORT_PROGRAM: &str = "/opt/flywheel/bin/fw";
 
 struct TestHub {
     dir: tempfile::TempDir,
     addr: SocketAddr,
     token: String,
-    /// `name=value` of a browser login made at start.
     cookie: String,
     http: reqwest::Client,
     stop: Option<oneshot::Sender<()>>,
@@ -43,14 +31,11 @@ struct TestHub {
 }
 
 impl TestHub {
-    /// A hub whose `claude` and `codex` are the given script bodies; each
-    /// first dumps its argv and environment into `<dir>/<name>.args|env`.
     async fn start(claude: &str, codex: &str) -> Self {
         flywheel_hub::install_crypto_provider();
         Self::start_in(tempfile::tempdir().unwrap(), claude, codex).await
     }
 
-    /// [`TestHub::start`] on an existing dir (state and repo kept).
     async fn start_in(dir: tempfile::TempDir, claude: &str, codex: &str) -> Self {
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -152,7 +137,6 @@ impl TestHub {
             .unwrap()
     }
 
-    /// Stop the server; returns its dir (state and repo).
     async fn shutdown(mut self) -> tempfile::TempDir {
         let _ = self.stop.take().unwrap().send(());
         timeout(Duration::from_secs(15), self.server.take().unwrap())
@@ -178,8 +162,6 @@ fn fake_agent(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
-/// What the stand-in for `name` was launched with: (argv after the
-/// program, environment).
 async fn launched(hub: &TestHub, name: &str) -> (Vec<String>, HashMap<String, String>) {
     let args = hub.dir.path().join(format!("{name}.args"));
     let env = hub.dir.path().join(format!("{name}.env"));
@@ -203,7 +185,6 @@ async fn launched(hub: &TestHub, name: &str) -> (Vec<String>, HashMap<String, St
     }
 }
 
-/// Next text message of `kind` on an events socket.
 async fn next_event(ws: &mut Ws, kind: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -224,8 +205,6 @@ async fn next_event(ws: &mut Ws, kind: &str) -> Value {
     }
 }
 
-/// Wait until `session`'s status on this events socket is `want`.
-/// Wait for a status push for `session` showing state `want`.
 async fn state_becomes(ws: &mut Ws, session: &str, want: &str) -> Value {
     loop {
         let event = next_event(ws, "status").await;
@@ -244,9 +223,6 @@ async fn status_becomes(ws: &mut Ws, session: &str, want: &str) -> Value {
     }
 }
 
-/// Wait until session `sid`'s live screen reads as manifest rule `rule`
-/// (the server's emulator has drawn it), then give the screen monitor its
-/// look: it reads the screen at most every 250 ms after output.
 async fn screen_reads(hub: &TestHub, sid: &str, rule: &str) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -260,7 +236,6 @@ async fn screen_reads(hub: &TestHub, sid: &str, rule: &str) {
     tokio::time::sleep(MONITOR_LOOK).await;
 }
 
-/// Wait until session `sid`'s visible screen shows `text`.
 async fn screen_shows(hub: &TestHub, sid: &str, text: &str) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -280,8 +255,6 @@ async fn screen_shows(hub: &TestHub, sid: &str, text: &str) {
     }
 }
 
-/// Comfortably more than the screen monitor's look interval (250 ms) plus
-/// its poll (100 ms).
 const MONITOR_LOOK: Duration = Duration::from_millis(600);
 
 async fn view(ws: &mut Ws, session: Option<&str>) {
@@ -294,17 +267,12 @@ async fn view(ws: &mut Ws, session: Option<&str>) {
     .unwrap();
 }
 
-/// A launched Claude Code stand-in, driven the way the real CLI drives its
-/// hooks.
 struct Claude {
     settings: Value,
     env: HashMap<String, String>,
 }
 
 impl Claude {
-    /// Run the hook registered for `event` (and notification type
-    /// `matcher`): check it is `fw hub report ... --stdin`, then send the
-    /// report that command sends.
     fn fire(
         &self,
         event: &str,
@@ -383,8 +351,6 @@ async fn claude_hooks_drive_status_with_per_client_seen_tracking() {
     let conversation = session["agent_session_id"].as_str().unwrap().to_owned();
     assert_eq!(session["agent"]["status"], "unknown");
 
-    // Launched with the hub's conversation id and its hooks; the secret is
-    // in the environment only, and the hub's token is nowhere.
     let (args, env) = launched(&hub, "claude").await;
     assert_eq!(args[..2], ["--session-id".to_owned(), conversation.clone()]);
     assert_eq!(args[2], "--settings");
@@ -437,7 +403,6 @@ async fn claude_hooks_drive_status_with_per_client_seen_tracking() {
         "Claude needs your permission to use Bash"
     );
     assert_eq!(blocked["workspace_status"], "blocked");
-    // idle_prompt while blocked changes nothing; approval resumes work.
     claude
         .fire("Notification", Some("idle_prompt"), payload(json!({})))
         .unwrap();
@@ -453,9 +418,6 @@ async fn claude_hooks_drive_status_with_per_client_seen_tracking() {
         hub.get(&format!("/api/sessions/{sid}")).await["agent"]["status"],
         "done"
     );
-    // A subagent still running in the background after the turn ended
-    // shows as that (its turn stays done), and Claude's idle notice after
-    // that asks nothing.
     let sub = json!({ "tool_name": "Read", "agent_id": "ag1" });
     claude
         .fire("PreToolUse", None, payload(sub.clone()))
@@ -469,10 +431,8 @@ async fn claude_hooks_drive_status_with_per_client_seen_tracking() {
         (&agent["status"], &agent["state"]),
         (&json!("done"), &json!("background"))
     );
-    // Telemetry alone changed it: the state is pushed, rolled up as moving.
     let pushed = state_becomes(&mut laptop, &sid, "background").await;
     assert_eq!(pushed["workspace_status"], "working");
-    // Its last subagent finishes: done, as everywhere.
     claude
         .fire("SubagentStop", None, payload(json!({ "agent_id": "ag1" })))
         .unwrap();
@@ -483,7 +443,6 @@ async fn claude_hooks_drive_status_with_per_client_seen_tracking() {
     );
     state_becomes(&mut laptop, &sid, "done").await;
 
-    // The laptop views it: idle for the laptop, still done for the phone.
     view(&mut laptop, Some(&sid)).await;
     let idle = status_becomes(&mut laptop, &sid, "idle").await;
     assert_eq!(idle["workspace_status"], "idle");
@@ -491,13 +450,11 @@ async fn claude_hooks_drive_status_with_per_client_seen_tracking() {
     let snapshot = next_event(&mut phone, "snapshot").await;
     assert_eq!(snapshot["sessions"][&sid]["status"], "done");
     assert_eq!(snapshot["workspaces"][&wid], "done");
-    // The API counts a turn seen once anyone saw it.
     assert_eq!(
         hub.get(&format!("/api/sessions/{sid}")).await["agent"]["status"],
         "idle"
     );
 
-    // A turn that finishes while the laptop watches is never "done" for it.
     claude
         .fire("UserPromptSubmit", None, payload(json!({})))
         .unwrap();
@@ -506,7 +463,6 @@ async fn claude_hooks_drive_status_with_per_client_seen_tracking() {
     status_becomes(&mut laptop, &sid, "idle").await;
     status_becomes(&mut phone, &sid, "done").await;
 
-    // `/clear` moves Claude to a new conversation id: the record follows.
     let cleared = "0b9f4a52-7f6e-4f3e-9d55-5c1c2b8e9a10";
     claude
         .fire("SessionStart", None, json!({ "session_id": cleared }))
@@ -517,7 +473,6 @@ async fn claude_hooks_drive_status_with_per_client_seen_tracking() {
         cleared
     );
 
-    // Forged reports are refused: wrong secret, wrong source, unknown id.
     let mut forged = claude.env.clone();
     forged.insert(report::SECRET_ENV.into(), "0".repeat(64));
     assert!(matches!(
@@ -534,10 +489,8 @@ async fn claude_hooks_drive_status_with_per_client_seen_tracking() {
         send(&unknown, "claude", "Stop", None, None),
         Err(ReportError::Refused(_))
     ));
-    // Unknown events are accepted and ignored.
     send(&claude.env, "claude", "FileChanged", None, None).unwrap();
 
-    // The process ending makes the status unknown.
     let killed = hub
         .authed(reqwest::Method::POST, &format!("/api/sessions/{sid}/kill"))
         .send()
@@ -546,8 +499,6 @@ async fn claude_hooks_drive_status_with_per_client_seen_tracking() {
     assert_eq!(killed.status(), StatusCode::ACCEPTED);
     status_becomes(&mut laptop, &sid, "unknown").await;
 
-    // A relaunch rotates the secret (the old one is refused) and resumes
-    // the conversation once Claude has a transcript for it.
     let transcript_dir = hub
         .dir
         .path()
@@ -574,7 +525,6 @@ async fn claude_hooks_drive_status_with_per_client_seen_tracking() {
         .unwrap();
     status_becomes(&mut laptop, &sid, "working").await;
 
-    // Removing the session drops its status.
     let removed = hub
         .authed(reqwest::Method::DELETE, &format!("/api/sessions/{sid}"))
         .send()
@@ -590,9 +540,6 @@ async fn claude_hooks_drive_status_with_per_client_seen_tracking() {
     hub.shutdown().await;
 }
 
-/// A Stop report whose new conversation id cannot be saved (the state dir
-/// is read-only) still ends the turn: the report fails, the status is
-/// `done` (else `fw hub wait --until done` would hang).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_report_whose_conversation_cannot_be_saved_still_moves_the_status() {
     use std::os::unix::fs::PermissionsExt;
@@ -635,10 +582,6 @@ async fn a_report_whose_conversation_cannot_be_saved_still_moves_the_status() {
     hub.shutdown().await;
 }
 
-/// A Claude Code stand-in that draws what the real TUI (2.1.306) draws:
-/// the folder-trust dialog first, then per typed line a running turn's
-/// footer (`work`), a permission dialog (`dialog`), or the bare prompt it
-/// returns to after an Esc interrupt (`stop`).
 const CLAUDE_TUI: &str = r#"printf ' Accessing workspace:\r\n\r\n Quick safety check: Is this a project you created or one you trust?\r\n\r\n \342\235\257 No, exit\r\n   Yes, I trust this folder\r\n\r\n Enter to confirm \302\267 Esc to cancel\r\n'
 while read line; do
   case "$line" in
@@ -672,7 +615,6 @@ async fn claude_interrupts_and_the_trust_dialog_read_from_the_screen() {
         settings: serde_json::from_str(&args[3]).unwrap(),
         env,
     };
-    // The trust dialog waits on a person before any hook ran.
     let blocked = status_becomes(&mut events, &sid, "blocked").await;
     assert_eq!(
         blocked["status"]["detail"],
@@ -681,7 +623,6 @@ async fn claude_interrupts_and_the_trust_dialog_read_from_the_screen() {
     let why = hub.get(&format!("/api/sessions/{sid}/explain")).await;
     assert_eq!(why["source_label"], "manifest:claude.toml#folder_trust");
     assert_eq!(why["screen"]["rule"], "folder_trust");
-    // The screen monitor is not a viewer.
     assert_eq!(
         hub.get(&format!("/api/sessions/{sid}")).await["live"]["clients"],
         0
@@ -704,8 +645,6 @@ async fn claude_interrupts_and_the_trust_dialog_read_from_the_screen() {
             .to_owned()
     };
 
-    // Esc mid-turn fires no hook: once the turn's footer is gone for a
-    // while, the session is idle again.
     claude.fire("UserPromptSubmit", None, json!({})).unwrap();
     status_becomes(&mut events, &sid, "working").await;
     type_line("work\r").await;
@@ -718,15 +657,12 @@ async fn claude_interrupts_and_the_trust_dialog_read_from_the_screen() {
         "{:?}",
         interrupted.elapsed()
     );
-    // A late idle_prompt for the interrupted turn is not a question.
     claude
         .fire("Notification", Some("idle_prompt"), json!({}))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(api_status(&hub).await, "idle");
 
-    // A permission prompt cancelled with Esc -- drawn before its hook
-    // arrived, so nothing on screen changes when it does.
     type_line("dialog\r").await;
     screen_reads(&hub, &sid, "permission_prompt").await;
     claude
@@ -738,8 +674,6 @@ async fn claude_interrupts_and_the_trust_dialog_read_from_the_screen() {
     let idle = status_becomes(&mut events, &sid, "idle").await;
     assert!(idle["status"].get("detail").is_none(), "{idle}");
 
-    // An approved permission prompt closes onto the busy footer: working
-    // again before the tool's PostToolUse.
     claude
         .fire("PermissionRequest", None, json!({ "tool_name": "Bash" }))
         .unwrap();
@@ -751,7 +685,6 @@ async fn claude_interrupts_and_the_trust_dialog_read_from_the_screen() {
     type_line("stop\r").await;
     status_becomes(&mut events, &sid, "idle").await;
 
-    // A turn whose footer never showed (cut off, say) is left alone.
     claude.fire("UserPromptSubmit", None, json!({})).unwrap();
     status_becomes(&mut events, &sid, "working").await;
     type_line("stop\r").await;
@@ -782,7 +715,6 @@ async fn relaunching_a_claude_record_without_a_conversation_id_assigns_one() {
     launched(&hub, "claude").await;
     let dir = hub.shutdown().await;
 
-    // Rewrite the record the way a hub from before conversation ids left it.
     let state_file = dir.path().join("state/state.json");
     let mut state: Value =
         serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
@@ -830,12 +762,6 @@ async fn wait_exited(hub: &TestHub, sid: &str) {
     }
 }
 
-/// A Codex stand-in that draws what the codex TUI draws (its strings from
-/// openai/codex `codex-rs/tui`): the composer at start; per typed line a
-/// turn (`work`: the styled, cursor-moved status line redrawn with its
-/// timer, then the composer again), a status line that freezes (`stall`),
-/// an exec approval (`approve`), and the running turn an answer (`y`)
-/// resumes.
 const CODEX_TUI: &str = r#"composer() {
   printf '\033[2J\033[H\342\200\272 Ask Codex to do anything\r\n\r\n  ? for shortcuts      100%% context left\r\n'
 }
@@ -876,8 +802,6 @@ async fn codex_status_from_its_screen_and_turn_complete_notify() {
     let sid = session["id"].as_str().unwrap().to_owned();
     assert!(session.get("agent_session_id").is_none(), "{session}");
 
-    // Launched with `-c notify=[<fw>, "hub", "report", ...]` (TOML).
-    // Its artifacts dir is a sandbox writable root.
     let (args, env) = launched(&hub, "codex").await;
     let artifacts = env.get("FLYWHEEL_ARTIFACTS").expect("FLYWHEEL_ARTIFACTS");
     assert_eq!(
@@ -891,9 +815,7 @@ async fn codex_status_from_its_screen_and_turn_complete_notify() {
             format!(r#"sandbox_workspace_write.writable_roots=["{artifacts}"]"#),
         ]
     );
-    // The composer: idle before any turn.
     status_becomes(&mut events, &sid, "idle").await;
-    // The screen monitor is not a viewer.
     let view: Value = hub.get(&format!("/api/sessions/{sid}")).await;
     assert_eq!(view["live"]["clients"], 0, "{view}");
 
@@ -909,12 +831,7 @@ async fn codex_status_from_its_screen_and_turn_complete_notify() {
     status_becomes(&mut events, &sid, "working").await;
     let why = hub.get(&format!("/api/sessions/{sid}/explain")).await;
     assert_eq!(why["source_label"], "manifest:codex.toml#turn_status");
-    // Codex runs `notify` once the turn has ended (its status line gone,
-    // the composer back): the stand-in's turn redraws for 1.2 s. A notify
-    // sent while it still draws "Working" would be followed by screens
-    // that honestly read as working again.
     tokio::time::sleep(Duration::from_millis(1600)).await;
-    // Codex runs `notify` with the payload as its last argument.
     let notify = json!({
         "type": "agent-turn-complete",
         "thread-id": "thr_123",
@@ -924,8 +841,6 @@ async fn codex_status_from_its_screen_and_turn_complete_notify() {
     send(&env, "codex", "notify", None, Some(notify)).unwrap();
     let done = status_becomes(&mut events, &sid, "done").await;
     assert_eq!(done["workspace_status"], "done");
-    // The thread it names is recorded before the turn reads done (its
-    // rollout is read for the turn's commands first).
     assert_eq!(
         hub.get(&format!("/api/sessions/{sid}")).await["agent_session_id"],
         "thr_123"
@@ -936,11 +851,7 @@ async fn codex_status_from_its_screen_and_turn_complete_notify() {
         json!({"kind": "hook", "agent": "codex", "event": "notify"})
     );
 
-    // Typing into the composer never reads as working, and the composer
-    // after the turn does not undo done; a busy line that freezes with no
-    // turn-complete is honestly unknown.
     type_line("plain typing").await;
-    // Drawn, then held for several of the monitor's looks.
     screen_shows(&hub, &sid, "plain typing").await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(
@@ -958,8 +869,6 @@ async fn codex_status_from_its_screen_and_turn_complete_notify() {
     );
     let why = hub.get(&format!("/api/sessions/{sid}/explain")).await;
     assert_eq!(why["source_label"], "heuristic");
-    // And it stays unknown while the frozen line holds: no flipping back
-    // to working (each flip would push a status event and a git run).
     let since = hub.get(&format!("/api/sessions/{sid}")).await["agent"]["since"].clone();
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let agent = hub.get(&format!("/api/sessions/{sid}")).await["agent"].clone();
@@ -999,8 +908,6 @@ async fn codex_approval_prompts_block_until_answered() {
         .unwrap();
     };
 
-    // The approval overlay: blocked, with its question as the detail, and
-    // the workspace rolls up blocked.
     type_line("approve\r").await;
     let blocked = status_becomes(&mut events, &sid, "blocked").await;
     assert_eq!(
@@ -1030,7 +937,6 @@ async fn codex_approval_prompts_block_until_answered() {
             .starts_with("idle is not authorization")
     );
 
-    // Answered: the turn runs on at once, then notify ends it.
     type_line("y\r").await;
     status_becomes(&mut events, &sid, "working").await;
     send(
@@ -1043,7 +949,6 @@ async fn codex_approval_prompts_block_until_answered() {
     .unwrap();
     status_becomes(&mut events, &sid, "done").await;
 
-    // A shell session explains with the shell manifest and has no status.
     let shell = hub
         .post(
             "/api/sessions",
@@ -1078,10 +983,8 @@ async fn events_socket_checks_origin_auth_and_client_ids() {
         hub.ws(&format!("/api/events?client={long}")).await.err(),
         Some(400)
     );
-    // No client id: the connection gets its own.
     let mut anonymous = hub.ws("/api/events").await.unwrap();
     next_event(&mut anonymous, "snapshot").await;
-    // Bad messages get an error, not a drop.
     anonymous
         .send(Message::Text("{\"type\":\"bogus\"}".into()))
         .await
@@ -1114,7 +1017,6 @@ async fn events_socket_checks_origin_auth_and_client_ids() {
         ),
     }
 
-    // Shell sessions carry no agent status; workspace edits push `sessions`.
     let workspace = hub
         .post(
             "/api/workspaces",
@@ -1130,8 +1032,6 @@ async fn events_socket_checks_origin_auth_and_client_ids() {
         .await;
     assert!(shell["agent"].is_null(), "{shell}");
     next_event(&mut anonymous, "sessions").await;
-    // A second hub on the same state dir is refused (the first holds its
-    // serve lock), and the first's report socket keeps working.
     let second = Hub::open(HubOptions::new(hub.dir.path().join("state")));
     assert!(
         second
@@ -1177,7 +1077,6 @@ async fn token_rotation_closes_events_sockets_but_not_agent_hooks() {
         .await
         .unwrap();
     assert_eq!(rotated.status(), StatusCode::NO_CONTENT);
-    // The events socket of the old login closes with 4001.
     let close = loop {
         match timeout(Duration::from_secs(10), events.next())
             .await
@@ -1189,11 +1088,8 @@ async fn token_rotation_closes_events_sockets_but_not_agent_hooks() {
         }
     };
     assert_eq!(u16::from(close.unwrap().code), 4001);
-    // The old login cannot open a new one.
     assert_eq!(hub.ws("/api/events?client=phone").await.err(), Some(401));
 
-    // The running agent's hooks use its per-spawn secret, not the token:
-    // they keep reporting.
     claude
         .fire("UserPromptSubmit", None, json!({ "prompt": "hi" }))
         .unwrap();

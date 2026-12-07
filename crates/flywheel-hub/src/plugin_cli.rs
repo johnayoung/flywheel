@@ -1,8 +1,3 @@
-//! `fw hub plugin ls|enable|disable|logs`: the plugins in
-//! `<state-dir>/plugins/`, which are enabled (`plugins.json`), and their
-//! run logs. Works with or without a running hub (it re-reads both
-//! within seconds).
-
 use crate::cli::{StateDirArg, resolve_state_dir};
 use crate::plugins;
 use crate::util::{fail, print_json};
@@ -123,8 +118,6 @@ pub(crate) fn main(args: &PluginArgs, out: &mut dyn Write, err: &mut dyn Write) 
                 return fail(err, &format!("{:?} is not a plugin name", a.name));
             }
             let runs = plugins::read_logs(&dir, &a.name, a.lines.max(1));
-            // A removed plugin's runs still show; a name with neither is
-            // an error, as enable/disable say.
             if runs.is_empty() && !plugins::scan(&dir).iter().any(|p| p.name == a.name) {
                 return fail(err, &no_plugin(&dir, &a.name));
             }

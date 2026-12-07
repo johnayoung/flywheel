@@ -1,95 +1,45 @@
-//! Session labels: `key=value` pairs on a session, one value per key, the
-//! grouping and routing axis for many sessions at once (`fw hub ls
-//! --label team=web`, broadcast to a label, a fleet filtered by one).
-//!
-//! * Keys are short lowercase words (`team`, `area.db`); values one word
-//!   (no whitespace, `,` or `|`, which filters use). A session holds at
-//!   most [`MAX_LABELS`].
-//! * `fw.*` keys are the hub's: set at the transition they name
-//!   ([`KIND`], [`PARENT`], [`CHANGE`], [`PR`], [`VERIFIED`]), never by an
-//!   operator or agent. [`STATE`] is live: it reads the session's fleet
-//!   status when asked and is never stored, so a status change is not
-//!   also a label change.
-//! * A set may be conditional ([`Cond`]): only if the key now holds a
-//!   value, or holds none (a claim: the first `--if-unset` wins).
-//! * A session labelled [`EVAL`] (`eval=<run>`, set by anyone) or
-//!   [`EVAL_RUN`] (`fw.eval=<run>`, set by the hub on a captured run whose
-//!   batch is `eval:<run>:<trial>`) is an eval trial, exempt from telemetry
-//!   pruning: its trace outlives the retention window.
-//! * Every change is recorded in the session's telemetry log
-//!   (`labels.changed`), so a collector's fleet and the event log filter
-//!   by labels too.
-
 use std::collections::BTreeMap;
 
-/// A session's labels.
 pub type Labels = BTreeMap<String, String>;
-/// A change: each key to its new value, or `None` to unset it.
 pub type Change = BTreeMap<String, Option<String>>;
 
-/// The label that pins a session's telemetry past the retention window
-/// (`eval=<run>`): an eval trial's trace is its evidence.
 pub const EVAL: &str = "eval";
-/// The hub's own eval label: the run a captured `fw eval` trial belongs
-/// to, from its batch ([`eval_run_of_batch`]); no agent can unset it.
 pub const EVAL_RUN: &str = "fw.eval";
-/// The batch prefix an `fw eval` trial's launcher uses.
 pub const EVAL_BATCH_PREFIX: &str = "eval:";
 
-/// The eval run a batch label names (`eval:<run>:<trial>` or
-/// `eval:<run>`), when it is one and the run is a valid label value.
 pub fn eval_run_of_batch(batch: &str) -> Option<&str> {
     let rest = batch.strip_prefix(EVAL_BATCH_PREFIX)?;
     let run = rest.split(':').next()?;
     (validate_value(EVAL_RUN, run).is_ok()).then_some(run)
 }
 
-/// Most labels on one session.
 pub const MAX_LABELS: usize = 32;
-/// Longest key, and longest value (characters).
 pub const MAX_KEY_CHARS: usize = 63;
 pub const MAX_VALUE_CHARS: usize = 128;
-/// The hub's own keys start with this.
 pub const HUB_PREFIX: &str = "fw.";
-/// The session's kind (`shell`, `claude`, `codex`).
 pub const KIND: &str = "fw.kind";
-/// The agent session that opened it (its id).
 pub const PARENT: &str = "fw.parent";
-/// The hub its `fw.parent` lives on (that hub's id), when the parent is
-/// on another machine (a cross-machine start).
 pub const PARENT_HUB: &str = "fw.parent_hub";
-/// The change it works on: its worktree's branch.
 pub const CHANGE: &str = "fw.change";
-/// Its branch's pull request number, once one is known.
 pub const PR: &str = "fw.pr";
-/// What a fan-out's graders said of its work: `pass` or `fail`.
 pub const VERIFIED: &str = "fw.verified";
-/// Its fleet status, read live (never stored).
 pub const STATE: &str = "fw.state";
-/// Words a filter uses for its own fields: never label keys.
 pub const FILTER_WORDS: &[&str] = &["session", "ws", "state", "kind", "children", "after"];
 
-/// A condition on one key, checked under the same lock as the set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cond {
-    /// The key holds exactly this value now.
     Is(String),
-    /// The key holds no value now.
     Unset,
 }
 
-/// Why a label change was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LabelError {
     #[error("{0}")]
     Invalid(String),
-    /// The condition did not hold: nothing changed.
     #[error("{0}")]
     Condition(String),
 }
 
-/// Check a key: `[a-z0-9][a-z0-9._-]*`, at most [`MAX_KEY_CHARS`], not a
-/// filter word; `fw.*` only when `hub` sets it.
 pub fn validate_key(key: &str, hub: bool) -> Result<(), LabelError> {
     let bad = |why: &str| Err(LabelError::Invalid(format!("label key {key:?}: {why}")));
     if key.is_empty() || key.chars().count() > MAX_KEY_CHARS {
@@ -115,8 +65,6 @@ pub fn validate_key(key: &str, hub: bool) -> Result<(), LabelError> {
     Ok(())
 }
 
-/// Check a value: 1..=[`MAX_VALUE_CHARS`] characters, no whitespace,
-/// control characters, `,` or `|`.
 pub fn validate_value(key: &str, value: &str) -> Result<(), LabelError> {
     if value.is_empty() || value.chars().count() > MAX_VALUE_CHARS {
         return Err(LabelError::Invalid(format!(
@@ -134,10 +82,6 @@ pub fn validate_value(key: &str, value: &str) -> Result<(), LabelError> {
     Ok(())
 }
 
-/// Apply `change` to `labels` (only `fw.*` keys when `hub`, none of them
-/// otherwise), first checking `cond` against `change`'s one key. Returns
-/// what each changed key held before (`None`: unset); keys set to what
-/// they already hold are left out. On any error nothing changes.
 pub fn apply(
     labels: &mut Labels,
     change: &Change,
@@ -200,7 +144,6 @@ pub fn apply(
     Ok(before)
 }
 
-/// One `KEY` or `KEY=VALUE[|VALUE...]` pair a filter or a set is given.
 pub fn split_pair(raw: &str) -> (&str, Option<&str>) {
     match raw.split_once('=') {
         Some((key, value)) => (key.trim(), Some(value.trim())),
@@ -208,7 +151,6 @@ pub fn split_pair(raw: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// `KEY=VALUE` arguments as a change (`KEY=` unsets; `unset` keys too).
 pub fn parse_change(pairs: &[String], unset: &[String]) -> Result<Change, LabelError> {
     let mut change = Change::new();
     for pair in pairs {
@@ -229,8 +171,6 @@ pub fn parse_change(pairs: &[String], unset: &[String]) -> Result<Change, LabelE
     Ok(change)
 }
 
-/// One label term of a filter: the key holds one of `values` (empty: any
-/// value).
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Term {
     pub key: String,
@@ -239,7 +179,6 @@ pub struct Term {
 }
 
 impl Term {
-    /// `KEY` or `KEY=V1|V2`.
     pub fn parse(raw: &str) -> Result<Self, LabelError> {
         let (key, values) = split_pair(raw);
         validate_key(key, true)?;
@@ -266,7 +205,6 @@ impl Term {
         })
     }
 
-    /// Whether `value` (the key's, `None`: unset) satisfies it.
     pub fn holds(&self, value: Option<&str>) -> bool {
         value.is_some_and(|v| self.values.is_empty() || self.values.iter().any(|w| w == v))
     }
@@ -282,7 +220,6 @@ impl std::fmt::Display for Term {
     }
 }
 
-/// Each `--label` argument (or a comma list of them) as terms.
 pub fn parse_terms<S: AsRef<str>>(raw: &[S]) -> Result<Vec<Term>, LabelError> {
     raw.iter()
         .flat_map(|r| r.as_ref().split(',').map(str::to_owned).collect::<Vec<_>>())
@@ -292,8 +229,6 @@ pub fn parse_terms<S: AsRef<str>>(raw: &[S]) -> Result<Vec<Term>, LabelError> {
         .collect()
 }
 
-/// Whether every term holds for a session whose labels are `labels` and
-/// whose live status is `state` ([`STATE`]).
 pub fn matches(terms: &[Term], labels: &Labels, state: Option<&str>) -> bool {
     terms.iter().all(|term| {
         let value = if term.key == STATE {
@@ -305,7 +240,6 @@ pub fn matches(terms: &[Term], labels: &Labels, state: Option<&str>) -> bool {
     })
 }
 
-/// Terms as one query value (`team=web,fw.state=done|blocked`).
 pub fn query_value(terms: &[Term]) -> String {
     terms
         .iter()
@@ -353,10 +287,8 @@ mod tests {
         let mut labels = Labels::new();
         let before = apply(&mut labels, &change(&[("team", Some("web"))]), None, false).unwrap();
         assert_eq!(before, change(&[("team", None)]));
-        // The same value again: nothing changed.
         let before = apply(&mut labels, &change(&[("team", Some("web"))]), None, false).unwrap();
         assert!(before.is_empty());
-        // A claim: the first wins, the second is refused and changes nothing.
         let claim = change(&[("owner", Some("a"))]);
         apply(&mut labels, &claim, Some(&Cond::Unset), false).unwrap();
         let other = change(&[("owner", Some("b"))]);
@@ -367,10 +299,8 @@ mod tests {
         assert_eq!(moved, change(&[("owner", Some("a"))]));
         let refused = apply(&mut labels, &claim, Some(&Cond::Is("a".into())), false).unwrap_err();
         assert!(matches!(refused, LabelError::Condition(_)));
-        // Unset.
         apply(&mut labels, &change(&[("owner", None)]), None, false).unwrap();
         assert!(!labels.contains_key("owner"));
-        // Conditions take one key; fw.state is never set.
         let two = change(&[("a", Some("1")), ("b", Some("2"))]);
         assert!(apply(&mut labels, &two, Some(&Cond::Unset), false).is_err());
         assert!(apply(&mut labels, &change(&[(STATE, Some("done"))]), None, true).is_err());
@@ -385,7 +315,6 @@ mod tests {
         apply(&mut labels, &many, None, false).unwrap();
         let more = change(&[("one", Some("more"))]);
         assert!(apply(&mut labels, &more, None, false).is_err());
-        // Changing one it holds is fine.
         apply(&mut labels, &change(&[("k0", Some("w"))]), None, false).unwrap();
     }
 

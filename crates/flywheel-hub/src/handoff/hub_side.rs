@@ -1,8 +1,3 @@
-//! The hub's side of a live handoff (see [`crate::handoff`]): freezing
-//! this hub's live state for another hub process to take over (and
-//! thawing it when the handoff fails), and building a hub from what an
-//! old hub handed over.
-
 use super::{Hub, HubError, HubOptions, ServeLock, badge_key};
 use crate::perms::PendingExport;
 use crate::pty::PtySession;
@@ -19,44 +14,34 @@ use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
-/// One live session as frozen for a handoff.
 pub(crate) struct FrozenSession {
     pub id: String,
     pub session: Arc<PtySession>,
     pub export: PtyExport,
 }
 
-/// Everything a frozen hub hands over besides the listening sockets.
 pub(crate) struct Frozen {
     pub sessions: Vec<FrozenSession>,
     pub board: BoardExport,
-    /// Prompt queues' typing times and drafts (the next hub keeps waiting
-    /// them out).
     pub typing: Vec<TypingExport>,
-    /// Blocked sessions' pending permission requests ("Always allow").
     pub perms: PendingExport,
 }
 
-/// The descriptors a frozen hub hands over (valid while it lives).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HubFds {
     pub serve_lock: RawFd,
     pub report: Option<RawFd>,
 }
 
-/// One session received from the old hub.
 #[derive(Debug)]
 pub(crate) struct IncomingSession {
     pub id: String,
     pub adopt: Adopt,
 }
 
-/// What a new hub is built from.
 #[derive(Debug)]
 pub(crate) struct Incoming {
     pub serve_lock: ServeLock,
-    /// The report socket's path (where agents' environment points) and
-    /// its listening socket.
     pub report: Option<(PathBuf, UnixListener)>,
     pub board: BoardExport,
     pub sessions: Vec<IncomingSession>,
@@ -65,11 +50,6 @@ pub(crate) struct Incoming {
 }
 
 impl Hub {
-    /// Freeze this hub for a handoff: stop taking agent reports (waiting
-    /// for the ones being handled), stop following transcripts (saving
-    /// where each stopped), and pause every live session (see
-    /// [`PtySession::pause`]), then export them and the status board.
-    /// Anything that fails thaws what was frozen.
     pub(crate) fn handoff_freeze(self: &Arc<Self>, timeout: Duration) -> Result<Frozen, String> {
         let deadline = Instant::now() + timeout;
         let left = || deadline.saturating_duration_since(Instant::now());
@@ -81,14 +61,8 @@ impl Hub {
             .is_none_or(|server| server.pause(left()));
         self.commands.stop();
         self.commands.save_all();
-        // The journal is the next hub's from here on (gathered usage is
-        // written first).
         self.activity.pause();
-        // Gradings running now are cut short and stay pending: whichever
-        // hub carries on runs them again.
         self.grading.pause();
-        // No prompt queue delivers from here on; one under way finishes
-        // (and is recorded) before the state file is handed over.
         if !self.queue.pause(left()) {
             self.handoff_thaw(false);
             return Err(format!(
@@ -96,8 +70,6 @@ impl Hub {
                 timeout.as_secs()
             ));
         }
-        // The next hub reads the state file from here on; what changes
-        // meanwhile (a session exiting) is written on a thaw.
         let _ = self.store().set_read_only(true);
         let live: Vec<(String, Arc<PtySession>)> = self
             .live()
@@ -105,8 +77,6 @@ impl Hub {
             .filter(|(_, s)| !s.is_released())
             .map(|(id, s)| (id.clone(), Arc::clone(s)))
             .collect();
-        // Ask every session first, then wait: the I/O threads park in
-        // parallel, so the freeze costs one poll interval, not one each.
         for (_, session) in &live {
             session.request_pause();
         }
@@ -131,8 +101,6 @@ impl Hub {
                 )
             });
         }
-        // Every recorder writes out what the paused sessions output and
-        // lets go of its file (the next hub appends to it).
         self.recordings.freeze();
         let sessions = live
             .into_iter()
@@ -153,10 +121,6 @@ impl Hub {
         })
     }
 
-    /// Undo [`Hub::handoff_freeze`] (also safe after a partial freeze).
-    /// `forget_held`: the new hub may already have written the input held
-    /// during the freeze (it said `resuming`), so drop it rather than type
-    /// it twice.
     pub(crate) fn handoff_thaw(self: &Arc<Self>, forget_held: bool) {
         if let Err(e) = self.store().set_read_only(false) {
             eprintln!("fw hub: {e}");
@@ -168,7 +132,6 @@ impl Hub {
                 row: serde_json::to_value(&row).unwrap_or(serde_json::Value::Null),
             });
         }
-        // Before the sessions run again: no output goes unrecorded.
         self.resume_recordings();
         let live: Vec<Arc<PtySession>> = self.live().values().cloned().collect();
         for session in live {
@@ -183,7 +146,6 @@ impl Hub {
         crate::transcript::spawn_watcher(self);
     }
 
-    /// The serve lock's and the report socket's descriptors.
     pub(crate) fn handoff_fds(&self) -> HubFds {
         HubFds {
             serve_lock: self._serve_lock.raw_fd(),
@@ -196,18 +158,12 @@ impl Hub {
         }
     }
 
-    /// The handoff went through: this process must leave the report
-    /// socket file (now the new hub's) alone.
     pub(crate) fn handoff_release(&self) {
         if let Some(server) = &*self.report.lock().unwrap_or_else(PoisonError::into_inner) {
             server.set_unlink(false);
         }
     }
 
-    /// Build a hub from what an old hub handed over: its state file (the
-    /// handed-over sessions stay `running`), status board, report socket,
-    /// and sessions -- every one adopted **paused** and nothing followed or
-    /// recorded until [`Hub::handoff_commit`].
     pub(crate) fn adopt_handoff(
         options: HubOptions,
         incoming: Incoming,
@@ -239,8 +195,6 @@ impl Hub {
         }
         for incoming in sessions {
             let Ok(record) = hub.store().session(&incoming.id).cloned() else {
-                // Removed meanwhile (cannot happen while the old hub is
-                // frozen): leave its terminal alone, it is not ours.
                 continue;
             };
             let generation = hub.board().generation(&record.id);
@@ -266,11 +220,7 @@ impl Hub {
         Ok(hub)
     }
 
-    /// The old hub let go: start reading and writing every adopted
-    /// session, taking agent reports, and following transcripts.
     pub(crate) fn handoff_commit(self: &Arc<Self>) {
-        // The old hub's recordings carry on in their files, subscribed
-        // before the sessions resume.
         self.recordings.load_active();
         self.resume_recordings();
         let live: Vec<Arc<PtySession>> = self.live().values().cloned().collect();
@@ -294,9 +244,6 @@ mod tests {
     use crate::{CreateSession, Hub, HubOptions};
     use std::time::{Duration, Instant};
 
-    /// Freezing pauses every session in parallel: a hub with many running
-    /// sessions freezes in about one poll interval, not one per session
-    /// (sequential pauses ran a hub with ~65 sessions past the deadline).
     #[test]
     fn a_hub_with_many_sessions_freezes_in_one_poll_interval() {
         const SESSIONS: usize = 120;

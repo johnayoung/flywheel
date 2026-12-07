@@ -1,21 +1,3 @@
-//! `fw hub wait SESSION --until done|blocked|idle|working|exit`: block until
-//! a session reaches a state, watching the hub's events socket (no
-//! polling). Exit 0 when met, 124 on `--timeout`, 1 on any error (the
-//! session ended before reaching an agent state, the hub went away, ...).
-//!
-//! The session's state is always checked once, however short `--timeout`
-//! (`--timeout 0`: check and return): reaching the hub and reading that
-//! first state may take up to [`CHECK_FLOOR`] or the timeout, whichever is
-//! longer; past it the wait times out (124).
-//!
-//! The wait is its own events client: it never views a session, so a turn
-//! that finishes reads `done` to it whoever else looked.
-//!
-//! `--changed` against this machine's hub counts any status that began
-//! after the wait process started (Linux: its start time, to the 10 ms
-//! clock tick), so `fw hub wait --changed & fw hub send ...` cannot miss a
-//! turn that finished before the wait had read the starting state.
-
 use crate::endpoint::{Endpoint, EndpointArgs, Socket, client_id};
 use crate::script::resolve;
 use chrono::{DateTime, Utc};
@@ -26,22 +8,14 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
-/// Exit code: the condition was met.
 pub const MET: i32 = 0;
-/// Exit code: an error (bad session, hub unreachable, unreachable state).
 pub const FAILED: i32 = 1;
-/// Exit code: `--timeout` passed first (as `timeout(1)`).
 pub const TIMED_OUT: i32 = 124;
 
-/// How long the first check may take whatever `--timeout` says.
 pub const CHECK_FLOOR: Duration = Duration::from_secs(1);
-/// How long a wait keeps reconnecting after the hub closed its events
-/// socket for a restart (`fw hub upgrade`).
 const RECONNECT_WINDOW: Duration = Duration::from_secs(120);
 
-/// Why the events socket ended.
 enum Ended {
-    /// The hub process is being replaced (close code 1012): reconnect.
     Restart,
     Failed(String),
 }
@@ -76,7 +50,6 @@ impl Until {
         }
     }
 
-    /// What is awaited, for messages (`be done`, `exit`).
     fn goal(self) -> String {
         match self {
             Self::Exit => "exit".into(),
@@ -84,7 +57,6 @@ impl Until {
         }
     }
 
-    /// Whether agent status `status` meets this.
     fn met_by(self, status: &str) -> bool {
         match self {
             Self::Done => status == "done",
@@ -132,10 +104,8 @@ pub(crate) struct WaitArgs {
     endpoint: EndpointArgs,
 }
 
-/// How a wait ended.
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
-    /// Met: what to print (the status, or `exited <code>`).
     Met(String),
     TimedOut(String),
     Failed(String),
@@ -182,7 +152,6 @@ pub(crate) fn wait(args: &WaitArgs, out: &mut dyn Write, err: &mut dyn Write) ->
             Err(message) => return Outcome::Failed(message),
         };
         let setup_deadline = deadline.map(|d| d.max(start + CHECK_FLOOR));
-        // Only this machine's hub shares the wait's clock.
         let started = endpoint.local_info().map(|_| started);
         run(
             &endpoint,
@@ -213,11 +182,8 @@ pub(crate) fn wait(args: &WaitArgs, out: &mut dyn Write, err: &mut dyn Write) ->
     }
 }
 
-/// How long one read of the log waits on the hub.
 const FLEET_WAIT_SECS: u64 = 25;
 
-/// `--fleet`: long-poll the hub's log from `--after` (default: its end
-/// now) until an event matches; print it and its cursor.
 fn wait_fleet(
     args: &WaitArgs,
     filter: &str,
@@ -286,7 +252,6 @@ fn wait_fleet(
     }
 }
 
-/// A session's process state: `None` while it runs.
 fn ended(record: &Value) -> Option<String> {
     let state = record.get("state").and_then(Value::as_str).unwrap_or("");
     let live = record.get("live").is_some_and(|l| !l.is_null());
@@ -319,7 +284,6 @@ fn is_agent(record: &Value) -> bool {
     ) && record.get("fallback_command").is_none_or(Value::is_null)
 }
 
-/// The tracker's view of one session's status: `(status, since)`.
 fn status_of(view: &Value) -> Option<(String, String)> {
     let status = view.get("status")?.as_str()?.to_owned();
     let since = view
@@ -330,22 +294,15 @@ fn status_of(view: &Value) -> Option<(String, String)> {
     Some((status, since))
 }
 
-/// When the wait process started: from the kernel's record of it on Linux
-/// and Windows (so a status set by anything run after this process was
-/// spawned is later), else now.
 fn process_started() -> DateTime<Utc> {
     process_age().map_or_else(Utc::now, |age| {
         Utc::now() - chrono::Duration::from_std(age).unwrap_or_default()
     })
 }
 
-/// How long ago this process started (`/proc/self/stat` start time, in
-/// clock ticks since boot, against `CLOCK_BOOTTIME`).
 #[cfg(target_os = "linux")]
 fn process_age() -> Option<Duration> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    // Field 22; the command name (field 2) may hold spaces, so count from
-    // its closing parenthesis (field 3 is the first after it).
     let ticks: u64 = stat
         .rsplit_once(')')?
         .1
@@ -385,13 +342,9 @@ fn process_age() -> Option<Duration> {
     None
 }
 
-/// What `--changed` counts as a change.
 #[derive(Debug, Clone, Copy)]
 struct Changed {
-    /// `--changed`: the status the wait first reads does not count...
     after_baseline: bool,
-    /// ...unless it began at or after this (the wait's start, on the
-    /// hub's clock; `None`: another machine's hub).
     started: Option<DateTime<Utc>>,
 }
 
@@ -404,8 +357,6 @@ async fn run(
     setup_deadline: Option<Instant>,
 ) -> Outcome {
     let setup = async {
-        // A wait started while `fw hub upgrade` hands the hub over starts
-        // against the next process.
         let retry_until = Instant::now() + RECONNECT_WINDOW;
         let mut delay = Duration::from_millis(200);
         loop {
@@ -488,10 +439,6 @@ async fn run(
     })
 }
 
-/// Subscribe to the events, read every session, and take the hub's first
-/// message (every session's status for this client). A handoff under way
-/// (the frozen hub's 503, or the socket closed for the restart) is
-/// [`Ended::Restart`].
 async fn start(endpoint: &Endpoint) -> Result<(Socket, Vec<Value>, Value), Ended> {
     let failed = |message: String| {
         if crate::gate::handing_over(&message) {
@@ -500,7 +447,6 @@ async fn start(endpoint: &Endpoint) -> Result<(Socket, Vec<Value>, Value), Ended
             Ended::Failed(message)
         }
     };
-    // Subscribe before reading the record, so no change falls between.
     let mut socket = endpoint.websocket(&events_path()).await.map_err(failed)?;
     let sessions = endpoint.sessions().await.map_err(failed)?;
     loop {
@@ -513,7 +459,6 @@ async fn start(endpoint: &Endpoint) -> Result<(Socket, Vec<Value>, Value), Ended
     }
 }
 
-/// Follow the events socket until the tracker decides.
 async fn watch(
     endpoint: &Endpoint,
     socket: &mut Socket,
@@ -546,7 +491,6 @@ async fn watch(
                 if let Some(outcome) = tracker.on_status(view) {
                     return outcome;
                 }
-                // No longer tracked: ended or removed.
                 view.is_none()
             }
             Some("sessions") => true,
@@ -558,9 +502,6 @@ async fn watch(
                 Ok(None) => {
                     return Outcome::Failed(format!("session {} was removed", tracker.name));
                 }
-                // Frozen for a handoff since the event: this socket is
-                // about to close for the restart; carry on in the next
-                // process now.
                 Err(message) if crate::gate::handing_over(&message) => {
                     if let Some(outcome) = resume(endpoint, socket, id, tracker, record).await {
                         return outcome;
@@ -576,9 +517,6 @@ async fn watch(
     }
 }
 
-/// A live handoff: the session carries on in the next hub process; its
-/// first message (a snapshot) and a re-read record catch up on what
-/// happened meanwhile. `Some` when that decides the wait.
 async fn resume(
     endpoint: &Endpoint,
     socket: &mut Socket,
@@ -602,9 +540,6 @@ async fn resume(
     tracker.on_record(record, false)
 }
 
-/// Connect the events socket again after a restart and re-read session
-/// `id` (`None`: removed), retrying while the next hub process comes up
-/// (the frozen one answers 503 meanwhile).
 async fn reconnect(endpoint: &Endpoint, id: &str) -> Result<(Socket, Option<Value>), String> {
     let deadline = Instant::now() + RECONNECT_WINDOW;
     let mut delay = Duration::from_millis(200);
@@ -630,8 +565,6 @@ async fn reconnect(endpoint: &Endpoint, id: &str) -> Result<(Socket, Option<Valu
     }
 }
 
-/// The next JSON event of the events socket (`None`: not one), or why the
-/// socket ended.
 async fn next_event(socket: &mut Socket) -> Result<Option<Value>, Ended> {
     let text = match socket.next().await {
         Some(Ok(Message::Text(text))) => text,
@@ -657,7 +590,6 @@ async fn next_event(socket: &mut Socket) -> Result<Option<Value>, Ended> {
     Ok(serde_json::from_str::<Value>(text.as_str()).ok())
 }
 
-/// Re-read one session (`None`: it was removed).
 async fn refresh(endpoint: &Endpoint, id: &str) -> Result<Option<Value>, String> {
     let sessions = endpoint.sessions().await?;
     Ok(sessions
@@ -665,20 +597,15 @@ async fn refresh(endpoint: &Endpoint, id: &str) -> Result<Option<Value>, String>
         .find(|s| s.get("id").and_then(Value::as_str) == Some(id)))
 }
 
-/// Decides, from what the hub says, whether the wait is over.
 struct Tracker {
     until: Until,
     changed: Changed,
     name: String,
-    /// The status when the wait started (`--changed` ignores it).
     baseline: Option<Option<(String, String)>>,
     last: Option<(String, String)>,
 }
 
 impl Tracker {
-    /// A session record (`initial`: as the wait starts): decides `exit`,
-    /// and fails agent waits whose session ended. Under `--changed` an
-    /// exit already true at the start fails (no new one can come).
     fn on_record(&mut self, record: &Value, initial: bool) -> Option<Outcome> {
         let ended = ended(record)?;
         if self.until == Until::Exit {
@@ -697,7 +624,6 @@ impl Tracker {
         )))
     }
 
-    /// The session's agent status for this client (`None`: not tracked).
     fn on_status(&mut self, view: Option<&Value>) -> Option<Outcome> {
         let current = view.and_then(status_of);
         let first = self.baseline.is_none();
@@ -732,8 +658,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// A wait begun while `fw hub upgrade` has the hub frozen (every
-    /// request answered 503) waits for the next process instead of failing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_wait_begun_while_the_hub_hands_over_waits_for_the_next_process() {
         use axum::extract::ws::{Message as WsMessage, WebSocketUpgrade};
@@ -798,7 +722,6 @@ mod tests {
             },
         })
         .unwrap();
-        // The new process takes over once the wait has been refused.
         let opener = {
             let gate = gate.clone();
             let refused = Arc::clone(&refused);
@@ -883,7 +806,6 @@ mod tests {
     fn changed_ignores_the_starting_status_until_a_new_one() {
         let mut t = tracker(Until::Done, true);
         assert_eq!(t.on_status(Some(&view("done", "t1"))), None);
-        // Re-sent unchanged (another client viewed it): still the old turn.
         assert_eq!(t.on_status(Some(&view("done", "t1"))), None);
         assert_eq!(t.on_status(Some(&view("working", "t2"))), None);
         assert_eq!(
@@ -899,20 +821,16 @@ mod tests {
             .with_timezone(&Utc);
         let mut t = tracker(Until::Done, true);
         t.changed.started = Some(started);
-        // The previous turn, done before the wait started: not a change.
         assert_eq!(
             t.on_status(Some(&view("done", "2026-11-03T10:00:00.499Z"))),
             None
         );
-        // A turn that finished after the wait started but before it read
-        // the session is the first status it sees: a change all the same.
         let mut t = tracker(Until::Done, true);
         t.changed.started = Some(started);
         assert_eq!(
             t.on_status(Some(&view("done", "2026-11-03T10:00:00.500Z"))),
             Some(Outcome::Met("done".into()))
         );
-        // Another machine's hub (no shared clock): the baseline rule alone.
         let mut t = tracker(Until::Done, true);
         assert_eq!(
             t.on_status(Some(&view("done", "2026-11-03T10:00:01Z"))),

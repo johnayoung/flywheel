@@ -1,10 +1,3 @@
-//! `fw hub lease acquire|run|release|ls|break`: leases on named resources
-//! (see [`crate::leases`]) through the running hub. `run` holds one while
-//! a command runs (renewed as it goes, released when it exits); with
-//! `--or-flock PATH` it falls back to `flock(PATH)` when no hub answers
-//! and takes that lock after the lease too, so runners with and without a
-//! hub still take turns.
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::leases::{DEFAULT_TTL_SECS, MAX_BLOCK_SECS};
 use crate::script::query_escape;
@@ -127,7 +120,6 @@ pub(crate) fn main(args: &LeaseArgs, out: &mut dyn Write, err: &mut dyn Write) -
     }
 }
 
-/// A span: seconds, or `90s`, `30m`, `2h`, `1d`, combined (`1h30m`).
 pub(crate) fn parse_span(raw: &str) -> Result<u32, String> {
     let text = raw.trim().to_ascii_lowercase();
     if let Ok(n) = text.parse::<u32>() {
@@ -159,7 +151,6 @@ pub(crate) fn parse_span(raw: &str) -> Result<u32, String> {
     u32::try_from(total).map_err(|_| format!("span {raw:?} is too long"))
 }
 
-/// This process as a lease holder.
 fn me(label: &str) -> Value {
     let pid = std::process::id();
     json!({
@@ -176,8 +167,6 @@ fn connect(endpoint: &EndpointArgs) -> Result<Endpoint, String> {
         .with_timeout(Duration::from_secs(u64::from(MAX_BLOCK_SECS) + 20)))
 }
 
-/// Ask for a lease and wait in line until granted or `wait` ran out:
-/// the lease, or why not.
 fn take(
     conn: &Endpoint,
     resource: &str,
@@ -229,7 +218,6 @@ fn take(
             Ok(got) if got["state"] == "granted" => return Ok(got["lease"].clone()),
             Ok(_) => continue,
             Err(e) => {
-                // Say who kept it: the wait's end is the holder's to answer.
                 let held = conn
                     .blocking_call(
                         "GET",
@@ -283,7 +271,6 @@ fn run(args: &LeaseArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32
                 &format!("/api/leases/{}/release", query_escape(&a.lease)),
                 Some(&json!({ "holder": me("fw hub lease") })),
             );
-            // Not this process's: the operator's own, by id.
             let lease = match lease {
                 Ok(lease) => lease,
                 Err(_) => conn.blocking_call(
@@ -415,13 +402,9 @@ fn print_leases(out: &mut dyn Write, view: &Value) {
     }
 }
 
-/// `fw hub lease run`.
 fn run_holding(a: &RunArgs, err: &mut dyn Write) -> Result<i32, String> {
     let label = format!("fw hub lease run {}", a.command[0]);
     let wait = a.common.wait.as_deref().map_or(Ok(3600), parse_span)?;
-    // Inside a run that holds the file lock already: say so before
-    // queueing for the lease (the lease side says the same of a lease an
-    // ancestor holds).
     if let Some(path) = &a.or_flock
         && let Some(ancestor) = crate::flock::held_by_ancestor(path)
     {
@@ -492,7 +475,6 @@ fn run_holding(a: &RunArgs, err: &mut dyn Write) -> Result<i32, String> {
     let mut command = std::process::Command::new(&a.command[0]);
     command.args(&a.command[1..]);
     if let Some(held) = &flocked {
-        // What it runs knows it is inside this hold (see crate::flock).
         command.env(crate::flock::HELD_ENV, held.child_env());
     }
     let status = command.status();
@@ -500,14 +482,12 @@ fn run_holding(a: &RunArgs, err: &mut dyn Write) -> Result<i32, String> {
         let _ = stop.send(());
         let _ = handle.join();
     }
-    // The file lock first: whoever the lease goes to next takes it too.
     drop(flocked);
     release(&conn, &lease);
     let status = status.map_err(|e| format!("cannot run {}: {e}", a.command[0]))?;
     Ok(status.code().unwrap_or(1))
 }
 
-/// Whether `error` says no hub answered (rather than that it refused).
 fn unreachable(error: &str) -> bool {
     error.contains("no hub")
         || error.contains("cannot reach")
@@ -516,7 +496,6 @@ fn unreachable(error: &str) -> bool {
         || error.contains("connect")
 }
 
-/// Renew lease `id` every third of its time to live until told to stop.
 fn renew_in_background(
     conn: Endpoint,
     id: String,
@@ -595,7 +574,6 @@ mod tests {
         assert!(marker.exists());
         assert!(err.contains("taking the file lock instead"), "{err}");
 
-        // Held by another: run waits for it.
         use std::os::fd::AsRawFd;
         let held = std::fs::File::create(&lock).unwrap();
         // SAFETY: flock on a file this test owns.

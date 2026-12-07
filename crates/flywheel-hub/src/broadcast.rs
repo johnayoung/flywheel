@@ -1,28 +1,3 @@
-//! Broadcast: one prompt to several agent sessions at once ("everyone
-//! rebase on main", "stop and write a summary").
-//!
-//! Targets are sessions and workspaces, each by id, unique id prefix, or
-//! name; a workspace stands for every Claude Code and Codex session in it
-//! that has not exited. Each target gets the prompt through the prompt
-//! queue's own path ([`Hub::send_or_queue`]): typed in now when its queue
-//! would deliver now (at rest, nobody typing, nothing half-typed or queued
-//! before it, no review or grading using it), else queued for it (`done`)
-//! -- never typed while it is blocked or someone types into it. A target
-//! that cannot take it (a shell, an agent that exited or came back as a
-//! plain shell, a full queue, nothing matching) is refused with why; the
-//! others still get it. The answer lists every target's result.
-//!
-//! An optional provenance header opens the prompt (`Broadcast to 3 agent
-//! sessions (api-1, api-2, web): ...`), so each agent knows its siblings got
-//! the same; a call that is one machine's part of a wider broadcast passes
-//! every recipient's name (`recipients`) so the header names them all. Each broadcast announces `broadcast.sent` (plugins, and one
-//! activity row) with the per-target results and the text (capped), never
-//! in the activity row.
-//!
-//! A broadcast runs on the hub that owns the sessions; other machines'
-//! sessions are reached through the `/m/<machine>` proxy, one call per
-//! machine (the web UI splits a mixed selection that way).
-
 use crate::agent::SessionKind;
 use crate::hub::{Hub, HubError};
 use crate::queue::Delivery;
@@ -31,56 +6,35 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// The most targets (selectors, and sessions they name) one broadcast
-/// reaches.
 pub const MAX_TARGETS: usize = 64;
-/// The most sessions a label selects for one broadcast.
 pub const MAX_LABEL_TARGETS: usize = 1000;
-/// The most names a request may hand the header (`recipients`).
 pub const MAX_RECIPIENTS: usize = 1024;
-/// Sessions the provenance header names before `+N more`.
 const HEADER_NAMES: usize = 8;
 
-/// `POST /api/broadcast`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct BroadcastRequest {
-    /// Sessions and workspaces (id, unique id prefix, or name).
     #[serde(default)]
     pub targets: Vec<String>,
-    /// The prompt.
     pub text: String,
-    /// Open it with a provenance line naming who got it.
     #[serde(default)]
     pub header: bool,
-    /// The names the header lists when this call is one part of a wider
-    /// broadcast (the web UI's one call per machine); absent: this call's
-    /// own agents.
     #[serde(default)]
     pub recipients: Vec<String>,
-    /// Also every agent session (not exited) whose labels hold these
-    /// terms (`team=web,fw.state=done`).
     #[serde(default)]
     pub label: Option<String>,
 }
 
-/// What became of the prompt for one target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
-    /// Typed in now (bracketed paste, then Enter).
     Sent,
-    /// Queued: it goes once the agent's turn is done.
     Queued,
-    /// Not delivered (`why` says why).
     Refused,
 }
 
-/// One target's result.
 #[derive(Debug, Clone, Serialize)]
 pub struct TargetResult {
-    /// The selector it came from (as given).
     pub target: String,
-    /// The session (absent: the selector named none).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -90,18 +44,14 @@ pub struct TargetResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
     pub result: Outcome,
-    /// Why it was queued or refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
-    /// The queued item's id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
-    /// Prompts waiting in its queue after this one was queued.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<usize>,
 }
 
-/// Per-outcome counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Counts {
     pub sent: usize,
@@ -109,19 +59,16 @@ pub struct Counts {
     pub refused: usize,
 }
 
-/// A finished broadcast: what the API and CLI answer.
 #[derive(Debug, Clone, Serialize)]
 pub struct Broadcast {
     pub id: String,
     pub at: DateTime<Utc>,
-    /// Bytes typed per target (the header included).
     pub bytes: usize,
     pub header: bool,
     pub counts: Counts,
     pub results: Vec<TargetResult>,
 }
 
-/// A selector resolved: the sessions it names, or why none.
 enum Resolved {
     Sessions(Vec<SessionRecord>),
     Refused(String),
@@ -150,7 +97,6 @@ impl TargetResult {
     }
 }
 
-/// The provenance line opening a broadcast to `names` (every target).
 pub fn header(names: &[&str]) -> String {
     let n = names.len();
     let mut shown: Vec<&str> = names.iter().take(HEADER_NAMES).copied().collect();
@@ -167,7 +113,6 @@ pub fn header(names: &[&str]) -> String {
 }
 
 impl Hub {
-    /// What `selector` names: one session, or a workspace's agents.
     fn broadcast_resolve(&self, selector: &str) -> Resolved {
         let store = self.store();
         let sessions = store.sessions();
@@ -221,8 +166,6 @@ impl Hub {
         }
     }
 
-    /// A workspace's agent sessions that have not exited, in sidebar
-    /// order.
     fn workspace_agents(sessions: &[SessionRecord], workspace_id: &str) -> Vec<SessionRecord> {
         sessions
             .iter()
@@ -235,8 +178,6 @@ impl Hub {
             .collect()
     }
 
-    /// Send `request.text` to every target (see the module docs): typed
-    /// in now, queued, or refused, each target on its own.
     pub fn broadcast(&self, request: &BroadcastRequest) -> Result<Broadcast, HubError> {
         let text = crate::queue::validate_text(&request.text)?;
         let selectors: Vec<&str> = request
@@ -259,8 +200,6 @@ impl Hub {
             ))
             .into());
         }
-        // Resolve every selector first: the header names them all, and a
-        // session named twice (itself and its workspace) gets it once.
         let mut refused = Vec::new();
         let mut targets: Vec<(String, SessionRecord)> = Vec::new();
         for selector in &selectors {
@@ -324,7 +263,6 @@ impl Hub {
                 ))
                 .into());
             }
-            // The agents it is for (a shell named among them is refused).
             let names: Vec<&str> = if given.is_empty() {
                 targets
                     .iter()
@@ -392,8 +330,6 @@ impl Hub {
         Ok(broadcast)
     }
 
-    /// The `broadcast.sent` payload: each target as plugin events describe
-    /// sessions, with its result.
     fn broadcast_event(&self, broadcast: &Broadcast, prompt: &str) -> Value {
         let targets: Vec<Value> = broadcast
             .results
@@ -412,7 +348,6 @@ impl Hub {
                 })
             })
             .collect();
-        // One workspace for the activity row when every target is in it.
         let mut workspaces: Vec<&str> = broadcast
             .results
             .iter()

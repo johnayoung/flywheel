@@ -7,7 +7,6 @@ fn far() -> Instant {
     Instant::now() + Duration::from_secs(60)
 }
 
-/// What an index holds: each message's metadata and text.
 fn indexed(index: &TranscriptIndex) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -26,7 +25,6 @@ fn captured_transcripts_index_the_golden_messages() {
         assert!(index.update(far()));
         assert_eq!(index.error, None);
         let whole = indexed(&index);
-        // Appended to in pieces, the same messages.
         let dir = tempfile::tempdir().unwrap();
         let copy = dir.path().join(name);
         let bytes = std::fs::read(&path).unwrap();
@@ -70,12 +68,10 @@ fn regex_queries_compile_with_limits_and_skip_empty_matches() {
             .unwrap_err()
             .contains("invalid regex")
     );
-    // A pattern whose compiled form is huge is refused, not built.
     let huge = Matcher::new(r"\w{1000}\w{1000}\w{1000}", true, false).unwrap_err();
     assert!(huge.contains("too large"), "{huge}");
     assert!(Matcher::new("", false, false).is_err());
     assert!(Matcher::new(&"x".repeat(MAX_QUERY_BYTES + 1), false, false).is_err());
-    // `a*` matches the empty string everywhere: only real matches count.
     let m = Matcher::new("z*", true, false).unwrap();
     let found = scan(&Corpus::from_units(["abc", "zz", "q"]), &m, 10, far());
     assert_eq!(found.units, 1);
@@ -124,14 +120,11 @@ fn matches_never_run_across_units() {
     let spanning = Matcher::new(r"done\s+next", true, false).unwrap();
     let found = scan(&corpus, &spanning, 5, far());
     assert_eq!(found.units, 0, "neither unit holds the pattern");
-    // A separator-only match is no hit (no empty match text).
     for pattern in [r"\s+$", r"\n", r"\s"] {
         let m = Matcher::new(pattern, true, false).unwrap();
         let found = scan(&Corpus::from_units(["ab", "cd", "ef"]), &m, 5, far());
         assert_eq!(found.units, 0, "{pattern}");
     }
-    // A crossing match is retried inside the unit: `o\s\w+` crosses
-    // from "go" into "on" but "do it" holds its own match later on.
     let corpus = Corpus::from_units(["do it go", "on", "multi\nline x"]);
     let m = Matcher::new(r"o\s\w+", true, false).unwrap();
     let found = scan(&corpus, &m, 5, far());
@@ -145,11 +138,9 @@ fn matches_never_run_across_units() {
         found.hits[0].matches, 1,
         "the crossing \"o\\non\" is not counted"
     );
-    // Newlines inside one unit (a message, a block) still match.
     let m = Matcher::new(r"multi\nline", true, false).unwrap();
     let found = scan(&corpus, &m, 5, far());
     assert_eq!(found.hits[0].unit, 2);
-    // `^`/`$` still see unit edges.
     let m = Matcher::new(r"^on$", true, false).unwrap();
     assert_eq!(scan(&corpus, &m, 5, far()).hits[0].unit, 1);
 }
@@ -189,7 +180,6 @@ fn snippets_show_the_match_line_in_bounded_context() {
     assert_eq!(s.matched, "needle");
     assert!(s.after.ends_with('…'));
     assert!(!s.after.contains('\t'), "controls become spaces");
-    // Multi-byte text is cut on character boundaries.
     let text = format!("{}é needle ü{}", "ü".repeat(100), "é".repeat(300));
     let at = text.find("needle").unwrap();
     let s = snippet(&text, at, at + 6);
@@ -263,7 +253,6 @@ fn transcript_indexes_read_incrementally_and_reread_replaced_files() {
     };
     let mut file = std::fs::File::create(&path).unwrap();
     writeln!(file, "{}", line("a", "first answer")).unwrap();
-    // A half-written line is held until its newline arrives.
     write!(
         file,
         "{{\"type\":\"user\",\"uuid\":\"b\",\"message\":{{\"content\":\"sec"
@@ -279,14 +268,12 @@ fn transcript_indexes_read_incrementally_and_reread_replaced_files() {
     assert_eq!(index.messages.len(), 2);
     assert_eq!(index.corpus.unit(1), "second prompt");
     assert_eq!(index.messages[1].role, Role::User);
-    // Replaced (new inode): read from the start, renumbered.
     let other = dir.path().join("new.jsonl");
     std::fs::write(&other, format!("{}\n", line("z", "fresh"))).unwrap();
     std::fs::rename(&other, &path).unwrap();
     assert!(index.update(far()));
     assert_eq!(index.messages.len(), 1);
     assert_eq!(index.corpus.unit(0), "fresh");
-    // Gone: an error, nothing kept from the failed read.
     std::fs::remove_file(&path).unwrap();
     index.update(far());
     assert!(index.error.as_deref().unwrap().contains("cannot read"));
@@ -296,8 +283,6 @@ fn transcript_indexes_read_incrementally_and_reread_replaced_files() {
 fn the_transcript_cap_counts_message_metadata_not_only_text() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t.jsonl");
-    // Tool calls with a one-character name and no input: next to no
-    // text, but a uuid, timestamp, and tool name each.
     let mut text = String::new();
     for i in 0..2000 {
         text.push_str(
@@ -342,12 +327,10 @@ fn idle_and_least_recently_used_transcript_indexes_are_evicted() {
     drop(slot("/b", 100, 40));
     drop(slot("/c", 100, 30));
     drop(slot("/idle", 100, 1000));
-    // One a search holds right now is never dropped, however old.
     let busy = slot("/busy", 100, 2000);
     assert_eq!(search.transcript_count(), 5);
     search.sweep_with(1000, Duration::from_secs(600));
     assert_eq!(search.transcript_count(), 4, "the idle one went");
-    // Over the cap: the least recently used go first.
     search.sweep_with(250, Duration::from_secs(600));
     let left: HashSet<PathBuf> = search.transcripts.lock().unwrap().keys().cloned().collect();
     assert_eq!(left, HashSet::from(["/c".into(), "/busy".into()]));
@@ -402,7 +385,6 @@ fn a_tool_call_is_labelled_by_what_it_does() {
     use super::transcripts::call_label;
     use crate::agentlog::{tool_subject, tool_text};
     use serde_json::json;
-    // As the transcript gives it: the tool and its input.
     let label = |name: &str, input: serde_json::Value| {
         let text = format!("{name}\n{}", tool_text(&input));
         call_label(&text, tool_subject(&input).as_deref())
@@ -444,7 +426,6 @@ fn a_tool_call_is_labelled_by_what_it_does() {
             json!({"questions": [{"question": "Which color?", "options": [{"label": "Red", "description": "Warm"}]}]}),
             "AskUserQuestion: Which color?",
         ),
-        // A file's content naming a command (YAML) is not the call's.
         (
             "Write",
             json!({"file_path": "/app/docker-compose.yml", "content": "services:\n  web:\ncommand: npm start\n    command: npm start\n"}),
@@ -455,7 +436,6 @@ fn a_tool_call_is_labelled_by_what_it_does() {
             json!({"old_string": "cmd: a\ncommand: b", "file_path": "/ci.yml", "new_string": "command: c"}),
             "Edit: /ci.yml",
         ),
-        // A many-line command is one line, all of it.
         (
             "Bash",
             json!({"command": "cat > /tmp/x <<'EOF'\ncargo build\nEOF"}),
@@ -468,7 +448,6 @@ fn a_tool_call_is_labelled_by_what_it_does() {
     let long = label("Bash", json!({"command": "x ".repeat(100)}));
     assert!(long.ends_with('\u{2026}'), "{long}");
     assert_eq!(long.chars().count(), "Bash: ".len() + 81);
-    // A long path keeps its file name: cut from the start.
     let path = format!(
         "/home/u/code/{}/file_with_long_name_that_goes_on.rs",
         "deep/".repeat(20)

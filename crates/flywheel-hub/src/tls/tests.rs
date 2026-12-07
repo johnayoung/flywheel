@@ -25,7 +25,6 @@ fn ca_for(names: &Names) -> LocalCa {
     .unwrap()
 }
 
-/// A verifier trusting only `ca`, as a phone that installed it does.
 fn verifier(ca: &LocalCa) -> Arc<WebPkiServerVerifier> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca.cert_der().clone()).unwrap();
@@ -114,7 +113,6 @@ fn the_ca_is_a_name_constrained_p256_root() {
     let ca = ca_for(&names);
     let (_, cert) = x509_parser::parse_x509_certificate(ca.cert_der().as_ref()).unwrap();
     assert!(cert.is_ca());
-    // id-ecPublicKey on prime256v1.
     let spki = &cert.public_key().algorithm;
     assert_eq!(spki.algorithm.to_id_string(), "1.2.840.10045.2.1");
     let curve = spki.parameters.as_ref().unwrap().as_oid().unwrap();
@@ -130,7 +128,6 @@ fn the_ca_is_a_name_constrained_p256_root() {
     assert!(read.dns.contains(&"box.tail1234.ts.net".to_owned()));
     assert!(read.nets.contains(&("192.168.1.20".parse().unwrap(), 32)));
     assert!(read.nets.contains(&("127.0.0.0".parse().unwrap(), 8)));
-    // 127.0.0.1 is inside 127.0.0.0/8: not listed twice.
     assert!(!read.nets.contains(&("127.0.0.1".parse().unwrap(), 32)));
     assert!(ca.expires() > SystemTime::now() + Duration::from_secs(9 * 365 * 24 * 3600));
 }
@@ -160,7 +157,6 @@ fn leaves_carry_the_hub_names_and_verify_against_the_ca_alone() {
     ] {
         verify(&ca, &leaf, name).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
-    // Not a name it carries.
     assert!(verify(&ca, &leaf, "192.168.1.21").is_err());
 }
 
@@ -168,15 +164,11 @@ fn leaves_carry_the_hub_names_and_verify_against_the_ca_alone() {
 fn the_ca_cannot_vouch_for_another_site() {
     let names = lan_names();
     let ca = ca_for(&names);
-    // Signed by the CA's own key, so only the name constraints stand in
-    // the way.
     for other in [
         "evil.example.com",
         "8.8.8.8",
         "box.evil.com",
         "192.168.1.21",
-        // The host is `box`: the bare label is not a constraint, or it
-        // would cover the whole `.box` TLD.
         "box",
         "shop.box",
     ] {
@@ -191,11 +183,8 @@ fn the_ca_cannot_vouch_for_another_site() {
             format!("{refused:?}").contains("NameConstraint"),
             "{other}: {refused:?}"
         );
-        // And `issue` will not make one.
         assert!(ca.issue(&wanted, SystemTime::now()).is_err(), "{other}");
     }
-    // A subdomain of a permitted name is inside, as X.509 reads dNSName
-    // constraints.
     let mut sub = Names::default();
     sub.dns.insert("api.hub.example.lan".into());
     let leaf = ca.issue(&sub, SystemTime::now()).unwrap();
@@ -217,7 +206,6 @@ fn names_outside_the_constraints_are_left_out_not_fatal() {
     );
     assert!(!leaf.names.ips.contains(&"192.168.7.9".parse().unwrap()));
     verify(&ca, &leaf, "box.local").unwrap();
-    // A network in tls_names covers future leases.
     let wide = LocalCa::generate(
         Constraints::for_names(
             &names,
@@ -250,10 +238,8 @@ fn the_ca_round_trips_with_a_private_key_file() {
         assert_eq!(mode(&dir.path().join(TLS_DIR).join(CA_KEY_FILE)), 0o600);
         assert_eq!(mode(&dir.path().join(TLS_DIR)), 0o700);
     }
-    // A leaf from the reloaded CA chains to the original certificate.
     let leaf = again.issue(&names, SystemTime::now()).unwrap();
     verify(&ca, &leaf, "box.local").unwrap();
-    // A key that is not the certificate's is refused.
     let other = ca_for(&names);
     std::fs::write(
         dir.path().join(TLS_DIR).join(CA_KEY_FILE),
@@ -281,28 +267,23 @@ fn serving_renews_on_new_names_expiry_and_rotation() {
     let ca = serving.ca().unwrap();
     assert_eq!(first[1], *ca.cert_der());
     let now = SystemTime::now();
-    // Nothing changed: the same certificate.
     let done = serving.refresh(Some(&names), now, false).unwrap();
     assert_eq!(done, Refreshed::default());
     assert_eq!(serving.chain(), first);
-    // A new address inside the constraints (loopback) is a new leaf.
     let mut more = names.clone();
     more.ips.insert("127.0.0.2".parse().unwrap());
     let done = serving.refresh(Some(&more), now, false).unwrap();
     assert!(done.reissued && !done.new_ca);
     assert_ne!(serving.chain(), first);
-    // One outside them is reported.
     let mut moved = more.clone();
     moved.ips.insert("10.9.9.9".parse().unwrap());
     let done = serving.refresh(Some(&moved), now, false).unwrap();
     assert_eq!(done.outside.unwrap().list(), ["10.9.9.9"]);
     assert_eq!(serving.names().unwrap().1.list(), ["10.9.9.9"]);
-    // Close to expiry: renewed.
     let second = serving.chain();
     let later = now + LEAF_VALIDITY - RENEW_BEFORE + Duration::from_secs(60);
     assert!(serving.refresh(None, later, false).unwrap().reissued);
     assert_ne!(serving.chain(), second);
-    // `fw hub tls rotate` on disk: a new CA and a leaf chained to it.
     let rotated = LocalCa::rotate(dir.path(), &moved, &ExtraNames::default()).unwrap();
     assert_ne!(rotated.fingerprint(), ca.fingerprint());
     let done = serving.refresh(None, now, false).unwrap();
@@ -332,9 +313,7 @@ fn operator_files_are_served_and_reloaded() {
             })
             .collect();
         std::fs::write(dir.path().join("cert.pem"), cert).unwrap();
-        // The leaf key is not exposed: make a matching pair by hand.
     };
-    // An operator's pair: a self-made leaf and key in PEM.
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = rcgen::CertificateParams::new(vec!["box.local".to_owned()]).unwrap();
     params.not_after = to_offset(SystemTime::now() + Duration::from_secs(3600)).unwrap();
@@ -362,7 +341,6 @@ fn operator_files_are_served_and_reloaded() {
             .unwrap()
             .reissued
     );
-    // Replaced on disk (a renewal by the operator's tooling): re-read.
     let cert2 = params.self_signed(&key).unwrap();
     std::fs::write(dir.path().join("cert.pem"), format!("{}\n", cert2.pem())).unwrap();
     assert!(
@@ -372,7 +350,6 @@ fn operator_files_are_served_and_reloaded() {
             .reissued
     );
     assert_eq!(serving.chain()[0], *cert2.der());
-    // A broken file keeps the certificate in service.
     let leaf = ca.issue(&names, SystemTime::now()).unwrap();
     write(&leaf);
     assert!(serving.refresh(None, SystemTime::now(), true).is_err());
@@ -390,7 +367,6 @@ fn the_ios_profile_installs_the_ca_as_a_root() {
         crate::commands_cli::base64(ca.cert_der().as_ref())
     )));
     assert!(profile.contains(&crate::machines::display_fingerprint(ca.fingerprint())));
-    // Deterministic per CA (a re-download replaces, not duplicates).
     assert_eq!(profile, ca.mobileconfig());
 }
 
@@ -405,10 +381,8 @@ fn a_host_named_like_a_tld_does_not_constrain_the_ca_to_that_tld() {
     );
     assert!(!names.dns.contains("dev"));
     assert!(names.dns.contains("dev.local"));
-    // Even a bare label handed in directly is not made a constraint.
     let mut sneaky = names.clone();
     sneaky.dns.insert("app".into());
-    // (Not through ExtraNames::new, which refuses it outright.)
     let bare = ExtraNames {
         names: vec![NameSpec::Dns("box".into())],
         public: vec![NameSpec::Dns("box".into())],
@@ -430,7 +404,6 @@ fn a_host_named_like_a_tld_does_not_constrain_the_ca_to_that_tld() {
     let leaf = ca.issue(&names, SystemTime::now()).unwrap();
     assert!(leaf.outside.is_empty());
     verify(&ca, &leaf, "dev.local").unwrap();
-    // A CA made before the bare label was refused is flagged.
     let old = Constraints {
         dns: vec!["dev".into(), "localhost".into()],
         nets: Vec::new(),
@@ -496,14 +469,11 @@ fn only_private_names_are_taken_without_an_opt_in() {
             refused[0].contains(&format!("--tls-allow-public-name {parsed}")),
             "the opt-in is named: {refused:?}"
         );
-        // Opted in by name: taken, and reported as public.
         let allowed = ExtraNames::new(vec![parsed.clone()], vec![parsed.clone()]).unwrap();
         assert_eq!(allowed.public(), [parsed]);
     }
-    // An opt-in for a name that is not a tls_names entry adds nothing.
     let stray = ExtraNames::new(vec![spec("hub.lan")], vec![spec("google.com")]).unwrap_err();
     assert!(stray[0].contains("not a --tls-name"), "{stray:?}");
-    // An opt-in for another name does not cover this one.
     assert!(
         ExtraNames::new(
             vec![spec("google.com"), spec("example.com")],
@@ -517,8 +487,6 @@ fn only_private_names_are_taken_without_an_opt_in() {
 fn a_public_name_without_an_opt_in_never_reaches_the_ca() {
     let listen: SocketAddr = "0.0.0.0:7600".parse().unwrap();
     let interfaces = [("eth0".to_owned(), "192.168.1.20".parse().unwrap())];
-    // Even an ExtraNames built around the checks (not via new) gets no
-    // public name into the leaf's names or the CA's constraints.
     let sneaky = ExtraNames {
         names: vec![
             NameSpec::Dns("google.com".into()),
@@ -552,27 +520,23 @@ fn a_public_name_without_an_opt_in_never_reaches_the_ca() {
     let leaf = ca.issue(&names, SystemTime::now()).unwrap();
     verify(&ca, &leaf, "hub.lan").unwrap();
 
-    // Opted in: the CA may sign for it, and says so.
     let owned = NameSpec::Dns("hub.example.com".into());
     let extra = ExtraNames::new(vec![owned.clone()], vec![owned.clone()]).unwrap();
     let names = hub_names(listen, "box", &interfaces, None, &extra);
     let ca = LocalCa::generate(Constraints::for_names(&names, &extra), SystemTime::now()).unwrap();
     let leaf = ca.issue(&names, SystemTime::now()).unwrap();
     verify(&ca, &leaf, "hub.example.com").unwrap();
-    // An extra name is not the machine's own, even in the leaf's names.
     let public = ca.constraints().public(&names, &extra);
     assert_eq!(public, std::slice::from_ref(&owned));
     let warnings = public_warnings(&public, &extra);
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("hub.example.com") && warnings[0].contains("allowed"));
-    // The same CA once the opt-in is gone: flagged for rotation.
     let mut own = names.clone();
     own.dns.remove("hub.example.com");
     let public = ca.constraints().public(&own, &ExtraNames::default());
     assert_eq!(public, [owned]);
     let warnings = public_warnings(&public, &ExtraNames::default());
     assert!(warnings[0].contains("do not opt in") && warnings[0].contains("rotate"));
-    // A public address of the machine's own (a global IPv6 one) is not.
     let mine: IpAddr = "2001:db8::20".parse().unwrap();
     let names = hub_names(
         listen,

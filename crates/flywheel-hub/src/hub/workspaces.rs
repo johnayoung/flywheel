@@ -1,5 +1,3 @@
-//! Workspaces: their folders, launch templates, and layouts.
-
 use super::{Hub, HubError, HubEvent, ImportReport, TemplateView, forget};
 use crate::pty::PtySession;
 use crate::state::{
@@ -11,9 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 impl Hub {
-    /// Every workspace, each folder's `git`/`missing` flags read from disk
-    /// now (a folder may have been `git init`ed, or moved away). Blocking
-    /// filesystem I/O: call off the async executor.
     pub fn workspaces(&self) -> Vec<Workspace> {
         let mut workspaces = self.store().workspaces().to_vec();
         for workspace in &mut workspaces {
@@ -28,9 +23,6 @@ impl Hub {
         Ok(workspace)
     }
 
-    /// Every folder a workspace lists or a session opened in, each with
-    /// its workspace's name and when it was last used (the folder
-    /// picker's suggestions). No disk access.
     pub fn used_folders(&self) -> Vec<crate::fsbrowse::UsedFolder> {
         let store = self.store();
         let names: HashMap<&str, &str> = store
@@ -71,7 +63,6 @@ impl Hub {
         };
         self.emit(HubEvent::Sessions);
         if let Some(rev) = relaid {
-            // A board of a dropped folder closed.
             self.emit(HubEvent::Layout {
                 workspace_id: id.to_owned(),
                 rev,
@@ -80,13 +71,6 @@ impl Hub {
         Ok(workspace)
     }
 
-    /// Import a VS Code workspace file (`file`: absolute or `~/...`) as
-    /// workspace `name` (default: the file's name without
-    /// `.code-workspace`). Its existing folders become the workspace's,
-    /// labels kept; missing ones and entries naming no local directory are
-    /// reported, not imported. An existing same-named workspace is refused
-    /// unless `update`, which replaces its folders (refused when that drops
-    /// a running session's folder).
     pub fn import_code_workspace(
         &self,
         file: &Path,
@@ -105,7 +89,6 @@ impl Hub {
         let parsed = vscode::read(&file, &env).map_err(StateError::Invalid)?;
         let mut skipped = parsed.skipped;
         let mut specs = Vec::new();
-        // Canonical path -> the entry that brought it in.
         let mut seen: HashMap<PathBuf, String> = HashMap::new();
         for folder in parsed.folders {
             match validate_folder(&folder.path) {
@@ -119,8 +102,6 @@ impl Hub {
                     seen.insert(path.clone(), folder.entry);
                     specs.push(FolderSpec::Labeled {
                         path,
-                        // Explicit, so an update drops a label the file no
-                        // longer has.
                         name: Some(folder.name.unwrap_or_default()),
                     });
                 }
@@ -167,8 +148,6 @@ impl Hub {
         })
     }
 
-    /// Delete a workspace (refused while any of its sessions runs) and
-    /// forget its sessions, freeing the PTYs of the exited ones.
     pub fn delete_workspace(&self, id: &str) -> Result<(), HubError> {
         let mut store = self.store();
         let removed = store.delete_workspace(id)?;
@@ -191,8 +170,6 @@ impl Hub {
         Ok(())
     }
 
-    /// Launch templates: one workspace's, or every workspace's (in
-    /// workspace order), each with its workspace id.
     pub fn templates(&self, workspace_id: Option<&str>) -> Result<Vec<TemplateView>, HubError> {
         let store = self.store();
         let ids: Vec<String> = match workspace_id {
@@ -208,8 +185,6 @@ impl Hub {
         Ok(views)
     }
 
-    /// Save a workspace's launch template (replacing one of the same name
-    /// only when `replace`).
     pub fn save_template(
         &self,
         workspace_id: &str,
@@ -223,20 +198,16 @@ impl Hub {
         Ok(TemplateView::new(workspace_id.to_owned(), template))
     }
 
-    /// Remove a workspace's launch template.
     pub fn remove_template(&self, workspace_id: &str, name: &str) -> Result<(), HubError> {
         self.store().remove_template(workspace_id, name)?;
         self.emit(HubEvent::Sessions);
         Ok(())
     }
 
-    /// A workspace's tabs and splits (`rev` 0, no tabs: never saved).
     pub fn layout(&self, workspace_id: &str) -> Result<crate::layout::Layout, HubError> {
         Ok(self.store().layout(workspace_id)?)
     }
 
-    /// Save a workspace's layout written against revision `rev` (see
-    /// [`crate::state::HubStore::set_layout`]); every events client hears of it.
     pub fn set_layout(
         &self,
         workspace_id: &str,

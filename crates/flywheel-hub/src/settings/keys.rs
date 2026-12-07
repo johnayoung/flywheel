@@ -1,48 +1,22 @@
-//! Keyboard shortcuts: the catalog of rebindable actions, the binding
-//! syntax, and the checks a binding must pass.
-//!
-//! A binding is `mod+...+key`, lowercase: modifiers in the order `mod`
-//! (Ctrl, or Cmd on macOS), `ctrl`, `alt` (the hub chord: Alt, or
-//! Ctrl+Option on macOS), `shift`, `meta`; then a key name from the
-//! physical key (`a`-`z`, `0`-`9`, `f1`-`f24`, `left` `right` `up` `down`,
-//! `pageup` `pagedown` `home` `end` `insert` `delete` `backspace` `tab`
-//! `enter` `escape` `space`, and `` ` - = [ ] \ ; ' , . / ``). An indexed
-//! action (jump to the nth session) takes the range `1..9` as its key.
-//! Pane-prefix actions (after the prefix key) bind the character typed
-//! instead: any single character (`%`, `"`, `z`), or a named key, with an
-//! optional `ctrl`.
-//!
-//! The web client matches events against the canonical strings these
-//! checks return; the server is the one place that decides what a valid,
-//! conflict-free keymap is (`PUT /api/settings`, `POST
-//! /api/settings/keys/check`).
-
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-/// Most bindings one action keeps.
 pub const MAX_BINDINGS: usize = 4;
-/// Longest binding string accepted.
 pub const MAX_BINDING_CHARS: usize = 40;
 
-/// Where an action's keys are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
-    /// Anywhere in the app (captured before the terminal sees them).
     Global,
-    /// The key after the pane prefix (palette "Pane prefix").
     Prefix,
 }
 
-/// A rebindable action.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct ActionSpec {
     pub id: &'static str,
     pub group: &'static str,
     pub label: &'static str,
     pub scope: Scope,
-    /// Takes the `1..9` range (the nth session / tab).
     pub indexed: bool,
     pub defaults: &'static [&'static str],
 }
@@ -78,7 +52,6 @@ const fn prefix(
     }
 }
 
-/// Every rebindable action, in the order Settings lists them.
 pub const ACTIONS: &[ActionSpec] = &[
     global(
         "palette.open",
@@ -315,8 +288,6 @@ pub fn action(id: &str) -> Option<&'static ActionSpec> {
     ACTIONS.iter().find(|a| a.id == id)
 }
 
-/// Keys a page can never have: the browser or the OS acts on them before
-/// (or instead of) the page.
 pub const RESERVED: &[(&str, &str)] = &[
     ("ctrl+w", "the browser closes the tab"),
     ("ctrl+t", "the browser opens a tab"),
@@ -343,8 +314,6 @@ pub const RESERVED: &[(&str, &str)] = &[
     ("f11", "the browser goes full screen"),
 ];
 
-/// Keys that may never reach the page on some desktops or setups (it
-/// depends on the machine, so they are warnings, not refusals).
 pub const DESKTOP: &[(&str, &str)] = &[
     (
         "ctrl+alt+t",
@@ -371,8 +340,6 @@ pub const DESKTOP: &[(&str, &str)] = &[
     ("ctrl+shift+b", "the browser toggles its bookmarks bar"),
 ];
 
-/// Keys a terminal needs: binding one globally takes it from every
-/// session.
 pub const TERMINAL: &[(&str, &str)] = &[
     ("ctrl+c", "interrupt (SIGINT) in every terminal"),
     ("ctrl+d", "end of input in every terminal"),
@@ -384,7 +351,6 @@ pub const TERMINAL: &[(&str, &str)] = &[
     ("ctrl+h", "Backspace in every terminal"),
 ];
 
-/// Keys that work as a hub shortcut but cost the terminal something.
 pub const SHADOWED: &[(&str, &str)] = &[
     ("alt+b", "readline and zsh: back one word"),
     ("alt+f", "readline and zsh: forward one word"),
@@ -433,7 +399,6 @@ fn is_function_key(key: &str) -> bool {
         .is_some_and(|n| (1..=24).contains(&n))
 }
 
-/// A global binding's key name (the physical key).
 fn global_key_ok(key: &str) -> bool {
     key == "1..9"
         || (key.len() == 1
@@ -444,7 +409,6 @@ fn global_key_ok(key: &str) -> bool {
         || is_function_key(key)
 }
 
-/// One binding, canonical: modifiers in order, then the key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Parsed {
     mods: Vec<&'static str>,
@@ -462,8 +426,6 @@ impl Parsed {
         self.mods.contains(&modifier)
     }
 
-    /// The same chord with `mod` read as Ctrl (how the reserved lists
-    /// are written).
     fn as_ctrl(&self) -> String {
         let mut mods: Vec<&str> = self
             .mods
@@ -477,7 +439,6 @@ impl Parsed {
     }
 }
 
-/// Parse `raw` for `scope`: the canonical form, or why it is not a key.
 fn parse(raw: &str, scope: Scope) -> Result<Parsed, String> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -496,7 +457,6 @@ fn parse(raw: &str, scope: Scope) -> Result<Parsed, String> {
             key: raw.to_owned(),
         });
     }
-    // `+` itself as the key: `ctrl++`.
     let (head, key) = match raw.strip_suffix("++") {
         Some(head) => (head, "+".to_owned()),
         None => match raw.rsplit_once('+') {
@@ -548,27 +508,20 @@ fn parse(raw: &str, scope: Scope) -> Result<Parsed, String> {
     Ok(Parsed { mods, key })
 }
 
-/// A finding about one binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Finding {
     pub action: String,
-    /// The binding as given (canonical when it parsed).
     pub key: String,
     pub message: String,
 }
 
-/// What checking a keymap found.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Check {
-    /// Every action's bindings, canonical (unbound actions: `[]`).
     pub keys: BTreeMap<String, Vec<String>>,
-    /// Refused: the keymap cannot be saved with these.
     pub errors: Vec<Finding>,
-    /// Allowed, but worth knowing (a key the terminal loses).
     pub warnings: Vec<Finding>,
 }
 
-/// The default keymap.
 pub fn defaults() -> BTreeMap<String, Vec<String>> {
     ACTIONS
         .iter()
@@ -581,10 +534,6 @@ pub fn defaults() -> BTreeMap<String, Vec<String>> {
         .collect()
 }
 
-/// Check `overrides` (action -> bindings; others keep their defaults) as
-/// a whole keymap: every binding parses for its action's scope, no
-/// reserved or terminal-essential key is taken, no key does two things in
-/// one scope. Returns the keymap in force, canonical, with what is wrong.
 pub fn check(overrides: &BTreeMap<String, Vec<String>>) -> Check {
     let mut out = Check {
         keys: defaults(),
@@ -636,8 +585,6 @@ pub fn check(overrides: &BTreeMap<String, Vec<String>>) -> Check {
         }
         out.keys.insert(id.clone(), canonical);
     }
-    // Per-key rules, for every binding in force (defaults included: an
-    // override elsewhere can collide with one).
     let mut taken: BTreeMap<(&'static str, String), Vec<&'static str>> = BTreeMap::new();
     for spec in ACTIONS {
         let scope_name = match spec.scope {
@@ -649,7 +596,6 @@ pub fn check(overrides: &BTreeMap<String, Vec<String>>) -> Check {
             let Ok(parsed) = parse(&key, spec.scope) else {
                 continue;
             };
-            // A range covers each of its digits.
             let expanded: Vec<String> = if parsed.key == "1..9" {
                 (1..=9)
                     .map(|n| {
@@ -664,8 +610,6 @@ pub fn check(overrides: &BTreeMap<String, Vec<String>>) -> Check {
                 vec![key.clone()]
             };
             for single in &expanded {
-                // `mod` is Ctrl (Cmd on macOS): `mod+k` and `ctrl+k` are
-                // one key on most machines.
                 let slot = match spec.scope {
                     Scope::Global => parse(single, Scope::Global)
                         .map(|p| p.as_ctrl())
@@ -760,8 +704,6 @@ pub fn check(overrides: &BTreeMap<String, Vec<String>>) -> Check {
             }
         }
     }
-    // After the prefix, the prefix key itself is taken: pressed twice it
-    // goes to the terminal.
     let arm: Vec<String> = out
         .keys
         .get("prefix.arm")
@@ -790,7 +732,6 @@ pub fn check(overrides: &BTreeMap<String, Vec<String>>) -> Check {
             .iter()
             .map(|id| action(id).map_or(*id, |a| a.label))
             .collect();
-        // Report on the action(s) the user changed (else the first).
         let blamed: Vec<&&str> = ids
             .iter()
             .filter(|id| overrides.contains_key(**id))
@@ -826,7 +767,6 @@ mod tests {
         let check = check(&BTreeMap::new());
         assert!(check.errors.is_empty(), "{:?}", check.errors);
         assert_eq!(check.keys["pane.zoom"], vec!["alt+z".to_owned()]);
-        // Action ids are unique.
         let mut ids: Vec<_> = ACTIONS.iter().map(|a| a.id).collect();
         ids.sort_unstable();
         ids.dedup();
@@ -844,7 +784,6 @@ mod tests {
             check.keys["pane.zoom"],
             vec!["alt+shift+m".to_owned(), "alt+z".to_owned()]
         );
-        // A prefix key is the character typed: case matters.
         assert_eq!(check.keys["prefix.zoom"], vec!["Z".to_owned()]);
     }
 
@@ -884,7 +823,6 @@ mod tests {
                 check.errors
             );
         }
-        // A function key alone is fine.
         assert!(check(&map(&[("pane.zoom", &["f8"])])).errors.is_empty());
     }
 
@@ -898,7 +836,6 @@ mod tests {
             .expect("conflict");
         assert_eq!(conflict.action, "pane.zoom");
         assert!(conflict.message.contains("New session"), "{conflict:?}");
-        // The default range covers alt+3.
         let check = super::check(&map(&[("pane.close", &["alt+3"])]));
         assert!(
             check
@@ -906,13 +843,11 @@ mod tests {
                 .iter()
                 .any(|f| f.message.contains("bound twice"))
         );
-        // Moving the other one away resolves it.
         let check = super::check(&map(&[
             ("pane.zoom", &["alt+n"]),
             ("session.new", &["alt+shift+o"]),
         ]));
         assert!(check.errors.is_empty(), "{:?}", check.errors);
-        // mod is ctrl.
         let check = super::check(&map(&[("pane.zoom", &["ctrl+k"])]));
         assert!(
             check
@@ -920,7 +855,6 @@ mod tests {
                 .iter()
                 .any(|f| f.message.contains("bound twice"))
         );
-        // Scopes do not collide: `z` after the prefix is not alt+z.
         let check = super::check(&map(&[
             ("prefix.zoom", &["x"]),
             ("prefix.close_pane", &["z"]),
@@ -952,7 +886,6 @@ mod tests {
                 .errors
                 .is_empty()
         );
-        // Unbinding is allowed.
         let unbound = check(&map(&[("session.jump", &[])]));
         assert!(unbound.errors.is_empty());
         assert!(unbound.keys["session.jump"].is_empty());
@@ -1006,7 +939,6 @@ mod tests {
             "{:?}",
             check.errors
         );
-        // Follows a rebound prefix.
         let moved = super::check(&map(&[
             ("prefix.arm", &["mod+a"]),
             ("prefix.zoom", &["ctrl+b"]),

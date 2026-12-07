@@ -1,8 +1,3 @@
-/* flywheel hub -- the Activity view and the "while you were away" card
- * (activity.js). Loaded after app.css, in index.html's order. */
-
-/* --- the timeline (a sheet; full screen on phones) ---------------------- */
-
 #dlg-activity { width: min(52rem, calc(100vw - 2rem)); height: min(48rem, calc(100dvh - 3rem)); overflow: hidden; }
 .act-frame { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .act-top {
@@ -101,11 +96,8 @@
 .act-more { display: flex; justify-content: center; padding: .8rem; }
 .act-pill b { margin-left: .25rem; }
 
-/* --- while you were away ------------------------------------------------ */
-
 .away {
   position: absolute;
-  /* Below the attached pane's title bar (split, zoom, close stay free). */
   top: 2.6rem;
   right: 1rem;
   z-index: 30;
@@ -162,7 +154,6 @@
   .act-tag { grid-area: tag; }
   .act-what { grid-area: what; }
   .act-go { grid-area: go; min-height: 44px; min-width: 44px; }
-  /* A long session name in an option never widens the select. */
   .act-filters select { max-width: 100%; min-width: 0; width: 100%; flex: 1 1 8rem; min-height: 44px; }
   .away { left: .5rem; right: .5rem; top: .5rem; width: auto; }
   .away-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }

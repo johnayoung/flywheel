@@ -1,8 +1,3 @@
-//! `GET/PUT /api/settings` (the UI's preferences and keymap, kept by the
-//! hub), `POST /api/settings/keys/check` (a keymap's conflicts, for a
-//! capture or a device-only keymap), and `GET /api/config` (the
-//! effective `hub.toml`, read-only).
-
 use super::{ApiJson, AppState, error_response};
 use crate::hub::HubEvent;
 use crate::settings::{Patch, SaveError, keys};
@@ -15,8 +10,6 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// The settings view plus this hub's id (a browser keys its per-device
-/// overrides by it: another hub later on the same origin starts clean).
 fn settings_view(app: &AppState) -> serde_json::Value {
     let mut view = app.settings.view();
     view["hub_id"] = json!(app.machines.hub_id());
@@ -27,8 +20,6 @@ pub(super) async fn get_settings(State(app): State<AppState>) -> Response {
     Json(settings_view(&app)).into_response()
 }
 
-/// Save a patch written against `rev`: 200 the settings (+ warnings),
-/// 409 stale (with the current settings), 422 invalid (every finding).
 pub(super) async fn put_settings(
     State(app): State<AppState>,
     ApiJson(patch): ApiJson<Patch>,
@@ -73,17 +64,13 @@ pub(super) async fn put_settings(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct KeysCheck {
-    /// Action -> bindings, for every action not on its default.
     keys: BTreeMap<String, Vec<String>>,
 }
 
-/// Check a keymap without saving it: `{"keys","errors","warnings"}`.
 pub(super) async fn check_keys(ApiJson(body): ApiJson<KeysCheck>) -> Response {
     Json(keys::check(&body.keys)).into_response()
 }
 
-/// The effective `hub.toml` (with each value's source), the file's state,
-/// and edits waiting for a restart.
 pub(super) async fn get_config(State(app): State<AppState>) -> Response {
     match &app.options.config {
         Some(watch) => Json(watch.view()).into_response(),

@@ -1,9 +1,3 @@
-//! Read-only share links end to end: a real hub on 127.0.0.1:0, real
-//! HTTP and WebSockets, real PTYs. A link reaches its one session's
-//! read-only stream, title, and status -- nothing else -- refuses input,
-//! resizes, and pastes, never sizes the PTY or marks a turn seen, and
-//! closes its open views on revoke and expiry.
-
 use crate::support;
 
 use flywheel_hub::report::{self, Report};
@@ -43,7 +37,6 @@ impl TestHub {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
-        // A stand-in `claude`: dumps its environment, then echoes input.
         let claude = dir.path().join("claude");
         support::write_script(
             &claude,
@@ -184,7 +177,6 @@ impl TestHub {
     }
 }
 
-/// The snapshot header and its bytes.
 async fn snapshot(ws: &mut Ws) -> (Value, Vec<u8>) {
     let header = text_of(ws, "snapshot").await;
     let want = usize::try_from(header["bytes"].as_u64().unwrap()).unwrap();
@@ -198,7 +190,6 @@ async fn snapshot(ws: &mut Ws) -> (Value, Vec<u8>) {
     (header, bytes)
 }
 
-/// The next text message of `kind` (output and other messages skipped).
 async fn text_of(ws: &mut Ws, kind: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -216,7 +207,6 @@ async fn text_of(ws: &mut Ws, kind: &str) -> Value {
     }
 }
 
-/// Read output until `needle`.
 async fn output_until(ws: &mut Ws, needle: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut seen = String::new();
@@ -234,7 +224,6 @@ async fn output_until(ws: &mut Ws, needle: &str) -> String {
     seen
 }
 
-/// The close frame that ends the socket (within `within`).
 async fn closed_with(ws: &mut Ws, within: Duration) -> (u16, String) {
     let deadline = Instant::now() + within;
     loop {
@@ -255,7 +244,6 @@ async fn a_share_link_is_a_read_only_view_of_its_one_session() {
     let hub = TestHub::start().await;
     let sid = hub.session("shell").await;
 
-    // Minting is validated; the credential and path come back once.
     for (body, want) in [
         (
             json!({ "session_id": sid, "expires_in": 5 }),
@@ -286,16 +274,13 @@ async fn a_share_link_is_a_read_only_view_of_its_one_session() {
     assert_eq!(path, format!("/share/{credential}"));
     assert!(credential.starts_with("fwview_"));
     assert_eq!(made["share"]["name"], "demo");
-    // Digests only on disk.
     let on_disk = std::fs::read_to_string(hub.dir.path().join("state/shares.json")).unwrap();
     assert!(!on_disk.contains(credential.rsplit('_').next().unwrap()));
-    // A label is unique among live links.
     let (status, _) = hub
         .post("/api/shares", json!({ "session_id": sid, "name": "demo" }))
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
-    // The viewer page and its own assets; nothing else of the app.
     let page = hub.http.get(hub.url(&path)).send().await.unwrap();
     assert_eq!(page.status(), StatusCode::OK);
     assert_eq!(page.headers()["cache-control"], "no-store");
@@ -348,20 +333,17 @@ async fn a_share_link_is_a_read_only_view_of_its_one_session() {
     assert_eq!(info["share"]["name"], "demo");
     assert!(info["share"]["expires"].as_u64().unwrap() > 0);
 
-    // As a bearer anywhere else: 403, never the API.
     for route in [
         "/api/sessions",
         &format!("/api/sessions/{sid}/screen"),
         "/api/shares",
         "/api/whoami",
-        // Settings, plugins, hub.toml, and recordings are the operator's.
         "/api/settings",
         "/api/settings/keys/check",
         "/api/plugins",
         "/api/plugins/hello/logs",
         "/api/config",
         "/api/recordings",
-        // The folder picker lists the hub's directories: never a viewer's.
         "/api/fs/dirs?path=/",
         "/api/fs/suggestions",
         "/",
@@ -385,7 +367,6 @@ async fn a_share_link_is_a_read_only_view_of_its_one_session() {
         Some(403)
     );
     assert_eq!(hub.ws("/api/events", &bearer).await.err(), Some(403));
-    // A cross-origin page cannot open the view.
     assert_eq!(
         hub.ws(
             &format!("{path}/ws"),
@@ -396,14 +377,12 @@ async fn a_share_link_is_a_read_only_view_of_its_one_session() {
         Some(403)
     );
 
-    // The read-only stream: snapshot, then live output.
     let mut viewer = hub.ws(&format!("{path}/ws"), &[]).await.unwrap();
     let (header, _) = snapshot(&mut viewer).await;
     assert_eq!(
         (header["cols"].clone(), header["rows"].clone()),
         (json!(80), json!(24))
     );
-    // Every kind of input is refused, and nothing reaches the terminal.
     let marker = hub.dir.path().join("pwned");
     let typed = format!("touch {}\r", marker.display());
     for message in [
@@ -428,7 +407,6 @@ async fn a_share_link_is_a_read_only_view_of_its_one_session() {
             "{error}"
         );
     }
-    // The owner types; the viewer sees it.
     let (status, _) = hub
         .post(
             &format!("/api/sessions/{sid}/input"),
@@ -438,7 +416,6 @@ async fn a_share_link_is_a_read_only_view_of_its_one_session() {
     assert_eq!(status, StatusCode::OK);
     output_until(&mut viewer, "shared-42").await;
     assert!(!marker.exists(), "a viewer's input reached the terminal");
-    // Never sized the PTY; not counted among its clients.
     let session = hub.get(&format!("/api/sessions/{sid}")).await;
     assert_eq!(
         (
@@ -452,7 +429,6 @@ async fn a_share_link_is_a_read_only_view_of_its_one_session() {
     let listed = hub.get("/api/shares").await;
     assert_eq!(listed["shares"][0]["viewers"], 1, "{listed}");
     assert_eq!(listed["shares"][0]["session"], "shell-one");
-    // A viewer that does resize (the owner's browser) is followed.
     let mut owner = hub
         .ws(
             &format!("/api/sessions/{sid}/ws"),
@@ -477,7 +453,6 @@ async fn a_share_link_is_a_read_only_view_of_its_one_session() {
     let session = hub.get(&format!("/api/sessions/{sid}")).await;
     assert_eq!(session["live"]["clients"], 1, "{session}");
 
-    // Revoking closes the open view at once; the link is dead.
     let id = made["share"]["id"].as_str().unwrap();
     let response = hub
         .authed(reqwest::Method::DELETE, &format!("/api/shares/{id}"))
@@ -507,7 +482,6 @@ async fn a_share_link_is_a_read_only_view_of_its_one_session() {
 async fn an_expiring_link_closes_its_views_and_then_answers_gone() {
     let hub = TestHub::start().await;
     let sid = hub.session("shell").await;
-    // Two seconds (the API's floor is a minute; the store's is a second).
     let (info, credential) = hub
         .hub
         .shares()
@@ -537,7 +511,6 @@ async fn an_expiring_link_closes_its_views_and_then_answers_gone() {
             .iter()
             .all(|s| s["id"] != info.id.as_str())
     );
-    // Revoke-all ends every other link too.
     let (_, second) = hub
         .hub
         .shares()
@@ -557,8 +530,6 @@ async fn an_expiring_link_closes_its_views_and_then_answers_gone() {
         4004
     );
 
-    // Removing a session revokes its links (they would still hold a slot
-    // of the live-link cap and answer for a session that is gone).
     let (third, credential) = hub
         .hub
         .shares()
@@ -594,7 +565,6 @@ async fn a_share_viewer_never_marks_a_turn_seen() {
     let sid = hub.session("claude").await;
     let session = hub.get(&format!("/api/sessions/{sid}")).await;
     let conversation = session["agent_session_id"].as_str().unwrap().to_owned();
-    // The stand-in's environment carries its report socket and secret.
     let env_file = hub.dir.path().join("claude.env");
     let deadline = Instant::now() + Duration::from_secs(30);
     let env: HashMap<String, String> = loop {
@@ -631,7 +601,6 @@ async fn a_share_viewer_never_marks_a_turn_seen() {
         assert!(Instant::now() < deadline, "never done");
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
-    // Watched through a link for a while: still an unseen finished turn.
     let made = hub.share(&sid, json!({})).await;
     let path = made["path"].as_str().unwrap();
     let mut viewer = hub.ws(&format!("{path}/ws"), &[]).await.unwrap();
@@ -665,7 +634,6 @@ async fn agent_status(hub: &TestHub, sid: &str) -> Value {
     hub.get(&format!("/api/sessions/{sid}")).await["agent"]["status"].clone()
 }
 
-/// One raw HTTP/1.1 request on `stream`: the response head, lowercased.
 async fn raw_head(stream: &mut TcpStream, path: &str) -> String {
     let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -680,7 +648,6 @@ async fn raw_head(stream: &mut TcpStream, path: &str) -> String {
         head.push(byte[0]);
     }
     let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
-    // Drain the body.
     let length: usize = head
         .lines()
         .find_map(|l| l.strip_prefix("content-length:"))
@@ -696,15 +663,12 @@ async fn a_share_connection_authenticates_on_its_first_request() {
     let sid = hub.session("shell").await;
     let made = hub.share(&sid, json!({})).await;
     let path = made["path"].as_str().unwrap();
-    // A live link's connection joins the authenticated pool: kept alive
-    // for a second request.
     let mut stream = TcpStream::connect(hub.addr).await.unwrap();
     let first = raw_head(&mut stream, &format!("{path}/info")).await;
     assert!(first.starts_with("http/1.1 200"), "{first}");
     assert!(!first.contains("connection: close"), "{first}");
     let second = raw_head(&mut stream, &format!("{path}/info")).await;
     assert!(second.starts_with("http/1.1 200"), "{second}");
-    // A made-up one stays unauthenticated: answered, then closed.
     let forged = format!("/share/fwview_{}_{}", "0".repeat(12), "0".repeat(64));
     let mut stream = TcpStream::connect(hub.addr).await.unwrap();
     let refused = raw_head(&mut stream, &format!("{forged}/info")).await;

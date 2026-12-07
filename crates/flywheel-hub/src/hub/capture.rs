@@ -1,20 +1,3 @@
-//! Runs the hub did not start: `claude -p`, Agent SDK runs, a Claude Code
-//! session in a plain terminal. `fw hub capture install` puts http hooks
-//! in the user's Claude Code settings ([`crate::agent::capture_settings`]);
-//! every Claude Code process on the machine then POSTs its hooks to
-//! `/api/telemetry/capture` with the capture token, and each run becomes
-//! a session on the fleet board (`cc-<conversation>`), marked captured.
-//!
-//! A run started inside a hub session (an agent's or a terminal's)
-//! inherits that session's id from its environment: it is counted under
-//! that session. The capture token is what authenticates the run; the
-//! session it names only places it.
-//! A launcher may name a batch (`FLYWHEEL_BATCH`) and what the batch may
-//! spend (`FLYWHEEL_BATCH_BUDGET`, USD). The hub's own Claude Code
-//! sessions report through their own hooks; what they also send here is
-//! dropped. A run's tokens and cost are priced from its transcript when a
-//! turn ends.
-
 use super::Hub;
 use crate::auth;
 use crate::telemetry::{Draft, SessionLinks, What, claude, now_ms, summary};
@@ -23,30 +6,21 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 
-/// The capture token's file in the state dir.
 pub const CAPTURE_TOKEN_FILE: &str = "capture-token";
-/// Its length in bytes (hex: twice that).
 const TOKEN_BYTES: usize = 32;
-/// The prefix of a captured run's session id on the board.
 pub const CAPTURED_PREFIX: &str = "cc-";
-/// The longest batch label kept.
 const BATCH_MAX_CHARS: usize = 80;
-/// The most a transcript read for pricing may hold (bytes, each file).
 const TRANSCRIPT_MAX_BYTES: u64 = 256 * 1024 * 1024;
-/// The most subagent transcripts priced beside a run's own.
 const SUBAGENTS_MAX: usize = 256;
 
-/// What a capture hook's request says beside its payload.
 #[derive(Debug, Default, Clone)]
 pub struct CaptureFrom {
-    /// The hub session it ran under (`FLYWHEEL_HUB_SESSION`).
     pub parent: Option<String>,
     pub batch: Option<String>,
     pub budget: Option<String>,
 }
 
 impl Hub {
-    /// The capture token, created (mode 0600) on first use.
     pub fn capture_token(&self) -> Result<String, String> {
         let mut held = self
             .capture
@@ -75,7 +49,6 @@ impl Hub {
         Ok(token)
     }
 
-    /// The hooks `fw hub capture install` puts in the user's settings.
     pub fn capture_hooks(&self) -> Result<serde_json::Value, String> {
         let url = self
             .agent_url()
@@ -83,7 +56,6 @@ impl Hub {
         Ok(crate::agent::capture_settings(&url, &self.capture_token()?))
     }
 
-    /// One capture hook's POST: `token` is what it presented.
     pub fn capture_report(
         &self,
         token: &str,
@@ -112,14 +84,12 @@ impl Hub {
                 "names no session_id (letters, digits, and dashes)",
             ))?
             .to_owned();
-        // The hub session it ran under, when this hub has it.
         let parent = from
             .parent
             .filter(|session| !session.starts_with('$') && self.store().session(session).is_ok());
         if let Some(parent) = &parent
             && self.is_own_conversation(parent, &conversation)
         {
-            // The hub session itself: its own hooks report it.
             return Ok(());
         }
         let id = format!("{CAPTURED_PREFIX}{conversation}");
@@ -130,9 +100,6 @@ impl Hub {
             .snapshot(&id)
             .is_none_or(|s| s.harness.is_none())
         {
-            // An `fw eval` trial: the hub labels it with its run, so its
-            // trace is kept and filtered by run, and nothing the agent does
-            // can take the label off.
             if let Some(run) = from
                 .batch
                 .as_deref()
@@ -182,7 +149,6 @@ impl Hub {
         if matches!(event.as_str(), "Stop" | "StopFailure" | "SessionEnd")
             && let Some(path) = str_of("transcript_path").and_then(transcript_of)
         {
-            // Ahead of the hook's own: a session's end stays its last word.
             let at = usize::from(matches!(
                 drafts.first().map(|d| &d.what),
                 Some(What::SessionStarted { links: Some(_), .. })
@@ -194,8 +160,6 @@ impl Hub {
         Ok(())
     }
 
-    /// Whether `conversation` is hub session `session`'s own Claude Code
-    /// conversation (the one it started with, or one it moved to since).
     fn is_own_conversation(&self, session: &str, conversation: &str) -> bool {
         let started = self
             .store()
@@ -212,7 +176,6 @@ impl Hub {
     }
 }
 
-/// Why a capture POST was refused.
 #[derive(Debug)]
 pub enum CaptureRefused {
     Token,
@@ -220,7 +183,6 @@ pub enum CaptureRefused {
     Hub(String),
 }
 
-/// A launcher's batch label, one line and bounded.
 fn batch_label(raw: &str) -> Option<String> {
     let line: String = raw
         .split_whitespace()
@@ -232,7 +194,6 @@ fn batch_label(raw: &str) -> Option<String> {
     (!line.is_empty() && !line.starts_with('$')).then(|| summary::text(&line))
 }
 
-/// A budget in USD: a positive finite number (`$` allowed).
 fn budget_of(raw: &str) -> Option<f64> {
     raw.trim()
         .trim_start_matches('$')
@@ -241,8 +202,6 @@ fn budget_of(raw: &str) -> Option<f64> {
         .filter(|b| b.is_finite() && *b > 0.0)
 }
 
-/// The transcript a hook names, when it is a Claude Code transcript (a
-/// `.jsonl` under a `projects` dir) that exists.
 fn transcript_of(raw: &str) -> Option<PathBuf> {
     let path = PathBuf::from(raw);
     let fits = path.is_absolute()
@@ -252,8 +211,6 @@ fn transcript_of(raw: &str) -> Option<PathBuf> {
     fits.then_some(path)
 }
 
-/// A run's totals and last context window from its transcript and its
-/// subagents' (`<conversation>/subagents/*.jsonl` beside it).
 fn priced(main: &Path, conversation: &str, now: i64) -> Vec<Draft> {
     let mut usage = SessionUsage::default();
     read_usage(main, &mut usage);
@@ -309,7 +266,6 @@ fn priced(main: &Path, conversation: &str, now: i64) -> Vec<Draft> {
     drafts
 }
 
-/// Count the usage on a transcript's lines.
 fn read_usage(path: &Path, usage: &mut SessionUsage) {
     let Ok(file) = std::fs::File::open(path) else {
         return;
@@ -342,7 +298,6 @@ mod tests {
             batch_label("  post-trade \n analyst "),
             Some("post-trade analyst".into())
         );
-        // An unset variable Claude Code left as written.
         assert_eq!(batch_label("$FLYWHEEL_BATCH"), None);
         assert_eq!(batch_label("   "), None);
         assert_eq!(

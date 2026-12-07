@@ -1,6 +1,3 @@
-//! Session lifecycle: listing, creating (agents and companion shells),
-//! spawning their PTYs, naming, killing, and removing sessions.
-
 use super::{
     BADGE_AFTER_RUN, CompanionPaste, ConversationView, CreateSession, DEFAULT_COLS, DEFAULT_ROWS,
     Hub, HubError, HubEvent, KILL_GRACE, KindAvailability, LiveView, READY_TIMEOUT, RESUME_LATEST,
@@ -20,7 +17,6 @@ use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
 
 impl Hub {
-    /// Every session, optionally filtered to one workspace, oldest first.
     pub fn sessions(&self, workspace_id: Option<&str>) -> Vec<SessionView> {
         let records: Vec<SessionRecord> = self
             .store()
@@ -38,8 +34,6 @@ impl Hub {
     }
 
     pub(super) fn view(&self, record: SessionRecord) -> SessionView {
-        // Subscribers that are not viewers: the agent screen monitor, a
-        // recorder, and read-only share-link viewers.
         let monitors = usize::from(self.monitored().contains_key(&record.id))
             + usize::from(self.recordings().is_recording(&record.id));
         let link_viewers = self.shares().session_viewers(&record.id);
@@ -107,13 +101,10 @@ impl Hub {
         }
     }
 
-    /// The PTY (running, or exited with its scrollback) for a session this
-    /// server spawned.
     pub fn live_session(&self, id: &str) -> Option<Arc<PtySession>> {
         self.live().get(id).cloned()
     }
 
-    /// Spawn a session in one of a workspace's folders.
     pub fn create_session(
         self: &Arc<Self>,
         mut request: CreateSession,
@@ -230,8 +221,6 @@ impl Hub {
         }
         let opened_by = match request.opened_by.as_deref().map(str::trim) {
             None | Some("") => None,
-            // An opener on another hub (`fw hub new --url` from inside a
-            // session) is not a link here.
             Some(id) => self
                 .store()
                 .session(id)
@@ -254,8 +243,6 @@ impl Hub {
             )
             .into());
         }
-        // Everything else checked: only now cut the worktree (git work).
-        // A start from another machine cuts from what that machine pushed.
         if request.parent.is_some() && request.worktree.is_some() {
             git::fetch_origin(&cwd).map_err(|e| {
                 StateError::Invalid(format!("git fetch origin in {}: {e}", cwd.display()))
@@ -293,9 +280,6 @@ impl Hub {
             kind: request.kind,
             cwd: worktree.as_ref().map_or(cwd, |w| w.path.clone()),
             command,
-            // Claude takes its conversation id from the hub, so its
-            // transcript and `--resume` are known from the start; a resumed
-            // conversation keeps its own.
             agent_session_id: resumed.clone().or_else(|| {
                 (request.kind == SessionKind::Claude)
                     .then(|| uuid::Uuid::new_v4().hyphenated().to_string())
@@ -303,8 +287,6 @@ impl Hub {
             created_at: Utc::now(),
             state: SessionState::Running,
             fallback_command: None,
-            // A new worktree, else the one it shares (as a handoff
-            // successor shares its predecessor's).
             worktree: worktree.clone().or_else(|| request.shared_worktree.clone()),
             companion_of: None,
             launch: (!options.is_empty()).then_some(options),
@@ -338,7 +320,6 @@ impl Hub {
             .as_ref()
             .is_some_and(agent::AgentLaunch::bypasses_permissions)
         {
-            // Said where the operator's hub logs go, not only in a browser.
             eprintln!(
                 "fw hub: session {} ({}) starts {} with its permission checks off",
                 record.name,
@@ -356,14 +337,11 @@ impl Hub {
         if launched.is_err()
             && let Some(worktree) = &worktree
         {
-            // Nothing runs in it and nothing was done there: undo the cut.
             let _ = git::remove(worktree, true);
         }
         launched
     }
 
-    /// The first folder, across workspaces in order, whose `origin` is the
-    /// same repository as `origin` (see [`git::repository_key`]).
     pub(crate) fn folder_by_origin(&self, origin: &str) -> Result<(String, PathBuf), HubError> {
         let wanted = git::repository_key(origin);
         for workspace in self.workspaces() {
@@ -380,7 +358,6 @@ impl Hub {
         .into())
     }
 
-    /// `repo` as one of `workspace`'s folders (canonical), else refused.
     pub(crate) fn workspace_folder(
         &self,
         workspace: &crate::state::Workspace,
@@ -403,7 +380,6 @@ impl Hub {
         Ok(canonical)
     }
 
-    /// Spawn and record a new session.
     pub(crate) fn launch(
         self: &Arc<Self>,
         mut record: SessionRecord,
@@ -414,9 +390,6 @@ impl Hub {
     ) -> Result<SessionView, HubError> {
         let id = record.id.clone();
         super::labels::seed(&mut record);
-        // Insert the live entry and the record under the store lock so the
-        // exit callback (which also takes it) cannot observe a session that
-        // is live but unrecorded.
         let mut store = self.store();
         let session = match self.spawn_pty(&record, cols, rows, resume, prompt) {
             Ok(session) => session,
@@ -450,10 +423,6 @@ impl Hub {
         Ok(self.view(record))
     }
 
-    /// The conversation a new `kind` session in `cwd` resumes: `resume`'s
-    /// id, or the folder's newest ([`RESUME_LATEST`]). Refused for a shell,
-    /// with a first prompt or a new worktree, for a conversation the agent
-    /// CLI has not filed under `cwd`, and for one a running session holds.
     fn resume_target(
         &self,
         kind: SessionKind,
@@ -525,7 +494,6 @@ impl Hub {
         Ok(id)
     }
 
-    /// The running session whose agent is in conversation `id`.
     fn conversation_holder(&self, id: &str) -> Option<SessionRecord> {
         self.store()
             .sessions()
@@ -538,9 +506,6 @@ impl Hub {
             .cloned()
     }
 
-    /// `kind` conversations of one of `workspace_id`'s folders (default:
-    /// its first), newest first, each with the running session holding it.
-    /// Blocking (reads the agents' files).
     pub fn conversations(
         &self,
         workspace_id: &str,
@@ -597,16 +562,11 @@ impl Hub {
             .collect())
     }
 
-    /// Re-read `record`'s git badge shortly (a command just ran there).
     pub(crate) fn nudge_badge_soon(&self, record: &SessionRecord) {
         self.git
             .nudge_after(badge_key(record), &[BADGE_AFTER_RUN, BADGE_AFTER_RUN * 4]);
     }
 
-    /// An agent session's companion shell (same directory, worktree
-    /// included), started on demand: the running one, else its ended one
-    /// relaunched in place, else a new shell placed right after the
-    /// agent. Returns it and whether it was (re)started now.
     pub fn companion(
         self: &Arc<Self>,
         agent_id: &str,
@@ -705,9 +665,6 @@ impl Hub {
         Ok((self.launch(record, cols, rows, false, None)?, true))
     }
 
-    /// Paste `text` into an agent session's companion shell, starting it
-    /// first when none runs and waiting (at most [`READY_TIMEOUT`]) for its
-    /// prompt; Enter only with `run` (as [`Hub::paste`]).
     pub fn send_to_companion(
         self: &Arc<Self>,
         agent_id: &str,
@@ -716,7 +673,6 @@ impl Hub {
         cols: Option<u16>,
         rows: Option<u16>,
     ) -> Result<CompanionPaste, HubError> {
-        // Refuse a bad paste before starting anything for it.
         crate::transcript::check_paste(text)?;
         let (view, created) = self.companion(agent_id, cols, rows)?;
         let id = view.record.id.clone();
@@ -737,13 +693,6 @@ impl Hub {
         })
     }
 
-    /// Spawn the PTY for `record` (its argv, cwd, and id); its exit is
-    /// recorded against the id. An agent session also gets its launch
-    /// arguments, a fresh report secret, and a fresh `unknown` status --
-    /// unless it runs its `fallback_command` (restored as a plain shell),
-    /// which launches as a shell. Claude Code resumes its conversation
-    /// whenever a transcript exists; Codex only with `resume` (a restore
-    /// whose plan said so), as `codex resume <id>`.
     pub(super) fn spawn_pty(
         self: &Arc<Self>,
         record: &SessionRecord,
@@ -752,8 +701,6 @@ impl Hub {
         resume: bool,
         prompt: Option<&str>,
     ) -> Result<Arc<PtySession>, HubError> {
-        // Never fall back to wherever the PTY layer would start it (the
-        // hub's own directory or $HOME) while the record says otherwise.
         if !record.cwd.is_dir() {
             return Err(StateError::Invalid(format!(
                 "its working directory {} no longer exists",
@@ -783,7 +730,6 @@ impl Hub {
             .as_deref()
             .filter(|_| kind == SessionKind::Claude)
         {
-            // Read at every spawn: a replaced token applies on relaunch.
             let token = crate::accounts::token(&self.options.state_dir, account)
                 .map_err(|e| StateError::Invalid(e.to_string()))?;
             env.push((crate::accounts::TOKEN_ENV.to_owned(), token));
@@ -799,10 +745,6 @@ impl Hub {
                 .track(&record.id, &record.workspace_id)
                 .map_err(HubError::Internal)?;
             generation = Some(key.generation);
-            // Its reviews, notes, drafts, and scratch output go here,
-            // outside every repo, instead of into the tree.
-            // One that cannot be made does not keep the session from
-            // starting: it runs without one.
             let artifacts =
                 match crate::reports::ensure_artifacts_dir(&self.options.state_dir, &record.id) {
                     Ok(dir) => {
@@ -820,7 +762,6 @@ impl Hub {
             let report = self.options.report_command.as_deref();
             let hub_url = self.agent_url();
             let options = record.launch.clone().unwrap_or_default();
-            // The first prompt goes to a new conversation only.
             let mut resuming = resume;
             match kind {
                 SessionKind::Claude => {
@@ -831,8 +772,6 @@ impl Hub {
                             self.options.claude_config_dir.as_deref(),
                             &record.cwd,
                         );
-                        // The CLI this spawn runs: a running session on an
-                        // older one says nothing about it.
                         let version = argv
                             .first()
                             .and_then(|program| self.claude_version_of(program));
@@ -885,8 +824,6 @@ impl Hub {
                 key.secret.expose().to_owned(),
             ));
         }
-        // The build budget's pool and test threads, unless the hub's own
-        // environment or the spawn already sets them.
         let budget = self.budget_env(record, &env);
         env.extend(budget);
         let session = PtySession::spawn(
@@ -894,9 +831,6 @@ impl Hub {
                 argv,
                 cwd: record.cwd.clone(),
                 env,
-                // Another hub's report channel (a hub run inside a hub
-                // session) and an enclosing agent's markers stay out; so
-                // does what would outrank an account's token.
                 env_remove,
                 cols: cols.filter(|&c| c > 0).unwrap_or(DEFAULT_COLS),
                 rows: rows.filter(|&r| r > 0).unwrap_or(DEFAULT_ROWS),
@@ -914,8 +848,6 @@ impl Hub {
         Ok(session)
     }
 
-    /// Whether the agent CLI has `record`'s conversation on disk to resume:
-    /// Claude Code's transcript, Codex's rollout.
     pub(super) fn conversation_exists(&self, record: &SessionRecord) -> bool {
         let Some(conversation) = record.agent_session_id.as_deref() else {
             return false;
@@ -932,8 +864,6 @@ impl Hub {
         }
     }
 
-    /// Whether Claude Code already has a transcript for `conversation` (a
-    /// relaunch then resumes it; reusing `--session-id` would be refused).
     fn claude_transcript_exists(&self, record: &SessionRecord, conversation: &str) -> bool {
         self.options
             .claude_config_dir
@@ -942,7 +872,6 @@ impl Hub {
             .is_some()
     }
 
-    /// Resolve an agent kind's CLI, or explain that it is not installed.
     pub(crate) fn agent_program(&self, kind: SessionKind) -> Result<PathBuf, HubError> {
         let program = self.options.agents.program(kind).unwrap_or_default();
         agent::which_agent(program).ok_or_else(|| {
@@ -954,7 +883,6 @@ impl Hub {
         })
     }
 
-    /// Which session kinds this host can launch.
     pub fn kinds(&self) -> Vec<KindAvailability> {
         SessionKind::ALL
             .into_iter()
@@ -976,14 +904,12 @@ impl Hub {
             .collect()
     }
 
-    /// Rename a session.
     pub fn rename_session(&self, id: &str, name: &str) -> Result<SessionView, HubError> {
         let record = self.store().rename_session(id, name)?;
         self.emit(HubEvent::Sessions);
         Ok(self.view(record))
     }
 
-    /// `base` when no session has that name, else `base 2`, `base 3`, ...
     pub(crate) fn unique_session_name(&self, base: &str) -> String {
         let store = self.store();
         let taken = |name: &str| store.sessions().iter().any(|s| s.name == name);
@@ -1006,12 +932,8 @@ impl Hub {
             .and_then(|p| std::path::Path::new(p).file_name())
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "shell".into());
-        // Unique across the hub, so the default name addresses it (`fw hub
-        // send <name>`).
         let store = self.store();
         let sessions = store.sessions();
-        // Numbered per program: the first Claude session is `claude 1`
-        // even after two shells.
         let prefix = format!("{program} ");
         let count = sessions
             .iter()
@@ -1023,12 +945,8 @@ impl Hub {
             .unwrap_or_else(|| program.clone())
     }
 
-    /// Record an exit. The exited PTY stays in the live map -- its
-    /// scrollback remains attachable -- until the session is removed.
     pub(super) fn on_session_exit(&self, id: &str, generation: Option<u64>, exit: ExitInfo) {
         let exit_json = serde_json::json!({ "code": exit.code, "signal": exit.signal });
-        // Its watches end with it, unless the hub hung it up (a stop, a
-        // relaunch after an upgrade): it comes back as itself.
         let stopping = self.activity().is_stopping();
         let noted = self.take_ending(id);
         let (relaunching, by) = self.store().session(id).map_or((false, None), |r| {
@@ -1042,9 +960,6 @@ impl Hub {
         let by = noted.or(by);
         let _ = self.store().mark_exited(id, exit);
         if !stopping && !relaunching {
-            // Its children pass to its successor (or up its chain) now that
-            // it is gone: their `fw.parent` says so before any watch on
-            // them is handed on.
             self.refresh_parents();
             self.drop_watches_of(id);
             self.drop_leases_of(id);
@@ -1067,7 +982,6 @@ impl Hub {
         if let Some(session) = self.event_session(id) {
             let mut payload = serde_json::json!({ "session": session, "exit": exit_json });
             if self.activity().is_stopping() {
-                // Hung up by `fw hub stop`, not ended of its own.
                 payload["hub_stopping"] = serde_json::Value::Bool(true);
             }
             if self
@@ -1075,17 +989,12 @@ impl Hub {
                 .session(id)
                 .is_ok_and(|r| r.stale.as_ref().is_some_and(|s| s.hung_up_at.is_some()))
             {
-                // Hung up to be relaunched after an upgrade.
                 payload["relaunching"] = serde_json::Value::Bool(true);
             }
             self.emit_lifecycle("session.exited", payload);
         }
     }
 
-    /// Hang up a session's processes (SIGHUP, SIGKILL after
-    /// [`KILL_GRACE`]): the leader if it runs, plus anything it left behind
-    /// in its session. The record stays (as exited) until
-    /// [`Hub::remove_session`]. A conflict when there is nothing to kill.
     pub fn kill_session(&self, id: &str) -> Result<(), HubError> {
         let label = self.store().session(id)?.label();
         let Some(session) = self.live_session(id) else {
@@ -1101,7 +1010,6 @@ impl Hub {
         Ok(())
     }
 
-    /// Kill (if running) and forget a session.
     pub fn remove_session(&self, id: &str) -> Result<(), HubError> {
         let described = self.event_session(id);
         let ending = self.store().session(id).ok().cloned();
@@ -1115,7 +1023,6 @@ impl Hub {
         let relaid = store.remove_session(id)?;
         let live = self.live().remove(id);
         drop(store);
-        // Its artifacts dir ages from now (see `crate::artifacts::prune`).
         crate::artifacts::mark_removed(&self.options.state_dir, id);
         self.drop_watches_of(id);
         self.drop_leases_of(id);
@@ -1128,14 +1035,11 @@ impl Hub {
         if let Some(session) = live {
             forget(&session);
         }
-        // Its usage moves to the archive now, so no rollup misses it.
         self.commands.forget(&[id.to_owned()]);
         self.emit(HubEvent::Sessions);
         if let Some((workspace_id, rev)) = relaid {
             self.emit(HubEvent::Layout { workspace_id, rev });
         }
-        // Its share links end with it: a link to nothing would still count
-        // against the live-link cap and answer for a session that is gone.
         match self.shares().revoke_all(Some(id)) {
             Ok(revoked) => {
                 for info in revoked {
@@ -1149,7 +1053,6 @@ impl Hub {
         }
         if let Some(session) = described {
             if queued > 0 {
-                // Its queue goes with it: whoever queued must hear of it.
                 self.emit_lifecycle(
                     "queue.stalled",
                     serde_json::json!({

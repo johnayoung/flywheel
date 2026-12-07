@@ -1,20 +1,9 @@
-//! A small SQLite file the hub keeps beside `state.json`, opened lazily:
-//! created 0600, WAL, its schema checked by `PRAGMA user_version` and
-//! made (or brought up) on first use. A hub whose file cannot be opened
-//! keeps running and says why on each use.
-//!
-//! For data `state.json` must not hold: it is one document rewritten on
-//! every edit, so anything with churn (leases) or many rows (reviews)
-//! lives in one of these instead.
-
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-/// Brings a file at `from` (0: new) up to the store's schema.
 pub type Migrate = fn(&Connection, i64) -> rusqlite::Result<()>;
 
-/// One lazily opened SQLite file.
 #[derive(Debug)]
 pub struct LazyDb {
     path: PathBuf,
@@ -37,7 +26,6 @@ impl LazyDb {
         &self.path
     }
 
-    /// Run `f` on the connection, opening it first if need be.
     pub fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, String> {
         let mut guard = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.is_none() {
@@ -47,7 +35,6 @@ impl LazyDb {
         f(conn).map_err(|e| format!("{}: {e}", self.path.display()))
     }
 
-    /// Run `f` in one transaction.
     pub fn transaction<T>(
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
@@ -65,8 +52,6 @@ impl LazyDb {
     }
 }
 
-/// Open `path` (created 0600 when new), WAL, and bring it to `schema`
-/// with `migrate`; refused when a newer hub wrote it.
 pub fn open_store(path: &Path, schema: i64, migrate: Migrate) -> Result<Connection, String> {
     let fail = |e: rusqlite::Error| format!("{}: {e}", path.display());
     create_private(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -85,9 +70,6 @@ pub fn open_store(path: &Path, schema: i64, migrate: Migrate) -> Result<Connecti
         ));
     }
     if found < schema {
-        // One write transaction: the migration and the version bump land
-        // together or not at all, and a second process opening the same
-        // old file waits, then sees the bumped version and migrates nothing.
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(fail)?;
@@ -104,8 +86,6 @@ pub fn open_store(path: &Path, schema: i64, migrate: Migrate) -> Result<Connecti
     Ok(conn)
 }
 
-/// Make `path`'s directory, and `path` itself mode 0600 when it is new
-/// (before SQLite opens it, so it is never readable by others).
 fn create_private(path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;

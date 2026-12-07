@@ -1,20 +1,3 @@
-//! Holds and decisions (see [`crate::holds`]):
-//!
-//! * `GET /api/holds[?kind=K]` -- `{"groups": [HoldGroup], "count"}`: what
-//!   the operator is waited on for now, grouped by kind and cause (this
-//!   hub's sessions, plus the manual gates parked in its adopted folders);
-//!   an ask group carries `previous`, the operator's answer to a like ask
-//!   in the last 7 days; `snoozed` lists the holds snoozed (each with
-//!   `until`), left out of the groups and the count;
-//! * `POST /api/holds/snooze {"holds": [id], "minutes"}` -- snooze them
-//!   (at most a week), or wake them (`minutes: 0`). Refused to peers;
-//! * `POST /api/holds/answer {"holds": [id], "answer", "overrides"?:
-//!   {id: answer}}` -- answer each hold (`overrides` per hold; `skip`
-//!   leaves one out): `{"batch"?, "results": [{"hold", "ok", "said" |
-//!   "error"}]}`; two or more answered share a batch id. Refused to peers;
-//! * `GET /api/decisions[?kind&session&since&limit]` -- `{"decisions"}`,
-//!   newest first (`since`: Unix ms).
-
 use super::flywheel_api::monitor;
 use super::{ApiJson, ApiQuery, AppState, blocking, error_response};
 use crate::autopilot::{GateDecision, gate_decided_event};
@@ -29,7 +12,6 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// The most holds one answer takes.
 pub const ANSWER_MAX: usize = 200;
 
 #[derive(Deserialize)]
@@ -46,8 +28,6 @@ fn kind_of(raw: Option<&str>) -> Result<Option<HoldKind>, &'static str> {
     }
 }
 
-/// Every hold now: the hub's sessions', then every adopted folder's
-/// parked gates.
 async fn all_holds(app: &AppState) -> Result<Vec<Hold>, Response> {
     let hub = Arc::clone(&app.hub);
     let mut holds = blocking(move || Ok(hub.session_holds()))
@@ -119,12 +99,9 @@ pub(super) async fn list(
 #[derive(Deserialize)]
 pub(super) struct SnoozeRequest {
     holds: Vec<String>,
-    /// How long; 0 wakes them now.
     minutes: i64,
 }
 
-/// `POST /api/holds/snooze`: snooze holds (they leave Needs you until
-/// then, on every device), or wake them (`minutes: 0`).
 pub(super) async fn snooze(
     State(app): State<AppState>,
     ApiJson(request): ApiJson<SnoozeRequest>,
@@ -199,7 +176,6 @@ pub(super) async fn answer(
         .filter(|id| answer_of(id).as_deref() != Some(holds::SKIP))
         .count();
     let batch = (answered > 1).then(new_id);
-    // Gates are found once, from the monitor's latest read.
     let gates: Vec<Hold> = match monitor(&app) {
         Ok(monitor) => monitor
             .panels()
@@ -247,8 +223,6 @@ pub(super) async fn answer(
     Json(body).into_response()
 }
 
-/// Approve or deny the parked gate `id` names, as `POST
-/// /api/flywheel/autopilot/decide` does, and record it.
 async fn answer_gate(
     app: &AppState,
     gates: &[Hold],

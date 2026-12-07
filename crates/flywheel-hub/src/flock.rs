@@ -1,14 +1,3 @@
-//! Exclusive file locks (`flock(2)`) that never wait silently or forever.
-//!
-//! - Re-entrant asks fail at once: a process whose ancestor holds the lock
-//!   (found through [`HELD_ENV`], which a holder exports to what it runs,
-//!   or through `/proc/locks`) gets "already held by your ancestor", since
-//!   waiting would wait on itself.
-//! - Every wait is bounded; running out names the lock and its holder.
-//! - A holder writes `PID LABEL` into the lock file, so a waiter can say
-//!   who holds it even when the process that took the lock has handed its
-//!   descriptor to children and exited (`flock(1)` in a shell script).
-
 use std::fs::File;
 use std::io::Write as _;
 #[cfg(unix)]
@@ -16,14 +5,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Locks held by this process's ancestors, one `PID PATH` per line: set by
-/// a holder for the processes it starts (`scripts/check.sh` sets it too).
 pub const HELD_ENV: &str = "FLYWHEEL_FLOCKS_HELD";
 
-/// How often a waiter tries again.
 const POLL: Duration = Duration::from_millis(200);
 
-/// A held lock; released on drop.
 #[derive(Debug)]
 pub struct Held {
     file: File,
@@ -35,8 +20,6 @@ impl Held {
         &self.path
     }
 
-    /// [`HELD_ENV`]'s value for a process this one starts: the locks its
-    /// ancestors hold, and this one.
     pub fn child_env(&self) -> String {
         let mine = format!("{} {}", std::process::id(), self.path.display());
         match std::env::var(HELD_ENV) {
@@ -52,9 +35,6 @@ impl Drop for Held {
     }
 }
 
-/// Take `path`'s exclusive lock, waiting at most `wait`; `label` says what
-/// holds it (written into the file once taken). `waiting` hears who holds
-/// it once, when the wait starts.
 pub fn hold(
     path: &Path,
     wait: Duration,
@@ -88,9 +68,6 @@ pub fn hold(
     })
 }
 
-/// Take `file`'s (`path`'s) exclusive lock, waiting at most `wait`;
-/// running out names the holder. For a lock held only briefly (no note,
-/// no re-entrancy check); [`hold`] for the rest.
 pub fn wait_for(
     file: &File,
     path: &Path,
@@ -100,7 +77,6 @@ pub fn wait_for(
     let deadline = Instant::now() + wait;
     let mut told = false;
     loop {
-        // std's lock is `flock(2)` on Unix, `LockFileEx` on Windows.
         match file.try_lock() {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::WouldBlock) => {}
@@ -124,7 +100,6 @@ pub fn wait_for(
     }
 }
 
-/// Write `PID LABEL` into the held lock's file (best effort).
 fn note_holder(file: &File, label: &str) {
     let mut file = file;
     let _ = file.set_len(0);
@@ -132,10 +107,6 @@ fn note_holder(file: &File, label: &str) {
     let _ = writeln!(file, "{} {label}", std::process::id());
 }
 
-/// Who holds `path`'s lock, in words: a live taker `/proc/locks` names,
-/// else the topmost live process with the locked file open (one that
-/// inherited the descriptor from a taker that exited), else the one the
-/// file names, else that it is not known.
 pub fn holder(path: &Path) -> String {
     if let Some(pid) = lock_pids(path)
         .into_iter()
@@ -157,9 +128,6 @@ pub fn holder(path: &Path) -> String {
     }
 }
 
-/// The live processes holding `path`'s lock through an open descriptor
-/// (Linux `fdinfo`), less those whose parent holds it too: the processes
-/// that took or first inherited it.
 fn topmost_with_lock(path: &Path) -> Option<u32> {
     let holders: Vec<u32> = std::fs::read_dir("/proc")
         .ok()?
@@ -173,9 +141,6 @@ fn topmost_with_lock(path: &Path) -> Option<u32> {
         .find(|pid| crate::procs::parent(*pid).is_none_or(|up| !holders.contains(&up)))
 }
 
-/// The ancestor of this process that holds `path`'s lock, if one does:
-/// named by [`HELD_ENV`], or holding it through an open descriptor (as a
-/// shell that ran `flock` on its descriptor does).
 pub fn held_by_ancestor(path: &Path) -> Option<u32> {
     let me = std::process::id();
     let ancestors = crate::procs::ancestors(me);
@@ -197,8 +162,6 @@ pub fn held_by_ancestor(path: &Path) -> Option<u32> {
     })
 }
 
-/// Whether `a` and `b` are one file (device and inode; elsewhere, one
-/// canonical path).
 #[cfg(unix)]
 fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::metadata(a), std::fs::metadata(b)) {
@@ -215,14 +178,11 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The pids `/proc/locks` lists as holding a `flock` on `path` (Linux;
-/// none elsewhere).
 #[cfg(not(unix))]
 pub fn lock_pids(_path: &Path) -> Vec<u32> {
     Vec::new()
 }
 
-/// The pids `/proc/locks` lists as holding a `flock` on `path` (Linux).
 #[cfg(unix)]
 pub fn lock_pids(path: &Path) -> Vec<u32> {
     let Ok(meta) = std::fs::metadata(path) else {
@@ -239,9 +199,6 @@ pub fn lock_pids(path: &Path) -> Vec<u32> {
     locks_on(&table, &want)
 }
 
-/// The holders in `/proc/locks` text `table` of a `flock` on the file
-/// `want` (`MAJOR:MINOR:INODE`, as the table writes it); waiters (`->`)
-/// are not holders.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn locks_on(table: &str, want: &str) -> Vec<u32> {
     table
@@ -256,7 +213,6 @@ fn locks_on(table: &str, want: &str) -> Vec<u32> {
         .collect()
 }
 
-/// `90s`, `5m`, `1h30m`.
 pub fn span(d: Duration) -> String {
     let secs = d.as_secs();
     match (secs / 3600, secs % 3600 / 60, secs % 60) {
@@ -292,7 +248,6 @@ mod tests {
             &mut |_| {},
         )
         .unwrap();
-        // Another open of it (another process's, as flock sees it).
         let started = Instant::now();
         let mut heard = String::new();
         let e = hold(&path, Duration::from_secs(1), "second", &mut |h| {
@@ -315,9 +270,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("check.lock");
         let held = hold(&path, Duration::from_secs(1), "check.sh", &mut |_| {}).unwrap();
-        // A child of this process (the holder) asks for it with an hour
-        // to wait: it must say so at once. The test binary runs itself
-        // as that child, through the ignored test below.
         let exe = std::env::current_exe().unwrap();
         for marked in [true, false] {
             let mut cmd = std::process::Command::new(&exe);

@@ -1,15 +1,3 @@
-//! The activity journal end to end: real hubs on 127.0.0.1:0, real PTYs,
-//! agent reports over the real report socket, the events WebSocket, and a
-//! second hub registered as a machine.
-//!
-//! - rows follow the bus (session created, turn finished, blocked),
-//!   arrive as `activity` pushes, page by cursor, and survive a restart;
-//! - nothing a terminal printed (a fake token) reaches the journal;
-//! - each client's digest starts where that client was last active, and
-//!   a return after a while gets one `away` message;
-//! - a hub merges a machine's rows and digest, labelled, and says
-//!   `partial` when the machine is gone.
-
 use crate::support;
 
 use flywheel_hub::report::{self, Report};
@@ -158,7 +146,6 @@ impl TestHub {
         tokio_tungstenite::connect_async(request).await.unwrap().0
     }
 
-    /// Every row `GET /api/activity` pages through at `limit` a page.
     async fn all_rows(&self, query: &str, limit: usize) -> (Vec<Value>, usize) {
         let mut rows = Vec::new();
         let mut cursor: Option<String> = None;
@@ -196,7 +183,6 @@ fn percent(text: &str) -> String {
     text.replace(':', "%3A").replace(',', "%2C")
 }
 
-/// Wait until `GET /api/activity?{query}` has a row matching `want`.
 async fn row_appears(hub: &TestHub, query: &str, want: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -209,7 +195,6 @@ async fn row_appears(hub: &TestHub, query: &str, want: impl Fn(&Value) -> bool) 
     }
 }
 
-/// The environment the claude stand-in was launched with.
 async fn launched_env(dir: &Path) -> HashMap<String, String> {
     let path = dir.join("claude.env");
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -229,7 +214,6 @@ async fn launched_env(dir: &Path) -> HashMap<String, String> {
     }
 }
 
-/// Send the report a Claude Code hook would for `event`.
 fn hook(env: &HashMap<String, String>, event: &str, detail: Option<&str>) {
     report::send(
         Path::new(&env[report::SOCKET_ENV]),
@@ -273,7 +257,6 @@ async fn present(ws: &mut Ws, present: bool) {
     .unwrap();
 }
 
-/// One finished agent turn on `env`'s session: working, then done.
 async fn turn(env: &HashMap<String, String>) {
     hook(env, "UserPromptSubmit", None);
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -286,7 +269,6 @@ async fn the_journal_follows_the_bus_pages_by_cursor_and_survives_a_restart() {
     let mut laptop = hub.events("laptop").await;
     let wid = hub.workspace("alpha").await;
 
-    // A shell prints a token; nothing on a terminal reaches the journal.
     let shell = hub.session(&wid, "shell").await;
     let created = next_message(&mut laptop, "activity", Duration::from_secs(10))
         .await
@@ -300,7 +282,6 @@ async fn the_journal_follows_the_bus_pages_by_cursor_and_survives_a_restart() {
     )
     .await;
 
-    // An agent: working, blocked, done.
     let agent = hub.session(&wid, "claude").await;
     let env = launched_env(hub.dir.path()).await;
     hook(&env, "UserPromptSubmit", None);
@@ -310,7 +291,6 @@ async fn the_journal_follows_the_bus_pages_by_cursor_and_survives_a_restart() {
     hook(&env, "Stop", None);
     let finished = row_appears(&hub, "&kind=turn", |r| r["kind"] == "turn.finished").await;
     assert_eq!(finished["session_id"], agent);
-    // A watched turn is a finished turn too (seen at once: idle, not done).
     present(&mut laptop, true).await;
     laptop
         .send(Message::Text(
@@ -335,7 +315,6 @@ async fn the_journal_follows_the_bus_pages_by_cursor_and_survives_a_restart() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
-    // The shell's output arrived (so the journal had its chance).
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let screen = hub
@@ -360,18 +339,14 @@ async fn the_journal_follows_the_bus_pages_by_cursor_and_survives_a_restart() {
         assert_eq!(mode, 0o600);
     }
 
-    // Paging: two rows a page covers everything once, newest first.
     let (all, _) = hub.all_rows("", 500).await;
     let (paged, pages) = hub.all_rows("", 2).await;
     assert!(pages >= 3, "{pages}");
     assert_eq!(paged, all);
     let ids: Vec<u64> = paged.iter().map(|r| r["id"].as_u64().unwrap()).collect();
     assert!(ids.windows(2).all(|w| w[0] > w[1]), "{ids:?}");
-    // Filters and bad queries.
     let (only_ws, _) = hub.all_rows(&format!("&ws={wid}"), 3).await;
     assert_eq!(only_ws.len(), all.len());
-    // A selector naming nothing (live or in the journal) is an error, as
-    // it is for every other verb; the digest says the same.
     for path in [
         "/api/activity?ws=nope",
         "/api/activity/digest?ws=nope",
@@ -384,7 +359,6 @@ async fn the_journal_follows_the_bus_pages_by_cursor_and_survives_a_restart() {
             "{path}: {body}"
         );
     }
-    // A merging hub's `machines=none` question is answered, with `matched`.
     let none = hub.get("/api/activity?ws=nope&machines=none").await;
     assert_eq!(none["rows"], json!([]));
     assert_eq!(none["next"], Value::Null);
@@ -398,7 +372,6 @@ async fn the_journal_follows_the_bus_pages_by_cursor_and_survives_a_restart() {
     let future = hub.get("/api/activity?since=0s").await;
     assert_eq!(future["rows"], json!([]));
 
-    // A restart keeps the rows; new ones carry on from the last id.
     let last_id = ids[0];
     drop(laptop);
     let dir = hub.shutdown().await;
@@ -418,7 +391,6 @@ async fn the_journal_follows_the_bus_pages_by_cursor_and_survives_a_restart() {
 async fn each_client_gets_its_own_digest_and_one_away_message_on_return() {
     flywheel_hub::install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
-    // The laptop was last here an hour ago, the desk 3 minutes ago.
     let state = dir.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
     let hour_ago = chrono::Utc::now() - chrono::Duration::hours(1);
@@ -439,7 +411,6 @@ async fn each_client_gets_its_own_digest_and_one_away_message_on_return() {
     turn(&env).await;
     row_appears(&hub, "&kind=turn.finished", |_| true).await;
 
-    // The phone saw everything up to here.
     let (status, _) = hub
         .call(
             reqwest::Method::POST,
@@ -484,11 +455,9 @@ async fn each_client_gets_its_own_digest_and_one_away_message_on_return() {
     assert_eq!(laptop["workspaces"][0]["workspace"], "beta");
     let phone = digest("phone").await;
     assert_eq!(phone["turns_finished"], 2, "{phone}");
-    // Never seen: the last 24 hours.
     let stranger = digest("stranger").await;
     assert_eq!(stranger["last_seen"], false);
     assert_eq!(stranger["turns_finished"], 3);
-    // An explicit span.
     let none = hub.get("/api/activity/digest?since=0s").await;
     assert_eq!(none["turns_finished"], 0);
     assert_eq!(none["blocked_now"].as_array().unwrap().len(), 1);
@@ -501,7 +470,6 @@ async fn each_client_gets_its_own_digest_and_one_away_message_on_return() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Back after an hour: one `away` covering it; back after 3 minutes: none.
     let mut ws = hub.events("laptop").await;
     present(&mut ws, true).await;
     let away = next_message(&mut ws, "away", Duration::from_secs(10))
@@ -520,7 +488,6 @@ async fn each_client_gets_its_own_digest_and_one_away_message_on_return() {
             .is_none(),
         "only once"
     );
-    // While present, its digest is empty of rows (it is here now).
     let now = digest("laptop").await;
     assert_eq!(now["events"], 0, "{now}");
     let mut desk = hub.events("desk").await;
@@ -599,7 +566,6 @@ async fn a_hub_merges_its_machines_activity_and_says_partial_when_one_is_gone() 
     sorted.sort_by(|x, y| y.cmp(x));
     assert_eq!(ats, sorted, "newest first across machines");
 
-    // Paging one row at a time walks both hubs once each.
     let (paged, pages) = a.all_rows("", 1).await;
     assert_eq!(paged.len(), local + remote);
     assert!(pages >= local + remote);
@@ -613,11 +579,8 @@ async fn a_hub_merges_its_machines_activity_and_says_partial_when_one_is_gone() 
         })
         .collect();
     assert_eq!(keys.len(), paged.len(), "no row twice");
-    // A filter reaches the machine too.
     let (there, _) = a.all_rows(&format!("&ws={b_ws}"), 2).await;
     assert_eq!(there.len(), remote);
-    // So does a name, or an 8-character prefix as `fw hub ls` prints it:
-    // each hub resolves it against its own workspaces.
     let (there, _) = a.all_rows("&ws=there", 2).await;
     assert_eq!(there.len(), remote);
     assert!(there.iter().all(|r| r["machine"] == "b"));
@@ -635,7 +598,6 @@ async fn a_hub_merges_its_machines_activity_and_says_partial_when_one_is_gone() 
         remote,
         "{digest}"
     );
-    // Named on neither hub: an error, timeline and digest alike.
     for path in [
         "/api/activity?ws=elsewhere",
         "/api/activity/digest?ws=elsewhere",
@@ -643,13 +605,11 @@ async fn a_hub_merges_its_machines_activity_and_says_partial_when_one_is_gone() 
         let (status, body) = a.call(reqwest::Method::GET, path, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
     }
-    // A kind no row has is a mistake, not an empty timeline.
     let (status, body) = a
         .call(reqwest::Method::GET, "/api/activity?kind=nonsense", None)
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
-    // The digest adds the machine's in.
     let digest = a.get("/api/activity/digest?since=1h").await;
     assert_eq!(
         digest["events"].as_u64().unwrap() as usize,
@@ -664,7 +624,6 @@ async fn a_hub_merges_its_machines_activity_and_says_partial_when_one_is_gone() 
             .any(|w| w["machine"] == "b")
     );
     assert_eq!(digest["partial"], false);
-    // A peer's request is answered from that hub alone (no loops).
     let as_peer = a
         .http
         .get(format!("http://{}/api/activity", b.addr))
@@ -675,7 +634,6 @@ async fn a_hub_merges_its_machines_activity_and_says_partial_when_one_is_gone() 
     let as_peer: Value = as_peer.json().await.unwrap();
     assert_eq!(as_peer["machines"], json!([]));
 
-    // B goes away: A answers with its own rows, partial, naming b.
     b.shutdown().await;
     let alone = a.get("/api/activity").await;
     assert_eq!(alone["partial"], true, "{alone}");

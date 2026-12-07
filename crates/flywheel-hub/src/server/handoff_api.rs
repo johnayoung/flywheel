@@ -1,9 +1,3 @@
-//! Cross-agent handoff and review pairing (see [`crate::agent_handoff`]):
-//! `POST /api/sessions/{id}/handoff/compose` (on the source's hub),
-//! `POST /api/sessions/{id}/handoff` (on the target's), `POST
-//! .../review/reviewer` (ask for a review), `GET .../review/findings`,
-//! and `POST .../review/findings/send`.
-
 use super::{ApiJson, ApiResult, AppState, blocking};
 use crate::agent_handoff::review::ReviewRequest;
 use crate::agent_handoff::{ComposeRequest, Delivery};
@@ -14,7 +8,6 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use std::sync::Arc;
 
-/// Compose the prompt handing part of session `id` to another agent.
 pub(super) async fn compose(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -26,7 +19,6 @@ pub(super) async fn compose(
     Ok(Json(composed).into_response())
 }
 
-/// Paste a (composed, maybe edited) handoff into agent session `id`.
 pub(super) async fn deliver(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -37,7 +29,6 @@ pub(super) async fn deliver(
     Ok(Json(delivered).into_response())
 }
 
-/// Launch (or ask again) a reviewer of session `id`'s work.
 pub(super) async fn reviewer(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -55,7 +46,6 @@ pub(super) async fn reviewer(
     Ok((status, Json(launched)).into_response())
 }
 
-/// The reviewer's findings so far.
 pub(super) async fn findings(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -67,12 +57,10 @@ pub(super) async fn findings(
 
 #[derive(Deserialize, Default)]
 pub(super) struct SendBody {
-    /// The user's edit of the findings prompt (default: as composed).
     #[serde(default)]
     prompt: Option<String>,
 }
 
-/// Paste the findings into the author agent.
 pub(super) async fn send_findings(
     State(app): State<AppState>,
     Path(id): Path<String>,

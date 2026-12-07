@@ -1,6 +1,3 @@
-//! The board's actions: re-grade, ask to fix, pick the winner, rebase,
-//! clean up the losers.
-
 use super::{
     CleanupItem, CleanupReport, CleanupRequest, Fanouts, FixPlan, PickPlan, PickReport,
     RebaseReport, conflict, invalid, planned_merge, short_sha,
@@ -13,7 +10,6 @@ use crate::state::StateError;
 use chrono::Utc;
 
 impl Fanouts {
-    /// Grade `label` again now.
     pub fn grade(&self, id: &str, label: &str) -> Result<FanoutView, HubError> {
         let hub = self.hub()?;
         let (_, candidate) = self.get(&hub, id, label)?;
@@ -29,8 +25,6 @@ impl Fanouts {
         self.view(id)
     }
 
-    /// The prompt asking `label`'s agent to fix what failed; with `run`,
-    /// paste it (then Enter). The agent's next finished turn is graded.
     pub fn fix(&self, id: &str, label: &str, run: bool) -> Result<FixPlan, HubError> {
         let hub = self.hub()?;
         let (fanout, candidate) = self.get(&hub, id, label)?;
@@ -86,8 +80,6 @@ impl Fanouts {
         Ok(plan)
     }
 
-    /// Why `candidate` cannot be picked now (`None`: it can), reading its
-    /// worktree afresh.
     fn pick_refusal(&self, fanout: &Fanout, candidate: &Candidate) -> Option<String> {
         if let Some(winner) = &fanout.winner {
             return Some(format!("{} was picked already", winner.label));
@@ -120,8 +112,6 @@ impl Fanouts {
         if let Some(why) = self.staleness(candidate, grade, None) {
             return Some(format!("{why}: re-grade it first"));
         }
-        // The merge lands the candidate's branch: it must be the commit
-        // that passed, checked out in its worktree.
         let dir = &candidate.worktree.path;
         let branch = &candidate.worktree.branch;
         match facts::current_branch(&self.tools, dir) {
@@ -148,7 +138,6 @@ impl Fanouts {
         None
     }
 
-    /// The merge plan's refusal when it would not land exactly `head`.
     fn merges_graded(merge: &Plan, head: Option<&str>) -> Option<String> {
         let planned = planned_merge(merge);
         if planned.is_some() && planned == head {
@@ -170,7 +159,6 @@ impl Fanouts {
             .collect()
     }
 
-    /// What merging `label` into the base would run, or why it cannot.
     pub fn pick_plan(
         &self,
         id: &str,
@@ -208,14 +196,11 @@ impl Fanouts {
             .refusal
             .clone()
             .or_else(|| self.pick_refusal(&fanout, &candidate))
-            // The plan merges the commit it read: the one that passed?
             .or_else(|| Self::merges_graded(&merge, graded));
         plan.merge = Some(merge);
         Ok(plan)
     }
 
-    /// Merge `label` (the plan with fingerprint `confirm`) and record it
-    /// the winner.
     pub fn pick(
         &self,
         id: &str,
@@ -233,9 +218,6 @@ impl Fanouts {
             .as_ref()
             .and_then(|g| g.head.clone())
             .ok_or_else(|| conflict(format!("{label} has no commit to merge")))?;
-        // `confirm` must be a plan that merges exactly the graded commit: the
-        // run below re-plans and refuses any other fingerprint, and equal
-        // fingerprints plan the same commit.
         let planned = hub.review_plan_via(
             &self.tools,
             &candidate.session_id,
@@ -280,8 +262,6 @@ impl Fanouts {
         })
     }
 
-    /// Rebase `label` onto the base (dry run: the plan); a rebase that
-    /// went through queues a grading of the new commits.
     pub fn rebase(
         &self,
         id: &str,
@@ -314,8 +294,6 @@ impl Fanouts {
         if report.outcome.ok {
             self.inner().trees.remove(&candidate.worktree.path);
             if !self.queue(&hub, id, label, Trigger::Rebase)? {
-                // A grading was queued meanwhile (a finished turn): it may
-                // read the tree from before the rebase, so grade again after.
                 self.inner().again.insert(candidate.session_id.clone());
             }
         }
@@ -326,8 +304,6 @@ impl Fanouts {
         })
     }
 
-    /// One candidate's cleanup: remove its worktree (and session), or stop
-    /// its session; `dry_run` only says what would happen.
     fn cleanup_one(
         &self,
         hub: &Hub,
@@ -363,8 +339,6 @@ impl Fanouts {
             }
             return item;
         }
-        // Unique work in a candidate's worktree is that candidate's attempt:
-        // keep it, or let it go knowingly.
         let unique = || {
             if !candidate.worktree.path.is_dir() {
                 return None;
@@ -394,7 +368,6 @@ impl Fanouts {
         if refusal.is_some() && !force {
             return item;
         }
-        // Hanging up its agent must not grade a worktree being removed.
         self.inner().retiring.insert(candidate.session_id.clone());
         let removed = match &session {
             Some(_) => hub
@@ -451,8 +424,6 @@ impl Fanouts {
         item
     }
 
-    /// Remove (or stop) the candidates `request` names -- by default every
-    /// one but the winner.
     pub fn cleanup(&self, id: &str, request: &CleanupRequest) -> Result<CleanupReport, HubError> {
         let hub = self.hub()?;
         let fanout = hub.store().fanout(id)?.clone();
@@ -506,9 +477,6 @@ impl Fanouts {
     }
 }
 
-/// What picking `label` does to the fan-out's promoted flywheel tasks still
-/// active: their work lands on the base outside them, so each one's worker
-/// finds nothing to do and stops.
 fn promoted_warnings(fanout: &Fanout, label: &str) -> Vec<String> {
     fanout
         .promoted

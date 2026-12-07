@@ -1,6 +1,3 @@
-//! This machine: a browser opener, the systemd unit, the clock, free disk
-//! and the recordings' usage.
-
 use super::agents::{bounded, first_line};
 use super::{Check, Level};
 use crate::agent::{self};
@@ -33,14 +30,12 @@ pub(crate) fn browser_check() -> Check {
     }
 }
 
-/// `systemctl --user is-system-running`'s answer, read.
 pub fn systemd_state(output: Option<&runner::Output>) -> Result<String, String> {
     let Some(output) = output else {
         return Err("systemctl did not answer".to_owned());
     };
     let state = first_line(&output.stdout_text());
     match state.as_str() {
-        // Non-zero exits for degraded/starting still mean a manager.
         "running" | "degraded" | "starting" | "initializing" | "maintenance" => Ok(state),
         _ => Err(if state.is_empty() {
             first_line(&output.error_text())
@@ -115,7 +110,6 @@ pub(crate) fn systemd_checks() -> Vec<Check> {
     checks
 }
 
-/// `timedatectl show -p NTPSynchronized --value`'s answer.
 pub fn ntp_synchronized(output: &str) -> Option<bool> {
     match first_line(output).as_str() {
         "yes" => Some(true),
@@ -127,7 +121,6 @@ pub fn ntp_synchronized(output: &str) -> Option<bool> {
 pub(crate) fn clock_check() -> Check {
     let id = "clock";
     let now = chrono::Utc::now();
-    // Login codes, cookies, and transcripts' times assume a sane clock.
     if now.timestamp() < 1_700_000_000 {
         return Check::new(
             id,
@@ -170,8 +163,6 @@ pub(crate) fn clock_check() -> Check {
     }
 }
 
-/// Free space on the state dir's filesystem (the nearest existing
-/// ancestor before it is created), and what its logs take.
 pub fn disk_check(dir: &Path, warn_below: u64, fail_below: u64) -> Check {
     let id = "disk";
     let mut probe = dir.to_path_buf();
@@ -211,8 +202,6 @@ pub fn disk_check(dir: &Path, warn_below: u64, fail_below: u64) -> Check {
     }
 }
 
-/// What the recordings take against `[recordings]
-/// dir_cap` (past it, the oldest finished ones are deleted).
 pub fn recordings_check(dir: &Path, limits: crate::record::RecordLimits) -> Check {
     let id = "recordings";
     let recordings = crate::record::Recordings::new(dir, limits);
@@ -266,7 +255,6 @@ fn free_bytes(path: &Path) -> Option<u64> {
     if unsafe { libc::statvfs(c.as_ptr(), &raw mut stat) } != 0 {
         return None;
     }
-    // `u64` here; narrower on other platforms (macOS: 32-bit block counts).
     #[allow(clippy::useless_conversion)]
     let free = u64::from(stat.f_bavail).saturating_mul(u64::from(stat.f_frsize));
     Some(free)

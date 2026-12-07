@@ -1,10 +1,3 @@
-//! Client-side networking shared by the scripting endpoint
-//! ([`crate::endpoint`]), the machine proxy ([`crate::machines`]), and the
-//! notify webhook ([`crate::notify`]): rustls client configs on ring (never
-//! a process-wide default provider), the WebSocket connect, and how a
-//! failed request and an API error body read, and the pinning verifier
-//! machines and `--url` hubs use.
-
 use rustls::pki_types::CertificateDer;
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -14,11 +7,6 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use url::Url;
 
-/// A failed HTTP request for people: what failed, then every distinct
-/// cause down the chain (a TLS reason or "Connection refused" sits a few
-/// sources down; the first is often only hyper's "client error
-/// (Connect)"). Never the URL: only the sources are shown, and reqwest
-/// names the URL in the top error alone (a webhook's URL is a secret).
 pub fn describe(error: &reqwest::Error) -> String {
     let what = if error.is_connect() {
         "cannot connect"
@@ -45,8 +33,6 @@ pub fn describe(error: &reqwest::Error) -> String {
     }
 }
 
-/// An API answer's error: its `{"error": ...}` message, else the body's
-/// text (at most 300 characters).
 pub fn error_text(body: &[u8]) -> String {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()
@@ -64,20 +50,15 @@ pub fn error_text(body: &[u8]) -> String {
         })
 }
 
-/// Anything a WebSocket can run over (plain TCP or TLS).
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
-/// A client WebSocket (to a hub, or a machine through it).
 pub type Socket = WebSocketStream<Box<dyn Io>>;
 
-/// The crypto provider every client config is built on.
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// The platform's trusted roots; an error naming `what` needs them (an
-/// https hub, machine, notify URL) when there are none.
 pub fn native_roots(what: &str) -> Result<rustls::RootCertStore, String> {
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls_native_certs::load_native_certs().certs {
@@ -91,7 +72,6 @@ pub fn native_roots(what: &str) -> Result<rustls::RootCertStore, String> {
     Ok(roots)
 }
 
-/// A client config verifying servers against `roots`.
 pub fn roots_config(roots: rustls::RootCertStore) -> Result<rustls::ClientConfig, String> {
     Ok(rustls::ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
@@ -100,8 +80,6 @@ pub fn roots_config(roots: rustls::RootCertStore) -> Result<rustls::ClientConfig
         .with_no_client_auth())
 }
 
-/// A client config verifying servers with `verifier` (built on
-/// `provider`, which it must share).
 pub fn verifier_config(
     provider: Arc<rustls::crypto::CryptoProvider>,
     verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
@@ -114,14 +92,6 @@ pub fn verifier_config(
         .with_no_client_auth())
 }
 
-/// Verifies a server's certificate: against the system roots plus any
-/// extra ones (a hub's local CA), or -- with a pin -- by the SHA-256 of
-/// its own certificate (a self-signed hub: like an SSH host key, the pin
-/// is the trust; names and expiry are not checked) or of a certificate it
-/// chains to (a hub's local CA, `fw hub tls ca`: then the chain is
-/// verified against that CA alone, names, expiry, and the CA's name
-/// constraints included). Either way it records the fingerprint to pin
-/// (the top of the chain presented), so a refusal can name it.
 #[derive(Debug)]
 struct PinVerifier {
     roots: Option<Arc<rustls::client::WebPkiServerVerifier>>,
@@ -140,8 +110,6 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         let presented = sha256_hex(end_entity.as_ref());
-        // What to pin: the top of the chain presented (a hub's local CA
-        // outlives its short-lived leaves), else the certificate itself.
         let top = intermediates
             .last()
             .map_or_else(|| presented.clone(), |c| sha256_hex(c.as_ref()));
@@ -161,8 +129,6 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
                     .iter()
                     .find(|c| matches(pin, &sha256_hex(c.as_ref())))
                 else {
-                    // Name what to pin: the CA a short-lived leaf chains
-                    // to, not the leaf (it changes at every renewal).
                     let what = if intermediates.is_empty() {
                         "certificate fingerprint"
                     } else {
@@ -241,10 +207,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// A client config verifying with [`PinVerifier`]: `pin` (lowercase hex)
-/// when given, else the system roots plus `extra_roots`; an error naming
-/// `what` when there is nothing to trust. `observed` gets the fingerprint
-/// of each certificate presented.
 pub fn pinned_config(
     pin: Option<&str>,
     extra_roots: &[CertificateDer<'static>],
@@ -286,35 +248,22 @@ pub fn pinned_config(
         provider: Arc::clone(&provider),
     };
     let mut config = verifier_config(provider, Arc::new(verifier))?;
-    // No session resumption: a resumed session skips the certificate (and
-    // so the pin) altogether, which would keep a hub "online" under a pin
-    // its rotated CA no longer matches.
     config.resumption = rustls::client::Resumption::disabled();
     Ok(config)
 }
 
-/// The config reqwest wants even for plain http (never used to verify).
 pub fn plain_config() -> Result<rustls::ClientConfig, String> {
     roots_config(rustls::RootCertStore::empty())
 }
 
-/// Why [`connect_ws`] failed, for the caller to word.
 #[derive(Debug)]
 pub enum WsError {
-    /// The URL or credential cannot form a request.
     Invalid(String),
-    /// TCP did not connect.
     Connect(String),
-    /// The TLS handshake failed.
     Tls(String),
-    /// The WebSocket handshake failed (`Http`: the server answered, not
-    /// upgraded).
     Handshake(tungstenite::Error),
 }
 
-/// Open a WebSocket to `url` (`http`/`https`, switched to `ws`/`wss`) with
-/// `Authorization: Bearer <bearer>`, over TLS with `tls` when given; frames
-/// and messages up to `max_message` bytes. The caller bounds the time.
 pub async fn connect_ws(
     url: &Url,
     bearer: &str,

@@ -1,42 +1,3 @@
-//! Connection slots, by whether a request on the connection authenticated.
-//!
-//! * **Main** ([`Slots::new`]'s `main_cap`): connections whose latest
-//!   request carried a valid credential (token, login cookie, peer
-//!   credential). Kept alive; a stop lets their requests finish.
-//! * **Share links** (as many as the unauthenticated pool, [`UNAUTH_PER_CLIENT`]
-//!   per client): connections whose latest request carried a live share
-//!   link's credential. A link is handed to outsiders by design, so its
-//!   holders never take a main slot (they would lock the operator out):
-//!   a full share pool, or a client over its share of it, is refused at
-//!   once instead of waiting. Kept alive like main ones.
-//! * **Unauthenticated** (`pending_cap`, much smaller): every connection
-//!   starts here -- nothing is known about it before its first request
-//!   head -- and leaves the moment a head carries a valid credential (it
-//!   is then never evicted, even while it waits for a main slot). Each has
-//!   a deadline -- its first request head within [`UNAUTH_HEADER_TIMEOUT`],
-//!   then that request done within [`UNAUTH_REQUEST_TIMEOUT`] -- and closes
-//!   after its one response. A stop or a handoff freeze drops them at once.
-//!
-//! Clients are keyed by the TCP peer, or -- for loopback, a trusted proxy,
-//! or this machine's own address -- by the `X-Forwarded-For` client a
-//! request names (none until its head arrives); IPv6 by /64. Nothing is
-//! refused at accept (that would lock out a credential-carrying client
-//! sharing an address with a flood). Instead:
-//!
-//! * A client over [`UNAUTH_PER_CLIENT`] loses its own oldest connection
-//!   that has not sent a head yet; a request head without a credential
-//!   from a client already holding its share of requests gets 429.
-//! * A full pool evicts from the client holding the most connections
-//!   (each not yet keyed counts as its own); among equals, one that has
-//!   sent no head, then one whose head is not sorted yet, then one
-//!   mid-request; oldest first. An evicted connection whose head arrived
-//!   or is arriving (or was accepted moments ago) gets a moment for it:
-//!   a credential still moves it to the main pool, none has it compete
-//!   for a slot again ([`super::listen`]).
-//!   A flood from a few addresses only churns itself; one with more
-//!   addresses than the pool has slots can still reset strangers' logins,
-//!   never an authenticated client's request.
-
 use crate::auth::client_key;
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
@@ -45,45 +6,25 @@ use std::time::Duration;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
-/// How long a connection no request has authenticated has to deliver its
-/// first request head (an authenticated one gets
-/// [`super::listen::HEADER_READ_TIMEOUT`] per head).
 pub const UNAUTH_HEADER_TIMEOUT: Duration = Duration::from_secs(3);
-/// How long an unauthenticated request may take once its head arrived:
-/// longer than the public body deadline (`BodyBound::PUBLIC`), so that one
-/// answers first.
 pub const UNAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// Unauthenticated connections one client may hold at once (a browser
-/// opens up to six per host).
 pub const UNAUTH_PER_CLIENT: usize = 8;
-/// Bounds of [`unauthenticated_cap`].
 const MIN_UNAUTH: usize = 8;
 const MAX_UNAUTH: usize = 128;
 
-/// The unauthenticated pool for a main pool of `main_cap`: a quarter of
-/// it, within `MIN_UNAUTH..=MAX_UNAUTH`.
 pub fn unauthenticated_cap(main_cap: usize) -> usize {
     (main_cap / 4).clamp(MIN_UNAUTH, MAX_UNAUTH)
 }
 
-/// Where a connection stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
-    /// In the unauthenticated pool.
     Pending,
-    /// Holding a main slot.
     Main,
-    /// Holding a share-link slot.
     Viewer,
-    /// Evicted from the pending pool: its task closes it, unless a request
-    /// head already in its socket buffer authenticates first (it would
-    /// have, but for the race).
     Evicted,
-    /// Expired, or dropped by a stop or freeze: its task closes it.
     Closed,
 }
 
-/// Both pools.
 #[derive(Debug)]
 pub struct Slots {
     main: Arc<Semaphore>,
@@ -96,36 +37,25 @@ pub struct Slots {
 #[derive(Debug, Default)]
 struct Pool {
     next: u64,
-    /// Pending connections, oldest first.
     order: BTreeMap<u64, Arc<Conn>>,
-    /// Pending connections per client key (`None`: not known yet, or this
-    /// machine -- never capped, and each its own client for eviction).
     clients: HashMap<Option<IpAddr>, usize>,
-    /// Share-link connections per client key, and in all.
     viewers: HashMap<Option<IpAddr>, usize>,
     viewer_total: usize,
 }
 
-/// One connection's standing, shared by its task and its requests.
 #[derive(Debug)]
 pub struct Conn {
     state: Mutex<ConnState>,
-    /// Woken on every change (an eviction included).
     pub wake: Notify,
 }
 
 #[derive(Debug)]
 struct ConnState {
     phase: Phase,
-    /// Its key in [`Pool::order`] while pending.
     seq: u64,
-    /// The client key it counts against while pending or a viewer.
     client: Option<IpAddr>,
-    /// A request head arrived on it.
     head: bool,
-    /// A request without a credential was sorted (keyed by its client).
     sorted: bool,
-    /// When a pending connection is dropped.
     deadline: Instant,
     main: Option<OwnedSemaphorePermit>,
 }
@@ -135,13 +65,11 @@ impl Conn {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Its phase and (while pending) deadline.
     pub fn standing(&self) -> (Phase, Instant) {
         let state = self.lock();
         (state.phase, state.deadline)
     }
 
-    /// Whether a request head arrived on it.
     pub fn has_head(&self) -> bool {
         self.lock().head
     }
@@ -160,7 +88,6 @@ impl Pool {
         *self.clients.entry(key).or_default() += 1;
     }
 
-    /// A share-link connection of `state.client` leaves its pool.
     fn drop_viewer(&mut self, state: &mut ConnState) {
         if state.phase != Phase::Viewer {
             return;
@@ -184,16 +111,12 @@ impl Pool {
         }
     }
 
-    /// Take the connection whose locked state is `state` out of the pool
-    /// (a no-op when it is not in it).
     fn remove(&mut self, state: &ConnState) {
         if self.order.remove(&state.seq).is_some() {
             self.drop_client(state.client);
         }
     }
 
-    /// Close the pending connection `seq`. Called with no connection lock
-    /// held but possibly the caller's own, which is never the victim.
     fn evict(&mut self, seq: u64) {
         let Some(victim) = self.order.remove(&seq) else {
             return;
@@ -205,8 +128,6 @@ impl Pool {
         victim.wake.notify_one();
     }
 
-    /// The oldest connection of `key` that has sent no request head.
-    /// `skip`: the caller's own (locked) connection.
     fn oldest_silent(&self, key: Option<IpAddr>, skip: u64) -> Option<u64> {
         self.order.iter().find_map(|(&seq, conn)| {
             if seq == skip {
@@ -217,10 +138,6 @@ impl Pool {
         })
     }
 
-    /// Who a full pool evicts: from the client holding the most
-    /// connections; then one that sent no head, then one whose head is not
-    /// sorted yet (it is given a moment to re-compete), then one mid-request;
-    /// the oldest.
     fn victim(&self, skip: u64) -> Option<u64> {
         let mut best: Option<((usize, u8), u64)> = None;
         for (&seq, conn) in &self.order {
@@ -236,8 +153,6 @@ impl Pool {
                 };
                 (state.client, class)
             };
-            // Connections not keyed yet are strangers to each other: one
-            // proxy carries many clients, the operator among them.
             let held = if client.is_some() {
                 self.count(client)
             } else {
@@ -251,7 +166,6 @@ impl Pool {
         best.map(|(_, seq)| seq)
     }
 
-    /// Make room for one more: evict until fewer than `cap` remain.
     fn make_room(&mut self, cap: usize, skip: u64) {
         while self.order.len() >= cap.max(1) {
             let Some(seq) = self.victim(skip) else {
@@ -261,8 +175,6 @@ impl Pool {
         }
     }
 
-    /// Put `conn` in as its newest pending connection, counted against
-    /// `key`.
     fn insert(&mut self, conn: &Arc<Conn>, state: &mut ConnState, key: Option<IpAddr>) {
         self.next += 1;
         state.seq = self.next;
@@ -287,9 +199,6 @@ impl Slots {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Room for one more connection of `key` (`Some`: capped per client):
-    /// over its share, its own oldest silent connection goes first; then a
-    /// full pool evicts fairly. `skip`: the caller's own connection.
     fn make_room_for(&self, pool: &mut Pool, key: Option<IpAddr>, skip: u64) {
         if key.is_some()
             && pool.count(key) >= self.per_client
@@ -300,9 +209,6 @@ impl Slots {
         pool.make_room(self.pending_cap, skip);
     }
 
-    /// Admit a new connection as pending, counted against `client`
-    /// (`None`: loopback, a trusted proxy, or this machine, whose requests
-    /// name their clients). Never refused: see the module doc.
     pub fn admit(&self, client: Option<IpAddr>) -> Arc<Conn> {
         let key = client.map(client_key);
         let mut pool = self.pool();
@@ -326,9 +232,6 @@ impl Slots {
         conn
     }
 
-    /// A request head arrived on `conn`: a pending one now has
-    /// [`UNAUTH_REQUEST_TIMEOUT`] to finish it, and a full pool evicts
-    /// silent connections before it.
     pub fn request_started(&self, conn: &Conn) {
         let mut state = conn.lock();
         state.head = true;
@@ -339,9 +242,6 @@ impl Slots {
         }
     }
 
-    /// A request on `conn` authenticated: take it out of the pending pool
-    /// at once (nothing evicts it from here on) and into the main pool
-    /// once a main slot is free. False once the connection was closed.
     pub async fn authenticated(&self, conn: &Conn) -> bool {
         {
             let mut pool = self.pool();
@@ -352,7 +252,6 @@ impl Slots {
                 Phase::Pending => pool.remove(&state),
                 Phase::Evicted => state.phase = Phase::Pending,
                 Phase::Viewer => {
-                    // It waits for a main slot like a fresh request.
                     pool.drop_viewer(&mut state);
                     state.deadline = Instant::now() + UNAUTH_REQUEST_TIMEOUT;
                     drop(state);
@@ -377,11 +276,6 @@ impl Slots {
         }
     }
 
-    /// A request on `conn` carried a live share link's credential: hold a
-    /// share-link slot, counted against `client` (`None`: this machine,
-    /// uncounted per client). Never waits: false when the share pool is
-    /// full, `client` holds its share of it, or the connection was closed.
-    /// A main connection keeps its slot.
     pub fn shared(&self, conn: &Conn, client: Option<IpAddr>) -> bool {
         let key = client.map(client_key);
         let mut pool = self.pool();
@@ -409,13 +303,6 @@ impl Slots {
         true
     }
 
-    /// A request on `conn` did not authenticate: it counts (from now on)
-    /// against `client` (`None`: this machine, uncounted) in the pending
-    /// pool, leaving the main pool if it held a slot there (or re-entering
-    /// it if evicted as this request arrived). False when
-    /// that client already holds its share of connections with a request
-    /// head (silent ones of its own make way), or the connection was
-    /// closed.
     pub fn unauthenticated(&self, conn: &Arc<Conn>, client: Option<IpAddr>) -> bool {
         let key = client.map(client_key);
         let mut pool = self.pool();
@@ -425,7 +312,6 @@ impl Slots {
         }
         pool.drop_viewer(&mut state);
         let in_pool = state.phase == Phase::Pending && pool.order.contains_key(&state.seq);
-        // Others of `key` it would sit beside.
         let others = pool.count(key) - usize::from(in_pool && state.client == key);
         if key.is_some() && others >= self.per_client {
             match pool.oldest_silent(key, state.seq) {
@@ -442,8 +328,6 @@ impl Slots {
                 true
             }
             _ => {
-                // Back from the main pool, or evicted as its head arrived
-                // (it competes for a slot again, fairly, now it is keyed).
                 pool.make_room(self.pending_cap, state.seq);
                 pool.insert(conn, &mut state, key);
                 state.phase = Phase::Pending;
@@ -457,8 +341,6 @@ impl Slots {
         }
     }
 
-    /// Close `conn` if it is pending (true then, or if already closed);
-    /// false for a main connection.
     pub fn close_if_pending(&self, conn: &Conn) -> bool {
         let mut pool = self.pool();
         let mut state = conn.lock();
@@ -473,7 +355,6 @@ impl Slots {
         }
     }
 
-    /// The connection ended: free whatever it held.
     pub fn release(&self, conn: &Conn) {
         let mut pool = self.pool();
         let mut state = conn.lock();
@@ -485,7 +366,6 @@ impl Slots {
         state.main = None;
     }
 
-    /// Pending connections now (for tests and the pool's own checks).
     #[cfg(test)]
     pub fn pending_len(&self) -> usize {
         self.pool().order.len()
@@ -502,8 +382,6 @@ impl Slots {
     }
 }
 
-/// A request's handle on its connection's slot, put in its extensions by
-/// the accept loop.
 #[derive(Debug, Clone)]
 pub struct Admission {
     slots: Arc<Slots>,
@@ -515,23 +393,18 @@ impl Admission {
         Self { slots, conn }
     }
 
-    /// See [`Slots::authenticated`].
     pub async fn authenticated(&self) -> bool {
         self.slots.authenticated(&self.conn).await
     }
 
-    /// See [`Slots::shared`].
     pub fn shared(&self, client: Option<IpAddr>) -> bool {
         self.slots.shared(&self.conn, client)
     }
 
-    /// See [`Slots::unauthenticated`].
     pub fn unauthenticated(&self, client: Option<IpAddr>) -> bool {
         self.slots.unauthenticated(&self.conn, client)
     }
 
-    /// Whether the connection is still unauthenticated (it closes after
-    /// this response).
     pub fn pending(&self) -> bool {
         self.conn.is_pending()
     }
@@ -554,7 +427,6 @@ mod tests {
         assert!(super::super::BodyBound::PUBLIC.timeout < UNAUTH_REQUEST_TIMEOUT);
     }
 
-    /// A connection whose request head arrived.
     fn with_head(slots: &Slots, client: Option<IpAddr>) -> Arc<Conn> {
         let conn = slots.admit(client);
         slots.request_started(&conn);
@@ -570,15 +442,11 @@ mod tests {
         let slots = Slots::new(4, 16, 2);
         let a = slots.admit(ip("198.51.100.1"));
         let b = slots.admit(ip("198.51.100.1"));
-        // A third from the same address is admitted (it may carry a
-        // credential); the address's oldest silent one makes way.
         let c = slots.admit(ip("198.51.100.1"));
         assert_eq!(phase(&a), Phase::Evicted);
         assert_eq!((phase(&b), phase(&c)), (Phase::Pending, Phase::Pending));
-        // Another client is unaffected.
         let other = slots.admit(ip("198.51.100.2"));
         assert_eq!(phase(&other), Phase::Pending);
-        // IPv6 counts by /64.
         let d = slots.admit(ip("2001:db8::1"));
         let _e = slots.admit(ip("2001:db8::2"));
         let _f = slots.admit(ip("2001:db8::3"));
@@ -593,12 +461,9 @@ mod tests {
         assert!(slots.unauthenticated(&a, ip("198.51.100.1")));
         let b = with_head(&slots, ip("198.51.100.1"));
         assert!(slots.unauthenticated(&b, ip("198.51.100.1")));
-        // Two requests in flight: a third is refused, and nothing of the
-        // two is evicted for it.
         let c = with_head(&slots, ip("198.51.100.1"));
         assert!(!slots.unauthenticated(&c, ip("198.51.100.1")));
         assert_eq!((phase(&a), phase(&b)), (Phase::Pending, Phase::Pending));
-        // A slot freed is a slot back.
         slots.release(&a);
         slots.release(&c);
         let d = with_head(&slots, ip("198.51.100.1"));
@@ -609,7 +474,6 @@ mod tests {
     async fn a_flood_from_one_address_never_locks_out_a_credential_from_it() {
         let slots = Slots::new(4, 16, 8);
         let flood: Vec<_> = (0..8).map(|_| slots.admit(ip("198.51.100.1"))).collect();
-        // The operator, behind the same NAT, reconnects again and again.
         for _ in 0..20 {
             let operator = with_head(&slots, ip("198.51.100.1"));
             assert!(slots.authenticated(&operator).await);
@@ -621,10 +485,8 @@ mod tests {
     #[test]
     fn a_full_pool_evicts_from_the_client_holding_the_most() {
         let slots = Slots::new(4, 4, 8);
-        // A stranger's slow login, mid-request.
         let login = with_head(&slots, ip("203.0.113.5"));
         assert!(slots.unauthenticated(&login, ip("203.0.113.5")));
-        // One forwarded client churning fast requests behind a proxy.
         for _ in 0..50 {
             let churn = with_head(&slots, None);
             assert!(slots.unauthenticated(&churn, ip("198.51.100.66")));
@@ -638,8 +500,6 @@ mod tests {
         let slots = Slots::new(4, 3, 8);
         let login = with_head(&slots, ip("203.0.113.5"));
         assert!(slots.unauthenticated(&login, ip("203.0.113.5")));
-        // Many addresses, one silent connection each: as many as the pool
-        // holds, so no client holds more than the login's.
         let silent: Vec<_> = (1..=10u8)
             .map(|n| slots.admit(Some(IpAddr::from([198, 51, 100, n]))))
             .collect();
@@ -652,8 +512,6 @@ mod tests {
 
     #[tokio::test]
     async fn an_authenticating_connection_is_never_evicted() {
-        // No main slot free: the credential-carrying one waits for one,
-        // out of the pending pool.
         let slots = Arc::new(Slots::new(1, 2, 8));
         let holder = slots.admit(None);
         assert!(slots.authenticated(&holder).await);
@@ -685,7 +543,6 @@ mod tests {
             assert_eq!(phase(live), Phase::Pending);
         }
         assert_eq!(slots.pending_len(), 3);
-        // Releasing the evicted one does not free a live one's slot.
         slots.release(&first);
         assert_eq!(slots.pending_len(), 3);
     }
@@ -698,11 +555,9 @@ mod tests {
         assert_eq!(conn.standing().0, Phase::Main);
         assert_eq!(slots.pending_len(), 0);
         assert_eq!(slots.main_available(), 1);
-        // Its client's share is free again, and nothing evicts it.
         let others: Vec<_> = (0..4).map(|_| slots.admit(None)).collect();
         assert_eq!(conn.standing().0, Phase::Main);
         assert_eq!(phase(&slots.admit(ip("198.51.100.1"))), Phase::Pending);
-        // A stop or freeze leaves it alone.
         assert!(!slots.close_if_pending(&conn));
         slots.release(&conn);
         assert_eq!(slots.main_available(), 2);
@@ -712,14 +567,12 @@ mod tests {
     #[tokio::test]
     async fn an_evicted_connection_closes_unless_it_authenticates_first() {
         let slots = Slots::new(2, 1, 8);
-        // Its head was already buffered when it was evicted: honoured.
         let raced = slots.admit(None);
         let _new = slots.admit(None);
         assert_eq!(phase(&raced), Phase::Evicted);
         assert!(slots.authenticated(&raced).await);
         assert_eq!(phase(&raced), Phase::Main);
         assert_eq!(slots.pending_len(), 1);
-        // A request without a credential on one competes for a slot again.
         let old = slots.admit(None);
         assert_eq!(phase(&_new), Phase::Evicted);
         assert!(slots.unauthenticated(&_new, ip("203.0.113.5")));
@@ -728,7 +581,6 @@ mod tests {
             (Phase::Pending, Phase::Evicted)
         );
         assert_eq!(slots.pending_len(), 1);
-        // Once its task closed it, nothing brings it back.
         slots.release(&old);
         assert!(!slots.unauthenticated(&old, None));
         assert!(!slots.authenticated(&old).await);
@@ -738,20 +590,16 @@ mod tests {
     #[tokio::test]
     async fn an_unauthenticated_request_demotes_and_rekeys() {
         let slots = Slots::new(2, 4, 1);
-        // A proxy's connection: its request names the client.
         let proxied = with_head(&slots, None);
         assert!(slots.unauthenticated(&proxied, ip("203.0.113.9")));
         let again = with_head(&slots, None);
         assert!(!slots.unauthenticated(&again, ip("203.0.113.9")));
-        // A connection that authenticated before, then sends a request
-        // without a credential, leaves the main pool.
         let conn = with_head(&slots, ip("198.51.100.1"));
         assert!(slots.authenticated(&conn).await);
         assert_eq!(slots.main_available(), 1);
         assert!(slots.unauthenticated(&conn, ip("198.51.100.1")));
         assert_eq!(conn.standing().0, Phase::Pending);
         assert_eq!(slots.main_available(), 2);
-        // This machine's requests are not counted per client.
         assert!(slots.unauthenticated(&again, None));
         assert!(slots.close_if_pending(&again));
         assert!(!slots.unauthenticated(&again, None));
@@ -760,8 +608,6 @@ mod tests {
     #[tokio::test]
     async fn share_link_connections_hold_their_own_slots_never_main_ones() {
         let slots = Slots::new(1, 3, 2);
-        // A link's holder fills its share of the share pool, from one
-        // address and from others; never a main slot.
         let a = with_head(&slots, ip("198.51.100.1"));
         let b = with_head(&slots, ip("198.51.100.1"));
         assert!(slots.shared(&a, ip("198.51.100.1")));
@@ -774,13 +620,9 @@ mod tests {
         assert!(!slots.shared(&e, None), "the pool is full");
         assert_eq!((slots.viewers_len(), slots.main_available()), (3, 1));
         assert_eq!(slots.pending_len(), 2);
-        // Kept alive: a stop or freeze leaves them to finish.
         assert!(!slots.close_if_pending(&a));
-        // The operator still gets the main slot at once.
         assert!(slots.authenticated(&e).await);
         assert_eq!(phase(&e), Phase::Main);
-        // A viewer connection that then authenticates leaves the share
-        // pool; one that sends nothing competes as unauthenticated.
         slots.release(&e);
         assert!(slots.authenticated(&d).await);
         assert_eq!(slots.viewers_len(), 2);

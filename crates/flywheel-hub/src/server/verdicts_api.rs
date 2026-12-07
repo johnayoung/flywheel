@@ -1,9 +1,3 @@
-//! Review records over HTTP (see [`crate::reviews`]): `GET
-//! /api/verdicts` (`?repo=&sha=&reviewer=&since=&limit=`, newest first),
-//! `POST /api/verdicts` (record one as the operator), `GET
-//! /api/verdicts/coverage?repo=&range=BASE..HEAD[&patch_equivalent=1]`,
-//! and `POST /api/verdicts/{id}/retract` `{"reason"}`.
-
 use super::{ApiJson, ApiQuery, ApiResult, AppState, blocking};
 use crate::hub::reviews::ReviewInput;
 use crate::reviews::ReviewQuery;

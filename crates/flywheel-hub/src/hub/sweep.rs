@@ -1,9 +1,3 @@
-//! The hub's side of the build sweep (see [`crate::sweep`]): the repos it
-//! knows (workspace folders, sessions' and adopted worktrees), the
-//! sessions that keep a worktree, the automatic look at the disks every
-//! [`CHECK_EVERY`], and each deletion into the activity journal and the
-//! event log.
-
 use super::Hub;
 use crate::activity::Draft;
 use crate::state::SessionState;
@@ -15,17 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// The first automatic look, after the hub starts.
 const FIRST_LOOK: Duration = Duration::from_secs(60);
 
-/// What the hub keeps about sweeps.
 #[derive(Debug, Default)]
 pub(crate) struct SweepRuntime {
-    /// One sweep at a time (automatic or asked for).
     running: Mutex<()>,
     last: Mutex<Option<LastSweep>>,
-    /// The disks ran out of candidates and that was said: said again only
-    /// after a sweep that was not short.
     told_short: AtomicBool,
 }
 
@@ -38,8 +27,6 @@ impl SweepRuntime {
     }
 }
 
-/// The activity row of one deletion: the repo's name, bytes, and reason,
-/// never a path (the event log has those).
 fn swept_row(gone: &sweep::Deleted) -> Draft {
     let repo = gone
         .repo
@@ -58,8 +45,6 @@ fn swept_row(gone: &sweep::Deleted) -> Draft {
     .with("reason", gone.why.as_str())
 }
 
-/// The activity row of a sweep that ran out of candidates: how many
-/// filesystems, never which paths.
 fn short_row(high_watermark: u8, disks: usize) -> Draft {
     Draft::new(
         SHORT_EVENT,
@@ -71,7 +56,6 @@ fn short_row(high_watermark: u8, disks: usize) -> Draft {
 }
 
 impl Hub {
-    /// The workspace folders, and every repo the hub has a worktree of.
     fn sweep_roots(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let store = self.store();
         let folders: Vec<PathBuf> = store
@@ -93,8 +77,6 @@ impl Hub {
         (folders, repos)
     }
 
-    /// The first session that has not exited working in `dir` (canonical)
-    /// or below it, as `name (id)`.
     pub(crate) fn session_in(&self, dir: &Path) -> Option<String> {
         let store = self.store();
         store
@@ -108,7 +90,6 @@ impl Hub {
             .map(|s| format!("session {} ({})", s.name, s.id))
     }
 
-    /// The filesystems the workspace folders are on, now.
     pub fn workspace_disks(&self) -> Vec<DiskUse> {
         let (folders, _) = self.sweep_roots();
         let mut disks: Vec<DiskUse> = Vec::new();
@@ -134,9 +115,6 @@ impl Hub {
             .clone()
     }
 
-    /// Sweep now: `all` takes every eligible candidate, else the watermark
-    /// rule; `dry_run` deletes nothing. `by`: `auto` or `manual`. Blocking
-    /// (git, `/proc`, and directory walks): call off the async executor.
     pub fn sweep(&self, all: bool, dry_run: bool, by: &str) -> Report {
         let _one = self
             .sweep
@@ -204,8 +182,6 @@ impl Hub {
         report
     }
 
-    /// One automatic look: sweep when a workspace folder's filesystem is
-    /// past the high watermark (or was short last time and still is).
     fn sweep_tick(&self) {
         let high = f64::from(self.options.build_sweep.high_watermark);
         if self.workspace_disks().iter().any(|d| d.used_pct >= high) {
@@ -218,8 +194,6 @@ impl Hub {
         }
     }
 
-    /// Look at the disks every `build_sweep_every` (its own thread), with
-    /// automatic sweeps on.
     pub(crate) fn start_sweep(self: &Arc<Self>) {
         if !self.options.build_sweep.enabled {
             return;

@@ -1,28 +1,13 @@
-//! What the spec flow started that still exists (see the hub's
-//! `spec_cleanup`): one row per session or branch (and the worktree a branch
-//! is checked out in) the cleanup has not removed, with the reason it stays.
-//! A row is written only when its reason changes and removed when its item
-//! is gone, so neither the log nor the store grows every tick. The rows are
-//! also the cleanup's memory of which branch belongs to which role and task
-//! once its session record is gone.
-
 use super::{Res, SPEC_COLUMNS, Spec, SpecStore, params, spec_row};
 use serde::Serialize;
 
-/// A session the flow started.
 pub const SESSION: &str = "session";
-/// A worktree the flow's branch is checked out in.
 pub const WORKTREE: &str = "worktree";
-/// A branch the flow started.
 pub const BRANCH: &str = "branch";
 
-/// The start of a reason for an item whose work is going on.
 pub const STILL_WORKING: &str = "still working";
-/// The reason of the spec's session while its spec is open.
 pub const SPEC_OPEN: &str = "the spec is open";
 
-/// The rows worth showing: every leftover but those that only say the work
-/// goes on or the spec is open.
 pub fn kept(rows: &[Leftover]) -> Vec<Leftover> {
     rows.iter()
         .filter(|r| !r.reason.starts_with(STILL_WORKING) && r.reason != SPEC_OPEN)
@@ -30,18 +15,13 @@ pub fn kept(rows: &[Leftover]) -> Vec<Leftover> {
         .collect()
 }
 
-/// One item the flow started that still exists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Leftover {
     pub spec_id: String,
-    /// The session id, the worktree's path, or the branch's name.
     pub item: String,
     pub kind: String,
-    /// `spec`, `draft_reviewer`, `builder`, or `reviewer`.
     pub role: String,
-    /// The task, or the draft (`v<version>`); none for the spec session.
     pub task: Option<String>,
-    /// The branch (of a worktree or a branch row).
     pub branch: Option<String>,
     pub reason: String,
     pub at: i64,
@@ -75,7 +55,6 @@ pub(super) const DDL: &str = "CREATE TABLE IF NOT EXISTS spec_leftovers (
      );";
 
 impl SpecStore {
-    /// Every spec's row (no questions or drafts): what the cleanup walks.
     pub fn spec_rows(&self) -> Res<Vec<Spec>> {
         self.with(|c| {
             c.prepare_cached(&format!(
@@ -86,8 +65,6 @@ impl SpecStore {
         })
     }
 
-    /// The sessions of specs not yet built or withdrawn: a spec's session
-    /// stays while its spec is open.
     pub fn open_spec_sessions(&self) -> Res<Vec<String>> {
         self.with(|c| {
             c.prepare_cached(
@@ -99,7 +76,6 @@ impl SpecStore {
         })
     }
 
-    /// What spec `id`'s flow left, oldest first.
     pub fn leftovers(&self, id: &str) -> Res<Vec<Leftover>> {
         self.with(|c| {
             c.prepare_cached(&format!(
@@ -110,7 +86,6 @@ impl SpecStore {
         })
     }
 
-    /// Keep `row`: written when it is new or its reason changed.
     pub fn set_leftover(&self, row: &Leftover) -> Res<bool> {
         self.with(|c| {
             let same: bool = c
@@ -152,7 +127,6 @@ impl SpecStore {
         })
     }
 
-    /// The item is gone: drop its row.
     pub fn clear_leftover(&self, id: &str, item: &str, kind: &str) -> Res<bool> {
         self.with(|c| {
             c.execute(

@@ -1,7 +1,3 @@
-//! A session's pull request view, a failing check's log, asking the agent
-//! to fix CI, and the guarded actions (re-run failed checks, mark ready,
-//! merge): planned, then run against the plan's fingerprint.
-
 use super::gh::{Check, ChecksSummary, Gh, GhProblem, MergeMethod, PullRequest, tail, tidy_log};
 use super::watch::{Entry, Found, Key, Reason};
 use crate::hub::{Hub, HubError, SessionView};
@@ -15,85 +11,57 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// A failed log as shown: its last lines within these.
 const LOG_LINES: usize = 400;
 const LOG_BYTES: usize = 64 * 1024;
-/// The log tail pasted into the agent.
 const FIX_LINES: usize = 150;
 const FIX_BYTES: usize = 12 * 1024;
-/// Failing checks named in a fix prompt.
 const FIX_NAMES: usize = 10;
-/// The same ask (agent, pull request, head commit, check) pasted within
-/// this is not pasted again.
 const FIX_REPEAT: Duration = Duration::from_secs(5 * 60);
-/// One action command.
 const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
-/// Output kept per command run.
 const RAN_BYTES: usize = 8 * 1024;
 
-/// A session's pull request as the PR section shows it.
 #[derive(Debug, Clone, Serialize)]
 pub struct PrView {
     pub session_id: String,
     pub session: String,
     pub dir: PathBuf,
     pub branch: String,
-    /// Who "Ask agent to fix CI" asks (`None`: no agent runs there).
     pub agent: Option<AgentRef>,
-    /// The branch's pull request (`None`: none, or not known yet).
     pub pr: Option<PullRequest>,
     pub checks: Vec<Check>,
     pub summary: Option<ChecksSummary>,
-    /// Why gh could not answer the last time (the rest is older, if any).
     pub problem: Option<GhProblem>,
-    /// Why GitHub is not asked (not pushed, a default branch).
     pub note: Option<String>,
     pub checked_at: Option<DateTime<Utc>>,
-    /// Seconds until the hub asks again on its own.
     pub next_check_secs: Option<u64>,
-    /// A refresh was asked for but GitHub was asked this many seconds ago
-    /// by one: the cache answered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub throttled_secs: Option<u64>,
 }
 
-/// A failing check's log tail.
 #[derive(Debug, Clone, Serialize)]
 pub struct LogView {
     pub check: String,
-    /// What read it (`gh run view --job N --log-failed`).
     pub command: String,
     pub link: Option<String>,
-    /// The last [`LOG_LINES`] lines, secrets redacted.
     pub text: String,
-    /// Lines in the log, and how many `text` holds.
     pub lines: usize,
     pub shown: usize,
-    /// The log was longer than the hub reads: `text` is the tail of its
-    /// first 16 MiB.
     pub truncated: bool,
 }
 
-/// What "Ask agent to fix CI" pasted or queued.
 #[derive(Debug, Clone, Serialize)]
 pub struct FixReport {
     pub agent: AgentRef,
     pub check: String,
     pub prompt: String,
-    /// Set once sent: pasted now, or queued while the agent works.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Delivery>,
 }
 
-/// A guarded pull request action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrAction {
-    /// `gh run rerun <run> --failed` for each failing check's run.
     Rerun,
-    /// `gh pr ready`.
     Ready,
-    /// `gh pr merge` with the repository's method, pinned to the head
-    /// commit planned against.
     Merge,
 }
 
@@ -116,42 +84,33 @@ impl PrAction {
     }
 }
 
-/// What an action would do.
 #[derive(Debug, Clone, Serialize)]
 pub struct PrPlan {
     pub action: &'static str,
     pub summary: String,
     pub details: Vec<String>,
     pub warnings: Vec<String>,
-    /// The commands, as they read in a shell (run in `dir`).
     pub commands: Vec<String>,
     pub dir: PathBuf,
-    /// Hand back to run it: the pull request state it was planned on.
     pub fingerprint: String,
-    /// Why it should not run now.
     pub refusal: Option<String>,
-    /// The refusal can be overridden (merge with checks failing or a
-    /// review missing) by typing [`Self::force_word`] back.
     pub forcible: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub force_word: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub method: Option<MergeMethod>,
-    /// What forcing does and does not skip (shown when forcing).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub force_note: Option<String>,
     #[serde(skip)]
     argv: Vec<Vec<String>>,
 }
 
-/// What an action did.
 #[derive(Debug, Clone, Serialize)]
 pub struct PrOutcome {
     pub action: &'static str,
     pub ok: bool,
     pub summary: String,
     pub ran: Vec<Ran>,
-    /// The pull request as read right after.
     pub pr: Option<PullRequest>,
 }
 
@@ -172,7 +131,6 @@ fn fingerprint(parts: &[&str]) -> String {
         .collect()
 }
 
-/// A fence longer than any backtick run in `text`.
 fn fence_for(text: &str) -> String {
     let mut longest = 0;
     let mut run = 0;
@@ -187,13 +145,10 @@ fn fence_for(text: &str) -> String {
     "`".repeat(longest.max(2) + 1)
 }
 
-/// How every fix-CI prompt for pull request `number` begins (a queued
-/// one is found by it).
 fn fix_marker(number: u64) -> String {
     format!("From fw hub: CI failed on pull request #{number} (")
 }
 
-/// Why `key` shows no pull request.
 fn no_pr(key: &Key, entry: &Entry) -> String {
     match (&entry.problem, &entry.note, &entry.found) {
         (Some(p), _, _) => p.reason.clone(),
@@ -209,7 +164,6 @@ fn short_sha(oid: &str) -> &str {
     &oid[..oid.len().min(10)]
 }
 
-/// The check `name` names (exact, else one case-insensitive match).
 fn find_check<'a>(checks: &'a [Check], name: &str) -> Result<&'a Check, HubError> {
     if let Some(c) = checks.iter().find(|c| c.name == name) {
         return Ok(c);
@@ -225,7 +179,6 @@ fn find_check<'a>(checks: &'a [Check], name: &str) -> Result<&'a Check, HubError
 }
 
 impl Hub {
-    /// A session's view and the cache key of its branch.
     fn pr_target(&self, id: &str) -> Result<(SessionView, Key), HubError> {
         let view = self.session(id)?;
         let key = Key::of(&view.record, view.git.as_ref()).ok_or_else(|| {
@@ -238,7 +191,6 @@ impl Hub {
         Ok((view, key))
     }
 
-    /// The cache entry for `key`, asking GitHub first when it never was.
     fn pr_entry(&self, key: &Key, refresh: bool) -> Entry {
         if !refresh
             && let Some(entry) = self.pr_watch().entry(key)
@@ -256,9 +208,6 @@ impl Hub {
         )
     }
 
-    /// A session's pull request, checks, and why gh could not answer (if
-    /// so); `refresh` asks GitHub now (a refresh within a few seconds of
-    /// the last answers from the cache). Blocking.
     pub fn pr_view(&self, id: &str, refresh: bool) -> Result<PrView, HubError> {
         let (view, key) = self.pr_target(id)?;
         let throttled = refresh.then(|| self.pr_watch().throttled(&key)).flatten();
@@ -283,8 +232,6 @@ impl Hub {
         })
     }
 
-    /// The failed log of check `name` on a session's pull request: its
-    /// last lines, secrets redacted. Blocking.
     pub fn pr_log(&self, id: &str, name: &str) -> Result<LogView, HubError> {
         let (_, key) = self.pr_target(id)?;
         let entry = self.pr_entry(&key, false);
@@ -324,10 +271,6 @@ impl Hub {
         Ok(view)
     }
 
-    /// Ask the session's agent to fix CI: the failing check (`check`, else
-    /// the first failing one), the tail of its failed log under a
-    /// provenance header, secrets redacted; with `run`, pasted now when
-    /// the agent is at rest, else queued for when its turn finishes.
     pub fn pr_fix(&self, id: &str, check: Option<&str>, run: bool) -> Result<FixReport, HubError> {
         let (view, key) = self.pr_target(id)?;
         let entry = self.pr_entry(&key, false);
@@ -396,8 +339,6 @@ impl Hub {
             delivery: None,
         };
         if run {
-            // One ask per pull request waits in the queue: a newer one
-            // replaces it (its log is the latest).
             let queued = self.queued_fix_asks(&report.agent.id, snap.pr.number);
             let delivery = match queued.first() {
                 Some(item) => self
@@ -441,7 +382,6 @@ impl Hub {
         Ok(report)
     }
 
-    /// What `action` would do (nothing runs). Blocking.
     pub fn pr_plan(&self, id: &str, action: PrAction) -> Result<PrPlan, HubError> {
         let (_, key) = self.pr_target(id)?;
         let entry = self.pr_entry(&key, false);
@@ -593,7 +533,6 @@ impl Hub {
             "it merges on GitHub: {} in your checkouts moves only when you pull",
             pr.base
         ));
-        // Never overridden here.
         let hard = if !pr.is_open() {
             Some(format!("pull request #{n} is {} already", pr.state))
         } else if pr.draft {
@@ -612,7 +551,6 @@ impl Hub {
                 Ok(_) => None,
             }
         };
-        // Overridden by typing the pull request's number back.
         let mut soft = Vec::new();
         let failing: Vec<&str> = snap
             .checks
@@ -663,9 +601,6 @@ impl Hub {
         ]);
     }
 
-    /// Run `action` as planned (`confirm`: the plan's fingerprint),
-    /// against the pull request read afresh; a forcible refusal runs only
-    /// with `force` equal to its force word. Logged. Blocking.
     pub fn pr_run(
         &self,
         id: &str,
@@ -681,8 +616,6 @@ impl Hub {
             eprintln!("fw hub: pr {label}: {}: refused: {why}", action.as_str());
             conflict(why)
         };
-        // Acting needs GitHub read now, not a cached answer (a rate-limit
-        // pause, a network error).
         if let Some(problem) = &entry.problem {
             return Err(refuse(format!(
                 "GitHub could not be read just now, so nothing runs on what may be stale: {}",
@@ -759,7 +692,6 @@ impl Hub {
             plan.commands.join("; "),
             if ok { "ok" } else { "failed" }
         );
-        // What it changed, and the events it makes.
         self.pr_watch().nudge_dir(&key.dir);
         let after = self.pr_refresh(&key, Reason::Nudge);
         Ok(PrOutcome {
@@ -773,8 +705,6 @@ impl Hub {
 }
 
 impl Hub {
-    /// Pending queue items of session `id` asking it to fix CI on pull
-    /// request `number`.
     fn queued_fix_asks(&self, id: &str, number: u64) -> Vec<String> {
         let marker = fix_marker(number);
         self.store()
@@ -792,9 +722,6 @@ impl Hub {
             .unwrap_or_default()
     }
 
-    /// Remove the fix-CI asks still queued for `pr` in the sessions on
-    /// `key`: its checks are no longer failing (or it is closed or
-    /// merged), so they would only send the agent after a stale failure.
     pub(crate) fn drop_stale_fix_asks(&self, key: &Key, pr: &PullRequest) {
         let marker = fix_marker(pr.number);
         let candidates: Vec<String> = self
@@ -836,7 +763,6 @@ impl Hub {
     }
 }
 
-/// The prompt asking the agent to fix CI.
 fn fix_prompt(
     pr: &PullRequest,
     failing: &[&Check],

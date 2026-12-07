@@ -1,30 +1,3 @@
-// End-to-end check of the hub on a phone over a weak cellular link
-// (opt-in; not part of scripts/check.sh, which has no node step).
-//
-//   node crates/flywheel-hub/e2e/network.mjs [--baseline] [--full]
-//
-// A 390x844 touch browser reaches the hub through a shaping proxy -- 400
-// kbps down, 150 kbps up, 300 ms RTT, one link shared by every connection,
-// with backpressure, and drops on demand -- and attaches to a chatty fake
-// agent and an idle one. Measured: time to first screen, bytes per minute
-// idle (steady state, after deferred fetches ran) and busy, input echo
-// latency, a 10 s drop (keystrokes typed during it must arrive, in order,
-// once the link is back), and a link that goes silent without closing (a
-// cellular handover: found by the pane's watchdog, reconnected, the keys
-// typed into it arriving once). The proxy, not
-// DevTools throttling: Chromium's Network.emulateNetworkConditions applies
-// latency but neither throughput nor offline to WebSockets (checked in
-// Chromium 127 and 156), and the hub must feel the slow reader too.
-// `--baseline` prints the numbers without asserting the thresholds below;
-// `--full` turns lite mode off (raw passthrough, the pre-lite behaviour).
-//
-// Env: FW (the fw binary; default target/debug/fw), PLAYWRIGHT (path to
-// the playwright package; default: resolved from node's paths), CHROMIUM
-// (a browser executable, when playwright's own is not installed), PORT (the
-// hub's port; default: a free one), SHOTS (a directory for screenshots of
-// the drop and the changed session). Runs a hub on a temp state dir with a
-// fake `claude` first on PATH; never touches the default state dir or port
-// 7420. Exit 0 = every check passed.
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import fs from "node:fs";
@@ -40,22 +13,14 @@ const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../.
 const fw = process.env.FW || path.join(root, "target/debug/fw");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fw-hub-net-"));
 
-// Thresholds (set from the baseline; see the commit that added them).
 const LIMITS = {
-  // Baseline (raw stream, uncompressed assets without validators):
-  // cold load 37.4 s / 1.88 MB, reload 46.8 s / 2.38 MB, attach 1.6 s,
-  // busy socket 62 KB/min, idle page 911 KB/min (assets fetched again by
-  // the service worker), echo 306 ms, reconnect 6.4 s, keys typed in a
-  // drop lost.
   cold_load_ms: 20000,
   reload_first_screen_ms: 6000,
   first_screen_ms: 1500,
   busy_bytes_per_min: 30 * 1024,
-  // Steady idle (deferred fetches flushed first): 32 B/min measured.
   idle_bytes_per_min: 2 * 1024,
   echo_ms: 900,
   reconnect_ms: 3500,
-  // Silent link: ~2 s for an ack, 6 s for any answer, then reconnect.
   stall_recover_ms: 12000,
 };
 
@@ -78,24 +43,17 @@ function freePort() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// The phone's link: one shaped pipe per direction shared by every
-// connection (a chunk waits for the ones before it), RTT/2 each way, and
-// backpressure (a connection with more than BUFFER bytes in flight stops
-// being read, so the hub's socket fills as it would on a real link).
-// `cut()` drops every connection and refuses new ones until `restore()`.
 const LINK = { downBps: 400000, upBps: 150000, rttMs: 300 };
 const BUFFER = 64 * 1024;
 function shapingProxy(target) {
   const busyUntil = { down: 0, up: 0 };
   const counted = { down: 0, up: 0 };
-  // Down bytes by what was asked for last on their connection.
   const byPath = new Map();
   const live = new Set();
   let refusing = false;
   function pipe(from, to, dir, bps, conn) {
     let inFlight = 0;
     from.on("data", (chunk) => {
-      // Black-holed (`stall()`): open, but nothing gets through.
       if (conn.dead) return;
       counted[dir] += chunk.length;
       if (dir === "up" && /^(GET|POST|PUT|DELETE) /.test(chunk.toString("latin1", 0, 8))) {
@@ -129,8 +87,6 @@ function shapingProxy(target) {
     const conn = { path: "?", dead: false };
     const pair = { client, upstream, conn };
     live.add(pair);
-    // One side closed: the other closes once what is in flight to it
-    // was delivered (a black-holed one never hears of it).
     const closing = (other, dir) => () => {
       if (conn.dead) return;
       setTimeout(() => {
@@ -147,7 +103,6 @@ function shapingProxy(target) {
     listen: (port) => new Promise((resolve) => server.listen(port, "127.0.0.1", resolve)),
     bytes: () => counted.down + counted.up,
     down: () => counted.down,
-    // Down bytes by path since `since` (a previous result).
     paths(since) {
       const now = Object.fromEntries(byPath);
       if (!since) return now;
@@ -166,8 +121,6 @@ function shapingProxy(target) {
     restore() {
       refusing = false;
     },
-    // Every connection open now goes silent without closing (no FIN, no
-    // RST: a handover or NAT rebind); new ones work.
     stall() {
       for (const pair of live) pair.conn.dead = true;
     },
@@ -181,9 +134,6 @@ function shapingProxy(target) {
   };
 }
 
-// A fake Claude Code: a banner and a prompt; typed lines are answered.
-// "work" starts what a busy agent draws: a spinner line redrawn ~12 times
-// a second and a coloured log line every 300 ms (scrolling).
 const bin = path.join(tmp, "bin");
 fs.mkdirSync(bin);
 const chatty = path.join(tmp, "chatty.sh");
@@ -247,7 +197,6 @@ try {
   const idle = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", cols: 48, rows: 30 });
   await sleep(500);
   await api("POST", `/api/sessions/${busy.id}/input`, { data: "work", enter: true });
-  // Let the busy agent build up scrollback, as a long turn does.
   await sleep(20000);
 
   link = shapingProxy(port);
@@ -291,8 +240,6 @@ try {
     return false;
   }, null, { timeout: 180000, polling: 50 });
 
-  // 1. Time to first screen: attach the busy agent from the start
-  // screen, then again on a reload (assets already fetched once).
   t0 = Date.now();
   let b0 = total();
   await page.evaluate((id) => showSolo(id), busy.id);
@@ -307,7 +254,6 @@ try {
   metrics.reload_first_screen_ms = Date.now() - t0;
   metrics.reload_bytes = total() - b0;
 
-  // 2. Bytes a minute attached to the busy agent (30 s, scaled).
   await page.waitForTimeout(3000);
   b0 = total();
   let p0 = link.paths();
@@ -315,12 +261,9 @@ try {
   metrics.busy_bytes_per_min = (total() - b0) * 2;
   metrics.busy_paths = link.paths(p0);
 
-  // 3. ... and to the idle one.
   await page.evaluate((id) => showSolo(id), idle.id);
   await page.waitForFunction(() => state.solo && state.solo.link.kind === "attached" && state.solo.drawn, null, { timeout: 60000 });
   await page.waitForTimeout(5000);
-  // Steady state: what lite deferred (usage, flywheel, commands) runs on
-  // its own tick once; that one-off is not the idle cost.
   await page.waitForFunction(() => net.pending() === 0, null, { timeout: 90000, polling: 500 });
   await page.waitForTimeout(3000);
   b0 = total();
@@ -329,8 +272,6 @@ try {
   metrics.idle_bytes_per_min = (total() - b0) * 2;
   metrics.idle_paths = link.paths(p0);
 
-  // 4. Input echo: a key typed until the terminal shows it (the tty's
-  // echo, round trip through the hub).
   await page.evaluate(() => state.solo.term.focus());
   const echoes = [];
   for (const ch of "qwert") {
@@ -352,9 +293,6 @@ try {
   await page.keyboard.press("Enter");
   await page.waitForTimeout(1500);
 
-  // 5. A 10 s drop: the link cut (sockets die), two lines typed
-  // meanwhile, then the link back. Time until reattached; the lines must
-  // arrive, in order, once.
   metrics.lite = await page.evaluate(() => net.lite());
   link.cut();
   await page.waitForTimeout(1500);
@@ -392,9 +330,6 @@ try {
   metrics.reconnect_bytes = total() - b0;
   metrics.reconnect_paths = link.paths(p0);
 
-  // 6. The link goes silent without closing: the pane must notice (it
-  // would otherwise say "attached" forever), reconnect, and deliver the
-  // line typed into the dead link once.
   metrics.lite_pill = await page.evaluate(() => document.querySelector("#lite-toggle").getAttribute("aria-label"));
   await page.waitForTimeout(1000);
   t0 = Date.now();
@@ -406,17 +341,12 @@ try {
   await page.waitForTimeout(1500);
   metrics.stall_input_once = (await screenText()).split("you said: bh7").length === 2;
 
-  // 7. The session changes underneath during a drop (it ended and was
-  // relaunched): what was typed meanwhile is not sent, and it says so --
-  // also when the pane lost its offset (a frame cut short by the drop),
-  // so the hub cannot say `continued: false` and the stream id tells.
   await page.evaluate(() => { state.solo.seq = null; });
   link.cut();
   await page.waitForTimeout(1000);
   await page.keyboard.type("lost1");
   await page.keyboard.press("Enter");
   await api("POST", `/api/sessions/${idle.id}/input`, { data: "quit", enter: true });
-  // Relaunch once it has ended (409 while it runs).
   for (let i = 0; ; i++) {
     try {
       await api("POST", `/api/sessions/${idle.id}/relaunch`, {});

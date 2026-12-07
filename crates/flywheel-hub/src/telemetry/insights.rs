@@ -1,33 +1,11 @@
-//! Where time and money go: from the finished calls counted per day,
-//! session, and shape (`tool_use`, see [`super::shape`]) and the sessions'
-//! own totals.
-//!
-//! * `projects`: per project, sessions, tool time, calls, failures, cost.
-//! * `time`: tool time by shape (a shell command by program and verb, any
-//!   other tool by name), the most first.
-//! * `waiting`: time spent in wait loops (`sleep`, `until`, `while`), and
-//!   what the waits cost in model steps: waiting on a run is no waste, but
-//!   each wait call is one more step that re-reads the session's context,
-//!   so many short waits cost what one long one does not.
-//! * `failing`: shapes that keep failing, with their last error.
-//! * `rewritten`: files written whole again and again (throwaway scripts
-//!   an agent writes anew instead of keeping one).
-//! * `context`: what re-reading context costs each session: the tokens it
-//!   read back from cache against those it wrote out (and their price at
-//!   its model's rate, when its model is known), the most first: where a
-//!   handoff or a compact would have saved most.
-
 use super::lanes::project_of;
 use super::shape;
 use super::store::{Store, StoreError};
 use rusqlite::params;
 use serde::Serialize;
 
-/// Rows each list keeps.
 const LIST_MAX: usize = 15;
-/// A shape failing this often is listed as failing.
 const FAILING_MIN: i64 = 3;
-/// A file written whole this often is listed as rewritten.
 const REWRITTEN_MIN: i64 = 3;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -53,7 +31,6 @@ pub struct ProjectUse {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ShapeUse {
     pub tool: String,
-    /// Empty: the tool's calls of every kind.
     pub shape: String,
     pub calls: u64,
     pub ms: u64,
@@ -67,11 +44,7 @@ pub struct ShapeUse {
 pub struct Waiting {
     pub ms: u64,
     pub calls: u64,
-    /// Of all shell time.
     pub shell_ms: u64,
-    /// Context tokens the steps after the waits re-read, estimated as each
-    /// wait call times its session's context now; and their price where
-    /// the session's model is known.
     pub reread: u64,
     pub reread_usd: f64,
 }
@@ -85,11 +58,8 @@ pub struct Rewritten {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ContextTax {
-    /// Tokens read back from cache, and written out, across sessions.
     pub cache_read: u64,
     pub output: u64,
-    /// The cache reads of the sessions whose model is priced, in USD,
-    /// and those sessions' whole spend.
     pub cache_read_usd: f64,
     pub priced_cost_usd: f64,
     pub sessions: Vec<SessionTax>,
@@ -107,17 +77,13 @@ pub struct SessionTax {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_read_usd: Option<f64>,
     pub cost_usd: f64,
-    /// The context window in use now (tokens), when reported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<u64>,
 }
 
-/// The shell tools, as `tool_use` names them.
 const SHELLS: &str = "('Bash', 'shell', 'local_shell', 'exec_command', 'shell_command')";
 
 impl Store {
-    /// Where time and money went since `since` (of `host`, else every
-    /// hub's this store holds; of `project`, else all).
     pub fn insights(
         &self,
         since: i64,
@@ -125,7 +91,6 @@ impl Store {
         project: Option<&str>,
     ) -> Result<Insights, StoreError> {
         let conn = self.connection();
-        // Shell calls by shape; any other tool by name.
         let grouped = format!(
             "SELECT tool, CASE WHEN tool IN {SHELLS} THEN shape ELSE '' END AS kind,
                     SUM(calls), SUM(ms), SUM(errors), COUNT(DISTINCT host || '|' || session),
@@ -246,7 +211,6 @@ impl Store {
             .filter_map(Result::ok)
             .collect();
 
-        // Cost and context, from each session's totals.
         let mut context = ContextTax::default();
         let mut sessions = conn.prepare_cached(
             "SELECT host, session, cost, json_extract(snap, '$.dir'), json_extract(snap, '$.label'),
@@ -288,7 +252,6 @@ impl Store {
                 continue;
             };
             let output = output.map_or(0, |o| o.max(0) as u64);
-            // `claude-opus-5-5[1m]`: the model is what is priced.
             let rate = cache_read_rate(model.as_deref());
             let read_usd = rate.map(|rate| read as f64 * rate / 1_000_000.0);
             context.cache_read += read;
@@ -329,11 +292,8 @@ impl Store {
     }
 }
 
-/// What a wait loop is called in the lists.
 const WAIT_LABEL: &str = "wait loop";
 
-/// A model's cache-read price per million tokens (`claude-opus-5-5[1m]`:
-/// the model is what is priced).
 fn cache_read_rate(model: Option<&str>) -> Option<f64> {
     model
         .map(|m| m.split('[').next().unwrap_or(m))

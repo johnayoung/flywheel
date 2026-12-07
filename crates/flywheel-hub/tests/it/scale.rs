@@ -1,9 +1,3 @@
-//! Pushes stay bounded under bursts: a burst of list changes (each would
-//! make every browser re-list every workspace and session) reaches an
-//! events client as a few paced `sessions` signals -- the last after the
-//! burst, so nothing is missed -- each a constant-size message carrying no
-//! list.
-
 use crate::support;
 
 use flywheel_hub::server::SESSIONS_PUSH_INTERVAL;
@@ -24,7 +18,6 @@ async fn a_burst_of_list_changes_reaches_events_clients_as_few_paced_signals() {
     std::fs::create_dir_all(&repo).unwrap();
     let mut options = HubOptions::new(dir.path().join("state"));
     options.default_shell = vec!["/bin/sh".into()];
-    // Hermetic: never the developer's ~/.claude, ~/.codex, or ~/code.
     options.claude_config_dir = Some(dir.path().join("claude-config"));
     options.codex_home = Some(dir.path().join("codex-home"));
     options.import_root = Some(dir.path().join("home/code"));
@@ -73,17 +66,11 @@ async fn a_burst_of_list_changes_reaches_events_clients_as_few_paced_signals() {
         .headers_mut()
         .insert("authorization", format!("Bearer {token}").parse().unwrap());
     let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-    // The snapshot first; then let the creations' own pushes pass.
     let first = timeout(Duration::from_secs(10), ws.next()).await.unwrap();
     assert!(matches!(first, Some(Ok(Message::Text(ref t))) if t.contains("snapshot")));
     let settle = Instant::now() + 2 * SESSIONS_PUSH_INTERVAL;
     while let Ok(Some(_)) = tokio::time::timeout_at(settle.into(), ws.next()).await {}
 
-    // Read the socket while the burst runs: each `sessions` signal is
-    // answered the way a browser answers it, by fetching the session, so
-    // what a client last saw is known. (Reading only after the burst would
-    // pass with no trailing push at all: the first rename's immediate one
-    // would still be queued.)
     let (burst_done, mut burst_done_rx) = oneshot::channel::<()>();
     let reader = {
         let http = http.clone();
@@ -136,9 +123,6 @@ async fn a_burst_of_list_changes_reaches_events_clients_as_few_paced_signals() {
         })
     };
 
-    // 40 renames, each a list change; spaced so the burst spans several
-    // pacing intervals and its last rename lands inside one (where only
-    // the trailing push can carry it).
     const RENAMES: usize = 40;
     let started = Instant::now();
     for n in 1..=RENAMES {
@@ -157,20 +141,15 @@ async fn a_burst_of_list_changes_reaches_events_clients_as_few_paced_signals() {
         .expect("reader finished")
         .unwrap();
 
-    // Paced: at most one per interval over the burst, plus the trailing
-    // one (one per rename without pacing).
     let bound = 2 + (burst.as_millis() / SESSIONS_PUSH_INTERVAL.as_millis()) as usize;
     assert!(
         signals.len() >= 2 && signals.len() <= bound && signals.len() < RENAMES,
         "{} sessions pushes for {RENAMES} renames in {burst:?} (bound {bound})",
         signals.len()
     );
-    // Each is the bare signal (the list is fetched, never pushed).
     for (_, text, _) in &signals {
         assert_eq!(text, r#"{"type":"sessions"}"#);
     }
-    // Nothing is lost: what a client fetched after the last signal is the
-    // final state (without the trailing push it is a rename mid-burst).
     let (_, _, last_name) = signals.last().unwrap();
     assert_eq!(
         last_name,
@@ -178,7 +157,6 @@ async fn a_burst_of_list_changes_reaches_events_clients_as_few_paced_signals() {
         "the last sessions push left a client with a stale list: {:?}",
         signals.iter().map(|(_, _, n)| n).collect::<Vec<_>>()
     );
-    // Paced in time too: consecutive pushes are an interval apart.
     for pair in signals.windows(2) {
         let gap = pair[1].0 - pair[0].0;
         assert!(

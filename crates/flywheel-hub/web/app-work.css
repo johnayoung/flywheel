@@ -1,11 +1,3 @@
-/* flywheel hub -- Work (work.js): what one agent session is working on,
- * from its telemetry. A drawer over the terminal (the commands drawer's
- * frame; a full-screen sheet on phones) and the same content in a
- * read-only sheet. The fleet board (app-fleet.css) shares the status
- * word, the meter, and the small tags.
- * Loaded after app-drawers.css, in index.html's order. */
-
-/* --- shared with the fleet board ------------------------------------------- */
 .wk-status { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: .1rem .6rem; min-width: 0; }
 .wk-status-word { display: inline-flex; align-items: center; gap: .5rem; }
 .wk-status-word b { font-size: 10px; font-weight: 600; letter-spacing: .14em; text-transform: uppercase; color: var(--ink-2); }
@@ -30,16 +22,13 @@
   white-space: nowrap;
 }
 .wk-rev { flex: none; color: var(--brass); font: 400 10px/1.5 var(--mono); letter-spacing: .04em; text-transform: none; white-space: nowrap; }
-/* On a sheet the dot's ring is the sheet's ground. */
 .sheet .dot { box-shadow: 0 0 0 2px var(--bg-3); }
 .sheet .dot.agent-done { box-shadow: 0 0 0 2px var(--bg-3), 0 0 0 3.5px var(--brass); }
 
-/* --- the frame ----------------------------------------------------------------- */
 .wk-drawer .cmd-head { gap: .6rem; padding-bottom: .7rem; border-bottom: 1px solid var(--rule-2); }
 .wk-drawer .cmd-head > .icon { flex: none; }
 .wk-drawer .cmd-title, .wk-sheet-title { min-width: 0; }
 .wk-drawer .cmd-title h2, .wk-sheet-title h2 { overflow-wrap: anywhere; }
-/* A session's name, as every title that is one (app-dialogs.css). */
 #wk-title, #wkd-title {
   font-family: var(--mono);
   font-size: 1.3rem;
@@ -77,7 +66,6 @@
 .wk-empty { padding-left: 0; padding-right: 0; }
 .wk-error { overflow-wrap: anywhere; }
 
-/* --- the summary strip ----------------------------------------------------- */
 .wk-facts { grid-template-columns: 4.6rem minmax(0, 1fr); margin-top: .8rem; font-size: 11px; }
 .wk-facts dd { color: var(--ink); }
 .wk-facts .wk-ctx { align-items: baseline; }
@@ -85,10 +73,8 @@
 .wk-dim { color: var(--ink-3); }
 .wk-bad { color: var(--alert); }
 .wk-mono { font-family: var(--term); }
-/* The path keeps its slashes in place under direction: rtl. */
 .wk-dir::before, .wk-dir::after { content: "\200e"; }
 
-/* --- the plan -------------------------------------------------------------- */
 .wk-plan h3, .wk-work h3 { flex-wrap: wrap; margin-bottom: .45rem; }
 .wk-plan-bar .wk-bar { display: block; width: auto; }
 .wk-plan-bar .wk-bar i { background: var(--ink-2); }
@@ -116,7 +102,6 @@
 .wk-subplan { margin-top: .3rem; }
 .wk-subplan-head { display: flex; align-items: baseline; gap: .5rem; }
 
-/* A status mark: a plan item's, a tool call's. */
 .wk-mark {
   display: inline-grid;
   place-items: center;
@@ -138,7 +123,6 @@
 .wk-mark.running { border: 0; }
 .wk-mark.running .dot { width: .4rem; height: .4rem; box-shadow: none; }
 
-/* --- the tree: turns, their subagents, their calls ------------------------- */
 .wk-st { flex: none; font-size: 9.5px; letter-spacing: .12em; text-transform: uppercase; color: var(--ink-3); white-space: nowrap; }
 .wk-st.active { color: var(--signal); }
 .wk-st.failed, .wk-st.error, .wk-st.denied { color: var(--alert); }
@@ -190,7 +174,6 @@
 .wk-stray { margin-top: .6rem; }
 .wk-stray .wk-calls { margin-left: 0; }
 
-/* --- a turn's digest: its calls on its clock, where the time went ---------- */
 .wk-turn-digest { margin: -.1rem 0 .45rem 1.25rem; display: grid; gap: .3rem; min-width: 0; }
 .wk-strip { position: relative; height: 10px; background: var(--bg-3); border: 1px solid var(--rule); overflow: hidden; }
 .wk-seg { position: absolute; top: 0; bottom: 0; background: var(--st, var(--ink-3)); opacity: .9; }
@@ -221,7 +204,6 @@
 .wk-end.full { max-height: 14rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: .35rem .5rem; border-left: 2px solid var(--rule-2); background: var(--bg); }
 .wk-end.bad { color: var(--alert); white-space: normal; overflow-wrap: anywhere; }
 
-/* --- the live map (map.js) ------------------------------------------------- */
 .wk-map-toggle {
   flex: none; align-self: center; margin-left: auto;
   padding: .2rem .55rem; border: 1px solid var(--rule-2); background: none;
@@ -275,7 +257,6 @@
 .mp-err text { fill: var(--bg); font-size: 7.5px; font-weight: 700; text-anchor: middle; }
 .mp-pulse { fill: var(--signal); pointer-events: none; }
 .mp-pulse.back { fill: none; stroke: var(--signal); stroke-width: 1.4; }
-/* station colours (also the digest's) for the stations the strip lacks */
 .st-model { --st: var(--ink-2); }
 .mp-node.st-wait { stroke: var(--brass); stroke-dasharray: 2 2; }
 .st-tools { --st: color-mix(in srgb, var(--ink) 55%, transparent); }
@@ -336,7 +317,6 @@
   .mp-pn-at { display: none; }
 }
 
-/* --- phones: full-screen sheets, thumb-sized controls ----------------------- */
 @media (max-width: 760px) {
   .wk-drawer .cmd-head { padding: .6rem .8rem .6rem; }
   .wk-body, .wk-sheet .wk-body { padding: 0 .8rem calc(1rem + env(safe-area-inset-bottom)); }

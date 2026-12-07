@@ -1,6 +1,3 @@
-//! `fw hub holds` (what waits on you, grouped; answer one or a group) and
-//! `fw hub decisions` (every answer kept): see [`crate::holds`].
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::query_escape;
 use crate::util::{fail, parse_duration, print_json};
@@ -62,7 +59,6 @@ pub(crate) struct DecisionsArgs {
     endpoint: EndpointArgs,
 }
 
-/// A non-empty string field.
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value
         .get(key)
@@ -70,7 +66,6 @@ fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-/// `--since` as Unix ms.
 fn since_ms(raw: &str, now: i64) -> Result<i64, String> {
     if let Ok(at) = chrono::DateTime::parse_from_rfc3339(raw.trim()) {
         return Ok(at.timestamp_millis());
@@ -160,8 +155,6 @@ fn print_decisions(out: &mut dyn Write, found: &Value) {
     }
 }
 
-/// The hold ids `names` stands for: an id as is, a number as the group
-/// listed with it (1-based).
 fn resolve_holds(names: &[String], groups: &[Value]) -> Result<Vec<String>, String> {
     let mut ids = Vec::new();
     for name in names {

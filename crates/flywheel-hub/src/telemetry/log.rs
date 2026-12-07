@@ -1,21 +1,3 @@
-//! The event log: every row of the telemetry store, in the order it
-//! reached this hub, read by cursor and filter (`fw hub tail`, `fw hub
-//! wait --fleet`, the events socket's resume, watches).
-//!
-//! One log, not a second store: the `events` table already is append-only,
-//! keyed by an arrival-ordered row id (the forwarder's cursor), committed
-//! in batches, pruned at [`super::RETENTION_DAYS`], and forwarded to a
-//! collector, whose own log is therefore the fleet's. Folded into it: what
-//! agents did (telemetry), label changes, and every hub lifecycle event
-//! (`What::Hub`: `status.changed`, `review.*`, `queue.*`, `decision.made`,
-//! ...; one about no session is filed under [`super::HUB_SCOPE`]). An
-//! event that moved its session's fleet status carries that status
-//! (`state`), so a state filter matches transitions, not every row.
-//!
-//! A cursor is opaque: this store's epoch (random, made with the store)
-//! and a row id. A cursor from another store (or a wiped one) is refused,
-//! never read as this one's rows.
-
 use super::event::What;
 use super::store::{Store, StoreError};
 use crate::labels::Term;
@@ -23,13 +5,9 @@ use rusqlite::params;
 use serde::Serialize;
 use serde_json::Value;
 
-/// Most rows one read returns.
 pub const PAGE_MAX: usize = 1000;
-/// Rows one read looks through for matches before it answers with what
-/// it found (a selective filter over a busy log pages on).
 pub const SCAN_MAX: usize = 20_000;
 
-/// A position in the log: after row `at` of the store of `epoch`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
     pub epoch: u32,
@@ -41,7 +19,6 @@ impl Cursor {
         format!("{:08x}{:x}", self.epoch, self.at)
     }
 
-    /// A cursor this store gave out (`epoch`: the store's).
     pub fn parse(raw: &str, epoch: u32) -> Result<Self, String> {
         let raw = raw.trim();
         let bad = || format!("cursor {raw:?} is not one this hub gave out");
@@ -60,33 +37,20 @@ impl Cursor {
     }
 }
 
-/// What a read of the log selects. Empty lists select everything.
 #[derive(Debug, Clone, Default)]
 pub struct LogQuery {
-    /// Only rows after this row id (`None`: the newest `limit`).
     pub after: Option<i64>,
-    /// Only these sessions' rows (ids).
     pub sessions: Vec<String>,
-    /// Only rows that moved their session to one of these statuses.
     pub states: Vec<String>,
-    /// Only these kinds; a word without a dot names its family (`review`:
-    /// `review.*`).
     pub kinds: Vec<String>,
-    /// Only rows of sessions whose labels hold every term now, or (a
-    /// `labels.changed` row) held them before or after the change.
-    /// `fw.state` terms match the session's fleet status.
     pub labels: Vec<Term>,
-    /// Only one hub's rows.
     pub host: Option<String>,
-    /// Never these sessions' rows (a watch's owner).
     pub not_sessions: Vec<String>,
     pub limit: usize,
 }
 
-/// One row of the log.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LogRow {
-    /// The cursor just after this row.
     pub cursor: String,
     #[serde(skip)]
     pub at: i64,
@@ -95,35 +59,26 @@ pub struct LogRow {
     pub seq: u64,
     pub ts: i64,
     pub kind: String,
-    /// The status it moved its session to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     pub body: serde_json::Value,
-    /// The session's name and workspace on this hub (filled in by the hub
-    /// that owns it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
 }
 
-/// One read: its rows, and where the next read goes on from.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LogPage {
     pub events: Vec<LogRow>,
-    /// Past every row this read looked at (or the log's end): the next
-    /// read's `after`.
     pub cursor: String,
-    /// More rows past `cursor` were not looked at yet.
     pub more: bool,
-    /// The cursor asked for is older than anything the log still keeps.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub pruned: bool,
 }
 
-/// `kinds` as the store matches them: exact names and families.
 fn kind_matches(kinds: &[String], kind: &str) -> bool {
     kinds.is_empty()
         || kinds
@@ -132,13 +87,11 @@ fn kind_matches(kinds: &[String], kind: &str) -> bool {
 }
 
 impl Store {
-    /// The log's epoch (see [`Cursor`]).
     pub fn epoch(&self) -> Result<u32, StoreError> {
         let at = self.cursor("log.epoch")?;
         Ok(u32::try_from(at).unwrap_or(1))
     }
 
-    /// One read of the log.
     pub fn log(&self, query: &LogQuery) -> Result<LogPage, StoreError> {
         let conn = self.connection();
         let epoch = self.epoch()?;
@@ -152,8 +105,6 @@ impl Store {
             .is_some_and(|after| after > 0 && after + 1 < oldest);
         let (states, label_terms) = split_terms(&query.states, &query.labels);
         let json = |v: &[String]| serde_json::to_string(v).unwrap_or_else(|_| "[]".to_owned());
-        // The narrowing SQL can do from indexes; the rest (kind families,
-        // labels before a change) is checked row by row below.
         let sessions = json(&query.sessions);
         let not_sessions = json(&query.not_sessions);
         let states_json = json(&states);
@@ -244,9 +195,6 @@ impl Store {
                 pruned: false,
             });
         }
-        // Where the next read goes on: past the last match when the page
-        // filled, else past everything looked at (the end, when the scan
-        // did not fill).
         let (next, more) = match stopped_at {
             Some(at) => (at, true),
             None if looked >= scan => (last_looked.unwrap_or(after), true),
@@ -260,9 +208,6 @@ impl Store {
         })
     }
 
-    /// The sessions with rows after `after` (at most `max` rows looked
-    /// at; `None`: more than that), and whether any was a lifecycle row
-    /// (the session list itself changed).
     pub fn sessions_since(
         &self,
         host: &str,
@@ -298,8 +243,6 @@ impl Store {
     }
 }
 
-/// A query's states with its `fw.state` terms folded in, and the other
-/// label terms.
 fn split_terms(states: &[String], terms: &[Term]) -> (Vec<String>, Vec<Term>) {
     let mut states = states.to_vec();
     for term in terms.iter().filter(|t| t.key == crate::labels::STATE) {
@@ -323,15 +266,12 @@ fn split_terms(states: &[String], terms: &[Term]) -> (Vec<String>, Vec<Term>) {
     (states, rest)
 }
 
-/// Each session's labels, read once per log read.
 #[derive(Default)]
 struct LabelCache {
     labels: std::collections::HashMap<(String, String), crate::labels::Labels>,
 }
 
 impl LabelCache {
-    /// Whether `row`'s session holds `terms` now, or (a label change) held
-    /// them on either side of it.
     fn holds(&mut self, store: &Store, row: &LogRow, terms: &[Term]) -> Result<bool, StoreError> {
         let key = (row.host.clone(), row.session.clone());
         if !self.labels.contains_key(&key) {
@@ -341,8 +281,6 @@ impl LabelCache {
         Ok(Self::holds_with(row, terms, &self.labels[&key]))
     }
 
-    /// Whether `terms` hold for a session whose labels are `now`, or (a
-    /// label change) held on either side of `row`.
     fn holds_with(row: &LogRow, terms: &[Term], now: &crate::labels::Labels) -> bool {
         if crate::labels::matches(terms, now, None) {
             return true;
@@ -367,8 +305,6 @@ impl LabelCache {
 }
 
 impl LogQuery {
-    /// Whether `row` matches, its session's labels being `labels` now
-    /// (what [`Store::log`] selects, for one row in memory).
     pub fn matches(&self, row: &LogRow, labels: &crate::labels::Labels) -> bool {
         let (states, terms) = split_terms(&self.states, &self.labels);
         if (!self.sessions.is_empty() && !self.sessions.contains(&row.session))
@@ -385,7 +321,6 @@ impl LogQuery {
     }
 }
 
-/// A value in a word: a string as is, `-` for null, `..` for nesting.
 fn scalar(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -395,8 +330,6 @@ fn scalar(value: &Value) -> String {
     }
 }
 
-/// A body in one short line: its plain fields, the session object left
-/// out (the line names it).
 pub fn summary(body: &Value) -> String {
     let Some(map) = body.as_object() else {
         return String::new();

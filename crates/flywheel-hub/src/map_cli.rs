@@ -1,11 +1,3 @@
-//! `fw hub map [WORKSPACE]`: the living map in a terminal (see
-//! [`crate::map`]): a repo's components by layer, the work in flight on
-//! each (witnessed stage, session), import cycles, and components two
-//! sessions change at once. `--replay N` derives the map at each of the
-//! last N commits of a local repo, and `--diff BASE` what HEAD did to the
-//! structure since it left BASE, failing on a new import cycle (both need
-//! no hub).
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::{query_escape, resolve};
 use crate::util::Canonical;
@@ -85,7 +77,6 @@ fn run(args: &MapArgs, out: &mut dyn Write) -> Result<i32, String> {
         } else {
             print_replay(out, &steps);
         }
-        // Off the map is the failure this checks for.
         return Ok(i32::from(steps.iter().any(|s| !s.unplaced.is_empty())));
     }
     let conn = Endpoint::resolve(&args.endpoint)?;
@@ -114,8 +105,6 @@ fn run(args: &MapArgs, out: &mut dyn Write) -> Result<i32, String> {
     Ok(0)
 }
 
-/// The workspace with the innermost folder holding the current directory,
-/// and that folder's index.
 pub(crate) fn here(workspaces: &[Value]) -> Result<(String, Option<usize>), String> {
     workspaces
         .iter()
@@ -128,8 +117,6 @@ pub(crate) fn here(workspaces: &[Value]) -> Result<(String, Option<usize>), Stri
         .ok_or_else(|| "no workspace holds this directory: name one (fw hub ws ls)".to_owned())
 }
 
-/// The innermost of `workspace`'s folders holding the current directory:
-/// (its path's length, its index).
 fn holding(workspace: &Value) -> Option<(usize, usize)> {
     let cwd = std::env::current_dir().ok()?;
     let cwd = cwd.canonical().unwrap_or(cwd);
@@ -254,7 +241,6 @@ fn print_map(out: &mut dyn Write, view: &Value, all: bool) {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        // A crate root that re-exports joins most of its modules in one.
         let shown = names.len().min(6);
         let more = if names.len() > shown {
             format!(" <-> ... ({} components)", names.len())

@@ -1,17 +1,3 @@
-//! Multiple machines: the other hubs this one shows beside its own
-//! (`fw hub machine add|ls|rm|test`, the UI's machines).
-//!
-//! A machine is a name, the remote hub's base URL, and a **peer
-//! credential** minted on that hub (`fw hub peer issue`, see
-//! [`crate::peers`]) -- never its token. This hub keeps them in
-//! [`MACHINES_FILE`] (0600) and proxies the browser's traffic to them under
-//! `/m/<name>/api/...` (HTTP and WebSockets, `server/proxy.rs`), so the
-//! browser only ever talks to its own origin and never holds a remote's
-//! credential. The proxy reaches nothing but a registered machine's base
-//! URL ([`Machine::target`]). https machines are verified against the
-//! system roots, or against a pinned SHA-256 certificate fingerprint (a
-//! self-signed hub).
-
 use crate::auth::{unix_now, write_private};
 use crate::net::Socket;
 use serde::{Deserialize, Serialize};
@@ -24,30 +10,17 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use url::Url;
 
-/// The machines file inside the state dir.
 pub const MACHINES_FILE: &str = "machines.json";
-/// Machines kept at once.
 pub const MAX_MACHINES: usize = 32;
-/// Longest machine name.
 const MAX_NAME: usize = 32;
-/// Connecting (TCP, TLS, WebSocket handshake) to a machine.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// One proxied REST call (review actions run git and gh there).
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(120);
-/// A probe (`whoami`, `test`).
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Largest WebSocket message from a machine (a hub sends at most 256 KiB).
 const WS_MAX_MESSAGE: usize = 4 * 1024 * 1024;
-/// After a machine refused its credential, how long the proxy answers for
-/// it without asking (each refusal counts against this hub's address in
-/// the machine's failure limit).
 pub const REFUSED_BACKOFF: Duration = Duration::from_secs(90);
-/// This hub's id file inside the state dir (`whoami`'s `hub_id`).
 pub const HUB_ID_FILE: &str = "hub-id";
-/// Largest probe answer (`whoami`, minting, revoking) read from a machine.
 const MAX_PROBE_BODY: usize = 1024 * 1024;
 
-/// Machine registry failures.
 #[derive(Debug, thiserror::Error)]
 pub enum MachineError {
     #[error("{0}")]
@@ -64,27 +37,19 @@ pub enum MachineError {
     },
 }
 
-/// What is stored per machine (0600; the credential is never sent to a
-/// browser).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MachineRecord {
     pub name: String,
-    /// The remote hub's origin (`https://box.tailnet.ts.net`).
     pub url: String,
-    /// The peer credential minted on it.
     pub credential: String,
-    /// Pinned SHA-256 fingerprint of its TLS certificate (lowercase hex).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
-    /// The peer it is on the remote (id and name), for `machine ls`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_name: Option<String>,
-    /// The remote hub's id (`whoami`): one hub is registered once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_id: Option<String>,
-    /// Unix seconds.
     pub added: u64,
 }
 
@@ -103,8 +68,6 @@ struct MachinesFile {
     machines: Vec<MachineRecord>,
 }
 
-/// A machine name: 1-32 of `[a-z0-9-]`, starting with a letter or digit;
-/// `local` is this hub.
 pub fn validate_machine_name(raw: &str) -> Result<String, MachineError> {
     let name = raw.trim();
     let ok = !name.is_empty()
@@ -126,8 +89,6 @@ pub fn validate_machine_name(raw: &str) -> Result<String, MachineError> {
     Ok(name.to_owned())
 }
 
-/// A machine's base URL: an http(s) origin (no path, query, or
-/// credentials), normalized without a trailing slash.
 pub fn parse_machine_url(raw: &str) -> Result<Url, MachineError> {
     let bad = |why: &str| MachineError::Invalid(format!("machine URL {raw:?}: {why}"));
     if !raw.contains("://") {
@@ -152,9 +113,6 @@ pub fn parse_machine_url(raw: &str) -> Result<Url, MachineError> {
     Ok(url)
 }
 
-/// A pinned certificate fingerprint: 64 hex digits, colons and a `sha256:`
-/// prefix allowed (`openssl x509 -fingerprint -sha256` prints
-/// `AB:CD:...`); normalized to lowercase hex.
 pub fn parse_fingerprint(raw: &str) -> Result<String, MachineError> {
     let trimmed = raw.trim();
     let trimmed = trimmed
@@ -171,7 +129,6 @@ pub fn parse_fingerprint(raw: &str) -> Result<String, MachineError> {
     Ok(hex.to_ascii_lowercase())
 }
 
-/// `AB:CD:...` (as openssl prints it).
 pub fn display_fingerprint(hex: &str) -> String {
     hex.as_bytes()
         .chunks(2)
@@ -180,13 +137,11 @@ pub fn display_fingerprint(hex: &str) -> String {
         .join(":")
 }
 
-/// This machine's host name (`whoami`, a default peer name).
 #[cfg(windows)]
 pub fn host_name() -> String {
     crate::sys::hostname().unwrap_or_default()
 }
 
-/// This machine's host name (`whoami`, a default peer name).
 #[cfg(unix)]
 pub fn host_name() -> String {
     let mut name = [0u8; 256];
@@ -198,10 +153,6 @@ pub fn host_name() -> String {
     String::from_utf8_lossy(&name[..end]).into_owned()
 }
 
-// --- TLS --------------------------------------------------------------------
-
-/// A machine's TLS: the system roots, or the pinned fingerprint (its own
-/// certificate, or the CA it chains to -- a hub's `fw hub tls ca`).
 fn tls_config(
     pin: Option<&str>,
     observed: Arc<Mutex<Option<String>>>,
@@ -214,45 +165,31 @@ fn tls_config(
     )
 }
 
-// --- one machine --------------------------------------------------------------
-
-/// How this hub last fared with a machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkState {
-    /// Not tried since this hub started.
     Unknown,
     Online,
-    /// Unreachable (connect, TLS, timeout, 5xx from a proxy in front).
     Offline,
-    /// It refused the credential (revoked?).
     Refused,
 }
 
-/// [`LinkState`] with its details, as `GET /api/machines` shows it.
 #[derive(Debug, Clone, Serialize)]
 pub struct LinkStatus {
     pub state: LinkState,
-    /// Unix seconds of the last change.
     pub since: u64,
     pub error: Option<String>,
-    /// The remote's flywheel version and host name (from `whoami`).
     pub version: Option<String>,
     pub host: Option<String>,
-    /// The SHA-256 fingerprint the remote last presented (https).
     pub presented_fingerprint: Option<String>,
     #[serde(skip)]
     refused_at: Option<Instant>,
 }
 
-/// Why a machine could not be used.
 #[derive(Debug, Clone)]
 pub enum LinkError {
-    /// Not reachable (or not TLS-verifiable); the message says which.
     Unreachable(String),
-    /// It answered 401: the credential is not (any longer) valid there.
     Refused(String),
-    /// The request itself is not proxyable (outside `/api`).
     Invalid(String),
 }
 
@@ -264,7 +201,6 @@ impl std::fmt::Display for LinkError {
     }
 }
 
-/// What `GET /api/whoami` on a hub says.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Whoami {
     pub scope: String,
@@ -272,16 +208,13 @@ pub struct Whoami {
     pub version: String,
     #[serde(default)]
     pub host: String,
-    /// The hub's id (stable across restarts; absent on older hubs).
     #[serde(default)]
     pub hub_id: Option<String>,
 }
 
-/// A registered machine and its connection to the remote hub.
 pub struct Machine {
     record: MachineRecord,
     base: Url,
-    /// Unique per registration (a re-added name is a new machine).
     epoch: u64,
     http: reqwest::Client,
     tls: Option<Arc<rustls::ClientConfig>>,
@@ -301,7 +234,6 @@ impl std::fmt::Debug for Machine {
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 impl Machine {
-    /// A connection for `record` (validated: name, URL, fingerprint).
     pub fn new(record: MachineRecord) -> Result<Self, MachineError> {
         let name = validate_machine_name(&record.name)?;
         let base = parse_machine_url(&record.url)?;
@@ -386,8 +318,6 @@ impl Machine {
         self.epoch
     }
 
-    /// Whether `other` reaches the same hub: the same URL, or the same hub
-    /// id or peer id learned from `whoami`.
     pub fn same_hub(&self, other: &Machine) -> bool {
         let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
         self.record.url == other.record.url
@@ -402,8 +332,6 @@ impl Machine {
             .clone()
     }
 
-    /// The machine's view for the API and `machine ls` (never the
-    /// credential).
     pub fn view(&self) -> Value {
         let status = self.status();
         serde_json::json!({
@@ -420,9 +348,6 @@ impl Machine {
         })
     }
 
-    /// The URL `path_and_query` (`/api/...`) names on this machine -- and
-    /// only on it: whatever the path, the result has this machine's
-    /// scheme, host, and port, and stays under `/api` (the SSRF guard).
     pub fn target(&self, path_and_query: &str) -> Result<Url, LinkError> {
         let invalid = |why: &str| LinkError::Invalid(format!("not proxyable: {why}"));
         if !(path_and_query == "/api" || path_and_query.starts_with("/api/"))
@@ -472,8 +397,6 @@ impl Machine {
         }
     }
 
-    /// While the machine recently refused the credential, the refusal
-    /// (without asking it again).
     pub fn held_refusal(&self) -> Option<LinkError> {
         let status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
         let at = status.refused_at?;
@@ -518,9 +441,6 @@ impl Machine {
         LinkError::Unreachable(message)
     }
 
-    /// Send a request to `path_and_query` on the machine with its peer
-    /// credential; records how it went. A 401 is [`LinkError::Refused`];
-    /// every other answer is the caller's.
     pub async fn send(
         &self,
         method: reqwest::Method,
@@ -550,8 +470,6 @@ impl Machine {
         outcome
     }
 
-    /// `POST` an encoded body (`Content-Encoding: encoding`) to
-    /// `path_and_query` with the peer credential, as [`Machine::send`].
     pub async fn send_encoded(
         &self,
         path_and_query: &str,
@@ -580,7 +498,6 @@ impl Machine {
         outcome
     }
 
-    /// `GET /api/whoami` there: what the credential is on the machine.
     pub async fn whoami(&self) -> Result<Whoami, LinkError> {
         let response = self
             .send(reqwest::Method::GET, "/api/whoami", None, PROBE_TIMEOUT)
@@ -611,8 +528,6 @@ impl Machine {
         Ok(who)
     }
 
-    /// `POST /api/peers` there, with the credential this machine was made
-    /// with (the remote's token, used once): a fresh peer credential.
     pub async fn mint_peer(&self, name: &str) -> Result<(crate::peers::PeerInfo, String), String> {
         let body =
             serde_json::to_vec(&serde_json::json!({ "name": name })).map_err(|e| e.to_string())?;
@@ -655,7 +570,6 @@ impl Machine {
         Ok((minted.peer, minted.credential))
     }
 
-    /// `DELETE /api/peer` there: the credential revokes itself.
     pub async fn revoke_self(&self) -> Result<(), LinkError> {
         let response = self
             .send(reqwest::Method::DELETE, "/api/peer", None, PROBE_TIMEOUT)
@@ -675,9 +589,6 @@ impl Machine {
         }
     }
 
-    /// Open the WebSocket at `path_and_query` (`/api/events?client=...`,
-    /// `/api/sessions/{id}/ws`) on the machine. A refused handshake keeps
-    /// the machine's answer: `Err(Ok((status, body)))`.
     pub async fn websocket(
         &self,
         path_and_query: &str,
@@ -724,8 +635,6 @@ impl Machine {
     }
 }
 
-/// A response's body, refused once it passes `limit` bytes (a machine
-/// cannot fill this hub's memory).
 pub async fn read_capped(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
     if response
         .content_length()
@@ -752,15 +661,10 @@ fn looks_like_tls(why: &str) -> bool {
     why.contains("certificate") || why.contains("tls") || why.contains("unknownissuer")
 }
 
-// --- the registry -------------------------------------------------------------
-
-/// This hub's machines, persisted in the state dir.
 pub struct Machines {
     state_dir: PathBuf,
-    /// This hub's own id (`whoami`), kept in [`HUB_ID_FILE`].
     hub_id: String,
     machines: RwLock<Vec<Arc<Machine>>>,
-    /// Why the file could not be read (then nothing is saved over it).
     broken: Option<String>,
     changes: watch::Sender<u64>,
 }
@@ -774,8 +678,6 @@ impl std::fmt::Debug for Machines {
 }
 
 impl Machines {
-    /// The machines recorded in `state_dir`. An unreadable file leaves the
-    /// registry empty and read-only (said on stderr and by every change).
     pub fn load(state_dir: &Path) -> Self {
         let path = state_dir.join(MACHINES_FILE);
         let (machines, broken) = match read_records(&path) {
@@ -804,8 +706,6 @@ impl Machines {
         }
     }
 
-    /// This hub's id: a hub refuses to register itself, and one hub is
-    /// registered once.
     pub fn hub_id(&self) -> &str {
         &self.hub_id
     }
@@ -817,7 +717,6 @@ impl Machines {
             .clone()
     }
 
-    /// The machine whose hub has id `hub_id` (as its `whoami` said).
     pub fn by_hub_id(&self, hub_id: &str) -> Option<Arc<Machine>> {
         self.list()
             .into_iter()
@@ -828,12 +727,10 @@ impl Machines {
         self.list().into_iter().find(|m| m.name() == name)
     }
 
-    /// Whether the machine registered as `epoch` still is.
     pub fn alive(&self, epoch: u64) -> bool {
         self.list().iter().any(|m| m.epoch() == epoch)
     }
 
-    /// Bumped on every add and remove.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
     }
@@ -847,7 +744,6 @@ impl Machines {
         }
     }
 
-    /// Register `machine` (its name must be free) and save.
     pub fn insert(&self, machine: Machine) -> Result<Arc<Machine>, MachineError> {
         self.writable()?;
         let machine = Arc::new(machine);
@@ -877,9 +773,6 @@ impl Machines {
         Ok(machine)
     }
 
-    /// Swap machine `name`'s registration for `machine` (same name: a new
-    /// credential, URL, or pin) and save; the old one, returned, is no
-    /// longer alive (its proxied sockets close).
     pub fn replace(&self, machine: Machine) -> Result<Arc<Machine>, MachineError> {
         self.writable()?;
         let machine = Arc::new(machine);
@@ -911,8 +804,6 @@ impl Machines {
         Ok(old)
     }
 
-    /// The registered machine that is the same hub as `machine` would be
-    /// (same URL, hub id, or peer there), if any (besides `except`).
     pub fn duplicate_of(&self, machine: &Machine, except: Option<&str>) -> Option<String> {
         self.list()
             .iter()
@@ -920,7 +811,6 @@ impl Machines {
             .map(|m| m.name().to_owned())
     }
 
-    /// Forget machine `name` and save.
     pub fn remove(&self, name: &str) -> Result<Arc<Machine>, MachineError> {
         self.writable()?;
         let removed = {
@@ -975,7 +865,6 @@ fn read_records(path: &Path) -> Result<Vec<MachineRecord>, MachineError> {
         })
 }
 
-/// A fresh record (now).
 pub fn record(name: &str, url: &str, credential: &str, fingerprint: Option<&str>) -> MachineRecord {
     MachineRecord {
         name: name.to_owned(),
@@ -996,8 +885,6 @@ fn duplicate(name: &str) -> MachineError {
     ))
 }
 
-/// This hub's id in `state_dir` (made on first use). Unreadable or
-/// unwritable: a fresh one for this process.
 pub(crate) fn load_hub_id(state_dir: &Path) -> String {
     let path = state_dir.join(HUB_ID_FILE);
     if let Ok(text) = fs::read_to_string(&path) {
@@ -1045,7 +932,6 @@ mod tests {
         assert_eq!(parse_fingerprint(&format!("sha256:{hex}")).unwrap(), hex);
         assert!(parse_fingerprint("abcd").is_err());
         assert!(display_fingerprint(&hex).starts_with("AB:AB:"));
-        // A pin on a plain-http machine pins nothing: refused.
         assert!(Machine::new(record("box", "http://x:1", "c", Some(&hex))).is_err());
     }
 
@@ -1076,7 +962,6 @@ mod tests {
             match m.target(bad) {
                 Err(LinkError::Invalid(_)) => {}
                 Ok(url) => {
-                    // What parses must still be this machine's API.
                     assert_eq!(url.host_str(), Some("127.0.0.1"), "{bad}");
                     assert!(url.path().starts_with("/api/"), "{bad} -> {url}");
                 }
@@ -1109,7 +994,6 @@ mod tests {
         let reloaded = Machines::load(dir.path());
         let b = reloaded.get("b").unwrap();
         assert_eq!(b.url(), "http://127.0.0.1:1");
-        // The view never carries the credential.
         assert!(!b.view().to_string().contains("fwpeer_a_b"));
         assert!(!format!("{b:?}").contains("fwpeer_a_b"));
         let epoch = b.epoch();
@@ -1119,8 +1003,6 @@ mod tests {
         assert!(Machines::load(dir.path()).list().is_empty());
     }
 
-    /// An answer past the limit is refused, announced (Content-Length) or
-    /// streamed (chunked) -- never held whole.
     #[tokio::test]
     async fn answers_past_the_limit_are_refused() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1149,7 +1031,6 @@ mod tests {
                         b"\r\n".to_vec(),
                     ]
                     .concat();
-                    // Far past the limit, unless the reader stops.
                     for _ in 0..1024 {
                         if socket.write_all(&frame).await.is_err() {
                             break;

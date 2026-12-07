@@ -1,6 +1,3 @@
-//! A session's terminal WebSocket (`/api/sessions/{id}/ws`): the replay
-//! on attach, then output, input, resizes, and theme reports both ways.
-
 use super::deflate::Deflater;
 use super::{
     AppState, Client, CredentialWatch, LAGGED_SNAPSHOT_HISTORY, SNAPSHOT_FRAME,
@@ -27,21 +24,14 @@ use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 use tokio::time::Instant;
 
-/// Options a terminal socket's URL may carry (all optional): see the
-/// module docs of `server.rs` and docs/hub/api.md.
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct TermQuery {
-    /// `2`: offsets, resume, frames, acks.
     proto: Option<u8>,
-    /// `1`: lite pacing from the start (`fps` updates a second at most).
     lite: Option<u8>,
     fps: Option<u32>,
-    /// `1`: deflated binary messages.
     z: Option<u8>,
-    /// Resume after output offset `since` of stream `epoch`.
     since: Option<u64>,
     epoch: Option<String>,
-    /// Names this viewer's input ids (1-64 of `[A-Za-z0-9_-]`).
     client: Option<String>,
 }
 
@@ -78,7 +68,6 @@ pub(super) async fn session_ws(
         Err(rejection) => return upgrade_refused(&rejection),
     };
     let shutdown = app.shutdown.clone();
-    // Taken before the credentials were checked (see `require_auth`).
     let credential = match credential {
         Some(axum::Extension(watch)) => watch,
         None => CredentialWatch::new(&app.hub),
@@ -94,8 +83,6 @@ pub(super) async fn session_ws(
                 send_timeout,
             };
             pump(socket, Arc::clone(&session), ends, &hub, &id, options).await;
-            // One viewer fewer: panes that follow another's size may now be
-            // the only viewer and fit themselves (re-list for `live.clients`).
             drop(session);
             hub.emit(HubEvent::Sessions);
         })
@@ -106,8 +93,6 @@ pub(super) async fn session_ws(
 enum ClientMessage {
     Input {
         data: String,
-        /// Protocol 2: this viewer key's input number (acknowledged; a
-        /// number taken already is dropped).
         id: Option<u64>,
     },
     Resize {
@@ -120,16 +105,11 @@ enum ClientMessage {
         cursor: String,
         ansi: Vec<String>,
     },
-    /// Pacing (protocol 2): lite updates at most `fps` a second, or the raw
-    /// stream; `paused` (lite): none until unpaused (a hidden pane).
     Mode {
         lite: bool,
         fps: Option<u32>,
         paused: Option<bool>,
     },
-    /// Protocol 2: answered with a `pong` (a browser cannot see WebSocket
-    /// pings; this is how it tells a link that went silent from one that
-    /// is only quiet).
     Ping,
 }
 
@@ -141,7 +121,6 @@ pub(super) fn exit_message(info: &ExitInfo) -> Message {
     )
 }
 
-/// Snapshot a session (and subscribe) off the async workers.
 pub(super) async fn attach(session: &Arc<PtySession>, history_budget: usize) -> Option<Attachment> {
     let session = Arc::clone(session);
     tokio::task::spawn_blocking(move || session.attach_with(history_budget))
@@ -149,17 +128,10 @@ pub(super) async fn attach(session: &Arc<PtySession>, history_budget: usize) -> 
         .ok()
 }
 
-/// A terminal focus-in or focus-out report, alone.
 fn is_focus_report(bytes: &[u8]) -> bool {
     bytes == b"\x1b[I" || bytes == b"\x1b[O"
 }
 
-/// Type client input. A protocol 2 viewer numbers its input (`n`): it is
-/// acknowledged once the session took it (or, the viewer naming itself
-/// with `key`, had it already: sent again after a drop, not typed twice);
-/// dropped, it is refused by id (`nack`; `retry` mid-handoff: the viewer
-/// sends it again and the next hub takes it). Returns false when the
-/// socket is gone.
 async fn forward_input(
     viewer: &mut Viewer,
     session: &PtySession,
@@ -168,10 +140,6 @@ async fn forward_input(
     (key, n): (Option<&str>, Option<u64>),
     bytes: Vec<u8>,
 ) -> bool {
-    // A browser's focus report (sent once a program asked for them) that
-    // reaches a terminal still in cooked mode -- an agent TUI enables
-    // focus reports before it takes the terminal raw -- would only be
-    // echoed onto the screen as `^[[I`.
     let typed = !(is_focus_report(&bytes) && session.echoes_input());
     let noted = typed.then(|| bytes.clone());
     let outcome = session.write_input(key.zip(n), typed.then_some(bytes));
@@ -182,7 +150,6 @@ async fn forward_input(
         }
     };
     match outcome {
-        // Here already: its ack was lost.
         None => match n {
             Some(n) => viewer.text(&ack(n, true)).await,
             None => true,
@@ -204,7 +171,6 @@ async fn forward_input(
             }
             let message = if outcome == WriteOutcome::HandingOff {
                 if n.is_some() {
-                    // Sent again once the next hub has the session.
                     return true;
                 }
                 "input dropped: the hub is handing over to a new process; type it again once reconnected"
@@ -218,25 +184,13 @@ async fn forward_input(
     }
 }
 
-/// Lite updates a second unless the viewer says otherwise.
 const LITE_FPS: u32 = 4;
-/// Most lite updates a second a viewer may ask for.
 const MAX_FPS: u32 = 30;
-/// A lite update sends the output since the last one as it came while it
-/// is at most this many bytes (exact, and as cheap as a frame), else a
-/// frame of what changed on screen.
 const LITE_RAW_MAX: usize = 1024;
-/// A lite viewer resuming gets the output it missed while it is at most
-/// this many bytes, else a frame (its scrollback keeps what it had).
 const LITE_RESUME_MAX: usize = 16 * 1024;
-/// Live events queued for a raw (protocol 2) viewer before it is behind:
-/// it then gets one update in their place (a frame when they are many
-/// bytes) and the raw stream from there.
 const BEHIND_EVENTS: usize = 64;
-/// A behind viewer's update is the raw output while it is at most this.
 const CATCH_UP_RAW_MAX: usize = 64 * 1024;
 
-/// A socket's options (from its URL).
 #[derive(Debug, Clone, Default)]
 struct Options {
     v2: bool,
@@ -296,12 +250,9 @@ fn clamp_fps(fps: Option<u32>) -> u32 {
     fps.unwrap_or(LITE_FPS).clamp(1, MAX_FPS)
 }
 
-/// How a viewer's output is paced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pace {
-    /// Every byte as it comes.
     Raw,
-    /// At most one update per `every`; none while `paused`.
     Lite { every: Duration, paused: bool },
 }
 
@@ -314,15 +265,10 @@ impl Pace {
     }
 }
 
-/// One viewer's socket, sending binary messages deflated when it asked.
 pub(super) struct Viewer {
     pub(super) socket: WebSocket,
     deflate: Option<Deflater>,
-    /// The exit was sent: it is heard once, whichever path (a snapshot, a
-    /// resume, the live stream, a catch-up) brought it.
     exit_said: bool,
-    /// How long one message may take to reach the socket
-    /// ([`super::ServerOptions::send_timeout`]).
     send_timeout: Duration,
 }
 
@@ -336,24 +282,18 @@ impl Viewer {
         }
     }
 
-    /// Send one message within the send timeout; false when the socket is
-    /// gone (or stalled).
     pub(super) async fn send(&mut self, message: Message) -> bool {
         write_within(self.send_timeout, self.socket.send(message)).await
     }
 
-    /// Flush within the send timeout.
     pub(super) async fn flush(&mut self) {
         write_within(self.send_timeout, self.socket.flush()).await;
     }
 
-    /// Close for a live handoff (see [`close_for_restart`]).
     pub(super) async fn close_for_restart(&mut self) {
         close_for_restart(&mut self.socket, self.send_timeout).await;
     }
 
-    /// Say that the process ended (once per socket); false when the
-    /// socket is gone.
     pub(super) async fn exit(&mut self, info: &ExitInfo) -> bool {
         if self.exit_said {
             return true;
@@ -362,7 +302,6 @@ impl Viewer {
         self.send(exit_message(info)).await
     }
 
-    /// Whether the exit was sent.
     pub(super) fn exited(&self) -> bool {
         self.exit_said
     }
@@ -379,8 +318,6 @@ impl Viewer {
         self.send(Message::Binary(payload)).await
     }
 
-    /// Output and resizes as they came; the output between two resizes
-    /// in one message.
     async fn items(&mut self, items: Vec<RecentItem>) -> bool {
         let mut run: Vec<u8> = Vec::new();
         for item in items {
@@ -401,7 +338,6 @@ impl Viewer {
         run.is_empty() || self.binary(Bytes::from(run)).await
     }
 
-    /// What brings the viewer to offset `seq`.
     async fn update(&mut self, update: Update, seq: u64) -> bool {
         match update {
             Update::Current => true,
@@ -419,9 +355,6 @@ impl Viewer {
         }
     }
 
-    /// A snapshot (its header -- with the offset and stream on protocol 2,
-    /// `v2` -- then its bytes) and the exit when there is one; returns the
-    /// live receiver. The snapshot is released once sent.
     pub(super) async fn snapshot(
         &mut self,
         attachment: Attachment,
@@ -473,9 +406,6 @@ impl Viewer {
         Some(events)
     }
 
-    /// A protocol 1 viewer fell behind: `reset`, then a screen-only
-    /// snapshot (the live stream from there). Its events are dropped
-    /// first, so the backlog it will never read is not kept for it.
     pub(super) async fn resnapshot(
         &mut self,
         session: &Arc<PtySession>,
@@ -490,9 +420,6 @@ impl Viewer {
     }
 }
 
-/// Resolves once session `id` was relaunched in place: the hub's live
-/// session for it is another process than `session` (never when it was
-/// removed). `events` subscribes on first use. Cancel-safe.
 pub(super) async fn relaunched(
     events: &mut Option<broadcast::Receiver<HubEvent>>,
     hub: &Hub,
@@ -513,8 +440,6 @@ pub(super) async fn relaunched(
     }
 }
 
-/// Close a viewer of a session that was relaunched in place: it
-/// reconnects to the new process.
 pub(super) async fn close_for_relaunch(viewer: &mut Viewer) {
     let close = CloseFrame {
         code: WS_CLOSE_RELAUNCHED,
@@ -524,8 +449,6 @@ pub(super) async fn close_for_relaunch(viewer: &mut Viewer) {
     viewer.flush().await;
 }
 
-/// What ends a socket besides its viewer: the hub stopping, the
-/// credential going, a live handoff.
 struct Ends {
     shutdown: watch::Receiver<bool>,
     credential: CredentialWatch,
@@ -533,8 +456,6 @@ struct Ends {
     send_timeout: Duration,
 }
 
-/// Run blocking session work (a snapshot, a frame) off the async workers,
-/// with the viewer's state moved in and back.
 async fn off_runtime<T: Send + 'static>(
     session: &Arc<PtySession>,
     view: View,
@@ -550,9 +471,6 @@ async fn off_runtime<T: Send + 'static>(
     .ok()
 }
 
-/// The first messages: a resume when the viewer is back at an offset the
-/// session still has (or, lite, any offset of this output: a frame then),
-/// else a snapshot. Returns the live receiver.
 async fn open(
     viewer: &mut Viewer,
     session: &Arc<PtySession>,
@@ -581,7 +499,6 @@ async fn open(
                 if !viewer.text(&resumed).await || !viewer.items(items).await {
                     return None;
                 }
-                // A resize the viewer already had is not in what was kept.
                 if !viewer.text(&size).await {
                     return None;
                 }
@@ -593,8 +510,6 @@ async fn open(
                 return Some(events);
             }
             Reattach::Fresh { continued: true } if lite => {
-                // Its screen is this output's: repaint it (no reset, so
-                // its scrollback stays), from a cursor that knows nothing.
                 let events = session.subscribe();
                 let mut fresh = View {
                     seq: since,
@@ -662,20 +577,15 @@ async fn pump(
     let Some(mut events) = events else {
         return;
     };
-    // One viewer more (`live.clients` in session listings).
     hub.emit(HubEvent::Sessions);
     let mut ping = tokio::time::interval(WS_PING_INTERVAL);
     ping.reset();
     let mut recheck = login_recheck();
-    // Lite: output came since the last update; the exit, to send after
-    // the update that carries the last output; the earliest next update.
     let mut dirty = false;
     let mut exit: Option<ExitInfo> = None;
     let mut next = Instant::now();
     let mut relaunches = None;
     loop {
-        // An exit goes out at once (after the output before it), paused
-        // or not: a hidden pane still hears that its process ended.
         let due = match pace {
             Pace::Lite { paused, .. } => exit.is_some() || (dirty && !paused),
             Pace::Raw => false,
@@ -694,8 +604,6 @@ async fn pump(
                     && (events.len() > BEHIND_EVENTS
                         || matches!(event, Err(broadcast::error::RecvError::Lagged(_))));
                 if behind {
-                    // One update for all it missed (the raw output when it
-                    // is little, else a frame), then the stream from there.
                     drop(events);
                     let Some((back, (update, fresh, ended))) = off_runtime(&session, std::mem::take(&mut view), |s, v| {
                         v.frame.forget();
@@ -709,7 +617,6 @@ async fn pump(
                     if !viewer.update(update, view.seq).await {
                         break;
                     }
-                    // An exit queued in the receiver just dropped: said here.
                     if let Some(info) = ended
                         && !viewer.exit(&info).await
                     {
@@ -741,7 +648,6 @@ async fn pump(
             }
             () = tokio::time::sleep_until(next), if due => {
                 if dirty {
-                    // Everything queued is covered by this update.
                     while events.try_recv().is_ok_and(|e| {
                         if let SessionEvent::Exit(info) = e {
                             exit = Some(info);
@@ -801,11 +707,9 @@ async fn pump(
                                 match (pace, lite) {
                                     (Pace::Raw, true) => {
                                         pace = Pace::lite(clamp_fps(fps), paused);
-                                        // What is queued goes by the next update.
                                         dirty = true;
                                     }
                                     (Pace::Lite { .. }, false) => {
-                                        // Up to date, then the raw stream from there.
                                         drop(events);
                                         let Some((back, (update, fresh, ended))) = off_runtime(&session, std::mem::take(&mut view), |s, v| {
                                             s.update_and_subscribe(v, usize::MAX)
@@ -820,8 +724,6 @@ async fn pump(
                                         if !viewer.update(update, view.seq).await {
                                             break;
                                         }
-                                        // Heard already, or still queued in the
-                                        // receiver just dropped: once either way.
                                         if let Some(info) = exit.take().or(ended)
                                             && !viewer.exit(&info).await
                                         {
@@ -831,7 +733,6 @@ async fn pump(
                                     (Pace::Lite { paused: was, .. }, true) => {
                                         pace = Pace::lite(clamp_fps(fps), paused);
                                         if was && !paused {
-                                            // Back on screen: what changed, now.
                                             dirty = true;
                                             next = Instant::now();
                                         }
@@ -871,10 +772,6 @@ async fn pump(
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) => {
-                        // Complete the closing handshake: tungstenite queued
-                        // the reply Close on receipt but only writes it on a
-                        // flush (a send would be refused after closing), so
-                        // the client sees a clean close instead of 1006.
                         viewer.flush().await;
                         break;
                     }
@@ -908,7 +805,6 @@ async fn pump(
     }
 }
 
-/// Resolves once a live handoff froze the hub (never without a gate).
 pub(super) async fn handoff_restarting(gate: Option<&crate::gate::Gate>) {
     match gate {
         Some(gate) => gate.restarting().await,
@@ -916,8 +812,6 @@ pub(super) async fn handoff_restarting(gate: Option<&crate::gate::Gate>) {
     }
 }
 
-/// Close a WebSocket for a live handoff: clients reconnect to whichever
-/// process serves next.
 pub(super) async fn close_for_restart(socket: &mut WebSocket, send_timeout: Duration) {
     let close = CloseFrame {
         code: WS_CLOSE_RESTART,

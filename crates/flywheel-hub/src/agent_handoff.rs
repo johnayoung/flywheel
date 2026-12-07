@@ -1,27 +1,3 @@
-//! Cross-agent handoff: send what one session shows -- selected terminal
-//! text, a transcript message, a suggested command, its branch's diff --
-//! to another agent session (on this hub or another machine's) as one
-//! prompt under a provenance header (`From <session> on <branch>: ...`).
-//!
-//! Two steps, so the user reads and edits the prompt before it goes:
-//!
-//! 1. **Compose** on the hub that owns the *source* session
-//!    ([`Hub::handoff_compose`]): exactly the content the user picked (the
-//!    hub adds only the header and a fence around it), cut to a size cap
-//!    with a notice saying so.
-//! 2. **Deliver** on the hub that owns the *target* session
-//!    ([`Hub::handoff_deliver`]): the (edited) prompt is pasted as a
-//!    bracketed paste, then Enter -- the same path as every paste -- and
-//!    `handoff.sent` is announced to plugins.
-//!
-//! The browser and `fw hub handoff` reach either hub through this hub's
-//! `/m/<machine>` proxy, so a handoff crosses machines without either hub
-//! knowing the other. Asking an agent of the other kind to review a
-//! session's work lives in [`review`].
-//!
-//! (Not to be confused with [`crate::handoff`]: the live handoff of every
-//! terminal to a new hub process.)
-
 pub mod review;
 
 use crate::agent::SessionKind;
@@ -31,40 +7,28 @@ use crate::state::StateError;
 use crate::transcript::{CommandFilter, PasteOutcome};
 use serde::{Deserialize, Serialize};
 
-/// Content kept in a composed prompt by default, in bytes.
 pub const DEFAULT_CONTENT_BYTES: usize = 32 * 1024;
-/// The most a compose request may ask to keep.
 pub const MAX_CONTENT_BYTES: usize = 96 * 1024;
-/// The least (a smaller cap would keep nothing useful).
 pub const MIN_CONTENT_BYTES: usize = 256;
-/// Largest prompt delivered (the composed one plus the user's edits).
 pub const MAX_PROMPT_BYTES: usize = 128 * 1024;
-/// Largest selection accepted from a client.
 pub const MAX_SELECTION_BYTES: usize = 1024 * 1024;
 
-/// What to hand off from the source session.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Source {
-    /// Text the user selected (in its terminal, or out of its transcript).
     Selection {
         text: String,
-        /// Where it was selected: `terminal` (default) or `transcript`.
         #[serde(default)]
         from: Option<String>,
     },
-    /// One message of its agent transcript (the viewer's / a search
-    /// hit's index).
-    Transcript { index: u64 },
-    /// One of its suggested code blocks, by `seq`.
-    Command { seq: u64 },
-    /// Its newest suggested shell command.
+    Transcript {
+        index: u64,
+    },
+    Command {
+        seq: u64,
+    },
     LastCommand,
-    /// What its terminal printed last: the output of the last command
-    /// typed at its prompt, else its last lines.
     Output,
-    /// Its branch against its base (`git diff <base>...HEAD`), or one
-    /// file's part of it.
     Diff {
         #[serde(default)]
         path: Option<String>,
@@ -88,19 +52,15 @@ impl Source {
     }
 }
 
-/// A compose request.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ComposeRequest {
     pub source: Source,
-    /// Content bytes kept ([`DEFAULT_CONTENT_BYTES`] unless given).
     #[serde(default)]
     pub max_bytes: Option<usize>,
-    /// The target is on another machine: the header names this one.
     #[serde(default)]
     pub cross_machine: bool,
 }
 
-/// Where a handoff comes from, as its header and `handoff.sent` say.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provenance {
     pub session_id: String,
@@ -108,29 +68,21 @@ pub struct Provenance {
     pub kind: SessionKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// The source hub's host name (set when composed for another
-    /// machine).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
 }
 
-/// A composed prompt, for the user to read and edit.
 #[derive(Debug, Clone, Serialize)]
 pub struct Composed {
     pub from: Provenance,
-    /// `selection`, `transcript`, `command`, `last_command`, `output`,
-    /// `diff`.
     pub source: &'static str,
-    /// What the header says it is ("selected terminal text").
     pub what: String,
     pub prompt: String,
-    /// The content's size, and what of it the prompt keeps.
     pub content_bytes: usize,
     pub kept_bytes: usize,
     pub truncated: bool,
 }
 
-/// A deliver request (the composed prompt, maybe edited).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Delivery {
     pub prompt: String,
@@ -142,14 +94,12 @@ pub struct Delivery {
     pub truncated: bool,
 }
 
-/// What a delivery did.
 #[derive(Debug, Clone, Serialize)]
 pub struct Delivered {
     pub to: TargetRef,
     pub paste: PasteOutcome,
 }
 
-/// A session a handoff went to.
 #[derive(Debug, Clone, Serialize)]
 pub struct TargetRef {
     pub id: String,
@@ -157,8 +107,6 @@ pub struct TargetRef {
     pub kind: SessionKind,
 }
 
-/// The fence that keeps `content` one block: backticks, one more than its
-/// longest run (at least three).
 pub fn fence_for(content: &str) -> String {
     let mut longest = 0;
     let mut run = 0;
@@ -173,9 +121,6 @@ pub fn fence_for(content: &str) -> String {
     "`".repeat((longest + 1).max(3))
 }
 
-/// `text` cut to at most `max` bytes: on a character boundary, and back to
-/// the last line break when there is one (no half line). Whether it was
-/// cut.
 pub fn cut(text: &str, max: usize) -> (&str, bool) {
     if text.len() <= max {
         return (text, false);
@@ -185,7 +130,6 @@ pub fn cut(text: &str, max: usize) -> (&str, bool) {
         end -= 1;
     }
     let kept = &text[..end];
-    // The cap ends right before a line break: every kept line is whole.
     if text.as_bytes()[end] == b'\n' && end > 0 {
         return (kept.trim_end_matches('\r'), true);
     }
@@ -195,8 +139,6 @@ pub fn cut(text: &str, max: usize) -> (&str, bool) {
     }
 }
 
-/// `From <session> on <branch> (machine <host>): <what>`; a session with
-/// no branch is `in <its directory's name>`.
 pub fn header(from: &Provenance, dir_name: Option<&str>, what: &str) -> String {
     let mut line = format!("From {}", from.session);
     match (&from.branch, dir_name) {
@@ -212,8 +154,6 @@ pub fn header(from: &Provenance, dir_name: Option<&str>, what: &str) -> String {
     line
 }
 
-/// The prompt: header, the content in one fenced block (`lang` its info
-/// string), and a notice when it was cut. Returns it with the bytes kept.
 pub fn assemble(
     header: &str,
     lang: &str,
@@ -240,18 +180,9 @@ pub fn assemble(
     (prompt, kept.len(), truncated)
 }
 
-/// Terminal lines read for [`Source::Output`].
 pub const OUTPUT_SCAN_LINES: usize = 5000;
-/// Lines kept when the last command cannot be told apart.
 pub const OUTPUT_FALLBACK_LINES: usize = 200;
 
-/// What a shell's terminal printed last, from its recent lines (newest
-/// last): the command typed at the prompt it sits at now and that
-/// command's output, or (no earlier line starts with the same prompt) its
-/// last [`OUTPUT_FALLBACK_LINES`] lines and no command. The prompt line
-/// below the output is left out, and so is the first line of a two-line
-/// prompt (the line above the prompt, when it also sits above the
-/// command).
 pub fn last_output(lines: &[String]) -> (Option<String>, String) {
     let lines: Vec<&str> = lines.iter().map(|l| l.trim_end()).collect();
     let end = lines
@@ -275,7 +206,6 @@ pub fn last_output(lines: &[String]) -> (Option<String>, String) {
     };
     let command = lines[at][prompt.len()..].trim().to_owned();
     let mut output = &before[at + 1..];
-    // A two-line prompt: its first line repeats above both prompts.
     if at > 0
         && let Some((&last, rest)) = output.split_last()
         && last == lines[at - 1]
@@ -286,7 +216,6 @@ pub fn last_output(lines: &[String]) -> (Option<String>, String) {
     (Some(command), output.join("\n"))
 }
 
-/// The size cap a request asks for, within bounds.
 fn content_cap(asked: Option<usize>) -> Result<usize, HubError> {
     match asked {
         None => Ok(DEFAULT_CONTENT_BYTES),
@@ -298,8 +227,6 @@ fn content_cap(asked: Option<usize>) -> Result<usize, HubError> {
     }
 }
 
-/// A session's branch: its git badge's, else its worktree's, else read
-/// from git now (a badge not refreshed yet). Blocking.
 pub(crate) fn branch_of(view: &SessionView) -> Option<String> {
     view.git
         .as_ref()
@@ -335,8 +262,6 @@ fn dir_name(view: &SessionView) -> Option<String> {
 }
 
 impl Hub {
-    /// Compose the prompt handing `request.source` of session `id` to
-    /// another agent (nothing is sent). Blocking (a diff runs git).
     pub fn handoff_compose(
         &self,
         tools: &Tools,
@@ -365,8 +290,6 @@ impl Hub {
         })
     }
 
-    /// What the header calls the content, its fence's info string, and
-    /// the content itself.
     fn handoff_content(
         &self,
         tools: &Tools,
@@ -446,7 +369,6 @@ impl Hub {
                     .lang
                     .clone()
                     .unwrap_or_else(|| if command.shell { "sh" } else { "text" }.to_owned());
-                // What Copy pastes: `$ ` prompts and output lines out.
                 Ok((what.to_owned(), lang, command.command))
             }
             Source::LastCommand => {
@@ -539,8 +461,6 @@ impl Hub {
         }
     }
 
-    /// Paste a handoff into agent session `to`, then Enter, and announce
-    /// `handoff.sent`.
     pub fn handoff_deliver(&self, to: &str, delivery: &Delivery) -> Result<Delivered, HubError> {
         let view = self.session(to)?;
         let record = &view.record;
@@ -595,8 +515,6 @@ impl Hub {
                 .contains(s)
             })
             .map(str::to_owned);
-        // Its queue sends nothing while this types in (and, noted as
-        // typing, for queue.typing_quiet after).
         let held = self.hold_sessions(vec![record.id.clone()], "a handoff");
         let pasted = self.paste_prompt(&record.id, &delivery.prompt);
         drop(held);
@@ -691,7 +609,6 @@ mod tests {
                 "running 2 tests\n\ntest result: FAILED".to_owned()
             )
         );
-        // A two-line prompt (starship): its first line is left out too.
         let screen = lines("~/app on main\n❯ make\nbuilt\n~/app on main\n❯");
         assert_eq!(
             last_output(&screen),
@@ -701,7 +618,6 @@ mod tests {
 
     #[test]
     fn without_a_command_at_the_prompt_the_last_lines_go() {
-        // Still running (no prompt below), or the prompt changed.
         let screen = lines("$ watch\ntick 1\ntick 2");
         assert_eq!(
             last_output(&screen),
@@ -726,11 +642,9 @@ mod tests {
     fn cutting_keeps_whole_lines_and_characters() {
         assert_eq!(cut("short", 10), ("short", false));
         assert_eq!(cut("one\ntwo\nthree", 9), ("one\ntwo", true));
-        // The cap lands on a line break: the line before it is whole.
         assert_eq!(cut("one\ntwo\nthree", 7), ("one\ntwo", true));
         assert_eq!(cut("one\r\ntwo\r\nthree", 9), ("one\r\ntwo", true));
         assert_eq!(cut("one\ntwo\nthree", 6), ("one", true));
-        // No line break inside the cap: cut on a character boundary.
         let (kept, cut_) = cut("ééééé", 5);
         assert!(cut_);
         assert_eq!(kept, "éé");

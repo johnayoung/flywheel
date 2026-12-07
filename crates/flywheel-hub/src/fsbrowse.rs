@@ -1,13 +1,3 @@
-//! The workspace dialog's folder picker: one directory's subdirectories on
-//! the hub's machine ([`list_dirs`], for path completion and the folder
-//! browser) and git repos worth suggesting ([`discover_repos`] behind a
-//! short-lived [`RepoScanCache`], ranked by [`suggestions`]).
-//!
-//! Directory metadata only: names, git and link flags, modification times.
-//! Never a file's name, never anything's contents. A browser cannot hand
-//! the hub a path from the OS's own picker (and its machine's paths are
-//! not the hub's when the hub is remote), so the hub lists its own.
-
 use crate::state::{expand_home, is_git_root};
 use crate::util::Canonical;
 use chrono::{DateTime, Utc};
@@ -19,23 +9,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Subdirectories one listing returns at most (visible ones first).
 pub const MAX_ENTRIES: usize = 2000;
-/// Suggestions one answer carries at most.
 pub const MAX_SUGGESTIONS: usize = 60;
-/// How long a discovery scan's result is reused.
 pub const SCAN_TTL: Duration = Duration::from_secs(60);
 
-/// Where repos usually live, each searched [`ROOT_DEPTH`] levels down
-/// (`~/code/org/team/repo`); the home directory itself [`HOME_DEPTH`].
 pub const SCAN_ROOTS: &[&str] = &["code", "src", "projects", "dev", "repos", "work"];
-/// Levels below a [`SCAN_ROOTS`] directory the scan looks.
 pub const ROOT_DEPTH: usize = 3;
-/// Levels below the home directory the scan looks (`~/thing/repo`).
 pub const HOME_DEPTH: usize = 2;
 
-/// Directory names the scan never enters: build output and dependency
-/// trees, large and never a repo of yours.
 const SKIP_DIRS: &[&str] = &[
     "node_modules",
     "target",
@@ -58,44 +39,28 @@ pub enum BrowseError {
     Io(String, String),
 }
 
-/// One subdirectory of a listing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DirEntry {
     pub name: String,
-    /// The directory's path under the listed one (a symlink keeps its own
-    /// name; the folder check resolves it).
     pub path: PathBuf,
-    /// A git work-tree root (`.git` dir, or a linked worktree's file).
     pub git: bool,
-    /// A dot-directory (the UI shows them when asked).
     pub hidden: bool,
-    /// A symlink to a directory (or a broken one: see `error`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub link: bool,
-    /// Why it cannot be opened, when that is known while listing (a
-    /// broken or unreadable symlink).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-/// A directory's subdirectories, visible ones first, each group by name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Listing {
-    /// The listed directory, canonical.
     pub path: PathBuf,
-    /// Its parent (`None` at `/`).
     pub parent: Option<PathBuf>,
-    /// The hub user's home directory (the UI shows paths under it as `~`).
     pub home: Option<PathBuf>,
-    /// Whether the listed directory is a git work-tree root itself.
     pub git: bool,
     pub entries: Vec<DirEntry>,
-    /// More subdirectories matched than `entries` holds.
     pub truncated: bool,
 }
 
-/// Resolve a picker path: `~` expanded, absolute, canonical, a directory.
-/// Blank is the home directory (`/` without one).
 pub fn resolve_dir(raw: &str, home: Option<&Path>) -> Result<PathBuf, BrowseError> {
     let raw = raw.trim();
     let path = if raw.is_empty() {
@@ -126,10 +91,6 @@ fn io_error(shown: &str, error: &std::io::Error) -> BrowseError {
     }
 }
 
-/// The subdirectories of `raw` (see [`resolve_dir`]) whose names start
-/// with `prefix` (any case), at most `limit`. Files are never listed;
-/// symlinks to directories are (`link`), broken ones with an `error`;
-/// names that are not UTF-8 are passed over.
 pub fn list_dirs(
     raw: &str,
     prefix: Option<&str>,
@@ -180,7 +141,6 @@ pub fn list_dirs(
     });
     let truncated = entries.len() > limit;
     entries.truncate(limit);
-    // One stat each, for the kept entries only.
     for entry in &mut entries {
         entry.git = entry.error.is_none() && is_git_root(&entry.path);
     }
@@ -194,28 +154,17 @@ pub fn list_dirs(
     })
 }
 
-// --- discovery ----------------------------------------------------------
-
-/// A git repo the scan found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Repo {
     pub path: PathBuf,
-    /// A linked worktree (its `.git` is a file): usually a sibling
-    /// checkout of a repo listed too, so ranked after the rest.
     pub worktree: bool,
-    /// Last change, unix seconds: the later of the directory's and its
-    /// git index's modification times.
     pub modified: Option<i64>,
 }
 
-/// How far one scan may go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScanBounds {
-    /// Directories read at most, over every root.
     pub max_dirs: usize,
-    /// Repos recorded at most.
     pub max_repos: usize,
-    /// Wall-clock budget.
     pub budget: Duration,
 }
 
@@ -227,18 +176,13 @@ impl ScanBounds {
     };
 }
 
-/// What one scan found.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Scan {
     pub repos: Vec<Repo>,
-    /// The roots that existed and were searched, canonical.
     pub roots: Vec<PathBuf>,
-    /// A bound stopped it before it searched everything.
     pub truncated: bool,
 }
 
-/// The default roots under `home`: [`SCAN_ROOTS`] at [`ROOT_DEPTH`], then
-/// the home directory at [`HOME_DEPTH`].
 pub fn default_roots(home: &Path) -> Vec<(PathBuf, usize)> {
     SCAN_ROOTS
         .iter()
@@ -247,13 +191,6 @@ pub fn default_roots(home: &Path) -> Vec<(PathBuf, usize)> {
         .collect()
 }
 
-/// Find git repos under `roots` (each `(dir, depth)`), breadth first.
-/// A repo is recorded and not entered (its inside is its own); a root is
-/// searched, never recorded (the home directory may be a dotfiles repo,
-/// not a project). Hidden directories (`.git` included),
-/// [`SKIP_DIRS`], and symlinks are never entered, so the walk cannot loop;
-/// a directory reached from two roots is read once. Unreadable directories
-/// are passed over.
 pub fn discover_repos(roots: &[(PathBuf, usize)], bounds: ScanBounds) -> Scan {
     let deadline = Instant::now() + bounds.budget;
     let mut scan = Scan::default();
@@ -261,7 +198,6 @@ pub fn discover_repos(roots: &[(PathBuf, usize)], bounds: ScanBounds) -> Scan {
     let mut read = 0;
     let mut queue: VecDeque<(PathBuf, usize, usize)> = VecDeque::new();
     for (root, depth) in roots {
-        // A root may be a symlink (`~/code` -> another disk): resolved once.
         let Ok(root) = root.canonical() else {
             continue;
         };
@@ -299,7 +235,6 @@ pub fn discover_repos(roots: &[(PathBuf, usize)], bounds: ScanBounds) -> Scan {
         };
         let mut children: Vec<(String, PathBuf)> = Vec::new();
         for entry in entries.filter_map(Result::ok) {
-            // `file_type` does not follow links: a symlink is never a dir here.
             if !entry.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
@@ -347,16 +282,12 @@ fn unix_seconds(time: SystemTime) -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// The last discovery scan of the default roots, reused for [`SCAN_TTL`].
-/// Callers wait on one running scan rather than starting their own.
 #[derive(Debug, Default)]
 pub struct RepoScanCache {
     last: Mutex<Option<(Instant, PathBuf, Arc<Scan>)>>,
 }
 
 impl RepoScanCache {
-    /// The scan of `home`'s default roots: the cached one while fresh,
-    /// else a new one. Blocking filesystem I/O: call off the executor.
     pub fn get(&self, home: &Path, bounds: ScanBounds) -> Arc<Scan> {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((at, for_home, scan)) = last.as_ref()
@@ -371,48 +302,33 @@ impl RepoScanCache {
     }
 }
 
-// --- suggestions --------------------------------------------------------
-
-/// A folder the hub has used: a workspace's folder or a session's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsedFolder {
     pub path: PathBuf,
-    /// The workspace it belongs to.
     pub workspace: String,
-    /// When it was last used: the newest session opened in it, else when
-    /// its workspace was created.
     pub when: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
-    /// A folder of a workspace or of a session.
     Used,
-    /// Found by the discovery scan.
     Found,
 }
 
-/// One suggested folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Suggestion {
     pub path: PathBuf,
     pub git: bool,
     pub worktree: bool,
     pub source: Source,
-    /// The workspace that has it (a `used` one).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
-    /// Last change or use, unix seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub modified: Option<i64>,
 }
 
-/// Rank suggestions: folders the hub has used, most recent first (those
-/// still on disk), then the scan's repos not among them, newest change
-/// first with linked worktrees after the rest; at most `limit`.
 pub fn suggestions(used: &[UsedFolder], scan: &Scan, limit: usize) -> Vec<Suggestion> {
-    // One entry per path: its latest use.
     let mut latest: HashMap<&Path, &UsedFolder> = HashMap::new();
     for folder in used {
         let entry = latest.entry(folder.path.as_path()).or_insert(folder);
@@ -581,7 +497,6 @@ mod tests {
         let locked = dir.path().join("locked");
         fs::create_dir(&locked).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        // Root reads anything: nothing to prove there.
         let readable = fs::read_dir(&locked).is_ok();
         let listing = list_dirs(dir.path().to_str().unwrap(), None, None, 10).unwrap();
         assert_eq!(names(&listing), ["locked"]);

@@ -1,7 +1,3 @@
-//! `fw hub budget`: the build budget (see [`crate::budget`]) -- the
-//! compile pool's slots in use and who holds them, the machine's pressure
-//! and what bounds it, and the other hubs' last samples.
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::util::{fail, print_json, str_field};
 use serde_json::Value;
@@ -41,8 +37,6 @@ fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / f64::from(1u32 << 30))
 }
 
-/// `cpu 85% busy, io wait 3%, 2 blocked, 12.3 GiB of 62.8 GiB free, swap-out
-/// 0 pages/s`; `unavailable` without a reading.
 pub(crate) fn pressure_line(pressure: &Value) -> String {
     if !pressure.is_object() {
         return "unavailable".to_owned();

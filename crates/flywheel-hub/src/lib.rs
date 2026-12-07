@@ -1,17 +1,3 @@
-//! flywheel hub: a web workspace for AI coding agents.
-//!
-//! The hub server owns every terminal: each session is a real PTY whose
-//! process, shell state, and scrollback live in the server, so browsers (a
-//! laptop, a phone) attach and detach without disturbing it, and many
-//! clients can watch one session at once. Sessions belong to workspaces --
-//! a name plus one or more folders (git repos or plain directories).
-//!
-//! A sibling consumer like `flywheel-worktree`: the `flywheel` crate routes
-//! `fw hub <verb>` to [`cli::main`]; nothing below depends on this crate.
-//! Operator docs: `docs/hub.md` (front door) and `docs/hub/*.md`.
-
-// Windows: the live handoff (unix-only) is the only caller of the pause,
-// export, and adopt halves of several types.
 #![cfg_attr(not(unix), allow(dead_code))]
 
 pub mod account_cli;
@@ -133,7 +119,6 @@ mod verdict_cli;
 pub mod vscode;
 pub mod vt;
 pub mod wait;
-/// Waking a thread blocked in `poll` (no timeout fallback).
 #[cfg(unix)]
 mod wake;
 pub mod watch;
@@ -142,10 +127,8 @@ pub mod web;
 pub mod workstate;
 pub mod workstreams;
 
-/// `docs/hub/*.md` checked against the CLI, hub.toml, keymap, and routes.
 #[cfg(test)]
 mod docs_drift;
-/// The integration tests' helpers (stand-in scripts), for unit tests too.
 #[cfg(test)]
 mod test_golden;
 #[cfg(test)]
@@ -155,10 +138,6 @@ mod test_support;
 pub use hub::{CreateSession, Hub, HubError, HubEvent, HubOptions, RestoreOutcome, SessionView};
 pub use server::{ServerOptions, router, serve};
 
-/// Make rustls on ring this process's default crypto provider, so any
-/// `reqwest` client built without its own TLS config (reqwest is compiled
-/// with `rustls-no-provider`) has one. Idempotent; a provider installed
-/// first stays.
 pub fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }

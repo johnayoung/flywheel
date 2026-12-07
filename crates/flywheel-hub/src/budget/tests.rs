@@ -19,13 +19,11 @@ fn wanted() -> Vec<(String, String)> {
 #[test]
 fn a_session_gets_every_variable_it_does_not_already_have() {
     assert_eq!(session_env(&wanted(), |_| false, &[]), wanted());
-    // The hub's own environment wins, variable by variable.
     let kept = session_env(&wanted(), |k| k == "RUST_TEST_THREADS", &[]);
     assert_eq!(
         kept.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
         ["CARGO_MAKEFLAGS", "MAKEFLAGS", "NEXTEST_TEST_THREADS"]
     );
-    // An explicit spawn value wins too.
     let explicit = pairs(&[("NEXTEST_TEST_THREADS", "1")]);
     assert!(
         !session_env(&wanted(), |_| false, &explicit)
@@ -44,7 +42,6 @@ fn the_jobserver_pair_goes_together() {
             "{inherited} set: neither jobserver variable is added"
         );
     }
-    // CARGO_BUILD_JOBS is not the budget's: it neither blocks nor is set.
     assert_eq!(
         session_env(&wanted(), |k| k == "CARGO_BUILD_JOBS", &[]),
         wanted()
@@ -122,8 +119,6 @@ mod pool {
                 ("NEXTEST_TEST_THREADS".to_owned(), "3".to_owned()),
             ]
         );
-        // Opening it again (a restarted hub) with nobody holding it leaves
-        // it full, not doubled.
         drop(budget);
         let again = Pool::open(&dir.path().join(FIFO_FILE), 6).unwrap();
         assert_eq!(again.free().unwrap(), 5);
@@ -142,7 +137,6 @@ mod pool {
             SAMPLE_EVERY,
         );
         let fifo = budget.pool().unwrap().path().to_owned();
-        // A build takes three tokens and dies holding them.
         let mut taker = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -152,7 +146,6 @@ mod pool {
         taker.read_exact(&mut three).unwrap();
         drop(taker);
         assert_eq!(budget.pool().unwrap().free().unwrap(), 1);
-        // While another process holds the FIFO, nothing is touched.
         let mut holder = holder_of(&fifo);
         wait_for("the holder opens the FIFO", || {
             holders(&fifo, std::process::id())
@@ -166,7 +159,6 @@ mod pool {
         assert_eq!(sessions[0].other, 1);
         holder.kill().unwrap();
         holder.wait().unwrap();
-        // Then it is refilled to exactly jobs - 1.
         let (reading, _) = budget.tick();
         assert_eq!(reading.pool.unwrap().free, 4);
         assert_eq!(budget.pool().unwrap().free().unwrap(), 4);
@@ -217,7 +209,6 @@ fn slots_in_use_count_each_cargos_own_slot() {
         holder(5, "rustc", Some("b")),
         holder(6, "cc", None),
     ];
-    // 9 tokens, 6 free: 3 taken, plus two cargos' own slots.
     let reading = read_pool(&pool, 6, Some(&held));
     assert_eq!(
         (
@@ -270,8 +261,6 @@ fn readings_count_as_vmstat_does() {
         MEMINFO,
         "12.50 9.00 8.00 3/900 1234\n",
     );
-    // 140 jiffies: 100 busy (60 user + 10 nice + 20 sys + 5 irq + 5 soft),
-    // 10 iowait, 30 idle.
     assert!((p.cpu_busy_pct - 100.0 * 100.0 / 140.0).abs() < 1e-9);
     assert!((p.iowait_pct - 100.0 * 10.0 / 140.0).abs() < 1e-9);
     assert_eq!((p.blocked, p.running), (3, 40));
@@ -361,24 +350,20 @@ fn samples_are_recorded_at_most_every_period_and_only_when_moved() {
     let t0 = Instant::now();
     let at = |s: u64| t0 + Duration::from_secs(s);
     assert!(throttle.admit(&reading(0, calm()), at(0)), "the first");
-    // Nothing moved: never again, however long.
     for s in [2, 30, 60, 600] {
         assert!(!throttle.admit(&reading(0, calm()), at(s)));
     }
-    // Gauge jitter inside a step is not a move.
     let jitter = Pressure {
         cpu_busy_pct: 33.0,
         iowait_pct: 2.4,
         ..calm()
     };
     assert!(!throttle.admit(&reading(0, jitter), at(700)));
-    // A move: not before the period is up since the last recorded.
     let busy = || reading(12, calm());
     assert!(throttle.admit(&busy(), at(700)));
     assert!(!throttle.admit(&reading(20, calm()), at(710)));
     assert!(!throttle.admit(&reading(20, calm()), at(729)));
     assert!(throttle.admit(&reading(20, calm()), at(730)));
-    // The body leaves the per-session breakdown at home.
     let mut with_sessions = busy();
     with_sessions.pool.as_mut().unwrap().sessions = Some(Vec::new());
     let body = sample_body(&with_sessions);

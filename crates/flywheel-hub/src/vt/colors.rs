@@ -1,13 +1,5 @@
-//! The colours a viewer's terminal shows where a program has set none.
-
 use alacritty_terminal::vte::ansi::{NamedColor, Rgb};
 
-/// The colours a viewer's terminal shows wherever the program has set none:
-/// the 16 ANSI colours plus the default foreground, background, and cursor.
-/// Terminal colour queries (OSC 4/10/11/12) are answered from these, so a
-/// program that adapts to the background (light or dark) matches what the
-/// viewer actually sees. The web UI reports its theme on attach and on
-/// every theme change or focus; the last report wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewerColors {
     pub ansi: [Rgb; 16],
@@ -25,8 +17,6 @@ pub(crate) const fn rgb(v: u32) -> Rgb {
 }
 
 impl ViewerColors {
-    /// The web app's dark terminal theme (`TERM_THEMES.dark` in
-    /// `web/app-base.js`): what a session answers before any viewer reported.
     pub const DARK: Self = Self {
         ansi: [
             rgb(0x22241f),
@@ -51,7 +41,6 @@ impl ViewerColors {
         cursor: rgb(0xff5a1f),
     };
 
-    /// Parse a viewer's report: `#rrggbb` colours (16 ANSI ones).
     pub fn from_hex(
         foreground: &str,
         background: &str,
@@ -76,9 +65,6 @@ impl ViewerColors {
         })
     }
 
-    /// The colour for palette / dynamic-colour `index` when the program has
-    /// not set one: these colours, then xterm.js 6's 256-colour cube and
-    /// greys (which no theme changes).
     pub(crate) fn color(&self, index: usize) -> Rgb {
         match index {
             0..16 => self.ansi[index],
@@ -108,7 +94,6 @@ impl Default for ViewerColors {
     }
 }
 
-/// `#rrggbb` (case-insensitive) as a colour.
 fn parse_hex_color(text: &str) -> Option<Rgb> {
     let hex = text.strip_prefix('#')?;
     if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {

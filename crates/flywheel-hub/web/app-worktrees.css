@@ -1,11 +1,3 @@
-/* flywheel hub -- Worktrees and companion shells, on desktop and phone.
- * Loaded after app.css, in index.html's order (the cascade depends on it). */
-
-/* --- worktrees and companion shells ------------------------------------- */
-
-/* The branch line under a session row (git folders and worktrees): one
-   line, the branch name cut first, so counts that come and go never wrap
-   the row taller. */
 .session-git {
   grid-column: 2 / -1;
   display: flex;
@@ -33,7 +25,6 @@
 .session-git .ahead { color: var(--signal); }
 .session-git .behind { color: var(--ink-2); }
 .session-git .dirty, .session-git .untracked { color: var(--brass); }
-/* New-session form: the worktree option. */
 .wt-pick { gap: .35rem; }
 .wt-toggle { display: flex; align-items: center; gap: .45rem; font-size: 11.5px; color: var(--ink); cursor: pointer; }
 .wt-pick .wt-toggle input { width: auto; flex: none; accent-color: var(--signal); margin: 0; }
@@ -59,7 +50,6 @@
 .wt-note.bad { color: var(--alert); }
 @media (max-width: 520px) { .wt-fields { grid-template-columns: 1fr; } }
 
-/* Close dialog of a worktree session. */
 .cwt-state { margin: .2rem 0 .1rem; font-size: 11px; line-height: 1.55; color: var(--ink-2); }
 .cwt-state.ok { color: var(--ink-2); }
 .cwt-state.bad { color: var(--alert); }
@@ -89,7 +79,6 @@
 #dlg-close-wt code { font-family: var(--term); font-size: 11px; color: var(--ink); overflow-wrap: anywhere; }
 #dlg-close-wt .slab:disabled { opacity: .45; cursor: not-allowed; }
 
-/* Commands drawer: where Send goes. */
 .cmd-controls:has(+ .cmd-hint:not(:empty)) { border-bottom: 0; padding-bottom: .35rem; }
 .cmd-hint {
   margin: 0;
@@ -103,20 +92,13 @@
 .cmd-actions .slab.opens { border-style: dashed; }
 #dlg-close-wt .sheet-foot { flex-wrap: wrap; }
 
-/* --- worktrees on the phone ---------------------------------------------- */
-
-/* Phone width or a finger: every row and row action is a 44px target
-   (a row's name gives way to its actions). */
 @media (pointer: coarse), (max-width: 760px) {
   .session { min-height: 44px; }
   .session-actions .icon { min-width: 44px; min-height: 44px; }
   .attn-finished, .fold-line { min-height: 44px; }
-  /* Three 44px actions leave the name room; rename is in the palette. */
   .session-actions .rename-action { display: none; }
 }
 
-/* The agent / shell flip keeps its word on phones: an icon alone does not
-   say which way it goes. */
 @media (max-width: 480px) {
   .flip-pill span { font-size: 10px; margin-left: .3rem; }
 }

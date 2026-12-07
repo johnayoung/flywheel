@@ -1,15 +1,3 @@
-//! The web UI's preferences, kept by the hub so they follow you across
-//! devices: appearance, terminal, keyboard (every shortcut, rebindable),
-//! notifications, agent launch defaults. `<state-dir>/settings.json`
-//! (0600, atomic writes, revisioned like layouts); a browser may override
-//! any of them for itself (kept in its local storage; Settings marks
-//! those "this device").
-//!
-//! The server owns the schema: [`PREFS`] (each preference's type, range,
-//! and default) and [`keys::ACTIONS`] (every shortcut and its default)
-//! are served to the client, and every write is validated here (`PUT
-//! /api/settings`), including the keymap's conflict rules.
-
 pub mod keys;
 
 use serde::{Deserialize, Serialize};
@@ -18,30 +6,19 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-/// The settings file in the state dir.
 pub const SETTINGS_FILE: &str = "settings.json";
-/// Its schema version.
 pub const SETTINGS_VERSION: u32 = 1;
-/// Largest settings file read.
 const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
 
-/// A preference's type.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PrefKind {
-    Choice {
-        choices: &'static [&'static str],
-    },
-    Int {
-        min: i64,
-        max: i64,
-    },
+    Choice { choices: &'static [&'static str] },
+    Int { min: i64, max: i64 },
     Bool,
-    /// An agent model id (`claude --model` / `codex -m`).
     Model,
 }
 
-/// One preference.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct PrefSpec {
     pub id: &'static str,
@@ -50,14 +27,11 @@ pub struct PrefSpec {
     pub help: &'static str,
     #[serde(flatten)]
     pub kind: PrefKind,
-    /// `null` for an unset model / font size (the client's own choice).
     #[serde(serialize_with = "default_value")]
     pub default: PrefDefault,
-    /// Kept per device only (a browser permission, a screen size).
     pub device_only: bool,
 }
 
-/// A preference's default (what an unset one reads as).
 #[derive(Debug, Clone, Copy)]
 pub enum PrefDefault {
     Str(&'static str),
@@ -79,7 +53,6 @@ fn to_json(value: PrefDefault) -> Value {
     }
 }
 
-/// Claude's permission modes plus "" (the CLI's own default).
 const CLAUDE_MODES: &[&str] = &[
     "",
     "manual",
@@ -92,7 +65,6 @@ const CLAUDE_MODES: &[&str] = &[
 const APPROVALS: &[&str] = &["", "untrusted", "on-failure", "on-request", "never"];
 const SANDBOXES: &[&str] = &["", "read-only", "workspace-write", "danger-full-access"];
 
-/// Every preference, in the order Settings shows them.
 pub const PREFS: &[PrefSpec] = &[
     PrefSpec {
         id: "appearance.theme",
@@ -300,7 +272,6 @@ pub fn pref(id: &str) -> Option<&'static PrefSpec> {
     PREFS.iter().find(|p| p.id == id)
 }
 
-/// Check one value for `spec`: the value stored, or why not.
 pub fn validate_pref(spec: &PrefSpec, value: &Value) -> Result<Value, String> {
     if spec.device_only {
         return Err(format!(
@@ -339,16 +310,12 @@ pub fn validate_pref(spec: &PrefSpec, value: &Value) -> Result<Value, String> {
     }
 }
 
-/// The stored settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub version: u32,
-    /// Bumped on every save (0: never saved).
     pub rev: u64,
-    /// Preference id -> value (absent: the default).
     #[serde(default)]
     pub values: BTreeMap<String, Value>,
-    /// Action id -> bindings, for actions not on their defaults.
     #[serde(default)]
     pub keys: BTreeMap<String, Vec<String>>,
 }
@@ -364,8 +331,6 @@ impl Default for Settings {
     }
 }
 
-/// A change: preference values and action bindings to set (`null`
-/// resets one to its default), written against `rev`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Patch {
@@ -376,37 +341,27 @@ pub struct Patch {
     pub keys: BTreeMap<String, Option<Vec<String>>>,
 }
 
-/// Why a save did not happen.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SaveError {
-    /// Written against an older revision; the current settings.
     Stale(Box<Settings>),
-    /// What is wrong, per field (and every keymap conflict).
     Invalid(Vec<keys::Finding>),
     Io(String),
 }
 
-/// What a save did.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Saved {
     pub settings: Settings,
-    /// Bindings that work but cost the terminal something.
     pub warnings: Vec<keys::Finding>,
 }
 
-/// `settings.json`, loaded once and kept in memory.
 #[derive(Debug)]
 pub struct SettingsStore {
     path: PathBuf,
     current: Mutex<Settings>,
-    /// Why the file on disk was not loaded (it is left for the operator).
     load_error: Option<String>,
 }
 
 impl SettingsStore {
-    /// Load `<state-dir>/settings.json` (missing: defaults). A file that
-    /// cannot be read is left untouched and reported; saves then go to it
-    /// only after the operator fixes or removes it.
     pub fn load(state_dir: &Path) -> Self {
         let path = state_dir.join(SETTINGS_FILE);
         let (current, load_error) = match read(&path) {
@@ -434,7 +389,6 @@ impl SettingsStore {
         self.load_error.as_deref()
     }
 
-    /// Apply `patch` if it is valid and current; persist it.
     pub fn save(&self, patch: Patch) -> Result<Saved, SaveError> {
         if let Some(e) = &self.load_error {
             return Err(SaveError::Io(format!(
@@ -487,7 +441,6 @@ impl SettingsStore {
         if !errors.is_empty() {
             return Err(SaveError::Invalid(errors));
         }
-        // Stored canonical, and only where it differs from the default.
         let defaults = keys::defaults();
         next.keys = next
             .keys
@@ -509,9 +462,6 @@ impl SettingsStore {
         })
     }
 
-    /// The `GET /api/settings` answer: the stored settings, the schema
-    /// (preferences, shortcuts with their defaults), the keymap in force,
-    /// and the key rules the client checks a capture against.
     pub fn view(&self) -> Value {
         let settings = self.get();
         let check = keys::check(&settings.keys);
@@ -556,7 +506,6 @@ pub(crate) fn read(path: &Path) -> Result<Settings, String> {
     Ok(settings)
 }
 
-// The choice lists mirror the launcher's own (kept in step by a test).
 #[cfg(test)]
 mod tests {
     use super::*;

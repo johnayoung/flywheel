@@ -1,30 +1,3 @@
-//! Watches: a subscription that wakes a session. When an event in the
-//! hub's log ([`crate::telemetry::log`]) matches a watch's filter, the hub
-//! queues a prompt (the watch's text, then the events and their cursors)
-//! into the watch's owner through its prompt queue ([`crate::queue`]), so
-//! the wake keeps the queue's rules: delivered exactly once, one at a time,
-//! never while the agent works, is blocked, or has something half-typed.
-//!
-//! Bursts are coalesced: matches gather for the watch's window (default
-//! [`DEFAULT_WINDOW_SECS`]) before they are queued, and while the
-//! watch's queued prompt is still waiting, later matches join it (its
-//! text is rewritten, at most [`MAX_LINES`] events listed, the rest
-//! counted with the cursor to read them from). Five hundred children
-//! finishing together wake their lead with one prompt.
-//!
-//! Exactly once from log to queue: the prompt and the watch's cursor are
-//! saved in one write of `state.json`. A hub that stops in between reads
-//! the log again from the saved cursor.
-//!
-//! A watch belongs to its owner: removed with it, ended with it, gone
-//! when its process exits (not when the hub stops or relaunches it). The
-//! owner's own events never match its watches (no wake loops).
-//!
-//! Scale: one scan of the log per tick from the lowest watch's cursor;
-//! each row is matched only against the watches that can match its
-//! session (by id, by `fw.parent`, or fleet-wide), labels read once per
-//! session per tick.
-
 use crate::eventlog::Filter;
 use crate::hub::{Hub, HubError};
 use crate::state::{StateError, new_id};
@@ -35,59 +8,32 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// The window a watch gathers matches for, unless it names one.
 pub const DEFAULT_WINDOW_SECS: u32 = 3;
-/// The longest window.
 pub const MAX_WINDOW_SECS: u32 = 3600;
-/// How long a children watch holds its sessions' finished turns before
-/// waking its owner, unless it names a pace: a session that asks, blocks,
-/// or fails wakes it at once, the held ones with it. Measured on lead
-/// sessions: half their wakes were reports they did nothing with, and 5
-/// minutes of holding cut their wakes by two thirds.
 pub const DEFAULT_CHILDREN_PACE_SECS: u32 = 300;
-/// The states a paced watch holds; any other wakes its owner at once.
 const PACED_STATES: [&str; 3] = ["done", "idle", "background"];
-/// Watches per owner, and per hub.
 pub const MAX_PER_OWNER: usize = 20;
 pub const MAX_PER_HUB: usize = 2000;
-/// The longest watch prompt.
 pub const MAX_PROMPT_BYTES: usize = 4096;
-/// Events a queued prompt lists; the rest are counted.
 pub const MAX_LINES: usize = 40;
-/// Most bytes of closing messages one wake carries in full; past them a
-/// finished turn is one summary line (`fw hub tail` has the rest).
 pub const MAX_ENDINGS_BYTES: usize = 12 * 1024;
-/// The prompt of the watch the hub arms when a session's turn stops on a
-/// rate limit ([`Hub::arm_rate_limit_resume`]).
 pub const RESUME_PROMPT: &str = "Your last turn stopped on a rate limit, which has now \
      reset (the hub woke you). Carry on from where you stopped; if that work is already \
      done, say so and end your turn.";
-/// Wait this long to resume when no rate-limit window says when it resets.
 pub const RESUME_FALLBACK_SECS: i64 = 15 * 60;
-/// The watch the hub arms for a session when it starts its first child
-/// ([`Hub::ensure_children_watch`]).
-/// The reason the hub records for a session's process that exited on its
-/// own or was ended (not hung up by the hub for a relaunch or a stop).
 pub const EXITED: &str = "exited";
 
-/// Whether `row` is a session's real end, for a watch owned by `owner`:
-/// the hub saw its process exit on its own, or ended by someone other
-/// than `owner` (an end `owner` asked for is no news to it). A relaunch,
-/// a hub stop, and the agent's own end report are not.
 fn real_end(row: &LogRow, owner: &str) -> bool {
     row.kind == "session.finished"
         && row.body.get("reason").and_then(serde_json::Value::as_str) == Some(EXITED)
         && row.body.get("by").and_then(serde_json::Value::as_str) != Some(owner)
 }
 
-/// Whether `row` is a session's own check watch firing.
 fn child_check_fired(row: &LogRow) -> bool {
     row.kind == "watch.fired"
         && row.body.get("trigger").and_then(serde_json::Value::as_str) == Some("check")
 }
 
-/// Whether `row` is a turn that only acknowledged `owner`'s no-reply
-/// message (see `turn.finished`'s `quiet_for`) and ended at rest.
 fn acknowledges(row: &LogRow, owner: &str) -> bool {
     row.kind == "turn.finished"
         && row
@@ -102,124 +48,83 @@ fn acknowledges(row: &LogRow, owner: &str) -> bool {
 }
 
 pub const DEFAULT_CHILDREN_FILTER: &str = "children state=done|blocked|failed|asking";
-/// That watch's prompt.
 pub const DEFAULT_CHILDREN_PROMPT: &str = "A session you started moved (the hub armed this \
      watch when you started it). Its closing message below is its report: act on it; fetch \
      more only if the report is not enough.";
-/// The shortest and longest `every`, and how far ahead (or behind) `at`
-/// may be.
 pub const MIN_EVERY_SECS: u32 = 300;
 pub const MAX_EVERY_SECS: u32 = 30 * 86_400;
 pub const MAX_AHEAD_DAYS: i64 = 366;
 pub const MAX_BEHIND_DAYS: i64 = 1;
-/// How often the engine looks at the log.
 const TICK: Duration = Duration::from_millis(250);
-/// The longest wait between idle-close sweeps
-/// ([`Hub::idle_close_tick`]).
 const IDLE_SWEEP: Duration = Duration::from_secs(30);
-/// Rows one tick reads.
 const SCAN_ROWS: usize = 5000;
-/// Check runs at once, hub-wide.
 const MAX_CHECKS_RUNNING: usize = 16;
-/// Where check runs write their output (in the state dir).
 const CHECKS_DIR: &str = "checks";
 
-/// A check's environment: the hub's own, minus the hub's variables.
 pub(crate) fn check_env() -> Vec<(String, String)> {
     std::env::vars()
         .filter(|(k, _)| !k.starts_with("FLYWHEEL_HUB_") && !k.starts_with("FW_HUB_"))
         .collect()
 }
 
-/// How often a quiet watch's cursor is saved (so a restart rescans less).
 const SAVE_EVERY: Duration = Duration::from_secs(60);
 
 fn default_window() -> u32 {
     DEFAULT_WINDOW_SECS
 }
 
-/// The events a watch's waiting prompt lists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Batch {
-    /// The queue item it is in.
     pub item: String,
     pub lines: Vec<String>,
-    /// Matches past [`MAX_LINES`], counted.
     #[serde(default)]
     pub more: u32,
-    /// Each line's fold key (a children watch: the session whose finished
-    /// turn it is), aligned with `lines`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<Option<String>>,
-    /// Earlier finished turns replaced by their session's newer one.
     #[serde(default, skip_serializing_if = "crate::state::is_zero")]
     pub folded: u32,
-    /// The cursor just before its first event, and after its last.
     pub from: String,
     pub to: String,
 }
 
-/// One watch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Watch {
     pub id: String,
-    /// The session it wakes (an agent).
     pub owner: String,
-    /// What it matches, its sessions and workspaces named by id.
     pub filter: Filter,
-    /// What the woken agent is told, before the events.
     pub prompt: String,
     #[serde(default = "default_window")]
     pub window_secs: u32,
-    /// How long it holds matches that only say a session finished (see
-    /// [`PACED_STATES`]) before waking its owner; `None`: the default
-    /// ([`Watch::pace`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pace_secs: Option<u32>,
-    /// Every log row up to here was looked at and, matching, queued.
     pub cursor: i64,
     pub created_at: DateTime<Utc>,
-    /// The agent session that armed it (`None`: the operator).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
-    /// Prompts it queued, and when last.
     #[serde(default)]
     pub fired: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_fired: Option<DateTime<Utc>>,
-    /// Events matched so far, all prompts.
     #[serde(default)]
     pub events: u64,
-    /// Its prompt still waiting in the owner's queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<Batch>,
-    /// A time watch: when it wakes its owner (its filter is empty and
-    /// never matches the log). Passes to the owner's successor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time: Option<TimeTrigger>,
-    /// A check watch: a time watch that runs this command when due and
-    /// wakes its owner only when the result calls for it
-    /// ([`crate::check`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<crate::check::Check>,
 }
 
-/// When a time watch fires.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeTrigger {
-    /// Once at this time (with `every`: the first time).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<DateTime<Utc>>,
-    /// Again this often.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub every_secs: Option<u32>,
-    /// When it fires next.
     pub next: DateTime<Utc>,
 }
 
 impl TimeTrigger {
-    /// After firing at `now`: the next time (past `now`), or `None` for a
-    /// one-shot.
     pub fn after(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         let every = chrono::Duration::seconds(i64::from(self.every_secs?));
         let mut next = self.next;
@@ -229,7 +134,6 @@ impl TimeTrigger {
         Some(next)
     }
 
-    /// In words.
     pub fn words(&self) -> String {
         match (self.at, self.every_secs) {
             (Some(at), Some(every)) => format!(
@@ -247,7 +151,6 @@ impl TimeTrigger {
     }
 }
 
-/// The time trigger `new` asks for (`None`: an event watch).
 fn time_trigger(new: &NewWatch, now: DateTime<Utc>) -> Result<Option<TimeTrigger>, String> {
     let checks = new.check.as_deref().is_some_and(|c| !c.trim().is_empty());
     let min_every = if checks {
@@ -293,7 +196,6 @@ fn time_trigger(new: &NewWatch, now: DateTime<Utc>) -> Result<Option<TimeTrigger
     if checks && every_secs.is_none() {
         return Err("a check runs every SPAN (at least 1m); at alone runs it once".into());
     }
-    // A check runs once at once (its baseline), then on its period.
     let next = at.unwrap_or_else(|| {
         if checks {
             return now;
@@ -307,8 +209,6 @@ fn time_trigger(new: &NewWatch, now: DateTime<Utc>) -> Result<Option<TimeTrigger
     }))
 }
 
-/// `raw` as a time: RFC 3339 (`2026-11-23T12:00:00Z`, also without
-/// seconds), or `+SPAN` from `now` (`+36h`).
 pub fn parse_at(raw: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
     let raw = raw.trim();
     if let Some(span) = raw.strip_prefix('+') {
@@ -326,8 +226,6 @@ pub fn parse_at(raw: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> 
 }
 
 impl Watch {
-    /// How long it holds finished turns: its own pace, else
-    /// [`DEFAULT_CHILDREN_PACE_SECS`] for a children watch, else none.
     pub fn pace(&self) -> u32 {
         self.pace_secs.unwrap_or(if self.filter.children.is_some() {
             DEFAULT_CHILDREN_PACE_SECS
@@ -336,12 +234,10 @@ impl Watch {
         })
     }
 
-    /// The short id people type (`w` and 7 hex).
     pub fn short(&self) -> String {
         format!("w{}", &self.id[..7.min(self.id.len())])
     }
 
-    /// The queued prompt's text for `batch`.
     pub fn text(&self, batch: &Batch) -> String {
         if let (Some(check), Some(time)) = (&self.check, &self.time) {
             let count = batch.lines.len() + batch.more as usize;
@@ -410,49 +306,32 @@ impl Watch {
     }
 }
 
-/// Watch input, as the API, CLI, and agent tool give it.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct NewWatch {
-    /// The session it wakes (id, prefix, or name).
     pub owner: String,
-    /// A filter string (see [`crate::eventlog`]); none for a time or
-    /// check watch.
     #[serde(default)]
     pub filter: String,
     pub prompt: String,
     #[serde(default)]
     pub window_secs: Option<u32>,
-    /// Hold finished turns this long before waking (see [`Watch::pace`]).
     #[serde(default)]
     pub pace_secs: Option<u32>,
-    /// Match from this cursor on (default: from now).
     #[serde(default)]
     pub after: Option<String>,
-    /// A time watch: once at this time (RFC 3339, or `+36h`)...
     #[serde(default)]
     pub at: Option<String>,
-    /// ...and/or this often (`6h`, at least 5m; a check at least 1m).
     #[serde(default)]
     pub every: Option<String>,
-    /// A check watch: run this shell command when due (see
-    /// [`crate::check`]).
     #[serde(default)]
     pub check: Option<String>,
-    /// What of its result wakes the owner: change (default), fail, pass.
     #[serde(default)]
     pub check_on: Option<String>,
 }
 
-/// One event in a watch's prompt: when, who, what. A finished turn's
-/// closing message (`ending`, already bounded at capture) follows in full,
-/// indented: it is the session's report, so the woken agent need not
-/// fetch it.
 pub fn line(row: &LogRow) -> String {
     line_with(row, true)
 }
 
-/// [`line`], the closing message given in full only when `full` (else
-/// left to the one-line summary).
 fn line_with(row: &LogRow, full: bool) -> String {
     let when = DateTime::from_timestamp_millis(row.ts)
         .map(|t| t.format("%H:%M:%S").to_string())
@@ -490,8 +369,6 @@ fn line_with(row: &LogRow, full: bool) -> String {
     out
 }
 
-/// Each row's [`line`], closing messages in full while they fit in
-/// `budget` bytes.
 fn lines_within(rows: &[LogRow], budget: usize) -> Vec<String> {
     let mut left = budget;
     rows.iter()
@@ -509,10 +386,6 @@ fn lines_within(rows: &[LogRow], budget: usize) -> Vec<String> {
         .collect()
 }
 
-/// Whether `watch` wakes its owner with `rows`, gathered for `elapsed`:
-/// after its window, unless all of them only say a session finished, which
-/// it holds for its pace; a waiting prompt of its own takes them at once
-/// (it wakes nobody new).
 fn due(watch: &Watch, rows: &[LogRow], elapsed: Duration) -> bool {
     if rows.is_empty() {
         return false;
@@ -532,8 +405,6 @@ fn due(watch: &Watch, rows: &[LogRow], elapsed: Duration) -> bool {
     elapsed >= wait
 }
 
-/// The engine's memory: how far each watch has looked, and its matches
-/// gathering for their window.
 #[derive(Default)]
 pub struct Engine {
     inner: Mutex<Scan>,
@@ -541,22 +412,15 @@ pub struct Engine {
 
 #[derive(Default)]
 struct Scan {
-    /// Watch id -> the last row it looked at.
     looked: HashMap<String, i64>,
-    /// Watch id -> matches not yet queued, and when the first came.
     gathered: HashMap<String, (Vec<LogRow>, Instant)>,
-    /// The log's end at the last scan.
     head: i64,
     saved: Option<Instant>,
-    /// Check watches whose command runs now.
     checking: std::collections::HashSet<String>,
-    /// When the idle-close sweep last ran.
     idle_swept: Option<Instant>,
 }
 
 impl Hub {
-    /// Whether the idle-close sweep runs now: every tenth of
-    /// `agent_starts.close_idle_after`, at most every [`IDLE_SWEEP`].
     fn idle_close_due(&self) -> bool {
         let Some(after) = self.tunables().agent_starts.close_idle_after else {
             return false;
@@ -577,8 +441,6 @@ impl Hub {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Arm a watch (`by`: the agent session arming it; `None`: the
-    /// operator).
     pub fn watch_add(&self, new: &NewWatch, by: Option<&str>) -> Result<Watch, HubError> {
         let owner = {
             let store = self.store();
@@ -671,10 +533,6 @@ impl Hub {
                 StateError::Invalid(format!("pace is at most {MAX_WINDOW_SECS} seconds")).into(),
             );
         }
-        // The same filter armed again by its owner: one watch, its prompt
-        // and window replaced (two would wake it twice for every event).
-        // A new watch on its children replaces the one the hub armed for
-        // it when it started its first ([`DEFAULT_CHILDREN_PROMPT`]).
         if time.is_none() {
             let mine = self.watches(Some(&owner.id));
             if let Some(same) = mine.iter().find(|w| w.time.is_none() && w.filter == filter) {
@@ -720,8 +578,6 @@ impl Hub {
         Ok(watch)
     }
 
-    /// The `watch` agent tool: arm `new` (its owner and cursor set here)
-    /// as a watch that wakes `caller`.
     pub fn agent_watch(&self, caller: &str, new: NewWatch) -> Result<String, HubError> {
         let watch = self.watch_add(
             &NewWatch {
@@ -770,10 +626,6 @@ impl Hub {
         ))
     }
 
-    /// Arm the default watch on `caller`'s children unless it already
-    /// watches them: a session it starts reports by ending its turn, and
-    /// that report reaches `caller` only through a watch. Best effort: a
-    /// start never fails for it.
     pub(crate) fn ensure_children_watch(&self, caller: &str) {
         if self
             .watches(Some(caller))
@@ -793,11 +645,6 @@ impl Hub {
         }
     }
 
-    /// A turn of `session` stopped on a rate limit: arm a one-shot time
-    /// watch that wakes it when the limit resets (the soonest reset among
-    /// windows at or near full, a minute after; else in
-    /// [`RESUME_FALLBACK_SECS`]), replacing one armed before. Without it
-    /// the session sits until someone prompts it. Best effort.
     pub(crate) fn arm_rate_limit_resume(&self, session: &str) {
         let now = Utc::now().timestamp();
         let reset = self
@@ -832,7 +679,6 @@ impl Hub {
         }
     }
 
-    /// Disarm `session`'s rate-limit resume (a prompt reached it first).
     pub(crate) fn drop_rate_limit_resume(&self, session: &str) {
         for watch in self.watches(Some(session)) {
             if watch.time.is_some() && watch.prompt == RESUME_PROMPT {
@@ -841,10 +687,6 @@ impl Hub {
         }
     }
 
-    /// The `unwatch` agent tool: disarm one of `caller`'s watches, or all.
-    /// Replace watch `id`'s prompt (an event or a time watch), keeping its
-    /// filter, schedule, and cursor; `owner`: only when it is theirs. A
-    /// standing instruction goes stale; this keeps the watch.
     pub fn watch_edit(
         &self,
         id: &str,
@@ -871,8 +713,6 @@ impl Hub {
         Ok(edited)
     }
 
-    /// Make a time or check watch due now (a check runs at the next tick;
-    /// its period goes on from then).
     pub fn watch_run_now(&self, id: &str) -> Result<Watch, HubError> {
         let watch = self.watch_named(id)?;
         if watch.time.is_none() {
@@ -885,7 +725,6 @@ impl Hub {
         Ok(self.store().watch_due(&watch.id, Utc::now())?)
     }
 
-    /// The `watch` tool given an `id`: replace that watch's prompt.
     pub fn agent_watch_edit(
         &self,
         caller: &str,
@@ -918,7 +757,6 @@ impl Hub {
         Ok(format!("Watch {} disarmed.", watch.short()))
     }
 
-    /// A session's id from its id, prefix, or name.
     pub fn session_id_named(&self, query: &str) -> Result<String, HubError> {
         let store = self.store();
         crate::script::find_by(
@@ -932,7 +770,6 @@ impl Hub {
         .ok_or_else(|| StateError::Invalid(format!("no session matches {query:?}")).into())
     }
 
-    /// Every watch (`owner`: only that session's).
     pub fn watches(&self, owner: Option<&str>) -> Vec<Watch> {
         self.store()
             .watches()
@@ -942,7 +779,6 @@ impl Hub {
             .collect()
     }
 
-    /// A watch by id or unique id prefix (with or without its `w`).
     pub fn watch_named(&self, reference: &str) -> Result<Watch, HubError> {
         let reference = reference.trim();
         let bare = reference.strip_prefix('w').filter(|r| r.len() >= 4);
@@ -962,8 +798,6 @@ impl Hub {
         }
     }
 
-    /// Disarm a watch; its prompt already queued stays (it is the
-    /// owner's now: `fw hub queue rm` takes it back).
     pub fn watch_remove(&self, id: &str) -> Result<Watch, HubError> {
         let removed = self.store().remove_watch(id)?;
         self.forget_scan(std::slice::from_ref(&removed.id));
@@ -979,10 +813,7 @@ impl Hub {
         Ok(removed)
     }
 
-    /// Disarm every watch `owner` has (it was removed, ended, or exited).
     pub(crate) fn drop_watches_of(&self, owner: &str) {
-        // Its time watches pass to its successor (a replacement, or a
-        // session continuing its work), if one runs.
         let successor = {
             let store = self.store();
             let named = store
@@ -1025,9 +856,6 @@ impl Hub {
                 return;
             }
         };
-        // Its children pass to its successor (their owner is followed
-        // through successors), and they report by ending their turns: the
-        // successor watches them, or it would never hear them.
         if let Some(to) = &successor
             && removed.iter().any(|w| w.filter.children.is_some())
         {
@@ -1048,8 +876,6 @@ impl Hub {
         }
     }
 
-    /// One look at the log for every watch: gather what matches, queue
-    /// what has waited its window. Whether anything is still gathering.
     pub(crate) fn watch_tick(self: &Arc<Self>) -> bool {
         let (timed, watches): (Vec<Watch>, Vec<Watch>) = self
             .store()
@@ -1085,7 +911,6 @@ impl Hub {
         self.watch_deliver(&watches)
     }
 
-    /// Match the log's rows after `from` against `watches`.
     fn watch_scan(&self, watches: &[Watch], from: i64) {
         let page = match self.read_log(&LogQuery {
             after: Some(from),
@@ -1100,7 +925,6 @@ impl Hub {
         };
         let epoch = self.telemetry().log_epoch().unwrap_or(0);
         let looked_to = Cursor::parse(&page.cursor, epoch).map_or(from, |c| c.at);
-        // Which watches may match a row: by session, by parent, or any.
         let mut by_session: HashMap<&str, Vec<usize>> = HashMap::new();
         let mut by_parent: HashMap<&str, Vec<usize>> = HashMap::new();
         let mut anywhere: Vec<usize> = Vec::new();
@@ -1151,12 +975,6 @@ impl Hub {
                     {
                         continue;
                     }
-                    // An end matches only when real; a children watch always
-                    // hears a child's real end, whatever states it names.
-                    // A children watch also hears a child's own check
-                    // firing (its long job ended or changed); a turn that
-                    // only acknowledged the owner's no-reply message wakes
-                    // none of the owner's watches.
                     let children = watches[at].filter.children.is_some();
                     let hit = if row.state.as_deref() == Some("ended") {
                         real_end(row, &watches[at].owner)
@@ -1186,8 +1004,6 @@ impl Hub {
         }
     }
 
-    /// Queue what each watch gathered once its window passed; save quiet
-    /// watches' cursors now and then. Whether anything still gathers.
     fn watch_deliver(&self, watches: &[Watch]) -> bool {
         let ripe: Vec<(Watch, Vec<LogRow>, i64)> = {
             let mut scan = self.engine();
@@ -1211,8 +1027,6 @@ impl Hub {
         };
         for (watch, rows, looked) in ripe {
             if let Err(e) = self.watch_queue(&watch, &rows, looked) {
-                // Not queued (the owner is ending, its queue is full): the
-                // matches stay gathered and are tried again.
                 eprintln!("fw hub: watch {}: not queued: {e}", watch.short());
                 let mut scan = self.engine();
                 let entry = scan
@@ -1244,9 +1058,6 @@ impl Hub {
         gathering
     }
 
-    /// Fire the time watches due at `now`: a prompt queued (or, while
-    /// the last waits, a line added to it), the next time set (a one-shot
-    /// gone), in one write.
     fn time_tick(self: &Arc<Self>, timed: &[Watch], now: DateTime<Utc>) {
         for watch in timed {
             let Some(time) = &watch.time else { continue };
@@ -1302,16 +1113,11 @@ impl Hub {
                     );
                     self.queue_changed();
                 }
-                // Not queued (its owner is ending, its queue is full): tried
-                // again next tick.
                 Err(e) => eprintln!("fw hub: watch {}: not queued: {e}", watch.short()),
             }
         }
     }
 
-    /// Run `watch`'s check on a thread of its own, one run per watch at a
-    /// time and at most [`MAX_CHECKS_RUNNING`] at once (the rest wait a
-    /// tick); [`Hub::finish_check`] decides whether its owner wakes.
     fn start_check(self: &Arc<Self>, watch: &Watch) {
         let Some(check) = watch.check.clone() else {
             return;
@@ -1360,9 +1166,6 @@ impl Hub {
         }
     }
 
-    /// A check ran: wake its owner if the result calls for it, then keep
-    /// the result and set the next run, in that order (a hub that stops
-    /// between wakes it again rather than never).
     pub(crate) fn finish_check(&self, id: &str, run: crate::check::Run) {
         let now = Utc::now();
         let Some(watch) = self.store().watches().iter().find(|w| w.id == id).cloned() else {
@@ -1425,8 +1228,6 @@ impl Hub {
                     );
                     self.queue_changed();
                 }
-                // Not queued (its owner is ending, its queue is full): the
-                // result is not kept, so the next run wakes it.
                 Err(e) => {
                     keep = false;
                     eprintln!("fw hub: watch {}: not queued: {e}", watch.short());
@@ -1434,7 +1235,6 @@ impl Hub {
             }
         }
         let passed = keep && reason.is_some() && check.on == crate::check::On::Pass;
-        // A login lapsing or coming back moves a Needs-you hold.
         let lapse_moved = keep
             && run.expired.is_some() != check.last.as_ref().is_some_and(|l| l.expired.is_some());
         if let Err(e) = self.store().record_check(id, run, now, keep) {
@@ -1454,8 +1254,6 @@ impl Hub {
         }
     }
 
-    /// Queue `rows` for `watch`'s owner: into its waiting prompt, else a
-    /// new one; the watch's cursor moves to `looked` in the same write.
     fn watch_queue(&self, watch: &Watch, rows: &[LogRow], looked: i64) -> Result<(), HubError> {
         let record = self.store().session(&watch.owner)?.clone();
         if let Some(ending) = &record.ending {
@@ -1469,9 +1267,6 @@ impl Hub {
         let first = rows.first().map_or(looked, |r| r.at - 1);
         let from = Cursor { epoch, at: first }.encode();
         let to = Cursor { epoch, at: looked }.encode();
-        // A children watch: a child's newer finished turn replaces its
-        // older ones (what its lead needs is each child's latest state and
-        // report); asks, blocks, and failures are kept every one.
         let folding = watch.filter.children.is_some();
         let fold_key = |row: &LogRow| {
             (folding
@@ -1481,8 +1276,6 @@ impl Hub {
                     .is_some_and(|s| PACED_STATES.contains(&s)))
             .then(|| row.session.clone())
         };
-        // Full closing messages go to the lines that stay; a superseded
-        // one is a short line the batch folds away (and counts).
         let superseded: Vec<bool> = rows
             .iter()
             .enumerate()
@@ -1512,8 +1305,6 @@ impl Hub {
                 }
             })
             .collect();
-        // A child's finished turn: its lead is asked to close it once its
-        // job is done (one job per session; a fresh one for new work).
         let lines: Vec<String> = lines
             .into_iter()
             .zip(rows.iter().zip(&superseded))
@@ -1561,8 +1352,6 @@ impl Hub {
 }
 
 impl Hub {
-    /// Look at the log for every watch every [`TICK`] (its own thread:
-    /// the queue's sleeps while nothing is queued).
     pub(crate) fn start_watches(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         let spawned = std::thread::Builder::new()
@@ -1576,8 +1365,6 @@ impl Hub {
                     if hub.queue_runtime().is_stopped() {
                         break;
                     }
-                    // Frozen for a live handoff: the next hub goes on from
-                    // the saved cursors.
                     if !hub.queue_runtime().is_paused() {
                         hub.watch_tick();
                         hub.spec_build_tick();
@@ -1670,7 +1457,6 @@ mod time_tests {
             every_secs: Some(3600),
             next: at(0),
         };
-        // Down for 2.5 periods: fires once, next is the first time ahead.
         assert_eq!(every.after(at(9000)), Some(at(10_800)));
         let once = TimeTrigger {
             at: Some(at(0)),
@@ -1804,18 +1590,14 @@ mod pace_tests {
             &finished(json!({"reason": EXITED, "by": "operator"})),
             "lead"
         ));
-        // Its owner ended it: no news.
         assert!(!real_end(
             &finished(json!({"reason": EXITED, "by": "lead"})),
             "lead"
         ));
-        // The hub hung it up to bring it back, or stopped.
         assert!(!real_end(&finished(json!({"reason": "relaunch"})), "lead"));
         assert!(!real_end(&finished(json!({"reason": "hub stop"})), "lead"));
-        // The agent's own end report (Claude's SessionEnd reasons).
         assert!(!real_end(&finished(json!({"reason": "other"})), "lead"));
         assert!(!real_end(&finished(json!({})), "lead"));
-        // An end is never held for the pace.
         let lead = watch(true, None);
         assert!(due(&lead, &[finished(json!({"reason": EXITED}))], SEC * 3));
     }

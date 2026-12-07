@@ -1,27 +1,13 @@
-//! Quota as a resource (vision M4): before an agent starts another
-//! session under its account, the hub reads that account's rate-limit
-//! windows (the freshest reading of each, from any of its sessions'
-//! status lines) and refuses the start when one is all but used up
-//! (Claude's 7-day quota was the fleet's first ceiling, hit at two or
-//! three workers). Close to it, the start goes ahead with a note.
-//! Operator starts are never refused.
-
 use super::{Hub, HubError};
 use crate::agent::SessionKind;
 use crate::state::SessionRecord;
 use crate::telemetry::reduce::RateWindow;
 
-/// At or past this much of a window used, an agent's start is refused.
 pub const REFUSE_PCT: f64 = 95.0;
-/// At or past this much, the start goes ahead with a note.
 pub const WARN_PCT: f64 = 80.0;
-/// A reading without a reset time counts this long (ms).
 const UNDATED_FRESH_MS: i64 = 6 * 3600 * 1000;
 
 impl Hub {
-    /// The freshest reading of each rate-limit window for sessions of
-    /// `kind` under `account` (`None`: the CLI's own login): windows that
-    /// reset since are left out.
     pub fn account_quota(&self, kind: SessionKind, account: Option<&str>) -> Vec<RateWindow> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let ids: Vec<String> = self
@@ -55,9 +41,6 @@ impl Hub {
         freshest
     }
 
-    /// Whether another `kind` session may start under `account` (`None`:
-    /// the CLI's own login): `Err` when a window is at [`REFUSE_PCT`], else
-    /// a note when one is past [`WARN_PCT`].
     pub(crate) fn quota_gate(
         &self,
         kind: SessionKind,
@@ -94,9 +77,6 @@ impl Hub {
         )))
     }
 
-    /// The account an agent's start runs under: `asked` when it names one
-    /// of this hub's accounts for `from`'s kind (`default`: the CLI's own
-    /// login, unless an account has that name), else `from`'s own.
     pub(crate) fn start_account(
         &self,
         from: &SessionRecord,
@@ -128,9 +108,6 @@ impl Hub {
         )))
     }
 
-    /// Accounts (other than `except`) whose every known window is under
-    /// [`WARN_PCT`] for `kind`: `name (7 day 40%)`, or `name (no reading
-    /// yet)`; the CLI's own login as `default`.
     fn accounts_with_room(&self, kind: SessionKind, except: Option<&str>) -> Vec<String> {
         let mut names: Vec<Option<String>> = vec![None];
         names.extend(
@@ -156,7 +133,6 @@ impl Hub {
     }
 }
 
-/// `, resetting 14:00 UTC` (or nothing).
 fn resets(at: Option<i64>) -> String {
     at.and_then(|s| chrono::DateTime::from_timestamp(s, 0))
         .map(|t| format!(", resetting {}", t.format("%a %H:%M UTC")))

@@ -1,20 +1,3 @@
-//! The status-report channel between agent sessions and the hub: a unix
-//! socket in the (0700) state dir, mode 0600, so it is reachable only by
-//! the hub's own user and never from the network, whatever `--bind` says.
-//! On Windows (no unix sockets in Rust's std) it is a loopback TCP port,
-//! written to `report.addr` in the state dir: local users can connect, so
-//! the per-spawn secret below is all that authorizes a report there.
-//!
-//! Agent sessions are not handed the hub's access token. Each spawn of an
-//! agent session gets its own random secret (in its environment, never on
-//! a command line) that authorizes status reports for that one session and
-//! nothing else -- not the API, not other sessions. That is not isolation:
-//! a session runs as the hub's user and can read the state dir (the token,
-//! `machines.json`'s peer credentials) like any process of that user.
-//!
-//! Protocol: the client connects, writes one JSON [`Report`] line, and
-//! reads one JSON line back: `{"ok":true}` or `{"ok":false,"error":"..."}`.
-
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(windows)]
@@ -30,49 +13,28 @@ use std::time::Duration;
 #[cfg(unix)]
 use crate::wake::Waker;
 
-/// Socket file name inside the state dir.
 #[cfg(unix)]
 pub const SOCKET_FILE: &str = "report.sock";
-/// Windows: the file holding the loopback address reports go to.
 #[cfg(windows)]
 pub const SOCKET_FILE: &str = "report.addr";
-/// Environment of an agent session: the socket path and its secret
-/// (`FLYWHEEL_HUB_SESSION` names the session).
 pub const SOCKET_ENV: &str = "FLYWHEEL_HUB_REPORT_SOCKET";
 pub const SECRET_ENV: &str = "FLYWHEEL_HUB_REPORT_SECRET";
 pub const SESSION_ENV: &str = "FLYWHEEL_HUB_SESSION";
-/// The event `fw hub role` sends: not a status, a question; the reply's
-/// context is the session's role as JSON (see [`crate::hub::Role`]).
 pub const ROLE_EVENT: &str = "role";
-/// Largest report line accepted (hook payloads carry prompts and tool
-/// input; they are cut, not refused, by the client).
 pub const MAX_REPORT_BYTES: usize = 256 * 1024;
-/// Pause after a failed accept (out of file descriptors, say): the
-/// pending connection keeps the listener readable, so retrying at once
-/// would spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
-/// Longest socket path used as is (`sun_path` holds 108 bytes on Linux,
-/// 104 on macOS, both including the NUL).
 #[cfg(unix)]
 const MAX_SOCKET_PATH: usize = 100;
-/// Per-connection read/write deadline on both ends.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// One status report from an agent session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
-    /// The hub session id.
     pub session: String,
-    /// The spawn's report secret.
     pub secret: String,
-    /// Which agent sent it: `claude` or `codex`.
     pub source: String,
-    /// The agent's event name (a Claude hook event, or `notify`).
     pub event: String,
-    /// Event qualifier (a Claude notification type).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// The agent's own JSON payload (hook stdin, notify argument).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<serde_json::Value>,
 }
@@ -83,19 +45,15 @@ impl std::fmt::Display for Report {
     }
 }
 
-/// The hub's answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reply {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// What the hook hands back to its agent (a `SessionStart` after a
-    /// compaction: what the hub restores), printed by `fw hub report`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
 }
 
-/// Report-channel failures.
 #[derive(Debug, thiserror::Error)]
 pub enum ReportError {
     #[error("report socket {path}: {source}")]
@@ -110,12 +68,8 @@ pub enum ReportError {
     BadReply(String),
 }
 
-/// Handles one report: context for the agent, or an error message to send
-/// back.
 pub type Handler = dyn Fn(Report) -> Result<Option<String>, String> + Send + Sync;
 
-/// The listening side: an accept thread that hands each report to the
-/// handler on a short-lived thread.
 pub struct ReportServer {
     path: PathBuf,
     stopping: Arc<AtomicBool>,
@@ -124,21 +78,12 @@ pub struct ReportServer {
     control: Arc<Control>,
 }
 
-/// Pausing the server for a live handoff, and whether stopping it removes
-/// the socket file.
 #[derive(Debug)]
 struct Control {
-    /// Held while a connection is accepted and its handler counted, so a
-    /// pause sees every accepted report.
     paused: Mutex<bool>,
     in_flight: Mutex<usize>,
     idle: Condvar,
-    /// [`ReportServer::stop`] removes the socket file (off while another
-    /// hub process may own it).
     unlink: AtomicBool,
-    /// Wakes the accept loop out of `poll` on a stop, a pause or a
-    /// resume (it waits for nothing else, so an idle hub costs no
-    /// wakeups).
     #[cfg(unix)]
     wake: Waker,
 }
@@ -152,10 +97,6 @@ impl std::fmt::Debug for ReportServer {
 }
 
 impl ReportServer {
-    /// Bind the state dir's report socket ([`socket_path`], 0600),
-    /// replacing any socket file already there (one left by a crashed hub).
-    /// The caller must hold the state dir's [`crate::remote::ServeLock`], so
-    /// no live hub owns it.
     pub fn bind(state_dir: &Path, handler: Arc<Handler>) -> Result<Self, ReportError> {
         let path = socket_path(state_dir).map_err(|source| ReportError::Io {
             path: state_dir.join(SOCKET_FILE),
@@ -189,9 +130,6 @@ impl ReportServer {
         Self::serve(path, listener, handler, false, true)
     }
 
-    /// Serve an already listening socket at `path` (one a live handoff
-    /// passed over), paused or not; stopping it never removes the file
-    /// until [`ReportServer::set_unlink`] says so.
     #[cfg(unix)]
     pub(crate) fn adopt(
         path: PathBuf,
@@ -243,16 +181,12 @@ impl ReportServer {
         &self.path
     }
 
-    /// The listening socket's descriptor (valid while the server lives).
     #[cfg(unix)]
     pub(crate) fn listener_fd(&self) -> std::os::fd::RawFd {
         use std::os::fd::AsRawFd;
         self.listener.as_raw_fd()
     }
 
-    /// Stop accepting reports (connections wait in the backlog) and wait
-    /// up to `timeout` for the ones being handled; returns whether they
-    /// all finished. Undone by [`ReportServer::resume`].
     #[cfg(unix)]
     pub(crate) fn pause(&self, timeout: Duration) -> bool {
         *self
@@ -284,24 +218,16 @@ impl ReportServer {
         self.control.wake.signal();
     }
 
-    /// Whether [`ReportServer::stop`] (and dropping it) removes the
-    /// socket file.
     pub(crate) fn set_unlink(&self, unlink: bool) {
         self.control.unlink.store(unlink, Ordering::SeqCst);
     }
 
-    /// Stop accepting and remove the socket file (unless another hub
-    /// process owns it, see [`ReportServer::set_unlink`]). Does not depend
-    /// on the socket file still existing (a removed state dir must not
-    /// wedge it).
     pub fn stop(&mut self) {
         if self.stopping.swap(true, Ordering::SeqCst) {
             return;
         }
         #[cfg(unix)]
         self.control.wake.signal();
-        // Windows: the accept loop blocks in `accept`; one connection
-        // wakes it to see the flag.
         #[cfg(windows)]
         if let Ok(addr) = self.listener.local_addr() {
             let _ = Stream::connect_timeout(&addr, IO_TIMEOUT);
@@ -321,23 +247,16 @@ impl Drop for ReportServer {
     }
 }
 
-/// Where the hub with `state_dir` listens for reports:
-/// `<state_dir>/report.sock`, or -- when that path is too long for a unix
-/// socket -- `<tmp>/flywheel-hub-<uid>/<digest of state_dir>.sock`, in a
-/// directory this user owns and nobody else can enter (created 0700).
 #[cfg(unix)]
 pub fn socket_path(state_dir: &Path) -> std::io::Result<PathBuf> {
     private_socket_path(state_dir, SOCKET_FILE, "")
 }
 
-/// Windows: the state dir's [`SOCKET_FILE`], which holds the address.
 #[cfg(windows)]
 pub fn socket_path(state_dir: &Path) -> std::io::Result<PathBuf> {
     Ok(state_dir.join(SOCKET_FILE))
 }
 
-/// [`socket_path`] for another of the state dir's sockets: `file` in it,
-/// or `<digest><suffix>.sock` in the private temp dir.
 #[cfg(unix)]
 pub(crate) fn private_socket_path(
     state_dir: &Path,
@@ -374,8 +293,6 @@ pub(crate) fn private_socket_path(
     ))
 }
 
-/// Create `dir` (0700) or check that the existing one is a real directory
-/// owned by `uid` that no one else can use.
 #[cfg(unix)]
 fn private_socket_dir(dir: &Path, uid: u32) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -397,10 +314,6 @@ fn private_socket_dir(dir: &Path, uid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Block until `listener` has a connection pending (true) or `wake` is
-/// signalled (false, the signal consumed: re-check stop and pause).
-/// Without a listener (paused: connections wait in the backlog), only
-/// `wake` ends the wait.
 #[cfg(unix)]
 fn wait_ready(listener: Option<&Listener>, wake: &Waker) -> bool {
     use std::os::fd::AsRawFd;
@@ -421,7 +334,6 @@ fn wait_ready(listener: Option<&Listener>, wake: &Waker) -> bool {
     // call; both descriptors outlive it.
     let ready = unsafe { libc::poll(fds.as_mut_ptr(), count, -1) };
     if ready <= 0 {
-        // EINTR (or a failed poll): the caller re-checks and waits again.
         return false;
     }
     if fds[0].revents != 0 {
@@ -438,15 +350,11 @@ fn accept_loop(
     stopping: &AtomicBool,
     control: &Arc<Control>,
 ) {
-    // Poll rather than block in accept, so `stop` never needs to connect:
-    // it signals `control.wake`, as do pause and resume.
     while !stopping.load(Ordering::SeqCst) {
         let is_paused = *control
             .paused
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // Paused for a handoff: connections wait in the backlog for
-        // whichever hub carries on, so only a resume or stop matters.
         if !wait_ready((!is_paused).then_some(listener), &control.wake) {
             continue;
         }
@@ -455,7 +363,6 @@ fn accept_loop(
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if *paused {
-            // Paused while this connection arrived: leave it queued.
             continue;
         }
         let Ok((stream, _)) = listener.accept() else {
@@ -472,8 +379,6 @@ fn accept_loop(
     }
 }
 
-/// Windows: block in `accept` (nothing pauses the server there: a live
-/// handoff is unix-only); [`ReportServer::stop`] connects once to wake it.
 #[cfg(windows)]
 fn accept_loop(
     listener: &Listener,
@@ -498,10 +403,7 @@ fn accept_loop(
     }
 }
 
-/// Serve one accepted (and counted) connection on its own thread.
 fn handle(stream: Stream, handler: &Arc<Handler>, control: &Arc<Control>) {
-    // Accepted sockets must block (the listener's mode is not inherited
-    // on every platform, but be explicit).
     let _ = stream.set_nonblocking(false);
     let handler = Arc::clone(handler);
     let finished = Arc::clone(control);
@@ -512,7 +414,6 @@ fn handle(stream: Stream, handler: &Arc<Handler>, control: &Arc<Control>) {
             finished.finish();
         });
     if spawned.is_err() {
-        // Out of threads: the report is lost, the hub carries on.
         control.finish();
     }
 }
@@ -559,7 +460,6 @@ fn serve_connection(stream: Stream, handler: &Handler) {
     }
 }
 
-/// One newline-terminated line of at most [`MAX_REPORT_BYTES`].
 fn read_line(stream: &Stream) -> Result<Vec<u8>, String> {
     let mut reader = BufReader::new(stream.take(MAX_REPORT_BYTES as u64 + 1));
     let mut line = Vec::new();
@@ -577,8 +477,6 @@ fn read_line(stream: &Stream) -> Result<Vec<u8>, String> {
     Ok(line)
 }
 
-/// Send one report to the hub listening on `socket` and wait for its
-/// answer: the context it hands the agent, if any.
 pub fn send(socket: &Path, report: &Report) -> Result<Option<String>, ReportError> {
     let io = |source| ReportError::Io {
         path: socket.to_path_buf(),
@@ -613,19 +511,16 @@ pub fn send(socket: &Path, report: &Report) -> Result<Option<String>, ReportErro
     }
 }
 
-/// Shrink an agent payload to fit a report: long strings (prompts, tool
-/// output) are cut until the JSON is under `budget` bytes.
 pub fn fit_payload(mut payload: serde_json::Value, budget: usize) -> serde_json::Value {
     let mut limit = 4096;
     while serde_json::to_vec(&payload).map_or(0, |v| v.len()) > budget && limit >= 16 {
         truncate_strings(&mut payload, limit);
         limit /= 4;
     }
-    if serde_json::to_vec(&payload).map_or(0, |v| v.len()) > budget {
-        // Still too big (a huge structure): keep only the scalar fields.
-        if let serde_json::Value::Object(map) = &mut payload {
-            map.retain(|_, v| !v.is_array() && !v.is_object());
-        }
+    if serde_json::to_vec(&payload).map_or(0, |v| v.len()) > budget
+        && let serde_json::Value::Object(map) = &mut payload
+    {
+        map.retain(|_, v| !v.is_array() && !v.is_object());
     }
     payload
 }
@@ -656,7 +551,6 @@ mod tests {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::Mutex;
 
-    /// A raw connection to the server whose [`ReportServer::path`] is `path`.
     fn connect_raw(path: &Path) -> Stream {
         #[cfg(unix)]
         return Stream::connect(path).unwrap();
@@ -708,7 +602,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
-        // Garbage and oversized lines get an error reply, not a hang.
         let mut raw = connect_raw(server.path());
         raw.write_all(b"not json\n").unwrap();
         let mut answer = String::new();
@@ -727,9 +620,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// The accept loop blocks with no timeout: a pause, a resume and a
-    /// stop each wake it. A report sent while paused waits in the backlog
-    /// and is handled once resumed.
     #[test]
     fn pause_resume_and_stop_wake_the_accept_loop() {
         let dir = tempfile::tempdir().unwrap();
@@ -743,7 +633,6 @@ mod tests {
             }),
         )
         .unwrap();
-        // Idle first, so the loop is asleep in poll.
         std::thread::sleep(Duration::from_millis(50));
         assert!(server.pause(Duration::from_secs(5)));
         let path = server.path().to_path_buf();
@@ -783,14 +672,12 @@ mod tests {
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(path.parent().unwrap()), 0o700);
         send(&path, &report("Stop")).unwrap();
-        // Another state dir gets another socket.
         let other = dir.path().join("y".repeat(120));
         assert_ne!(socket_path(&other).unwrap(), path);
         drop(server);
         assert!(!path.exists());
     }
 
-    /// Set in the child process of `accept_errors_back_off_not_spin`.
     const EMFILE_CHILD: &str = "FLYWHEEL_HUB_TEST_EMFILE_CHILD";
 
     #[cfg(unix)]
@@ -806,10 +693,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// With every file descriptor in use, a pending report cannot be
-    /// accepted: the accept loop must wait, not spin, and serve it once a
-    /// descriptor frees up. Runs in its own process (it lowers the fd
-    /// limit).
     #[test]
     fn accept_errors_back_off_not_spin() {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -851,8 +734,6 @@ mod tests {
             }),
         )
         .unwrap();
-        // The client's socket exists before the limit drops; it connects
-        // after, so the hub cannot accept it in between.
         // SAFETY: plain socket(2).
         let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
         assert!(fd >= 0);
@@ -922,7 +803,7 @@ mod tests {
     fn a_stale_socket_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let stale = UnixListener::bind(dir.path().join(SOCKET_FILE)).unwrap();
-        drop(stale); // the file stays, nothing listens
+        drop(stale);
         let server = ReportServer::bind(dir.path(), Arc::new(|_| Ok(None))).unwrap();
         send(server.path(), &report("Stop")).unwrap();
     }

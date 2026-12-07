@@ -1,12 +1,3 @@
-/* flywheel hub -- Last in the cascade: what the header gives up first as it narrows,
- * and touch tap targets.
- * Loaded after app.css, in index.html's order (the cascade depends on it). */
-
-/* --- header priority -------------------------------------------------------- */
-/* The crumbs (name, status, why?) take what they need and shrink only once
-   the meters are down to their pills: the cwd and usage text has no width
-   of its own (inline-size containment), it fills the room left over, up to
-   a cap. The row never overflows. */
 #term-header > .crumbs { flex: 0 1 auto; }
 .meters { flex: 1 1 auto; justify-content: flex-end; min-width: auto; }
 .meters > .cmd-pill, .meters > #link, #meter-size, #meter-viewers { flex: none; }
@@ -16,16 +7,10 @@ button#meter-usage { max-width: 16rem; text-align: left; }
 .cmd-pill .cmd-from { display: inline-block; max-width: 9rem; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
 @media (min-width: 821px) {
   .crumb-session { flex: 0 1 auto; min-width: 8ch; }
-  /* A long session name gives way before the path and the usage button
-     go to nothing: each keeps a floor wide enough to read and to click. */
   #meter-cwd:not(:empty) { min-width: 7rem; }
   button#meter-usage { min-width: 6.5rem; }
   .crumbs .why-btn, .crumb-machine { flex-shrink: 0; }
 }
-/* Below a very wide desktop: the pills are their icons (the label is still
-   their accessible name and tooltip), the link pill its dot, the size meter
-   goes. Twelve labelled pills need about 2200px beside the sidebar; under
-   that the labels pushed the row past the window. */
 @media (max-width: 2199px) {
   .meters { gap: .55rem; }
   .meters .cmd-pill { font-size: 0; gap: 0; padding: .3rem .4rem; }
@@ -34,11 +19,6 @@ button#meter-usage { max-width: 16rem; text-align: left; }
   #meter-size { display: none; }
   #link { font-size: 0; gap: 0; padding: .3rem; }
 }
-/* Beside the sidebar, search is the sidebar's own button. As the header
-   narrows the viewer count goes, then sharing and recording (both stay in
-   the palette), then the usage text (it is on the session's sidebar row),
-   then the path: the name, status, and why? are never painted over. Down
-   to 1200px there is room for the path's floor: a long name gives way. */
 @media (min-width: 821px) {
   #search-toggle { display: none; }
 }
@@ -52,41 +32,26 @@ button#meter-usage { max-width: 16rem; text-align: left; }
   .meters > #share-toggle, .meters > #rec-toggle { display: none; }
   button#meter-usage { min-width: 0; }
 }
-/* A phone: the cost is on the session's sidebar row; the header keeps the
-   name, status pill and why? whole. */
 @media (max-width: 480px) {
   button.meter.usage:not([hidden]) { display: none; }
 }
 @media (max-width: 820px) {
   .crumbs .agent-pill, .crumbs .why-btn { flex: none; }
-  /* Cramped: the machine badge gives way before the name, the name before
-     the status and why?. */
   .crumb-machine { flex: 0 100 auto; min-width: 0; overflow: hidden; }
   .crumbs .crumb-session { min-width: 4ch; }
   #meter-viewers { display: none; }
 }
-/* A phone: the crumbs (name, kind, status, why?) keep a floor of room and
-   the pills never paint over them: when both do not fit on one row, the
-   pills wrap onto a second one under the name. */
 @media (max-width: 760px) {
   #term-header { flex-wrap: wrap; row-gap: .25rem; }
   #term-header > .crumbs { flex: 1 1 11rem; min-width: min(11rem, calc(100% - 3rem)); overflow: hidden; }
-  /* The pills' row is one row: more pills than fit scroll sideways
-     instead of wrapping a third header row off the terminal. */
   .meters { flex: 1 1 auto; flex-wrap: nowrap; justify-content: flex-start; justify-content: safe flex-end; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
   .meters::-webkit-scrollbar { display: none; }
 }
-/* The sidebar beside a narrow header: the kind tag goes (the sidebar's
-   glyph says it). */
 @media (min-width: 761px) and (max-width: 820px) {
   .crumb-session { flex: 1 1 auto; }
   .crumbs .kind-tag { display: none; }
 }
 
-/* --- touch tap targets (pointer: coarse) ------------------------------------- */
-/* Every control a finger uses is at least 44px tall, icon-only ones 44px
-   wide too (WCAG 2.5.5). The first key-bar row is the exception in width:
-   its seven keys share the phone's width so every one stays in view. */
 @media (pointer: coarse) {
   .slab, .chip, .qa, .qa-esc, .kb-key, .fw-chip, .sel-pop .slab,
   .commands select, .cmd-check, .cmd-field, .sheet select, .empty-actions button, .list-group.fold {
@@ -99,10 +64,6 @@ button#meter-usage { max-width: 16rem; text-align: left; }
   .cmd-check input { width: 22px; height: 22px; }
 }
 
-/* The companion shell on screen: its agent's chip is marked, and the
-   flip-back pill carries the agent's status dot. */
 .pane-chip.parent { border-color: var(--signal); border-style: dashed; color: var(--ink); }
 .flip-pill .flip-dot { flex: none; width: .5rem; height: .5rem; margin-left: .35rem; }
-/* The lite pill keeps its word wherever the pills shrink to icons: a bare
-   signal glyph does not say what tapping it does. */
 .meters .lite-pill .lite-word { font-size: 9px; margin-left: .25rem; }

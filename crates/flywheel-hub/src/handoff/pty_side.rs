@@ -1,12 +1,3 @@
-//! The PTY side of a live handoff (see [`crate::handoff`]): the master a
-//! session holds, what a paused session hands over, and adopting one that
-//! another hub process handed over.
-//!
-//! An adopted session's child is not this process's child: it cannot be
-//! waited for, so its exit is noticed through the pidfd the old hub
-//! opened at spawn (Linux), else by polling the pid, and is recorded with
-//! no code or signal (unknown).
-
 use super::master::Master;
 use super::{
     BROADCAST_DEPTH, DRAIN_AFTER_EXIT, Emulator, ExitInfo, InputQueue, InputsSeen, PtySession,
@@ -23,16 +14,10 @@ use std::thread;
 use std::time::Duration;
 use tokio::sync::broadcast;
 
-/// How often an adopted session's leader is checked for when there is no
-/// pidfd to wait on.
 const EXIT_POLL: Duration = Duration::from_millis(250);
 
-/// Whether process `pid` exists and is not a zombie (the crate's one
-/// liveness check).
 pub(crate) use crate::daemon::process_alive;
 
-/// Block until the leader has exited: its pidfd turns readable, or (no
-/// pidfd) the pid stops naming a live process.
 fn wait_leader_exit(pidfd: Option<RawFd>, pid: Option<u32>) {
     if let Some(fd) = pidfd {
         loop {
@@ -59,31 +44,21 @@ fn wait_leader_exit(pidfd: Option<RawFd>, pid: Option<u32>) {
     }
 }
 
-/// What a paused session hands over besides its descriptors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PtyMeta {
     pub pid: Option<u32>,
     pub cols: u16,
     pub rows: u16,
     pub output_bytes: u64,
-    /// The output stream's epoch, so viewers resume across the handoff
-    /// (absent from hubs before resuming existed: a fresh one).
     #[serde(default)]
     pub epoch: Option<u64>,
-    /// Each viewer key's last input id, least recently used first, so
-    /// input sent again after the handoff is not typed twice (absent from
-    /// older hubs: none).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<(String, u64)>,
-    /// The recent output kept for resuming (absent from older hubs: none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent: Option<RecentExport>,
-    /// Set when the leader had already exited.
     pub exit: Option<ExitInfo>,
 }
 
-/// A paused session's state: [`PtyMeta`], the emulator as a snapshot
-/// (every line of scrollback), and input not yet written.
 #[derive(Debug, Clone)]
 pub(crate) struct PtyExport {
     pub meta: PtyMeta,
@@ -91,11 +66,8 @@ pub(crate) struct PtyExport {
     pub held_input: Vec<u8>,
 }
 
-/// A session to adopt: the descriptors received plus its export.
 #[derive(Debug)]
 pub(crate) struct Adopt {
-    /// `None` for a session that had ended and closed its PTY (see
-    /// [`PtySession::close_io`]): only its screen is handed over.
     pub master: Option<OwnedFd>,
     pub pidfd: Option<OwnedFd>,
     pub export: PtyExport,
@@ -103,19 +75,12 @@ pub(crate) struct Adopt {
 }
 
 impl PtySession {
-    /// The state to hand over. Call while paused (so nothing moves): the
-    /// held input is copied, not taken, so a rolled-back handoff resumes
-    /// with it. From here until [`PtySession::resume`] input is refused
-    /// ([`WriteOutcome::HandingOff`](super::WriteOutcome::HandingOff)):
-    /// what is typed after the copy would reach neither hub.
     pub(crate) fn handoff_export(&self) -> PtyExport {
         let held_input = {
             let mut pause = self.queue.pause_state();
             pause.sealed = true;
             pause.held.clone()
         };
-        // After the seal (no input is taken from here) and before the
-        // other locks (the order [`PtySession::write_input`] takes them).
         let inputs = self
             .inputs_seen
             .lock()
@@ -138,8 +103,6 @@ impl PtySession {
         }
     }
 
-    /// Drop the held input (a rollback after the new hub may already have
-    /// written it: never type it twice).
     pub(crate) fn handoff_forget_held(&self) {
         let mut pause = self.queue.pause_state();
         let len = pause.held.len();
@@ -147,8 +110,6 @@ impl PtySession {
         self.queue.queued.fetch_sub(len, Ordering::AcqRel);
     }
 
-    /// The master's descriptor: valid while the session is paused (no
-    /// close can run then), `None` once an ended session closed it.
     pub(crate) fn master_fd(&self) -> Option<RawFd> {
         self.master
             .lock()
@@ -157,8 +118,6 @@ impl PtySession {
             .and_then(Master::raw_fd)
     }
 
-    /// The leader's pidfd, when there is one (valid while paused, or
-    /// until the session ends).
     pub(crate) fn pidfd(&self) -> Option<RawFd> {
         self.pidfd
             .lock()
@@ -167,12 +126,6 @@ impl PtySession {
             .map(AsRawFd::as_raw_fd)
     }
 
-    /// Adopt a session handed over by another hub, **paused**: its
-    /// emulator is rebuilt from the snapshot, but nothing is read from or
-    /// written to the PTY until [`PtySession::resume`] (the old hub must
-    /// have let go first). `on_exit` runs once, when the leader is seen to
-    /// exit (not for a session whose leader had already exited), with an
-    /// unknown status.
     pub(crate) fn adopt(
         adopt: Adopt,
         on_exit: impl FnOnce(ExitInfo) + Send + 'static,
@@ -186,7 +139,6 @@ impl PtySession {
         let size = pty_size(export.meta.cols, export.meta.rows);
         let mut screen = Emulator::new(size.cols, size.rows, scrollback_lines);
         screen.process(&export.snapshot);
-        // Rebuilding asks nothing of the program.
         let _ = screen.take_replies();
         let (events, _) = broadcast::channel(BROADCAST_DEPTH);
         let (input, input_rx) = std_mpsc::channel::<Vec<u8>>();
@@ -200,7 +152,6 @@ impl PtySession {
         queue.pausing.store(true, Ordering::Release);
         let exited = export.meta.exit.clone();
         let Some(master) = master else {
-            // An ended session whose PTY had closed: a screen, no I/O.
             if exited.is_none() {
                 return Err(std::io::Error::other(
                     "a running session arrived without its terminal",
@@ -239,7 +190,6 @@ impl PtySession {
         };
         let fd = master.as_raw_fd();
         let reader = File::from(master.try_clone()?);
-        // A plain descriptor: dropping it sends the program nothing.
         let writer = File::from(master.try_clone()?);
         let session = Arc::new(Self {
             shared: Mutex::new(Shared {
@@ -270,8 +220,6 @@ impl PtySession {
             .spawn(move || {
                 wait_leader_exit(waiter.pidfd(), waiter.pid);
                 waiter.lock().reaped = true;
-                // Nothing is recorded before the handoff completes (it may
-                // still roll back to the old hub).
                 while waiter.is_paused() && !waiter.is_released() {
                     thread::sleep(EXIT_POLL);
                 }
@@ -325,8 +273,6 @@ mod tests {
         false
     }
 
-    /// An ended session that closed its PTY hands over as its screen
-    /// alone, and the adopted copy is as ended.
     #[test]
     fn an_ended_session_without_its_pty_hands_over_its_screen() {
         let original = PtySession::spawn(
@@ -372,7 +318,6 @@ mod tests {
         assert!(adopted.pause(Duration::from_secs(1)));
         adopted.resume();
         assert_eq!(adopted.write(b"x".to_vec()), WriteOutcome::Closed);
-        // A running session cannot arrive without its terminal.
         let mut running = export;
         running.meta.exit = None;
         assert!(
@@ -397,11 +342,9 @@ mod tests {
         assert!(session.is_paused());
         assert_eq!(session.write(b"echo one-".to_vec()), WriteOutcome::Queued);
         assert_eq!(session.write(b"two\r".to_vec()), WriteOutcome::Queued);
-        // Nothing reaches the child (or the screen) while paused.
         thread::sleep(Duration::from_millis(300));
         assert!(!screen_has_now(&session, "one-two"));
         assert_eq!(session.handoff_export().held_input, b"echo one-two\r");
-        // Exported: what is typed now would reach neither hub.
         assert_eq!(session.write(b"lost".to_vec()), WriteOutcome::HandingOff);
         assert_eq!(session.queued_input(), b"echo one-two\r".len());
         session.resume();
@@ -421,7 +364,6 @@ mod tests {
             WriteOutcome::Queued
         );
         assert!(!session.handoff_export().held_input.is_empty());
-        // The new hub said `resuming` (it may have typed it), then died.
         session.handoff_forget_held();
         assert_eq!(session.queued_input(), 0);
         session.resume();
@@ -443,7 +385,6 @@ mod tests {
             .contains(needle)
     }
 
-    /// A descriptor of our own for `fd` (open while its session lives).
     fn dup(fd: RawFd) -> OwnedFd {
         // SAFETY: the session owning `fd` outlives this borrow.
         unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }
@@ -456,7 +397,6 @@ mod tests {
         let original = shell();
         assert!(screen_has(&original, "$"));
         let early = original.attach().seq;
-        // Numbered input (a protocol 2 viewer's), taken before the handoff.
         assert_eq!(
             original.write_input(
                 Some(("pane", 1)),
@@ -471,7 +411,6 @@ mod tests {
             WriteOutcome::Queued
         );
         let export = original.handoff_export();
-        // Refused once exported: not taken, so it may come again.
         assert_eq!(
             original.write_input(Some(("pane", 2)), Some(b"echo again-".to_vec())),
             Some(WriteOutcome::HandingOff)
@@ -496,14 +435,12 @@ mod tests {
         let mut after = adopted.attach();
         assert_eq!(before.replay, after.replay, "same snapshot");
         assert_eq!((after.cols, after.rows), (80, 24));
-        // Viewers resume across it: the same stream, at the same offset.
         assert_eq!((after.epoch, after.seq), (before.epoch, before.seq));
         let mut view = crate::pty::View::default();
         assert!(matches!(
             adopted.reattach(before.seq, before.epoch, usize::MAX, &mut view),
             crate::pty::Reattach::Delta { .. }
         ));
-        // From before the rows: what it missed, not a snapshot.
         let crate::pty::Reattach::Delta { items, .. } =
             adopted.reattach(early, before.epoch, usize::MAX, &mut view)
         else {
@@ -520,7 +457,6 @@ mod tests {
         assert!(String::from_utf8_lossy(&missed).contains("row-200"));
         assert!(adopted.scrollback_lines() > 150);
         adopted.resume();
-        // Sent again after the handoff: typed once.
         assert_eq!(
             adopted.write_input(Some(("pane", 1)), Some(b"echo twice\r".to_vec())),
             None
@@ -539,7 +475,6 @@ mod tests {
             }
         }
         assert!(seen.contains("typed-42"), "{seen:?}");
-        // The paused original saw none of it.
         assert!(matches!(
             before.events.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)

@@ -1,7 +1,3 @@
-//! `fw hub loop`: loops (see [`crate::loops`]), a goal the hub pursues in
-//! iterations it drives itself, judged by an oracle the agent cannot see
-//! all of or change, until a stop.
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::{query_escape, resolve};
 use crate::util::{fail, print_json, str_field};
@@ -103,7 +99,6 @@ impl StopArgs {
             || self.minutes.is_some()
     }
 
-    /// The stops, starting from `base`.
     fn over(&self, base: &Value) -> Value {
         let pick = |given: Option<Value>, key: &str, default: Value| {
             given.unwrap_or_else(|| base.get(key).cloned().unwrap_or(default))
@@ -343,7 +338,6 @@ fn run(args: &LoopArgs, out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-/// `3 of 12`, the iteration under way or the last.
 fn progress(lp: &Value) -> String {
     let ran = lp["iterations"].as_array().map_or(0, Vec::len);
     let at = lp["current"]["n"].as_u64().map_or(ran, |n| n as usize);

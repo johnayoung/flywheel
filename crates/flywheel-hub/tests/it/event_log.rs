@@ -1,9 +1,3 @@
-//! The event log end to end over a real hub on 127.0.0.1:0: hub
-//! lifecycle events, label changes, and agent telemetry in one stream read
-//! by cursor and filter (`GET /api/log`), a long poll woken by the event it
-//! waits for, and the events socket resuming from a cursor instead of a
-//! snapshot.
-
 use crate::support;
 
 use flywheel_hub::{Hub, HubOptions, ServerOptions, serve};
@@ -139,7 +133,6 @@ async fn one_log_reads_by_cursor_waits_for_a_match_and_resumes_the_events_socket
         .as_str()
         .unwrap()
         .to_owned();
-    // Where the log is before anything happens.
     let start = t.ok(Method::GET, "/api/log?limit=1", None).await["cursor"]
         .as_str()
         .unwrap()
@@ -156,7 +149,6 @@ async fn one_log_reads_by_cursor_waits_for_a_match_and_resumes_the_events_socket
             .await;
         ids.push(made["id"].as_str().unwrap().to_owned());
     }
-    // Lifecycle and label events, named, in order, filtered.
     let created = t
         .ok(
             Method::GET,
@@ -187,11 +179,9 @@ async fn one_log_reads_by_cursor_waits_for_a_match_and_resumes_the_events_socket
             .all(|e| e["session"] == ids[0].as_str()),
         "{web}"
     );
-    // A cursor from another log is refused.
     let (status, _) = t.call(Method::GET, "/api/log?after=deadbeef1", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // A long poll from now answers when the event it waits for arrives.
     let now = t.ok(Method::GET, "/api/log?limit=1", None).await["cursor"]
         .as_str()
         .unwrap()
@@ -219,8 +209,6 @@ async fn one_log_reads_by_cursor_waits_for_a_match_and_resumes_the_events_socket
     );
     assert_eq!(woke["events"][0]["body"]["set"]["area"], "db", "{woke}");
 
-    // The events socket: a snapshot with a cursor; back with that cursor,
-    // only what changed since, then `resumed`.
     let mut socket = t.ws("/api/events?client=e2e").await;
     let first = types_until_resumed(&mut socket).await;
     let snapshot = first.last().unwrap();
@@ -253,7 +241,6 @@ async fn one_log_reads_by_cursor_waits_for_a_match_and_resumes_the_events_socket
         !resumed.iter().any(|m| m["session_id"] == ids[1].as_str()),
         "nothing about the unchanged one: {resumed:?}"
     );
-    // A cursor that is not this log's gets a snapshot.
     let mut socket = t.ws("/api/events?client=e2e&after=deadbeef1").await;
     let fresh = types_until_resumed(&mut socket).await;
     assert_eq!(fresh.last().unwrap()["type"], "snapshot");

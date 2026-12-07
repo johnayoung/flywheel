@@ -1,15 +1,8 @@
-//! Saved working state on the hub (see [`crate::workstate`]): saved and
-//! read by a session's agent (`save_state`), each save logged as a hub
-//! event (`state.saved`), said again in the compaction and handoff
-//! briefs, and passed to a successor.
-
 use super::{Hub, HubError};
 use crate::state::StateError;
 use crate::workstate::{self, WorkState};
 
 impl Hub {
-    /// The `save_state` agent tool: with `text`, it replaces the caller's
-    /// saved state; without, it reads it back. What to tell the agent.
     pub fn agent_save_state(
         &self,
         caller: &str,
@@ -49,7 +42,6 @@ impl Hub {
         let text = workstate::validate(text).map_err(StateError::Invalid)?;
         let name = self.store().session(caller)?.name.clone();
         let chars = text.chars().count();
-        // The event keeps each save, so a replaced state is not lost.
         let (saved_text, saved_by) = (text.clone(), name.clone());
         let previous = self.store().update_session(caller, |record| {
             record
@@ -82,13 +74,9 @@ impl Hub {
         ))
     }
 
-    /// Session `id`'s saves, newest first, at most `limit`: its own, then
-    /// those of the sessions it inherited its state from. Kept as
-    /// `state.saved` hub events, so they age out with telemetry.
     pub fn state_history(&self, id: &str, limit: usize) -> Vec<WorkState> {
         let mut saves = Vec::new();
         let mut session = id.to_owned();
-        // A chain of handoffs, bounded.
         for _ in 0..workstate::HISTORY_MAX {
             let Ok(events) = self.telemetry.hub_events(&session, "state.saved", limit) else {
                 break;
@@ -122,8 +110,6 @@ impl Hub {
         saves
     }
 
-    /// The saved-state block of a brief for session `id`: a heading and
-    /// the text; empty when it has none.
     pub(crate) fn state_lines(&self, id: &str, heading: &str) -> Vec<String> {
         let Some(state) = self
             .store()
@@ -143,8 +129,6 @@ impl Hub {
         ]
     }
 
-    /// Give `to` the saved state of `from` when it has none of its own (a
-    /// handoff or replacement); best effort.
     pub(crate) fn inherit_state(&self, from: &str, to: &str) {
         let Some(state) = self
             .store()

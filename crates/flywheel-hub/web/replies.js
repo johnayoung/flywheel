@@ -1,22 +1,11 @@
-// flywheel hub: agent replies. Every assistant text message of an agent
-// session, read by the hub from its transcript (the Markdown exactly as
-// written: no terminal wrapping, hanging indent, or bullet), split into
-// blocks. "Copy last reply" (pane menu, palette, a key) copies the newest;
-// the Commands drawer's Replies view lists them with a copy button for
-// each reply and each block; panes match their rendered rows against them
-// (panes.js). app-base.js creates it; protocol: GET
-// /api/sessions/{id}/replies and the events socket's {"type":"replies"}
-// pushes (a seq already known replaces that reply).
 "use strict";
 
 window.FwHubReplies = function (ctx) {
   const { el, icon, api, state, sessionById, isAgent } = ctx;
 
   const MAX_CACHED = 100;
-  const cache = {}; // session id -> replies, newest first
-  const loading = {}; // session id -> its fetch, while one runs
-
-  // --- data --------------------------------------------------------------
+  const cache = {};
+  const loading = {};
 
   function remember(id, incoming) {
     const bySeq = new Map((cache[id] || []).map((r) => [r.seq, r]));
@@ -42,14 +31,12 @@ window.FwHubReplies = function (ctx) {
     return loading[id];
   }
 
-  // Keep a session's replies at hand (fetched once; pushes keep it up).
   function ensure(id) {
     if (id && !cache[id] && !loading[id]) load(id).catch(() => {});
   }
 
   function onEvent(message) {
     const id = message.session_id;
-    // Not fetched yet: the push is the newest only; a fetch gets them all.
     if (!cache[id]) {
       ensure(id);
       return;
@@ -58,7 +45,6 @@ window.FwHubReplies = function (ctx) {
     if (ctx.onChange) ctx.onChange(id);
   }
 
-  // Drop sessions that no longer exist.
   function forgetRemoved() {
     const live = new Set(state.sessions.map((s) => s.id));
     for (const id of Object.keys(cache)) {
@@ -66,15 +52,11 @@ window.FwHubReplies = function (ctx) {
     }
   }
 
-  // The agent whose replies a session's actions take: itself, or the
-  // agent a companion shell belongs to.
   function agentOf(session) {
     if (isAgent(session)) return session;
     const parent = session && session.companion_of ? sessionById(session.companion_of) : null;
     return isAgent(parent) ? parent : null;
   }
-
-  // --- copying -----------------------------------------------------------
 
   async function copy(text, what) {
     const ok = await ctx.copyText(text);
@@ -86,9 +68,6 @@ window.FwHubReplies = function (ctx) {
     return ok;
   }
 
-  // Copy the newest reply of `id`'s agent (the attached session by
-  // default). The clipboard wants the key press itself: with nothing
-  // cached yet, the replies are fetched and copied once they are in.
   function copyLast(id = state.attached) {
     const agent = agentOf(sessionById(id));
     if (!agent) {
@@ -112,16 +91,9 @@ window.FwHubReplies = function (ctx) {
     return true;
   }
 
-  // --- matching (panes.js) ----------------------------------------------
-
-  // A text reduced to what a reply's match_key keeps: letters and digits.
   const reduce = (text) => String(text).replace(/[^\p{Alphabetic}\p{N}]/gu, "");
-  // At least this much must agree (all of a shorter key).
   const MATCH_MIN = 12;
 
-  // The newest cached reply of `id` whose rendering `rendered` is (its
-  // rows reduced the same way agree with the reply's key as far as both
-  // go), or null.
   function match(id, rendered) {
     const list = cache[id];
     if (!list || !rendered) return null;
@@ -132,8 +104,6 @@ window.FwHubReplies = function (ctx) {
     }
     return null;
   }
-
-  // --- the Replies view (in the Commands drawer) ---------------------------
 
   function when(timestamp) {
     if (!timestamp) return "";
@@ -146,8 +116,6 @@ window.FwHubReplies = function (ctx) {
     return at.toLocaleDateString();
   }
 
-  // Inline Markdown as nodes: `code` spans and **bold**; everything else
-  // is text (nothing from the transcript is ever parsed as HTML).
   function inline(text) {
     const out = [];
     const pattern = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*(?=\S)([^*\n]*?\S)\*\*/g;
@@ -176,7 +144,6 @@ window.FwHubReplies = function (ctx) {
     }
   }
 
-  // A code block's Copy takes its code; any other block its Markdown.
   const blockCopyText = (block) => (block.kind === "code" ? block.code || "" : block.text);
 
   function renderBlock(block, n) {
@@ -228,8 +195,6 @@ window.FwHubReplies = function (ctx) {
     );
   }
 
-  // Fill the drawer's list with `source`'s replies, newest first; the
-  // message to show instead when there are none.
   function render(list, source) {
     let empty = null;
     const replies = source ? cache[source.id] : null;
@@ -244,7 +209,6 @@ window.FwHubReplies = function (ctx) {
     );
   }
 
-  // The nth reply (1-based) of `source`, newest first.
   function nth(source, n) {
     const list = source ? cache[source.id] || [] : [];
     return list[n - 1] || null;

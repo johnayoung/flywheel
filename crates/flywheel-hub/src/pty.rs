@@ -1,31 +1,3 @@
-//! One server-owned PTY session: a child process on a pseudo-terminal, a
-//! terminal emulator tracking its screen (bounded scrollback), and a
-//! broadcast of live output to every attached client.
-//!
-//! Threads per session (all blocking, none on the async runtime):
-//!
-//! * **reader** -- drains the PTY master into the emulator and the
-//!   broadcast. Emulating and broadcasting happen under one lock, and
-//!   [`PtySession::attach`] snapshots + subscribes under that same lock, so an
-//!   attaching client sees the state up to some byte, then every later byte
-//!   exactly once: snapshot, then live. The emulator's replies to terminal
-//!   queries are queued as input (the server is the only answerer, so a
-//!   detached session gets them, and once however many clients watch).
-//! * **writer** -- owns the PTY writer and drains a queue, so a child that
-//!   stops reading its stdin can never block an HTTP handler.
-//! * **waiter** -- reaps the child, lets the reader drain the final output,
-//!   then records the exit status and broadcasts [`SessionEvent::Exit`].
-//!
-//! The child is a session leader (portable-pty `setsid`s it), so its process
-//! group id and session id are its pid. [`PtySession::kill`] signals the
-//! leader's group and every other process still in its session -- background
-//! jobs a shell put in their own groups, and processes that outlived the
-//! leader -- with SIGHUP, then SIGKILL after a grace period.
-//!
-//! [`PtySession::release`] stops the reader and writer threads even while
-//! some escaped process (one that `setsid`ed away but kept the terminal open)
-//! still holds the PTY, so a removed session's fds and threads are freed.
-
 use crate::vt::{
     Emulator, FrameCursor, SNAPSHOT_HISTORY_BYTES, ScreenText, TextSource, ViewerColors,
 };
@@ -38,7 +10,6 @@ use recent::Recent;
 pub(crate) use recent::RecentExport;
 pub use recent::{RECENT_BYTES, RecentItem, output_len};
 
-/// Adopting a PTY handed over by another hub process, and exporting one.
 #[cfg(unix)]
 #[path = "handoff/pty_side.rs"]
 pub(crate) mod handoff;
@@ -58,29 +29,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
-/// Live-output broadcast depth (chunks). A subscriber that falls further
-/// behind than this receives a fresh snapshot instead (see [`Attachment`]).
 const BROADCAST_DEPTH: usize = 1024;
-/// How long the waiter lets the reader drain output after the child exits.
 const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
-/// Terminal size bounds accepted from clients. Any viewer may resize a
-/// session and the size outlives it, so these bound what one resize can
-/// make the emulator hold (both screens, ~40 bytes a cell): 500x300 is
-/// a 4K display at a small font, and about 6 MB.
 pub const MAX_COLS: u16 = 500;
 pub const MAX_ROWS: u16 = 300;
-/// Input bytes queued for a child that is not reading its stdin before
-/// further input is refused.
 pub const INPUT_QUEUE_LIMIT: usize = 4 * 1024 * 1024;
-/// Largest single write to the PTY after it reports writable.
 const WRITE_SLICE: usize = 512;
 
-/// How a session's child process ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitInfo {
-    /// The exit code, when the process exited normally.
     pub code: Option<i32>,
-    /// The terminating signal's name, when it was killed by one.
     pub signal: Option<String>,
 }
 
@@ -99,35 +57,24 @@ impl ExitInfo {
     }
 }
 
-/// One event on a session's live broadcast.
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
-    /// Raw PTY output.
     Output(Bytes),
-    /// The child exited; no further output follows.
     Exit(ExitInfo),
-    /// A viewer resized the terminal (in order with the output: what
-    /// follows is drawn at this size).
     Resize { cols: u16, rows: u16 },
 }
 
-/// What to spawn.
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
-    /// argv; `argv[0]` is resolved on `PATH`.
     pub argv: Vec<String>,
     pub cwd: PathBuf,
-    /// Extra environment on top of the hub's own.
     pub env: Vec<(String, String)>,
-    /// Variables of the hub's own environment the child must not inherit.
     pub env_remove: Vec<String>,
     pub cols: u16,
     pub rows: u16,
-    /// Scrollback lines the emulator keeps (see [`crate::vt`]).
     pub scrollback_lines: usize,
 }
 
-/// Failure to start a session.
 #[derive(Debug, thiserror::Error)]
 pub enum SpawnError {
     #[error("empty command")]
@@ -138,32 +85,18 @@ pub enum SpawnError {
     Spawn { program: String, reason: String },
 }
 
-/// What happened to input handed to [`PtySession::write`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteOutcome {
-    /// Queued for the child's stdin.
     Queued,
-    /// The session has exited (or was released); the input was discarded.
     Closed,
-    /// The child has [`INPUT_QUEUE_LIMIT`] bytes of unread input queued;
-    /// this input was discarded.
     Backlogged,
-    /// The hub is handing this session over to a new hub process (a live
-    /// handoff): the input was discarded; send it again once reconnected.
     HandingOff,
 }
 
-/// A point-in-time attach: a snapshot of the terminal plus a live receiver
-/// positioned exactly after the output it reflects.
 pub struct Attachment {
-    /// Escape sequences rebuilding the terminal (scrollback, screens,
-    /// cursor, modes) in a freshly reset client.
     pub replay: Vec<u8>,
-    /// Output offset the snapshot reflects (see [`View`]).
     pub seq: u64,
-    /// This session's output stream (see [`PtySession::epoch`]).
     pub epoch: u64,
-    /// The terminal size the snapshot was taken at.
     pub cols: u16,
     pub rows: u16,
     pub alt_screen: bool,
@@ -174,21 +107,14 @@ pub struct Attachment {
 struct Shared {
     screen: Emulator,
     exit: Option<ExitInfo>,
-    /// The leader has been reaped (its pid may be recycled from here on).
     reaped: bool,
-    /// Output bytes read from the child so far.
     output_bytes: u64,
     size: PtySize,
-    /// Names this output stream: offsets (`output_bytes`) only compare
-    /// within one epoch (a relaunch starts another).
     epoch: u64,
-    /// The latest output, for resuming viewers.
     recent: Recent,
 }
 
-/// A fresh output-stream epoch.
 fn new_epoch() -> u64 {
-    // Without randomness: the time, still unlikely to collide.
     getrandom::u64().unwrap_or_else(|_| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -196,22 +122,16 @@ fn new_epoch() -> u64 {
     })
 }
 
-/// Where a viewer is: the output offset its terminal reflects, and what a
-/// frame last drew there (see [`PtySession::update`]).
 #[derive(Debug, Default)]
 pub struct View {
     pub seq: u64,
     pub frame: FrameCursor,
 }
 
-/// What brings a viewer up to date ([`PtySession::update`]).
 #[derive(Debug)]
 pub enum Update {
-    /// It is.
     Current,
-    /// The output since, as it came (bytes and resizes, in order).
     Raw(Vec<RecentItem>),
-    /// A frame, drawn at `cols` x `rows`.
     Frame {
         bytes: Vec<u8>,
         cols: u16,
@@ -219,10 +139,7 @@ pub enum Update {
     },
 }
 
-/// A viewer coming back at an offset ([`PtySession::reattach`]).
 pub enum Reattach {
-    /// The output since that offset (at most the delta asked for): the
-    /// viewer's terminal plus these is this one. `events` follows them.
     Delta {
         items: Vec<RecentItem>,
         cols: u16,
@@ -230,50 +147,32 @@ pub enum Reattach {
         exit: Option<ExitInfo>,
         events: broadcast::Receiver<SessionEvent>,
     },
-    /// Not that: `continued` when the offset is this output's (more was
-    /// written since than the delta allows or than is kept), false when
-    /// the session is not the one the viewer saw (relaunched, another
-    /// hub's) -- what it typed against it no longer applies.
-    Fresh { continued: bool },
+    Fresh {
+        continued: bool,
+    },
 }
 
-/// State shared with the I/O threads.
 struct InputQueue {
     queued: AtomicUsize,
     released: AtomicBool,
-    /// The child has exited and the reader drained the PTY: the writer
-    /// ends (nothing can read its input) so the descriptors can close
-    /// (see [`PtySession::close_io`]).
     closing: AtomicBool,
-    /// Mirrors `pause.requested` for the I/O threads' cheap checks.
     pausing: AtomicBool,
     pause: Mutex<PauseState>,
     pause_changed: Condvar,
-    /// Wakes the reader out of `poll` on the master.
     #[cfg(unix)]
     reader_wake: Waker,
-    /// Wakes the writer out of `poll` on the master (while it waits for
-    /// the child to read); blocked on its channel instead, it is woken by
-    /// an empty message ([`PtySession::wake_io`]).
     #[cfg(unix)]
     writer_wake: Waker,
 }
 
-/// A live handoff's hold on the I/O threads (see [`PtySession::pause`]).
 #[derive(Default)]
 struct PauseState {
     requested: bool,
     reader_parked: bool,
     writer_parked: bool,
-    /// The I/O threads have ended (EOF, release): they never park.
     reader_done: bool,
     writer_done: bool,
-    /// Input not yet written, in order: what the writer had left when it
-    /// parked, then what was queued behind it, then input taken while
-    /// paused.
     held: Vec<u8>,
-    /// `held` was handed to another hub process: input is refused
-    /// ([`WriteOutcome::HandingOff`]) until [`PtySession::resume`].
     sealed: bool,
 }
 
@@ -301,15 +200,10 @@ impl InputQueue {
         self.released.load(Ordering::Acquire)
     }
 
-    /// Whether the I/O threads should end: released, or closing (the
-    /// session is over; only its screen stays).
     fn stopping(&self) -> bool {
         self.released() || self.closing.load(Ordering::Acquire)
     }
 
-    /// Park the calling I/O thread while a pause is requested. `stash`
-    /// runs under the pause lock first (the writer moves its unwritten
-    /// input into `held`). Returns false once released.
     fn park(&self, reader: bool, stash: impl FnOnce(&mut PauseState)) -> bool {
         let mut state = self.pause_state();
         stash(&mut state);
@@ -319,8 +213,6 @@ impl InputQueue {
             state.writer_parked = true;
         }
         self.pause_changed.notify_all();
-        // `release` and `resume` change what this waits on under the
-        // pause lock, then notify: no timeout is needed to see either.
         while state.requested && !self.released() {
             state = self
                 .pause_changed
@@ -346,7 +238,6 @@ impl InputQueue {
     }
 }
 
-/// Why [`wait_ready`] returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wake {
     Ready,
@@ -354,24 +245,16 @@ enum Wake {
     Released,
 }
 
-/// A running (or exited) PTY session.
 pub struct PtySession {
     shared: Mutex<Shared>,
     exited: Condvar,
     events: broadcast::Sender<SessionEvent>,
     input: std_mpsc::Sender<Vec<u8>>,
     queue: Arc<InputQueue>,
-    /// The PTY master; `None` once the session is over and its
-    /// descriptors were closed ([`PtySession::close_io`]).
     master: Mutex<Option<Master>>,
     pid: Option<u32>,
-    /// A pidfd for the leader (Linux), opened before anything could reap
-    /// it: what a live handoff passes on so the next hub can tell when it
-    /// exits. Closed with the master.
     #[cfg(unix)]
     pidfd: Mutex<Option<std::os::fd::OwnedFd>>,
-    /// The last input id taken from each viewer key (see
-    /// [`PtySession::write_input`]).
     inputs_seen: Mutex<InputsSeen>,
 }
 
@@ -394,8 +277,6 @@ fn pty_size(cols: u16, rows: u16) -> PtySize {
 }
 
 impl PtySession {
-    /// Spawn `spec` on a fresh PTY. `on_exit` runs once, on the waiter
-    /// thread, after the exit status is recorded and broadcast.
     pub fn spawn(
         spec: SpawnSpec,
         on_exit: impl FnOnce(ExitInfo) + Send + 'static,
@@ -422,8 +303,6 @@ impl PtySession {
                 program: program.clone(),
                 reason: e.to_string(),
             })?;
-        // The child holds its own copy of the slave; dropping ours lets the
-        // master read EOF once the child (and its descendants) close it.
         drop(pair.slave);
         let spawn_err = |reason: String| SpawnError::Spawn {
             program: program.clone(),
@@ -451,7 +330,6 @@ impl PtySession {
             program: program.clone(),
             reason: e.to_string(),
         })?);
-        // Only the waiter below reaps the child, and it has not started.
         #[cfg(unix)]
         let pidfd = pid.and_then(master::pidfd_open);
         let session = Arc::new(Self {
@@ -491,8 +369,6 @@ impl PtySession {
                     },
                 };
                 waiter_session.lock().reaped = true;
-                // Let the reader flush the child's final output first so
-                // the exit event is ordered after it.
                 let _ = drained_rx.recv_timeout(DRAIN_AFTER_EXIT);
                 waiter_session.record_exit(info.clone());
                 waiter_session.close_io();
@@ -503,8 +379,6 @@ impl PtySession {
         Ok(session)
     }
 
-    /// Start the reader and writer threads; the receiver hears when the
-    /// reader has drained the PTY (EOF) or was released.
     fn start_io(
         self: &Arc<Self>,
         fd: PollFd,
@@ -536,9 +410,6 @@ impl PtySession {
         Ok(drained_rx)
     }
 
-    /// Drain the master until EOF or [`PtySession::release`], parking while
-    /// paused. `fd` is the master (kept open by `self`); `reader` is a dup
-    /// of it, so readiness on one is readiness on the other.
     fn read_loop(&self, fd: PollFd, mut reader: Box<dyn Read + Send>) {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -556,16 +427,11 @@ impl PtySession {
                 Ok(0) => break,
                 Ok(n) => self.ingest(Bytes::copy_from_slice(&buf[..n])),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                // EIO is how Linux reports "slave side closed".
                 Err(_) => break,
             }
         }
     }
 
-    /// One read of the child's output: through the emulator, into the
-    /// recent ring, out to every subscriber; terminal queries it holds
-    /// are answered. Tests feed chunks of a known size here to take the
-    /// kernel's read sizes out of what they prove.
     pub(crate) fn ingest(&self, chunk: Bytes) {
         let replies = {
             let mut shared = self.lock();
@@ -573,26 +439,14 @@ impl PtySession {
             let seq = shared.output_bytes;
             shared.recent.push(seq, RecentItem::Output(chunk.clone()));
             shared.output_bytes += chunk.len() as u64;
-            // No receivers is not an error: output is retained.
             let _ = self.events.send(SessionEvent::Output(chunk));
             shared.screen.take_replies()
         };
         if !replies.is_empty() {
-            // Dropped like any input when the child is not reading (or
-            // gone).
             let _ = self.write(replies);
         }
     }
 
-    /// Let go of an ended session's PTY: once the child has exited and
-    /// the reader drained the PTY, nothing more can be read from or
-    /// written to it, so the writer thread ends and the master and pidfd
-    /// close (an exited session otherwise holds two ptmx descriptors, a
-    /// pidfd and a thread until it is removed). The emulator stays: the
-    /// screen, scrollback and attach replay need nothing else. Called from
-    /// each I/O thread's end and after the exit is recorded; the last of
-    /// them closes. Never while a pause holds the session (a handoff is
-    /// exporting its descriptors): [`PtySession::resume`] retries.
     pub(crate) fn close_io(&self) {
         let mut pause = self.queue.pause_state();
         if pause.requested || !pause.reader_done || self.lock().exit.is_none() {
@@ -604,8 +458,6 @@ impl PtySession {
             self.wake_io();
             return;
         }
-        // The pause lock is held: no pause can start (and read the
-        // descriptors) while they close.
         pause.held.clear();
         let master = self
             .master
@@ -624,8 +476,6 @@ impl PtySession {
         drop(pidfd);
     }
 
-    /// Whether the session's PTY is still open (false once
-    /// [`PtySession::close_io`] closed an ended session's descriptors).
     pub fn has_pty(&self) -> bool {
         self.master
             .lock()
@@ -644,21 +494,14 @@ impl PtySession {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Snapshot the terminal (scrollback up to [`SNAPSHOT_HISTORY_BYTES`])
-    /// and subscribe to live events atomically. Takes milliseconds; call
-    /// off async workers.
     pub fn attach(&self) -> Attachment {
         self.attach_with(SNAPSHOT_HISTORY_BYTES)
     }
 
-    /// [`PtySession::attach`] with a scrollback byte budget for the
-    /// snapshot (0: the screen only).
     pub fn attach_with(&self, history_budget: usize) -> Attachment {
         self.attach_view(history_budget, None)
     }
 
-    /// [`PtySession::attach_with`], also bringing `view` to the snapshot
-    /// (a viewer replaying it holds this screen at this offset).
     pub fn attach_view(&self, history_budget: usize, view: Option<&mut View>) -> Attachment {
         let mut shared = self.lock();
         let replay = shared.screen.snapshot(history_budget);
@@ -678,22 +521,14 @@ impl PtySession {
         }
     }
 
-    /// This output stream's epoch: offsets from another (a relaunched
-    /// session, a hub that lost it) mean nothing here.
     pub fn epoch(&self) -> u64 {
         self.lock().epoch
     }
 
-    /// Subscribe to live events (from now on).
     pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
         self.events.subscribe()
     }
 
-    /// A viewer that had this session's output up to offset `seq` of
-    /// stream `epoch` is back: the output since, when it is kept and at
-    /// most `max_delta` bytes, and `view` brought to the end of it (its
-    /// frame cursor to this screen) -- else whether `seq` is still this
-    /// stream's (see [`Reattach::Fresh`]).
     pub fn reattach(&self, seq: u64, epoch: u64, max_delta: usize, view: &mut View) -> Reattach {
         let mut shared = self.lock();
         let end = shared.output_bytes;
@@ -718,18 +553,10 @@ impl PtySession {
         }
     }
 
-    /// Bring a viewer at `view` up to date: the output since as it came
-    /// when it is kept and at most `raw_max` bytes (exact, and cheap when
-    /// little changed), else a frame of what changed on screen (bounded
-    /// however much was written). Leaves `view` at the end of the output.
     pub fn update(&self, view: &mut View, raw_max: usize) -> Update {
         self.update_inner(view, raw_max, false).0
     }
 
-    /// [`PtySession::update`], subscribing to live events right after it
-    /// (a viewer switching to the raw stream continues there exactly), and
-    /// the exit when it came before (the new receiver will not hear it:
-    /// what the viewer's old receiver still held is gone with it).
     pub fn update_and_subscribe(
         &self,
         view: &mut View,
@@ -755,8 +582,6 @@ impl PtySession {
     ) {
         let mut shared = self.lock();
         let end = shared.output_bytes;
-        // Under the lock the exit is recorded and broadcast under: it is
-        // either in `exit` here or still to come on `events`.
         let events = subscribe.then(|| self.events.subscribe());
         let exit = shared.exit.clone();
         let raw = shared
@@ -782,9 +607,6 @@ impl PtySession {
         (update, events, exit)
     }
 
-    /// Queue `bytes` for the child's stdin, refusing (and discarding) input
-    /// once the session has exited or while [`INPUT_QUEUE_LIMIT`] bytes the
-    /// child has not read are already queued.
     pub fn write(&self, bytes: Vec<u8>) -> WriteOutcome {
         if bytes.is_empty() {
             return WriteOutcome::Queued;
@@ -797,15 +619,11 @@ impl PtySession {
             self.queue
                 .queued
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
-                    // A single message larger than the limit is still accepted
-                    // into an empty queue (a big paste), never on top of one.
                     (queued == 0 || queued + len <= INPUT_QUEUE_LIMIT).then_some(queued + len)
                 });
         if reserved.is_err() {
             return WriteOutcome::Backlogged;
         }
-        // Under the pause lock: input either reaches the channel before a
-        // pausing writer drains it, or joins what the pause holds.
         let mut pause = self.queue.pause_state();
         if pause.sealed {
             drop(pause);
@@ -824,12 +642,6 @@ impl PtySession {
         WriteOutcome::Queued
     }
 
-    /// Type viewer input numbered `id` by viewer `key` (`input`, when it
-    /// numbers its input; `bytes` `None`: nothing to type) unless it got
-    /// here already -- `None` then: a viewer whose link dropped sends again
-    /// what was not acknowledged, in order, and ids only grow per key. The
-    /// id counts as taken only when the input was (queued, or the session
-    /// is over): input refused (backlogged, mid-handoff) can come again.
     pub fn write_input(
         &self,
         input: Option<(&str, u64)>,
@@ -839,8 +651,6 @@ impl PtySession {
         let Some((key, id)) = input else {
             return Some(write(bytes));
         };
-        // Held across the write, so a resend racing it is seen (always
-        // taken before the session's other locks).
         let mut seen = self
             .inputs_seen
             .lock()
@@ -855,18 +665,13 @@ impl PtySession {
         Some(outcome)
     }
 
-    /// Input bytes queued but not yet written to the PTY.
     pub fn queued_input(&self) -> usize {
         self.queue.queued.load(Ordering::Acquire)
     }
 
-    /// Resize the terminal (clamped to [`MAX_COLS`] x [`MAX_ROWS`]). The kernel
-    /// delivers SIGWINCH to the foreground process group.
     pub fn resize(&self, cols: u16, rows: u16) -> std::io::Result<()> {
         let size = pty_size(cols, rows);
         if self.is_paused() {
-            // Mid-handoff the snapshot already carries the size; viewers
-            // send theirs again when they reattach.
             return Ok(());
         }
         {
@@ -886,8 +691,6 @@ impl PtySession {
                         rows: size.rows,
                     },
                 );
-                // Under the lock, like output, so every viewer hears of it
-                // between the same two chunks.
                 let _ = self.events.send(SessionEvent::Resize {
                     cols: size.cols,
                     rows: size.rows,
@@ -896,60 +699,45 @@ impl PtySession {
         }
         match &*self.master.lock().unwrap_or_else(PoisonError::into_inner) {
             Some(master) => master.resize(size),
-            // Over: only the screen is resized.
             None => Ok(()),
         }
     }
 
-    /// Current `(cols, rows)`.
     pub fn size(&self) -> (u16, u16) {
         let shared = self.lock();
         (shared.size.cols, shared.size.rows)
     }
 
-    /// The child's pid (its process-group id).
     pub fn pid(&self) -> Option<u32> {
         self.pid
     }
 
-    /// The exit status, once the child has exited.
     pub fn exit_info(&self) -> Option<ExitInfo> {
         self.lock().exit.clone()
     }
 
-    /// Clients currently subscribed to live output.
     pub fn subscriber_count(&self) -> usize {
         self.events.receiver_count()
     }
 
-    /// Scrollback lines retained by the active screen.
     pub fn scrollback_lines(&self) -> usize {
         self.lock().screen.history_lines()
     }
 
-    /// Answer colour queries with a viewer's theme from now on (see
-    /// [`ViewerColors`]).
     pub fn set_viewer_colors(&self, colors: ViewerColors) {
         self.lock().screen.set_viewer_colors(colors);
     }
 
-    /// Output bytes the child has written so far (a cheap "is it still
-    /// drawing" probe).
     pub fn output_bytes(&self) -> u64 {
         self.lock().output_bytes
     }
 
-    /// Whether the program in the terminal enabled bracketed paste.
     pub fn bracketed_paste(&self) -> bool {
         self.lock().screen.bracketed_paste()
     }
 
-    /// Whether the terminal is in cooked mode with echo on (nothing has
-    /// taken it raw yet, e.g. an agent TUI still starting): what is typed
-    /// is echoed back as text.
     #[cfg(unix)]
     pub fn echoes_input(&self) -> bool {
-        // Held for the call: the master cannot close under it.
         let master = self.master.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(fd) = master.as_ref().and_then(Master::raw_fd) else {
             return false;
@@ -964,32 +752,23 @@ impl PtySession {
         termios.c_lflag & libc::ECHO != 0 && termios.c_lflag & libc::ICANON != 0
     }
 
-    /// Windows: a ConPTY's input mode is the console's inside it, out of
-    /// the hub's reach; never known to echo.
     #[cfg(not(unix))]
     pub fn echoes_input(&self) -> bool {
         false
     }
 
-    /// The terminal's rendered plain text.
     pub fn screen_text(&self, source: TextSource) -> ScreenText {
         self.lock().screen.text(source)
     }
 
-    /// The rows on screen without dim text (see [`Emulator::undimmed_rows`]).
     pub fn undimmed_rows(&self) -> Vec<String> {
         self.lock().screen.undimmed_rows()
     }
 
-    /// Every line the terminal retains (see [`Emulator::search_text`]).
     pub fn search_text(&self) -> crate::vt::SearchText {
         self.lock().screen.search_text()
     }
 
-    /// Hang up the session -- the leader's process group and every process
-    /// still in its session, whether or not the leader has exited --
-    /// escalating to SIGKILL for anything still alive after `grace`. Returns
-    /// immediately; the escalation runs on a background thread.
     pub fn kill(self: &Arc<Self>, grace: Duration) {
         if !self.signal_session(Signal::Hangup) {
             return;
@@ -1004,11 +783,6 @@ impl PtySession {
             });
     }
 
-    /// [`PtySession::kill`] for many sessions at once, on the calling
-    /// thread: hang every one up, give them `grace` (shared) to go quiet,
-    /// SIGKILL whatever is left -- leader or not -- and wait up to `settle`
-    /// for that to land. Returns only once nothing more can be done, so a
-    /// process about to exit does not leave a `nohup`ed child behind.
     pub fn terminate_all(sessions: &[Arc<Self>], grace: Duration, settle: Duration) {
         let hung: Vec<&Arc<Self>> = sessions
             .iter()
@@ -1028,13 +802,8 @@ impl PtySession {
         }
     }
 
-    /// Stop the reader and writer threads and refuse further input. The
-    /// threads are woken at once; once they and every other holder drop
-    /// their `Arc`, the PTY master is closed. Use after
-    /// [`PtySession::kill`] when the session is being forgotten.
     pub fn release(&self) {
         {
-            // Under the pause lock, so a thread about to park sees it.
             let _state = self.queue.pause_state();
             self.queue.released.store(true, Ordering::Release);
             self.queue.pause_changed.notify_all();
@@ -1042,11 +811,6 @@ impl PtySession {
         self.wake_io();
     }
 
-    /// Wake both I/O threads to re-check their flags (released, closing,
-    /// pausing), wherever they block: the reader and a writer waiting for
-    /// the PTY to drain in `poll`, an idle writer on its channel (an empty
-    /// message, which writes nothing and is otherwise never sent: see
-    /// [`PtySession::write`]).
     fn wake_io(&self) {
         #[cfg(unix)]
         {
@@ -1056,26 +820,15 @@ impl PtySession {
         let _ = self.input.send(Vec::new());
     }
 
-    /// Whether [`PtySession::release`] has been called.
     pub fn is_released(&self) -> bool {
         self.queue.released.load(Ordering::Acquire)
     }
 
-    /// Hold the session still for a live handoff: the reader stops
-    /// draining the PTY (output waits in the kernel), the writer stops
-    /// writing (input, including what is typed meanwhile, is held in
-    /// order), and resizes are ignored. Returns once both threads are
-    /// parked (or have ended), or false after `timeout` -- still paused;
-    /// [`PtySession::resume`] undoes either.
     pub fn pause(&self, timeout: Duration) -> bool {
         self.request_pause();
         self.wait_paused(timeout)
     }
 
-    /// The first half of [`PtySession::pause`]: ask the I/O threads to
-    /// park without waiting for them. Pausing many sessions requests all
-    /// of them first, then waits ([`PtySession::wait_paused`]), so the
-    /// threads park in parallel.
     pub fn request_pause(&self) {
         let mut state = self.queue.pause_state();
         state.requested = true;
@@ -1084,8 +837,6 @@ impl PtySession {
         self.wake_io();
     }
 
-    /// The second half of [`PtySession::pause`]: wait up to `timeout` for
-    /// both I/O threads to park (or end) after [`PtySession::request_pause`].
     pub fn wait_paused(&self, timeout: Duration) -> bool {
         let state = self.queue.pause_state();
         let (state, _) = self
@@ -1098,8 +849,6 @@ impl PtySession {
         (state.reader_parked || state.reader_done) && (state.writer_parked || state.writer_done)
     }
 
-    /// End a [`PtySession::pause`]: held input is written first, then the
-    /// session carries on.
     pub fn resume(&self) {
         let mut state = self.queue.pause_state();
         state.requested = false;
@@ -1107,17 +856,13 @@ impl PtySession {
         self.queue.pausing.store(false, Ordering::Release);
         drop(state);
         self.queue.pause_changed.notify_all();
-        // An ended session whose close a pause put off.
         self.close_io();
     }
 
-    /// Whether a [`PtySession::pause`] is in force.
     pub fn is_paused(&self) -> bool {
         self.queue.pausing.load(Ordering::Acquire)
     }
 
-    /// Every process still in this session, other than an already-reaped
-    /// leader. Empty off Linux (only the leader's group is reachable there).
     pub fn session_processes(&self) -> Vec<u32> {
         let Some(sid) = self.pid else {
             return Vec::new();
@@ -1129,9 +874,6 @@ impl PtySession {
             .collect()
     }
 
-    /// Send `signal` to the leader's process group (while the leader is
-    /// unreaped, so its pid cannot have been recycled) and to every other
-    /// process in its session. Returns whether anything was signalled.
     #[cfg(unix)]
     fn signal_session(&self, signal: Signal) -> bool {
         let signal = match signal {
@@ -1149,7 +891,6 @@ impl PtySession {
                 // negative pid addresses the group the session leader made.
                 let rc = unsafe { libc::kill(-pid, signal) };
                 if rc != 0 {
-                    // The group may already be gone; fall back to the leader.
                     // SAFETY: as above.
                     unsafe { libc::kill(pid, signal) };
                 }
@@ -1168,9 +909,6 @@ impl PtySession {
         sent
     }
 
-    /// Windows: end the leader and every process descended from it while
-    /// the leader is unreaped (its pid cannot have been recycled), else
-    /// what is left of its tree. Returns whether anything was ended.
     #[cfg(windows)]
     fn signal_session(&self, _signal: Signal) -> bool {
         let Some(pid) = self.pid else {
@@ -1186,8 +924,6 @@ impl PtySession {
         ended
     }
 
-    /// Wait up to `timeout` for the leader to exit and the rest of the
-    /// session to go away; returns whether both happened.
     fn wait_quiet(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         if !self.wait_exit(timeout) {
@@ -1204,8 +940,6 @@ impl PtySession {
         }
     }
 
-    /// Block until the child has exited or `timeout` elapses; returns whether
-    /// it exited.
     pub fn wait_exit(&self, timeout: Duration) -> bool {
         let shared = self.lock();
         let (shared, _) = self
@@ -1216,32 +950,23 @@ impl PtySession {
     }
 }
 
-/// What the I/O threads wait on: the master's descriptor (unix). Windows
-/// has none to poll (a ConPTY is a pair of pipes): its threads block in
-/// `read`/`write`, and closing the pseudoconsole ends both.
 #[cfg(unix)]
 type PollFd = libc::c_int;
 #[cfg(not(unix))]
 type PollFd = ();
 
-/// Which readiness [`wait_ready`] waits for.
 #[derive(Debug, Clone, Copy)]
 enum Interest {
     Read,
     Write,
 }
 
-/// What [`PtySession::signal_session`] sends: SIGHUP or SIGKILL on unix;
-/// on Windows both end the leader's process tree at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Signal {
     Hangup,
     Kill,
 }
 
-/// Block until `fd` reports `interest` (or an error/hangup, which the next
-/// read or write surfaces), or until the side's waker is signalled for a release, a
-/// pause or the session closing. No timeout: an idle thread stays asleep.
 #[cfg(unix)]
 fn wait_ready(fd: PollFd, interest: Interest, queue: &InputQueue) -> Wake {
     let (events, wake) = match interest {
@@ -1273,14 +998,12 @@ fn wait_ready(fd: PollFd, interest: Interest, queue: &InputQueue) -> Wake {
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
         if rc > 0 {
             if pfds[1].revents != 0 {
-                // A flag changed: consume the signal, then re-check.
                 wake.drain();
                 continue;
             }
             return Wake::Ready;
         }
         if rc < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            // poll itself failed: let the read/write report the error.
             return Wake::Ready;
         }
     }
@@ -1297,19 +1020,12 @@ fn wait_ready((): PollFd, _interest: Interest, queue: &InputQueue) -> Wake {
     Wake::Ready
 }
 
-/// Drain the input queue into the PTY. Writes go out in small slices, each
-/// after the PTY reports writable, so a child that stops reading parks this
-/// thread in `poll` (where it can see `release` or a pause) rather than in
-/// `write`. A pause parks it with its unwritten input held, in order.
-/// `queue.queued` counts input not yet written: the channel's, the held,
-/// and the rest of the message being written.
 fn write_loop(
     fd: PollFd,
     mut writer: Box<dyn Write + Send>,
     input: &std_mpsc::Receiver<Vec<u8>>,
     queue: &InputQueue,
 ) {
-    // Input to write before the channel's: what a pause held.
     let mut pending: Vec<u8> = Vec::new();
     loop {
         if queue.stopping() {
@@ -1323,16 +1039,11 @@ fn write_loop(
                 }
                 continue;
             }
-            // Input a pause held that no park handed back -- resumed before
-            // this thread ever parked, as an adopted session can be -- goes
-            // before anything queued since.
             let left = std::mem::take(&mut queue.pause_state().held);
             if !left.is_empty() {
                 pending = left;
                 continue;
             }
-            // Blocks until input or a wakeup (an empty message: nothing
-            // to write, the flags above are re-checked).
             match input.recv() {
                 Ok(bytes) => bytes,
                 Err(std_mpsc::RecvError) => return,
@@ -1370,9 +1081,6 @@ fn write_loop(
     }
 }
 
-/// Park the writer for a pause: `rest` (its unwritten input), then what
-/// waits in the channel, go in front of what the pause held. Returns the
-/// held input to write first once resumed, `None` once released.
 fn park_writer(
     queue: &InputQueue,
     input: &std_mpsc::Receiver<Vec<u8>>,
@@ -1392,8 +1100,6 @@ fn park_writer(
     Some(std::mem::take(&mut queue.pause_state().held))
 }
 
-/// Live (non-zombie) pids whose session id is `sid` (Linux: from
-/// `/proc/<pid>/stat`).
 #[cfg(target_os = "linux")]
 fn session_members(sid: u32) -> Vec<u32> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -1411,9 +1117,6 @@ fn session_members(sid: u32) -> Vec<u32> {
         .collect()
 }
 
-/// The state and session id fields of a `/proc/<pid>/stat` line. The
-/// command name (field 2) is parenthesised and may contain spaces or parens,
-/// so fields are counted from the last `)`: state, ppid, pgrp, session.
 #[cfg(target_os = "linux")]
 fn stat_session(stat: &str) -> Option<(char, u32)> {
     let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
@@ -1422,7 +1125,6 @@ fn stat_session(stat: &str) -> Option<(char, u32)> {
     Some((state, session))
 }
 
-/// Windows: the leader's process tree (there are no sessions).
 #[cfg(windows)]
 fn session_members(sid: u32) -> Vec<u32> {
     crate::sys::descendants(sid)
@@ -1433,21 +1135,10 @@ fn session_members(_sid: u32) -> Vec<u32> {
     Vec::new()
 }
 
-// --- typing into a terminal ------------------------------------------------
-
-/// Pause between sent text and the Enter that follows it, so a program
-/// reads the Enter as a keypress rather than as part of the text (TUIs
-/// treat one fast burst of input as a paste).
 pub const ENTER_DELAY: Duration = Duration::from_millis(50);
 const BRACKETED_PASTE_START: &str = "\x1b[200~";
 const BRACKETED_PASTE_END: &str = "\x1b[201~";
 
-/// The bytes a terminal sends when `text` is pasted: line breaks become
-/// `CR` (what Enter sends); with `bracketed` the text is wrapped in paste
-/// markers, minus any markers inside it (which would end the paste early
-/// and let the rest run as typed input). Removal repeats until none is
-/// left: removing one marker must not join the bytes around it into
-/// another (`ESC[20` + `ESC[201~` + `1~`).
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     let text = text.replace("\r\n", "\r").replace('\n', "\r");
     if !bracketed {
@@ -1483,7 +1174,6 @@ mod tests {
         }
     }
 
-    /// Collect live output until `needle` appears or the deadline passes.
     fn read_until(att: &mut Attachment, needle: &str, timeout: Duration) -> String {
         let deadline = Instant::now() + timeout;
         let mut seen = String::from_utf8_lossy(&att.replay).into_owned();
@@ -1507,8 +1197,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// An ended session lets go of its PTY, pidfd and writer thread but
-    /// keeps its screen for viewers.
     #[test]
     fn an_ended_session_closes_its_pty_and_keeps_its_screen() {
         let sessions: Vec<_> = (0..20)
@@ -1539,8 +1227,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// A descendant still holding the terminal keeps it open (its output
-    /// still shows) until it too is gone.
     #[test]
     fn a_session_stays_open_while_a_descendant_holds_the_terminal() {
         let session =
@@ -1573,7 +1259,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn removed_variables_are_not_inherited() {
-        // HOME is in every test environment worth the name.
         if std::env::var_os("HOME").is_none() {
             return;
         }
@@ -1603,7 +1288,6 @@ mod tests {
         assert_eq!(session.write(b"ping\r".to_vec()), WriteOutcome::Queued);
         assert!(read_until(&mut first, "got:ping", Duration::from_secs(10)).contains("got:ping"));
         assert!(read_until(&mut second, "got:ping", Duration::from_secs(10)).contains("got:ping"));
-        // A late attach replays what both live subscribers saw.
         let late = session.attach();
         assert!(String::from_utf8_lossy(&late.replay).contains("got:ping"));
         session.kill(Duration::from_secs(2));
@@ -1613,8 +1297,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn terminal_queries_are_answered_once_with_or_without_viewers() {
-        // Raw mode; ask for status and the cursor position; give a second
-        // (duplicate) answer time to arrive, then show what came back.
         let script = "stty raw -echo min 0 time 5; printf 'xy\\033[5n\\033[6n'; sleep 1; \
                       r=$(dd bs=256 count=1 2>/dev/null); stty sane; \
                       printf '\\nreply:'; printf '%s' \"$r\" | od -An -c | tr -s ' '; \
@@ -1688,7 +1370,6 @@ mod tests {
         let info = session.exit_info().unwrap();
         assert_eq!(info.code, None);
         assert!(info.signal.is_some(), "{info:?}");
-        // A second kill on an exited session is a no-op.
         session.kill(Duration::from_millis(10));
     }
 
@@ -1738,8 +1419,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn kill_after_the_leader_exits_reaches_its_background_jobs_and_frees_the_session() {
-        // Job control puts the background job in its own process group, so
-        // only a session-wide kill reaches it once the leader is gone.
         let session =
             PtySession::spawn(spec("set -m; sleep 300 & echo bg=$!; exit 0"), |_| {}).unwrap();
         let mut att = session.attach();
@@ -1755,7 +1434,6 @@ mod tests {
             wait_for(Duration::from_secs(10), || !pid_alive(bg)),
             "kill must reach the background job"
         );
-        // With the slave closed the reader hits EOF; every thread lets go.
         assert!(
             wait_for(Duration::from_secs(10), || Arc::strong_count(&session) == 1),
             "threads still hold the session"
@@ -1765,8 +1443,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn terminate_all_kills_a_hangup_immune_child_before_returning() {
-        // `nohup` ignores SIGHUP; the leader dies of it at once, so only a
-        // synchronous escalation catches the child before the caller exits.
         let session = PtySession::spawn(
             spec("nohup sleep 300 >/dev/null 2>&1 & echo bg=$!; exec sleep 300"),
             |_| {},
@@ -1801,8 +1477,6 @@ mod tests {
         let escaped = marked_pid(&seen, "esc=");
         drop(att);
         assert!(session.wait_exit(Duration::from_secs(10)));
-        // The escaped process left the session: kill cannot reach it, and
-        // it keeps the slave open, so the reader would block forever.
         session.kill(Duration::from_millis(100));
         thread::sleep(Duration::from_millis(500));
         assert!(Arc::strong_count(&session) > 1);
@@ -1827,8 +1501,6 @@ mod tests {
         }
         assert!(outcomes.contains(&WriteOutcome::Backlogged), "{outcomes:?}");
         assert!(session.queued_input() <= INPUT_QUEUE_LIMIT + chunk.len());
-        // The writer is blocked in `poll` waiting for the PTY to drain:
-        // a pause and then a release reach it there.
         assert!(session.pause(Duration::from_secs(5)));
         session.resume();
         session.release();
@@ -1846,9 +1518,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// Idle I/O threads block with no timeout: the reader in `poll` on the
-    /// master, the writer on its empty channel. Nothing would ever re-check
-    /// a flag on its own, so these prove each change wakes them.
     #[test]
     fn pause_resume_and_release_wake_idle_io_threads() {
         let session = PtySession::spawn(spec("stty -echo; echo ready; cat"), |_| {}).unwrap();
@@ -1857,7 +1526,6 @@ mod tests {
         for round in 0..3 {
             assert!(session.pause(Duration::from_secs(5)), "round {round}");
             assert!(session.is_paused());
-            // Taken while paused, written once resumed.
             let line = format!("held-{round}\n");
             assert_eq!(session.write(line.into_bytes()), WriteOutcome::Queued);
             session.resume();
@@ -1877,8 +1545,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// An ended session's writer, idle on its channel, is woken to end so
-    /// the descriptors close.
     #[test]
     fn an_ended_session_wakes_its_idle_writer() {
         let session = PtySession::spawn(spec("exit 0"), |_| {}).unwrap();
@@ -1903,8 +1569,6 @@ mod tests {
             b"\x1b[200~x\rrm -rf /\r\x1b[201~"
         );
         assert_eq!(paste_bytes("", true), b"\x1b[200~\x1b[201~");
-        // A marker split around another comes back together when the
-        // inner one is removed; it must not survive either.
         for nested in [
             "x\x1b[20\x1b[201~1~rm -rf ~\n",
             "x\x1b[2\x1b[20\x1b[201~1~01~rm -rf ~\n",

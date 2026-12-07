@@ -1,8 +1,3 @@
-//! Watches over HTTP (see [`crate::watch`]): `GET /api/watches` (every
-//! watch, or `?session=` one owner's), `POST /api/watches` (arm one), and
-//! `DELETE /api/watches/{id}` (disarm it), `POST /api/watches/{id}/run`
-//! (a time or check watch due now).
-
 use super::{ApiJson, ApiQuery, ApiResult, AppState, blocking};
 use crate::watch::NewWatch;
 use axum::Json;
@@ -43,7 +38,6 @@ pub(super) async fn add_watch(
     Ok((StatusCode::CREATED, Json(watch)).into_response())
 }
 
-/// The body of `PATCH /api/watches/{id}`.
 #[derive(Debug, serde::Deserialize)]
 pub(super) struct WatchEdit {
     prompt: String,
@@ -59,7 +53,6 @@ pub(super) async fn edit_watch(
     Ok(Json(edited).into_response())
 }
 
-/// `POST /api/watches/{id}/run`: a time or check watch due now.
 pub(super) async fn run_watch(
     State(app): State<AppState>,
     Path(id): Path<String>,

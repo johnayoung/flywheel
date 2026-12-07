@@ -1,8 +1,3 @@
-//! `fw hub insights`: where time and money went (see
-//! [`crate::telemetry::insights`]): per project, tool time by command,
-//! time spent waiting, what keeps failing, files written again and again,
-//! and what re-reading context costs.
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::query_escape;
 use crate::util::{dollars, fail, print_json, str_field};
@@ -56,7 +51,6 @@ pub(crate) fn insights(args: &InsightsArgs, out: &mut dyn Write, err: &mut dyn W
     }
 }
 
-/// `1h 05m`, `12m`, `40s`.
 fn took(ms: u64) -> String {
     let s = ms / 1000;
     match s {
@@ -81,7 +75,6 @@ fn num(value: &Value, key: &str) -> u64 {
     value[key].as_u64().unwrap_or(0)
 }
 
-/// What a shape is called: the command, else the tool.
 fn shape_name(row: &Value) -> String {
     match str_field(row, "shape") {
         "" => str_field(row, "tool").to_owned(),
@@ -272,7 +265,6 @@ pub(crate) fn print_insights(out: &mut dyn Write, page: &Value) {
     }
 }
 
-/// `435M`, `1.3M`, `642k`, `900`.
 fn tokens(n: u64) -> String {
     match n {
         0..1_000 => n.to_string(),

@@ -1,52 +1,22 @@
-//! What a screen verdict does to an agent session's status. Reports from
-//! the agent's integration (Claude Code hooks, Codex `notify`) win; the
-//! screen fills only the gaps they leave:
-//!
-//! * Nothing reported yet: a dialog (folder trust) is `blocked`, a prompt
-//!   `idle` (Codex: a running turn `working`).
-//! * Codex has no turn-start or approval hook: its screen drives
-//!   `working` and `blocked` throughout; `notify` still ends turns.
-//! * A reported `working`/`blocked` spell whose screen showed a running
-//!   turn or a dialog, then shows neither for [`SETTLE_AFTER`]: the turn
-//!   was interrupted (Esc fires no hook), `idle`. A spell that never
-//!   showed one (a narrow terminal cuts the footer) is left alone.
-//! * A reported `blocked` whose dialog closes onto a running turn was
-//!   approved: `working` (the tool's own hook comes only once it ends).
-//! * A reported `working` with a known dialog on screen for
-//!   [`SETTLE_AFTER`] and no hook: `blocked`.
-//!
-//! No verdict (an unknown screen) never makes anything `blocked`.
-
 use super::{ScreenState, Verdict};
 use crate::agent::SessionKind;
 use crate::status::{AgentStatus, StatusSource};
 use std::time::{Duration, Instant};
 
-/// How long a screen must hold before it ends a spell (interrupt, an
-/// unreported dialog, a screen-driven turn going idle).
 pub const SETTLE_AFTER: Duration = Duration::from_secs(3);
-/// Output silence after which a screen-driven `working` whose busy line
-/// is still drawn counts as stalled (a live turn redraws its timer).
 pub const QUIET_AFTER: Duration = Duration::from_secs(5);
 
-/// One look at the screen, with the status it is weighed against.
 #[derive(Debug, Clone, Copy)]
 pub struct Look<'a> {
-    /// The session's status before seen tracking.
     pub status: AgentStatus,
-    /// Whether the agent's integration (or the hub) set it, not the screen.
     pub reported: bool,
-    /// The status's change count (one spell of it from the next).
     pub spell: u64,
     pub verdict: &'a Verdict,
-    /// The manifest file the verdict came from.
     pub file: &'a str,
     pub now: Instant,
-    /// When the session last wrote output.
     pub last_output: Option<Instant>,
 }
 
-/// A status the screen calls for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     pub status: AgentStatus,
@@ -54,28 +24,15 @@ pub struct Decision {
     pub source: StatusSource,
 }
 
-/// One agent session's screen bookkeeping.
 #[derive(Debug)]
 pub struct ScreenTracker {
-    /// The integration reports turn starts and dialogs (Claude Code's
-    /// hooks); Codex's reports only finished turns.
     hooks_cover_turns: bool,
     spell: Option<u64>,
-    /// This spell has shown a running turn or a dialog.
     marker_seen: bool,
-    /// This (blocked) spell has shown its dialog.
     dialog_seen: bool,
-    /// The running turn was on screen as this tracker caused the next
-    /// spell (an approval): that spell starts having seen it.
     carry_marker: bool,
-    /// A change waiting for the screen to hold: target and since when.
     pending: Option<(AgentStatus, Instant)>,
-    /// A screen-driven `working` is being watched for a stall.
     watch_quiet: bool,
-    /// A screen-driven turn stalled (its busy line stayed drawn with no
-    /// output): the session's last output then. The screen starts a turn
-    /// again only after newer output, so a frozen busy line cannot flip
-    /// `working` / `unknown` forever.
     stalled: Option<Option<Instant>>,
 }
 
@@ -93,8 +50,6 @@ impl ScreenTracker {
         }
     }
 
-    /// Whether the screen may start a turn (`working`): not from the busy
-    /// line of a turn that stalled, until the session outputs again.
     fn may_work(&mut self, look: &Look<'_>) -> bool {
         match self.stalled {
             Some(at) if look.last_output <= at => false,
@@ -105,13 +60,10 @@ impl ScreenTracker {
         }
     }
 
-    /// Whether the next look may change something with no new output
-    /// (keep looking).
     pub fn pending(&self) -> bool {
         self.pending.is_some() || self.watch_quiet
     }
 
-    /// Weigh one look; `Some` when the status should change.
     pub fn observe(&mut self, look: Look<'_>) -> Option<Decision> {
         if self.spell != Some(look.spell) {
             self.spell = Some(look.spell);
@@ -135,7 +87,6 @@ impl ScreenTracker {
                 Some(S::Working) if !self.hooks_cover_turns && self.may_work(&look) => now(Working),
                 _ => None,
             },
-            // The screen set this status: it may change it.
             (Working | Blocked, false) => match state {
                 Some(S::Blocked) if look.status == Working => now(Blocked),
                 Some(S::Working) if look.status == Blocked => {
@@ -188,7 +139,6 @@ impl ScreenTracker {
                 Some(S::Working) if !self.hooks_cover_turns && self.may_work(&look) => now(Working),
                 _ => None,
             },
-            // A report set this status: fill only what reports miss.
             (Working | Blocked, true) => match state {
                 Some(S::Working) => {
                     if look.status == Blocked && self.dialog_seen {
@@ -236,8 +186,6 @@ impl ScreenTracker {
         }
     }
 
-    /// Call for `target` once the screen has asked for it for
-    /// [`SETTLE_AFTER`] in a row.
     fn settle(
         &mut self,
         look: Look<'_>,
@@ -261,7 +209,6 @@ impl ScreenTracker {
     }
 }
 
-/// The verdict's rule as the reason for `status`.
 fn manifest(look: Look<'_>, status: AgentStatus) -> Decision {
     Decision {
         status,
@@ -307,15 +254,12 @@ mod tests {
             }
         }
 
-        /// A report changes the status.
         fn report(&mut self, status: AgentStatus) {
             self.status = status;
             self.reported = true;
             self.spell += 1;
         }
 
-        /// Look at `state` at `ms` (output at that moment too); apply what
-        /// it decides.
         fn look(&mut self, ms: u64, state: Option<ScreenState>) -> Option<AgentStatus> {
             self.look_quiet(ms, state, ms)
         }
@@ -353,10 +297,8 @@ mod tests {
     fn before_any_report_a_dialog_blocks_and_a_prompt_is_idle() {
         let mut claude = Run::new(SessionKind::Claude);
         assert_eq!(claude.look(0, None), None);
-        // Claude's hooks own its turns: a busy screen alone is nothing.
         assert_eq!(claude.look(10, W), None);
         assert_eq!(claude.look(20, B), Some(AgentStatus::Blocked));
-        // Trust accepted: the prompt box.
         assert_eq!(claude.look(30, I), None);
         assert_eq!(claude.look(30 + SETTLE, I), Some(AgentStatus::Idle));
         let mut codex = Run::new(SessionKind::Codex);
@@ -369,15 +311,11 @@ mod tests {
         assert_eq!(run.look(0, I), Some(AgentStatus::Idle));
         assert_eq!(run.look(100, W), Some(AgentStatus::Working));
         assert_eq!(run.look(200, B), Some(AgentStatus::Blocked));
-        // Approved: the turn runs on at once.
         assert_eq!(run.look(300, W), Some(AgentStatus::Working));
-        // notify: done; the composer afterwards changes nothing.
         run.report(AgentStatus::Done);
         assert_eq!(run.look(400, I), None);
         assert_eq!(run.look(400 + 2 * SETTLE, I), None);
-        // The next turn, straight into an approval.
         assert_eq!(run.look(10_000, B), Some(AgentStatus::Blocked));
-        // Declined (esc): back at the composer once it holds.
         assert_eq!(run.look(10_100, I), None);
         assert_eq!(run.look(10_100 + SETTLE - 1, I), None);
         assert_eq!(run.look(10_100 + SETTLE, I), Some(AgentStatus::Idle));
@@ -388,15 +326,12 @@ mod tests {
         let mut run = Run::new(SessionKind::Codex);
         run.look(0, W);
         assert_eq!(run.status, AgentStatus::Working);
-        // The busy line stays drawn with no output.
         assert_eq!(run.look_quiet(4_000, W, 0), None);
         assert!(run.tracker.pending());
         assert_eq!(
             run.look_quiet(QUIET_AFTER.as_millis() as u64, W, 0),
             Some(AgentStatus::Unknown)
         );
-        // It stays unknown while the busy line holds with no output (no
-        // working/unknown flapping), and runs again on fresh output.
         for ms in (5_250..20_000).step_by(250) {
             assert_eq!(run.look_quiet(ms, W, 0), None, "at {ms} ms");
         }
@@ -404,8 +339,6 @@ mod tests {
             run.look_quiet(20_000, W, 19_900),
             Some(AgentStatus::Working)
         );
-        // A dialog over a stalled line still blocks; approving it with no
-        // output yet does not restart the turn from the stale line.
         let mut run = Run::new(SessionKind::Codex);
         run.look(0, W);
         run.look_quiet(QUIET_AFTER.as_millis() as u64, W, 0);
@@ -416,11 +349,9 @@ mod tests {
         let mut run = Run::new(SessionKind::Codex);
         run.look(0, W);
         assert_eq!(run.look(100, None), None);
-        // Something else flashes up: the wait starts over.
         assert_eq!(run.look(200, I), None);
         assert_eq!(run.look(300, None), None);
         assert_eq!(run.look(300 + SETTLE, None), Some(AgentStatus::Unknown));
-        // Never blocked from an unknown screen.
         assert_ne!(run.status, AgentStatus::Blocked);
     }
 
@@ -428,17 +359,14 @@ mod tests {
     fn a_reported_turn_settles_only_after_its_marker_showed() {
         let mut run = Run::new(SessionKind::Claude);
         run.report(AgentStatus::Working);
-        // The footer never showed: nothing settles however long.
         assert_eq!(run.look(0, I), None);
         assert_eq!(run.look(10 * SETTLE, I), None);
         run.report(AgentStatus::Working);
         assert_eq!(run.look(0, W), None);
         assert_eq!(run.look(100, I), None);
-        // A transcript viewer holds the turn: the wait restarts after.
         assert_eq!(run.look(100 + SETTLE, H), None);
         assert_eq!(run.look(200 + SETTLE, I), None);
         assert_eq!(run.look(200 + 2 * SETTLE, I), Some(AgentStatus::Idle));
-        // An unrecognized screen settles an interrupted turn too.
         run.report(AgentStatus::Working);
         run.look(0, W);
         run.look(100, None);
@@ -451,19 +379,13 @@ mod tests {
         run.report(AgentStatus::Blocked);
         assert_eq!(run.look(0, B), None);
         assert_eq!(run.look(100, W), Some(AgentStatus::Working));
-        // The approval's turn starts having seen its footer: an Esc now
-        // settles it.
         assert_eq!(run.look(200, I), None);
         assert_eq!(run.look(200 + SETTLE, I), Some(AgentStatus::Idle));
-        // A blocked spell whose dialog never showed is not approved by a
-        // busy screen (the footer may be from before the dialog).
         run.report(AgentStatus::Blocked);
         assert_eq!(run.look(0, W), None);
-        // Reported working with a dialog the hooks never reported.
         run.report(AgentStatus::Working);
         assert_eq!(run.look(0, B), None);
         assert_eq!(run.look(SETTLE, B), Some(AgentStatus::Blocked));
-        // After a finished turn, Claude's screen changes nothing.
         run.report(AgentStatus::Done);
         assert_eq!(run.look(0, B), None);
         assert_eq!(run.look(0, W), None);

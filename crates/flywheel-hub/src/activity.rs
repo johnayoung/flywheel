@@ -1,30 +1,3 @@
-//! The activity journal: what happened on this hub, as a bounded,
-//! append-only timeline (`<state-dir>/activity.jsonl`, 0600), and the
-//! "while you were away" digest each client gets on its return.
-//!
-//! Rows are fed from the hub's one event bus ([`crate::hub::HubEvent`]):
-//! the plugin lifecycle events ([`crate::plugins::EVENTS`]), finished
-//! turns, suggested commands, usage growth, and plugin runs -- the same
-//! emissions plugins and the UI hear, never a second path. A row holds
-//! only what the UI already shows in short: the event kind, the session's
-//! and workspace's ids and names, and a few whitelisted facts (a status,
-//! a branch, a count, a cost). Never terminal output, prompts, command
-//! text, grader output, credentials, or paths; free text is capped and
-//! scrubbed of token-shaped words ([`scrub`]).
-//!
-//! Bounds: the file rotates at [`FILE_CAP`] bytes or once its first row is
-//! [`ROTATE_AGE`] (a week) old into `activity.1.jsonl` ..
-//! `activity.<KEEP_ROTATED>` (the oldest dropped); rows older than
-//! [`MAX_AGE_DAYS`] are forgotten. So a hub keeps 30 days, or 6 MiB on a
-//! very busy one, whichever is less.
-//! The files outlive restarts and live handoffs (`fw hub upgrade`).
-//!
-//! Presence ([`marks`]): each client id (the browser's per-device id, the
-//! CLI's) has a last-active time, kept in `activity-clients.json`; a client
-//! back after [`AWAY_MIN`] is sent one `away` message, and its digest
-//! covers the rows since then. Operator doc: `docs/hub/workflows.md`
-//! (Activity).
-
 mod digest;
 mod feed;
 mod journal;
@@ -44,7 +17,6 @@ use chrono::{DateTime, Duration as Span, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// Row kinds besides the plugin events ([`crate::plugins::EVENTS`]).
 pub const EXTRA_KINDS: &[&str] = &[
     "turn.finished",
     "commands.suggested",
@@ -54,61 +26,39 @@ pub const EXTRA_KINDS: &[&str] = &[
     crate::sweep::SWEPT_EVENT,
     crate::sweep::SHORT_EVENT,
 ];
-/// The journal file in the state dir (rotated ones are `activity.N.jsonl`).
 pub const JOURNAL_FILE: &str = "activity.jsonl";
-/// Each client's last-active time.
 pub const MARKS_FILE: &str = "activity-clients.json";
-/// The journal file's size cap before it rotates.
 pub const FILE_CAP: u64 = 1024 * 1024;
-/// Rotated files kept besides the current one.
 pub const KEEP_ROTATED: usize = 5;
-/// A journal file whose first row is this old rotates on the next row.
 pub const ROTATE_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 86_400);
-/// Rows older than this are forgotten.
 pub const MAX_AGE_DAYS: i64 = 30;
-// Age rotation alone never drops a row younger than MAX_AGE_DAYS: at a
-// rotation the kept files span at least KEEP_ROTATED * ROTATE_AGE.
 const _: () = assert!(KEEP_ROTATED as u64 * ROTATE_AGE.as_secs() >= MAX_AGE_DAYS as u64 * 86_400);
-/// Away at least this long: the return gets a digest.
 pub const AWAY_MIN: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-/// Rows per page: the default and the most.
 pub const DEFAULT_LIMIT: usize = 100;
 pub const MAX_LIMIT: usize = 500;
-/// The longest free text a row keeps (characters).
 pub const TEXT_CAP: usize = 160;
 
-/// One thing that happened.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Row {
-    /// Increases with every row of this hub (the paging cursor).
     pub id: u64,
     pub at: DateTime<Utc>,
-    /// A plugin event name (`session.created`, `review.merged`, ...) or
-    /// `turn.finished`, `commands.suggested`, `usage`, `plugin.ran`.
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
-    /// The session's kind (`shell`, `claude`, `codex`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
-    /// One line, as the timeline shows it ("merged hub/41 into main").
     pub text: String,
-    /// The kind's whitelisted facts: what a row links to (`fanout_id`,
-    /// `seq`, `message`, `recording`) and what a digest counts (`count`,
-    /// `cost_usd`, `winner`).
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub data: Map<String, Value>,
 }
 
 impl Row {
-    /// The row with its free text scrubbed again (see [`scrub`]): what
-    /// another hub sent is held to this hub's rule, whatever its version.
     #[must_use]
     pub fn scrubbed(mut self) -> Self {
         let again = |text: &mut Option<String>| {
@@ -124,7 +74,6 @@ impl Row {
             match value {
                 Value::String(s) => *s = scrub(s),
                 Value::Number(_) | Value::Bool(_) | Value::Null => {}
-                // Facts are scalars; anything else is not this hub's.
                 other => *other = Value::Null,
             }
         }
@@ -132,7 +81,6 @@ impl Row {
     }
 }
 
-/// A row before the journal numbers and dates it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Draft {
     pub kind: String,
@@ -154,12 +102,9 @@ impl Draft {
         }
     }
 
-    /// The session (and its workspace) a plugin event's `session` object
-    /// names (`null` and other shapes leave them unset).
     pub fn about(mut self, session: &Value) -> Self {
         let field = |key: &str| session.get(key).and_then(Value::as_str);
         if session.is_object() {
-            // Ids are the hub's own (never scrubbed); names are typed.
             self.session_id = field("id").map(str::to_owned);
             self.session = field("name").map(scrub);
             self.session_kind = field("kind").map(scrub);
@@ -169,14 +114,12 @@ impl Draft {
         self
     }
 
-    /// The workspace, for a row about no session.
     pub fn in_workspace(mut self, id: Option<&str>, name: Option<&str>) -> Self {
         self.workspace_id = id.map(str::to_owned);
         self.workspace = name.map(scrub);
         self
     }
 
-    /// Set fact `key` to one of the hub's own ids (kept as is).
     pub fn with_id(mut self, key: &str, id: Option<&str>) -> Self {
         if let Some(id) = id {
             self.data
@@ -185,7 +128,6 @@ impl Draft {
         self
     }
 
-    /// Set fact `key` (strings are scrubbed).
     pub fn with(mut self, key: &str, value: impl Into<Value>) -> Self {
         let value = match value.into() {
             Value::String(s) => Value::String(scrub(&s)),
@@ -212,34 +154,21 @@ impl Draft {
     }
 }
 
-/// Which rows a page or digest covers.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Filter {
-    /// Rows at or after this.
     pub since: Option<DateTime<Utc>>,
-    /// Rows before this.
     pub until: Option<DateTime<Utc>>,
-    /// The workspace: its id, an id prefix (4+ characters), or its name
-    /// (see [`selects`]; the API resolves a live one to its id first).
     pub workspace: Option<String>,
-    /// The session, the same way.
     pub session: Option<String>,
-    /// Kinds (`review` covers every `review.*`); empty: every kind.
     pub kinds: Vec<String>,
 }
 
-/// Whether `selector` names the thing with `id` and `name`: the id, a
-/// prefix of it of at least 4 characters, or the name. Rows outlive what
-/// they name, so a removed session (or a machine's workspace) is still
-/// picked by its name.
 pub fn selects(selector: &str, id: Option<&str>, name: Option<&str>) -> bool {
     id == Some(selector)
         || name == Some(selector)
         || (selector.len() >= 4 && id.is_some_and(|id| id.starts_with(selector)))
 }
 
-/// Whether `kind` names row kinds: one ([`crate::plugins::EVENTS`],
-/// [`EXTRA_KINDS`]) or a family (`review` for every `review.*`).
 pub fn known_kind(kind: &str) -> bool {
     crate::plugins::EVENTS.iter().chain(EXTRA_KINDS).any(|k| {
         *k == kind
@@ -271,8 +200,6 @@ impl Filter {
     }
 }
 
-/// A point in time as the API and CLI take it: RFC 3339, unix
-/// milliseconds, or an age before `now` (`90s`, `30m`, `2h`, `7d`, `1w`).
 pub fn parse_time(raw: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
     let raw = raw.trim();
     if let Ok(at) = DateTime::parse_from_rfc3339(raw) {
@@ -289,8 +216,6 @@ pub fn parse_time(raw: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String
     Ok(now - age)
 }
 
-/// An age: `90s`, `30m`, `1h30m`, `7d`, `1w` (any case; at most 366
-/// days). A plain number is not one (it is unix ms to [`parse_time`]).
 pub fn parse_age(raw: &str) -> Result<Span, String> {
     let bad = || format!("{raw}: want an RFC 3339 time, unix ms, or an age like 30m, 1h30m, 7d");
     if raw.trim().bytes().all(|b| b.is_ascii_digit()) {
@@ -303,12 +228,9 @@ pub fn parse_age(raw: &str) -> Result<Span, String> {
     Ok(Span::seconds(i64::try_from(seconds).map_err(|_| bad())?))
 }
 
-/// The paging cursor across this hub and its machines: where each source
-/// left off (`local:120,laptop:88`; id 0 = that source has no more).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cursor(pub Vec<(String, u64)>);
 
-/// The cursor's name for this hub (machines can never be named `local`).
 pub const LOCAL: &str = "local";
 
 impl Cursor {
@@ -329,7 +251,6 @@ impl Cursor {
         Ok(Self(parts))
     }
 
-    /// Rows of `source` before this id (`None`: from the newest).
     pub fn before(&self, source: &str) -> Option<u64> {
         self.0.iter().find(|(s, _)| s == source).map(|(_, id)| *id)
     }
@@ -341,7 +262,6 @@ impl Cursor {
         }
     }
 
-    /// Every source is spent.
     pub fn exhausted(&self) -> bool {
         self.0.iter().all(|(_, id)| *id == 0)
     }
@@ -355,9 +275,6 @@ impl Cursor {
     }
 }
 
-/// `text` fit for a row: one line, at most [`TEXT_CAP`] characters, and
-/// every token-shaped word (API keys, bearer tokens, long random strings)
-/// replaced by `[redacted]`.
 pub fn scrub(text: &str) -> String {
     let line: String = text
         .chars()
@@ -388,12 +305,6 @@ pub fn scrub(text: &str) -> String {
     cut
 }
 
-/// `text` with the credentials [`scrub`] finds replaced by `[redacted]`,
-/// kept as it was otherwise (lines, spacing, length): for text handed on
-/// whole, like a CI log pasted into an agent. Also the value after a
-/// secret's name (`GITHUB_TOKEN=...`, `password: ...`, `Bearer ...`) when
-/// it looks like one (8+ characters, not all letters: `Unexpected token
-/// '}'` stays), and the password in a URL (`https://user:pw@host`).
 pub fn redact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
@@ -403,7 +314,6 @@ pub fn redact(text: &str) -> String {
 }
 
 fn redact_line(line: &str, out: &mut String) {
-    // The word after one of these is redacted when it looks like a value.
     let mut after_name = false;
     let mut rest = line;
     while !rest.is_empty() {
@@ -437,7 +347,6 @@ fn redact_line(line: &str, out: &mut String) {
             after_name = false;
         } else {
             let bare = word.trim_end_matches(':');
-            // `--password VALUE`, `--client-secret VALUE`.
             let flag = word.starts_with('-')
                 && word.len() > 2
                 && secret_name(word.trim_start_matches('-'));
@@ -452,8 +361,6 @@ fn redact_line(line: &str, out: &mut String) {
     }
 }
 
-/// A variable or field name that holds a secret (`GH_TOKEN`,
-/// `db_password`, `Authorization`).
 fn secret_name(name: &str) -> bool {
     let upper = name
         .trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
@@ -474,8 +381,6 @@ fn secret_name(name: &str) -> bool {
     .any(|s| upper.contains(s))
 }
 
-/// `word` with the password of a URL's `user:password@` cut, when it has
-/// one.
 fn url_password(word: &str) -> Option<String> {
     let scheme = word.find("://")? + 3;
     let host_end = word[scheme..]
@@ -489,9 +394,6 @@ fn url_password(word: &str) -> Option<String> {
     Some(format!("{}[redacted]{}", &word[..=colon], &word[at..]))
 }
 
-/// The shape of an AWS secret access key: 40 characters of base64
-/// (letters of both cases, a digit or `+`, a few `/` at most). A git
-/// commit (40 hex, one case) or a path does not have it.
 fn aws_secret_like(core: &str) -> bool {
     core.len() == 40
         && core
@@ -504,9 +406,6 @@ fn aws_secret_like(core: &str) -> bool {
         && !core.starts_with('/')
 }
 
-/// A word that looks like a credential: a known key prefix, or a long run
-/// of letters and digits mixed (what a random token is, and a branch or
-/// name is not).
 fn secret_like(word: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "sk-",
@@ -530,8 +429,6 @@ fn secret_like(word: &str) -> bool {
         "eyJ",
     ];
     let core = word.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || "-_+/=.".contains(c)));
-    // A flywheel run id (`run-` + 32 lowercase hex) names a run; rows link
-    // to it.
     if core.strip_prefix("run-").is_some_and(|hex| {
         hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     }) {
@@ -540,8 +437,6 @@ fn secret_like(word: &str) -> bool {
     if core.len() >= 16 && PREFIXES.iter().any(|p| core.starts_with(p)) {
         return true;
     }
-    // Long unbroken hex is a key or a digest (the hub's own token is 64
-    // hex); shorter (a git commit's 40, the hub's ids) names things.
     if core.len() > 40 && core.chars().all(|c| c.is_ascii_hexdigit()) {
         return true;
     }
@@ -561,7 +456,5 @@ fn secret_like(word: &str) -> bool {
     let digits = core.chars().filter(char::is_ascii_digit).count();
     let letters = core.chars().filter(char::is_ascii_alphabetic).count();
     let separators = core.chars().filter(|c| *c == '-' || *c == '/').count();
-    // A long word of mixed letters and digits with few separators (a
-    // branch like `feature/fix-the-thing-2` has many).
     tokenish && digits >= 4 && letters >= 4 && separators * 8 < core.len()
 }

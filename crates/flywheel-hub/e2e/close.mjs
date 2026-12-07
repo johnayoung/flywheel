@@ -1,18 +1,3 @@
-// End-to-end check of the close dialog in a real browser: closing a
-// session in its own worktree shows the close checklist (not merged, its
-// target/ size, its untracked files), offers remove and clean only when
-// they lose nothing, and runs them as `fw hub close` does (the worktree
-// goes, the unmerged branch stays, the outcome is on its end record).
-// An agent that is not at rest is not closed: the dialog says why and
-// offers the old kill instead. Opened from the pane menu and from the
-// inspector.
-// Opt-in, like layout.mjs:
-//
-//   node crates/flywheel-hub/e2e/close.mjs [OUT_DIR]
-//
-// Env: FW (default target/debug/fw), PLAYWRIGHT, CHROMIUM, PORT (as
-// layout.mjs). Runs a hub on a temp state dir with a fake `claude` first
-// on PATH; never touches the default state dir or port 7420.
 import { execFileSync, spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import fs from "node:fs";
@@ -87,8 +72,6 @@ try {
   };
 
   const ws = await api("POST", "/api/workspaces", { name: "e2e", folders: [repo] });
-  // A shell in a worktree of its own, with a commit main lacks and
-  // build output; it exits at once.
   const done = await api("POST", "/api/sessions", {
     workspace_id: ws.id, kind: "shell", name: "worker", command: ["sh", "-c", "sleep 1"],
     worktree: { task: "feat-x" }, cols: 100, rows: 30,
@@ -99,7 +82,6 @@ try {
   git(wt, "commit", "-q", "-m", "x");
   fs.mkdirSync(path.join(wt, "target/debug"), { recursive: true });
   fs.writeFileSync(path.join(wt, "target/debug/blob"), Buffer.alloc(3 * 1024 * 1024));
-  // An agent that never reports a status: not at rest.
   const busy = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "busy", worktree: { task: "feat-y" }, cols: 100, rows: 30 });
   fs.writeFileSync(path.join(busy.worktree.path, "y"), "y");
   git(busy.worktree.path, "add", "y");
@@ -117,7 +99,6 @@ try {
   await page.waitForURL(`${base}/`);
   await page.waitForFunction(() => typeof closeSession === "function" && state.sessions.length >= 2, null, { timeout: 15000 });
 
-  // From the pane menu: open the worker, right-click its pane, pick close.
   await page.evaluate((id) => openSession(id), done.id);
   await page.waitForSelector(".pane", { timeout: 10000 });
   const box = await page.locator(".pane").first().boundingBox();
@@ -153,8 +134,6 @@ try {
   check(/feat-x/.test(git(repo, "branch", "--list", "*feat-x")), "its unmerged branch is kept");
   check(after.id === done.id, "kept in the list when asked to (its outcome on its record)");
 
-  // From the inspector: an agent not at rest. Its row says its branch's
-  // review coverage once a review is recorded.
   await api("POST", "/api/verdicts", { repo: busy.worktree.path, base: "main", head: "feat-y", verdict: "READY" })
     .catch(async () => api("POST", "/api/verdicts", { repo: busy.worktree.path, base: "main", head: git(busy.worktree.path, "rev-parse", "HEAD"), verdict: "READY" }));
   await page.evaluate((id) => inspector.toggle(id), busy.id);
@@ -180,8 +159,6 @@ try {
   check((await api("GET", `/api/sessions/${busy.id}`)).state === "running", "cancelled: it still runs");
   check(fs.existsSync(path.join(busy.worktree.path, "notes.md")), "its untracked work stays");
 
-  // A worktree made with plain git: listed as not tracked, adopted from
-  // the list, then closed by the same dialog.
   const plain = path.join(tmp, "repo.worktrees", "plain-work");
   git(repo, "worktree", "add", "-q", "-b", "plain-work", plain, "main");
   await page.evaluate((id) => pickScope(id), ws.id);
@@ -200,7 +177,6 @@ try {
   check(adopted.changes.length === 1 && adopted.changes[0].worktree.branch === "plain-work", "adopted from the list");
   check(adopted.changes[0].base_from === "reflog", `its base came from its reflog (${adopted.changes[0].base_from})`);
   await page.screenshot({ path: path.join(out, "adopted.png") });
-  // Close reads its dry-run checklist: untracked work refuses remove.
   fs.writeFileSync(path.join(plain, "scratch.md"), "keep me");
   await page.locator(".ws-change[data-change] button", { hasText: "close" }).click();
   await page.waitForSelector("#dlg-close[open]", { timeout: 5000 });

@@ -1,7 +1,3 @@
-//! Launch templates and usage: `GET /api/templates`,
-//! `POST /api/workspaces/{id}/templates`,
-//! `DELETE /api/workspaces/{id}/templates/{name}`, and `GET /api/usage`.
-
 use super::ApiQuery;
 use super::{ApiJson, ApiResult, AppState, blocking};
 use crate::agent::{AgentLaunch, SessionKind};
@@ -19,7 +15,6 @@ pub(super) struct TemplatesQuery {
     workspace_id: Option<String>,
 }
 
-/// Every workspace's templates, or one's (`workspace_id`).
 pub(super) async fn list(
     State(app): State<AppState>,
     ApiQuery(query): ApiQuery<TemplatesQuery>,
@@ -29,8 +24,6 @@ pub(super) async fn list(
     Ok(Json(json!({ "templates": templates })).into_response())
 }
 
-/// A template as the API takes it (an unknown field is refused: a typo
-/// must not save a template without the option it meant).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TemplateBody {
@@ -48,13 +41,10 @@ pub(super) struct TemplateBody {
     sandbox: Option<String>,
     #[serde(default)]
     worktree: bool,
-    /// Overwrite the workspace's template of this name (else 409).
     #[serde(default)]
     replace: bool,
 }
 
-/// Create a template; replace the workspace's one of the same name only
-/// with `replace`.
 pub(super) async fn save(
     State(app): State<AppState>,
     Path(workspace_id): Path<String>,
@@ -88,8 +78,6 @@ pub(super) async fn remove(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// Tokens and cost: the hub's and each workspace's, today, this week,
-/// and all time.
 pub(super) async fn usage(State(app): State<AppState>) -> ApiResult<Response> {
     let hub = Arc::clone(&app.hub);
     let usage = blocking(move || Ok(hub.usage_rollups())).await?;

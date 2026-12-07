@@ -1,22 +1,6 @@
-//! An event-log filter as people and agents write it (`fw hub wait
-//! --fleet`, watches, the `watch` tool): space- or comma-separated terms.
-//!
-//! ```text
-//! state=done|blocked|failed children        # a lead's children, finishing
-//! team=web kind=review                      # labels, and an event family
-//! session=api ws=web state=blocked
-//! ```
-//!
-//! `session=`, `ws=`, `state=`, `kind=` (`review`: `review.*`) and
-//! `children[=SESSION]` (the sessions SESSION opened; bare: the watch's
-//! owner's) are fields; any other `KEY[=V1|V2]` is a label term (see
-//! [`crate::labels`]). Terms of one field are alternatives (`|`); fields
-//! and labels must all hold.
-
 use crate::labels::{self, Term};
 use serde::{Deserialize, Serialize};
 
-/// The statuses a state term may name (the fleet's).
 pub const STATES: &[&str] = &[
     "blocked",
     "asking",
@@ -29,25 +13,18 @@ pub const STATES: &[&str] = &[
     "ended",
 ];
 
-/// A parsed filter. Empty fields select everything.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Filter {
-    /// Sessions (ids, id prefixes, or names; ids once resolved).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<String>,
-    /// Workspaces (ids, prefixes, or names; ids once resolved).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspaces: Vec<String>,
-    /// Statuses an event moved its session to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<String>,
-    /// Event kinds, or families (`review`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kinds: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<Term>,
-    /// The sessions this one opened (`""`: the owner's; its id once
-    /// resolved).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub children: Option<String>,
 }
@@ -61,7 +38,6 @@ fn alternatives(raw: &str) -> Vec<String> {
 }
 
 impl Filter {
-    /// Parse a filter string (see the module doc).
     pub fn parse(raw: &str) -> Result<Self, String> {
         let mut filter = Self::default();
         for word in raw
@@ -106,14 +82,12 @@ impl Filter {
         Ok(filter)
     }
 
-    /// Whether it selects every event.
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
 }
 
 impl std::fmt::Display for Filter {
-    /// The filter as [`Filter::parse`] reads it back.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut words = Vec::new();
         let field = |name: &str, values: &[String]| format!("{name}={}", values.join("|"));

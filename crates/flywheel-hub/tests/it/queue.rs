@@ -1,11 +1,3 @@
-//! Prompt queues end to end: real hubs on 127.0.0.1:0, a stand-in
-//! `claude` in a real PTY that logs every byte typed into it (raw mode,
-//! bracketed paste on, as the real TUI runs), and its status driven the
-//! way Claude Code's hooks drive it -- reports over the real report
-//! socket. Ordering, triggers, pause, never while blocked or typed into,
-//! holds, stalls, exactly-once across a restart (reconciled from the
-//! transcript), and a queue on another machine through the proxy.
-
 use crate::support;
 
 use flywheel_hub::agent::claude_project_dir_name;
@@ -25,20 +17,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const WAIT: Duration = Duration::from_secs(60);
-/// The quiet window these hubs use (`queue.typing_quiet`).
 const QUIET: Duration = Duration::from_secs(2);
-/// Long enough for the hub to have delivered if it were going to: the
-/// settle time, a few looks, and the paste's Enter.
 const WOULD_HAVE: Duration = Duration::from_millis(3000);
 
-/// A stand-in `claude`: per hub session, its argv (`claude-<id>.argv`,
-/// NUL-separated), environment (`.env`), and every byte typed into it
-/// (`.in`, appended across relaunches), in raw mode with bracketed paste.
-///
-/// With a `draft` file in `log` when it starts, it also draws Claude
-/// Code's prompt box holding that file's text (unsent text in its input
-/// line), and draws the box empty -- its dim placeholder only -- once a
-/// `claude-<id>.sent` file appears.
 fn fake_claude(bin: &Path, log: &Path) -> PathBuf {
     let path = bin.join("claude");
     let rule = "\u{2500}".repeat(100);
@@ -62,10 +43,8 @@ fn fake_claude(bin: &Path, log: &Path) -> PathBuf {
     path
 }
 
-/// How long a delivered prompt may go without a turn here.
 const ACK: Duration = Duration::from_secs(4);
 
-/// What the hub types for one delivered prompt.
 fn pasted(text: &str) -> Vec<u8> {
     let mut bytes = flywheel_hub::pty::paste_bytes(text, true);
     bytes.push(b'\r');
@@ -96,7 +75,6 @@ impl TestHub {
         Self::open_with(dir, root, flywheel_hub::queue::ACK_TIMEOUT).await
     }
 
-    /// A hub whose delivered prompts wait `ack` for a turn.
     async fn start_with(ack: Duration) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -142,8 +120,6 @@ impl TestHub {
         }
     }
 
-    /// Stop gracefully and open a new hub over the same state dir (its
-    /// sessions restored, agents resumed).
     async fn restart(mut self) -> Self {
         let dir = self.dir.take().unwrap();
         let root = self.root.clone();
@@ -191,8 +167,6 @@ impl TestHub {
         value
     }
 
-    /// A claude session in a fresh workspace, its transcript started (so
-    /// a restart resumes it), and its stand-in up.
     async fn claude(&self) -> Agent {
         let ws = self
             .post(
@@ -268,7 +242,6 @@ fn rand_tag() -> String {
     flywheel_hub::state::new_id()[..8].to_owned()
 }
 
-/// One stand-in agent session.
 struct Agent {
     id: String,
     log: PathBuf,
@@ -280,8 +253,6 @@ impl Agent {
         self.log.join(format!("claude-{}.{ext}", self.id))
     }
 
-    /// The current spawn's environment (a different secret than
-    /// `previous`: a relaunch's).
     async fn env(&self, previous: Option<&str>) -> HashMap<String, String> {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -307,7 +278,6 @@ impl Agent {
         }
     }
 
-    /// Run the hook for `event` the way Claude Code does.
     async fn fire(&self, event: &str, detail: Option<&str>) {
         let env = self.env(None).await;
         report::send(
@@ -324,7 +294,6 @@ impl Agent {
         .unwrap();
     }
 
-    /// A finished turn: the prompt was taken (working), then done.
     async fn turn(&self) {
         self.fire("UserPromptSubmit", None).await;
         sleep(Duration::from_millis(50)).await;
@@ -335,7 +304,6 @@ impl Agent {
         std::fs::read(self.path("in")).unwrap_or_default()
     }
 
-    /// Wait until exactly `want` has been typed into it.
     async fn typed_becomes(&self, want: &[u8]) {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -353,7 +321,6 @@ impl Agent {
         }
     }
 
-    /// Nothing more than `want` is typed in [`WOULD_HAVE`].
     async fn stays(&self, want: &[u8]) {
         sleep(WOULD_HAVE).await;
         assert_eq!(
@@ -364,8 +331,6 @@ impl Agent {
     }
 }
 
-/// Wait for status `want` on the hub (the stand-in's reports are applied
-/// asynchronously).
 async fn status_is(hub: &TestHub, sid: &str, want: &str) {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -377,7 +342,6 @@ async fn status_is(hub: &TestHub, sid: &str, want: &str) {
     }
 }
 
-/// The next plugin lifecycle event `name`'s payload.
 async fn lifecycle(events: &mut broadcast::Receiver<HubEvent>, name: &str) -> Value {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -414,7 +378,6 @@ async fn queued_prompts_go_one_finished_turn_at_a_time_in_order() {
     let added = hub.add(&agent.id, "zeroth: read the spec", None).await;
     assert_eq!(added["queue"]["pending"], 3);
     assert_eq!(added["item"]["when"], "done");
-    // The third goes to the front.
     let third = added["item"]["id"].as_str().unwrap().to_owned();
     let moved = hub
         .post(
@@ -438,13 +401,10 @@ async fn queued_prompts_go_one_finished_turn_at_a_time_in_order() {
         moved["waiting"].as_str().unwrap().contains("working"),
         "{moved}"
     );
-    // The row and the list both count it.
     assert_eq!(hub.session(&agent.id).await["queue"]["pending"], 3);
 
-    // Never while the turn runs.
     agent.stays(b"").await;
 
-    // Done: the head goes, alone.
     agent.fire("Stop", None).await;
     let mut want = pasted("zeroth: read the spec");
     agent.typed_becomes(&want).await;
@@ -459,8 +419,6 @@ async fn queued_prompts_go_one_finished_turn_at_a_time_in_order() {
         view["waiting"].as_str().unwrap().contains("take up"),
         "{view}"
     );
-    // The agent is still at rest from before the delivery: the next one
-    // waits for the turn the delivered prompt starts to finish.
     agent.stays(&want).await;
 
     agent.turn().await;
@@ -475,7 +433,6 @@ async fn queued_prompts_go_one_finished_turn_at_a_time_in_order() {
             text
         );
     }
-    // Emptied: nothing more goes on the next turn.
     agent.turn().await;
     agent.stays(&want).await;
     let view = hub.queue(&agent.id).await;
@@ -483,9 +440,6 @@ async fn queued_prompts_go_one_finished_turn_at_a_time_in_order() {
     assert_eq!(texts(&view, "delivered").len(), 3);
     assert_eq!(hub.session(&agent.id).await["queue"]["pending"], 0);
 
-    // Edits and removals keep to pending items; a shell has no queue.
-    // Paused first: the finished turn would take an item added to a
-    // running queue at its next tick.
     hub.post(
         &format!("/api/sessions/{}/queue/pause", agent.id),
         json!({}),
@@ -546,13 +500,11 @@ async fn never_while_blocked_and_blocked_cleared_waits_for_the_answer() {
         "{view}"
     );
 
-    // Answered, the turn finishes: the first goes.
     agent.fire("PreToolUse", None).await;
     agent.fire("Stop", None).await;
     let mut want = pasted("after the approval");
     agent.typed_becomes(&want).await;
 
-    // blocked-cleared: a turn without a block does not release it.
     agent.turn().await;
     agent.stays(&want).await;
     assert!(
@@ -580,11 +532,8 @@ async fn never_while_someone_types_and_idle_waits_for_a_look() {
     let agent = hub.claude().await;
     agent.fire("SessionStart", None).await;
     status_is(&hub, &agent.id, "idle").await;
-    // Settle the fresh status first, so only typing holds it back.
     sleep(Duration::from_secs(2)).await;
 
-    // Someone types at the terminal: the queue holds off until they have
-    // been quiet for queue.typing_quiet.
     let mut term = hub.ws(&format!("/api/sessions/{}/ws", agent.id)).await;
     let mut want = Vec::new();
     for key in ["h", "e", "y"] {
@@ -603,7 +552,6 @@ async fn never_while_someone_types_and_idle_waits_for_a_look() {
         .unwrap()
         .to_owned();
     assert!(waiting.contains("typed"), "{waiting}");
-    // Keep typing for a while: still nothing.
     for _ in 0..4 {
         sleep(Duration::from_millis(600)).await;
         term.send(Message::Binary(b"!".to_vec().into()))
@@ -613,16 +561,12 @@ async fn never_while_someone_types_and_idle_waits_for_a_look() {
     }
     agent.typed_becomes(&want).await;
     assert!(typed_at.elapsed() > QUIET);
-    // Quiet now, but "hey!!!!" sits unsent in its input: pasting the
-    // prompt and Enter would send the two merged. It waits for that
-    // draft to be sent or cleared, however long that takes.
     agent.stays(&want).await;
     let waiting = hub.queue(&agent.id).await["waiting"]
         .as_str()
         .unwrap()
         .to_owned();
     assert!(waiting.contains("7 characters"), "{waiting}");
-    // Cleared with Backspace: the quiet window still applies from it.
     for _ in 0..7 {
         term.send(Message::Binary(b"\x7f".to_vec().into()))
             .await
@@ -640,7 +584,6 @@ async fn never_while_someone_types_and_idle_waits_for_a_look() {
     );
     drop(term);
 
-    // idle: a finished turn nobody has looked at keeps it waiting.
     agent.turn().await;
     status_is(&hub, &agent.id, "done").await;
     hub.add(&agent.id, "after you read it", Some("idle")).await;
@@ -672,17 +615,12 @@ async fn the_hubs_own_pastes_count_as_typing_and_a_draft_is_kept_across_an_answe
     agent.fire("SessionStart", None).await;
     status_is(&hub, &agent.id, "idle").await;
     sleep(Duration::from_secs(2)).await;
-    // Paused before the item goes in: added to a running queue, the item
-    // is deliverable at once and the next tick could send it before a
-    // pause landed.
     hub.post(
         &format!("/api/sessions/{}/queue/pause", agent.id),
         json!({}),
     )
     .await;
     hub.add(&agent.id, "queued meanwhile", None).await;
-    // A paste the hub makes (handoff, send findings, a plugin action, the
-    // paste API) types into the agent: the queue waits it out like keys.
     hub.post(
         &format!("/api/sessions/{}/paste", agent.id),
         json!({ "text": "a handoff", "run": true }),
@@ -705,7 +643,6 @@ async fn the_hubs_own_pastes_count_as_typing_and_a_draft_is_kept_across_an_answe
     agent.typed_becomes(&want).await;
     assert!(pasted_at.elapsed() >= QUIET, "{:?}", pasted_at.elapsed());
 
-    // A paste without Enter leaves a draft: nothing goes on top of it.
     agent.turn().await;
     hub.add(&agent.id, "not onto a draft", None).await;
     hub.post(
@@ -722,7 +659,6 @@ async fn the_hubs_own_pastes_count_as_typing_and_a_draft_is_kept_across_an_answe
             .unwrap()
             .contains("4 characters"),
     );
-    // Cleared (Ctrl-U): it goes once the quiet window passes.
     let mut term = hub.ws(&format!("/api/sessions/{}/ws", agent.id)).await;
     term.send(Message::Binary(b"\x15".to_vec().into()))
         .await
@@ -731,8 +667,6 @@ async fn the_hubs_own_pastes_count_as_typing_and_a_draft_is_kept_across_an_answe
     want.extend(pasted("not onto a draft"));
     agent.typed_becomes(&want).await;
 
-    // Keys answering a permission prompt never reach the input line: not
-    // a draft, so the turn's end lets the next one go.
     agent.fire("UserPromptSubmit", None).await;
     hub.add(&agent.id, "after the answer", None).await;
     agent.fire("Notification", Some("permission_prompt")).await;
@@ -789,7 +723,6 @@ async fn an_item_open_in_an_editor_waits_and_stall_events_carry_the_item() {
     let delivered = lifecycle(&mut events, "queue.delivered").await;
     assert_eq!(delivered["item"]["text"], "edited");
 
-    // queue.stalled names its item the same way.
     agent.turn().await;
     hub.add(&agent.id, "to a dead agent", Some("idle")).await;
     hub.post(&format!("/api/sessions/{}/kill", agent.id), json!({}))
@@ -825,7 +758,6 @@ async fn pause_resume_holds_and_stalls_that_surface() {
     let mut want = pasted("held back");
     agent.typed_becomes(&want).await;
 
-    // A review action (or any holder) keeps it back while it runs.
     agent.turn().await;
     let held = hub
         .hub
@@ -842,7 +774,6 @@ async fn pause_resume_holds_and_stalls_that_surface() {
     want.extend(pasted("after the merge"));
     agent.typed_becomes(&want).await;
 
-    // The agent exits: the queue stalls, says why, and announces it.
     agent.turn().await;
     hub.add(&agent.id, "never typed into a dead agent", None)
         .await;
@@ -862,9 +793,6 @@ async fn pause_resume_holds_and_stalls_that_surface() {
             .contains("exited"),
         "{row}"
     );
-    // Resumed while the agent is still gone, a prompt added says so at
-    // once: the answer carries the stall, not a pending item that never
-    // goes.
     hub.post(
         &format!("/api/sessions/{}/queue/resume", agent.id),
         json!({}),
@@ -878,12 +806,10 @@ async fn pause_resume_holds_and_stalls_that_surface() {
         "{added}"
     );
 
-    // Relaunched, it goes once the new agent is at rest.
     let previous = agent.env(None).await[report::SECRET_ENV].clone();
     hub.post(&format!("/api/sessions/{}/restart", agent.id), json!({}))
         .await;
     agent.env(Some(&previous)).await;
-    // The relaunch the stall asked for clears it: no separate resume.
     assert!(hub.queue(&agent.id).await["stalled"].is_null());
     agent.stays(&want).await;
     agent.fire("SessionStart", None).await;
@@ -894,8 +820,6 @@ async fn pause_resume_holds_and_stalls_that_surface() {
     agent.typed_becomes(&want).await;
 }
 
-/// Mark the first pending item with `text` as `sending` in the stopped
-/// hub's state file.
 fn mark_sending(state: &Path, sid: &str, text: &str) {
     let path = state.join("state.json");
     let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -918,8 +842,6 @@ async fn a_restart_delivers_each_prompt_exactly_once() {
     let state = hub.root.join("state");
     let before = agent.env(None).await[report::SECRET_ENV].clone();
     let hub = {
-        // Stopped as if it died mid-delivery twice over: one paste reached
-        // the agent (its transcript has the prompt), one did not.
         let root = hub.root.clone();
         let mut hub = hub;
         let tmp = hub.dir.take().unwrap();
@@ -942,8 +864,6 @@ async fn a_restart_delivers_each_prompt_exactly_once() {
         std::fs::write(&agent.transcript, format!("{line}\n")).unwrap();
         TestHub::open(tmp, root).await
     };
-    // Settled on start: the first is delivered (from the transcript), the
-    // second pending again.
     let view = hub.queue(&agent.id).await;
     assert_eq!(texts(&view, "delivered"), ["went before it died"]);
     assert_eq!(view["items"][0]["reconciled"], true);
@@ -952,7 +872,6 @@ async fn a_restart_delivers_each_prompt_exactly_once() {
         ["never got there", "still to come"]
     );
 
-    // Resumed (claude --resume), but nothing goes until it reports in.
     agent.env(Some(&before)).await;
     let argv = std::fs::read_to_string(agent.path("argv")).unwrap();
     assert!(argv.starts_with("--resume\0"), "{argv:?}");
@@ -964,7 +883,6 @@ async fn a_restart_delivers_each_prompt_exactly_once() {
     want.extend(pasted("still to come"));
     agent.typed_becomes(&want).await;
 
-    // A clean restart with nothing in flight types nothing again.
     hub.add(&agent.id, "after the restart", None).await;
     let before = agent.env(None).await[report::SECRET_ENV].clone();
     let hub = hub.restart().await;
@@ -998,7 +916,6 @@ async fn a_queue_on_another_machine_works_through_the_proxy() {
         )
         .await;
     assert_eq!(added["queue"]["pending"], 1);
-    // Kept by the hub that owns the session, shown on its row through A.
     assert!(a.hub.queue_views().is_empty());
     let listed = a.get("/m/b/api/sessions").await;
     let row = listed["sessions"]
@@ -1026,12 +943,6 @@ async fn a_queue_on_another_machine_works_through_the_proxy() {
     assert_eq!(b.queue(&agent.id).await["paused"], true);
 }
 
-/// The live failure: a question dialog was up (blocked) while the operator
-/// typed, and Claude Code kept that text in its input line once the
-/// dialog closed. Keys typed while blocked never count as a draft, so the
-/// hub believed the line empty and typed a start notice onto it: one
-/// prompt, the two glued. The screen's input line is read before every
-/// delivery, and one holding text keeps it back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn text_left_in_the_input_line_while_blocked_holds_every_delivery() {
     let hub = TestHub::start().await;
@@ -1053,12 +964,8 @@ async fn text_left_in_the_input_line_while_blocked_holds_every_delivery() {
     status_is(&hub, &agent.id, "working").await;
     agent.fire("Stop", None).await;
     status_is(&hub, &agent.id, "done").await;
-    // At rest, settled, nobody typing: all that keeps a delivery back is
-    // the text in the input line.
     sleep(QUIET + Duration::from_millis(500)).await;
 
-    // A notice sent now (a start approved, a message from another agent)
-    // is queued, not typed onto the draft.
     let (sender, id) = (Arc::clone(&hub.hub), agent.id.clone());
     let sent = tokio::task::spawn_blocking(move || {
         sender.send_or_queue(&id, "From the flywheel hub: the operator started it.")
@@ -1072,7 +979,6 @@ async fn text_left_in_the_input_line_while_blocked_holds_every_delivery() {
         sent["why"].as_str().unwrap().contains("32 characters"),
         "{sent}"
     );
-    // So is a queued prompt, however long the draft sits there.
     hub.add(&agent.id, "queued behind it", None).await;
     agent.stays(&want).await;
     let waiting = hub.queue(&agent.id).await["waiting"]
@@ -1081,8 +987,6 @@ async fn text_left_in_the_input_line_while_blocked_holds_every_delivery() {
         .to_owned();
     assert!(waiting.contains("never sent"), "{waiting}");
 
-    // The line empties (its dim placeholder is not text): they go, one a
-    // turn.
     std::fs::write(agent.path("sent"), "").unwrap();
     want.extend(pasted("From the flywheel hub: the operator started it."));
     agent.typed_becomes(&want).await;
@@ -1091,10 +995,6 @@ async fn text_left_in_the_input_line_while_blocked_holds_every_delivery() {
     agent.typed_becomes(&want).await;
 }
 
-/// The other way round: the typed bytes say text sits unsent (its Enter
-/// was typed while the hub took the agent for blocked, so never counted)
-/// but the screen shows the input line empty. The screen wins: nothing
-/// waits forever on a draft that is not there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_input_line_the_screen_shows_empty_holds_nothing() {
     let hub = TestHub::start().await;
@@ -1113,16 +1013,12 @@ async fn an_input_line_the_screen_shows_empty_holds_nothing() {
     hub.add(&agent.id, "onto an empty line", None).await;
     want.extend(pasted("onto an empty line"));
     agent.typed_becomes(&want).await;
-    // The typed count was reset with it: the next one is not held either.
     agent.turn().await;
     hub.add(&agent.id, "and the next", None).await;
     want.extend(pasted("and the next"));
     agent.typed_becomes(&want).await;
 }
 
-/// A message typed straight into a resting agent that never starts a
-/// turn for it (the agent got the bytes and dropped them; its transcript
-/// never has it) is typed again once, then the queue stalls, shown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_typed_in_message_the_agent_never_takes_up_is_sent_again_then_stalls() {
     let hub = TestHub::start_with(ACK).await;
@@ -1140,8 +1036,6 @@ async fn a_typed_in_message_the_agent_never_takes_up_is_sent_again_then_stalls()
     assert_eq!(sent["delivery"], "pasted", "{sent}");
     let mut want = pasted(text);
     agent.typed_becomes(&want).await;
-    // No turn, and the transcript lacks it: after the ack timeout it is
-    // typed again.
     want.extend(pasted(text));
     let deadline = Instant::now() + ACK + WAIT;
     while agent.typed() != want {
@@ -1152,7 +1046,6 @@ async fn a_typed_in_message_the_agent_never_takes_up_is_sent_again_then_stalls()
         );
         sleep(Duration::from_millis(100)).await;
     }
-    // Lost again: the queue stalls, saying so; nothing is typed a third time.
     let deadline = Instant::now() + ACK + WAIT;
     loop {
         let queue = hub.queue(&agent.id).await;
@@ -1169,8 +1062,6 @@ async fn a_typed_in_message_the_agent_never_takes_up_is_sent_again_then_stalls()
     agent.stays(&want).await;
 }
 
-/// The agent took the typed-in message up (its transcript has it) but no
-/// turn was reported: it is not typed again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_typed_in_message_the_transcript_has_is_never_sent_again() {
     let hub = TestHub::start_with(ACK).await;

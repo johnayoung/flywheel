@@ -1,8 +1,3 @@
-//! `fw hub handoff FROM TO` and `fw hub ask-review SESSION`: the
-//! cross-agent handoff and review pairing (see [`crate::agent_handoff`])
-//! from a terminal, through the running hub (and, with `--machine` /
-//! `--to-machine`, its proxy to other machines).
-
 use crate::commands_cli::visible_controls;
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::{find_session, session_label};
@@ -105,7 +100,6 @@ pub(crate) struct AskReviewArgs {
     endpoint: EndpointArgs,
 }
 
-/// Agent-written text for a terminal: controls shown, not obeyed.
 fn shown(text: &str) -> String {
     if std::io::stdout().is_terminal() {
         visible_controls(text)
@@ -127,7 +121,6 @@ fn read_selection(path: &PathBuf) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "the selection is not UTF-8 text".to_owned())
 }
 
-/// Let the user edit `prompt` in their editor; `None`: they emptied it.
 fn edit(prompt: &str) -> Result<Option<String>, String> {
     let editor = std::env::var("VISUAL")
         .ok()
@@ -153,8 +146,6 @@ fn edit(prompt: &str) -> Result<Option<String>, String> {
         file.write_all(prompt.as_bytes())
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
-    // $EDITOR may carry arguments (`code --wait`): run it through sh
-    // (cmd on Windows).
     #[cfg(unix)]
     let status = std::process::Command::new("/bin/sh")
         .arg("-c")
@@ -178,7 +169,6 @@ fn edit(prompt: &str) -> Result<Option<String>, String> {
     Ok((!edited.trim().is_empty()).then_some(edited))
 }
 
-/// Run `fw hub handoff`.
 pub(crate) fn handoff(args: &HandoffArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match run_handoff(args, out, err) {
         Ok(code) => code,
@@ -208,7 +198,6 @@ fn run_handoff(
     };
     let conn = Endpoint::resolve(&args.endpoint)?;
     let (from_id, _) = find_session(&conn, &args.from)?;
-    // Where TO is: a machine, this hub (`local`), or where FROM is.
     let to_machine = match args.to_machine.as_deref().map(str::trim) {
         Some("local") => None,
         Some(name) => Some(name.to_owned()),
@@ -297,7 +286,6 @@ fn run_handoff(
     Ok(0)
 }
 
-/// Run `fw hub ask-review`.
 pub(crate) fn ask_review(args: &AskReviewArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match run_ask_review(args, out, err) {
         Ok(code) => code,

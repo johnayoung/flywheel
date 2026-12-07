@@ -1,15 +1,3 @@
-// flywheel hub: fw eval in the Flywheel panel. The folder's eval runs
-// (each `fw eval runs --json` row: set, variants, progress, spend against
-// the budget) as a drawer section; a run opens its board -- each variant
-// against the baseline with the interval, the smallest difference the run
-// could detect, and the verdict (better / worse / tie / no information);
-// the overall numbers; and the task x variant grid, one mark per trial
-// (pass, fail, suspect, contaminated, voided, infra, pending). A mark opens
-// that trial: its outcome, cost, trace checks, per-check scores, reader
-// review, final diff, and oracle log. Read-only: runs are started,
-// reviewed, and decided with `fw eval` (the board says which command).
-// flywheel.js renders the section; protocol: GET /api/flywheel/eval
-// ?folder&run[&trial] (`fw eval report --json`, one trial's detail).
 "use strict";
 
 window.FwHubEvals = function (ctx) {
@@ -31,8 +19,6 @@ window.FwHubEvals = function (ctx) {
   const pct = (x) => (x === null || x === undefined ? "n/a" : `${Math.round(x * 100)}%`);
   const money = (x) => (x === null || x === undefined ? "n/a" : dollars(x));
   const signed = (x, unit) => `${x >= 0 ? "+" : ""}${x.toFixed(1)}${unit}`;
-
-  // --- the board (a sheet, built once) ---------------------------------
 
   const board = el("dialog", { id: "dlg-eval", className: "sheet ev-sheet", "aria-label": "Eval run" });
   board.addEventListener("click", (event) => {
@@ -96,7 +82,6 @@ window.FwHubEvals = function (ctx) {
       const unit = c.metric === "success" ? " pts" : "%";
       const primary = cmp.primary.includes(c.metric);
       const saturated = c.verdict === "no_information";
-      // The interval on a shared scale: zero in the middle.
       const span = Math.max(Math.abs(c.ci_low), Math.abs(c.ci_high), Math.abs(c.mde), 1);
       const at = (x) => `${50 + (x / span) * 48}%`;
       return el(
@@ -294,8 +279,6 @@ window.FwHubEvals = function (ctx) {
     body.scrollTop = scroll;
   }
 
-  // --- the drawer section ----------------------------------------------
-
   function runRow(folder, run) {
     const done = run.done || 0;
     const total = run.total || 0;
@@ -345,7 +328,6 @@ window.FwHubEvals = function (ctx) {
     );
   }
 
-  // A command shown as code, copied on a tap.
   function copyable(command) {
     return el("button", {
       type: "button",

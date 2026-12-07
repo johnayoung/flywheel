@@ -1,7 +1,3 @@
-//! `fw hub queue add|ls|rm|clear|move|pause|resume`: per-session prompt
-//! queues (see [`crate::queue`]) through the running hub (or, with
-//! `--machine`, its proxy to the hub that owns the session).
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::{find_session, session_label};
 use crate::util::{fail, print_json, str_field};
@@ -133,7 +129,6 @@ pub(crate) fn main(args: &QueueArgs, out: &mut dyn Write, err: &mut dyn Write) -
     }
 }
 
-/// An item reference as a path segment: a position or a hex id prefix.
 fn item_ref(raw: &str) -> Result<String, String> {
     let reference = raw.trim().trim_start_matches('#');
     if reference.is_empty() || !reference.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -144,7 +139,6 @@ fn item_ref(raw: &str) -> Result<String, String> {
     Ok(reference.to_ascii_lowercase())
 }
 
-/// When `iso` was, as local `HH:MM:SS` (the date too when not today).
 fn local_time(iso: &str) -> String {
     match chrono::DateTime::parse_from_rfc3339(iso) {
         Ok(at) => {
@@ -159,7 +153,6 @@ fn local_time(iso: &str) -> String {
     }
 }
 
-/// The first line of `text`, cut to `max` characters.
 fn first_line(text: &str, max: usize) -> String {
     let line = text.lines().next().unwrap_or("");
     let more = text.lines().nth(1).is_some();
@@ -170,11 +163,8 @@ fn first_line(text: &str, max: usize) -> String {
     crate::commands_cli::visible_controls(&shown)
 }
 
-/// Sent items each queue shows in the every-queue listing.
 const OVERVIEW_SENT: usize = 3;
 
-/// A queue for a terminal: every sent item, or (`sent_shown`) only the
-/// latest few.
 fn print_queue(out: &mut dyn Write, view: &Value, sent_shown: Option<usize>) {
     let pending = view["pending"].as_u64().unwrap_or(0);
     let mut head = format!("{} -- {pending} pending", str_field(view, "session"));

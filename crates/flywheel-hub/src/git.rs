@@ -1,13 +1,3 @@
-//! Git for hub sessions: the sibling worktrees agent sessions can run in
-//! (`<repo-parent>/<repo>.worktrees/<task>` on branch `<prefix><task>`,
-//! never nested inside the repo), and the branch / dirty / ahead badges
-//! sessions show.
-//!
-//! Every function here runs `git` (blocking): call off the async
-//! executor. Badges are read through [`GitWatch`], a cache a background
-//! thread refreshes (on agent status reports and on a slow timer), so
-//! listing sessions never runs git.
-
 use crate::review::runner;
 use crate::util::Canonical;
 use serde::{Deserialize, Serialize};
@@ -17,81 +7,55 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-/// Longest task name (it is a directory and a branch name).
 pub const MAX_TASK_CHARS: usize = 64;
-/// How often the badges of running sessions are re-read without a nudge.
 pub const SLOW_REFRESH: Duration = Duration::from_secs(20);
-/// A nudged directory read this recently is not read again.
 const NUDGE_DEBOUNCE: Duration = Duration::from_millis(750);
-/// At most this many local branches are offered as bases.
 const MAX_BRANCHES: usize = 200;
 
-/// A session's worktree: where it runs, the workspace folder (repo) it
-/// was cut from, and the branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeRef {
-    /// The workspace folder (a git work tree) the worktree belongs to.
     pub repo: PathBuf,
-    /// The worktree's directory (canonical).
     pub path: PathBuf,
     pub branch: String,
-    /// What the branch was cut from: a branch name, or a commit when the
-    /// repo's HEAD was detached. Ahead/behind and "unmerged" count against
-    /// it.
     pub base: String,
 }
 
-/// What [`plan`] resolved for a new worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorktreePlan {
     pub path: PathBuf,
     pub branch: String,
     pub base: String,
-    /// Cut the branch at this commit (of `base`) rather than at `base`'s
-    /// tip when it is created: `base` stays what the worktree merges into.
     #[serde(skip)]
     pub start: Option<String>,
 }
 
-/// A directory's git state, as badges show it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GitStatus {
-    /// The checked-out branch; `None` when HEAD is detached.
     pub branch: Option<String>,
-    /// Tracked files with changes (staged or not), conflicts included.
     pub dirty: u32,
-    /// Untracked files (ignored ones not counted).
     pub untracked: u32,
-    /// Commits on HEAD not in `against`, and the other way round.
     pub ahead: u32,
     pub behind: u32,
-    /// What ahead/behind count against: a worktree's base, else the
-    /// branch's upstream; `None` (counts 0) when there is neither.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub against: Option<String>,
 }
 
-/// Whether a worktree can be removed without losing work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RemovalCheck {
     pub path: PathBuf,
     pub branch: String,
     pub base: String,
-    /// The directory is gone already (only git's record is left).
     pub missing: bool,
     pub dirty: u32,
     pub untracked: u32,
-    /// Commits on the branch that its base does not have.
     pub unmerged: u32,
 }
 
 impl RemovalCheck {
-    /// Why removing it would lose work (`None`: it would not).
     pub fn refusal(&self) -> Option<String> {
         self.refusal_advising("commit and merge them first, or force the removal")
     }
 
-    /// [`Self::refusal`] with `advice` on what to do about it.
     pub fn refusal_advising(&self, advice: &str) -> Option<String> {
         let mut why = Vec::new();
         if self.dirty > 0 {
@@ -108,7 +72,6 @@ impl RemovalCheck {
             ));
         }
         (!why.is_empty()).then(|| {
-            // Mirrors what a forced [`remove`] does with the branch.
             let branch = if self.unmerged > 0 {
                 format!("the branch {} is kept", self.branch)
             } else {
@@ -126,13 +89,10 @@ impl RemovalCheck {
     }
 }
 
-/// What [`remove`] did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Removed {
     pub path: PathBuf,
     pub branch: String,
-    /// The branch was deleted too (it had nothing its base lacks); else it
-    /// is kept so no commit is lost.
     pub branch_deleted: bool,
 }
 
@@ -140,21 +100,14 @@ fn plural(n: u32, word: &str) -> String {
     crate::util::plural(n as usize, word)
 }
 
-/// How long one git call may take: a hung network filesystem or a stuck
-/// lock must not hang a worktree's creation or the badge watcher.
 const GIT_TIMEOUT: Duration = Duration::from_secs(300);
-/// stdout kept per call.
 const GIT_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
-/// Run `git -C dir args...` through the review runner (bounded in time
-/// and output, never prompting, at most a few at once): its trimmed
-/// stdout, or its stderr as the error.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut full = vec!["-C".to_owned(), dir.to_string_lossy().into_owned()];
     full.extend(args.iter().map(|a| (*a).to_owned()));
     let output = runner::run(&runner::Spec {
         program: "git",
-        // `-C` names the directory, so a missing one is git's error.
         dir: Path::new("/"),
         args: full,
         stdin: None,
@@ -180,15 +133,10 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     })
 }
 
-/// Whether `git -C dir args...` succeeds (its output discarded).
 fn git_ok(dir: &Path, args: &[&str]) -> bool {
     git(dir, args).is_ok()
 }
 
-/// `git -C dir args...` as an answer: `Ok(true, stdout)` on exit 0,
-/// `Ok(false, _)` on exit 1 (a "no" from `merge-base --is-ancestor`,
-/// `symbolic-ref -q`), `Err` for anything else (git missing, timed out,
-/// killed, or a real failure) -- where "no" and "broken" must not blur.
 pub fn git_answer(dir: &Path, args: &[&str]) -> Result<(bool, String), String> {
     let mut full = vec!["-C".to_owned(), dir.to_string_lossy().into_owned()];
     full.extend(args.iter().map(|a| (*a).to_owned()));
@@ -216,7 +164,6 @@ pub fn git_answer(dir: &Path, args: &[&str]) -> Result<(bool, String), String> {
     }
 }
 
-/// `dir`'s `origin` URL, when it has one.
 pub fn origin_url(dir: &Path) -> Option<String> {
     match git_answer(dir, &["remote", "get-url", "origin"]) {
         Ok((true, url)) if !url.trim().is_empty() => Some(url.trim().to_owned()),
@@ -224,10 +171,6 @@ pub fn origin_url(dir: &Path) -> Option<String> {
     }
 }
 
-/// A remote URL as the repository it names, so one repository's URLs
-/// compare equal across machines: `git@host:o/r.git`,
-/// `ssh://git@host/o/r`, and `https://host/o/r.git` are all `host/o/r`; a
-/// local path stays a path. Host is case-insensitive; the path is not.
 pub fn repository_key(url: &str) -> String {
     let url = url.trim().trim_end_matches('/');
     let url = url.strip_suffix(".git").unwrap_or(url);
@@ -256,15 +199,10 @@ pub fn repository_key(url: &str) -> String {
     )
 }
 
-/// `git fetch origin` in `dir` (a start from another machine cuts its
-/// worktree from what that machine pushed).
 pub fn fetch_origin(dir: &Path) -> Result<(), String> {
     git(dir, &["fetch", "--quiet", "origin"]).map(|_| ())
 }
 
-/// Check a task name: it becomes a directory and (after the prefix) a
-/// branch, so letters, digits, `.`, `_`, `-` only, starting with a letter
-/// or digit, at most [`MAX_TASK_CHARS`].
 pub fn validate_task(raw: &str) -> Result<String, String> {
     let task = raw.trim();
     if task.is_empty() {
@@ -294,8 +232,6 @@ pub fn validate_task(raw: &str) -> Result<String, String> {
     Ok(task.to_owned())
 }
 
-/// Check a branch prefix (`fw hub serve --worktree-branch-prefix`): empty,
-/// or ref-name characters ending in `/` or `-` (`agent/`, `wt-`).
 pub fn validate_prefix(raw: &str) -> Result<String, String> {
     let prefix = raw.trim();
     if prefix.is_empty() {
@@ -317,14 +253,6 @@ pub fn validate_prefix(raw: &str) -> Result<String, String> {
     Ok(prefix.to_owned())
 }
 
-/// The main working tree of the repository `dir` belongs to, and whether
-/// that is a bare repository. From the main checkout itself: its top
-/// directory (wherever the git dir lives, as with `--separate-git-dir`).
-/// From a linked worktree: the directory holding the `.git` the worktree
-/// shares, else the git dir of a bare repository, else `core.worktree`.
-/// A linked worktree of a repository whose git dir is kept apart from its
-/// checkout is refused: git records no way back to that checkout (`git
-/// worktree list` names the git dir there, not the folder).
 pub fn main_worktree(dir: &Path) -> Result<(PathBuf, bool), String> {
     let not_git = |e: String| format!("{} is not a git repository: {e}", dir.display());
     let out = git(
@@ -396,9 +324,6 @@ pub fn main_worktree(dir: &Path) -> Result<(PathBuf, bool), String> {
     ))
 }
 
-/// The main checkout of the repo `repo` belongs to (also for a linked
-/// worktree), as `(parent dir, repo name)`: worktrees go to
-/// `<parent>/<name>.worktrees/`. A bare main repo (`x.git`) counts as `x`.
 fn main_checkout(repo: &Path) -> Result<(PathBuf, String), String> {
     let (root, bare) = main_worktree(repo)?;
     let name = root
@@ -417,15 +342,11 @@ fn main_checkout(repo: &Path) -> Result<(PathBuf, String), String> {
     Ok((parent, name))
 }
 
-/// The directory sibling worktrees of `repo` go in.
 pub fn worktrees_dir(repo: &Path) -> Result<PathBuf, String> {
     let (parent, name) = main_checkout(repo)?;
     Ok(parent.join(format!("{name}.worktrees")))
 }
 
-/// The main checkout `dir` is a linked worktree of (the bare repo's
-/// directory for a worktree of a bare repo); `None` for a main checkout,
-/// a folder outside git, or when git cannot tell.
 pub fn linked_worktree_main(dir: &Path) -> Option<PathBuf> {
     let out = git(
         dir,
@@ -448,10 +369,6 @@ pub fn linked_worktree_main(dir: &Path) -> Option<PathBuf> {
     main_worktree(dir).ok().map(|(main, _)| main)
 }
 
-/// Resolve a new worktree for `task` in `repo` without creating it: the
-/// path (sibling of the main checkout, never inside a repo), branch
-/// `<prefix><task>` (must not exist yet), and base (`base`, which must
-/// name a commit, else the repo's current branch, else its HEAD commit).
 pub fn plan(
     repo: &Path,
     task: &str,
@@ -464,8 +381,6 @@ pub fn plan(
     let repo_root = repo.canonical().unwrap_or_else(|_| repo.to_path_buf());
     let (main_parent, main_name) = main_checkout(repo)?;
     let main_root = main_parent.join(&main_name);
-    // By construction a sibling; checked anyway, since a worktree inside
-    // a repo shows up in its status and its tooling.
     if path.starts_with(&repo_root) || path.starts_with(&main_root) {
         return Err(format!(
             "worktree {} would be inside the repo; refusing",
@@ -527,12 +442,10 @@ pub fn plan(
     })
 }
 
-/// The repo's current branch, else (detached) its HEAD commit.
 fn current_base(repo: &Path) -> Result<String, String> {
     if let Ok(branch) = git(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])
         && !branch.is_empty()
     {
-        // An unborn branch (no commits yet) cannot be cut from.
         if !git_ok(repo, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
             return Err(format!(
                 "{} has no commits yet; commit something before cutting a worktree",
@@ -545,8 +458,6 @@ fn current_base(repo: &Path) -> Result<String, String> {
         .map_err(|_| format!("{} has no commits yet", repo.display()))
 }
 
-/// Create the worktree [`plan`] resolved, on a new branch cut from its
-/// base.
 pub fn create(repo: &Path, plan: &WorktreePlan) -> Result<WorktreeRef, String> {
     if let Some(dir) = plan.path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -554,8 +465,6 @@ pub fn create(repo: &Path, plan: &WorktreePlan) -> Result<WorktreeRef, String> {
     let path = plan.path.to_string_lossy().into_owned();
     git(
         repo,
-        // --no-track: a branch cut from `origin/main` must not track it (a
-        // push would then land on the remote's main).
         &[
             "worktree",
             "add",
@@ -576,8 +485,6 @@ pub fn create(repo: &Path, plan: &WorktreePlan) -> Result<WorktreeRef, String> {
     })
 }
 
-/// Why worktrees cannot be cut from `dir` (it is not a repository's root
-/// folder): it is inside a repository, or in none.
 pub fn not_a_repo_root(dir: &Path) -> String {
     match git(dir, &["rev-parse", "--show-toplevel"]) {
         Ok(top) if !top.trim().is_empty() => format!(
@@ -592,8 +499,6 @@ pub fn not_a_repo_root(dir: &Path) -> String {
     }
 }
 
-/// Local branch names of `repo` (at most [`MAX_BRANCHES`]), for picking
-/// a base.
 pub fn branches(repo: &Path) -> Vec<String> {
     git(
         repo,
@@ -614,8 +519,6 @@ pub fn branches(repo: &Path) -> Vec<String> {
     .unwrap_or_default()
 }
 
-/// Read `dir`'s git state: branch, changed and untracked files, and
-/// ahead/behind against `base` when given (else the upstream).
 pub fn status(dir: &Path, base: Option<&str>) -> Result<GitStatus, String> {
     let out = git(
         dir,
@@ -658,9 +561,8 @@ pub fn status(dir: &Path, base: Option<&str>) -> Result<GitStatus, String> {
             status.dirty += 1;
         }
     }
-    if let Some(base) = base {
-        // A base deleted since (or a repo without it) just counts nothing.
-        if let Ok(counts) = git(
+    if let Some(base) = base
+        && let Ok(counts) = git(
             dir,
             &[
                 "rev-list",
@@ -668,18 +570,16 @@ pub fn status(dir: &Path, base: Option<&str>) -> Result<GitStatus, String> {
                 "--count",
                 &format!("{base}...HEAD"),
             ],
-        ) {
-            let mut parts = counts.split_whitespace();
-            status.behind = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-            status.ahead = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-            status.against = Some(base.to_owned());
-        }
+        )
+    {
+        let mut parts = counts.split_whitespace();
+        status.behind = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        status.ahead = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        status.against = Some(base.to_owned());
     }
     Ok(status)
 }
 
-/// Commits on `branch` that `base` lacks; when `base` no longer resolves,
-/// those no other local branch has.
 fn unmerged(repo: &Path, branch: &str, base: &str) -> Result<u32, String> {
     let branch_ref = format!("refs/heads/{branch}");
     if !git_ok(repo, &["show-ref", "--verify", "--quiet", &branch_ref]) {
@@ -706,9 +606,6 @@ fn unmerged(repo: &Path, branch: &str, base: &str) -> Result<u32, String> {
                 "--count",
                 &branch_ref,
                 "--not",
-                // `--exclude` before `--branches` matches the short name
-                // (refs/heads/ stripped); branch names cannot hold glob
-                // characters, so this excludes exactly the branch.
                 &format!("--exclude={branch}"),
                 "--branches",
             ],
@@ -717,7 +614,6 @@ fn unmerged(repo: &Path, branch: &str, base: &str) -> Result<u32, String> {
     Ok(out.trim().parse().unwrap_or(0))
 }
 
-/// What removing `worktree` would lose (fresh git calls).
 pub fn removal_check(worktree: &WorktreeRef) -> Result<RemovalCheck, String> {
     let missing = !worktree.path.is_dir();
     let (dirty, untracked) = if missing {
@@ -742,8 +638,6 @@ pub fn removal_check(worktree: &WorktreeRef) -> Result<RemovalCheck, String> {
     })
 }
 
-/// Remove `worktree` (refused when it holds work its base lacks, unless
-/// `force`) and its branch when the branch has nothing its base lacks.
 pub fn remove(worktree: &WorktreeRef, force: bool) -> Result<Removed, String> {
     let check = removal_check(worktree)?;
     if !force && let Some(why) = check.refusal() {
@@ -768,8 +662,6 @@ pub fn remove(worktree: &WorktreeRef, force: bool) -> Result<Removed, String> {
         args.push(&path);
         git(repo, &args).map_err(|e| format!("git worktree remove failed: {e}"))?;
     }
-    // The last sibling worktree gone: drop its now-empty `<repo>.worktrees`
-    // too (a non-empty one stays; remove_dir refuses it).
     if let Some(parent) = worktree.path.parent()
         && parent
             .file_name()
@@ -795,8 +687,6 @@ pub fn remove(worktree: &WorktreeRef, force: bool) -> Result<Removed, String> {
     })
 }
 
-/// Delete local branch `branch` of `repo` (merged or not) if it exists;
-/// whether it was deleted.
 pub fn delete_branch(repo: &Path, branch: &str) -> bool {
     git_ok(
         repo,
@@ -809,9 +699,6 @@ pub fn delete_branch(repo: &Path, branch: &str) -> bool {
     ) && git_ok(repo, &["branch", "-D", "--", branch])
 }
 
-// --- cached badges ------------------------------------------------------------
-
-/// What a badge is read for: a directory and (for a worktree) its base.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BadgeKey {
     pub dir: PathBuf,
@@ -819,31 +706,24 @@ pub struct BadgeKey {
 }
 
 struct Badge {
-    /// `None`: not a git work tree (or git failed).
     status: Option<GitStatus>,
     at: Instant,
 }
 
-/// Session badges, read by a background thread so listing never runs
-/// git. [`GitWatch::get`] answers from the cache only.
 #[derive(Default)]
 pub struct GitWatch {
     cache: Mutex<HashMap<BadgeKey, Badge>>,
     wake: Mutex<Option<mpsc::Sender<Wake>>>,
 }
 
-/// A message to the badge thread: read a key now, or once `at` passes.
 enum Wake {
     Now(BadgeKey),
     At(Instant, BadgeKey),
 }
 
-/// At most this many delayed reads are queued (one per key, latest due
-/// wins); further ones are dropped until the queue drains.
 const MAX_DELAYED: usize = 256;
 
 impl GitWatch {
-    /// The cached badge for `key` (`None` until first read, or not git).
     pub fn get(&self, key: &BadgeKey) -> Option<GitStatus> {
         self.cache
             .lock()
@@ -852,13 +732,10 @@ impl GitWatch {
             .and_then(|b| b.status.clone())
     }
 
-    /// Ask the thread to re-read `key` soon (coalesced and debounced).
     pub fn nudge(&self, key: BadgeKey) {
         self.send(Wake::Now(key));
     }
 
-    /// Ask the thread to re-read `key` after each of `delays` (no thread
-    /// per call: the badge thread keeps the queue).
     pub fn nudge_after(&self, key: BadgeKey, delays: &[Duration]) {
         let now = Instant::now();
         for delay in delays {
@@ -872,7 +749,6 @@ impl GitWatch {
         }
     }
 
-    /// Stop the thread (it exits at its next wake).
     pub fn stop(&self) {
         self.wake
             .lock()
@@ -880,7 +756,6 @@ impl GitWatch {
             .take();
     }
 
-    /// Read `key` now; whether the badge changed.
     fn read(&self, key: &BadgeKey) -> bool {
         let status = if key.dir.join(".git").exists() {
             status(&key.dir, key.base.as_deref()).ok()
@@ -915,20 +790,12 @@ impl GitWatch {
     }
 }
 
-/// What the badge thread needs from its owner.
 pub trait BadgeSource: Send + Sync + 'static {
     fn git_watch(&self) -> &GitWatch;
-    /// Every session's badge key, and whether its process runs (only
-    /// running ones are re-read on the slow timer).
     fn badge_keys(&self) -> Vec<(BadgeKey, bool)>;
-    /// Badges changed: tell clients to re-list.
     fn badges_changed(&self);
 }
 
-/// Start the badge thread: it reads nudged keys at once (a burst
-/// coalesced) and every running session's every [`SLOW_REFRESH`] (and
-/// keys never read yet whenever it wakes). Ends when the owner is dropped
-/// or [`GitWatch::stop`] is called.
 pub fn spawn_watcher<T: BadgeSource>(owner: &Arc<T>) {
     let (wake, woken) = mpsc::channel::<Wake>();
     *owner
@@ -941,9 +808,7 @@ pub fn spawn_watcher<T: BadgeSource>(owner: &Arc<T>) {
         .name("hub-git".into())
         .spawn(move || {
             let mut last_sweep = Instant::now();
-            // A first sweep at once, so badges show soon after a start.
             let mut sweep = true;
-            // Delayed reads: (due, key), at most [`MAX_DELAYED`].
             let mut delayed: Vec<(Instant, BadgeKey)> = Vec::new();
             let take = |message: Wake,
                         nudged: &mut Vec<BadgeKey>,
@@ -951,7 +816,6 @@ pub fn spawn_watcher<T: BadgeSource>(owner: &Arc<T>) {
                 match message {
                     Wake::Now(key) => nudged.push(key),
                     Wake::At(at, key) => {
-                        // A read of the same key due about then covers it.
                         let near = |t: Instant| {
                             let gap = if t > at { t - at } else { at - t };
                             gap < NUDGE_DEBOUNCE
@@ -1030,10 +894,6 @@ pub fn spawn_watcher<T: BadgeSource>(owner: &Arc<T>) {
         });
 }
 
-// --- Review records (see crate::reviews) ------------------------------------
-
-/// The repo `dir` is in, as one key for all its worktrees: its common git
-/// dir, canonical.
 pub fn common_dir(dir: &Path) -> Result<PathBuf, String> {
     let out = git(
         dir,
@@ -1044,7 +904,6 @@ pub fn common_dir(dir: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("{}: {e}", out.trim()))
 }
 
-/// `rev` as a full commit id.
 pub fn commit_id(dir: &Path, rev: &str) -> Result<String, String> {
     let rev = rev.trim();
     if rev.is_empty() || rev.starts_with('-') {
@@ -1063,13 +922,10 @@ pub fn commit_id(dir: &Path, rev: &str) -> Result<String, String> {
     .map_err(|_| format!("{rev:?} is not a commit in {}", dir.display()))
 }
 
-/// Whether `ancestor` is an ancestor of (or is) `of`.
 pub fn is_ancestor(dir: &Path, ancestor: &str, of: &str) -> bool {
     git_ok(dir, &["merge-base", "--is-ancestor", ancestor, of])
 }
 
-/// The commits of `base..head`, oldest first, with subjects; at most
-/// `cap` (an error past it).
 pub fn range_commits(
     dir: &Path,
     base: &str,
@@ -1097,7 +953,6 @@ pub fn range_commits(
     Ok(commits)
 }
 
-/// Each of `shas`' stable patch id (merges and empty commits have none).
 pub fn patch_ids(dir: &Path, shas: &[String]) -> HashMap<String, String> {
     if shas.is_empty() {
         return HashMap::new();
@@ -1146,10 +1001,6 @@ pub fn patch_ids(dir: &Path, shas: &[String]) -> HashMap<String, String> {
         .collect()
 }
 
-// --- Close checklists (see crate::close) -------------------------------------
-
-/// The untracked files and directories in `dir` (ignored ones not
-/// counted), as git lists them: a wholly untracked directory once.
 pub fn untracked_paths(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let out = git(
         dir,
@@ -1162,22 +1013,16 @@ pub fn untracked_paths(dir: &Path) -> Result<Vec<PathBuf>, String> {
         .collect())
 }
 
-/// Commits of `branch` whose patch `base` lacks (`git cherry`): 0 when
-/// every commit was merged, squashed, or rebased in.
 pub fn unmerged_patches(repo: &Path, branch: &str, base: &str) -> Result<u32, String> {
     let out = git(repo, &["cherry", base, &format!("refs/heads/{branch}")])?;
     Ok(u32::try_from(out.lines().filter(|l| l.starts_with('+')).count()).unwrap_or(u32::MAX))
 }
 
-/// Whether `path` (inside `dir`) is ignored by git there.
 pub fn is_ignored(dir: &Path, path: &Path) -> bool {
     let rel = path.strip_prefix(dir).unwrap_or(path);
     git_ok(dir, &["check-ignore", "-q", "--", &rel.to_string_lossy()])
 }
 
-/// Remove `worktree` without force (git itself refuses one with changes
-/// or untracked files); its branch is deleted only when its base has
-/// every commit of it, else kept: nothing is lost either way.
 pub fn remove_keeping_work(worktree: &WorktreeRef) -> Result<Removed, String> {
     let check = removal_check(worktree)?;
     if check.dirty + check.untracked > 0 {
@@ -1204,18 +1049,13 @@ pub fn remove_keeping_work(worktree: &WorktreeRef) -> Result<Removed, String> {
     })
 }
 
-// --- Adopted worktrees (see crate::changes) ----------------------------------
-
-/// A linked worktree as `git worktree list` gives it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorktreeEntry {
     pub path: PathBuf,
-    /// `None`: detached.
     pub branch: Option<String>,
     pub head: String,
 }
 
-/// The linked worktrees of the repo at `repo` (its main one left out).
 pub fn linked_worktrees(repo: &Path) -> Result<Vec<WorktreeEntry>, String> {
     let out = git(repo, &["worktree", "list", "--porcelain"])?;
     let mut all = Vec::new();
@@ -1236,13 +1076,9 @@ pub fn linked_worktrees(repo: &Path) -> Result<Vec<WorktreeEntry>, String> {
             all.push(WorktreeEntry { path, branch, head });
         }
     }
-    // The first is the main worktree.
     Ok(all.into_iter().skip(1).collect())
 }
 
-/// For a linked worktree at `dir`: its main checkout (the repo) and its
-/// checked-out branch. Refused for a main checkout, a detached HEAD, or
-/// no repo at all.
 pub fn linked_worktree_of(dir: &Path) -> Result<(PathBuf, String), String> {
     let git_dir = git(dir, &["rev-parse", "--path-format=absolute", "--git-dir"])
         .map_err(|_| format!("{} is not in a git repo", dir.display()))?;
@@ -1276,8 +1112,6 @@ pub fn linked_worktree_of(dir: &Path) -> Result<(PathBuf, String), String> {
     Ok((repo, branch.trim().to_owned()))
 }
 
-/// What `branch` was cut from, by its reflog's first entry ("branch:
-/// Created from X"), when that names a branch.
 pub fn created_from(repo: &Path, branch: &str) -> Option<String> {
     let out = git(
         repo,
@@ -1305,7 +1139,6 @@ pub fn created_from(repo: &Path, branch: &str) -> Option<String> {
     .then(|| from.to_owned())
 }
 
-/// `branch`'s upstream, as a local branch name, if it tracks one.
 pub fn upstream_branch(repo: &Path, branch: &str) -> Option<String> {
     git(
         repo,
@@ -1356,7 +1189,6 @@ mod tests {
         assert!(status.success(), "git {args:?}");
     }
 
-    /// `<tmp>/code/app` with one commit on `main`.
     fn repo(tmp: &Path) -> PathBuf {
         let repo = tmp.join("code").join("app");
         std::fs::create_dir_all(&repo).unwrap();
@@ -1382,9 +1214,6 @@ mod tests {
         assert_eq!(linked_worktree_main(tmp.path()), None);
     }
 
-    /// `git init --separate-git-dir`: the git dir lives elsewhere (not
-    /// named `.git`); worktrees still go beside the folder, and a linked
-    /// one names the folder as its main checkout.
     #[test]
     fn a_separate_git_dir_keeps_worktrees_beside_the_folder() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1413,8 +1242,6 @@ mod tests {
         assert_eq!(plan.path, sep.join("proj.worktrees").join("t1"));
         let wt = create(&folder, &plan).unwrap();
         assert_eq!(main_worktree(&folder).unwrap(), (folder.clone(), false));
-        // From the linked worktree git cannot tell where the folder is:
-        // refused, never the git dir taken for it.
         let err = main_worktree(&wt.path).unwrap_err();
         assert!(err.contains("separate-git-dir"), "{err}");
         assert_eq!(linked_worktree_main(&wt.path), None);
@@ -1474,13 +1301,10 @@ mod tests {
         let wt = create(&repo, &plan).unwrap();
         assert!(wt.path.join("README").is_file());
         assert!(!wt.path.starts_with(&repo));
-        // Cutting from inside the linked worktree still lands beside the
-        // main checkout, never in `app.worktrees/fix-login.worktrees`.
         let nested = super::plan(&wt.path, "second", "agent/", None).unwrap();
         assert_eq!(nested.path, code.join("app.worktrees").join("second"));
         assert_eq!(nested.branch, "agent/second");
         assert_eq!(nested.base, "fix-login");
-        // Taken names are refused before git is asked.
         let err = super::plan(&repo, "fix-login", "", None).unwrap_err();
         assert!(err.contains("already exists"), "{err}");
         std::fs::create_dir_all(code.join("app.worktrees").join("other")).unwrap();
@@ -1527,7 +1351,6 @@ mod tests {
         run(&repo, &["commit", "-q", "-m", "main moves"]);
         let s = status(&wt.path, Some("main")).unwrap();
         assert_eq!((s.dirty, s.untracked, s.ahead, s.behind), (1, 1, 1, 1));
-        // No base and no upstream: nothing to count against.
         let s = status(&repo, None).unwrap();
         assert_eq!((s.ahead, s.behind, s.against), (0, 0, None));
     }
@@ -1537,20 +1360,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let repo = repo(tmp.path());
 
-        // Clean and merged: worktree and branch both go.
         let clean = create(&repo, &plan(&repo, "clean", "", None).unwrap()).unwrap();
         assert!(removal_check(&clean).unwrap().refusal().is_none());
         let removed = remove(&clean, false).unwrap();
         assert!(removed.branch_deleted);
         assert!(!clean.path.exists());
-        // It was the only one: no empty `<repo>.worktrees` is left behind.
         assert!(!clean.path.parent().unwrap().exists());
         assert!(!git_ok(
             &repo,
             &["show-ref", "--verify", "--quiet", "refs/heads/clean"]
         ));
 
-        // Dirty: refused with what would be lost.
         let dirty = create(&repo, &plan(&repo, "dirty", "", None).unwrap()).unwrap();
         std::fs::write(dirty.path.join("README"), "edit\n").unwrap();
         std::fs::write(dirty.path.join("scratch"), "x\n").unwrap();
@@ -1567,7 +1387,6 @@ mod tests {
             "no commits beyond main: nothing lost"
         );
 
-        // Unmerged commits: refused; forced, the branch survives.
         let ahead = create(&repo, &plan(&repo, "ahead", "", None).unwrap()).unwrap();
         std::fs::write(ahead.path.join("work"), "x\n").unwrap();
         run(&ahead.path, &["add", "work"]);
@@ -1583,7 +1402,6 @@ mod tests {
             &["show-ref", "--verify", "--quiet", "refs/heads/ahead"]
         ));
 
-        // Merged later: removable without force.
         let merged = create(&repo, &plan(&repo, "merged", "", None).unwrap()).unwrap();
         std::fs::write(merged.path.join("m"), "x\n").unwrap();
         run(&merged.path, &["add", "m"]);
@@ -1592,7 +1410,6 @@ mod tests {
         assert!(removal_check(&merged).unwrap().refusal().is_none());
         assert!(remove(&merged, false).unwrap().branch_deleted);
 
-        // A directory deleted by hand: only git's record is pruned.
         let gone = create(&repo, &plan(&repo, "gone", "", None).unwrap()).unwrap();
         std::fs::remove_dir_all(&gone.path).unwrap();
         let check = removal_check(&gone).unwrap();
@@ -1601,7 +1418,6 @@ mod tests {
         let list = git(&repo, &["worktree", "list", "--porcelain"]).unwrap();
         assert!(!list.contains("gone"), "{list}");
 
-        // With a sibling left, the shared directory stays.
         let one = create(&repo, &plan(&repo, "one", "", None).unwrap()).unwrap();
         let two = create(&repo, &plan(&repo, "two", "", None).unwrap()).unwrap();
         remove(&one, false).unwrap();
@@ -1622,9 +1438,6 @@ mod tests {
             run(&wt.path, &["add", &file]);
             run(&wt.path, &["commit", "-q", "-m", &file]);
         }
-        // The base is merged elsewhere and deleted: the 3 commits are on
-        // no other branch, so removal is refused and a forced one keeps
-        // the branch.
         run(&repo, &["branch", "-D", "feat-a"]);
         let check = removal_check(&wt).unwrap();
         assert_eq!(check.unmerged, 3);
@@ -1639,7 +1452,6 @@ mod tests {
             &["show-ref", "--verify", "--quiet", "refs/heads/wt"]
         ));
 
-        // Once another branch holds them, nothing is lost.
         let wt2 = create(&repo, &plan(&repo, "wt2", "", Some("main")).unwrap()).unwrap();
         std::fs::write(wt2.path.join("y"), "y\n").unwrap();
         run(&wt2.path, &["add", "y"]);
@@ -1720,8 +1532,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         std::fs::write(repo.join("new"), "x\n").unwrap();
-        // Many delayed nudges coalesce on the one thread; one is read
-        // once due (well before the slow sweep).
         for _ in 0..1000 {
             owner
                 .watch

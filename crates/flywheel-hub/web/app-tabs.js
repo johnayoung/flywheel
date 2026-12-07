@@ -1,8 +1,4 @@
-// flywheel hub web client: tabs, the pane and tab menus, and dragging a
-// session from the sidebar onto a pane.
 "use strict";
-
-// --- tabs ------------------------------------------------------------
 
 function newTab() {
   const layout = viewLayout();
@@ -65,7 +61,6 @@ function renameTab(tabId, name) {
   });
 }
 
-// Move the focused pane's session to a tab of its own.
 function paneToTab(pane) {
   const tab = activeTab();
   const layout = viewLayout();
@@ -152,9 +147,6 @@ function renderTabs() {
         type: "button",
         className: "tab-pick",
         title: `${t.name}: ${count} pane${count === 1 ? "" : "s"}${i < 9 && settings.keyOf("prefix.arm") && settings.keyOf("prefix.tab") ? ` (${settings.keyOf("prefix.arm")} ${settings.keyOf("prefix.tab").replace("1-9", String(i + 1))} with the prefix on)` : ""}; double-click to rename`,
-        // The first click of a double-click on another tab switches to
-        // it and rebuilds the bar, so the second lands on a new button:
-        // a click's `detail` (2 on the second) starts the rename either way.
         onclick: (e) => {
           if (e.detail >= 2) {
             tabRenaming = t.id;
@@ -187,9 +179,6 @@ function renderTabs() {
   ].filter(Boolean));
 }
 
-// Phones: the sessions laid out in the viewed workspace as one row of
-// chips -- one per session (a session shown in several tabs is one
-// terminal), labelled with the first tab showing it.
 function renderSwitcher(bar, layout) {
   const chips = [];
   let activeChip = null;
@@ -203,7 +192,6 @@ function renderSwitcher(bar, layout) {
         seen.add(session.id);
         const st = statusLook(session);
         const on = leaf.session === state.solo.sessionId;
-        // The agent whose companion shell is on screen.
         const shown = sessionById(state.solo.sessionId);
         const parentOf = !on && shown && shown.companion_of === session.id;
         chips.push(el(
@@ -228,8 +216,6 @@ function renderSwitcher(bar, layout) {
         if (on) activeChip = chips[chips.length - 1];
       }
     }
-    // The open session is in no tab's panes: it leads the row, marked
-    // as the one on screen, so the row always says where you are.
     const current = sessionById(state.solo.sessionId);
     if (chips.length && !activeChip && current) {
       activeChip = el(
@@ -244,7 +230,6 @@ function renderSwitcher(bar, layout) {
   bar.hidden = chips.length < 2;
   const row = chips.length < 2 ? null : el("div", { className: "pane-switch", role: "toolbar", "aria-label": "Panes" }, chips);
   bar.replaceChildren(...(row ? [row] : []));
-  // The chip on screen is in view (the row scrolls sideways).
   if (row && activeChip) {
     requestAnimationFrame(() => {
       const left = activeChip.offsetLeft - row.offsetLeft;
@@ -254,8 +239,6 @@ function renderSwitcher(bar, layout) {
     });
   }
 }
-
-// --- menus -----------------------------------------------------------
 
 function closeMenu() {
   const menu = $("#ctx-menu");
@@ -326,7 +309,6 @@ function paneMenu(pane, x, y) {
     { label: `Close session ${session.name}`, hint: keyHint("session.close"), danger: true, run: () => closeSession(session.id) },
   ];
   if (isAgent(session) && session.start_policy) {
-    // May its agent start agent sessions (start_session, fw hub new)?
     const own = session.start_sessions;
     items.push({ group: `starts sessions: ${START_WORDS[session.start_policy]}${own ? "" : " (hub default)"}` });
     for (const [policy, label] of [["ask", "Ask me first"], ["allowed", "Allowed, within limits"], ["off", "Off"], ["default", "Hub default"]]) {
@@ -362,8 +344,6 @@ async function setStartPolicy(session, policy) {
   }
 }
 
-// Call off an agent's end of this session: its queue comes back, and the
-// agent that asked is told.
 async function cancelEnding(session) {
   try {
     await api("DELETE", `/api/sessions/${encodeURIComponent(session.id)}/ending`);
@@ -385,13 +365,9 @@ function tabMenu(t, x, y) {
   ]);
 }
 
-// --- drag a session from the sidebar onto a pane ---------------------
-
 const DRAG_TYPE = "application/x-fw-hub-session";
-let dragged = null; // session id being dragged (dataTransfer is unreadable on dragover)
+let dragged = null;
 
-// Which part of a pane the pointer is over: an edge (split that way)
-// or the middle (show it here).
 function dropZone(box, event) {
   const x = (event.clientX - box.left) / box.width;
   const y = (event.clientY - box.top) / box.height;
@@ -444,7 +420,6 @@ bindDrop($("#empty"), () => {
   const leaf = focusedLeaf();
   return leaf ? leaf.id : null;
 });
-// A session from another workspace cannot join this layout.
 document.addEventListener("dragend", () => {
   dragged = null;
   document.querySelectorAll(".drop-mark").forEach((m) => m.remove());

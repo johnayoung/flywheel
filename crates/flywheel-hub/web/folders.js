@@ -1,24 +1,9 @@
-// flywheel hub: the workspace dialog's folder picker, over the hub
-// machine's directories (a browser's own picker cannot name a path there):
-//
-// * completion in each folder row: the typed parent's subdirectories
-//   (GET /api/fs/dirs), Tab / Right completing like a shell;
-// * the folder browser (#dlg-folders): breadcrumbs, a filter, keyboard
-//   moves, marking several folders to add at once;
-// * suggestions: folders other workspaces and sessions use, then repos a
-//   bounded scan found (GET /api/fs/suggestions), one tap to add.
-//
-// app-dialogs.js creates it with its helpers and the row operations.
 "use strict";
 
 window.FwHubFolders = function (ctx) {
   const { $, el, icon, api, basename } = ctx;
 
-  // The hub's home directory (paths under it show as ~/...), learned from
-  // the first answer; per machine, like the listings.
   let home = null;
-  // Listings by "<parent>" (or "<parent>\n<prefix>" for a narrowed one);
-  // cleared when the dialog opens or its machine changes.
   let listings = new Map();
 
   function reset() {
@@ -28,10 +13,6 @@ window.FwHubFolders = function (ctx) {
     suggest.loaded = false;
   }
 
-  // --- paths -------------------------------------------------------------
-
-  // Text for a right-to-left box that ellipsizes a path's start (its end is
-  // what matters): marked left-to-right, so "~/" stays in front.
   const ltr = (text) => `\u200e${text}\u200e`;
 
   const trimSlash = (path) => (path.length > 1 ? path.replace(/\/+$/, "") : path);
@@ -48,8 +29,6 @@ window.FwHubFolders = function (ctx) {
     return trimSlash(text);
   }
 
-  // One directory's listing (prefix: only names starting with it, asked
-  // for when the full listing was cut short).
   function listing(path, prefix) {
     const key = prefix ? `${path}\n${prefix.toLowerCase()}` : path;
     let found = listings.get(key);
@@ -59,14 +38,12 @@ window.FwHubFolders = function (ctx) {
         if (answer.home) home = answer.home;
         return answer;
       });
-      // A failure is not remembered: the folder may appear (or open) later.
       found.catch(() => listings.delete(key));
       listings.set(key, found);
     }
     return found;
   }
 
-  // `name` with the part matching `query` (case-insensitive) set off.
   function marked(name, query) {
     const at = query ? name.toLowerCase().indexOf(query.toLowerCase()) : -1;
     if (at < 0) return [name];
@@ -85,8 +62,6 @@ window.FwHubFolders = function (ctx) {
     ];
   }
 
-  // --- completion --------------------------------------------------------
-
   const pop = el("div", { className: "path-suggest", id: "path-suggest", hidden: true });
   const popHead = el("div", { className: "ps-head" });
   const popList = el("ul", { className: "ps-list", id: "path-suggest-list", role: "listbox", "aria-label": "Matching folders" });
@@ -98,13 +73,12 @@ window.FwHubFolders = function (ctx) {
     el("kbd", { textContent: "Enter" }), " take",
   );
   pop.append(popHead, popList, popFoot);
-  // In the dialog: the top layer it is drawn in is the dialog's.
   $("#dlg-workspace").append(pop);
 
   const comp = {
-    input: null, // the row input it is for
-    parent: "", // the typed text up to its last "/"
-    segment: "", // the typed text after it
+    input: null,
+    parent: "",
+    segment: "",
     matches: [],
     active: -1,
     seq: 0,
@@ -123,8 +97,6 @@ window.FwHubFolders = function (ctx) {
     }
   }
 
-  // What the typed text completes: its parent directory and the segment
-  // being typed, or null for text that names no directory to list.
   function splitTyped(raw) {
     const text = raw.replace(/^\s+/, "");
     if (!text || /[\r\n]/.test(text)) return null;
@@ -152,7 +124,6 @@ window.FwHubFolders = function (ctx) {
       answer = await listing(typed.parent);
       if (answer.truncated && typed.segment) answer = await listing(typed.parent, typed.segment);
     } catch (_) {
-      // The row's own check says what is wrong with the path.
       if (seq === comp.seq) closeSuggest();
       return;
     }
@@ -195,7 +166,6 @@ window.FwHubFolders = function (ctx) {
             "aria-selected": "false",
             title: entry.error ? `${entry.path} (${entry.error})` : entry.path,
             onpointerdown: (event) => {
-              // Keep focus (and a phone's keyboard) in the input.
               event.preventDefault();
               take(i);
             },
@@ -219,8 +189,6 @@ window.FwHubFolders = function (ctx) {
     place();
   }
 
-  // Under the input, or above it when the screen (a phone's, over its
-  // keyboard) has no room below.
   function place() {
     if (pop.hidden || !comp.input) return;
     const rect = comp.input.getBoundingClientRect();
@@ -261,8 +229,6 @@ window.FwHubFolders = function (ctx) {
     else comp.input.removeAttribute("aria-activedescendant");
   }
 
-  // Put `text` in the input as if typed (the row re-checks it, and the
-  // completion lists what is under it).
   function setTyped(text) {
     const input = comp.input;
     input.value = text;
@@ -270,16 +236,12 @@ window.FwHubFolders = function (ctx) {
     input.dispatchEvent(new Event("input", { bubbles: true }));
   }
 
-  // Take a match: its path, ready for the next level.
   function take(i) {
     const entry = comp.matches[i];
     if (!entry) return;
     setTyped(`${comp.parent}${entry.name}/`);
   }
 
-  // Tab / Right: the highlighted match, else the longest completion all
-  // matches share (a lone match taken whole); a second Tab with nothing
-  // left to complete highlights the first.
   function complete() {
     const { matches, segment } = comp;
     if (!matches.length) return false;
@@ -344,7 +306,6 @@ window.FwHubFolders = function (ctx) {
         return;
       case "Escape":
         if (open) {
-          // Closes the list, not the dialog.
           event.preventDefault();
           event.stopPropagation();
           closeSuggest();
@@ -354,7 +315,6 @@ window.FwHubFolders = function (ctx) {
     }
   }
 
-  // Wire a folder row's path input.
   function attach(input) {
     input.setAttribute("role", "combobox");
     input.setAttribute("aria-autocomplete", "list");
@@ -366,24 +326,20 @@ window.FwHubFolders = function (ctx) {
     });
   }
 
-  // --- the folder browser ----------------------------------------------
-
   const fb = {
     dialog: $("#dlg-folders"),
     filter: $("#fb-filter"),
     list: $("#fb-list"),
     error: $("#fb-error"),
     submit: $("#fb-submit"),
-    row: null, // the folder row it was opened from, or null
-    dir: null, // the listing on screen
-    shown: [], // its entries the filter and hidden toggle leave
+    row: null,
+    dir: null,
+    shown: [],
     active: -1,
-    marked: new Map(), // path -> entry, in marking order
+    marked: new Map(),
     seq: 0,
   };
 
-  // Where the browser opens: the row's folder when it checked out, else
-  // the parent of the last folder that did, else home.
   function startFor(row) {
     if (row && row.result && row.result.ok && !row.result.missing) return row.result.path;
     const rows = ctx.rows().filter((r) => r !== row && r.result && r.result.ok && !r.result.missing);
@@ -398,17 +354,13 @@ window.FwHubFolders = function (ctx) {
     fb.error.textContent = "";
     fb.filter.value = "";
     $("#folders-kicker").textContent = ctx.machine() ? `folders on ${ctx.machine()}` : "folders on the hub's machine";
-    // Last in the document: the topmost modal (see confirmDialog).
     if (document.body.lastElementChild !== fb.dialog) document.body.append(fb.dialog);
     fb.dialog.showModal();
-    // A touch screen's keyboard would cover the list: the filter waits
-    // for a tap.
     (window.matchMedia("(pointer: coarse)").matches ? fb.list : fb.filter).focus();
     const start = startFor(fb.row);
     if (!(await go(start)) && start) await go("");
   }
 
-  // Show `path`'s subdirectories; false (the error shown) when it cannot.
   async function go(path, focusName) {
     const seq = ++fb.seq;
     fb.list.setAttribute("aria-busy", "true");
@@ -448,8 +400,6 @@ window.FwHubFolders = function (ctx) {
     return out;
   }
 
-  // Folders already in the dialog: never offered again (`except`: the
-  // row the browser picks for, whose folder it may pick again).
   const inDialog = (except) => new Set(ctx.rows().filter((row) => row !== except).flatMap((row) => {
     const out = [];
     if (row.result && row.result.ok) out.push(row.result.path);
@@ -492,19 +442,16 @@ window.FwHubFolders = function (ctx) {
     const query = fb.filter.value.trim();
     const lower = query.toLowerCase();
     let entries = dir.entries;
-    // Cut short: the server narrows by the filter as a prefix.
     if (dir.truncated && query) {
       try {
         const narrowed = await listing(dir.path, query);
         if (fb.dir !== dir || fb.filter.value.trim() !== query) return;
         entries = narrowed.entries;
       } catch (_) {
-        // The full listing's first entries still filter below.
       }
     }
     const hidden = $("#fb-show-hidden").checked || query.startsWith(".");
     const matching = entries.filter((e) => (hidden || !e.hidden) && (!lower || e.name.toLowerCase().includes(lower)));
-    // Names starting with the filter first.
     if (lower) matching.sort((a, b) => Number(!a.name.toLowerCase().startsWith(lower)) - Number(!b.name.toLowerCase().startsWith(lower)));
     fb.shown = matching;
     const taken = inDialog(fb.row);
@@ -583,7 +530,6 @@ window.FwHubFolders = function (ctx) {
     }
   }
 
-  // Mark or unmark the i-th entry (`fromBox`: its checkbox already flipped).
   function toggleMark(i, fromBox) {
     const entry = fb.shown[i];
     const li = fb.list.children[i];
@@ -627,7 +573,6 @@ window.FwHubFolders = function (ctx) {
     if (fb.dir) renderList();
   });
 
-  // Keys from the filter and the list alike.
   function fbKey(event) {
     if (event.isComposing) return;
     const inFilter = event.target === fb.filter;
@@ -678,7 +623,6 @@ window.FwHubFolders = function (ctx) {
         }
         return;
       default:
-        // Typing in the list goes to the filter.
         if (!inFilter && event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
           fb.filter.focus();
         }
@@ -700,8 +644,6 @@ window.FwHubFolders = function (ctx) {
     fb.dir = null;
     fb.list.replaceChildren();
   });
-
-  // --- suggestions -------------------------------------------------------
 
   const SHOWN = 6;
   const suggest = {
@@ -737,7 +679,6 @@ window.FwHubFolders = function (ctx) {
     const taken = inDialog();
     const items = suggest.items.filter((s) => !taken.has(s.path));
     if (!items.length) {
-      // While the scan runs the label says so; after, nothing to offer.
       section.hidden = suggest.loaded;
       $("#suggest-list").replaceChildren();
       $("#suggest-more").hidden = true;

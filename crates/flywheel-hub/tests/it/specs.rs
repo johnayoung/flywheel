@@ -1,10 +1,3 @@
-//! Specs end to end over HTTP: a spec session started by `POST
-//! /api/specs` (a scripted `claude` that records its argv and env and
-//! waits) calls `spec_ask` / `spec_draft` over `/api/telemetry/mcp` as
-//! itself; the operator answers, discusses, sends, approves, and resumes
-//! through `/api/specs/...`; what reaches the session is read off its
-//! screen or queue.
-
 use crate::support;
 
 use flywheel_hub::specs::SpecStore;
@@ -30,7 +23,6 @@ struct TestHub {
     server: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 }
 
-/// The spec session as it calls the hub's tools.
 struct Agent {
     headers: Value,
     env: HashMap<String, String>,
@@ -81,7 +73,6 @@ impl TestHub {
         Self::start_in(tempfile::tempdir().unwrap(), true).await
     }
 
-    /// The same hub again over its state dir (a restart).
     async fn restart(self) -> Self {
         let dir = self.shutdown().await;
         Self::start_in(dir, false).await
@@ -101,7 +92,6 @@ impl TestHub {
         options.claude_config_dir = Some(dir.path().join("claude-config"));
         options.codex_home = Some(dir.path().join("codex-home"));
         let hub = support::open_hub(options);
-        // Callers start specs at once unless a test sets another policy.
         let mut tunables = hub.tunables();
         tunables.agent_starts.policy = flywheel_hub::state::StartPolicy::Allowed;
         hub.set_tunables(tunables);
@@ -168,8 +158,6 @@ impl TestHub {
         answer
     }
 
-    /// Start a spec session for `request`: its id and the agent as it
-    /// calls tools (once its CLI launched with `needle` in its argv).
     async fn spec_session(&self, request: &str) -> (String, Agent) {
         let _ = std::fs::remove_file(self.dir.path().join("claude.args"));
         let started = self
@@ -208,7 +196,6 @@ impl TestHub {
         }
     }
 
-    /// Call `tool` as `agent`: whether it failed, and its text.
     async fn tool(&self, agent: &Agent, tool: &str, arguments: Value) -> (bool, String) {
         let mut request = self
             .http
@@ -245,7 +232,6 @@ impl TestHub {
         )
     }
 
-    /// Wait until session `id` was given text holding every `needle`.
     async fn told(&self, id: &str, needles: &[&str]) -> String {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -318,7 +304,6 @@ async fn answers_reach_the_session_as_one_prompt_and_survive_the_hub() {
     assert!(begun.elapsed() < Duration::from_secs(1));
     assert!(said.contains("End your turn now"), "{said}");
     let id = spec_id(&said);
-    // The first spec_ask names the session by its spec.
     let view = hub.get(&format!("/api/specs/{id}")).await;
     assert_eq!(view["session"]["name"], "spec-dark-mode", "{view}");
     assert_eq!(view["history"], Value::Null, "no size before a draft");
@@ -481,7 +466,6 @@ async fn a_killed_spec_session_resumes_with_every_answer_and_approval_locks_the_
         assert!(argv.contains(needle), "{needle:?} not in {argv}");
     }
 
-    // The new session sends the draft; approval exports it and locks it.
     hub.post(&format!("/api/specs/{id}/submit"), json!({}))
         .await;
     let (failed, said) = hub
@@ -496,7 +480,6 @@ async fn a_killed_spec_session_resumes_with_every_answer_and_approval_locks_the_
         view["history"],
         json!({"size": "S", "landed": 0, "median": null})
     );
-    // This hub runs without flywheel: approving over HTTP is refused.
     let (status, _) = hub
         .call(
             reqwest::Method::POST,
@@ -524,7 +507,6 @@ async fn a_killed_spec_session_resumes_with_every_answer_and_approval_locks_the_
     hub.shutdown().await;
 }
 
-/// A draft with `criteria` C1-C3 and the given extra keys.
 fn shaped(extra: Value) -> Value {
     let mut d = json!({
         "name": "Shaped", "size": "M", "outcome": "it works",
@@ -570,7 +552,6 @@ fn draft_parts_one_valid_two_invalid() {
         "{md}"
     );
 
-    // A milestone with 2+ parts where one part lacks interfaces.
     let mut bare = valid.clone();
     bare["milestones"][0]["parts"][1]["interfaces"] = json!({"provides": [], "uses": []});
     let err = spec_err(&bare);
@@ -586,7 +567,6 @@ fn draft_parts_one_valid_two_invalid() {
     let err = spec_err(&none);
     assert!(err.contains("milestone M1 part server"), "{err}");
 
-    // A part naming an unknown criterion.
     let mut unknown = valid;
     unknown["milestones"][1]["parts"][0]["criteria"] = json!(["C9"]);
     let err = spec_err(&unknown);
@@ -651,14 +631,12 @@ fn draft_limits_on_an_l_spec() {
     let mut elsewhere = large;
     elsewhere["decisions"] = json!([{"text": "we have no limits: none", "source": "you"}]);
     assert!(spec_err(&elsewhere).contains("limits"));
-    // S and M drafts need neither.
     parse_draft(&shaped(json!({"size": "S"}))).unwrap();
 }
 
 #[test]
 fn estimate_is_structured_and_history_medians_three_landed() {
     use flywheel_hub::specs::{Estimate, parse_ask, parse_draft};
-    // New drafts give an object; a string is refused naming the field.
     let err = spec_err(&shaped(json!({"estimate": "about a day"})));
     assert!(err.contains("draft.estimate"), "{err}");
     let err = spec_err(&shaped(json!({"estimate": {"sessions": 2}})));
@@ -675,7 +653,6 @@ fn estimate_is_structured_and_history_medians_three_landed() {
 
     let dir = tempfile::tempdir().unwrap();
     let store = SpecStore::new(dir.path());
-    // A draft stored with a string estimate (before the shape) still loads.
     let ask = |name: &str| {
         parse_ask(&json!({"name": name, "request": "r", "questions": [question("q1", "t")]}))
             .unwrap()
@@ -695,13 +672,11 @@ fn estimate_is_structured_and_history_medians_three_landed() {
         flywheel_hub::specs::render_markdown(&spec, &kept, 3).contains("Estimate: about a day")
     );
 
-    // 0 landed specs of a size: no median.
     let h = store.history("M").unwrap();
     assert_eq!((h.landed, h.median.clone()), (0, None));
     let refused = store.landed(&spec.id, 4, 1, 1, 1.0).unwrap_err();
     assert!(refused.to_string().contains("not approved"), "{refused}");
 
-    // Three landed M specs (one S that must not count): the median.
     let actuals = [(2, 90, 10.0), (4, 30, 30.0), (3, 60, 20.0), (9, 900, 99.0)];
     for (i, (sessions, minutes, cost)) in actuals.into_iter().enumerate() {
         let session = format!("s{i}");
@@ -776,8 +751,6 @@ async fn a_session_with_its_own_name_keeps_it_on_spec_ask() {
     assert_eq!(view["session"]["name"], "my-lead", "{view}");
 }
 
-/// Session `agent` starts a spec for `request` with `spec_start`: the new
-/// session's id and agent, once its CLI launched.
 async fn start_as(hub: &TestHub, agent: &Agent, arguments: Value) -> (String, Agent) {
     let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
     let (failed, said) = hub.tool(agent, "spec_start", arguments).await;
@@ -823,7 +796,6 @@ async fn spec_start_tool_starts_a_spec_session_in_the_callers_folder() {
     assert_eq!(list[0]["session"], session.as_str(), "{list}");
     assert_eq!(list[0]["name"], "from-a-session");
 
-    // The request is checked as POST /api/specs checks it.
     let (failed, said) = hub
         .tool(&caller, "spec_start", json!({"request": "  "}))
         .await;
@@ -842,7 +814,6 @@ async fn spec_start_tool_starts_a_spec_session_in_the_callers_folder() {
 #[tokio::test(flavor = "multi_thread")]
 async fn spec_posted_by_is_you_or_the_session_by_its_name_at_post_time() {
     let hub = TestHub::start().await;
-    // From the Specs view (the hub token): you.
     let (_, viewer) = hub.spec_session("from the view").await;
     let (failed, said) = hub
         .tool(
@@ -857,7 +828,6 @@ async fn spec_posted_by_is_you_or_the_session_by_its_name_at_post_time() {
     assert_eq!(view["spec"]["posted_by"], "you", "{view}");
     assert_eq!(view["spec"]["posted_by_session"], Value::Null);
 
-    // From the session `viewer` (named spec-from-view): that session.
     let (_, posted) = start_as(&hub, &viewer, json!({"request": "from a session"})).await;
     let (failed, said) = hub
         .tool(
@@ -877,7 +847,6 @@ async fn spec_posted_by_is_you_or_the_session_by_its_name_at_post_time() {
     assert_eq!(view["spec"]["posted_by"], "session", "{view}");
     assert_eq!(view["spec"]["posted_by_name"], "spec-from-view");
 
-    // Renamed, then removed: the spec keeps the name it had.
     let (status, body) = hub
         .call(
             reqwest::Method::PATCH,
@@ -1014,8 +983,6 @@ async fn spec_start_obeys_policy_ask_until_the_operator_approves() {
     hub.shutdown().await;
 }
 
-/// A tool-started spec session is named `spec 2` while its caller is still
-/// named `spec`; its first spec_ask names it by its spec all the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn spec_start_renames_a_session_started_as_spec_2() {
     let hub = TestHub::start().await;
@@ -1042,14 +1009,11 @@ async fn spec_start_renames_a_session_started_as_spec_2() {
     hub.shutdown().await;
 }
 
-/// spec_start is refused, and nothing launches, when the caller's
-/// account has all but used a rate-limit window.
 #[tokio::test(flavor = "multi_thread")]
 async fn spec_start_quota_refuses_an_account_that_is_all_but_used() {
     use flywheel_hub::report;
     let hub = TestHub::start().await;
     let (_, caller) = hub.spec_session("the first request").await;
-    // The caller's status line, as Claude Code reports it.
     let resets = chrono::Utc::now().timestamp() + 3 * 86_400;
     report::send(
         Path::new(&caller.env[report::SOCKET_ENV]),
@@ -1092,8 +1056,6 @@ async fn spec_start_quota_refuses_an_account_that_is_all_but_used() {
     hub.shutdown().await;
 }
 
-/// The agent-starts policy is for sessions starting sessions: the
-/// operator's own start from the Specs view goes ahead with it off.
 #[tokio::test(flavor = "multi_thread")]
 async fn specs_view_start_ignores_policy_off() {
     let hub = TestHub::start().await;
@@ -1118,25 +1080,15 @@ async fn specs_view_start_ignores_policy_off() {
     hub.shutdown().await;
 }
 
-// --- spec builds: the approved spec as tasks, and its first builder -------
-
 use flywheel_hub::config::SpecRole;
 use flywheel_hub::fanout::promote::{TaskDraft, TaskFilePlan, TaskWritten};
 use flywheel_hub::hub::SpecWork;
 use flywheel_hub::specs::build;
 
-/// The spec flow's writer over real files: the spec into `specs/`, each
-/// task as `tasks/active/<phase>/<id>.json`; a prerequisite must exist
-/// and an id is never reused (as the real work source holds them to).
 struct Work {
     root: PathBuf,
-    /// The task id whose write fails.
     fail_on: Option<String>,
-    /// The shell script a landing runs (`fw land BRANCH --task ID` as
-    /// `$@` after the program name); default: land.
     land: String,
-    /// A command check this writer refuses (as the real task loader
-    /// refuses one that is not a shell command).
     reject: Vec<String>,
 }
 
@@ -1209,7 +1161,6 @@ impl SpecWork for Work {
                 return Err(format!("unknown prerequisite {p}"));
             }
         }
-        // The real loader's rule: a command grader must parse as shell.
         for g in &draft.graders {
             let parsed = std::process::Command::new("bash")
                 .args(["-n", "-c", &g.run])
@@ -1271,8 +1222,6 @@ impl SpecWork for Work {
         })
     }
 
-    /// Checks pass unless the test wrote `check.sh` beside the hub's state,
-    /// which then runs in their place.
     fn check_command(&self, _how: &str) -> String {
         format!(
             "if [ -f '{0}/check.sh' ]; then sh '{0}/check.sh'; fi",
@@ -1299,8 +1248,6 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(out.status.success(), "git {args:?}: {out:?}");
 }
 
-/// A draft: M1 has two parts (C1 command; C2 command and C3 manual), M2
-/// none (C4 names it), M3 one part (C5); C2 is held-out in the draft.
 fn staged_draft() -> Value {
     let part = |name: &str, criteria: Value| {
         json!({"name": name, "what": format!("build {name}"), "criteria": criteria,
@@ -1330,7 +1277,6 @@ fn staged_draft() -> Value {
 }
 
 impl TestHub {
-    /// The folder as a git repo with one commit (builders cut worktrees).
     fn git_repo(&self) {
         git(&self.repo, &["init", "-q", "-b", "main"]);
         std::fs::write(self.repo.join("README"), "x").unwrap();
@@ -1338,15 +1284,10 @@ impl TestHub {
         git(&self.repo, &["commit", "-q", "-m", "init"]);
     }
 
-    /// A spec with `draft` written and no question open: its id, the
-    /// spec session's id, and the session as an agent.
     async fn ready_spec(&self, draft: Value) -> (String, String, Agent) {
         self.ready_named("staged", draft).await
     }
 
-    /// As [`Self::ready_reviewed`], then the launch files read as the spec
-    /// session's again: the draft reviewer every ready draft starts in a
-    /// git folder is not what these tests look at.
     async fn ready_named(&self, name: &str, draft: Value) -> (String, String, Agent) {
         let (id, session, agent) = self.answered_spec(name).await;
         let kept = self.launch_files();
@@ -1355,7 +1296,6 @@ impl TestHub {
         (id, session, agent)
     }
 
-    /// The args and env the last launched claude wrote.
     fn launch_files(&self) -> (String, String) {
         let read = |f: &str| std::fs::read_to_string(self.dir.path().join(f)).unwrap_or_default();
         (read("claude.args"), read("claude.env"))
@@ -1366,10 +1306,6 @@ impl TestHub {
         std::fs::write(self.dir.path().join("claude.args"), args).unwrap();
     }
 
-    /// A spec with `draft` written and no question open: its id, the
-    /// spec session's id, the session as an agent, and the draft
-    /// reviewer's session as an agent (once it launched; none when the
-    /// folder is no git repo, where its start is refused).
     async fn ready_reviewed(
         &self,
         name: &str,
@@ -1380,8 +1316,6 @@ impl TestHub {
         (id, session, agent, reviewer)
     }
 
-    /// The spec session writes `draft`; the draft reviewer it starts (in a
-    /// git folder) as an agent, once it launched.
     async fn write_draft(&self, agent: &Agent, draft: Value) -> Option<Agent> {
         let before = self.launch_files();
         let (failed, said) = self
@@ -1392,7 +1326,6 @@ impl TestHub {
             return None;
         }
         let deadline = Instant::now() + Duration::from_secs(60);
-        // Its script moves the args file last.
         while self.launch_files().0 == before.0 {
             assert!(
                 Instant::now() < deadline,
@@ -1403,7 +1336,6 @@ impl TestHub {
         Some(self.launched().await)
     }
 
-    /// A spec whose questions are answered and sent, no draft yet.
     async fn answered_spec(&self, name: &str) -> (String, String, Agent) {
         let (session, agent) = self.spec_session("build it").await;
         let (_, said) = self
@@ -1425,7 +1357,6 @@ impl TestHub {
         (id, session, agent)
     }
 
-    /// The sessions of `spec` builders (labelled `fw.spec_task`).
     async fn builders(&self) -> Vec<Value> {
         self.get("/api/sessions").await["sessions"]
             .as_array()
@@ -1465,12 +1396,10 @@ fn build_tasks_plan_one_per_part_with_milestone_order() {
         ]
     );
     let by = |id: &str| tasks.iter().find(|t| t.id == id).unwrap();
-    // Each names the criteria it delivers.
     assert_eq!(by("staged-m1-alpha").criteria(), ["C1"]);
     assert_eq!(by("staged-m1-beta").criteria(), ["C2", "C3"]);
     assert_eq!(by("staged-m2").criteria(), ["C4"]);
     assert_eq!(by("staged-m3-gamma").criteria(), ["C5"]);
-    // Milestone N waits on every task of N-1; none within a milestone.
     assert!(by("staged-m1-alpha").prerequisites.is_empty());
     assert!(by("staged-m1-beta").prerequisites.is_empty());
     assert_eq!(
@@ -1478,8 +1407,6 @@ fn build_tasks_plan_one_per_part_with_milestone_order() {
         ["staged-m1-alpha", "staged-m1-beta"]
     );
     assert_eq!(by("staged-m3-gamma").prerequisites, ["staged-m2"]);
-    // A criterion two parts name gates the last of them, which waits for
-    // the other: it can only pass once both are done.
     let mut shared = staged_draft();
     shared["milestones"][0]["parts"][1]["criteria"] = json!(["C1", "C2", "C3"]);
     let shared = flywheel_hub::specs::parse_draft(&shared).unwrap();
@@ -1488,7 +1415,6 @@ fn build_tasks_plan_one_per_part_with_milestone_order() {
     assert!(by("staged-m1-alpha").criteria().is_empty());
     assert_eq!(by("staged-m1-beta").criteria(), ["C1", "C2", "C3"]);
     assert_eq!(by("staged-m1-beta").prerequisites, ["staged-m1-alpha"]);
-    // A draft with no milestones is one task.
     let mut bare = draft.clone();
     bare.milestones.clear();
     let one = build::plan("staged", &bare);
@@ -1504,7 +1430,6 @@ async fn build_tasks_are_written_with_graders_and_listed_on_the_spec() {
     let work = Work::new(hub.dir.path());
     let view = hub.hub.spec_approve(&id, Some(4), &work).unwrap();
     assert_eq!(view["spec"]["state"], "approved");
-    // One file per part, under a phase named after the spec.
     let names: Vec<String> = work
         .files()
         .iter()
@@ -1527,7 +1452,6 @@ async fn build_tasks_are_written_with_graders_and_listed_on_the_spec() {
     let read = |f: &str| -> Value {
         serde_json::from_str(&std::fs::read_to_string(work.defined(f).unwrap()).unwrap()).unwrap()
     };
-    // The command checks are graders, the held-out one too; manual ones are not.
     let beta = read("staged-m1-beta");
     let graders = beta["graders"].as_array().unwrap();
     assert_eq!(graders.len(), 1, "{beta}");
@@ -1545,7 +1469,6 @@ async fn build_tasks_are_written_with_graders_and_listed_on_the_spec() {
         json!(["staged-m1-alpha", "staged-m1-beta"])
     );
     assert_eq!(read("staged-m1-alpha")["prerequisites"], json!([]));
-    // The spec view lists them with their state: one builds, the rest wait.
     let tasks = view["tasks"].as_array().unwrap();
     assert_eq!(tasks.len(), 4, "{view}");
     let state = |id: &str| {
@@ -1554,7 +1477,6 @@ async fn build_tasks_are_written_with_graders_and_listed_on_the_spec() {
             .unwrap()
             .to_owned()
     };
-    // Parts of one milestone build side by side.
     assert_eq!(state("staged-m1-alpha"), "building");
     assert_eq!(state("staged-m1-beta"), "building");
     assert_eq!(state("staged-m2"), "pending");
@@ -1590,7 +1512,6 @@ async fn approve_confirm_does_nothing_until_the_task_count_is_confirmed() {
     let hub = TestHub::start().await;
     hub.git_repo();
     let (id, _, _) = hub.ready_spec(staged_draft()).await;
-    // The view says how many tasks approving writes.
     let view = hub.get(&format!("/api/specs/{id}")).await;
     assert_eq!(view["build"]["tasks"], 4, "{view}");
     let work = Work::new(hub.dir.path());
@@ -1603,7 +1524,6 @@ async fn approve_confirm_does_nothing_until_the_task_count_is_confirmed() {
             "{said}"
         );
     }
-    // Over HTTP too: no body, and a wrong count.
     for body in [None, Some(json!({"confirm": 1}))] {
         let (status, said) = hub
             .call(
@@ -1619,14 +1539,12 @@ async fn approve_confirm_does_nothing_until_the_task_count_is_confirmed() {
             "{said}"
         );
     }
-    // Nothing approved, exported, written, or started.
     let view = hub.get(&format!("/api/specs/{id}")).await;
     assert_eq!(view["spec"]["state"], "ready");
     assert_eq!(view["spec"]["export_path"], Value::Null);
     assert!(work.files().is_empty());
     assert!(!hub.dir.path().join("specs").exists());
     assert!(hub.builders().await.is_empty());
-    // Confirmed with the count it was told: approved, written, started.
     let view = hub.hub.spec_approve(&id, Some(4), &work).unwrap();
     assert_eq!(view["spec"]["state"], "approved");
     assert_eq!(work.files().len(), 4);
@@ -1639,7 +1557,6 @@ async fn role_models_default_to_opus_for_specs_and_sonnet_for_builders() {
     let hub = TestHub::start().await;
     hub.git_repo();
     let (id, _, _) = hub.ready_spec(staged_draft()).await;
-    // The spec session started on Opus.
     let spec_args = hub.args();
     assert_eq!(model_of(&spec_args), Some("opus"), "{spec_args:?}");
     let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
@@ -1650,10 +1567,8 @@ async fn role_models_default_to_opus_for_specs_and_sonnet_for_builders() {
     hub.launched().await;
     let builder_args = hub.args();
     assert_eq!(model_of(&builder_args), Some("sonnet"), "{builder_args:?}");
-    // The view shows the model of each session.
     assert_eq!(view["session"]["model"], "opus", "{view}");
     assert_eq!(view["tasks"][0]["session"]["model"], "sonnet", "{view}");
-    // Reviewers default to Fable.
     let tunables = hub.hub.tunables();
     assert_eq!(tunables.spec_models.of(SpecRole::Review), "fable");
     hub.shutdown().await;
@@ -1716,7 +1631,6 @@ async fn build_start_runs_one_builder_in_a_new_worktree_from_a_brief() {
     let work = Work::new(hub.dir.path());
     let view = hub.hub.spec_approve(&id, Some(4), &work).unwrap();
     hub.launched().await;
-    // Both parts of the first milestone start, each in its own worktree.
     let builders = hub.builders().await;
     assert_eq!(builders.len(), 2, "{builders:?}");
     let b = builders
@@ -1724,18 +1638,13 @@ async fn build_start_runs_one_builder_in_a_new_worktree_from_a_brief() {
         .find(|b| b["labels"]["fw.spec_task"] == format!("{id}/staged-m1-alpha"))
         .unwrap();
     assert_ne!(builders[0]["cwd"], builders[1]["cwd"]);
-    // Listed under the spec's session in the sidebar, still the operator's.
     assert_eq!(b["labels"]["fw.spec_session"], spec_session.as_str());
-    // An ordinary session in a new worktree of the spec's folder.
     assert_ne!(b["id"], spec_session.as_str());
     let cwd = b["cwd"].as_str().unwrap();
     assert_ne!(Path::new(cwd), hub.repo.as_path(), "{b}");
     assert!(b["worktree"]["branch"].is_string(), "{b}");
-    // Linked from the spec.
     assert_eq!(view["tasks"][0]["session"]["id"], b["id"], "{view}");
     assert_eq!(view["tasks"][0]["state"], "building");
-    // Its brief: the goal, the criteria and checks, the exported spec, how to report.
-    // (The last launch's arguments: either part's.)
     let argv = hub.args().join("\n");
     let export = view["spec"]["export_path"].as_str().unwrap();
     let (own, other) = if argv.contains("Build part Alpha") {
@@ -1766,7 +1675,6 @@ async fn build_start_runs_one_builder_in_a_new_worktree_from_a_brief() {
         assert!(argv.contains(needle), "{needle:?} missing from {argv}");
     }
     assert!(!argv.contains(other), "another part's check");
-    // The next milestone waits for both: nothing more starts.
     hub.hub.spec_build_next(&id).unwrap();
     hub.hub.spec_build_next(&id).unwrap();
     assert_eq!(hub.builders().await.len(), 2);
@@ -1787,7 +1695,6 @@ async fn build_start_refused_by_policy_off_stops_the_task_with_the_reason() {
         .hub
         .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
         .unwrap();
-    // The spec is approved; its first task stopped, with why.
     assert_eq!(view["spec"]["state"], "approved");
     assert_eq!(view["tasks"][0]["state"], "stopped", "{view}");
     assert!(
@@ -1803,7 +1710,6 @@ async fn build_start_refused_by_policy_off_stops_the_task_with_the_reason() {
         "nothing launched"
     );
     assert!(hub.builders().await.is_empty());
-    // A stopped task starts nothing further.
     set_policy(&hub, flywheel_hub::state::StartPolicy::Allowed);
     hub.hub.spec_build_next(&id).unwrap();
     assert!(hub.builders().await.is_empty());
@@ -1906,7 +1812,6 @@ async fn build_start_under_policy_ask_waits_for_the_operator() {
         !hub.dir.path().join("claude.args").exists(),
         "not started yet"
     );
-    // The operator allows it: the builder starts and the spec links it.
     let record = hub.get(&format!("/api/sessions/{spec_session}")).await;
     let pending = record["start_requests"][0]["id"]
         .as_str()
@@ -1952,10 +1857,6 @@ async fn build_start_declined_by_the_operator_stops_the_task() {
     hub.shutdown().await;
 }
 
-// --- spec builds: report, review, land, stops, actuals, restart, limits ---
-
-/// A draft of two milestones, one task each (`built-m1`, `built-m2`): C1
-/// and C2 are command checks, C3 a manual one; it has an estimate.
 fn built_draft() -> Value {
     json!({
         "name": "Built", "size": "S", "outcome": "it is built",
@@ -1975,7 +1876,6 @@ fn built_draft() -> Value {
 }
 
 impl TestHub {
-    /// The hub lands with `Work` from now on.
     fn lands_with(&self, script: &str) {
         self.hub
             .set_spec_work(Arc::new(Work::landing(self.dir.path(), script)));
@@ -1985,8 +1885,6 @@ impl TestHub {
         let _ = std::fs::remove_file(self.dir.path().join("claude.args"));
     }
 
-    /// A ready `built_draft` spec approved with a landing that works: its
-    /// id, with the first builder running.
     async fn built_spec(&self) -> (String, Agent) {
         self.git_repo();
         let (id, _, _) = self.ready_named("built", built_draft()).await;
@@ -2022,23 +1920,19 @@ impl TestHub {
         }
     }
 
-    /// Commit something in session `sid`'s worktree.
     async fn commit_work(&self, sid: &str) {
         self.commit_file(sid, "work.txt").await;
     }
 
-    /// Commit file `name` in session `sid`'s worktree.
     async fn commit_file(&self, sid: &str, name: &str) {
         let record = self.get(&format!("/api/sessions/{sid}")).await;
         let cwd = PathBuf::from(record["cwd"].as_str().unwrap());
-        // Each call changes the file, so a second commit is a new head.
         let before = std::fs::read_to_string(cwd.join(name)).unwrap_or_default();
         std::fs::write(cwd.join(name), format!("{before}{sid}\n")).unwrap();
         git(&cwd, &["add", "."]);
         git(&cwd, &["commit", "-q", "-m", "work"]);
     }
 
-    /// The builder session id of task `at`.
     async fn builder_of(&self, id: &str, at: usize) -> String {
         self.view(id).await["tasks"][at]["session"]["id"]
             .as_str()
@@ -2046,8 +1940,6 @@ impl TestHub {
             .to_owned()
     }
 
-    /// The builder of task `at` reports done after a commit: its
-    /// reviewer, once started.
     async fn builder_done(&self, id: &str, at: usize, agent: &Agent) -> Agent {
         let deadline = Instant::now() + Duration::from_secs(30);
         let sid = loop {
@@ -2073,7 +1965,6 @@ impl TestHub {
             .await;
         assert!(!failed, "{said}");
         let reviewer = self.launched().await;
-        // The hub ran the checks and linked the reviewer it started.
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let view = self.view(id).await;
@@ -2090,7 +1981,6 @@ impl TestHub {
         reviewer
     }
 
-    /// The reviewer records `verdict` with `findings` for task `at`.
     async fn review(
         &self,
         id: &str,
@@ -2109,7 +1999,6 @@ impl TestHub {
         .await
     }
 
-    /// POST a hook as `agent` (a statusline carries its cost).
     async fn hook(&self, agent: &Agent, event: &str, mut payload: Value) {
         payload["hook_event_name"] = json!(event);
         let mut request = self
@@ -2144,7 +2033,6 @@ async fn build_review_land_a_ready_review_lands_the_branch_and_starts_the_next_b
     let (id, builder) = hub.built_spec().await;
     let first = hub.view(&id).await["tasks"][0].clone();
     let reviewer = hub.builder_done(&id, 0, &builder).await;
-    // One fresh reviewer on the review model, read-only, linked from the spec.
     let task = hub.wait_task(&id, 0, "in_review").await;
     assert_eq!(model_of(&hub.args()), Some("fable"));
     assert!(task["reviewer"]["id"].is_string(), "{task}");
@@ -2155,7 +2043,6 @@ async fn build_review_land_a_ready_review_lands_the_branch_and_starts_the_next_b
             .join("\n")
             .contains("do not edit, commit, or push")
     );
-    // Nothing lands before the review.
     assert_eq!(hub.landed(), None);
     hub.fresh();
     let (failed, said) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
@@ -2166,10 +2053,8 @@ async fn build_review_land_a_ready_review_lands_the_branch_and_starts_the_next_b
         hub.landed().as_deref(),
         Some(format!("land {branch} --task built-m1").as_str())
     );
-    // The review's verdict and findings are on the spec.
     assert_eq!(landed["review"]["verdict"], "READY", "{landed}");
     assert_eq!(landed["review"]["passes"], true);
-    // The next task's builder started, in its own session.
     let second = hub.wait_task(&id, 1, "building").await;
     assert_ne!(second["session"]["id"], first["session"]["id"]);
     hub.launched().await;
@@ -2216,7 +2101,6 @@ async fn build_stops_a_blocked_builder_stops_the_build_and_retry_starts_a_fresh_
         reason.contains("cannot meet the spec") && reason.contains("the code cannot do"),
         "{reason}"
     );
-    // Nothing further starts; it waits on Needs you with Retry and Withdraw.
     hub.hub.spec_build_next(&id).unwrap();
     assert_eq!(hub.builders().await.len(), 1);
     let holds = hub.get("/api/holds?kind=spec").await;
@@ -2229,18 +2113,15 @@ async fn build_stops_a_blocked_builder_stops_the_build_and_retry_starts_a_fresh_
             .unwrap()
             .contains("the code cannot do")
     );
-    // No automatic retry: a tick later it is still stopped.
     hub.hub
         .spec_build_tick_at(flywheel_hub::telemetry::now_ms() + 60_000);
     assert_eq!(hub.view(&id).await["tasks"][0]["state"], "stopped");
-    // Retry starts a fresh builder for that task.
     hub.fresh();
     let view = hub.post(&format!("/api/specs/{id}/retry"), json!({})).await;
     assert_eq!(view["tasks"][0]["state"], "building", "{view}");
     assert_ne!(view["tasks"][0]["session"]["id"], first);
     hub.launched().await;
     assert_eq!(hub.get("/api/holds?kind=spec").await["count"], 0);
-    // The old builder reports no more for it.
     let (failed, said) = hub
         .tool(
             &builder,
@@ -2248,8 +2129,6 @@ async fn build_stops_a_blocked_builder_stops_the_build_and_retry_starts_a_fresh_
             json!({"status": "done", "summary": "late"}),
         )
         .await;
-    // Refused, or its session is already gone: the fresh builder's task
-    // is as it was.
     assert!(failed || said.is_empty(), "{said}");
     let view = hub.view(&id).await;
     assert_eq!(view["tasks"][0]["state"], "building", "{view}");
@@ -2273,7 +2152,6 @@ async fn build_stops_a_review_that_is_not_ready_goes_back_to_the_builder_three_t
             )
             .await;
         assert!(!failed, "{said}");
-        // Back with its builder, which is told the findings; nothing stops.
         let task = hub.wait_task(&id, 0, "building").await;
         let reason = task["reason"].as_str().unwrap();
         assert!(
@@ -2287,7 +2165,6 @@ async fn build_stops_a_review_that_is_not_ready_goes_back_to_the_builder_three_t
         )
         .await;
         assert_eq!(hub.landed(), None);
-        // The same head is not read twice.
         let (failed, said) = hub
             .tool(
                 &builder,
@@ -2296,11 +2173,9 @@ async fn build_stops_a_review_that_is_not_ready_goes_back_to_the_builder_three_t
             )
             .await;
         assert!(failed && said.contains("no new commit"), "{said}");
-        // A new commit gets a fresh reviewer.
         reviewer = hub.builder_done(&id, 0, &builder).await;
         hub.wait_task(&id, 0, "in_review").await;
     }
-    // The third review that is not ready stops the build.
     let (failed, said) = hub
         .review(
             &id,
@@ -2325,7 +2200,6 @@ async fn build_stops_a_review_that_is_not_ready_goes_back_to_the_builder_three_t
     );
     hub.hub.spec_build_next(&id).unwrap();
     assert_eq!(hub.builders().await.len(), 1);
-    // The same through Needs-you's own answer.
     let holds = hub.get("/api/holds?kind=spec").await;
     assert_eq!(
         holds["groups"][0]["holds"][0]["id"],
@@ -2383,9 +2257,7 @@ async fn build_stops_a_builder_at_rest_without_its_report_is_told_what_the_build
         .unwrap()
         .to_owned();
     let now = flywheel_hub::telemetry::now_ms();
-    // Still working: nothing is said.
     hub.hub.spec_build_tick_at(now + 2 * 60_000);
-    // Its turn ended with no build_report: told, and the task goes on.
     hub.hook(&builder, "Stop", json!({})).await;
     hub.hub.spec_build_tick_at(now + 4 * 60_000);
     hub.told(&sid, &["only moves on when", "build_report"])
@@ -2407,8 +2279,6 @@ async fn build_checks_a_failing_check_goes_back_to_the_builder_and_a_pass_goes_t
     let (failed, said) = hub.tool(&builder, "build_report", report.clone()).await;
     assert!(!failed, "{said}");
     assert!(said.contains("runs this task's command checks"), "{said}");
-    // The hub ran the check itself: its output goes to the builder, and no
-    // reviewer starts.
     hub.told(
         &sid,
         &[
@@ -2429,10 +2299,8 @@ async fn build_checks_a_failing_check_goes_back_to_the_builder_and_a_pass_goes_t
         "{task}"
     );
     assert!(task["reviewer"]["id"].is_null(), "{task}");
-    // The same head is not checked twice.
     let (failed, said) = hub.tool(&builder, "build_report", report).await;
     assert!(failed && said.contains("no new commit"), "{said}");
-    // Fixed and committed: the checks pass and one reviewer reads it.
     std::fs::remove_file(&script).unwrap();
     hub.builder_done(&id, 0, &builder).await;
     hub.wait_task(&id, 0, "in_review").await;
@@ -2490,14 +2358,12 @@ async fn build_checks_run_only_on_committed_work_and_take_no_report_meanwhile() 
     let sid = hub.builder_of(&id, 0).await;
     let b = hub.session_dir(&sid).await;
     hub.commit_work(&sid).await;
-    // A file the commit does not hold: the checks would not prove the head.
     std::fs::write(b.path.join("forgot.txt"), "x").unwrap();
     let report = json!({"status": "done", "summary": "built it"});
     let (failed, said) = hub.tool(&builder, "build_report", report.clone()).await;
     assert!(failed && said.contains("1 untracked file"), "{said}");
     assert_eq!(hub.view(&id).await["tasks"][0]["reason"], Value::Null);
     std::fs::remove_file(b.path.join("forgot.txt")).unwrap();
-    // While the checks run, the builder's reports wait for their result.
     std::fs::write(hub.dir.path().join("check.sh"), "sleep 3\n").unwrap();
     hub.fresh();
     let (failed, said) = hub.tool(&builder, "build_report", report).await;
@@ -2522,8 +2388,6 @@ async fn build_checks_cut_short_by_a_restart_run_again_without_the_builder() {
     let sid = hub.builder_of(&id, 0).await;
     let b = hub.session_dir(&sid).await;
     hub.commit_work(&sid).await;
-    // As a hub that went down mid-check left it: reported, checks running,
-    // no run alive.
     let head = git_out(&b.path, &["rev-parse", "HEAD"]);
     let base = git_out(&hub.repo, &["rev-parse", "HEAD"]);
     let store = SpecStore::new(&hub.dir.path().join("state"));
@@ -2558,8 +2422,6 @@ async fn build_checks_a_builder_at_rest_on_committed_work_is_taken_as_done() {
     hub.commit_work(&sid).await;
     hub.fresh();
     let now = flywheel_hub::telemetry::now_ms();
-    // Its turn ended on committed work with no build_report: that is its
-    // report.
     hub.hook(&builder, "Stop", json!({})).await;
     hub.hub.spec_build_tick_at(now + 4 * 60_000);
     let task = hub.wait_task(&id, 0, "in_review").await;
@@ -2576,7 +2438,6 @@ async fn build_stops_a_builder_quiet_for_thirty_minutes_is_stopped() {
     let hub = TestHub::start().await;
     let (id, _builder) = hub.built_spec().await;
     let now = flywheel_hub::telemetry::now_ms();
-    // 29 minutes of quiet is not enough.
     hub.hub.spec_build_tick_at(now + 29 * 60_000);
     assert_eq!(hub.view(&id).await["tasks"][0]["state"], "building");
     hub.hub.spec_build_tick_at(now + 31 * 60_000);
@@ -2637,7 +2498,6 @@ async fn build_actuals_show_sessions_minutes_and_cost_and_feed_the_history() {
     .await;
     hub.review(&id, 0, &reviewer, "READY", json!({})).await;
     hub.wait_task(&id, 0, "landed").await;
-    // Not built until the last task lands.
     let mid = hub.view(&id).await;
     assert_eq!(mid["built"], Value::Null, "{mid}");
     hub.fresh();
@@ -2661,7 +2521,6 @@ async fn build_actuals_show_sessions_minutes_and_cost_and_feed_the_history() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     let built = &view["built"];
-    // Two builders and two reviewers, from approval to the last landing.
     assert_eq!(built["sessions"], 4, "{built}");
     let spec = &view["spec"];
     let (approved, landed) = (
@@ -2674,16 +2533,13 @@ async fn build_actuals_show_sessions_minutes_and_cost_and_feed_the_history() {
     );
     let cost = built["cost_usd"].as_f64().unwrap();
     assert!((cost - 3.75).abs() < 1e-9, "{built}");
-    // The estimate it is read beside, and the manual criteria to try.
     assert_eq!(view["draft"]["body"]["estimate"]["sessions"], 4);
     assert_eq!(built["manual"][0]["id"], "C3");
     assert_eq!(built["manual"][0]["how"], "click it");
     let list = hub.get("/api/specs").await;
     assert_eq!(list[0]["built"], true);
-    // The per-size history reads it.
     assert_eq!(view["history"]["size"], "S");
     assert_eq!(view["history"]["landed"], 1, "{view}");
-    // Nothing more starts.
     hub.hub.spec_build_next(&id).unwrap();
     assert_eq!(hub.builders().await.len(), 2);
     hub.shutdown().await;
@@ -2694,8 +2550,6 @@ async fn build_restart_keeps_a_landing_going_and_starts_the_next_builder() {
     let hub = TestHub::start().await;
     let (id, builder) = hub.built_spec().await;
     let _reviewer = hub.builder_done(&id, 0, &builder).await;
-    // The hub goes down with the review in: the reviewer's verdict lands
-    // after the restart, through the reviewer's own session.
     let before = hub.view(&id).await;
     assert_eq!(before["tasks"][0]["state"], "in_review");
     let hub = hub.restart().await;
@@ -2712,8 +2566,6 @@ async fn build_restart_keeps_a_landing_going_and_starts_the_next_builder() {
     );
     assert_eq!(after["tasks"][0]["branch"], before["tasks"][0]["branch"]);
     assert_eq!(after["tasks"][1]["state"], "pending");
-    // The restored reviewer, started again by the operator, records its
-    // verdict after the restart: it lands the branch.
     let rid = after["tasks"][0]["reviewer"]["id"]
         .as_str()
         .unwrap()
@@ -2735,19 +2587,9 @@ async fn build_restart_redrives_a_landing_the_restart_cut_short() {
     let (id, builder) = hub.built_spec().await;
     let _ = hub.builder_done(&id, 0, &builder).await;
     let task = hub.view(&id).await["tasks"][0].clone();
-    // The hub died while `fw land` ran: the task reads landing. (The hub
-    // is down first: a running one would land it itself on its next look.)
     let dir = hub.shutdown().await;
     SpecStore::new(&dir.path().join("state"))
-        .move_task(
-            &id,
-            "built-m1",
-            &["in_review"],
-            "landing",
-            None,
-            // An old landing: a restart cut it short long ago.
-            1,
-        )
+        .move_task(&id, "built-m1", &["in_review"], "landing", None, 1)
         .unwrap();
     let hub = TestHub::start_in(dir, false).await;
     assert_eq!(hub.landed(), None);
@@ -2763,7 +2605,6 @@ async fn build_restart_redrives_a_landing_the_restart_cut_short() {
         Some(format!("land {} --task built-m1", task["branch"].as_str().unwrap()).as_str())
     );
     assert_eq!(landed["state"], "landed");
-    // And the hub keeps driving: the next builder starts.
     hub.wait_task(&id, 1, "building").await;
     hub.shutdown().await;
 }
@@ -2783,7 +2624,6 @@ async fn build_restart_a_builder_or_reviewer_that_no_longer_exists_counts_as_sto
     assert_eq!(task["state"], "stopped", "{task}");
     let reason = task["reason"].as_str().unwrap();
     assert!(reason.contains("no longer exists"), "{reason}");
-    // A reviewer that is gone likewise.
     hub.hub.set_spec_work(Arc::new(Work::new(hub.dir.path())));
     hub.fresh();
     hub.post(&format!("/api/specs/{id}/retry"), json!({})).await;
@@ -2822,8 +2662,6 @@ async fn build_restart_a_start_request_whose_holder_is_gone_counts_as_stopped() 
     assert_eq!(task["state"], "stopped", "{task}");
     let reason = task["reason"].as_str().unwrap();
     assert!(reason.contains("start request is gone"), "{reason}");
-    // The recovery the reason names works: Retry starts the builder
-    // without the spec's session (under the hub's own policy).
     set_policy(&hub, flywheel_hub::state::StartPolicy::Allowed);
     hub.fresh();
     let view = hub.post(&format!("/api/specs/{id}/retry"), json!({})).await;
@@ -2844,16 +2682,13 @@ async fn build_limits_only_the_builder_the_hub_started_can_report() {
         .unwrap();
     let builder = hub.launched().await;
     let report = json!({"status": "done", "summary": "done it"});
-    // The spec's own session, which started the builder, may not report.
     let (failed, said) = hub.tool(&spec_agent, "build_report", report.clone()).await;
     assert!(
         failed && said.contains("not the builder the hub started"),
         "{said}"
     );
     let _ = spec_session;
-    // Nor a session that merely carries the task's label.
     assert_eq!(hub.view(&id).await["tasks"][0]["state"], "building");
-    // The builder itself reports once.
     let sid = hub.view(&id).await["tasks"][0]["session"]["id"]
         .as_str()
         .unwrap()
@@ -2865,10 +2700,8 @@ async fn build_limits_only_the_builder_the_hub_started_can_report() {
     let reviewer = hub.launched().await;
     let (failed, said) = hub.tool(&builder, "build_report", report.clone()).await;
     assert!(failed && said.contains("reports once"), "{said}");
-    // The reviewer is not the builder either.
     let (failed, said) = hub.tool(&reviewer, "build_report", report).await;
     assert!(failed && said.contains("record_review"), "{said}");
-    // A malformed report is refused with what is wrong.
     let (failed, said) = hub
         .tool(
             &builder,
@@ -2890,8 +2723,6 @@ async fn build_limits_a_label_cannot_link_a_session_to_a_task() {
         .spec_approve(&id, Some(2), &Work::new(hub.dir.path()))
         .unwrap();
     assert_eq!(hub.view(&id).await["tasks"][0]["state"], "starting");
-    // The spec session asks to start another session carrying the task's
-    // label (the old key, and the new one).
     let workspace = hub.get("/api/workspaces").await["workspaces"][0]["id"]
         .as_str()
         .unwrap()
@@ -2917,7 +2748,6 @@ async fn build_limits_a_label_cannot_link_a_session_to_a_task() {
     hub.hub
         .approve_start(&spec_session, other["id"].as_str().unwrap(), None, None)
         .unwrap();
-    // The task still waits on its own builder's start.
     let task = hub.view(&id).await["tasks"][0].clone();
     assert_eq!(task["state"], "starting", "{task}");
     assert_eq!(task["session"], Value::Null);
@@ -2930,7 +2760,6 @@ async fn build_limits_two_clients_acting_at_once_yield_one_effect_and_one_refusa
     hub.git_repo();
     let (id, _, _) = hub.ready_named("built", built_draft()).await;
     hub.lands_with("true");
-    // Approve twice at once.
     hub.fresh();
     let results: Vec<Result<Value, String>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..2)
@@ -2954,7 +2783,6 @@ async fn build_limits_two_clients_acting_at_once_yield_one_effect_and_one_refusa
     let builder = hub.launched().await;
     assert_eq!(hub.builders().await.len(), 1);
     assert_eq!(Work::new(hub.dir.path()).files().len(), 2);
-    // Approve and reopen at once: the builder started, so reopen is refused.
     let (status, said) = hub
         .call(
             reqwest::Method::POST,
@@ -2970,7 +2798,6 @@ async fn build_limits_two_clients_acting_at_once_yield_one_effect_and_one_refusa
             .contains("a builder"),
         "{said}"
     );
-    // Retry twice at once, on a stopped build.
     let (_, _) = hub
         .tool(
             &builder,
@@ -3065,7 +2892,6 @@ async fn build_limits_a_builder_start_does_not_need_the_specs_session() {
     assert_eq!(view["tasks"][0]["state"], "building", "{view}");
     hub.launched().await;
     assert_eq!(model_of(&hub.args()), Some("sonnet"));
-    // The hub's own start policy still applies.
     hub.shutdown().await;
 }
 
@@ -3074,7 +2900,6 @@ async fn build_review_land_a_commit_after_the_review_lands_nothing() {
     let hub = TestHub::start().await;
     let (id, builder) = hub.built_spec().await;
     let reviewer = hub.builder_done(&id, 0, &builder).await;
-    // The builder stays alive and commits again after it reported.
     let sid = hub.builder_of(&id, 0).await;
     hub.commit_file(&sid, "later.txt").await;
     let (failed, said) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
@@ -3094,7 +2919,6 @@ async fn build_review_land_a_worktree_off_its_branch_is_refused_at_the_report() 
     hub.commit_work(&sid).await;
     let record = hub.get(&format!("/api/sessions/{sid}")).await;
     let cwd = PathBuf::from(record["cwd"].as_str().unwrap());
-    // HEAD detached on a commit the branch does not have.
     git(&cwd, &["checkout", "-q", "--detach"]);
     git(&cwd, &["commit", "-q", "--allow-empty", "-m", "off branch"]);
     let (failed, said) = hub
@@ -3115,7 +2939,6 @@ async fn build_limits_a_ready_from_another_session_or_for_another_head_lands_not
     let (id, builder) = hub.built_spec().await;
     let reviewer = hub.builder_done(&id, 0, &builder).await;
     let task = hub.view(&id).await["tasks"][0].clone();
-    // The builder (not the task's reviewer) records READY for the head.
     let (_, said) = hub
         .tool(
             &builder,
@@ -3127,7 +2950,6 @@ async fn build_limits_a_ready_from_another_session_or_for_another_head_lands_not
     let _ = said;
     assert_eq!(hub.view(&id).await["tasks"][0]["state"], "in_review");
     assert_eq!(hub.landed(), None);
-    // The reviewer records READY for a head other than the reported one.
     let sid = hub.builder_of(&id, 0).await;
     hub.commit_file(&sid, "later.txt").await;
     let record = hub.get(&format!("/api/sessions/{sid}")).await;
@@ -3162,24 +2984,14 @@ async fn build_restart_a_landing_that_finished_before_the_restart_reads_landed()
     let (id, builder) = hub.built_spec().await;
     let _ = hub.builder_done(&id, 0, &builder).await;
     let task = hub.view(&id).await["tasks"][0].clone();
-    // `fw land` merged the branch and the hub died before it noted that.
     git(
         &hub.repo,
         &["merge", "-q", "--ff-only", task["branch"].as_str().unwrap()],
     );
     SpecStore::new(&hub.dir.path().join("state"))
-        .move_task(
-            &id,
-            "built-m1",
-            &["in_review"],
-            "landing",
-            None,
-            // An old landing: a restart cut it short long ago.
-            1,
-        )
+        .move_task(&id, "built-m1", &["in_review"], "landing", None, 1)
         .unwrap();
     let hub = hub.restart().await;
-    // A land that would fail if it ran: it must not run, nor stop the task.
     hub.lands_with("echo 'task claim is held' >&2; exit 1");
     hub.fresh();
     hub.hub.spec_builds_resume();
@@ -3192,7 +3004,6 @@ async fn build_restart_a_landing_that_finished_before_the_restart_reads_landed()
 async fn build_stops_a_failed_land_of_a_branch_that_did_land_reads_landed() {
     let hub = TestHub::start().await;
     let (id, builder) = hub.built_spec().await;
-    // The land merges the branch, then reports a failure after the fact.
     hub.lands_with(&format!(
         "git -C '{}' merge -q --ff-only \"$2\"; exit 1",
         hub.repo.display()
@@ -3210,14 +3021,12 @@ async fn build_restart_a_review_recorded_before_the_crash_is_acted_on() {
     let (id, builder) = hub.built_spec().await;
     let sid = hub.builder_of(&id, 0).await;
     let reviewer = hub.builder_done(&id, 0, &builder).await;
-    // Its builder gone, a review that is not ready stops the build.
     hub.hub.kill_session(&sid).unwrap();
     let (failed, said) = hub
         .review(&id, 0, &reviewer, "NOT_READY", json!({"high": 1}))
         .await;
     assert!(!failed, "{said}");
     hub.wait_task(&id, 0, "stopped").await;
-    // The crash: the review was kept but the task never moved off in_review.
     let store = SpecStore::new(&hub.dir.path().join("state"));
     store
         .move_task(&id, "built-m1", &["stopped"], "in_review", None, 1)
@@ -3246,7 +3055,6 @@ async fn build_stops_retry_clears_the_old_builder_from_the_task() {
         .await;
     assert!(!failed);
     hub.wait_task(&id, 0, "stopped").await;
-    // The next start waits on the operator, so the task has no builder yet.
     set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
     let view = hub.post(&format!("/api/specs/{id}/retry"), json!({})).await;
     let task = &view["tasks"][0];
@@ -3264,7 +3072,6 @@ async fn build_limits_a_plan_failure_that_is_not_a_check_names_no_criterion() {
     hub.git_repo();
     let (id, _, _) = hub.ready_named("built", built_draft()).await;
     let work = Work::new(hub.dir.path());
-    // A task of the same id exists already: nothing to do with C1.
     let phase = hub.dir.path().join("tasks/active/p");
     std::fs::create_dir_all(&phase).unwrap();
     std::fs::write(phase.join("built-m1.json"), "{}").unwrap();
@@ -3285,8 +3092,6 @@ async fn build_restart_a_tick_while_the_reviewer_starts_does_not_stop_the_task()
     let hub = TestHub::start().await;
     let (id, builder) = hub.built_spec().await;
     let _ = hub.builder_done(&id, 0, &builder).await;
-    // The instant `start_reviewer` has noted its start and the session is
-    // not made yet: a start id, no reviewer.
     let store = SpecStore::new(&hub.dir.path().join("state"));
     store.set_reviewer(&id, "built-m1", None).unwrap();
     store
@@ -3295,7 +3100,6 @@ async fn build_restart_a_tick_while_the_reviewer_starts_does_not_stop_the_task()
     let now = flywheel_hub::telemetry::now_ms();
     hub.hub.spec_build_tick_at(now);
     assert_eq!(hub.view(&id).await["tasks"][0]["state"], "in_review");
-    // Past the grace, a start that never came is lost.
     hub.hub.spec_build_tick_at(now + 120_000);
     let task = hub.view(&id).await["tasks"][0].clone();
     assert_eq!(task["state"], "stopped", "{task}");
@@ -3325,7 +3129,6 @@ async fn build_limits_a_gone_spec_session_under_ask_names_the_value_hub_toml_acc
         reason.contains("no one can be asked") && reason.contains("agent_starts.policy to allowed"),
         "{reason}"
     );
-    // Following it works: Retry under `allowed` starts the builder.
     set_policy(&hub, flywheel_hub::state::StartPolicy::Allowed);
     hub.fresh();
     let view = hub.post(&format!("/api/specs/{id}/retry"), json!({})).await;
@@ -3337,7 +3140,6 @@ async fn build_limits_a_gone_spec_session_under_ask_names_the_value_hub_toml_acc
 async fn build_restart_a_land_refused_for_a_held_claim_stays_landing_and_lands_later() {
     let hub = TestHub::start().await;
     let (id, builder) = hub.built_spec().await;
-    // The last hub's `fw land` still runs and holds the task claim.
     hub.lands_with("echo 'the task claim for built-m1 is held by worker w1' >&2; exit 1");
     let reviewer = hub.builder_done(&id, 0, &builder).await;
     let (failed, said) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
@@ -3347,8 +3149,6 @@ async fn build_restart_a_land_refused_for_a_held_claim_stays_landing_and_lands_l
     hub.hub.spec_build_tick_at(now);
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(hub.view(&id).await["tasks"][0]["state"], "landing");
-    // The first run finishes (the branch is on the base); the next look
-    // reads it landed.
     hub.lands_with(&format!(
         "echo \"$@\" > '{}/landed.txt'",
         hub.dir.path().display()
@@ -3368,7 +3168,6 @@ async fn build_stops_a_claim_held_for_hours_stops_the_task() {
     assert!(!failed);
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(hub.view(&id).await["tasks"][0]["state"], "landing");
-    // It entered landing hours ago and the claim is still held.
     SpecStore::new(&hub.dir.path().join("state"))
         .set_task(&id, "built-m1", "landing", None, None, 1)
         .unwrap();
@@ -3382,9 +3181,6 @@ async fn build_stops_a_claim_held_for_hours_stops_the_task() {
     hub.shutdown().await;
 }
 
-/// Approve the held start `pending` of `from` while another thread ticks
-/// the build as fast as it can: the window between the request being taken
-/// and the session linked must not read as a lost start.
 fn approve_under_ticks(hub: &TestHub, from: &str, pending: &str) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let stop = Arc::new(AtomicBool::new(false));
@@ -3441,7 +3237,6 @@ async fn build_restart_a_reviewer_approved_minutes_later_is_not_stopped_while_it
     assert!(!failed, "{said}");
     let task = hub.wait_task(&id, 0, "in_review").await;
     assert_eq!(task["state"], "in_review", "{task}");
-    // The operator allows the reviewer's start minutes after it was asked.
     SpecStore::new(&hub.dir.path().join("state"))
         .set_task(&id, "built-m1", "in_review", None, None, 1)
         .unwrap();
@@ -3460,17 +3255,12 @@ async fn build_restart_a_reviewer_approved_minutes_later_is_not_stopped_while_it
     let task = hub.view(&id).await["tasks"][0].clone();
     assert_eq!(task["state"], "in_review", "{task}");
     assert!(task["reviewer"]["id"].is_string(), "{task}");
-    // Its verdict counts.
     let (failed, said) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
     assert!(!failed, "{said}");
     hub.wait_task(&id, 0, "landed").await;
     hub.shutdown().await;
 }
 
-// --- withdraw and reopen ---------------------------------------------------
-
-/// Ticks the build as fast as it can until dropped: whatever an operation
-/// leaves between two of its steps, a tick reads it.
 struct Ticker {
     stop: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -3506,7 +3296,6 @@ impl Drop for Ticker {
 }
 
 impl TestHub {
-    /// Every task of spec `id` reads `state`.
     async fn all_tasks(&self, id: &str, state: &str) {
         let view = self.view(id).await;
         let tasks = view["tasks"].as_array().unwrap();
@@ -3516,15 +3305,12 @@ impl TestHub {
         }
     }
 
-    /// The start request id spec session `session` holds first.
     async fn first_request(&self, session: &str) -> Option<String> {
         self.get(&format!("/api/sessions/{session}")).await["start_requests"][0]["id"]
             .as_str()
             .map(str::to_owned)
     }
 
-    /// The id of the start request spec session `session` holds whose
-    /// session is named `prefix`...
     async fn request_named(&self, session: &str, prefix: &str) -> String {
         let record = self.get(&format!("/api/sessions/{session}")).await;
         record["start_requests"]
@@ -3538,8 +3324,6 @@ impl TestHub {
             .to_owned()
     }
 
-    /// No builder or reviewer session of a spec runs (they are hung up
-    /// after the withdrawal returns).
     async fn nothing_runs(&self) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -3587,23 +3371,17 @@ async fn withdraw_reopen_withdraw_stops_a_running_builder_and_keeps_its_worktree
         hub.post(&format!("/api/specs/{id}/withdraw"), json!({}))
             .await
     };
-    // The view and the list read withdrawn; no task was stopped on the way.
     assert_eq!(view["spec"]["state"], "withdrawn", "{view}");
     hub.all_tasks(&id, "withdrawn").await;
     let list = hub.get("/api/specs").await;
     assert_eq!(list[0]["state"], "withdrawn", "{list}");
     assert_eq!(hub.get("/api/holds?kind=spec").await["count"], 0);
-    // The builder is told to stop; its worktree is kept; the unlanded
-    // task files are gone.
     hub.nothing_runs().await;
     assert!(cwd.exists(), "worktree kept");
     assert!(work.files().is_empty(), "{:?}", work.files());
-    // Nothing further starts, and what the builder reports now is refused.
     hub.hub.spec_build_next(&id).unwrap();
     hub.hub
         .spec_build_tick_at(flywheel_hub::telemetry::now_ms());
-    // The withdrawn builder is gone by now or on its way (the cleanup
-    // removes its session); no other one started.
     assert!(hub.builders().await.iter().all(|b| b["id"] == sid.as_str()));
     hub.all_tasks(&id, "withdrawn").await;
     let (failed, said) = hub
@@ -3613,7 +3391,6 @@ async fn withdraw_reopen_withdraw_stops_a_running_builder_and_keeps_its_worktree
             json!({"status": "done", "summary": "built"}),
         )
         .await;
-    // Refused, or the session is already gone: either way nothing changed.
     assert!(failed || said.is_empty(), "{said}");
     hub.all_tasks(&id, "withdrawn").await;
     hub.shutdown().await;
@@ -3623,7 +3400,6 @@ async fn withdraw_reopen_withdraw_stops_a_running_builder_and_keeps_its_worktree
 async fn withdraw_reopen_withdraw_stops_a_reviewer_and_keeps_what_landed() {
     let hub = TestHub::start().await;
     let (id, builder) = hub.built_spec().await;
-    // Task 0 lands; task 1 builds, reports, and is in review.
     let reviewer = hub.builder_done(&id, 0, &builder).await;
     hub.fresh();
     let (_, _) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
@@ -3640,7 +3416,6 @@ async fn withdraw_reopen_withdraw_stops_a_reviewer_and_keeps_what_landed() {
     assert_eq!(view["spec"]["state"], "withdrawn", "{view}");
     assert_eq!(view["tasks"][0]["state"], "landed", "{view}");
     assert_eq!(view["tasks"][1]["state"], "withdrawn", "{view}");
-    // Its builder and its reviewer are hung up; the landed task's are not touched.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let task = hub.view(&id).await["tasks"][1].clone();
@@ -3650,7 +3425,6 @@ async fn withdraw_reopen_withdraw_stops_a_reviewer_and_keeps_what_landed() {
         assert!(Instant::now() < deadline, "still running: {task}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Its verdict now changes nothing.
     let _ = hub.review(&id, 1, &reviewer2, "READY", json!({})).await;
     hub.all_tasks_at(&id, 1, "withdrawn").await;
     hub.shutdown().await;
@@ -3661,7 +3435,6 @@ async fn withdraw_reopen_withdraw_during_a_landing_is_refused_and_the_landing_fi
     let hub = TestHub::start().await;
     let (id, builder) = hub.built_spec().await;
     let reviewer = hub.builder_done(&id, 0, &builder).await;
-    // A landing that takes a while.
     hub.lands_with(&format!(
         "sleep 3; echo \"$@\" > '{}/landed.txt'",
         hub.dir.path().display()
@@ -3681,7 +3454,6 @@ async fn withdraw_reopen_withdraw_during_a_landing_is_refused_and_the_landing_fi
         said["error"].as_str().unwrap().contains("landing"),
         "{said}"
     );
-    // Nothing changed: it lands, and the next builder starts.
     hub.wait_task(&id, 0, "landed").await;
     hub.wait_task(&id, 1, "building").await;
     assert_eq!(hub.view(&id).await["spec"]["state"], "approved");
@@ -3705,7 +3477,6 @@ async fn withdraw_reopen_withdraw_under_ask_drops_the_waiting_start() {
         hub.post(&format!("/api/specs/{id}/withdraw"), json!({}))
             .await;
     }
-    // Withdrawn, not stopped by a tick that met the request gone.
     hub.all_tasks(&id, "withdrawn").await;
     assert_eq!(hub.first_request(&session).await, None);
     assert!(
@@ -3727,8 +3498,6 @@ async fn withdraw_reopen_a_start_made_as_the_spec_is_withdrawn_is_hung_up() {
         .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
         .unwrap();
     let pending = hub.first_request(&session).await.expect("a start waits");
-    // Approve the start and withdraw at once, a few times over the same
-    // spec cannot repeat, so once, as close together as the threads go.
     let gate = Arc::new(std::sync::Barrier::new(2));
     let approve = {
         let (hub, gate, session) = (Arc::clone(&hub.hub), Arc::clone(&gate), session.clone());
@@ -3747,7 +3516,6 @@ async fn withdraw_reopen_a_start_made_as_the_spec_is_withdrawn_is_hung_up() {
     approve.join().unwrap();
     withdraw.join().unwrap().unwrap();
     hub.all_tasks(&id, "withdrawn").await;
-    // Whichever came first, no builder is left running for the spec.
     hub.nothing_runs().await;
     hub.shutdown().await;
 }
@@ -3764,7 +3532,6 @@ async fn withdraw_reopen_withdraw_and_retry_at_once_leave_one_state() {
         )
         .await;
     hub.wait_task(&id, 0, "stopped").await;
-    // The stopped builder's own session is the operator's to end.
     hub.hub.kill_session(&hub.builder_of(&id, 0).await).unwrap();
     hub.fresh();
     let retry = format!("/api/specs/{id}/retry");
@@ -3773,8 +3540,6 @@ async fn withdraw_reopen_withdraw_and_retry_at_once_leave_one_state() {
         hub.call(reqwest::Method::POST, &retry, Some(json!({}))),
         hub.call(reqwest::Method::POST, &withdraw, Some(json!({}))),
     );
-    // Withdraw always takes (a retried builder is stopped, a stopped task
-    // withdrawn); retry only if it came first.
     assert_eq!(b.0, StatusCode::OK, "{a:?} {b:?}");
     assert!(
         a.0 == StatusCode::OK || a.0 == StatusCode::CONFLICT,
@@ -3807,7 +3572,6 @@ async fn withdraw_reopen_a_withdrawn_spec_takes_nothing_more() {
             .await;
         assert!(status.is_client_error(), "{verb}: {status} {said}");
     }
-    // Withdrawing twice: one effect, a clear refusal for the other.
     let (status, said) = hub
         .call(
             reqwest::Method::POST,
@@ -3851,8 +3615,6 @@ async fn withdraw_reopen_reopen_returns_to_the_session_and_approving_again_rewri
         hub.post(&format!("/api/specs/{id}/reopen"), json!({}))
             .await
     };
-    // Back to its session for a new draft; no builder started; nothing
-    // stopped by a tick that met a start gone.
     assert_eq!(view["spec"]["state"], "writing", "{view}");
     assert_eq!(view["tasks"], json!([]), "{view}");
     assert_eq!(view["spec"]["export_path"], Value::Null);
@@ -3870,7 +3632,6 @@ async fn withdraw_reopen_reopen_returns_to_the_session_and_approving_again_rewri
         "{view}"
     );
     hub.told(&session, &["reopened"]).await;
-    // The session writes a new draft; approving again rewrites both.
     let (failed, said) = hub
         .tool(&agent, "spec_draft", json!({ "draft": staged_draft() }))
         .await;
@@ -3896,12 +3657,10 @@ async fn withdraw_reopen_reopen_is_refused_once_a_builder_started() {
         said["error"].as_str().unwrap().contains("builder"),
         "{said}"
     );
-    // Nothing changed.
     let view = hub.view(&id).await;
     assert_eq!(view["spec"]["state"], "approved", "{view}");
     assert_eq!(view["tasks"][0]["state"], "building", "{view}");
     assert_eq!(work.files().len(), 2);
-    // Nor once that builder stopped: it did start.
     let (_, _) = hub
         .tool(
             &builder,
@@ -3927,7 +3686,6 @@ async fn withdraw_reopen_reopen_after_a_refused_start_is_allowed() {
         .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
         .unwrap();
     hub.all_tasks_at(&id, 0, "stopped").await;
-    // No builder ever started: the operator may still reopen.
     let view = hub
         .post(&format!("/api/specs/{id}/reopen"), json!({}))
         .await;
@@ -3955,15 +3713,12 @@ fn withdraw_reopen_a_stale_stop_keeps_the_start_of_a_task_that_moved_on() {
         .set_task("s", "t1", "building", None, None, 1)
         .unwrap();
     store.set_start("s", "t1", Some("builder:abc")).unwrap();
-    // The tick read the task as starting: it is building now, and keeps
-    // the start it has.
     assert!(
         !store
             .stop_task("s", "t1", &["starting"], (None, None), "gone", 2)
             .unwrap()
     );
     assert!(store.task_of_start("builder:abc").unwrap().is_some());
-    // A different start than the one the tick read: not stopped either.
     assert!(
         !store
             .stop_task(
@@ -3977,7 +3732,6 @@ fn withdraw_reopen_a_stale_stop_keeps_the_start_of_a_task_that_moved_on() {
             .unwrap()
     );
     assert!(store.task_of_start("builder:abc").unwrap().is_some());
-    // The start it read: stopped, and the start is forgotten with the move.
     assert!(
         store
             .stop_task(
@@ -3994,7 +3748,6 @@ fn withdraw_reopen_a_stale_stop_keeps_the_start_of_a_task_that_moved_on() {
 }
 
 impl TestHub {
-    /// Task `at` of spec `id` reads `state` now.
     async fn all_tasks_at(&self, id: &str, at: usize, state: &str) {
         let view = self.view(id).await;
         assert_eq!(view["tasks"][at]["state"], state, "{view}");
@@ -4088,7 +3841,6 @@ async fn withdraw_reopen_a_withdraw_between_the_report_and_the_reviewers_start_l
     );
     let _ = reported;
     assert_eq!(withdrawn.0, StatusCode::OK, "{withdrawn:?}");
-    // Whichever came first: nothing waits for a withdrawn spec.
     hub.all_tasks(&id, "withdrawn").await;
     assert_eq!(hub.first_request(&spec_session).await, None);
     hub.shutdown().await;
@@ -4119,8 +3871,6 @@ async fn withdraw_reopen_reopen_and_the_approval_of_the_first_start_at_once_leav
         })
     };
     let (approved, reopened) = (approve.join().unwrap(), reopen.join().unwrap());
-    // One of them: the builder started and Reopen was refused, or Reopen
-    // took the request first and the approval found none.
     assert!(
         approved != reopened,
         "approved {approved}, reopened {reopened}"
@@ -4129,7 +3879,6 @@ async fn withdraw_reopen_reopen_and_the_approval_of_the_first_start_at_once_leav
     if reopened {
         assert_eq!(view["spec"]["state"], "writing", "{view}");
         hub.nothing_runs().await;
-        // Nothing is left to block the rebuild: approving again starts it.
         let (failed, _) = hub
             .tool(
                 &hub.launched().await,
@@ -4139,8 +3888,6 @@ async fn withdraw_reopen_reopen_and_the_approval_of_the_first_start_at_once_leav
             .await;
         assert!(!failed);
         hub.hub.spec_approve(&id, Some(4), &work).unwrap();
-        // Under ask the new draft's reviewer asks too: the builder's is the
-        // other request.
         let again = hub.request_named(&session, "build-").await;
         hub.hub.approve_start(&session, &again, None, None).unwrap();
         hub.wait_task(&id, 0, "building").await;
@@ -4188,7 +3935,6 @@ async fn withdraw_reopen_approve_and_withdraw_at_once_leave_one_state() {
         assert!(work.files().is_empty());
         hub.nothing_runs().await;
     } else {
-        // Withdraw came first: the spec was not approved, and is now.
         assert_eq!(view["spec"]["state"], "approved", "{view}");
     }
     hub.shutdown().await;
@@ -4208,20 +3954,16 @@ async fn withdraw_reopen_a_failed_landing_is_not_run_again_by_a_ticking_hub() {
         hub.wait_task(&id, 0, "stopped").await;
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    // The stopped task is not landed again from a tick's older row.
     let runs = std::fs::read_to_string(&count).unwrap().lines().count();
     assert_eq!(runs, 1);
     hub.shutdown().await;
 }
-
-// --- the draft reviewer -----------------------------------------------------
 
 fn finding(kind: &str, criterion: &str, text: &str) -> Value {
     json!({"kind": kind, "criterion": criterion, "text": text, "evidence": "ran it"})
 }
 
 impl TestHub {
-    /// The reviews of spec `id` as its view lists them.
     async fn reviews(&self, id: &str) -> Vec<Value> {
         self.view(id).await["draft_reviews"]
             .as_array()
@@ -4229,7 +3971,6 @@ impl TestHub {
             .clone()
     }
 
-    /// The review of draft `version` once it reads `state`.
     async fn wait_review(&self, id: &str, version: i64, state: &str) -> Value {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -4247,7 +3988,6 @@ impl TestHub {
         }
     }
 
-    /// The spec session writes a new draft.
     async fn redraft(&self, agent: &Agent, draft: Value) {
         let (failed, said) = self
             .tool(agent, "spec_draft", json!({ "draft": draft }))
@@ -4275,7 +4015,6 @@ async fn draft_review_a_ready_draft_starts_one_read_only_reviewer_whose_findings
     let (id, _, spec_agent, reviewer) = hub.ready_reviewed("reviewed", staged_draft()).await;
     let reviewer = reviewer.expect("the reviewer launched");
     let args = hub.args();
-    // On the review role's model, told it only reads, given the draft.
     assert_eq!(model_of(&args), Some("fable"), "{args:?}");
     let prompt = args.join("\n");
     assert!(prompt.contains("read-only reviewer"), "{prompt}");
@@ -4283,18 +4022,15 @@ async fn draft_review_a_ready_draft_starts_one_read_only_reviewer_whose_findings
     let review = hub.wait_review(&id, 1, "reviewing").await;
     assert_eq!(review["superseded"], false, "{review}");
     assert_eq!(review["session"]["model"], "fable", "{review}");
-    // In a worktree of its own, not the operator's checkout.
     let sid = review["session"]["id"].as_str().unwrap();
     let record = hub.get(&format!("/api/sessions/{sid}")).await;
     assert_ne!(record["cwd"].as_str().unwrap(), hub.repo.to_str().unwrap());
-    // One reviewer for the draft, however often the hub looks.
     hub.hub
         .spec_build_tick_at(flywheel_hub::telemetry::now_ms());
     assert_eq!(
         running_names(&hub.get("/api/sessions").await, "draft-review-"),
         1
     );
-    // The spec's own session cannot report for it.
     let (failed, said) = hub
         .tool(
             &spec_agent,
@@ -4303,7 +4039,6 @@ async fn draft_review_a_ready_draft_starts_one_read_only_reviewer_whose_findings
         )
         .await;
     assert!(failed && said.contains("not the draft reviewer"), "{said}");
-    // The findings show beside the draft.
     let (failed, said) = hub
         .tool(
             &reviewer,
@@ -4329,7 +4064,6 @@ async fn draft_review_a_ready_draft_starts_one_read_only_reviewer_whose_findings
         ["already_passes", "manual_could_be_command", "wrong_fact"]
     );
     assert_eq!(review["findings"][0]["criterion"], "C1");
-    // It reports once.
     let (failed, said) = hub
         .tool(&reviewer, "spec_review", json!({"verdict": "no_findings"}))
         .await;
@@ -4351,7 +4085,6 @@ async fn draft_review_findings_go_back_to_the_spec_session_twice_then_wait_on_th
         assert!(!failed, "{said}");
         let review = hub.wait_review(&id, version, "done").await;
         assert_eq!(review["reason"], "revising", "{review}");
-        // Not offered for approval while its session answers the review.
         let view = hub.view(&id).await;
         assert_eq!(view["spec"]["state"], "writing", "{view}");
         let refused = hub
@@ -4360,7 +4093,6 @@ async fn draft_review_findings_go_back_to_the_spec_session_twice_then_wait_on_th
             .unwrap_err()
             .to_string();
         assert!(refused.contains("being revised"), "{refused}");
-        // The spec session holds the findings.
         hub.told(&session, &["there is no such module", "spec_draft"])
             .await;
         hub.fresh();
@@ -4371,7 +4103,6 @@ async fn draft_review_findings_go_back_to_the_spec_session_twice_then_wait_on_th
         let view = hub.view(&id).await;
         assert_eq!(view["spec"]["state"], "ready", "{view}");
     }
-    // The third draft in a row with findings waits on the operator.
     hub.wait_review(&id, 3, "reviewing").await;
     let (failed, said) = hub.tool(&reviewer, "spec_review", found).await;
     assert!(!failed, "{said}");
@@ -4394,7 +4125,6 @@ async fn draft_review_findings_stay_beside_approve_when_approved_first_or_no_ses
     hub.git_repo();
     let found = json!({"verdict": "findings",
                        "findings": [finding("wrong_fact", "C2", "there is no such module")]});
-    // Approved while the review ran: the build goes on, nothing is sent back.
     let (id, _, _, reviewer) = hub.ready_reviewed("first", staged_draft()).await;
     let reviewer = reviewer.unwrap();
     hub.wait_review(&id, 1, "reviewing").await;
@@ -4407,7 +4137,6 @@ async fn draft_review_findings_stay_beside_approve_when_approved_first_or_no_ses
     let review = hub.wait_review(&id, 1, "done").await;
     assert_eq!(review["reason"], Value::Null, "{review}");
     assert_eq!(hub.view(&id).await["spec"]["state"], "approved");
-    // The spec's session is gone: the findings wait beside Approve.
     hub.fresh();
     let (id, session, _, reviewer) = hub.ready_reviewed("gone", staged_draft()).await;
     let reviewer = reviewer.unwrap();
@@ -4465,7 +4194,6 @@ async fn draft_review_a_newer_draft_supersedes_the_older_review_and_gets_its_own
     assert_eq!(reviews[0]["superseded"], true, "{reviews:?}");
     assert_eq!(reviews[1]["superseded"], false, "{reviews:?}");
     hub.wait_review(&id, 2, "reviewing").await;
-    // The older one's reviewer is hung up and its late report is refused.
     hub.wait_review(&id, 1, "superseded").await;
     let (failed, said) = hub
         .tool(&first, "spec_review", json!({"verdict": "no_findings"}))
@@ -4482,7 +4210,6 @@ async fn draft_review_a_newer_draft_supersedes_the_older_review_and_gets_its_own
         .await;
     assert!(!failed, "{said}");
     hub.wait_review(&id, 2, "done").await;
-    // A finished review is superseded by a newer draft too.
     hub.fresh();
     hub.write_draft(&spec_agent, staged_draft()).await.unwrap();
     let reviews = hub.reviews(&id).await;
@@ -4506,13 +4233,11 @@ async fn draft_review_approve_is_never_blocked_by_a_review_that_is_running() {
         .unwrap();
     assert_eq!(view["spec"]["state"], "approved", "{view}");
     hub.wait_task(&id, 0, "building").await;
-    // The spec's session is told its part is over.
     hub.told(
         &session,
         &["Your part is done", "ask the operator nothing more"],
     )
     .await;
-    // The review goes on and still reports.
     let review = hub.reviews(&id).await[0].clone();
     assert_eq!(review["state"], "reviewing", "{review}");
     let (failed, said) = hub
@@ -4539,14 +4264,11 @@ async fn draft_review_under_policy_ask_waits_and_approve_goes_ahead_meanwhile() 
             .contains("allow the reviewer"),
         "{review}"
     );
-    // Nothing launched; the spec reads ready, and Approve is open.
     assert_eq!(hub.view(&id).await["spec"]["state"], "ready");
     let pending = hub.request_named(&session, "draft-review-").await;
-    // The tick leaves a start that waits alone.
     hub.hub
         .spec_build_tick_at(flywheel_hub::telemetry::now_ms());
     assert_eq!(hub.reviews(&id).await[0]["state"], "starting");
-    // The operator allows it, while the tick looks at the build as fast as it can.
     approve_under_ticks(&hub, &session, &pending);
     let review = hub.wait_review(&id, 1, "reviewing").await;
     assert_eq!(review["session"]["model"], "fable", "{review}");
@@ -4563,7 +4285,6 @@ async fn draft_review_declined_under_ask_reads_no_review_and_approve_still_works
     hub.wait_review(&id, 1, "starting").await;
     let pending = hub.request_named(&session, "draft-review-").await;
     {
-        // A decline met by a tick that never rests keeps its own reason.
         let _ticks = Ticker::start(&hub);
         hub.hub.decline_start(&session, &pending).unwrap();
     }
@@ -4596,11 +4317,9 @@ async fn draft_review_a_refused_start_reads_no_review_not_a_stopped_spec() {
     );
     let view = hub.view(&id).await;
     assert_eq!(view["spec"]["state"], "ready", "{view}");
-    // The refused start is not tried again by the tick.
     hub.hub
         .spec_build_tick_at(flywheel_hub::telemetry::now_ms());
     assert_eq!(hub.reviews(&id).await[0]["state"], "none");
-    // The limits refuse it the same way.
     set_policy(&hub, flywheel_hub::state::StartPolicy::Allowed);
     let mut tunables = hub.hub.tunables();
     tunables.agent_starts.max_hub = 0;
@@ -4653,7 +4372,6 @@ async fn draft_review_a_draft_with_questions_open_waits_for_its_answers() {
     let _ = session;
     hub.fresh();
     hub.redraft(&agent, staged_draft()).await;
-    // Not ready: no review row, no reviewer.
     assert!(hub.reviews(&id).await.is_empty());
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
@@ -4679,7 +4397,6 @@ async fn draft_review_a_reviewer_gone_or_quiet_ends_the_review_and_the_tick_pick
         review["reason"].as_str().unwrap().contains("quiet"),
         "{review}"
     );
-    // A reviewer removed from the hub.
     hub.fresh();
     hub.write_draft(&agent, staged_draft()).await.unwrap();
     let sid = hub.wait_review(&id, 2, "reviewing").await["session"]["id"]
@@ -4696,8 +4413,6 @@ async fn draft_review_a_reviewer_gone_or_quiet_ends_the_review_and_the_tick_pick
             .contains("no longer exists"),
         "{review}"
     );
-    // A draft written with the hub not looking (a crash between the draft
-    // and the start): the next look starts its reviewer.
     hub.fresh();
     let bound = SpecStore::new(&hub.dir.path().join("state"))
         .get(&id)
@@ -4727,7 +4442,6 @@ async fn draft_review_survives_a_restart_and_a_lost_request_reads_no_review() {
     set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
     hub.redraft(&agent, staged_draft()).await;
     hub.wait_review(&id, 1, "starting").await;
-    // The request is gone with the session that held it.
     hub.hub.remove_session(&session).unwrap();
     let hub = hub.restart().await;
     hub.hub.spec_builds_resume();
@@ -4750,8 +4464,6 @@ async fn draft_review_an_approval_before_the_claim_ends_the_review_and_a_reopen_
     let (id, _, _) = hub.answered_spec("race").await;
     let store = SpecStore::new(&hub.dir.path().join("state"));
     let bound = store.get(&id).unwrap().spec.session_id.unwrap();
-    // A first draft is ready and its reviewer not started yet; the
-    // operator approves before the hub looks.
     store
         .draft(
             &bound,
@@ -4760,8 +4472,6 @@ async fn draft_review_an_approval_before_the_claim_ends_the_review_and_a_reopen_
         )
         .unwrap();
     hub.fresh();
-    // Approved in the same breath (one store call after the draft): the
-    // hub's own look cannot come between them.
     store
         .approved(&id, 1, &hub.dir.path().join("a.md"), "sha", 2)
         .unwrap();
@@ -4771,7 +4481,6 @@ async fn draft_review_an_approval_before_the_claim_ends_the_review_and_a_reopen_
         review["reason"].as_str().unwrap().contains("approved"),
         "{review}"
     );
-    // The same before a reopen: the builder's start waits under ask.
     let (id2, session2, agent2) = hub.answered_spec("reopened").await;
     let store = SpecStore::new(&hub.dir.path().join("state"));
     let bound2 = store.get(&id2).unwrap().spec.session_id.unwrap();
@@ -4793,7 +4502,6 @@ async fn draft_review_an_approval_before_the_claim_ends_the_review_and_a_reopen_
     hub.fresh();
     hub.hub.spec_reopen(&id2).unwrap();
     hub.hub.spec_builds_resume();
-    // The draft sent back is not read again; the next one is.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!hub.dir.path().join("claude.args").exists());
     assert_eq!(hub.reviews(&id2).await[0]["state"], "none");
@@ -4885,7 +4593,6 @@ async fn draft_review_the_reviewer_cannot_write_a_draft() {
         .tool(&reviewer, "spec_ask", json!({"questions": []}))
         .await;
     assert!(failed);
-    // The draft is as it was: one version, one review.
     assert_eq!(hub.view(&id).await["draft"]["version"], 1);
     assert_eq!(hub.reviews(&id).await.len(), 1);
     hub.shutdown().await;
@@ -4897,9 +4604,6 @@ async fn draft_review_a_hub_that_is_stopping_begins_nothing() {
     let (id, _, _) = hub.answered_spec("stopping").await;
     let (built, builder) = hub.built_spec().await;
     let _ = hub.builder_done(&built, 0, &builder).await;
-    // The hub is stopping; then a reviewer is left unstarted and a task
-    // reads landing (written by hand: nothing else acts now): a tick that
-    // meets the stopping hub starts neither.
     hub.hub.shutdown(Duration::from_secs(5));
     let store = SpecStore::new(&hub.dir.path().join("state"));
     let bound = store.get(&id).unwrap().spec.session_id.unwrap();
@@ -4917,7 +4621,6 @@ async fn draft_review_a_hub_that_is_stopping_begins_nothing() {
     let now = flywheel_hub::telemetry::now_ms();
     hub.hub.spec_build_tick_at(now);
     hub.hub.spec_builds_resume();
-    // A landing runs on its own thread: give one the time to write.
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(hub.landed(), None);
     assert!(!hub.dir.path().join("claude.args").exists());
@@ -4966,7 +4669,6 @@ async fn draft_review_approve_against_a_reviewer_start_leaves_one_state() {
     let view = hub.view(&id).await;
     assert_eq!(view["spec"]["state"], "approved", "{view}");
     assert_eq!(view["tasks"].as_array().unwrap().len(), 4, "{view}");
-    // Started before the approval, or ended because of it: never half.
     let review = view["draft_reviews"][0].clone();
     match review["state"].as_str().unwrap() {
         "reviewing" => {}
@@ -4979,8 +4681,6 @@ async fn draft_review_approve_against_a_reviewer_start_leaves_one_state() {
     hub.shutdown().await;
 }
 
-/// `built_draft` with C1 and C2 checks as prose that does not parse as shell
-/// (what the real loader refuses; prose that parses is the reviewer's).
 fn prose_checks_draft() -> Value {
     let mut draft = built_draft();
     draft["criteria"][0]["check"]["how"] =
@@ -5009,13 +4709,11 @@ async fn draft_checks_refuse_what_does_not_parse_naming_every_criterion_and_chan
             && said.contains("prose that happens to parse is not caught here"),
         "{said}"
     );
-    // Nothing moved: the last draft, its review, and the spec's state.
     let after = hub.view(&id).await;
     assert_eq!(after["draft"], before["draft"]);
     assert_eq!(after["draft"]["version"], 1);
     assert_eq!(after["draft_reviews"], before["draft_reviews"]);
     assert_eq!(after["spec"]["state"], before["spec"]["state"]);
-    // The same draft with real commands is recorded as the next version.
     let mut fixed = prose_checks_draft();
     fixed["criteria"][0]["check"]["how"] = json!("cargo test one");
     fixed["criteria"][1]["check"]["how"] = json!("cargo test two");
@@ -5033,7 +4731,6 @@ async fn draft_checks_a_failure_no_check_explains_leaves_the_draft_accepted() {
     hub.git_repo();
     let (id, _, agent, _) = hub.ready_reviewed("built", built_draft()).await;
     let work = Work::new(hub.dir.path());
-    // Every planned task's id is taken: its plan fails whatever its checks say.
     let taken = hub.dir.path().join("tasks/active/old");
     std::fs::create_dir_all(&taken).unwrap();
     for task in ["built-m1", "built-m2"] {
@@ -5062,11 +4759,9 @@ async fn draft_checks_prompts_say_what_a_command_check_is() {
     for needle in needles {
         assert!(start.contains(needle), "{needle:?} not in {start}");
     }
-    // The resume prompt: kill the spec session, resume it, read its launch.
     let hub = TestHub::start().await;
     hub.git_repo();
     let (id, session, _, reviewer) = hub.ready_reviewed("built", built_draft()).await;
-    // The draft reviewer reads the rule it reports on.
     assert!(reviewer.is_some(), "the draft reviewer launched");
     let args = std::fs::read_to_string(hub.dir.path().join("claude.args")).unwrap();
     assert!(
@@ -5093,20 +4788,14 @@ async fn draft_checks_prompts_say_what_a_command_check_is() {
     hub.shutdown().await;
 }
 
-// --- cleanup: the flow closes what it starts ---------------------------------
-
-/// A landing that rebases: it cherry-picks the branch onto the folder's
-/// branch, so the landed commits are copies with other ids.
 const CHERRY_LAND: &str = "git -c user.name=t -c user.email=t@t.t cherry-pick -x \"$2\" >/dev/null";
 
-/// A session's worktree and branch.
 struct SessionDir {
     sid: String,
     path: PathBuf,
     branch: String,
 }
 
-/// Task 0 of a built spec after it landed: its builder and reviewer.
 struct Landed {
     id: String,
     builder: Agent,
@@ -5136,7 +4825,6 @@ impl TestHub {
         }
     }
 
-    /// `agent` finishes a turn: at rest once it settles.
     async fn rest(&self, agent: &Agent) {
         self.hook(agent, "UserPromptSubmit", json!({"prompt": "go"}))
             .await;
@@ -5144,7 +4832,6 @@ impl TestHub {
         self.hook(agent, "Stop", json!({})).await;
     }
 
-    /// The session's view, or none once it is gone from the hub.
     async fn session_view(&self, sid: &str) -> Option<Value> {
         let (status, view) = self
             .call(reqwest::Method::GET, &format!("/api/sessions/{sid}"), None)
@@ -5152,7 +4839,6 @@ impl TestHub {
         (status != StatusCode::NOT_FOUND).then_some(view)
     }
 
-    /// Tick the builds until `done` holds.
     async fn ticks_until(&self, what: &str, mut done: impl AsyncFnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -5173,9 +4859,6 @@ impl TestHub {
         }
     }
 
-    /// As [`Self::wait_gone`], with `agent` finishing a turn every few
-    /// seconds (a prompt the hub delivers after one is a turn the scripted
-    /// agent never starts).
     async fn gone_resting(&self, sid: &str, agent: &Agent) {
         let mut at = 0;
         self.ticks_until(&format!("session {sid} gone"), async || {
@@ -5188,7 +4871,6 @@ impl TestHub {
         .await;
     }
 
-    /// The agent session `sid` as its latest launch started it.
     fn agent_of(&self, sid: &str) -> Option<Agent> {
         let raw =
             std::fs::read_to_string(self.dir.path().join(format!("claude.env.{sid}"))).ok()?;
@@ -5203,9 +4885,6 @@ impl TestHub {
         })
     }
 
-    /// As [`Self::gone_resting`] for a session the hub relaunched since
-    /// `old` (its earlier secret) was issued: it finishes turns once its
-    /// new launch is up.
     async fn gone_after_restart(&self, sid: &str, old: &Agent) {
         let old = old.env["FLYWHEEL_HUB_REPORT_SECRET"].clone();
         let mut at = 0;
@@ -5243,7 +4922,6 @@ impl TestHub {
         .await;
     }
 
-    /// The spec view's leftovers of `kind`.
     async fn leftovers(&self, id: &str, kind: &str) -> Vec<Value> {
         self.view(id).await["leftovers"]
             .as_array()
@@ -5254,8 +4932,6 @@ impl TestHub {
             .collect()
     }
 
-    /// The reason the spec view gives for leftover `item`, once it has one
-    /// holding `needle`.
     async fn wait_reason(&self, id: &str, kind: &str, item: &str, needle: &str) -> String {
         let mut said = String::new();
         self.ticks_until(&format!("{kind} {item} says {needle:?}"), async || {
@@ -5272,7 +4948,6 @@ impl TestHub {
         said
     }
 
-    /// A built spec whose first task landed by a rebasing landing.
     async fn landed_first(&self) -> Landed {
         let (id, builder) = self.built_spec().await;
         self.lands_with(CHERRY_LAND);
@@ -5302,7 +4977,6 @@ async fn cleanup_landed_task_ends_sessions_and_removes_worktrees_and_branches() 
     let l = hub.landed_first().await;
     assert!(l.b.path.exists() && l.r.path.exists());
     assert!(hub.branch_exists(&l.b.branch) && hub.branch_exists(&l.r.branch));
-    // The landing rebased: the branch's own commit is not on main.
     assert_ne!(
         git_out(&hub.repo, &["rev-parse", "HEAD"]),
         git_out(&hub.repo, &["rev-parse", &l.b.branch])
@@ -5315,10 +4989,8 @@ async fn cleanup_landed_task_ends_sessions_and_removes_worktrees_and_branches() 
     hub.wait_branch_gone(&l.b.branch).await;
     hub.wait_branch_gone(&l.r.branch).await;
     assert!(!l.b.path.exists() && !l.r.path.exists());
-    // Main and its working tree are as the landing left them.
     assert_eq!(git_out(&hub.repo, &["rev-parse", "HEAD"]), head);
     assert_eq!(git_out(&hub.repo, &["status", "--porcelain"]), "");
-    // The next task's builder is untouched; nothing of the first is left.
     let second = hub.builder_of(&l.id, 1).await;
     assert!(hub.session_view(&second).await.is_some());
     let left = hub.view(&l.id).await["leftovers"].clone();
@@ -5336,8 +5008,6 @@ async fn cleanup_landed_task_ends_sessions_and_removes_worktrees_and_branches() 
 async fn cleanup_keeps_unsafe_work_says_why_and_retries() {
     let hub = TestHub::start().await;
     let l = hub.landed_first().await;
-    // After the landing the builder left an untracked file and a commit
-    // whose patch is not on main.
     std::fs::write(l.b.path.join("scratch.txt"), "x").unwrap();
     std::fs::write(l.b.path.join("extra.txt"), "y").unwrap();
     git(&l.b.path, &["add", "extra.txt"]);
@@ -5346,7 +5016,6 @@ async fn cleanup_keeps_unsafe_work_says_why_and_retries() {
     hub.rest(&l.reviewer).await;
     hub.wait_gone(&l.b.sid).await;
     hub.wait_gone(&l.r.sid).await;
-    // The worktree stays, with the reason; so does the branch.
     let path = l.b.path.to_string_lossy().into_owned();
     let said = hub.wait_reason(&l.id, "worktree", &path, "untracked").await;
     assert!(said.contains("1 untracked"), "{said}");
@@ -5354,8 +5023,6 @@ async fn cleanup_keeps_unsafe_work_says_why_and_retries() {
     assert!(hub.branch_exists(&l.b.branch));
     hub.wait_reason(&l.id, "branch", &l.b.branch, "untracked")
         .await;
-    // The cause gone: the next pass removes the worktree on its own, and
-    // keeps the branch for its unlanded commit.
     std::fs::remove_file(l.b.path.join("scratch.txt")).unwrap();
     hub.ticks_until("worktree removed", async || !l.b.path.exists())
         .await;
@@ -5371,7 +5038,6 @@ async fn cleanup_keeps_unsafe_work_says_why_and_retries() {
             .all(|r| r["branch"] != l.b.branch.as_str())
     })
     .await;
-    // Landed by hand: the branch goes.
     git(&hub.repo, &["cherry-pick", "-x", &l.b.branch]);
     hub.wait_branch_gone(&l.b.branch).await;
     hub.ticks_until("no leftover of the task", async || {
@@ -5396,7 +5062,6 @@ async fn cleanup_draft_reviewer_after_report_and_supersede() {
         .to_owned();
     let one = hub.session_dir(&sid).await;
     assert!(one.path.exists() && hub.branch_exists(&one.branch));
-    // Reported: ended, worktree and branch removed.
     let (failed, said) = hub
         .tool(&first, "spec_review", json!({"verdict": "no_findings"}))
         .await;
@@ -5406,7 +5071,6 @@ async fn cleanup_draft_reviewer_after_report_and_supersede() {
     hub.wait_gone(&one.sid).await;
     hub.wait_branch_gone(&one.branch).await;
     assert!(!one.path.exists());
-    // Superseded by a newer draft while still reading: hung up, the same.
     hub.fresh();
     let second = hub.write_draft(&spec_agent, staged_draft()).await.unwrap();
     let sid = hub.wait_review(&id, 2, "reviewing").await["session"]["id"]
@@ -5421,7 +5085,6 @@ async fn cleanup_draft_reviewer_after_report_and_supersede() {
     hub.wait_gone(&two.sid).await;
     hub.wait_branch_gone(&two.branch).await;
     assert!(!two.path.exists());
-    // The newest draft's reviewer is still reading.
     let third = hub.wait_review(&id, 3, "reviewing").await["session"]["id"]
         .as_str()
         .unwrap()
@@ -5431,8 +5094,6 @@ async fn cleanup_draft_reviewer_after_report_and_supersede() {
 }
 
 impl TestHub {
-    /// A built spec's approved start with its session kept: id, spec
-    /// session id and agent, the first builder.
     async fn built_spec_keeping_session(&self) -> (String, String, Agent, Agent) {
         self.git_repo();
         let (id, session, spec_agent) = self.ready_named("built", built_draft()).await;
@@ -5445,7 +5106,6 @@ impl TestHub {
         (id, session, spec_agent, builder)
     }
 
-    /// Task `at` of spec `id` goes through its review and lands.
     async fn land_task(&self, id: &str, at: usize, builder: &Agent) {
         let reviewer = self.builder_done(id, at, builder).await;
         let (failed, said) = self.review(id, at, &reviewer, "READY", json!({})).await;
@@ -5456,14 +5116,12 @@ impl TestHub {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cleanup_spec_session_on_built_and_withdrawn() {
-    // Built.
     let hub = TestHub::start().await;
     let (id, session, spec_agent, builder) = hub.built_spec_keeping_session().await;
     hub.land_task(&id, 0, &builder).await;
     hub.fresh();
     let builder2 = hub.launched().await;
     hub.rest(&spec_agent).await;
-    // Open while a task is left: it stays.
     for _ in 0..4 {
         hub.hub.spec_builds_resume();
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -5473,7 +5131,6 @@ async fn cleanup_spec_session_on_built_and_withdrawn() {
     assert!(hub.view(&id).await["built"].is_object());
     hub.gone_resting(&session, &spec_agent).await;
     hub.shutdown().await;
-    // Withdrawn.
     let hub = TestHub::start().await;
     let (id, session, spec_agent, _builder) = hub.built_spec_keeping_session().await;
     hub.post(&format!("/api/specs/{id}/withdraw"), json!({}))
@@ -5505,14 +5162,12 @@ async fn cleanup_withdrawn_and_stopped_builder_keeps_its_work() {
             assert!(!failed, "{said}");
             hub.wait_task(&id, 0, "stopped").await;
         }
-        // Its session is ended and gone, mid-turn or not.
         hub.wait_gone(&sid).await;
         let path = dir.path.to_string_lossy().into_owned();
         hub.wait_reason(&id, "worktree", &path, "kept unfinished work")
             .await;
         hub.wait_reason(&id, "branch", &dir.branch, "kept unfinished work")
             .await;
-        // Every commit and file is where it was.
         assert_eq!(
             std::fs::read_to_string(dir.path.join("wip.txt")).unwrap(),
             "unsaved"
@@ -5521,7 +5176,6 @@ async fn cleanup_withdrawn_and_stopped_builder_keeps_its_work() {
             git_out(&hub.repo, &["log", "-1", "--format=%s", &dir.branch]),
             "work"
         );
-        // And it stays on later passes.
         for _ in 0..3 {
             hub.hub.spec_builds_resume();
         }
@@ -5542,7 +5196,6 @@ async fn cleanup_failed_review_ends_reviewer_and_removes_worktree() {
     let (id, builder) = hub.built_spec().await;
     let b = hub.builder_of(&id, 0).await;
     let b = hub.session_dir(&b).await;
-    // Two reviews go back to the builder; the third stops the task.
     let mut reviewer = hub.builder_done(&id, 0, &builder).await;
     for _ in 0..2 {
         hub.wait_task(&id, 0, "in_review").await;
@@ -5564,12 +5217,9 @@ async fn cleanup_failed_review_ends_reviewer_and_removes_worktree() {
     hub.wait_task(&id, 0, "stopped").await;
     hub.wait_gone(&r.sid).await;
     hub.wait_gone(&b.sid).await;
-    // The reviewer's worktree is gone; its branch holds the builder's
-    // unlanded commit, so it is kept and listed.
     assert!(!r.path.exists());
     assert!(hub.branch_exists(&r.branch));
     hub.wait_reason(&id, "branch", &r.branch, "not on").await;
-    // The builder's work is kept whole.
     assert!(b.path.exists() && hub.branch_exists(&b.branch));
     hub.shutdown().await;
 }
@@ -5580,8 +5230,6 @@ async fn idle_close_spares_the_session_of_an_open_spec() {
     hub.git_repo();
     let (lead_id, lead) = hub.spec_session("the lead").await;
     let (child, agent) = start_as(&hub, &lead, json!({"request": "a spec by an agent"})).await;
-    // The operator's session of an agent's start is theirs; give this one
-    // to the lead so the idle rule would otherwise take it.
     let (status, view) = hub
         .call(
             reqwest::Method::PUT,
@@ -5590,7 +5238,6 @@ async fn idle_close_spares_the_session_of_an_open_spec() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{view}");
-    // A plain child of the lead's, for the rule to take.
     hub.fresh();
     let (failed, said) = hub
         .tool(
@@ -5625,11 +5272,8 @@ async fn idle_close_spares_the_session_of_an_open_spec() {
     .await;
     hub.post(&format!("/api/specs/{id}/submit"), json!({}))
         .await;
-    // A ready draft waits on Approve.
     let reviewer = hub.write_draft(&agent, staged_draft()).await.unwrap();
     assert_eq!(hub.view(&id).await["spec"]["state"], "ready");
-    // Its draft reviewer reported and was cleaned up: no session runs
-    // under the spec's, so only the spec's own state spares it.
     let review = hub.wait_review(&id, 1, "reviewing").await;
     let (failed, said) = hub
         .tool(&reviewer, "spec_review", json!({"verdict": "no_findings"}))
@@ -5637,8 +5281,6 @@ async fn idle_close_spares_the_session_of_an_open_spec() {
     assert!(!failed, "{said}");
     hub.gone_resting(review["session"]["id"].as_str().unwrap(), &reviewer)
         .await;
-    // The watch message about that reviewer reaches the spec session and
-    // its turn ends: nothing is queued for it, nothing is left unstarted.
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         hub.rest(&agent).await;
@@ -5661,7 +5303,6 @@ async fn idle_close_spares_the_session_of_an_open_spec() {
     let mut tunables = hub.hub.tunables();
     tunables.agent_starts.close_idle_after = Some(Duration::from_secs(2));
     hub.hub.set_tunables(tunables);
-    // The rule works: a session of no spec is closed...
     let deadline = Instant::now() + Duration::from_secs(60);
     while hub.session_view(&control).await.is_some() {
         assert!(Instant::now() < deadline, "the idle rule never closed it");
@@ -5669,12 +5310,10 @@ async fn idle_close_spares_the_session_of_an_open_spec() {
         hub.rest(&control_agent).await;
         tokio::time::sleep(Duration::from_secs(4)).await;
     }
-    // ...and the spec's is not, however long it sits.
     tokio::time::sleep(Duration::from_secs(4)).await;
     let view = hub.session_view(&child).await.expect("the spec session");
     assert_eq!(view["state"], "running", "{view}");
     assert!(view["ending"].is_null(), "{view}");
-    // Approve, then Reopen: that same session gets the reopen prompt.
     set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
     hub.hub
         .spec_approve(&id, Some(4), &Work::new(hub.dir.path()))
@@ -5692,7 +5331,6 @@ async fn cleanup_waits_for_a_busy_session_to_rest() {
     let hub = TestHub::start().await;
     let l = hub.landed_first().await;
     hub.rest(&l.reviewer).await;
-    // The builder is mid-turn: it is not cut off while the cleanup is due.
     hub.hook(&l.builder, "UserPromptSubmit", json!({"prompt": "go"}))
         .await;
     hub.wait_gone(&l.r.sid).await;
@@ -5706,7 +5344,6 @@ async fn cleanup_waits_for_a_busy_session_to_rest() {
     assert!(l.b.path.exists());
     hub.wait_reason(&l.id, "session", &l.b.sid, "waiting to rest")
         .await;
-    // At rest: ended.
     hub.hook(&l.builder, "Stop", json!({})).await;
     hub.wait_gone(&l.b.sid).await;
     assert!(!l.b.path.exists());
@@ -5741,12 +5378,10 @@ async fn cleanup_owed_before_restart_happens_after() {
     let builder2 = hub.launched().await;
     hub.land_task(&id, 1, &builder2).await;
     assert!(hub.view(&id).await["built"].is_object());
-    // Nothing was at rest, so nothing was cleaned: all of it is owed.
     let agents = [&spec_agent, &reviewer, &builder, &builder2];
     assert!(hub.session_view(&session).await.is_some());
     assert!(hub.session_view(&draft_sid).await.is_some());
     assert!(hub.session_view(&b.sid).await.is_some());
-    // A hub that is shutting down starts no cleanup.
     for a in agents {
         hub.rest(a).await;
     }
@@ -5758,7 +5393,6 @@ async fn cleanup_owed_before_restart_happens_after() {
         assert!(view["ending"].is_null(), "{view}");
     }
     assert!(b.path.exists() && draft_dir.path.exists());
-    // A new hub on the same state does it.
     let hub = hub.restart().await;
     hub.gone_after_restart(&session, &spec_agent).await;
     hub.gone_after_restart(&draft_sid, &reviewer).await;
@@ -5773,8 +5407,6 @@ async fn cleanup_owed_before_restart_happens_after() {
 async fn cleanup_applies_to_specs_finished_before_it_shipped() {
     let hub = TestHub::start().await;
     let (id, session, spec_agent, builder) = hub.built_spec_keeping_session().await;
-    // Task 0 landed; task 1's builder has work that is not landed; then
-    // the spec is withdrawn. Every session still exists.
     let b0 = hub.builder_of(&id, 0).await;
     let b0 = hub.session_dir(&b0).await;
     let reviewer = hub.builder_done(&id, 0, &builder).await;
@@ -5794,7 +5426,6 @@ async fn cleanup_applies_to_specs_finished_before_it_shipped() {
     hub.post(&format!("/api/specs/{id}/withdraw"), json!({}))
         .await;
     assert_eq!(hub.view(&id).await["spec"]["state"], "withdrawn");
-    // The first pass: landed work removed, the spec session ended.
     hub.gone_resting(&session, &spec_agent).await;
     hub.gone_resting(&b0.sid, &builder).await;
     hub.gone_resting(&r0.sid, &reviewer).await;
@@ -5802,7 +5433,6 @@ async fn cleanup_applies_to_specs_finished_before_it_shipped() {
     hub.wait_branch_gone(&b0.branch).await;
     hub.wait_branch_gone(&r0.branch).await;
     assert!(!b0.path.exists() && !r0.path.exists());
-    // Unlanded work kept and listed.
     assert!(b1.path.exists() && hub.branch_exists(&b1.branch));
     let path = b1.path.to_string_lossy().into_owned();
     hub.wait_reason(&id, "worktree", &path, "kept unfinished work")
@@ -5817,15 +5447,12 @@ async fn cleanup_finishes_what_the_close_leaves_of_a_session_that_already_exited
     let hub = TestHub::start().await;
     let l = hub.landed_first().await;
     std::fs::write(l.b.path.join("scratch.txt"), "x").unwrap();
-    // Both sessions exit by themselves, before the cleanup ends them.
     for sid in [&l.b.sid, &l.r.sid] {
         hub.post(&format!("/api/sessions/{sid}/kill"), json!({}))
             .await;
     }
     hub.wait_gone(&l.r.sid).await;
     hub.wait_gone(&l.b.sid).await;
-    // The reviewer's branch was kept by the close (a rebased landing): the
-    // sweep deletes it. The builder's dirty worktree is listed, not lost.
     hub.wait_branch_gone(&l.r.branch).await;
     assert!(!l.r.path.exists());
     let path = l.b.path.to_string_lossy().into_owned();

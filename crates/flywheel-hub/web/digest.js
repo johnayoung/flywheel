@@ -1,32 +1,18 @@
-// flywheel hub: scheduled digests (crates/flywheel-hub/src/digest.rs).
-//
-// The digest card: per workspace, turns finished, agents blocked, fan-outs
-// graded, PRs, autopilot, queue stalls, spend, and the top items that
-// need you (each opens its session, gate, or the activity). It shows when
-// the events socket says one is ready (`digest`), when this device has
-// not seen the latest yet (on load, within 12 hours), and for a
-// `#digest=<id>` link (a push's click). With alerts on (notify.js) and
-// the page in the background, a digest is also a system notification.
-// Settings > Digest edits hub.toml [digest] (PUT /api/digest/config),
-// previews, and sends one now. app-base.js creates it.
 "use strict";
 
 window.FwHubDigest = function (ctx) {
   const { $, el, icon, rawApi, store, toast } = ctx;
 
-  const SEEN = "digest.seen"; // the last digest id this device dismissed
+  const SEEN = "digest.seen";
   const FRESH_MS = 12 * 3600 * 1000;
   const card = $("#digest-card");
-  let view = null; // last GET /api/digest
-  let shown = null; // the report on the card
-  // Settings > Digest while it is on screen: its redraw, whether the form
-  // was edited since it was drawn, and a note to show on the next draw.
+  let view = null;
+  let shown = null;
   let form = null;
 
   const money = (n) => window.FwHubFmt.dollars(Number(n || 0));
   const local = (iso) => new Date(iso).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
 
-  // One line of a share's nonzero counts (as the push says it).
   function countsLine(c) {
     const parts = [];
     const add = (n, one, many) => {
@@ -45,7 +31,6 @@ window.FwHubDigest = function (ctx) {
     return parts.join(", ");
   }
 
-  // Open what a link names: a session, an autopilot gate, a digest.
   function follow(hash) {
     const m = /^#(session|gate|digest)=([A-Za-z0-9_-]{1,128})$/.exec(hash || "");
     if (!m) return;
@@ -148,7 +133,6 @@ window.FwHubDigest = function (ctx) {
     }
   }
 
-  // A system notification for `report` (alerts on, page in the background).
   async function notifyDevice(report) {
     const on = "Notification" in window && Notification.permission === "granted" && ctx.prefs.get("notifications.alerts", false) === true;
     if (!on || (!document.hidden && document.hasFocus())) return;
@@ -173,11 +157,9 @@ window.FwHubDigest = function (ctx) {
         render(report);
       };
     } catch (_) {
-      // Refused by this browser: the card still shows.
     }
   }
 
-  // The events socket's `digest`: one was just sent.
   async function onPush(message) {
     if (typeof message.id !== "string") return;
     try {
@@ -186,7 +168,6 @@ window.FwHubDigest = function (ctx) {
       notifyDevice(report);
       if (view) load();
     } catch (_) {
-      // Gone already (another hub took it): nothing to show.
     }
   }
 
@@ -199,7 +180,6 @@ window.FwHubDigest = function (ctx) {
     return view;
   }
 
-  // On load: the latest scheduled digest this device has not dismissed.
   async function start() {
     await load();
     const latest = view && (view.recent || []).find((r) => !r.quiet);
@@ -208,7 +188,6 @@ window.FwHubDigest = function (ctx) {
     show(latest.id);
   }
 
-  // Settings is a modal (the top layer): the card shows once it is shut.
   function closeSettings() {
     const dialog = $("#dlg-settings");
     if (dialog && dialog.open) dialog.close();
@@ -237,8 +216,6 @@ window.FwHubDigest = function (ctx) {
     }
   }
 
-  // --- Settings > Digest ------------------------------------------------------
-
   function row(label, help, control) {
     return el(
       "div",
@@ -249,9 +226,6 @@ window.FwHubDigest = function (ctx) {
     );
   }
 
-  // hub.toml changed (a file edit, another client's save): an untouched
-  // form shows the new values; an edited one says so (a save would be
-  // refused as stale).
   async function onConfig() {
     await load();
     if (!form || !form.alive()) return;
@@ -259,7 +233,6 @@ window.FwHubDigest = function (ctx) {
     else form.rerender();
   }
 
-  // The section's nodes; `rerender` draws it again (after a load).
   function settingsSection(rerender) {
     if (!view) {
       load().then(() => rerender());
@@ -290,7 +263,6 @@ window.FwHubDigest = function (ctx) {
     const save = async () => {
       const list = times.value.split(/[,\s]+/).map((t) => t.trim()).filter(Boolean);
       const picked = [...channels.querySelectorAll("input[data-channel]")].filter((c) => c.checked).map((c) => c.value);
-      // Every key, written against the rev this form was drawn from.
       const body = { times: list, channels: picked, quiet_if_empty: quiet.checked, timezone: zone.value.trim() };
       if (typeof drawnRev === "number") body.rev = drawnRev;
       try {

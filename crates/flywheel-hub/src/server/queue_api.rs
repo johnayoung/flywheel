@@ -1,8 +1,3 @@
-//! Prompt queues (see [`crate::queue`]): `GET /api/queues`, `GET|POST
-//! /api/sessions/{id}/queue`, `POST .../queue/clear|pause|resume`,
-//! `PATCH|DELETE .../queue/items/{item}`, `POST
-//! .../queue/items/{item}/move|editing`.
-
 use super::{ApiJson, ApiResult, AppState, blocking};
 use crate::queue::{ItemEdit, NewItem};
 use axum::Json;
@@ -13,14 +8,12 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
-/// Every session's queue.
 pub(super) async fn list(State(app): State<AppState>) -> ApiResult<Response> {
     let hub = Arc::clone(&app.hub);
     let views = blocking(move || Ok(hub.queue_views())).await?;
     Ok(Json(views).into_response())
 }
 
-/// Session `id`'s queue.
 pub(super) async fn get_queue(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -30,7 +23,6 @@ pub(super) async fn get_queue(
     Ok(Json(view).into_response())
 }
 
-/// Queue a prompt: `{"text","when"?}`. Answers `{"item","queue"}`.
 pub(super) async fn add(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -47,7 +39,6 @@ pub(super) async fn add(
 
 #[derive(Deserialize, Default)]
 pub(super) struct ClearRequest {
-    /// Also forget the delivered items.
     #[serde(default)]
     all: bool,
 }
@@ -80,7 +71,6 @@ pub(super) async fn resume(
     Ok(Json(view).into_response())
 }
 
-/// Edit a pending item: `{"text"?,"when"?}`.
 pub(super) async fn edit(
     State(app): State<AppState>,
     Path((id, item)): Path<(String, String)>,
@@ -102,7 +92,6 @@ pub(super) async fn remove(
 
 #[derive(Deserialize)]
 pub(super) struct MoveRequest {
-    /// 1-based place among the pending items.
     position: usize,
 }
 
@@ -118,13 +107,9 @@ pub(super) async fn move_item(
 
 #[derive(Deserialize)]
 pub(super) struct EditingRequest {
-    /// An editor has the item open (renew within the lease), or closed it.
     editing: bool,
 }
 
-/// Keep a pending item back while an editor has it open:
-/// `{"editing":true}` (renewed by the editor; it lapses on its own), then
-/// `{"editing":false}`. Answers 204.
 pub(super) async fn editing(
     State(app): State<AppState>,
     Path((id, item)): Path<(String, String)>,

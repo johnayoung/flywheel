@@ -1,8 +1,3 @@
-//! Why a session shows the status it does: `fw hub explain <session>`
-//! (the running hub's view: `GET /api/sessions/{id}/explain`) and
-//! `fw hub explain --file screen.txt --kind codex` (a saved screen against
-//! this machine's manifests, no hub needed -- for writing overrides).
-
 use super::{Detection, Origin, Problem, RuleTrace, Verdict};
 use crate::agent::SessionKind;
 use crate::cli::{StateDirArg, resolve_state_dir};
@@ -13,10 +8,8 @@ use serde_json::Value;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
-/// What every explanation ends with.
 pub const IDLE_NOTE: &str = "idle is not authorization: it only means the screen shows no running turn and no prompt the rules know. Nothing here approves anything; a prompt the rules do not know reads as idle or unknown, never blocked.";
 
-/// The manifest an explanation read the screen with.
 #[derive(Debug, Clone, Serialize)]
 pub struct ManifestInfo {
     pub kind: SessionKind,
@@ -27,44 +20,34 @@ pub struct ManifestInfo {
     pub rules: Vec<RuleTrace>,
 }
 
-/// A fresh read of the live screen.
 #[derive(Debug, Clone, Serialize)]
 pub struct ScreenRead {
     #[serde(flatten)]
     pub verdict: Verdict,
-    /// What no match means for the status.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
 }
 
-/// The session an explanation is about.
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionInfo {
     pub id: String,
     pub name: String,
 }
 
-/// Everything `fw hub explain` prints.
 #[derive(Debug, Clone, Serialize)]
 pub struct Explanation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionInfo>,
     pub kind: SessionKind,
-    /// The status clients see (agent sessions only).
     pub status: Option<StatusView>,
-    /// What set it.
     pub source: Option<StatusSource>,
-    /// `hook`, `manifest:<file>#<rule>`, `heuristic`, `hub`, `none`.
     pub source_label: Option<String>,
-    /// The live screen read now (`None` without a terminal).
     pub screen: Option<ScreenRead>,
     pub manifest: ManifestInfo,
-    /// Override files not in force, and why.
     pub problems: Vec<Problem>,
     pub note: &'static str,
 }
 
-/// What a missing verdict means for `kind`.
 fn fallback(kind: SessionKind) -> &'static str {
     match kind {
         SessionKind::Shell => "no rule matched: nothing to say (shells have no agent status)",
@@ -74,8 +57,6 @@ fn fallback(kind: SessionKind) -> &'static str {
     }
 }
 
-/// Explain `rows` (a screen, top to bottom) against `kind`'s manifest in
-/// force; the caller fills in the session and its status.
 pub fn explain_screen(
     detection: &Detection,
     kind: SessionKind,
@@ -109,8 +90,6 @@ pub fn explain_screen(
     }
 }
 
-// --- CLI ---------------------------------------------------------------------
-
 #[derive(Debug, clap::Args)]
 pub struct ExplainArgs {
     /// Session id, unique id prefix, or name.
@@ -130,7 +109,6 @@ pub struct ExplainArgs {
     endpoint: EndpointArgs,
 }
 
-/// `fw hub explain`.
 pub fn run(args: &ExplainArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let result = match &args.file {
         Some(file) => offline(file, args.kind.as_deref(), &args.endpoint.state),
@@ -191,7 +169,6 @@ fn text<'a>(value: &'a Value, path: &str) -> &'a str {
     value.pointer(path).and_then(Value::as_str).unwrap_or("")
 }
 
-/// Cut `s` to `max` characters (an ellipsis marks the cut).
 fn cut(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_owned();
@@ -201,8 +178,6 @@ fn cut(s: &str, max: usize) -> String {
     out
 }
 
-/// The human form of an explanation (from its JSON, so a remote hub's
-/// answer prints the same).
 pub fn render(value: &Value, out: &mut dyn Write) {
     let kind = text(value, "/kind");
     if let Some(session) = value.get("session").filter(|s| s.is_object()) {

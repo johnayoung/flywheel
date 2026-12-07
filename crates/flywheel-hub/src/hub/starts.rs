@@ -1,18 +1,3 @@
-//! Agents starting agents: the `start_session` tool ([`Hub::agent_start`])
-//! and `fw hub new` run inside an agent session ([`Hub::open_session`]).
-//!
-//! Whether a session's agent may start sessions is its own setting
-//! (`start_sessions`), else the hub's `agent_starts.policy`: `allowed`
-//! starts at once, `ask` keeps the start on the asking session's record
-//! until the operator starts or declines it (never cleared otherwise),
-//! `off` refuses. Every start is held to the `[agent_starts]` limits,
-//! checked again when a waiting one is started. A started session is
-//! linked to its starter (`opened_by`), and its first prompt says who
-//! started it and where its results go.
-//!
-//! These rules bind the tool and the CLI, not an agent with a shell: it
-//! can read the hub's token and call the API itself.
-
 use super::{CreateSession, Hub, HubError, HubEvent, NewWorktree, SessionRef, SessionView};
 use crate::agent::{self, AgentLaunch};
 use crate::config::AgentStarts;
@@ -28,31 +13,21 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// What an agent asks the `start_session` tool for.
 #[derive(Debug, Clone, Default)]
 pub struct AgentStart {
     pub name: String,
-    /// The new session's whole first prompt.
     pub prompt: String,
-    /// One of the workspace's folders; default: the agent's own directory.
     pub folder: Option<PathBuf>,
-    /// Run it in a new sibling worktree.
     pub worktree: Option<WorktreeRequest>,
-    /// Default: the agent's own.
     pub model: Option<String>,
-    /// One of this hub's accounts for its kind; default: the agent's own.
     pub account: Option<String>,
-    /// Start it as the operator's (a top-level session), not the agent's.
     pub top_level: bool,
-    /// Start it as a requested reviewer of this head.
     pub reviewing: Option<String>,
 }
 
-/// What became of a request to open a session.
 #[derive(Debug)]
 pub enum Opened {
     Started(Box<SessionView>),
-    /// Kept for the operator on the record of `from` (the asking session).
     Waiting {
         from: SessionRef,
         request: Box<PendingStart>,
@@ -67,8 +42,6 @@ pub(super) fn running_agent(record: &SessionRecord) -> bool {
     record.runs_agent() && record.state == SessionState::Running
 }
 
-/// `record`'s place in its opened-by chain: 0 for a session nobody
-/// started, 1 for one its starter's operator opened, and so on.
 fn depth_of(record: &SessionRecord, sessions: &[SessionRecord]) -> usize {
     let mut depth = 0;
     let mut seen = HashSet::from([record.id.as_str()]);
@@ -86,10 +59,6 @@ fn depth_of(record: &SessionRecord, sessions: &[SessionRecord]) -> usize {
     depth
 }
 
-/// Why `caller` may not start one more session now, naming the limit.
-///
-/// `away`: its children running on other machines; `pending`: its starts
-/// there still in flight (each counts as running and as started).
 fn over_limit(
     caller: &SessionRecord,
     sessions: &[SessionRecord],
@@ -97,8 +66,6 @@ fn over_limit(
     away: usize,
     pending: usize,
 ) -> Option<String> {
-    // A child of a lead on another hub starts nothing: that hub cannot
-    // see its starts, so no depth limit would hold across machines.
     if caller.labels.contains_key(crate::labels::PARENT_HUB) {
         return Some(format!(
             "{} was started from another machine: it starts no sessions (agent_starts.max_depth \
@@ -166,7 +133,6 @@ fn plan_mark(status: ItemStatus) -> &'static str {
     }
 }
 
-/// `ms` milliseconds as `3h 12m`, `12m`, or `40s`.
 pub(super) fn span(ms: i64) -> String {
     let secs = ms.max(0) / 1000;
     match secs {
@@ -177,16 +143,12 @@ pub(super) fn span(ms: i64) -> String {
 }
 
 impl Hub {
-    /// Whether session `record`'s agent may start sessions: its own
-    /// setting, else the hub's.
     pub fn start_policy(&self, record: &SessionRecord) -> StartPolicy {
         record
             .start_sessions
             .unwrap_or_else(|| self.tunables().agent_starts.policy)
     }
 
-    /// Set whether session `id`'s agent may start sessions (`None`: the
-    /// hub's default).
     pub fn set_start_policy(
         &self,
         id: &str,
@@ -205,7 +167,6 @@ impl Hub {
         Ok(self.view(record))
     }
 
-    /// Why agent session `id` may not start one more session now.
     pub(super) fn check_start_limits(&self, id: &str) -> Result<SessionRecord, HubError> {
         let limits = self.tunables().agent_starts;
         let caller = self.store().session(id)?.clone();
@@ -218,9 +179,6 @@ impl Hub {
         }
     }
 
-    /// Start `request` for agent session `caller`, within the limits:
-    /// linked to it, its prompt under a line saying who started it, and
-    /// counted against its total.
     pub(super) fn start_for(
         self: &Arc<Self>,
         caller: &str,
@@ -238,21 +196,13 @@ impl Hub {
         let top_level = request.top_level;
         let view = self.create_session(request)?;
         if top_level {
-            // Its `fw.parent`, seeded from its opener, goes: it is a root.
             self.refresh_parents();
         }
-        // The caller may be gone meanwhile: nothing left to count on.
         let _ = self.store().count_start(&caller.id);
-        // Its report is its closing message: a watch carries it back.
         self.ensure_children_watch(&caller.id);
         Ok(view)
     }
 
-    /// Agent session `caller` starts a new agent session (the
-    /// `start_session` tool): its own kind, account, and launch options
-    /// (but `model`), in its directory unless `start` names a folder.
-    /// Started at once, kept for the operator, or refused, as its policy
-    /// says.
     pub fn agent_start(
         self: &Arc<Self>,
         caller: &str,
@@ -274,7 +224,6 @@ impl Hub {
             )));
         }
         let account = self.start_account(&from, start.account.as_deref())?;
-        // Its account's quota: refused when a window is all but used.
         self.quota_gate(from.kind, account.as_deref())?;
         let name = trimmed(Some(&start.name))
             .ok_or_else(|| refused("give the new session a short name"))?;
@@ -282,7 +231,6 @@ impl Hub {
         let prompt = agent::validate_prompt(Some(&start.prompt))
             .map_err(StateError::Invalid)?
             .ok_or_else(|| refused("give the new session's whole first prompt"))?;
-        // A child does one job and stops; its starter closes it.
         let prompt = if start.top_level {
             prompt
         } else {
@@ -294,8 +242,6 @@ impl Hub {
             )
         };
         let workspace = self.workspace(&from.workspace_id)?;
-        // A folder that is a worktree the hub tracks (adopted, or another
-        // session's) runs the session in it; else it is a workspace folder.
         let in_worktree = start
             .folder
             .as_deref()
@@ -343,14 +289,10 @@ impl Hub {
             reviewing: start.reviewing,
             spec: false,
         };
-        // Resolved now, so a bad folder is refused now.
         self.start_request(&from, &pending)?;
         self.decide_start(&from, policy, pending)
     }
 
-    /// `fw hub new` (the API) opening a session: a local agent session
-    /// opening an agent session is held to its start policy and the
-    /// limits; anything else opens at once.
     pub fn open_session(self: &Arc<Self>, request: CreateSession) -> Result<Opened, HubError> {
         let opener = trimmed(request.opened_by.as_deref())
             .and_then(|id| self.store().session(&id).ok().cloned())
@@ -383,7 +325,6 @@ impl Hub {
             Some(repo) => self.workspace_folder(&workspace, repo)?,
             None => workspace.first_folder().to_path_buf(),
         };
-        // Refused now, not when the operator approves it.
         let given: crate::labels::Change = request
             .labels
             .iter()
@@ -415,7 +356,6 @@ impl Hub {
         self.decide_start(&opener, policy, pending)
     }
 
-    /// Start `pending` now (`allowed`) or keep it for the operator (`ask`).
     pub(super) fn decide_start(
         self: &Arc<Self>,
         from: &SessionRecord,
@@ -430,8 +370,6 @@ impl Hub {
                 Ok(Opened::Started(Box::new(view)))
             }
             StartPolicy::Ask => {
-                // A start that could not run now is refused now, not after
-                // the operator says yes.
                 self.check_start_limits(&from.id)?;
                 self.store().add_start_request(&from.id, pending.clone())?;
                 self.emit(HubEvent::Sessions);
@@ -450,9 +388,6 @@ impl Hub {
         }
     }
 
-    /// The worktree the hub tracks at `folder` (not itself a workspace
-    /// folder): one adopted into this workspace's repos, or a session's
-    /// own in this workspace.
     pub(super) fn tracked_worktree(
         &self,
         workspace: &crate::state::Workspace,
@@ -484,7 +419,6 @@ impl Hub {
         })
     }
 
-    /// A pending start whose folder is a tracked worktree runs in it.
     pub(super) fn resolve_in_worktree(&self, pending: &mut PendingStart) -> Result<(), HubError> {
         let Some(folder) = pending.folder.clone() else {
             return Ok(());
@@ -498,9 +432,6 @@ impl Hub {
         Ok(())
     }
 
-    /// The session request `pending` (asked by `from`) opens: its folder,
-    /// else `from`'s own directory (a new worktree is cut from `from`'s
-    /// repo; without one it shares `from`'s worktree).
     pub(super) fn start_request(
         &self,
         from: &SessionRecord,
@@ -509,9 +440,6 @@ impl Hub {
         self.request_of(Some(from), pending)
     }
 
-    /// [`Self::start_request`] for a start with no asking session (a
-    /// spec's build once its session is gone): the pending start names its
-    /// folder.
     pub(super) fn request_of(
         &self,
         from: Option<&SessionRecord>,
@@ -552,9 +480,6 @@ impl Hub {
         })
     }
 
-    /// The operator starts session `id`'s pending start `start`, with
-    /// `prompt` and `name` in place of the asked ones when given; the
-    /// asking agent is told. Limits are checked again.
     pub fn approve_start(
         self: &Arc<Self>,
         id: &str,
@@ -577,13 +502,7 @@ impl Hub {
         if let Some(name) = trimmed(name) {
             pending.name = Some(validate_name(&name)?);
         }
-        // A build's start holds the build lock from here to its link, as a
-        // start the hub makes itself does: Withdraw and Reopen meet it
-        // whole, before it took the request or after it linked.
         let _build = self.spec_build_guard(&pending.id);
-        // Taken before the launch, so two clicks start one session; put
-        // back if it does not start.
-        // Counted in flight until its session is linked to what it was for.
         let _flying = self.start_flying(&pending.id);
         let taken = self.store().remove_start_request(id, start)?;
         let started = self
@@ -598,7 +517,6 @@ impl Hub {
             }
         };
         self.spec_posted(&from, &pending, &view);
-        // Linked: what follows touches no build state.
         drop(_flying);
         drop(_build);
         self.emit(HubEvent::Sessions);
@@ -623,19 +541,12 @@ impl Hub {
         Ok(view)
     }
 
-    /// The operator declines session `id`'s pending start `start`; the
-    /// asking agent is told.
     pub fn decline_start(&self, id: &str, start: &str) -> Result<(), HubError> {
-        // A build's or a draft review's start holds the build lock while it
-        // is declined, as while it is approved: the periodic tick never
-        // reads a request taken and its review not yet ended.
         let _build = self.spec_build_guard(start);
         let removed = self.store().remove_start_request(id, start)?;
         self.emit(HubEvent::Sessions);
-        // A build's start the operator declined stops its task.
         self.spec_start_declined(&removed);
         drop(_build);
-        // Read, then let go of the store: telling it takes it again.
         let from = self.store().session(id).cloned();
         if let Ok(from) = from {
             self.record_decision(super::holds::approval_decision(
@@ -657,8 +568,6 @@ impl Hub {
         Ok(())
     }
 
-    /// Type `text` into the agent that asked for a start, now or once its
-    /// turn is done. A starter that no longer runs is not told.
     pub(super) fn tell_starter(&self, from: &SessionRecord, text: &str) {
         if !running_agent(from) {
             return;
@@ -668,8 +577,6 @@ impl Hub {
         }
     }
 
-    /// What the sessions under `id` (its children, theirs, and so on;
-    /// ended ones still on the hub too) cost, and how many there are.
     pub(crate) fn cost_under(&self, id: &str) -> (f64, usize) {
         let sessions = self.store().sessions().to_vec();
         let mut under = Vec::new();
@@ -694,10 +601,6 @@ impl Hub {
         (cost, under.len())
     }
 
-    /// Session `to` (name or id) as agent session `asker` sees it: its
-    /// state, plan, open ask, last note, who started it, runtime, and cost.
-    /// The watches `session` has armed, in one line: what wakes it, and
-    /// so whether a long job it started is watched.
     fn watches_line(&self, session: &str, now: i64) -> String {
         let armed: Vec<String> = self
             .store()
@@ -803,7 +706,6 @@ impl Hub {
                 stale.from
             ));
         }
-        // What the agent reports it runs, else what it was launched with.
         let reported = snap.as_ref().and_then(|s| s.model.clone());
         let launched = target.launch.as_ref().and_then(|l| l.model.clone());
         lines.push(format!(
@@ -815,8 +717,6 @@ impl Hub {
             }
         ));
         lines.push(starter.unwrap_or_else(|| "started by the operator".to_owned()));
-        // Where its work stands and what it has not read yet: what a lead
-        // rules on (a worker mid-rebase, or still to read the last ruling).
         if let Ok((true, tip)) = crate::git::git_answer(
             &target.cwd,
             &["log", "-1", "--format=%h (%cr) %s", "--no-show-signature"],
@@ -864,7 +764,6 @@ impl Hub {
         lines.push(self.watches_line(&target.id, now));
         lines.push(format!(
             "runtime: {}",
-            // An ended session ran until it ended.
             span(
                 match &target.state {
                     SessionState::Exited { at, .. } => at.timestamp_millis(),
@@ -957,18 +856,13 @@ impl Hub {
     }
 }
 
-/// A start on another machine, checked on this hub: the session request
-/// to send there (`POST /api/sessions`), and its name.
 #[derive(Debug)]
 pub struct RemoteStart {
     pub name: String,
     pub body: serde_json::Value,
-    /// Its slot against the lead's limits while the start is in flight.
     pub reservation: RemoteReservation,
 }
 
-/// A start on another machine in flight, counted against its lead's
-/// limits until dropped.
 #[derive(Debug)]
 pub struct RemoteReservation {
     pending: Arc<Mutex<HashMap<String, usize>>>,
@@ -1002,12 +896,6 @@ impl Drop for RemoteReservation {
 }
 
 impl Hub {
-    /// Agent session `caller`'s `start_session` on another machine,
-    /// checked here as a local start is (policy `allowed` only: the
-    /// operator approves starts here, not there; quota; limits, its
-    /// running children on other machines counted from this hub's
-    /// telemetry). It runs in a new worktree there, cut from the caller's
-    /// branch as pushed to `origin` (refused when the push is behind).
     pub fn remote_start_request(
         &self,
         caller: &str,
@@ -1125,8 +1013,6 @@ impl Hub {
                 obj.entry(k).or_insert(v);
             }
         }
-        // Checked again with the slot taken, under the gate local starts
-        // hold: the slot stays taken until the other machine answers.
         let reservation = {
             let _gate = self
                 .start_gate
@@ -1142,9 +1028,6 @@ impl Hub {
         })
     }
 
-    /// Record `caller`'s start that `hub_id` answered with `child` (its
-    /// id there), count it, and arm its children watch (the child's report
-    /// reaches it through this hub's telemetry, forwarded by that machine).
     pub fn remote_started(&self, start: RemoteStart, hub_id: &str, child: &str) {
         let caller = start.reservation.caller.clone();
         let record = crate::state::RemoteChild {
@@ -1153,7 +1036,6 @@ impl Hub {
             name: start.name.clone(),
             ended: false,
         };
-        // The caller may be gone meanwhile: nothing left to count on.
         let _ = self.store().update_session(&caller, |s| {
             s.starts_made = s.starts_made.saturating_add(1);
             s.remote_children.push(record);
@@ -1161,12 +1043,10 @@ impl Hub {
         self.ensure_children_watch(&caller);
     }
 
-    /// Count `caller`'s start whose answer never came: it may run there.
     pub fn remote_start_unknown(&self, start: RemoteStart) {
         let _ = self.store().count_start(&start.reservation.caller);
     }
 
-    /// Mark `caller`'s child `child` on another machine ended.
     pub fn remote_child_ended(&self, caller: &str, child: &str) {
         let _ = self.store().update_session(caller, |s| {
             for c in s.remote_children.iter_mut().filter(|c| c.session == child) {
@@ -1175,8 +1055,6 @@ impl Hub {
         });
     }
 
-    /// `caller`'s child on another machine named `to` (its id there, or
-    /// its name), among the ones it started and has not ended.
     pub fn remote_child(&self, caller: &str, to: &str) -> Option<crate::state::RemoteChild> {
         let to = to.trim();
         let record = self.store().session(caller).ok()?.clone();
@@ -1188,8 +1066,6 @@ impl Hub {
         })
     }
 
-    /// What this hub's telemetry has of `caller`'s child `child` on
-    /// another machine (each machine forwards its events here).
     pub fn remote_snapshot(
         &self,
         caller: &str,
@@ -1200,7 +1076,6 @@ impl Hub {
             .find(|s| s.host == child.hub_id && s.session == child.session)
     }
 
-    /// Starts `caller` has in flight on other machines.
     fn remote_in_flight(&self, caller: &str) -> usize {
         self.remote_pending
             .lock()
@@ -1210,9 +1085,6 @@ impl Hub {
             .unwrap_or(0)
     }
 
-    /// `record`'s children on other machines that still count as running:
-    /// every one it started there, until it ends it or the telemetry
-    /// forwarded here says it ended.
     pub(super) fn remote_running(&self, record: &SessionRecord) -> usize {
         if record.remote_children.iter().all(|c| c.ended) {
             return 0;
@@ -1225,8 +1097,6 @@ impl Hub {
             .count()
     }
 
-    /// `(hub, session)` of `record`'s children elsewhere that ended, as
-    /// the telemetry forwarded here has them.
     fn remote_ended(&self, record: &SessionRecord) -> HashSet<(String, String)> {
         if record.remote_children.is_empty() {
             return HashSet::new();
@@ -1238,8 +1108,6 @@ impl Hub {
             .collect()
     }
 
-    /// The telemetry here of sessions labelled as `caller`'s children on
-    /// other hubs. Only what `caller` recorded starting is acted on.
     fn remote_telemetry(&self, caller: &str) -> Vec<crate::telemetry::Snapshot> {
         let own = self.telemetry().host().to_owned();
         let query = crate::telemetry::FleetQuery {
@@ -1262,8 +1130,6 @@ impl Hub {
     }
 }
 
-/// `prompt` under the lines that say who started the session and where
-/// its results go.
 fn started_prompt(caller: &SessionRecord, prompt: &str, top_level: bool) -> String {
     let from = crate::agent_handoff::header(
         &crate::agent_handoff::Provenance {
@@ -1366,7 +1232,6 @@ mod tests {
     #[test]
     fn each_limit_refuses_by_name() {
         let lead = record("lead", None, true);
-        // Two running children: max_running.
         let sessions = vec![
             lead.clone(),
             record("a", Some("lead"), true),
@@ -1376,14 +1241,12 @@ mod tests {
             over_limit(&lead, &sessions, &limits(), 0, 0),
             "agent_starts.max_running",
         );
-        // An exited child does not count against running.
         let sessions = vec![
             lead.clone(),
             record("a", Some("lead"), true),
             record("b", Some("lead"), false),
         ];
         assert_eq!(over_limit(&lead, &sessions, &limits(), 0, 0), None);
-        // Children on other machines, and starts there in flight, count.
         says(
             over_limit(&lead, &sessions, &limits(), 1, 0),
             "agent_starts.max_running",
@@ -1392,7 +1255,6 @@ mod tests {
             over_limit(&lead, &sessions, &limits(), 0, 1),
             "agent_starts.max_running",
         );
-        // A child of a lead on another hub starts nothing.
         let mut remote = record("remote", None, true);
         remote
             .labels
@@ -1401,14 +1263,12 @@ mod tests {
             over_limit(&remote, &[remote.clone()], &limits(), 0, 0),
             "started from another machine",
         );
-        // The total counts starts made, whatever became of them.
         let mut spent = lead.clone();
         spent.starts_made = 3;
         says(
             over_limit(&spent, &[spent.clone()], &limits(), 0, 0),
             "agent_starts.max_total",
         );
-        // lead <- mid <- low: a start by low would be 3 deep.
         let mid = record("mid", Some("lead"), true);
         let low = record("low", Some("mid"), true);
         let chain = vec![lead.clone(), mid.clone(), low.clone()];
@@ -1418,7 +1278,6 @@ mod tests {
             over_limit(&low, &chain, &limits(), 0, 0),
             "agent_starts.max_depth",
         );
-        // Four agent-started sessions run on the hub.
         let other = record("other", None, true);
         let busy = vec![
             other.clone(),

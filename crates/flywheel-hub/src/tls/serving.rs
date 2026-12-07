@@ -1,9 +1,6 @@
-//! Serving: the certificate resolver and its refresh.
-
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
-/// Hands every handshake the current certificate.
 #[derive(Debug)]
 struct Resolver {
     current: RwLock<Arc<CertifiedKey>>,
@@ -17,7 +14,6 @@ impl ResolvesServerCert for Resolver {
     }
 }
 
-/// When the operator's files last changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stamp(Vec<(Option<SystemTime>, u64)>);
 
@@ -49,29 +45,19 @@ enum Source {
     },
 }
 
-/// What one [`TlsServing::refresh`] did, for the hub's log.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Refreshed {
-    /// A new certificate is being served.
     pub reissued: bool,
-    /// Names left out of it (outside the CA's constraints), when that
-    /// changed.
     pub outside: Option<Names>,
-    /// The CA on disk changed (`fw hub tls rotate`).
     pub new_ca: bool,
 }
 
-/// The hub's TLS: the server config every https connection uses and the
-/// certificate behind it, kept current.
 pub struct TlsServing {
     config: Arc<rustls::ServerConfig>,
-    /// Bumped when the CA changes (a rotation): connections made under the
-    /// old one are closed, so rotation revokes them too.
     ca_epoch: tokio::sync::watch::Sender<u64>,
     resolver: Arc<Resolver>,
     source: Mutex<Source>,
     extra: ExtraNames,
-    /// Where the hub listens (its names follow from it).
     listen: SocketAddr,
 }
 
@@ -88,16 +74,11 @@ fn server_config(resolver: Arc<Resolver>) -> Result<Arc<rustls::ServerConfig>, S
         .with_no_client_auth()
         .with_cert_resolver(resolver);
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    // No session resumption: every connection presents the current
-    // certificate, so a rotated CA is never vouched for by a session from
-    // before the rotation. (A P-256 handshake costs well under a
-    // millisecond.)
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     config.send_tls13_tickets = 0;
     Ok(Arc::new(config))
 }
 
-/// The certificate chain and key in PEM files `cert` and `key`.
 fn load_files(cert: &Path, key: &Path) -> Result<(CertifiedKey, Option<SystemTime>), String> {
     use rustls::pki_types::pem::PemObject;
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
@@ -118,9 +99,6 @@ fn load_files(cert: &Path, key: &Path) -> Result<(CertifiedKey, Option<SystemTim
 }
 
 impl TlsServing {
-    /// TLS for `mode` (`None` when off). `auto` makes the state dir's CA
-    /// when it has none (constrained to `names` and the extra networks)
-    /// and issues a leaf for `names`.
     pub fn start(
         mode: &TlsMode,
         state_dir: &Path,
@@ -168,7 +146,6 @@ impl TlsServing {
         })))
     }
 
-    /// The rustls config every https connection is accepted with.
     pub fn server_config(&self) -> Arc<rustls::ServerConfig> {
         Arc::clone(&self.config)
     }
@@ -177,22 +154,18 @@ impl TlsServing {
         tokio_rustls::TlsAcceptor::from(self.server_config())
     }
 
-    /// The CA generation, bumped by every rotation the hub picks up.
     pub fn ca_epoch(&self) -> tokio::sync::watch::Receiver<u64> {
         self.ca_epoch.subscribe()
     }
 
-    /// Where the hub listens.
     pub fn listen(&self) -> SocketAddr {
         self.listen
     }
 
-    /// The extra names it was started with.
     pub fn extra_names(&self) -> &ExtraNames {
         &self.extra
     }
 
-    /// The local CA (`auto` only).
     pub fn ca(&self) -> Option<Arc<LocalCa>> {
         match &*self.source.lock().unwrap_or_else(PoisonError::into_inner) {
             Source::Auto { ca, .. } => Some(Arc::clone(ca)),
@@ -200,7 +173,6 @@ impl TlsServing {
         }
     }
 
-    /// The certificate chain served now.
     pub fn chain(&self) -> Vec<CertificateDer<'static>> {
         self.resolver
             .current
@@ -210,8 +182,6 @@ impl TlsServing {
             .clone()
     }
 
-    /// The names the served certificate carries, and those left out
-    /// (`auto` only).
     pub fn names(&self) -> Option<(Names, Names)> {
         match &*self.source.lock().unwrap_or_else(PoisonError::into_inner) {
             Source::Auto { leaf, .. } => Some((leaf.names.clone(), leaf.outside.clone())),
@@ -219,7 +189,6 @@ impl TlsServing {
         }
     }
 
-    /// When the served certificate expires.
     pub fn expires(&self) -> Option<SystemTime> {
         match &*self.source.lock().unwrap_or_else(PoisonError::into_inner) {
             Source::Auto { leaf, .. } => Some(leaf.expires),
@@ -227,12 +196,6 @@ impl TlsServing {
         }
     }
 
-    /// Bring the certificate up to date at `now`: `auto` re-reads the CA
-    /// on disk (a rotation) and re-issues the leaf when `names` (when
-    /// known) differ from the last ones asked for, the CA changed, or it
-    /// expires within [`RENEW_BEFORE`]; files are re-read when they
-    /// changed. `force` re-issues (re-reads) regardless. On an error the
-    /// certificate in service stays.
     pub fn refresh(
         &self,
         names: Option<&Names>,
@@ -254,8 +217,6 @@ impl TlsServing {
                         done.new_ca = true;
                     }
                     Some(_) => {}
-                    // Deleted under it: make one again rather than serve a
-                    // CA nobody can download.
                     None => {
                         let wanted = names.unwrap_or(&leaf.requested);
                         let (fresh, _) = LocalCa::load_or_create(state_dir, wanted, &self.extra)?;
@@ -313,10 +274,6 @@ impl TlsServing {
         Ok(done)
     }
 
-    /// Keep it current on the running runtime: every [`REFRESH_PERIOD`],
-    /// re-discover the hub's names and
-    /// [`refresh`](Self::refresh); what changed goes to stderr (the hub's
-    /// log). Ends when `self` is the last reference left.
     pub fn watch(self: &Arc<Self>) {
         let listen = self.listen;
         let weak = Arc::downgrade(self);
@@ -344,7 +301,6 @@ impl TlsServing {
     }
 }
 
-/// Say what a refresh changed (stderr: the hub's log).
 pub fn log_refresh(done: &Refreshed) {
     if done.new_ca {
         eprintln!(
@@ -362,7 +318,6 @@ pub fn log_refresh(done: &Refreshed) {
     }
 }
 
-/// The warning for names left out of the certificate.
 pub fn outside_warning(outside: &Names) -> String {
     format!(
         "fw hub: tls: WARNING: {} outside this hub's CA name constraints, so not in its \
@@ -378,8 +333,6 @@ pub fn outside_warning(outside: &Names) -> String {
     )
 }
 
-/// What the CA's public constraints (see [`Constraints::public`]) mean, one
-/// line each for the opted-in ones and the others (empty when none).
 pub fn public_warnings(public: &[NameSpec], extra: &ExtraNames) -> Vec<String> {
     let list = |specs: Vec<&NameSpec>| {
         specs
@@ -411,8 +364,6 @@ pub fn public_warnings(public: &[NameSpec], extra: &ExtraNames) -> Vec<String> {
     lines
 }
 
-/// The warning for a CA (made by an earlier version) constrained to a
-/// single-label name, which X.509 reads as that whole TLD.
 pub fn too_wide_warning(wide: &[String]) -> String {
     format!(
         "fw hub: tls: WARNING: this hub's CA is name-constrained to {}, which covers every name \
@@ -422,7 +373,6 @@ pub fn too_wide_warning(wide: &[String]) -> String {
     )
 }
 
-/// The status JSON (`GET /api/tls`, `fw hub tls ca` with a running hub).
 pub fn summary(serving: Option<&TlsServing>) -> serde_json::Value {
     use serde_json::json;
     let Some(serving) = serving else {

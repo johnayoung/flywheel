@@ -1,6 +1,3 @@
-//! `fw hub start | stop | status | logs | install-service`: running the
-//! hub as a background daemon on this machine.
-
 use crate::cli::{
     HubArgs, Qr, StateDirArg, browse_host, mint_remote_code, resolve_state_dir, running_hub,
     show_login,
@@ -17,11 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub use crate::endpoint::EXIT_NOT_RUNNING;
-/// How long `status` (a health probe) and `start`'s report wait for the hub
-/// to answer: a hub that is alive but wedged must not stall them.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The state dir, absolute (the daemon runs from `/`) and created 0700.
 fn prepare_state_dir(state: &StateDirArg) -> Result<PathBuf, String> {
     let dir = resolve_state_dir(state)?;
     let dir = std::path::absolute(&dir).map_err(|e| format!("state dir {}: {e}", dir.display()))?;
@@ -30,12 +24,10 @@ fn prepare_state_dir(state: &StateDirArg) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// The URL a browser on this machine opens.
 fn local_url(info: &RuntimeInfo) -> String {
     format!("http://{}", browse_host(info.listen))
 }
 
-/// `3d 4h`, `2h 5m`, `4m 10s`, `9s`.
 pub fn human_duration(seconds: i64) -> String {
     let s = seconds.max(0);
     let (d, h, m, sec) = (s / 86_400, s % 86_400 / 3600, s % 3600 / 60, s % 60);
@@ -49,8 +41,6 @@ pub fn human_duration(seconds: i64) -> String {
         format!("{sec}s")
     }
 }
-
-// --- start ------------------------------------------------------------------
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct StartArgs {
@@ -93,7 +83,6 @@ fn start_daemon(args: &StartArgs, out: &mut dyn Write, err: &mut dyn Write) -> R
             err,
         ));
     }
-    // Refuse bad options here, not in a log nobody is reading.
     args.hub.public_url_origins()?;
     crate::cli::notice_legacy_state(&args.hub.state, err);
     let dir = prepare_state_dir(&args.hub.state)?;
@@ -121,8 +110,6 @@ fn start_daemon(args: &StartArgs, out: &mut dyn Write, err: &mut dyn Write) -> R
             exited = Some(status);
             return true;
         }
-        // Only the child writes a runtime file carrying its pid, and only
-        // once it holds the serve lock and listens.
         matches!(RuntimeInfo::read(&dir), Ok(Some(info)) if info.pid == pid)
     });
     let output = || {
@@ -158,8 +145,6 @@ fn start_daemon(args: &StartArgs, out: &mut dyn Write, err: &mut dyn Write) -> R
     );
     let _ = writeln!(out, "state dir: {}", dir.display());
     let _ = writeln!(out, "log: {} (`fw hub logs -f`)", log.display());
-    // The daemon's startup warnings (a non-loopback bind, from a flag or
-    // hub.toml) belong on this terminal too, not only in its log.
     for line in daemon::read_from(&log, offset)
         .unwrap_or_default()
         .lines()
@@ -167,7 +152,6 @@ fn start_daemon(args: &StartArgs, out: &mut dyn Write, err: &mut dyn Write) -> R
     {
         let _ = writeln!(err, "{line}");
     }
-    // A fresh hub runs exactly the sessions it restored.
     if let Ok(sessions) =
         Endpoint::local(&dir).and_then(|c| c.with_timeout(PROBE_TIMEOUT).blocking_sessions())
     {
@@ -182,8 +166,6 @@ fn start_daemon(args: &StartArgs, out: &mut dyn Write, err: &mut dyn Write) -> R
     Ok(0)
 }
 
-/// What a freshly started hub restored, and what it did not (with ids:
-/// names need not be unique).
 fn report_sessions(sessions: &[Value], out: &mut dyn Write, err: &mut dyn Write) {
     let name = |s: &Value| {
         s.get("name")
@@ -222,8 +204,6 @@ fn report_sessions(sessions: &[Value], out: &mut dyn Write, err: &mut dyn Write)
     }
 }
 
-// --- stop -------------------------------------------------------------------
-
 #[derive(Debug, clap::Args)]
 pub(crate) struct StopArgs {
     /// Seconds to wait for a graceful stop.
@@ -237,7 +217,6 @@ pub(crate) struct StopArgs {
     state: StateDirArg,
 }
 
-/// True once nothing holds the serve lock (the hub exited).
 fn lock_free(dir: &Path) -> bool {
     matches!(ServeLock::acquire(dir), Ok(Some(_)))
 }
@@ -263,8 +242,6 @@ fn stop_running(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    // Nothing is asked of the hub first: a wedged one would hold this up
-    // past --timeout. What it recorded is read back once it has exited.
     let signalled_at = Utc::now() - chrono::Duration::seconds(1);
     if let Err(e) = daemon::send_signal(info.pid, libc::SIGTERM) {
         return fail(
@@ -304,8 +281,6 @@ fn stop_running(
     }
 }
 
-/// Sessions a hub that just exited recorded stopped by its clean shutdown
-/// (at or after `since`): what its next start restores.
 #[cfg(unix)]
 fn recorded_for_restore(dir: &Path, since: chrono::DateTime<Utc>) -> usize {
     let Ok(bytes) = std::fs::read(dir.join(crate::state::STATE_FILE)) else {
@@ -342,8 +317,6 @@ fn stop_running(
     fail(err, "`fw hub stop` is supported on unix only")
 }
 
-// --- status -----------------------------------------------------------------
-
 #[derive(Debug, clap::Args)]
 pub(crate) struct StatusArgs {
     /// Print JSON.
@@ -353,8 +326,6 @@ pub(crate) struct StatusArgs {
     state: StateDirArg,
 }
 
-/// Count sessions by their state label (running / exited / stopped / not
-/// restored / gone).
 fn session_counts(sessions: &[Value]) -> Vec<(String, usize)> {
     let mut counts: Vec<(String, usize)> = Vec::new();
     for session in sessions {
@@ -407,8 +378,6 @@ pub(crate) fn status(args: &StatusArgs, out: &mut dyn Write, err: &mut dyn Write
         }
     };
     let counts = session_counts(&sessions);
-    // Which build serves (it changes under `fw hub upgrade`).
-    // (Asked over the handoff socket: unix only.)
     #[cfg(unix)]
     let (version, binary) = crate::handoff::describe_within(&dir, PROBE_TIMEOUT)
         .map_or((None, None), |d| (Some(d.version), d.binary));
@@ -479,8 +448,6 @@ pub(crate) fn status(args: &StatusArgs, out: &mut dyn Write, err: &mut dyn Write
     0
 }
 
-// --- logs -------------------------------------------------------------------
-
 #[derive(Debug, clap::Args)]
 pub(crate) struct LogsArgs {
     /// Keep printing what is appended (across rotations) until interrupted.
@@ -524,8 +491,6 @@ pub(crate) fn logs(args: &LogsArgs, out: &mut dyn Write, err: &mut dyn Write) ->
         Ok(()) => 0,
     }
 }
-
-// --- install-service --------------------------------------------------------
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct InstallServiceArgs {
@@ -576,11 +541,7 @@ fn write_service(args: &InstallServiceArgs, out: &mut dyn Write) -> Result<(), S
         "serve".to_owned(),
     ];
     argv.extend(args.hub.to_argv(&dir));
-    // Its output goes to the journal: no one-time login code there.
     argv.push("--no-login-code".to_owned());
-    // User services start with a minimal environment: carry over what
-    // sessions need to find the shell, the agent CLIs, and the flywheel
-    // home the `fw` verbs they run resolve.
     let env: Vec<(String, String)> = ["PATH", "SHELL", "FLYWHEEL_HOME"]
         .into_iter()
         .filter_map(|name| {

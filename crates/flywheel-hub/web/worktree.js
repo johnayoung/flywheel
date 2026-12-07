@@ -1,9 +1,3 @@
-// flywheel hub: sessions in sibling git worktrees. The new-session form's
-// "new worktree" fields (GET /api/worktrees/plan checks as you type), the
-// branch / changes / ahead badge under a session row, and the close
-// dialog that keeps or removes a worktree (GET /api/sessions/{id}/worktree,
-// DELETE /api/sessions/{id}?remove_worktree=true[&force=true]). app-base.js
-// creates it with its helpers.
 "use strict";
 
 window.FwHubWorktree = function (ctx) {
@@ -20,31 +14,27 @@ window.FwHubWorktree = function (ctx) {
   const launchError = $("#session-error");
 
   const form = {
-    folder: null, // the picked folder {path, git, missing}
-    seq: 0, // drops answers to superseded checks
+    folder: null,
+    seq: 0,
     timer: null,
     defaultBase: "",
-    blocked: false, // the last check found the worktree cannot be cut
+    blocked: false,
   };
 
   const { plural, pathTail } = window.FwHubFmt;
 
-  // `content`: text, or nodes.
   function setNote(content, tone) {
     note.replaceChildren(...(Array.isArray(content) ? content : content ? [content] : []));
     note.className = `wt-note${tone ? ` ${tone}` : ""}`;
   }
 
-  // A worktree path as a line of its own, cut from its start.
   const pathLine = (path) => el("code", { className: "path-tail", textContent: pathTail(path), title: path });
 
-  // Launch is held while the live check shows the worktree cannot be cut.
   function setBlocked(blocked) {
     form.blocked = !!blocked;
     launch.disabled = form.blocked;
   }
 
-  // The user changed a worktree field: an earlier Launch error is stale.
   function edited() {
     launchError.textContent = "";
   }
@@ -54,7 +44,6 @@ window.FwHubWorktree = function (ctx) {
     box.classList.toggle("on", toggle.checked);
   }
 
-  // The folder picked in the form changed (or the form opened).
   function setFolder(folder) {
     const changed = !form.folder || !folder || form.folder.path !== folder.path;
     form.folder = folder || null;
@@ -141,7 +130,6 @@ window.FwHubWorktree = function (ctx) {
     schedule(250);
   });
 
-  // The request's `worktree` (null when off); throws when it cannot be.
   function request() {
     if (!toggle.checked || toggle.disabled) return null;
     const task = taskInput.value.trim();
@@ -153,8 +141,6 @@ window.FwHubWorktree = function (ctx) {
     return base ? { task, base } : { task };
   }
 
-  // Turn the worktree fields on with `task` (a template that runs in a
-  // worktree), or off. False when the picked folder cannot have one.
   function use(on, task) {
     if (on && toggle.disabled) return false;
     toggle.checked = !!on;
@@ -169,10 +155,6 @@ window.FwHubWorktree = function (ctx) {
   const taskName = () => (toggle.checked ? taskInput.value.trim() : "");
   const blocked = () => form.blocked;
 
-  // --- badges --------------------------------------------------------------
-
-  // The branch line under a session row: branch, ahead/behind its base or
-  // upstream, changed and untracked files (from the hub's cache).
   function badge(session) {
     const git = session.git;
     const worktree = session.worktree;
@@ -213,8 +195,6 @@ window.FwHubWorktree = function (ctx) {
     );
   }
 
-  // --- close dialog --------------------------------------------------------
-
   const dialog = $("#dlg-close-wt");
   const removeButton = $("#cwt-remove");
   const forceBox = $("#cwt-force");
@@ -232,7 +212,6 @@ window.FwHubWorktree = function (ctx) {
 
   forceBox.addEventListener("change", syncRemove);
 
-  // Ask how to close a worktree session: null (cancel), or {remove, force}.
   function confirmClose(session) {
     const worktree = session.worktree;
     info = null;
@@ -296,12 +275,6 @@ window.FwHubWorktree = function (ctx) {
     });
   }
 
-  // The close checklist (GET /api/sessions/{id}/checklist: merged?,
-  // untracked files and sizes, target/ size, who else works there) and
-  // its choices, run as `fw hub close` runs them (POST
-  // /api/sessions/{id}/close: ended at rest, cleanups that lose nothing).
-  // Resolves {closed, forget}, {kill, remove} (it was busy and the user
-  // chose to hang it up), or null.
   const cl = $("#dlg-close");
   const size = (bytes, partial) => {
     const mib = bytes / (1024 * 1024);
@@ -333,7 +306,6 @@ window.FwHubWorktree = function (ctx) {
 
   function closeChecklist(session, change) {
     const id = session.id;
-    // An adopted worktree (a change) closes through its own routes.
     const readList = change
       ? () => api("POST", `/api/changes/${encodeURIComponent(change.id)}/close`, { dry_run: true })
       : () => api("GET", `/api/sessions/${encodeURIComponent(id)}/checklist`);
@@ -377,7 +349,6 @@ window.FwHubWorktree = function (ctx) {
           ? list.cannot_remove
           : list.removes_branch ? "its branch is deleted too (fully merged)" : "its branch is kept";
         buildClean.disabled = !!list.cannot_clean;
-        // Its own path is the dialog's first line: not again here.
         $("#cl-build-why").textContent = (list.cannot_clean || "").split(`${list.path}/`).join("").split(list.path).join("it");
         ok.disabled = false;
       },
@@ -403,7 +374,6 @@ window.FwHubWorktree = function (ctx) {
       } catch (error) {
         status.textContent = `${error.message}`;
         status.className = "cwt-state bad";
-        // Busy: it can still be hung up the old way.
         kill.hidden = !/at rest/.test(error.message);
         ok.disabled = false;
       }
@@ -419,9 +389,6 @@ window.FwHubWorktree = function (ctx) {
     });
   }
 
-  // Adopted worktrees (changes) of a workspace and the ones nothing
-  // tracks (GET /api/changes?untracked=1, read at most once a minute):
-  // a row each, Close for a change, Adopt for an untracked one.
   let changesSeen = { at: 0, view: null, asking: false };
   const worktreesOpen = new Set();
   function readChanges(rerender, now) {
@@ -481,8 +448,6 @@ window.FwHubWorktree = function (ctx) {
             },
           })
           : el("span", { className: "muted", textContent: "check out a branch to adopt" }));
-    // One quiet folded line, like the list's Resting: never a row per
-    // worktree until opened.
     const open = worktreesOpen.has(workspace.id);
     const words = [
       changes.length ? `${changes.length} adopted` : "",

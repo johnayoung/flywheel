@@ -1,26 +1,3 @@
-//! The build budget: one machine-wide compile-job pool every session the
-//! hub starts shares (`[build_budget]` in `hub.toml`, `fw hub budget`).
-//!
-//! The pool is a GNU make jobserver on a named FIFO under the state dir,
-//! filled with `jobs - 1` tokens. Every session gets `MAKEFLAGS` and
-//! `CARGO_MAKEFLAGS` naming it, so Cargo, `cc`, and `make` take a token
-//! per job instead of assuming they own the machine; each building cargo
-//! also holds one implicit slot of its own, so the ceiling is `jobs - 1`
-//! plus the cargo processes building at that moment. Test binaries are
-//! outside any jobserver: `RUST_TEST_THREADS` / `NEXTEST_TEST_THREADS`
-//! cap them per session. A variable already in the hub's environment
-//! wins; the jobserver pair goes together.
-//!
-//! A killed `rustc` takes its token with it. Whenever no process but the
-//! hub has the FIFO open, the hub drains it and refills it to exactly
-//! `jobs - 1` ([`BuildBudget::tick`]).
-//!
-//! Beside the pool the hub reads how loaded the machine is ([`pressure`]):
-//! a CPU budget cannot fix an I/O or memory bottleneck, so the readout
-//! names which one it is. A sample of both is recorded into telemetry
-//! (`budget.sample`, at most every [`SAMPLE_EVERY`] and only when it
-//! moved) and so forwarded to a collector with the rest.
-
 pub mod pressure;
 pub mod shared;
 
@@ -31,39 +8,27 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// The FIFO's name in the state dir.
 pub const FIFO_FILE: &str = "build-jobserver.fifo";
-/// How often the hub looks at the pool and the machine.
 pub const TICK: Duration = Duration::from_secs(2);
-/// The least time between two recorded samples.
 pub const SAMPLE_EVERY: Duration = Duration::from_secs(30);
-/// The hub event a sample is recorded as.
 pub const SAMPLE_EVENT: &str = "budget.sample";
-/// Upper bound of `build_budget.jobs` and `build_budget.test_threads`.
 pub const MAX_JOBS: usize = 4096;
-/// The variables a session gets, in the order they are set.
 pub const VARS: [&str; 4] = [
     "CARGO_MAKEFLAGS",
     "MAKEFLAGS",
     "RUST_TEST_THREADS",
     "NEXTEST_TEST_THREADS",
 ];
-/// The token byte written into the pool (GNU make's).
 const TOKEN: u8 = b'+';
 
-/// `[build_budget]` resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct BudgetConfig {
     pub enabled: bool,
-    /// The pool's size: `jobs - 1` tokens plus each cargo's own slot.
     pub jobs: usize,
-    /// `RUST_TEST_THREADS` / `NEXTEST_TEST_THREADS` per session.
     pub test_threads: usize,
 }
 
 impl BudgetConfig {
-    /// The defaults for a machine of `threads` hardware threads: `threads
-    /// - 2` jobs (at least 1), `max(2, threads / 4)` test threads.
     pub fn for_threads(threads: usize) -> Self {
         Self {
             enabled: true,
@@ -72,7 +37,6 @@ impl BudgetConfig {
         }
     }
 
-    /// Off: sessions see the environment they would without the feature.
     pub fn off() -> Self {
         Self {
             enabled: false,
@@ -81,7 +45,6 @@ impl BudgetConfig {
     }
 }
 
-/// This machine's hardware threads (as the process may use them).
 pub fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
 }
@@ -94,11 +57,6 @@ pub fn default_test_threads(threads: usize) -> usize {
     (threads / 4).max(2)
 }
 
-/// The variables the budget adds to a session's environment: each of
-/// `wanted` unless the session already gets it -- from the hub's own
-/// environment (`inherited`), or set explicitly (`explicit`). The
-/// jobserver pair goes together: either one inherited keeps both out, so
-/// a session never mixes two pools.
 pub fn session_env(
     wanted: &[(String, String)],
     inherited: impl Fn(&str) -> bool,
@@ -120,9 +78,6 @@ pub fn session_env(
         .collect()
 }
 
-/// The jobserver FIFO: created at the hub's start, kept open read-write by
-/// the hub (so it never reads end-of-file), never consumed from except to
-/// reset it.
 pub struct Pool {
     path: PathBuf,
     jobs: usize,
@@ -139,9 +94,6 @@ impl std::fmt::Debug for Pool {
 }
 
 impl Pool {
-    /// Open (making as needed) the FIFO at `path` for a pool of `jobs`.
-    /// It is filled only when no other process holds it: sessions a live
-    /// upgrade kept may be building from it.
     #[cfg(unix)]
     pub fn open(path: &Path, jobs: usize) -> io::Result<Self> {
         use std::os::unix::ffi::OsStrExt;
@@ -196,12 +148,10 @@ impl Pool {
         self.jobs
     }
 
-    /// The tokens a full pool holds.
     pub fn tokens(&self) -> usize {
         self.jobs - 1
     }
 
-    /// `-j<jobs> --jobserver-auth=fifo:<path>`.
     pub fn flags(&self) -> String {
         format!(
             "-j{} --jobserver-auth=fifo:{}",
@@ -210,7 +160,6 @@ impl Pool {
         )
     }
 
-    /// Tokens in the FIFO now, read without taking any (`FIONREAD`).
     #[cfg(unix)]
     pub fn free(&self) -> io::Result<usize> {
         use std::os::fd::AsRawFd;
@@ -227,7 +176,6 @@ impl Pool {
         Err(io::Error::new(io::ErrorKind::Unsupported, "no FIFO"))
     }
 
-    /// Drain the FIFO and put exactly [`Self::tokens`] back.
     pub fn refill(&self) -> io::Result<()> {
         use std::io::{Read, Write};
         let mut file = &self.file;
@@ -245,19 +193,14 @@ impl Pool {
     }
 }
 
-/// A process other than the hub with the pool's FIFO open.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Holder {
     pub pid: u32,
-    /// Its command name (`cargo`, `rustc`, `make`, ...).
     pub comm: String,
-    /// The hub session it runs in (its `FLYWHEEL_HUB_SESSION`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
 }
 
-/// Every process but `except` with `fifo` open, read from `/proc`; `None`
-/// where there is no `/proc` (holders unknown: the pool is never reset).
 pub fn holders(fifo: &Path, except: u32) -> Option<Vec<Holder>> {
     let entries = std::fs::read_dir("/proc").ok()?;
     let mut found = Vec::new();
@@ -294,7 +237,6 @@ pub fn holders(fifo: &Path, except: u32) -> Option<Vec<Holder>> {
     Some(found)
 }
 
-/// The hub session process `pid` runs in, from its environment.
 fn session_of(pid: u32) -> Option<String> {
     let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
     let prefix = format!("{}=", crate::report::SESSION_ENV);
@@ -304,42 +246,30 @@ fn session_of(pid: u32) -> Option<String> {
         .filter(|id| !id.is_empty())
 }
 
-/// One session's share of the pool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionUse {
-    /// `None`: processes outside any hub session (another tool, a
-    /// container a worker started).
     pub session: Option<String>,
-    /// Filled in by the hub from its records.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub cargo: usize,
     pub rustc: usize,
-    /// Every other process holding the pool (`make`, `cc`, build scripts).
     pub other: usize,
 }
 
-/// The pool now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PoolReading {
     pub path: PathBuf,
     pub jobs: usize,
     pub tokens: usize,
-    /// Tokens in the FIFO.
     pub free: usize,
-    /// Tokens taken plus one implicit slot per building cargo.
     pub in_use: usize,
-    /// Cargo processes holding the pool (each has one implicit slot).
     pub cargo: usize,
     pub rustc: usize,
-    /// The most jobs that can run now: tokens plus each cargo's slot.
     pub ceiling: usize,
-    /// `None`: holders cannot be read here (no `/proc`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sessions: Option<Vec<SessionUse>>,
 }
 
-/// Fold `free` tokens and `holders` into a reading of `pool`.
 pub fn read_pool(pool: &Pool, free: usize, holders: Option<&[Holder]>) -> PoolReading {
     let tokens = pool.tokens();
     let taken = tokens.saturating_sub(free);
@@ -382,25 +312,19 @@ pub fn read_pool(pool: &Pool, free: usize, holders: Option<&[Holder]>) -> PoolRe
     }
 }
 
-/// What `budget.sample` carries, and what `GET /api/budget` answers.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Reading {
     pub enabled: bool,
     pub jobs: usize,
     pub test_threads: usize,
     pub threads: usize,
-    /// `None` with the budget off, or when the FIFO could not be made.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool: Option<PoolReading>,
-    /// `None` where it cannot be read (not Linux), or before the first
-    /// window has passed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pressure: Option<Pressure>,
     pub constraint: Constraint,
 }
 
-/// A reading without the per-session breakdown, as recorded and
-/// forwarded (sessions are this hub's own business).
 pub fn sample_body(reading: &Reading) -> serde_json::Value {
     let mut reading = reading.clone();
     if let Some(pool) = &mut reading.pool {
@@ -409,9 +333,6 @@ pub fn sample_body(reading: &Reading) -> serde_json::Value {
     serde_json::to_value(&reading).unwrap_or(serde_json::Value::Null)
 }
 
-/// What decides whether a sample says something new: the pool's numbers
-/// and the constraint exactly, the gauges in coarse steps (10 points of
-/// CPU or I/O wait, a GiB of memory, swapping or not).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Shape {
     enabled: bool,
@@ -436,8 +357,6 @@ fn shape(reading: &Reading) -> Shape {
     }
 }
 
-/// When to record a sample: the first, then one that moved, at most one
-/// per `every`.
 #[derive(Debug)]
 pub struct Throttle {
     every: Duration,
@@ -449,8 +368,6 @@ impl Throttle {
         Self { every, last: None }
     }
 
-    /// Whether `reading`, taken at `now`, is recorded (and if so, it is
-    /// the one later readings are compared with).
     pub fn admit(&mut self, reading: &Reading, now: Instant) -> bool {
         let shape = shape(reading);
         let due = match &self.last {
@@ -470,8 +387,6 @@ struct Live {
     throttle: Throttle,
 }
 
-/// The hub's budget: its config, the pool (when on), and the machine
-/// readings the ticker keeps.
 pub struct BuildBudget {
     config: BudgetConfig,
     pool: Option<Pool>,
@@ -488,9 +403,6 @@ impl std::fmt::Debug for BuildBudget {
 }
 
 impl BuildBudget {
-    /// The budget for `config` in `state_dir`: its pool made and filled
-    /// when on. A pool that cannot be made is reported and left out
-    /// (sessions then start without it).
     pub fn open(state_dir: &Path, config: BudgetConfig, sample_every: Duration) -> Self {
         let pool = if config.enabled {
             match Pool::open(&state_dir.join(FIFO_FILE), config.jobs) {
@@ -505,7 +417,6 @@ impl BuildBudget {
         } else {
             None
         };
-        // The first window starts now: the ticker's first look has one.
         let mut sampler = Sampler::default();
         if config.enabled {
             sampler.sample();
@@ -529,13 +440,10 @@ impl BuildBudget {
         self.pool.as_ref()
     }
 
-    /// Whether the ticker runs: only with the budget on.
     pub fn ticks(&self) -> bool {
         self.config.enabled
     }
 
-    /// The four variables every session wants (none with the budget off
-    /// or without a pool; then test threads are left alone too).
     pub fn wanted_env(&self) -> Vec<(String, String)> {
         let Some(pool) = &self.pool else {
             return Vec::new();
@@ -550,8 +458,6 @@ impl BuildBudget {
         ]
     }
 
-    /// What this session adds to `explicit` (its spawn's own variables):
-    /// see [`session_env`].
     pub fn env_for(&self, explicit: &[(String, String)]) -> Vec<(String, String)> {
         session_env(
             &self.wanted_env(),
@@ -564,9 +470,6 @@ impl BuildBudget {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// One look: the machine's pressure since the last, and the pool
-    /// reset when nobody holds it and tokens went missing (or extra). The
-    /// reading, and whether it is due to be recorded.
     pub fn tick(&self) -> (Reading, bool) {
         let pressure = {
             let mut live = self.live();
@@ -591,8 +494,6 @@ impl BuildBudget {
         (reading, due)
     }
 
-    /// A reading now: the pool as it is, the pressure the ticker last
-    /// measured (with the budget off, measured now over `window`).
     pub fn read(&self, window: Duration) -> Reading {
         let pressure = if self.ticks() {
             self.live().pressure.clone()

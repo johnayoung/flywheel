@@ -1,13 +1,3 @@
-//! Cross-agent handoff and review pairing end to end: real hubs on
-//! 127.0.0.1:0 over a real git repo, with stand-in `claude` and `codex`
-//! CLIs in real PTYs that record their argv, working directory, and the
-//! exact bytes typed into them (raw mode, bracketed paste on, as the real
-//! TUIs run). A handoff's provenance header, fence, and truncation notice
-//! arrive byte for byte; the reviewer launches as the other kind,
-//! read-only, in the author's worktree, and its findings go back; the
-//! pairing survives a restart and shows in `fw hub ls`; and a handoff
-//! crosses machines through the proxy.
-
 use crate::support;
 
 use flywheel_hub::agent::claude_project_dir_name;
@@ -45,10 +35,6 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-/// A stand-in agent CLI `name` writing into `log`: per hub session, its
-/// working directory (`<name>-<session>.cwd`), argv (NUL-separated,
-/// `.argv`), and every byte typed into it (`.in`), in raw mode with
-/// bracketed paste enabled.
 fn fake_agent(bin: &Path, log: &Path, name: &str) -> PathBuf {
     let path = bin.join(name);
     support::write_script(
@@ -74,8 +60,6 @@ struct TestHub {
 }
 
 impl TestHub {
-    /// A hub over `<tmp>/code/app` (main, one commit); `codex` installed
-    /// only when asked.
     async fn start(codex: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -139,7 +123,6 @@ impl TestHub {
         self.root.join("state").to_string_lossy().into_owned()
     }
 
-    /// Record this server as the state dir's running hub, for the CLI.
     fn as_running(&self) {
         assert!(
             ServeLock::acquire(&self.root.join("state"))
@@ -230,8 +213,6 @@ impl TestHub {
         )
     }
 
-    /// Wait until agent `name`'s session `sid` started and enabled
-    /// bracketed paste; its argv and working directory.
     async fn started(&self, name: &str, sid: &str) -> (Vec<String>, PathBuf) {
         let base = self.root.join(format!("log/{name}-{sid}"));
         let input = base.with_extension("in");
@@ -276,7 +257,6 @@ impl TestHub {
     }
 }
 
-/// What a paste of `text` then Enter types into a bracketed-paste program.
 fn pasted(text: &str) -> String {
     format!(
         "\x1b[200~{}\x1b[201~\r",
@@ -284,7 +264,6 @@ fn pasted(text: &str) -> String {
     )
 }
 
-/// Wait until `name`'s session `sid` was typed exactly `want` (so far).
 async fn typed(root: &Path, name: &str, sid: &str, want: &str) {
     let path = root.join(format!("log/{name}-{sid}.in"));
     let deadline = Instant::now() + WAIT;
@@ -303,7 +282,6 @@ async fn typed(root: &Path, name: &str, sid: &str, want: &str) {
     }
 }
 
-/// The next lifecycle event `name`'s payload.
 async fn lifecycle(events: &mut broadcast::Receiver<HubEvent>, name: &str) -> Value {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -333,7 +311,6 @@ async fn run_cli(args: &[&str]) -> (i32, String, String) {
         .unwrap()
 }
 
-/// Commit `files` in `dir`.
 fn commit(dir: &Path, files: &[(&str, &str)], message: &str) {
     for (path, text) in files {
         std::fs::write(dir.join(path), text).unwrap();
@@ -352,8 +329,6 @@ fn append(path: &Path, line: &Value) {
     writeln!(file, "{line}").unwrap();
 }
 
-/// Claude Code's transcript of hub session `session` (its conversation
-/// id) running in `cwd`.
 fn claude_transcript(root: &Path, session: &Value) -> PathBuf {
     let cwd = PathBuf::from(session["cwd"].as_str().unwrap());
     root.join("claude-config/projects")
@@ -392,7 +367,6 @@ async fn handoffs_reach_another_agent_exactly_under_their_provenance() {
     hub.started("codex", &codex).await;
     assert_eq!(worktree, hub.root.join("code/app.worktrees/feat"));
 
-    // A selection, fenced past the backticks in it, under its header.
     let selection = "cargo test\n  two  spaces ```inline```\n";
     let composed = hub
         .post(
@@ -406,7 +380,6 @@ async fn handoffs_reach_another_agent_exactly_under_their_provenance() {
     assert_eq!(composed["prompt"], want);
     assert_eq!(composed["truncated"], false);
     assert_eq!(composed["from"]["branch"], "feat");
-    // Edited before sending: what arrives is the edit, exactly.
     let edited = format!("{want}\nPlease run it.");
     let delivered = hub
         .post(
@@ -429,7 +402,6 @@ async fn handoffs_reach_another_agent_exactly_under_their_provenance() {
     assert_eq!(event["source"], "selection");
     assert_eq!(event["bytes"], edited.len());
 
-    // The branch diff, cut to the cap with a notice.
     let big: String = (0..400).map(|i| format!("line {i}\n")).collect();
     commit(&worktree, &[("big.txt", &big)], "big");
     let diff = hub
@@ -456,7 +428,6 @@ async fn handoffs_reach_another_agent_exactly_under_their_provenance() {
         "{prompt}"
     );
     assert!(!prompt.contains("line 399"));
-    // One file of it.
     commit(&worktree, &[("small.txt", "x\n")], "small");
     let one = hub
         .post(
@@ -467,11 +438,8 @@ async fn handoffs_reach_another_agent_exactly_under_their_provenance() {
     let one = one["prompt"].as_str().unwrap();
     assert!(one.contains("+x\n") && !one.contains("big.txt"), "{one}");
 
-    // The last suggested command, through the CLI.
     hub.as_running();
     let transcript = claude_transcript(&hub.root, &hub.session(&claude).await);
-    // Asked before the agent has written anything: nothing yet (and the
-    // hub has now looked for the transcript and missed it).
     let (status, why) = hub
         .refused(
             &format!("/api/sessions/{claude}/handoff/compose"),
@@ -494,15 +462,11 @@ async fn handoffs_reach_another_agent_exactly_under_their_provenance() {
         why,
         format!("message 0 of {claude_name}'s transcript not found")
     );
-    // The agent's first reply creates the transcript; a handoff right
-    // after it reads it then, not at the hub's next poll.
     assert!(!transcript.exists());
     append(
         &transcript,
         &claude_line("u1", "assistant", "Run:\n```bash\nmake check\n```"),
     );
-    // The transcript is tailed once a second (no hook report here): the
-    // block is read before the handoff names it, however slow the box.
     let deadline = Instant::now() + WAIT;
     loop {
         let listed = hub.get(&format!("/api/sessions/{claude}/commands")).await;
@@ -532,7 +496,6 @@ async fn handoffs_reach_another_agent_exactly_under_their_provenance() {
     let header = format!("From {claude_name} on feat: the last command it suggested");
     sent.push_str(&pasted(&format!("{header}\n\n```bash\nmake check\n```\n")));
     typed(&hub.root, "codex", &codex, &sent).await;
-    // A transcript message by index (the search hit's / viewer's).
     let (code, out, err) = run_cli(&[
         "handoff",
         &claude,
@@ -551,7 +514,6 @@ async fn handoffs_reach_another_agent_exactly_under_their_provenance() {
             "From {claude_name} on feat: a reply from its transcript\n\n````text\nRun:\n```bash\nmake check\n```\n````\n"
         )
     );
-    // A message that is not there names the session, not its id.
     let (status, why) = hub
         .refused(
             &format!("/api/sessions/{claude}/handoff/compose"),
@@ -563,12 +525,10 @@ async fn handoffs_reach_another_agent_exactly_under_their_provenance() {
         why,
         format!("message 999 of {claude_name}'s transcript not found")
     );
-    // A suggested command goes in its copyable form: no `$ ` prompt.
     append(
         &transcript,
         &claude_line("u2", "assistant", "Then:\n```sh\n$ cargo test\n```"),
     );
-    // Read at once: the compose catches the transcript up itself.
     let last = hub
         .post(
             &format!("/api/sessions/{claude}/handoff/compose"),
@@ -579,7 +539,6 @@ async fn handoffs_reach_another_agent_exactly_under_their_provenance() {
         last["prompt"],
         format!("{header}\n\n```sh\ncargo test\n```\n")
     );
-    // A selection from a file, the CLI's way.
     let file = hub.root.join("sel.txt");
     std::fs::write(&file, "picked\n").unwrap();
     let (code, _, err) = run_cli(&[
@@ -598,8 +557,6 @@ async fn handoffs_reach_another_agent_exactly_under_their_provenance() {
     )));
     typed(&hub.root, "codex", &codex, &sent).await;
 
-    // Refusals: a shell target, the source itself, empty content, a cap
-    // out of bounds, nothing suggested.
     let (status, why) = hub
         .refused(
             &format!("/api/sessions/{shell}/handoff"),
@@ -647,12 +604,9 @@ async fn handoffs_reach_another_agent_exactly_under_their_provenance() {
     .await;
     assert_eq!(code, 1);
     assert!(err.contains("the session it comes from"), "{err}");
-    // Nothing else reached the target.
     tokio::time::sleep(Duration::from_millis(200)).await;
     typed(&hub.root, "codex", &codex, &sent).await;
 
-    // Claude's work gets a Codex reviewer: no approvals, read-only
-    // sandbox, in the worktree, the diff in its prompt.
     let launched = hub
         .post(
             &format!("/api/sessions/{claude}/review/reviewer"),
@@ -682,7 +636,6 @@ async fn a_review_goes_to_the_other_kind_read_only_and_its_findings_come_back() 
     let hub = TestHub::start(true).await;
     let mut events = hub.hub.subscribe();
     let wid = hub.workspace().await;
-    // Codex work in a worktree: the reviewer is Claude.
     let (author, author_name) = hub
         .spawn(json!({ "workspace_id": wid, "kind": "codex", "worktree": { "task": "fix" } }))
         .await;
@@ -744,14 +697,12 @@ async fn a_review_goes_to_the_other_kind_read_only_and_its_findings_come_back() 
     assert_eq!(event["reviewer"]["review_of"], author.as_str());
     assert_eq!(event["reused"], false);
 
-    // Paired on both records.
     let a = hub.session(&author).await;
     let r = hub.session(&reviewer).await;
     assert_eq!(a["reviewer"], reviewer.as_str());
     assert_eq!(r["review_of"], author.as_str());
     assert_eq!(r["launch"]["permission_mode"], "plan");
 
-    // Its answer, read back from its transcript.
     let findings = hub
         .get(&format!("/api/sessions/{author}/review/findings"))
         .await;
@@ -761,8 +712,6 @@ async fn a_review_goes_to_the_other_kind_read_only_and_its_findings_come_back() 
     let reply =
         "1. lib.rs:1 returns 41, not 42.\n\n```sh\ncargo test answer\n```\n\nVerdict: fix it.";
     append(&transcript, &claude_line("r1", "assistant", reply));
-    // (A transcript looked for and not found is looked for again within
-    // seconds.)
     let deadline = Instant::now() + WAIT;
     let findings = loop {
         let findings = hub
@@ -806,7 +755,6 @@ async fn a_review_goes_to_the_other_kind_read_only_and_its_findings_come_back() 
     assert_eq!(event["source"], "review_findings");
     assert_eq!(event["from"]["session_id"], reviewer.as_str());
 
-    // Asking again reuses the running reviewer: the new prompt is pasted.
     let again = hub
         .post(
             &format!("/api/sessions/{author}/review/reviewer"),
@@ -823,7 +771,6 @@ async fn a_review_goes_to_the_other_kind_read_only_and_its_findings_come_back() 
     )
     .await;
 
-    // `fw hub ls` shows the pair.
     let (code, out, err) = run_cli(&["ls", "--state-dir", &hub.state_dir()]).await;
     assert_eq!(code, 0, "{err}");
     assert!(
@@ -831,7 +778,6 @@ async fn a_review_goes_to_the_other_kind_read_only_and_its_findings_come_back() 
         "{out}"
     );
     assert!(out.contains(&format!("(reviews {author_name})")), "{out}");
-    // A reviewer's own worktree removal is the author's to make.
     let (status, body) = hub
         .call(
             reqwest::Method::DELETE,
@@ -841,7 +787,6 @@ async fn a_review_goes_to_the_other_kind_read_only_and_its_findings_come_back() 
         .await;
     assert!(!status.is_success(), "{body}");
 
-    // The pairing survives a restart.
     let (dir, root) = hub.shutdown().await;
     let hub = TestHub::open(dir, root, true).await;
     let a = hub.session(&author).await;
@@ -852,7 +797,6 @@ async fn a_review_goes_to_the_other_kind_read_only_and_its_findings_come_back() 
         .get(&format!("/api/sessions/{author}/review/findings"))
         .await;
     assert_eq!(findings["reply"], reply);
-    // Closing the author takes its reviewer with it.
     let (status, body) = hub
         .call(
             reqwest::Method::DELETE,
@@ -869,8 +813,6 @@ async fn a_review_goes_to_the_other_kind_read_only_and_its_findings_come_back() 
 async fn without_codex_a_claude_author_gets_a_claude_reviewer() {
     let hub = TestHub::start(false).await;
     let wid = hub.workspace().await;
-    // A cheap model on purpose: its reviewer (the same kind) keeps it
-    // instead of the user's default model.
     let (author, _) = hub
         .spawn(json!({
             "workspace_id": wid, "kind": "claude", "model": "haiku",
@@ -949,7 +891,6 @@ async fn a_handoff_crosses_machines_through_the_proxy() {
         .await;
     a.started("claude", &source).await;
 
-    // A registers B with a peer credential B minted.
     let issued = b.post("/api/peers", json!({ "name": "hub-a" })).await;
     let base = format!("http://{}", b.addr);
     a.post(
@@ -958,7 +899,6 @@ async fn a_handoff_crosses_machines_through_the_proxy() {
     )
     .await;
 
-    // Composed on A (naming its machine), delivered on B through A's proxy.
     let composed = a
         .post(
             &format!("/api/sessions/{source}/handoff/compose"),
@@ -990,7 +930,6 @@ async fn a_handoff_crosses_machines_through_the_proxy() {
     assert_eq!(event["from"]["machine"], host.as_str());
     assert_eq!(event["from"]["session_id"], source.as_str());
 
-    // The CLI: FROM on A, TO on machine b.
     a.as_running();
     let file = a.root.join("sel.txt");
     std::fs::write(&file, "by cli\n").unwrap();
@@ -1016,7 +955,6 @@ async fn a_handoff_crosses_machines_through_the_proxy() {
     )));
     typed(&b.root, "codex", &target, &sent).await;
 
-    // And back: FROM on machine b (--machine), TO on this hub (`local`).
     std::fs::write(&file, "from b\n").unwrap();
     let (code, out, err) = run_cli(&[
         "handoff",
@@ -1060,7 +998,6 @@ async fn asking_twice_at_once_starts_one_reviewer_and_a_new_kind_replaces_it() {
     let (_, worktree) = hub.started("codex", &author).await;
     commit(&worktree, &[("d.txt", "d\n")], "d");
 
-    // A double click: two requests at once, one reviewer.
     let path = format!("/api/sessions/{author}/review/reviewer");
     let (one, two) = tokio::join!(hub.post(&path, json!({})), hub.post(&path, json!({})));
     let first = one["reviewer"]["id"].as_str().unwrap().to_owned();
@@ -1091,7 +1028,6 @@ async fn asking_twice_at_once_starts_one_reviewer_and_a_new_kind_replaces_it() {
     };
     assert_eq!(reviewers(&list), vec![first.clone()]);
 
-    // Another kind replaces it: the first is closed, the pair is one-to-one.
     let codex = hub.post(&path, json!({ "kind": "codex" })).await;
     assert_eq!(codex["reused"], false);
     assert_eq!(codex["replaced"]["id"], first.as_str());
@@ -1118,8 +1054,6 @@ async fn asking_twice_at_once_starts_one_reviewer_and_a_new_kind_replaces_it() {
     assert_eq!(out.matches("(reviews ").count(), 1, "{out}");
     assert!(out.contains(&format!("(reviews {author_name})")), "{out}");
 
-    // After a restart without a conversation to resume, Codex comes back
-    // as a plain shell: a handoff to it says why and what to do.
     let (dir, root) = hub.shutdown().await;
     let hub = TestHub::open(dir, root, true).await;
     let a = hub.session(&author).await;

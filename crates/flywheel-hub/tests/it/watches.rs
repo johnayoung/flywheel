@@ -1,10 +1,3 @@
-//! Watches end to end over a real hub on 127.0.0.1:0, stand-in `claude`s
-//! in real PTYs driven the way Claude Code's hooks drive them: a lead
-//! watches the sessions it started; their finished turns, coming together,
-//! are queued into the lead as one prompt (later ones joining it while it
-//! waits), typed in once the lead's turn is over; the watch ends with its
-//! lead.
-
 use crate::support;
 
 use flywheel_hub::report::{self, Report};
@@ -20,11 +13,8 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep};
 
 const WAIT: Duration = Duration::from_secs(60);
-/// The quiet window these hubs use (`queue.typing_quiet`).
 const QUIET: Duration = Duration::from_secs(2);
 
-/// A stand-in `claude`: per hub session, its environment (`.env`) and
-/// every byte typed into it (`.in`), in raw mode with bracketed paste.
 fn fake_claude(bin: &Path, log: &Path) -> PathBuf {
     let path = bin.join("claude");
     support::write_script(
@@ -141,7 +131,6 @@ impl TestHub {
         session["id"].as_str().unwrap().to_owned()
     }
 
-    /// A stand-in claude session, up.
     async fn claude(&self, workspace: &str, name: &str) -> Agent {
         let id = self.session(workspace, "claude", name).await;
         let agent = Agent {
@@ -170,7 +159,6 @@ impl TestHub {
     }
 }
 
-/// One stand-in agent session.
 struct Agent {
     id: String,
     log: PathBuf,
@@ -203,7 +191,6 @@ impl Agent {
         }
     }
 
-    /// Run the hook for `event` the way Claude Code does.
     async fn fire(&self, event: &str, detail: Option<&str>) {
         let env = self.env().await;
         report::send(
@@ -220,7 +207,6 @@ impl Agent {
         .unwrap();
     }
 
-    /// [`Agent::fire`] with the hook's JSON payload.
     async fn fire_with(&self, event: &str, payload: Value) {
         let env = self.env().await;
         report::send(
@@ -246,8 +232,6 @@ async fn queue_of(t: &TestHub, sid: &str) -> Value {
     t.get(&format!("/api/sessions/{sid}/queue")).await
 }
 
-/// The pending items a watch queued for `sid`, once there are some whose
-/// text holds `want` lines.
 async fn watch_items(t: &TestHub, sid: &str, lines: usize) -> Vec<Value> {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -307,7 +291,6 @@ async fn a_lead_is_woken_once_for_children_finishing_together() {
         child.fire("SessionStart", None).await;
         children.push(child);
     }
-    // A shell is not woken: a watch is for agents.
     let shell = t.session(&ws, "shell", "sh").await;
     let (status, refused) = t
         .call(
@@ -328,7 +311,6 @@ async fn a_lead_is_woken_once_for_children_finishing_together() {
     assert_eq!(watch["owner"], lead.id.as_str());
     assert_eq!(watch["filter"]["children"], lead.id.as_str());
     assert_eq!(watch["pace_secs"], 30);
-    // Two finish: held for the pace, nothing queued yet.
     for child in &children[..2] {
         child.fire("UserPromptSubmit", None).await;
         child.fire("Stop", None).await;
@@ -339,7 +321,6 @@ async fn a_lead_is_woken_once_for_children_finishing_together() {
         queue["items"].as_array().unwrap().is_empty(),
         "finished turns wait for the pace: {queue}"
     );
-    // The third asks: the lead is woken at once, the held two with it.
     children[2].fire("UserPromptSubmit", None).await;
     children[2]
         .fire_with(
@@ -362,8 +343,6 @@ async fn a_lead_is_woken_once_for_children_finishing_together() {
         assert!(text.contains(&format!(" {name} (")), "{text}");
     }
     assert!(text.contains("-> done"), "{text}");
-    // One more while it waits joins the same prompt: c1's newer finished
-    // turn replaces its older one (a lead needs each child's latest).
     children[0].fire("UserPromptSubmit", None).await;
     children[0]
         .fire_with(
@@ -393,12 +372,10 @@ async fn a_lead_is_woken_once_for_children_finishing_together() {
     let listed = t.get(&format!("/api/watches?session={}", lead.id)).await;
     assert_eq!(listed["watches"][0]["fired"], 1, "{listed}");
     assert_eq!(listed["watches"][0]["events"], 4, "{listed}");
-    // The queue shows it armed.
     assert_eq!(
         queue_of(&t, &lead.id).await["watches"][0]["id"],
         watch["id"]
     );
-    // The lead's turn ends: the prompt is typed in, once.
     lead.fire("Stop", None).await;
     let deadline = Instant::now() + WAIT;
     while !String::from_utf8_lossy(&lead.typed()).contains("review them.") {
@@ -407,7 +384,6 @@ async fn a_lead_is_woken_once_for_children_finishing_together() {
     }
     let typed = String::from_utf8_lossy(&lead.typed()).to_string();
     assert_eq!(typed.matches("review them.").count(), 1, "{typed}");
-    // The watch ends with its lead.
     let (status, _) = t
         .call(
             reqwest::Method::DELETE,
@@ -435,8 +411,6 @@ async fn five_hundred_children_finishing_at_once_are_one_prompt() {
                 "prompt": "Batch done.", "window_secs": 2, "pace_secs": 0 }),
     )
     .await;
-    // Five hundred children the lead opened (their reports, as captured
-    // runs would send them), finishing within a second.
     let telemetry = t.hub.telemetry();
     let ts = now_ms();
     for n in 0..500 {
@@ -467,7 +441,6 @@ async fn five_hundred_children_finishing_at_once_are_one_prompt() {
     assert!(text.len() < 16 * 1024, "{} bytes", text.len());
 }
 
-/// The state a session shows (`agent.state`).
 async fn shown(t: &TestHub, sid: &str) -> Value {
     t.get("/api/sessions").await["sessions"]
         .as_array()
@@ -524,14 +497,12 @@ async fn a_started_child_reports_by_its_closing_message_and_holds_its_lead() {
         .await;
     t.status_is(&child.id, "working").await;
 
-    // Starting it armed the lead's children watch.
     let listed = t.get(&format!("/api/watches?session={}", lead.id)).await;
     let watches = listed["watches"].as_array().unwrap();
     assert_eq!(watches.len(), 1, "{listed}");
     assert_eq!(watches[0]["filter"]["children"], lead.id.as_str());
     assert_eq!(watches[0]["prompt"], DEFAULT_CHILDREN_PROMPT);
     let armed = watches[0]["id"].clone();
-    // Arming the same filter again replaces its prompt: still one watch.
     t.post(
         "/api/watches",
         json!({ "owner": lead.id, "filter": DEFAULT_CHILDREN_FILTER, "prompt": "Mine.",
@@ -545,7 +516,6 @@ async fn a_started_child_reports_by_its_closing_message_and_holds_its_lead() {
     assert_eq!(watches[0]["prompt"], "Mine.");
     assert_eq!(watches[0]["pace_secs"], 0, "re-arming sets its pace");
 
-    // The lead's turn ends while its child works: it waits, not done.
     lead.fire_with(
         "Stop",
         json!({ "last_assistant_message": "Waiting on c1." }),
@@ -553,8 +523,6 @@ async fn a_started_child_reports_by_its_closing_message_and_holds_its_lead() {
     .await;
     shown_is(&t, &lead.id, "background").await;
 
-    // The child finishes: its closing message reaches the lead in full,
-    // and the lead, waiting on nobody now, is done.
     let report = "Outcome: shipped.\nbranch c1 at abc123\nNeeds: review.";
     child
         .fire_with("Stop", json!({ "last_assistant_message": report }))
@@ -576,8 +544,6 @@ async fn a_started_child_reports_by_its_closing_message_and_holds_its_lead() {
     shown_is(&t, &lead.id, "done").await;
 }
 
-/// Send `event` for `agent` the way its hook does; what the hub hands
-/// back to the agent.
 async fn hook_context(agent: &Agent, event: &str, payload: Value) -> Option<String> {
     let env = agent.env().await;
     report::send(
@@ -620,7 +586,6 @@ async fn a_compacted_lead_gets_its_children_watches_and_ask_back() {
         log: t.root.join("log"),
     };
     child.fire("SessionStart", None).await;
-    // The lead asked the operator something before its context filled.
     lead.fire_with("UserPromptSubmit", json!({ "prompt": "lead" }))
         .await;
     lead.fire_with(
@@ -630,14 +595,12 @@ async fn a_compacted_lead_gets_its_children_watches_and_ask_back() {
     .await;
     t.status_is(&lead.id, "done").await;
 
-    // A fresh start or a resume gets nothing: its context is whole.
     for source in ["startup", "resume"] {
         assert_eq!(
             hook_context(&lead, "SessionStart", json!({ "source": source })).await,
             None
         );
     }
-    // Its watch's standing instruction went stale: the operator rewrites it.
     let watch = t.get(&format!("/api/watches?session={}", lead.id)).await["watches"][0]["id"]
         .as_str()
         .unwrap()
@@ -659,7 +622,6 @@ async fn a_compacted_lead_gets_its_children_watches_and_ask_back() {
         )
         .await;
     assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
-    // After a compaction the hub says what it owns, exactly.
     let brief = hook_context(&lead, "SessionStart", json!({ "source": "compact" }))
         .await
         .expect("a compacted session gets a brief");
@@ -679,7 +641,6 @@ async fn a_compacted_lead_gets_its_children_watches_and_ask_back() {
     );
     assert!(brief.contains("pace 300s"), "{brief}");
     assert!(brief.contains("Should I deploy 665691e6?"), "{brief}");
-    // A worker with nothing of its own still learns to reload its tools.
     let alone = hook_context(&child, "SessionStart", json!({ "source": "compact" }))
         .await
         .unwrap();

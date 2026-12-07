@@ -1,34 +1,10 @@
-//! Folding a session's events into what it is doing now.
-//!
-//! [`SessionState::apply`] is the one reducer: it runs where an event was
-//! observed (and there names the work item the event belongs to) and again
-//! on a collector the event was forwarded to, so both hold the same state.
-//! The state is small and bounded ([`MAX_WORK`] work items, [`MAX_PLAN`]
-//! plan items a plan) and is saved whole, so a restarted hub resumes
-//! without replaying the log.
-//!
-//! The **work tree** is what the session is working on, seen two ways:
-//!
-//! * observed: each prompt is a turn; each subagent a turn spawned hangs
-//!   under it; every tool call counts on the item it ran in. This needs
-//!   nothing from the agent.
-//! * declared: the agent's own plan (its todo list, its task tools, Codex's
-//!   plan, the hub's progress tool), per agent, diffed on every rewrite so
-//!   a changed plan shows as a revision. A declared status is the agent's
-//!   claim: it is shown beside the observed calls, never instead of them.
-
 use super::ask::{self, Ask};
 use super::event::{AskKind, Event, ItemStatus, Outcome, PlanStep, SessionLinks, WaitReason, What};
 use serde::{Deserialize, Serialize};
 
-/// Work items (turns and subagents) kept per session; the oldest finished
-/// ones go first. Older turns stay in the event log.
 pub const MAX_WORK: usize = 240;
-/// Items kept of one plan.
 pub const MAX_PLAN: usize = 200;
-/// Tool calls tracked as running at once (a lost finish must not grow it).
 const MAX_OPEN: usize = 64;
-/// The tools an agent declares its plan with.
 const PLAN_TOOLS: &[&str] = &[
     super::claude::PROGRESS_TOOL,
     "TodoWrite",
@@ -36,8 +12,6 @@ const PLAN_TOOLS: &[&str] = &[
     "TaskUpdate",
     "update_plan",
 ];
-/// Whether a call is the flywheel hub's own tool or a plan update: no work
-/// of the turn's own (an acknowledgement may message, or update its plan).
 fn is_hub_tool(name: &str) -> bool {
     PLAN_TOOLS.contains(&name)
         || name.starts_with("mcp__flywheel__")
@@ -45,20 +19,15 @@ fn is_hub_tool(name: &str) -> bool {
         || name.starts_with("flywheel.")
 }
 
-/// Whether a start's source means a new agent process (Claude Code's
-/// `startup` and `resume`), not the same one going on (`clear`, `compact`).
 fn new_process(source: Option<&str>) -> bool {
     matches!(source, Some("startup" | "resume"))
 }
 
-/// Tools that spawn a subagent.
 const SPAWNING: &[&str] = &["Agent", "Task"];
 
-/// What a work item is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkSource {
-    /// One prompt and the work it started.
     Turn,
     Subagent,
 }
@@ -69,11 +38,9 @@ pub enum WorkStatus {
     Active,
     Done,
     Failed,
-    /// Cut short: a new prompt arrived, or the session ended.
     Cancelled,
 }
 
-/// A turn or a subagent: one node of the observed work tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkItem {
     pub id: String,
@@ -82,32 +49,25 @@ pub struct WorkItem {
     pub source: WorkSource,
     pub title: String,
     pub status: WorkStatus,
-    /// A subagent's id, once the agent reported it started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
-    /// A subagent's type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     pub started: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished: Option<i64>,
-    /// Tool calls started in it.
     #[serde(default)]
     pub tools: u32,
     #[serde(default)]
     pub tool_errors: u32,
-    /// Time its finished calls took.
     #[serde(default)]
     pub tool_ms: u64,
-    /// Tokens a subagent used, when the agent said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,
-    /// The call it is in now (`name: summary`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doing: Option<String>,
 }
 
-/// One item of a declared plan.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlanEntry {
     pub id: String,
@@ -117,22 +77,16 @@ pub struct PlanEntry {
     pub started: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished: Option<i64>,
-    /// Tool calls made while it was the active item.
     #[serde(default)]
     pub tools: u32,
 }
 
-/// An agent's declared plan.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
-    /// Whose it is (`None`: the main agent's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     pub source: String,
-    /// Bumped whenever the items themselves change (added, dropped,
-    /// reordered), not when only their statuses do.
     pub revision: u32,
-    /// What the last revision added and dropped.
     #[serde(default)]
     pub added: u32,
     #[serde(default)]
@@ -188,7 +142,6 @@ struct Wait {
     tool: Option<String>,
 }
 
-/// How full the context window is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Context {
     pub used: u64,
@@ -198,7 +151,6 @@ pub struct Context {
     pub at: i64,
 }
 
-/// Token and cost totals.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Totals {
     pub input: u64,
@@ -210,7 +162,6 @@ pub struct Totals {
     pub at: i64,
 }
 
-/// One rate-limit window's gauge.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RateWindow {
     pub window: String,
@@ -220,12 +171,10 @@ pub struct RateWindow {
     pub at: i64,
 }
 
-/// Everything known about one session, folded from its events.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SessionState {
     pub host: String,
     pub session: String,
-    /// The last event applied.
     pub seq: u64,
     #[serde(default)]
     harness: Option<String>,
@@ -239,7 +188,6 @@ pub struct SessionState {
     dir: Option<String>,
     #[serde(default)]
     links: SessionLinks,
-    /// The session that took this one's work over.
     #[serde(default)]
     continued_by: Option<String>,
     #[serde(default)]
@@ -250,30 +198,20 @@ pub struct SessionState {
     ended: bool,
     #[serde(default)]
     turns: u32,
-    /// The running turn's work item.
     #[serde(default)]
     turn: Option<String>,
     #[serde(default)]
     last_turn_failed: bool,
-    /// Since when no turn runs (the agent awaits the next prompt).
     #[serde(default)]
     idle_since: Option<i64>,
     #[serde(default)]
     awaiting_ms: u64,
     #[serde(default)]
     wait: Option<Wait>,
-    /// What the session asks the operator for: declared during the
-    /// running turn, or held since the last one ended on it.
     #[serde(default)]
     ask: Option<Ask>,
-    /// An ask set aside while a relayed prompt's turn runs (a worker's
-    /// report, a watch): still the operator's to answer, back when that
-    /// turn ends.
     #[serde(default)]
     held: Option<Ask>,
-    /// The running turn answers a no-reply message (`fyi`) from this
-    /// session and has done no work yet: ending so, it is only an
-    /// acknowledgement (its `turn.finished` names the sender `quiet_for`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fyi_from: Option<String>,
     #[serde(default)]
@@ -306,28 +244,18 @@ pub struct SessionState {
     limited_at: Option<i64>,
     #[serde(default)]
     compactions: u32,
-    /// When a compaction under way began (its `pre` seen, no `post` yet).
     #[serde(default)]
     compacting: Option<i64>,
-    /// When it last took a prompt in (its own turn's, or one typed while
-    /// a turn ran).
     #[serde(default)]
     prompted: Option<i64>,
     #[serde(default)]
     subagents: u32,
-    /// The main agent's last finished call in the running turn (what it
-    /// thinks over between calls).
     #[serde(default)]
     last_call: Option<ToolNow>,
-    /// Numbers plan items declared without ids.
     #[serde(default)]
     next_item: u32,
-    /// Its labels (see [`crate::labels`]), as `labels.changed` set them.
     #[serde(default)]
     labels: crate::labels::Labels,
-    /// Something its agent did was observed: a session the hub only
-    /// labelled or announced (a shell) is in the log, never on the fleet
-    /// board. States saved before this existed were all observed.
     #[serde(default = "observed")]
     observed: bool,
 }
@@ -336,7 +264,6 @@ fn observed() -> bool {
     true
 }
 
-/// The running tool call a snapshot names.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolNow {
     pub name: String,
@@ -351,12 +278,10 @@ pub struct PlanProgress {
     pub revision: u32,
     pub done: u32,
     pub total: u32,
-    /// The item being worked on (else the next pending one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current: Option<String>,
 }
 
-/// One session on the fleet board: state, progress, context, cost.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub host: String,
@@ -368,48 +293,30 @@ pub struct Snapshot {
     pub conversation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// The session's name on its hub, and its directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
-    /// The sessions it is tied to: the one it continues, the agent that
-    /// opened it.
     #[serde(default, skip_serializing_if = "SessionLinks::is_empty")]
     pub links: SessionLinks,
-    /// The session that took its work over (its handoff accepted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continued_by: Option<String>,
-    /// Most urgent first: `ended`; `blocked` (a harness dialog waits on
-    /// a person); `compacting` (its context is being compacted); `working`
-    /// (a turn runs); `asking` (the last turn ended asking the operator
-    /// something: see `ask`); `failed` (the last turn ended on an error);
-    /// `background` (the turn is over, subagents it started still run:
-    /// see `background`); `done` (awaiting the next prompt); `idle` (no
-    /// turn yet).
     pub status: String,
-    /// Since when it has been in that status.
     pub since: i64,
-    /// What it is blocked on: `permission` or `question`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_on: Option<WaitReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_tool: Option<String>,
-    /// What an `asking` session asks for; while a relayed prompt's turn
-    /// runs (a worker's report, a watch), the ask that still waits on the
-    /// operator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<Ask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<i64>,
     pub last_ts: i64,
     pub turns: u32,
-    /// The running turn (else the last one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_started: Option<i64>,
-    /// Tool calls in that turn (its subagents' included).
     pub turn_tools: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<ToolNow>,
@@ -417,17 +324,12 @@ pub struct Snapshot {
     pub tools: u64,
     pub tool_errors: u64,
     pub denied: u64,
-    /// The main agent's declared plan, when it declared one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanProgress>,
-    /// Subagents of the running (else last) turn: running, and all.
     pub subagents_active: u32,
     pub subagents_total: u32,
-    /// Subagents running from any turn (the ones a finished turn left
-    /// running in the background).
     #[serde(default)]
     pub background: u32,
-    /// Between the main agent's calls: its last finished call this turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_call: Option<ToolNow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -436,34 +338,23 @@ pub struct Snapshot {
     pub usage: Option<Totals>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rate: Vec<RateWindow>,
-    /// When a request was last refused for the rate limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limited_at: Option<i64>,
     pub errors: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    /// Time spent blocked on a person, closed waits only; a running wait
-    /// began at `since` (`status` is `blocked`).
     pub blocked_ms: u64,
     pub waits: u32,
-    /// Time spent finished, awaiting the next prompt (closed spans).
     pub awaiting_ms: u64,
     pub compactions: u32,
-    /// A compaction under way: when it began. Claude compacts before the
-    /// prompt that triggered it is reported, so the session is busy while
-    /// its status still reads as finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compacting: Option<i64>,
-    /// When it last took a prompt in: a turn's, or one sent into a
-    /// running turn (the hub's ack of a message delivered mid-turn).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompted: Option<i64>,
-    /// Its labels (`fw.state` is the status above, never stored).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub labels: crate::labels::Labels,
 }
 
-/// A session in full: its snapshot, work tree, and plans.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Detail {
     #[serde(flatten)]
@@ -481,7 +372,6 @@ impl SessionState {
         }
     }
 
-    /// Whether a gauge reading says nothing new (it is not recorded).
     pub fn unchanged(&self, what: &What) -> bool {
         match what {
             What::ContextUsage { used, window, .. } => self
@@ -527,13 +417,11 @@ impl SessionState {
                     && (dir.is_none() || *dir == self.dir)
             }
             What::SessionFinished { .. } => self.ended,
-            // A second notice of the prompt already waited on.
             What::WaitStarted { .. } => self.wait.is_some(),
             _ => false,
         }
     }
 
-    /// Fold one event in, naming the work and plan items it belongs to.
     pub fn apply(&mut self, event: &mut Event) {
         let ts = event.ts;
         if !event.what.is_hub_record() {
@@ -543,11 +431,6 @@ impl SessionState {
         self.last_ts = self.last_ts.max(ts);
         self.started.get_or_insert(ts);
         let agent = event.agent.clone();
-        // A finish that names no call id the reducer knows (or no tool:
-        // Codex's outputs) is paired with the oldest running call of its
-        // name, else of its agent.
-        // Whether the agent measured a finished call itself (the reducer
-        // fills the measure in below when it did not).
         let measured = matches!(
             &event.what,
             What::ToolFinished {
@@ -599,9 +482,6 @@ impl SessionState {
                 links,
                 source,
             } => {
-                // A new process with no end heard from the last one (it
-                // was killed, or crashed): that one's turn, calls, and
-                // subagents died with it.
                 if new_process(source.as_deref()) && !self.ended && self.harness.is_some() {
                     self.process_gone(ts);
                 }
@@ -617,8 +497,6 @@ impl SessionState {
                 }
                 if conversation.is_some() {
                     if *conversation != self.conversation {
-                        // Another conversation (`/clear`): asks nothing,
-                        // and the old one's subagents are gone.
                         self.ask = None;
                         self.held = None;
                         if self.conversation.is_some() {
@@ -633,13 +511,10 @@ impl SessionState {
                 self.ended = false;
             }
             What::Continued { successor } | What::Replaced { successor } => {
-                // Its work went on there: whatever it asked is answered.
                 self.ask = None;
                 self.held = None;
                 self.continued_by = Some(successor.clone());
             }
-            // Records of the session's lifecycle and queue: the timeline
-            // shows them; its state follows the process and the turns.
             What::EndRequested { .. }
             | What::EndCancelled { .. }
             | What::Ended { .. }
@@ -659,8 +534,6 @@ impl SessionState {
                 self.close_wait(ts);
                 self.prompted = Some(self.prompted.map_or(ts, |at| at.max(ts)));
                 self.ended = false;
-                // The prompt's text arriving after its turn began (Codex
-                // writes the two apart) titles that turn.
                 let untitled = self.turn.clone().filter(|id| {
                     self.item(id)
                         .is_some_and(|t| t.title.is_empty() && t.tools == 0)
@@ -674,25 +547,15 @@ impl SessionState {
                     return;
                 }
                 if !*relayed {
-                    // A prompt answers whatever was asked.
                     self.ask = None;
                     self.held = None;
                 } else if self.turn.is_none()
                     && let Some(ask) = self.ask.take()
                 {
-                    // A relayed one answers nothing: what was asked waits
-                    // it out.
                     self.held = Some(ask);
                 }
                 self.compacting = None;
-                // A prompt while a turn runs (one typed while the agent
-                // works, a background task's result) is taken into that
-                // turn: the agent goes on, and its one Stop ends both.
-                // An interrupt ends the turn when it happens (below).
                 if let Some(running) = self.turn.clone() {
-                    // Taken into a turn, a message other than the same
-                    // sender's no-reply one makes it more than an
-                    // acknowledgement.
                     if !*fyi || *from != self.fyi_from {
                         self.fyi_from = None;
                     }
@@ -708,8 +571,6 @@ impl SessionState {
                 event.work = self.turn.clone();
                 let ended_on = self.ask_at_end(ending.as_deref(), ts);
                 self.ask = match (ended_on, self.held.take()) {
-                    // A closing question does not replace a declared ask
-                    // still waiting; a declared one does.
                     (Some(new), Some(held))
                         if held.source == "declared" && new.source != "declared" =>
                     {
@@ -741,8 +602,6 @@ impl SessionState {
                 summary,
                 subagent,
             } => {
-                // A call no prompt was waiting on a tool for: it answered
-                // (the main agent's own; a subagent's runs on regardless).
                 if agent.is_none() && self.wait.as_ref().is_some_and(|w| w.tool.is_none()) {
                     self.close_wait(ts);
                 }
@@ -759,7 +618,6 @@ impl SessionState {
                     item.tools += 1;
                     item.doing = Some(doing);
                 }
-                // Declaring the plan is not work on one of its items.
                 if !PLAN_TOOLS.contains(&name.as_str()) {
                     event.item = self.count_on_plan(agent.as_deref());
                 }
@@ -814,7 +672,6 @@ impl SessionState {
                     open.as_ref()
                         .map_or(0, |o| u64::try_from(ts - o.ts).unwrap_or(0))
                 });
-                // The wait this call was held up by ended when it ran.
                 if self
                     .wait
                     .as_ref()
@@ -838,23 +695,17 @@ impl SessionState {
                     Outcome::Denied => self.denied += 1,
                     Outcome::Ok | Outcome::Interrupted => {}
                 }
-                // The person stopped the main agent mid-call: Claude
-                // reports no Stop for an interrupted turn.
                 let interrupted = *outcome == Outcome::Interrupted && agent.is_none();
                 if let Some(item) = self.item_mut(&work) {
                     item.tool_ms += took;
                     item.tool_errors += u32::from(failed);
                     item.doing = None;
                 }
-                // The subagent this call spawned: a foreground one is over
-                // with its call; one the agent reported started (it may
-                // run in the background) ends when the agent says so.
                 let spawned = format!("a:{id}");
                 if let Some(item) = self.item_mut(&spawned) {
                     if tokens.is_some() {
                         item.tokens = *tokens;
                     }
-                    // An interrupted call took its subagent down with it.
                     let gone = item.agent.is_none() || *outcome == Outcome::Interrupted;
                     if gone && item.status == WorkStatus::Active {
                         item.status = if *outcome == Outcome::Ok {
@@ -892,8 +743,6 @@ impl SessionState {
                 about,
             } => {
                 event.work = self.turn.clone();
-                // A subagent's ask does not end the session's turn: its
-                // main agent decides what reaches the operator.
                 if agent.is_none() {
                     self.ask = Some(Ask {
                         kind: *kind,
@@ -923,8 +772,6 @@ impl SessionState {
                 }
             }
             What::SubagentStarted { id, kind } => {
-                // An agent id runs once at a time: a run of it still active
-                // ended unannounced (stopped, killed) before this resume.
                 for item in self.work.iter_mut().filter(|item| {
                     item.agent.as_deref() == Some(id) && item.status == WorkStatus::Active
                 }) {
@@ -933,7 +780,6 @@ impl SessionState {
                     item.doing = None;
                 }
                 self.open.retain(|o| o.agent.as_deref() != Some(id));
-                // The oldest spawned item of its type nobody claimed yet.
                 let unclaimed = |item: &&mut WorkItem| {
                     item.source == WorkSource::Subagent
                         && item.agent.is_none()
@@ -957,7 +803,6 @@ impl SessionState {
                 });
             }
             What::SubagentFinished { id, stopped } => {
-                // Its newest item: an id seen again is a new run.
                 if let Some(item) = self
                     .work
                     .iter_mut()
@@ -1058,7 +903,6 @@ impl SessionState {
                     self.compacting = None;
                 }
             }
-            // What the hub announced: the log's, not the agent's state.
             What::Hub { .. } => {}
             What::LabelsChanged { set, .. } => {
                 for (key, value) in set {
@@ -1071,18 +915,14 @@ impl SessionState {
         }
     }
 
-    /// Whether its agent was ever observed (see the field).
     pub fn observed(&self) -> bool {
         self.observed
     }
 
-    /// Its labels.
     pub fn labels(&self) -> &crate::labels::Labels {
         &self.labels
     }
 
-    /// Put back labels known from elsewhere (a state rebuilt for a
-    /// session whose saved state the fleet never kept).
     pub fn restore_labels(&mut self, labels: crate::labels::Labels) {
         self.labels = labels;
     }
@@ -1119,8 +959,6 @@ impl SessionState {
         id
     }
 
-    /// What a turn ending at `ts` leaves asked: the ask its agent declared
-    /// while it ran, else the question its closing message ends on.
     fn ask_at_end(&self, ending: Option<&str>, ts: i64) -> Option<Ask> {
         let started = self
             .turn
@@ -1132,7 +970,6 @@ impl SessionState {
             .as_ref()
             .filter(|a| started.is_none_or(|s| a.since >= s))
         {
-            // No context of its own: the turn's closing message is it.
             let context = declared
                 .context
                 .clone()
@@ -1159,7 +996,6 @@ impl SessionState {
         })
     }
 
-    /// A turn ended without its Stop: an ask it set aside is asked again.
     fn restore_held(&mut self) {
         if let Some(held) = self.held.take()
             && self.ask.is_none()
@@ -1177,16 +1013,10 @@ impl SessionState {
             item.finished = Some(ts);
             item.doing = None;
         }
-        // The main agent's calls are over with its turn; a background
-        // subagent's go on.
         self.open.retain(|o| o.agent.is_some());
         self.idle_since = Some(ts);
     }
 
-    /// The agent's process is gone (it ended, or a new one started
-    /// without its end heard): its wait, turn, calls, and subagents with
-    /// it. An unanswered ask outlives the process: a resumed session still
-    /// waits on it (its status shows `ended` until then).
     fn process_gone(&mut self, ts: i64) {
         self.close_wait(ts);
         self.fyi_from = None;
@@ -1207,7 +1037,6 @@ impl SessionState {
         }
     }
 
-    /// The work item `agent`'s events belong to, if one is there.
     fn existing_work_of(&self, agent: Option<&str>) -> Option<String> {
         agent
             .and_then(|agent| {
@@ -1220,21 +1049,14 @@ impl SessionState {
             .or_else(|| self.turn.clone())
     }
 
-    /// The work item `agent`'s events belong to: its subagent item, else
-    /// the running turn (one is begun when events arrive without a prompt:
-    /// the hub started watching mid-turn).
     fn work_of(&mut self, agent: Option<&str>, ts: i64) -> String {
         match (self.existing_work_of(agent), agent) {
             (Some(work), _) => work,
-            // A subagent nobody reported started, calling after its turn
-            // ended: one left running in the background, not a new turn.
             (None, Some(agent)) if self.turns > 0 => self.adopt_subagent(agent, None, ts),
             (None, _) => self.start_turn(ts, ""),
         }
     }
 
-    /// A work item for subagent `agent` no spawning call claimed, under
-    /// the running (else last) turn.
     fn adopt_subagent(&mut self, agent: &str, kind: Option<&String>, ts: i64) -> String {
         let parent = match self.existing_work_of(None) {
             Some(turn) => turn,
@@ -1291,7 +1113,6 @@ impl SessionState {
         let at = match self.plans.iter().position(|p| p.owner == owner) {
             Some(at) => at,
             None => {
-                // One plan per agent; a bound on subagents that declare.
                 if self.plans.len() >= 32 {
                     self.plans
                         .remove(usize::from(self.plans[0].owner.is_none()));
@@ -1315,7 +1136,6 @@ impl SessionState {
         plan
     }
 
-    /// The plan item `agent` is on now; a call counts on it.
     fn count_on_plan(&mut self, agent: Option<&str>) -> Option<String> {
         let plan = self
             .plans
@@ -1412,7 +1232,6 @@ impl SessionState {
         }
     }
 
-    /// Subagents running from any turn.
     fn background(&self) -> u32 {
         self.work
             .iter()
@@ -1420,15 +1239,12 @@ impl SessionState {
             .count() as u32
     }
 
-    /// What it adds to the state its hub shows: its status, and whether
-    /// what it asks was declared.
     pub fn refinement(&self) -> (&'static str, i64, bool) {
         let (status, since) = self.status();
         let declared = self.ask.as_ref().is_some_and(|a| a.source == "declared");
         (status, since, declared)
     }
 
-    /// Its status ([`Snapshot::status`]) and since when.
     pub fn status(&self) -> (&'static str, i64) {
         let background = self.background();
         let rested = self.idle_since.unwrap_or(self.last_ts);
@@ -1453,7 +1269,6 @@ impl SessionState {
         }
     }
 
-    /// The session on the fleet board.
     pub fn snapshot(&self) -> Snapshot {
         let (status, since) = self.status();
         let background = self.background();
@@ -1551,7 +1366,6 @@ impl SessionState {
         }
     }
 
-    /// The session in full.
     pub fn detail(&self) -> Detail {
         Detail {
             snapshot: self.snapshot(),
@@ -1560,7 +1374,6 @@ impl SessionState {
         }
     }
 
-    /// The main agent's active plan item, for callers that label work.
     pub fn active_plan_item(&self) -> Option<&PlanEntry> {
         self.plans
             .iter()
@@ -1572,7 +1385,6 @@ impl SessionState {
         self.work.iter().rev().find(|item| item.id == id)
     }
 
-    /// The turn a work item hangs under (through nested subagents).
     fn turn_of<'a>(&'a self, item: &'a WorkItem) -> Option<&'a str> {
         let mut at = item;
         for _ in 0..16 {

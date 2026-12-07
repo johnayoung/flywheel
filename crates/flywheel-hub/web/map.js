@@ -1,29 +1,3 @@
-// flywheel hub: the live map of one agent session -- what it is doing,
-// drawn instead of listed. A panel at the top of the Work drawer (beside
-// the terminal, never instead of it), folded away with its toggle.
-//
-// The session sits in the centre, its context window as the ring around
-// it (amber at 70%, red at 90%). Around it, the stations a call goes to by
-// the kind of work it is (the hub tags each call: telemetry/station.rs):
-// you (prompts, questions, permission waits), model (each step it
-// reported, rate limits, compactions), plan, memory, tools (skills, tool
-// search, anything else), agents, browser, network, waiting, shell,
-// editing, reading. A call pulses out along its spoke when it starts and
-// back when it ends; a station stays lit while a call there runs, with two
-// clock hands growing round it (one a minute, one ten) and `xN` for calls
-// at once; a failed or refused call leaves a red count until the next
-// prompt. A spoke thickens the more its station is used; a thin line
-// joins the last few stations the main agent went through, each leg
-// fading after 40 seconds.
-//
-// Beyond the picture:
-// * a station clicked opens what happened there: its files (reading,
-//   editing, memory) or commands, and its last calls with how they ended;
-// * replay: a turn plays back on the map in about twelve seconds, with a
-//   scrubber to drag through it (work.js hands it the turn's events);
-// * signals under the map, in words: the same call failing again and
-//   again, a call running long, the context filling, a wait on you.
-// Fed by work.js with the session's events, oldest first.
 "use strict";
 
 window.FwHubMap = function (opts) {
@@ -35,9 +9,6 @@ window.FwHubMap = function (opts) {
   const CY = H / 2 + 2;
   const RX = 206;
   const RY = 100;
-  // Clockwise from the top: the person, then what the agent keeps (plan,
-  // memory), its tools and helpers, the outside world, waiting, then the
-  // work on the code itself, and the model closing the circle.
   const STATIONS = [
     ["you", "you"],
     ["plan", "plan"],
@@ -53,7 +24,6 @@ window.FwHubMap = function (opts) {
     ["model", "model"],
   ];
   const LABEL = Object.fromEntries(STATIONS);
-  // The hub's finer kinds the map shows together.
   const FOLD = { skills: "tools", other: "tools" };
   const FILE_STATIONS = new Set(["files", "edits", "memory"]);
   const ROUTE_LEGS = 6;
@@ -61,7 +31,7 @@ window.FwHubMap = function (opts) {
   const LEG_FADE = 20_000;
   const PULSE_MS = 520;
   const RECENT = 40;
-  const STREAK = 3; // failures in a row that read as stuck
+  const STREAK = 3;
   const LONG_CALL = 120_000;
   const REPLAY_MS = 12_000;
   const still = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -89,38 +59,34 @@ window.FwHubMap = function (opts) {
     return [id, { x: CX + RX * Math.cos(a), y: CY + RY * Math.sin(a), a }];
   }));
 
-  // --- state ---------------------------------------------------------------
-
   let s;
   function fresh() {
     return {
-      calls: new Map(), // station -> calls seen
-      ms: new Map(), // station -> time its finished calls took
-      open: new Map(), // call id -> { station, since, what }
-      errors: new Map(), // station -> failures since the prompt
-      streak: new Map(), // station -> { n, what } failures in a row
-      recent: new Map(), // station -> its last calls, newest last
-      files: new Map(), // station -> Map(path -> touches)
-      route: [], // { station, at } of the main agent
+      calls: new Map(),
+      ms: new Map(),
+      open: new Map(),
+      errors: new Map(),
+      streak: new Map(),
+      recent: new Map(),
+      files: new Map(),
+      route: [],
       subagents: new Set(),
-      waiting: 0, // since when it waits on a person (0: not)
+      waiting: 0,
       compactAt: 0,
       limitedAt: 0,
       modelAt: 0,
       context: null,
       status: "",
       turnAt: 0,
-      last: 0, // newest event's time
+      last: 0,
     };
   }
   s = fresh();
-  let live = null; // the live session's latest snapshot, kept through a replay
+  let live = null;
   let selected = "";
-  let replay = null; // { events, at, start, end, i, speed, playing, title, frame, lastFrame }
+  let replay = null;
 
   const clockNow = () => (replay ? replay.at : Date.now());
-
-  // --- the drawing ----------------------------------------------------------
 
   const root = svg("svg", { class: "mp-svg", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Live map of the session" });
   const spokes = svg("g", { class: "mp-spokes" });
@@ -151,7 +117,6 @@ window.FwHubMap = function (opts) {
     const outer = svg("circle", { class: "mp-hand outer", cx: x, cy: y, r: 18.5, pathLength: 100, transform: `rotate(-90 ${x} ${y})` });
     const dot = svg("circle", { class: `mp-node st-${id}`, cx: x, cy: y, r: 11.5 });
     const count = svg("text", { class: "mp-count", x, y: y + 3.2 });
-    // Labels sit outside the ellipse, away from the centre.
     const lx = x + Math.cos(a) * 26;
     const ly = y + Math.sin(a) * 22 + 3;
     const anchor = Math.abs(Math.cos(a)) < 0.3 ? "middle" : Math.cos(a) > 0 ? "start" : "end";
@@ -191,7 +156,6 @@ window.FwHubMap = function (opts) {
   stage.append(root);
   node.append(stage, replayBar, foot, panel);
 
-  // Dragging the scrubber seeks.
   let dragging = false;
   const seekAt = (event) => {
     if (!replay) return;
@@ -208,8 +172,6 @@ window.FwHubMap = function (opts) {
   track.addEventListener("pointerup", () => {
     dragging = false;
   });
-
-  // --- feeding -------------------------------------------------------------
 
   const stationOf = (event) => {
     const raw = event.station || "other";
@@ -239,7 +201,6 @@ window.FwHubMap = function (opts) {
     if (list.length > RECENT) list.shift();
   }
 
-  // One event into the state; `animate`: pulse it.
   function apply(event, animate) {
     const body = event.body || {};
     const main = !event.agent;
@@ -250,7 +211,6 @@ window.FwHubMap = function (opts) {
         s.streak.clear();
         s.waiting = 0;
         s.turnAt = event.ts;
-        // A prompt: from you to the session.
         bump(s.calls, "you");
         remember("you", { id: `p${event.seq}`, name: "prompt", what: body.title || "", at: event.ts, ms: 0, outcome: "ok" });
         if (animate) pulse("you", true);
@@ -326,7 +286,6 @@ window.FwHubMap = function (opts) {
         if (event.kind === "context.usage" && body.window) {
           s.context = { pct: (body.used / body.window) * 100, used: body.used, window: body.window };
         }
-        // One model step reports both: count it once.
         if (event.ts - s.modelAt > 1500) {
           bump(s.calls, "model");
           if (animate) pulse("model", true);
@@ -356,15 +315,13 @@ window.FwHubMap = function (opts) {
     }
   }
 
-  // Live events, oldest first; `animate`: they just happened.
   function feed(events, animate) {
-    if (replay) return; // played again from work.js on the way back
+    if (replay) return;
     for (const event of events) apply(event, animate);
     settle();
     paint();
   }
 
-  // A session that stopped runs nothing.
   function settle() {
     if (s.status && s.status !== "working" && s.status !== "blocked") {
       s.open.clear();
@@ -373,7 +330,6 @@ window.FwHubMap = function (opts) {
     if (s.status === "blocked" && !s.waiting) s.waiting = s.last || Date.now();
   }
 
-  // The session's snapshot: its context window and status.
   function detail(d) {
     live = d || null;
     if (replay) return;
@@ -391,8 +347,6 @@ window.FwHubMap = function (opts) {
     pulses.replaceChildren();
     paint();
   }
-
-  // --- selecting a station --------------------------------------------------
 
   function select(id) {
     selected = selected === id ? "" : id;
@@ -447,8 +401,6 @@ window.FwHubMap = function (opts) {
     panel.hidden = false;
   }
 
-  // --- signals --------------------------------------------------------------
-
   function paintSignals(now) {
     const out = [];
     for (const [station, st] of s.streak) {
@@ -474,8 +426,6 @@ window.FwHubMap = function (opts) {
       onclick: () => station && select(station),
     }, text)));
   }
-
-  // --- painting ------------------------------------------------------------
 
   function paint() {
     const now = clockNow();
@@ -521,7 +471,6 @@ window.FwHubMap = function (opts) {
       p.title.textContent = `${label}: ${calls} ${id === "model" ? "step" : "call"}${calls === 1 ? "" : "s"}${on && held ? `, running ${took(held)}` : ""}${errors ? `, ${errors} failed this turn` : ""} (click for detail)`;
     }
 
-    // The route: legs between the last stations, fading with age.
     routeG.replaceChildren();
     for (let i = 1; i < s.route.length; i++) {
       const a = place.get(s.route[i - 1].station);
@@ -537,9 +486,6 @@ window.FwHubMap = function (opts) {
     paintReplay();
   }
 
-  // --- replay ---------------------------------------------------------------
-
-  // Play `events` (one turn's, oldest first) back on the map.
   function startReplay(events, title) {
     const list = (events || []).filter((e) => Number.isFinite(e.ts)).sort((a, b) => a.ts - b.ts || a.seq - b.seq);
     if (!list.length) return false;
@@ -558,7 +504,6 @@ window.FwHubMap = function (opts) {
     return true;
   }
 
-  // Apply the events up to the replay's clock.
   function step(animate) {
     while (replay.i < replay.events.length && replay.events[replay.i].ts <= replay.at) {
       apply(replay.events[replay.i], animate);
@@ -575,7 +520,6 @@ window.FwHubMap = function (opts) {
       if (!replay || !replay.playing) return;
       const dt = Math.min(100, t - replay.lastFrame);
       replay.lastFrame = t;
-      // Long quiet stretches pass quickly: no event for a while, jump on.
       const next = replay.events[replay.i];
       replay.at += dt * replay.speed;
       if (next && next.ts - replay.at > replay.speed * 1500) replay.at = next.ts - replay.speed * 300;
@@ -610,7 +554,6 @@ window.FwHubMap = function (opts) {
     paintReplay();
   }
 
-  // Back to the live session (`quiet`: without asking work.js to refeed).
   function stopReplay(quiet) {
     if (!replay) return;
     cancelAnimationFrame(replay.frame);

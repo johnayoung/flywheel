@@ -1,7 +1,3 @@
-//! `fw hub template ls|save|rm`: a workspace's saved ways to start an
-//! agent (kind, first prompt, model, permission options, worktree), and
-//! the lookup `fw hub new --template` uses.
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::{query_escape, resolve};
 use crate::util::{fail, print_json, str_field};
@@ -58,7 +54,6 @@ pub(crate) struct LaunchFlags {
 }
 
 impl LaunchFlags {
-    /// The prompt, read from stdin for `-`.
     pub fn prompt_text(&self) -> Result<Option<String>, String> {
         match self.prompt.as_deref() {
             Some("-") => {
@@ -72,7 +67,6 @@ impl LaunchFlags {
         }
     }
 
-    /// Write the options that are set over `body`'s.
     pub fn apply(&self, body: &mut Value, prompt: Option<String>) {
         if let Some(prompt) = prompt {
             body["prompt"] = json!(prompt);
@@ -142,13 +136,11 @@ pub(crate) fn main(args: &TemplateArgs, out: &mut dyn Write, err: &mut dyn Write
     }
 }
 
-/// The id of the workspace `query` names.
 fn workspace_id(conn: &Endpoint, query: &str) -> Result<String, String> {
     let workspaces = conn.blocking_workspaces()?;
     Ok(str_field(resolve(&workspaces, query, "workspace")?, "id").to_owned())
 }
 
-/// Templates (of one workspace, or all).
 pub(crate) fn list(conn: &Endpoint, workspace_id: Option<&str>) -> Result<Vec<Value>, String> {
     let path = match workspace_id {
         Some(id) => format!("/api/templates?workspace_id={}", query_escape(id)),
@@ -161,7 +153,6 @@ pub(crate) fn list(conn: &Endpoint, workspace_id: Option<&str>) -> Result<Vec<Va
     }
 }
 
-/// Workspace `workspace_id`'s template named exactly `name`.
 pub(crate) fn find(conn: &Endpoint, workspace_id: &str, name: &str) -> Result<Value, String> {
     let templates = list(conn, Some(workspace_id))?;
     templates
@@ -172,8 +163,6 @@ pub(crate) fn find(conn: &Endpoint, workspace_id: &str, name: &str) -> Result<Va
         })
 }
 
-/// A worktree task name for a launch from template `name`: its name made
-/// branch-safe, plus a short random suffix.
 pub(crate) fn task_from(name: &str) -> String {
     let mut slug = String::new();
     for c in name.chars() {
@@ -193,7 +182,6 @@ pub(crate) fn task_from(name: &str) -> String {
     }
 }
 
-/// One line of the prompt for listings.
 fn prompt_preview(template: &Value) -> String {
     let prompt = str_field(template, "prompt");
     let first = prompt.lines().next().unwrap_or("").trim();
@@ -204,7 +192,6 @@ fn prompt_preview(template: &Value) -> String {
     shown
 }
 
-/// `model, mode` options of a template for listings.
 fn options_label(template: &Value) -> String {
     let parts: Vec<String> = [
         ("model", ""),
@@ -316,8 +303,6 @@ fn save(args: &SaveArgs, out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-/// The request `template save` sends, given the template of that name
-/// the workspace has now (if any).
 fn save_body(
     args: &SaveArgs,
     existing: Option<&Value>,
@@ -410,20 +395,17 @@ mod tests {
         let existing = json!({"name": "demo", "kind": "claude", "prompt": "Say hi",
             "model": "haiku", "permission_mode": "plan", "worktree": true,
             "workspace_id": "w1", "updated_at": "2026-11-02T00:00:00Z"});
-        // A plain save over it is refused, naming both ways out.
         let args = save_args(&["W", " demo ", "--kind", "claude"]);
         let refused = save_body(&args, Some(&existing), None).unwrap_err();
         assert!(
             refused.contains("--replace") && refused.contains("--edit"),
             "{refused}"
         );
-        // --replace: exactly what was given.
         let args = save_args(&["W", "demo", "--kind", "claude", "--replace"]);
         assert_eq!(
             save_body(&args, Some(&existing), None).unwrap(),
             json!({"name": "demo", "kind": "claude", "replace": true, "worktree": false})
         );
-        // --edit: one option changed (and one cleared), the rest kept.
         let args = save_args(&[
             "W",
             "demo",
@@ -448,7 +430,6 @@ mod tests {
                 .unwrap_err()
                 .contains("no template")
         );
-        // New: saved as given.
         let args = save_args(&["W", "new", "--kind", "codex", "--worktree"]);
         assert_eq!(
             save_body(&args, None, Some("go".into())).unwrap(),

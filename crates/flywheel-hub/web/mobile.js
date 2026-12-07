@@ -1,46 +1,11 @@
-// flywheel hub: the phone. Everything that makes a terminal usable by
-// thumb, created by app-layout.js with its helpers:
-//
-// * Viewport: the app is sized to the visual viewport, so the on-screen
-//   keyboard shrinks the terminal instead of covering it or scrolling the
-//   page (iOS) -- no layout jump, no zoom on focus.
-// * Key bar above the keyboard: Esc, Tab, Shift+Tab (Claude's
-//   permission-mode cycle), sticky Ctrl and Alt, arrows (held: repeat),
-//   Enter, ^C, a few symbols phone keyboards hide, font size, Compose.
-//   The keyboard rises only from `kbd` (or Compose): touching the
-//   terminal to scroll or tap never raises it.
-// * Quick answers while the attached agent is blocked: the options of the
-//   prompt on screen (Claude's numbered permission dialogs, a "(y/n)"
-//   line) as buttons.
-// * Compose: a real text area (autocorrect, dictation) whose text is sent
-//   as one bracketed paste plus Enter, or (an agent) queued to be sent
-//   once its turn is done (queue.js); per-device history.
-// * Touch on the terminal: swipe scrolls (with momentum; in full-screen
-//   programs it scrolls them), long-press selects (drag to extend) with a
-//   Copy button, pinch sets the font size (kept per device).
-// * A row floor (phones only): the PTY is shared by every viewer and sized
-//   by the last one to resize, so a short phone viewport (keyboard up) never
-//   shrinks it below MIN_ROWS; the terminal is then clipped around the
-//   cursor. A desktop pane fits its box exactly (a short split pane must
-//   not hide its top rows under the title bar). Beside another viewer a
-//   phone never resizes the PTY (app-layout.js): it follows, and a
-//   sideways swipe pans a terminal wider than the screen.
 "use strict";
 
-// Options of the prompt lowest on a terminal's screen (`lines`: its
-// logical lines): a numbered list (Claude's permission dialogs and
-// questions: "❯ 1. Yes", "2. No, ..."), or a "(y/n)" style line -- whichever
-// comes last, so an answered dialog still on screen above a new y/n
-// question is not offered. Returns {question, options:[{label, seq}]} or
-// null. Pure (no DOM): FwHubPrompt.parse.
 window.FwHubPrompt = (function () {
   const OPTION = /^[\s│┃|]*(?:[❯›>▶➤●*]\s*)?(\d{1,2})[.)]\s+(.+?)[\s│┃|]*$/;
   const HOTKEY = /\s*\(([a-z])\)\s*$/i;
   const HINT = /\s*\((?:esc|shift\+tab|tab|enter|ctrl\+[a-z])\)\s*$/i;
   const YES_NO = /[[(]\s*(y\/n|yes\/no)\s*[\])]/i;
 
-  // The last run numbered 1, 2, 3, ... with at most a few wrapped lines
-  // between options.
   function numberedRun(lines) {
     const found = [];
     lines.forEach((text, index) => {
@@ -62,7 +27,6 @@ window.FwHubPrompt = (function () {
     return run.length >= 2 && run[0].n === 1 ? run : null;
   }
 
-  // The index of a "(y/n)" line among the last six non-empty lines.
   function yesNoLine(lines) {
     let seen = 0;
     for (let i = lines.length - 1; i >= 0 && seen < 6; i--) {
@@ -73,12 +37,6 @@ window.FwHubPrompt = (function () {
     return -1;
   }
 
-  // The lowest unnumbered cursor menu: one line marked "❯ " and its
-  // siblings, adjacent and with their text in the marked line's column
-  // (Claude's folder-trust dialog: "❯ No, exit" / "  Yes, I trust this
-  // folder"). Enter picks the marked line, so each option is reached with
-  // arrow keys first. Only near the bottom of the screen: an echoed
-  // multi-line prompt higher up is not a menu.
   const CURSOR = /^(\s*)[❯›>▶➤]\s+(\S.*?)\s*$/;
   function cursorMenu(lines) {
     let seen = 0;
@@ -107,10 +65,6 @@ window.FwHubPrompt = (function () {
 
   const bare = (line) => line.replace(/[─-╿|]/g, "").trim();
 
-  // The question a cursor menu answers: the nearest sentence ending in
-  // "?" above it, its wrapped lines joined ("Quick safety check: Is this a
-  // project you created or / one you trust?"), not a link or note between
-  // them ("Security guide"); else the nearest line above.
   function askedAbove(lines, first) {
     for (let i = first - 1; i >= Math.max(0, first - 12); i--) {
       const text = bare(lines[i]);
@@ -120,7 +74,6 @@ window.FwHubPrompt = (function () {
       const joined = lines.slice(start, i + 1).map(bare).join(" ");
       const end = joined.lastIndexOf("?");
       const head = joined.slice(0, end + 1);
-      // The sentence holding it: from after the previous sentence's end.
       const from = Math.max(head.lastIndexOf(". ", end), head.lastIndexOf("! ", end));
       return (from >= 0 ? head.slice(from + 2) : head).trim();
     }
@@ -131,19 +84,13 @@ window.FwHubPrompt = (function () {
     return "";
   }
 
-  // Whether a blocked agent's prompt is one an "Always allow" rule can
-  // answer (a tool permission or approval), from its status `detail` and
-  // the screen: not a folder-trust dialog, a question, or an MCP form.
-  // Screen-read details name the dialog ("Do you want to create
-  // notes.txt?", "Would you like to run the following command? $ ..."),
-  // so only the known others are ruled out.
   const NOT_PERMISSION_DETAIL = /^(?:asks whether to trust this folder|asks a question|an MCP server asks for input|Claude is asking a question|Claude needs your input|Claude is waiting for your input)$/i;
   const NOT_PERMISSION_FOOTER = [
-    /^\s*enter to confirm\s*·\s*esc to cancel\s*$/i, // Claude folder trust
-    /^\s*(?:enter continue\b|press enter to continue\b)/i, // Codex folder trust
-    /\benter to select\b.*\besc to cancel\s*$/i, // Claude question
-    /\benter to submit (?:answer|all)\b/i, // Codex question
-    /\bto submit\b.*\besc to cancel\s*$/i, // Codex MCP form
+    /^\s*enter to confirm\s*·\s*esc to cancel\s*$/i,
+    /^\s*(?:enter continue\b|press enter to continue\b)/i,
+    /\benter to select\b.*\besc to cancel\s*$/i,
+    /\benter to submit (?:answer|all)\b/i,
+    /\bto submit\b.*\besc to cancel\s*$/i,
   ];
   function asksPermission(detail, lines) {
     if (NOT_PERMISSION_DETAIL.test((detail || "").trim())) return false;
@@ -154,15 +101,8 @@ window.FwHubPrompt = (function () {
     return true;
   }
 
-  // The agent's own question (its tool call, from the status) whose
-  // options are the run's first ones, label for label: the screen wraps a
-  // long label and a description alike, the tool input never mixes them.
   const norm = (text) => text.replace(/\s+/g, " ").trim();
-  // A multi-select option's box ("[ ] ", "[✔] ", "☐ ").
   const BOX = /^(?:\[[ x✓✔]?\]|[☐☒✓✔])\s*/i;
-  // Only a question whose own text is on the screen above the run (any
-  // wrapping): options alone ("Yes" / "No") are shared by several
-  // questions, and by prompts that are no question of the agent's at all.
   const squash = (text) => text.replace(/\s+/g, "");
   function written(run, questions, lines) {
     const above = squash(lines.slice(0, run[0].index).map(bare).join(""));
@@ -179,13 +119,10 @@ window.FwHubPrompt = (function () {
     }) || null;
   }
 
-  // `questions` (optional): the blocked agent's question tool input, as
-  // its status carries it ([{question, options:[{label, description}]}]).
   function parse(lines, questions) {
     const run = numberedRun(lines);
     const yn = yesNoLine(lines);
     let menu = cursorMenu(lines);
-    // Whichever is lowest on the screen is the one asked now.
     if (menu && run && run[run.length - 1].index > menu.last) menu = null;
     if (yn >= 0 && (!run || yn > run[run.length - 1].index) && (!menu || yn > menu.last)) {
       return {
@@ -209,11 +146,6 @@ window.FwHubPrompt = (function () {
         break;
       }
     }
-    // Programs that wrap their own lines (Claude's TUI) continue an
-    // option on indented lines before the next one: more of its label
-    // while the line above was wrapped (filled to the screen's width, the
-    // widest line), its description (AskUserQuestion's) from the first
-    // line that starts where a short one left room.
     const width = Math.max(...lines.map((l) => l.trimEnd().length));
     for (const option of run) option.first = option.text;
     run.forEach((option, i) => {
@@ -222,8 +154,6 @@ window.FwHubPrompt = (function () {
       if (!next) return;
       let above = lines[option.index].trimEnd().length;
       for (let j = option.index + 1; j < next.index; j++) {
-        // A rule between options (Claude's question puts one above "Chat
-        // about this") is not more of the option.
         if (!bare(lines[j])) continue;
         const more = lines[j].replace(/[│┃|]/g, "").trim();
         if (!more) continue;
@@ -233,7 +163,6 @@ window.FwHubPrompt = (function () {
         above = lines[j].trimEnd().length;
       }
     });
-    // As the agent wrote them, when it says (Claude's AskUserQuestion).
     const asked = written(run, questions, lines);
     if (asked) {
       asked.options.forEach((choice, i) => {
@@ -258,37 +187,25 @@ window.FwHubPrompt = (function () {
 
 window.FwHubMobile = function (ctx) {
   const { $, el, state, store, api, toast, copyText, sessionById, agentStatus } = ctx;
-  // The focused pane's terminal (a phone shows one pane).
   const term = () => ctx.term();
 
   const coarse = window.matchMedia("(pointer: coarse)");
   const FONT_MIN = 8;
   const FONT_MAX = 24;
   const HISTORY_MAX = 50;
-  // Fewest rows this page sizes the shared PTY to (Claude's permission
-  // dialogs need about this many to draw).
   const MIN_ROWS = 16;
 
-  // --- preferences -----------------------------------------------------
-
-  // Phones get a smaller default so agent TUIs have room to draw.
   const defaultFont = () => (Math.min(window.screen.width, window.innerWidth) < 500 ? 11 : 13);
   const fontSize = () => {
     const kept = ctx.prefs.get("appearance.font_size", null);
     return Number.isInteger(kept) && kept >= FONT_MIN && kept <= FONT_MAX ? kept : defaultFont();
   };
-  // "auto" (touch screens), "on", or "off".
   const keybarPref = () => {
     const kept = ctx.prefs.get("keyboard.key_bar", "auto");
     return ["auto", "on", "off"].includes(kept) ? kept : "auto";
   };
   const keybarWanted = () => keybarPref() === "on" || (keybarPref() === "auto" && coarse.matches);
 
-  // --- viewport --------------------------------------------------------
-
-  // The visual viewport is what is left above the on-screen keyboard. The
-  // app is pinned to it (CSS --app-top / --app-height), so the terminal
-  // refits into that space and the page itself never scrolls.
   const viewport = window.visualViewport;
   let lastHeight = 0;
   function syncViewport() {
@@ -297,12 +214,9 @@ window.FwHubMobile = function (ctx) {
     const top = viewport ? viewport.offsetTop : 0;
     root.style.setProperty("--app-height", `${Math.round(height)}px`);
     root.style.setProperty("--app-top", `${Math.round(top)}px`);
-    // A keyboard: the visual viewport is well short of the layout one.
     const keyboard = window.innerHeight - height > 120 || (coarse.matches && lastHeight - height > 120);
     document.body.classList.toggle("kb-open", keyboard && coarse.matches);
     if (!keyboard) lastHeight = Math.max(lastHeight, height);
-    // iOS scrolls the page to show a focused field; the app is fixed, so
-    // put the page back.
     if (window.scrollY || window.scrollX) window.scrollTo(0, 0);
   }
   if (viewport) {
@@ -316,13 +230,10 @@ window.FwHubMobile = function (ctx) {
   });
   syncViewport();
 
-  // --- input: sticky modifiers ----------------------------------------
-
-  const mods = { ctrl: 0, alt: 0 }; // 0 off, 1 next key, 2 locked
+  const mods = { ctrl: 0, alt: 0 };
 
   function controlChar(ch) {
     if (/^[a-zA-Z]$/.test(ch)) return String.fromCharCode(ch.toUpperCase().charCodeAt(0) & 0x1f);
-    // As xterm sends them: Ctrl+/ and Ctrl+- are ^_, Ctrl+| ^\, Ctrl+~ ^^.
     const table = { "@": "\x00", " ": "\x00", "[": "\x1b", "\\": "\x1c", "]": "\x1d", "^": "\x1e", "_": "\x1f", "?": "\x7f", "2": "\x00", "3": "\x1b", "4": "\x1c", "5": "\x1d", "6": "\x1e", "7": "\x1f", "8": "\x7f", "/": "\x1f", "-": "\x1f", "|": "\x1c", "~": "\x1e" };
     return table[ch] ?? ch;
   }
@@ -338,8 +249,6 @@ window.FwHubMobile = function (ctx) {
     if (changed) renderMods();
   }
 
-  // What the terminal typed (soft keyboard), with armed modifiers applied
-  // to its first character.
   function transformInput(data) {
     if (!data || (!mods.ctrl && !mods.alt)) return data;
     const chars = Array.from(data);
@@ -350,7 +259,6 @@ window.FwHubMobile = function (ctx) {
     return first + chars.slice(1).join("");
   }
 
-  // Cursor keys honour the program's cursor-key mode and modifiers.
   function arrow(letter) {
     const mod = 1 + (mods.alt ? 2 : 0) + (mods.ctrl ? 4 : 0);
     if (mod > 1) return `\x1b[1;${mod}${letter}`;
@@ -358,12 +266,10 @@ window.FwHubMobile = function (ctx) {
     return `${app ? "\x1bO" : "\x1b["}${letter}`;
   }
 
-  // A tilde-style key (Page Up/Down) with the armed modifiers.
   function tilde(code) {
     const mod = 1 + (mods.alt ? 2 : 0) + (mods.ctrl ? 4 : 0);
     return mod > 1 ? `\x1b[${code};${mod}~` : `\x1b[${code}~`;
   }
-  // Alt before a key the modifiers do not otherwise change: ESC first.
   const withAlt = (seq) => (mods.alt ? `\x1b${seq}` : seq);
 
   function send(data) {
@@ -371,12 +277,6 @@ window.FwHubMobile = function (ctx) {
     ctx.sendData(data);
   }
 
-  // --- key bar ---------------------------------------------------------
-
-  // The first row holds what driving an agent takes most (menus: arrows
-  // and Enter; Esc, ^C) in seven keys, so each is a full 44px tap target
-  // even on a 360px phone; the second (Tab, Shift+Tab, then the sticky
-  // modifiers) scrolls sideways.
   const PRIMARY = [
     { label: "esc", title: "Escape", seq: () => withAlt("\x1b") },
     { label: "←", title: "Left", seq: () => arrow("D"), repeat: true },
@@ -391,7 +291,6 @@ window.FwHubMobile = function (ctx) {
     { label: "⇧tab", title: "Shift+Tab (Claude: cycle permission mode)", seq: () => withAlt("\x1b[Z") },
     { label: "ctrl", title: "Ctrl (sticky: tap for the next key, twice to lock)", mod: "ctrl" },
     { label: "alt", title: "Alt (sticky: tap for the next key, twice to lock)", mod: "alt" },
-    // Characters take the armed ctrl/alt as a typed one does.
     { label: "/", title: "Slash", seq: () => transformInput("/") },
     { label: "|", title: "Pipe", seq: () => transformInput("|") },
     { label: "~", title: "Tilde", seq: () => transformInput("~") },
@@ -412,7 +311,6 @@ window.FwHubMobile = function (ctx) {
     if (key.mod) {
       holdFocus(button);
       button.addEventListener("click", () => {
-        // Off -> next key -> locked -> off.
         mods[key.mod] = (mods[key.mod] + 1) % 3;
         renderMods();
       });
@@ -432,7 +330,6 @@ window.FwHubMobile = function (ctx) {
       ctx.onKey();
     };
     button.addEventListener("pointerdown", (event) => {
-      // Keep the terminal (and its keyboard) focused.
       event.preventDefault();
       if (event.button !== 0) return;
       button.setPointerCapture(event.pointerId);
@@ -448,7 +345,6 @@ window.FwHubMobile = function (ctx) {
     for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
       button.addEventListener(type, stop);
     }
-    // Keyboard activation (Enter/Space on the focused button).
     button.addEventListener("click", (event) => {
       if (event.detail === 0) {
         fire();
@@ -458,8 +354,6 @@ window.FwHubMobile = function (ctx) {
     return button;
   }
 
-  // A tap on a bar button must not take focus from the terminal (that
-  // would close the on-screen keyboard).
   function holdFocus(button) {
     button.addEventListener("pointerdown", (event) => event.preventDefault());
   }
@@ -500,9 +394,6 @@ window.FwHubMobile = function (ctx) {
       toolButton("a−", "Smaller text", () => setFont(fontSize() - 1)),
       toolButton("a+", "Larger text", () => setFont(fontSize() + 1)),
     );
-    // An agent's bar: a message field (Compose) under the keys, the rest
-    // of the keys one tap away (CSS shows one or the other by the
-    // body's agent-bar / kb-more classes).
     const message = el("button", {
       type: "button",
       id: "kb-msg",
@@ -523,7 +414,6 @@ window.FwHubMobile = function (ctx) {
     renderMoreKeys();
   }
 
-  // The extra keys row of an agent's bar, shown or not (per device).
   const moreKeysOn = () => store.get("kb-more", false) === true;
   function toggleMoreKeys() {
     store.set("kb-more", !moreKeysOn());
@@ -536,10 +426,6 @@ window.FwHubMobile = function (ctx) {
     if (button) button.setAttribute("aria-pressed", String(moreKeysOn()));
   }
 
-  // The on-screen keyboard comes up only when asked for (`kbd`, Compose
-  // closing to type on): a touch on the terminal -- a swipe, the tap that
-  // stops a fling, a tap on a link -- may focus it, but with
-  // inputmode=none, so no keyboard rises over what was being read.
   function quietKeyboard() {
     const t = term();
     const area = t && t.textarea;
@@ -549,7 +435,6 @@ window.FwHubMobile = function (ctx) {
     const t = term();
     const area = t && t.textarea;
     if (!area) return;
-    // A quiet focus shows no keyboard until it is focused anew.
     if (area.inputMode === "none" && document.activeElement === area) t.blur();
     area.inputMode = "";
     t.focus();
@@ -561,9 +446,6 @@ window.FwHubMobile = function (ctx) {
     else showKeyboard();
   }
 
-  // --- font size -------------------------------------------------------
-
-  // Every pane's text (the size is per device, not per pane).
   function setFont(size, keep = true) {
     const next = Math.max(FONT_MIN, Math.min(FONT_MAX, Math.round(size)));
     for (const pane of ctx.panes()) {
@@ -572,19 +454,9 @@ window.FwHubMobile = function (ctx) {
       t.options.fontSize = next;
       pane.refit();
     }
-    // Text size from the key bar, a pinch, or the palette: this device's.
     if (keep) ctx.prefs.set("appearance.font_size", next, { device: true });
   }
 
-  // --- fitting ---------------------------------------------------------
-
-  // Fit a pane's terminal to its box, but never below MIN_ROWS: the PTY's
-  // size is every viewer's, and a phone with its keyboard up (or Compose
-  // open) would otherwise squeeze the agent's real terminal to a row or
-  // two. A floored terminal is clipped around the cursor (panes.js).
-  // Desktop panes are not floored: a short split pane is a layout
-  // the user chose, and clipping it would hide its top rows.
-  // `pane`: {term, fit, host} (panes.js); the focused one if none.
   function fitTerminal(pane = ctx.pane()) {
     const t = pane && pane.term;
     const f = pane && pane.fit;
@@ -597,13 +469,6 @@ window.FwHubMobile = function (ctx) {
     if (t.cols !== cols || t.rows !== rows) t.resize(cols, rows);
   }
 
-  // --- quick answers ---------------------------------------------------
-
-  // The screen as logical lines: a line the terminal soft-wrapped is
-  // joined back onto the one it continues. `live` (quick answers): the
-  // program's current screen, wherever the user has scrolled back to --
-  // an old numbered list in the scrollback is not the prompt; else the
-  // rows on view (Copy screen).
   function screenLines(live) {
     const t = term();
     if (!t) return [];
@@ -620,16 +485,12 @@ window.FwHubMobile = function (ctx) {
   }
 
   let quickKey = "";
-  // The question last answered from the bar (see renderQuick).
   let answeredKey = "";
   function renderQuick() {
     const bar = $("#quick");
     const session = sessionById(state.attached);
-    // With the key bar (touch screens): a keyboard answers by itself, and
-    // the bar takes rows from the terminal every viewer shares.
     const agent = session && !state.exited && keybarWanted() ? agentStatus(session) : null;
     if (!agent || agent.status !== "blocked") {
-      // Out of blocked: the same question may be asked (and answered) again.
       answeredKey = "";
       if (!bar.hidden) {
         bar.hidden = true;
@@ -640,13 +501,9 @@ window.FwHubMobile = function (ctx) {
     }
     const prompt = window.FwHubPrompt.parse(screenLines(true), agent.questions);
     const options = prompt ? prompt.options : [];
-    // Claude's "permission to use Bash" names the tool only: add the
-    // command its dialog shows between its dashed rules.
     const subject = agent.detail === "permission to use Bash" ? dialogSubject(screenLines(true)) : "";
     const question = (agent.detail && subject ? `${agent.detail}: ${subject}` : agent.detail) || (prompt && prompt.question) || "waiting on you";
     const key = JSON.stringify([state.attached, question, options]);
-    // Answered already: the status lags the answer (until the agent's
-    // next hook), and a second tap would type it twice.
     if (key === answeredKey) {
       if (!bar.hidden) {
         bar.hidden = true;
@@ -665,8 +522,6 @@ window.FwHubMobile = function (ctx) {
       ctx.onKey();
     };
     const buttons = options.map((option) => {
-      // The label is the button; a description (AskUserQuestion's) is
-      // the secondary line under it, never part of the label.
       const button = el(
         "button",
         {
@@ -688,9 +543,6 @@ window.FwHubMobile = function (ctx) {
     }
     const cancel = el("button", { type: "button", className: "qa-esc", textContent: "esc", title: "Escape (cancel)", onclick: answer("\x1b") });
     holdFocus(cancel);
-    // "Always allow": the narrowest rule for this prompt, previewed
-    // (perms.js). Permission prompts only: a folder-trust dialog or a
-    // question has no rule to write.
     const always = ctx.allowAlways && window.FwHubPrompt.asksPermission(agent.detail, screenLines(true))
       ? el("button", {
           type: "button",
@@ -714,7 +566,6 @@ window.FwHubMobile = function (ctx) {
     updateBar();
   }
 
-  // The first line inside the last pair of dashed (╌) rules on screen.
   function dialogSubject(lines) {
     const rules = [];
     lines.forEach((l, i) => {
@@ -735,15 +586,12 @@ window.FwHubMobile = function (ctx) {
     quickTimer = setTimeout(renderQuick, 120);
   };
 
-  // --- compose ---------------------------------------------------------
-
   const history = () => {
     const kept = store.get("compose-history", []);
     return Array.isArray(kept) ? kept.filter((t) => typeof t === "string") : [];
   };
-  let historyAt = -1; // index into history while browsing, -1 = draft
+  let historyAt = -1;
   let draft = "";
-  // The session the text area's text is for (its draft key).
   let composeFor = null;
 
   function openCompose() {
@@ -775,8 +623,6 @@ window.FwHubMobile = function (ctx) {
     if (refocus && term()) showKeyboard();
   }
 
-  // Another session is attached: the text stays that session's draft (it
-  // is kept as typed), and the panel closes rather than send it here.
   function switchCompose() {
     if (composeFor === null || composeFor === state.attached) return;
     closeCompose(false);
@@ -786,7 +632,6 @@ window.FwHubMobile = function (ctx) {
     historyAt = -1;
   }
 
-  // Drafts of sessions that no longer exist (`ids`: every session).
   function pruneDrafts(ids) {
     const keep = new Set(ids);
     try {
@@ -797,17 +642,14 @@ window.FwHubMobile = function (ctx) {
         }
       }
     } catch (_) {
-      // Storage unavailable: nothing was kept either.
     }
   }
 
-  // Sign-out: what was typed into Compose leaves this device.
   function forget() {
     pruneDrafts([]);
     try {
       window.localStorage.removeItem("fw-hub.compose-history");
     } catch (_) {
-      // As above.
     }
     composeFor = null;
     $("#compose-text").value = "";
@@ -831,8 +673,6 @@ window.FwHubMobile = function (ctx) {
     $("#compose-pos").textContent = historyAt === -1 ? "" : `${historyAt + 1}/${list.length}`;
   }
 
-  // `how`: "run" (paste, Enter), "paste", or "queue" (typed in once the
-  // agent's turn is done).
   async function sendCompose(how) {
     const area = $("#compose-text");
     const text = area.value.replace(/\s+$/, "");
@@ -892,9 +732,6 @@ window.FwHubMobile = function (ctx) {
     $("#compose-close").addEventListener("click", () => closeCompose(false));
   }
 
-  // --- touch on the terminal -------------------------------------------
-
-  // Cell geometry of the rendered screen.
   function cells() {
     const t = term();
     const screen = t && t.element && t.element.querySelector(".xterm-screen");
@@ -904,9 +741,6 @@ window.FwHubMobile = function (ctx) {
     return { rect, width: rect.width / t.cols, height: rect.height / t.rows };
   }
 
-  // Scroll by whole lines: the scrollback on the normal screen; a
-  // full-screen program gets what a mouse wheel sends there (wheel
-  // reports with mouse tracking, else cursor keys).
   function scrollLines(lines) {
     const t = term();
     if (!t || !lines) return;
@@ -937,16 +771,16 @@ window.FwHubMobile = function (ctx) {
   }
 
   const touch = {
-    mode: null, // "pending" | "scroll" | "select" | "pinch"
+    mode: null,
     startX: 0,
     startY: 0,
     lastX: 0,
     lastY: 0,
     lastT: 0,
-    carry: 0, // px not yet scrolled
-    velocity: 0, // px/ms
+    carry: 0,
+    velocity: 0,
     hold: 0,
-    anchor: null, // {col, row} where a selection started
+    anchor: null,
     pinchFrom: 0,
     fontFrom: 0,
     momentum: 0,
@@ -961,7 +795,6 @@ window.FwHubMobile = function (ctx) {
     return { col, row: row + t.buffer.active.viewportY };
   }
 
-  // The word under a cell (non-space run), for a long-press.
   function wordAt(cell) {
     const line = term().buffer.active.getLine(cell.row);
     if (!line) return { start: cell.col, length: 1 };
@@ -1060,8 +893,6 @@ window.FwHubMobile = function (ctx) {
         const dy = point.clientY - touch.startY;
         if (Math.hypot(dx, dy) < 8) return;
         clearTimeout(touch.hold);
-        // Sideways, on a terminal wider than the screen (following a
-        // desktop's columns): pan it. Else scroll.
         const pane = ctx.pane();
         touch.mode = Math.abs(dx) > Math.abs(dy) && pane && pane.panRoom && pane.panRoom() > 0 ? "pan" : "scroll";
       }
@@ -1089,7 +920,6 @@ window.FwHubMobile = function (ctx) {
       const lines = Math.trunc(touch.carry / geo.height);
       if (lines) {
         touch.carry -= lines * geo.height;
-        // Finger down = content down = back in the scrollback.
         scrollLines(-lines);
       }
     }, { passive: false, capture: true });
@@ -1101,7 +931,6 @@ window.FwHubMobile = function (ctx) {
         if (event.touches.length) return;
         ctx.prefs.set("appearance.font_size", term().options.fontSize, { device: true });
       } else if (mode === "scroll") {
-        // A recent move carries on as momentum.
         if (event.timeStamp - touch.lastT < 80) flingFrom(touch.velocity);
         event.preventDefault();
       } else if (mode === "pan") {
@@ -1117,13 +946,10 @@ window.FwHubMobile = function (ctx) {
       clearTimeout(touch.hold);
       touch.mode = null;
     }, { capture: true });
-    // Track x for the popover position.
     area.addEventListener("touchmove", (event) => {
       if (event.touches.length) touch.lastX = event.touches[0].clientX;
     }, { passive: true });
   }
-
-  // --- selection popover -----------------------------------------------
 
   function showSelectionPop(x, y) {
     const t = term();
@@ -1133,8 +959,6 @@ window.FwHubMobile = function (ctx) {
     pop.hidden = false;
     const width = pop.offsetWidth;
     const height = pop.offsetHeight;
-    // Over the selection's first row, else under its last: never over
-    // what was selected (the finger's spot when the rows are unknown).
     let over = y;
     let under = y;
     const range = t.getSelectionPosition && t.getSelectionPosition();
@@ -1207,15 +1031,8 @@ window.FwHubMobile = function (ctx) {
     );
   }
 
-  // --- text view -------------------------------------------------------
-
-  // A phone selects text natively (handles, magnifier, select all, the
-  // system's Copy and Share) only in page text, never on the terminal's
-  // canvas. The text view is the focused terminal's scrollback and screen
-  // as page text: logical lines (a soft wrap joined back), the newest at
-  // the bottom, opened scrolled there.
   const TEXT_LINES = 5000;
-  let textFor = null; // the session whose text is shown
+  let textFor = null;
 
   function bufferText(t) {
     const buffer = t.buffer.active;
@@ -1232,14 +1049,8 @@ window.FwHubMobile = function (ctx) {
     return trimmed.slice(-TEXT_LINES).join("\n");
   }
 
-  // A table's row: box-drawn (an agent's rendered Markdown table, a
-  // framed panel) or pipe-delimited.
   const TABLE_ROW = /[─━═│┃║┌┐└┘├┤┬┴┼╭╮╰╯]|^\s*\|.*\|\s*$/;
 
-  // Fill the text view: prose wraps to the phone; each run of table rows
-  // keeps its columns and scrolls sideways (.tv-table). Every segment
-  // but the last ends in its newline, so the box's text is `text` exactly
-  // (Copy all).
   function fillText(box, text) {
     box.textContent = "";
     const runs = [];
@@ -1300,7 +1111,6 @@ window.FwHubMobile = function (ctx) {
         closeText();
       }
     });
-    // Copy keeps the selection: a tap on it must not clear it first.
     holdFocus($("#tv-copy-sel"));
     $("#tv-copy-sel").addEventListener("click", () => {
       const text = textSelection();
@@ -1318,7 +1128,6 @@ window.FwHubMobile = function (ctx) {
     });
   }
 
-  // The header's "text" pill: touch screens, a session attached.
   function renderTextButton(session) {
     const button = $("#text-toggle");
     const show = !!session && coarse.matches;
@@ -1327,21 +1136,12 @@ window.FwHubMobile = function (ctx) {
     if (!show) closeText();
   }
 
-  // --- rendering -------------------------------------------------------
-
-  // The bar under the terminal shows while it has anything to show.
   function updateBar() {
     const empty = $("#keybar").hidden && $("#compose").hidden && $("#quick").hidden;
     $("#mobilebar").hidden = empty;
     placeToasts();
   }
 
-  // Toasts rise from just above the bar (quick answers, compose, keys), not
-  // over it: a blocked agent's answers stay tappable while one shows.
-  // Every render calls this: with the bar hidden (a desktop) it reads no
-  // geometry (each read forces a layout of the page just re-rendered), and
-  // an unchanged value is not written (a root custom property restyles
-  // the whole document).
   let barAbove = null;
   function placeToasts() {
     const bar = $("#mobilebar");
@@ -1400,8 +1200,6 @@ window.FwHubMobile = function (ctx) {
     cmd("Text: smaller", `${fontSize()}px`, () => setFont(fontSize() - 1), "chev");
   }
 
-  // Called for each pane's terminal once it exists: quick answers follow
-  // the focused one's screen.
   function attachTerminal(t) {
     t.onWriteParsed(() => {
       if (t !== term()) return;
@@ -1409,7 +1207,6 @@ window.FwHubMobile = function (ctx) {
     });
   }
 
-  // Touch gestures on the stage act on the focused pane's terminal.
   bindTouch();
   buildKeybar();
   bindCompose();

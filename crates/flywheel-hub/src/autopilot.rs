@@ -1,31 +1,3 @@
-//! Autopilot from the hub: the intake daemon of a flywheel-adopted folder
-//! (`fw autopilot`, `docs/autopilot.md`) shown and driven beside its
-//! Flywheel panel.
-//!
-//! What the hub shows ([`AutopilotView`], part of the folder's
-//! [`FlywheelPanel`]): the daemon's state from its activity record (pid,
-//! cycle, paused), its configuration and the safety gates its work lands
-//! through, the tier model with the last cycle's verdicts, what that cycle
-//! decided and why (emitted tasks, dropped findings with their reasons),
-//! the tasks it emitted with their recorded score breakdown and latest
-//! run, and the manual gates its work waits on.
-//!
-//! What the hub does, each through the code the CLI and console use:
-//! start runs the real `fw autopilot` daemon in a visible hub shell
-//! session ([`autopilot_session_command`]; never auto-started, the start
-//! is confirmed: autopilot writes the base branch unattended); stop sends
-//! that session's daemon Ctrl-C (SIGINT, the daemon's graceful stop, as a
-//! person at the terminal would); pause / resume write / remove the
-//! daemon's pause marker as `fw autopilot --pause|--resume` do; approve /
-//! deny enqueue a gate decision bound to the gate shown, as `fw approve` /
-//! `fw reject --gate --attempt` do. The hub decides nothing itself: the
-//! held-out gate and team-mode reviews stay where they are
-//! enforced (worker, submit strategy, GitHub) and are only shown.
-//!
-//! Events ([`events_between`]): `autopilot.started`, `autopilot.stopped`,
-//! `autopilot.decision`, `autopilot.approval_needed` for plugins and the
-//! activity timeline, derived from successive panel reads.
-
 use crate::flywheel::{AUTOPILOT_MARKER, FlywheelPanel, TaskLight, daemon_session_command};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -33,23 +5,16 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-/// The name an autopilot session gets (numbered when taken).
 pub const AUTOPILOT_SESSION_NAME: &str = "fw autopilot";
 
-/// The daemon's state, as the record and its pause marker say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PilotState {
-    /// No activity record: never ran here (with this record path).
     Absent,
     Starting,
-    /// Inside a refill pass.
     Running,
-    /// Between cycles.
     Idle,
-    /// Held between cycles by the pause marker.
     Paused,
-    /// Stopped, or its record lapsed (it died).
     Stopped,
 }
 
@@ -66,29 +31,20 @@ impl PilotState {
     }
 }
 
-/// `[autopilot]` and the landing gates its emitted work goes through.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PilotConfig {
     pub target_depth: i64,
-    /// `merge` or `pr`.
     pub landing: String,
     pub interval_seconds: f64,
     pub authoring_concurrency: i64,
     pub model: Option<String>,
-    /// Every score weight in effect (`tier`, `urgency`, ...).
     pub weights: BTreeMap<String, f64>,
-    /// The `land` config key (`merge` or `pr`).
     pub submit_strategy: String,
-    /// The store is postgres: claims span machines (team mode).
     pub team_mode: bool,
-    /// The project's held-out dir holds registrations: the execute-time
-    /// held-out gate applies.
     pub held_out: bool,
-    /// The `verify` config key is set.
     pub submit_verify: bool,
 }
 
-/// One finding the last cycle dropped, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PilotDrop {
     pub finding_id: String,
@@ -97,18 +53,15 @@ pub struct PilotDrop {
     pub reason: String,
 }
 
-/// One task the last cycle emitted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PilotEmit {
     pub task_id: String,
     pub tier: u8,
 }
 
-/// What one completed cycle decided.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PilotDecision {
     pub cycle: i64,
-    /// When the cycle finished (unknown for an older record's last cycle).
     #[serde(default)]
     pub at: Option<DateTime<Utc>>,
     pub emitted: i64,
@@ -121,39 +74,27 @@ pub struct PilotDecision {
     pub dropped_findings: Vec<PilotDrop>,
 }
 
-/// One tier of the model, with the verdict of the newest cycle that ran
-/// discovery on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PilotTier {
     pub tier: u8,
     pub name: String,
     pub preemptive: bool,
     pub weight: u32,
-    /// `relevant`, `prefiltered` (skipped before discovery), `not
-    /// relevant`, `not run` (the cycle ran no discovery), or `unknown` (no
-    /// cycle recorded).
     pub verdict: String,
-    /// Tasks that cycle emitted at this tier.
     pub emitted: usize,
-    /// Findings that cycle dropped at this tier.
     #[serde(default)]
     pub dropped: usize,
 }
 
-/// A task autopilot emitted (its task file's provenance block) and how
-/// its work stands.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PilotCandidate {
     pub task_id: String,
     pub goal: String,
-    /// The phase dir it was emitted to (`autopilot`, `autopilot-2`).
     pub phase: String,
-    /// Its phase was archived.
     pub archived: bool,
     pub finding_id: String,
     pub tier: u8,
     pub preemptive: bool,
-    /// The recorded final score and its inputs.
     pub score: f64,
     pub tier_weight: f64,
     pub urgency: f64,
@@ -163,46 +104,32 @@ pub struct PilotCandidate {
     pub grader_source: String,
     pub authoritative_grader: String,
     pub assumptions: Vec<String>,
-    /// The panel's light for it (`None`: archived and never run here).
     pub state: Option<TaskLight>,
     pub run_id: Option<String>,
     pub run_status: Option<String>,
     pub emitted_at: Option<DateTime<Utc>>,
 }
 
-/// A manual gate a run is parked on: what `fw approve` / `fw reject`
-/// decide, pinned to this gate and attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PilotGate {
     pub task_id: String,
     pub run_id: String,
-    /// The manual grader's instruction.
     pub instruction: String,
-    /// `awaiting_ordinal` (`fw approve --gate`).
     pub gate: u32,
-    /// The attempt parked (`fw approve --attempt`).
     pub attempt: u32,
     pub since: Option<DateTime<Utc>>,
-    /// The task was emitted by autopilot.
     pub autopilot: bool,
-    /// A decision already queued on this gate (not yet applied by a
-    /// worker): another one is refused.
     #[serde(default)]
     pub pending: Option<PendingDecision>,
 }
 
-/// An approve / reject enqueued on a gate and not yet claimed by the
-/// worker's resolver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingDecision {
-    /// `approve` or `reject`.
     pub kind: String,
     pub command_id: i64,
     pub enqueued_at: DateTime<Utc>,
 }
 
-/// Autopilot work held by a gate the hub only shows (a strand, a stop, a
-/// block, a failure): `kind` and the loop's own words.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PilotHold {
     pub task_id: String,
@@ -211,55 +138,36 @@ pub struct PilotHold {
     pub run_id: Option<String>,
 }
 
-/// Everything the hub shows about a folder's autopilot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutopilotView {
     pub state: PilotState,
-    /// The record reads live (and, on this machine, its pid runs).
     pub live: bool,
-    /// The pause marker exists (a daemon started now starts held).
     pub paused: bool,
     pub pid: Option<i64>,
     pub cycle: i64,
     pub updated_at: Option<DateTime<Utc>>,
     pub next_cycle_at: Option<DateTime<Utc>>,
     pub config: PilotConfig,
-    /// What the last completed cycle decided (often "queue at target").
     pub decision: Option<PilotDecision>,
-    /// The newest cycle that decided anything (ran discovery, emitted or
-    /// dropped work): kept when later cycles only find the queue full.
     #[serde(default)]
     pub last_decided: Option<PilotDecision>,
-    /// The tier model with the verdicts of `last_decided` (else of
-    /// `decision`).
     pub tiers: Vec<PilotTier>,
-    /// Newest first, bounded.
     pub candidates: Vec<PilotCandidate>,
-    /// Every manual gate parked in the folder, autopilot's first.
     pub gates: Vec<PilotGate>,
     pub holds: Vec<PilotHold>,
-    /// What could not be read (a malformed task file, a store error).
     pub problem: Option<String>,
-    /// Its newest [`HISTORY_ROWS`] decisions as this hub's activity journal
-    /// has them (cycle decisions, gate approvals and denials), newest
-    /// first: filled in by the hub's API ([`with_history`]), never by a
-    /// provider.
     #[serde(default)]
     pub history: Vec<crate::activity::Row>,
 }
 
-/// The autopilot decisions a folder's view keeps.
 pub const HISTORY_ROWS: usize = 20;
 
-/// The activity row kinds that are autopilot decisions.
 pub const HISTORY_KINDS: [&str; 3] = [
     "autopilot.decision",
     "autopilot.approved",
     "autopilot.denied",
 ];
 
-/// `view` with `folder`'s newest decisions from `activity` (rows name a
-/// folder by [`folder_name`]: the journal never holds paths).
 pub fn with_history(
     mut view: AutopilotView,
     activity: &crate::activity::Activity,
@@ -292,7 +200,6 @@ pub fn with_history(
 }
 
 impl AutopilotView {
-    /// A view with nothing read.
     pub fn absent() -> Self {
         Self {
             state: PilotState::Absent,
@@ -314,50 +221,35 @@ impl AutopilotView {
         }
     }
 
-    /// The gates on autopilot's own work.
     pub fn autopilot_gates(&self) -> impl Iterator<Item = &PilotGate> {
         self.gates.iter().filter(|g| g.autopilot)
     }
 }
 
-/// An approve or a deny of a parked gate, pinned to the gate shown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateDecision {
     pub run_id: String,
     pub approve: bool,
-    /// A deny's reviewer feedback (flows into the next attempt's prompt).
     pub feedback: Option<String>,
-    /// `fw approve --gate`: refused unless this gate is the one parked.
     pub gate: Option<u32>,
-    /// `fw approve --attempt`: refused unless this attempt is parked.
     pub attempt: Option<u32>,
 }
 
-/// A decision enqueued for the worker's resolver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateDecided {
     pub run_id: String,
     pub task_id: String,
-    /// `approve` or `reject`.
     pub kind: String,
-    /// The control command's id in the store.
     pub command_id: i64,
     pub gate: u32,
     pub attempt: u32,
 }
 
-/// Why a decision was not enqueued.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateRefused {
-    /// No such run in this folder's store.
     UnknownRun(String),
-    /// Not parked on a gate, or parked on another gate / attempt than the
-    /// one named: nothing enqueued.
     NotThatGate(String),
-    /// A decision is already queued on this gate (a worker has not applied
-    /// it yet): a second one would conflict.
     AlreadyDecided(String),
-    /// The store could not be read or written.
     Store(String),
 }
 
@@ -372,17 +264,12 @@ impl std::fmt::Display for GateRefused {
     }
 }
 
-/// The longest feedback a deny carries (characters).
 pub const MAX_FEEDBACK_CHARS: usize = 4000;
 
-/// The argv an autopilot session runs: `autopilot` (the provider's argv)
-/// under the same wrapper as a worker session (Ctrl-C stops the daemon,
-/// the shell stays).
 pub fn autopilot_session_command(autopilot: &[String]) -> Vec<String> {
     daemon_session_command(AUTOPILOT_MARKER, "fw autopilot", autopilot)
 }
 
-/// An autopilot session name no session has.
 pub fn autopilot_session_name<'a>(taken: impl IntoIterator<Item = &'a str>) -> String {
     let taken: HashSet<&str> = taken.into_iter().map(str::trim).collect();
     if !taken.contains(AUTOPILOT_SESSION_NAME) {
@@ -394,9 +281,6 @@ pub fn autopilot_session_name<'a>(taken: impl IntoIterator<Item = &'a str>) -> S
         .expect("an unbounded range has a free name")
 }
 
-/// The folder as events name it: its parent's name and its own
-/// (`code/repo`), enough to tell two `repo` folders apart without putting
-/// the path in activity rows (plugins get the path too).
 pub fn folder_name(folder: &Path) -> String {
     let own = folder
         .file_name()
@@ -412,7 +296,6 @@ pub fn folder_name(folder: &Path) -> String {
     }
 }
 
-/// An event's payload about `folder` with `extra` merged in.
 pub fn folder_payload(folder: &Path, extra: Value) -> Value {
     let mut payload = json!({ "folder": folder, "name": folder_name(folder) });
     if let (Value::Object(map), Value::Object(more)) = (&mut payload, extra) {
@@ -421,9 +304,6 @@ pub fn folder_payload(folder: &Path, extra: Value) -> Value {
     payload
 }
 
-/// The event a decision the hub enqueued raises (`autopilot.approved` /
-/// `autopilot.denied`) and its payload: who decided, which gate and
-/// attempt, whether feedback went with it (never the feedback itself).
 pub fn gate_decided_event(
     folder: &Path,
     decided: &GateDecided,
@@ -467,13 +347,6 @@ fn approval_needed(folder: &Path, gate: &PilotGate) -> (&'static str, Value) {
     )
 }
 
-/// The plugin events between two reads of `folder`'s panel. The first
-/// read (`old` = `None`: a folder just added, or the hub restarted) is a
-/// baseline: with `announced` (whether a gate's `approval_needed` was
-/// raised before, e.g. by an earlier hub run, as its activity journal
-/// says) it raises one for every gate on autopilot work parked now and not
-/// announced yet -- once per gate and attempt, across restarts; without
-/// it, nothing.
 pub fn events_between(
     old: Option<&FlywheelPanel>,
     new: &FlywheelPanel,
@@ -511,9 +384,6 @@ pub fn events_between(
         ));
     }
     if let Some(decision) = &now.last_decided {
-        // A cycle that decided something, announced once: the record names
-        // the cycle it came from, so a failed or no-op cycle after it never
-        // makes the same decision news again.
         let fresh = match &old.last_decided {
             None => true,
             Some(d) => d.cycle != decision.cycle || old.pid != now.pid,
@@ -633,8 +503,6 @@ mod tests {
             retried,
             gate("run-theirs", 1, false),
         ];
-        // An earlier hub announced run-old's first attempt: its retry, and
-        // a gate parked before this hub ever ran, are still news.
         let journal = |g: &PilotGate| g.run_id == "run-old" && g.attempt == 1;
         let events = events_between(None, &panel(Some(parked.clone())), Some(&journal));
         assert_eq!(
@@ -649,7 +517,6 @@ mod tests {
             ),
             (json!("run-old"), json!(2))
         );
-        // Without the journal the first read stays silent.
         assert!(events_between(None, &panel(Some(parked)), None).is_empty());
     }
 
@@ -699,7 +566,6 @@ mod tests {
             "no committed check can grade a README"
         );
         assert_eq!(events[0].1["relevant_tiers"], json!([6]));
-        // The same decision read again: nothing new.
         assert!(events_between(Some(&first), &first, None).is_empty());
 
         let mut parked = decided(live(7, 1), 1);
@@ -712,7 +578,6 @@ mod tests {
             "only autopilot's own work"
         );
         assert_eq!(events[0].1["run_id"], "run-1");
-        // The next gate of the same run is a new one.
         let mut next = decided(live(7, 1), 1);
         next.gates = vec![gate("run-1", 1, true)];
         let next = panel(Some(next));
@@ -732,7 +597,6 @@ mod tests {
     #[test]
     fn later_cycles_that_fail_or_find_the_queue_full_do_not_repeat_a_decision() {
         let first = decided(live(7, 1), 1);
-        // Cycle 2 failed, cycle 3 runs: the record still names cycle 1.
         let mut later = first.clone();
         later.cycle = 3;
         later.state = PilotState::Running;
@@ -744,7 +608,6 @@ mod tests {
             )
             .is_empty()
         );
-        // A no-op cycle 4: the last cycle changes, the last decision not.
         let mut noop = later.clone();
         noop.cycle = 4;
         noop.decision = Some(PilotDecision {
@@ -760,7 +623,6 @@ mod tests {
         assert!(
             events_between(Some(&panel(Some(later))), &panel(Some(noop.clone())), None).is_empty()
         );
-        // The daemon stops: no decision rides along.
         let mut down = noop.clone();
         down.live = false;
         down.state = PilotState::Stopped;
@@ -772,7 +634,6 @@ mod tests {
             )),
             ["autopilot.stopped"]
         );
-        // A new decision (cycle 5) is news.
         let mut next = decided(live(7, 5), 5);
         next.last_decided.as_mut().unwrap().reason = "emitted 2".into();
         assert_eq!(

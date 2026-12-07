@@ -1,117 +1,58 @@
-//! The hub's agent tools: an MCP server (streamable HTTP, JSON responses
-//! only). `report_progress` declares the agent's plan and how far along it
-//! is; `ask_operator` declares what it needs from the operator before it
-//! can go on (a reply, a decision, a command only they can run);
-//! `handoff` proposes continuing the work in a fresh session from a
-//! prompt it wrote; `start_session` starts another agent session (within
-//! the operator's setting and limits) to take on parallel work. The first
-//! two only declare: the hook path records them. The rest act, through a
-//! [`Host`]: a handoff kept on the session until the operator starts or
-//! dismisses it, a session started (or kept for the operator), the other
-//! agent sessions on the hub, one session's status, and a message typed
-//! into one (or queued, with priority if asked). Session lifecycle:
-//! `end_session` and `replace_session` retire any running agent session
-//! (its owner is told), `give_session` hands control of one to another
-//! session or the operator, and `queued_messages` / `cancel_message` show and take
-//! back the caller's own messages still waiting in another's queue.
-//!
-//! Agents rarely keep a plan on their own; the hub gives every Claude
-//! Code session it starts this tool and one sentence asking for its use
-//! ([`NUDGE`]). The call itself changes nothing here: Claude Code's
-//! `PreToolUse` hook carries the same input, with the subagent that made
-//! it, into the telemetry log ([`super::claude`]), so a plan is recorded
-//! on one path whoever declares it. What is declared is the agent's
-//! claim; the board shows it beside the calls the hub observed.
-
 use crate::state::EndMode;
 use serde_json::{Value, json};
 
-/// The server's name in an agent's MCP configuration (so the tool is
-/// `mcp__flywheel__report_progress` to Claude Code).
 pub const SERVER_NAME: &str = "flywheel";
-/// The tool's name on the server.
 pub const TOOL: &str = "report_progress";
-/// The ask tool's name on the server.
 pub const ASK_TOOL: &str = "ask_operator";
-/// The handoff tool's name on the server.
 pub const HANDOFF_TOOL: &str = "handoff";
-/// The session list tool's name on the server.
 pub const LIST_TOOL: &str = "list_sessions";
-/// The message tool's name on the server.
 pub const MESSAGE_TOOL: &str = "message_session";
-/// The start tool's name on the server.
 pub const START_TOOL: &str = "start_session";
-/// The status tool's name on the server.
 pub const STATUS_TOOL: &str = "session_status";
-/// The end tool's name on the server.
 pub const END_TOOL: &str = "end_session";
-/// The replace tool's name on the server.
 pub const REPLACE_TOOL: &str = "replace_session";
-/// The queued-messages tool's name on the server.
 pub const QUEUED_TOOL: &str = "queued_messages";
-/// The cancel tool's name on the server.
 pub const CANCEL_TOOL: &str = "cancel_message";
-/// The give tool's name on the server.
 pub const GIVE_TOOL: &str = "give_session";
-/// The label tool's name on the server.
 pub const LABEL_TOOL: &str = "label";
-/// The rulings tool's name on the server.
 pub const RULING_TOOL: &str = "record_ruling";
-/// The tool that saves the caller's working state (see [`crate::workstate`]).
 pub const STATE_TOOL: &str = "save_state";
-/// The watch tools' names on the server.
 pub const WATCH_TOOL: &str = "watch";
 pub const UNWATCH_TOOL: &str = "unwatch";
-/// The lease tool's name on the server.
 pub const LEASE_TOOL: &str = "lease";
-/// The review record tools' names on the server.
 pub const RECORD_REVIEW_TOOL: &str = "record_review";
 pub const CHECK_REVIEWED_TOOL: &str = "check_reviewed";
-/// The tool that starts a reviewer for a commit range.
 pub const REQUEST_REVIEW_TOOL: &str = "request_review";
-/// The adopt tool's name on the server.
 pub const ADOPT_TOOL: &str = "adopt_worktree";
-/// The spec interview tools' names on the server (see [`crate::specs`]).
 pub const SPEC_START_TOOL: &str = "spec_start";
 pub const SPEC_ASK_TOOL: &str = "spec_ask";
 pub const SPEC_DRAFT_TOOL: &str = "spec_draft";
-/// The tool a spec's builder session reports with.
 pub const BUILD_REPORT_TOOL: &str = "build_report";
-/// The tool a spec's draft reviewer reports with.
 pub const SPEC_REVIEW_TOOL: &str = "spec_review";
 
-/// What an agent asks the `lease` tool for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LeaseArgs {
-    /// acquire, release, or list.
     pub action: String,
     pub resource: Option<String>,
     pub mode: Option<String>,
     pub ttl_secs: Option<u32>,
     pub wait_secs: Option<u32>,
     pub note: Option<String>,
-    /// release: a lease id instead of the resource.
     pub lease: Option<String>,
 }
 
-/// What an agent asks `start_session` for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartArgs {
     pub name: String,
     pub prompt: String,
     pub folder: Option<String>,
-    /// A new worktree's task, and the branch to cut it from.
     pub worktree: Option<(String, Option<String>)>,
     pub model: Option<String>,
-    /// A registered machine to start it on (`auto`: the least busy).
     pub machine: Option<String>,
-    /// One of this hub's accounts for its kind; default: the caller's.
     pub account: Option<String>,
-    /// It answers to the operator, not the caller.
     pub top_level: bool,
 }
 
-/// What an agent asks `replace_session` for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReplaceArgs {
     pub to: String,
@@ -120,31 +61,16 @@ pub struct ReplaceArgs {
     pub prompt: String,
     pub final_prompt: String,
     pub folder: Option<String>,
-    /// A new worktree's task, and the branch to cut it from.
     pub worktree: Option<(String, Option<String>)>,
     pub wait_minutes: Option<u32>,
-    /// `keep` or `remove` the old session once it ended (`None`: remove
-    /// one the caller started, else keep).
     pub session: Option<String>,
 }
 
-/// What the tools that act do, for the session calling them.
 pub trait Host {
-    /// The caller declared a plan or an ask (`report_progress`,
-    /// `ask_operator`, already checked): a harness whose hooks do not
-    /// carry the call (Codex) has it recorded here.
     fn declared(&self, _tool: &str, _args: &Value) {}
-    /// The other agent sessions, one line each (`mine`: only those the
-    /// caller started).
     fn list_sessions(&self, mine: bool) -> String;
-    /// Start a new agent session (or keep the start for the operator);
-    /// what to tell the agent.
     fn start_session(&self, args: &StartArgs) -> Result<String, String>;
-    /// The session `to` names, as text.
     fn session_status(&self, to: &str) -> Result<String, String>;
-    /// Send `text` to the session `to` names (`priority`: ahead of its
-    /// waiting messages that are not; `topic`: superseding the caller's
-    /// earlier message on it); what became of it.
     fn message(
         &self,
         to: &str,
@@ -152,8 +78,6 @@ pub trait Host {
         priority: bool,
         topic: Option<&str>,
     ) -> Result<String, String>;
-    /// End the session `to` names (or ask the operator to); what to tell
-    /// the agent now (the outcome arrives as a message).
     fn end_session(
         &self,
         to: &str,
@@ -163,81 +87,52 @@ pub trait Host {
         close: Option<crate::close::CloseChoices>,
         dry_run: bool,
     ) -> Result<String, String>;
-    /// Replace the session `to` names with a new one.
     fn replace_session(&self, args: &ReplaceArgs) -> Result<String, String>;
-    /// The caller's messages still waiting in `to`'s queue (`None`: in
-    /// every queue).
     fn queued_messages(&self, to: Option<&str>) -> Result<String, String>;
-    /// Take back one (`item`) or all of the caller's waiting messages.
     fn cancel_message(&self, to: &str, item: Option<&str>) -> Result<String, String>;
-    /// Give control of `to` to `new_owner`.
     fn give_session(&self, to: &str, new_owner: &str) -> Result<String, String>;
-    /// Change the labels of `to` (the caller when `None`) when `cond`
-    /// holds; what to tell the agent.
     fn label(
         &self,
         to: Option<&str>,
         change: &crate::labels::Change,
         cond: Option<&crate::labels::Cond>,
     ) -> Result<String, String>;
-    /// Why the caller may not call `tool` with `args` now (its work
-    /// passed to a successor); `None`: it may.
     fn fenced(&self, _tool: &str, _args: &Value) -> Option<String> {
         None
     }
-    /// Record, retire, or list the caller's operator rulings.
     fn record_ruling(&self, action: crate::rulings::RulingAction) -> Result<String, String>;
-    /// Replace the caller's saved working state with `text`, or read it.
     fn save_state(&self, text: Option<&str>, history: Option<usize>) -> Result<String, String>;
-    /// Arm a watch that wakes the caller when the log matches its filter,
-    /// at a time (`at`, `every`), or when a check's result calls for it
-    /// (its owner and cursor are set by the host).
     fn watch(&self, new: crate::watch::NewWatch) -> Result<String, String>;
-    /// Replace the prompt of the caller's watch `id`.
     fn edit_watch(&self, id: &str, prompt: &str) -> Result<String, String>;
-    /// Disarm one of the caller's watches (`all`: every one).
     fn unwatch(&self, id: &str) -> Result<String, String>;
-    /// Acquire, release, or list leases for the caller.
     fn lease(&self, args: &LeaseArgs) -> Result<String, String>;
-    /// Record a review the caller made (or ran).
     fn record_review(&self, input: &crate::hub::reviews::ReviewInput) -> Result<String, String>;
-    /// Start a reviewer for a commit range as the caller's child.
     fn request_review(
         &self,
         request: &crate::hub::reviews::ReviewRequest,
     ) -> Result<String, String>;
-    /// Whether every commit of `range` in `repo` is covered by a READY
-    /// review.
     fn check_reviewed(
         &self,
         repo: &str,
         range: &str,
         patch_equivalent: bool,
     ) -> Result<String, String>;
-    /// Track a worktree made outside the hub.
     fn adopt_worktree(&self, adopt: &crate::hub::changes::Adopt) -> Result<String, String>;
-    /// Record a batch of spec questions (or answer a discussion in the
-    /// open one) for the caller's spec; never blocks.
     fn spec_ask(&self, _args: &Value) -> Result<String, String> {
         Err("this hub keeps no specs".into())
     }
-    /// Start a spec session for a request, posted by the caller.
     fn spec_start(&self, _args: &Value) -> Result<String, String> {
         Err("this host has no specs".into())
     }
-    /// Record a new draft of the caller's spec.
     fn spec_draft(&self, _args: &Value) -> Result<String, String> {
         Err("this hub keeps no specs".into())
     }
-    /// The caller, a spec's builder, reports done or blocked.
     fn build_report(&self, _args: &Value) -> Result<String, String> {
         Err("this hub keeps no specs".into())
     }
-    /// The caller, a spec's draft reviewer, reports its findings.
     fn spec_review(&self, _args: &Value) -> Result<String, String> {
         Err("this hub keeps no specs".into())
     }
-    /// Keep a proposed handoff for the operator; what to tell the agent.
     fn handoff(
         &self,
         prompt: &str,
@@ -245,12 +140,8 @@ pub trait Host {
         reason: Option<&str>,
     ) -> Result<String, String>;
 }
-/// The protocol revision answered when the client names none.
 const PROTOCOL: &str = "2025-06-18";
 
-/// What the hub appends to a session's system prompt.
-/// [`NUDGE`] for Codex, which names an MCP tool by its server and tool
-/// name rather than `mcp__server__tool`.
 pub fn codex_nudge() -> String {
     format!(
         "Your {SERVER_NAME} MCP server gives you the tools named below. {}",
@@ -1105,8 +996,6 @@ fn spec_review_tool() -> Value {
 }
 
 fn spec_draft_tool() -> Value {
-    // Built in pieces: one json! of the whole schema overflows the macro
-    // recursion limit.
     let milestones = json!({
         "type": "array",
         "items": {
@@ -1232,7 +1121,6 @@ fn spec_draft_tool() -> Value {
     })
 }
 
-/// The `label` tool's arguments as a change and its condition.
 fn label_args(
     args: &Value,
 ) -> Result<(crate::labels::Change, Option<crate::labels::Cond>), String> {
@@ -1265,8 +1153,6 @@ fn label_args(
     Ok((change, cond))
 }
 
-/// `end_session`'s mode: graceful (also when not given) or at_rest;
-/// force is refused by name.
 fn end_mode(raw: &str) -> Result<EndMode, String> {
     match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
         "" | "graceful" => Ok(EndMode::Graceful),
@@ -1280,7 +1166,6 @@ fn text_result(text: impl Into<String>, error: bool) -> Value {
     json!({ "content": [{ "type": "text", "text": text.into() }], "isError": error })
 }
 
-/// Answer one JSON-RPC message (`None`: a notification, nothing to say).
 pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
     let id = message.get("id").filter(|id| !id.is_null())?.clone();
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
@@ -1697,7 +1582,6 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
     })
 }
 
-/// Answer a request body: one message, or a batch.
 pub fn answer_body(body: &Value, host: &dyn Host) -> Option<Value> {
     match body {
         Value::Array(batch) => {
@@ -1712,7 +1596,6 @@ pub fn answer_body(body: &Value, host: &dyn Host) -> Option<Value> {
 mod tests {
     use super::*;
 
-    /// A hub with one other session, which takes every message.
     struct OneOther;
 
     impl Host for OneOther {
@@ -1932,7 +1815,6 @@ mod tests {
         assert_eq!(kept["isError"], false);
         assert_eq!(kept["content"][0]["text"], "Kept as h1 (docs)");
         assert_eq!(call(HANDOFF_TOOL, json!({"prompt": " "}))["isError"], true);
-        // Priority is optional; without it a message goes as before.
         assert_eq!(
             call(
                 MESSAGE_TOOL,
@@ -1940,7 +1822,6 @@ mod tests {
             )["content"][0]["text"],
             "Queued as priority for claude 4: stop"
         );
-        // Ends: graceful by default, at_rest by name, force refused here.
         assert_eq!(
             call(
                 END_TOOL,
@@ -2064,7 +1945,6 @@ mod tests {
                 SPEC_REVIEW_TOOL
             ]
         );
-        // A host that keeps no specs says so, as an error.
         let spec = answer(&json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call",
             "params": {"name": SPEC_ASK_TOOL, "arguments": {"questions": []}}}))
         .unwrap();

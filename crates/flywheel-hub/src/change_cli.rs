@@ -1,6 +1,3 @@
-//! `fw hub change adopt|ls|close`: worktrees the hub tracks apart from a
-//! session's own (see [`crate::changes`]).
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::query_escape;
 use crate::util::Canonical;

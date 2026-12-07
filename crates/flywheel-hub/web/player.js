@@ -1,9 +1,3 @@
-// flywheel hub: the replay player (`/replay#<recording>`). Loads an
-// asciinema v2 recording (GET /api/recordings/<name>) and plays it in a
-// watch-only terminal: play / pause, speed, seek, and "skip idle" (pauses
-// longer than IDLE_CAP play as IDLE_CAP). Seeking replays every event up
-// to the target at once from a cleared terminal. Keys: space play/pause,
-// left / right 5 s back / forward, Home to the start.
 "use strict";
 
 (function () {
@@ -16,14 +10,14 @@
 
   const play = {
     header: null,
-    events: [], // { t (as recorded), at (as played), code, data }
+    events: [],
     duration: 0,
-    pos: 0, // seconds on the played timeline
-    next: 0, // index of the next event to apply
+    pos: 0,
+    next: 0,
     playing: false,
     speed: 1,
     frame: 0,
-    last: 0, // performance.now() of the last frame
+    last: 0,
   };
 
   function note(text, bad) {
@@ -52,7 +46,6 @@
       try {
         event = JSON.parse(lines[i]);
       } catch (_) {
-        // A recording still being written may end mid-line.
         continue;
       }
       if (Array.isArray(event) && event.length >= 3 && typeof event[0] === "number") {
@@ -62,7 +55,6 @@
     return { header, events };
   }
 
-  // The played timeline: recorded times, with idle gaps capped.
   function retime() {
     const skip = $("pl-idle").checked;
     let at = 0;
@@ -76,7 +68,6 @@
     play.duration = play.events.length ? play.events[play.events.length - 1].at : 0;
   }
 
-  // Apply events up to `until` (played seconds), output batched.
   function advance(until) {
     let batch = "";
     while (play.next < play.events.length && play.events[play.next].at <= until) {
@@ -129,7 +120,6 @@
     advance(play.pos);
     if (play.pos >= play.duration) {
       play.playing = false;
-      // Played to its end: carry on in the next part.
       if (play.nextPart) {
         window.location.replace(`/replay#${encodeURIComponent(play.nextPart)}`);
         return;
@@ -139,13 +129,11 @@
     if (play.playing) play.frame = window.requestAnimationFrame(tick);
   }
 
-  // `<base>.cast` is part 1, `<base>.partN.cast` part N.
   function partName(part) {
     const base = name.replace(/(\.part\d+)?\.cast$/, "");
     return part <= 1 ? `${base}.cast` : `${base}.part${part}.cast`;
   }
 
-  // The part links, and a tick on the bar for every marker.
   function renderParts() {
     const hub = play.header.x_fw_hub || {};
     const part = Number(hub.part) || 1;
@@ -222,7 +210,6 @@
         try {
           message = (await response.json()).error || message;
         } catch (_) {
-          // not JSON
         }
         note(`Cannot load ${name}: ${message}`, true);
         return;
@@ -258,7 +245,6 @@
     play.speed = parseFloat(event.target.value) || 1;
   });
   $("pl-idle").addEventListener("change", () => {
-    // Keep the place: the same event stays next.
     const at = play.next > 0 ? play.events[play.next - 1].t : 0;
     retime();
     renderParts();
@@ -273,7 +259,6 @@
   });
   bar.addEventListener("change", () => {
     play.dragging = false;
-    // Read first: pausing redraws the bar at the old position.
     const target = (bar.value / 1000) * play.duration;
     const wasPlaying = play.playing;
     pause();
@@ -297,7 +282,6 @@
       seek(0);
     }
   });
-  // Fit the whole screen to the window, or keep it readable and scroll.
   const fitButton = $("vw-fit");
   fitButton.addEventListener("click", () => view.toggleMode());
   view.onMode((mode) => {

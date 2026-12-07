@@ -1,11 +1,3 @@
-// flywheel hub: read-only share links and session recordings, in the app.
-// The header's `share` pill (and the palette) opens the Sharing dialog on
-// the attached session: mint a scoped, expiring link (POST /api/shares;
-// shown once, copy it), see every live link with its viewers and revoke
-// it, and the recordings (play in the replay player, download, delete).
-// The `rec` pill starts and stops recording the attached session. This
-// hub's own sessions only: a machine's are shared from that machine.
-// app-base.js creates it with its helpers.
 "use strict";
 
 window.FwHubSharing = function (ctx) {
@@ -13,10 +5,10 @@ window.FwHubSharing = function (ctx) {
 
   const dialog = $("#dlg-sharing");
   const ui = {
-    session: null, // the session a new link would show
-    seq: 0, // drops superseded list answers
-    timer: 0, // re-reads the lists while the dialog is open (viewers, expiry)
-    policy: "", // the hub's expiry policy last applied to the picker
+    session: null,
+    seq: 0,
+    timer: 0,
+    policy: "",
   };
   const REFRESH_MS = 5000;
 
@@ -32,8 +24,6 @@ window.FwHubSharing = function (ctx) {
       ? date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
       : date.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
   }
-
-  // --- the dialog ------------------------------------------------------
 
   function open(sessionId) {
     const session = sessionById(sessionId);
@@ -57,7 +47,6 @@ window.FwHubSharing = function (ctx) {
   }
 
   dialog.addEventListener("close", () => clearInterval(ui.timer));
-  // Enter in the label field makes the link rather than closing.
   $("#sharing-form").addEventListener("submit", (event) => {
     if (event.submitter && event.submitter.value === "cancel") return;
     event.preventDefault();
@@ -120,10 +109,6 @@ window.FwHubSharing = function (ctx) {
     renderRecordings(recordings);
   }
 
-  // The hub's expiry policy (hub.toml [shares]): choices past the longest
-  // allowed are disabled, and its default is picked (added to the list
-  // when it is not one of the choices). Applied again only when it
-  // changes, so a choice made in the open dialog stays.
   function applyPolicy(policy) {
     if (!policy) return;
     const key = `${policy.default_expires_in}/${policy.max_expires_in}`;
@@ -261,15 +246,12 @@ window.FwHubSharing = function (ctx) {
     reload();
   }
 
-  // --- recording -------------------------------------------------------
-
   async function stopRecording(sessionId) {
     try {
       const stopped = await rawApi("POST", `/api/sessions/${encodeURIComponent(sessionId)}/record/stop`, {});
       const name = stopped.recording.name;
       toast(el("span", {}, "Recording saved: ", el("b", { textContent: name })), {
         actions: [
-          // A link, as the Sharing sheet's: a phone opens it as one.
           el("a", {
             className: "text-btn toast-link",
             href: `/replay#${encodeURIComponent(name)}`,
@@ -303,8 +285,6 @@ window.FwHubSharing = function (ctx) {
     if (dialog.open) reload();
   }
 
-  // --- the header ------------------------------------------------------
-
   function renderHeader(session) {
     const ok = local(session);
     const share = $("#share-toggle");
@@ -326,7 +306,6 @@ window.FwHubSharing = function (ctx) {
     $("#share-count").textContent = links ? String(links) : "";
   }
 
-  // Commands for the palette.
   function paletteItems(attached) {
     const items = [];
     if (local(attached)) {
@@ -338,8 +317,6 @@ window.FwHubSharing = function (ctx) {
     return items;
   }
 
-  // Whether the keymap's share.open / record.toggle apply to `sessionId`
-  // (this hub's own; recording needs it running or being recorded).
   const canShare = (sessionId) => local(sessionById(sessionId));
   function canRecord(sessionId) {
     const session = sessionById(sessionId);

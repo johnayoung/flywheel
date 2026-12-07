@@ -1,27 +1,3 @@
-//! Agents ending agents: `end_session`, `replace_session`, and
-//! `give_session` ([`Hub::agent_end`], [`Hub::agent_replace`],
-//! [`Hub::give_session`]), the operator's approvals of them, and the end
-//! itself, driven from the queue's tick ([`Hub::endings_tick`]).
-//!
-//! An end never acts mid-flight. A graceful end sets the session's other
-//! queued messages aside and queues the caller's final prompt (only it may
-//! go); once that prompt's turn is over, the session rests (the queue's
-//! own rest rules), and telemetry shows no open tool call and no running
-//! subagent, the hub hangs it up. An `at_rest` end skips the final prompt.
-//! A replacement starts its successor before the old session ends. An end
-//! not done by its deadline is called off: the set-aside messages go back,
-//! the session keeps running, and the caller is told where it stuck. The
-//! end in progress is kept on the session's record, so a hub restart (a
-//! live `fw hub upgrade` too) carries it on.
-//!
-//! Who may end what: any agent session may end, replace, or give any
-//! other running agent session, at once (the operator's ruling of
-//! 2026-12-02); its effective owner ([`effective_owner`]) is told when
-//! someone else does. A replacement waits on the operator only when the
-//! caller's start policy is `ask`. Nobody ends itself; force is the
-//! operator's alone. These rules bind the tools, not an agent with a shell
-//! (it can read the hub's token).
-
 use super::starts::{refused, running_agent, span, trimmed};
 use super::{Hub, HubError, HubEvent, SessionView};
 use crate::git;
@@ -39,79 +15,44 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// How long an end may take, unless the caller says (minutes).
 pub const DEFAULT_WAIT_MINUTES: u32 = 20;
-/// The longest an end may be given (minutes).
 pub const MAX_WAIT_MINUTES: u32 = 120;
-/// Processes named in an answer before the rest are counted.
 const PROCESSES_NAMED: usize = 20;
-/// Characters of a process's command line kept.
 const COMMAND_CHARS: usize = 120;
-/// Characters of a set-aside message's first line kept.
 const PREVIEW_CHARS: usize = 100;
-/// How long after a background subagent finished its agent may still
-/// take its result up (a turn of its own): not at rest meanwhile.
 const WAKE_WINDOW_MS: i64 = 120_000;
-/// How long a turn that started and never ended (no Stop) must have been
-/// quiet before it no longer holds its session busy. In telemetry.db
-/// (2026-11-20, 41,700 gaps between events inside a turn with no tool
-/// call open) the longest silence of a live turn was 232 s, 99.99% under
-/// 151 s; the model thinking makes no events.
 const OPEN_TURN_QUIET_MS: i64 = 300_000;
-/// What a refused force says.
 pub const FORCE_REFUSED: &str = "force is operator only (pane menu or fw hub kill)";
 
-/// What an agent asks `end_session` for.
 #[derive(Debug, Clone)]
 pub struct AgentEnd {
-    /// The session's name or id.
     pub to: String,
     pub mode: EndMode,
-    /// A graceful end's last prompt to it.
     pub final_prompt: Option<String>,
     pub wait_minutes: Option<u32>,
-    /// What to do with its directory once it ended (see
-    /// [`crate::close`]).
     pub close: Option<crate::close::CloseChoices>,
-    /// Only answer the close checklist; end nothing.
     pub dry_run: bool,
 }
 
-/// What an agent asks `replace_session` for.
 #[derive(Debug, Clone, Default)]
 pub struct AgentReplace {
     pub to: String,
-    /// The successor's name and whole first prompt.
     pub name: String,
     pub prompt: String,
-    /// The old session's last prompt.
     pub final_prompt: String,
-    /// The successor's model; default: the old session's.
     pub model: Option<String>,
-    /// One of the workspace's folders; default: the old session's.
     pub folder: Option<PathBuf>,
     pub worktree: Option<WorktreeRequest>,
     pub wait_minutes: Option<u32>,
-    /// The old session once it ended (`None`: remove one the caller
-    /// started, else keep).
     pub session: Option<crate::close::SessionChoice>,
 }
 
-/// The `owner` of a session handed to the operator: a top-level session
-/// (no owner, no parent; its report goes to the operator's board). Session
-/// ids are hex, so it names no session.
 pub const OPERATOR_OWNER: &str = "operator";
 
-/// Who telemetry and the end record name for the hub's own end of a
-/// finished, idle session (`agent_starts.close_idle_after`).
 const HUB_ACTOR: &str = "hub (idle)";
 
-/// The `idle_close` value of an end the hub makes for the spec flow's
-/// cleanup (a finished piece of work, not an idle session): the same
-/// hub-as-actor end, nobody told (a value no idle setting gives).
 pub(super) const FLOW_CLEANUP: u64 = u64::MAX;
 
-/// Who an end with `idle_close` set is by.
 fn hub_actor(idle_close: Option<u64>) -> &'static str {
     if idle_close == Some(FLOW_CLEANUP) {
         "hub (spec cleanup)"
@@ -120,16 +61,10 @@ fn hub_actor(idle_close: Option<u64>) -> &'static str {
     }
 }
 
-/// Whether `record` lives (or will, once the hub restores it).
 fn alive(record: &SessionRecord) -> bool {
     record.state == SessionState::Running || record.state.is_restorable()
 }
 
-/// Who controls `record`: its `owner` if given, else the agent that
-/// opened it; an owner that has ended hands control on to its newest
-/// successor (its replacement, a handoff's continuation), and so on.
-/// `None`: the operator started it, and nobody was given it, or it was
-/// given to the operator ([`OPERATOR_OWNER`]).
 pub(crate) fn effective_owner(
     record: &SessionRecord,
     sessions: &[SessionRecord],
@@ -141,11 +76,6 @@ pub(crate) fn effective_owner(
     Some(controller(start, sessions))
 }
 
-/// The session `record` hangs under (the tree, `mine`, `children`
-/// watches, `fw.parent`): its [`effective_owner`] while that session is
-/// still on the hub; once it was removed, its opener's chain instead;
-/// that gone too, `None` (a root; one given to the operator is one at
-/// once). `opened_by` stays the history.
 pub(crate) fn effective_parent(
     record: &SessionRecord,
     sessions: &[SessionRecord],
@@ -168,9 +98,6 @@ pub(crate) fn effective_parent(
         })
 }
 
-/// Who controls what `start` controlled: `start` while it lives, else
-/// its newest successor's controller; the last one reached when the chain
-/// ends (or loops).
 fn controller(start: String, sessions: &[SessionRecord]) -> String {
     let mut at = start;
     let mut seen = HashSet::new();
@@ -199,7 +126,6 @@ fn controller(start: String, sessions: &[SessionRecord]) -> String {
     }
 }
 
-/// `minutes` as asked, within 1..=[`MAX_WAIT_MINUTES`].
 fn wait_of(minutes: Option<u32>) -> Result<u32, HubError> {
     match minutes {
         None => Ok(DEFAULT_WAIT_MINUTES),
@@ -218,7 +144,6 @@ fn one_line(text: &str, max: usize) -> String {
     }
 }
 
-/// A queued message's first line, past the line naming its sender.
 pub(crate) fn preview(item: &QueueItem) -> String {
     let body = match &item.from {
         Some(_) => item
@@ -239,7 +164,6 @@ pub(super) fn plural(n: usize, one: &str) -> String {
     }
 }
 
-/// Process `pid`'s command line, cut short (Linux; else its pid only).
 fn command_of(pid: u32) -> String {
     let argv = std::fs::read(format!("/proc/{pid}/cmdline"))
         .ok()
@@ -260,11 +184,8 @@ fn command_of(pid: u32) -> String {
     one_line(&argv, COMMAND_CHARS)
 }
 
-/// How deep a process's parents are walked looking for the agent.
 const ANCESTRY_MAX: usize = 64;
 
-/// Whether `command` is a shell an agent runs its commands in (Claude
-/// Code's Bash tool sources a shell snapshot; Codex runs `bash -lc`).
 fn tool_shell(command: &str, codex: bool) -> bool {
     command.contains("/shell-snapshots/")
         || (codex
@@ -274,11 +195,6 @@ fn tool_shell(command: &str, codex: bool) -> bool {
                 .is_some_and(|a| a == "-lc"))
 }
 
-/// Whether process `pid` is the agent's own helper (an MCP server and
-/// what it runs): reached from `leader` (the agent) through its parents
-/// with no shell the agent runs commands in on the way. Work it started
-/// through such a shell, or that left it (a `nohup` job, reparented), is
-/// not. `parent` and `command` read a process's parent pid and command.
 fn is_helper(
     pid: u32,
     leader: u32,
@@ -302,17 +218,12 @@ fn is_helper(
     false
 }
 
-/// Process `pid`'s parent (Linux `/proc`; the field after the state).
 fn parent_of(pid: u32) -> Option<u32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rest = &stat[stat.rfind(')')? + 1..];
     rest.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// Every process whose parents lead to `leader` (Linux `/proc`; empty
-/// elsewhere). Claude Code runs each Bash-tool command in a session of
-/// its own, so what an agent starts that way is outside its terminal's
-/// session: only its parents tie it to the agent.
 fn descendants(leader: u32) -> Vec<u32> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
@@ -339,9 +250,6 @@ fn descendants(leader: u32) -> Vec<u32> {
     found
 }
 
-/// Windows: end the processes an end found outside the terminal's
-/// process tree at once (there is no hangup to send first), each only
-/// while it still runs the command it had.
 #[cfg(windows)]
 fn hang_up_outside(pids: Vec<(u32, String)>) {
     for (pid, command) in &pids {
@@ -351,10 +259,6 @@ fn hang_up_outside(pids: Vec<(u32, String)>) {
     }
 }
 
-/// Hang up the processes an end found outside the terminal's session
-/// (`pids`, with the command each had): SIGHUP, then SIGKILL after
-/// [`super::KILL_GRACE`] to any still running the same command (a pid
-/// reused meanwhile is left alone).
 #[cfg(unix)]
 fn hang_up_outside(pids: Vec<(u32, String)>) {
     if pids.is_empty() {
@@ -387,7 +291,6 @@ fn hang_up_outside(pids: Vec<(u32, String)>) {
     }
 }
 
-/// The processes worth naming: work, not the agent's own helpers.
 fn work_of(killed: &[ProcessNote]) -> Vec<&ProcessNote> {
     killed.iter().filter(|p| !p.helper).collect()
 }
@@ -439,8 +342,6 @@ fn dirty_text(note: &DirtyNote) -> String {
     )
 }
 
-/// What ending a session leaves behind, in words: the processes that go
-/// with it, and the work left in its directory (never touched).
 fn loss_text(killed: &[ProcessNote], dirty: Option<&DirtyNote>) -> String {
     let mut said = Vec::new();
     let work = work_of(killed);
@@ -469,7 +370,6 @@ fn loss_text(killed: &[ProcessNote], dirty: Option<&DirtyNote>) -> String {
 }
 
 impl Hub {
-    /// Session `to` (name, id, or id prefix), as the tools find it.
     pub(super) fn session_named(&self, to: &str) -> Result<SessionRecord, HubError> {
         let store = self.store();
         crate::script::find_by(
@@ -489,17 +389,12 @@ impl Hub {
         })
     }
 
-    /// Who controls session `id` (see [`effective_owner`]).
     pub fn session_owner(&self, id: &str) -> Result<Option<String>, HubError> {
         let store = self.store();
         let record = store.session(id)?;
         Ok(effective_owner(record, store.sessions()))
     }
 
-    /// Session `id`'s role now, from its record (a give, a restart, and a
-    /// relaunch are all read here): top-level when nobody controls it
-    /// (the operator started it, or it was given to the operator), else
-    /// a worker of its effective owner.
     pub fn session_role(&self, id: &str) -> Result<super::Role, HubError> {
         let Some(lead) = self.session_owner(id)? else {
             return Ok(super::Role::TopLevel);
@@ -508,8 +403,6 @@ impl Hub {
         Ok(super::Role::Worker { lead, name })
     }
 
-    /// A `role` report: session and secret checked as any report's, then
-    /// its role as JSON (the reply's context).
     pub(crate) fn role_report(&self, report: &crate::report::Report) -> Result<String, String> {
         if self
             .board()
@@ -527,7 +420,6 @@ impl Hub {
         serde_json::to_string(&role).map_err(|e| e.to_string())
     }
 
-    /// `owner` in words, for `asker`.
     fn owner_words(&self, owner: Option<&str>, asker: &str) -> String {
         match owner {
             None => "the operator started it".to_owned(),
@@ -545,8 +437,6 @@ impl Hub {
             .map_or_else(|_| format!("a removed session ({id})"), |s| s.name.clone())
     }
 
-    /// Tell session `id`'s agent `text` (now, or once its turn is done);
-    /// one no longer running is not told.
     pub(super) fn tell(&self, id: &str, text: &str) {
         let record = self.store().session(id).cloned();
         if let Ok(record) = record {
@@ -563,8 +453,6 @@ impl Hub {
         }
     }
 
-    /// The processes other than its agent in session `record`'s terminal,
-    /// and the work in its directory: what ending it would take or leave.
     fn end_losses(&self, record: &SessionRecord) -> (Vec<ProcessNote>, Option<DirtyNote>) {
         let killed = self.end_processes(record);
         let dirty = match &record.worktree {
@@ -588,9 +476,6 @@ impl Hub {
         (killed, dirty)
     }
 
-    /// The processes other than its agent in session `record`'s terminal
-    /// or started by it (its Bash tool runs commands in sessions of their
-    /// own), each marked when it is the agent's own helper.
     pub(super) fn end_processes(&self, record: &SessionRecord) -> Vec<ProcessNote> {
         self.live_session(&record.id)
             .map(|pty| {
@@ -619,14 +504,10 @@ impl Hub {
             .unwrap_or_default()
     }
 
-    /// Work session `record`'s agent started that still runs (not its
-    /// own helpers): what it is, else `None`.
     pub(super) fn work_running(&self, record: &SessionRecord) -> Option<String> {
         let processes = self.end_processes(record);
         let work = work_of(&processes);
         work.first()?;
-        // Named by what runs, not the shell Claude Code wraps each command
-        // in (`bash -c source .../shell-snapshots/...`).
         let wrapper = |command: &str| command.contains("/shell-snapshots/");
         let first = work
             .iter()
@@ -639,7 +520,6 @@ impl Hub {
         })
     }
 
-    /// Why agent session `from` may not end `target` at all.
     fn check_end(from: &SessionRecord, target: &SessionRecord) -> Result<(), HubError> {
         if !from.runs_agent() {
             return Err(refused(format!(
@@ -668,8 +548,6 @@ impl Hub {
         Ok(())
     }
 
-    /// The final prompt as `target` reads it: under a line naming the
-    /// sender, and one saying it is the last.
     fn final_text(by: &SessionRecord, end: &str, prompt: &str) -> Result<String, HubError> {
         let from = crate::agent_handoff::header(
             &crate::agent_handoff::Provenance {
@@ -690,8 +568,6 @@ impl Hub {
         ))?)
     }
 
-    /// Agent session `caller` ends another (the `end_session` tool), at
-    /// once. What to tell the agent.
     pub fn agent_end(self: &Arc<Self>, caller: &str, end: AgentEnd) -> Result<String, HubError> {
         let from = self.store().session(caller)?.clone();
         let target = self.session_named(&end.to)?;
@@ -705,8 +581,6 @@ impl Hub {
                 list.text()
             ));
         }
-        // A session the caller started is removed once it ended unless it
-        // says keep: nobody has to close what it retired.
         let mut close = end.close;
         if target.opened_by.as_deref() == Some(caller) {
             let choices = close.get_or_insert_with(Default::default);
@@ -744,8 +618,6 @@ impl Hub {
         )
     }
 
-    /// Agent session `caller` replaces another (the `replace_session`
-    /// tool): the old one winds down, its successor starts, then it ends.
     pub fn agent_replace(
         self: &Arc<Self>,
         caller: &str,
@@ -764,8 +636,6 @@ impl Hub {
             .map_err(StateError::Invalid)?
             .ok_or_else(|| refused("give the new session's whole first prompt"))?;
         let workspace = self.workspace(&target.workspace_id)?;
-        // A tracked worktree (adopted, or a session's) passes as is: the
-        // successor runs in it (resolve_in_worktree).
         let folder = replace
             .folder
             .as_deref()
@@ -783,8 +653,6 @@ impl Hub {
             None => None,
         };
         let wait = wait_of(replace.wait_minutes)?;
-        // The old session's record goes once it ended (by default when the
-        // caller started it): its successor carries the work on.
         let removes = replace
             .session
             .unwrap_or(if target.opened_by.as_deref() == Some(caller) {
@@ -805,7 +673,6 @@ impl Hub {
                 from.name
             )));
         }
-        // A start that could not run now is refused now.
         self.check_start_limits(&from.id)?;
         let successor = Successor {
             name,
@@ -814,12 +681,9 @@ impl Hub {
             folder,
             worktree,
         };
-        // Resolved now, so a bad directory is refused now.
         let mut pending = successor_start(&target, &successor);
         self.resolve_in_worktree(&mut pending)?;
         self.start_request(&target, &pending)?;
-        // A replacement starts a session: the caller's start policy may
-        // ask the operator first. Ownership no longer does.
         if policy == StartPolicy::Ask {
             let owner = self.session_owner(&target.id)?;
             return self.ask_end(
@@ -851,7 +715,6 @@ impl Hub {
         )
     }
 
-    /// Keep `pending` (asked by `from`) for the operator.
     fn ask_end(
         &self,
         from: &SessionRecord,
@@ -859,8 +722,6 @@ impl Hub {
         pending: PendingEnd,
         owner: Option<&str>,
     ) -> Result<String, HubError> {
-        // NotOwner and Both are no longer created (any agent may end any
-        // session); kept so a request stored before that still reads.
         let why = match pending.why {
             ApprovalWhy::NotOwner => format!(
                 "{} is not yours to end ({})",
@@ -891,10 +752,6 @@ impl Hub {
         ))
     }
 
-    /// Start ending `target` for `by` (an agent, at once or its request
-    /// approved): set its queue aside, queue the final prompt, and keep
-    /// the end on its record; its owner, when not `by`, is told. What to
-    /// tell the agent.
     #[allow(clippy::too_many_arguments)]
     fn begin_end(
         &self,
@@ -982,7 +839,6 @@ impl Hub {
                 idle_close,
             };
             if let Err(e) = store.update_session(&target.id, |r| r.ending = Some(ending)) {
-                // Put the queue back as it was.
                 let _ = store.update_queue(&target.id, |q| {
                     q.items.retain(|i| Some(&i.id) != final_item.as_ref());
                     for item in held {
@@ -1006,7 +862,6 @@ impl Hub {
             }
         );
         self.queue_changed();
-        // The hub's own end of an idle session is the hub's, not its owner's.
         let by_tag = if idle_close.is_some() {
             hub_actor(idle_close).to_owned()
         } else {
@@ -1116,9 +971,6 @@ impl Hub {
         Ok(said.join(" "))
     }
 
-    /// Tell `owner` (the effective owner of `target`) what `by` did to it:
-    /// `did` ("is ending worker (id ..)"). Not when `by` is the owner or
-    /// the target, nor when the owner is not a running agent.
     fn tell_owner(&self, owner: Option<&str>, by: &SessionRecord, target: &str, did: &str) {
         let Some(owner) = owner.filter(|o| *o != by.id && *o != target) else {
             return;
@@ -1135,8 +987,6 @@ impl Hub {
         }
     }
 
-    /// Refused when putting `target` under `next` makes a loop: `next` is
-    /// `target` or hangs under it.
     fn refuse_loop(&self, target: &SessionRecord, next: &SessionRecord) -> Result<(), HubError> {
         if next.id == target.id {
             return Err(refused("a session cannot own itself"));
@@ -1163,10 +1013,6 @@ impl Hub {
         Ok(())
     }
 
-    /// Agent session `caller` gives control of session `to` to session
-    /// `new_owner` (the `give_session` tool), or to the operator
-    /// ([`OPERATOR_OWNER`]: a top-level session). Any agent may; the
-    /// previous owner is told.
     pub fn give_session(
         &self,
         caller: &str,
@@ -1268,12 +1114,6 @@ impl Hub {
         }
     }
 
-    /// The operator puts session `id` under agent session `owner` (the
-    /// sidebar's drag onto a lead), at the top level ([`OPERATOR_OWNER`]),
-    /// or back under whoever opened it (`None`). Refused: a session under
-    /// itself or under one of its own (a loop), or an owner that is not a
-    /// running agent. The new owner is told and watches its children. The
-    /// session, as it now is.
     pub fn set_owner(&self, id: &str, owner: Option<&str>) -> Result<SessionView, HubError> {
         let target = self.store().session(id)?.clone();
         let wanted = owner.map(str::trim).filter(|o| !o.is_empty());
@@ -1341,8 +1181,6 @@ impl Hub {
         self.session(&target.id)
     }
 
-    /// The operator approves session `id`'s pending end `end`: it starts
-    /// as if the asker owned the target; the asker is told.
     pub fn approve_end(self: &Arc<Self>, id: &str, end: &str) -> Result<SessionView, HubError> {
         let from = self.store().session(id)?.clone();
         let pending = from
@@ -1353,12 +1191,7 @@ impl Hub {
             .ok_or_else(|| {
                 StateError::NotFound(format!("{} has no pending end {end}", from.name))
             })?;
-        // Taken before it starts, so two clicks start one end; put back
-        // when it cannot start for a reason that may pass.
         let taken = self.store().remove_end_request(id, end)?;
-        // Read, then let go of the store: a `match` keeps its scrutinee's
-        // guard through the arms, and telling the asker takes it again
-        // (the hub deadlocked on exactly this).
         let found = self.store().session(&pending.target).cloned();
         let target = match found {
             Ok(target) => target,
@@ -1405,8 +1238,6 @@ impl Hub {
         })();
         match started {
             Ok(said) => {
-                // As it is now: a session at rest may be gone by the time
-                // the decision is kept and the asker told.
                 let record = self.store().session(&target.id)?.clone();
                 self.emit(HubEvent::Sessions);
                 self.record_decision(super::holds::approval_decision(
@@ -1430,13 +1261,10 @@ impl Hub {
         }
     }
 
-    /// The operator declines session `id`'s pending end `end`; the asker
-    /// is told.
     pub fn decline_end(&self, id: &str, end: &str) -> Result<(), HubError> {
         let removed = self.store().remove_end_request(id, end)?;
         self.emit(HubEvent::Sessions);
         let name = self.session_name(&removed.target);
-        // Read, then let go of the store: recording takes it again.
         let from = self.store().session(id).cloned();
         if let Ok(from) = from {
             self.record_decision(super::holds::approval_decision(
@@ -1460,7 +1288,6 @@ impl Hub {
         Ok(())
     }
 
-    /// The operator calls off session `id`'s end in progress.
     pub fn cancel_ending(&self, id: &str) -> Result<SessionView, HubError> {
         let record = self.store().session(id)?.clone();
         if record.ending.is_none() {
@@ -1473,12 +1300,6 @@ impl Hub {
         Ok(self.view(record))
     }
 
-    /// The operator hangs session `id` up at once (`fw hub kill`, the pane
-    /// menu): recorded as ended by the operator, with what went with it.
-    /// An end in progress is over; its asker is told.
-    /// Hang session `record` up with everything its agent started, the
-    /// processes outside its terminal's session too (its Bash tool runs
-    /// each command in a session of its own): `killed` lists them.
     pub(super) fn hang_up_with_its_work(
         &self,
         record: &SessionRecord,
@@ -1547,8 +1368,6 @@ impl Hub {
         Ok(())
     }
 
-    /// One look at every end in progress; whether there is any (look
-    /// again in a tick). Runs on the queue's thread, after its tick.
     pub(crate) fn endings_tick(self: &Arc<Self>) -> bool {
         let ending: Vec<SessionRecord> = self
             .store()
@@ -1563,23 +1382,10 @@ impl Hub {
         !ending.is_empty()
     }
 
-    /// The backstop for a lead that does not close what it started: a
-    /// session an agent opened, under a running agent, shown done or idle
-    /// past `agent_starts.close_idle_after`, is ended at rest by the hub;
-    /// its owner is told once it ended. Never one asking the operator or
-    /// failed (to be resumed), a top-level one, nor one with anything
-    /// queued, an end in progress, a lease held, a session under it
-    /// (here or on another machine), a start waiting on the operator, or
-    /// a watch of its own (its `children` watch aside: the checks before
-    /// cover what that waits on). Runs on the watches' thread, at most
-    /// every 30 s.
     pub(crate) fn idle_close_tick(self: &Arc<Self>) {
         let Some(after) = self.tunables().agent_starts.close_idle_after else {
             return;
         };
-        // A spec's current session stays until the spec reads built or
-        // withdrawn (the spec cleanup ends it then): Approve and Reopen
-        // need it, however long it sits idle.
         let spared = self.specs.open_spec_sessions().unwrap_or_default();
         let candidates: Vec<(SessionRecord, SessionRecord)> = {
             let store = self.store();
@@ -1614,8 +1420,6 @@ impl Hub {
             let Some(status) = self.agent_status(&record.id) else {
                 continue;
             };
-            // The shown state: asking (waits on the operator) and failed
-            // (a turn that died; resume it) roll up as done, and stay.
             if !matches!(status.state, State::Done | State::Idle)
                 || (now - status.since).to_std().unwrap_or_default() < after
                 || self.remote_running(&record) > 0
@@ -1638,7 +1442,6 @@ impl Hub {
             {
                 continue;
             }
-            // Its record goes when its owner opened it, as end_session's.
             let close = (record.opened_by.as_deref() == Some(owner.id.as_str())).then(|| {
                 crate::close::CloseChoices {
                     session: Some(crate::close::SessionChoice::Remove),
@@ -1669,9 +1472,6 @@ impl Hub {
         }
     }
 
-    /// End `target` at rest for the spec flow's cleanup (a finished piece
-    /// of work): the hub is the actor, nobody is told, and `close` says
-    /// what becomes of its worktree and record.
     pub(super) fn begin_flow_end(
         &self,
         target: &SessionRecord,
@@ -1702,9 +1502,6 @@ impl Hub {
         }
     }
 
-    /// Queue item `item` of session `id` was just delivered, its paste
-    /// begun at `at`: when it is the session's final prompt, its turn is
-    /// the one that starts from then on.
     pub(crate) fn final_prompt_sent(&self, id: &str, item: &str, at: chrono::DateTime<Utc>) {
         let ending = self.store().session(id).ok().and_then(|r| r.ending.clone());
         if ending.is_some_and(|e| {
@@ -1724,7 +1521,6 @@ impl Hub {
         let now = Utc::now();
         match &record.state {
             SessionState::Exited { .. } => {
-                // It went on its own (or was hung up some other way).
                 let mut ending = ending;
                 if ending.replace.is_some() && ending.successor.is_none() {
                     match self.start_successor(record, &ending) {
@@ -1808,8 +1604,6 @@ impl Hub {
                         }
                     }
                 }
-                // Looked at again just before acting, under the paste turn
-                // (nothing types into it meanwhile).
                 let runtime = self.queue_runtime();
                 let turn = runtime.paste_turn();
                 let Ok(fresh) = self.store().session(&record.id).cloned() else {
@@ -1819,8 +1613,6 @@ impl Hub {
                     return;
                 }
                 let (killed, dirty) = self.end_losses(&fresh);
-                // What the agent started outside its terminal's session
-                // (its Bash tool's commands) goes with it too.
                 let inside: Vec<u32> = self
                     .live_session(&fresh.id)
                     .map(|pty| pty.session_processes())
@@ -1842,8 +1634,6 @@ impl Hub {
         }
     }
 
-    /// Why session `record` is not at rest to be ended now: the queue's
-    /// rest rules, nothing queued, and no tool call or subagent open.
     fn end_ready(&self, record: &SessionRecord) -> Result<(), String> {
         self.at_rest(record, false)?;
         if self
@@ -1856,12 +1646,6 @@ impl Hub {
         Ok(())
     }
 
-    /// Why agent session `record` is not at rest: the queue's rest rules
-    /// (its status settled at done or idle, nobody using or typing into
-    /// it, nothing unsent at its prompt), no tool call open, and no
-    /// subagent running or about to wake it. `shown`: the state it shows
-    /// must be done, idle, or failed too (not asking, background, or
-    /// compacting).
     pub(super) fn at_rest(&self, record: &SessionRecord, shown: bool) -> Result<(), String> {
         let facts = self.rest_facts(record, &SessionQueue::default());
         match facts.presence {
@@ -1902,10 +1686,6 @@ impl Hub {
             if snapshot.open_tools > 0 {
                 return Err("a tool call is open".to_owned());
             }
-            // Claude reports `idle_prompt` (and the screen can read idle)
-            // while a turn still waits on the model: only the turn's own
-            // end says it is over. A turn quiet past [`OPEN_TURN_QUIET_MS`]
-            // lost its end (a missed Stop) and no longer holds.
             if snapshot.status == "working" && now_ms() - snapshot.last_ts < OPEN_TURN_QUIET_MS {
                 return Err("its turn is still open".to_owned());
             }
@@ -1918,17 +1698,11 @@ impl Hub {
             {
                 return Err("a subagent runs".to_owned());
             }
-            // A subagent that ended after the last turn did (one run in
-            // the background) wakes its agent for one more turn: Claude
-            // submits its result as a prompt. Not at rest until then.
             let turn_end = work
                 .iter()
                 .filter(|w| w.source == WorkSource::Turn)
                 .filter_map(|w| w.finished)
                 .max();
-            // A subagent cut short (its session ended, an Esc) wakes
-            // nothing, and one not taken up within [`WAKE_WINDOW_MS`] never
-            // will be.
             let now = now_ms();
             if work.iter().any(|w| {
                 w.source == WorkSource::Subagent
@@ -1943,7 +1717,6 @@ impl Hub {
         Ok(())
     }
 
-    /// Start the successor `ending` asks for, in `record`'s place: its id.
     fn start_successor(
         self: &Arc<Self>,
         record: &SessionRecord,
@@ -1961,15 +1734,11 @@ impl Hub {
         let mut pending = successor_start(record, successor);
         self.resolve_in_worktree(&mut pending)?;
         let mut request = self.start_request(record, &pending)?;
-        // What it takes over, said by the hub (its children pass to it as
-        // the old one ends).
         if let (Some(prompt), Some(brief)) = (&request.prompt, self.handover_brief(&record.id)) {
             request.prompt = Some(format!("{}\n\n{brief}", prompt.trim_end()));
         }
         let view = self.start_for(&by, request)?;
         let new_id = view.record.id.clone();
-        // A top-level session's successor stays the operator's; else the
-        // session that ended it controls it.
         let owner = if record.owner.as_deref() == Some(OPERATOR_OWNER) {
             OPERATOR_OWNER.to_owned()
         } else {
@@ -1987,9 +1756,6 @@ impl Hub {
         Ok(new_id)
     }
 
-    /// Record how `record` ended (its end in progress is over); the set-
-    /// aside messages go with it ([`Self::announce_end`] passes them to a
-    /// successor).
     fn record_end(
         &self,
         record: &SessionRecord,
@@ -2034,15 +1800,12 @@ impl Hub {
         end
     }
 
-    /// Record the end of a session that exited before it was hung up.
     fn finish_end(self: &Arc<Self>, record: &SessionRecord, ending: &Ending, killed: bool) {
         let (_, dirty) = self.end_losses(record);
         let end = self.record_end(record, ending, Vec::new(), dirty);
         self.announce_end(record, ending, &end, killed);
     }
 
-    /// Tell everyone `record` ended: its log, the asker's, clients, and
-    /// the asker's agent.
     fn announce_end(
         self: &Arc<Self>,
         record: &SessionRecord,
@@ -2051,7 +1814,6 @@ impl Hub {
         killed: bool,
     ) {
         if let Some(successor) = &end.successor {
-            // Not under the paste turn: telling their senders types.
             let held: Vec<QueueItem> = ending
                 .held
                 .iter()
@@ -2098,7 +1860,6 @@ impl Hub {
                 )],
             );
         }
-        // The hub's cleanup of finished flow work tells nobody.
         let Some(by) = by.filter(|_| ending.idle_close != Some(FLOW_CLEANUP)) else {
             return;
         };
@@ -2142,9 +1903,6 @@ impl Hub {
         self.tell(by, &said);
     }
 
-    /// Call off `record`'s end in progress: its set-aside messages go
-    /// back, the final prompt (if not sent) is dropped, and the asker is
-    /// told why.
     fn call_off(&self, record: &SessionRecord, why: &str) {
         let Some(ending) = record.ending.clone() else {
             return;
@@ -2218,7 +1976,6 @@ impl Hub {
         self.tell(by, &said);
     }
 
-    /// A session's end in progress, for its asker when it is removed.
     pub(super) fn ending_removed(&self, record: &SessionRecord) {
         let Some(ending) = &record.ending else {
             return;
@@ -2235,8 +1992,6 @@ impl Hub {
         }
     }
 
-    /// Agent session `caller`'s view of the queued messages it sent to
-    /// session `to` that wait (the `queued_messages` tool).
     pub fn agent_queued(&self, caller: &str, to: Option<&str>) -> Result<String, HubError> {
         self.store().session(caller)?;
         let Some(to) = to.map(str::trim).filter(|t| !t.is_empty()) else {
@@ -2307,8 +2062,6 @@ impl Hub {
         Ok(said)
     }
 
-    /// `caller`'s waiting messages in every session's queue, by session
-    /// (the `queued_messages` tool without `to`).
     fn agent_queued_everywhere(&self, caller: &str) -> Result<String, HubError> {
         let now = now_ms();
         let mut lines = Vec::new();
@@ -2363,9 +2116,6 @@ impl Hub {
         })
     }
 
-    /// Agent session `caller` takes back its waiting messages to session
-    /// `to`: `item` (an id or id prefix), else all of them (the
-    /// `cancel_message` tool). A message being sent stays.
     pub fn agent_cancel(
         &self,
         caller: &str,
@@ -2469,7 +2219,6 @@ impl Hub {
     }
 }
 
-/// What an asked-for end is, in a word: `end` or `replace`.
 fn request_kind(pending: &PendingEnd) -> &'static str {
     if pending.replace.is_some() {
         "replace"
@@ -2478,8 +2227,6 @@ fn request_kind(pending: &PendingEnd) -> &'static str {
     }
 }
 
-/// The start request a replacement makes, as `record`'s agent would ask
-/// it: its kind, account, and launch options, only the model changed.
 fn successor_start(record: &SessionRecord, successor: &Successor) -> PendingStart {
     let mut launch = record.launch.clone().unwrap_or_default();
     if let Some(model) = &successor.model {
@@ -2500,9 +2247,7 @@ fn successor_start(record: &SessionRecord, successor: &Successor) -> PendingStar
         build_budget: record.no_build_budget.then_some(false),
         top_level: false,
         spec: false,
-        // A reviewer's successor carries its review on.
         reviewing: record.reviewing.clone(),
-        // The work goes on under the same labels (the hub sets its own).
         labels: record
             .labels
             .iter()
@@ -2588,15 +2333,12 @@ mod tests {
     #[test]
     fn the_owner_is_the_opener_unless_given_and_passes_to_successors() {
         let worker = record("worker", Some("lead1"), true);
-        // Its opener runs: it owns it.
         let lead1 = record("lead1", None, true);
         assert_eq!(
             effective_owner(&worker, &[lead1.clone(), worker.clone()]).as_deref(),
             Some("lead1")
         );
-        // The operator started it, and nobody was given it: nobody owns it.
         assert_eq!(effective_owner(&lead1, std::slice::from_ref(&lead1)), None);
-        // The opener ended; its handoff successor (the newest) owns it.
         let gone = record("lead1", None, false);
         let mut lead2 = record("lead2", None, true);
         lead2.continues = Some("lead1".into());
@@ -2606,8 +2348,6 @@ mod tests {
         older.created_at = at(3);
         let all = vec![gone.clone(), older, lead2.clone(), worker.clone()];
         assert_eq!(effective_owner(&worker, &all).as_deref(), Some("lead2"));
-        // A replacement named on the ended record wins, and the chain goes
-        // on past an ended successor.
         let mut replaced = gone.clone();
         replaced.ended = Some(EndRecord {
             by: Actor::Session("x".into()),
@@ -2626,7 +2366,6 @@ mod tests {
         lead4.continues = Some("lead3".into());
         let all = vec![replaced, lead3, lead4, worker.clone()];
         assert_eq!(effective_owner(&worker, &all).as_deref(), Some("lead4"));
-        // Given away: the owner, not the opener.
         let mut given = worker.clone();
         given.owner = Some("other".into());
         let other = record("other", None, true);
@@ -2634,7 +2373,6 @@ mod tests {
             effective_owner(&given, &[lead1, other, given.clone()]).as_deref(),
             Some("other")
         );
-        // An owner gone with no successor stays named (nobody running owns it).
         assert_eq!(effective_owner(&worker, &[gone]).as_deref(), Some("lead1"));
     }
 
@@ -2643,23 +2381,19 @@ mod tests {
         let lead1 = record("lead1", None, false);
         let lead2 = record("lead2", None, true);
         let mut worker = record("worker", Some("lead1"), true);
-        // Never given: its opener, ended or not.
         assert_eq!(
             effective_parent(&worker, &[lead1.clone(), worker.clone()]).as_deref(),
             Some("lead1")
         );
-        // Given: the new owner, the opener still on the hub or not.
         worker.owner = Some("lead2".into());
         let all = [lead1.clone(), lead2.clone(), worker.clone()];
         assert_eq!(effective_parent(&worker, &all).as_deref(), Some("lead2"));
         let gone = [lead2.clone(), worker.clone()];
         assert_eq!(effective_parent(&worker, &gone).as_deref(), Some("lead2"));
-        // Its owner removed with no successor: back to the opener.
         assert_eq!(
             effective_parent(&worker, &[lead1.clone(), worker.clone()]).as_deref(),
             Some("lead1")
         );
-        // Its owner's successor leads it.
         let mut lead3 = record("lead3", None, true);
         lead3.continues = Some("lead2".into());
         let mut ended = lead2;
@@ -2668,7 +2402,6 @@ mod tests {
             effective_parent(&worker, &[ended, lead3, worker.clone()]).as_deref(),
             Some("lead3")
         );
-        // Both gone: a root.
         assert_eq!(
             effective_parent(&worker, std::slice::from_ref(&worker)),
             None
@@ -2773,12 +2506,6 @@ mod tests {
 
     #[test]
     fn the_agents_own_helpers_are_told_from_work_it_started() {
-        // 10 claude
-        //   11 serena (an MCP server), 12 its python
-        //   13 sh -c playwright-mcp (an MCP config's own shell)
-        //   20 the Bash tool's shell, 21 the dev server it started
-        //   40 bash -lc (Codex's shell tool), 41 what it runs
-        // 30 a nohup job left behind (reparented to 1)
         let tree: &[(u32, u32, &str)] = &[
             (11, 10, "uvx serena start-mcp-server"),
             (12, 11, "python serena"),

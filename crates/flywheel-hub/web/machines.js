@@ -1,48 +1,28 @@
-// flywheel hub: multiple machines. The other hubs this hub registered
-// (GET/POST/DELETE /api/machines) show beside its own workspaces: their
-// workspaces and sessions are fetched through this hub's proxy
-// (/m/<machine>/api/...), each machine with its own events socket,
-// connection state, and reconnect backoff -- one machine down never stalls
-// the others or this hub. Ids are UUIDs, so a remote workspace or session
-// keeps its own id here; `route()` sends every call naming one to its
-// machine, and calls with no id (kinds, folder checks, worktree plans, a
-// new workspace) to the machine the open dialog is about. app-base.js creates
-// it with its helpers.
 "use strict";
 
 window.FwHubMachines = function (ctx) {
   const { $, el, icon, state, clientId } = ctx;
 
-  // Reconnect backoff per machine: 0.5s doubling to 30s.
   const BACKOFF_MS = 500;
   const BACKOFF_CAP_MS = 30000;
-  // Longest the first paint waits for a machine's lists.
   const FIRST_LOAD_MS = 4000;
   const ui = {
     host: "",
     started: false,
-    machines: new Map(), // name -> machine runtime (below)
-    owner: new Map(), // workspace / session id -> machine name
-    context: null, // () => machine name the open dialog is about, or null
-    version: 0, // bumped when any machine's lists or state change
+    machines: new Map(),
+    owner: new Map(),
+    context: null,
+    version: 0,
   };
 
   const prefix = (name) => (name ? `/m/${encodeURIComponent(name)}` : "");
 
-  // --- routing -----------------------------------------------------------
-
   const ID_PATH = /^\/api\/(?:sessions|workspaces)\/([0-9a-f]{8,64})(?=[/?]|$)/;
-  // What a machine's workspace and session ids must look like: they go
-  // into API paths, so anything else (dot segments, slashes, queries) is
-  // dropped, never routed.
   const ID = /^[0-9a-f]{8,64}$/;
 
-  // This hub's own workspaces and sessions: their ids are never a
-  // machine's (a machine cannot take one over).
   const isLocal = (id) =>
     (state.localSessions || []).some((s) => s.id === id) ||
     (state.localWorkspaces || []).some((w) => w.id === id);
-  // Calls about "where": they follow the dialog's machine.
   const CONTEXT_GET = /^\/api\/(?:kinds|claude-accounts|folders\/check|repos\/check|fs\/dirs|fs\/suggestions|worktrees\/plan)(?=[/?]|$)/;
 
   function route(method, path, body) {
@@ -62,8 +42,6 @@ window.FwHubMachines = function (ctx) {
   }
 
   const machineOf = (id) => ui.owner.get(id) || null;
-
-  // --- lists -------------------------------------------------------------
 
   function runtime(view) {
     return {
@@ -91,8 +69,6 @@ window.FwHubMachines = function (ctx) {
     ui.version += 1;
   }
 
-  // The registered machines (GET /api/machines); new ones connect, removed
-  // ones disconnect and drop their workspaces.
   async function sync() {
     let data;
     try {
@@ -112,9 +88,6 @@ window.FwHubMachines = function (ctx) {
         continue;
       }
       if (known) {
-        // Re-paired (a new credential, URL, or pin; same name): a new
-        // socket and fresh lists, but its sessions stay on screen
-        // meanwhile (open panes reconnect instead of closing).
         rebind(known, view);
         fresh.push(known);
         continue;
@@ -160,15 +133,12 @@ window.FwHubMachines = function (ctx) {
       m.socket = null;
       socket.close();
     }
-    // Only the statuses of what this machine showed: an id another
-    // machine (or this hub) shows keeps its status.
     for (const key of m.agentKeys) if (mine(m, key)) delete state.agent[key];
     for (const key of m.rollupKeys) if (mine(m, key)) delete state.rollup[key];
     forget(m);
     bump();
   }
 
-  // Whether `id` may be `m`'s: not this hub's, and not another machine's.
   function mine(m, id) {
     if (!ID.test(id) || isLocal(id)) return false;
     const owner = ui.owner.get(id);
@@ -179,8 +149,6 @@ window.FwHubMachines = function (ctx) {
     for (const [id, owner] of ui.owner) if (owner === m.name) ui.owner.delete(id);
   }
 
-  // A machine's workspaces and sessions (kept when it cannot be reached:
-  // its sessions show as on an offline machine, never as removed).
   async function load(m) {
     const seq = ++m.seq;
     let ws;
@@ -223,33 +191,24 @@ window.FwHubMachines = function (ctx) {
     ctx.onChange();
   }
 
-  // Every machine's workspaces and sessions, in machine order.
   const workspaces = () => [...ui.machines.values()].flatMap((m) => m.workspaces);
   const sessions = () => [...ui.machines.values()].flatMap((m) => m.sessions);
 
-  // Re-read one machine's lists, then repaint.
   async function reload(name) {
     const m = ui.machines.get(name);
     if (!m) return;
     try {
       await load(m);
     } catch (_) {
-      // Its state says why; the lists stay as they were.
     }
     ctx.onChange();
   }
 
-  // Every reachable machine's lists (after an action here: a session made
-  // or renamed there shows at once). Bounded per machine.
   function reloadAll() {
     const live = [...ui.machines.values()].filter((m) => m.link === "online" || m.link === "connecting");
     return Promise.all(live.map((m) => withTimeout(load(m), FIRST_LOAD_MS)));
   }
 
-  // Per-workspace token usage on every reachable machine (GET
-  // /api/usage there): its workspaces' rollups, only those of its own
-  // workspaces, each machine given USAGE_MS (a slow one never holds the
-  // others' chips or this hub's strip back).
   const USAGE_MS = 5000;
   async function usage() {
     const live = [...ui.machines.values()].filter((m) => m.link === "online");
@@ -263,8 +222,6 @@ window.FwHubMachines = function (ctx) {
     return lists.flat();
   }
 
-  // --- events, one socket per machine --------------------------------------
-
   function connect(m) {
     clearTimeout(m.timer);
     if (!ui.machines.has(m.name) || m.socket) return;
@@ -273,8 +230,6 @@ window.FwHubMachines = function (ctx) {
       `${scheme}://${window.location.host}${prefix(m.name)}/api/events?client=${encodeURIComponent(clientId)}`,
     );
     m.socket = socket;
-    // An unreachable machine stays so until it answers (its last known
-    // lists never flash back to live on each retry).
     if (m.link !== "refused" && m.link !== "offline") setLink(m, "connecting", m.error);
     socket.onopen = () => {
       if (m.socket !== socket) return;
@@ -300,13 +255,11 @@ window.FwHubMachines = function (ctx) {
       m.socket = null;
       m.viewing = undefined;
       if (!ui.machines.has(m.name)) return;
-      // 4001/4002: this hub's own sign-in ended (the proxy's credential).
       if (event.code === 4001 || event.code === 4002) {
         ctx.signedOut(event.code === 4001 ? "rotated" : "ended");
         return;
       }
       if (event.code === 4011) {
-        // Removed, or re-paired (then it reconnects).
         sync().then(() => {
           if (ui.machines.get(m.name) === m && !m.socket) connect(m);
           ctx.onChange();
@@ -316,19 +269,16 @@ window.FwHubMachines = function (ctx) {
       if (event.code === 4010) {
         setLink(m, "refused", `${m.name} refused this hub's credential (revoked there?). Re-pair it in Machines.`);
       } else if (event.code === 1012) {
-        // That hub is being upgraded: back in a moment.
         m.timer = setTimeout(() => connect(m), 300);
         return;
       } else {
         setLink(m, "offline", m.error || `cannot reach ${m.name}`);
       }
-      // A refused credential stays refused: retry slowly.
       m.retry += 1;
       const floor = m.link === "refused" ? BACKOFF_CAP_MS : 0;
       const delay = Math.max(floor, Math.min(BACKOFF_CAP_MS, BACKOFF_MS * 2 ** Math.min(m.retry - 1, 6)));
       m.due = Date.now() + delay;
       m.timer = setTimeout(() => {
-        // The lists too (the failure that closed it may have been a blip).
         reload(m.name);
         connect(m);
       }, delay);
@@ -346,14 +296,12 @@ window.FwHubMachines = function (ctx) {
     connect(m);
   }
 
-  // Wake every machine that is waiting out a backoff (online, focus).
   function wake() {
     for (const m of ui.machines.values()) {
       if (!m.socket && m.link !== "refused") reconnect(m.name);
     }
   }
 
-  // Only the keys a machine may set (see `mine`).
   function claimed(m, map) {
     const out = {};
     for (const [key, value] of Object.entries(map || {})) if (mine(m, key)) out[key] = value;
@@ -384,13 +332,10 @@ window.FwHubMachines = function (ctx) {
     } else if (message.type === "sessions") {
       reload(m.name);
     } else {
-      // commands, usage, flywheel, layout: as the hub's own.
       ctx.onEvent(message, m.name);
     }
   }
 
-  // What this page shows, told to each machine about its own sessions
-  // (they count as seen there).
   function sendView(force) {
     const view = ctx.currentView();
     for (const m of ui.machines.values()) {
@@ -407,8 +352,6 @@ window.FwHubMachines = function (ctx) {
     }
   }
 
-  // --- the sidebar ---------------------------------------------------------
-
   const LINK_TEXT = {
     connecting: "connecting",
     online: "online",
@@ -416,7 +359,6 @@ window.FwHubMachines = function (ctx) {
     refused: "refused",
   };
 
-  // A machine group's head: its name, connection state, reconnect.
   function header(name) {
     if (!name) {
       return el(
@@ -461,28 +403,22 @@ window.FwHubMachines = function (ctx) {
     );
   }
 
-  // Countdowns tick while a machine waits.
   setInterval(() => {
     if (document.visibilityState !== "visible") return;
     if ([...ui.machines.values()].some((m) => !m.socket && m.due > Date.now())) ctx.onChange();
   }, 1000);
 
   const names = () => [...ui.machines.keys()];
-  // Whether machine `name` may speak for id `id` (its answers naming one
-  // of this hub's ids, or another machine's, are dropped).
   const claims = (name, id) => {
     const m = ui.machines.get(name);
     return !!m && typeof id === "string" && mine(m, id);
   };
   const any = () => ui.machines.size > 0;
   const linkOf = (name) => (ui.machines.get(name) || {}).link || null;
-  // Unknown machines (removed) count as unreachable.
   const reachable = (name) => {
     const link = linkOf(name);
     return link === "online" || link === "connecting";
   };
-
-  // --- the machines dialog ----------------------------------------------------
 
   function renderList() {
     const list = $("#machine-list");
@@ -573,8 +509,6 @@ window.FwHubMachines = function (ctx) {
     ctx.onChange();
   }
 
-  // Re-pair: the form, filled with the machine's name and URL, replaces
-  // its registration in place.
   let repairing = null;
 
   function setRepairing(name) {
@@ -615,7 +549,6 @@ window.FwHubMachines = function (ctx) {
     submit.disabled = true;
     try {
       await ctx.rawApi("POST", "/api/machines", body);
-      // The secret leaves the page at once.
       $("#machine-secret").value = "";
       $("#machine-name").value = "";
       $("#machine-url").value = "";
@@ -642,8 +575,6 @@ window.FwHubMachines = function (ctx) {
   }
 
   $("#machine-form").addEventListener("submit", add);
-
-  // --- start -------------------------------------------------------------------
 
   async function start() {
     if (ui.started) return;

@@ -1,10 +1,3 @@
-//! Past agent conversations of a folder, to resume in a new session: Claude
-//! Code's transcripts (`<config>/projects/<dir>/<id>.jsonl`, `<dir>` named
-//! after the folder) and Codex's rollouts (`<home>/sessions/YYYY/MM/DD/
-//! rollout-*.jsonl` whose `session_meta` names the folder). Newest first,
-//! each with what it was about: its title (Claude's `/rename` or its own
-//! summary), else its first prompt.
-
 use crate::agent::{self, SessionKind};
 use crate::agentlog::{self, Event, Format, Role};
 use chrono::{DateTime, Utc};
@@ -13,34 +6,24 @@ use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-/// Conversations listed by default, and at most.
 pub const DEFAULT_LIMIT: usize = 30;
 pub const MAX_LIMIT: usize = 200;
-/// Bytes of a conversation read for its title and first prompt.
 const HEAD_BYTES: u64 = 1024 * 1024;
-/// Rollout files opened when looking for a folder's Codex conversations.
 const MAX_ROLLOUTS_SCANNED: usize = 4000;
-/// Characters of a title or prompt kept.
 const MAX_TITLE_CHARS: usize = 160;
 
-/// One resumable conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Conversation {
     pub id: String,
     pub kind: SessionKind,
-    /// When its file last changed.
     pub modified: DateTime<Utc>,
-    /// Its title: a `/rename`, else the agent's own summary.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// Its first prompt, on one line, cut.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     pub bytes: u64,
 }
 
-/// `folder`'s Claude Code conversations, newest first (at most `limit`).
-/// Conversations with no prompt yet (nothing to resume) are left out.
 pub fn claude(config_dir: &Path, folder: &Path, limit: usize) -> Vec<Conversation> {
     let dir = config_dir
         .join("projects")
@@ -82,8 +65,6 @@ pub fn claude(config_dir: &Path, folder: &Path, limit: usize) -> Vec<Conversatio
         .collect()
 }
 
-/// `folder`'s Codex conversations, newest first (at most `limit`): the
-/// rollouts whose `session_meta` names it, searched newest day first.
 pub fn codex(codex_home: &Path, folder: &Path, limit: usize) -> Vec<Conversation> {
     let mut found = Vec::new();
     let mut scanned = 0;
@@ -114,12 +95,10 @@ pub fn codex(codex_home: &Path, folder: &Path, limit: usize) -> Vec<Conversation
             break;
         }
     }
-    // A day's names sort by start; a later resumed one changed since.
     found.sort_by(|a, b| b.modified.cmp(&a.modified));
     found
 }
 
-/// The newest conversation of `kind` in `folder`.
 pub fn latest(
     kind: SessionKind,
     claude_config_dir: Option<&Path>,
@@ -133,8 +112,6 @@ pub fn latest(
     }
 }
 
-/// `sessions/YYYY/MM/DD` directories, newest first, at most
-/// [`agent::MAX_ROLLOUT_DAYS`].
 fn newest_days(sessions: &Path) -> Vec<PathBuf> {
     let subdirs = |dir: &Path| -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -157,8 +134,6 @@ fn newest_days(sessions: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The JSON lines of `path`'s first [`HEAD_BYTES`] (a longer first line is
-/// read whole: Codex's `session_meta` carries its instructions).
 fn head_lines(path: &Path) -> Vec<Value> {
     let Ok(file) = std::fs::File::open(path) else {
         return Vec::new();
@@ -180,7 +155,6 @@ fn head_lines(path: &Path) -> Vec<Value> {
     lines
 }
 
-/// A title or prompt on one line, cut to [`MAX_TITLE_CHARS`].
 fn one_line(text: &str) -> Option<String> {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.is_empty() {
@@ -194,14 +168,11 @@ fn one_line(text: &str) -> Option<String> {
     Some(cut)
 }
 
-/// Words the user typed, not context a CLI injected (`<command-name>`,
-/// `<system-reminder>`, Codex's `<environment_context>`, AGENTS.md).
 fn typed_prompt(text: &str) -> bool {
     let text = text.trim_start();
     !text.is_empty() && !text.starts_with('<') && !text.starts_with("# AGENTS.md instructions")
 }
 
-/// The first user prompt among `lines`, parsed as `format`.
 fn first_prompt(format: Format, lines: &[Value]) -> Option<String> {
     lines.iter().enumerate().find_map(|(at, value)| {
         if value.get("isMeta").and_then(Value::as_bool) == Some(true) {
@@ -225,8 +196,6 @@ fn first_prompt(format: Format, lines: &[Value]) -> Option<String> {
     })
 }
 
-/// A Claude transcript's title (the last `/rename`, else its last
-/// summary) and first prompt.
 fn claude_head(path: &Path) -> (Option<String>, Option<String>) {
     let lines = head_lines(path);
     let mut custom = None;
@@ -243,7 +212,6 @@ fn claude_head(path: &Path) -> (Option<String>, Option<String>) {
     (custom.or(summary), first_prompt(Format::Claude, &lines))
 }
 
-/// A rollout, if its `session_meta` says it ran in `folder`.
 fn codex_conversation(path: &Path, folder: &Path) -> Option<Conversation> {
     let meta = std::fs::metadata(path).ok()?;
     let lines = head_lines(path);

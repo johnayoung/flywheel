@@ -1,9 +1,6 @@
-//! The local CA and the leaves it signs.
-
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
-/// The hub's local CA: its certificate, key, and constraints.
 pub struct LocalCa {
     cert_pem: String,
     cert_der: CertificateDer<'static>,
@@ -16,7 +13,6 @@ pub struct LocalCa {
 
 impl fmt::Debug for LocalCa {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Never the key.
         f.debug_struct("LocalCa")
             .field("fingerprint", &self.fingerprint)
             .field("constraints", &self.constraints)
@@ -28,7 +24,6 @@ fn tls_dir(state_dir: &Path) -> PathBuf {
     state_dir.join(TLS_DIR)
 }
 
-/// Where the local CA's certificate lives for `state_dir`.
 pub fn ca_cert_path(state_dir: &Path) -> PathBuf {
     tls_dir(state_dir).join(CA_CERT_FILE)
 }
@@ -57,7 +52,6 @@ pub(super) fn from_timestamp(secs: i64) -> SystemTime {
     }
 }
 
-/// A random positive 128-bit serial number.
 fn serial() -> Result<rcgen::SerialNumber, String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|e| format!("no randomness: {e}"))?;
@@ -66,7 +60,6 @@ fn serial() -> Result<rcgen::SerialNumber, String> {
     Ok(rcgen::SerialNumber::from_slice(&bytes))
 }
 
-/// SHA-256 of `der`, lowercase hex.
 pub fn fingerprint(der: &[u8]) -> String {
     Sha256::digest(der)
         .iter()
@@ -75,8 +68,6 @@ pub fn fingerprint(der: &[u8]) -> String {
 }
 
 impl LocalCa {
-    /// A new CA constrained to `constraints`, valid from `now` (not
-    /// written anywhere).
     pub fn generate(constraints: Constraints, now: SystemTime) -> Result<Self, String> {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
             .map_err(|e| rcgen_error("cannot make the CA key", e))?;
@@ -134,7 +125,6 @@ impl LocalCa {
         })
     }
 
-    /// The CA in `state_dir`, if there is one.
     pub fn load(state_dir: &Path) -> Result<Option<Self>, String> {
         let cert_path = ca_cert_path(state_dir);
         let cert_pem = match std::fs::read_to_string(&cert_path) {
@@ -152,8 +142,6 @@ impl LocalCa {
             .map_err(|e| format!("{}: {e}", cert_path.display()))
     }
 
-    /// Write this CA as `state_dir`'s (key first, both 0600, each
-    /// atomically), replacing any other.
     pub fn save(&self, state_dir: &Path) -> Result<(), String> {
         let dir = tls_dir(state_dir);
         crate::paths::ensure_private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -165,8 +153,6 @@ impl LocalCa {
             .map_err(|e| format!("{}: {e}", cert_path.display()))
     }
 
-    /// `state_dir`'s CA, made (for `names` and the extra networks) and
-    /// saved when it has none; `true` when it was just made.
     pub fn load_or_create(
         state_dir: &Path,
         names: &Names,
@@ -180,9 +166,6 @@ impl LocalCa {
         Ok((ca, true))
     }
 
-    /// Replace `state_dir`'s CA with a new one for `names`: every device
-    /// that trusted the old one must install this one, and the old key is
-    /// gone (nothing new is ever signed by it).
     pub fn rotate(state_dir: &Path, names: &Names, extra: &ExtraNames) -> Result<Self, String> {
         let ca = Self::generate(Constraints::for_names(names, extra), SystemTime::now())?;
         ca.save(state_dir)?;
@@ -197,7 +180,6 @@ impl LocalCa {
         &self.cert_der
     }
 
-    /// SHA-256 of the certificate, lowercase hex.
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
@@ -214,9 +196,6 @@ impl LocalCa {
         self.expires
     }
 
-    /// A leaf for every name in `names` the constraints permit (the rest
-    /// are reported in [`Leaf::outside`]), valid [`LEAF_VALIDITY`] from
-    /// `now`, chained to this CA.
     pub fn issue(&self, names: &Names, now: SystemTime) -> Result<Leaf, String> {
         let (inside, outside) = self.constraints.split(names);
         if inside.is_empty() {
@@ -225,8 +204,6 @@ impl LocalCa {
         self.sign(&inside, now, outside, names.clone())
     }
 
-    /// Sign a leaf for exactly `names` (constraints not consulted: a test
-    /// of what verifiers make of a leaf outside them).
     #[cfg(test)]
     pub(crate) fn sign_unchecked(&self, names: &Names, now: SystemTime) -> Result<Leaf, String> {
         self.sign(names, now, Names::default(), names.clone())
@@ -289,9 +266,6 @@ impl LocalCa {
         })
     }
 
-    /// An Apple configuration profile (`.mobileconfig`) installing this CA
-    /// as a root (iOS: Settings > Profile Downloaded, then Settings >
-    /// General > About > Certificate Trust Settings).
     pub fn mobileconfig(&self) -> String {
         let fp = &self.fingerprint;
         let uuid = |salt: &str| {
@@ -359,7 +333,6 @@ impl LocalCa {
     }
 }
 
-/// The CA certificate's common name.
 pub fn ca_common_name(ca: &LocalCa) -> Option<String> {
     let (_, parsed) = x509_parser::parse_x509_certificate(ca.cert_der.as_ref()).ok()?;
     parsed
@@ -370,7 +343,6 @@ pub fn ca_common_name(ca: &LocalCa) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The name constraints of a parsed certificate: `None` when it has none.
 pub(super) fn parsed_constraints(
     cert: &x509_parser::certificate::X509Certificate<'_>,
 ) -> Result<Option<Constraints>, String> {
@@ -401,17 +373,11 @@ pub(super) fn parsed_constraints(
     Ok(Some(constraints))
 }
 
-// --- a leaf -------------------------------------------------------------------
-
-/// An issued certificate, ready to serve.
 #[derive(Clone)]
 pub struct Leaf {
     pub(super) key: Arc<CertifiedKey>,
-    /// The names it carries.
     pub names: Names,
-    /// Names asked for that the CA may not sign for (left out).
     pub outside: Names,
-    /// Everything asked for (to tell whether the names changed).
     pub(super) requested: Names,
     pub expires: SystemTime,
     pub(super) ca_fingerprint: String,
@@ -427,7 +393,6 @@ impl fmt::Debug for Leaf {
 }
 
 impl Leaf {
-    /// The chain served: the leaf, then the CA.
     pub fn chain(&self) -> &[CertificateDer<'static>] {
         &self.key.cert
     }

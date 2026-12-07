@@ -1,7 +1,3 @@
-//! The hub's side of permissions: resolving which folder a request is
-//! for, tracking each blocked session's pending request, and the view,
-//! preview, write, and suggestion operations the API and CLI use.
-
 use super::{
     Decision, Folder, Preview, RuleView, SessionInfo, View, claude, codex, edit, pending_view,
     rule, sentence, synth,
@@ -17,7 +13,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
 
-/// Which folder (or session) a request is about.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Where {
@@ -27,9 +22,6 @@ pub struct Where {
     pub session: Option<String>,
 }
 
-/// `POST /api/perms/preview` and `/api/perms/allow`: Claude Code rules
-/// (`rules`), Codex prefix rules (`patterns`), or one Codex setting
-/// (`setting` + `value`).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AllowBody {
@@ -37,7 +29,6 @@ pub struct AllowBody {
     pub folder: Option<String>,
     #[serde(default)]
     pub session: Option<String>,
-    /// `claude` or `codex` (default: the session's kind, else claude).
     #[serde(default)]
     pub agent: Option<String>,
     #[serde(default)]
@@ -48,34 +39,23 @@ pub struct AllowBody {
     pub setting: Option<String>,
     #[serde(default)]
     pub value: Option<String>,
-    /// `local` (default), `project`, or `user`.
     #[serde(default)]
     pub file: Option<String>,
-    /// The preview's `base`: refused if the file changed since.
     #[serde(default)]
     pub base: Option<String>,
-    /// Required to write.
     #[serde(default)]
     pub confirm: bool,
-    /// A dangerous rule or setting, typed back exactly.
     #[serde(default)]
     pub typed: Option<String>,
-    /// Also add the local settings file to the checkout's .gitignore
-    /// (when the preview offers `can_gitignore`).
     #[serde(default)]
     pub gitignore: bool,
-    /// Answer the session's pending prompt with "Yes" after writing.
     #[serde(default)]
     pub answer: bool,
-    /// The request the rules were proposed for (`pending.request.key`):
-    /// the prompt is answered only while it still shows that request.
     #[serde(default)]
     pub request_key: Option<String>,
 }
 
-/// Most rules one write takes.
 const MAX_RULES: usize = 8;
-/// Longest look-back for suggestions.
 pub const MAX_SUGGEST_DAYS: i64 = super::journal::KEEP_DAYS;
 
 fn invalid(message: impl Into<String>) -> HubError {
@@ -86,17 +66,13 @@ fn conflict(message: impl Into<String>) -> HubError {
     StateError::Conflict(message.into()).into()
 }
 
-/// What a write is about to do: the preview and the text to write.
 struct Plan {
     preview: Preview,
     new_text: String,
-    /// What the activity row and plugins hear about.
     tools: Vec<String>,
 }
 
 impl Hub {
-    /// The folder (and session) a request names. A folder must be inside
-    /// a workspace folder or a session's directory.
     fn perms_resolve(&self, at: &Where) -> Result<(Folder, Option<SessionRecord>), HubError> {
         match (
             at.folder.as_deref().map(str::trim),
@@ -138,8 +114,6 @@ impl Hub {
         }
     }
 
-    /// The request a blocked session waits on: its hook's, else read off
-    /// its permission dialog. `None` when it is not blocked.
     pub fn perms_request(&self, record: &SessionRecord, folder: &Folder) -> Option<synth::Request> {
         if !record.kind.is_agent() {
             return None;
@@ -164,8 +138,6 @@ impl Hub {
         }
     }
 
-    /// A Claude Code hook report: a `PermissionRequest` names the pending
-    /// request (and is journaled); a turn moving on clears it.
     pub(crate) fn perms_note_report(
         &self,
         session: &str,
@@ -177,8 +149,6 @@ impl Hub {
             let Ok(record) = self.store().session(session).cloned() else {
                 return;
             };
-            // Cheap here (the hook waits on this report); the journal
-            // needs the repo (git) and is written off this thread.
             let cwd = record.cwd.canonical().unwrap_or(record.cwd);
             match synth::from_hook(payload, &cwd) {
                 Some(request) => {
@@ -204,8 +174,6 @@ impl Hub {
             signal,
             Some(Signal::Working | Signal::Done | Signal::Ready | Signal::Ended)
         ) {
-            // Moved on without the hub answering it: the terminal did
-            // (an exit answers nothing).
             if signal != Some(Signal::Ended)
                 && let Some(request) = self.perms().pending_for(session)
             {
@@ -215,8 +183,6 @@ impl Hub {
         }
     }
 
-    /// A session just became blocked: journal what its screen asks for
-    /// (Codex, or Claude without a hook report).
     pub(crate) fn perms_note_blocked(&self, id: &str) {
         let Ok(record) = self.store().session(id).cloned() else {
             return;
@@ -234,8 +200,6 @@ impl Hub {
         }
     }
 
-    /// `GET /api/perms`: every source for the folder, and the pending
-    /// request with its proposal when the session is blocked.
     pub fn perms_view(&self, at: &Where) -> Result<View, HubError> {
         let (folder, record) = self.perms_resolve(at)?;
         let env = self.perms().env().clone();
@@ -306,7 +270,6 @@ impl Hub {
         }
     }
 
-    /// Work out a write without doing it.
     fn perms_plan(
         &self,
         body: &AllowBody,
@@ -395,7 +358,6 @@ impl Hub {
                 notes.push(o.text());
             }
         }
-        // How the pending request fares with these rules.
         if let Some(record) = record
             && let Some(request) = self.perms_request(record, folder)
         {
@@ -592,16 +554,12 @@ impl Hub {
             codex::plan_setting(setting, value, folder, env).map_err(invalid)?;
         let project = codex::project_key(folder);
         let changed = old.as_deref() != Some(new_text.as_str());
-        // Trusting a project turns on its own .codex/ layers: whatever
-        // there would need typing if written here needs typing to trust.
         let activation = if setting == codex::Setting::TrustLevel && value == "trusted" {
             codex::trust_activates(folder, env, &folder.anchors(env, claude::File::Local))
         } else {
             codex::Activation::default()
         };
         let activates = &activation.dangers;
-        // The settings themselves are the notes ("turns on ..."); the
-        // warning only counts them.
         let danger: Option<String> = setting.danger(value).map(str::to_owned).or_else(|| {
             (!activates.is_empty()).then(|| {
                 let n = activates.len();
@@ -626,9 +584,6 @@ impl Hub {
             agent: "codex",
             file: if setting == codex::Setting::TrustLevel { "user" } else { "project" }.to_owned(),
             diff: edit::unified_diff(&path.display().to_string(), old.as_deref().unwrap_or(""), &new_text),
-            // Trust's base also covers what it activates: a .codex/ that
-            // changes after the preview (an agent in the repo can write
-            // one) fails the write instead of being trusted unseen.
             base: if activation == codex::Activation::default() {
                 claude::digest(old.as_deref())
             } else {
@@ -674,13 +629,10 @@ impl Hub {
         })
     }
 
-    /// `POST /api/perms/preview`.
     pub fn perms_preview(&self, body: &AllowBody) -> Result<Preview, HubError> {
         Ok(self.perms_plan(body)?.0.preview)
     }
 
-    /// `POST /api/perms/allow`: write (after the confirmation and, for a
-    /// dangerous rule, the typed one), log, and answer the prompt.
     pub fn perms_allow(&self, body: &AllowBody) -> Result<Preview, HubError> {
         if !body.confirm {
             return Err(invalid(
@@ -692,13 +644,9 @@ impl Hub {
                 "give the preview's base: the file is written only if it has not changed since",
             ));
         };
-        // Held until written: a write that read the file before another
-        // wrote it would drop the other's rule.
         let guard = self.perms().write_lock();
         let (plan, folder, record) = self.perms_plan(body)?;
         let mut preview = plan.preview;
-        // Checked first: a changed file (or, for trust, a changed .codex/)
-        // can change what needs typing.
         if base != preview.base {
             return Err(conflict(
                 if plan.tools.first().map(String::as_str) == Some("trust_level") {
@@ -776,8 +724,6 @@ impl Hub {
         Ok(preview)
     }
 
-    /// Add the local settings file at `path` to its checkout's
-    /// .gitignore: the path added.
     fn perms_gitignore(&self, folder: &Folder, path: &Path) -> Result<std::path::PathBuf, String> {
         let root = folder.local_root(self.perms().env());
         let line = path
@@ -800,8 +746,6 @@ impl Hub {
         Ok(ignore)
     }
 
-    /// Answer a blocked session's permission prompt "Yes" (once), if it
-    /// still shows the request the rules were proposed for.
     pub(crate) fn perms_answer(
         &self,
         record: &SessionRecord,
@@ -824,8 +768,6 @@ impl Hub {
             return (false, "the session has no terminal on this hub".into());
         };
         let rows = pty.screen_text(TextSource::Visible).lines;
-        // The dialog on screen must be the request approved (a hook's
-        // request can be stale, or reported by the agent itself).
         let on_screen = match record.kind {
             SessionKind::Claude => synth::from_claude_screen(&rows, &folder.dir),
             SessionKind::Codex => synth::from_codex_screen(&rows, &folder.dir),
@@ -860,8 +802,6 @@ impl Hub {
         }
     }
 
-    /// `GET /api/perms/suggest`: the requests the folder's repo blocked on
-    /// most in the last `days`, minus those a rule already allows.
     pub fn perms_suggest(&self, at: &Where, days: i64) -> Result<Value, HubError> {
         if !(1..=MAX_SUGGEST_DAYS).contains(&days) {
             return Err(invalid(format!("days is 1-{MAX_SUGGEST_DAYS}")));
@@ -872,8 +812,6 @@ impl Hub {
         let codex_view = codex::view(&folder, &env, None);
         let anchors = folder.anchors(&env, claude::File::Local);
         let since = chrono::Utc::now().timestamp() - days * 86_400;
-        // Handled: an allow rule covers it, or a deny / ask rule decides
-        // it (the user chose to be refused or asked).
         let allowed_claude = |raw: &str| {
             let Some(wanted) = rule::Rule::parse_any(raw) else {
                 return false;
@@ -954,10 +892,6 @@ impl Hub {
     }
 }
 
-/// The keys that answer a permission prompt's plain "Yes" (Claude Code:
-/// its option 1; Codex: `y`), when the screen shows one.
-/// Whether the request read off the screen is `request` (a dialog may
-/// wrap or cut a long command: one must start the other, spaces aside).
 fn same_request(screen: &synth::Request, request: &synth::Request) -> bool {
     use super::rule::Target;
     if screen.key == request.key {

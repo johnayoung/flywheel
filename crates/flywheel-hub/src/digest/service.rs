@@ -1,6 +1,3 @@
-//! The running hub's digests: the scheduler task, sending by hand, the
-//! preview, and the view the API and Settings show.
-
 use super::store::{Store, pid_alive};
 use super::{
     Claimant, Delivery, DigestConfig, Due, GRACE, Inputs, Live, LiveBlocked, LiveGate, LivePr,
@@ -14,26 +11,20 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 
-/// The longest the scheduler sleeps before looking again (a clock that
-/// jumped, a machine that slept).
 const POLL: std::time::Duration = std::time::Duration::from_secs(30);
 
 type ConfigFn = Box<dyn Fn() -> DigestConfig + Send + Sync>;
 type AliveFn = Arc<dyn Fn(u32) -> bool + Send + Sync>;
 
-/// Digests for one hub.
 pub struct DigestService {
     store: Store,
     config: ConfigFn,
     notifier: Option<Arc<crate::notify::Notifier>>,
     flywheel: Option<Arc<crate::flywheel::FlywheelMonitor>>,
-    /// The hub's URL a phone reaches (links), if it has one.
     hub_url: Option<String>,
     me: Claimant,
     alive: AliveFn,
-    /// One send at a time from this hub.
     sending: tokio::sync::Mutex<()>,
-    /// The hub's plugins (whether any listens for `digest.ready`).
     plugins: std::sync::OnceLock<Arc<crate::plugins::PluginHost>>,
 }
 
@@ -47,8 +38,6 @@ impl std::fmt::Debug for DigestService {
 }
 
 impl DigestService {
-    /// Digests for the hub at `state_dir`, configured by `config` (read on
-    /// every look: `hub.toml` reloads apply at once).
     pub fn new(
         state_dir: &std::path::Path,
         config: impl Fn() -> DigestConfig + Send + Sync + 'static,
@@ -72,13 +61,10 @@ impl DigestService {
         })
     }
 
-    /// The hub's plugin host: a digest names `plugin` as delivered only
-    /// when an enabled plugin subscribes to `digest.ready`.
     pub fn set_plugins(&self, host: Arc<crate::plugins::PluginHost>) {
         let _ = self.plugins.set(host);
     }
 
-    /// `f` on a blocking thread (marker file, lock, journal reads).
     async fn blocking<T: Send + 'static>(
         f: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, String> {
@@ -91,7 +77,6 @@ impl DigestService {
         (self.config)()
     }
 
-    /// Run the scheduler on the current tokio runtime until `hub` is gone.
     pub fn start(self: &Arc<Self>, hub: &Arc<Hub>) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(hub);
         let me = Arc::clone(self);
@@ -109,7 +94,6 @@ impl DigestService {
                     tokio::select! {
                         () = &mut sleep => break,
                         event = events.recv() => match event {
-                            // hub.toml reloaded: look again now.
                             Ok(HubEvent::Config { .. }) | Err(RecvError::Lagged(_)) => break,
                             Ok(_) => {}
                             Err(RecvError::Closed) => return,
@@ -120,8 +104,6 @@ impl DigestService {
         })
     }
 
-    /// How long until the next look: the next slot (a moment after it),
-    /// at most [`POLL`].
     fn wait_from(&self, now: DateTime<Utc>) -> std::time::Duration {
         let config = self.config();
         let next = schedule::next_after(&config.timezone, &config.times, now);
@@ -135,7 +117,6 @@ impl DigestService {
         until.clamp(std::time::Duration::from_millis(200), POLL)
     }
 
-    /// Decide what is due at `now` and send it.
     pub async fn tick(self: &Arc<Self>, hub: &Arc<Hub>, now: DateTime<Utc>) -> Due {
         let config = self.config();
         let decided = {
@@ -185,8 +166,6 @@ impl DigestService {
         due
     }
 
-    /// The digest of `since` (default: since the last one) until now,
-    /// neither sent nor kept.
     pub fn preview(&self, hub: &Hub, since: Option<DateTime<Utc>>) -> Report {
         let config = self.config();
         let now = Utc::now();
@@ -211,9 +190,6 @@ impl DigestService {
             .max(now - super::MAX_SPAN)
     }
 
-    /// Send a digest now over the configured channels (even an empty one),
-    /// from `since` (default: since the last one); the next scheduled one
-    /// starts where it ends.
     pub async fn send_now(
         self: &Arc<Self>,
         hub: &Arc<Hub>,
@@ -252,7 +228,6 @@ impl DigestService {
         Ok(self.deliver(hub, &config, report, false).await)
     }
 
-    /// [`Self::make`] on a blocking thread (it reads the journal).
     #[allow(clippy::too_many_arguments)]
     async fn make_off_runtime(
         self: &Arc<Self>,
@@ -272,8 +247,6 @@ impl DigestService {
         })
         .await;
         made.unwrap_or_else(|e| {
-            // The blocking pool is gone (shutting down): an empty digest
-            // still releases the claim.
             eprintln!("fw hub: digest: {e}");
             build(&Inputs {
                 id,
@@ -290,13 +263,10 @@ impl DigestService {
         })
     }
 
-    /// A kept digest.
     pub fn get(&self, id: &str) -> Option<Report> {
         self.store.read().recent.into_iter().find(|r| r.id == id)
     }
 
-    /// `GET /api/digest`: the schedule in force, the next slots, the last
-    /// digest, and the recent ones.
     pub fn view(&self) -> Value {
         let config = self.config();
         let marker = self.store.read();
@@ -369,7 +339,6 @@ impl DigestService {
         })
     }
 
-    /// What waits on a person now.
     fn live(&self, hub: &Hub) -> Live {
         let workspaces = hub.workspaces();
         let mut live = Live {
@@ -447,9 +416,6 @@ impl DigestService {
         live
     }
 
-    /// Deliver `report` over `config`'s channels (`scheduled`: a digest
-    /// with nothing in it is kept quiet when `quiet_if_empty`), keep it,
-    /// and release its claim.
     async fn deliver(
         &self,
         hub: &Hub,
@@ -504,7 +470,6 @@ impl DigestService {
             }
         }
         report.delivery = Some(delivery);
-        // Kept before it is announced: a browser told reads it at once.
         let kept = {
             let (store, report) = (self.store.clone(), report.clone());
             Self::blocking(move || {
@@ -529,8 +494,6 @@ impl DigestService {
                 });
             }
         }
-        // Announced over every channel configured, heard or not (a browser
-        // or plugin may arrive between the count and the event).
         if !quiet && config.channels.browser {
             hub.emit(HubEvent::Digest {
                 id: report.id.clone(),

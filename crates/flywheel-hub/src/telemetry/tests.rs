@@ -12,7 +12,6 @@ fn open() -> (tempfile::TempDir, Telemetry) {
     (dir, telemetry)
 }
 
-/// Record Claude hook payloads as they would arrive, a second apart.
 fn hooks(telemetry: &Telemetry, session: &str, start: i64, events: &[(&str, serde_json::Value)]) {
     for (at, (event, payload)) in events.iter().enumerate() {
         telemetry.record(
@@ -80,7 +79,6 @@ fn a_tool_call_is_paired_by_its_id_with_duration_and_outcome() {
         events.iter().map(|e| e.seq).collect::<Vec<_>>(),
         [1, 2, 3, 4, 5, 6]
     );
-    // Every call names the turn it ran in.
     assert!(events[2..].iter().all(|e| e.work.as_deref() == Some("t1")));
     let What::ToolFinished {
         id,
@@ -117,7 +115,6 @@ fn time_blocked_on_a_person_excludes_the_tools_own_run_time() {
     assert_eq!(blocked.since, 1_100);
     assert_eq!(blocked.blocked_on, Some(WaitReason::Permission));
     assert_eq!(blocked.blocked_tool.as_deref(), Some("Bash"));
-    // Approved 60 s later; the command then ran for 5 s.
     telemetry.record(
         "s",
         claude::hook(
@@ -130,7 +127,6 @@ fn time_blocked_on_a_person_excludes_the_tools_own_run_time() {
     assert_eq!(after.status, "working");
     assert_eq!(after.blocked_ms, 60_000);
     assert_eq!(after.waits, 1);
-    // Finished, then a new prompt 30 s later: that is awaiting, not blocked.
     telemetry.record("s", claude::hook("Stop", &json!({}), 70_000));
     assert_eq!(telemetry.snapshot("s").unwrap().status, "done");
     telemetry.record(
@@ -252,7 +248,6 @@ fn a_declared_plan_is_diffed_and_its_calls_counted_on_the_active_item() {
     assert_eq!((first.done, first.total, first.revision), (0, 3, 1));
     assert_eq!(first.current.as_deref(), Some("Write the store"));
     assert_eq!(first.source, "declared");
-    // The plan changes shape: one item done, one dropped, one added.
     telemetry.record(
         "s",
         claude::hook(
@@ -274,13 +269,10 @@ fn a_declared_plan_is_diffed_and_its_calls_counted_on_the_active_item() {
     let store = &declared.items[0];
     assert_eq!(store.status, ItemStatus::Done);
     assert_eq!((store.started, store.finished), (Some(1_000), Some(3_000)));
-    // The progress tool's own first call came before the item was active;
-    // the edit ran under it.
     assert_eq!(store.tools, 1);
     let progress = detail.snapshot.plan.unwrap();
     assert_eq!((progress.done, progress.total), (1, 3));
     assert_eq!(progress.current.as_deref(), Some("Wire the route"));
-    // Statuses alone moving is not a revision.
     telemetry.record(
         "s",
         claude::hook(
@@ -379,7 +371,6 @@ fn the_status_line_gives_context_cost_and_rate_limits_once_per_change() {
     assert_eq!(snap.rate.len(), 2);
     assert_eq!(snap.rate[1].window, "seven_day");
     assert_eq!(snap.rate[1].resets_at, Some(1_900_500_000));
-    // The second, identical reading recorded nothing.
     assert_eq!(telemetry.events(None, "s", 0, 100, false).unwrap().len(), 5);
     assert_eq!(
         claude::default_line(&line),
@@ -507,7 +498,6 @@ fn a_codex_rollout_reads_as_the_same_events() {
         (plan.source.as_str(), plan.done, plan.total),
         ("codex", 0, 2)
     );
-    // The shell call's duration is the time between its two lines.
     assert_eq!(detail.work[0].tool_ms, 100 + 2_500);
     let finished: Vec<_> = telemetry
         .events(None, "cx", 0, 100, false)
@@ -525,7 +515,6 @@ fn a_codex_rollout_reads_as_the_same_events() {
             ("shell".to_owned(), Outcome::Error)
         ]
     );
-    // The rollout read again from the start records nothing twice.
     let before = telemetry.events(None, "cx", 0, 100, false).unwrap().len();
     for line in &lines[..9] {
         telemetry.record_log("cx", codex::line(line, 0));
@@ -539,7 +528,6 @@ fn a_codex_rollout_reads_as_the_same_events() {
 #[test]
 fn state_survives_a_restart_and_the_log_continues_its_numbering() {
     let dir = tempfile::tempdir().unwrap();
-    // Recent: rows a month old are pruned when the writer starts.
     let start = now_ms() - 60_000;
     {
         let telemetry = Telemetry::open(dir.path(), HOST).unwrap();
@@ -616,13 +604,10 @@ fn a_collector_takes_batches_once_and_folds_the_same_state() {
         edge.snapshot("s").unwrap(),
         "the collector's board is the edge's"
     );
-    // The cursor moves only when told the batch was accepted.
     assert_eq!(edge.outbox("upstream:c", 100).unwrap().len(), 3);
     let last = edge.outbox("upstream:c", 100).unwrap().last().unwrap().0;
     edge.advance("upstream:c", last).unwrap();
     assert!(edge.outbox("upstream:c", 100).unwrap().is_empty());
-    // A collector does not forward what it collected, and refuses events
-    // claiming to be its own or naming no hub.
     assert!(collector.outbox("upstream:x", 100).unwrap().is_empty());
     let mut forged = batch[0].clone();
     forged.host = OTHER.to_owned();
@@ -926,7 +911,6 @@ fn labels_changed(set: &[(&str, Option<&str>)], ts: i64) -> Draft {
 fn labels_filter_the_fleet_and_a_session_only_labelled_is_not_on_it() {
     let dir = tempfile::tempdir().unwrap();
     let telemetry = Telemetry::open(dir.path(), HOST).unwrap();
-    // Recent times: a reopened store prunes what is older than 30 days.
     let t = now_ms();
     for (session, team) in [("a", "web"), ("b", "api"), ("c", "web")] {
         telemetry.record(
@@ -939,7 +923,6 @@ fn labels_filter_the_fleet_and_a_session_only_labelled_is_not_on_it() {
         );
     }
     telemetry.record("c", claude::hook("Stop", &json!({}), t + 3_000));
-    // A shell the hub labelled: in the log, never on the board.
     telemetry.record(
         "shell",
         vec![labels_changed(&[("team", Some("web"))], t + 1_000)],
@@ -961,7 +944,6 @@ fn labels_filter_the_fleet_and_a_session_only_labelled_is_not_on_it() {
     assert_eq!(page(&["team=web", "fw.state=done"]), (vec!["c".into()], 1));
     assert_eq!(page(&["team=api|web", "fw.state=working"]).1, 2);
     assert_eq!(page(&["missing"]).1, 0);
-    // An unset drops it from the filter; the snapshot carries its labels.
     telemetry.record("a", vec![labels_changed(&[("team", None)], t + 4_000)]);
     assert_eq!(page(&["team"]), (vec!["b".into(), "c".into()], 2));
     telemetry.flush();
@@ -974,8 +956,6 @@ fn labels_filter_the_fleet_and_a_session_only_labelled_is_not_on_it() {
             .map(String::as_str),
         Some("web")
     );
-    // The shell's numbering goes on across a restart (it has no saved
-    // state): its next event is not dropped as a repeat.
     drop(telemetry);
     let telemetry = Telemetry::open(dir.path(), HOST).unwrap();
     telemetry.record(
@@ -1048,8 +1028,6 @@ fn the_log_reads_every_kind_by_cursor_and_filter() {
     );
     assert!(!all.more);
     assert_eq!(all.cursor, telemetry.log_head().unwrap().encode());
-    // A state filter matches the moves, not every row: a's turn started
-    // (working) and finished (done); b's started.
     let moves = read(LogQuery {
         after: Some(start.at),
         states: vec!["done".into(), "working".into()],
@@ -1062,7 +1040,6 @@ fn the_log_reads_every_kind_by_cursor_and_filter() {
         .map(|e| (e.session.as_str(), e.state.as_deref().unwrap()))
         .collect();
     assert_eq!(moved, [("a", "working"), ("b", "working"), ("a", "done")]);
-    // Families, labels, sessions.
     let review = read(LogQuery {
         after: Some(start.at),
         kinds: vec!["review".into()],
@@ -1089,7 +1066,6 @@ fn the_log_reads_every_kind_by_cursor_and_filter() {
         ..LogQuery::default()
     });
     assert_eq!(done.events.len(), 1);
-    // Paging: one at a time, each cursor going on where the last stopped.
     let mut cursor = start.at;
     let mut seen = 0;
     loop {
@@ -1105,14 +1081,12 @@ fn the_log_reads_every_kind_by_cursor_and_filter() {
         }
     }
     assert_eq!(seen, all.events.len());
-    // The newest N, without a cursor.
     let newest = read(LogQuery {
         limit: 2,
         ..LogQuery::default()
     });
     assert_eq!(newest.events.len(), 2);
     assert_eq!(newest.events[1].kind, "decision.made");
-    // A label change matches a filter on either side of it.
     let mark = telemetry.log_head().unwrap().at;
     telemetry.record(
         "a",
@@ -1135,8 +1109,6 @@ fn the_log_reads_every_kind_by_cursor_and_filter() {
         1,
         "the change that took a out of team web"
     );
-    // The hub's own events reach the agent's timeline never; the fleet
-    // has no `hub` session.
     let own = telemetry.events(None, "b", 0, 100, false).unwrap();
     assert!(own.iter().all(|e| !matches!(e.what, What::Hub { .. })));
     let fleet = telemetry
@@ -1146,15 +1118,11 @@ fn the_log_reads_every_kind_by_cursor_and_filter() {
         })
         .unwrap();
     assert!(fleet.sessions.iter().all(|s| s.session != HUB_SCOPE));
-    // Which sessions moved since a cursor (the events socket's resume).
     let (since, _) = telemetry.sessions_since(mark, 1000).unwrap().unwrap();
     assert_eq!(since, ["a"]);
     assert!(telemetry.sessions_since(start.at, 2).unwrap().is_none());
 }
 
-/// A status moved and moved back between two flushes is told twice, as
-/// it happens: a push in between read the live state, so the flush's
-/// snapshot (the same as the last one) cannot be what tells the second.
 #[test]
 fn every_status_move_is_told_at_once_not_at_the_flush() {
     let dir = tempfile::tempdir().unwrap();
@@ -1176,18 +1144,13 @@ fn every_status_move_is_told_at_once_not_at_the_flush() {
         "s",
         claude::hook("SubagentStop", &json!({"agent_id": "ag1"}), t + 4),
     );
-    // Nothing flushed yet: each move was told when recorded.
     assert!(before >= 2, "working, done: {:?}", told.lock().unwrap());
     assert!(told.lock().unwrap().iter().all(|s| s == "s"));
-    // A record that moves nothing tells nothing.
     let n = told.lock().unwrap().len();
     telemetry.record("s", vec![labels_changed(&[("team", Some("web"))], t + 5)]);
     assert_eq!(told.lock().unwrap().len(), n);
 }
 
-/// The collector's side at the scale the design is for: ten thousand
-/// sessions on a hundred hosts, delivered in forwarder-sized batches in
-/// the order hosts would interleave them.
 #[test]
 fn ten_thousand_sessions_on_a_hundred_hosts_fold_and_list() {
     const HOSTS: usize = 100;
@@ -1206,8 +1169,6 @@ fn ten_thousand_sessions_on_a_hundred_hosts_fold_and_list() {
         item: None,
         what,
     };
-    // Per session: a prompt, three paired calls, a usage reading; then a
-    // tenth block on a person and a tenth finish.
     let mut events = Vec::new();
     for round in 0..9u64 {
         for host in 0..HOSTS {
@@ -1308,7 +1269,6 @@ fn ten_thousand_sessions_on_a_hundred_hosts_fold_and_list() {
     );
     assert_eq!(again.sessions.len(), 200);
     assert!(again.sessions.iter().all(|s| s.status == "working"));
-    // Every event is in the log once; a whole batch again changes nothing.
     assert_eq!(
         collector
             .ingest(events[..forward::BATCH_EVENTS].to_vec())
@@ -1383,7 +1343,6 @@ fn a_new_session_arriving_as_one_large_batch_is_on_the_board_at_once() {
     assert_eq!(page.sessions[0].seq, 924);
     assert_eq!(page.sessions[0].compactions, 1);
     assert_eq!(*seen.lock().unwrap(), [924], "announced once, whole");
-    // A compaction belongs to the turn it happened in.
     let compact = collector
         .events(Some(HOST), "big", 499, 1, false)
         .unwrap()
@@ -1414,13 +1373,11 @@ fn a_turn_that_ends_on_a_question_is_asking_until_the_next_prompt() {
     assert_eq!(ask.kind, AskKind::Answer);
     assert_eq!(ask.source, "inferred");
     assert_eq!(ask.text, "Should I delete the mockup branch too?");
-    // The turn's ending is in the log, for whoever reads it later.
     let events = telemetry.events(None, "s", 0, 10, false).unwrap();
     assert!(matches!(
         &events[1].what,
         What::TurnFinished { ending: Some(e), .. } if e.ends_with("branch too?")
     ));
-    // The reply is the next prompt: the ask is answered.
     hooks(
         &telemetry,
         "s",
@@ -1429,7 +1386,6 @@ fn a_turn_that_ends_on_a_question_is_asking_until_the_next_prompt() {
     );
     let snap = telemetry.snapshot("s").unwrap();
     assert_eq!((snap.status.as_str(), snap.ask), ("working", None));
-    // A report is not an ask.
     hooks(
         &telemetry,
         "s",
@@ -1460,7 +1416,6 @@ fn a_declared_ask_holds_once_its_turn_ends() {
         0,
         &[
             ("UserPromptSubmit", json!({"prompt": "cut over the relay"})),
-            // A subagent's ask is its main agent's to pass on.
             ("PreToolUse", ask(Some("sub1"), "decide", "sub asks")),
             (
                 "PreToolUse",
@@ -1468,7 +1423,6 @@ fn a_declared_ask_holds_once_its_turn_ends() {
             ),
         ],
     );
-    // While the turn runs the session is working, not asking.
     let snap = telemetry.snapshot("s").unwrap();
     assert_eq!(
         (snap.status.as_str(), snap.ask.is_none()),
@@ -1486,7 +1440,6 @@ fn a_declared_ask_holds_once_its_turn_ends() {
     let snap = telemetry.snapshot("s").unwrap();
     assert_eq!((snap.status.as_str(), snap.since), ("asking", 10_000));
     let ask = snap.ask.unwrap();
-    // The declared ask wins over the inferred question.
     assert_eq!(ask.kind, AskKind::Run);
     assert_eq!(ask.source, "declared");
     assert_eq!(ask.text, "Restart the relay; it needs sudo.");
@@ -1495,7 +1448,6 @@ fn a_declared_ask_holds_once_its_turn_ends() {
         Some("sudo systemctl restart rh-relay")
     );
     assert_eq!(ask.options, ["keep", "drop"]);
-    // A declared ask does not outlive the turn after it.
     hooks(
         &telemetry,
         "s",
@@ -1514,8 +1466,6 @@ fn a_declared_ask_holds_once_its_turn_ends() {
     assert_eq!(telemetry.snapshot("s").unwrap().status, "done");
 }
 
-/// A prompt the hub relayed (a worker's report, a watch): it answers
-/// nothing, as `Hub::note_prompt` judged it.
 fn relay(telemetry: &Telemetry, session: &str, at: i64, prompt: &str) {
     let mut drafts = claude::hook("UserPromptSubmit", &json!({"prompt": prompt}), at);
     for draft in &mut drafts {
@@ -1545,8 +1495,6 @@ fn a_relayed_prompt_does_not_answer_the_ask() {
     assert_eq!(asked.status, "asking");
     let since = asked.since;
 
-    // A worker's report wakes the lead: it works on it, and the ask still
-    // waits on the operator (shown while that turn runs).
     relay(
         &telemetry,
         "lead",
@@ -1557,7 +1505,6 @@ fn a_relayed_prompt_does_not_answer_the_ask() {
     assert_eq!(snap.status, "working");
     let held = snap.ask.expect("the ask shows while the relayed turn runs");
     assert_eq!(held.text, "Restart live on rh-node now?");
-    // Its closing question does not replace the declared ask.
     hooks(
         &telemetry,
         "lead",
@@ -1571,8 +1518,6 @@ fn a_relayed_prompt_does_not_answer_the_ask() {
     assert_eq!((snap.status.as_str(), snap.since), ("asking", since));
     assert_eq!(snap.ask.unwrap().text, "Restart live on rh-node now?");
 
-    // A relayed turn that fails, or that an interrupt cuts short, asks it
-    // again too.
     relay(
         &telemetry,
         "lead",
@@ -1586,7 +1531,6 @@ fn a_relayed_prompt_does_not_answer_the_ask() {
     let snap = telemetry.snapshot("lead").unwrap();
     assert_eq!((snap.status.as_str(), snap.since), ("asking", since));
 
-    // The operator's reply answers it.
     hooks(
         &telemetry,
         "lead",
@@ -1702,8 +1646,6 @@ fn a_handoff_call_is_a_tool_call_and_its_successor_links_back() {
             ("Stop", json!({"last_assistant_message": "Handed off."})),
         ],
     );
-    // The handoff itself is hub state (the tool call keeps it): the log
-    // has the call, not an ask a later prompt would clear.
     let snap = telemetry.snapshot("old").unwrap();
     assert_eq!(snap.status, "done");
     assert!(snap.ask.is_none(), "{:?}", snap.ask);
@@ -1713,8 +1655,6 @@ fn a_handoff_call_is_a_tool_call_and_its_successor_links_back() {
             What::ToolStarted { name, .. } if name == claude::HANDOFF_TOOL)),
         "the call is in the timeline"
     );
-    // The successor starts: the old session's handoff is answered and it
-    // names who took over; the new one names what it continues.
     telemetry.record(
         "old",
         vec![Draft::new(
@@ -1749,7 +1689,6 @@ fn a_handoff_call_is_a_tool_call_and_its_successor_links_back() {
     );
     let new = telemetry.snapshot("new").unwrap();
     assert_eq!(new.links.continues.as_deref(), Some("old"));
-    // Saying the same links again is not news.
     telemetry.record(
         "new",
         vec![Draft::new(
@@ -1797,7 +1736,6 @@ fn a_handoff_without_a_prompt_is_not_an_ask() {
 fn captured_runs_are_rolled_up_by_batch_parent_or_outside() {
     let (_dir, telemetry) = open();
     let run = |id: &str, links: SessionLinks, at: i64, cost: f64, end: bool| {
-        // Recent: the store prunes what is past its retention.
         let at = recent() + at;
         let mut drafts = vec![
             Draft::new(
@@ -1872,7 +1810,6 @@ fn captured_runs_are_rolled_up_by_batch_parent_or_outside() {
         0.0,
         false,
     );
-    // The hub's own session is listed, never rolled up.
     run("lead", SessionLinks::default(), 400, 2.0, false);
     let page = telemetry
         .fleet(&FleetQuery {
@@ -1892,12 +1829,10 @@ fn captured_runs_are_rolled_up_by_batch_parent_or_outside() {
     assert!((analysts.cost_usd - 1.25).abs() < 1e-9);
     assert_eq!(analysts.budget_usd, Some(1.0));
     assert!(analysts.over_budget);
-    // Most urgent status first.
     let statuses: Vec<&str> = analysts.counts.iter().map(|c| c.status.as_str()).collect();
     assert_eq!(statuses, ["working", "ended"]);
     assert_eq!(page.batches[0].parent.as_deref(), Some("lead"));
     assert!(!page.batches[0].over_budget);
-    // One batch's runs.
     let one = telemetry
         .fleet(&FleetQuery {
             limit: 50,
@@ -1909,7 +1844,6 @@ fn captured_runs_are_rolled_up_by_batch_parent_or_outside() {
     runs.sort_unstable();
     assert_eq!(runs, ["a1", "a2"]);
     assert!(one.batches.is_empty());
-    // Not rolled up: every session.
     let all = telemetry
         .fleet(&FleetQuery {
             limit: 50,
@@ -1977,23 +1911,18 @@ fn an_unanswered_ask_survives_a_relaunch_but_not_a_new_conversation() {
         ],
     );
     assert_eq!(telemetry.snapshot("s").unwrap().status, "ended");
-    // Resumed: the question still waits.
     hooks(&telemetry, "s", 100, &[("SessionStart", start("c1"))]);
     let snap = telemetry.snapshot("s").unwrap();
     assert_eq!(snap.status, "asking");
     assert_eq!(snap.ask.unwrap().text, "Should I ship it?");
-    // `/clear`: a new conversation asks nothing.
     hooks(&telemetry, "s", 200, &[("SessionStart", start("c2"))]);
     assert_ne!(telemetry.snapshot("s").unwrap().status, "asking");
 }
 
-/// An hour ago, to the hour: recent enough to outlive pruning.
 fn recent() -> i64 {
     now_ms() / 3_600_000 * 3_600_000 - 3_600_000
 }
 
-/// One tool call through the hooks: started `at` ms after [`recent`],
-/// finished `ms` later.
 fn call(
     telemetry: &Telemetry,
     session: &str,
@@ -2139,9 +2068,7 @@ fn insights_count_time_by_command_waits_failures_rewrites_and_context() {
     assert_eq!(projects, ["infrared", "flywheel"]);
     assert_eq!(found.context.sessions[0].session, "b");
     assert_eq!(found.context.sessions[0].cache_read, 5_000_000);
-    // Opus 5.5 reads cache at $0.20 per million.
     assert!((found.context.sessions[0].cache_read_usd.unwrap() - 1.0).abs() < 1e-9);
-    // One project only.
     let one = telemetry.insights(0, None, Some("flywheel")).unwrap();
     assert!(one.time.iter().all(|t| t.shape != "poll"));
 }
@@ -2164,8 +2091,6 @@ fn a_store_from_before_tool_counts_is_backfilled_from_its_events() {
     }
     {
         let conn = rusqlite::Connection::open(dir.path().join(store::DB_FILE)).unwrap();
-        // As a schema 2 store: the call's events, no counts, and its
-        // finish without what the reducer now copies in.
         conn.execute_batch(
             "DROP TABLE tool_use;
              UPDATE events SET body = json_remove(body, '$.summary', '$.duration_ms')
@@ -2422,7 +2347,6 @@ fn between_calls_the_last_one_shows_what_it_thinks_over() {
     let last = snap.last_call.expect("a last call between calls");
     assert_eq!((last.name.as_str(), last.since), ("Read", start + 2000));
     assert!(snap.tool.is_none());
-    // A call running: that call, not the last one.
     telemetry.record(
         "s",
         claude::hook(
@@ -2432,7 +2356,6 @@ fn between_calls_the_last_one_shows_what_it_thinks_over() {
         ),
     );
     assert!(telemetry.snapshot("s").unwrap().last_call.is_none());
-    // The turn over: none.
     telemetry.record("s", claude::hook("Stop", &json!({}), start + 4000));
     assert!(telemetry.snapshot("s").unwrap().last_call.is_none());
 }
@@ -2452,7 +2375,6 @@ fn a_subagent_id_seen_again_finishes_its_newest_run() {
     assert_eq!((snap.status.as_str(), snap.background), ("done", 0));
 }
 
-/// Subagent ag1's first run, which never reports a stop (stopped mid-call).
 fn a_run_that_ends_unannounced(telemetry: &Telemetry, start: i64) {
     hooks(
         telemetry,
@@ -2470,7 +2392,6 @@ fn a_run_that_ends_unannounced(telemetry: &Telemetry, start: i64) {
     );
 }
 
-/// Each of ag1's runs: its status, and whether it shows no call.
 fn runs_of_ag1(telemetry: &Telemetry) -> Vec<(WorkStatus, bool)> {
     telemetry
         .detail(None, "s")
@@ -2487,7 +2408,6 @@ fn a_subagent_resumed_after_an_unannounced_end_leaves_no_run_behind() {
     let (_dir, telemetry) = open();
     let start = recent();
     a_run_that_ends_unannounced(&telemetry, start);
-    // Resumed by message (no spawn: the adopt path), then it ends normally.
     hooks(
         &telemetry,
         "s",
@@ -2520,8 +2440,6 @@ fn a_subagent_respawned_after_an_unannounced_end_leaves_no_run_behind() {
     let (_dir, telemetry) = open();
     let start = recent();
     a_run_that_ends_unannounced(&telemetry, start);
-    // Resumed through a fresh spawn (the claim path): the dead run is cut
-    // short at once, before the new run ends, and the new run owns the id.
     hooks(
         &telemetry,
         "s",
@@ -2605,7 +2523,6 @@ fn an_eval_labelled_session_outlives_the_retention_window() {
         }
         telemetry.flush();
     }
-    // Reopening prunes what is older than the window.
     let telemetry = Telemetry::open(dir.path(), HOST).unwrap();
     for kept in ["trial", "hub-trial"] {
         assert_eq!(
@@ -2626,7 +2543,6 @@ fn an_eval_labelled_session_outlives_the_retention_window() {
 fn an_ask_carries_the_context_to_answer_it_from_the_card() {
     let (_dir, telemetry) = open();
     let declared = |id: &str, input: serde_json::Value| json!({"tool_name": claude::ASK_TOOL, "tool_use_id": id, "tool_input": input});
-    // Its own context and the session it is about.
     hooks(
         &telemetry,
         "s",
@@ -2655,7 +2571,6 @@ fn an_ask_carries_the_context_to_answer_it_from_the_card() {
         Some("exec-1b-3 proposes c11 in four commits.\nEach passes alone.")
     );
     assert_eq!(ask.about.as_deref(), Some("exec-1b-3"));
-    // None given: the closing message of the turn that asked is it.
     hooks(
         &telemetry,
         "t",
@@ -2677,7 +2592,6 @@ fn an_ask_carries_the_context_to_answer_it_from_the_card() {
         ask.context.as_deref(),
         Some("us-east-1 is cheaper; eu-west-1 is nearer the users.\n\nWhich region?")
     );
-    // An inferred question carries its closing message too.
     hooks(
         &telemetry,
         "u",
@@ -2723,9 +2637,7 @@ fn a_decision_without_what_it_means_is_refused_and_not_recorded() {
     let approval = json!({"kind": "answer", "text": "May I delete 106 GB of review targets?",
                           "hold": "awaiting_approval"});
     assert!(ask_problem(&approval).unwrap().starts_with("an approval"));
-    // A plain question needs nothing more.
     assert_eq!(ask_problem(&json!({"text": "Which region?"})), None);
-    // A refused call records no ask.
     let drafts = super::claude::hook(
         "PreToolUse",
         &json!({"tool_name": super::claude::ASK_TOOL, "tool_input": bare,
@@ -2738,8 +2650,6 @@ fn a_decision_without_what_it_means_is_refused_and_not_recorded() {
     );
 }
 
-/// A session whose process left a subagent working in the background: a
-/// run started by an `Agent` call that returned at once, mid-call itself.
 fn a_background_subagent(telemetry: &Telemetry, start: i64) {
     hooks(
         telemetry,
@@ -2776,8 +2686,6 @@ fn a_process_resumed_without_its_end_heard_leaves_no_subagent_behind() {
     let (_dir, telemetry) = open();
     let start = recent();
     a_background_subagent(&telemetry, start);
-    // The process is killed (no SessionEnd, no SubagentStop): a new one
-    // resumes the conversation.
     hooks(
         &telemetry,
         "s",
@@ -2856,7 +2764,6 @@ fn a_compaction_leaves_a_live_background_subagent_running() {
     let (_dir, telemetry) = open();
     let start = recent();
     a_background_subagent(&telemetry, start);
-    // The same process goes on: its subagent is still working.
     hooks(
         &telemetry,
         "s",
@@ -2896,8 +2803,6 @@ fn a_resume_after_a_clean_end_keeps_what_the_end_left() {
     assert_eq!((snap.status.as_str(), snap.background), ("done", 0));
 }
 
-/// The main agent stops a background task with `TaskStop`, as Claude Code
-/// reports it (no SubagentStop follows one stopped).
 fn task_stop(telemetry: &Telemetry, start: i64, task: &str) {
     hooks(
         telemetry,
@@ -2930,7 +2835,6 @@ fn a_subagent_stopped_with_task_stop_leaves_no_run_behind() {
         (snap.status.as_str(), snap.background, snap.open_tools),
         ("done", 0, 0)
     );
-    // A SubagentStop arriving after all leaves it stopped.
     hooks(
         &telemetry,
         "s",

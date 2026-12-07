@@ -1,35 +1,8 @@
-//! The living map's code reader and system model (vision M6): a repo's
-//! components and the imports between them, derived from the tracked tree
-//! at one commit, so the map matches the code at every commit by
-//! construction (no box is drawn by hand; the feasibility replay found
-//! hand-drawn boxes owned only 40% of the lines and 62% of drawn arrows had
-//! no import behind them).
-//!
-//! * A **layer** is a package (the nearest directory, the repo root
-//!   included, with a `Cargo.toml`, `package.json`, `pyproject.toml`,
-//!   `setup.py`, or `go.mod`; a Cargo manifest with no `[package]` or a
-//!   `package.json` with `workspaces` is a workspace, no package), else the
-//!   file's top-level directory. A layer is named by its directory's last
-//!   segment, or its whole path when two packages share that segment.
-//! * A **component** is one top-level module of a layer: under a package's
-//!   `src/`, its first path segment (`lib.rs` / `main.rs` / `index.*` are
-//!   `(root)`); elsewhere in a package, its first directory (`tests`,
-//!   `web`); a layer that is no package is one component.
-//! * An **edge** is an import from a file of one component to a file of
-//!   another: Rust `use` and qualified paths (`crate::`, `super::`,
-//!   another package's crate name), JS/TS relative `import` / `require`,
-//!   Python relative and absolute `from` / `import` of a module in the tree.
-//!
-//! Every tracked path has a component ([`Roots::place`]), so every piece of work
-//! that changed a file has a box. Pure: the hub reads the tree
-//! (`hub::map`), this derives.
-
 use regex::Regex;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
-/// The manifests that make a directory a package.
 const MANIFESTS: [&str; 5] = [
     "Cargo.toml",
     "package.json",
@@ -38,10 +11,8 @@ const MANIFESTS: [&str; 5] = [
     "go.mod",
 ];
 
-/// A component of the system.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Component {
-    /// `<layer>/<name>`.
     pub id: String,
     pub layer: String,
     pub name: String,
@@ -49,37 +20,27 @@ pub struct Component {
     pub lines: u32,
 }
 
-/// Imports from one component to another.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Edge {
     pub from: String,
     pub to: String,
-    /// How many (file, imported file) pairs make it.
     pub weight: u32,
 }
 
-/// The system at one commit.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Model {
-    /// Layers in path order, each with its components by name.
     pub components: Vec<Component>,
     pub edges: Vec<Edge>,
-    /// Groups of components that import each other in a cycle.
     pub cycles: Vec<Vec<String>>,
-    /// Every tracked path and its component id.
     #[serde(skip)]
     pub files: BTreeMap<String, String>,
     #[serde(skip)]
     pub roots: Roots,
 }
 
-/// Where the packages are: each directory holding a package manifest
-/// (repo-relative, no trailing slash; `""` for the repo root) and its
-/// layer's name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Roots(Vec<(String, String)>);
 
-/// `path` relative to package `root`, when it is inside it.
 fn under<'a>(root: &str, path: &'a str) -> Option<&'a str> {
     if root.is_empty() {
         return Some(path);
@@ -87,7 +48,6 @@ fn under<'a>(root: &str, path: &'a str) -> Option<&'a str> {
     path.strip_prefix(root)?.strip_prefix('/')
 }
 
-/// `root` joined with `rest`.
 fn join(root: &str, rest: &str) -> String {
     if root.is_empty() {
         rest.to_owned()
@@ -97,8 +57,6 @@ fn join(root: &str, rest: &str) -> String {
 }
 
 impl Roots {
-    /// From every tracked path and its text (a manifest whose text was not
-    /// read counts as a package).
     pub fn of(sources: &[(String, Option<String>)]) -> Self {
         let mut dirs: Vec<String> = sources
             .iter()
@@ -127,12 +85,10 @@ impl Roots {
         Self(named)
     }
 
-    /// The package directories.
     pub fn dirs(&self) -> impl Iterator<Item = &str> {
         self.0.iter().map(|(d, _)| d.as_str())
     }
 
-    /// The innermost package holding `path`: (its directory, layer name).
     fn of_path(&self, path: &str) -> Option<&(String, String)> {
         self.0
             .iter()
@@ -140,7 +96,6 @@ impl Roots {
             .max_by_key(|(d, _)| d.len())
     }
 
-    /// The layer and component a path belongs to.
     pub fn place(&self, path: &str) -> (String, String) {
         let Some((root, layer)) = self.of_path(path) else {
             return match path.split_once('/') {
@@ -155,8 +110,6 @@ impl Roots {
     }
 }
 
-/// A manifest that only groups packages: a Cargo manifest with no
-/// `[package]`, a `package.json` with `workspaces`.
 fn is_workspace(file: &str, text: Option<&str>) -> bool {
     let Some(text) = text else { return false };
     match file {
@@ -169,7 +122,6 @@ fn is_workspace(file: &str, text: Option<&str>) -> bool {
     }
 }
 
-/// The component of a path relative to its package.
 fn component_name(rest: &str) -> String {
     match rest.strip_prefix("src/") {
         Some(inner) => {
@@ -190,8 +142,6 @@ fn component_name(rest: &str) -> String {
     }
 }
 
-/// Derive the model from every tracked path's text (`None` for a binary or
-/// unread file: it is placed, not parsed).
 pub fn derive(sources: &[(String, Option<String>)]) -> Model {
     let roots = Roots::of(sources);
     let mut files: BTreeMap<String, String> = BTreeMap::new();
@@ -246,8 +196,6 @@ pub fn derive(sources: &[(String, Option<String>)]) -> Model {
     }
 }
 
-/// The components of `paths` (each once, in order): where a change to
-/// them lands on the map. A path not in the tree yet is placed by its name.
 pub fn components_of(model: &Model, paths: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for path in paths {
@@ -262,16 +210,10 @@ pub fn components_of(model: &Model, paths: &[String]) -> Vec<String> {
     out
 }
 
-/// What a change did to the structure: components and imports it added
-/// or removed, the import cycles it made (sharing no component with a
-/// cycle before), and the components it pulled into a cycle that already
-/// was (modules of one crate commonly form one cycle through its root, so
-/// joining it is a note, not a new loop).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Drift {
     pub added_components: Vec<String>,
     pub removed_components: Vec<String>,
-    /// `from -> to`.
     pub added_edges: Vec<String>,
     pub removed_edges: Vec<String>,
     pub new_cycles: Vec<Vec<String>>,
@@ -290,7 +232,6 @@ impl Drift {
     }
 }
 
-/// The structural difference from `before` to `after`.
 pub fn diff(before: &Model, after: &Model) -> Drift {
     let ids =
         |m: &Model| -> BTreeSet<String> { m.components.iter().map(|c| c.id.clone()).collect() };
@@ -322,15 +263,12 @@ pub fn diff(before: &Model, after: &Model) -> Drift {
     }
 }
 
-/// Import cycles between components (strongly connected groups of two or
-/// more), the largest first.
 fn cycles(edges: &[Edge]) -> Vec<Vec<String>> {
     let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for e in edges {
         adj.entry(&e.from).or_default().push(&e.to);
         adj.entry(&e.to).or_default();
     }
-    // Tarjan, iteratively.
     let nodes: Vec<&str> = adj.keys().copied().collect();
     let mut index: HashMap<&str, usize> = HashMap::new();
     let mut low: HashMap<&str, usize> = HashMap::new();
@@ -392,19 +330,12 @@ fn cycles(edges: &[Edge]) -> Vec<Vec<String>> {
     out
 }
 
-/// Resolves a file's imports to tracked paths.
 struct Resolver {
-    /// Rust: crate name (`flywheel_core`) -> its package root.
     crates: HashMap<String, String>,
-    /// Rust: (package root, module path) -> file.
     rust_mods: HashMap<(String, Vec<String>), String>,
-    /// Rust: file -> (package root, module path).
     rust_files: HashMap<String, (String, Vec<String>)>,
-    /// Python: file -> its longest dotted module name.
     py_files: HashMap<String, String>,
-    /// Every tracked path.
     paths: BTreeSet<String>,
-    /// Python: dotted module -> file.
     py_mods: HashMap<String, String>,
 }
 
@@ -429,7 +360,6 @@ impl Resolver {
             }
             if let Some(stem) = path.strip_suffix(".py") {
                 let stem = stem.strip_suffix("/__init__").unwrap_or(stem);
-                // Importable from the repo root, a package root, or a src/.
                 let mut bases = vec![String::new()];
                 for root in roots.dirs() {
                     bases.push(join(root, ""));
@@ -598,7 +528,6 @@ impl Resolver {
                 }
                 parts.join(".")
             };
-            // `from pkg import mod` may name a submodule.
             for name in c.get(3).map_or("", |m| m.as_str()).split(',') {
                 let name =
                     name.trim_matches(|ch: char| ch.is_whitespace() || ch == '(' || ch == ')');
@@ -631,7 +560,6 @@ impl Resolver {
     }
 }
 
-/// `[package] name = "..."` of a Cargo manifest.
 fn cargo_package_name(text: &str) -> Option<String> {
     let value: toml::Value = toml::from_str(text).ok()?;
     value
@@ -641,8 +569,6 @@ fn cargo_package_name(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// A Rust file's package root and module path (`src/a/b.rs` and
-/// `src/a/b/mod.rs` are `[a, b]`; `src/lib.rs` and `src/main.rs` are `[]`).
 fn rust_module(path: &str, roots: &Roots) -> Option<(String, Vec<String>)> {
     let stem = path.strip_suffix(".rs")?;
     let (root, rel) = roots
@@ -658,16 +584,12 @@ fn rust_module(path: &str, roots: &Roots) -> Option<(String, Vec<String>)> {
     Some((root.to_owned(), segs))
 }
 
-/// The paths a Rust file names: each `use` tree expanded (across lines,
-/// `as` renames dropped), and every `a::b` path in its code (comments,
-/// strings, char literals, and `#[cfg(test)] mod` blocks left out).
 fn rust_paths(text: &str) -> Vec<String> {
     static RE: OnceLock<(Regex, Regex, Regex, Regex, Regex)> = OnceLock::new();
     let (tests, noise, uses, rename, path) = RE.get_or_init(|| {
         let p = |s: &str| Regex::new(s).expect("a valid pattern");
         (
             p(r"(?s)#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+\w+\s*\{.*"),
-            // One pass, so whichever opens first wins (`"//"`, `'"'`).
             p(concat!(
                 r"(?s)/\*.*?\*/|//[^\n]*",
                 r####"|r###"(?:.*?)"###|r##"(?:.*?)"##|r#"(?:.*?)"#|r"[^"]*""####,
@@ -694,7 +616,6 @@ fn rust_paths(text: &str) -> Vec<String> {
     out
 }
 
-/// `a::{b, c::{d}}` -> `a::b`, `a::c::d`.
 fn expand_use(tree: &str) -> Vec<String> {
     let Some(open) = tree.find('{') else {
         return vec![tree.split(" as ").next().unwrap_or(tree).to_owned()];
@@ -729,7 +650,6 @@ fn expand_use(tree: &str) -> Vec<String> {
         current.push(ch);
     }
     if !closed {
-        // A path before a block (`impl X for a::B {`), not a use tree.
         return vec![prefix.trim_end_matches(':').to_owned()];
     }
     parts
@@ -739,7 +659,6 @@ fn expand_use(tree: &str) -> Vec<String> {
         .collect()
 }
 
-/// `dir` joined with a relative spec, `.` and `..` folded.
 fn normalize(dir: &str, spec: &str) -> String {
     let mut parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
     for seg in spec.split('/') {
@@ -874,7 +793,6 @@ mod tests {
             .map(|e| (e.from.as_str(), e.to.as_str()))
             .collect();
         assert_eq!(edges, [("app/(root)", "app/b"), ("app/(root)", "app/util")]);
-        // Python modules under one package directory share a component.
         assert!(
             model
                 .components
@@ -958,7 +876,6 @@ mod tests {
             drift.new_cycles,
             [vec!["(root)/a".to_owned(), "(root)/b".to_owned()]]
         );
-        // A module pulled into the loop joins it: a note, no new cycle.
         let mut again = next;
         again[4] = ("src/c.rs", "use crate::a::A;\n");
         again[2] = ("src/a.rs", "use crate::b::B;\nfn f() { crate::c::g(); }\n");

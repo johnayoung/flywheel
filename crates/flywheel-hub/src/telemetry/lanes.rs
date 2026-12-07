@@ -1,30 +1,10 @@
-//! The fleet in lanes: every session placed by what it needs from the
-//! operator now, built from its telemetry snapshot alone (plus whether a
-//! finished turn was looked at, which the hub knows).
-//!
-//! * `needs`: blocked on a dialog, asking, or its last turn failed.
-//! * `moving`: working (compacting, or a finished turn's subagents still
-//!   running), and not merely waiting.
-//! * `waiting`: working but waiting on time: rate limited, or one tool
-//!   call running for [`WAIT_AFTER_MS`] or longer (a build, a test run,
-//!   a poll).
-//! * `finished`: its turn is done and nobody has looked since.
-//! * `idle`: looked at, idle, or ended.
-//!
-//! Captured runs come as their batches (one card each): moving while a
-//! run works, else finished. Cards in a lane are grouped by project, the
-//! most urgent group first.
-
 use super::reduce::Snapshot;
 use super::store::BatchRollup;
 use serde::Serialize;
 
-/// A tool call running this long is a wait, not progress (ms).
 pub const WAIT_AFTER_MS: i64 = 45_000;
-/// Most cards one lane lists (its count is all of them).
 pub const LANE_CARDS_MAX: usize = 60;
 
-/// The lanes, in order.
 pub const LANES: [(&str, &str); 5] = [
     ("needs", "Needs you"),
     ("moving", "Moving"),
@@ -37,9 +17,7 @@ pub const LANES: [(&str, &str); 5] = [
 pub struct Lane {
     pub id: &'static str,
     pub title: &'static str,
-    /// Every session and batch in it.
     pub count: u64,
-    /// The first [`LANE_CARDS_MAX`] of them, grouped by project.
     pub groups: Vec<Group>,
 }
 
@@ -49,12 +27,9 @@ pub struct Group {
     pub cards: Vec<Card>,
 }
 
-/// One session or batch in a lane, and why it is there.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Card {
-    /// The line that says why it is in its lane.
     pub why: String,
-    /// Since when that holds (unix ms).
     pub since: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<Snapshot>,
@@ -62,16 +37,12 @@ pub struct Card {
     pub batch: Option<BatchRollup>,
 }
 
-/// What the hub knows of a session beside its telemetry.
 #[derive(Debug, Clone, Default)]
 pub struct Known {
-    /// Its project (the hub's workspace name), when the hub has it.
     pub project: Option<String>,
-    /// Its finished turn was looked at (`None`: the hub cannot tell).
     pub seen: Option<bool>,
 }
 
-/// Which lane a session is in at `now`, and why.
 pub fn place(snap: &Snapshot, seen: Option<bool>, now: i64) -> (&'static str, String, i64) {
     match snap.status.as_str() {
         "blocked" => {
@@ -152,7 +123,6 @@ pub fn place(snap: &Snapshot, seen: Option<bool>, now: i64) -> (&'static str, St
     }
 }
 
-/// Which lane a batch is in, and why.
 fn place_batch(batch: &BatchRollup) -> (&'static str, String) {
     let count = |status: &str| {
         batch
@@ -174,8 +144,6 @@ fn place_batch(batch: &BatchRollup) -> (&'static str, String) {
     (if working > 0 { "moving" } else { "finished" }, why)
 }
 
-/// A project from a session's directory: the repository a worktree
-/// belongs to (`repo.worktrees/task` is `repo`), else the folder's name.
 pub fn project_of(dir: Option<&str>) -> String {
     let Some(dir) = dir
         .map(|d| d.trim_end_matches('/'))
@@ -184,7 +152,6 @@ pub fn project_of(dir: Option<&str>) -> String {
         return "elsewhere".to_owned();
     };
     let parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
-    // A worker's sandbox: `$FLYWHEEL_HOME/projects/<id>/worktrees/<task>`.
     if parts
         .windows(2)
         .any(|w| w[0] == ".flywheel" && w[1] == "projects")
@@ -203,8 +170,6 @@ pub fn project_of(dir: Option<&str>) -> String {
         .map_or_else(|| dir.to_owned(), |p| (*p).to_owned())
 }
 
-/// The lanes of `sessions` (with what the hub knows of each) and the
-/// captured runs' `batches`, at `now`.
 pub fn lanes(sessions: Vec<(Snapshot, Known)>, batches: Vec<BatchRollup>, now: i64) -> Vec<Lane> {
     let mut placed: Vec<Vec<(String, Card)>> = vec![Vec::new(); LANES.len()];
     let at = |id: &str| {
@@ -245,8 +210,6 @@ pub fn lanes(sessions: Vec<(Snapshot, Known)>, batches: Vec<BatchRollup>, now: i
         .zip(placed)
         .map(|((id, title), mut cards)| {
             let count = cards.len() as u64;
-            // The longest waiting first where a person is owed something;
-            // else the latest.
             if *id == "needs" || *id == "finished" {
                 cards.sort_by_key(|(_, c)| c.since);
             } else {
@@ -302,7 +265,6 @@ mod tests {
             place(&working, None, now),
             ("moving", "Fix the lanes".into(), 0)
         );
-        // A long tool call is a wait; a short one is progress.
         working.tool = Some(ToolNow {
             name: "Bash".into(),
             summary: Some("cargo test".into()),
@@ -314,20 +276,16 @@ mod tests {
         );
         working.tool.as_mut().unwrap().since = now - 1_000;
         assert_eq!(place(&working, None, now).0, "moving");
-        // Rate limited during this turn.
         working.turn_started = Some(10);
         working.limited_at = Some(20);
         assert_eq!(place(&working, None, now).0, "waiting");
-        // ...but not by a limit an earlier turn hit.
         working.limited_at = Some(5);
         assert_eq!(place(&working, None, now).0, "moving");
-        // Done: finished until somebody looks.
         assert_eq!(place(&snap("a", "done", 0), None, now).0, "finished");
         assert_eq!(place(&snap("a", "done", 0), Some(false), now).0, "finished");
         assert_eq!(place(&snap("a", "done", 0), Some(true), now).0, "idle");
         assert_eq!(place(&snap("a", "ended", 0), None, now).0, "idle");
         assert_eq!(place(&snap("a", "idle", 0), None, now).0, "idle");
-        // Compacting, and a turn's subagents still running: moving.
         assert_eq!(
             place(&snap("a", "compacting", 7), None, now),
             ("moving", "compacting context".into(), 7)

@@ -1,11 +1,8 @@
-//! Small helpers the CLI verbs and file watchers share.
-
 use serde::Serialize;
 use serde_json::Value;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 
-/// Write `value` as pretty JSON on its own line (a `--json` answer).
 pub(crate) fn write_json<T: Serialize + ?Sized>(
     out: &mut dyn Write,
     value: &T,
@@ -17,17 +14,10 @@ pub(crate) fn write_json<T: Serialize + ?Sized>(
     )
 }
 
-/// [`write_json`], for a verb whose exit code does not depend on the write.
 pub(crate) fn print_json<T: Serialize + ?Sized>(out: &mut dyn Write, value: &T) {
     let _ = write_json(out, value);
 }
 
-/// Run a verb whose reader may go away (`fw hub activity | head -1`): once
-/// a write to `out` meets a closed pipe, that write (and every later one)
-/// still fails, so the verb stops writing, but what it then says on `err`
-/// about it is dropped and it exits 0, as a filter killed by SIGPIPE ends
-/// quietly. The one closed-pipe policy of every verb (a daemon's stderr
-/// is its log, so `serve` does not run under it).
 pub(crate) fn quiet_on_closed_pipe(
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -47,7 +37,6 @@ pub(crate) fn quiet_on_closed_pipe(
     if closed.get() { 0 } else { code }
 }
 
-/// `out` under [`quiet_on_closed_pipe`]: a closed pipe is noted.
 struct PipeOut<'a> {
     inner: &'a mut dyn Write,
     closed: &'a std::cell::Cell<bool>,
@@ -82,7 +71,6 @@ impl Write for PipeOut<'_> {
     }
 }
 
-/// `err` under [`quiet_on_closed_pipe`]: silent once `out` is closed.
 struct PipeErr<'a> {
     inner: &'a mut dyn Write,
     closed: &'a std::cell::Cell<bool>,
@@ -104,25 +92,21 @@ impl Write for PipeErr<'_> {
     }
 }
 
-/// Print `fw hub: <message>` to `err`; the failing exit code (1).
 pub(crate) fn fail(err: &mut dyn Write, message: &str) -> i32 {
     let _ = writeln!(err, "fw hub: {message}");
     1
 }
 
-/// `item[field]` as a string, `""` when missing or not a string.
 pub(crate) fn str_field<'a>(item: &'a Value, field: &str) -> &'a str {
     item.get(field).and_then(Value::as_str).unwrap_or("")
 }
 
-/// `item[field]` as an array, empty when missing or not an array.
 pub(crate) fn list<'a>(item: &'a Value, field: &str) -> &'a [Value] {
     item.get(field)
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
 }
 
-/// Ask on the terminal; `false` unless the answer is yes.
 pub(crate) fn ask(question: &str, err: &mut dyn Write) -> bool {
     let _ = write!(err, "{question} [y/N] ");
     let _ = err.flush();
@@ -133,8 +117,6 @@ pub(crate) fn ask(question: &str, err: &mut dyn Write) -> bool {
     matches!(line.trim(), "y" | "Y" | "yes" | "YES" | "Yes")
 }
 
-/// Whether to go ahead with a guarded action: `--yes`, else a yes on the
-/// terminal (never asked under `--json` or without a terminal).
 pub(crate) fn approved(yes: bool, json: bool, question: &str, err: &mut dyn Write) -> bool {
     if yes {
         return true;
@@ -145,16 +127,11 @@ pub(crate) fn approved(yes: bool, json: bool, question: &str, err: &mut dyn Writ
     ask(question, err)
 }
 
-/// `std::fs::canonicalize`, minus Windows' verbatim prefix: `\\?\C:\x`
-/// is `C:\x`, `\\?\UNC\host\share` is `\\host\share`. Programs (cmd.exe
-/// first) refuse a verbatim working directory, and people read these
-/// paths. The same path on unix.
 pub fn canonical(path: impl AsRef<Path>) -> std::io::Result<std::path::PathBuf> {
     let resolved = std::fs::canonicalize(path)?;
     Ok(plain_path(resolved))
 }
 
-/// `path` without a Windows verbatim prefix (unchanged elsewhere).
 pub fn plain_path(path: std::path::PathBuf) -> std::path::PathBuf {
     #[cfg(windows)]
     if let Some(text) = path.to_str() {
@@ -170,7 +147,6 @@ pub fn plain_path(path: std::path::PathBuf) -> std::path::PathBuf {
     path
 }
 
-/// [`canonical`] as a method on paths.
 pub trait Canonical {
     fn canonical(&self) -> std::io::Result<std::path::PathBuf>;
 }
@@ -181,10 +157,6 @@ impl Canonical for Path {
     }
 }
 
-/// One word as a shell reads it back verbatim: as is when every character
-/// is plain, else single-quoted (a leading `~`, `^` or `=` is quoted too:
-/// shells expand those at a word's start). For showing a command a person
-/// can paste (a fix line, a planned git call): nothing is run through it.
 pub fn shell_quote(word: &str) -> String {
     let plain = !word.is_empty()
         && !word.starts_with(['~', '^', '='])
@@ -198,13 +170,10 @@ pub fn shell_quote(word: &str) -> String {
     }
 }
 
-/// [`shell_quote`] of a path.
 pub fn shell_path(path: &Path) -> String {
     shell_quote(&path.to_string_lossy())
 }
 
-/// A size as people read it: `512 B`, `1.5 KiB`, `64.0 MiB`, `1.0 GiB`
-/// (a config value is written [`crate::record::format_size`]'s way).
 pub fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes as f64;
@@ -220,10 +189,6 @@ pub fn human_bytes(bytes: u64) -> String {
     }
 }
 
-/// `"1 file"`, `"3 files"`.
-/// A duration in seconds: plain seconds, or numbers each with a unit
-/// (`s m h d w`, any case), summed (`1h30m`). `Err` says what is wrong;
-/// callers check the range.
 pub fn parse_duration(raw: &str) -> Result<u64, String> {
     let text = raw.trim().to_ascii_lowercase();
     if text.is_empty() {
@@ -259,9 +224,6 @@ pub fn parse_duration(raw: &str) -> Result<u64, String> {
     Ok(total)
 }
 
-/// A dollar amount as every surface writes it (CLI rows, activity rows,
-/// and the web UI's `fmt.js` `dollars`): `$0`,
-/// `$0.0040` (sub-cent spend stays visible), `$0.42`, `$120`.
 pub fn dollars(usd: f64) -> String {
     if usd <= 0.0 || !usd.is_finite() {
         "$0".to_owned()
@@ -278,9 +240,6 @@ pub(crate) fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
-/// Which open file this is: device and inode (unix), volume serial and
-/// file index (Windows), so a file replaced at the same path (rotated,
-/// rewritten by rename) is told apart.
 pub fn open_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
     #[cfg(unix)]
     {
@@ -306,8 +265,6 @@ pub fn open_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
     }
 }
 
-/// [`open_identity`] of the file at `path` (following symlinks), `None`
-/// when it cannot be read.
 pub fn path_identity(path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
@@ -326,7 +283,6 @@ pub fn path_identity(path: &Path) -> Option<(u64, u64)> {
 mod tests {
     use super::*;
 
-    /// Takes `room` bytes, then reports a closed pipe.
     struct Pipe {
         room: usize,
         got: Vec<u8>,
@@ -369,7 +325,6 @@ mod tests {
         assert_eq!(quiet_on_closed_pipe(&mut out, &mut err, verb), 0);
         assert_eq!(out.got, b"line 0\nline ");
         assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
-        // An open pipe: the verb's own code and stderr.
         let (mut out, mut err) = (
             Pipe {
                 room: usize::MAX,
@@ -379,7 +334,6 @@ mod tests {
         );
         assert_eq!(quiet_on_closed_pipe(&mut out, &mut err, verb), 3);
         assert_eq!(err, b"done\n");
-        // Any other write error is the verb's to report.
         let mut full = std::io::Cursor::new([0u8; 4]);
         let mut err = Vec::new();
         assert_eq!(
@@ -423,18 +377,12 @@ mod tests {
     }
 }
 
-/// The permission bits [`write_atomic`] gives the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileMode {
-    /// 0600, whatever the file had (tokens, logs, state).
     Private,
-    /// The file's own bits, else (a new file) these.
     KeepOr(u32),
 }
 
-/// Replace `path` with `bytes` atomically: a temp file beside it (unique
-/// per write, so two writers never share one; removed on failure),
-/// synced, renamed over it, then the directory synced.
 pub fn write_atomic(path: &Path, bytes: &[u8], mode: FileMode) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     let dir = match path.parent() {
@@ -475,7 +423,6 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: FileMode) -> std::io::Resul
         let mut file = options.open(&tmp)?;
         #[cfg(unix)]
         {
-            // The umask may have taken bits away: set exactly these.
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(bits))?;
         }

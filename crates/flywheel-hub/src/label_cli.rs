@@ -1,7 +1,3 @@
-//! `fw hub label SESSION [KEY=VALUE]... [--unset KEY]...`: a session's
-//! labels (see [`crate::labels`]), printed or changed, optionally only when
-//! a condition holds (`--if VALUE`, `--if-unset`: a claim).
-
 use crate::endpoint::EndpointArgs;
 use crate::script::find_session;
 use crate::util::{fail, print_json};
@@ -69,7 +65,6 @@ fn run(args: &LabelArgs) -> Result<Value, String> {
     conn.blocking_call("PATCH", &path, Some(&body))
 }
 
-/// `key=value` per line, sorted (the hub's `fw.*` last), then `fw.state`.
 fn print_labels(out: &mut dyn Write, view: &Value) {
     let labels = view["labels"].as_object().cloned().unwrap_or_default();
     let (hub, own): (Vec<_>, Vec<_>) = labels

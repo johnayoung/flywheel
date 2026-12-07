@@ -1,15 +1,9 @@
-//! The status board's side of a live handoff: every tracked agent
-//! session's status, seen-by clients, and spawn key (its report secret and
-//! generation) move to the next hub process as they are. Viewers do not:
-//! their connections end with the old process and reconnect.
-
 use super::{AgentStatus, Entry, Raw, SpawnKey, StatusBoard, StatusSource};
 use crate::auth::Token;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-/// One tracked session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EntryExport {
     pub session_id: String,
@@ -22,15 +16,12 @@ pub(crate) struct EntryExport {
     pub secret: String,
     pub generation: u64,
     pub changes: u64,
-    /// Absent from hubs before detection manifests.
     #[serde(default)]
     pub source: StatusSource,
-    /// Absent from hubs before question options.
     #[serde(default)]
     pub questions: Vec<super::Question>,
 }
 
-/// The whole board, minus viewers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BoardExport {
     pub entries: Vec<EntryExport>,
@@ -68,7 +59,6 @@ impl StatusBoard {
         }
     }
 
-    /// A board holding exactly what `export` carried.
     pub(crate) fn handoff_import(export: BoardExport) -> Self {
         let mut board = Self {
             next_generation: export.next_generation,
@@ -100,7 +90,6 @@ impl StatusBoard {
         board
     }
 
-    /// The spawn generation of a tracked session.
     pub(crate) fn generation(&self, session_id: &str) -> Option<u64> {
         self.entries.get(session_id).map(|e| e.key.generation)
     }
@@ -146,14 +135,12 @@ mod tests {
         let view = copy.status("s1", Audience::Anyone, None).unwrap();
         assert_eq!(view.status, AgentStatus::Blocked);
         assert_eq!(view.detail.as_deref(), Some("may I?"));
-        // What set each status crosses over too (`fw hub explain`).
         assert_eq!(copy.source("s1"), Some(&rule));
         assert_eq!(copy.source("s2"), Some(&hook));
         assert_eq!(
             copy.raw_status("s1", key.generation),
             Some((AgentStatus::Blocked, 1, false))
         );
-        // A later spawn still gets a fresh, higher generation.
         let next = copy.track("s3", "w1").unwrap();
         assert!(next.generation > key.generation);
     }

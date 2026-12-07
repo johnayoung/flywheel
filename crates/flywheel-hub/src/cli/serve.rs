@@ -1,5 +1,3 @@
-//! `fw hub serve`: open the hub, restore, listen, and shut down cleanly.
-
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
@@ -9,9 +7,6 @@ pub(super) fn serve_cmd(
     err: &mut dyn Write,
     extensions: &HubExtensions,
 ) -> i32 {
-    // Started outside a shell (at boot, by a service manager): take the
-    // login shell's PATH, so agent CLIs and the tools sessions run are
-    // found. First, before this process starts any thread.
     #[cfg(unix)]
     let path_note = crate::shell_env::resolve().map(|(path, note)| {
         // SAFETY: no other thread runs yet (the log redirect, the runtime,
@@ -20,9 +15,6 @@ pub(super) fn serve_cmd(
         unsafe { std::env::set_var("PATH", path) };
         note
     });
-    // Detached (`fw hub start`): everything this process writes to stdout
-    // and stderr goes to the rotating log from here on. Declared first so
-    // it is dropped last, after the final message.
     #[cfg(unix)]
     let _log = match &args.log_file {
         Some(path) => match crate::daemon::LogRedirect::install(path) {
@@ -69,7 +61,6 @@ pub(super) fn serve_cmd(
         let _ = writeln!(err, "fw hub: state dir {}: {e}", state_dir.display());
         return 1;
     }
-    // `<state-dir>/hub.toml` under the flags given (flag > file > default).
     let config = match crate::config::ConfigWatch::open(
         &state_dir,
         hub_args.flags(),
@@ -113,10 +104,6 @@ pub(super) fn serve_cmd(
     options.build_budget = effective.build_budget;
     options.build_sweep = effective.build_sweep;
     options.build_sweep_roots = effective.build_sweep_roots.clone();
-    // One hub per state dir: the hub holds `<state-dir>/serve.lock` for
-    // its whole life (a second would overwrite the first's runtime file and
-    // report socket, leaving `url` / `token --rotate` and agent hooks unable
-    // to reach the first).
     #[cfg(unix)]
     let serve_args = hub_args.to_argv(
         &std::path::absolute(&options.state_dir).unwrap_or_else(|_| options.state_dir.clone()),
@@ -163,7 +150,6 @@ pub(super) fn serve_cmd(
             return 1;
         }
     };
-    // Hub actions become audit rows in their projects' stores.
     if let Some(sink) = &extensions.audit
         && let Err(e) = hub.set_audit_sink(Arc::clone(sink))
     {
@@ -197,7 +183,6 @@ pub(super) fn serve_cmd(
         }
     };
     let local = listener.local_addr().unwrap_or(bind);
-    // Before any session starts: agents POST their hooks here.
     hub.set_agent_url(crate::remote::agent_url(local));
     if !effective.bind.is_loopback() {
         let advice = if effective.tls.is_on() {
@@ -212,10 +197,6 @@ pub(super) fn serve_cmd(
              Anyone with the token gets a shell. {advice}"
         );
     }
-    // Taken before anything is restored: a SIGTERM from here on (`fw hub
-    // start` giving up, `systemctl stop`) shuts down gracefully -- every
-    // restored session recorded stopped again -- instead of killing the
-    // hub mid-restore and leaving them recorded running (a crash).
     let shutdown = {
         let _enter = runtime.enter();
         match ShutdownSignal::install() {
@@ -226,7 +207,6 @@ pub(super) fn serve_cmd(
             }
         }
     };
-    // A handoff completes first: the old hub is frozen until then.
     #[cfg(not(unix))]
     let handed_over: Option<String> = None;
     #[cfg(unix)]
@@ -241,8 +221,6 @@ pub(super) fn serve_cmd(
         None => None,
     };
     let tailscale = tailscale_program().and_then(|p| detect_tailscale(&p, local.port()));
-    // Built-in TLS: the CA and a leaf for every name this hub is reached
-    // at, before anything listens for it.
     let tls = match &effective.tls {
         crate::tls::TlsMode::Off => None,
         mode => {
@@ -287,7 +265,6 @@ pub(super) fn serve_cmd(
         print_tls(out, err, tls, local);
     }
     if let Some(said) = handed_over {
-        // Sessions came along running: nothing to restore.
         let _ = writeln!(out, "{said}");
     } else if !effective.restore {
         match hub.forgo_restore() {
@@ -310,8 +287,6 @@ pub(super) fn serve_cmd(
         report_restore(&hub.restore_sessions(), out, err);
     }
     if detached || args.no_login_code {
-        // One-time codes stay out of log files and journals: `fw hub
-        // start` printed one to the operator's terminal.
         let _ = writeln!(
             out,
             "log in with a one-time URL from `fw hub url` (or `fw hub url --qr` for a phone)"
@@ -358,7 +333,6 @@ pub(super) fn serve_cmd(
             None
         }
     };
-    // Written last: `fw hub start` treats it as the hub being ready.
     let runtime_info = RuntimeInfo {
         pid: std::process::id(),
         listen: local,
@@ -378,7 +352,6 @@ pub(super) fn serve_cmd(
              scripting verbs will not find this hub): {e}"
         );
     }
-    // Where a push's or digest's link opens the hub: where a phone reaches it.
     let link_base = public_urls
         .first()
         .or_else(|| tailscale.as_ref().and_then(|ts| ts.serve_urls.first()))
@@ -437,7 +410,6 @@ pub(super) fn serve_cmd(
             None
         }
     };
-    // Plugins: local executables on hub events and as palette actions.
     let plugins = Arc::new(crate::plugins::PluginHost::new(
         hub.state_dir(),
         crate::plugins::HostOptions {
@@ -450,7 +422,6 @@ pub(super) fn serve_cmd(
         let _enter = runtime.enter();
         plugins.watch(&hub);
     }
-    // Scheduled digests: hub.toml [digest], read on every look.
     let digest = crate::digest::DigestService::new(
         hub.state_dir(),
         {
@@ -476,7 +447,6 @@ pub(super) fn serve_cmd(
             schedule.channels.names().join(", ")
         );
     }
-    // hub.toml edits: live keys in force at once, the UI told.
     if let Err(e) = config.attach(&hub, Some(Arc::clone(&plugins))) {
         let _ = writeln!(
             err,
@@ -513,7 +483,6 @@ pub(super) fn serve_cmd(
     if let Some(server) = &handoff_server {
         server.remove();
     }
-    // Still under the serve lock (the hub holds it until dropped).
     RuntimeInfo::remove_if_owned(&state_dir, runtime_info.pid);
     drop(hub);
     match result {
@@ -532,7 +501,6 @@ pub(super) fn serve_cmd(
     }
 }
 
-/// Say what restoring the last clean shutdown's sessions did.
 pub(super) fn report_restore(
     outcomes: &[RestoreOutcome],
     out: &mut dyn Write,
@@ -566,8 +534,6 @@ pub(super) fn report_restore(
     }
 }
 
-/// Ctrl-C or SIGTERM, hooked when installed (so either one arriving
-/// before the server runs is held, not fatal) and awaited by the server.
 pub(super) struct ShutdownSignal {
     #[cfg(unix)]
     term: tokio::signal::unix::Signal,
@@ -576,7 +542,6 @@ pub(super) struct ShutdownSignal {
 }
 
 impl ShutdownSignal {
-    /// Hook the signals; call inside the runtime.
     fn install() -> std::io::Result<Self> {
         #[cfg(unix)]
         {
@@ -592,7 +557,6 @@ impl ShutdownSignal {
         }
     }
 
-    /// Resolves on the first of them (including one that arrived earlier).
     async fn wait(self) {
         #[cfg(unix)]
         {

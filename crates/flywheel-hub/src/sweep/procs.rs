@@ -1,21 +1,8 @@
-//! Who is using a directory, read from `/proc`: each process's working
-//! directory, root, executable, open files, and mapped files; for a
-//! process the kernel will not let this user inspect (another user's, or
-//! a non-dumpable one of its own), what stays world-readable: its
-//! command line's absolute paths. Every mount table any process sees is
-//! read too, so a bind mount of a directory (a container's worktree) or
-//! a mount inside one counts as a use.
-//!
-//! Anything that cannot be read and is not one of those two expected
-//! cases (a process gone meanwhile, inspection denied) makes the whole
-//! scan uncertain, and an uncertain scan answers no question.
-
 use serde::Serialize;
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// How a process uses a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum How {
@@ -24,10 +11,7 @@ pub enum How {
     Exe,
     File,
     Mapped,
-    /// An absolute path on the command line of a process that cannot be
-    /// inspected.
     Arg,
-    /// A mount whose source, or mount point, is there.
     Mount,
 }
 
@@ -45,7 +29,6 @@ impl How {
     }
 }
 
-/// One process's use of a directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Use {
     pub pid: u32,
@@ -73,18 +56,14 @@ struct Seen {
     paths: Vec<(How, PathBuf)>,
 }
 
-/// One look at every process.
 #[derive(Debug, Default)]
 pub struct Scan {
     seen: Vec<Seen>,
-    /// Processes checked only by their command line and mounts.
     opaque: usize,
-    /// Why nothing may be concluded from this scan.
     uncertain: Option<String>,
 }
 
 enum Fail {
-    /// The process (or the fd) is gone.
     Gone,
     Denied,
     Other(String),
@@ -99,8 +78,6 @@ fn fail(e: &io::Error, what: &Path) -> Fail {
     }
 }
 
-/// A `/proc` link target as a path: ` (deleted)` dropped; `None` for
-/// anything that is not a path (`socket:[..]`, `anon_inode:..`).
 fn link_path(target: PathBuf) -> Option<PathBuf> {
     let text = target.to_string_lossy();
     if !text.starts_with('/') {
@@ -112,7 +89,6 @@ fn link_path(target: PathBuf) -> Option<PathBuf> {
     })
 }
 
-/// `\040`-style escapes of `/proc/*/mountinfo` and `maps` undone.
 fn unescape(field: &str) -> PathBuf {
     let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -137,13 +113,10 @@ fn unescape(field: &str) -> PathBuf {
         use std::os::unix::ffi::OsStringExt;
         PathBuf::from(std::ffi::OsString::from_vec(out))
     };
-    // No `/proc` to read off unix: only tests reach this.
     #[cfg(not(unix))]
     PathBuf::from(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// One mount: its device, the path inside that device's filesystem it
-/// shows, and where it is mounted (in the namespace it was read from).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Mount {
     dev: String,
@@ -169,10 +142,6 @@ fn mounts(text: &str) -> Vec<Mount> {
         .collect()
 }
 
-/// Where `mount` (read from any namespace) shows from, in this process's
-/// own view: the mount here of the same device whose root holds it
-/// (longest first), joined with the rest. `None` when its device is not
-/// mounted here.
 fn source_here(mount: &Mount, own: &[Mount]) -> Option<PathBuf> {
     own.iter()
         .filter(|m| m.dev == mount.dev && mount.root.starts_with(&m.root))
@@ -188,7 +157,6 @@ fn source_here(mount: &Mount, own: &[Mount]) -> Option<PathBuf> {
 }
 
 impl Scan {
-    /// Read every process now.
     pub fn take() -> Self {
         Self::take_in(Path::new("/proc"))
     }
@@ -245,7 +213,6 @@ impl Scan {
                 Err(why) => uncertain(&mut scan, why),
             }
         }
-        // This process's own mounts: one inside a directory counts.
         scan.seen.push(Seen {
             pid: std::process::id(),
             comm: "mount".into(),
@@ -254,19 +221,14 @@ impl Scan {
         scan
     }
 
-    /// How many processes could be checked only by their command line
-    /// and mounts.
     pub fn opaque(&self) -> usize {
         self.opaque
     }
 
-    /// Why this scan answers nothing, if so.
     pub fn uncertain(&self) -> Option<&str> {
         self.uncertain.as_deref()
     }
 
-    /// The first use of `dir` (canonical) or anything under it; `Err`
-    /// when the scan is uncertain.
     pub fn user_of(&self, dir: &Path) -> Result<Option<Use>, String> {
         if let Some(why) = &self.uncertain {
             return Err(why.clone());
@@ -285,8 +247,6 @@ impl Scan {
     }
 }
 
-/// Whether the process at `dir` is gone, a zombie, or dead (`Z`/`X` in
-/// its `stat`): it holds no files, no directory, no mounts.
 fn exited(dir: &Path) -> bool {
     match std::fs::read_to_string(dir.join("stat")) {
         Ok(stat) => stat
@@ -297,8 +257,6 @@ fn exited(dir: &Path) -> bool {
     }
 }
 
-/// One process: what it uses and whether it was opaque; `None` when it
-/// is gone (or is a kernel thread with nothing of its own).
 fn scan_pid(
     pid: u32,
     dir: &Path,
@@ -319,7 +277,6 @@ fn scan_pid(
         paths: Vec::new(),
     };
     let mut opaque = false;
-    // The mount table this process sees (world-readable).
     match std::fs::read_to_string(dir.join("mountinfo")) {
         Ok(text) => {
             if tables.insert(text.clone()) {
@@ -330,7 +287,6 @@ fn scan_pid(
                 }
             }
         }
-        // A zombie (or a process exiting) has no namespaces left: EINVAL.
         Err(e) if e.raw_os_error() == Some(libc::EINVAL) && exited(dir) => return Ok(None),
         Err(e) => match fail(&e, &dir.join("mountinfo")) {
             Fail::Gone => return Ok(None),
@@ -352,7 +308,6 @@ fn scan_pid(
                 }
             }
             Err(e) => match fail(&e, &at) {
-                // A kernel thread has no exe; a zombie has no cwd.
                 Fail::Gone if name == "exe" => {}
                 Fail::Gone => return Ok(None),
                 Fail::Denied => opaque = true,
@@ -392,7 +347,6 @@ fn scan_pid(
         match std::fs::read_to_string(&maps) {
             Ok(text) => {
                 for line in text.lines() {
-                    // address perms offset dev inode path
                     let path = line.splitn(6, ' ').nth(5).map(str::trim_start);
                     if let Some(path) = path
                         .filter(|p| p.starts_with('/'))
@@ -439,7 +393,6 @@ fn scan_pid(
 
 #[cfg(test)]
 mod tests {
-    // Windows: most of these tests are unix-only (paths, `sh`).
     #![cfg_attr(not(unix), allow(unused_imports))]
     use super::*;
     use crate::util::Canonical;
@@ -494,7 +447,6 @@ mod tests {
     #[test]
     fn a_zombie_leaves_the_scan_certain() {
         let child = std::process::Command::new("true").spawn().unwrap();
-        // Exited, not yet waited for: a zombie.
         let pid = child.id();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !exited(&PathBuf::from(format!("/proc/{pid}"))) {
@@ -514,7 +466,6 @@ mod tests {
         let root = dir.path().canonical().unwrap();
         let inside = root.join("w");
         std::fs::create_dir_all(&inside).unwrap();
-        // Non-dumpable: its cwd and fds are closed to this user.
         let Ok(mut child) = std::process::Command::new("python3")
             .args([
                 "-c",

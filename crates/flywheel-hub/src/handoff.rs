@@ -1,51 +1,3 @@
-//! Live handoff: replace a running hub process with another (a new
-//! binary) without ending any session.
-//!
-//! The running hub listens on `<state-dir>/handoff.sock` (a unix socket,
-//! 0600, in the 0700 state dir; peers must be this user). A new hub
-//! (`fw hub serve --handoff`, which `fw hub upgrade` and `fw hub start
-//! --handoff` run) connects and the two speak a versioned protocol of
-//! length-prefixed frames -- JSON, then binary -- with descriptors passed
-//! as `SCM_RIGHTS`:
-//!
-//! 1. new -> old `hello` (protocol version). The old hub refuses an
-//!    incompatible one (`refused`) and changes nothing.
-//! 2. The old hub **freezes**: it stops accepting connections (the
-//!    listening socket stays open: connections wait in its backlog) and
-//!    answers requests still arriving on open ones with 503, waits for the
-//!    ones in flight, pauses agent reports, saves where each transcript
-//!    was read to, and pauses every session (nothing is read from or
-//!    written to a PTY; typed input is held, in order).
-//! 3. old -> new `offer` + the listening TCP socket, the serve lock, and
-//!    the report socket; then one `session` frame per live session (its
-//!    record id, size, emulator snapshot with all its scrollback, held
-//!    input) + its PTY master and pidfd.
-//! 4. The new hub builds itself from the state file and these, every
-//!    session paused, and answers `ready` (or `failed`).
-//! 5. old -> new `commit`; the new hub says `resuming`, resumes the
-//!    sessions, serves, and answers `started`; the old process exits
-//!    without touching any session (or the socket files, now the new
-//!    hub's).
-//!
-//! Any failure before `commit` (a refusal, an error, a timeout, the new
-//! hub dying) thaws the old hub: it carries on serving as if nothing
-//! happened. After `commit` the old hub exits once the new one has
-//! started -- or rolls back when the new one died before starting
-//! (dropping the held input when it had said `resuming`: it may have
-//! been typed already, and is never typed twice). The new hub, finding
-//! the old one gone after `ready`, takes over (the descriptors it holds
-//! are then the only ones).
-//!
-//! From the freeze on, the old hub closes its WebSockets with 1012
-//! (service restart; clients reconnect) and refuses input it could no
-//! longer hand over ([`crate::pty::WriteOutcome::HandingOff`]): nothing
-//! typed is silently lost.
-//!
-//! Children of the old hub are not the new one's: their exit is seen
-//! through the pidfd (Linux), else by polling the pid, and recorded with an
-//! unknown code. A hub running as a systemd service refuses (its sessions
-//! live in the unit's cgroup and would die with the old process).
-
 pub(crate) use crate::daemon::process_alive;
 use crate::gate::{FREEZE_TIMEOUT, Gate};
 use crate::hub::Hub;
@@ -61,56 +13,32 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The handoff protocol version. Hubs hand off only to a hub speaking the
-/// same one; bump it on any incompatible change to the frames below or to
-/// what they carry (snapshot format, state file).
 pub const PROTOCOL: u32 = 1;
-/// The socket's name in the state dir.
 pub const SOCKET_FILE: &str = "handoff.sock";
-/// `fw hub serve --handoff` exit code when the running hub refused the
-/// handoff as incompatible (version skew) -- nothing changed; a restart
-/// (`--allow-restart`) is the way forward.
 pub const EXIT_REFUSED: i32 = 4;
-/// `fw hub serve --handoff` exit code when the running hub refused the
-/// handoff for now (another handoff under way, requests or sessions that
-/// would not settle, a systemd service) -- nothing changed; never a
-/// reason to restart instead.
 pub const EXIT_BUSY: i32 = 5;
-/// `fw hub serve --handoff` exit code when no hub was there to hand off.
 pub const EXIT_NO_HUB: i32 = crate::endpoint::EXIT_NOT_RUNNING;
 
-/// Largest JSON part of a frame.
 const MAX_JSON: usize = 64 * 1024 * 1024;
-/// Largest binary part of a frame (one session's snapshot and input).
 const MAX_BIN: usize = 512 * 1024 * 1024;
-/// Most descriptors one frame carries.
 const MAX_FDS: usize = 4;
-/// How long either side waits for the other's next step (the new hub may
-/// ask for less: `fw hub upgrade --timeout`).
 const STEP_TIMEOUT: Duration = Duration::from_secs(60);
-/// The least step time a new hub may ask for.
 const MIN_STEP_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a client may take to say what it wants.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The handoff socket of the hub serving `state_dir`.
 pub fn socket_path(state_dir: &Path) -> std::io::Result<PathBuf> {
     crate::report::private_socket_path(state_dir, SOCKET_FILE, "-handoff")
 }
 
-/// One protocol message (the JSON part of a frame).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Msg {
-    /// `fw hub upgrade` asks how the hub runs (any protocol version).
     Describe,
     Description(Description),
     Hello {
         protocol: u32,
         version: String,
         pid: u32,
-        /// How long the old hub may stay frozen waiting for each of this
-        /// hub's steps, in seconds (capped at [`STEP_TIMEOUT`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         step_secs: Option<u64>,
     },
@@ -119,8 +47,6 @@ enum Msg {
         #[serde(default)]
         kind: Refusal,
     },
-    /// Descriptors: the listening TCP socket, the serve lock, and (when
-    /// `report_path`) the report socket.
     Offer {
         version: String,
         pid: u32,
@@ -128,17 +54,11 @@ enum Msg {
         report_path: Option<PathBuf>,
         board: BoardExport,
         sessions: usize,
-        /// Prompt queues' typing times and drafts (absent from an older
-        /// hub: none carried).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         typing: Vec<crate::queue::TypingExport>,
-        /// Blocked sessions' pending permission requests, versioned on
-        /// their own (absent from an older hub: none carried).
         #[serde(default)]
         perms: crate::perms::PendingExport,
     },
-    /// Binary: the snapshot (`snapshot_len` bytes), then held input.
-    /// Descriptors: the PTY master, then (when `pidfd`) the leader's pidfd.
     Session {
         id: String,
         pty: PtyMeta,
@@ -150,8 +70,6 @@ enum Msg {
         reason: String,
     },
     Commit,
-    /// The new hub is about to resume the sessions (from here it may have
-    /// written their held input).
     Resuming,
     Abort {
         reason: String,
@@ -161,48 +79,32 @@ enum Msg {
     },
 }
 
-/// How a running hub runs: what `fw hub upgrade` starts its successor
-/// with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Description {
     pub protocol: u32,
-    /// The hub's flywheel version.
     pub version: String,
     pub pid: u32,
-    /// Its `serve` options (absolute state dir included).
     pub serve_args: Vec<String>,
     pub log_file: Option<PathBuf>,
-    /// The program it runs (`fw hub status`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary: Option<PathBuf>,
-    /// Why it cannot hand off at all (a systemd service), if so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported: Option<String>,
 }
 
-/// Why a running hub refused a handoff.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
-    /// The two hubs speak different protocol versions: only a restart
-    /// gets the new binary in.
     Protocol,
-    /// Not now: another handoff is under way, or requests or sessions
-    /// would not settle (retry).
     #[default]
     Busy,
-    /// Never by handoff: a systemd service (restart the unit).
     Unsupported,
 }
 
-/// Handoff failures.
 #[derive(Debug, thiserror::Error)]
 pub enum HandoffError {
-    /// No hub is listening for a handoff (none runs, or it predates live
-    /// handoff).
     #[error("{0}")]
     NoHub(String),
-    /// The running hub refused; it carries on unchanged.
     #[error("the running hub refused the handoff: {reason}")]
     Refused { reason: String, kind: Refusal },
     #[error("{0}")]
@@ -213,10 +115,6 @@ fn io_failed(context: &str) -> impl Fn(std::io::Error) -> HandoffError + '_ {
     move |e| HandoffError::Failed(format!("{context}: {e}"))
 }
 
-// --- frames -----------------------------------------------------------------
-
-/// Send one frame: an 8-byte header (JSON and binary lengths, big endian)
-/// carrying `fds`, then the JSON, then the binary.
 fn send_frame(sock: &UnixStream, msg: &Msg, bin: &[u8], fds: &[RawFd]) -> std::io::Result<()> {
     let json = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
     let mut header = [0u8; 8];
@@ -238,8 +136,6 @@ fn send_frame(sock: &UnixStream, msg: &Msg, bin: &[u8], fds: &[RawFd]) -> std::i
     writer.flush()
 }
 
-/// `sendmsg` of `data` with `fds` attached (to its first byte); returns
-/// how much of `data` went.
 fn send_with_fds(sock: &UnixStream, data: &[u8], fds: &[RawFd]) -> std::io::Result<usize> {
     assert!(fds.len() <= MAX_FDS && !data.is_empty());
     let mut iov = libc::iovec {
@@ -285,7 +181,6 @@ fn send_with_fds(sock: &UnixStream, data: &[u8], fds: &[RawFd]) -> std::io::Resu
     }
 }
 
-/// Receive one frame (see [`send_frame`]).
 fn recv_frame(sock: &UnixStream) -> std::io::Result<(Msg, Vec<u8>, Vec<OwnedFd>)> {
     let mut header = [0u8; 8];
     let (got, fds) = recv_with_fds(sock, &mut header)?;
@@ -318,7 +213,6 @@ fn recv_frame(sock: &UnixStream) -> std::io::Result<(Msg, Vec<u8>, Vec<OwnedFd>)
     Ok((msg, bin, fds))
 }
 
-/// `recvmsg` into `buf`, collecting passed descriptors (close-on-exec).
 fn recv_with_fds(sock: &UnixStream, buf: &mut [u8]) -> std::io::Result<(usize, Vec<OwnedFd>)> {
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
@@ -361,7 +255,6 @@ fn recv_with_fds(sock: &UnixStream, buf: &mut [u8]) -> std::io::Result<(usize, V
                 let len = (*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
                 for i in 0..len / std::mem::size_of::<RawFd>() {
                     let fd = std::ptr::read_unaligned(data.cast::<RawFd>().add(i));
-                    // The kernel installed it in this process for us.
                     let fd = OwnedFd::from_raw_fd(fd);
                     #[cfg(not(target_os = "linux"))]
                     libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
@@ -380,7 +273,6 @@ fn recv_with_fds(sock: &UnixStream, buf: &mut [u8]) -> std::io::Result<(usize, V
     Ok((got, fds))
 }
 
-/// The uid of the process at the other end of `sock`.
 fn peer_uid(sock: &UnixStream) -> std::io::Result<u32> {
     #[cfg(target_os = "linux")]
     {
@@ -434,30 +326,21 @@ fn version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
 
-// --- the old hub: handing off -----------------------------------------------
-
-/// What the running hub needs to hand itself off.
 pub struct Source {
     pub hub: Arc<Hub>,
     pub gate: Gate,
-    /// The listening TCP socket's descriptor (open for the hub's life).
     pub listener_fd: RawFd,
     pub listen: SocketAddr,
     pub serve_args: Vec<String>,
     pub log_file: Option<PathBuf>,
 }
 
-/// The running hub's handoff socket: a thread answering `describe` and
-/// handing off to a new hub that says `hello`.
 #[derive(Debug)]
 pub struct HandoffServer {
     path: PathBuf,
 }
 
 impl HandoffServer {
-    /// Bind `<state-dir>/handoff.sock` (replacing a stale one: the caller
-    /// holds the serve lock) and serve it on a thread. On a successful
-    /// handoff the process exits from that thread.
     pub fn start(source: Source) -> std::io::Result<Self> {
         let path = socket_path(source.hub.state_dir())?;
         match std::fs::remove_file(&path) {
@@ -490,15 +373,11 @@ impl HandoffServer {
         Ok(Self { path })
     }
 
-    /// Remove the socket file (a clean shutdown; never after handing off).
     pub fn remove(&self) {
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
-/// Why this hub cannot hand off, when it is a systemd unit's main process
-/// (`fw hub install-service`): its sessions live in the unit's cgroup, and
-/// systemd ends them when the old process exits.
 fn systemd_service(detached: bool) -> Option<String> {
     if detached || std::env::var_os("INVOCATION_ID").is_none() {
         return None;
@@ -512,9 +391,6 @@ fn systemd_service(detached: bool) -> Option<String> {
     })
 }
 
-/// The systemd unit process `pid` is the main process of, when it is one
-/// (Linux: `INVOCATION_ID` in its environment, systemd its parent, the
-/// unit from its cgroup) -- for a hub that cannot say so itself.
 pub fn systemd_unit(pid: u32) -> Option<String> {
     let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
     if !environ
@@ -524,7 +400,6 @@ pub fn systemd_unit(pid: u32) -> Option<String> {
         return None;
     }
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // `pid (comm) state ppid ...`: comm may hold spaces and parentheses.
     let ppid = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
     let comm = std::fs::read_to_string(format!("/proc/{ppid}/comm")).ok()?;
     if comm.trim() != "systemd" {
@@ -597,14 +472,10 @@ fn serve_peer(source: &Source, busy: &Mutex<()>, stream: &UnixStream) {
     }
 }
 
-/// Run one handoff to the hub at the other end of `stream` (pid `peer`).
-/// Returns only when it failed and this hub carries on; on success the
-/// process exits.
 fn hand_off(source: &Source, stream: &UnixStream, peer: u32, step: Duration) {
     eprintln!("fw hub: handing off to pid {peer}");
     source.gate.set_handing_off(true);
     source.gate.set_open(false);
-    // `resumed`: the new hub may have written the held input already.
     let rollback = |reason: &str, frozen: bool, resumed: bool| {
         if frozen {
             source.hub.handoff_thaw(resumed);
@@ -627,8 +498,6 @@ fn hand_off(source: &Source, stream: &UnixStream, peer: u32, step: Duration) {
         );
         return rollback(reason, false, false);
     }
-    // Clients reconnect (and wait in the backlog) instead of typing into
-    // a hub that is about to go.
     source.gate.set_restarting(true);
     let frozen = match source.hub.handoff_freeze(FREEZE_TIMEOUT) {
         Ok(frozen) => frozen,
@@ -642,7 +511,6 @@ fn hand_off(source: &Source, stream: &UnixStream, peer: u32, step: Duration) {
                 &[],
                 &[],
             );
-            // The freeze thawed what it had frozen.
             return rollback(&reason, false, false);
         }
     };
@@ -683,11 +551,6 @@ fn hand_off(source: &Source, stream: &UnixStream, peer: u32, step: Duration) {
     if let Err(e) = send_frame(stream, &Msg::Commit, &[], &[]) {
         return rollback(&format!("the new hub went away: {e}"), true, false);
     }
-    // From here the new hub may be reading the sessions. It closes the
-    // link without `started` only when it never committed (it gave up
-    // waiting) or died: resume then -- without the held input once it said
-    // `resuming`. A new hub still silent at the timeout may be mid-commit:
-    // never resume while it lives.
     let mut resumed = false;
     let started = loop {
         match recv_frame(stream) {
@@ -715,10 +578,7 @@ fn hand_off(source: &Source, stream: &UnixStream, peer: u32, step: Duration) {
     );
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
-    // Let a detached hub's log copier write the last lines out.
     std::thread::sleep(Duration::from_millis(200));
-    // No destructors: nothing here may hang up a session or remove a
-    // socket file the new hub now owns.
     std::process::exit(0);
 }
 
@@ -743,8 +603,6 @@ fn send_offer(source: &Source, stream: &UnixStream, frozen: &Frozen) -> std::io:
         &passed,
     )?;
     for frozen in &frozen.sessions {
-        // An ended session that closed its PTY goes over as its screen
-        // alone (no descriptors).
         let master = frozen.session.master_fd();
         if master.is_none() && frozen.export.meta.exit.is_none() {
             return Err(std::io::Error::other(format!(
@@ -778,14 +636,9 @@ fn send_offer(source: &Source, stream: &UnixStream, frozen: &Frozen) -> std::io:
     Ok(())
 }
 
-// --- the new hub: taking over -----------------------------------------------
-
-/// What a new hub received from the old one.
 #[derive(Debug)]
 pub struct Received {
     pub(crate) incoming: Incoming,
-    /// The listening socket (blocking mode as passed; the caller makes it
-    /// non-blocking for tokio).
     pub listener: std::net::TcpListener,
     pub old_pid: u32,
     pub old_version: String,
@@ -793,12 +646,10 @@ pub struct Received {
     link: UnixStream,
 }
 
-/// Ask the hub serving `state_dir` how it runs (`fw hub upgrade`).
 pub fn describe(state_dir: &Path) -> Result<Description, HandoffError> {
     describe_within(state_dir, FIRST_FRAME_TIMEOUT)
 }
 
-/// [`describe`], waiting at most `timeout` for the answer.
 pub fn describe_within(state_dir: &Path, timeout: Duration) -> Result<Description, HandoffError> {
     let stream = connect(state_dir)?;
     let _ = stream.set_read_timeout(Some(timeout));
@@ -827,9 +678,6 @@ fn connect(state_dir: &Path) -> Result<UnixStream, HandoffError> {
     Ok(stream)
 }
 
-/// Take over from the hub serving `state_dir`: say hello and receive its
-/// sockets, state, and sessions. The old hub is frozen from here until
-/// [`Received::ready`] (or the connection drops: it then thaws).
 pub fn receive(
     state_dir: &Path,
     scrollback_lines: usize,
@@ -947,7 +795,6 @@ pub fn receive(
     })
 }
 
-/// The link to the old hub once the new hub is built.
 #[derive(Debug)]
 pub struct Link {
     stream: UnixStream,
@@ -955,7 +802,6 @@ pub struct Link {
 }
 
 impl Received {
-    /// How many of the sessions' processes still ran.
     pub fn running(&self) -> usize {
         self.incoming
             .sessions
@@ -964,7 +810,6 @@ impl Received {
             .count()
     }
 
-    /// Split off what [`Hub`] construction consumes.
     pub(crate) fn take(self) -> (Incoming, std::net::TcpListener, Link) {
         (
             self.incoming,
@@ -978,7 +823,6 @@ impl Received {
 }
 
 impl Link {
-    /// Building the new hub failed: tell the old one (it thaws).
     pub fn fail(self, reason: &str) {
         let _ = send_frame(
             &self.stream,
@@ -990,9 +834,6 @@ impl Link {
         );
     }
 
-    /// Tell the old hub this one is ready, wait for it to let go, then
-    /// start `hub`'s sessions and confirm. An old hub that vanished after
-    /// `ready` is taken over from all the same.
     pub fn ready(self, hub: &Arc<Hub>) -> Result<(), HandoffError> {
         send_frame(&self.stream, &Msg::Ready, &[], &[])
             .map_err(io_failed("telling the running hub"))?;
@@ -1034,7 +875,6 @@ impl Link {
     }
 }
 
-/// Wait (up to `timeout`) for process `pid` to be gone.
 pub fn wait_gone(pid: u32, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while process_alive(pid) {
@@ -1073,7 +913,6 @@ mod tests {
         assert!(matches!(msg, Msg::Abort { reason } if reason == "because"));
         assert_eq!(got, bin);
         assert_eq!(fds.len(), 1);
-        // The passed descriptor is the pipe's write end, close-on-exec.
         // SAFETY: fcntl on a descriptor we own.
         let flags = unsafe { libc::fcntl(fds[0].as_raw_fd(), libc::F_GETFD) };
         assert_ne!(flags & libc::FD_CLOEXEC, 0);

@@ -1,12 +1,3 @@
-/* flywheel hub -- The phone's session screen, last in the cascade: the
- * labelled tool row, an agent's message bar, the text view, the Commands
- * drawer as a sheet, and the sidebar's workspace header.
- * Loaded after every other sheet, in index.html's order. */
-
-/* --- tool row ----------------------------------------------------------------- */
-/* Each pill an icon over its word (a bare icon said nothing a finger could
-   find), copy and text first, the row its own line under the name and
-   scrolling sideways. */
 @media (max-width: 760px) {
   .meters { flex-basis: 100%; justify-content: flex-start; gap: .3rem; }
   .meters .cmd-pill {
@@ -31,11 +22,6 @@
   #flip-toggle { order: -1; }
 }
 
-/* --- an agent's bar: keys, then a message field --------------------------------- */
-/* The second row of an agent's key bar is a field that opens Compose (a
-   real text area: autocorrect, dictation, one paste) and the keys / kbd
-   buttons; the rarer keys (tab, ctrl, alt, symbols, text size) show above
-   it on "keys". A shell keeps the scrolling key row. */
 .kb-msg, .kb-key.keys-toggle { display: none; }
 body.agent-bar .kb-second {
   display: grid;
@@ -65,15 +51,11 @@ body.agent-bar .kb-msg {
   touch-action: manipulation;
 }
 body.agent-bar .kb-msg:active { border-color: var(--signal); }
-/* Composing: the text area is the field. */
 body.agent-bar.composing .kb-msg { display: none; }
 body.agent-bar.composing .kb-second { grid-template-columns: minmax(0, 1fr); justify-items: end; }
 
-/* A session's name, as typed (the UI mono, as the other sheets' titles). */
 #tv-title { font-family: var(--mono); font-size: 1.3rem; font-weight: 700; font-stretch: 87.5%; letter-spacing: 0; text-transform: none; overflow-wrap: anywhere; }
 
-/* --- text view ---------------------------------------------------------------- */
-/* The terminal's text as page text: the phone's own selection works on it. */
 .textview .tv-actions {
   display: flex;
   flex-wrap: wrap;
@@ -101,13 +83,8 @@ body.agent-bar.composing .kb-second { grid-template-columns: minmax(0, 1fr); jus
 }
 @media (pointer: coarse) { .textview .tv-actions .slab { min-height: 44px; } }
 
-/* --- Commands drawer, as a phone sheet -------------------------------------------- */
-/* The list gets the screen: each picker one row with its label, the hint goes (the
-   buttons say what they do), a command wraps to be read whole (its copy
-   is still exact), and its four actions sit two by two. */
 @media (max-width: 760px) {
   .cmd-head { padding: .6rem .8rem .2rem; }
-  /* Each picker a row: its label beside it, the choice whole. */
   .cmd-controls { display: grid; grid-template-columns: minmax(0, 1fr); gap: .35rem; padding: .2rem .8rem .5rem; }
   .cmd-controls .cmd-field { flex-direction: row; align-items: center; gap: .5rem; }
   .cmd-controls .cmd-field > span { width: 4.6rem; }
@@ -119,17 +96,11 @@ body.agent-bar.composing .kb-second { grid-template-columns: minmax(0, 1fr); jus
   .cmd.overflows .cmd-meta::after { content: none; }
   .cmd-actions { display: grid; grid-template-columns: 1fr 1fr; gap: .4rem; }
   .cmd-actions > * { width: 100%; margin: 0; justify-content: center; text-align: center; }
-  /* Code wraps to be read whole; a table never does (wrapped, its columns
-     scramble): it scrolls sideways. */
   .reply-code { white-space: pre-wrap; overflow-wrap: anywhere; }
   .reply-block { padding-right: 2.9rem; }
   .reply-block-copy { opacity: 1; min-width: 44px; min-height: 44px; top: 0; right: 0; }
 }
 
-/* --- sidebar: a workspace's header ---------------------------------------------- */
-/* A finger's tools (broadcast, settings, close) were three 44px buttons
-   beside the name, which left it one letter ("i...") under the count and
-   cost: on touch they take their own row under the name. */
 @media (pointer: coarse) {
   .list-head { flex-wrap: wrap; row-gap: .35rem; }
   .list-head .list-heading { flex: 1 1 0; }
@@ -137,13 +108,8 @@ body.agent-bar.composing .kb-second { grid-template-columns: minmax(0, 1fr); jus
   #list-sub { flex-wrap: wrap; row-gap: .2rem; }
 }
 
-/* --- A terminal wider than the phone ------------------------------------------------ */
-/* Following a desktop's columns, the terminal pans sideways (swipe); a fading
-   edge says there is more that way. */
 .pane-term.clip-right { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 1.4rem), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 1.4rem), transparent); }
 .pane-term.clip-left { -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 1.4rem), transparent); mask-image: linear-gradient(to left, #000 calc(100% - 1.4rem), transparent); }
 .pane-term.clip-left.clip-right { -webkit-mask-image: linear-gradient(to right, transparent, #000 1.4rem, #000 calc(100% - 1.4rem), transparent); mask-image: linear-gradient(to right, transparent, #000 1.4rem, #000 calc(100% - 1.4rem), transparent); }
 
-/* The text view's tables (box-drawn rows) keep their columns: each run of them
-   scrolls sideways while the prose around it wraps. */
 .tv-table { display: block; overflow-x: auto; white-space: pre; overflow-wrap: normal; scrollbar-width: thin; }

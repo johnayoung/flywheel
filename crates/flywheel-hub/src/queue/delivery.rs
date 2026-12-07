@@ -1,6 +1,3 @@
-//! Delivery: reconcile what a dead hub left `sending`, the tick, stalls
-//! and the paste itself.
-
 use super::deciding::{Decision, Submit, decide, event_item, mid_turn_key, normalized, taken_up};
 use super::runtime::Delivering;
 use super::{ItemState, RECONCILE_SKEW, SessionQueue, Stall, TICK};
@@ -13,11 +10,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 impl Hub {
-    /// The queue's start: settle items a dead hub left `sending`, then
-    /// look at the queues every [`TICK`] while any has an item to send,
-    /// until the hub stops. With none (or while paused) it sleeps until a
-    /// queue changes or the gate does. Once per hub; a live handoff's new
-    /// hub starts it at commit.
     pub(crate) fn start_queues(self: &Arc<Self>) {
         if self.queue_runtime().started.swap(true, Ordering::SeqCst) {
             return;
@@ -33,7 +25,6 @@ impl Hub {
         let spawned = std::thread::Builder::new()
             .name("hub-queue".into())
             .spawn(move || {
-                // Waits never hold the hub: dropping it closes the wakeup.
                 let mut wait = Some(TICK);
                 while wakeup.wait(wait) {
                     let Some(hub) = weak.upgrade() else {
@@ -42,11 +33,7 @@ impl Hub {
                     if hub.queue_runtime().is_stopped() {
                         break;
                     }
-                    // Ends in progress are driven here too: they wait on
-                    // the same turn boundaries the queue does.
                     let sending = !hub.queue_runtime().is_paused() && {
-                        // First: a session due a relaunch after an upgrade
-                        // goes before its queue delivers again.
                         let relaunching = hub.relaunch_tick();
                         let acking = hub.ack_tick();
                         let queued = hub.queue_tick();
@@ -61,9 +48,6 @@ impl Hub {
         }
     }
 
-    /// Items left `sending` by a hub that stopped mid-delivery: delivered
-    /// when the agent's transcript has the text as a user message from
-    /// then on (never typed again), else back to pending (sent again).
     fn reconcile_queues(&self) {
         let sending: Vec<(String, String, String, DateTime<Utc>)> = self
             .store()
@@ -121,8 +105,6 @@ impl Hub {
         }
     }
 
-    /// Whether `record`'s agent transcript holds a user message that is
-    /// `text` (whitespace runs aside) written from about `since` on.
     fn transcript_has(&self, record: &SessionRecord, text: &str, since: DateTime<Utc>) -> bool {
         let Some((path, format)) = self.command_book().transcript_file(record) else {
             return false;
@@ -157,8 +139,6 @@ impl Hub {
                     ..
                 } => {
                     let joined: Vec<&str> = parts.iter().map(|p| p.text.as_str()).collect();
-                    // The whole message, not a part of one: a short
-                    // prompt ("continue") inside another is not it.
                     normalized(&joined.join("\n")) == needle
                 }
                 _ => false,
@@ -167,13 +147,6 @@ impl Hub {
         found
     }
 
-    /// One look at every delivered prompt the agent has not taken up yet;
-    /// returns whether any waits (look again in a [`TICK`]). One not
-    /// taken up within the ack timeout whose text the agent's transcript
-    /// lacks was lost on its way in (a paste the agent never read): it is
-    /// sent again, once. Lost again, or in the transcript yet no turn
-    /// started, the queue stalls (shown, and the sender's next message
-    /// queues behind it rather than vanishing too).
     fn ack_tick(&self) -> bool {
         let waiting: Vec<(SessionQueue, SessionRecord)> = {
             let store = self.store();
@@ -244,8 +217,6 @@ impl Hub {
         any
     }
 
-    /// One look at every queue with something to send; returns whether
-    /// there was any (look again in a [`TICK`]).
     fn queue_tick(&self) -> bool {
         let candidates: Vec<(SessionQueue, SessionRecord)> = {
             let store = self.store();
@@ -313,18 +284,12 @@ impl Hub {
         }
     }
 
-    /// Deliver item `item_id` of session `id`: `sending` saved, the paste,
-    /// then `delivered` saved (or the item back to pending and the queue
-    /// stalled when the paste was refused).
     fn deliver(&self, id: &str, item_id: &str) {
         let runtime = self.queue_runtime();
         if !runtime.begin_delivery() {
             return;
         }
         let _delivering = Delivering(runtime);
-        // No other paste writes from here to the Enter, and the decision is
-        // taken again under the turn: a paste that noted its typing while
-        // this one waited for the turn keeps the item back.
         let _turn = runtime.paste_turn();
         let fresh = {
             let store = self.store();
@@ -340,7 +305,6 @@ impl Hub {
         if decide(&queue, &facts) != Decision::Deliver(item_id.into()) {
             return;
         }
-        // Into a running turn with its harness's key, else Enter at rest.
         let mid_turn = facts
             .status
             .as_ref()
@@ -377,9 +341,6 @@ impl Hub {
         let delivered_at = Utc::now();
         match pasted {
             Ok(_) => {
-                // Kept in memory even when the save fails: the paste
-                // happened, and the file's `sending` is settled from the
-                // transcript on the next start.
                 let saved = self.store().update_queue_keeping(id, |queue| {
                     let mut topic = None;
                     if let Some(i) = queue.item_mut(item_id) {
@@ -392,8 +353,6 @@ impl Hub {
                     if let Some((from, topic)) = topic {
                         queue.note_topic(from.as_deref(), &topic, Some(item_id), delivered_at);
                     }
-                    // Mid-turn, its ack (a prompt taken in) may come
-                    // before the paste returns: counted from its start.
                     queue.last_delivered_at = Some(if mid_turn { now } else { delivered_at });
                     queue.mid_turn = mid_turn;
                     queue.settle_order();
@@ -407,9 +366,6 @@ impl Hub {
                         0
                     }
                 };
-                // An end's final prompt: its turn is the one after this
-                // paste began (the agent may take it up before the paste
-                // returns).
                 self.final_prompt_sent(id, item_id, now);
                 eprintln!(
                     "fw hub: queue {id}: delivered {} ({} bytes, {}{}); {pending} pending",
@@ -436,9 +392,6 @@ impl Hub {
                 }
             }
             Err(e) => {
-                // Nothing was typed: pending again, in memory even when
-                // the save fails (the file's `sending` is settled from the
-                // transcript on the next start).
                 if let Err(e) = self.store().update_queue_keeping(id, |queue| {
                     if let Some(i) = queue.item_mut(item_id) {
                         i.state = ItemState::Pending;

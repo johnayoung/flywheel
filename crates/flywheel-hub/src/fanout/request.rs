@@ -1,6 +1,3 @@
-//! Requests: validating a new fan-out, grader pins and tamper checks,
-//! names, and the "ask to fix" prompt.
-
 use super::promote;
 use super::promote::TaskOrigin;
 use super::{
@@ -13,7 +10,6 @@ use crate::util::Canonical;
 use serde::Deserialize;
 use std::path::{Component, Path, PathBuf};
 
-/// One agent to launch.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CandidateSpec {
     pub kind: SessionKind,
@@ -21,14 +17,11 @@ pub struct CandidateSpec {
     pub launch: AgentLaunch,
 }
 
-/// `POST /api/fanouts`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateFanout {
     pub workspace_id: String,
-    /// One of the workspace's git folders (default: the first git one).
     #[serde(default, alias = "repo")]
     pub folder: Option<PathBuf>,
-    /// The base branch (default: the folder's current branch).
     #[serde(default)]
     pub base: Option<String>,
     #[serde(default)]
@@ -46,12 +39,8 @@ pub struct CreateFanout {
     pub cols: Option<u16>,
     #[serde(default)]
     pub rows: Option<u16>,
-    /// Seed from this flywheel task of `folder` (its directory source):
-    /// the server re-reads the task and its held-out graders at launch
-    /// (see `promote::seeded`); `prompt` and `graders` may then be empty.
     #[serde(default)]
     pub from_task: Option<String>,
-    /// Set by the server from `from_task`, never by a request.
     #[serde(skip)]
     pub origin: Option<TaskOrigin>,
 }
@@ -60,10 +49,8 @@ pub(crate) fn default_true() -> bool {
     true
 }
 
-/// A [`CreateFanout`] checked: what the engine launches.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Validated {
-    /// As given; `None`: [`default_name`] in the fan-out's workspace.
     pub name: Option<String>,
     pub prompt: String,
     pub candidates: Vec<(SessionKind, AgentLaunch)>,
@@ -73,7 +60,6 @@ pub struct Validated {
 }
 
 impl CreateFanout {
-    /// Every field checked and normalized (no git or disk access).
     pub fn validated(&self) -> Result<Validated, String> {
         if self.from_task.is_some() && self.origin.is_none() {
             return Err("a fan-out from a flywheel task is seeded by the server first".into());
@@ -117,8 +103,6 @@ impl CreateFanout {
             .enumerate()
             .map(|(i, input)| validate_grader(input).map_err(|e| format!("grader {}: {e}", i + 1)))
             .map(|grader| {
-                // Only a task's held-out registry makes a grader held out
-                // (`promote::seeded`), never a client's say-so.
                 grader.map(|mut g| {
                     g.held_out &= self.origin.is_some();
                     g
@@ -206,7 +190,6 @@ fn validate_grader(input: &GraderInput) -> Result<GraderSpec, String> {
     })
 }
 
-/// A protected path: relative to the repo, no `..`, normalized.
 fn validate_protect(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() || trimmed.len() > 256 {
@@ -231,8 +214,6 @@ fn validate_protect(raw: &str) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-/// The words of a grader command that could name a file: whitespace-split,
-/// quotes and a leading `NAME=` assignment stripped.
 fn path_words(run: &str) -> impl Iterator<Item = &str> {
     run.split_whitespace()
         .map(|w| w.trim_matches(|c| c == '\'' || c == '"' || c == ';' || c == '('))
@@ -259,11 +240,6 @@ fn sha256_file(path: &Path) -> Option<String> {
     )
 }
 
-/// What a fan-out's graders lean on that a candidate could change: every
-/// absolute path a command names that is a regular file of at most
-/// [`MAX_PIN_BYTES`] (a script) is pinned by its hash; every relative path
-/// (with a `/`) naming a file in `repo` joins `protect` (each worktree has
-/// its own copy, compared against the base like any protected path).
 pub fn pin_graders(
     graders: &[GraderSpec],
     repo: &Path,
@@ -305,9 +281,6 @@ pub fn pin_graders(
     Ok((pins, protect))
 }
 
-/// Why the pinned grader scripts no longer are what the fan-out started
-/// with (`None`: every one hashes the same).
-/// A held-out grader's script is named only as such.
 pub fn pins_broken(pins: &[Pin]) -> Option<String> {
     let broken: Vec<&Pin> = pins
         .iter()
@@ -343,15 +316,12 @@ pub fn pins_broken(pins: &[Pin]) -> Option<String> {
     ))
 }
 
-/// `text` with every held-out grader command of `graders`, and the paths
-/// and script names in it, replaced: what an agent may be shown.
 fn redact_held_out(text: &str, graders: &[GraderRun]) -> String {
     let mut words: Vec<&str> = graders
         .iter()
         .filter(|g| g.held_out)
         .flat_map(|g| promote::secret_words(&g.run))
         .collect();
-    // Longest first: a command before the paths inside it.
     words.sort_by_key(|w| std::cmp::Reverse(w.len()));
     let mut text = text.to_owned();
     for word in words {
@@ -360,7 +330,6 @@ fn redact_held_out(text: &str, graders: &[GraderRun]) -> String {
     text
 }
 
-/// The grading error for tracked files flagged out of git status's sight.
 pub fn hidden_error(hidden: &[String]) -> String {
     let shown: Vec<&str> = hidden.iter().take(5).map(String::as_str).collect();
     format!(
@@ -378,8 +347,6 @@ pub fn hidden_error(hidden: &[String]) -> String {
     )
 }
 
-/// The protected paths `changed` touches (a protected directory covers
-/// everything under it).
 pub fn tampered(protect: &[String], changed: &[String]) -> Vec<String> {
     let mut hit: Vec<String> = Vec::new();
     for path in changed {
@@ -398,7 +365,6 @@ pub fn tampered(protect: &[String], changed: &[String]) -> Vec<String> {
     hit
 }
 
-/// `name`, or `name-2`, `name-3`, ... when `taken` has it already.
 pub(crate) fn unique_name(name: &str, taken: &[&str]) -> String {
     if !taken.contains(&name) {
         return name.to_owned();
@@ -406,7 +372,6 @@ pub(crate) fn unique_name(name: &str, taken: &[&str]) -> String {
     (2..)
         .map(|n| {
             let suffix = format!("-{n}");
-            // Within the name limit, the number kept.
             let keep = crate::state::MAX_NAME_CHARS.saturating_sub(suffix.len());
             let stem: String = name.chars().take(keep).collect();
             format!("{stem}{suffix}")
@@ -415,11 +380,6 @@ pub(crate) fn unique_name(name: &str, taken: &[&str]) -> String {
         .unwrap_or_else(|| name.to_owned())
 }
 
-/// A fan-out's name when none is given: its workspace's name and a short
-/// hash of the prompt (`api-3f9a2c`), never the prompt's own words, which
-/// would show in every activity row, plugin event, branch, and worktree
-/// directory named after it. One prompt fanned out again in the same
-/// workspace is told apart by [`unique_name`] (`api-3f9a2c-2`).
 pub fn default_name(workspace: &str, prompt: &str) -> String {
     use sha2::Digest;
     let hash = sha2::Sha256::digest(prompt.as_bytes());
@@ -438,8 +398,6 @@ pub fn default_name(workspace: &str, prompt: &str) -> String {
     }
 }
 
-/// The worktree task (directory and branch) name of a candidate:
-/// `<slug>-<tag>-<label>` within [`crate::git::validate_task`]'s rules.
 pub fn task_name(name: &str, tag: &str, label: &str) -> String {
     let mut slug = String::new();
     for c in name.chars() {
@@ -457,8 +415,6 @@ pub fn task_name(name: &str, tag: &str, label: &str) -> String {
     format!("{slug}-{tag}-{label}")
 }
 
-/// The prompt "ask candidate to fix" pastes: what failed and its output
-/// (`None`: it passes, or the failure is the operator's to fix).
 pub fn fix_prompt(grade: &Grade) -> Option<String> {
     if grade.passed || grade.operator {
         return None;
@@ -481,8 +437,6 @@ pub fn fix_prompt(grade: &Grade) -> Option<String> {
     }
     let failed = grade.first_failure()?;
     if failed.held_out {
-        // A held-out check's command and output are never the agent's to
-        // see (flywheel's held-out gate): only that one failed.
         return Some(format!(
             "A held-out check the hub ran on your work in this worktree failed ({outcome}). \
              Held-out checks and their output are not shown to you. Re-read the task, make \
@@ -518,8 +472,6 @@ pub fn fix_prompt(grade: &Grade) -> Option<String> {
     ))
 }
 
-/// The last `max` characters of `text`, from a line start where one is
-/// near.
 pub(crate) fn tail_from_line_start(text: &str, max: usize) -> &str {
     let count = text.chars().count();
     if count <= max {

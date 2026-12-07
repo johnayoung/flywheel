@@ -1,19 +1,11 @@
-/* flywheel hub -- the Fleet board (fleet.js): every agent session, most
- * urgent first. The Activity sheet's frame, wider; rows in columns that
- * line up, folding to two lines, then to a card on a phone. The status
- * word, meter, and tags are app-work.css's.
- * Loaded after app-work.css, in index.html's order. */
-
 #dlg-fleet { width: min(88rem, calc(100vw - 2rem)); height: min(52rem, calc(100dvh - 3rem)); overflow: hidden; }
 
-/* --- the build budget readout (GET /api/budget) ---------------------------- */
 .fl-budget { margin: .2rem 0 0; color: var(--ink-3); font-size: 11px; font-variant-numeric: tabular-nums; }
 .fl-budget b { color: var(--ink-2); font-weight: 700; }
 .fl-budget .fl-bound { color: var(--brass); }
 .fl-budget .fl-bound.none { color: var(--ink-3); }
 .fl-budget .fl-disk.hot { color: var(--brass); font-weight: 700; }
 
-/* --- the status filter ------------------------------------------------------ */
 .fl-filters:empty { display: none; }
 .fl-chip { gap: .55rem; padding-left: .6rem; }
 .fl-chip .dot { box-shadow: none; }
@@ -23,7 +15,6 @@
 .fl-chip.done b { color: var(--brass); }
 .fl-chip[aria-pressed="true"] { color: var(--ink); border-color: var(--signal); background: var(--signal-soft); }
 
-/* --- the rows --------------------------------------------------------------- */
 .fl-list { --fl-cols: 9.5rem minmax(9rem, 1.1fr) minmax(0, 2.2fr) minmax(8rem, 1fr) 6.2rem 4.6rem 4.2rem; padding-bottom: 0; }
 .fl-head, .fl-row {
   display: grid;
@@ -87,7 +78,6 @@
 .fl-c-cost > .fl-num:first-child { color: var(--ink); }
 .fl-sub.hot, .fl-err { color: var(--alert); }
 
-/* Narrower than its columns: two lines a row, the header goes. */
 @media (max-width: 1180px) {
   .fl-head { display: none; }
   .fl-row {
@@ -104,7 +94,6 @@
   .fl-c-last { grid-area: last; }
 }
 
-/* A phone: full screen, a row is a card. */
 @media (max-width: 760px) {
   #dlg-fleet { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; border-radius: 0; }
   .fl-row {
@@ -119,7 +108,6 @@
 }
 .fl-links { color: var(--ink-3); }
 
-/* --- captured runs, counted per batch ---------------------------------------- */
 .fl-section {
   padding: .9rem 1.4rem .35rem;
   border-bottom: 1px solid var(--rule);
@@ -135,7 +123,6 @@
 .fl-run.act-empty { padding-left: 2.6rem; }
 .fl-prog .wk-bar.hot i { background: var(--alert); }
 
-/* --- lanes ------------------------------------------------------------------ */
 .fl-views { padding: 0 1.4rem; }
 .fl-lanes {
   flex: 1;
@@ -219,7 +206,6 @@
 
 .fl-list[hidden], .fl-filters[hidden] { display: none; }
 
-/* --- insights ------------------------------------------------------------------ */
 .fl-insights {
   flex: 1;
   min-height: 0;

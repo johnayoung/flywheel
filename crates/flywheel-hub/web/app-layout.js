@@ -1,27 +1,12 @@
-// flywheel hub web client: terminal panes (panes.js, mobile.js), each
-// browser's view of a workspace's layout, loading and saving layouts,
-// and placing sessions into them.
 "use strict";
 
-// --- terminals: panes in tabs and splits ----------------------------
-//
-// Each workspace has a layout (tabs; each a tree of splits whose leaves
-// are panes showing one session), stored on the hub and shared by every
-// browser (layout.js, panes.js). Which tab is active, which pane has
-// focus, and zoom are this browser's. A phone shows one pane at a time
-// (the "solo" pane) and never edits layouts.
-
 const TERM_FONT = '"FW Term", "FW Symbols", ui-monospace, "SF Mono", Menlo, Consolas, monospace';
-// Settings' appearance.term_font -> the CSS stack ("FW Term" is JetBrains
-// Mono). Every stack ends in the built-in box drawing and symbols (an
-// agent's TUI draws them), so no glyph falls to whatever the device has.
 const TERM_FONTS = {
   jetbrains: TERM_FONT,
   martian: '"FW Mono", "FW Term", "FW Symbols", ui-monospace, "SF Mono", Menlo, Consolas, monospace',
   system: 'ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "FW Term", "FW Symbols", monospace',
 };
 
-// The xterm options Settings decides.
 function termPrefs() {
   const style = settings.get("terminal.cursor_style", "block");
   const lines = settings.get("terminal.scrollback", 10000);
@@ -34,8 +19,6 @@ function termPrefs() {
   };
 }
 
-// Put changed terminal settings on every live pane (a new font is
-// loaded before it is measured; the panes refit).
 async function applyTermPrefs() {
   const next = termPrefs();
   if (document.fonts && next.fontFamily.startsWith('"FW Mono"')) {
@@ -55,7 +38,6 @@ async function applyTermPrefs() {
 }
 const L = window.FwHubLayout;
 const phone = () => window.matchMedia(NARROW).matches;
-// Wide enough for an agent and its companion shell side by side.
 const WIDE = "(min-width: 1101px)";
 
 const focusedPane = () => (phone() ? state.solo : state.panes.get(state.focusId)) || null;
@@ -64,7 +46,6 @@ const focusedTerm = () => {
   return pane && pane.sessionId ? pane.term : null;
 };
 const livePanes = () => (phone() ? (state.solo ? [state.solo] : []) : [...state.panes.values()]);
-// The attached session is the focused pane's.
 Object.defineProperty(state, "attached", {
   get: () => {
     const pane = focusedPane();
@@ -77,7 +58,6 @@ Object.defineProperty(state, "replaying", { get: () => !!(focusedPane() && focus
 const mobile = window.FwHubMobile({
   $, el, state, store, prefs: settings, api, sessionById, agentStatus, isAgent,
   toast: commands.toast,
-  // The text view's "Replies" (commands.js).
   openReplies: (id) => commands.openReplies(id),
   copyText: commands.copyText,
   term: () => focusedTerm(),
@@ -92,27 +72,16 @@ const mobile = window.FwHubMobile({
     const term = focusedTerm();
     if (term) term.scrollToBottom();
   },
-  // The selection popover's "Send to agent" (handoff.js).
   sendSelection: (text) => handoff.sendSelection(state.attached, text),
-  // Compose's "Queue" (queue.js).
   canQueue: (session) => promptQueue.canQueue(session),
   queuePrompt: (id, text) => promptQueue.add(id, text),
-  // Quick answers' "always": the narrowest rule for the prompt (perms.js).
   allowAlways: (id) => perms.allowFor(id),
 });
 
-// A pane resizes its session's PTY (fits it to its box) only while it
-// has focus, or while this page is the session's only viewer; else it
-// follows the size another viewer set (panes.js). A phone never takes
-// the size from another viewer: squeezed to its few columns, an agent
-// redraws everything narrow (tables become unreadable), on the desktop
-// too. It follows, panned sideways by a swipe (mobile.js).
 function claimsSize(pane) {
   if (!pane.sessionId) return false;
   const session = sessionById(pane.sessionId);
   const sole = !!(session && session.live && (session.live.clients || 0) <= 1);
-  // `counted`: a viewer count arrived after this pane connected (app-base.js);
-  // until then a count of one is the other viewer, not this phone.
   if (phone()) return sole && !!pane.counted;
   return pane === focusedPane() || sole;
 }
@@ -120,7 +89,6 @@ function claimsSize(pane) {
 const panes = window.FwHubPanes({
   el, state, sessionById, TERM_FONT, status: statusLook, goneText, exitHow, endedHow,
   net,
-  // Copy buttons on an agent's replies in its terminal (reply-marks.js).
   replyMarks: window.FwHubReplyMarks({
     el,
     icon,
@@ -128,12 +96,8 @@ const panes = window.FwHubPanes({
     replies,
     paneHidden: (pane) => document.visibilityState !== "visible" || !onStage(pane),
   }),
-  // Off screen: the page hidden, or the pane parked (another tab, a zoom).
   paneHidden: (pane) => document.visibilityState !== "visible" || !onStage(pane),
-  // A machine's session attaches through this hub's proxy.
   socketPath: (id) => machines.route("GET", `/api/sessions/${id}/ws`),
-  // The machine a session is on and how this hub fares with it (null:
-  // this hub's own).
   machineLink: (id) => {
     const name = machines.machineOf(id);
     return name ? { name, link: machines.linkOf(name) } : null;
@@ -150,8 +114,6 @@ const panes = window.FwHubPanes({
   attachTerminal: (pane) => mobile.attachTerminal(pane.term),
   themeMessage: () => themeMessage(),
   claims: (pane) => claimsSize(pane),
-  // Only dividers still on the stage hold (one removed mid-drag, by a
-  // rebuild, never fires its release).
   holdFit: () => [...state.dividerHeld].some((d) => d.isConnected),
   onResize: (pane) => {
     if (pane === focusedPane()) updateMeters();
@@ -164,8 +126,6 @@ const panes = window.FwHubPanes({
     if (!phone() && pane.id !== state.focusId) focusPane(pane.id, { fromTerminal: true });
   },
   onAttached: (pane) => {
-    // A re-attach (reconnect, hub restart) never takes the keys from an
-    // open drawer, panel, or dialog.
     if (pane === focusedPane() && mayTakeFocus()) focusTerminal();
     refresh(false).catch(() => {});
   },
@@ -179,9 +139,6 @@ const panes = window.FwHubPanes({
   refresh: () => refresh(),
 });
 
-// --- per-browser view of each workspace's layout ---------------------
-
-// workspace id -> {tab, focus: {tab id: pane id}, zoom: {tab id: pane id}}
 const views = (() => {
   const kept = store.get("layout-view", {});
   return kept && typeof kept === "object" ? kept : {};
@@ -205,7 +162,6 @@ function activeTab(workspaceId = state.view) {
   return layout.tabs.find((t) => t.id === view.tab) || layout.tabs[0];
 }
 
-// The leaf (data, not pane object) that has focus in the active tab.
 function focusedLeaf() {
   const tab = activeTab();
   if (!tab) return null;
@@ -219,15 +175,10 @@ const zoomedIn = (tab) => {
   return id && L.findPane(tab.root, id) ? id : null;
 };
 
-// --- layouts: loading and saving -------------------------------------
-
 async function loadLayout(workspaceId) {
   const layout = await api("GET", `/api/workspaces/${workspaceId}/layout`);
   const queue = state.layoutQueue[workspaceId];
-  // A write in flight settles it (its answer, or a 409 carrying it).
   if (queue && queue.length) return layoutOf(workspaceId);
-  // A GET that started before this page's own save but answered after
-  // it is older than what this page already has: keep the newer one.
   const have = state.confirmed[workspaceId];
   if (have && layout && typeof layout.rev === "number" && layout.rev < have.rev) return layoutOf(workspaceId);
   state.confirmed[workspaceId] = layout;
@@ -246,10 +197,6 @@ async function ensureLayout(workspaceId) {
   }
 }
 
-// Change a workspace's layout: `edit(layout)` edits a copy in place (or
-// returns false: nothing to do). It shows at once, then is saved; when
-// another browser saved first (409), it is replayed onto theirs. Edits
-// are saved one at a time, in order.
 function editLayout(workspaceId, edit) {
   const shown = L.clone(layoutOf(workspaceId) || { rev: 0, tabs: [] });
   if (edit(shown) === false) return Promise.resolve(false);
@@ -269,15 +216,11 @@ async function drainLayout(workspaceId) {
     let ok = false;
     for (let attempt = 0; attempt < 4; attempt++) {
       const base = L.clone(state.confirmed[workspaceId] || { rev: 0, tabs: [] });
-      // Panes the hub holds already stay, though this page may not have
-      // heard of their sessions yet (a layout saved elsewhere right after
-      // creating them): the hub drops a removed session's panes itself.
       const held = base.tabs.flatMap((t) => L.sessionsOf(t.root));
       if (edit(base) === false) {
         ok = true;
         break;
       }
-      // Never send a pane for a session this page has not heard of yet.
       L.prune(base, new Set([...held, ...state.sessions.filter((s) => s.workspace_id === workspaceId).map((s) => s.id)]));
       try {
         state.confirmed[workspaceId] = await putLayout(workspaceId, base);
@@ -293,17 +236,14 @@ async function drainLayout(workspaceId) {
       }
     }
     if (!ok) {
-      // Gave up: show what the hub has.
       try {
         state.confirmed[workspaceId] = await api("GET", `/api/workspaces/${workspaceId}/layout`);
       } catch (_) {
-        // Unreachable: keep the last confirmed one.
       }
     }
     queue.shift();
     resolve(ok);
   }
-  // Settled: show the hub's layout plus nothing pending.
   if (state.confirmed[workspaceId]) {
     state.layouts[workspaceId] = L.clone(state.confirmed[workspaceId]);
     if (workspaceId === state.view) renderStage();
@@ -328,7 +268,6 @@ async function putLayout(workspaceId, layout) {
   throw error;
 }
 
-// Another browser saved a layout (events socket).
 function onLayoutEvent(message) {
   const id = message.workspace_id;
   const confirmed = state.confirmed[id];
@@ -340,15 +279,6 @@ function onLayoutEvent(message) {
   }).catch(() => {});
 }
 
-// --- placing sessions ------------------------------------------------
-
-// Show a session: in the pane already showing it (its tab comes to the
-// front), else -- `place` -- in the focused pane (`{pane}`: that one), a
-// new split beside it (`{split: "right"|"left"|"down"|"up"}`; when
-// either half would be under MIN_PANE, `fallback: "swap"` shows it in
-// the pane instead, else it gets a new tab; `keepZoom` zooms the new
-// pane when the split one was zoomed), or a new tab (`{newTab: true}`).
-// Phones show it alone, the layout untouched.
 async function openSession(id, place = {}) {
   const session = sessionById(id);
   if (!session) return;
@@ -357,13 +287,11 @@ async function openSession(id, place = {}) {
   delete state.wsErrors[session.workspace_id];
   rememberWorkspace(session.workspace_id);
   document.body.classList.remove("side-open");
-  // Opening a session shows the Sessions view.
   if (specs.isOpen()) specs.show("sessions");
   const workspaceId = session.workspace_id;
   try {
     await ensureLayout(workspaceId);
   } catch (_) {
-    // Unreachable hub: the layout loads with the next refresh.
   }
   if (!sessionById(id)) return;
   state.view = workspaceId;
@@ -407,7 +335,6 @@ async function openSession(id, place = {}) {
     await editLayout(workspaceId, (draft) => {
       const panesTab = draft.tabs[0];
       if (panesTab) {
-        // Another browser laid it out meanwhile: show it in its first tab.
         const first = L.panes(panesTab.root)[0];
         if (!L.sessionsOf(panesTab.root).includes(id)) first.session = id;
         return;
@@ -420,8 +347,6 @@ async function openSession(id, place = {}) {
   const target = place.pane ? L.findPane(tab.root, place.pane) : focusedLeaf();
   if (!target) return;
   if (place.split && !roomToSplit(tab, target.id, place.split, place.ratio || 0.5)) {
-    // Too small to halve (an agent at a few columns is unusable): show
-    // it in place (`fallback: "swap"`), else in a new tab.
     if (place.fallback === "swap") {
       place = { pane: target.id };
     } else {
@@ -437,14 +362,12 @@ async function openSession(id, place = {}) {
     }
     const freshId = L.newId("p");
     view.focus[tab.id] = freshId;
-    // A split made from a zoomed pane can stay zoomed, on the new one.
     if (place.keepZoom && zoomedIn(tab)) view.zoom[tab.id] = freshId;
     else delete view.zoom[tab.id];
     saveViews();
     await editLayout(workspaceId, (draft) => {
       const t = draft.tabs.find((x) => x.id === tab.id);
       if (!t || !L.findPane(t.root, target.id)) return false;
-      // Shown elsewhere in this tab: it moves.
       const old = L.paneShowing(t.root, id);
       if (old && old.id === target.id) return false;
       if (old) t.root = L.close(t.root, old.id) || t.root;
@@ -461,7 +384,6 @@ async function openSession(id, place = {}) {
     const t = draft.tabs.find((x) => x.id === tab.id);
     const leaf = t && L.findPane(t.root, target.id);
     if (!leaf || leaf.session === id) return false;
-    // Already in this tab in another pane: swap the two.
     const other = L.paneShowing(t.root, id);
     if (other) other.session = leaf.session;
     leaf.session = id;
@@ -469,12 +391,8 @@ async function openSession(id, place = {}) {
   });
 }
 
-// Bring tab `tabId` of the viewed workspace to the front (this browser
-// only), focusing `paneId` when given.
 function selectTab(tabId, paneId) {
   const view = viewOf(state.view);
-  // The stage may still hold another workspace's panes (openSession
-  // moves `state.view` first): its tab id says nothing about this one.
   const switching = (activeTab() || {}).id !== tabId || state.stageView !== state.view;
   view.tab = tabId;
   if (paneId) view.focus[tabId] = paneId;

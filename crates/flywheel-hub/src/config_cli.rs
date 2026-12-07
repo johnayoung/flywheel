@@ -1,6 +1,3 @@
-//! `fw hub config check|show`: validate `<state-dir>/hub.toml`, and print
-//! the settings in force with where each came from.
-
 use crate::cli::{StateDirArg, resolve_state_dir};
 use crate::config::{self, CONFIG_FILE};
 use crate::endpoint::Endpoint;
@@ -64,7 +61,6 @@ fn check(args: &CheckArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let file = match config::read_file(&path) {
         Ok(Some(file)) => file,
         Ok(None) if args.file.is_some() => {
-            // Named on purpose: a missing file is a mistyped path.
             let _ = writeln!(err, "{}: no such file", path.display());
             return 1;
         }

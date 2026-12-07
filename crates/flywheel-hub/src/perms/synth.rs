@@ -1,33 +1,19 @@
-//! A blocked agent's pending request -- from Claude Code's
-//! `PermissionRequest` hook payload, else read off the permission dialog
-//! on its screen (Claude Code 2.1.306, Codex's approval overlays) -- and
-//! the narrowest rules that would let it through next time.
-
 use super::rule::{self, Anchors, Risk, Rule, Target};
 use super::shell::{self, Part, Word};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-/// What a blocked agent asks to do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Request {
-    /// `claude` or `codex`.
     pub agent: &'static str,
-    /// The tool (`Bash`, `Edit`, `WebFetch`, `mcp__github__create_issue`;
-    /// Codex: `exec`, `patch`).
     pub tool: String,
     pub target: Target,
-    /// Where it was read: `hook` (the payload) or `screen` (the dialog).
     pub source: &'static str,
-    /// Identifies this request (an answer is only sent to the request it
-    /// was proposed for).
     pub key: String,
 }
 
 impl Request {
-    /// A request as another hub process held it (a live handoff): `None`
-    /// for an agent or source this hub does not know.
     pub fn restore(agent: &str, tool: String, target: Target, source: &str) -> Option<Self> {
         let agent = ["claude", "codex"].into_iter().find(|a| *a == agent)?;
         let source = ["hook", "screen"].into_iter().find(|s| *s == source)?;
@@ -56,7 +42,6 @@ impl Request {
         }
     }
 
-    /// One line for logs and lists (`Bash: cargo test`).
     pub fn summary(&self) -> String {
         let what = match &self.target {
             Target::Command { command } => command.lines().next().unwrap_or("").to_owned(),
@@ -68,8 +53,6 @@ impl Request {
     }
 }
 
-/// An absolute path for a tool's file argument (relative ones are from
-/// the session's directory).
 fn absolute(path: &str, cwd: &Path) -> PathBuf {
     let path = Path::new(path.trim());
     rule::normalize(&if path.is_absolute() {
@@ -79,10 +62,8 @@ fn absolute(path: &str, cwd: &Path) -> PathBuf {
     })
 }
 
-/// Tools that ask a question rather than for a permission.
 const NOT_PERMISSIONS: &[&str] = &["AskUserQuestion", "ExitPlanMode", "EnterPlanMode"];
 
-/// The request in a Claude Code `PermissionRequest` hook payload.
 pub fn from_hook(payload: &serde_json::Value, cwd: &Path) -> Option<Request> {
     let tool = payload.get("tool_name")?.as_str()?.trim();
     if tool.is_empty() || NOT_PERMISSIONS.contains(&tool) {
@@ -122,14 +103,9 @@ fn is_rule_line(line: &str, c: char) -> bool {
     t.chars().count() >= 20 && t.chars().all(|x| x == c)
 }
 
-/// The request on a Claude Code permission dialog (the live screen's
-/// rows): the dialog's header names what it asks (`Bash command`,
-/// `Create file`, `Edit file`, `Fetch`), its body the command or file.
 pub fn from_claude_screen(rows: &[String], cwd: &Path) -> Option<Request> {
     let rows: Vec<&str> = rows.iter().map(|r| r.trim_end()).collect();
     let last = rows.iter().rposition(|r| !r.trim().is_empty())?;
-    // The dialog is what the screen ends with: its footer is in the last
-    // few rows.
     let footer = (last.saturating_sub(4)..=last)
         .rev()
         .find(|&i| rows[i].contains("Esc to cancel"))?;
@@ -194,15 +170,12 @@ pub fn from_claude_screen(rows: &[String], cwd: &Path) -> Option<Request> {
     }
 }
 
-/// An option row of a Codex overlay (`› 1. Yes, proceed (y)`).
 fn codex_option(line: &str) -> bool {
     let t = line.trim_start().trim_start_matches('›').trim_start();
     let digits = t.chars().take_while(char::is_ascii_digit).count();
     digits > 0 && t[digits..].starts_with(". ")
 }
 
-/// The request on a Codex approval overlay: a command (`$ ...`, with
-/// heredoc lines after it) or a patch (`Destination: ...`).
 pub fn from_codex_screen(rows: &[String], cwd: &Path) -> Option<Request> {
     let rows: Vec<&str> = rows.iter().map(|r| r.trim_end()).collect();
     if let Some(at) = rows
@@ -233,7 +206,6 @@ pub fn from_codex_screen(rows: &[String], cwd: &Path) -> Option<Request> {
         });
     }
     if let Some(at) = rows.iter().rposition(|r| r.contains("Allow command?")) {
-        // The legacy boxed overlay: `│ $ cargo fmt --all   │`.
         let line = rows[at + 1..]
             .iter()
             .map(|r| r.trim().trim_matches('│').trim())
@@ -257,7 +229,6 @@ pub fn from_codex_screen(rows: &[String], cwd: &Path) -> Option<Request> {
             .find_map(|r| r.trim().strip_prefix("Destination: "))
             .map(str::to_owned)
             .or_else(|| {
-                // `src/lib.rs (+30 -0)`
                 rows[at + 1..].iter().find_map(|r| {
                     let t = r.trim();
                     let (path, rest) = t.split_once(" (+")?;
@@ -276,36 +247,21 @@ pub fn from_codex_screen(rows: &[String], cwd: &Path) -> Option<Request> {
     None
 }
 
-// --- proposals -------------------------------------------------------------------
-
-/// One rule the hub can offer for a request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Candidate {
     pub rule: String,
-    /// `exact`, `scoped` (program, subcommand, and scoping options, then
-    /// any arguments), `program` (any use of the program), `file`, `dir`,
-    /// `domain`, `subdomains`, `tool`, `server`.
     pub kind: &'static str,
     pub risk: Risk,
-    /// "lets the agent ... without asking".
     pub sentence: String,
 }
 
-/// What the hub offers for a request.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Proposal {
-    /// The rules "Always allow" writes (empty: none is safe to offer --
-    /// see `notes` and `candidates`).
     pub rules: Vec<String>,
-    /// For a single command (or file, domain, tool): every rule offered,
-    /// narrowest first.
     pub candidates: Vec<Candidate>,
     pub notes: Vec<String>,
 }
 
-/// Program table: how many subcommand words it takes, and its options
-/// that narrow what it acts on (`-p pkg`), each with whether it takes a
-/// value.
 struct Program {
     names: &'static [&'static str],
     depth: usize,
@@ -392,8 +348,6 @@ const PROGRAMS: &[Program] = &[
     },
 ];
 
-/// Subcommands that take one more word that names what runs
-/// (`npm run build`, `docker compose up`).
 const RUNNERS: &[&str] = &["run", "compose", "exec", "x"];
 
 fn subcommand_word(word: &Word) -> bool {
@@ -416,15 +370,12 @@ fn script_word(word: &Word) -> bool {
         && !t.contains("..")
 }
 
-/// How many leading words make the scoped prefix, and whether it names a
-/// subcommand (a known program's).
 fn scoped_len(words: &[Word]) -> (usize, bool) {
     let Some(first) = words.first() else {
         return (0, false);
     };
     let name = first.text.rsplit('/').next().unwrap_or(&first.text);
     let mut i = 1;
-    // `python -m module`
     if matches!(name, "python" | "python3")
         && words.get(1).is_some_and(|w| w.text == "-m")
         && words.get(2).is_some_and(script_word)
@@ -437,7 +388,6 @@ fn scoped_len(words: &[Word]) -> (usize, bool) {
     else {
         return (1, false);
     };
-    // Program-level options before the subcommand: `git -C dir`, `cargo +nightly`.
     loop {
         match words.get(i) {
             Some(w) if name == "git" && w.text == "-C" && words.get(i + 1).is_some() => i += 2,
@@ -466,7 +416,6 @@ fn scoped_len(words: &[Word]) -> (usize, bool) {
     if subcommands == 0 {
         return (1, false);
     }
-    // Then the options that narrow it.
     while let Some(w) = words.get(i) {
         let (flag, inline) = match w.text.split_once('=') {
             Some((flag, _)) if flag.starts_with("--") => (flag, true),
@@ -487,8 +436,6 @@ fn scoped_len(words: &[Word]) -> (usize, bool) {
     (i, true)
 }
 
-/// Simple commands that never need a rule (Claude Code runs them without
-/// asking): left out of what is proposed.
 fn needs_no_rule(part: &Part, words: &[Word]) -> bool {
     if part.redirect {
         return false;
@@ -510,11 +457,8 @@ fn needs_no_rule(part: &Part, words: &[Word]) -> bool {
     )
 }
 
-/// Most rules saved for one command line (Claude Code's own limit).
 pub const MAX_PART_RULES: usize = 5;
 
-/// The candidate Bash rules for one simple command, narrowest first:
-/// `(candidates, the default's index)`.
 fn bash_candidates(
     words: &[Word],
     anchors: &Anchors,
@@ -551,13 +495,9 @@ fn bash_candidates(
     (out, default)
 }
 
-/// Which settings file a rule is written to: decides what a leading `/`
-/// means in a path rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Anchor {
-    /// Local and project settings: `/` is the session's directory.
     Project,
-    /// User settings: `/` is `~/.claude`, so paths are written `//abs`.
     User,
 }
 
@@ -568,8 +508,6 @@ fn path_spec(path: &Path, anchors: &Anchors, anchor: Anchor) -> String {
     }
 }
 
-/// The rules offered to Claude Code for `request`, to be written to a
-/// file anchored as `anchor`.
 pub fn propose_claude(
     request: &Request,
     anchors: &Anchors,
@@ -746,35 +684,26 @@ pub fn propose_claude(
     proposal
 }
 
-// --- Codex ------------------------------------------------------------------------
-
-/// A Codex `prefix_rule` the hub can offer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CodexCandidate {
-    /// The argv prefix it allows.
     pub pattern: Vec<String>,
-    /// The `prefix_rule(...)` line as written.
     pub text: String,
     pub kind: &'static str,
     pub risk: Risk,
     pub sentence: String,
 }
 
-/// What the hub offers Codex for a request.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CodexProposal {
-    /// The rules "Always allow" writes (one per command of the line).
     pub rules: Vec<CodexCandidate>,
     pub candidates: Vec<CodexCandidate>,
     pub notes: Vec<String>,
 }
 
-/// A Starlark string literal (JSON escaping is a subset Starlark reads).
 fn starlark(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
-/// The rules-file line for `pattern`.
 pub fn codex_rule_text(pattern: &[String]) -> String {
     let items: Vec<String> = pattern.iter().map(|p| starlark(p)).collect();
     format!(
@@ -783,7 +712,6 @@ pub fn codex_rule_text(pattern: &[String]) -> String {
     )
 }
 
-/// Check a pattern the hub may write (from the CLI or the API).
 pub fn codex_candidate(
     pattern: Vec<String>,
     kind: &'static str,
@@ -799,8 +727,6 @@ pub fn codex_candidate(
     {
         return Err("a prefix rule's words are 1-200 characters, no control characters".into());
     }
-    // A prefix rule allows anything after its words: judge it as a
-    // trailing-wildcard Bash rule.
     let as_bash = Rule {
         tool: "Bash".into(),
         spec: Some(format!(
@@ -827,7 +753,6 @@ pub fn codex_candidate(
     })
 }
 
-/// The `prefix_rule`s offered to Codex for `request`.
 pub fn propose_codex(request: &Request, anchors: &Anchors, repo: &Path) -> CodexProposal {
     let mut proposal = CodexProposal::default();
     if let Target::Command { command } = &request.target

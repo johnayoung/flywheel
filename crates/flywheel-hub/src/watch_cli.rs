@@ -1,7 +1,3 @@
-//! `fw hub watch add|ls|rm`: watches (see [`crate::watch`]) that wake an
-//! agent session with a queued prompt when the hub's event log matches a
-//! filter.
-
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::query_escape;
 use crate::util::{fail, print_json, str_field};
@@ -221,7 +217,6 @@ fn run(args: &WatchArgs, out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-/// `id  owner  filter  fired N, M events`, one line per watch.
 fn print_watches(out: &mut dyn Write, listed: &Value, conn: &Endpoint) {
     let watches = listed["watches"].as_array().cloned().unwrap_or_default();
     if watches.is_empty() {
@@ -288,7 +283,6 @@ fn print_watches(out: &mut dyn Write, listed: &Value, conn: &Endpoint) {
     }
 }
 
-/// A stored filter back as the words that make it.
 fn filter_text(filter: &Value) -> String {
     serde_json::from_value::<crate::eventlog::Filter>(filter.clone())
         .map(|f| f.to_string())

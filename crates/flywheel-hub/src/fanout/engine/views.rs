@@ -1,6 +1,3 @@
-//! Views: worktree state and staleness, the ranked board, removal and
-//! lookups the actions share.
-
 use super::{Fanouts, LIST_TREE_CACHE, TREE_CACHE, session_map, session_state};
 use crate::fanout::facts::{self, TreeState};
 use crate::fanout::{
@@ -13,7 +10,6 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 impl Fanouts {
-    /// A worktree's status, reused for `max_age`.
     fn tree(&self, dir: &Path, max_age: Duration) -> Result<TreeState, String> {
         if let Some((at, state)) = self.inner().trees.get(dir)
             && at.elapsed() < max_age
@@ -27,8 +23,6 @@ impl Fanouts {
         state
     }
 
-    /// Why `grade` no longer describes the worktree (`None`: it does).
-    /// `max_age`: how old a cached status read may be (`None`: read now).
     pub(crate) fn staleness(
         &self,
         candidate: &Candidate,
@@ -51,8 +45,6 @@ impl Fanouts {
         }
     }
 
-    /// Every fan-out, newest first, as summaries: no grader output (fetch
-    /// one board for it) and worktree reads reused for [`LIST_TREE_CACHE`].
     pub fn list(&self) -> Result<Vec<FanoutView>, HubError> {
         let hub = self.hub()?;
         let fanouts: Vec<Fanout> = hub.store().fanouts().to_vec();
@@ -70,12 +62,10 @@ impl Fanouts {
         Ok(views)
     }
 
-    /// One fan-out as stored.
     pub fn record(&self, id: &str) -> Result<Fanout, HubError> {
         Ok(self.hub()?.store().fanout(id)?.clone())
     }
 
-    /// Note a task file written from fan-out `id`.
     pub fn note_promotion(&self, id: &str, promotion: super::Promotion) -> Result<(), HubError> {
         let hub = self.hub()?;
         hub.store()
@@ -84,7 +74,6 @@ impl Fanouts {
         Ok(())
     }
 
-    /// One fan-out's board.
     pub fn view(&self, id: &str) -> Result<FanoutView, HubError> {
         let hub = self.hub()?;
         let fanout = hub.store().fanout(id)?.clone();
@@ -151,7 +140,6 @@ impl Fanouts {
                     agent: session.and_then(|s| s.agent.clone()),
                     session_state: session.map(|s| {
                         if s.record.state.is_running() && !s.record.runs_agent() {
-                            // Restored without its agent (a fresh shell).
                             "shell".to_owned()
                         } else {
                             session_state(&s.record.state).to_owned()
@@ -243,7 +231,6 @@ impl Fanouts {
         }
     }
 
-    /// Forget a fan-out (its sessions and worktrees stay).
     pub fn remove(&self, id: &str) -> Result<(), HubError> {
         let hub = self.hub()?;
         let removed = hub.store().remove_fanout(id)?;
@@ -257,9 +244,6 @@ impl Fanouts {
         Ok(())
     }
 
-    /// Someone looked at the board's grading of `graded_at` (the board's
-    /// `graded_at` when they opened it): it no longer needs you, unless a
-    /// later grading finished since. An earlier mark never undoes a later.
     pub fn seen(&self, id: &str, graded_at: chrono::DateTime<chrono::Utc>) -> Result<(), HubError> {
         let hub = self.hub()?;
         let changed = hub.store().update_fanout(id, |f| f.mark_seen(graded_at))?;

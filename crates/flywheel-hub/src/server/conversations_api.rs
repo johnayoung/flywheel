@@ -1,6 +1,3 @@
-//! A folder's past agent conversations, to resume in a new session; the
-//! Claude accounts a new session can launch with.
-
 use super::ApiQuery;
 use super::{ApiJson, ApiResult, AppState, blocking, error_response};
 use crate::agent::SessionKind;
@@ -23,8 +20,6 @@ pub(super) struct ConversationsQuery {
     limit: Option<usize>,
 }
 
-/// `{"conversations": [{"id","kind","modified","title"?,"prompt"?,
-/// "bytes","open_in"?}]}`, newest first.
 pub(super) async fn list(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -43,8 +38,6 @@ pub(super) async fn list(
     Ok(Json(json!({ "conversations": list })).into_response())
 }
 
-/// `{"accounts": [{"name","updated"}], "note"}`: names only, never
-/// tokens; `note` says what an account session lacks.
 pub(super) async fn accounts(State(app): State<AppState>) -> ApiResult<Response> {
     let hub = Arc::clone(&app.hub);
     let list = blocking(move || Ok(crate::accounts::list(hub.state_dir()))).await?;
@@ -70,8 +63,6 @@ fn account_error(e: &crate::accounts::AccountError) -> Response {
     error_response(status, &e.to_string())
 }
 
-/// Store a `claude setup-token` token as an account (`"replace":true`
-/// changes an existing one's): `{"name","updated"}`, never the token.
 pub(super) async fn add_account(
     State(app): State<AppState>,
     ApiJson(body): ApiJson<AccountBody>,
@@ -94,7 +85,6 @@ pub(super) async fn add_account(
     })
 }
 
-/// Delete an account (its sessions fail to relaunch until it is back).
 pub(super) async fn remove_account(
     State(app): State<AppState>,
     Path(name): Path<String>,

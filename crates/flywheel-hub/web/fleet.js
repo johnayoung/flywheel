@@ -1,48 +1,3 @@
-// flywheel hub: the Fleet board. Every agent session the hub has
-// telemetry for (its own, and the ones other hubs forward to it when it
-// is their collector), most urgent first: blocked, asking, failed, working, done,
-// idle, ended. One row a session: its status, who it is, what it is
-// doing, its declared plan's progress (observed counts when it declared
-// none: never an invented percentage), context, cost and rate limits,
-// errors, and when it last said anything.
-//
-// GET /api/telemetry/fleet pages this hub's board; each registered
-// machine (machines.js) is asked for its own sessions through the proxy,
-// the way search.js asks them, and a machine that does not answer is
-// named. While the sheet is open, `telemetry` pushes on the events
-// sockets update a row in place and the counts with it. A row opens the
-// session and its Work drawer (work.js), or the read-only Work sheet for
-// a session held only as telemetry.
-//
-// Runs the hub did not start (`fw hub capture install`: `claude -p`, SDK
-// runs, a plain terminal's session) are counted per batch below the
-// sessions: one row a batch (its launcher's, the hub session they ran
-// under, or outside the hub) with its runs' statuses and what they spent
-// against its budget; a batch row opens to list its runs.
-//
-// Lanes (the default view) place every session by what it needs from the
-// operator now: needs you, moving, waiting on time (rate limited, or a
-// long tool call), finished (nobody has looked since), idle; each lane
-// grouped by project, batches of captured runs as one card. They come
-// from GET /api/telemetry/lanes (the CLI's `fw hub fleet --lanes`), read
-// again on each push (at most every 1.5 s) and every 15 s.
-//
-// The header reads the build budget (GET /api/budget, `fw hub budget`):
-// build slots in use of the shared compile pool, the machine's CPU, I/O
-// wait, and free memory, and what bounds it; each workspace disk's use
-// and the last build sweep's reclaimed bytes; every 5 s while open.
-//
-// Map is the living map of a workspace's repo (GET /api/map, `fw hub
-// map`): its components by layer, derived from the code at HEAD, in a
-// frontier: each component in the column of the most advanced work on it
-// (claimed, changing, committed, reviewed), else on main. A component
-// with work names its sessions and opens the first; import cycles and
-// components two sessions change at once are listed below it.
-//
-// Insights say where time and money went (GET /api/telemetry/insights,
-// `fw hub insights`): per project, tool time by command, polling, what
-// keeps failing, files written again and again, and the context tax.
-// app-base.js creates it with its helpers.
 "use strict";
 
 window.FwHubFleet = function (ctx) {
@@ -60,21 +15,21 @@ window.FwHubFleet = function (ctx) {
   };
 
   const ui = {
-    filter: new Set(), // statuses shown (none: all)
-    sources: [], // this hub (machine: null), then each machine
-    rows: [], // { key, machine, snap }, most urgent first
-    batches: [], // { key, machine, batch }, the latest active first
-    opened: new Map(), // batch row key -> its runs' rows (null while loading)
+    filter: new Set(),
+    sources: [],
+    rows: [],
+    batches: [],
+    opened: new Map(),
     view: ["list", "insights", "work", "map"].includes(localStorage.getItem("fw-fleet-view")) ? localStorage.getItem("fw-fleet-view") : "lanes",
-    map: null, // the last map page
+    map: null,
     mapWorkspace: localStorage.getItem("fw-fleet-map-ws") || "",
-    insights: null, // the last insights page
+    insights: null,
     insightHours: 168,
-    lanes: null, // the last lanes page
+    lanes: null,
     lanesSeq: 0,
     lanesTimer: 0,
-    counts: new Map(), // status -> { sessions, cost }
-    copied: new Set(), // machines' hub ids this hub also holds rows of
+    counts: new Map(),
+    copied: new Set(),
     loading: false,
     error: "",
     seq: 0,
@@ -94,15 +49,11 @@ window.FwHubFleet = function (ctx) {
   const local = () => ui.sources.find((s) => !s.machine);
   const ownHost = () => (local() && local().host) || "";
 
-  // --- fetching ------------------------------------------------------------
-
   function query(machine, offset, limit, batch) {
     const p = new URLSearchParams({ hours: String(HOURS), limit: String(limit), offset: String(offset) });
     if (ui.filter.size) p.set("status", [...ui.filter].join(","));
     if (batch) p.set("batch", batch);
     else p.set("rollup", "1");
-    // A machine answers for the sessions that live on it; what it collects
-    // from other hubs is those hubs' to show.
     if (machine) p.set("host", "local");
     return `${machines.prefix(machine)}/api/telemetry/fleet?${p}`;
   }
@@ -120,8 +71,6 @@ window.FwHubFleet = function (ctx) {
     }
   }
 
-  // A machine's own sessions are shown from the machine (they can be
-  // attached there): this hub's copy of one, forwarded to it, is dropped.
   const machineHosts = () => new Set(ui.sources.filter((s) => s.machine && s.ok && s.host).map((s) => s.host));
 
   function bump(status, sessions, cost) {
@@ -133,7 +82,6 @@ window.FwHubFleet = function (ctx) {
 
   const sortRows = () => ui.rows.sort((a, b) => rank(a.snap.status) - rank(b.snap.status) || b.snap.last_ts - a.snap.last_ts || (a.key < b.key ? -1 : 1));
 
-  // Rows of `pages` (one per source) into the board; `more`: appended.
   function merge(pages, more) {
     if (!more) {
       ui.sources = pages.map((page) => ({ ...page, loaded: page.fetched }));
@@ -152,7 +100,6 @@ window.FwHubFleet = function (ctx) {
         }
       }
       ui.batches.sort((a, b) => b.batch.last_ts - a.batch.last_ts);
-      // An open batch's runs are read again with the board.
       for (const key of ui.opened.keys()) {
         const row = ui.batches.find((b) => b.key === key);
         if (row) openBatch(row, true);
@@ -200,7 +147,6 @@ window.FwHubFleet = function (ctx) {
       if (more) {
         pages = await Promise.all(ui.sources.filter((s) => s.ok && s.total > s.loaded).map((s) => ask(s.machine, s.loaded, PAGE)));
       } else {
-        // A reload keeps as many rows as were shown.
         const limit = (machine) => {
           const source = ui.sources.find((s) => s.machine === machine);
           return Math.min(PAGE_MAX, Math.max(PAGE, source ? source.loaded : 0));
@@ -222,8 +168,6 @@ window.FwHubFleet = function (ctx) {
 
   const hasMore = () => ui.sources.some((s) => s.ok && s.total > s.loaded);
 
-  // A change the rows held cannot place (a session outside the filter or
-  // past the loaded page): the board is read again, at most every 1.5 s.
   function reloadSoon() {
     if (ui.reload) return;
     ui.reload = setTimeout(() => {
@@ -232,10 +176,6 @@ window.FwHubFleet = function (ctx) {
     }, 1500);
   }
 
-  // --- a row ---------------------------------------------------------------
-
-  // The session of a row, when this browser can attach it: this hub's own,
-  // or the machine's.
   function knownSession(row) {
     const session = sessionById(row.snap.session);
     if (!session) return null;
@@ -271,8 +211,6 @@ window.FwHubFleet = function (ctx) {
     );
   }
 
-  // How it is tied to other sessions: what it continues, who opened it,
-  // where its work went on.
   function links(snap) {
     const name = (id) => {
       const known = sessionById(id);
@@ -320,7 +258,6 @@ window.FwHubFleet = function (ctx) {
         ),
       );
     }
-    // No declared plan: what was observed, nothing derived from it.
     return cell(
       "prog",
       el("span", { className: "fl-line fl-facts", textContent: plural(snap.turn_tools || 0, "call"), title: "Tool calls this turn (the agent declared no plan)" }),
@@ -376,8 +313,6 @@ window.FwHubFleet = function (ctx) {
       ),
     );
   }
-
-  // --- a batch of captured runs ------------------------------------------
 
   function batchName(row) {
     const batch = row.batch;
@@ -453,8 +388,6 @@ window.FwHubFleet = function (ctx) {
     return runs.map(renderRow);
   }
 
-  // Read one batch's runs (`again`: the board reloaded, keep what is shown
-  // until they arrive).
   async function openBatch(row, again) {
     if (!again) ui.opened.set(row.key, null);
     const seq = ui.seq;
@@ -480,8 +413,6 @@ window.FwHubFleet = function (ctx) {
     render();
   }
 
-  // A session this browser can attach opens, with its Work drawer; one held
-  // only as telemetry opens the read-only Work sheet over the board.
   async function follow(row) {
     const session = knownSession(row);
     if (session && session.live) {
@@ -497,8 +428,6 @@ window.FwHubFleet = function (ctx) {
       label: session ? session.name : row.snap.label || "",
     });
   }
-
-  // --- rendering -----------------------------------------------------------
 
   function renderFilters() {
     const shown = ORDER.filter((status) => (ui.counts.get(status) || {}).sessions > 0 || ui.filter.has(status));
@@ -546,9 +475,6 @@ window.FwHubFleet = function (ctx) {
       line.replaceChildren();
       return;
     }
-    // Hubs heard from: the ones this hub holds rows of, and each machine
-    // it holds none of.
-    // With every row here, the rows say it (a pushed row may be a new hub's).
     const hosts = !ui.filter.size && !hasMore()
       ? new Set(ui.rows.map((r) => r.snap.host)).size
       : (local().hosts || 0) + ui.sources.filter((s) => s.machine && s.ok && s.total > 0 && !ui.copied.has(s.host)).length;
@@ -662,8 +588,6 @@ window.FwHubFleet = function (ctx) {
     if (item) item.firstElementChild.focus({ preventScroll: true });
   }
 
-  // One row changed: it is redrawn where it stands, or moved to where its
-  // urgency now puts it; the rest of the list is left alone.
   function renderOne(row, removed) {
     renderFilters();
     renderSummary();
@@ -681,8 +605,6 @@ window.FwHubFleet = function (ctx) {
     if (!list.querySelector(".fl-head") || !ui.rows.length) render();
     else refocus(held);
   }
-
-  // --- lanes ---------------------------------------------------------------
 
   async function loadLanes() {
     const seq = ++ui.lanesSeq;
@@ -707,7 +629,6 @@ window.FwHubFleet = function (ctx) {
     }, 1500);
   }
 
-  // A batch card: its runs, in the list.
   function openBatchInList(batch) {
     ui.opened.set(`|${batch.host}|${batch.key}`, null);
     if (ui.view === "list") load(false);
@@ -775,8 +696,6 @@ window.FwHubFleet = function (ctx) {
     )));
   }
 
-  // --- insights ------------------------------------------------------------
-
   async function loadInsights() {
     const seq = ++ui.lanesSeq;
     try {
@@ -801,7 +720,6 @@ window.FwHubFleet = function (ctx) {
   const pctOf = (part, whole) => (whole > 0 ? Math.round((part / whole) * 100) : 0);
   const shapeName = (row) => row.shape || row.tool;
 
-  // One section: a heading, a note, and rows of cells.
   function section(title, note, head, rows) {
     if (!rows.length) return null;
     return el(
@@ -859,8 +777,6 @@ window.FwHubFleet = function (ctx) {
     );
   }
 
-  // --- workstreams ---------------------------------------------------------
-
   async function loadWork() {
     const seq = ++ui.lanesSeq;
     try {
@@ -884,7 +800,6 @@ window.FwHubFleet = function (ctx) {
     }, 1500);
   }
 
-  // What a member's branch shows: commits, their review, uncommitted files.
   function evidence(member) {
     const bits = [];
     if (member.branch) bits.push(member.branch);
@@ -953,11 +868,8 @@ window.FwHubFleet = function (ctx) {
     )));
   }
 
-  // --- map ---------------------------------------------------------------
-
   const STAGES = [["claimed", "Claimed"], ["changing", "Changing"], ["committed", "Committed"], ["reviewed", "Reviewed"], ["on-main", "On main"]];
 
-  // The workspace mapped: the one picked here, else the one last used.
   function mapTarget() {
     const { list: spaces, current } = mapWorkspaces();
     const git = spaces.filter((w) => (w.folders || []).some((f) => f.git));
@@ -1066,7 +978,6 @@ window.FwHubFleet = function (ctx) {
       const names = c.sessions.map((id) => (page.work.find((w) => w.session === id) || { name: id }).name);
       notes.push(el("li", { className: "fl-map-note alert", textContent: `${c.component} is changed by ${names.join(" and ")} at once` }));
     }
-    // Drift: what each session's commits did to the structure.
     for (const w of page.work) {
       const d = w.drift;
       if (!d) continue;
@@ -1118,9 +1029,6 @@ window.FwHubFleet = function (ctx) {
     render();
   }
 
-  // --- live ----------------------------------------------------------------
-
-  // A `telemetry` push (this hub's, or `machine`'s) while the board is open.
   function onSnapshot(snap, machine) {
     if (!dialog.open || !snap || typeof snap !== "object" || !snap.session) return;
     if (ui.view === "lanes") {
@@ -1136,20 +1044,17 @@ window.FwHubFleet = function (ctx) {
     const source = ui.sources.find((s) => s.machine === (machine || null));
     if (!source) return;
     if (!source.ok) {
-      // The machine is back: what the board missed of it is fetched.
       reloadSoon();
       return;
     }
     if (machine ? snap.host !== source.host : machineHosts().has(snap.host)) return;
     if (snap.links && snap.links.captured) {
-      // A captured run is counted in its batch: the rollups are read again.
       reloadSoon();
       return;
     }
     const key = keyOf(machine, snap);
     const at = ui.rows.findIndex((r) => r.key === key);
     if (at < 0) {
-      // Unknown here: new, or one the filter or the page kept out.
       if (ui.filter.size || hasMore()) {
         reloadSoon();
         return;
@@ -1179,12 +1084,9 @@ window.FwHubFleet = function (ctx) {
     renderOne(row, false);
   }
 
-  // A machine's events socket (re)opened: a board that missed it asks again.
   function onMachine(name) {
     if (dialog.open && ui.sources.some((s) => s.machine === name && !s.ok)) load(false);
   }
-
-  // --- the build budget ----------------------------------------------------
 
   const budgetLine = $("#fl-budget");
   let budgetSeq = 0;
@@ -1195,7 +1097,6 @@ window.FwHubFleet = function (ctx) {
     try {
       view = await rawApi("GET", "/api/budget");
     } catch (_) {
-      // A hub from before the budget: no readout.
       if (seq === budgetSeq) budgetLine.hidden = true;
       return;
     }
@@ -1237,8 +1138,6 @@ window.FwHubFleet = function (ctx) {
     budgetLine.hidden = false;
   }
 
-  // --- open / close --------------------------------------------------------
-
   function open() {
     if (ctx.onOpen) ctx.onOpen();
     document.body.classList.remove("side-open");
@@ -1268,11 +1167,8 @@ window.FwHubFleet = function (ctx) {
       if (ui.view !== "map") parts.tick(ui.view === "lanes" ? board : ui.view === "work" ? work : list);
       ticks += 1;
       if (ticks % 5 === 0) loadBudget();
-      // A tool call becomes a wait with time alone.
       if (ui.view === "lanes" && ticks % 15 === 0) loadLanes();
-      // Commits and reviews land without a telemetry push.
       if (ui.view === "work" && ticks % 15 === 0) loadWork();
-      // Work moves on the map with commits and edits: read it again.
       if (ui.view === "map" && ticks % 20 === 0) loadMap();
     }, 1000);
   }
@@ -1282,7 +1178,6 @@ window.FwHubFleet = function (ctx) {
   }
 
   dialog.addEventListener("close", () => {
-    // Closed and opened again at once: the open board keeps its timers.
     if (dialog.open) return;
     ui.seq++;
     ui.loading = false;

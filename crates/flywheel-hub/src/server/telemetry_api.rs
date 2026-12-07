@@ -1,29 +1,3 @@
-//! Session telemetry over HTTP (see [`crate::telemetry`]).
-//!
-//! What agent sessions send, authenticated by the session's own report
-//! secret in [`crate::agent::SECRET_HEADER`] (no login, no cookie; these
-//! two routes sit outside the origin guard, whose business is browsers):
-//!
-//! * `POST /api/telemetry/hook`: one Claude Code hook's JSON. An empty
-//!   200 tells Claude Code the hook passed; the hub never blocks a tool.
-//! * `POST /api/telemetry/mcp`: the agent tools (an MCP server).
-//! * `POST /api/telemetry/capture`: a hook of a run the hub did not start,
-//!   with the capture token (see [`crate::hub`]'s capture).
-//!
-//! What the UI, the CLI, and other hubs read and write, with the hub's
-//! credential (a peer's included):
-//!
-//! * `GET /api/telemetry/fleet`: the fleet board, one page.
-//! * `GET /api/telemetry/lanes`: the fleet in lanes (needs you, moving,
-//!   waiting on time, finished, idle), grouped by project.
-//! * `GET /api/telemetry/insights`: where time and money went.
-//! * `GET /api/telemetry/sessions/{id}`: one session in full.
-//! * `GET /api/telemetry/sessions/{id}/events`: its event log, paged.
-//! * `GET /api/telemetry/capture/hooks`: the user-level hooks
-//!   `fw hub capture install` writes.
-//! * `POST /api/telemetry/batch`: another hub's events (a collector's
-//!   intake; see [`crate::telemetry::forward`]).
-
 use super::{ApiQuery, AppState, BodyBound, error_response};
 use crate::agent::{BATCH_HEADER, BUDGET_HEADER, CAPTURE_HEADER, SECRET_HEADER, SESSION_HEADER};
 use crate::hub::{CaptureFrom, CaptureRefused};
@@ -38,21 +12,16 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// What an agent may send in one request: a hook's payload carries the
-/// tool's whole output (it is cut down before it is kept).
 pub(super) const AGENT_BODY: BodyBound = BodyBound {
     limit: 8 * 1024 * 1024,
     timeout: Duration::from_secs(10),
 };
-/// The most one batch may be on the wire, and inflated.
 pub(super) const BATCH_WIRE_MAX: usize = 8 * 1024 * 1024;
 const BATCH_INFLATED_MAX: usize = 64 * 1024 * 1024;
-/// The fleet board looks back this far unless asked (hours).
 const DEFAULT_FLEET_HOURS: i64 = 24;
 const DEFAULT_FLEET_LIMIT: usize = 200;
 const DEFAULT_EVENTS_LIMIT: usize = 200;
 
-/// The session and secret an agent's request names itself with.
 fn agent_of(headers: &HeaderMap) -> Option<(String, String)> {
     let value = |name: &str| {
         headers
@@ -81,11 +50,9 @@ pub(super) async fn hook(State(app): State<AppState>, headers: HeaderMap, body: 
         return error_response(StatusCode::BAD_REQUEST, "the hook payload is not JSON");
     };
     let hub = Arc::clone(&app.hub);
-    // Off the async workers: a report reads transcripts and saves state.
     let handled =
         tokio::task::spawn_blocking(move || hub.hook_report(&session, &secret, payload)).await;
     match handled {
-        // No body: Claude Code reads an empty 2xx as "the hook passed".
         Ok(Ok(())) => StatusCode::OK.into_response(),
         Ok(Err(message)) => error_response(StatusCode::FORBIDDEN, &message),
         Err(join) => error_response(
@@ -124,7 +91,6 @@ pub(super) async fn capture(
         budget: value(BUDGET_HEADER),
     };
     let hub = Arc::clone(&app.hub);
-    // Off the async workers: pricing a run reads its transcript.
     let handled =
         tokio::task::spawn_blocking(move || hub.capture_report(&token, from, payload)).await;
     match handled {
@@ -184,27 +150,21 @@ pub(super) async fn progress_tool(
         machines: Arc::clone(&app.machines),
         session,
     };
-    // The acting tools take the hub's locks: off the async runtime.
     let answered = tokio::task::spawn_blocking(move || mcp::answer_body(&message, &host)).await;
     match answered {
         Ok(Some(answer)) => Json(answer).into_response(),
-        // Notifications only: accepted, nothing to say.
         Ok(None) => StatusCode::ACCEPTED.into_response(),
         Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "the tool call failed"),
     }
 }
 
-/// The hub, as the session calling a tool sees it.
 struct AgentHost {
     hub: Arc<crate::hub::Hub>,
-    /// Other hubs: a lead's children there, a child's lead there.
     machines: Arc<crate::machines::Machines>,
     session: String,
 }
 
 impl AgentHost {
-    /// A note on `account`'s quota after a start under it (` Note:
-    /// ...`), or nothing.
     fn quota_note(&self, account: Option<&str>) -> String {
         let caller = self.hub.store().session(&self.session).ok().cloned();
         caller
@@ -279,8 +239,6 @@ impl mcp::Host for AgentHost {
     }
 
     fn session_status(&self, to: &str) -> Result<String, String> {
-        // A child it started on another machine first: a session here
-        // with the same name is someone else's.
         if let Some(remote) =
             super::remote_agents::status_child(&self.hub, &self.machines, &self.session, to)
         {
@@ -548,19 +506,13 @@ impl mcp::Host for AgentHost {
 
 #[derive(Deserialize, Default)]
 pub(super) struct FleetParams {
-    /// Comma-separated statuses (`blocked,working`); empty: all.
     status: Option<String>,
-    /// One hub's sessions only (its hub id; `local`: this hub's).
     host: Option<String>,
-    /// Sessions with an event in the last N hours (`0`: any age).
     hours: Option<String>,
     limit: Option<String>,
     offset: Option<String>,
-    /// `1`: captured runs are counted in their rollups, not listed.
     rollup: Option<String>,
-    /// Only one rollup's runs (its key).
     batch: Option<String>,
-    /// Label terms, comma-separated (`team=web,pr`).
     label: Option<String>,
 }
 
@@ -574,7 +526,6 @@ fn number<T: std::str::FromStr>(raw: Option<&str>, name: &str) -> Result<Option<
     }
 }
 
-/// The hub id a `host` parameter names (`local` and nothing: this hub).
 fn host_of(app: &AppState, raw: Option<&str>) -> Option<String> {
     match raw.map(str::trim).filter(|h| !h.is_empty()) {
         None => None,
@@ -644,7 +595,6 @@ pub(super) async fn fleet(
     };
     match read(fleet).await {
         Ok(page) => Json(json!({
-            // This hub's id: the `host` of the sessions it owns.
             "host": own,
             "now": crate::telemetry::now_ms(),
             "sessions": page.sessions,
@@ -658,15 +608,12 @@ pub(super) async fn fleet(
     }
 }
 
-/// Insights look back this far unless asked (hours): a week.
 const DEFAULT_INSIGHTS_HOURS: i64 = 7 * 24;
 
 #[derive(Deserialize, Default)]
 pub(super) struct InsightsParams {
     host: Option<String>,
-    /// The last N hours (`0`: everything kept).
     hours: Option<String>,
-    /// One project only.
     project: Option<String>,
 }
 
@@ -703,7 +650,6 @@ pub(super) async fn insights(
 #[derive(Deserialize, Default)]
 pub(super) struct LanesParams {
     host: Option<String>,
-    /// Sessions with an event in the last N hours (`0`: any age).
     hours: Option<String>,
 }
 
@@ -733,9 +679,6 @@ pub(super) async fn lanes(
     }
 }
 
-/// `GET /api/workstreams`: every agent session on this hub, by
-/// workstream (a lead and everyone under it), each with a headline built
-/// from what the hub witnessed (see [`crate::workstreams`]).
 pub(super) async fn workstreams(State(app): State<AppState>) -> Response {
     let hub = Arc::clone(&app.hub);
     match tokio::task::spawn_blocking(move || hub.workstreams()).await {
@@ -755,8 +698,6 @@ pub(super) struct MapParams {
     folder: Option<usize>,
 }
 
-/// `GET /api/map?workspace=ID[&folder=N]`: the living map of a
-/// workspace folder's repo (see [`crate::hub::map`]).
 pub(super) async fn map(
     State(app): State<AppState>,
     ApiQuery(params): ApiQuery<MapParams>,
@@ -772,10 +713,8 @@ pub(super) async fn map(
 #[derive(Deserialize, Default)]
 pub(super) struct SessionParams {
     host: Option<String>,
-    /// Events after this `seq`.
     after: Option<String>,
     limit: Option<String>,
-    /// `1`: the newest `limit` events instead of the oldest after `after`.
     newest: Option<String>,
 }
 
@@ -823,8 +762,6 @@ pub(super) async fn events(
     let telemetry = Arc::clone(app.hub.telemetry());
     match read(move || telemetry.events(host.as_deref(), &id, after, limit, newest)).await {
         Ok(events) => {
-            // Each call carries the kind of work it is (the live map's
-            // station; see `telemetry::station`).
             let events: Vec<Value> = events
                 .into_iter()
                 .map(|event| {
@@ -848,8 +785,6 @@ pub(super) async fn events(
     }
 }
 
-/// GET /api/telemetry/sessions/{id}/turns: the session's newest turns,
-/// each folded into where its time went, what it touched, and how it ended.
 pub(super) async fn turns(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -875,7 +810,6 @@ pub(super) async fn turns(
     }
 }
 
-/// Turns a turns read gives by default.
 const DEFAULT_TURNS: usize = 20;
 
 pub(super) async fn batch(
@@ -894,7 +828,6 @@ pub(super) async fn batch(
         let bad = |e: String| (StatusCode::BAD_REQUEST, e);
         let events = forward::decode(&body, deflated, BATCH_INFLATED_MAX).map_err(bad)?;
         let received = events.len();
-        // A peer's events name only hubs no other peer reports for.
         if let Some(axum::Extension(peer)) = &peer {
             let mut hosts: Vec<String> = events.iter().map(|e| e.host.clone()).collect();
             hosts.sort_unstable();

@@ -1,10 +1,3 @@
-//! Leases on the hub (see [`crate::leases`] for the rules): one
-//! [`Book`] under a lock, every change written through to `coord.db`
-//! (so leases and waits outlive a restart), logged as `lease.*` events,
-//! and told: a blocked caller wakes on a condition variable (never a poll),
-//! and a wait that outlived its call is granted as a prompt to its
-//! session.
-
 use super::{Hub, HubError};
 use crate::leases::{Acquired, Ask, Book, Change, Gone, Holder, Lease, MAX_BLOCK_SECS, Waiter};
 use crate::sqlite_store::LazyDb;
@@ -16,10 +9,8 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-/// The lease store's file in the state dir.
 pub const COORD_FILE: &str = "coord.db";
 const SCHEMA: i64 = 1;
-/// How often the hub looks for leases whose time is up.
 const TICK: Duration = Duration::from_millis(500);
 
 fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
@@ -39,65 +30,41 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// The hub's leases.
 pub struct LeaseRuntime {
     book: Mutex<Book>,
     changed: Condvar,
     db: LazyDb,
-    /// Order waits were queued in (their place in line across a restart).
     seq: Mutex<i64>,
-    /// Leases held past their stuck threshold while someone waits, as
-    /// last looked at (see [`Hub::stuck_tick`]).
     stuck: Mutex<StuckLook>,
 }
 
-/// The stuck-holder look: what it found, and what it remembers between
-/// looks.
 #[derive(Debug, Default)]
 struct StuckLook {
-    /// When it last looked (unix ms).
     at: i64,
     found: Vec<Stuck>,
-    /// Typical holds per resource (its p90, ms) and when they were read.
     typical: Option<(i64, std::collections::HashMap<String, i64>)>,
-    /// Leases already told of (`lease.stuck` logged once each).
     told: std::collections::HashSet<String>,
-    /// Leases the operator chose to keep waiting on: not stuck again
-    /// before (unix ms).
     kept: std::collections::HashMap<String, i64>,
 }
 
-/// A lease held past its stuck threshold while someone waits for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Stuck {
     pub lease: Lease,
-    /// How long it has been held (ms).
     pub held_ms: i64,
-    /// Held this long while someone waits, it reads as stuck (ms).
     pub threshold_ms: i64,
-    /// The resource's typical (p90) hold, when its history says (ms).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub typical_ms: Option<i64>,
-    /// The holder in words.
     pub holder: String,
-    /// What the holder's process is doing: its process tree, one line
-    /// each (a process on this machine).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub doing: Vec<String>,
-    /// Who waits, in words, first in line first.
     pub waiting: Vec<String>,
-    /// The sessions that wait (ids).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub waiting_sessions: Vec<String>,
 }
 
-/// How often the hub looks for stuck holders (ms).
 pub const STUCK_LOOK_MS: i64 = 5_000;
-/// How often it reads the typical holds again (ms).
 const TYPICAL_READ_MS: i64 = 5 * 60 * 1000;
-/// Released holds read for the typical ones.
 const TYPICAL_SAMPLES: usize = 2000;
-/// Lines of a stuck holder's process tree kept.
 const DOING_LINES: usize = 12;
 
 impl std::fmt::Debug for LeaseRuntime {
@@ -107,8 +74,6 @@ impl std::fmt::Debug for LeaseRuntime {
 }
 
 impl LeaseRuntime {
-    /// Leases kept in `state_dir`, loaded now (a file that cannot be read
-    /// leaves the book empty and says why).
     pub fn open(state_dir: &Path) -> Self {
         let db = LazyDb::new(state_dir.join(COORD_FILE), SCHEMA, migrate);
         let loaded = db.with(|conn| {
@@ -157,7 +122,6 @@ impl LeaseRuntime {
         self.book.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Write `changes` through to the store.
     fn persist(&self, changes: &[Change]) {
         if changes.is_empty() {
             return;
@@ -195,7 +159,6 @@ impl LeaseRuntime {
         }
     }
 
-    /// A waiter changed in place (its wake flag).
     fn persist_waiter(&self, waiter: &Waiter) {
         let written = self.db.with(|conn| {
             conn.execute(
@@ -221,17 +184,14 @@ fn json<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
 
-/// Every lease and wait, as the API and `list` show them.
 #[derive(Debug, Clone, Serialize)]
 pub struct LeaseView {
     pub leases: Vec<Lease>,
     pub waiters: Vec<Waiter>,
-    /// Those of them held past their stuck threshold while someone waits.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stuck: Vec<Stuck>,
 }
 
-/// What an acquire answered, after any wait in the call.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Outcome {
@@ -241,14 +201,11 @@ pub enum Outcome {
     Renewed {
         lease: Lease,
     },
-    /// In line: the grant is collected by its waiter id (or, for a
-    /// session, arrives as a prompt when `wake`).
     Waiting {
         waiter: Waiter,
         place: usize,
         holders: Vec<Lease>,
     },
-    /// Not free, and the ask would not wait.
     Busy {
         holders: Vec<Lease>,
     },
@@ -259,10 +216,6 @@ impl Hub {
         &self.leases
     }
 
-    /// Ask for a lease, waiting in the call at most `block_secs`
-    /// ([`MAX_BLOCK_SECS`] at most). A session's ask still in line after
-    /// that is granted as a prompt (`wake`); any other holder collects
-    /// it with [`Hub::lease_collect`].
     pub fn lease_acquire(&self, ask: Ask, block_secs: u32) -> Result<Outcome, HubError> {
         if let Some(session) = ask.holder.session() {
             let record = self.store().session(session)?.clone();
@@ -302,14 +255,9 @@ impl Hub {
         match self.lease_wait(&waiter.id, block) {
             Ok(Some(lease)) => return Ok(Outcome::Granted { lease }),
             Ok(None) => {}
-            // Out of line without a grant. When the whole wait was this
-            // call's, that is its deadline passing: the expiry tick may get
-            // there before the call's own wait ends (or even starts, when
-            // saving the ask was slow). Not free, not an error.
             Err(_) if whole_wait_in_call => {}
             Err(e) => return Err(e),
         }
-        // Its whole wait was in the call: out of line, not granted.
         if whole_wait_in_call {
             let _ = self.lease_cancel_wait(None, &waiter.id);
             if let Some(lease) = runtime.book().collect(&waiter.id) {
@@ -319,8 +267,6 @@ impl Hub {
                 holders: runtime.book().holders(&waiter.resource),
             });
         }
-        // Still in line after the call's wait: a session's grant becomes a
-        // prompt.
         let waiter = if wants_wake {
             let marked = runtime.book().set_wake(&waiter.id);
             match marked {
@@ -328,7 +274,6 @@ impl Hub {
                     runtime.persist_waiter(&waiter);
                     waiter
                 }
-                // Granted or gone in between.
                 None => {
                     return match runtime.book().collect(&waiter.id) {
                         Some(lease) => Ok(Outcome::Granted { lease }),
@@ -359,7 +304,6 @@ impl Hub {
         })
     }
 
-    /// The `lease` agent tool, for agent session `caller`.
     pub fn agent_lease(
         &self,
         caller: &str,
@@ -444,7 +388,6 @@ impl Hub {
                     .clone()
                     .or_else(|| args.resource.clone())
                     .ok_or_else(|| StateError::Invalid("release needs resource or lease".into()))?;
-                // A wait of mine on that resource goes too.
                 if let Ok(resource) = crate::leases::validate_resource(&reference) {
                     let waits: Vec<String> = self
                         .leases(Some(&resource))
@@ -500,7 +443,6 @@ impl Hub {
         }
     }
 
-    /// A holder in words: a session by name.
     fn holder_name(&self, holder: &Holder) -> String {
         let name = |id: &str| {
             self.store()
@@ -518,7 +460,6 @@ impl Hub {
         }
     }
 
-    /// One lease in words.
     fn lease_line(&self, lease: &Lease) -> String {
         format!(
             "{} {} {} ({}, {} held, {} left{})",
@@ -536,9 +477,6 @@ impl Hub {
         )
     }
 
-    /// Wait up to `secs` for waiter `id`'s grant (its lease), on the
-    /// condition variable; `None` while it still waits; an error once it
-    /// is out of line without one.
     pub fn lease_wait(&self, id: &str, secs: u32) -> Result<Option<Lease>, HubError> {
         let runtime = self.lease_runtime();
         let deadline = std::time::Instant::now() + Duration::from_secs(u64::from(secs));
@@ -565,9 +503,6 @@ impl Hub {
         }
     }
 
-    /// Release lease `reference` (an id, a unique id prefix, or a resource
-    /// `by` holds). `by`: the holder asking, or (`None`) the operator;
-    /// `break_it`: the operator ending someone else's lease.
     pub fn lease_release(
         &self,
         by: Option<&Holder>,
@@ -630,7 +565,6 @@ impl Hub {
         ended.ok_or_else(|| StateError::NotFound(format!("a lease {reference:?}")).into())
     }
 
-    /// Take back wait `id` (its holder, or the operator).
     pub fn lease_cancel_wait(&self, by: Option<&Holder>, id: &str) -> Result<Waiter, HubError> {
         let runtime = self.lease_runtime();
         let changes = {
@@ -653,8 +587,6 @@ impl Hub {
         waiter.ok_or_else(|| StateError::NotFound(format!("lease wait {id}")).into())
     }
 
-    /// Whether agent session `caller` owns the session `holder` belongs to
-    /// (a lead releasing its worker's lease).
     fn owns_lease_holder(&self, caller: &str, holder: &Holder) -> bool {
         let Some(session) = holder.session() else {
             return false;
@@ -665,7 +597,6 @@ impl Hub {
         })
     }
 
-    /// Every lease and wait (`resource`: only its).
     pub fn leases(&self, resource: Option<&str>) -> LeaseView {
         let stuck = self
             .stuck_leases()
@@ -689,7 +620,6 @@ impl Hub {
         }
     }
 
-    /// The leases and waits session `id` (or a process of it) has.
     pub fn leases_of(&self, id: &str) -> LeaseView {
         let stuck = self
             .stuck_leases()
@@ -714,8 +644,6 @@ impl Hub {
         }
     }
 
-    /// Session `id` ended (exited for good, or was removed): its leases
-    /// and waits go.
     pub(crate) fn drop_leases_of(&self, id: &str) {
         let changes = self
             .lease_runtime()
@@ -724,8 +652,6 @@ impl Hub {
         self.lease_changed(changes);
     }
 
-    /// One look: time that ran out, and processes on this machine that
-    /// exited.
     pub(crate) fn lease_tick(&self) {
         let host = crate::machines::host_name();
         let now = now_ms();
@@ -735,7 +661,6 @@ impl Hub {
             changes.extend(book.drop_holders(|h| process_gone(h, &host), now));
             changes
         };
-        // Sessions that are gone (removed while the hub was down).
         let gone: Vec<String> = {
             let book = self.lease_runtime().book();
             let store = self.store();
@@ -743,8 +668,6 @@ impl Hub {
                 .map(|l| &l.holder)
                 .chain(book.waiters().map(|w| &w.holder))
                 .filter_map(Holder::session)
-                // Removed (an exit drops them where it happens; a hub
-                // stop keeps them for the session's restore).
                 .filter(|s| store.session(s).is_err())
                 .map(str::to_owned)
                 .collect()
@@ -760,17 +683,10 @@ impl Hub {
         self.stuck_tick(now);
     }
 
-    /// The leases held past their stuck threshold while someone waits, as
-    /// last looked at.
     pub fn stuck_leases(&self) -> Vec<Stuck> {
         self.lease_runtime().stuck().found.clone()
     }
 
-    /// Every [`STUCK_LOOK_MS`]: find the leases held past their resource's
-    /// stuck threshold (see [`crate::leases::stuck_after`], from the
-    /// typical holds in the event log) while someone waits, describe each
-    /// holder's process, and log `lease.stuck` once per lease in each
-    /// waiting session's log (a lead's watch on its children sees it).
     fn stuck_tick(&self, now: i64) {
         let runtime = self.lease_runtime();
         let typical = {
@@ -877,8 +793,6 @@ impl Hub {
         self.emit(super::HubEvent::Sessions);
     }
 
-    /// The typical (p90) hold per resource, from the event log's released
-    /// leases; resources with too few say nothing.
     fn typical_holds(&self) -> std::collections::HashMap<String, i64> {
         let mut by: std::collections::HashMap<String, Vec<i64>> = Default::default();
         match self.telemetry().lease_holds(TYPICAL_SAMPLES) {
@@ -894,10 +808,6 @@ impl Hub {
             .collect()
     }
 
-    /// The operator's answer to stuck lease `id`: `release` breaks it and
-    /// signals its holder's process group (SIGTERM; a process on this
-    /// machine, never the hub's own group); `keep waiting` leaves it be
-    /// for another threshold.
     pub fn answer_stuck_lease(&self, id: &str, answer: &str) -> Result<String, HubError> {
         let stuck = self
             .stuck_leases()
@@ -964,7 +874,6 @@ impl Hub {
         self.emit(super::HubEvent::Sessions);
     }
 
-    /// Write, log, and tell `changes`.
     fn lease_changed(&self, changes: Vec<Change>) {
         if changes.is_empty() {
             return;
@@ -1009,8 +918,6 @@ impl Hub {
         self.emit(super::HubEvent::Sessions);
     }
 
-    /// A long wait was granted: its session hears it as its next prompt
-    /// (priority; a later grant on the same resource replaces it unread).
     fn lease_wake(&self, waiter: &Waiter, lease: &Lease) {
         let Holder::Session { id } = &waiter.holder else {
             return;
@@ -1039,7 +946,6 @@ impl Hub {
         }
     }
 
-    /// Tell a session its lease ended without it releasing it.
     fn lease_tell(&self, id: &str, lease: &Lease, why: Gone) {
         let text = format!(
             "From the flywheel hub: your lease {} on {} {}. Ask again (lease action acquire) \
@@ -1061,7 +967,6 @@ impl Hub {
         }
     }
 
-    /// Look at leases every [`TICK`] (its own thread).
     pub(crate) fn start_leases(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         let spawned = std::thread::Builder::new()
@@ -1086,10 +991,6 @@ impl Hub {
     }
 }
 
-/// The holder keys `holder` runs inside: for a process on this machine
-/// (`host`), its ancestor processes. One of them holding what it asks for
-/// makes the ask re-entrant. (A session holding it is not: the session
-/// may release it while a process it started in the background waits.)
 fn within(holder: &Holder, host: &str) -> Vec<String> {
     match holder {
         Holder::Process {
@@ -1102,11 +1003,8 @@ fn within(holder: &Holder, host: &str) -> Vec<String> {
     }
 }
 
-/// SIGTERM to process `pid`'s group (its own when the group is the
-/// hub's, or init's): the group signalled, if any.
 #[cfg(windows)]
 fn signal_group(pid: u32) -> Option<i32> {
-    // No process groups: the process and everything it started.
     crate::sys::terminate_tree(pid)
         .then(|| i32::try_from(pid).ok())
         .flatten()
@@ -1126,8 +1024,6 @@ fn signal_group(pid: u32) -> Option<i32> {
     }
 }
 
-/// A process holder on this machine that is no longer running (or whose
-/// pid now belongs to another process).
 fn process_gone(holder: &Holder, host: &str) -> bool {
     let Holder::Process {
         host: theirs,
@@ -1150,11 +1046,8 @@ fn process_gone(holder: &Holder, host: &str) -> bool {
     }
 }
 
-/// A process's start time (clock ticks since boot), on Linux.
 pub fn process_start(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // Field 22; the command (field 2) may hold spaces, so count from
-    // after its closing parenthesis.
     let rest = &stat[stat.rfind(')')? + 2..];
     rest.split_whitespace().nth(19)?.parse().ok()
 }

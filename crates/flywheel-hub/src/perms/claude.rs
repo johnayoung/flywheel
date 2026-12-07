@@ -1,7 +1,3 @@
-//! Claude Code's settings files for one folder, highest precedence first
-//! (managed > command line > local > project > user), the permission rules
-//! each holds, and the hub's writes to the three a user owns.
-
 use super::{Env, Folder};
 use super::{edit, rule};
 use crate::review::runner;
@@ -9,20 +5,13 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Largest settings file read.
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 
-/// The files the hub may write a rule to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum File {
-    /// `.claude/settings.local.json` at the repo's main checkout (where
-    /// Claude Code keeps it): yours, usually git-ignored. The default.
     Local,
-    /// `.claude/settings.json` in the folder: shared once committed.
     Project,
-    /// `~/.claude/settings.json`: every project on this machine. Written
-    /// only when asked for by name.
     User,
 }
 
@@ -46,7 +35,6 @@ impl File {
         }
     }
 
-    /// Where it is for `folder`.
     pub fn path(self, folder: &Folder, env: &Env) -> PathBuf {
         match self {
             Self::Local => folder.local_root(env).join(".claude/settings.local.json"),
@@ -55,7 +43,6 @@ impl File {
         }
     }
 
-    /// Who a rule in it reaches.
     pub fn reach(self, folder: &Folder, env: &Env) -> String {
         match self {
             Self::Local => format!(
@@ -76,17 +63,13 @@ impl File {
     }
 }
 
-/// One settings source and the permission rules in it.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Source {
-    /// `managed`, `command line`, `local`, `project`, `user`.
     pub scope: &'static str,
-    /// What it is (`managed-settings.json`, `legacy local`, ...).
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
     pub exists: bool,
-    /// It could not be read (or parsed): Claude Code skips it too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub allow: Vec<String>,
@@ -96,33 +79,23 @@ pub struct Source {
     pub default_mode: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub additional_directories: Vec<String>,
-    /// The hub may write to it (`local`, `project`, `user`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<File>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
-    /// Allow rules here that a deny or ask rule (in any source) overrides
-    /// whole: they never stop a prompt.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub overridden: Vec<Override>,
 }
 
-/// An allow rule a deny or ask rule overrides: Claude Code checks deny,
-/// then ask, then allow, whatever file each is in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Override {
-    /// The allow rule.
     pub rule: String,
-    /// The rule that wins.
     pub by: String,
-    /// `deny` or `ask`.
     pub decision: &'static str,
-    /// The source the winning rule is in.
     pub scope: &'static str,
 }
 
 impl Override {
-    /// "deny rule Bash(x *) (project) overrides it: the agent is refused".
     pub fn text(&self) -> String {
         format!(
             "the {} rule {} ({}) overrides {}: {}",
@@ -139,8 +112,6 @@ impl Override {
     }
 }
 
-/// The deny or ask rule that overrides allow rule `allow`, if any (deny
-/// first, as Claude Code checks them).
 pub fn overriding(sources: &[Source], allow: &str, anchors: &rule::Anchors) -> Option<Override> {
     let allow_rule = rule::Rule::parse_any(allow)?;
     for decision in ["deny", "ask"] {
@@ -167,7 +138,6 @@ pub fn overriding(sources: &[Source], allow: &str, anchors: &rule::Anchors) -> O
     None
 }
 
-/// Mark every source's overridden allow rules.
 pub fn mark_overridden(sources: &mut [Source], anchors: &rule::Anchors) {
     let marks: Vec<Vec<Override>> = sources
         .iter()
@@ -195,7 +165,6 @@ fn strings(value: Option<&serde_json::Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Read a settings file into `source`.
 fn read_into(source: &mut Source, path: &Path) -> Option<serde_json::Value> {
     source.path = Some(path.to_path_buf());
     let meta = match std::fs::metadata(path) {
@@ -241,9 +210,6 @@ fn read_into(source: &mut Source, path: &Path) -> Option<serde_json::Value> {
     Some(value)
 }
 
-/// Every settings source for a session in `folder`, highest precedence
-/// first. `launch_mode`: the session's `--permission-mode`; `session`: the
-/// view is for a hub session (its command-line source is shown).
 pub fn sources(
     folder: &Folder,
     env: &Env,
@@ -252,8 +218,6 @@ pub fn sources(
 ) -> (Vec<Source>, bool) {
     let mut out = Vec::new();
     let mut managed_only = false;
-    // Managed: managed-settings.json, then managed-settings.d/*.json in
-    // name order.
     let mut managed_files = vec![env.managed_dir.join("managed-settings.json")];
     if let Ok(entries) = std::fs::read_dir(env.managed_dir.join("managed-settings.d")) {
         let mut names: Vec<PathBuf> = entries
@@ -326,8 +290,6 @@ pub fn sources(
     };
     read_into(&mut local, &local_path);
     out.push(local);
-    // Before 2.1.211 the local file stayed in the starting directory;
-    // one left there is still read.
     let legacy = folder.dir.join(".claude/settings.local.json");
     if legacy != local_path && legacy.exists() {
         let mut source = Source {
@@ -382,7 +344,6 @@ pub fn sources(
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Run git in `dir`; `Some(exit code)` (None: could not run it).
 fn git_code(dir: &Path, args: &[&str]) -> Option<i32> {
     let output = runner::run(&runner::Spec {
         program: "git",
@@ -399,10 +360,7 @@ fn git_code(dir: &Path, args: &[&str]) -> Option<i32> {
     output.code
 }
 
-/// Whether git tracks `path`, and whether it ignores it (`None`: not in a
-/// git repository, or git could not tell).
 pub fn git_state(path: &Path) -> (Option<bool>, Option<bool>) {
-    // The nearest existing directory: the file and `.claude` may not exist.
     let mut dir = path.parent();
     while let Some(d) = dir {
         if d.is_dir() {
@@ -426,7 +384,6 @@ pub fn git_state(path: &Path) -> (Option<bool>, Option<bool>) {
     (tracked, ignored)
 }
 
-/// A file the hub can write, as the UI offers it.
 #[derive(Debug, Clone, Serialize)]
 pub struct Target {
     pub file: File,
@@ -436,14 +393,11 @@ pub struct Target {
     pub tracked: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ignored: Option<bool>,
-    /// Shown before writing (a tracked local file, a shared project file).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
-    /// Who a rule in it reaches.
     pub reach: String,
 }
 
-/// What writing to `file` would mean for `folder`.
 pub fn target(file: File, folder: &Folder, env: &Env) -> Target {
     let path = file.path(folder, env);
     let (tracked, ignored) = if file == File::User {
@@ -475,8 +429,6 @@ pub fn target(file: File, folder: &Folder, env: &Env) -> Target {
     }
 }
 
-/// The digest of a file's content (`""` when absent): the base a preview
-/// was computed from.
 pub fn digest(text: Option<&str>) -> String {
     use sha2::{Digest, Sha256};
     match text {
@@ -488,9 +440,6 @@ pub fn digest(text: Option<&str>) -> String {
     }
 }
 
-/// A file's text (`None`: absent). Symlinks are refused: an atomic
-/// rewrite would replace the link, and Claude Code treats a linked
-/// `.claude` as repository-supplied.
 pub fn read_for_edit(path: &Path) -> Result<Option<String>, String> {
     for p in [Some(path), path.parent()].into_iter().flatten() {
         if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -514,7 +463,6 @@ pub fn read_for_edit(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-/// The edit `rules` make to `path`: `(old text, new text, rules added)`.
 pub fn plan(
     path: &Path,
     rules: &[String],
@@ -525,8 +473,6 @@ pub fn plan(
     Ok((old, new, added))
 }
 
-/// Replace `path` with `text` atomically ([`crate::util::write_atomic`]),
-/// keeping its permission bits (new files: 0644, the directory created).
 pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let dir = path
         .parent()

@@ -1,8 +1,3 @@
-//! Scheduled digests end to end: a real hub with a real HTTP server, a
-//! Claude Code stand-in blocked over the real report socket, the activity
-//! journal, and a real HTTP server standing in for ntfy that records every
-//! POST. The schedule is driven by `tick` at chosen instants.
-
 use crate::support;
 
 use axum::body::Bytes;
@@ -35,7 +30,6 @@ struct Received {
     body: String,
 }
 
-/// A stand-in ntfy: records each POST, answers `status`.
 struct Webhook {
     addr: SocketAddr,
     received: Arc<Mutex<Vec<Received>>>,
@@ -128,8 +122,6 @@ impl TestHub {
         Self::start_with(webhook, false).await
     }
 
-    /// With `watch`: the digest reads a real `hub.toml` watcher, and
-    /// Settings (`PUT /api/digest/config`) writes it.
     async fn start_with(webhook: &Webhook, watch: bool) -> Self {
         flywheel_hub::install_crypto_provider();
         let dir = tempfile::tempdir().unwrap();
@@ -212,7 +204,6 @@ impl TestHub {
         (status, response.json().await.unwrap_or(Value::Null))
     }
 
-    /// A claude session in a fresh workspace: (session id, its hook env).
     async fn claude(&self) -> (String, HashMap<String, String>) {
         let repo = self.dir.path().join("repo").canonicalize().unwrap();
         let (_, workspace) = self
@@ -298,7 +289,6 @@ fn fire(env: &HashMap<String, String>, event: &str, payload: Value) {
     .unwrap();
 }
 
-/// A slot `minutes` from now (UTC, whole minutes): (its `HH:MM`, instant).
 fn slot_in(minutes: i64) -> (String, chrono::DateTime<chrono::Utc>) {
     use chrono::{DurationRound, TimeDelta};
     let at = (chrono::Utc::now() + TimeDelta::minutes(minutes))
@@ -322,7 +312,6 @@ async fn a_scheduled_digest_goes_out_once_with_names_and_counts_only() {
     let webhook = Webhook::start(200).await;
     let hub = TestHub::start(&webhook).await;
     let (sid, env) = hub.claude().await;
-    // Blocked now, on a command whose text must never reach a digest.
     fire(&env, "UserPromptSubmit", json!({ "prompt": PROMPT }));
     fire(
         &env,
@@ -330,8 +319,6 @@ async fn a_scheduled_digest_goes_out_once_with_names_and_counts_only() {
         json!({ "tool_name": "Bash", "tool_input": { "command": COMMAND } }),
     );
     hub.status_is(&sid, "blocked").await;
-    // What the journal holds: a finished turn (whose text is a prompt), a
-    // red PR on a session named with a token.
     let about = hub.hub.event_session(&sid).unwrap();
     hub.hub
         .activity()
@@ -349,8 +336,6 @@ async fn a_scheduled_digest_goes_out_once_with_names_and_counts_only() {
             .with("cost_usd", 0.42),
     );
 
-    // A browser open and a plugin listening for digest.ready: every
-    // channel is heard.
     let _browser = hub.hub.connect_viewer("test-browser");
     let plugin_dir = hub.hub.state_dir().join("plugins/digestlog");
     std::fs::create_dir_all(&plugin_dir).unwrap();
@@ -373,7 +358,6 @@ async fn a_scheduled_digest_goes_out_once_with_names_and_counts_only() {
     let (hhmm, slot) = slot_in(2);
     *hub.config.lock().unwrap() = digest_config(&[hhmm]);
     let mut events = hub.hub.subscribe();
-    // The schedule takes effect; nothing is due yet.
     assert_eq!(
         hub.digest.tick(&hub.hub, chrono::Utc::now()).await,
         Due::Idle
@@ -385,7 +369,6 @@ async fn a_scheduled_digest_goes_out_once_with_names_and_counts_only() {
     let id = format!("dg-{}", slot.timestamp());
     assert_eq!(pending.id, id);
 
-    // The push: once, names and counts, the blocked session as a button.
     let pushes = webhook.all();
     assert_eq!(pushes.len(), 1, "{pushes:?}");
     let push = &pushes[0];
@@ -415,7 +398,6 @@ async fn a_scheduled_digest_goes_out_once_with_names_and_counts_only() {
     );
     assert!(push.body.contains("\ninfrared: "), "{}", push.body);
 
-    // Every browser is told; plugins get the digest.
     let mut told = false;
     let mut plugin_payload = None;
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -438,7 +420,6 @@ async fn a_scheduled_digest_goes_out_once_with_names_and_counts_only() {
     assert_eq!(plugin_payload["digest"]["id"], id);
     assert_eq!(plugin_payload["digest"]["totals"]["blocked_now"], 1);
 
-    // Nothing forbidden anywhere it went.
     let (_, kept) = hub
         .call(reqwest::Method::GET, &format!("/api/digests/{id}"), None)
         .await;
@@ -463,8 +444,6 @@ async fn a_scheduled_digest_goes_out_once_with_names_and_counts_only() {
         );
     }
 
-    // Exactly once: the same hub again, then a restarted one on the same
-    // state dir, both after the slot.
     assert_eq!(
         hub.digest
             .tick(&hub.hub, at + chrono::TimeDelta::seconds(5))
@@ -480,7 +459,6 @@ async fn a_scheduled_digest_goes_out_once_with_names_and_counts_only() {
     );
     assert_eq!(webhook.all().len(), 1);
 
-    // The journal says a digest went out (counts, never the items).
     let rows = hub.hub.activity().rows(&flywheel_hub::activity::Filter {
         kinds: vec!["digest.ready".into()],
         ..Default::default()
@@ -492,13 +470,11 @@ async fn a_scheduled_digest_goes_out_once_with_names_and_counts_only() {
         rows[0].text
     );
 
-    // The API: the schedule, the last digest, a preview, a send by hand.
     let (status, view) = hub.call(reqwest::Method::GET, "/api/digest", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(view["enabled"], true);
     assert_eq!(view["timezone"], "UTC");
     assert_eq!(view["recent"][0]["id"], id);
-    // (The real clock has not reached the slot the test ticked past.)
     assert_eq!(view["next"][0], json!(slot));
     let (status, preview) = hub
         .call(reqwest::Method::GET, "/api/digest/preview?since=2h", None)
@@ -526,7 +502,6 @@ async fn a_scheduled_digest_goes_out_once_with_names_and_counts_only() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // `fw hub digest`: a preview (nothing sent), then --send --json.
     let base = vec![
         "--url".to_owned(),
         format!("http://{}", hub.addr),
@@ -580,7 +555,6 @@ async fn an_empty_scheduled_digest_stays_quiet_and_a_failed_push_is_kept() {
     let (_, view) = hub.call(reqwest::Method::GET, "/api/digest", None).await;
     assert_eq!(view["recent"][0]["quiet"], true);
 
-    // quiet_if_empty = false: sent, and the failing webhook is recorded.
     let mut config = digest_config(&[hhmm]);
     config.quiet_if_empty = false;
     *hub.config.lock().unwrap() = config;
@@ -598,8 +572,6 @@ async fn an_empty_scheduled_digest_stays_quiet_and_a_failed_push_is_kept() {
     let error = view["recent"][0]["push_error"].as_str().unwrap();
     assert!(error.contains("503"), "{error}");
     assert!(!error.contains(TOPIC), "{error}");
-    // No browser open, no plugin listening: not claimed as delivered, and
-    // said why.
     assert_eq!(view["recent"][0]["channels"], json!([]));
     let (_, kept) = hub
         .call(
@@ -614,7 +586,6 @@ async fn an_empty_scheduled_digest_stays_quiet_and_a_failed_push_is_kept() {
             && unheard.contains("plugin: no enabled plugin"),
         "{unheard}"
     );
-    // A slot missed by more than the grace window is not sent late.
     let late = next + chrono::TimeDelta::days(1) + chrono::TimeDelta::hours(3);
     assert!(matches!(
         hub.digest.tick(&hub.hub, late).await,
@@ -631,7 +602,6 @@ async fn settings_writes_never_revert_a_newer_hub_toml() {
     let path = hub.hub.state_dir().join(flywheel_hub::config::CONFIG_FILE);
     let put = |body: Value| hub.call(reqwest::Method::PUT, "/api/digest/config", Some(body));
 
-    // Settings opens: it reads the schedule and the file's rev.
     let (status, view) = put(json!({
         "times": ["07:01"],
         "timezone": "America/New_York",
@@ -642,22 +612,18 @@ async fn settings_writes_never_revert_a_newer_hub_toml() {
     let (_, opened) = hub.call(reqwest::Method::GET, "/api/digest", None).await;
     let rev = opened["rev"].as_u64().unwrap();
 
-    // Meanwhile the file is edited by hand (07:05).
     let text = std::fs::read_to_string(&path).unwrap();
-    // (A size change too: the watcher's fingerprint cannot miss it.)
     std::fs::write(
         &path,
         format!("# edited by hand\n{}", text.replace("07:01", "07:05")),
     )
     .unwrap();
 
-    // The open form saves what it loaded: refused as stale, the file kept.
     let (status, refused) = put(json!({ "times": ["07:01"], "rev": rev })).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(refused["stale"], true);
     assert!(std::fs::read_to_string(&path).unwrap().contains("07:05"));
 
-    // Re-read and applied again: written; keys left out are kept.
     let (_, fresh) = hub.call(reqwest::Method::GET, "/api/digest", None).await;
     assert_eq!(fresh["times"], json!(["07:05"]));
     let (status, saved) = put(json!({
@@ -670,13 +636,11 @@ async fn settings_writes_never_revert_a_newer_hub_toml() {
     assert_eq!(saved["timezone"], "America/New_York");
     assert_eq!(saved["timezone_source"], "file");
     assert_eq!(saved["quiet_if_empty"], false);
-    // `timezone: ""` removes it (the system's zone).
     let (status, cleared) = put(json!({ "timezone": "" })).await;
     assert_eq!(status, StatusCode::OK, "{cleared}");
     assert_ne!(cleared["timezone_source"], "file");
     assert!(!std::fs::read_to_string(&path).unwrap().contains("timezone"));
 
-    // A digest cannot start after it ends.
     let (status, error) = hub
         .call(
             reqwest::Method::GET,

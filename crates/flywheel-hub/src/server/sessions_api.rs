@@ -1,6 +1,3 @@
-//! Sessions: `/api/sessions` (list, get, create, rename, kill, restart),
-//! the agent kinds, folder checks, a session's screen text, and typed input.
-
 use super::ApiQuery;
 use super::{ApiError, ApiJson, ApiResult, AppState, MAX_SCREEN_LINES, blocking, error_response};
 use crate::hub::{CreateSession, HubError, Opened};
@@ -18,7 +15,6 @@ use std::sync::Arc;
 #[derive(Deserialize)]
 pub(super) struct SessionFilter {
     workspace_id: Option<String>,
-    /// Label terms, comma-separated (`team=web,fw.state=done|blocked`).
     label: Option<String>,
 }
 
@@ -35,8 +31,6 @@ pub(super) async fn list_sessions(
     Ok(Json(json!({ "sessions": sessions })).into_response())
 }
 
-/// `PATCH /api/sessions/{id}/labels`: `{"labels":{key: value|null}}`,
-/// when `if` (the one key's value now) or `if_unset` holds.
 #[derive(Deserialize)]
 pub(super) struct LabelsPatch {
     labels: crate::labels::Change,
@@ -90,8 +84,6 @@ pub(super) async fn create_session(
     State(app): State<AppState>,
     ApiJson(request): ApiJson<CreateSession>,
 ) -> ApiResult<Response> {
-    // A parent on another hub only from a hub registered here (whose
-    // machine link carries the child's messages back).
     if let Some(parent) = &request.parent
         && app.machines.by_hub_id(&parent.hub_id).is_none()
     {
@@ -106,7 +98,6 @@ pub(super) async fn create_session(
     let hub = Arc::clone(&app.hub);
     Ok(match blocking(move || hub.open_session(request)).await? {
         Opened::Started(view) => (StatusCode::CREATED, Json(view)).into_response(),
-        // An agent session's start that waits on the operator.
         Opened::Waiting { from, request } => (
             StatusCode::ACCEPTED,
             Json(json!({ "waiting": request, "opened_by": from })),
@@ -150,9 +141,6 @@ pub(super) struct RepoQuery {
     path: Option<String>,
 }
 
-/// Validate one candidate folder path for the workspace form: always 200,
-/// `{"ok":true,"path":canonical,"git":bool}` or `{"ok":false,"error":...}`
-/// (a missing or blank `path` included).
 pub(super) async fn check_folder(ApiQuery(query): ApiQuery<RepoQuery>) -> Response {
     let Some(path) = query.path.filter(|p| !p.trim().is_empty()) else {
         return Json(json!({ "ok": false, "error": "path is required" })).into_response();
@@ -182,7 +170,6 @@ pub(super) async fn kill_session(
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let hub = Arc::clone(&app.hub);
-    // The operator's force: recorded as ended by the operator.
     blocking(move || hub.operator_kill(&id)).await?;
     Ok(StatusCode::ACCEPTED.into_response())
 }
@@ -191,8 +178,6 @@ pub(super) async fn kill_session(
 pub(super) struct RestartRequest {
     cols: Option<u16>,
     rows: Option<u16>,
-    /// Set instead of relaunching: opt it out of relaunches after hub
-    /// upgrades (`true`) or back in.
     never: Option<bool>,
 }
 
@@ -212,24 +197,16 @@ pub(super) async fn restart_session(
 
 #[derive(Deserialize, Default)]
 pub(super) struct RelaunchAllRequest {
-    /// Update Claude Code first (`claude update`).
     #[serde(default)]
     update: bool,
-    /// Only sessions of these kinds; default: every agent kind.
     #[serde(default)]
     kinds: Vec<crate::agent::SessionKind>,
-    /// Only these sessions (ids); default: every running agent session.
     #[serde(default)]
     ids: Vec<String>,
-    /// Do not wait for the processes their agents started (they go with
-    /// them); still never mid-turn.
     #[serde(default)]
     now: bool,
 }
 
-/// Relaunch every running agent session (or those `ids`) in place at its
-/// next safe point, resuming its conversation; Claude Code updated first
-/// on `update`.
 pub(super) async fn relaunch_all(
     State(app): State<AppState>,
     ApiJson(request): ApiJson<RelaunchAllRequest>,
@@ -244,20 +221,13 @@ pub(super) async fn relaunch_all(
 
 #[derive(Deserialize, Default)]
 pub(super) struct ContinueRequest {
-    /// The new session's first prompt; default: the pending handoff's.
     prompt: Option<String>,
-    /// The pending handoff to start (its id); default: the only one.
     handoff: Option<String>,
-    /// The new session's name; default: the handoff's, else the old
-    /// session's numbered on.
     name: Option<String>,
-    /// Start it although an earlier successor still runs (else 409).
     #[serde(default)]
     another: bool,
 }
 
-/// Start a new session that continues an agent session's work (its
-/// handoff accepted): 201 with the new session.
 pub(super) async fn continue_session(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -279,13 +249,10 @@ pub(super) async fn continue_session(
 
 #[derive(Deserialize, Default)]
 pub(super) struct StartApproval {
-    /// The new session's first prompt; default: the one asked for.
     prompt: Option<String>,
-    /// Its name; default: the one asked for.
     name: Option<String>,
 }
 
-/// Start a session an agent asked to start: 201 with the new session.
 pub(super) async fn approve_start(
     State(app): State<AppState>,
     Path((id, start)): Path<(String, String)>,
@@ -304,7 +271,6 @@ pub(super) async fn approve_start(
     Ok((StatusCode::CREATED, Json(view)).into_response())
 }
 
-/// Decline a session an agent asked to start: 204.
 pub(super) async fn decline_start(
     State(app): State<AppState>,
     Path((id, start)): Path<(String, String)>,
@@ -314,8 +280,6 @@ pub(super) async fn decline_start(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// Start an end (or replacement) an agent asked for: 200 with the
-/// session being ended.
 pub(super) async fn approve_end(
     State(app): State<AppState>,
     Path((id, end)): Path<(String, String)>,
@@ -325,7 +289,6 @@ pub(super) async fn approve_end(
     Ok(Json(view).into_response())
 }
 
-/// Decline an end an agent asked for: 204.
 pub(super) async fn decline_end(
     State(app): State<AppState>,
     Path((id, end)): Path<(String, String)>,
@@ -335,7 +298,6 @@ pub(super) async fn decline_end(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// Call off a session's end in progress: 200 with the session.
 pub(super) async fn cancel_ending(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -347,11 +309,9 @@ pub(super) async fn cancel_ending(
 
 #[derive(Deserialize)]
 pub(super) struct StartPolicyRequest {
-    /// `ask`, `allowed`, `off`, or `default` (the hub's).
     policy: String,
 }
 
-/// Set whether a session's agent may start sessions: the session.
 pub(super) async fn set_start_policy(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -371,12 +331,9 @@ pub(super) async fn set_start_policy(
 
 #[derive(Deserialize)]
 pub(super) struct OwnerRequest {
-    /// The agent session to put it under (id or name); null: back under
-    /// whoever opened it.
     owner: Option<String>,
 }
 
-/// Put a session under a lead (or back under its opener): the session.
 pub(super) async fn set_owner(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -387,7 +344,6 @@ pub(super) async fn set_owner(
     Ok(Json(view).into_response())
 }
 
-/// Dismiss a pending handoff unstarted: 204.
 pub(super) async fn dismiss_handoff(
     State(app): State<AppState>,
     Path((id, handoff)): Path<(String, String)>,
@@ -400,19 +356,14 @@ pub(super) async fn dismiss_handoff(
 #[derive(Deserialize)]
 pub(super) struct ScreenQuery {
     source: Option<String>,
-    /// Parsed by hand so a bad value gets the API's JSON error.
     lines: Option<String>,
 }
 
-/// The rendered text of a session's terminal: `source=visible` (default)
-/// is the screen's rows; `source=recent` the last `lines` logical lines of
-/// scrollback plus screen.
 pub(super) async fn session_screen(
     State(app): State<AppState>,
     Path(id): Path<String>,
     ApiQuery(query): ApiQuery<ScreenQuery>,
 ) -> ApiResult<Response> {
-    // An unknown session is a 404 whatever the options say.
     let label = app.hub.session(&id)?.record.label();
     let lines = match query.lines.as_deref() {
         None => DEFAULT_RECENT_LINES,
@@ -463,11 +414,8 @@ pub(super) async fn session_screen(
 pub(super) struct InputRequest {
     #[serde(default)]
     data: String,
-    /// Send `data` the way a terminal pastes it: newlines as `CR`, wrapped
-    /// in bracketed-paste markers when the program enabled them.
     #[serde(default)]
     paste: bool,
-    /// Press Enter afterwards (a separate `CR`, [`ENTER_DELAY`](crate::pty::ENTER_DELAY) later).
     #[serde(default)]
     enter: bool,
 }
@@ -490,9 +438,6 @@ fn input_refused(outcome: WriteOutcome, label: &str) -> Option<Response> {
     }
 }
 
-/// Type into a session (for scripts and `fw hub send`): `data` as is, or
-/// pasted (`paste`), then optionally Enter. Answers
-/// `{"bytes","bracketed"}`.
 pub(super) async fn session_input(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -528,8 +473,6 @@ pub(super) async fn session_input(
     if request.enter {
         app.hub.note_typing(&id, b"\r");
     }
-    // Text and Enter under the paste turn: no queued prompt (or other
-    // paste) writes between them.
     let hub = Arc::clone(&app.hub);
     let record = view.record.clone();
     let enter = request.enter;
@@ -551,7 +494,6 @@ pub(super) async fn session_input(
                 return Ok(Err(outcome));
             }
             sent += 1;
-            // A command may have run: its git badge is looked at shortly.
             hub.nudge_badge_soon(&record);
         }
         Ok(Ok(sent))

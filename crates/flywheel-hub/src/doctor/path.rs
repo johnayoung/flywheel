@@ -1,6 +1,3 @@
-//! `PATH`: which `fw`/`flywheel` a shell runs, whether it is this binary
-//! or one installed beside it, and the version another one answers.
-
 use super::agents::{bounded, first_line};
 use super::{Check, Level};
 use crate::agent::{self};
@@ -12,8 +9,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Every executable called `name` on `path`, in `PATH` order (the first
-/// is what a shell runs).
 pub fn executables_named(name: &str, path: Option<&OsStr>) -> Vec<PathBuf> {
     let Some(path) = path else {
         return Vec::new();
@@ -30,24 +25,14 @@ pub fn executables_named(name: &str, path: Option<&OsStr>) -> Vec<PathBuf> {
     found
 }
 
-/// What a program found on `PATH` is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Found {
-    /// This very program (same file, or a byte-identical copy: `cargo
-    /// install` writes `fw` and `flywheel` as two copies).
     This,
-    /// A script: its `#!` interpreter line.
     Script(String),
-    /// A flywheel with `fw hub`, but another build: its version, from
-    /// `--version`, when it answers one (builds before `fw --version` do
-    /// not).
     OtherFlywheel(Option<String>),
-    /// Some other program.
     Other,
 }
 
-/// Classify `candidate` against this program `exe`. Scripts are read, not
-/// run; a binary that differs is asked for `hub --help`.
 pub fn classify(candidate: &Path, exe: Option<&Path>) -> Found {
     let real = candidate
         .canonical()
@@ -86,7 +71,6 @@ pub fn classify(candidate: &Path, exe: Option<&Path>) -> Found {
     }
 }
 
-/// The version in a `fw --version` answer (`fw 0.6.1`, `flywheel 0.6.1`).
 pub fn parse_version(text: &str) -> Option<String> {
     let line = first_line(text);
     let mut words = line.split_whitespace();
@@ -98,13 +82,7 @@ pub fn parse_version(text: &str) -> Option<String> {
     looks_like.then(|| version.to_owned())
 }
 
-/// Binaries one build writes side by side: `fw` and `flywheel` are two
-/// bin targets, so never byte-identical, but one `cargo install` (or
-/// `cargo build`) puts both in one directory within moments, at about the
-/// same size. A copy from another build differs in time (and usually
-/// size).
 const SIBLING_NAMES: [&str; 2] = ["fw", "flywheel"];
-/// How far apart one build writes its two binaries, at most.
 const SIBLING_WRITE_WINDOW: Duration = Duration::from_secs(600);
 
 pub fn installed_together(candidate: &Path, exe: &Path) -> bool {
@@ -156,7 +134,6 @@ fn digest(path: &Path) -> Option<[u8; 32]> {
     Some(hasher.finalize().into())
 }
 
-/// The check of what `name` runs in a shell: `found` (in `PATH` order).
 pub fn on_path_check(name: &'static str, found: &[PathBuf], exe: Option<&Path>) -> Check {
     on_path_check_with(name, found, exe, &|p| classify(p, exe))
 }
@@ -177,8 +154,6 @@ pub(crate) fn on_path_check_with(
         .and_then(Path::parent)
         .map_or_else(|| "its directory".to_owned(), |d| d.display().to_string());
     let Some(first) = found.first() else {
-        // `fw` is what docs and hooks' users type; `flywheel` is the
-        // long name.
         let level = if name == "fw" {
             Level::Warn
         } else {
@@ -220,8 +195,6 @@ pub(crate) fn on_path_check_with(
                 Found::Script(interpreter) => format!("a script run by {interpreter}"),
                 _ => "another program".to_owned(),
             };
-            // The flywheel it shadows, when one is further down PATH: its
-            // directory is the one to move up.
             let shadowed = found[1..]
                 .iter()
                 .find(|p| matches!(classify(p), Found::This | Found::OtherFlywheel(_)))

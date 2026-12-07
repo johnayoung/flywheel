@@ -1,7 +1,3 @@
-//! Adopting worktrees on the hub (see [`crate::changes`]): the
-//! `adopt_worktree` tool, `fw hub change`, `/api/changes`. Each adoption
-//! is a `change.adopted` event; a close of one, `close.recorded`.
-
 use super::{Hub, HubError, HubEvent};
 use crate::changes::{BaseFrom, Change, ChangeView, MAX_CHANGES};
 use crate::close::CloseChoices;
@@ -11,22 +7,16 @@ use crate::util::Canonical;
 use chrono::Utc;
 use std::path::{Path, PathBuf};
 
-/// What an adoption asks for.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct Adopt {
-    /// The worktree's directory.
     pub path: String,
-    /// The branch it merges into (default: worked out from git).
     #[serde(default)]
     pub base: Option<String>,
-    /// A session that works in it (name or id).
     #[serde(default)]
     pub session: Option<String>,
 }
 
 impl Hub {
-    /// Every tracked change, with what its worktree holds now (`git`:
-    /// look; runs git per change).
     pub fn changes(&self, git_now: bool) -> Vec<ChangeView> {
         let (changes, names): (Vec<Change>, Vec<(String, String)>) = {
             let store = self.store();
@@ -54,7 +44,6 @@ impl Hub {
             .collect()
     }
 
-    /// A change by id or unique id prefix (with or without its `c`).
     pub fn change_named(&self, reference: &str) -> Result<Change, HubError> {
         let wanted = reference.trim().trim_start_matches('c');
         if wanted.len() < 4 {
@@ -78,8 +67,6 @@ impl Hub {
         }
     }
 
-    /// The workspace folders `caller` may adopt worktrees of (`None`: the
-    /// operator: every workspace's).
     fn adoptable_repos(&self, caller: Option<&SessionRecord>) -> Vec<PathBuf> {
         let store = self.store();
         store
@@ -91,8 +78,6 @@ impl Hub {
             .collect()
     }
 
-    /// Adopt the worktree `adopt` names. `caller`: the agent adopting it
-    /// (`None`: the operator).
     pub fn adopt_worktree(
         &self,
         caller: Option<&str>,
@@ -128,7 +113,6 @@ impl Hub {
             ))
             .into());
         }
-        // Tracked already: by a change, or as a session's own.
         if let Some(found) = self
             .store()
             .changes()
@@ -215,7 +199,6 @@ impl Hub {
             at: Utc::now(),
         };
         self.store().add_change(change.clone(), MAX_CHANGES)?;
-        // A session working inside it takes it as its own worktree.
         if let Some(s) = &session
             && s.worktree.is_none()
             && s.cwd.canonical().is_ok_and(|cwd| cwd.starts_with(&path))
@@ -241,8 +224,6 @@ impl Hub {
         Ok((change, true))
     }
 
-    /// Linked worktrees of the workspaces' git folders that nothing
-    /// tracks (no session's worktree, no change).
     pub fn untracked_worktrees(&self) -> Vec<(PathBuf, WorktreeEntry)> {
         let tracked: Vec<PathBuf> = {
             let store = self.store();
@@ -272,9 +253,6 @@ impl Hub {
         found
     }
 
-    /// Close change `id`: its checklist (`dry_run`), or `choices` applied
-    /// (the rules of [`crate::close`]); a change whose worktree is gone is
-    /// no longer tracked. Refused while its session runs.
     pub fn close_change(
         &self,
         id: &str,
@@ -327,7 +305,6 @@ impl Hub {
         Ok(serde_json::json!({ "close": done, "text": super::close_words(&done) }))
     }
 
-    /// The `adopt_worktree` agent tool.
     pub fn agent_adopt(&self, caller: &str, adopt: &Adopt) -> Result<String, HubError> {
         let (change, new) = self.adopt_worktree(Some(caller), adopt)?;
         let check = git::removal_check(&change.worktree).ok();

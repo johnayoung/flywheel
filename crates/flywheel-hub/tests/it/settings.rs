@@ -1,10 +1,3 @@
-//! Settings and hub.toml end to end: a real hub on 127.0.0.1:0, the
-//! settings API (validation, keymap conflicts, revisions, persistence
-//! across a restart, the events push), and `<state-dir>/hub.toml` read
-//! with flag > file > default precedence, hot-reloaded while the hub runs
-//! (agent launch defaults reach a real PTY's argv), an invalid edit kept
-//! out and reported, and `fw hub config check|show`.
-
 use crate::support;
 
 use flywheel_hub::config::{ConfigWatch, Flags};
@@ -31,7 +24,6 @@ struct TestHub {
     server: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 }
 
-/// A stand-in `claude` that records its argv (NUL-separated) and waits.
 fn fake_claude(dir: &Path) -> PathBuf {
     let path = dir.join("claude");
     let dump = dir.join("claude.args");
@@ -46,8 +38,6 @@ fn fake_claude(dir: &Path) -> PathBuf {
 }
 
 impl TestHub {
-    /// A hub over `dir/state`, its hub.toml read under `flags` and
-    /// watched as `fw hub serve` does.
     async fn start(dir: &Path, flags: Flags) -> Self {
         flywheel_hub::install_crypto_provider();
         let state = dir.join("state");
@@ -175,7 +165,6 @@ async fn cli_in(state: &Path, args: &[&str]) -> (i32, String, String) {
     .unwrap()
 }
 
-/// Wait for an events message of `kind`.
 async fn next_of(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -229,8 +218,6 @@ async fn settings_validate_conflicts_persist_and_push() {
             .iter()
             .any(|a| a["id"] == "session.jump" && a["indexed"] == true)
     );
-    // Fan-out's board and launcher, sharing and recording are rebindable
-    // (unbound by default).
     for id in ["fanout.open", "fanout.new", "share.open", "record.toggle"] {
         assert!(
             first["actions"]
@@ -250,7 +237,6 @@ async fn settings_validate_conflicts_persist_and_push() {
     );
 
     let mut events = hub.events().await;
-    // A good change: canonicalized, saved, pushed.
     let (status, saved) = hub
         .call(
             reqwest::Method::PUT,
@@ -276,7 +262,6 @@ async fn settings_validate_conflicts_persist_and_push() {
     let pushed = next_of(&mut events, "settings").await;
     assert_eq!(pushed["rev"], 1);
 
-    // Stale writes are refused with the current settings.
     let (status, stale) = hub
         .call(
             reqwest::Method::PUT,
@@ -287,8 +272,6 @@ async fn settings_validate_conflicts_persist_and_push() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(stale["settings"]["rev"], 1);
 
-    // A conflict, a reserved key, a terminal key, a bad value: all named,
-    // nothing saved.
     let (status, refused) = hub
         .call(
             reqwest::Method::PUT,
@@ -320,7 +303,6 @@ async fn settings_validate_conflicts_persist_and_push() {
     assert!(has("appearance.nope", "not a setting"), "{refused}");
     assert_eq!(hub.get("/api/settings").await["rev"], 1);
 
-    // The check endpoint (device-only keymaps) says the same, saving nothing.
     let (status, checked) = hub
         .call(
             reqwest::Method::POST,
@@ -337,7 +319,6 @@ async fn settings_validate_conflicts_persist_and_push() {
             .any(|e| e["message"].as_str().unwrap().contains("bound twice"))
     );
 
-    // Resetting a key with null puts the default back.
     let (status, reset) = hub
         .call(
             reqwest::Method::PUT,
@@ -350,7 +331,6 @@ async fn settings_validate_conflicts_persist_and_push() {
     assert!(reset["keys"].get("pane.close").is_none());
     hub.stop().await;
 
-    // A restart keeps them (settings.json, 0600).
     let file = dir.path().join("state/settings.json");
     #[cfg(unix)]
     {
@@ -369,7 +349,6 @@ async fn settings_validate_conflicts_persist_and_push() {
     hub.stop().await;
 }
 
-/// Wait until `/api/config` reaches revision `above` + 1 or more.
 async fn config_after(hub: &TestHub, above: u64) -> Value {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -385,7 +364,6 @@ async fn config_after(hub: &TestHub, above: u64) -> Value {
     }
 }
 
-/// The argv the stand-in claude was last started with.
 async fn claude_args(dir: &Path, since: Option<std::time::SystemTime>) -> Vec<String> {
     let path = dir.join("claude.args");
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -422,11 +400,9 @@ async fn hub_toml_precedence_hot_reload_and_errors() {
         "[server]\nport = 7655\n[sessions]\nscrollback_lines = 777\n[agents.claude]\nmodel = \"opus-from-file\"\n",
     )
     .unwrap();
-    // `config check` with no hub: valid.
     let (code, out, _) = cli_in(&state, &["config", "check"]).await;
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("ok (3 settings from the file)"), "{out}");
-    // A --file that does not exist is a mistyped path, not "all defaults".
     let missing = dir.path().join("nope.toml");
     let (code, _, err) = cli_in(
         &state,
@@ -435,14 +411,12 @@ async fn hub_toml_precedence_hot_reload_and_errors() {
     .await;
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("no such file"), "{err}");
-    // Offline show: the file over the defaults.
     let (code, out, _) = cli_in(&state, &["config", "show", "--json"]).await;
     assert_eq!(code, 0);
     let offline: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(offline["running"], false);
     assert_eq!(value_of(&offline, "server.port")["source"], "file");
 
-    // A flag beats the file; the file beats the default.
     let hub = TestHub::start(
         dir.path(),
         Flags {
@@ -474,7 +448,6 @@ async fn hub_toml_precedence_hot_reload_and_errors() {
         "{out}"
     );
 
-    // The file's agent default reaches a launch that names no model.
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     let (_, workspace) = hub
@@ -502,8 +475,6 @@ async fn hub_toml_precedence_hot_reload_and_errors() {
     );
     assert_eq!(created["launch"]["model"], "opus-from-file");
 
-    // Hot reload: a new default, pushed to the UI, in force for the next
-    // launch; the port edit waits for a restart.
     let mut events = hub.events().await;
     let rev = config["rev"].as_u64().unwrap();
     let before = std::fs::metadata(dir.path().join("claude.args"))
@@ -537,7 +508,6 @@ async fn hub_toml_precedence_hot_reload_and_errors() {
         flag_value(&args, "--permission-mode").as_deref(),
         Some("plan")
     );
-    // A launch that names a model keeps it.
     let before = std::fs::metadata(dir.path().join("claude.args"))
         .unwrap()
         .modified()
@@ -554,7 +524,6 @@ async fn hub_toml_precedence_hot_reload_and_errors() {
     let args = claude_args(dir.path(), Some(before)).await;
     assert_eq!(flag_value(&args, "--model").as_deref(), Some("haiku-given"));
 
-    // An invalid edit: reported (API, CLI, push), the last good stays.
     let rev = reloaded["rev"].as_u64().unwrap();
     std::fs::write(&toml, "[agents.claude]\npermission_mode = \"yolo\"\n").unwrap();
     let broken = config_after(&hub, rev).await;
@@ -570,14 +539,12 @@ async fn hub_toml_precedence_hot_reload_and_errors() {
     assert!(err.contains("yolo"), "{err}");
     let (_, out, _) = hub.cli(&["config", "show"]).await;
     assert!(out.contains("INVALID"), "{out}");
-    // Unknown keys too.
     std::fs::write(&toml, "[sessions]\nscrollbak = 3\n").unwrap();
     let (code, _, err) = hub.cli(&["config", "check"]).await;
     assert_eq!(code, 1);
     assert!(err.contains("scrollbak"), "{err}");
     hub.stop().await;
 
-    // A start refuses an invalid file.
     let e = ConfigWatch::open(&state, Flags::default(), None).unwrap_err();
     assert!(e.contains("scrollbak"), "{e}");
 }
@@ -593,7 +560,6 @@ async fn hub_toml_recording_caps_and_share_expiry_apply_live() {
         "[recordings]\npart_cap = \"128KiB\"\ndir_cap = 1048576\n[shares]\ndefault_expiry = \"10m\"\nmax_expiry = \"2h\"\n",
     )
     .unwrap();
-    // A flag beats the file (the longest expiry), the file the default.
     let hub = TestHub::start(
         dir.path(),
         Flags {
@@ -621,8 +587,6 @@ async fn hub_toml_recording_caps_and_share_expiry_apply_live() {
     assert_eq!(policy["default_expires_in"], 600);
     assert_eq!(policy["max_expires_in"], 3 * 3600);
 
-    // Share links follow the policy: the default, and nothing longer
-    // than the longest.
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     let (_, workspace) = hub
@@ -666,8 +630,6 @@ async fn hub_toml_recording_caps_and_share_expiry_apply_live() {
         "{refused}"
     );
 
-    // Hot reload: new caps in force for recordings, a new default for
-    // links made from now on.
     let rev = config["rev"].as_u64().unwrap();
     std::fs::write(
         &toml,
@@ -693,8 +655,6 @@ async fn hub_toml_recording_caps_and_share_expiry_apply_live() {
     assert_eq!(status, StatusCode::CREATED, "{made}");
     assert_eq!(lasts(&made), 1200);
 
-    // Inconsistent or out-of-bounds caps: reported by key, the last good
-    // settings stay.
     let rev = reloaded["rev"].as_u64().unwrap();
     std::fs::write(
         &toml,

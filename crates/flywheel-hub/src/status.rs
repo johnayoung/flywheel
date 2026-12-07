@@ -1,40 +1,14 @@
-//! Agent status: what each agent session is doing, as reported by its
-//! hooks (Claude Code), its turn-complete notifier (Codex), or its screen
-//! ([`crate::detect`] manifests) -- and whether each client has seen a
-//! finished turn yet.
-//!
-//! States (herdr's model):
-//!
-//! * `working` -- the agent is busy (a prompt was submitted, a tool runs).
-//! * `blocked` -- the agent waits on a person: a permission prompt or a
-//!   question.
-//! * `done` -- the agent finished a turn this client has not looked at.
-//! * `idle` -- finished and seen, or waiting for its first prompt.
-//! * `unknown` -- no signal yet, or the agent ended.
-//!
-//! `done` versus `idle` is per client: a turn that finishes while a client
-//! views the session is idle for that client at once; every other client
-//! sees `done` until it views the session. A session rolls up into its
-//! workspace as the most urgent of its sessions: blocked > working > done >
-//! idle > unknown.
-//!
-//! Agent reports are advisory UI state, never lifecycle state: they cannot
-//! start, stop, or change a session, only how it is drawn.
-
 use crate::auth::Token;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-/// Handing the board to another hub process (a live handoff).
 #[cfg(unix)]
 #[path = "handoff/status_side.rs"]
 pub(crate) mod handoff;
 
-/// Longest status detail kept (characters).
 pub const MAX_DETAIL_CHARS: usize = 200;
 
-/// What an agent session is doing, as one client sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentStatus {
@@ -46,7 +20,6 @@ pub enum AgentStatus {
 }
 
 impl AgentStatus {
-    /// Urgency, for rollups: blocked > working > done > idle > unknown.
     pub fn urgency(self) -> u8 {
         match self {
             Self::Blocked => 4,
@@ -68,10 +41,6 @@ impl AgentStatus {
     }
 }
 
-/// What a session shows: the one state every surface (sidebar, header,
-/// pane, Needs you, Work pane, fleet board) draws, from the board's status
-/// (hooks, the screen, per-client seen) refined by its telemetry status
-/// ([`crate::telemetry::Snapshot::status`]). See [`shown_state`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -87,7 +56,6 @@ pub enum State {
 }
 
 impl State {
-    /// The status it rolls up as.
     pub fn coarse(self) -> AgentStatus {
         match self {
             Self::Blocked => AgentStatus::Blocked,
@@ -113,28 +81,14 @@ impl State {
     }
 }
 
-/// What a session's telemetry adds to its board status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Refinement {
-    /// Its telemetry status ([`crate::telemetry::Snapshot::status`]).
     pub status: &'static str,
-    /// What it asks was declared (`ask_operator`), not read off its
-    /// closing words: it is asked until answered, seen or not.
     pub declared: bool,
 }
 
-/// Per session, what its telemetry adds ([`Refinement`]).
 pub type Refinements = HashMap<String, Refinement>;
 
-/// The state a session shows: its board `status` (as one client sees it;
-/// `screen`: the screen, not a report, set it) refined by its telemetry
-/// `status`, if any. The board decides blocked, working, and at rest (it
-/// hears every hook, and the screen sees what hooks miss: an Esc, a trust
-/// dialog); telemetry says what kind: compacting, asking, failed, or a
-/// finished turn's subagents still running (background). A screen-read
-/// rest wins over subagents telemetry still thinks run (an Esc reports no
-/// end). An ask read off a turn's closing words is shown until seen; a
-/// declared one until answered.
 pub fn shown_state(status: AgentStatus, screen: bool, telemetry: Option<Refinement>) -> State {
     let refined = telemetry.map(|t| t.status);
     match (status, refined) {
@@ -152,16 +106,8 @@ pub fn shown_state(status: AgentStatus, screen: bool, telemetry: Option<Refineme
     }
 }
 
-/// Telemetry statuses of a session still moving: its work is not over.
 const MOVING: [&str; 5] = ["working", "compacting", "background", "blocked", "asking"];
 
-/// Hold a finished turn as `background` while a session it started still
-/// moves. `parents` pairs each running session with its parent; `board`
-/// gives a session's board status. A session moves when its board says
-/// working or blocked, its telemetry says one of [`MOVING`], or a child of
-/// its own moves (a lead over a lead over a worker waits on the worker).
-/// Only a `done` refinement is held: an ask, a failure, or a compaction
-/// still says what it says.
 pub fn hold_for_children(
     refine: &mut Refinements,
     parents: &[(String, String)],
@@ -205,8 +151,6 @@ pub fn hold_for_children(
     }
 }
 
-/// Whether session `id` (or any session under it) still moves; `path`
-/// guards against a parent loop.
 fn moves(
     id: &str,
     children: &HashMap<&str, Vec<&str>>,
@@ -233,19 +177,10 @@ fn moves(
     moving
 }
 
-/// The most urgent of `statuses` (`None` when there are none).
 pub fn rollup(statuses: impl IntoIterator<Item = AgentStatus>) -> Option<AgentStatus> {
     statuses.into_iter().max_by_key(|s| s.urgency())
 }
 
-/// What the hub grades itself, which no person has to read: one rule for
-/// the rollup, Needs you, and every client's done count.
-///
-/// * `sessions`: candidates of an open fan-out (no winner picked, worktree
-///   kept). Their finished turns roll up as `idle` (their own status stays
-///   `done`); Needs you leaves them out.
-/// * `fanouts`: per workspace, the open fan-outs whose latest grading
-///   nobody has looked at yet. Each is one `done` there.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Graded {
     pub sessions: HashSet<String>,
@@ -253,7 +188,6 @@ pub struct Graded {
 }
 
 impl Graded {
-    /// What a session adds to its workspace's rollup.
     fn rolled(&self, session_id: &str, status: AgentStatus) -> AgentStatus {
         if status == AgentStatus::Done && self.sessions.contains(session_id) {
             AgentStatus::Idle
@@ -262,51 +196,43 @@ impl Graded {
         }
     }
 
-    /// What a workspace's fan-outs add to its rollup.
     fn fanouts_in(&self, workspace_id: &str) -> Option<AgentStatus> {
         (self.fanouts.get(workspace_id).copied().unwrap_or(0) > 0).then_some(AgentStatus::Done)
     }
 }
 
-/// A status change an agent (or the hub) reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signal {
-    /// The agent waits for its first prompt (session start, `/clear`).
     Ready,
-    /// The agent is busy.
     Working,
-    /// The agent waits on a person.
     Blocked,
-    /// The agent has waited at its prompt a while (Claude's idle notice):
-    /// idle if it still read as working (a turn interrupted with Esc
-    /// reports no end), otherwise nothing new. Never blocked: a question
-    /// or a permission prompt has its own report.
     AwaitingInput,
-    /// The agent finished a turn.
     Done,
-    /// The agent ended (its session closed or its process exited).
     Ended,
 }
 
-/// What set a session's status (`fw hub explain`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StatusSource {
-    /// Nothing yet.
     #[default]
     None,
-    /// The agent's integration: a Claude Code hook or Codex's `notify`.
-    Hook { agent: String, event: String },
-    /// A detection manifest rule read off the screen.
-    Manifest { file: String, rule: String },
-    /// A screen fallback with no rule behind it.
-    Heuristic { reason: String },
-    /// The hub itself (the process ended).
-    Hub { reason: String },
+    Hook {
+        agent: String,
+        event: String,
+    },
+    Manifest {
+        file: String,
+        rule: String,
+    },
+    Heuristic {
+        reason: String,
+    },
+    Hub {
+        reason: String,
+    },
 }
 
 impl StatusSource {
-    /// `hook`, `manifest:<file>#<rule>`, `heuristic`, `hub`, or `none`.
     pub fn label(&self) -> String {
         match self {
             Self::None => "none".into(),
@@ -318,15 +244,12 @@ impl StatusSource {
     }
 }
 
-/// The status an entry holds before per-client `seen` is applied, and
-/// whether the screen (not a report) set it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Raw {
     status: AgentStatus,
     heuristic: bool,
 }
 
-/// The transition `signal` causes from `raw`, if any.
 fn transition(raw: Raw, signal: Signal) -> Option<Raw> {
     let reported = |status| {
         Some(Raw {
@@ -346,37 +269,25 @@ fn transition(raw: Raw, signal: Signal) -> Option<Raw> {
     next.filter(|n| *n != raw)
 }
 
-/// One session's status as a client sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatusView {
     pub status: AgentStatus,
-    /// What to show ([`shown_state`]): the board's status until the hub
-    /// refines it with telemetry.
     pub state: State,
-    /// The screen, not a report, set the status.
     #[serde(skip)]
     pub screen: bool,
-    /// Why, when known (e.g. the permission the agent asked for).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// When the status last changed.
     pub since: DateTime<Utc>,
-    /// Blocked on a question tool (Claude's AskUserQuestion): its
-    /// questions and options as the agent wrote them, so a quick answer
-    /// shows each option's label and description apart (the screen wraps
-    /// both alike).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<Question>,
 }
 
-/// One question a blocked agent asks, as its tool call wrote it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
     pub question: String,
     pub options: Vec<Choice>,
 }
 
-/// One of a question's options.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choice {
     pub label: String,
@@ -384,14 +295,9 @@ pub struct Choice {
     pub description: String,
 }
 
-/// At most this many questions (AskUserQuestion takes 1-4) and options
-/// each (2-4, plus slack) are kept, each string bounded like a detail.
 const MAX_QUESTIONS: usize = 4;
 const MAX_CHOICES: usize = 8;
 
-/// The questions of a Claude Code `AskUserQuestion` tool input
-/// (`{"questions":[{"question","options":[{"label","description"}]}]}`);
-/// empty for any other tool.
 pub fn questions_of(tool_input: &serde_json::Value) -> Vec<Question> {
     let text = |v: &serde_json::Value, key: &str| {
         v.get(key)
@@ -423,21 +329,15 @@ pub fn questions_of(tool_input: &serde_json::Value) -> Vec<Question> {
         .collect()
 }
 
-/// Who sees a status: one client, or "anyone" (the REST API, where a turn
-/// counts as seen once any client looked at it).
 #[derive(Debug, Clone, Copy)]
 pub enum Audience<'a> {
     Client(&'a str),
     Anyone,
 }
 
-/// The credentials and generation of one spawn of an agent session.
 #[derive(Debug, Clone)]
 pub struct SpawnKey {
-    /// Secret the session's hooks present (fresh per spawn).
     pub secret: Token,
-    /// Increases per spawn of the session, so a relaunch ignores late
-    /// signals from the process it replaced.
     pub generation: u64,
 }
 
@@ -447,14 +347,10 @@ struct Entry {
     raw: Raw,
     detail: Option<String>,
     since: DateTime<Utc>,
-    /// Clients that viewed the session since its last `done`.
     seen_by: HashSet<String>,
     key: SpawnKey,
-    /// Status changes so far (tells one spell of a status from the next).
     changes: u64,
-    /// What set the current status.
     source: StatusSource,
-    /// While blocked on a question tool: its questions.
     questions: Vec<Question>,
 }
 
@@ -479,18 +375,14 @@ impl Entry {
     }
 }
 
-/// A connected client and the sessions it is looking at (a split layout
-/// shows several at once).
 #[derive(Debug)]
 struct Viewer {
     client: String,
     sessions: Vec<String>,
 }
 
-/// Most sessions one connection counts as viewing at once.
 pub const MAX_VIEWED: usize = 32;
 
-/// Every agent session's status plus which client views what.
 #[derive(Debug, Default)]
 pub struct StatusBoard {
     entries: HashMap<String, Entry>,
@@ -499,39 +391,25 @@ pub struct StatusBoard {
     next_generation: u64,
 }
 
-/// What a push notification about a session needs: its status before
-/// per-client seen tracking, and whether a person has it in front of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alert {
     pub status: AgentStatus,
     pub detail: Option<String>,
-    /// Status changes so far: tells one spell of a status from the next.
     pub spell: u64,
-    /// A client is viewing the session right now.
     pub watched: bool,
-    /// A finished turn some client has already seen.
     pub seen: bool,
-    /// A finished turn held while sessions it started still move
-    /// ([`hold_for_children`]): nobody is waited on yet. The board never
-    /// knows; the hub sets it.
     pub held: bool,
 }
 
-/// Every session's status and every workspace's rollup, as one client
-/// sees them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Snapshot {
     pub sessions: BTreeMap<String, StatusView>,
     pub workspaces: BTreeMap<String, AgentStatus>,
-    /// [`Graded::sessions`]: their `done` is not counted.
     pub graded: BTreeSet<String>,
-    /// [`Graded::fanouts`]: each is one `done` in its workspace.
     pub fanouts: BTreeMap<String, usize>,
 }
 
 impl StatusBoard {
-    /// Start tracking a (re)spawned agent session as `unknown`; returns
-    /// the spawn's key. A relaunch replaces the previous spawn's key.
     pub fn track(&mut self, session_id: &str, workspace_id: &str) -> Result<SpawnKey, String> {
         let secret = Token::generate().map_err(|e| e.to_string())?;
         self.next_generation += 1;
@@ -559,12 +437,10 @@ impl StatusBoard {
         Ok(key)
     }
 
-    /// Every tracked session.
     pub fn tracked(&self) -> Vec<String> {
         self.entries.keys().cloned().collect()
     }
 
-    /// Stop tracking a removed session.
     pub fn untrack(&mut self, session_id: &str) {
         self.entries.remove(session_id);
         for viewer in self.viewers.values_mut() {
@@ -572,7 +448,6 @@ impl StatusBoard {
         }
     }
 
-    /// Whether `secret` is the current spawn's secret for the session.
     pub fn authenticate(&self, session_id: &str, secret: &str) -> Option<u64> {
         let entry = self.entries.get(session_id)?;
         entry
@@ -582,7 +457,6 @@ impl StatusBoard {
             .then_some(entry.key.generation)
     }
 
-    /// [`StatusBoard::apply_report`] with no source (tests).
     #[cfg(test)]
     pub(crate) fn apply(
         &mut self,
@@ -594,9 +468,6 @@ impl StatusBoard {
         self.apply_report(session_id, generation, signal, detail, StatusSource::None)
     }
 
-    /// Apply `signal` from spawn `generation` of a session, as set by
-    /// `source`. Returns whether anything changed. Signals from a replaced
-    /// spawn are ignored.
     pub fn apply_report(
         &mut self,
         session_id: &str,
@@ -626,8 +497,6 @@ impl StatusBoard {
             entry.questions.clear();
         }
         if next.status == AgentStatus::Done {
-            // A turn finished: unseen by everyone except whoever is
-            // looking at it right now.
             entry.seen_by = self
                 .viewers
                 .values()
@@ -638,10 +507,6 @@ impl StatusBoard {
         true
     }
 
-    /// Set the status the screen calls for -- only while the status is
-    /// still spell `spell` of spawn `generation` (a report that landed
-    /// since the screen was read wins). The screen never sets `done`.
-    /// Returns whether anything changed.
     pub fn apply_screen(
         &mut self,
         session_id: &str,
@@ -678,9 +543,6 @@ impl StatusBoard {
         true
     }
 
-    /// Note what spawn `generation`'s permission prompt asks (a question
-    /// tool's questions; empty: none). Kept while the status is blocked.
-    /// Returns whether it changed.
     pub fn note_questions(
         &mut self,
         session_id: &str,
@@ -696,12 +558,10 @@ impl StatusBoard {
         }
     }
 
-    /// What set a session's current status.
     pub fn source(&self, session_id: &str) -> Option<&StatusSource> {
         self.entries.get(session_id).map(|e| &e.source)
     }
 
-    /// Register a client connection; returns its viewer id.
     pub fn connect(&mut self, client: &str) -> u64 {
         self.next_viewer += 1;
         self.viewers.insert(
@@ -714,13 +574,10 @@ impl StatusBoard {
         self.next_viewer
     }
 
-    /// How many client connections are registered.
     pub fn viewer_count(&self) -> usize {
         self.viewers.len()
     }
 
-    /// Drop a client connection. Returns the sessions it was viewing that
-    /// nobody else views any more.
     pub fn disconnect(&mut self, viewer: u64) -> Vec<String> {
         let Some(left) = self.viewers.remove(&viewer) else {
             return Vec::new();
@@ -731,7 +588,6 @@ impl StatusBoard {
             .collect()
     }
 
-    /// The sessions a connection is looking at.
     pub fn viewing(&self, viewer: u64) -> &[String] {
         self.viewers
             .get(&viewer)
@@ -739,24 +595,17 @@ impl StatusBoard {
             .unwrap_or(&[])
     }
 
-    /// Whether any connection is looking at `session_id`.
     pub fn is_watched(&self, session_id: &str) -> bool {
         self.viewers
             .values()
             .any(|v| v.sessions.iter().any(|s| s == session_id))
     }
 
-    /// Record what a connection is looking at (`None`: nothing, or the
-    /// page is hidden). Returns whether a finished turn became seen.
     #[cfg(test)]
     fn view(&mut self, viewer: u64, session_id: Option<&str>) -> bool {
         !self.view_many(viewer, session_id.as_slice()).is_empty()
     }
 
-    /// Record every session a connection shows (the panes on its screen;
-    /// empty: nothing, or the page is hidden). Untracked ids are ignored,
-    /// duplicates collapse, and at most [`MAX_VIEWED`] count. Returns the
-    /// sessions whose finished turn became seen.
     pub fn view_many(&mut self, viewer: u64, session_ids: &[&str]) -> Vec<String> {
         let Some(v) = self.viewers.get_mut(&viewer) else {
             return Vec::new();
@@ -783,9 +632,6 @@ impl StatusBoard {
             .collect()
     }
 
-    /// Spawn `generation`'s status before seen tracking, how many times
-    /// it changed, and whether a report (not the screen) set it (`None`
-    /// once the session or spawn is gone).
     pub fn raw_status(
         &self,
         session_id: &str,
@@ -797,7 +643,6 @@ impl StatusBoard {
             .map(|e| (e.raw.status, e.changes, !e.raw.heuristic))
     }
 
-    /// The facts a push notification about `session_id` is decided on.
     pub fn alert(&self, session_id: &str) -> Option<Alert> {
         let entry = self.entries.get(session_id)?;
         Some(Alert {
@@ -810,7 +655,6 @@ impl StatusBoard {
         })
     }
 
-    /// One session's status for `audience`, its state refined by `refine`.
     pub fn status(
         &self,
         session_id: &str,
@@ -822,16 +666,12 @@ impl StatusBoard {
             .map(|e| e.view(audience, refine))
     }
 
-    /// The workspace a tracked session belongs to.
     pub fn workspace_of(&self, session_id: &str) -> Option<&str> {
         self.entries
             .get(session_id)
             .map(|e| e.workspace_id.as_str())
     }
 
-    /// A workspace's rollup for `audience` (`None` without agent sessions
-    /// or a fan-out needing you), counted as [`Graded`] says: each
-    /// session as the state it shows ([`State::coarse`]).
     pub fn workspace_status(
         &self,
         workspace_id: &str,
@@ -851,7 +691,6 @@ impl StatusBoard {
         )
     }
 
-    /// Everything, for `audience`; rollups as [`StatusBoard::workspace_status`].
     pub fn snapshot(
         &self,
         audience: Audience<'_>,
@@ -889,7 +728,6 @@ impl StatusBoard {
     }
 }
 
-/// Trim, flatten whitespace, and bound a detail string.
 fn bounded_detail(raw: &str) -> String {
     let flat = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= MAX_DETAIL_CHARS {
@@ -932,13 +770,11 @@ mod tests {
         let mut refine = refined(&[("lead", "done"), ("kid", "working")]);
         hold_for_children(&mut refine, &parents, |_| None);
         assert_eq!(refine["lead"].status, "background");
-        // The child's board alone says it moves (no telemetry yet).
         let mut refine = refined(&[("lead", "done")]);
         hold_for_children(&mut refine, &parents, |id| {
             (id == "kid").then_some(AgentStatus::Blocked)
         });
         assert_eq!(refine["lead"].status, "background");
-        // An asking child: the operator, not the lead, is waited on.
         let mut refine = refined(&[("lead", "done"), ("kid", "asking")]);
         hold_for_children(&mut refine, &parents, |_| None);
         assert_eq!(refine["lead"].status, "background");
@@ -1000,7 +836,6 @@ mod tests {
         assert!(board.apply("s", g, Signal::Ready, None));
         assert_eq!(status(&board, "s", "a"), AgentStatus::Idle);
         assert!(board.apply("s", g, Signal::Working, None));
-        // A repeat is not a change.
         assert!(!board.apply("s", g, Signal::Working, None));
         assert!(board.apply(
             "s",
@@ -1048,7 +883,6 @@ mod tests {
             Some((AgentStatus::Unknown, 0, true))
         );
         assert_eq!(board.raw_status("s", g + 1), None);
-        // A stale spell or spawn, the same status, or done: refused.
         assert!(!board.apply_screen("s", g, 1, AgentStatus::Blocked, None, rule()));
         assert!(!board.apply_screen("s", g + 1, 0, AgentStatus::Blocked, None, rule()));
         assert!(!board.apply_screen("s", g, 0, AgentStatus::Unknown, None, rule()));
@@ -1064,7 +898,6 @@ mod tests {
             board.source("s").unwrap().label(),
             "manifest:codex.toml#approval"
         );
-        // A report wins over a look taken before it.
         let hook = StatusSource::Hook {
             agent: "codex".into(),
             event: "notify".into(),
@@ -1093,7 +926,6 @@ mod tests {
             board.status("s", Audience::Anyone, None).unwrap().status,
             AgentStatus::Done
         );
-        // Viewing something else does not count.
         assert!(!board.view(laptop, Some("other")));
         assert!(board.view(laptop, Some("s")));
         assert_eq!(status(&board, "s", "laptop"), AgentStatus::Idle);
@@ -1102,12 +934,10 @@ mod tests {
             board.status("s", Audience::Anyone, None).unwrap().status,
             AgentStatus::Idle
         );
-        // A turn that finishes while the laptop looks is idle for it at once.
         board.apply("s", g, Signal::Working, None);
         board.apply("s", g, Signal::Done, None);
         assert_eq!(status(&board, "s", "laptop"), AgentStatus::Idle);
         assert_eq!(status(&board, "s", "phone"), AgentStatus::Done);
-        // Once the laptop looks away, the next finished turn is unseen.
         board.view(laptop, None);
         board.apply("s", g, Signal::Working, None);
         board.apply("s", g, Signal::Done, None);
@@ -1177,8 +1007,6 @@ mod tests {
         assert_eq!(snap.workspaces["w"], AgentStatus::Idle);
         assert_eq!(snap.sessions["a"].status, AgentStatus::Done);
         assert_eq!(snap.graded, ["a".to_owned()].into());
-        // An ungraded finished turn beside it still rolls up done, and a
-        // graded one that blocks is blocked.
         board.apply("b", b, Signal::Done, None);
         assert_eq!(
             board.workspace_status("w", anyone, &graded, &Refinements::new()),
@@ -1203,8 +1031,6 @@ mod tests {
             sessions: ["a".to_owned()].into(),
             fanouts: [("w".to_owned(), 1), ("empty".to_owned(), 1)].into(),
         };
-        // Its candidate's turn is the hub's; the fan-out itself is done,
-        // in a workspace with no agent session of its own too.
         assert_eq!(
             board.workspace_status("w", anyone, &graded, &Refinements::new()),
             Some(AgentStatus::Done)
@@ -1217,7 +1043,6 @@ mod tests {
         assert_eq!(snap.workspaces["w"], AgentStatus::Done);
         assert_eq!(snap.workspaces["empty"], AgentStatus::Done);
         assert_eq!(snap.fanouts["w"], 1);
-        // A working agent there still outranks it.
         board.apply("a", a, Signal::Working, None);
         assert_eq!(
             board
@@ -1270,7 +1095,6 @@ mod tests {
         let viewer = board.connect("phone");
         board.view(viewer, Some("s1"));
         assert!(board.alert("s1").unwrap().watched);
-        // A turn that finishes in front of a viewer is seen at once.
         board.apply("s1", generation, Signal::Done, None);
         let done = board.alert("s1").unwrap();
         assert_eq!(done.status, AgentStatus::Done);
@@ -1291,14 +1115,12 @@ mod tests {
             board.apply(id, g, Signal::Done, None);
         }
         let laptop = board.connect("laptop");
-        // Focused pane plus a visible one; unknown ids and repeats drop.
         let mut seen = board.view_many(laptop, &["a", "b", "nope", "a"]);
         seen.sort();
         assert_eq!(seen, ["a", "b"]);
         assert_eq!(board.viewing(laptop), ["a", "b"]);
         assert!(board.is_watched("a") && board.is_watched("b"));
         assert_eq!(status(&board, "b", "laptop"), AgentStatus::Idle);
-        // A turn finishing in either pane is seen at once.
         board.apply("b", g2, Signal::Working, None);
         board.apply("b", g2, Signal::Done, None);
         assert_eq!(status(&board, "b", "laptop"), AgentStatus::Idle);
@@ -1362,7 +1184,6 @@ mod tests {
             json["questions"][0]["options"][1],
             serde_json::json!({"label": "Blue"})
         );
-        // Answered: the agent works again, and the options go.
         assert!(board.apply("a", generation, Signal::Working, None));
         let view = board.status("a", Audience::Anyone, None).unwrap();
         assert!(view.questions.is_empty());
@@ -1372,7 +1193,6 @@ mod tests {
                 .get("questions")
                 .is_none()
         );
-        // They move with a live handoff.
         board.note_questions("a", generation, questions.clone());
         #[cfg(unix)]
         let copy = StatusBoard::handoff_import(board.handoff_export());
@@ -1397,24 +1217,18 @@ mod tests {
             declared: true,
         });
         let cases = [
-            // The board decides blocked and working; telemetry says what kind.
             (Blocked, false, t("working"), State::Blocked),
             (Working, false, t("done"), State::Working),
             (Working, false, t("compacting"), State::Compacting),
-            // At rest, telemetry says what kind of rest.
             (Done, false, t("compacting"), State::Compacting),
             (Idle, false, t("compacting"), State::Compacting),
             (Done, false, t("background"), State::Background),
             (Idle, false, t("background"), State::Background),
             (Done, false, t("asking"), State::Asking),
-            // A closing question is asked until seen; a declared ask until
-            // answered.
             (Idle, false, t("asking"), State::Idle),
             (Idle, false, declared, State::Asking),
             (Done, false, t("failed"), State::Failed),
             (Idle, false, t("failed"), State::Idle),
-            // The screen saw the prompt (an Esc): at rest, whatever
-            // telemetry still thinks runs.
             (Idle, true, t("background"), State::Idle),
             (Idle, true, t("working"), State::Idle),
             (Done, false, None, State::Done),

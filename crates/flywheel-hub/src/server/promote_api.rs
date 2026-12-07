@@ -1,25 +1,3 @@
-//! A fan-out and a flywheel task, both ways (see `crate::fanout::promote`):
-//!
-//! * `POST /api/fanouts/{id}/promote {"task_id"?,"phase"?,"goal"?,
-//!   "reference"?,"dry_run"|"confirm"}` -- dry run: `{"plan":{"path",
-//!   "relative","contents","phase","new_phase","phases",...},"fingerprint",
-//!   "reference","warnings"}`; then `{"confirm":fingerprint}` writes the
-//!   task file (uncommitted, in the fan-out's main checkout) ->
-//!   `{"written":{...},"plan","warnings","fanout"}`. 409 when the plan
-//!   changed since the dry run or the file exists; 404 without the
-//!   Flywheel panel or for a repo flywheel does not drive;
-//! * `POST /api/flywheel/tasks {"folder","task_id","goal","phase"?,
-//!   "prerequisites"?,"checks":[{"run","name"?}],"dry_run"|"confirm"}` --
-//!   a new task from scratch, planned and written the same way (into the
-//!   project's tasks dir under the flywheel home, never the repo tree);
-//!   held-out checks, unknown prerequisites, a used id, or a new phase
-//!   name that is not kebab-case are refused (400) with nothing written;
-//!   refused to peers;
-//! * `GET /api/flywheel/task?folder=P&task=ID` -- the task as a fan-out
-//!   seed (held-out graders by name only);
-//! * `POST /api/fanouts` with `"from_task"`: seeded server-side
-//!   ([`seed_request`]).
-
 use super::{ApiJson, ApiQuery, ApiResult, AppState, blocking, error_response};
 use crate::fanout::promote::{self, CreateTaskRequest, PromoteRequest};
 use crate::fanout::{CreateFanout, Promotion};
@@ -75,7 +53,6 @@ fn require_adopted(
     )))
 }
 
-/// Promote a fan-out to a flywheel task (dry run, then confirm).
 pub(super) async fn promote(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -155,7 +132,6 @@ pub(super) async fn promote(
     Ok(Json(answer).into_response())
 }
 
-/// Write a new task (dry run, then confirm).
 pub(super) async fn create_task(
     State(app): State<AppState>,
     ApiJson(body): ApiJson<CreateTaskRequest>,
@@ -224,7 +200,6 @@ pub(super) struct TaskQuery {
     task: String,
 }
 
-/// A workspace folder (canonical) that holds `folder`.
 fn workspace_folder(app: &AppState, folder: &std::path::Path) -> Result<PathBuf, HubError> {
     let canonical = folder
         .canonical()
@@ -244,7 +219,6 @@ fn workspace_folder(app: &AppState, folder: &std::path::Path) -> Result<PathBuf,
     }
 }
 
-/// A flywheel task as a fan-out seed, for a launch form.
 pub(super) async fn task_seed(
     State(app): State<AppState>,
     ApiQuery(query): ApiQuery<TaskQuery>,
@@ -261,8 +235,6 @@ pub(super) async fn task_seed(
     Ok(Json(seed.redacted()).into_response())
 }
 
-/// `request` seeded from its `from_task` (off the runtime: the provider
-/// reads the task tree and the held-out registry); as is without one.
 pub(super) async fn seed_request(app: &AppState, request: CreateFanout) -> ApiResult<CreateFanout> {
     let Some(task_id) = request.from_task.clone() else {
         return Ok(request);

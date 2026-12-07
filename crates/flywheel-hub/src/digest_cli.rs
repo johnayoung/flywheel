@@ -1,6 +1,3 @@
-//! `fw hub digest`: the running hub's digest since the last one (or
-//! `--since`), previewed or sent now (see [`crate::digest`]).
-
 use crate::digest::Report;
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::query_escape;
@@ -25,7 +22,6 @@ pub struct DigestArgs {
     endpoint: EndpointArgs,
 }
 
-/// Run `fw hub digest`.
 pub fn run(args: &DigestArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match fetch(args).and_then(|value| render(args, &value, out)) {
         Ok(()) => 0,
@@ -65,7 +61,6 @@ fn render(args: &DigestArgs, value: &Value, out: &mut dyn Write) -> Result<(), S
         .timezone
         .parse::<chrono_tz::Tz>()
         .unwrap_or(chrono_tz::Tz::UTC);
-    // Names come from the hub: control bytes are shown as spaces.
     let text: String = report
         .text(&tz)
         .chars()

@@ -1,65 +1,3 @@
-//! The hub's HTTP surface: login, the embedded web app, the REST API, and
-//! one WebSocket per session.
-//!
-//! WebSocket protocol (`GET /api/sessions/{id}/ws`):
-//!
-//! * server -> client, **text** JSON `{"type":"snapshot","cols":N,"rows":N,
-//!   "alt_screen":B,"bytes":N}` first: the size the snapshot was rendered at
-//!   (size the terminal to it before replaying, then fit and resize) and its
-//!   length.
-//! * server -> client, **binary**: terminal output. The first `bytes` bytes
-//!   after the snapshot message are the snapshot -- escape sequences
-//!   rebuilding the session's terminal (scrollback, screen, alternate
-//!   screen, cursor, modes, title) in a reset client -- then live PTY
-//!   output, with no gap or overlap.
-//! * The server answers terminal queries (device attributes, cursor
-//!   position, mode and colour reports) itself; clients must not.
-//! * server -> client, **text** JSON: `{"type":"exit","code":N|null,
-//!   "signal":S|null}` once the process ends; `{"type":"reset"}` when the
-//!   client fell too far behind -- clear the terminal, a fresh snapshot of
-//!   the screen alone (no scrollback, so a slow link catches up) follows;
-//!   `{"type":"size","cols":N,"rows":N}` when a viewer resized the terminal
-//!   (in order with the output: what follows is drawn at that size).
-//! * client -> server, **text** JSON: `{"type":"input","data":"..."}`,
-//!   `{"type":"resize","cols":N,"rows":N}`, and `{"type":"theme",
-//!   "foreground","background","cursor":"#rrggbb","ansi":[16 x "#rrggbb"]}`
-//!   (the viewer's colours, which the server's colour-query answers use from
-//!   then on; send on attach, theme change, and focus); **binary** frames
-//!   are raw input.
-//! * Rotating the token closes every socket with code 4001; the end of the
-//!   browser login that opened it (logout, expiry, eviction), with 4002.
-//! * Protocol 2 (`?proto=2`, `server/terminal_ws.rs`; docs/hub/api.md):
-//!   output offsets (`seq`, `epoch`) and resuming from one (`since`),
-//!   paced screen frames for slow viewers (`lite`, `mode`), deflated binary
-//!   messages (`z`), and input ids acknowledged and never typed twice
-//!   (`client`, `ack`).
-//!
-//! Events WebSocket (`GET /api/events?client=<id>`), hub-wide, text JSON:
-//!
-//! * server -> client: `{"type":"snapshot","sessions":{id:status},
-//!   "workspaces":{id:rollup},"version":V}` on connect (and after falling
-//!   behind; `version`: the serving flywheel's);
-//!   `{"type":"status","session_id","status":status|null,"workspace_id",
-//!   "workspace_status"}` on each change; `{"type":"sessions"}` when the
-//!   session or workspace list changed (re-list over REST);
-//!   `{"type":"commands","session_id","fresh":B,"commands":[...]}` when an
-//!   agent session suggested code blocks (newest first; `fresh`: written in
-//!   the last two minutes, not a transcript's backlog);
-//!   `{"type":"replies","session_id","replies":[...]}` when one wrote
-//!   replies (newest first; a `seq` already known replaces that reply). A
-//!   `status` is
-//!   `{"status":"working|blocked|done|idle|unknown","detail"?,"since"}`, as
-//!   this client sees it (`done` turns into `idle` once it viewed them).
-//!   `{"type":"layout","workspace_id","rev"}` when a workspace's tabs and
-//!   splits were saved or a removed session's panes closed (re-read
-//!   `GET /api/workspaces/{id}/layout`).
-//! * client -> server: `{"type":"view","session_id":id|null,"visible"?:
-//!   [ids]}` -- what this page shows: the focused pane's session and the
-//!   other panes on screen (all count as viewed; nothing while hidden). The
-//!   `client` id (a browser keeps one in local storage) scopes
-//!   seen-tracking; without one, the connection gets its own.
-//! * Rotating the token closes it with code 4001 too, a login ending 4002.
-
 mod activity_api;
 mod admission;
 mod artifacts_api;
@@ -150,102 +88,42 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-/// How often the server pings an idle WebSocket (keeps proxies from
-/// reaping it and detects dead peers).
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
-/// Largest client message accepted (input is typed or pasted text).
 const WS_MAX_MESSAGE: usize = 1024 * 1024;
-/// Snapshot bytes per binary frame.
 const SNAPSHOT_FRAME: usize = 256 * 1024;
-/// Scrollback in the snapshot sent after a client fell behind: none. It
-/// could not keep up with live output, so it gets the smallest snapshot
-/// that is still faithful to the screen.
 const LAGGED_SNAPSHOT_HISTORY: usize = 0;
-/// Largest `lines` the screen endpoint accepts.
 const MAX_SCREEN_LINES: usize = 100_000;
-/// WebSocket close code sent when the token rotates (the client must log
-/// in again).
 pub const WS_CLOSE_ROTATED: u16 = 4001;
-/// WebSocket close code when the hub process is being replaced (a live
-/// handoff, `fw hub upgrade`): RFC 6455 "service restart". Reconnect: the
-/// sessions carry on.
 pub const WS_CLOSE_RESTART: u16 = 1012;
-/// WebSocket close code sent when the browser login that opened the socket
-/// ended (logout, expiry, eviction).
 pub const WS_CLOSE_SIGNED_OUT: u16 = 4002;
-/// WebSocket close code sent when the peer credential that opened the
-/// socket was revoked (`fw hub peer revoke`).
 pub const WS_CLOSE_PEER_REVOKED: u16 = 4003;
-/// WebSocket close code sent to a share link's viewer when the link was
-/// revoked or expired.
 pub const WS_CLOSE_SHARE_ENDED: u16 = 4004;
-/// WebSocket close code sent to a terminal viewer of a session that was
-/// relaunched in place (another process, another output stream):
-/// reconnect.
 pub const WS_CLOSE_RELAUNCHED: u16 = 4005;
-/// How long one WebSocket write may wait on a reader that stopped
-/// reading before that socket is dropped (see
-/// [`ServerOptions::ws_send_timeout`]).
 pub const WS_SEND_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long [`serve`] waits for sessions to exit on shutdown.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// Server options.
 #[derive(Debug, Clone, Default)]
 pub struct ServerOptions {
-    /// Extra browser origins allowed on WebSocket and state-changing
-    /// requests (e.g. a reverse proxy's public `https://host`), on top of
-    /// same-origin. Requests arriving under an `https` one get `Secure`
-    /// cookies.
     pub allowed_origins: Vec<String>,
-    /// Reverse proxies on other machines whose `X-Forwarded-For` / `-Host`
-    /// / `-Proto` are believed, as from a loopback proxy -- so clients
-    /// behind them are rate-limited by their own address, not the proxy's.
     pub trusted_proxies: Vec<IpAddr>,
-    /// Push notifications (`--notify-url` / `notify.toml`), for the
-    /// notify API (`GET /api/notify`, `POST /api/notify/test`).
     pub notifier: Option<Arc<crate::notify::Notifier>>,
-    /// Scheduled digests (`GET /api/digest`, `fw hub digest`).
     pub digest: Option<Arc<crate::digest::DigestService>>,
-    /// The Flywheel panel's monitor (`/api/flywheel*` and the events
-    /// socket's `flywheel` messages); `None` turns the panel off.
     pub flywheel: Option<Arc<crate::flywheel::FlywheelMonitor>>,
-    /// The `git` and `gh` the review endpoints run.
     pub review_tools: crate::review::Tools,
-    /// Verified fan-outs (`/api/fanouts*`, the events socket's `fanout`
-    /// messages); `None` turns them off.
     pub fanouts: Option<Arc<crate::fanout::Fanouts>>,
-    /// `hub.toml` as the running hub reads it (`GET /api/config`); `None`
-    /// answers from the file and the defaults.
     pub config: Option<Arc<crate::config::ConfigWatch>>,
-    /// The plugin host (`/api/plugins*`); `None`: no plugins run.
     pub plugins: Option<Arc<crate::plugins::PluginHost>>,
-    /// Built-in TLS (`--tls`): https on the same port, `Secure` cookies,
-    /// the `/ca` onboarding page, and plain http from the network
-    /// redirected to https. `None`: plain http only.
     pub tls: Option<Arc<crate::tls::TlsServing>>,
-    /// How long one WebSocket write (terminal, share link, events, the
-    /// machine proxy in both directions) may wait on a reader that stopped
-    /// reading before that socket is dropped and what it holds freed: a
-    /// stalled reader never holds a socket, nor what would close it (a
-    /// revoked credential, shutdown, a handoff), forever. `None`:
-    /// [`WS_SEND_TIMEOUT`].
     pub ws_send_timeout: Option<Duration>,
-    /// The registered machine this hub forwards its session telemetry to
-    /// (`[telemetry] upstream`); `None`: it keeps its events to itself.
     pub telemetry_upstream: Option<String>,
 }
 
 impl ServerOptions {
-    /// [`Self::ws_send_timeout`], or its default.
     pub fn send_timeout(&self) -> Duration {
         self.ws_send_timeout.unwrap_or(WS_SEND_TIMEOUT)
     }
 }
 
-/// Await one WebSocket write within `limit` (the one bounded-send policy
-/// of every socket the hub writes to); false when it failed or its reader
-/// stalled past `limit` (the caller drops the socket).
 pub(crate) async fn write_within<E>(
     limit: Duration,
     write: impl Future<Output = Result<(), E>>,
@@ -259,18 +137,12 @@ struct AppState {
     options: Arc<ServerOptions>,
     shutdown: watch::Receiver<bool>,
     failures: Arc<Mutex<FailureLimiter>>,
-    /// Credentials other hubs hold to reach this one (`fw hub peer`).
     peers: Arc<crate::peers::PeerStore>,
-    /// Other hubs this one proxies to (`fw hub machine`).
     machines: Arc<crate::machines::Machines>,
-    /// The UI's preferences and keymap (`settings.json`).
     settings: Arc<crate::settings::SettingsStore>,
-    /// The folder picker's last discovery scan (`/api/fs/suggestions`).
     repo_scan: Arc<crate::fsbrowse::RepoScanCache>,
 }
 
-/// Build the router. Flipping `shutdown` to `true` closes every open
-/// WebSocket so a graceful shutdown can finish.
 pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<bool>) -> Router {
     let peers = Arc::new(crate::peers::PeerStore::load(hub.state_dir()));
     let machines = Arc::new(crate::machines::Machines::load(hub.state_dir()));
@@ -403,9 +275,7 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
         )
         .route("/api/usage", get(templates_api::usage))
         .route("/api/folders/check", get(check_folder))
-        // The pre-folders name of the same check.
         .route("/api/repos/check", get(check_folder))
-        // The folder picker: directories on this machine (names only).
         .route("/api/fs/dirs", get(fs_api::dirs))
         .route("/api/fs/suggestions", get(fs_api::suggestions))
         .route("/api/workspaces/import", post(import_api::import_workspace))
@@ -446,7 +316,6 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
         .route("/api/holds/answer", post(holds_api::answer))
         .route("/api/holds/snooze", post(holds_api::snooze))
         .route("/api/decisions", get(holds_api::decisions))
-        // The route's first name, kept for older clients.
         .route("/api/sessions/{id}/restart", post(restart_session))
         .route("/api/sessions/{id}/screen", get(session_screen))
         .route("/api/sessions/{id}/explain", get(detect_api::explain))
@@ -618,7 +487,6 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
         .route("/api/fanouts/{id}/promote", post(promote_api::promote))
         .route("/api/flywheel/task", get(promote_api::task_seed))
         .route("/api/flywheel/tasks", post(promote_api::create_task))
-        // Read-only share links and session recordings.
         .route(
             "/api/shares",
             get(share_api::list)
@@ -633,8 +501,6 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
         )
         .route("/api/sessions/{id}/record/start", post(record_api::start))
         .route("/api/sessions/{id}/record/stop", post(record_api::stop))
-        // Multiple machines: this hub's peers (remote side) and machines
-        // (local side), and the proxy to them.
         .route("/api/telemetry/fleet", get(telemetry_api::fleet))
         .route("/api/telemetry/lanes", get(telemetry_api::lanes))
         .route("/api/workstreams", get(telemetry_api::workstreams))
@@ -670,14 +536,10 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
         .route("/api/machines/{name}", delete(proxy::remove_machine))
         .route("/api/machines/{name}/test", post(proxy::test_machine))
         .route("/m/{name}/{*rest}", any(proxy::forward))
-        // Anything else under /api answers in the API's error form too.
         .route("/api/{*rest}", any(api_not_found))
         .route("/api", any(api_not_found))
         .method_not_allowed_fallback(api_method_not_allowed)
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
-    // Reachable without a credential: a body must arrive whole, small, and
-    // soon, so a client trickling one cannot hold a connection slot (or a
-    // handoff's or shutdown's wait for requests to settle) indefinitely.
     let public = Router::new()
         .route("/", get(index))
         .route("/login", get(login_query).post(login_form))
@@ -687,7 +549,6 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
         .route("/manifest.webmanifest", get(pwa::manifest))
         .route("/sw.js", get(pwa::service_worker))
         .route("/replay", get(record_api::player))
-        // Built-in TLS onboarding: the local CA for a device to trust.
         .route("/ca", get(ca_page::page))
         .route("/ca/", get(ca_page::page))
         .route("/ca/hub-ca.crt", get(ca_page::der))
@@ -696,7 +557,6 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
         .route("/ca/probe", get(ca_page::probe))
         .route("/ca/ca.js", get(ca_page::script))
         .route("/ca/ca.css", get(ca_page::style))
-        // A share link: its credential in the path is its only key.
         .route("/share/{credential}", get(share_api::viewer_page))
         .route("/share/{credential}/info", get(share_api::info))
         .route("/share/{credential}/ws", get(share_api::viewer_ws))
@@ -709,11 +569,6 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
             BodyBound::PUBLIC,
             bound_body,
         ));
-    // What agent sessions send (hooks, the progress tool): each request
-    // carries its session's report secret (a captured run's hooks: the
-    // capture token), checked by the handler. No
-    // browser is involved, so these sit outside the origin guard; the
-    // body is read whole within a bound, as for the public routes.
     let agents = Router::new()
         .route("/api/telemetry/hook", post(telemetry_api::hook))
         .route("/api/telemetry/mcp", post(telemetry_api::progress_tool))
@@ -738,10 +593,6 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
         .with_state(state)
 }
 
-/// Serve on `listener` until `shutdown_signal` resolves, then close
-/// WebSockets, hang up every session, and record them stopped. Raises this
-/// process's soft descriptor limit to the hard one, and bounds what an
-/// unauthenticated client can hold open (see `server/listen.rs`).
 pub async fn serve(
     listener: TcpListener,
     hub: Arc<Hub>,
@@ -752,9 +603,6 @@ pub async fn serve(
     serve_gated(listener, hub, options, shutdown_signal).await
 }
 
-/// [`serve`] behind a live-handoff [`crate::gate::Gate`]: while a
-/// handoff has the hub frozen, connections wait in the backlog and
-/// requests get 503; a shutdown signal waits for a handoff under way.
 pub async fn serve_gated(
     listener: crate::gate::GatedListener,
     hub: Arc<Hub>,
@@ -764,7 +612,6 @@ pub async fn serve_gated(
     let (tx, rx) = watch::channel(false);
     let gate = listener.gate().clone();
     let trusted_proxies = options.trusted_proxies.clone();
-    // The builds the store holds go on, landing through the provider.
     if let Some(flywheel) = &options.flywheel {
         hub.set_spec_work(Arc::new(crate::hub::OwnedProvider(Arc::clone(
             flywheel.provider(),
@@ -783,8 +630,6 @@ pub async fn serve_gated(
     listen::raise_fd_limit();
     let shutdown_signal = async move {
         shutdown_signal.await;
-        // A handoff under way finishes (exiting this process) or rolls
-        // back first.
         gate.handoff_settled().await;
     };
     listen::run(
@@ -801,9 +646,6 @@ pub async fn serve_gated(
     Ok(())
 }
 
-// --- bounded bodies ---------------------------------------------------------
-
-/// How much body a request may send, and how long it has to send it all.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BodyBound {
     pub limit: usize,
@@ -811,18 +653,12 @@ pub(crate) struct BodyBound {
 }
 
 impl BodyBound {
-    /// The unauthenticated routes: a login form is a few hundred bytes.
-    /// Shorter than the handoff's freeze wait ([`crate::handoff`]) and
-    /// [`listen::CLOSE_GRACE`], so a slow client never makes either give up.
     pub const PUBLIC: Self = Self {
         limit: 4 * 1024,
         timeout: Duration::from_secs(5),
     };
 }
 
-/// Middleware: read the whole body within `bound` (408 when too slow, 413
-/// when too big; the connection closes either way), then hand the handler
-/// the buffered bytes.
 pub(crate) async fn bound_body(
     State(bound): State<BodyBound>,
     request: axum::extract::Request,
@@ -855,20 +691,15 @@ pub(crate) async fn bound_body(
     response
 }
 
-// --- connections ------------------------------------------------------------
-
 fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// A connection's two ends, recorded per connection by [`serve`].
 #[derive(Debug, Clone, Copy)]
 pub struct Peer {
     pub remote: SocketAddr,
     pub local: Option<SocketAddr>,
 }
-
-// --- errors -----------------------------------------------------------------
 
 fn error_response(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
@@ -908,7 +739,6 @@ async fn api_method_not_allowed() -> Response {
     )
 }
 
-/// A WebSocket upgrade the request could not make, in the API's form.
 fn upgrade_refused(
     rejection: &axum::extract::ws::rejection::WebSocketUpgradeRejection,
 ) -> Response {
@@ -918,8 +748,6 @@ fn upgrade_refused(
     )
 }
 
-/// `Json` whose rejections (bad syntax, wrong shape, missing content type)
-/// answer in the API's `{"error": ...}` form like every other error.
 struct ApiJson<T>(T);
 
 impl<S, T> FromRequest<S> for ApiJson<T>
@@ -940,9 +768,6 @@ where
     }
 }
 
-/// `Query` whose rejections (a number that is not one, a missing or
-/// repeated parameter) answer in the API's `{"error": ...}` form, worded
-/// for the caller rather than in serde's terms.
 struct ApiQuery<T>(T);
 
 impl<S, T> axum::extract::FromRequestParts<S> for ApiQuery<T>
@@ -966,9 +791,6 @@ where
     }
 }
 
-/// `Query` for the pages (`/`, `/login`): a query string serde cannot
-/// read answers like [`ApiQuery`]'s, as `{"error": ...}` to a client that
-/// asks for JSON and as a page to a browser, never axum's plain text.
 struct PageQuery<T>(T);
 
 impl<S, T> axum::extract::FromRequestParts<S> for PageQuery<T>
@@ -994,9 +816,6 @@ where
     }
 }
 
-/// `Form` for the pages (`POST /login`): a body serde cannot read (a
-/// field given twice) or one that is not a form answers like
-/// [`PageQuery`]'s, never axum's plain text.
 struct PageForm<T>(T);
 
 impl<S, T> FromRequest<S> for PageForm<T>
@@ -1020,9 +839,6 @@ where
     }
 }
 
-/// A page route's refusal: `{"error": message}` to a client that asks for
-/// JSON, a notice page (with a link back to the hub) to anything else;
-/// never cached.
 fn page_refusal(headers: &HeaderMap, status: StatusCode, heading: &str, message: &str) -> Response {
     let message = bounded_message(message);
     let mut response = if wants_json(headers) {
@@ -1040,8 +856,6 @@ fn page_refusal(headers: &HeaderMap, status: StatusCode, heading: &str, message:
     response
 }
 
-/// Whether a request asks for JSON rather than a page: its `Accept` names
-/// `application/json` (or `+json`) and not `text/html`.
 fn wants_json(headers: &HeaderMap) -> bool {
     let accept = header_str(headers, header::ACCEPT)
         .unwrap_or_default()
@@ -1050,8 +864,6 @@ fn wants_json(headers: &HeaderMap) -> bool {
         && !accept.contains("text/html")
 }
 
-/// A boolean query flag: absent or `false`/`0` is false; `true`/`1`/empty
-/// (`?all`) is true; anything else is an error naming `name`.
 fn query_flag(name: &str, raw: Option<&str>) -> Result<bool, String> {
     match raw {
         None | Some("false" | "0") => Ok(false),
@@ -1060,10 +872,6 @@ fn query_flag(name: &str, raw: Option<&str>) -> Result<bool, String> {
     }
 }
 
-/// serde's query-string errors in the caller's words: `limit: invalid
-/// digit found in string` -> `limit must be a number`, ``missing field
-/// `folder` `` -> `folder is required`, ``duplicate field `x` `` -> `x is
-/// given twice`.
 fn query_message(text: &str) -> String {
     let quoted = |rest: &str| {
         rest.strip_prefix('`')
@@ -1100,9 +908,6 @@ fn query_message(text: &str) -> String {
     text.to_owned()
 }
 
-/// An extractor rejection's text without axum's boilerplate lead-in
-/// ("Failed to deserialize the JSON body into the target type: kind:
-/// unknown variant ..." -> "kind: unknown variant ...").
 fn rejection_message(text: &str) -> String {
     const LEADS: [&str; 4] = [
         "Failed to deserialize the JSON body into the target type: ",
@@ -1117,9 +922,6 @@ fn rejection_message(text: &str) -> String {
     text.to_owned()
 }
 
-/// Longest body-rejection message echoed back. serde's error names the
-/// path to the bad field, which for a deeply nested body (a layout tree)
-/// is the whole nesting; the head and the reason at the end are kept.
 const MAX_REJECTION_MESSAGE: usize = 240;
 
 fn bounded_message(message: &str) -> String {
@@ -1132,8 +934,6 @@ fn bounded_message(message: &str) -> String {
     format!("{head} ... {tail}")
 }
 
-/// Run a blocking hub call (state-file writes, PTY spawns) off the async
-/// workers.
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, HubError> + Send + 'static,
 ) -> ApiResult<T> {
@@ -1145,7 +945,6 @@ async fn blocking<T: Send + 'static>(
     }
 }
 
-/// The login URL for a one-time `code` under `base`.
 pub fn code_login_url(base: &str, code: &str) -> String {
     format!("{}/login?code={code}", base.trim_end_matches('/'))
 }
@@ -1156,9 +955,6 @@ mod tests {
     use axum::body::Bytes;
     use std::time::Instant;
 
-    /// Serve `bound_body` over `bound` on a real socket; send a head
-    /// promising `length` bytes, then `body` (one byte at a time, `pause`
-    /// apart, or at once); return the status line.
     async fn bounded(bound: BodyBound, length: usize, body: &[u8], pause: Duration) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let app = Router::new()
@@ -1169,7 +965,6 @@ mod tests {
             .route_layer(middleware::from_fn_with_state(bound, bound_body));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        // The hub's own accept loop (its hyper settings decide the close).
         let listener = crate::gate::GatedListener::new(listener, crate::gate::Gate::new());
         let (closing, _) = watch::channel(false);
         tokio::spawn(listen::run(
@@ -1188,7 +983,6 @@ mod tests {
         );
         write.write_all(head.as_bytes()).await.unwrap();
         let body = body.to_vec();
-        // The trickle goes on while the answer is read (as a slow client's).
         let writer = tokio::spawn(async move {
             if pause.is_zero() {
                 let _ = write.write_all(&body).await;
@@ -1219,7 +1013,6 @@ mod tests {
             timeout: Duration::from_millis(300),
         };
         let started = Instant::now();
-        // 100 bytes promised, one sent every 100 ms: over the deadline.
         let status = bounded(bound, 100, &[b'a'; 100], Duration::from_millis(100)).await;
         assert!(status.contains("408"), "{status}");
         assert!(
@@ -1227,10 +1020,8 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-        // A prompt body passes through whole.
         let ok = bounded(bound, 5, b"token", Duration::ZERO).await;
         assert!(ok.contains("200"), "{ok}");
-        // Too big is refused before the handler.
         let big = bounded(bound, 5000, &[b'a'; 5000], Duration::ZERO).await;
         assert!(big.contains("413"), "{big}");
     }
@@ -1241,9 +1032,6 @@ mod tests {
         assert!(BodyBound::PUBLIC.timeout < listen::CLOSE_GRACE);
     }
 
-    /// Share-link connections never take main slots: a link's holder
-    /// filling every slot it can still leaves the operator's requests
-    /// served.
     #[tokio::test]
     async fn share_link_connections_cannot_lock_the_operator_out() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1269,8 +1057,6 @@ mod tests {
             std::future::pending(),
             closing,
         ));
-        // Read one response's status line and head (no body framing
-        // needed: the line is all a test asserts).
         async fn status(stream: &mut tokio::net::TcpStream) -> String {
             let mut buf = vec![0u8; 8192];
             let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
@@ -1283,7 +1069,6 @@ mod tests {
                 .unwrap_or_default()
                 .to_owned()
         }
-        // Keep-alive share-link connections, many more than main slots.
         let viewer_cap = slots::unauthenticated_cap(cap);
         let mut held = Vec::new();
         let mut refused = 0;
@@ -1301,7 +1086,6 @@ mod tests {
         }
         assert_eq!(held.len(), viewer_cap);
         assert_eq!(refused, 4);
-        // The operator is still served, at once.
         for _ in 0..cap + 1 {
             let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
             let head = format!(
@@ -1311,7 +1095,6 @@ mod tests {
             let line = status(&mut stream).await;
             assert!(line.contains(" 200 "), "{line}");
         }
-        // A share-link slot freed is a slot back.
         drop(held.pop());
         let mut stream = loop {
             let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();

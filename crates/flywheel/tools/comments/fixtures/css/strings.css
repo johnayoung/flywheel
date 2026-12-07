@@ -1,0 +1,7 @@
+a { background: url(data:image/png;base64,//AAA); content: "/* no */"; }
+/* real */
+b { color: red; /* trailing */ }
+/*
+  multi
+*/
+c { background: url("//cdn/x.png"); }

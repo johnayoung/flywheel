@@ -1,0 +1,13 @@
+# real
+a: "x # not"
+b: 'y # nor'
+c: plain#hash
+d: value # trailing
+e: |
+  # inside block scalar
+  text
+f: 1
+- run: |
+    # shell comment in block
+    echo hi
+  name: x # trailing

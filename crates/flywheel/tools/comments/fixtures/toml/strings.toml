@@ -1,0 +1,10 @@
+# real
+a = "x # not a comment"
+b = 'y # nor'
+c = """
+multi # not
+"""
+d = 1 # trailing
+e = '''
+also # not
+'''

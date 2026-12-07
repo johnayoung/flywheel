@@ -1,0 +1,98 @@
+count rust 58
+count js 6
+count css 5
+count sql 5
+count shell 4
+count toml 2
+count yaml 3
+count html 4
+count dockerfile 2
+css/strings.css:2 disallowed
+css/strings.css:3 disallowed
+css/strings.css:4 disallowed
+css/strings.css:5 disallowed
+css/strings.css:6 disallowed
+dockerfile/Dockerfile:1 disallowed
+dockerfile/Dockerfile:3 disallowed
+html/strings.html:2 disallowed
+html/strings.html:4 disallowed
+html/strings.html:5 disallowed
+html/strings.html:6 disallowed
+js/strings.js:1 shebang
+js/strings.js:9 disallowed
+js/strings.js:10 disallowed
+js/strings.js:11 disallowed
+js/strings.js:12 disallowed
+js/strings.js:13 disallowed
+rust/clap.rs:3 cli-help
+rust/clap.rs:7 cli-help
+rust/clap.rs:10 disallowed
+rust/clap.rs:15 cli-help
+rust/clap.rs:18 cli-help
+rust/clap.rs:20 cli-help
+rust/clap.rs:24 cli-help
+rust/clap.rs:29 cli-help
+rust/clap.rs:31 cli-help
+rust/clap.rs:35 cli-help
+rust/clap.rs:38 cli-help
+rust/clap.rs:40 cli-help
+rust/clap.rs:44 disallowed
+rust/clap.rs:46 disallowed
+rust/clap.rs:50 disallowed
+rust/clap.rs:53 disallowed
+rust/clap.rs:58 disallowed
+rust/clap.rs:62 cli-help
+rust/clap.rs:65 cli-help
+rust/comments.rs:1 disallowed
+rust/comments.rs:2 disallowed
+rust/comments.rs:5 disallowed
+rust/comments.rs:6 disallowed
+rust/comments.rs:7 disallowed
+rust/comments.rs:8 disallowed
+rust/comments.rs:9 disallowed
+rust/comments.rs:10 disallowed
+rust/comments.rs:11 disallowed
+rust/comments.rs:12 disallowed
+rust/comments.rs:14 disallowed
+rust/comments.rs:15 disallowed
+rust/comments.rs:17 disallowed
+rust/comments.rs:19 disallowed
+rust/comments.rs:22 disallowed
+rust/safety.rs:2 safety
+rust/safety.rs:5 safety
+rust/safety.rs:6 safety
+rust/safety.rs:7 safety
+rust/safety.rs:10 disallowed
+rust/safety.rs:11 safety
+rust/safety.rs:14 safety
+rust/safety.rs:18 safety
+rust/safety.rs:21 disallowed
+rust/safety.rs:22 disallowed
+rust/safety.rs:25 safety
+rust/safety.rs:28 safety
+rust/safety.rs:35 safety
+rust/safety.rs:38 safety
+rust/safety.rs:43 safety
+rust/safety.rs:48 disallowed
+rust/safety.rs:50 disallowed
+rust/safety.rs:54 safety
+rust/safety.rs:55 safety
+rust/safety.rs:57 disallowed
+rust/safety.rs:58 disallowed
+rust/safety.rs:62 disallowed
+rust/strings.rs:14 disallowed
+rust/strings.rs:15 disallowed
+shell/strings.sh:1 shebang
+shell/strings.sh:11 disallowed
+shell/strings.sh:12 disallowed
+shell/strings.sh:15 disallowed
+sql/strings.sql:2 disallowed
+sql/strings.sql:3 disallowed
+sql/strings.sql:4 disallowed
+sql/strings.sql:5 disallowed
+sql/strings.sql:8 disallowed
+toml/strings.toml:1 disallowed
+toml/strings.toml:7 disallowed
+yaml/strings.yaml:1 disallowed
+yaml/strings.yaml:5 disallowed
+yaml/strings.yaml:13 disallowed

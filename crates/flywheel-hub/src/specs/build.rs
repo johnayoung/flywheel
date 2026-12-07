@@ -609,6 +609,42 @@ impl SpecStore {
         })
     }
 
+    /// Send `task` back from review to its builder `session` with `reason`,
+    /// forgetting the reviewer and review of this round (its branch and
+    /// head stay, so the next report is told apart from this one): the
+    /// round just ended, or `None` when the task moved on, has another
+    /// builder, or its builder has had `max` reviews already.
+    pub fn send_back(
+        &self,
+        id: &str,
+        task: &str,
+        session: &str,
+        max: i64,
+        reason: &str,
+        now: i64,
+    ) -> Res<Option<i64>> {
+        self.transaction(|tx| {
+            // Reviews of this builder's work: reviewers linked since it was.
+            let rounds: i64 = tx.query_row(
+                "SELECT count(*) FROM spec_sessions r WHERE r.spec_id = ?1 AND r.task_id = ?2 \
+                 AND r.role = ?3 AND r.at >= COALESCE((SELECT MAX(b.at) FROM spec_sessions b \
+                 WHERE b.spec_id = ?1 AND b.task_id = ?2 AND b.role = ?4 AND b.session_id = ?5), 0)",
+                params![id, task, REVIEWER, BUILDER, session],
+                |r| r.get(0),
+            )?;
+            if rounds >= max {
+                return Ok(None);
+            }
+            let moved = tx.execute(
+                "UPDATE spec_tasks SET state = ?3, reviewer_id = NULL, review_id = NULL, \
+                 start_id = NULL, reason = ?4, updated_at = ?5 \
+                 WHERE spec_id = ?1 AND task_id = ?2 AND state = ?6 AND session_id = ?7",
+                params![id, task, BUILDING, reason, now, REVIEW, session],
+            )?;
+            Ok((moved > 0).then_some(rounds.max(1)))
+        })
+    }
+
     /// Forget what the last attempt at `task` left (its branch, report,
     /// reviewer, and review): a retry starts clean.
     pub fn reset_task(&self, id: &str, task: &str) -> Res<()> {

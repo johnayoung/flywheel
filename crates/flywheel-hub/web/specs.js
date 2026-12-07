@@ -563,7 +563,8 @@ window.FwHubSpecs = function (ctx) {
       const k = `task ${landed + 1} of ${n}`;
       if (at.state === "stopped") return `Needs you: ${k} stopped (Retry or Withdraw)`;
       if (at.state === "starting") return `Needs you: ${k} waits for you to allow its session to start`;
-      const doing = { pending: "about to start", building: "building", in_review: "in review", landing: "landing" }[at.state] || at.state;
+      const fixing = at.state === "building" && (at.reason || "").startsWith("sent back");
+      const doing = fixing ? "being fixed after its review" : { pending: "about to start", building: "building", in_review: "in review", landing: "landing" }[at.state] || at.state;
       return `Building: ${k} ${doing}; nothing needed from you`;
     }
     if (ph === "ready") {

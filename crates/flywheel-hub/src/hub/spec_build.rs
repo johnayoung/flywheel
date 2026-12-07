@@ -36,6 +36,11 @@ const START_GRACE_MS: i64 = 60_000;
 /// How long a builder sits at rest without its report before the hub tells
 /// it, once, what the build waits on.
 const NUDGE_AFTER_MS: i64 = 90_000;
+/// Reviews one builder's work gets: a review that is not READY goes back
+/// to the builder until this many have read it, then the build stops.
+const REVIEW_ROUNDS: i64 = 3;
+/// How a task's reason begins while its builder fixes a review's findings.
+pub(crate) const SENT_BACK: &str = "sent back";
 /// How long a landing may wait on another `fw land` that holds its task
 /// claim (one the previous hub left running) before it counts as stopped.
 const CLAIM_WAIT_MS: i64 = 2 * 60 * 60 * 1000;
@@ -434,6 +439,19 @@ impl Hub {
                 return Err(StateError::Invalid(why).into());
             }
         };
+        // Sent back by a review: the same head would only be read again.
+        let sent_back = task
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(SENT_BACK));
+        if sent_back && task.head.as_deref() == Some(head.as_str()) {
+            return Err(StateError::Invalid(format!(
+                "task {} was sent back by its review and has no new commit since ({head}): \
+                 commit your fixes, then report again",
+                task.task_id
+            ))
+            .into());
+        }
         let moved = self.specs.move_task(
             &spec_id,
             &task.task_id,
@@ -666,6 +684,9 @@ impl Hub {
             .note
             .as_deref()
             .map_or_else(String::new, |n| format!(" {n}"));
+        if self.send_back_to_builder(spec_id, task_id, by, review, &report, &note) {
+            return;
+        }
         self.stop_task(
             spec_id,
             task_id,
@@ -677,6 +698,76 @@ impl Hub {
                 counts(review)
             ),
         );
+    }
+
+    /// A review that is not READY goes back to the task's builder, when it
+    /// still runs and has had fewer than `REVIEW_ROUNDS` reviews: the task
+    /// is building again, the builder is told the findings and reports
+    /// again. Whether it went back (else the build stops).
+    fn send_back_to_builder(
+        self: &Arc<Self>,
+        spec_id: &str,
+        task_id: &str,
+        by: Option<&str>,
+        review: &Review,
+        report: &str,
+        note: &str,
+    ) -> bool {
+        if self.stopping() {
+            return false;
+        }
+        let builder = self
+            .specs
+            .tasks(spec_id)
+            .ok()
+            .and_then(|t| t.into_iter().find(|t| t.task_id == task_id))
+            .and_then(|t| t.session_id)
+            .filter(|sid| {
+                self.store()
+                    .sessions()
+                    .iter()
+                    .any(|s| s.id == *sid && running_agent(s))
+            });
+        let Some(builder) = builder else {
+            return false;
+        };
+        let reason = format!(
+            "{SENT_BACK}: review {} is not READY: {} ({}).{report}",
+            review.id,
+            review.verdict.as_str(),
+            counts(review)
+        );
+        let round =
+            match self
+                .specs
+                .send_back(spec_id, task_id, &builder, REVIEW_ROUNDS, &reason, now_ms())
+            {
+                Ok(Some(round)) => round,
+                _ => return false,
+            };
+        self.spec_changed(
+            spec_id,
+            "spec.build",
+            by,
+            json!({ "spec": spec_id, "task": task_id, "review": review.id,
+                    "verdict": review.verdict.as_str(), "sent_back": round }),
+        );
+        let prompt = format!(
+            "From the flywheel hub: the read-only reviewer of your branch says {} ({}), review \
+             round {round} of {REVIEW_ROUNDS}.{report}{note} Read the whole review and fix every \
+             finding on this same branch in one pass (where a finding is wrong, say why in your \
+             summary). Run your scoped checks, commit, then call mcp__flywheel__build_report \
+             again: a fresh reviewer reads the new head. Do not start over.",
+            review.verdict.as_str(),
+            counts(review)
+        );
+        if let Err(e) = self.send_or_queue(&builder, &prompt) {
+            eprintln!(
+                "fw hub: sending review {} back to {builder}: {e}",
+                review.id
+            );
+        }
+        true
     }
 
     // --- landing -----------------------------------------------------------
@@ -1175,14 +1266,14 @@ impl Hub {
         now - since.max(seen)
     }
 
-    /// Tell `sid` once, when it has sat at rest for `NUDGE_AFTER_MS`, that the
+    /// Tell `sid` once per building period (begun at `since`), when it has sat at rest for `NUDGE_AFTER_MS`, that the
     /// build waits on a report it has not made.
-    fn nudge_unreported(&self, sid: &str, now: i64, prompt: &str) {
+    fn nudge_unreported(&self, sid: &str, since: i64, now: i64, prompt: &str) {
         let at_rest = self.agent_status(sid).is_some_and(|status| {
             matches!(status.state, State::Done | State::Idle)
                 && now - status.since.timestamp_millis() >= NUDGE_AFTER_MS
         });
-        if !at_rest || !lock(&self.builds.nudged).insert(sid.to_owned()) {
+        if !at_rest || !lock(&self.builds.nudged).insert(format!("{sid}:{since}")) {
             return;
         }
         if let Err(e) = self.send_or_queue(sid, prompt) {
@@ -1290,6 +1381,7 @@ impl Hub {
                 } else {
                     self.nudge_unreported(
                         sid,
+                        t.updated_at,
                         now,
                         "From the flywheel hub: your turn ended, but the build of your task \
                          only moves on when you call mcp__flywheel__build_report {status, \

@@ -1986,7 +1986,9 @@ impl TestHub {
     async fn commit_file(&self, sid: &str, name: &str) {
         let record = self.get(&format!("/api/sessions/{sid}")).await;
         let cwd = PathBuf::from(record["cwd"].as_str().unwrap());
-        std::fs::write(cwd.join(name), sid).unwrap();
+        // Each call changes the file, so a second commit is a new head.
+        let before = std::fs::read_to_string(cwd.join(name)).unwrap_or_default();
+        std::fs::write(cwd.join(name), format!("{before}{sid}\n")).unwrap();
         git(&cwd, &["add", "."]);
         git(&cwd, &["commit", "-q", "-m", "work"]);
     }
@@ -2195,10 +2197,50 @@ async fn build_stops_a_blocked_builder_stops_the_build_and_retry_starts_a_fresh_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn build_stops_a_review_that_is_not_ready_stops_before_landing_and_shows_its_findings() {
+async fn build_stops_a_review_that_is_not_ready_goes_back_to_the_builder_three_times_then_stops() {
     let hub = TestHub::start().await;
     let (id, builder) = hub.built_spec().await;
-    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    let sid = hub.builder_of(&id, 0).await;
+    let mut reviewer = hub.builder_done(&id, 0, &builder).await;
+    for round in 1..=2 {
+        let (failed, said) = hub
+            .review(
+                &id,
+                0,
+                &reviewer,
+                "NOT_READY",
+                json!({"high": 1, "medium": 2}),
+            )
+            .await;
+        assert!(!failed, "{said}");
+        // Back with its builder, which is told the findings; nothing stops.
+        let task = hub.wait_task(&id, 0, "building").await;
+        let reason = task["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with("sent back") && reason.contains("high 1, medium 2"),
+            "{reason}"
+        );
+        assert_eq!(task["session"]["id"], json!(sid), "{task}");
+        hub.told(
+            &sid,
+            &[&format!("review round {round} of 3"), "build_report again"],
+        )
+        .await;
+        assert_eq!(hub.landed(), None);
+        // The same head is not read twice.
+        let (failed, said) = hub
+            .tool(
+                &builder,
+                "build_report",
+                json!({"status": "done", "summary": "again"}),
+            )
+            .await;
+        assert!(failed && said.contains("no new commit"), "{said}");
+        // A new commit gets a fresh reviewer.
+        reviewer = hub.builder_done(&id, 0, &builder).await;
+        hub.wait_task(&id, 0, "in_review").await;
+    }
+    // The third review that is not ready stops the build.
     let (failed, said) = hub
         .review(
             &id,
@@ -2228,6 +2270,25 @@ async fn build_stops_a_review_that_is_not_ready_stops_before_landing_and_shows_i
     assert_eq!(
         holds["groups"][0]["holds"][0]["id"],
         format!("spec-build:{id}")
+    );
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_stops_a_review_that_is_not_ready_stops_when_its_builder_is_gone() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let sid = hub.builder_of(&id, 0).await;
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    hub.hub.kill_session(&sid).unwrap();
+    let (failed, said) = hub
+        .review(&id, 0, &reviewer, "NOT_READY", json!({"high": 1}))
+        .await;
+    assert!(!failed, "{said}");
+    let task = hub.wait_task(&id, 0, "stopped").await;
+    assert!(
+        task["reason"].as_str().unwrap().contains("not READY"),
+        "{task}"
     );
     hub.shutdown().await;
 }
@@ -2909,7 +2970,10 @@ async fn build_stops_a_failed_land_of_a_branch_that_did_land_reads_landed() {
 async fn build_restart_a_review_recorded_before_the_crash_is_acted_on() {
     let hub = TestHub::start().await;
     let (id, builder) = hub.built_spec().await;
+    let sid = hub.builder_of(&id, 0).await;
     let reviewer = hub.builder_done(&id, 0, &builder).await;
+    // Its builder gone, a review that is not ready stops the build.
+    hub.hub.kill_session(&sid).unwrap();
     let (failed, said) = hub
         .review(&id, 0, &reviewer, "NOT_READY", json!({"high": 1}))
         .await;

@@ -249,12 +249,26 @@ impl Scan {
 
 fn exited(dir: &Path) -> bool {
     match std::fs::read_to_string(dir.join("stat")) {
-        Ok(stat) => stat
-            .rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().next())
-            .is_some_and(|state| state == "Z" || state == "X"),
+        Ok(stat) => exiting(&stat),
         Err(e) => matches!(fail(&e, dir), Fail::Gone),
     }
+}
+
+const PF_EXITING: u64 = 0x4;
+
+fn exiting(stat: &str) -> bool {
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let dead = fields
+        .first()
+        .is_some_and(|state| *state == "Z" || *state == "X");
+    let leaving = fields
+        .get(6)
+        .and_then(|flags| flags.parse::<u64>().ok())
+        .is_some_and(|flags| flags & PF_EXITING != 0);
+    dead || leaving
 }
 
 fn scan_pid(
@@ -396,6 +410,23 @@ mod tests {
     #![cfg_attr(not(unix), allow(unused_imports))]
     use super::*;
     use crate::util::Canonical;
+
+    #[test]
+    fn a_process_past_pf_exiting_counts_as_exited_before_it_is_a_zombie() {
+        let line = |state: &str, flags: u64| {
+            format!(
+                "1417281 (a) b) c) {state} 1417279 1417281 1417279 0 -1 {flags} 148 0 0 0 0 0 0 0 20 0 1 0"
+            )
+        };
+        assert!(!exiting(&line("R", 4194304)));
+        assert!(!exiting(&line("S", 0)));
+        assert!(exiting(&line("R", 4194304 | PF_EXITING)));
+        assert!(exiting(&line("D", PF_EXITING)));
+        assert!(exiting(&line("Z", 4194304)));
+        assert!(exiting(&line("X", 0)));
+        assert!(!exiting("garbage"));
+        assert!(!exiting("1 (a) R"));
+    }
 
     #[test]
     fn mountinfo_fields_and_escapes_parse() {

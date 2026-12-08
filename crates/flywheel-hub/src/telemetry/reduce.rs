@@ -495,7 +495,8 @@ impl SessionState {
                 if dir.is_some() {
                     self.dir.clone_from(dir);
                 }
-                if conversation.is_some() && (source.is_some() || self.conversation.is_none()) {
+                let status_line = harness == "claude" && source.is_none();
+                if conversation.is_some() && (!status_line || self.conversation.is_none()) {
                     if *conversation != self.conversation {
                         self.ask = None;
                         self.held = None;

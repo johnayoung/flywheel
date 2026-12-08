@@ -55,10 +55,11 @@ impl Gen {
                 if self.rng.below(3) == 0 {
                     self.conversation += 1;
                 }
+                let harness = self.rng.pick(&["claude", "claude", "codex"]);
                 (
                     None,
                     What::SessionStarted {
-                        harness: "claude".into(),
+                        harness: harness.into(),
                         conversation: Some(format!("c{}", self.conversation)),
                         model: None,
                         label: None,
@@ -413,4 +414,51 @@ fn a_status_line_arriving_out_of_order_never_switches_the_conversation() {
         WorkStatus::Active,
         "a late status line cut the live turn"
     );
+}
+
+#[test]
+fn a_codex_session_meta_for_a_new_thread_switches_the_conversation_and_ends_the_cut_turn() {
+    let mut state = SessionState::new("h", "s");
+    let mut seq = 0;
+    let mut feed = |state: &mut SessionState, what: What| {
+        seq += 1;
+        let mut event = Event {
+            host: "h".into(),
+            session: "s".into(),
+            seq,
+            ts: 1_000 + seq as i64 * 10,
+            agent: None,
+            work: None,
+            item: None,
+            what,
+            moved: None,
+        };
+        state.apply(&mut event);
+        event.work
+    };
+    let meta = |thread: &str| What::SessionStarted {
+        harness: "codex".into(),
+        conversation: Some(thread.into()),
+        model: None,
+        label: None,
+        dir: None,
+        links: None,
+        source: None,
+    };
+    feed(&mut state, meta("c1"));
+    let cut = feed(
+        &mut state,
+        What::TurnStarted {
+            title: "on the first thread".into(),
+            relayed: false,
+            from: None,
+            fyi: false,
+        },
+    )
+    .unwrap();
+    feed(&mut state, meta("c2"));
+    assert_eq!(state.conversation.as_deref(), Some("c2"));
+    assert_eq!(state.turn, None);
+    let turn = state.work.iter().find(|i| i.id == cut).unwrap();
+    assert_eq!(turn.status, WorkStatus::Cancelled);
 }

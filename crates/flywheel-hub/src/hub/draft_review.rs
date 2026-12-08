@@ -229,6 +229,7 @@ impl Hub {
             worktree: Some(WorktreeRequest {
                 task: format!("draft-review-v{}-{}", row.version, &new_id()[..4]),
                 base: None,
+                at: None,
             }),
             in_worktree: None,
             launch: None,

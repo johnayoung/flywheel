@@ -236,7 +236,9 @@ impl SpecTask {
     }
 }
 
-pub fn brief(spec: &Spec, task: &SpecTask, export: &str) -> String {
+pub const RESUME_REASON_CHARS: usize = 1500;
+
+pub fn brief(spec: &Spec, task: &SpecTask, export: &str, resumed: Option<&str>) -> String {
     let mut out = format!(
         "You are the builder of one task of spec {} (started by the flywheel hub).\n\n\
          Task {}: {}\n\nThe approved spec: {export}\nThe task file: {}\n\
@@ -269,6 +271,23 @@ pub fn brief(spec: &Spec, task: &SpecTask, export: &str) -> String {
          If the spec or a criterion cannot be met as written, call it with status \"blocked\" \
          and why; do not work around it.",
     );
+    if let Some(branch) = resumed {
+        let why: String = task
+            .reason
+            .as_deref()
+            .unwrap_or("no reason was recorded")
+            .chars()
+            .take(RESUME_REASON_CHARS)
+            .collect();
+        let _ = write!(
+            out,
+            "\n\nThis task was built before and its build stopped. Your branch starts from that \
+             work (branch {branch}): do not build it again. Why it stopped: {why}\nRead the \
+             branch against the criteria and fix only what the reason above or a criterion \
+             needs. If nothing needs changing, call build_report with status \"done\" without \
+             a new commit: the hub runs the checks again."
+        );
+    }
     out
 }
 
@@ -610,6 +629,19 @@ impl SpecStore {
         })
     }
 
+    pub fn resume_task(&self, id: &str, task: &str, keep_review: bool) -> Res<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE spec_tasks SET report = NULL, reviewer_id = NULL, start_id = NULL, \
+                 session_id = NULL, \
+                 review_id = CASE WHEN ?3 THEN review_id ELSE NULL END \
+                 WHERE spec_id = ?1 AND task_id = ?2",
+                params![id, task, keep_review],
+            )
+            .map(|_| ())
+        })
+    }
+
     pub fn link_builder(
         &self,
         id: &str,
@@ -666,7 +698,9 @@ impl SpecStore {
         self.with(|c| {
             c.execute(
                 "UPDATE spec_tasks SET branch = ?3, base = ?4, head = ?5, report = ?6, \
-                 reviewer_id = NULL, review_id = NULL WHERE spec_id = ?1 AND task_id = ?2",
+                 reviewer_id = NULL, \
+                 review_id = CASE WHEN head = ?5 THEN review_id ELSE NULL END \
+                 WHERE spec_id = ?1 AND task_id = ?2",
                 params![id, task, branch, base, head, report],
             )
             .map(|_| ())

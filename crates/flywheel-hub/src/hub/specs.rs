@@ -79,7 +79,9 @@ impl SpecWork for OwnedProvider {
 
 const COMMAND_CHECK_RULE: &str = "a command check is one shell command line whose exit status is \
      the result; put any explanation in the criterion text, not in the check; a check that \
-     needs several steps is a script or test the work adds, called by one command";
+     needs several steps is a script or test the work adds, called by one command; a check \
+     keeps its output (what it prints on failure is all its builder is told) and is not the \
+     project's whole test suite, which the landing runs anyway";
 
 enum CheckFailure {
     Checks(Vec<String>),
@@ -802,17 +804,22 @@ impl Hub {
         } else {
             format!("{}-r{attempt}", task.task_id)
         };
+        let at = task
+            .branch
+            .clone()
+            .filter(|b| crate::git::commit_id(&folder, &format!("refs/heads/{b}")).is_ok());
         let name = validate_name(&format!("build-{}", task.task_id))?;
         let pending = PendingStart {
             id: new_id(),
             workspace_id,
             name: Some(self.unique_session_name(&name)),
             kind: SessionKind::Claude,
-            prompt: Some(build::brief(spec, task, export)),
+            prompt: Some(build::brief(spec, task, export, at.as_deref())),
             folder: Some(folder),
             worktree: Some(WorktreeRequest {
                 task: worktree,
                 base: None,
+                at: at.clone(),
             }),
             in_worktree: None,
             launch: None,

@@ -45,7 +45,9 @@ impl LazyDb {
         }
         let conn = guard.as_mut().expect("opened above");
         let fail = |e: rusqlite::Error| format!("{}: {e}", self.path.display());
-        let tx = conn.transaction().map_err(fail)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(fail)?;
         let out = f(&tx).map_err(fail)?;
         tx.commit().map_err(fail)?;
         Ok(out)

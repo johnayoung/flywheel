@@ -878,7 +878,7 @@ window.FwHubSpecs = function (ctx) {
       const t = (r.tasks || []).find((x) => x.task_id === ds.spReason);
       if (t) confirm({ kicker: "stopped", title: `${t.task_id} stopped`, body: t.reason || "", ok: "Close", tone: "plain" });
     } else if ("spRetry" in ds) {
-      act(r, "retry", undefined, () => toast(`${r.spec.name}: a fresh builder starts.`));
+      act(r, "retry", undefined, () => toast(`${r.spec.name}: a builder picks the stopped work up.`));
     } else if ("spWithdraw" in ds) {
       confirm({
         kicker: "withdraw",

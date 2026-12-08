@@ -264,6 +264,7 @@ impl Hub {
                 task: trimmed(Some(&w.task))
                     .ok_or_else(|| refused("a worktree needs a task name"))?,
                 base: trimmed(w.base.as_deref()),
+                at: None,
             }),
             None => None,
         };
@@ -342,6 +343,7 @@ impl Hub {
             worktree: request.worktree.map(|w| WorktreeRequest {
                 task: w.task,
                 base: w.base,
+                at: None,
             }),
             launch: (!request.launch.is_empty()).then_some(request.launch),
             account: trimmed(request.account.as_deref()),
@@ -466,7 +468,7 @@ impl Hub {
             worktree: pending.worktree.as_ref().map(|w| NewWorktree {
                 task: w.task.clone(),
                 base: w.base.clone(),
-                at: None,
+                at: w.at.clone(),
             }),
             prompt: pending.prompt.clone(),
             launch: pending.launch.clone().unwrap_or_default(),

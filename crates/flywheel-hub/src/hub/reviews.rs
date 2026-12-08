@@ -469,6 +469,7 @@ impl Hub {
                 worktree: Some(crate::state::WorktreeRequest {
                     task,
                     base: Some(head.clone()),
+                    at: None,
                 }),
                 model: None,
                 reviewing: Some(head.clone()),

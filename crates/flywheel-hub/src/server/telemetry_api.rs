@@ -194,6 +194,7 @@ impl mcp::Host for AgentHost {
                 .map(|(task, base)| crate::state::WorktreeRequest {
                     task: task.clone(),
                     base: base.clone(),
+                    at: None,
                 }),
             model: args.model.clone(),
             account: args.account.clone(),
@@ -329,6 +330,7 @@ impl mcp::Host for AgentHost {
                 .map(|(task, base)| crate::state::WorktreeRequest {
                     task: task.clone(),
                     base: base.clone(),
+                    at: None,
                 }),
             wait_minutes: args.wait_minutes,
             session: match args.session.as_deref().map(str::trim) {

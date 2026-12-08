@@ -649,6 +649,7 @@ impl Hub {
                 task: trimmed(Some(&w.task))
                     .ok_or_else(|| refused("a worktree needs a task name"))?,
                 base: trimmed(w.base.as_deref()),
+                at: None,
             }),
             None => None,
         };

@@ -2299,11 +2299,131 @@ async fn build_checks_a_failing_check_goes_back_to_the_builder_and_a_pass_goes_t
         "{task}"
     );
     assert!(task["reviewer"]["id"].is_null(), "{task}");
-    let (failed, said) = hub.tool(&builder, "build_report", report).await;
-    assert!(failed && said.contains("no new commit"), "{said}");
+    hub.told(&sid, &["runs the checks again on the same commit"])
+        .await;
     std::fs::remove_file(&script).unwrap();
-    hub.builder_done(&id, 0, &builder).await;
+    hub.fresh();
+    let (failed, said) = hub.tool(&builder, "build_report", report).await;
+    assert!(!failed, "the same commit is checked again: {said}");
+    hub.launched().await;
     hub.wait_task(&id, 0, "in_review").await;
+    hub.shutdown().await;
+}
+
+fn head_of(dir: &Path) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_retry_starts_the_next_builder_on_the_stopped_tasks_branch() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let sid = hub.builder_of(&id, 0).await;
+    let script = hub.dir.path().join("check.sh");
+    std::fs::write(&script, "echo flaky; exit 1\n").unwrap();
+    hub.commit_work(&sid).await;
+    let (failed, said) = hub
+        .tool(
+            &builder,
+            "build_report",
+            json!({"status": "done", "summary": "built it"}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    hub.told(&sid, &["these failed (try 1 of 5)"]).await;
+    let (failed, said) = hub
+        .tool(
+            &builder,
+            "build_report",
+            json!({"status": "blocked", "summary": "the suite fails on an unrelated test"}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let stopped = hub.wait_task(&id, 0, "stopped").await;
+    let head = stopped["head"].as_str().unwrap().to_owned();
+    std::fs::remove_file(&script).unwrap();
+    hub.fresh();
+    hub.post(&format!("/api/specs/{id}/retry"), json!({})).await;
+    let again = hub.launched().await;
+    let task = hub.wait_task(&id, 0, "building").await;
+    let next = task["session"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(next, sid);
+    let dir = hub.session_dir(&next).await;
+    assert_eq!(
+        head_of(&dir.path),
+        head,
+        "the new builder starts on the old work"
+    );
+    assert_ne!(Some(dir.branch.as_str()), stopped["branch"].as_str());
+    let brief = hub.args().join("\n");
+    assert!(brief.contains("built before"), "{brief}");
+    assert!(
+        brief.contains("the suite fails on an unrelated test"),
+        "{brief}"
+    );
+    hub.fresh();
+    let (failed, said) = hub
+        .tool(
+            &again,
+            "build_report",
+            json!({"status": "done", "summary": "nothing to change"}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    hub.launched().await;
+    let task = hub.wait_task(&id, 0, "in_review").await;
+    assert_eq!(task["head"], head);
+    assert_eq!(task["branch"], dir.branch);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_retry_after_a_failed_landing_lands_on_the_review_that_passed() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    hub.lands_with("echo refused; exit 1");
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    let (failed, said) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
+    assert!(!failed, "{said}");
+    let stopped = hub.wait_task(&id, 0, "stopped").await;
+    assert!(
+        stopped["reason"].as_str().unwrap().contains("refused"),
+        "{stopped}"
+    );
+    hub.lands_with(&format!(
+        "echo \"$@\" > '{}/landed.txt'",
+        hub.dir.path().display()
+    ));
+    hub.fresh();
+    hub.post(&format!("/api/specs/{id}/retry"), json!({})).await;
+    let again = hub.launched().await;
+    hub.wait_task(&id, 0, "building").await;
+    let (failed, said) = hub
+        .tool(
+            &again,
+            "build_report",
+            json!({"status": "done", "summary": "nothing to change"}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let landed = hub.wait_task(&id, 0, "landed").await;
+    assert_eq!(landed["head"], stopped["head"]);
+    assert_eq!(landed["review"]["verdict"], "READY", "{landed}");
+    assert!(
+        landed["reviewer"]["id"].is_null(),
+        "no second reviewer: {landed}"
+    );
+    let branch = landed["branch"].as_str().unwrap();
+    assert_eq!(
+        hub.landed().as_deref(),
+        Some(format!("land {branch} --task built-m1").as_str())
+    );
     hub.shutdown().await;
 }
 
@@ -2698,6 +2818,7 @@ async fn build_limits_only_the_builder_the_hub_started_can_report() {
     let (failed, said) = hub.tool(&builder, "build_report", report.clone()).await;
     assert!(!failed, "{said}");
     let reviewer = hub.launched().await;
+    hub.wait_task(&id, 0, "in_review").await;
     let (failed, said) = hub.tool(&builder, "build_report", report.clone()).await;
     assert!(failed && said.contains("reports once"), "{said}");
     let (failed, said) = hub.tool(&reviewer, "build_report", report).await;

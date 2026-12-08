@@ -419,7 +419,7 @@ impl Hub {
         let came_back = task
             .reason
             .as_deref()
-            .is_some_and(|r| r.starts_with(SENT_BACK) || r.starts_with(CHECKS_FAILED));
+            .is_some_and(|r| r.starts_with(SENT_BACK));
         if came_back && task.head.as_deref() == Some(head.as_str()) {
             return Err(StateError::Invalid(format!(
                 "task {} came back to you and has no new commit since ({head}): commit your \
@@ -669,7 +669,9 @@ impl Hub {
             "From the flywheel hub: I ran this task's command checks on your branch at {} and \
              these failed (try {tries} of {CHECK_ROUNDS}):\n{detail}\nFix them on this same \
              branch, commit, then call mcp__flywheel__build_report again: the hub runs every \
-             check again. If a check cannot pass as written, call build_report with status \
+             check again. If a failure is not from your work (a test that fails only now and \
+             then), change nothing and call build_report again: the hub runs the checks again \
+             on the same commit. If a check cannot pass as written, call build_report with status \
              \"blocked\" and say why; do not work around it.",
             &head[..8.min(head.len())]
         );
@@ -713,6 +715,10 @@ impl Hub {
         let Some(task) = task else {
             return;
         };
+        if let Some(review) = self.passed_review(&task) {
+            self.decide_review(spec_id, task_id, None, &review);
+            return;
+        }
         match self.start_reviewer(&spec, &task) {
             Ok(Opened::Started(_)) => {}
             Ok(Opened::Waiting { request, .. }) => {
@@ -750,6 +756,15 @@ impl Hub {
             json!({ "spec": spec_id, "task": task_id, "checks": "passed" }),
         );
         self.emit(HubEvent::Sessions);
+    }
+
+    fn passed_review(&self, task: &SpecTask) -> Option<Review> {
+        let review = self
+            .reviews
+            .get(task.review_id.as_deref()?)
+            .ok()
+            .flatten()?;
+        (review.passes() && task.head.as_deref() == Some(review.head.as_str())).then_some(review)
     }
 
     fn branch_of(&self, session: &str) -> Result<(String, String, String), String> {
@@ -832,6 +847,7 @@ impl Hub {
             worktree: Some(WorktreeRequest {
                 task: format!("review-{short}-{}", &new_id()[..4]),
                 base: Some(head.to_owned()),
+                at: None,
             }),
             in_worktree: None,
             launch: None,
@@ -1193,19 +1209,29 @@ impl Hub {
         let mut retried = 0;
         for task in stopped {
             let _one = BUILD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+            let resume = task.branch.as_deref().is_some_and(|b| {
+                git::commit_id(&record.spec.folder, &format!("refs/heads/{b}")).is_ok()
+            });
             let moved = self.specs.move_task(
                 id,
                 &task.task_id,
                 &[build::STOPPED],
                 build::PENDING,
-                None,
+                task.reason.as_deref().filter(|_| resume),
                 now_ms(),
             );
             if !matches!(moved, Ok(true)) {
                 continue;
             }
             retried += 1;
-            self.specs.reset_task(id, &task.task_id).map_err(spec_err)?;
+            if resume {
+                let keep = self.passed_review(task).is_some();
+                self.specs
+                    .resume_task(id, &task.task_id, keep)
+                    .map_err(spec_err)?;
+            } else {
+                self.specs.reset_task(id, &task.task_id).map_err(spec_err)?;
+            }
             drop(_one);
             self.spec_changed(
                 id,
@@ -1384,7 +1410,7 @@ impl Hub {
         match answer.trim().to_ascii_lowercase().as_str() {
             "retry" => self
                 .spec_retry(spec)
-                .map(|_| "retrying with a fresh builder".to_owned()),
+                .map(|_| "retrying: a builder picks the stopped work up".to_owned()),
             "withdraw" => self.spec_withdraw(spec).map(|_| "withdrawn".to_owned()),
             other => {
                 Err(StateError::Invalid(format!("{other:?}: answer retry or withdraw")).into())

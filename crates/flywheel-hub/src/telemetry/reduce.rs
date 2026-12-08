@@ -500,6 +500,8 @@ impl SessionState {
                         self.ask = None;
                         self.held = None;
                         if self.conversation.is_some() {
+                            self.close_wait(ts);
+                            self.finish_turn(ts, WorkStatus::Cancelled);
                             self.finish_subagents(ts);
                         }
                     }
@@ -1411,3 +1413,6 @@ fn move_to(entry: &mut PlanEntry, status: ItemStatus, ts: i64) {
     }
     entry.status = status;
 }
+
+#[cfg(test)]
+mod props;

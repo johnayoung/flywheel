@@ -682,7 +682,7 @@ fn calibration_sets_each_tasks_tier_from_the_baseline() {
             "60s",
         ],
     ));
-    let out = ok(&fw_confined(
+    let calibrated = fw_confined(
         &w.repo,
         &w.home,
         &w.fly,
@@ -700,8 +700,13 @@ fn calibration_sets_each_tasks_tier_from_the_baseline() {
             "--worker-timeout",
             "120s",
         ],
-    ));
-    assert!(out.contains("two") && out.contains("regression"), "{out}");
+    );
+    let out = ok(&calibrated);
+    assert!(
+        out.contains("two") && out.contains("regression"),
+        "{out}\nstderr: {}",
+        String::from_utf8_lossy(&calibrated.stderr)
+    );
     ok(&fw_confined(
         &w.repo,
         &w.home,

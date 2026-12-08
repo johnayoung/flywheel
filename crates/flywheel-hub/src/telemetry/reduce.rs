@@ -495,7 +495,7 @@ impl SessionState {
                 if dir.is_some() {
                     self.dir.clone_from(dir);
                 }
-                if conversation.is_some() {
+                if conversation.is_some() && (source.is_some() || self.conversation.is_none()) {
                     if *conversation != self.conversation {
                         self.ask = None;
                         self.held = None;

@@ -361,3 +361,56 @@ fn a_new_conversation_closes_the_turn_it_cut_off_and_the_next_prompt_starts_its_
     assert_eq!(status(&cut), WorkStatus::Cancelled);
     assert_eq!(status(&next), WorkStatus::Done);
 }
+
+#[test]
+fn a_status_line_arriving_out_of_order_never_switches_the_conversation() {
+    let mut state = SessionState::new("h", "s");
+    let mut seq = 0;
+    let mut feed = |state: &mut SessionState, what: What| {
+        seq += 1;
+        let mut event = Event {
+            host: "h".into(),
+            session: "s".into(),
+            seq,
+            ts: 1_000 + seq as i64 * 10,
+            agent: None,
+            work: None,
+            item: None,
+            what,
+            moved: None,
+        };
+        state.apply(&mut event);
+        event.work
+    };
+    let started = |conversation: &str, source: Option<&str>| What::SessionStarted {
+        harness: "claude".into(),
+        conversation: Some(conversation.into()),
+        model: Some("m".into()),
+        label: None,
+        dir: None,
+        links: None,
+        source: source.map(str::to_owned),
+    };
+    feed(&mut state, started("c1", Some("startup")));
+    feed(&mut state, started("c2", Some("clear")));
+    let live = feed(
+        &mut state,
+        What::TurnStarted {
+            title: "after /clear".into(),
+            relayed: false,
+            from: None,
+            fyi: false,
+        },
+    )
+    .unwrap();
+    feed(&mut state, started("c1", None));
+    feed(&mut state, started("c2", None));
+    assert_eq!(state.conversation.as_deref(), Some("c2"));
+    assert_eq!(state.turn.as_deref(), Some(live.as_str()));
+    let turn = state.work.iter().find(|i| i.id == live).unwrap();
+    assert_eq!(
+        turn.status,
+        WorkStatus::Active,
+        "a late status line cut the live turn"
+    );
+}

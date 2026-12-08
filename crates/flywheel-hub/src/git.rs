@@ -688,15 +688,15 @@ pub fn remove(worktree: &WorktreeRef, force: bool) -> Result<Removed, String> {
 }
 
 pub fn delete_branch(repo: &Path, branch: &str) -> bool {
-    git_ok(
-        repo,
-        &[
-            "show-ref",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ],
-    ) && git_ok(repo, &["branch", "-D", "--", branch])
+    try_delete_branch(repo, branch).is_ok()
+}
+
+pub fn try_delete_branch(repo: &Path, branch: &str) -> Result<(), String> {
+    let full = format!("refs/heads/{branch}");
+    if !git_ok(repo, &["show-ref", "--verify", "--quiet", &full]) {
+        return Err(format!("{full} does not exist"));
+    }
+    git(repo, &["branch", "-D", "--", branch]).map(|_| ())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

@@ -577,13 +577,17 @@ impl Hub {
             return Sweep::Kept { removable };
         }
         match unlanded_commits(folder, branch) {
-            Ok(0) => {
-                if git::delete_branch(folder, branch) {
+            Ok(0) => match git::try_delete_branch(folder, branch) {
+                Ok(()) => {
                     self.drop_leftover(spec, branch, left::BRANCH);
                     return Sweep::Gone;
                 }
-                keep_row(left::BRANCH, branch, "kept: git would not delete it");
-            }
+                Err(why) => keep_row(
+                    left::BRANCH,
+                    branch,
+                    &format!("kept: git would not delete it: {why}"),
+                ),
+            },
             Ok(n) => keep_row(
                 left::BRANCH,
                 branch,

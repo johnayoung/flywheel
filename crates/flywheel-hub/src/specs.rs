@@ -10,7 +10,7 @@ pub mod cleanup;
 pub mod review;
 
 pub const SPECS_FILE: &str = "specs.db";
-const SCHEMA: i64 = 9;
+const SCHEMA: i64 = 10;
 pub const MAX_BATCH: usize = 5;
 pub const MAX_QUESTIONS: usize = 10;
 pub const MIN_OPTIONS: usize = 2;
@@ -193,7 +193,41 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
     if from < 9 {
         conn.execute_batch(cleanup::DDL)?;
     }
+    if from < 10 {
+        conn.execute_batch(&moves_ddl())?;
+    }
     Ok(())
+}
+
+fn move_trigger(name: &str, table: &str, moves: &[(&str, &str)]) -> String {
+    let legal: Vec<String> = moves.iter().map(|(f, t)| format!("'{f}>{t}'")).collect();
+    format!(
+        "DROP TRIGGER IF EXISTS {name};
+         CREATE TRIGGER {name} BEFORE UPDATE OF state ON {table}
+         WHEN (OLD.state || '>' || NEW.state) NOT IN ({})
+         BEGIN SELECT RAISE(ABORT, '{table}: the state move is outside the lifecycle'); END;",
+        legal.join(", ")
+    )
+}
+
+pub(crate) fn moves_ddl() -> String {
+    let spec_moves: Vec<(&str, &str)> = SpecState::ALL
+        .iter()
+        .flat_map(|f| SpecState::ALL.iter().map(move |t| (*f, *t)))
+        .filter(|(f, t)| f.can_move(*t))
+        .map(|(f, t)| (f.as_str(), t.as_str()))
+        .collect();
+    let task_moves: Vec<(&str, &str)> = build::TaskState::ALL
+        .iter()
+        .flat_map(|f| build::TaskState::ALL.iter().map(move |t| (*f, *t)))
+        .filter(|(f, t)| f.can_move(*t))
+        .map(|(f, t)| (f.as_str(), t.as_str()))
+        .collect();
+    format!(
+        "{}\n{}",
+        move_trigger("spec_state_moves", "specs", &spec_moves),
+        move_trigger("spec_task_state_moves", "spec_tasks", &task_moves)
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,8 +256,24 @@ pub enum SpecState {
 }
 
 impl SpecState {
+    pub const ALL: [Self; 5] = [
+        Self::Asking,
+        Self::Writing,
+        Self::Ready,
+        Self::Approved,
+        Self::Withdrawn,
+    ];
+
     pub fn is_locked(self) -> bool {
         matches!(self, Self::Approved | Self::Withdrawn)
+    }
+
+    pub fn can_move(self, to: Self) -> bool {
+        match (self, to) {
+            (Self::Approved, Self::Writing | Self::Withdrawn) => true,
+            (Self::Approved | Self::Withdrawn, _) | (_, Self::Withdrawn) => false,
+            _ => true,
+        }
     }
 
     pub fn as_str(self) -> &'static str {
@@ -1031,6 +1081,15 @@ fn read_record(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option
 }
 
 fn set_state(tx: &Transaction<'_>, id: &str, state: SpecState) -> rusqlite::Result<()> {
+    let spec = read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))?;
+    if !spec.state.can_move(state) {
+        return Err(invalid(format!(
+            "spec {} never moves from {} to {}: the move is outside the spec lifecycle",
+            spec.name,
+            spec.state.as_str(),
+            state.as_str()
+        )));
+    }
     tx.execute(
         "UPDATE specs SET state = ?2 WHERE id = ?1",
         params![id, state.as_str()],

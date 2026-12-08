@@ -1,4 +1,5 @@
 use super::*;
+use build::TaskState;
 
 fn question(id: &str) -> Value {
     json!({
@@ -522,12 +523,12 @@ fn a_schema_5_specs_db_opens_and_keeps_tasks_after_the_upgrade() {
         .set_tasks("spec-0000dddd", &[(task, "/t/before-m1.json".into())], 5)
         .unwrap();
     store
-        .set_task(
+        .stop_task(
             "spec-0000dddd",
             "before-m1",
-            build::STOPPED,
-            None,
-            Some("why"),
+            &[TaskState::Pending],
+            (None, None),
+            "why",
             6,
         )
         .unwrap();
@@ -587,8 +588,8 @@ fn a_schema_6_specs_db_opens_and_keeps_its_tasks_with_the_build_columns_added() 
             .move_task(
                 "spec-0000eeee",
                 "six-m1",
-                &["building"],
-                "in_review",
+                &[TaskState::Building],
+                TaskState::Review,
                 None,
                 4
             )
@@ -599,8 +600,8 @@ fn a_schema_6_specs_db_opens_and_keeps_its_tasks_with_the_build_columns_added() 
             .move_task(
                 "spec-0000eeee",
                 "six-m1",
-                &["building"],
-                "in_review",
+                &[TaskState::Building],
+                TaskState::Review,
                 None,
                 5
             )
@@ -721,4 +722,395 @@ fn the_landing_rules_note_names_what_the_project_set_and_nothing_otherwise() {
         protected: Vec::new(),
     });
     assert!(gate.contains("(scripts/check.sh)") && !gate.contains("refuses any change"));
+}
+
+const SPEC_STATECHART: &[(&str, &[&str])] = &[
+    ("asking", &["asking", "writing", "ready", "approved"]),
+    ("writing", &["asking", "writing", "ready", "approved"]),
+    ("ready", &["asking", "writing", "ready", "approved"]),
+    ("approved", &["writing", "withdrawn"]),
+    ("withdrawn", &[]),
+];
+
+const TASK_STATECHART: &[(&str, &[&str])] = &[
+    (
+        "pending",
+        &["pending", "starting", "building", "stopped", "withdrawn"],
+    ),
+    (
+        "starting",
+        &["starting", "building", "stopped", "withdrawn"],
+    ),
+    (
+        "building",
+        &["building", "in_review", "stopped", "withdrawn"],
+    ),
+    (
+        "in_review",
+        &["in_review", "building", "landing", "stopped", "withdrawn"],
+    ),
+    ("landing", &["landing", "landed", "stopped"]),
+    ("landed", &[]),
+    ("stopped", &["stopped", "pending", "withdrawn"]),
+    ("withdrawn", &[]),
+];
+
+fn charted(chart: &[(&str, &[&str])], from: &str, to: &str) -> bool {
+    chart.iter().any(|(f, tos)| *f == from && tos.contains(&to))
+}
+
+#[test]
+fn the_move_tables_are_the_statechart_and_the_store_triggers_follow_them() {
+    let bump = "the spec or task move table changed: update this statechart, and add a specs.db \
+                migration (bump SCHEMA) that runs moves_ddl() again, or stores opened before \
+                keep the old triggers";
+    for f in SpecState::ALL {
+        for t in SpecState::ALL {
+            assert_eq!(
+                f.can_move(t),
+                charted(SPEC_STATECHART, f.as_str(), t.as_str()),
+                "spec {} -> {}: {bump}",
+                f.as_str(),
+                t.as_str()
+            );
+        }
+    }
+    for f in TaskState::ALL {
+        for t in TaskState::ALL {
+            assert_eq!(
+                f.can_move(t),
+                charted(TASK_STATECHART, f.as_str(), t.as_str()),
+                "task {f} -> {t}: {bump}"
+            );
+        }
+    }
+    let (_dir, store) = store();
+    let stored: String = store
+        .with(|c| {
+            c.query_row(
+                "SELECT group_concat(sql, char(10)) FROM sqlite_master WHERE type = 'trigger' \
+                 ORDER BY name",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    for name in ["spec_state_moves", "spec_task_state_moves"] {
+        assert!(stored.contains(name), "trigger {name} missing: {stored}");
+    }
+    assert_eq!(SCHEMA, 10, "{bump}");
+}
+
+fn approved_spec(store: &SpecStore, dir: &Path, tasks: &[&str], now: i64) -> String {
+    let id = store
+        .ask("lead", dir, &first_ask(&["q1"]), now)
+        .unwrap()
+        .spec
+        .id;
+    store.submit(&id, now).unwrap();
+    approve_again(store, &id, tasks, now);
+    id
+}
+
+fn approve_again(store: &SpecStore, id: &str, tasks: &[&str], now: i64) {
+    let (_, version) = store
+        .draft("lead", &parse_draft(&draft_json()).unwrap(), now)
+        .unwrap();
+    store
+        .approved(id, version, Path::new("/x/spec.md"), "sha", now)
+        .unwrap();
+    let planned: Vec<(build::PlannedTask, String)> = tasks
+        .iter()
+        .map(|t| {
+            (
+                build::PlannedTask {
+                    id: (*t).into(),
+                    milestone: "M1".into(),
+                    part: None,
+                    goal: "g".into(),
+                    notes: String::new(),
+                    checks: Vec::new(),
+                    prerequisites: Vec::new(),
+                },
+                format!("/t/{t}.json"),
+            )
+        })
+        .collect();
+    store.set_tasks(id, &planned, now).unwrap();
+}
+
+#[test]
+fn the_store_refuses_a_move_outside_the_lifecycle_whoever_writes_it() {
+    use TaskState::*;
+    let (dir, store) = store();
+    let id = approved_spec(&store, dir.path(), &["t1"], 1);
+    let err = store
+        .move_task(&id, "t1", &[Pending], Landed, None, 2)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("outside the task lifecycle"),
+        "{err}"
+    );
+    let raw = store.with(|c| {
+        c.execute(
+            "UPDATE spec_tasks SET state = 'landed' WHERE spec_id = ?1",
+            params![id],
+        )
+    });
+    assert!(raw.is_err(), "a raw pending -> landed write went through");
+    let raw = store.with(|c| {
+        c.execute(
+            "UPDATE specs SET state = 'asking' WHERE id = ?1",
+            params![id],
+        )
+    });
+    assert!(raw.is_err(), "a raw approved -> asking write went through");
+    assert!(store.withdraw(&id, 3).unwrap().is_ok());
+    let raw = store.with(|c| {
+        c.execute(
+            "UPDATE specs SET state = 'approved' WHERE id = ?1",
+            params![id],
+        )
+    });
+    assert!(raw.is_err(), "a withdrawn spec came back");
+    assert!(
+        !store
+            .move_task(&id, "t1", &[Stopped], Pending, None, 4)
+            .unwrap()
+    );
+    assert_eq!(store.tasks(&id).unwrap()[0].state, Withdrawn);
+}
+
+#[derive(Debug, Clone)]
+enum Act {
+    StartWaiting(String),
+    StartFailed(String),
+    Link(String, String),
+    Decline(String),
+    BuilderGone(String, String),
+    Submit(String, String),
+    ChecksPass(String, String, String),
+    ChecksFail(String, String, String),
+    ReviewerLinked(String, String),
+    ReviewReady(String),
+    ReviewNotReady(String),
+    SendBack(String, String),
+    Landed(String),
+    LandFailed(String),
+    Retry(String),
+    Withdraw,
+    Reopen,
+    Reapprove,
+}
+
+struct Seeded(u64);
+
+impl Seeded {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+fn plan_from(snapshot: &[build::SpecTask], spec: SpecState, rng: &mut Seeded, n: u64) -> Act {
+    use TaskState::*;
+    match spec {
+        SpecState::Writing => return Act::Reapprove,
+        SpecState::Withdrawn => return Act::Withdraw,
+        _ => {}
+    }
+    if rng.below(40) == 0 {
+        return Act::Withdraw;
+    }
+    let reopenable = snapshot
+        .iter()
+        .all(|t| build::REOPENABLE.contains(&t.state));
+    if rng.below(if reopenable { 6 } else { 40 }) == 0 {
+        return Act::Reopen;
+    }
+    let t = &snapshot[rng.below(snapshot.len())];
+    let task = t.task_id.clone();
+    let session = t.session_id.clone().unwrap_or_else(|| format!("none-{n}"));
+    let head = t.head.clone().unwrap_or_else(|| format!("none-{n}"));
+    match (t.state, rng.below(3)) {
+        (Pending, 0) => Act::StartWaiting(task),
+        (Pending, 1) => Act::StartFailed(task),
+        (Pending | Starting, _) => Act::Link(task, format!("b{n}")),
+        (Building, 0) => Act::BuilderGone(task, session),
+        (Building, 1) if t.head.is_none() => Act::Submit(task, format!("h{n}")),
+        (Building, 1) => Act::ChecksPass(task, session, head),
+        (Building, _) => Act::ChecksFail(task, session, head),
+        (Review, 0) if t.reviewer_id.is_none() => Act::ReviewerLinked(task, format!("r{n}")),
+        (Review, 0) => Act::ReviewReady(task),
+        (Review, 1) => Act::SendBack(task, session),
+        (Review, _) if rng.below(2) == 0 => Act::Decline(task),
+        (Review, _) => Act::ReviewNotReady(task),
+        (Landing, 0) => Act::LandFailed(task),
+        (Landing, _) => Act::Landed(task),
+        (Stopped, _) => Act::Retry(task),
+        (Landed | Withdrawn, _) => Act::Withdraw,
+    }
+}
+
+fn run(store: &SpecStore, id: &str, act: &Act, now: i64) {
+    use TaskState::*;
+    let r = match act {
+        Act::StartWaiting(t) => store
+            .move_task(id, t, &[Pending], Starting, Some("waiting"), now)
+            .map(drop),
+        Act::StartFailed(t) => store
+            .stop_task(id, t, &[Pending], (None, None), "start failed", now)
+            .map(drop),
+        Act::Link(t, s) => match store.link_builder(id, t, &[Starting, Pending], s, now) {
+            Ok(true) => store.note_session(id, t, s, build::BUILDER, now),
+            other => other.map(drop),
+        },
+        Act::Decline(t) => store
+            .stop_task(
+                id,
+                t,
+                &[Starting, Review, Pending],
+                (None, None),
+                "declined",
+                now,
+            )
+            .map(drop),
+        Act::BuilderGone(t, s) => store
+            .stop_task(id, t, &[Building], (None, Some(s)), "gone", now)
+            .map(drop),
+        Act::Submit(t, h) => store.set_submission(id, t, "br", "base", h, "done"),
+        Act::ChecksPass(t, s, h) => store
+            .move_checked(id, t, (s, h), Review, None, now)
+            .map(drop),
+        Act::ChecksFail(t, s, h) => store
+            .move_checked(id, t, (s, h), Building, Some("checks failed"), now)
+            .map(drop),
+        Act::ReviewerLinked(t, s) => store.link_reviewer(id, t, s, now).map(drop),
+        Act::ReviewReady(t) => store
+            .move_task(id, t, &[Review], Landing, None, now)
+            .map(drop),
+        Act::ReviewNotReady(t) => store
+            .stop_task(id, t, &[Review], (None, None), "not READY", now)
+            .map(drop),
+        Act::SendBack(t, s) => store.send_back(id, t, s, 3, "sent back", now).map(drop),
+        Act::Landed(t) => store
+            .move_task(id, t, &[Landing], Landed, None, now)
+            .map(drop),
+        Act::LandFailed(t) => store
+            .stop_task(id, t, &[Landing], (None, None), "land failed", now)
+            .map(drop),
+        Act::Retry(t) => store
+            .move_task(id, t, &[Stopped], Pending, None, now)
+            .map(drop),
+        Act::Withdraw => store.withdraw(id, now).map(drop),
+        Act::Reopen => store.reopen(id, now).map(drop),
+        Act::Reapprove => {
+            if store.get(id).unwrap().spec.state == SpecState::Writing {
+                approve_again(store, id, &["t1", "t2", "t3"], now);
+            }
+            Ok(())
+        }
+    };
+    if let Err(e) = r {
+        let refused = matches!(e, SpecError::Invalid(_) | SpecError::NotFound(_));
+        assert!(refused, "{act:?} broke the store: {e}");
+        assert!(
+            !e.to_string().contains("outside"),
+            "{act:?} asked for a move outside the lifecycle: {e}"
+        );
+    }
+}
+
+#[test]
+fn stale_interleavings_of_build_steps_never_break_the_lifecycle() {
+    use TaskState::*;
+    for seed in 1..=64u64 {
+        let (dir, store) = store();
+        store
+            .with(|c| c.pragma_update(None, "synchronous", "OFF"))
+            .unwrap();
+        let id = approved_spec(&store, dir.path(), &["t1", "t2", "t3"], 1);
+        let mut rng = Seeded(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut planned: Vec<Act> = Vec::new();
+        let mut before = store.tasks(&id).unwrap();
+        let mut spec_before = store.get(&id).unwrap().spec.state;
+        let mut ever_built = false;
+        let mut trail: Vec<Act> = Vec::new();
+        for step in 0..240u64 {
+            let now = 10 + step as i64;
+            if planned.is_empty() || rng.below(3) == 0 {
+                planned.push(plan_from(&before, spec_before, &mut rng, step));
+                continue;
+            }
+            let act = planned.remove(rng.below(planned.len()));
+            trail.push(act.clone());
+            run(&store, &id, &act, now);
+            let after = store.tasks(&id).unwrap();
+            let spec_after = store.get(&id).unwrap().spec.state;
+            let why = format!("seed {seed} step {step}, acts {trail:?}");
+            assert!(
+                spec_before == spec_after
+                    || charted(SPEC_STATECHART, spec_before.as_str(), spec_after.as_str()),
+                "spec {} -> {}: {why}",
+                spec_before.as_str(),
+                spec_after.as_str()
+            );
+            let replaced = matches!(act, Act::Reapprove) && spec_before == SpecState::Writing;
+            if spec_before == SpecState::Approved && spec_after == SpecState::Writing {
+                assert!(!ever_built, "reopened after a builder started: {why}");
+            }
+            for t in &after {
+                if let Some(b) = before
+                    .iter()
+                    .find(|b| b.task_id == t.task_id)
+                    .filter(|_| !replaced)
+                {
+                    assert!(
+                        b.state == t.state
+                            || charted(TASK_STATECHART, b.state.as_str(), t.state.as_str()),
+                        "task {} {} -> {}: {why}",
+                        t.task_id,
+                        b.state,
+                        t.state
+                    );
+                    if b.state.is_final() {
+                        assert_eq!(b.state, t.state, "final task {} moved: {why}", t.task_id);
+                    }
+                }
+                if t.state.is_active() && t.state != Starting {
+                    assert_eq!(
+                        spec_after,
+                        SpecState::Approved,
+                        "{} active on an unapproved spec: {why}",
+                        t.task_id
+                    );
+                    assert!(
+                        t.session_id.is_some(),
+                        "{} active without a builder: {why}",
+                        t.task_id
+                    );
+                    ever_built = true;
+                }
+                if spec_after == SpecState::Withdrawn {
+                    assert!(
+                        t.state.is_final(),
+                        "{} is {} on a withdrawn spec: {why}",
+                        t.task_id,
+                        t.state
+                    );
+                }
+            }
+            if spec_after == SpecState::Withdrawn {
+                break;
+            }
+            before = after;
+            spec_before = spec_after;
+        }
+    }
 }

@@ -6,7 +6,7 @@ use crate::fanout::GraderSpec;
 use crate::fanout::promote::{TaskDraft, TaskFilePlan, TaskWritten};
 use crate::flywheel::{FlywheelProvider, LandingRules};
 use crate::holds::{Hold, HoldKind};
-use crate::specs::build::{self, PlannedTask, SpecTask};
+use crate::specs::build::{self, PlannedTask, SpecTask, TaskState};
 use crate::specs::{self, Answer, Poster, Spec, SpecError, SpecRecord};
 use crate::state::{
     PendingStart, SessionRecord, StartPolicy, StateError, WorktreeRequest, new_id, validate_name,
@@ -471,9 +471,7 @@ impl Hub {
                 .tasks(&record.spec.id)
                 .unwrap_or_default()
                 .iter()
-                .all(|t| {
-                    [build::PENDING, build::STARTING, build::STOPPED].contains(&t.state.as_str())
-                })
+                .all(|t| build::REOPENABLE.contains(&t.state))
             && !self
                 .specs
                 .build_sessions(&record.spec.id)
@@ -750,29 +748,18 @@ impl Hub {
             return Ok(());
         }
         let tasks = self.specs.tasks(id).map_err(spec_err)?;
-        if tasks.iter().any(|t| t.state == build::STOPPED) {
+        if tasks.iter().any(|t| t.state == TaskState::Stopped) {
             return Ok(());
         }
-        let mut active = tasks
-            .iter()
-            .filter(|t| {
-                [
-                    build::BUILDING,
-                    build::STARTING,
-                    build::REVIEW,
-                    build::LANDING,
-                ]
-                .contains(&t.state.as_str())
-            })
-            .count();
+        let mut active = tasks.iter().filter(|t| t.state.is_active()).count();
         let ready: Vec<&SpecTask> = tasks
             .iter()
             .filter(|t| {
-                t.state == build::PENDING
+                t.state == TaskState::Pending
                     && t.prerequisites.iter().all(|p| {
                         tasks
                             .iter()
-                            .any(|o| o.task_id == *p && o.state == build::LANDED)
+                            .any(|o| o.task_id == *p && o.state == TaskState::Landed)
                     })
             })
             .collect();
@@ -788,11 +775,11 @@ impl Hub {
                 }
                 Ok(Opened::Waiting { request, .. }) => {
                     self.specs
-                        .set_task(
+                        .move_task(
                             id,
                             &task.task_id,
-                            build::STARTING,
-                            None,
+                            &[TaskState::Pending],
+                            TaskState::Starting,
                             Some(&format!(
                                 "waiting for you to allow the builder's start (request {})",
                                 request.id
@@ -808,12 +795,12 @@ impl Hub {
                         None => why.to_string(),
                     };
                     self.specs
-                        .set_task(
+                        .stop_task(
                             id,
                             &task.task_id,
-                            build::STOPPED,
-                            None,
-                            Some(&why),
+                            &[TaskState::Pending],
+                            (None, None),
+                            &why,
                             now_ms(),
                         )
                         .map_err(spec_err)?;

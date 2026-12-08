@@ -7,7 +7,7 @@ use crate::config::SpecRole;
 use crate::git;
 use crate::holds::{Hold, HoldKind};
 use crate::reviews::Review;
-use crate::specs::build::{self, SpecTask};
+use crate::specs::build::{self, SpecTask, TaskState};
 use crate::specs::{self, Spec};
 use crate::state::{
     PendingStart, SessionState, StartPolicy, StateError, WorktreeRequest, new_id, validate_name,
@@ -158,7 +158,7 @@ impl Hub {
             .tasks(spec)
             .ok()
             .and_then(|t| t.into_iter().find(|t| t.task_id == task))
-            .is_some_and(|t| t.state == build::WITHDRAWN)
+            .is_some_and(|t| t.state == TaskState::Withdrawn)
     }
 
     pub(super) fn stop_session(&self, session: &str) {
@@ -167,9 +167,13 @@ impl Hub {
 
     pub(super) fn link_builder(&self, spec: &str, task: &str, session: &str) -> bool {
         let now = now_ms();
-        let linked =
-            self.specs
-                .link_builder(spec, task, &[build::STARTING, build::PENDING], session, now);
+        let linked = self.specs.link_builder(
+            spec,
+            task,
+            &[TaskState::Starting, TaskState::Pending],
+            session,
+            now,
+        );
         match linked {
             Ok(true) => {}
             Ok(false) => return false,
@@ -234,14 +238,14 @@ impl Hub {
                 self.stop_task(
                     &spec,
                     &task.task_id,
-                    &[build::STARTING, build::REVIEW, build::PENDING],
+                    &[TaskState::Starting, TaskState::Review, TaskState::Pending],
                     &format!("you declined the {what}'s start"),
                 );
             }
         }
     }
 
-    fn stop_task(&self, spec: &str, task: &str, from: &[&str], reason: &str) -> bool {
+    fn stop_task(&self, spec: &str, task: &str, from: &[TaskState], reason: &str) -> bool {
         self.stop_task_at(spec, task, from, (None, None), reason)
     }
 
@@ -249,7 +253,7 @@ impl Hub {
         &self,
         spec: &str,
         task: &str,
-        from: &[&str],
+        from: &[TaskState],
         (start, session): (Option<&str>, Option<&str>),
         reason: &str,
     ) -> bool {
@@ -372,7 +376,7 @@ impl Hub {
             .into())
             .into());
         };
-        if task.state != build::BUILDING {
+        if task.state != TaskState::Building {
             return Err(StateError::Conflict(format!(
                 "task {} is {} already: its builder reports once",
                 task.task_id, task.state
@@ -390,7 +394,7 @@ impl Hub {
         }
         if status == "blocked" {
             let reason = format!("the builder reports it cannot meet the spec: {summary}");
-            if !self.stop_task(&spec_id, &task.task_id, &[build::BUILDING], &reason) {
+            if !self.stop_task(&spec_id, &task.task_id, &[TaskState::Building], &reason) {
                 return Err(StateError::Conflict(format!(
                     "task {} moved on already",
                     task.task_id
@@ -413,7 +417,7 @@ impl Hub {
         let (branch, base, head) = match self.branch_of(session) {
             Ok(found) => found,
             Err(why) => {
-                self.stop_task(spec_id, &task.task_id, &[build::BUILDING], &why);
+                self.stop_task(spec_id, &task.task_id, &[TaskState::Building], &why);
                 return Err(StateError::Invalid(why).into());
             }
         };
@@ -470,8 +474,8 @@ impl Hub {
         let moved = self.specs.move_task(
             spec_id,
             &task.task_id,
-            &[build::BUILDING],
-            build::BUILDING,
+            &[TaskState::Building],
+            TaskState::Building,
             Some(CHECKING),
             now_ms(),
         );
@@ -608,7 +612,7 @@ impl Hub {
         let still = self.specs.tasks(spec).ok().is_some_and(|all| {
             all.iter().any(|now| {
                 now.task_id == t.task_id
-                    && now.state == build::BUILDING
+                    && now.state == TaskState::Building
                     && now.reason.as_deref() == Some(CHECKING)
                     && now.session_id.as_deref() == Some(sid)
                     && now.head.as_deref() == Some(head)
@@ -688,7 +692,7 @@ impl Hub {
             self.stop_task_at(
                 spec_id,
                 task_id,
-                &[build::BUILDING],
+                &[TaskState::Building],
                 (None, Some(session)),
                 &format!(
                     "its command checks still fail after {tries} tries: {names}. Last \
@@ -701,7 +705,7 @@ impl Hub {
             spec_id,
             task_id,
             (session, head),
-            build::BUILDING,
+            TaskState::Building,
             Some(&format!(
                 "{CHECKS_FAILED}: {names} (try {tries} of {CHECK_ROUNDS})"
             )),
@@ -741,7 +745,7 @@ impl Hub {
                 spec_id,
                 task_id,
                 (session, head),
-                build::BUILDING,
+                TaskState::Building,
                 Some("its branch moved while its checks ran"),
                 now_ms(),
             );
@@ -751,7 +755,7 @@ impl Hub {
             spec_id,
             task_id,
             (session, head),
-            build::REVIEW,
+            TaskState::Review,
             None,
             now_ms(),
         );
@@ -779,8 +783,8 @@ impl Hub {
                 let waiting = self.specs.move_task(
                     spec_id,
                     task_id,
-                    &[build::REVIEW],
-                    build::REVIEW,
+                    &[TaskState::Review],
+                    TaskState::Review,
                     Some(&format!(
                         "waiting for you to allow the reviewer's start (request {})",
                         request.id
@@ -798,7 +802,7 @@ impl Hub {
                 self.stop_task(
                     spec_id,
                     task_id,
-                    &[build::REVIEW],
+                    &[TaskState::Review],
                     &format!("the reviewer could not start: {why}"),
                 );
             }
@@ -928,7 +932,7 @@ impl Hub {
         let Ok(Some((spec_id, task))) = self.specs.task_of_reviewer(caller) else {
             return;
         };
-        if task.state != build::REVIEW || task.head.as_deref() != Some(review.head.as_str()) {
+        if task.state != TaskState::Review || task.head.as_deref() != Some(review.head.as_str()) {
             return;
         }
         let _ = self
@@ -948,8 +952,8 @@ impl Hub {
             let moved = self.specs.move_task(
                 spec_id,
                 task_id,
-                &[build::REVIEW],
-                build::LANDING,
+                &[TaskState::Review],
+                TaskState::Landing,
                 None,
                 now_ms(),
             );
@@ -978,7 +982,7 @@ impl Hub {
         self.stop_task(
             spec_id,
             task_id,
-            &[build::REVIEW],
+            &[TaskState::Review],
             &format!(
                 "review {} is not READY: {} ({}).{report}{note}",
                 review.id,
@@ -1074,7 +1078,7 @@ impl Hub {
             self.stop_task(
                 spec,
                 task,
-                &[build::LANDING],
+                &[TaskState::Landing],
                 &format!("cannot start the landing: {e}"),
             );
         }
@@ -1082,7 +1086,7 @@ impl Hub {
 
     fn land_task(self: &Arc<Self>, spec_id: &str, task_id: &str) {
         let stop = |why: String| {
-            self.stop_task(spec_id, task_id, &[build::LANDING], &why);
+            self.stop_task(spec_id, task_id, &[TaskState::Landing], &why);
         };
         let Some(work) = self.spec_work() else {
             return stop("this hub cannot land: it runs without flywheel".into());
@@ -1099,7 +1103,7 @@ impl Hub {
             .tasks(spec_id)
             .ok()
             .and_then(|t| t.into_iter().find(|t| t.task_id == task_id));
-        let Some(task) = task.filter(|t| t.state == build::LANDING) else {
+        let Some(task) = task.filter(|t| t.state == TaskState::Landing) else {
             return;
         };
         let entered = task.updated_at;
@@ -1163,8 +1167,8 @@ impl Hub {
         let moved = self.specs.move_task(
             spec_id,
             task_id,
-            &[build::LANDING],
-            build::LANDED,
+            &[TaskState::Landing],
+            TaskState::Landed,
             None,
             now_ms(),
         );
@@ -1189,7 +1193,7 @@ impl Hub {
         };
         if record.spec.landed_at.is_some()
             || tasks.is_empty()
-            || tasks.iter().any(|t| t.state != build::LANDED)
+            || tasks.iter().any(|t| t.state != TaskState::Landed)
         {
             return;
         }
@@ -1254,7 +1258,10 @@ impl Hub {
             .into());
         }
         let tasks = self.specs.tasks(id).map_err(spec_err)?;
-        let stopped: Vec<&SpecTask> = tasks.iter().filter(|t| t.state == build::STOPPED).collect();
+        let stopped: Vec<&SpecTask> = tasks
+            .iter()
+            .filter(|t| t.state == TaskState::Stopped)
+            .collect();
         if stopped.is_empty() {
             return Err(StateError::Conflict(format!(
                 "spec {} has no stopped task: nothing to retry (retried already, or still running)",
@@ -1271,8 +1278,8 @@ impl Hub {
             let moved = self.specs.move_task(
                 id,
                 &task.task_id,
-                &[build::STOPPED],
-                build::PENDING,
+                &[TaskState::Stopped],
+                TaskState::Pending,
                 task.reason.as_deref().filter(|_| resume),
                 now_ms(),
             );
@@ -1330,7 +1337,7 @@ impl Hub {
             .map_err(spec_err)?
             .map_err(StateError::Conflict)?;
         for t in &tasks {
-            if t.state == build::BUILDING || t.state == build::REVIEW {
+            if t.state == TaskState::Building || t.state == TaskState::Review {
                 for sid in t.session_id.iter().chain(&t.reviewer_id) {
                     self.stop_session(sid);
                 }
@@ -1430,7 +1437,7 @@ impl Hub {
             let Ok(tasks) = self.specs.tasks(&record.spec.id) else {
                 continue;
             };
-            let Some(task) = tasks.iter().find(|t| t.state == build::STOPPED) else {
+            let Some(task) = tasks.iter().find(|t| t.state == TaskState::Stopped) else {
                 continue;
             };
             let session = record.spec.session_id.clone();
@@ -1535,8 +1542,8 @@ impl Hub {
                     let _ = self.specs.move_task(
                         spec,
                         &t.task_id,
-                        &[build::BUILDING],
-                        build::BUILDING,
+                        &[TaskState::Building],
+                        TaskState::Building,
                         Some(&format!("{REFUSED}: {e}")),
                         now_ms(),
                     );
@@ -1641,8 +1648,8 @@ impl Hub {
             return;
         }
         let quiet = format!("quiet for {} minutes without reporting", QUIET_MS / 60_000);
-        match t.state.as_str() {
-            build::BUILDING => {
+        match t.state {
+            TaskState::Building => {
                 let Some(sid) = t.session_id.as_deref() else {
                     return;
                 };
@@ -1657,7 +1664,7 @@ impl Hub {
                     self.stop_task_at(
                         spec,
                         &t.task_id,
-                        &[build::BUILDING],
+                        &[TaskState::Building],
                         (None, Some(sid)),
                         &format!("the builder's {gone} before it reported"),
                     );
@@ -1665,7 +1672,7 @@ impl Hub {
                     self.stop_task_at(
                         spec,
                         &t.task_id,
-                        &[build::BUILDING],
+                        &[TaskState::Building],
                         (None, Some(sid)),
                         &match t.reason.as_deref().filter(|r| r.starts_with(REFUSED)) {
                             Some(refused) => format!("the builder was {quiet} after {refused}"),
@@ -1676,20 +1683,20 @@ impl Hub {
                     self.rest_without_report(spec, t, sid, now);
                 }
             }
-            build::STARTING => {
+            TaskState::Starting => {
                 let held = t.start_id.as_deref().is_some_and(|s| self.start_held(s));
                 if !held {
                     self.stop_task_at(
                         spec,
                         &t.task_id,
-                        &[build::STARTING],
+                        &[TaskState::Starting],
                         (t.start_id.as_deref(), None),
                         "the builder's start request is gone (the session that held it was \
                          removed): Retry starts it again",
                     );
                 }
             }
-            build::REVIEW if t.review_id.is_some() => {
+            TaskState::Review if t.review_id.is_some() => {
                 let review = t
                     .review_id
                     .as_deref()
@@ -1702,19 +1709,19 @@ impl Hub {
                         self.stop_task(
                             spec,
                             &t.task_id,
-                            &[build::REVIEW],
+                            &[TaskState::Review],
                             "the recorded review cannot be read: Retry starts the task again",
                         );
                     }
                 }
             }
-            build::REVIEW => match (t.reviewer_id.as_deref(), t.start_id.as_deref()) {
+            TaskState::Review => match (t.reviewer_id.as_deref(), t.start_id.as_deref()) {
                 (Some(sid), _) if t.review_id.is_none() => {
                     if let Some(gone) = self.session_gone(sid) {
                         self.stop_task_at(
                             spec,
                             &t.task_id,
-                            &[build::REVIEW],
+                            &[TaskState::Review],
                             (None, Some(sid)),
                             &format!("the reviewer's {gone} before it recorded a verdict"),
                         );
@@ -1722,7 +1729,7 @@ impl Hub {
                         self.stop_task_at(
                             spec,
                             &t.task_id,
-                            &[build::REVIEW],
+                            &[TaskState::Review],
                             (None, Some(sid)),
                             &format!("the reviewer was {quiet}"),
                         );
@@ -1734,7 +1741,7 @@ impl Hub {
                     self.stop_task_at(
                         spec,
                         &t.task_id,
-                        &[build::REVIEW],
+                        &[TaskState::Review],
                         (Some(start), None),
                         "the reviewer's start request is gone (the session that held it was \
                          removed): Retry starts the build again",
@@ -1744,13 +1751,13 @@ impl Hub {
                     self.stop_task(
                         spec,
                         &t.task_id,
-                        &[build::REVIEW],
+                        &[TaskState::Review],
                         "the reviewer was never started",
                     );
                 }
                 _ => {}
             },
-            build::LANDING => self.begin_landing(spec, &t.task_id),
+            TaskState::Landing => self.begin_landing(spec, &t.task_id),
             _ => {}
         }
     }

@@ -2,7 +2,7 @@ use super::specs::BUILD_LOCK;
 use super::{Hub, HubEvent};
 use crate::close::{CloseChoices, SessionChoice, WorktreeChoice};
 use crate::git;
-use crate::specs::build::{self, SpecTask};
+use crate::specs::build::{self, SpecTask, TaskState};
 use crate::specs::cleanup::{self as left, Leftover};
 use crate::specs::review::{self, DraftReview};
 use crate::specs::{Spec, SpecState};
@@ -89,7 +89,7 @@ impl Ctx {
     fn disposition(&self, role: &str, task: Option<&str>) -> Disposition {
         match (role, task) {
             (build::BUILDER, Some(id)) => match self.task(id) {
-                Some(t) if t.state == build::LANDED => Disposition::remove(),
+                Some(t) if t.state == TaskState::Landed => Disposition::remove(),
                 Some(t) => Disposition::keep(format!(
                     "kept unfinished work: task {id} is {}; its commits and files stay for you",
                     t.state
@@ -98,8 +98,8 @@ impl Ctx {
             },
             (build::REVIEWER, Some(id)) => match self.task(id) {
                 Some(t)
-                    if [build::LANDED, build::STOPPED, build::WITHDRAWN]
-                        .contains(&t.state.as_str()) =>
+                    if [TaskState::Landed, TaskState::Stopped, TaskState::Withdrawn]
+                        .contains(&t.state) =>
                 {
                     Disposition::remove()
                 }
@@ -131,17 +131,17 @@ impl Ctx {
                 remove_worktree: reviewer,
             };
         }
-        match t.state.as_str() {
-            build::LANDED => Due::End {
+        match t.state {
+            TaskState::Landed => Due::End {
                 remove_worktree: true,
             },
-            build::STOPPED | build::WITHDRAWN => Due::HangUp {
+            TaskState::Stopped | TaskState::Withdrawn => Due::HangUp {
                 remove_worktree: reviewer,
             },
             state => Due::Working(format!(
                 "{}: {role} of task {task} ({})",
                 left::STILL_WORKING,
-                state.replace('_', " ")
+                state.as_str().replace('_', " ")
             )),
         }
     }

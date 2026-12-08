@@ -5,14 +5,109 @@ use super::{
 use serde::Serialize;
 use std::fmt::Write as _;
 
-pub const PENDING: &str = "pending";
-pub const STARTING: &str = "starting";
-pub const BUILDING: &str = "building";
-pub const REVIEW: &str = "in_review";
-pub const LANDING: &str = "landing";
-pub const LANDED: &str = "landed";
-pub const STOPPED: &str = "stopped";
-pub const WITHDRAWN: &str = "withdrawn";
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Pending,
+    Starting,
+    Building,
+    #[serde(rename = "in_review")]
+    Review,
+    Landing,
+    Landed,
+    Stopped,
+    Withdrawn,
+}
+
+impl TaskState {
+    pub const ALL: [Self; 8] = [
+        Self::Pending,
+        Self::Starting,
+        Self::Building,
+        Self::Review,
+        Self::Landing,
+        Self::Landed,
+        Self::Stopped,
+        Self::Withdrawn,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Starting => "starting",
+            Self::Building => "building",
+            Self::Review => "in_review",
+            Self::Landing => "landing",
+            Self::Landed => "landed",
+            Self::Stopped => "stopped",
+            Self::Withdrawn => "withdrawn",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.as_str() == raw)
+    }
+
+    pub fn is_final(self) -> bool {
+        matches!(self, Self::Landed | Self::Withdrawn)
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Starting | Self::Building | Self::Review | Self::Landing
+        )
+    }
+
+    pub fn can_move(self, to: Self) -> bool {
+        use TaskState::*;
+        if self == to {
+            return !self.is_final();
+        }
+        matches!(
+            (self, to),
+            (Pending, Starting | Building | Stopped | Withdrawn)
+                | (Starting, Building | Stopped | Withdrawn)
+                | (Building, Review | Stopped | Withdrawn)
+                | (Review, Building | Landing | Stopped | Withdrawn)
+                | (Landing, Landed | Stopped)
+                | (Stopped, Pending | Withdrawn)
+        )
+    }
+}
+
+impl std::fmt::Display for TaskState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl rusqlite::types::ToSql for TaskState {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        Ok(self.as_str().into())
+    }
+}
+
+impl rusqlite::types::FromSql for TaskState {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        let raw = value.as_str()?;
+        Self::parse(raw).ok_or_else(|| {
+            rusqlite::types::FromSqlError::Other(format!("unknown spec task state {raw:?}").into())
+        })
+    }
+}
+
+pub const REOPENABLE: [TaskState; 3] =
+    [TaskState::Pending, TaskState::Starting, TaskState::Stopped];
+
+fn refuse_moves(from: &[TaskState], to: TaskState) -> Res<()> {
+    match from.iter().find(|f| !f.can_move(to)) {
+        Some(f) => Err(SpecError::Invalid(format!(
+            "a spec task never moves from {f} to {to}: the move is outside the task lifecycle"
+        ))),
+        None => Ok(()),
+    }
+}
 
 pub const BUILDER: &str = "builder";
 pub const REVIEWER: &str = "reviewer";
@@ -216,7 +311,7 @@ pub struct SpecTask {
     pub checks: Vec<TaskCheck>,
     pub prerequisites: Vec<String>,
     pub path: String,
-    pub state: String,
+    pub state: TaskState,
     pub session_id: Option<String>,
     pub reason: Option<String>,
     pub updated_at: i64,
@@ -447,7 +542,7 @@ impl SpecStore {
                         serde_json::to_string(&t.checks).unwrap_or_default(),
                         serde_json::to_string(&t.prerequisites).unwrap_or_default(),
                         path,
-                        PENDING,
+                        TaskState::Pending,
                         now
                     ],
                 )?;
@@ -484,24 +579,21 @@ impl SpecStore {
                 )));
             }
             let tasks = read_tasks(tx, id)?;
-            if let Some(t) = tasks.iter().find(|t| t.state == LANDING) {
+            if let Some(t) = tasks.iter().find(|t| t.state == TaskState::Landing) {
                 return Ok(Err(format!(
                     "task {} is landing: fw land cannot be cut short; withdraw once it has landed \
                      or stopped",
                     t.task_id
                 )));
             }
-            let open: Vec<SpecTask> = tasks
-                .into_iter()
-                .filter(|t| t.state != LANDED && t.state != WITHDRAWN)
-                .collect();
+            let open: Vec<SpecTask> = tasks.into_iter().filter(|t| !t.state.is_final()).collect();
             if open.is_empty() {
                 return Ok(Err(format!("spec {} has no unlanded task", spec.name)));
             }
             tx.execute(
                 "UPDATE spec_tasks SET state = ?2, reason = 'withdrawn by you', updated_at = ?3 \
                  WHERE spec_id = ?1 AND state NOT IN (?4, ?2)",
-                params![id, WITHDRAWN, now, LANDED],
+                params![id, TaskState::Withdrawn, now, TaskState::Landed],
             )?;
             set_state(tx, id, SpecState::Withdrawn)?;
             Ok(Ok(open))
@@ -524,10 +616,7 @@ impl SpecStore {
                 params![id, BUILDER],
                 |r| r.get(0),
             )?;
-            if let Some(t) = tasks
-                .iter()
-                .find(|t| ![PENDING, STARTING, STOPPED].contains(&t.state.as_str()))
-            {
+            if let Some(t) = tasks.iter().find(|t| !REOPENABLE.contains(&t.state)) {
                 return Ok(Err(format!(
                     "task {} is {}: a builder has started, so spec {} cannot be reopened \
                      (withdraw it and post a new spec)",
@@ -544,7 +633,7 @@ impl SpecStore {
             tx.execute(
                 "UPDATE spec_tasks SET state = ?2, reason = 'reopened', updated_at = ?3 \
                  WHERE spec_id = ?1",
-                params![id, WITHDRAWN, now],
+                params![id, TaskState::Withdrawn, now],
             )?;
             tx.execute(
                 "UPDATE specs SET approved_at = NULL, export_path = NULL, export_sha = NULL \
@@ -560,11 +649,12 @@ impl SpecStore {
         &self,
         id: &str,
         task: &str,
-        from: &[&str],
+        from: &[TaskState],
         (start, session): (Option<&str>, Option<&str>),
         reason: &str,
         now: i64,
     ) -> Res<bool> {
+        refuse_moves(from, TaskState::Stopped)?;
         let changed = self.with(|c| {
             let mut changed = 0;
             for f in from {
@@ -573,7 +663,7 @@ impl SpecStore {
                      start_id = NULL WHERE spec_id = ?1 AND task_id = ?2 AND state = ?3 \
                      AND (?7 IS NULL OR start_id = ?7) \
                      AND (?8 IS NULL OR session_id = ?8 OR reviewer_id = ?8)",
-                    params![id, task, f, STOPPED, reason, now, start, session],
+                    params![id, task, f, TaskState::Stopped, reason, now, start, session],
                 )?;
             }
             Ok(changed)
@@ -586,43 +676,22 @@ impl SpecStore {
             c.execute(
                 "UPDATE spec_tasks SET reviewer_id = ?3, start_id = NULL, reason = NULL, \
                  updated_at = ?4 WHERE spec_id = ?1 AND task_id = ?2 AND state = ?5",
-                params![id, task, session, now, REVIEW],
+                params![id, task, session, now, TaskState::Review],
             )
             .map(|n| n > 0)
         })
-    }
-
-    pub fn set_task(
-        &self,
-        id: &str,
-        task: &str,
-        state: &str,
-        session: Option<&str>,
-        reason: Option<&str>,
-        now: i64,
-    ) -> Res<()> {
-        let changed = self.with(|c| {
-            c.execute(
-                "UPDATE spec_tasks SET state = ?3, session_id = COALESCE(?4, session_id), \
-                 reason = ?5, updated_at = ?6 WHERE spec_id = ?1 AND task_id = ?2",
-                params![id, task, state, session, reason, now],
-            )
-        })?;
-        if changed == 0 {
-            return Err(SpecError::NotFound(format!("task {task} of spec {id}")));
-        }
-        Ok(())
     }
 
     pub fn move_task(
         &self,
         id: &str,
         task: &str,
-        from: &[&str],
-        to: &str,
+        from: &[TaskState],
+        to: TaskState,
         reason: Option<&str>,
         now: i64,
     ) -> Res<bool> {
+        refuse_moves(from, to)?;
         let changed = self.with(|c| {
             let mut changed = 0;
             for f in from {
@@ -642,16 +711,26 @@ impl SpecStore {
         id: &str,
         task: &str,
         (session, head): (&str, &str),
-        to: &str,
+        to: TaskState,
         reason: Option<&str>,
         now: i64,
     ) -> Res<bool> {
+        refuse_moves(&[TaskState::Building], to)?;
         self.with(|c| {
             c.execute(
                 "UPDATE spec_tasks SET state = ?3, reason = ?4, updated_at = ?5 \
                  WHERE spec_id = ?1 AND task_id = ?2 AND state = ?6 AND session_id = ?7 \
                  AND head = ?8",
-                params![id, task, to, reason, now, BUILDING, session, head],
+                params![
+                    id,
+                    task,
+                    to,
+                    reason,
+                    now,
+                    TaskState::Building,
+                    session,
+                    head
+                ],
             )
             .map(|n| n > 0)
         })
@@ -708,7 +787,7 @@ impl SpecStore {
                 "UPDATE spec_tasks SET state = ?3, reviewer_id = NULL, review_id = NULL, \
                  start_id = NULL, reason = ?4, updated_at = ?5 \
                  WHERE spec_id = ?1 AND task_id = ?2 AND state = ?6 AND session_id = ?7",
-                params![id, task, BUILDING, reason, now, REVIEW, session],
+                params![id, task, TaskState::Building, reason, now, TaskState::Review, session],
             )?;
             Ok((moved > 0).then_some(rounds.max(1)))
         })
@@ -743,10 +822,11 @@ impl SpecStore {
         &self,
         id: &str,
         task: &str,
-        from: &[&str],
+        from: &[TaskState],
         session: &str,
         now: i64,
     ) -> Res<bool> {
+        refuse_moves(from, TaskState::Building)?;
         self.with(|c| {
             let mut changed = 0;
             for f in from {
@@ -754,7 +834,7 @@ impl SpecStore {
                     "UPDATE spec_tasks SET state = ?4, session_id = ?5, reason = NULL, \
                      start_id = NULL, updated_at = ?6 \
                      WHERE spec_id = ?1 AND task_id = ?2 AND state = ?3",
-                    params![id, task, f, BUILDING, session, now],
+                    params![id, task, f, TaskState::Building, session, now],
                 )?;
             }
             Ok(changed > 0)
@@ -842,7 +922,10 @@ impl SpecStore {
             c.prepare_cached(
                 "SELECT DISTINCT spec_id FROM spec_tasks WHERE state NOT IN (?1, ?2, ?3)",
             )?
-            .query_map(params![LANDED, STOPPED, WITHDRAWN], |r| r.get(0))?
+            .query_map(
+                params![TaskState::Landed, TaskState::Stopped, TaskState::Withdrawn],
+                |r| r.get(0),
+            )?
             .collect()
         })
     }

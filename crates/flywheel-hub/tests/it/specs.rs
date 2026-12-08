@@ -1,6 +1,7 @@
 use crate::support;
 
 use flywheel_hub::specs::SpecStore;
+use flywheel_hub::specs::build::TaskState;
 use flywheel_hub::{Hub, HubOptions, ServerOptions, serve};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -2563,8 +2564,8 @@ async fn build_checks_cut_short_by_a_restart_run_again_without_the_builder() {
             .move_task(
                 &id,
                 "built-m1",
-                &["building"],
-                "building",
+                &[TaskState::Building],
+                TaskState::Building,
                 Some("running its checks"),
                 flywheel_hub::telemetry::now_ms(),
             )
@@ -2753,7 +2754,14 @@ async fn build_restart_redrives_a_landing_the_restart_cut_short() {
     let task = hub.view(&id).await["tasks"][0].clone();
     let dir = hub.shutdown().await;
     SpecStore::new(&dir.path().join("state"))
-        .move_task(&id, "built-m1", &["in_review"], "landing", None, 1)
+        .move_task(
+            &id,
+            "built-m1",
+            &[TaskState::Review],
+            TaskState::Landing,
+            None,
+            1,
+        )
         .unwrap();
     let hub = TestHub::start_in(dir, false).await;
     assert_eq!(hub.landed(), None);
@@ -3154,7 +3162,14 @@ async fn build_restart_a_landing_that_finished_before_the_restart_reads_landed()
         &["merge", "-q", "--ff-only", task["branch"].as_str().unwrap()],
     );
     SpecStore::new(&hub.dir.path().join("state"))
-        .move_task(&id, "built-m1", &["in_review"], "landing", None, 1)
+        .move_task(
+            &id,
+            "built-m1",
+            &[TaskState::Review],
+            TaskState::Landing,
+            None,
+            1,
+        )
         .unwrap();
     let hub = hub.restart().await;
     hub.lands_with("echo 'task claim is held' >&2; exit 1");
@@ -3193,9 +3208,13 @@ async fn build_restart_a_review_recorded_before_the_crash_is_acted_on() {
     assert!(!failed, "{said}");
     hub.wait_task(&id, 0, "stopped").await;
     let store = SpecStore::new(&hub.dir.path().join("state"));
-    store
-        .move_task(&id, "built-m1", &["stopped"], "in_review", None, 1)
-        .unwrap();
+    forge_task_state(
+        &hub.dir.path().join("state"),
+        &id,
+        "built-m1",
+        TaskState::Review,
+    );
+    assert_eq!(store.tasks(&id).unwrap()[0].state, TaskState::Review);
     assert!(store.tasks(&id).unwrap()[0].review_id.is_some());
     hub.hub.spec_builds_resume();
     let task = hub.wait_task(&id, 0, "stopped").await;
@@ -3334,7 +3353,14 @@ async fn build_stops_a_claim_held_for_hours_stops_the_task() {
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(hub.view(&id).await["tasks"][0]["state"], "landing");
     SpecStore::new(&hub.dir.path().join("state"))
-        .set_task(&id, "built-m1", "landing", None, None, 1)
+        .move_task(
+            &id,
+            "built-m1",
+            &[TaskState::Landing],
+            TaskState::Landing,
+            None,
+            1,
+        )
         .unwrap();
     hub.hub
         .spec_build_tick_at(flywheel_hub::telemetry::now_ms());
@@ -3403,7 +3429,14 @@ async fn build_restart_a_reviewer_approved_minutes_later_is_not_stopped_while_it
     let task = hub.wait_task(&id, 0, "in_review").await;
     assert_eq!(task["state"], "in_review", "{task}");
     SpecStore::new(&hub.dir.path().join("state"))
-        .set_task(&id, "built-m1", "in_review", None, None, 1)
+        .move_task(
+            &id,
+            "built-m1",
+            &[TaskState::Review],
+            TaskState::Review,
+            None,
+            1,
+        )
         .unwrap();
     let spec_session = hub.view(&id).await["session"]["id"]
         .as_str()
@@ -3859,6 +3892,26 @@ async fn withdraw_reopen_reopen_after_a_refused_start_is_allowed() {
     hub.shutdown().await;
 }
 
+fn forge_task_state(state_dir: &Path, spec: &str, task: &str, to: TaskState) {
+    let db = rusqlite::Connection::open(state_dir.join(flywheel_hub::specs::SPECS_FILE)).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let trigger: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'spec_task_state_moves'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.execute_batch("DROP TRIGGER spec_task_state_moves")
+        .unwrap();
+    db.execute(
+        "UPDATE spec_tasks SET state = ?3 WHERE spec_id = ?1 AND task_id = ?2",
+        rusqlite::params![spec, task, to.as_str()],
+    )
+    .unwrap();
+    db.execute_batch(&trigger).unwrap();
+}
+
 #[test]
 fn withdraw_reopen_a_stale_stop_keeps_the_start_of_a_task_that_moved_on() {
     use flywheel_hub::specs::build::PlannedTask;
@@ -3874,13 +3927,22 @@ fn withdraw_reopen_a_stale_stop_keeps_the_start_of_a_task_that_moved_on() {
         prerequisites: Vec::new(),
     };
     store.set_tasks("s", &[(task, "p".into())], 1).unwrap();
-    store
-        .set_task("s", "t1", "building", None, None, 1)
-        .unwrap();
+    assert!(
+        store
+            .move_task(
+                "s",
+                "t1",
+                &[TaskState::Pending],
+                TaskState::Building,
+                None,
+                1
+            )
+            .unwrap()
+    );
     store.set_start("s", "t1", Some("builder:abc")).unwrap();
     assert!(
         !store
-            .stop_task("s", "t1", &["starting"], (None, None), "gone", 2)
+            .stop_task("s", "t1", &[TaskState::Starting], (None, None), "gone", 2)
             .unwrap()
     );
     assert!(store.task_of_start("builder:abc").unwrap().is_some());
@@ -3889,7 +3951,7 @@ fn withdraw_reopen_a_stale_stop_keeps_the_start_of_a_task_that_moved_on() {
             .stop_task(
                 "s",
                 "t1",
-                &["building"],
+                &[TaskState::Building],
                 (Some("builder:zzz"), None),
                 "gone",
                 2
@@ -3902,7 +3964,7 @@ fn withdraw_reopen_a_stale_stop_keeps_the_start_of_a_task_that_moved_on() {
             .stop_task(
                 "s",
                 "t1",
-                &["building"],
+                &[TaskState::Building],
                 (Some("builder:abc"), None),
                 "gone",
                 2
@@ -4776,7 +4838,14 @@ async fn draft_review_a_hub_that_is_stopping_begins_nothing() {
         )
         .unwrap();
     store
-        .move_task(&built, "built-m1", &["in_review"], "landing", None, 1)
+        .move_task(
+            &built,
+            "built-m1",
+            &[TaskState::Review],
+            TaskState::Landing,
+            None,
+            1,
+        )
         .unwrap();
     hub.fresh();
     let now = flywheel_hub::telemetry::now_ms();
@@ -4785,7 +4854,7 @@ async fn draft_review_a_hub_that_is_stopping_begins_nothing() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(hub.landed(), None);
     assert!(!hub.dir.path().join("claude.args").exists());
-    assert_eq!(store.tasks(&built).unwrap()[0].state, "landing");
+    assert_eq!(store.tasks(&built).unwrap()[0].state, TaskState::Landing);
     let reviews = store.draft_reviews(&id).unwrap();
     assert_eq!(
         (reviews[0].state.as_str(), reviews[0].session_id.clone()),

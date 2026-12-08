@@ -30,7 +30,7 @@ Plugins are compile-time registries (`crates/*/src/*registry.rs`); no runtime di
 ## Commands
 
 ```bash
-scripts/check.sh                                     # gate: rustfmt -> clippy -D warnings -> tests scoped to changes
+scripts/check.sh                                     # gate: rustfmt -> clippy -D warnings -> tests scoped to changes -> hub browser checks if hub changed
 CHECK_FULL=1 scripts/check.sh                        # every test
 cargo test -p flywheel-core --test it module_purity  # one integration-test module
 cargo test -p flywheel-core harness                  # one crate, one filter

@@ -5,7 +5,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 scope_tests() {
-  test_filter="" scope_note="all tests"
+  test_filter="" scope_note="all tests" hub_web=1
   if [[ "${CHECK_FULL:-0}" == 1 ]]; then scope_note="all tests (CHECK_FULL=1)"; return; fi
   local base changed f c self_update=0 crates=()
   if ! base=$(git merge-base HEAD origin/main 2>/dev/null); then
@@ -13,6 +13,8 @@ scope_tests() {
   fi
   changed=$({ git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u)
   if [[ -z "$changed" ]]; then scope_note="all tests (no changes since origin/main)"; return; fi
+  hub_web=0
+  if grep -qE '^(crates/flywheel-hub/|scripts/hub-e2e\.sh$)' <<<"$changed"; then hub_web=1; fi
   while IFS= read -r f; do
     case "$f" in
       crates/flywheel/src/self_update/* | crates/flywheel/tests/it/self_update* | crates/flywheel/tests/support/*)
@@ -20,9 +22,9 @@ scope_tests() {
       crates/*/*) c=${f#crates/}; c=${c%%/*} ;;
       docs/*) c=flywheel-hub ;;
       *.md | LICENSE | .github/* | .claude/* | .gitignore | .gitattributes | .mcp.json | examples/*) continue ;;
-      *) scope_note="all tests ($f changed)"; return ;;
+      *) scope_note="all tests ($f changed)" hub_web=1; return ;;
     esac
-    if [[ ! -f "crates/$c/Cargo.toml" ]]; then scope_note="all tests ($f changed)"; return; fi
+    if [[ ! -f "crates/$c/Cargo.toml" ]]; then scope_note="all tests ($f changed)" hub_web=1; return; fi
     [[ " ${crates[*]} " == *" $c "* ]] || crates+=("$c")
   done <<<"$changed"
   if ((${#crates[@]} == 0)); then
@@ -51,7 +53,15 @@ run_tests() {
       "${filter_args[@]}"
     scripts/run_silent.sh "doctests"   cargo test --workspace --doc
   else
+    hub_web=1
     scripts/run_silent.sh "cargo test" cargo test --workspace --no-fail-fast
+  fi
+  if [[ "${HUB_E2E:-}" == 0 ]]; then
+    echo "  ..   hub browser checks: skipped (HUB_E2E=0)"
+  elif ((hub_web)) || [[ "${HUB_E2E:-}" == 1 ]]; then
+    scripts/hub-e2e.sh
+  else
+    echo "  ..   hub browser checks: skipped (crates/flywheel-hub unchanged; HUB_E2E=1 runs them)"
   fi
 }
 

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { guardPages } from "./lib/guard.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
@@ -102,6 +103,7 @@ try {
   await mcp({ text: "Decided: v2 schema (v1 lost rows).\nNext: land." });
 
   browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
+  guardPages(browser, check);
   const desk = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await desk.newPage();
   await page.goto(`${base}/login?token=${token}`);

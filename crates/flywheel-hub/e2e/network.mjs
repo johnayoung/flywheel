@@ -4,6 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { guardPages } from "./lib/guard.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
@@ -204,6 +205,7 @@ try {
   await link.listen(proxyPort);
   const phoneBase = `http://127.0.0.1:${proxyPort}`;
   browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
+  guardPages(browser, check, { droppedSockets: true });
   const phoneCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
   const page = await phoneCtx.newPage();
   const total = () => link.bytes();

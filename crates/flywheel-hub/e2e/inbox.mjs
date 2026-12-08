@@ -4,6 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { guardPages } from "./lib/guard.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
@@ -106,6 +107,7 @@ try {
 
   const ws = await api("POST", "/api/workspaces", { name: "e2e", folders: [repo] });
   browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
+  guardPages(browser, check);
   const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
   const pp = await phone.newPage();
   await pp.goto(`${base}/login?token=${token}`);

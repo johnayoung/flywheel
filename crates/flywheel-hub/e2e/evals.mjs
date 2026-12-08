@@ -4,6 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { guardPages } from "./lib/guard.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
@@ -162,6 +163,7 @@ try {
   check(report.schema === 1 && report.trials_total === 8, `the API serves the report (${report.trials_graded}/${report.trials_total})`);
 
   browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
+  guardPages(browser, check);
   const desk = await browser.newContext({ viewport: { width: 1440, height: 900 }, permissions: ["clipboard-read", "clipboard-write"] });
   const page = await desk.newPage();
   await page.goto(`${baseUrl}/login?token=${token}`);

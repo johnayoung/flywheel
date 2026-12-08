@@ -87,7 +87,7 @@ Per workspace: tabs of split trees, one session per pane, stored on the hub; act
 
 - Tab bar: `+`, double-click renames, middle-click closes. A session dropped on a pane edge splits, mid-pane shows it. A new-shell split opens an agent's companion first.
 - Panes stay 40x8 cells+ (else a new tab). Closing a pane leaves its session running; removing one closes its panes. Only the active tab attaches; 12 tabs, 12 panes each. Phones (< 760 px): one pane, chips.
-- Browser checks (opt-in; env `FW`, `PLAYWRIGHT`, `CHROMIUM`): `node crates/flywheel-hub/e2e/{layout,network}.mjs` (network: 400/150 kbps, 300 ms).
+- Browser checks: `scripts/hub-e2e.sh [suite]` (`e2e/*.mjs`); `check.sh` runs them on hub changes (`HUB_E2E=1|0`), skips without chromium. Page errors fail. Network: 400/150 kbps, 300 ms.
 
 ## Web UI
 

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { guardPages } from "./lib/guard.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
@@ -307,17 +308,7 @@ try {
   await api("PUT", `/api/workspaces/${ws2.id}/layout`, { rev: 0, tabs: [{ id: "w1", name: "main", root: pane("q1", other.id) }] });
 
   browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
-  const newContext = browser.newContext.bind(browser);
-  browser.newContext = async (...args) => {
-    const ctx = await newContext(...args);
-    ctx.on("page", (pg) => {
-      pg.on("console", (m) => {
-        if (m.type() === "error" && !m.text().startsWith("Failed to load resource")) check(false, `console error: ${m.text()}`);
-      });
-      pg.on("pageerror", (e) => check(false, `uncaught page error: ${e.message}`));
-    });
-    return ctx;
-  };
+  guardPages(browser, check);
 
   const desk = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await desk.newPage();

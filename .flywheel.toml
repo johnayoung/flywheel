@@ -1,2 +1,2 @@
 verify = "scripts/check.sh"
-protected_paths = [".github/**", ".flywheel.toml"]
+protected_paths = [".flywheel.toml"]

@@ -401,7 +401,9 @@ impl Hub {
                 ))
                 .into());
             }
-            let _ = self.specs.set_report(&spec_id, &task.task_id, summary);
+            let _ = self
+                .specs
+                .report_stop(&spec_id, &task.task_id, session, summary);
             return Ok("Recorded: the build stops here and the operator is told.".into());
         }
         self.submit_done(&spec_id, &task, session, summary)
@@ -485,12 +487,26 @@ impl Hub {
                 StateError::Conflict(format!("task {} moved on already", task.task_id)).into(),
             );
         }
-        if let Err(e) =
-            self.specs
-                .set_submission(spec_id, &task.task_id, &branch, &base, &head, summary)
-        {
-            self.checks_over(&key, session);
-            return Err(spec_err(e));
+        match self.specs.set_submission(
+            spec_id,
+            &task.task_id,
+            session,
+            (&branch, &base, &head),
+            summary,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.checks_over(&key, session);
+                return Err(StateError::Conflict(format!(
+                    "task {} moved on already",
+                    task.task_id
+                ))
+                .into());
+            }
+            Err(e) => {
+                self.checks_over(&key, session);
+                return Err(spec_err(e));
+            }
         }
         self.spec_changed(
             spec_id,
@@ -775,7 +791,7 @@ impl Hub {
             return;
         }
         if task.review_id.is_some() {
-            let _ = self.specs.set_review(spec_id, task_id, None);
+            let _ = self.specs.set_review(spec_id, task_id, None, None);
         }
         match self.start_reviewer(&spec, &task) {
             Ok(Opened::Started(_)) => {}
@@ -918,13 +934,22 @@ impl Hub {
             spec: false,
         };
         let _flying = self.start_flying(&pending.id);
-        self.specs
+        let held = self
+            .specs
             .set_start(
                 &spec.id,
                 &task.task_id,
+                TaskState::Review,
                 Some(&format!("{}:{}", build::REVIEWER, pending.id)),
             )
             .map_err(spec_err)?;
+        if !held {
+            return Err(StateError::Conflict(format!(
+                "task {} moved on before its reviewer started",
+                task.task_id
+            ))
+            .into());
+        }
         self.start_under_spec(spec, SpecRole::Review, pending)
     }
 
@@ -935,9 +960,15 @@ impl Hub {
         if task.state != TaskState::Review || task.head.as_deref() != Some(review.head.as_str()) {
             return;
         }
-        let _ = self
-            .specs
-            .set_review(&spec_id, &task.task_id, Some(&review.id));
+        let held = self.specs.set_review(
+            &spec_id,
+            &task.task_id,
+            Some(review.head.as_str()),
+            Some(&review.id),
+        );
+        if !matches!(held, Ok(true)) {
+            return;
+        }
         self.decide_review(&spec_id, &task.task_id, Some(caller), review);
     }
 

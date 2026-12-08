@@ -2557,7 +2557,7 @@ async fn build_checks_cut_short_by_a_restart_run_again_without_the_builder() {
     let base = git_out(&hub.repo, &["rev-parse", "HEAD"]);
     let store = SpecStore::new(&hub.dir.path().join("state"));
     store
-        .set_submission(&id, "built-m1", &b.branch, &base, &head, "built it")
+        .set_submission(&id, "built-m1", &sid, (&b.branch, &base, &head), "built it")
         .unwrap();
     assert!(
         store
@@ -3277,10 +3277,28 @@ async fn build_restart_a_tick_while_the_reviewer_starts_does_not_stop_the_task()
     let (id, builder) = hub.built_spec().await;
     let _ = hub.builder_done(&id, 0, &builder).await;
     let store = SpecStore::new(&hub.dir.path().join("state"));
-    store.set_reviewer(&id, "built-m1", None).unwrap();
-    store
-        .set_start(&id, "built-m1", Some("reviewer:in-flight"))
-        .unwrap();
+    rusqlite::Connection::open(
+        hub.dir
+            .path()
+            .join("state")
+            .join(flywheel_hub::specs::SPECS_FILE),
+    )
+    .unwrap()
+    .execute(
+        "UPDATE spec_tasks SET reviewer_id = NULL WHERE spec_id = ?1 AND task_id = 'built-m1'",
+        rusqlite::params![id],
+    )
+    .unwrap();
+    assert!(
+        store
+            .set_start(
+                &id,
+                "built-m1",
+                TaskState::Review,
+                Some("reviewer:in-flight")
+            )
+            .unwrap()
+    );
     let now = flywheel_hub::telemetry::now_ms();
     hub.hub.spec_build_tick_at(now);
     assert_eq!(hub.view(&id).await["tasks"][0]["state"], "in_review");
@@ -3939,7 +3957,11 @@ fn withdraw_reopen_a_stale_stop_keeps_the_start_of_a_task_that_moved_on() {
             )
             .unwrap()
     );
-    store.set_start("s", "t1", Some("builder:abc")).unwrap();
+    assert!(
+        store
+            .set_start("s", "t1", TaskState::Building, Some("builder:abc"))
+            .unwrap()
+    );
     assert!(
         !store
             .stop_task("s", "t1", &[TaskState::Starting], (None, None), "gone", 2)

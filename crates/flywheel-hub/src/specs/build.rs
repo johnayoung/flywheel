@@ -632,12 +632,19 @@ impl SpecStore {
             }
             tx.execute(
                 "UPDATE spec_tasks SET state = ?2, reason = 'reopened', updated_at = ?3 \
-                 WHERE spec_id = ?1",
-                params![id, TaskState::Withdrawn, now],
+                 WHERE spec_id = ?1 AND state IN (?4, ?5, ?6)",
+                params![
+                    id,
+                    TaskState::Withdrawn,
+                    now,
+                    REOPENABLE[0],
+                    REOPENABLE[1],
+                    REOPENABLE[2]
+                ],
             )?;
             tx.execute(
                 "UPDATE specs SET approved_at = NULL, export_path = NULL, export_sha = NULL \
-                 WHERE id = ?1",
+                 WHERE id = ?1 AND state = 'approved'",
                 params![id],
             )?;
             set_state(tx, id, SpecState::Writing)?;
@@ -793,28 +800,28 @@ impl SpecStore {
         })
     }
 
-    pub fn reset_task(&self, id: &str, task: &str) -> Res<()> {
+    pub fn reset_task(&self, id: &str, task: &str) -> Res<bool> {
         self.with(|c| {
             c.execute(
                 "UPDATE spec_tasks SET branch = NULL, base = NULL, head = NULL, report = NULL, \
                  reviewer_id = NULL, review_id = NULL, start_id = NULL, session_id = NULL \
-                 WHERE spec_id = ?1 AND task_id = ?2",
-                params![id, task],
+                 WHERE spec_id = ?1 AND task_id = ?2 AND state = ?3",
+                params![id, task, TaskState::Pending],
             )
-            .map(|_| ())
+            .map(|n| n > 0)
         })
     }
 
-    pub fn resume_task(&self, id: &str, task: &str, keep_review: bool) -> Res<()> {
+    pub fn resume_task(&self, id: &str, task: &str, keep_review: bool) -> Res<bool> {
         self.with(|c| {
             c.execute(
                 "UPDATE spec_tasks SET report = NULL, reviewer_id = NULL, start_id = NULL, \
                  session_id = NULL, \
                  review_id = CASE WHEN ?3 THEN review_id ELSE NULL END \
-                 WHERE spec_id = ?1 AND task_id = ?2",
-                params![id, task, keep_review],
+                 WHERE spec_id = ?1 AND task_id = ?2 AND state = ?4",
+                params![id, task, keep_review, TaskState::Pending],
             )
-            .map(|_| ())
+            .map(|n| n > 0)
         })
     }
 
@@ -841,25 +848,32 @@ impl SpecStore {
         })
     }
 
-    pub fn set_start(&self, id: &str, task: &str, start: Option<&str>) -> Res<()> {
-        self.set_column(id, task, "start_id", start)
-    }
-
-    pub fn set_reviewer(&self, id: &str, task: &str, session: Option<&str>) -> Res<()> {
-        self.set_column(id, task, "reviewer_id", session)
-    }
-
-    pub fn set_review(&self, id: &str, task: &str, review: Option<&str>) -> Res<()> {
-        self.set_column(id, task, "review_id", review)
-    }
-
-    fn set_column(&self, id: &str, task: &str, column: &str, value: Option<&str>) -> Res<()> {
+    pub fn set_start(&self, id: &str, task: &str, at: TaskState, start: Option<&str>) -> Res<bool> {
         self.with(|c| {
             c.execute(
-                &format!("UPDATE spec_tasks SET {column} = ?3 WHERE spec_id = ?1 AND task_id = ?2"),
-                params![id, task, value],
+                "UPDATE spec_tasks SET start_id = ?4 \
+                 WHERE spec_id = ?1 AND task_id = ?2 AND state = ?3",
+                params![id, task, at, start],
             )
-            .map(|_| ())
+            .map(|n| n > 0)
+        })
+    }
+
+    pub fn set_review(
+        &self,
+        id: &str,
+        task: &str,
+        head: Option<&str>,
+        review: Option<&str>,
+    ) -> Res<bool> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE spec_tasks SET review_id = ?5 \
+                 WHERE spec_id = ?1 AND task_id = ?2 AND state = ?3 \
+                 AND (?4 IS NULL OR head = ?4)",
+                params![id, task, TaskState::Review, head, review],
+            )
+            .map(|n| n > 0)
         })
     }
 
@@ -867,25 +881,40 @@ impl SpecStore {
         &self,
         id: &str,
         task: &str,
-        branch: &str,
-        base: &str,
-        head: &str,
+        session: &str,
+        (branch, base, head): (&str, &str, &str),
         report: &str,
-    ) -> Res<()> {
+    ) -> Res<bool> {
         self.with(|c| {
             c.execute(
                 "UPDATE spec_tasks SET branch = ?3, base = ?4, head = ?5, report = ?6, \
                  reviewer_id = NULL, \
                  review_id = CASE WHEN head = ?5 THEN review_id ELSE NULL END \
-                 WHERE spec_id = ?1 AND task_id = ?2",
-                params![id, task, branch, base, head, report],
+                 WHERE spec_id = ?1 AND task_id = ?2 AND state = ?7 AND session_id = ?8",
+                params![
+                    id,
+                    task,
+                    branch,
+                    base,
+                    head,
+                    report,
+                    TaskState::Building,
+                    session
+                ],
             )
-            .map(|_| ())
+            .map(|n| n > 0)
         })
     }
 
-    pub fn set_report(&self, id: &str, task: &str, report: &str) -> Res<()> {
-        self.set_column(id, task, "report", Some(report))
+    pub fn report_stop(&self, id: &str, task: &str, session: &str, report: &str) -> Res<bool> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE spec_tasks SET report = ?3 \
+                 WHERE spec_id = ?1 AND task_id = ?2 AND state = ?4 AND session_id = ?5",
+                params![id, task, report, TaskState::Stopped, session],
+            )
+            .map(|n| n > 0)
+        })
     }
 
     pub fn note_session(

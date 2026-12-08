@@ -11,6 +11,7 @@ mod digest;
 mod endings;
 mod event_log;
 mod glyphs;
+mod guarded_writes;
 mod handoff;
 mod labels;
 mod launcher;

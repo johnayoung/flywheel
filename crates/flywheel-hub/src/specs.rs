@@ -1091,8 +1091,8 @@ fn set_state(tx: &Transaction<'_>, id: &str, state: SpecState) -> rusqlite::Resu
         )));
     }
     tx.execute(
-        "UPDATE specs SET state = ?2 WHERE id = ?1",
-        params![id, state.as_str()],
+        "UPDATE specs SET state = ?2 WHERE id = ?1 AND state = ?3",
+        params![id, state.as_str(), spec.state.as_str()],
     )?;
     Ok(())
 }
@@ -1449,7 +1449,7 @@ impl SpecStore {
                 .optional()?
                 .unwrap_or(false);
             tx.execute(
-                "UPDATE specs SET size = ?2 WHERE id = ?1",
+                "UPDATE specs SET size = ?2 WHERE id = ?1 AND state NOT IN ('approved', 'withdrawn')",
                 params![spec.id, draft.size],
             )?;
             if !open {
@@ -1683,12 +1683,17 @@ impl SpecStore {
         })
     }
 
-    pub fn rebind(&self, id: &str, session: &str) -> Res<Spec> {
+    pub fn rebind(&self, id: &str, from: Option<&str>, session: &str) -> Res<Spec> {
         self.transaction(|tx| {
-            tx.execute(
-                "UPDATE specs SET session_id = ?2 WHERE id = ?1",
-                params![id, session],
+            let changed = tx.execute(
+                "UPDATE specs SET session_id = ?2 WHERE id = ?1 AND session_id IS ?3",
+                params![id, session, from],
             )?;
+            if changed == 0 {
+                return Err(invalid(format!(
+                    "spec {id} moved to another session while this one started: resume it again"
+                )));
+            }
             read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))
         })
     }
@@ -1709,7 +1714,7 @@ impl SpecStore {
             }
             tx.execute(
                 "UPDATE specs SET landed_at = ?2, actual_sessions = ?3, actual_minutes = ?4, \
-                 actual_cost_usd = ?5 WHERE id = ?1",
+                 actual_cost_usd = ?5 WHERE id = ?1 AND state = 'approved'",
                 params![id, at, sessions, minutes, cost_usd],
             )?;
             Ok(())

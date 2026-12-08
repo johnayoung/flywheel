@@ -344,7 +344,8 @@ fn the_resume_prompt_carries_the_request_answers_discussion_and_draft() {
     assert!(prompt.contains("The latest draft (version 1)"));
     assert!(prompt.contains("\"outcome\":\"it works\""));
     assert!(prompt.contains("Wait: end your turn now"));
-    let rebound = store.rebind(&id, "s2").unwrap();
+    assert!(store.rebind(&id, Some("s0"), "s3").is_err());
+    let rebound = store.rebind(&id, Some("s1"), "s2").unwrap();
     assert_eq!(rebound.session_id.as_deref(), Some("s2"));
     assert!(store.bound("s1").unwrap().is_none());
 }
@@ -573,7 +574,13 @@ fn a_schema_6_specs_db_opens_and_keeps_its_tasks_with_the_build_columns_added() 
     );
     assert!(tasks[0].branch.is_none() && tasks[0].reviewer_id.is_none());
     store
-        .set_submission("spec-0000eeee", "six-m1", "b", "base", "head", "done")
+        .set_submission(
+            "spec-0000eeee",
+            "six-m1",
+            "s1",
+            ("b", "base", "head"),
+            "done",
+        )
         .unwrap();
     store
         .note_session("spec-0000eeee", "six-m1", "s1", build::BUILDER, 3)
@@ -888,7 +895,7 @@ enum Act {
     Link(String, String),
     Decline(String),
     BuilderGone(String, String),
-    Submit(String, String),
+    Submit(String, String, String),
     ChecksPass(String, String, String),
     ChecksFail(String, String, String),
     ReviewerLinked(String, String),
@@ -943,7 +950,7 @@ fn plan_from(snapshot: &[build::SpecTask], spec: SpecState, rng: &mut Seeded, n:
         (Pending, 1) => Act::StartFailed(task),
         (Pending | Starting, _) => Act::Link(task, format!("b{n}")),
         (Building, 0) => Act::BuilderGone(task, session),
-        (Building, 1) if t.head.is_none() => Act::Submit(task, format!("h{n}")),
+        (Building, 1) if t.head.is_none() => Act::Submit(task, session, format!("h{n}")),
         (Building, 1) => Act::ChecksPass(task, session, head),
         (Building, _) => Act::ChecksFail(task, session, head),
         (Review, 0) if t.reviewer_id.is_none() => Act::ReviewerLinked(task, format!("r{n}")),
@@ -984,7 +991,9 @@ fn run(store: &SpecStore, id: &str, act: &Act, now: i64) {
         Act::BuilderGone(t, s) => store
             .stop_task(id, t, &[Building], (None, Some(s)), "gone", now)
             .map(drop),
-        Act::Submit(t, h) => store.set_submission(id, t, "br", "base", h, "done"),
+        Act::Submit(t, s, h) => store
+            .set_submission(id, t, s, ("br", "base", h), "done")
+            .map(drop),
         Act::ChecksPass(t, s, h) => store
             .move_checked(id, t, (s, h), Review, None, now)
             .map(drop),
@@ -1113,4 +1122,39 @@ fn stale_interleavings_of_build_steps_never_break_the_lifecycle() {
             spec_before = spec_after;
         }
     }
+}
+
+#[test]
+fn a_schema_9_specs_db_gains_the_move_triggers() {
+    use TaskState::*;
+    let (dir, store) = store();
+    let id = approved_spec(&store, dir.path(), &["t1"], 1);
+    store
+        .with(|c| {
+            c.execute_batch(
+                "DROP TRIGGER spec_state_moves; DROP TRIGGER spec_task_state_moves;
+                 PRAGMA user_version = 9;",
+            )
+        })
+        .unwrap();
+    drop(store);
+    let store = SpecStore::new(dir.path());
+    let raw = store.with(|c| {
+        c.execute(
+            "UPDATE spec_tasks SET state = ?2 WHERE spec_id = ?1",
+            params![id, Landed],
+        )
+    });
+    assert!(
+        raw.is_err(),
+        "the upgrade left spec_tasks without its trigger"
+    );
+    let raw = store.with(|c| {
+        c.execute(
+            "UPDATE specs SET state = 'asking' WHERE id = ?1",
+            params![id],
+        )
+    });
+    assert!(raw.is_err(), "the upgrade left specs without its trigger");
+    assert_eq!(store.tasks(&id).unwrap()[0].state, Pending);
 }

@@ -789,7 +789,9 @@ impl Hub {
                         .map_err(spec_err)?;
                 }
                 Err(why) => {
-                    let _ = self.specs.set_start(id, &task.task_id, None);
+                    let _ = self
+                        .specs
+                        .set_start(id, &task.task_id, TaskState::Pending, None);
                     let why = match task.reason.as_deref() {
                         Some(before) => format!("{why}. It stopped before that: {before}"),
                         None => why.to_string(),
@@ -861,13 +863,22 @@ impl Hub {
             spec: false,
         };
         let _flying = self.start_flying(&pending.id);
-        self.specs
+        let held = self
+            .specs
             .set_start(
                 &spec.id,
                 &task.task_id,
+                TaskState::Pending,
                 Some(&format!("{}:{}", build::BUILDER, pending.id)),
             )
             .map_err(spec_err)?;
+        if !held {
+            return Err(StateError::Conflict(format!(
+                "task {} moved on before its builder started",
+                task.task_id
+            ))
+            .into());
+        }
         self.start_under_spec(spec, SpecRole::Build, pending)
     }
 
@@ -991,7 +1002,13 @@ impl Hub {
             self.unique_session_name(&spec_session_name(&record.spec.name)),
             self.resume_prompt_with_review(&record),
         )?;
-        self.specs.rebind(id, &session).map_err(spec_err)?;
+        if let Err(e) = self
+            .specs
+            .rebind(id, record.spec.session_id.as_deref(), &session)
+        {
+            self.stop_session(&session);
+            return Err(spec_err(e));
+        }
         self.spec_changed(
             id,
             "spec.resumed",

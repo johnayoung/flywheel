@@ -363,7 +363,7 @@ impl SpecStore {
             tx.execute(
                 "UPDATE spec_reviews SET state = ?3, verdict = ?4, findings_json = ?5, \
                  summary = ?6, reason = ?8, updated_at = ?7 \
-                 WHERE spec_id = ?1 AND version = ?2",
+                 WHERE spec_id = ?1 AND version = ?2 AND state = ?9 AND session_id = ?10",
                 params![
                     row.spec_id,
                     row.version,
@@ -372,7 +372,9 @@ impl SpecStore {
                     findings,
                     report.summary,
                     now,
-                    reason
+                    reason,
+                    REVIEWING,
+                    session
                 ],
             )?;
             if revising {

@@ -856,6 +856,35 @@ mod tests {
     }
 
     #[test]
+    fn landing_rules_carry_the_gate_and_protected_paths_and_pick_the_protected_changes() {
+        use flywheel_hub::flywheel::FlywheelProvider;
+        let f = repo();
+        let provider = f.provider();
+        assert_eq!(
+            provider.landing_rules(&f.root),
+            flywheel_hub::flywheel::LandingRules::default()
+        );
+        std::fs::write(
+            f.home.join("config.toml"),
+            "verify = \"scripts/check.sh\"\nprotected_paths = [\".github/**\", \"*.lock\"]\n",
+        )
+        .unwrap();
+        let provider = f.provider();
+        let rules = provider.landing_rules(&f.root);
+        assert_eq!(rules.gate.as_deref(), Some("scripts/check.sh"));
+        assert_eq!(rules.protected, [".github/**", "*.lock"]);
+        let changed = [
+            "src/main.rs".to_owned(),
+            ".github/workflows/release.yml".to_owned(),
+            "Cargo.lock".to_owned(),
+        ];
+        assert_eq!(
+            provider.protected_among(&f.root, &changed),
+            [".github/workflows/release.yml", "Cargo.lock"]
+        );
+    }
+
+    #[test]
     fn a_seed_holds_candidates_to_the_repo_protected_paths_and_its_constraints() {
         assert_eq!(
             hub_protect(&[

@@ -219,11 +219,15 @@ impl Hub {
             workspace_id,
             name: Some(self.unique_session_name(&name)),
             kind: SessionKind::Claude,
-            prompt: Some(review::prompt(
-                &record.spec.name,
-                row.version,
-                &folder,
-                &markdown,
+            prompt: Some(format!(
+                "{}{}",
+                review::prompt(&record.spec.name, row.version, &folder, &markdown),
+                review::landing_rules_note(
+                    &self
+                        .spec_work()
+                        .map(|w| w.landing_rules(&folder))
+                        .unwrap_or_default()
+                )
             )),
             folder: Some(folder),
             worktree: Some(WorktreeRequest {

@@ -469,6 +469,27 @@ pub fn revise_prompt(name: &str, review: &DraftReview) -> String {
     out
 }
 
+pub fn landing_rules_note(rules: &crate::flywheel::LandingRules) -> String {
+    let mut out = String::new();
+    if !rules.protected.is_empty() {
+        out.push_str(&format!(
+            "\n\nThis project's landing refuses any change to these paths: {}. Report a \
+             criterion, part or decision that cannot be met without changing one (kind \
+             wrong_fact, naming the path): the build would stop at its last step.",
+            rules.protected.join(", ")
+        ));
+    }
+    if let Some(gate) = rules.gate.as_deref().filter(|g| !g.trim().is_empty()) {
+        out.push_str(&format!(
+            "\n\nEvery landing runs the project's gate ({gate}). Report a command check that \
+             runs the whole test suite another way, or that throws its own output away (kind \
+             not_runnable): the first fails on unrelated tests, the second tells its builder \
+             nothing when it fails."
+        ));
+    }
+    out
+}
+
 pub fn prompt(name: &str, version: i64, folder: &std::path::Path, markdown: &str) -> String {
     format!(
         "You are the read-only reviewer of draft v{version} of spec {name} for the code in \

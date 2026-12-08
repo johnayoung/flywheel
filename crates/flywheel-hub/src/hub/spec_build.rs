@@ -440,6 +440,20 @@ impl Hub {
             ))
             .into());
         }
+        if let Some(dir) = dir.as_deref() {
+            let hit = self.protected_changes(spec_id, dir, &base, &head);
+            if !hit.is_empty() {
+                return Err(StateError::Invalid(format!(
+                    "your branch changes protected path(s) {}: the landing refuses any change \
+                     to them (the project's protected_paths), so this branch cannot land as it \
+                     is. Take those changes out, commit, and report again. If the task cannot \
+                     be done without them, call build_report with status \"blocked\" and name \
+                     the paths: the operator decides.",
+                    hit.join(", ")
+                ))
+                .into());
+            }
+        }
         let key = (spec_id.to_owned(), task.task_id.clone());
         {
             let mut checking = lock(&self.builds.checking);
@@ -496,6 +510,34 @@ impl Hub {
              the branch when the review passes. End your turn."
                 .into(),
         )
+    }
+
+    fn protected_changes(
+        &self,
+        spec_id: &str,
+        dir: &std::path::Path,
+        base: &str,
+        head: &str,
+    ) -> Vec<String> {
+        let Some(work) = self.spec_work() else {
+            return Vec::new();
+        };
+        let Ok(record) = self.specs.get(spec_id) else {
+            return Vec::new();
+        };
+        let range = format!("{base}..{head}");
+        let Ok((true, names)) =
+            git::git_answer(dir, &["diff", "--name-only", "--no-renames", &range])
+        else {
+            return Vec::new();
+        };
+        let paths: Vec<String> = names
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect();
+        work.protected_among(&record.spec.folder, &paths)
     }
 
     fn checks_over(&self, key: &(String, String), session: &str) {
@@ -1479,6 +1521,14 @@ impl Hub {
                     "fw hub: spec {spec}: taking {}'s branch as done: {e:?}",
                     t.task_id
                 );
+                let prompt = format!(
+                    "From the flywheel hub: your turn ended with your work committed, so I took \
+                     task {} as done, but it cannot go on: {e}",
+                    t.task_id
+                );
+                if let Err(e) = self.send_or_queue(sid, &prompt) {
+                    eprintln!("fw hub: telling {sid} its branch was refused: {e}");
+                }
             }
             return;
         }

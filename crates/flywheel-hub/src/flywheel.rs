@@ -504,8 +504,22 @@ impl std::fmt::Display for RelandRefused {
 
 pub const MAX_SAY_CHARS: usize = 4000;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LandingRules {
+    pub gate: Option<String>,
+    pub protected: Vec<String>,
+}
+
 pub trait FlywheelProvider: Send + Sync + 'static {
     fn adopted(&self, folder: &Path) -> bool;
+
+    fn landing_rules(&self, _folder: &Path) -> LandingRules {
+        LandingRules::default()
+    }
+
+    fn protected_among(&self, _folder: &Path, _paths: &[String]) -> Vec<String> {
+        Vec::new()
+    }
 
     fn fingerprint(&self, folder: &Path) -> u64;
 

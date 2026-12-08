@@ -1235,6 +1235,25 @@ impl SpecWork for Work {
             .map(|s| (*s).to_owned())
             .collect()
     }
+
+    fn landing_rules(&self, _folder: &Path) -> flywheel_hub::flywheel::LandingRules {
+        let read = |name: &str| std::fs::read_to_string(self.root.join(name)).ok();
+        flywheel_hub::flywheel::LandingRules {
+            gate: read("gate.txt").map(|g| g.trim().to_owned()),
+            protected: read("protected.txt")
+                .map(|p| p.lines().map(str::to_owned).collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn protected_among(&self, folder: &Path, paths: &[String]) -> Vec<String> {
+        let protected = self.landing_rules(folder).protected;
+        paths
+            .iter()
+            .filter(|p| protected.contains(p))
+            .cloned()
+            .collect()
+    }
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -4868,6 +4887,63 @@ async fn draft_checks_refuse_what_does_not_parse_naming_every_criterion_and_chan
         .await;
     assert!(!failed, "{said}");
     assert_eq!(hub.view(&id).await["draft"]["version"], 2);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_checks_refuse_a_check_that_runs_the_projects_landing_gate() {
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, _, agent, _) = hub.ready_reviewed("built", built_draft()).await;
+    hub.hub.set_spec_work(Arc::new(Work::new(hub.dir.path())));
+    std::fs::write(hub.dir.path().join("gate.txt"), "scripts/check.sh\n").unwrap();
+    let mut draft = built_draft();
+    draft["criteria"][1]["check"]["how"] =
+        json!("bash -o pipefail -c 'CHECK_FULL=1 scripts/check.sh | grep gate >/dev/null'");
+    let (failed, said) = hub
+        .tool(&agent, "spec_draft", json!({"draft": draft.clone()}))
+        .await;
+    assert!(
+        failed
+            && said.contains("criterion C2")
+            && !said.contains("criterion C1")
+            && said.contains("runs the project's landing gate (scripts/check.sh)"),
+        "{said}"
+    );
+    assert_eq!(hub.view(&id).await["draft"]["version"], 1);
+    draft["criteria"][1]["check"]["how"] = json!("cargo test two");
+    let (failed, said) = hub
+        .tool(&agent, "spec_draft", json!({"draft": draft}))
+        .await;
+    assert!(!failed, "{said}");
+    assert_eq!(hub.view(&id).await["draft"]["version"], 2);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_report_refuses_a_branch_that_changes_a_protected_path() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let sid = hub.builder_of(&id, 0).await;
+    let rules = hub.dir.path().join("protected.txt");
+    std::fs::write(&rules, "work.txt\n").unwrap();
+    hub.commit_work(&sid).await;
+    hub.fresh();
+    let report = json!({"status": "done", "summary": "built it"});
+    let (failed, said) = hub.tool(&builder, "build_report", report.clone()).await;
+    assert!(
+        failed && said.contains("changes protected path(s) work.txt") && said.contains("blocked"),
+        "{said}"
+    );
+    let task = hub.view(&id).await["tasks"][0].clone();
+    assert_eq!(task["state"], "building", "{task}");
+    assert!(task["head"].is_null(), "nothing was submitted: {task}");
+    assert!(!hub.dir.path().join("claude.args").exists());
+    std::fs::remove_file(&rules).unwrap();
+    let (failed, said) = hub.tool(&builder, "build_report", report).await;
+    assert!(!failed, "{said}");
+    hub.launched().await;
+    hub.wait_task(&id, 0, "in_review").await;
     hub.shutdown().await;
 }
 

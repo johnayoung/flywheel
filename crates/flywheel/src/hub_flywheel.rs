@@ -1621,6 +1621,32 @@ impl FlywheelProvider for HubFlywheel {
         ]
     }
 
+    fn landing_rules(&self, folder: &Path) -> flywheel_hub::flywheel::LandingRules {
+        let state = self.folder(folder);
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let policy = state
+            .resolve(&self.home(), folder)
+            .ok()
+            .and_then(|r| r.policy.clone());
+        flywheel_hub::flywheel::LandingRules {
+            gate: policy.as_ref().and_then(|p| p.submit_verify.clone()),
+            protected: policy.map(|p| p.protected_paths).unwrap_or_default(),
+        }
+    }
+
+    fn protected_among(&self, folder: &Path, paths: &[String]) -> Vec<String> {
+        let patterns = self.landing_rules(folder).protected;
+        paths
+            .iter()
+            .filter(|path| {
+                patterns.iter().any(|pattern| {
+                    flywheel_worktree::submitter::protected_path_matches(path, pattern)
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
     fn land_command(&self, _folder: &Path, branch: &str, task_id: &str) -> Vec<String> {
         vec![
             self.program.to_string_lossy().into_owned(),

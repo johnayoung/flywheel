@@ -4,7 +4,7 @@ use crate::agent::{AgentLaunch, SessionKind};
 use crate::config::SpecRole;
 use crate::fanout::GraderSpec;
 use crate::fanout::promote::{TaskDraft, TaskFilePlan, TaskWritten};
-use crate::flywheel::FlywheelProvider;
+use crate::flywheel::{FlywheelProvider, LandingRules};
 use crate::holds::{Hold, HoldKind};
 use crate::specs::build::{self, PlannedTask, SpecTask};
 use crate::specs::{self, Answer, Poster, Spec, SpecError, SpecRecord};
@@ -31,6 +31,12 @@ pub trait SpecWork: Send + Sync {
     fn check_command(&self, how: &str) -> String {
         how.to_owned()
     }
+    fn landing_rules(&self, _folder: &Path) -> LandingRules {
+        LandingRules::default()
+    }
+    fn protected_among(&self, _folder: &Path, _paths: &[String]) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 pub struct ViaProvider<'a>(pub &'a dyn FlywheelProvider);
@@ -53,6 +59,12 @@ impl SpecWork for ViaProvider<'_> {
     fn land_command(&self, folder: &Path, branch: &str, task: &str) -> Vec<String> {
         self.0.land_command(folder, branch, task)
     }
+    fn landing_rules(&self, folder: &Path) -> LandingRules {
+        self.0.landing_rules(folder)
+    }
+    fn protected_among(&self, folder: &Path, paths: &[String]) -> Vec<String> {
+        self.0.protected_among(folder, paths)
+    }
 }
 
 pub struct OwnedProvider(pub Arc<dyn FlywheelProvider>);
@@ -74,6 +86,12 @@ impl SpecWork for OwnedProvider {
     }
     fn land_command(&self, folder: &Path, branch: &str, task: &str) -> Vec<String> {
         self.0.land_command(folder, branch, task)
+    }
+    fn landing_rules(&self, folder: &Path) -> LandingRules {
+        self.0.landing_rules(folder)
+    }
+    fn protected_among(&self, folder: &Path, paths: &[String]) -> Vec<String> {
+        self.0.protected_among(folder, paths)
     }
 }
 
@@ -361,9 +379,9 @@ impl Hub {
         match Self::check_failures(work, &spec, &planned) {
             Err(CheckFailure::Checks(lines)) => Err(StateError::Invalid(format!(
                 "draft refused, nothing was recorded (the last draft stands): {}; \
-                 {COMMAND_CHECK_RULE}. The hub refuses only a check that does not parse as shell; \
-                 prose that happens to parse is not caught here, and the draft reviewer reports \
-                 it. Fix these and call spec_draft again.",
+                 {COMMAND_CHECK_RULE}. The hub refuses a check that does not parse as shell or \
+                 that runs the project's landing gate; prose that happens to parse is not caught \
+                 here, and the draft reviewer reports it. Fix these and call spec_draft again.",
                 lines.join("; ")
             ))
             .into()),
@@ -662,6 +680,24 @@ impl Hub {
         let export = Path::new("the approved spec");
         let mut lines = Vec::new();
         let mut task_failure = None;
+        let gate = work
+            .landing_rules(&spec.folder)
+            .gate
+            .map(|g| g.trim().to_owned())
+            .filter(|g| !g.is_empty());
+        if let Some(gate) = gate.as_deref() {
+            for check in planned.iter().flat_map(|t| t.checks.iter()) {
+                if check.kind == "command" && check.how.contains(gate) {
+                    lines.push(format!(
+                        "criterion {}: its command check {:?} runs the project's landing gate \
+                         ({gate}): every landing runs that gate already, and as a check it fails \
+                         on any failure the gate has, related or not; check only what this \
+                         criterion adds",
+                        check.id, check.how
+                    ));
+                }
+            }
+        }
         for task in planned {
             let mut bare = task.clone();
             bare.prerequisites = Vec::new();

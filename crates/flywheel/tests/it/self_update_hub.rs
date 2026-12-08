@@ -617,10 +617,14 @@ fn drain_timeout_restarts_the_other_hub_worker(same_folder: bool) {
                 .then_some(())
         });
         let db = project_a.join("flywheel.sqlite");
-        let free = !db.exists()
+        let db_free = !db.exists()
             || rusqlite::Connection::open(&db)
                 .and_then(|c| c.execute_batch("BEGIN IMMEDIATE; ROLLBACK;"))
                 .is_ok();
+        let merge = project_a.join(".merge.lock");
+        let merge_free =
+            !merge.exists() || std::fs::File::open(&merge).is_ok_and(|f| f.try_lock().is_ok());
+        let free = db_free && merge_free;
         if !free {
             signal(frozen, libc::SIGCONT);
             std::thread::sleep(Duration::from_millis(300));

@@ -1317,15 +1317,18 @@ impl Hub {
             if !matches!(moved, Ok(true)) {
                 continue;
             }
-            retried += 1;
-            if resume {
+            let cleared = if resume {
                 let keep = self.passed_review(task).is_some();
                 self.specs
                     .resume_task(id, &task.task_id, keep)
-                    .map_err(spec_err)?;
+                    .map_err(spec_err)?
             } else {
-                self.specs.reset_task(id, &task.task_id).map_err(spec_err)?;
+                self.specs.reset_task(id, &task.task_id).map_err(spec_err)?
+            };
+            if !cleared {
+                continue;
             }
+            retried += 1;
             drop(_one);
             self.spec_changed(
                 id,

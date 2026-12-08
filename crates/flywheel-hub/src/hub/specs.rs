@@ -1007,7 +1007,10 @@ impl Hub {
             .rebind(id, record.spec.session_id.as_deref(), &session)
         {
             self.stop_session(&session);
-            return Err(spec_err(e));
+            return Err(match e {
+                SpecError::Invalid(m) => StateError::Conflict(m).into(),
+                other => spec_err(other),
+            });
         }
         self.spec_changed(
             id,

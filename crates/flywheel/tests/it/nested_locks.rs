@@ -76,6 +76,7 @@ fn check(
         .env("FLYWHEEL_HOME", s.root.join("home/.flywheel"))
         .env("XDG_RUNTIME_DIR", s.root.join("run"))
         .env("NESTED", nested)
+        .env("HUB_E2E", "0")
         .stdin(Stdio::null())
         .stdout(out.try_clone().unwrap())
         .stderr(out);

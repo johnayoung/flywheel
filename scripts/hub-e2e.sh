@@ -24,7 +24,7 @@ if [[ -z "${PLAYWRIGHT:-}" ]] && ! node -e 'require.resolve("playwright")' >/dev
 fi
 
 if [[ -z "${CHROMIUM:-}" ]]; then
-  CHROMIUM=$(ls -d "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux64/chrome 2>/dev/null | sort -t- -k2 -n | tail -1 || true)
+  CHROMIUM=$(ls -d "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux64/chrome 2>/dev/null | sort -V | tail -1 || true)
   [[ -n "$CHROMIUM" && -x "$CHROMIUM" ]] || skip "chromium not found (set \$CHROMIUM or run npx playwright install chromium)"
   export CHROMIUM
 fi
@@ -42,7 +42,8 @@ if ((${#suites[@]} == 0)); then
 fi
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+failed=0
+trap '((failed)) || rm -rf "$work"' EXIT
 jobs_max="${HUB_E2E_JOBS:-4}"
 for s in "${suites[@]}"; do
   [[ -f "crates/flywheel-hub/e2e/$s.mjs" ]] || { echo "  FAIL hub browser: no suite crates/flywheel-hub/e2e/$s.mjs" >&2; exit 1; }
@@ -56,13 +57,12 @@ for s in "${suites[@]}"; do
 done
 wait
 
-failed=0
 for s in "${suites[@]}"; do
   if [[ "$(cat "$work/$s.rc" 2>/dev/null)" == 0 ]]; then
     echo "  ok   hub browser: $s"
   else
     failed=1
-    echo "  FAIL hub browser: $s (node crates/flywheel-hub/e2e/$s.mjs)"
+    echo "  FAIL hub browser: $s (node crates/flywheel-hub/e2e/$s.mjs; full log $work/$s.log)"
     if grep -qE '^FAIL|check\(s\) failed|console error|page error' "$work/$s.log"; then
       grep -E '^FAIL|check\(s\) failed|console error|page error' "$work/$s.log"
     else

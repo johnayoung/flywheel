@@ -1530,7 +1530,8 @@ impl Hub {
                     "fw hub: spec {spec}: taking {}'s branch as done: {e:?}",
                     t.task_id
                 );
-                if matches!(e, HubError::State(StateError::Invalid(_))) {
+                let free = t.reason.as_deref().is_none_or(|r| r.starts_with(REFUSED));
+                if matches!(e, HubError::State(StateError::Invalid(_))) && free {
                     let _ = self.specs.move_task(
                         spec,
                         &t.task_id,

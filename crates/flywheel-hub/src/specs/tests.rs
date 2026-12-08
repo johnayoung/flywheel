@@ -680,6 +680,8 @@ fn a_check_runs_the_gate_only_when_it_runs_it_whole() {
         "shellcheck scripts/check.sh",
         "scripts/check.sh.bak",
         "scripts/test-comment-gate.sh",
+        "bash -n scripts/check.sh",
+        "grep -cE 'npm test|scripts/check.sh' README.md",
     ] {
         assert!(!runs_gate(how, gate), "{how}");
     }
@@ -694,6 +696,14 @@ fn a_check_runs_the_gate_only_when_it_runs_it_whole() {
     ));
     assert!(!runs_gate("pytest tests/test_x.py::test_y", "pytest"));
     assert!(!runs_gate("cmake --build .", "make"));
+    assert!(!runs_gate("cargo test 2>&1 specs::one", "cargo test"));
+    assert!(runs_gate("cargo test 2>&1", "cargo test"));
+    assert!(runs_gate(
+        "scripts/check.sh",
+        "CHECK_FULL=1 scripts/check.sh"
+    ));
+    assert!(runs_gate("bash scripts/check.sh", "bash scripts/check.sh"));
+    assert!(!runs_gate("cargo test", "cargo fmt --check && cargo test"));
     assert!(!runs_gate("cargo test one", ""));
 }
 

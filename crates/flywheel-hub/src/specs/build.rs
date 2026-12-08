@@ -236,48 +236,91 @@ impl SpecTask {
     }
 }
 
-pub fn runs_gate(how: &str, gate: &str) -> bool {
-    let words = |text: &str| -> Vec<String> {
-        let mut spaced = String::new();
-        for c in text.chars() {
-            match c {
-                '\'' | '"' | '(' | ')' => spaced.push(' '),
-                '|' | ';' | '&' => {
-                    spaced.push(' ');
-                    spaced.push(c);
-                    spaced.push(' ');
+fn shell_words(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut chars = text.chars().peekable();
+    let mut before = ' ';
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' => {
+                let mut inner = String::new();
+                for q in chars.by_ref() {
+                    if q == c {
+                        break;
+                    }
+                    inner.push(q);
                 }
-                _ => spaced.push(c),
+                if word.is_empty() && out.last().is_some_and(|w| w == "-c") {
+                    out.extend(shell_words(&inner));
+                } else {
+                    word.push_str(&inner);
+                }
             }
+            '|' | ';' | '&' if !(c == '&' && before == '>') => {
+                if !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+                out.push(c.to_string());
+            }
+            '(' | ')' => {
+                if !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+            }
+            c if c.is_whitespace() => {
+                if !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+            }
+            _ => word.push(c),
         }
-        spaced.split_whitespace().map(str::to_owned).collect()
+        before = c;
+    }
+    if !word.is_empty() {
+        out.push(word);
+    }
+    out
+}
+
+pub fn runs_gate(how: &str, gate: &str) -> bool {
+    let separator = |w: &String| ["|", ";", "&"].contains(&w.as_str());
+    let assignment = |w: &str| {
+        w.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
     };
-    let gate = words(gate);
+    let strip = |command: &[String]| -> Vec<String> {
+        let shell = !command.iter().any(|w| w == "-n");
+        let wrapper = |w: &str| {
+            w.starts_with('-')
+                || assignment(w)
+                || ["env", "exec", "time", "nice", "pipefail"].contains(&w)
+                || (shell && ["bash", "sh"].contains(&w))
+        };
+        let at = command
+            .iter()
+            .position(|w| !wrapper(w))
+            .unwrap_or(command.len());
+        command[at..].to_vec()
+    };
+    let gate_words = shell_words(gate);
+    if gate_words.iter().any(separator) {
+        return false;
+    }
+    let gate = strip(&gate_words);
     if gate.is_empty() {
         return false;
     }
-    let wrapper = |w: &str| {
-        w.starts_with('-')
-            || ["bash", "sh", "env", "exec", "time", "nice", "pipefail"].contains(&w)
-            || w.split_once('=').is_some_and(|(name, _)| {
-                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            })
-    };
     let redirect = |w: &str| w.starts_with('>') || w.starts_with('<') || w.starts_with("2>");
-    let all = words(how);
-    all.split(|w| ["|", ";", "&"].contains(&w.as_str()))
-        .any(|command| {
-            let Some(at) = command.iter().position(|w| !wrapper(w)) else {
-                return false;
-            };
-            let rest = &command[at..];
-            rest.len() >= gate.len()
-                && rest[..gate.len()] == gate[..]
-                && rest[gate.len()..]
-                    .iter()
-                    .enumerate()
-                    .all(|(i, w)| redirect(w) || (i > 0 && redirect(&rest[gate.len() + i - 1])))
-        })
+    let bare = |w: &str| [">", ">>", "<", "2>", "2>>", "&>"].contains(&w);
+    shell_words(how).split(separator).any(|command| {
+        let rest = strip(command);
+        rest.len() >= gate.len()
+            && rest[..gate.len()] == gate[..]
+            && (gate.len()..rest.len())
+                .all(|i| redirect(&rest[i]) || (i > gate.len() && bare(&rest[i - 1])))
+    })
 }
 
 pub const RESUME_REASON_CHARS: usize = 1500;

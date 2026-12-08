@@ -4627,49 +4627,45 @@ async fn draft_review_an_approval_before_the_claim_ends_the_review_and_a_reopen_
     let hub = TestHub::start().await;
     hub.git_repo();
     let (id, _, _) = hub.answered_spec("race").await;
-    let store = SpecStore::new(&hub.dir.path().join("state"));
-    let bound = store.get(&id).unwrap().spec.session_id.unwrap();
-    store
-        .draft(
-            &bound,
-            &flywheel_hub::specs::parse_draft(&staged_draft()).unwrap(),
-            1,
-        )
-        .unwrap();
+    let (id2, session2, _) = hub.answered_spec("reopened").await;
+    let dir = hub.shutdown().await;
+    let store = SpecStore::new(&dir.path().join("state"));
+    assert_eq!(
+        store.get(&id2).unwrap().spec.session_id.as_deref(),
+        Some(session2.as_str())
+    );
+    for (spec, export) in [(&id, "a.md"), (&id2, "b.md")] {
+        let bound = store.get(spec).unwrap().spec.session_id.unwrap();
+        store
+            .draft(
+                &bound,
+                &flywheel_hub::specs::parse_draft(&staged_draft()).unwrap(),
+                1,
+            )
+            .unwrap();
+        store
+            .approved(spec, 1, &dir.path().join(export), "sha", 2)
+            .unwrap();
+    }
+    drop(store);
+    let hub = TestHub::start_in(dir, false).await;
     hub.fresh();
-    store
-        .approved(&id, 1, &hub.dir.path().join("a.md"), "sha", 2)
-        .unwrap();
     hub.hub.spec_builds_resume();
     let review = hub.wait_review(&id, 1, "none").await;
     assert!(
         review["reason"].as_str().unwrap().contains("approved"),
         "{review}"
     );
-    let (id2, session2, agent2) = hub.answered_spec("reopened").await;
-    let store = SpecStore::new(&hub.dir.path().join("state"));
-    let bound2 = store.get(&id2).unwrap().spec.session_id.unwrap();
-    assert_eq!(bound2, session2);
-    set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
-    store
-        .draft(
-            &bound2,
-            &flywheel_hub::specs::parse_draft(&staged_draft()).unwrap(),
-            1,
-        )
-        .unwrap();
-    store
-        .approved(&id2, 1, &hub.dir.path().join("b.md"), "sha", 2)
-        .unwrap();
-    hub.hub.spec_builds_resume();
     hub.wait_review(&id2, 1, "none").await;
-    set_policy(&hub, flywheel_hub::state::StartPolicy::Allowed);
-    hub.fresh();
+    assert!(!hub.dir.path().join("claude.args").exists());
     hub.hub.spec_reopen(&id2).unwrap();
     hub.hub.spec_builds_resume();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!hub.dir.path().join("claude.args").exists());
     assert_eq!(hub.reviews(&id2).await[0]["state"], "none");
+    hub.post(&format!("/api/sessions/{session2}/relaunch"), json!({}))
+        .await;
+    let agent2 = hub.launched().await;
     hub.write_draft(&agent2, staged_draft()).await.unwrap();
     hub.wait_review(&id2, 2, "reviewing").await;
     assert_eq!(hub.reviews(&id2).await[0]["superseded"], true);

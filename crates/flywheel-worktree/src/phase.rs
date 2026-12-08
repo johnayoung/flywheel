@@ -119,8 +119,12 @@ pub fn record_phase_bases(
     lock_path: &Path,
     log: &Logger,
 ) -> Result<usize, ArchiveError> {
-    record_phase_bases_unless(repo_root, tasks_dir, lock_path, log, &|| false)
-        .map(Option::unwrap_or_default)
+    record_phase_bases_unless(repo_root, tasks_dir, lock_path, log, &|| false)?.ok_or_else(|| {
+        ArchiveError::Io {
+            path: lock_path.to_path_buf(),
+            source: std::io::Error::other("the merge lock wait stopped without a stop request"),
+        }
+    })
 }
 
 pub fn record_phase_bases_unless(

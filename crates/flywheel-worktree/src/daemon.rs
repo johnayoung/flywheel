@@ -3290,6 +3290,9 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
         request.invoke = Some(Arc::new(|_request| {
             Box::pin(async { panic!("invoke must not run: the pass is stopped first") })
         }));
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&lines);
+        request.layout.log = Arc::new(move |line: &str| sink.lock().unwrap().push(line.to_owned()));
         let shutdown = ShutdownSignal::new();
         request.shutdown = Some(shutdown.clone());
         let held = merge_lock(&s.lock_path).unwrap();
@@ -3313,6 +3316,16 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
             "with_phase {with_phase}: waited {took:?}, not until the shutdown"
         );
         holder.join().unwrap();
+        let expected = if with_phase {
+            "shutdown while waiting for the merge lock: no pass started"
+        } else {
+            "shutdown while waiting for the merge lock: phase archiving waits for the next start"
+        };
+        let lines = lines.lock().unwrap();
+        assert!(
+            lines.iter().any(|l| l == expected),
+            "with_phase {with_phase}: {lines:?}"
+        );
     }
 
     #[test]

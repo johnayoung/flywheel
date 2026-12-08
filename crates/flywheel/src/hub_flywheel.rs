@@ -289,6 +289,7 @@ fn config_stamp(home: &Home, folder: &Path) -> u64 {
     let mut hasher = DefaultHasher::new();
     stamp(&folder.join(REPO_CONFIG_FILENAME)).hash(&mut hasher);
     stamp(&home.config_file()).hash(&mut hasher);
+    stamp(&home.trust_file()).hash(&mut hasher);
     if let Some(id) = known_project(home, folder) {
         stamp(&home.project(&id).config()).hash(&mut hasher);
     }

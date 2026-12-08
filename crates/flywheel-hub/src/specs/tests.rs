@@ -660,3 +660,55 @@ fn a_schema_7_specs_db_opens_and_gains_the_draft_review_table() {
             .is_none()
     );
 }
+
+#[test]
+fn a_check_runs_the_gate_only_when_it_runs_it_whole() {
+    use super::build::runs_gate;
+    let gate = "scripts/check.sh";
+    for how in [
+        "scripts/check.sh",
+        "CHECK_FULL=1 scripts/check.sh",
+        "bash -o pipefail -c 'CHECK_FULL=1 scripts/check.sh | grep \"comment gate\" >/dev/null'",
+        "scripts/check.sh > /tmp/out 2>&1",
+        "true && scripts/check.sh",
+    ] {
+        assert!(runs_gate(how, gate), "{how}");
+    }
+    for how in [
+        "grep -q comment scripts/check.sh",
+        "test -x scripts/check.sh",
+        "shellcheck scripts/check.sh",
+        "scripts/check.sh.bak",
+        "scripts/test-comment-gate.sh",
+    ] {
+        assert!(!runs_gate(how, gate), "{how}");
+    }
+    assert!(runs_gate("cargo test", "cargo test"));
+    assert!(runs_gate(
+        "RUST_BACKTRACE=1 cargo test 2>&1 | tail -5",
+        "cargo test"
+    ));
+    assert!(!runs_gate(
+        "cargo test -p flywheel-hub --test it specs::one",
+        "cargo test"
+    ));
+    assert!(!runs_gate("pytest tests/test_x.py::test_y", "pytest"));
+    assert!(!runs_gate("cmake --build .", "make"));
+    assert!(!runs_gate("cargo test one", ""));
+}
+
+#[test]
+fn the_landing_rules_note_names_what_the_project_set_and_nothing_otherwise() {
+    use crate::flywheel::LandingRules;
+    assert_eq!(review::landing_rules_note(&LandingRules::default()), "");
+    let protected = review::landing_rules_note(&LandingRules {
+        gate: None,
+        protected: vec![".github/**".into(), "*.lock".into()],
+    });
+    assert!(protected.contains(".github/**, *.lock") && !protected.contains("gate"));
+    let gate = review::landing_rules_note(&LandingRules {
+        gate: Some("scripts/check.sh".into()),
+        protected: Vec::new(),
+    });
+    assert!(gate.contains("(scripts/check.sh)") && !gate.contains("refuses any change"));
+}

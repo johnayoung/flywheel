@@ -28,6 +28,7 @@ const REVIEW_ROUNDS: i64 = 3;
 pub(crate) const SENT_BACK: &str = "sent back";
 pub(crate) const CHECKING: &str = "running its checks";
 pub(crate) const CHECKS_FAILED: &str = "checks failed";
+const REFUSED: &str = "its work was refused";
 const CHECK_ROUNDS: u32 = 5;
 const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90 * 60);
 const CHECK_TAIL_CHARS: usize = 1200;
@@ -526,9 +527,17 @@ impl Hub {
             return Vec::new();
         };
         let range = format!("{base}..{head}");
-        let Ok((true, names)) =
-            git::git_answer(dir, &["diff", "--name-only", "--no-renames", &range])
-        else {
+        let Ok((true, names)) = git::git_answer(
+            dir,
+            &[
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--name-only",
+                "--no-renames",
+                &range,
+            ],
+        ) else {
             return Vec::new();
         };
         let paths: Vec<String> = names
@@ -1521,13 +1530,23 @@ impl Hub {
                     "fw hub: spec {spec}: taking {}'s branch as done: {e:?}",
                     t.task_id
                 );
-                let prompt = format!(
-                    "From the flywheel hub: your turn ended with your work committed, so I took \
-                     task {} as done, but it cannot go on: {e}",
-                    t.task_id
-                );
-                if let Err(e) = self.send_or_queue(sid, &prompt) {
-                    eprintln!("fw hub: telling {sid} its branch was refused: {e}");
+                if matches!(e, HubError::State(StateError::Invalid(_))) {
+                    let _ = self.specs.move_task(
+                        spec,
+                        &t.task_id,
+                        &[build::BUILDING],
+                        build::BUILDING,
+                        Some(&format!("{REFUSED}: {e}")),
+                        now_ms(),
+                    );
+                    let prompt = format!(
+                        "From the flywheel hub: your turn ended with your work committed, so I \
+                         took task {} as done, but it cannot go on: {e}",
+                        t.task_id
+                    );
+                    if let Err(e) = self.send_or_queue(sid, &prompt) {
+                        eprintln!("fw hub: telling {sid} its branch was refused: {e}");
+                    }
                 }
             }
             return;
@@ -1647,7 +1666,10 @@ impl Hub {
                         &t.task_id,
                         &[build::BUILDING],
                         (None, Some(sid)),
-                        &format!("the builder was {quiet}"),
+                        &match t.reason.as_deref().filter(|r| r.starts_with(REFUSED)) {
+                            Some(refused) => format!("the builder was {quiet} after {refused}"),
+                            None => format!("the builder was {quiet}"),
+                        },
                     );
                 } else {
                     self.rest_without_report(spec, t, sid, now);

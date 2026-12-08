@@ -236,6 +236,50 @@ impl SpecTask {
     }
 }
 
+pub fn runs_gate(how: &str, gate: &str) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        let mut spaced = String::new();
+        for c in text.chars() {
+            match c {
+                '\'' | '"' | '(' | ')' => spaced.push(' '),
+                '|' | ';' | '&' => {
+                    spaced.push(' ');
+                    spaced.push(c);
+                    spaced.push(' ');
+                }
+                _ => spaced.push(c),
+            }
+        }
+        spaced.split_whitespace().map(str::to_owned).collect()
+    };
+    let gate = words(gate);
+    if gate.is_empty() {
+        return false;
+    }
+    let wrapper = |w: &str| {
+        w.starts_with('-')
+            || ["bash", "sh", "env", "exec", "time", "nice", "pipefail"].contains(&w)
+            || w.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+    };
+    let redirect = |w: &str| w.starts_with('>') || w.starts_with('<') || w.starts_with("2>");
+    let all = words(how);
+    all.split(|w| ["|", ";", "&"].contains(&w.as_str()))
+        .any(|command| {
+            let Some(at) = command.iter().position(|w| !wrapper(w)) else {
+                return false;
+            };
+            let rest = &command[at..];
+            rest.len() >= gate.len()
+                && rest[..gate.len()] == gate[..]
+                && rest[gate.len()..]
+                    .iter()
+                    .enumerate()
+                    .all(|(i, w)| redirect(w) || (i > 0 && redirect(&rest[gate.len() + i - 1])))
+        })
+}
+
 pub const RESUME_REASON_CHARS: usize = 1500;
 const RESUME_REASON_HEAD: usize = 300;
 

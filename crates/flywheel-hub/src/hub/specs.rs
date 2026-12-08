@@ -661,7 +661,8 @@ impl Hub {
         match Self::check_failures(work, spec, planned) {
             Ok(()) => Ok(()),
             Err(CheckFailure::Checks(lines)) => Err(StateError::Invalid(format!(
-                "{}; nothing was approved ({COMMAND_CHECK_RULE})",
+                "{}; nothing was approved ({COMMAND_CHECK_RULE}). Ask the spec's session for a \
+                 new draft that changes those checks, then Approve that draft",
                 lines.join("; ")
             ))
             .into()),
@@ -687,12 +688,13 @@ impl Hub {
             .filter(|g| !g.is_empty());
         if let Some(gate) = gate.as_deref() {
             for check in planned.iter().flat_map(|t| t.checks.iter()) {
-                if check.kind == "command" && check.how.contains(gate) {
+                if check.kind == "command" && build::runs_gate(&check.how, gate) {
                     lines.push(format!(
                         "criterion {}: its command check {:?} runs the project's landing gate \
-                         ({gate}): every landing runs that gate already, and as a check it fails \
-                         on any failure the gate has, related or not; check only what this \
-                         criterion adds",
+                         ({gate}) as a whole: every landing runs that gate already, and as a \
+                         check it fails on any failure the gate has, related or not; replace it \
+                         with a narrower command that proves only this criterion (one test, one \
+                         script, a grep of a file)",
                         check.id, check.how
                     ));
                 }

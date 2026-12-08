@@ -65,3 +65,7 @@ Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`, `refactor:`, `test:`).
 - **Default:** run `scripts/check.sh` and confirm green before reporting done; clippy warnings are failures.
 - **Hub session started by another session:** `cargo fmt`, `cargo clippy -p <crate> --all-targets -- -D warnings`, targeted tests; the lead runs `check.sh` and one review per milestone before landing.
 - **Flywheel worker run** (prompt asks for a `<!-- LOOP_STATUS -->` envelope): same scoped checks plus the task's graders; never `check.sh` (the landing runs it).
+
+## Comments
+
+Do not write comments in code. The only allowed kinds: `// SAFETY:` notes on unsafe code, shebang lines, and `///` help on clap-derived CLI items (it is `fw --help` text). `scripts/check.sh` runs a comment gate that fails on any other comment, naming file:line; `scripts/comments.sh --base <rev>` reports counts.

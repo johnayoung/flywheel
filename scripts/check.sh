@@ -60,6 +60,11 @@ if [[ "${FLYWHEEL_CHECK_PHASE:-}" == tests ]]; then
   exit
 fi
 
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  scripts/run_silent.sh "comment gate" scripts/comments.sh --check
+else
+  echo "  ..   comment gate: skipped (not a git work tree)"
+fi
 scripts/run_silent.sh "rustfmt"    cargo fmt --all --check
 scripts/run_silent.sh "clippy"     cargo clippy --workspace --all-targets -- -D warnings
 scripts/run_silent.sh "build tests" cargo test --workspace --no-run

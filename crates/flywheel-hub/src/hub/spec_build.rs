@@ -719,6 +719,9 @@ impl Hub {
             self.decide_review(spec_id, task_id, None, &review);
             return;
         }
+        if task.review_id.is_some() {
+            let _ = self.specs.set_review(spec_id, task_id, None);
+        }
         match self.start_reviewer(&spec, &task) {
             Ok(Opened::Started(_)) => {}
             Ok(Opened::Waiting { request, .. }) => {
@@ -877,7 +880,9 @@ impl Hub {
         if task.state != build::REVIEW || task.head.as_deref() != Some(review.head.as_str()) {
             return;
         }
-        let _ = self.specs.set_review(&spec_id, &task.task_id, &review.id);
+        let _ = self
+            .specs
+            .set_review(&spec_id, &task.task_id, Some(&review.id));
         self.decide_review(&spec_id, &task.task_id, Some(caller), review);
     }
 

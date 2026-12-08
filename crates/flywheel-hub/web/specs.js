@@ -876,7 +876,7 @@ window.FwHubSpecs = function (ctx) {
       if (v) confirm({ kicker: "draft review", title: `Draft v${v.version}: ${plural((v.findings || []).length, "finding")}`, body: `${v.summary ? `${v.summary}\n\n` : ""}${findingsText(v)}`, ok: "Close", tone: "plain" });
     } else if (ds.spReason) {
       const t = (r.tasks || []).find((x) => x.task_id === ds.spReason);
-      if (t) confirm({ kicker: "stopped", title: `${t.task_id} stopped`, body: t.reason || "", ok: "Close", tone: "plain" });
+      if (t) confirm({ kicker: t.state === "stopped" ? "stopped" : "stopped before", title: t.state === "stopped" ? `${t.task_id} stopped` : `${t.task_id}: why it stopped before`, body: t.reason || "", ok: "Close", tone: "plain" });
     } else if ("spRetry" in ds) {
       act(r, "retry", undefined, () => toast(`${r.spec.name}: a builder picks the stopped work up.`));
     } else if ("spWithdraw" in ds) {

@@ -765,13 +765,17 @@ impl Hub {
                 }
                 Err(why) => {
                     let _ = self.specs.set_start(id, &task.task_id, None);
+                    let why = match task.reason.as_deref() {
+                        Some(before) => format!("{why}. It stopped before that: {before}"),
+                        None => why.to_string(),
+                    };
                     self.specs
                         .set_task(
                             id,
                             &task.task_id,
                             build::STOPPED,
                             None,
-                            Some(&why.to_string()),
+                            Some(&why),
                             now_ms(),
                         )
                         .map_err(spec_err)?;
@@ -804,7 +808,7 @@ impl Hub {
         } else {
             format!("{}-r{attempt}", task.task_id)
         };
-        let at = task
+        let from = task
             .branch
             .clone()
             .filter(|b| crate::git::commit_id(&folder, &format!("refs/heads/{b}")).is_ok());
@@ -814,12 +818,12 @@ impl Hub {
             workspace_id,
             name: Some(self.unique_session_name(&name)),
             kind: SessionKind::Claude,
-            prompt: Some(build::brief(spec, task, export, at.as_deref())),
+            prompt: Some(build::brief(spec, task, export, from.as_deref())),
             folder: Some(folder),
             worktree: Some(WorktreeRequest {
                 task: worktree,
                 base: None,
-                at: at.clone(),
+                at: from.as_ref().map(|b| format!("refs/heads/{b}")),
             }),
             in_worktree: None,
             launch: None,

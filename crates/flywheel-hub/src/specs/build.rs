@@ -237,6 +237,7 @@ impl SpecTask {
 }
 
 pub const RESUME_REASON_CHARS: usize = 1500;
+const RESUME_REASON_HEAD: usize = 300;
 
 pub fn brief(spec: &Spec, task: &SpecTask, export: &str, resumed: Option<&str>) -> String {
     let mut out = format!(
@@ -272,13 +273,22 @@ pub fn brief(spec: &Spec, task: &SpecTask, export: &str, resumed: Option<&str>) 
          and why; do not work around it.",
     );
     if let Some(branch) = resumed {
-        let why: String = task
+        let all: Vec<char> = task
             .reason
             .as_deref()
             .unwrap_or("no reason was recorded")
             .chars()
-            .take(RESUME_REASON_CHARS)
             .collect();
+        let why: String = if all.len() > RESUME_REASON_CHARS {
+            let tail = all.len() - (RESUME_REASON_CHARS - RESUME_REASON_HEAD);
+            all[..RESUME_REASON_HEAD]
+                .iter()
+                .chain(" [...] ".chars().collect::<Vec<_>>().iter())
+                .chain(all[tail..].iter())
+                .collect()
+        } else {
+            all.into_iter().collect()
+        };
         let _ = write!(
             out,
             "\n\nThis task was built before and its build stopped. Your branch starts from that \
@@ -672,8 +682,8 @@ impl SpecStore {
         self.set_column(id, task, "reviewer_id", session)
     }
 
-    pub fn set_review(&self, id: &str, task: &str, review: &str) -> Res<()> {
-        self.set_column(id, task, "review_id", Some(review))
+    pub fn set_review(&self, id: &str, task: &str, review: Option<&str>) -> Res<()> {
+        self.set_column(id, task, "review_id", review)
     }
 
     fn set_column(&self, id: &str, task: &str, column: &str, value: Option<&str>) -> Res<()> {

@@ -2384,6 +2384,31 @@ async fn build_retry_starts_the_next_builder_on_the_stopped_tasks_branch() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn build_retry_a_new_commit_after_a_failed_landing_gets_a_fresh_review() {
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    hub.lands_with("echo refused; exit 1");
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    let (failed, said) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
+    assert!(!failed, "{said}");
+    let stopped = hub.wait_task(&id, 0, "stopped").await;
+    hub.fresh();
+    hub.post(&format!("/api/specs/{id}/retry"), json!({})).await;
+    let again = hub.launched().await;
+    hub.wait_task(&id, 0, "building").await;
+    let second = hub.builder_done(&id, 0, &again).await;
+    let task = hub.wait_task(&id, 0, "in_review").await;
+    assert_ne!(task["head"], stopped["head"]);
+    assert!(
+        task["review"].is_null(),
+        "the old review is not reused: {task}"
+    );
+    assert_eq!(hub.landed(), None);
+    let _ = second;
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn build_retry_after_a_failed_landing_lands_on_the_review_that_passed() {
     let hub = TestHub::start().await;
     let (id, builder) = hub.built_spec().await;

@@ -1,4 +1,4 @@
-use crate::submitter::{Logger, git, merge_lock};
+use crate::submitter::{Logger, git, merge_lock_unless, merge_lock_wait};
 use chrono::{DateTime, Utc};
 use flywheel_core::events::{DomainEventKind, DomainEventPayload, LANDING_STRAND_KINDS};
 use flywheel_core::lifecycle::Status;
@@ -119,13 +119,29 @@ pub fn record_phase_bases(
     lock_path: &Path,
     log: &Logger,
 ) -> Result<usize, ArchiveError> {
+    record_phase_bases_unless(repo_root, tasks_dir, lock_path, log, &|| false)
+        .map(Option::unwrap_or_default)
+}
+
+pub fn record_phase_bases_unless(
+    repo_root: &Path,
+    tasks_dir: &Path,
+    lock_path: &Path,
+    log: &Logger,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Option<usize>, ArchiveError> {
     if !tasks_dir.join("active").is_dir() {
-        return Ok(0);
+        return Ok(Some(0));
     }
-    let _lock = merge_lock(lock_path).map_err(|source| ArchiveError::Io {
-        path: lock_path.to_path_buf(),
-        source,
+    let lock = merge_lock_unless(lock_path, merge_lock_wait(), stopped).map_err(|source| {
+        ArchiveError::Io {
+            path: lock_path.to_path_buf(),
+            source,
+        }
     })?;
+    let Some(_lock) = lock else {
+        return Ok(None);
+    };
     let mut recorded = 0;
     for phase_dir in iter_active_phase_dirs(tasks_dir)? {
         if write_phase_base_if_missing(repo_root, &phase_dir) {
@@ -135,7 +151,7 @@ pub fn record_phase_bases(
     if recorded > 0 {
         log(&format!("Recorded base sha for {recorded} phase(s)"));
     }
-    Ok(recorded)
+    Ok(Some(recorded))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -820,6 +836,7 @@ fn commit_archive_move(repo_root: &Path, active_dir: &Path, dest: &Path, log: &d
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::submitter::merge_lock;
     use crate::submitter::test_support::{
         commit, git_ok, init_repo, is_ancestor as git_is_ancestor, rev,
     };

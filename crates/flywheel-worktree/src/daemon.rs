@@ -1,4 +1,4 @@
-use crate::phase::{ArchiveError, ArchiveSweep, archive_phases, record_phase_bases};
+use crate::phase::{ArchiveError, ArchiveSweep, archive_phases, record_phase_bases_unless};
 use crate::pr::register_pr_strategy;
 use crate::retention::{
     DEFAULT_RETENTION_DAYS, DEFAULT_RUN_LOG_RETENTION, retention_cadence_tick, sweep_run_logs,
@@ -11,7 +11,7 @@ use crate::submit_registry::{
 use crate::submitter::{
     ConflictResolutionError, ConflictResolutionReport, ConflictResolutionRequest, ConflictResolver,
     GitError, GitWorktreeSubmitter, LandingLedger, Logger, checked_out_branch, git,
-    git_progress_probe, merge_lock,
+    git_progress_probe, merge_lock_unless, merge_lock_wait,
 };
 use chrono::{DateTime, Utc};
 use flywheel_agents::hosts::ExecutionHost;
@@ -923,12 +923,24 @@ fn git_probe_factory() -> ProgressProbeFactory {
 pub fn run_once(request: RunOnceRequest) -> Result<OrchestratorReport, RunOnceError> {
     let layout = request.layout.clone();
     let log = Arc::clone(&layout.log);
-    record_phase_bases(
+    let stopped = || {
+        request
+            .shutdown
+            .as_ref()
+            .is_some_and(ShutdownSignal::is_triggered)
+    };
+    if record_phase_bases_unless(
         &layout.repo_root,
         &request.tasks_dir,
         &layout.lock_path,
         &log,
-    )?;
+        &stopped,
+    )?
+    .is_none()
+    {
+        log("shutdown while waiting for the merge lock: no pass started");
+        return Err(RunOnceError::Interrupted(OrchestratorReport::default()));
+    }
 
     let environ = request.environ.clone().unwrap_or_else(environ_from_process);
     let registries = default_store_registries();
@@ -1011,7 +1023,12 @@ pub fn run_once(request: RunOnceRequest) -> Result<OrchestratorReport, RunOnceEr
     };
 
     {
-        let _lock = merge_lock(&layout.lock_path)?;
+        let Some(_lock) = merge_lock_unless(&layout.lock_path, merge_lock_wait(), &stopped)? else {
+            log(
+                "shutdown while waiting for the merge lock: phase archiving waits for the next start",
+            );
+            return Err(RunOnceError::Interrupted(report));
+        };
         let sweep = ArchiveSweep {
             repo_root: Some(&layout.repo_root),
             landing_base: Some(&layout.phase_base),
@@ -2163,6 +2180,7 @@ fn report_scope(scope: &WorkerScope, loop_code: i32, out: &mut dyn Write, log: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::submitter::merge_lock;
     use crate::submitter::test_support::{commit, git_ok, init_repo, rev, task_file};
     use flywheel_core::envelope::{EnvelopeResult, Intent, ValidEnvelope};
     use flywheel_core::events::DomainEventPayload;
@@ -3252,6 +3270,59 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
             "{message}"
         );
         assert_eq!(err.kind(), "StoreConfigError");
+    }
+
+    fn shutdown_while_another_holds_the_merge_lock(with_phase: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let s = submitter(&repo);
+        if with_phase {
+            task_file(&repo, "01-phase", "t1", "true");
+        }
+        let mut request = RunOnceRequest::for_submitter(
+            &s,
+            repo.join(".flywheel").join("tasks"),
+            repo.join(".flywheel").join("flywheel.sqlite"),
+            repo.join(".flywheel").join("worktrees"),
+        );
+        request.environ = Some(BTreeMap::new());
+        request.invoke = Some(Arc::new(|_request| {
+            Box::pin(async { panic!("invoke must not run: the pass is stopped first") })
+        }));
+        let shutdown = ShutdownSignal::new();
+        request.shutdown = Some(shutdown.clone());
+        let held = merge_lock(&s.lock_path).unwrap();
+        let (returned, wait_for_return) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(800));
+            shutdown.trigger();
+            let _ = wait_for_return.recv_timeout(Duration::from_secs(20));
+            drop(held);
+        });
+        let started = Instant::now();
+        let outcome = run_once(request);
+        let took = started.elapsed();
+        let _ = returned.send(());
+        assert!(
+            matches!(outcome, Err(RunOnceError::Interrupted(_))),
+            "with_phase {with_phase}: {outcome:?}"
+        );
+        assert!(
+            took >= Duration::from_millis(700) && took < Duration::from_secs(10),
+            "with_phase {with_phase}: waited {took:?}, not until the shutdown"
+        );
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn a_shutdown_ends_a_wait_for_the_merge_lock_before_a_pass() {
+        shutdown_while_another_holds_the_merge_lock(true);
+    }
+
+    #[test]
+    fn a_shutdown_ends_a_wait_for_the_merge_lock_after_a_pass() {
+        shutdown_while_another_holds_the_merge_lock(false);
     }
 
     #[test]

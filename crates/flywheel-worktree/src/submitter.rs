@@ -187,7 +187,7 @@ impl Drop for MergeLock {
 
 pub const MERGE_LOCK_WAIT: Duration = Duration::from_secs(6 * 3600);
 
-fn merge_lock_wait() -> Duration {
+pub fn merge_lock_wait() -> Duration {
     std::env::var("FLYWHEEL_MERGE_LOCK_WAIT")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -199,6 +199,15 @@ pub fn merge_lock(lock_path: &Path) -> std::io::Result<MergeLock> {
 }
 
 pub fn merge_lock_within(lock_path: &Path, wait: Duration) -> std::io::Result<MergeLock> {
+    merge_lock_unless(lock_path, wait, &|| false)?
+        .ok_or_else(|| std::io::Error::other("the merge lock wait stopped without a stop request"))
+}
+
+pub fn merge_lock_unless(
+    lock_path: &Path,
+    wait: Duration,
+    stopped: &dyn Fn() -> bool,
+) -> std::io::Result<Option<MergeLock>> {
     use std::io::{Seek as _, Write as _};
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent)?;
@@ -227,6 +236,9 @@ pub fn merge_lock_within(lock_path: &Path, wait: Duration) -> std::io::Result<Me
                 describe(*up)
             )));
         }
+        if stopped() {
+            return Ok(None);
+        }
         if Instant::now() >= deadline {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -245,10 +257,10 @@ pub fn merge_lock_within(lock_path: &Path, wait: Duration) -> std::io::Result<Me
     let _ = file.rewind();
     let me = std::process::id();
     let _ = writeln!(file, "{me} {}", command_of(me).unwrap_or_default());
-    Ok(MergeLock {
+    Ok(Some(MergeLock {
         file,
         path: lock_path.to_path_buf(),
-    })
+    }))
 }
 
 #[cfg(not(unix))]

@@ -177,17 +177,16 @@ What happened, newest first: palette **Activity**, the header pill, `fw hub acti
 
 Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`telemetry.db`, 30 days; `eval=`/`fw.eval=` labelled: kept), folded into what it does.
 
-- **Fleet** (`fw hub fleet [--lanes|--work]`): lanes (needs you, moving, waiting, finished, idle), **Work** (per lead: a headline from commits, reviews), list, **Insights**, **Map**; header: build slots, the machine's bound, disk use, the last sweep (`fw hub budget`).
+- **Fleet** (`fw hub fleet [--lanes|--work]`): lanes (needs you, moving, waiting, finished, idle), **Work** (per lead: a headline from commits, reviews), list, **Insights**, **Map**; header: build slots, the machine's bound, disk use, the last sweep (`fw hub budget`), artifacts (`fw hub artifacts`).
 - **Map** (`fw hub map`): components at HEAD (package, then first module under `src/`), imports, cycles; a session's changed files bind it at its stage (claimed, changing, committed, reviewed); two on one: contested. Its commits' drift: imports added, cycles made.
 - **Needs you** (sidebar, `fw hub inbox`, `fw hub holds`): blocked, then `asking` (a closing question or `ask_operator`), answered in the row (you or its lead). Holds: kind (`needs_input` `awaiting_approval` `permission` `gate` `spec`) + cause; alike ones fold into one row. Answers kept: `fw hub decisions`.
 - **Pinned answer**: a turn you prompted pins its closing message over the terminal.
 - **Inbox**: an ask answered before (same cause, 7d) offers **Same answer**; **Later** snoozes it an hour hub-wide (`holds --snooze`).
 - **Handoffs**: the `handoff` tool (`prompt`, `name`?, `reason`?) saves one: a Needs you row to **Start** (**Review** edits) or **Dismiss**. `fw hub continue SESSION [--handoff ID]` starts one, linked; refused while an earlier successor runs unless `--another`; its queue moves there.
-- **Compaction**: Claude sessions compact at 400k (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`); after, the hub restores children, watches, open ask, rulings, a reload hint.
+- **Compaction**: Claude sessions compact at 400k (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`); after, the hub restores children, watches, open ask, rulings, saved state, a reload hint.
 - **Mid-turn**: a lead's message to its working child, or any `priority` one, goes in at once: Claude Enter (next tool call; `priority` or Haiku: Ctrl-X Ctrl-S on CLI 2.1.281+, else after the turn), Codex Enter (steer). Never while ending, compacting, typed into; others wait.
 - **Fencing**: while a successor runs, the old session may only read, message it, hand off, or end; messages to it go there.
-- **Rulings** (`record_ruling`): the operator's words, verbatim; a `topic` replaces, `retire` drops. Said after compaction, inherited on handoff.
-- **Saved state** (`save_state`): one snapshot (6000 chars), replaced by each save; said after compaction, inherited on handoff.
+- **Rulings** (`record_ruling`: the operator's words; `topic` replaces, `retire` drops) and **saved state** (`save_state`: one 6000-char snapshot) pass on handoff.
 - **Asks**: `decide` and approvals need `context` and `recommendation`; an update needing nothing is a closing message.
 - **Agent starts**: `start_session` starts a linked session as the caller (kind, perms; `account`; `top_level`: a root); `session_status`, `list_sessions`. A child does one job, reports via a `children` watch, is ended (idle `close_idle_after`: hub).
   Policy (pane menu, `fw hub starts --policy`, `agent_starts.policy`): `ask`, `allowed`, `off`; `[agent_starts]` limits; `fw hub new` in an agent obeys it. Account quota: refused at 95% of a window, noted from 80% (`session_status`).

@@ -597,7 +597,7 @@ const PAGES: [(&str, &str); 6] = [
     ("hub/internals.md", "hub-internals"),
 ];
 
-const HUB_DOCS_MAX_BYTES: usize = 107 * 1024;
+const HUB_DOCS_MAX_BYTES: usize = 108 * 1024;
 const PAGE_MAX_BYTES: usize = 30 * 1024;
 const LINE_MAX_CHARS: usize = 400;
 

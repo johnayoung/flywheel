@@ -104,6 +104,7 @@ pub(super) fn serve_cmd(
     options.build_budget = effective.build_budget;
     options.build_sweep = effective.build_sweep;
     options.build_sweep_roots = effective.build_sweep_roots.clone();
+    options.artifacts_warn_bytes = effective.artifacts_warn_bytes;
     #[cfg(unix)]
     let serve_args = hub_args.to_argv(
         &std::path::absolute(&options.state_dir).unwrap_or_else(|_| options.state_dir.clone()),

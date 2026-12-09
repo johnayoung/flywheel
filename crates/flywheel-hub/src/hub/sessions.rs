@@ -71,6 +71,7 @@ impl Hub {
         let leases = Some(self.leases_of(&record.id))
             .filter(|v| !v.leases.is_empty() || !v.waiters.is_empty());
         let parent = super::endings::effective_parent(&record, self.store().sessions());
+        let artifacts = self.artifacts_brief(&record.id);
         let lapsed = self
             .store()
             .watches()
@@ -98,6 +99,7 @@ impl Hub {
             start_policy,
             leases,
             lapsed,
+            artifacts,
         }
     }
 
@@ -752,6 +754,15 @@ impl Hub {
                             crate::reports::ARTIFACTS_ENV.to_owned(),
                             dir.to_string_lossy().into_owned(),
                         ));
+                        match crate::artifacts::ensure_scratch(&dir) {
+                            Ok(scratch) => env.push((
+                                crate::artifacts::SCRATCH_ENV.to_owned(),
+                                scratch.to_string_lossy().into_owned(),
+                            )),
+                            Err(e) => {
+                                eprintln!("fw hub: session {}: no scratch dir: {e}", record.id);
+                            }
+                        }
                         Some(dir)
                     }
                     Err(e) => {
@@ -963,6 +974,7 @@ impl Hub {
             self.refresh_parents();
             self.drop_watches_of(id);
             self.drop_leases_of(id);
+            self.wipe_scratch_of(id);
         }
         let reason = if stopping {
             "hub stop"
@@ -1023,7 +1035,10 @@ impl Hub {
         let relaid = store.remove_session(id)?;
         let live = self.live().remove(id);
         drop(store);
-        crate::artifacts::mark_removed(&self.options.state_dir, id);
+        if let Some(record) = &ending {
+            crate::artifacts::mark_removed(&self.options.state_dir, id, &record.name);
+        }
+        self.wipe_scratch_of(id);
         self.drop_watches_of(id);
         self.drop_leases_of(id);
         self.board().untrack(id);

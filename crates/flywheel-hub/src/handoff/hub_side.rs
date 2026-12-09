@@ -232,7 +232,7 @@ impl Hub {
             server.resume();
         }
         crate::transcript::spawn_watcher(self);
-        crate::artifacts::spawn_pruner(self);
+        self.spawn_artifact_sizer();
         self.start_queues();
         self.start_activity();
         self.emit(super::HubEvent::Sessions);

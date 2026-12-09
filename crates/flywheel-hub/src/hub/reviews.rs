@@ -598,10 +598,10 @@ pub(super) fn review_prompt(
          2. Check it does what it claims, and look for correctness bugs, missing or weak \
          tests, and broken project rules (CLAUDE.md). Run the targeted tests or commands that \
          prove or disprove a finding; do not run a full suite unless the change needs it.\n\
-         3. Write the full review, and any PoC test, log, or scratch file, to your artifacts \
-         dir, never into the repo or a scratch folder of your own \
-         ($FLYWHEEL_ARTIFACTS/review-{short}.md; the hub refuses a report outside it and the \
-         repo), and call \
+         3. Write the full review, and any PoC test or log, to your artifacts dir, never into \
+         the repo ($FLYWHEEL_ARTIFACTS/review-{short}.md; the hub refuses a report outside it \
+         and the repo); throwaway data (a database instance, a venv) goes in $FLYWHEEL_SCRATCH, \
+         wiped when you end, never in a scratch folder of your own. Then call \
          mcp__flywheel__record_review with base {base}, head {head}, verdict READY, \
          READY_WITH_CHANGES, or NOT_READY, findings counted by severity, and that report. Only \
          low or info findings: READY_WITH_CHANGES with them counted, which passes (they become \

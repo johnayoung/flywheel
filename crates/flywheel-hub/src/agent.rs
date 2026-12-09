@@ -352,9 +352,10 @@ pub fn claude_args(session_id: &str, resume: bool, wiring: &ClaudeWiring<'_>) ->
             args.push("--append-system-prompt".to_owned());
             args.push(match wiring.artifacts {
                 Some(dir) => format!(
-                    "{} Your artifacts dir is {}.",
+                    "{} Your artifacts dir is {}; your scratch dir is {}.",
                     crate::telemetry::mcp::NUDGE,
-                    dir.display()
+                    dir.display(),
+                    crate::artifacts::scratch_dir(dir).display()
                 ),
                 None => crate::telemetry::mcp::NUDGE.to_owned(),
             });

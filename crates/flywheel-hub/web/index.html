@@ -870,6 +870,21 @@
   </div>
 </dialog>
 
+<dialog id="dlg-artifacts" class="sheet" aria-labelledby="art-title">
+  <form method="dialog">
+    <header class="sheet-head">
+      <span class="sheet-kicker">artifacts</span>
+      <h2 id="art-title">Artifacts dirs</h2>
+    </header>
+    <p class="sheet-body" id="art-sum">Each agent session's $FLYWHEEL_ARTIFACTS, largest first. Paperwork is never deleted on its own; scratch/ is wiped when its session ends. Bulk data belongs in the project's own store.</p>
+    <ol id="art-list" class="machine-list" aria-label="Artifacts dirs"></ol>
+    <p class="form-error" id="art-error" role="alert"></p>
+    <footer class="sheet-foot">
+      <button type="submit" class="slab ghost" value="cancel">Close</button>
+    </footer>
+  </form>
+</dialog>
+
 <dialog id="dlg-work" class="sheet wk-sheet" aria-labelledby="wkd-title">
   <div class="act-frame">
     <header class="sheet-head act-top">

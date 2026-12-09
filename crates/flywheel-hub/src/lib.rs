@@ -9,6 +9,7 @@ pub mod agent_handoff;
 pub mod agent_handoff_cli;
 pub mod agentlog;
 pub mod artifacts;
+mod artifacts_cli;
 pub mod attach;
 pub mod audit;
 pub mod auth;

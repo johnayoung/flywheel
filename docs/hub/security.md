@@ -5,7 +5,7 @@ Front door: [hub](../hub.md).
 ## Trust model
 
 - **The hub is a shell over HTTP.** The token, a login cookie, and a peer credential each mean a shell as you.
-- **Agents and plugins run as you, unsandboxed.** Agents never get the token but can read every state-dir file (`token`, `machines.json`): run untrusted ones as another user or containerized. Guard the state dir like `~/.ssh` (secrets 0600, dir 0700).
+- **Agents and plugins run as you, unsandboxed.** Agents never get the token but can read every state-dir file (`token`, `machines.json`): run untrusted ones as another user or containerized. Guard the state dir like `~/.ssh`.
 - **Status reports are advisory**: hooks report with a per-spawn secret for one session, over `<state-dir>/report.sock` (unix socket) or as a POST to the hub from this machine (`/api/telemetry/hook`); they cannot start, stop, or change one.
 - **Telemetry** (`telemetry.db`, 0600) keeps one scrubbed line of what each tool call acts on (a path, a command's start; never output) and each prompt's start. It goes to no plugin, digest, or share link; the token, a login, or a peer reads it; `[telemetry] upstream` sends it on. A collector takes each hub's events from one peer credential only (the first to send them).
 - **Agent starts and ends**: limits, approvals bind the tools and `fw hub new`, not an agent with a shell (it reads the token): no security boundary.

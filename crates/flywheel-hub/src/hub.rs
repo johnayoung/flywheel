@@ -12,6 +12,7 @@ pub use endings::{AgentEnd, AgentReplace, FORCE_REFUSED};
 pub(crate) use holds::permission_decision;
 pub use relaunches::stale_note;
 mod answers;
+mod artifacts;
 mod draft_review;
 mod labels;
 pub mod leases;
@@ -105,6 +106,8 @@ pub struct HubOptions {
     pub build_sweep: crate::sweep::SweepConfig,
     pub build_sweep_roots: Vec<PathBuf>,
     pub build_sweep_every: Duration,
+    pub artifacts_warn_bytes: u64,
+    pub artifacts_measure_every: Duration,
 }
 
 impl HubOptions {
@@ -153,6 +156,8 @@ impl HubOptions {
             build_sweep: crate::sweep::SweepConfig::off(),
             build_sweep_roots: Vec::new(),
             build_sweep_every: crate::sweep::CHECK_EVERY,
+            artifacts_warn_bytes: crate::artifacts::DEFAULT_WARN_BYTES,
+            artifacts_measure_every: crate::artifacts::MEASURE_EVERY,
         }
     }
 }
@@ -343,6 +348,8 @@ pub struct SessionView {
     pub leases: Option<leases::LeaseView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lapsed: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<artifacts::ArtifactsBrief>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -500,6 +507,7 @@ pub struct Hub {
     telemetry: Arc<crate::telemetry::Telemetry>,
     budget: crate::budget::BuildBudget,
     sweep: sweep::SweepRuntime,
+    artifact_sizes: crate::artifacts::Sizes,
     watches: crate::watch::Engine,
     loops: loops::Runtime,
     leases: leases::LeaseRuntime,
@@ -542,7 +550,7 @@ impl Hub {
         let server = ReportServer::bind(&hub.options.state_dir, hub.report_handler())?;
         *hub.report.lock().unwrap_or_else(PoisonError::into_inner) = Some(server);
         crate::transcript::spawn_watcher(&hub);
-        crate::artifacts::spawn_pruner(&hub);
+        hub.spawn_artifact_sizer();
         git::spawn_watcher(&hub);
         crate::pr::spawn_watcher(&hub);
         hub.start_queues();
@@ -610,6 +618,7 @@ impl Hub {
             telemetry,
             budget,
             sweep: sweep::SweepRuntime::load(&options.state_dir),
+            artifact_sizes: crate::artifacts::Sizes::default(),
             watches: crate::watch::Engine::default(),
             loops: loops::Runtime::default(),
             leases: leases::LeaseRuntime::open(&options.state_dir),

@@ -102,6 +102,8 @@ fw hub insights [--hours N] [--project NAME] [--host HUB_ID] [--json] {where}
 fw hub budget [--json] {where}  # build slots in use, by session; machine pressure; disks; other hubs
 fw hub sweep [--dry-run] [--all] [--json] {where}  # delete idle worktrees' target/
 fw hub sweep --keep PATH [--until TIME]  # write PATH/.fw-keep-build
+fw hub artifacts ls [--json] {where}  # largest first
+fw hub artifacts rm DIR... [--scratch] [--json] {where}  # live: --scratch only
 fw hub capture install [--settings FILE]  # outside runs report
 fw hub capture uninstall [--settings FILE]
 fw hub capture status [--settings FILE]
@@ -338,6 +340,9 @@ low_watermark = 85
 merged_idle = "1d"
 stale_idle = "14d"
 roots = ["~/scratch"]      # also Cargo caches (CACHEDIR.TAG) under these
+
+[artifacts]
+warn_size = "5GiB"         # flag a session's dir past this
 ```
 
 | Key | Flag | Default | Applies |
@@ -396,6 +401,7 @@ roots = ["~/scratch"]      # also Cargo caches (CACHEDIR.TAG) under these
 | `build_sweep.merged_idle` | - | `1d` | restart |
 | `build_sweep.stale_idle` | - | `14d` | restart |
 | `build_sweep.roots` | - | `[]` (absolute or `~/`) | restart |
+| `artifacts.warn_size` | - | `5GiB` | restart |
 
 **Build budget:** sessions get `MAKEFLAGS`/`CARGO_MAKEFLAGS` (`-j<jobs> --jobserver-auth=fifo:<state-dir>/build-jobserver.fifo`, `jobs - 1` tokens) and `RUST_TEST_THREADS`/`NEXTEST_TEST_THREADS`;
 in a Cargo repo's linked worktree, `CARGO_BUILD_BUILD_DIR=<state-dir>/builds/<repo>-<hash>` (shared per repo; binaries stay in `target/`).
@@ -532,13 +538,13 @@ Also: `F2` / double-click renames and `Delete` closes a focused sidebar row.
 | `FLYWHEEL_PG_DSN`, `DATABASE_URL` | the Flywheel panel's Postgres DSN |
 | `BROWSER` | `fw hub open`'s opener |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | transcripts / rollouts (default `~/.claude`, `~/.codex`) |
-| set in sessions | `FLYWHEEL_HUB_SESSION`, `FLYWHEEL_HUB_WORKSPACE`, `TERM=xterm-256color`; agents `FLYWHEEL_HUB_REPORT_SOCKET`, `FLYWHEEL_HUB_REPORT_SECRET`, `FLYWHEEL_ARTIFACTS`; a Claude session with an account `CLAUDE_CODE_OAUTH_TOKEN`, minus the outranking `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` |
+| set in sessions | `FLYWHEEL_HUB_SESSION`, `FLYWHEEL_HUB_WORKSPACE`, `TERM=xterm-256color`; agents `FLYWHEEL_HUB_REPORT_SOCKET`, `FLYWHEEL_HUB_REPORT_SECRET`, `FLYWHEEL_ARTIFACTS`, `FLYWHEEL_SCRATCH`; a Claude session with an account `CLAUDE_CODE_OAUTH_TOKEN`, minus the outranking `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` |
 
 ## State dir
 
 All files 0600, the dir 0700.
 
-- `token`; `logins.json` (login-cookie digests); `state.json` (workspaces, sessions, layouts, templates, fan-outs, queues; schema 6); `settings.json`; `hub.toml`, `notify.toml`; `coord.db` (leases), `reviews.db`, `specs.db`, `reports/`, `artifacts/<id>`.
+- `token`; `logins.json` (login-cookie digests); `state.json` (workspaces, sessions, layouts, templates, fan-outs, queues; schema 6); `settings.json`; `hub.toml`, `notify.toml`; `coord.db` (leases), `reviews.db`, `specs.db`, `reports/`, `artifacts/<id>` (`scratch/` wiped at session end; the rest kept until `artifacts rm`).
 - `server.json`, `serve.lock`, `report.sock`, `handoff.sock` (the running hub's address, lock, sockets); `hub.log[.1..3]`.
 - `machines.json` (plaintext credentials), `peers.json`, `shares.json` (digests); `commands/<id>.json` (blocks, replies, usage), `usage-archive.json` (removed sessions').
 - `recordings/`, `plugins/`, `plugins.json`, `plugin-logs/`, `agent-detection/`, `tls/` (local CA); `activity*.jsonl`, `activity-clients.json`; `digest.json`, `digest.lock`; `loops.json`, `loops/`; `open-<id>.html`; `claude-accounts/<name>.token`.

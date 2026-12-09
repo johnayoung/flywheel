@@ -130,6 +130,38 @@ try {
   const text = await (await desk.request.get(base + history)).text();
   const v2 = text.indexOf("Decided: v2"), v1 = text.indexOf("Decided: v1");
   check(v2 >= 0 && v1 > v2 && /by lead ---/.test(text), `the history holds every save, newest first (${JSON.stringify(text.slice(0, 160))})`);
+
+  const scratch = env.FLYWHEEL_SCRATCH;
+  check(scratch === path.join(dir, "scratch") && fs.statSync(scratch).isDirectory(), `the agent has a scratch dir inside its artifacts (${scratch})`);
+  fs.mkdirSync(path.join(scratch, "db"), { recursive: true });
+  fs.writeFileSync(path.join(scratch, "db", "part.bin"), Buffer.alloc(300000));
+  const dirs = await api("GET", "/api/artifacts");
+  const row = dirs.dirs.find((d) => d.id === lead.id);
+  check(row && row.held === "live" && row.name === "lead" && row.scratch_bytes >= 300000, `the artifacts list measures its scratch (${JSON.stringify(row)})`);
+  await page.keyboard.press("Escape");
+  await page.evaluate((id) => inspector.toggle(id), lead.id);
+  await page.waitForFunction(() => /scratch 29\d\.\d KiB/.test(document.querySelector("#inspector [data-wk=artifacts]")?.textContent || ""), null, { timeout: 15000 })
+    .then(() => check(true, "the inspector shows the dir's size and its scratch share"))
+    .catch(async () => check(false, `the inspector shows the dir's size and its scratch share (${await page.locator("#inspector").textContent()})`));
+  await page.screenshot({ path: path.join(out, "inspector-size.png") });
+  await page.evaluate(() => inspector.close && inspector.close());
+  await page.evaluate(() => fleet.open());
+  const opener = page.locator("#fl-budget .fl-art-open");
+  await opener.waitFor({ timeout: 15000 })
+    .then(() => check(true, "the fleet header shows the artifacts total"))
+    .catch(async () => check(false, `the fleet header shows the artifacts total (${await page.locator("#fl-budget").textContent()})`));
+  await opener.click();
+  const artRow = page.locator("#art-list li", { hasText: "lead" });
+  await artRow.waitFor({ timeout: 10000 });
+  check(await artRow.locator("button", { hasText: /^Delete$/ }).count() === 0, "a live session's dir offers no full delete");
+  await page.screenshot({ path: path.join(out, "artifacts-dialog.png") });
+  await artRow.locator("button", { hasText: "Delete scratch" }).click();
+  await page.locator("#confirm-ok").click();
+  for (let i = 0; fs.existsSync(scratch) && i < 100; i++) await sleep(100);
+  check(!fs.existsSync(scratch) && fs.existsSync(path.join(dir, "review-abc.md")), "Delete scratch wipes only the scratch");
+  await page.waitForFunction(() => !/Delete scratch/.test(document.querySelector("#art-list")?.textContent || ""), null, { timeout: 10000 })
+    .then(() => check(true, "the list redraws without the scratch"))
+    .catch(async () => check(false, `the list redraws without the scratch (${await page.locator("#art-list").textContent()})`));
 } catch (err) {
   failures.push(String(err && err.stack || err));
   console.log(`FAIL ${err && err.stack || err}`);

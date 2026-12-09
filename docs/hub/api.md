@@ -74,7 +74,7 @@ Routes (`docs_drift.rs`: those mounted), WebSockets, plugins. Front door: [hub](
 | GET | `/api/usage` | hub and per-workspace `today` / `week` / `total` |
 | GET | `/api/search?q=[&regex=&case=&ws=&session=&kind=&source=&limit=&per_session=&offset=]` | hits per session; `truncated`, `partial` ([hub-internals](internals.md#search)) |
 
-A session lists `agent` (`state`, `detail`, `since`, `questions`), `agent_session_id`, `launch`, `usage`, `worktree`, `git`, `pr`, `queue`, `recording`, `live` (`epoch`), pairings, `continues`, `opened_by`, `handoffs`, `start_sessions`, `start_policy`, `start_requests`, `starts_made`, `stale`, `lapsed` (`cred:` holds), `never_relaunch`, `no_build_budget`,
+A session lists `agent` (`state`, `detail`, `since`, `questions`), `agent_session_id`, `launch`, `usage`, `worktree`, `git`, `pr`, `queue`, `recording`, `live` (`epoch`), pairings, `continues`, `opened_by`, `handoffs`, `start_sessions`/`_policy`/`_requests`, `starts_made`, `stale`, `lapsed` (`cred:` holds), `artifacts`, `never_relaunch`, `no_build_budget`,
 `owner`, `ending`, `ended`, `end_requests`, `labels`, `leases`; queue items: `from`, `priority`. `label`: `k=v\|w,k2` (all hold).
 
 ## Review, handoff, peer review
@@ -206,8 +206,10 @@ Behaviour: [hub-workflows](workflows.md#permissions). `?folder=` (absolute, in a
 | POST | `/api/machines/{name}/test` | ok, latency, its `whoami` or error |
 | any | `/m/{name}/{*rest}` | proxy to machine `name`'s API and sockets |
 | GET | `/api/events[?client=ID&after=CURSOR]` | events WebSocket (below) |
-| GET | `/api/budget` | `pool`?, `pressure`?, `constraint`, `disks`, `sweep` (`last`?), `fleet`: hubs' last `budget.sample` |
-| POST | `/api/sweep` | `{"all"?,"dry_run"?}` -> what `fw hub sweep --json` prints |
+| GET | `/api/budget` | `fw hub budget --json` |
+| POST | `/api/sweep` | `{"all"?,"dry_run"?}`: `fw hub sweep --json` |
+| GET | `/api/artifacts` | `fw hub artifacts ls --json` |
+| DELETE | `/api/artifacts/{id}?scratch=` | `fw hub artifacts rm` |
 | GET | `/api/log` | `after`, `filter`, `session`, `ws`, `state`, `kind`, `label`, `host`, `limit`, `wait` (s) -> `events` (`cursor`, `kind`, `state`?, `body`), `cursor`, `more`; 400 foreign cursor |
 
 ## Pages (no `/api`)

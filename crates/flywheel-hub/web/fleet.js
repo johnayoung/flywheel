@@ -206,9 +206,21 @@ window.FwHubFleet = function (ctx) {
         snap.harness ? el("span", { className: `kind-tag ${snap.harness}`, textContent: snap.harness }) : null,
         workspace ? el("span", { className: "fl-ws", textContent: workspace.name }) : null,
         snap.model ? el("span", { className: "fl-model", textContent: snap.model, title: snap.model }) : null,
+        artifactsSize(session),
       ),
       links(snap),
     );
+  }
+
+  function artifactsSize(session) {
+    const size = session && session.artifacts;
+    if (!size) return null;
+    const bytes = window.FwHubFmt.bytes;
+    return el("span", {
+      className: `fl-art${size.warn ? " hot" : ""}`,
+      textContent: bytes(size.bytes),
+      title: `Artifacts ${bytes(size.bytes)}${size.scratch_bytes ? `, scratch ${bytes(size.scratch_bytes)}` : ""}${size.warn ? ": large; bulk data belongs in the project's own store" : ""}`,
+    });
   }
 
   function links(snap) {
@@ -1094,8 +1106,12 @@ window.FwHubFleet = function (ctx) {
   async function loadBudget() {
     const seq = ++budgetSeq;
     let view;
+    let kept = null;
     try {
-      view = await rawApi("GET", "/api/budget");
+      [view, kept] = await Promise.all([
+        rawApi("GET", "/api/budget"),
+        rawApi("GET", "/api/artifacts").catch(() => null),
+      ]);
     } catch (_) {
       if (seq === budgetSeq) budgetLine.hidden = true;
       return;
@@ -1120,6 +1136,16 @@ window.FwHubFleet = function (ctx) {
     }
     const last = sweep.last;
     if (last) bits.push(` · last sweep ${size(last.reclaimed_bytes)}`);
+    if (kept) {
+      const large = kept.dirs.filter((d) => d.warn).length;
+      bits.push(" · ", el("button", {
+        type: "button",
+        className: `fl-art-open${large ? " hot" : ""}`,
+        textContent: `artifacts ${size(kept.bytes)}${large ? `, ${plural(large, "large dir")}` : ""}`,
+        title: `${plural(kept.dirs.length, "artifacts dir")}; one past ${window.FwHubFmt.bytes(kept.warn_bytes)} is large (artifacts.warn_size). Open to see each and delete`,
+        onclick: () => artifacts.open(),
+      }));
+    }
     const title = [];
     if (sweep.high_watermark) title.push(`build sweep: ${sweep.enabled ? "automatic" : "fw hub sweep only"}, at ${sweep.high_watermark}% down to ${sweep.low_watermark}%`);
     if (last) title.push(`last sweep ${new Date(last.at).toLocaleString()} (${last.by}): ${last.deleted} target/ dirs, ${size(last.reclaimed_bytes)}${last.short ? "; nothing more was eligible" : ""}`);
@@ -1137,6 +1163,88 @@ window.FwHubFleet = function (ctx) {
     budgetLine.title = title.join("\n");
     budgetLine.hidden = false;
   }
+
+  const artifacts = (() => {
+    const sheet = $("#dlg-artifacts");
+    const list = $("#art-list");
+    const error = $("#art-error");
+    const bytes = (n) => window.FwHubFmt.bytes(n);
+    const HELD = { live: "on the hub", removed: "session removed", orphan: "no session" };
+
+    function row(d) {
+      const label = d.name || d.id.slice(0, 8);
+      const facts = [
+        `${bytes(d.bytes)} in ${plural(d.files, "file")}`,
+        d.scratch_bytes ? `scratch ${bytes(d.scratch_bytes)}` : "",
+        HELD[d.held] || d.held,
+        d.newest ? `last written ${new Date(d.newest).toLocaleString()}` : "",
+      ].filter(Boolean).join(" · ");
+      const drop = (scratch) => async () => {
+        const what = scratch ? `the scratch of ${label}` : `every file of ${label}`;
+        const ok = await confirmDialog({
+          kicker: "artifacts",
+          title: `Delete ${what}?`,
+          body: scratch
+            ? `${bytes(d.scratch_bytes)} of throwaway data. Its paperwork stays.`
+            : `${bytes(d.bytes)}: its notes, reviews, and handovers too. Another session may still read them. This cannot be undone.`,
+          ok: "Delete",
+        });
+        if (!ok) return;
+        try {
+          await rawApi("DELETE", `/api/artifacts/${encodeURIComponent(d.id)}${scratch ? "?scratch=true" : ""}`);
+          error.textContent = "";
+        } catch (e) {
+          error.textContent = `${label}: ${e.message}`;
+        }
+        load();
+        loadBudget();
+      };
+      return el(
+        "li",
+        { className: "machine-row" },
+        el("span", { className: `machine-dot${d.held === "live" ? " link-online" : ""}${d.warn ? " link-refused" : ""}`, "aria-hidden": "true" }),
+        el(
+          "span",
+          { className: "machine-row-text" },
+          el("b", { textContent: label, title: d.id }),
+          el("small", { className: d.warn ? "machine-err" : "", textContent: facts }),
+        ),
+        el(
+          "span",
+          { className: "machine-row-tools" },
+          d.scratch_bytes
+            ? el("button", { type: "button", className: "slab ghost", textContent: "Delete scratch", onclick: drop(true) })
+            : null,
+          d.held === "live"
+            ? null
+            : el("button", { type: "button", className: "slab ghost danger", textContent: "Delete", onclick: drop(false) }),
+        ),
+      );
+    }
+
+    async function load() {
+      let view;
+      try {
+        view = await rawApi("GET", "/api/artifacts");
+      } catch (e) {
+        error.textContent = e.message;
+        return;
+      }
+      list.replaceChildren(
+        ...(view.dirs.length
+          ? view.dirs.map(row)
+          : [el("li", { className: "machine-none", textContent: "No artifacts dirs." })]),
+      );
+    }
+
+    return {
+      open() {
+        error.textContent = "";
+        if (!sheet.open) sheet.showModal();
+        load();
+      },
+    };
+  })();
 
   function open() {
     if (ctx.onOpen) ctx.onOpen();

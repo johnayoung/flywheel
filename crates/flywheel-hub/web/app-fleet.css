@@ -5,6 +5,10 @@
 .fl-budget .fl-bound { color: var(--brass); }
 .fl-budget .fl-bound.none { color: var(--ink-3); }
 .fl-budget .fl-disk.hot { color: var(--brass); font-weight: 700; }
+.fl-budget .fl-art-open { background: none; border: 0; padding: 0; margin: 0; color: inherit; font: inherit; cursor: pointer; text-decoration: underline dotted; }
+.fl-budget .fl-art-open.hot { color: var(--brass); font-weight: 700; }
+.fl-art { color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.fl-art.hot { color: var(--brass); font-weight: 700; }
 
 .fl-filters:empty { display: none; }
 .fl-chip { gap: .55rem; padding-left: .6rem; }

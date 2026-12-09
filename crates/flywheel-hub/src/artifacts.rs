@@ -1,12 +1,18 @@
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const MAX_LISTED: usize = 500;
 const MAX_DEPTH: usize = 8;
+const MEASURE_DEPTH: usize = 64;
+const MAX_STAMP_BYTES: usize = 256;
 pub const REMOVED_STAMP: &str = ".removed";
-pub const KEEP_AFTER_REMOVAL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-pub const PRUNE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+pub const SCRATCH_DIR: &str = "scratch";
+pub const SCRATCH_ENV: &str = "FLYWHEEL_SCRATCH";
+pub const MEASURE_EVERY: Duration = Duration::from_secs(10 * 60);
+pub const DEFAULT_WARN_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Artifact {
@@ -54,7 +60,8 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Artifact>) {
         return;
     };
     for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with('.') {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') || (depth == 0 && name == SCRATCH_DIR) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -78,10 +85,10 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Artifact>) {
     }
 }
 
-pub fn mark_removed(state_dir: &Path, id: &str) {
+pub fn mark_removed(state_dir: &Path, id: &str, name: &str) {
     let dir = crate::reports::artifacts_dir(state_dir, id);
     if dir.is_dir()
-        && let Err(e) = std::fs::write(dir.join(REMOVED_STAMP), b"")
+        && let Err(e) = std::fs::write(dir.join(REMOVED_STAMP), name.as_bytes())
     {
         eprintln!("fw hub: artifacts of {id}: not stamped removed: {e}");
     }
@@ -94,102 +101,188 @@ fn is_session_id(name: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn newest_anywhere(dir: &Path, depth: usize) -> Option<i64> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut newest: Option<i64> = None;
+pub fn scratch_dir(artifacts: &Path) -> PathBuf {
+    artifacts.join(SCRATCH_DIR)
+}
+
+pub fn ensure_scratch(artifacts: &Path) -> std::io::Result<PathBuf> {
+    let dir = scratch_dir(artifacts);
+    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::other(format!(
+            "{} is a symlink",
+            dir.display()
+        )));
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir)?;
+    Ok(dir)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Size {
+    pub bytes: u64,
+    pub files: u64,
+    pub scratch_bytes: u64,
+    pub newest: i64,
+}
+
+fn add_tree(dir: &Path, depth: usize, into: &mut Size) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        let at = if meta.is_dir() {
-            if depth >= 64 {
-                continue;
+        into.newest = into.newest.max(meta.modified().map_or(0, millis));
+        if kind.is_dir() {
+            if depth < MEASURE_DEPTH {
+                add_tree(&entry.path(), depth + 1, into);
             }
-            newest_anywhere(&entry.path(), depth + 1)
-        } else {
-            meta.modified().ok().map(millis)
-        };
-        newest = newest.max(at);
-    }
-    newest
-}
-
-fn last_used(dir: &Path) -> Option<SystemTime> {
-    if let Ok(stamp) = std::fs::metadata(dir.join(REMOVED_STAMP)) {
-        return stamp.modified().ok();
-    }
-    let newest = newest_anywhere(dir, 0);
-    let own = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
-    match (newest, own) {
-        (Some(ms), Some(own)) => {
-            Some(own.max(UNIX_EPOCH + Duration::from_millis(u64::try_from(ms).unwrap_or(0))))
-        }
-        (None, own) => own,
-        (Some(ms), None) => {
-            Some(UNIX_EPOCH + Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
+        } else if kind.is_file() {
+            into.bytes += meta.len();
+            into.files += 1;
         }
     }
 }
 
-pub fn prune(
-    state_dir: &Path,
-    exists: &dyn Fn(&str) -> bool,
-    now: SystemTime,
-    keep: Duration,
-) -> Vec<String> {
+pub fn measure(dir: &Path) -> Size {
+    let mut size = Size::default();
+    add_tree(dir, 0, &mut size);
+    let scratch = scratch_dir(dir);
+    if std::fs::symlink_metadata(&scratch).is_ok_and(|m| m.is_dir()) {
+        let mut inner = Size::default();
+        add_tree(&scratch, 1, &mut inner);
+        size.scratch_bytes = inner.bytes;
+    }
+    size
+}
+
+pub fn wipe_scratch(artifacts: &Path) -> std::io::Result<u64> {
+    let scratch = scratch_dir(artifacts);
+    let Ok(meta) = std::fs::symlink_metadata(&scratch) else {
+        return Ok(0);
+    };
+    if !meta.is_dir() {
+        std::fs::remove_file(&scratch)?;
+        return Ok(0);
+    }
+    let mut freed = Size::default();
+    add_tree(&scratch, 1, &mut freed);
+    std::fs::remove_dir_all(&scratch)?;
+    Ok(freed.bytes)
+}
+
+pub fn session_dirs(state_dir: &Path) -> Vec<String> {
     let root = state_dir.join(crate::reports::ARTIFACTS_DIR);
     let Ok(entries) = std::fs::read_dir(&root) else {
         return Vec::new();
     };
-    let mut pruned = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-        if !is_dir || !is_session_id(&name) || exists(&name) {
-            continue;
-        }
-        let dir = entry.path();
-        let old = last_used(&dir)
-            .and_then(|at| now.duration_since(at).ok())
-            .is_some_and(|age| age > keep);
-        if !old {
-            continue;
-        }
-        match std::fs::remove_dir_all(&dir) {
-            Ok(()) => pruned.push(name),
-            Err(e) => eprintln!("fw hub: artifacts of {name}: not pruned: {e}"),
-        }
-    }
-    pruned
+    let mut ids: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| is_session_id(name))
+        .collect();
+    ids.sort();
+    ids
 }
 
-pub fn spawn_pruner(hub: &std::sync::Arc<crate::hub::Hub>) {
-    let weak = std::sync::Arc::downgrade(hub);
-    let _ = std::thread::Builder::new()
-        .name("hub-artifacts".into())
-        .spawn(move || {
-            loop {
-                let Some(hub) = weak.upgrade() else {
-                    break;
-                };
-                let exists = |id: &str| hub.store().session(id).is_ok();
-                let pruned = prune(
-                    hub.state_dir(),
-                    &exists,
-                    SystemTime::now(),
-                    KEEP_AFTER_REMOVAL,
-                );
-                if !pruned.is_empty() {
-                    hub.log_hub_event(
-                        "artifacts.pruned",
-                        None,
-                        serde_json::json!({ "sessions": pruned }),
-                    );
-                }
-                drop(hub);
-                std::thread::sleep(PRUNE_EVERY);
-            }
-        });
+pub fn removed_name(dir: &Path) -> Option<String> {
+    let mut raw = std::fs::read(dir.join(REMOVED_STAMP)).ok()?;
+    raw.truncate(MAX_STAMP_BYTES);
+    let name = String::from_utf8_lossy(&raw).trim().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Held {
+    Live,
+    Removed,
+    Orphan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DirInfo {
+    pub id: String,
+    pub name: Option<String>,
+    pub held: Held,
+    #[serde(flatten)]
+    pub size: Size,
+    pub warn: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Sizes {
+    inner: Mutex<(HashMap<String, Size>, Option<i64>)>,
+}
+
+impl Sizes {
+    pub fn get(&self, id: &str) -> Option<Size> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .get(id)
+            .copied()
+    }
+
+    pub fn snapshot(&self) -> (HashMap<String, Size>, Option<i64>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn replace(&self, sizes: HashMap<String, Size>, at: i64) -> HashMap<String, Size> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.1 = Some(at);
+        std::mem::replace(&mut inner.0, sizes)
+    }
+
+    pub fn set(&self, id: &str, size: Option<Size>) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        match size {
+            Some(size) => inner.0.insert(id.to_owned(), size),
+            None => inner.0.remove(id),
+        };
+    }
+}
+
+pub fn measure_all(state_dir: &Path) -> HashMap<String, Size> {
+    session_dirs(state_dir)
+        .into_iter()
+        .map(|id| {
+            let size = measure(&crate::reports::artifacts_dir(state_dir, &id));
+            (id, size)
+        })
+        .collect()
+}
+
+pub fn now_millis() -> i64 {
+    millis(SystemTime::now())
+}
+
+pub fn crossed(old: &HashMap<String, Size>, new: &HashMap<String, Size>, warn: u64) -> Vec<String> {
+    let mut ids: Vec<String> = new
+        .iter()
+        .filter(|(id, size)| {
+            size.bytes > warn && old.get(*id).is_none_or(|before| before.bytes <= warn)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    ids.sort();
+    ids
 }
 
 #[cfg(test)]
@@ -211,13 +304,15 @@ mod tests {
     }
 
     #[test]
-    fn a_listing_is_newest_first_and_skips_dot_files() {
+    fn a_listing_is_newest_first_and_skips_dot_files_and_scratch() {
         let state = tempfile::tempdir().unwrap();
         let dir = crate::reports::ensure_artifacts_dir(state.path(), A).unwrap();
         std::fs::create_dir_all(dir.join("notes")).unwrap();
         std::fs::write(dir.join("review.md"), "abc").unwrap();
         std::fs::write(dir.join("notes/log.txt"), "hello").unwrap();
         std::fs::write(dir.join(REMOVED_STAMP), "").unwrap();
+        let scratch = ensure_scratch(&dir).unwrap();
+        std::fs::write(scratch.join("db.bin"), "0123456789").unwrap();
         set_old(&dir.join("review.md"), Duration::from_secs(60));
         let listing = list(&dir);
         let paths: Vec<&str> = listing.files.iter().map(|f| f.path.as_str()).collect();
@@ -230,62 +325,59 @@ mod tests {
     }
 
     #[test]
-    fn only_old_dirs_of_gone_sessions_are_pruned() {
+    fn a_measure_counts_everything_and_names_the_scratch_share() {
         let state = tempfile::tempdir().unwrap();
-        let month = Duration::from_secs(31 * 24 * 60 * 60);
-        for id in [A, B] {
-            let dir = crate::reports::ensure_artifacts_dir(state.path(), id).unwrap();
-            std::fs::write(dir.join("x.md"), "x").unwrap();
-            mark_removed(state.path(), id);
-        }
-        set_old(
-            &crate::reports::artifacts_dir(state.path(), A).join(REMOVED_STAMP),
-            month,
-        );
-        let live = "11111111111111111111111111111111";
-        let dir = crate::reports::ensure_artifacts_dir(state.path(), live).unwrap();
-        std::fs::write(dir.join("old.md"), "x").unwrap();
-        set_old(&dir.join("old.md"), month);
-        let archive = state
-            .path()
-            .join(crate::reports::ARTIFACTS_DIR)
-            .join("_archive");
-        std::fs::create_dir_all(&archive).unwrap();
-        set_old(&archive, month);
+        let dir = crate::reports::ensure_artifacts_dir(state.path(), A).unwrap();
+        std::fs::write(dir.join("review.md"), "abc").unwrap();
+        std::fs::create_dir_all(dir.join(".venv/lib")).unwrap();
+        std::fs::write(dir.join(".venv/lib/x.py"), "12").unwrap();
+        let scratch = ensure_scratch(&dir).unwrap();
+        std::fs::create_dir_all(scratch.join("ch/data")).unwrap();
+        std::fs::write(scratch.join("ch/data/part"), "0123456789").unwrap();
+        let size = measure(&dir);
+        assert_eq!((size.bytes, size.files, size.scratch_bytes), (15, 3, 10));
+        assert!(size.newest > 0);
+        assert_eq!(measure(&state.path().join("missing")), Size::default());
+    }
 
-        let exists = |id: &str| id == live;
-        let pruned = prune(state.path(), &exists, SystemTime::now(), KEEP_AFTER_REMOVAL);
-        assert_eq!(pruned, [A]);
-        assert!(!crate::reports::artifacts_dir(state.path(), A).exists());
-        assert!(crate::reports::artifacts_dir(state.path(), B).exists());
-        assert!(crate::reports::artifacts_dir(state.path(), live).exists());
-        assert!(archive.exists());
+    #[test]
+    fn wiping_scratch_frees_it_and_keeps_the_paperwork() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = crate::reports::ensure_artifacts_dir(state.path(), A).unwrap();
+        std::fs::write(dir.join("HANDOVER.txt"), "keep").unwrap();
+        assert_eq!(wipe_scratch(&dir).unwrap(), 0, "no scratch is no error");
+        let scratch = ensure_scratch(&dir).unwrap();
+        std::fs::create_dir_all(scratch.join("venv")).unwrap();
+        std::fs::write(scratch.join("venv/a"), "12345").unwrap();
+        assert_eq!(wipe_scratch(&dir).unwrap(), 5);
+        assert!(!scratch.exists());
+        assert!(dir.join("HANDOVER.txt").exists());
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_symlink_is_never_followed_or_pruned_through() {
+    fn a_symlink_is_never_followed_measured_or_wiped_through() {
         let state = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("keep.md"), "x").unwrap();
-        let month = Duration::from_secs(31 * 24 * 60 * 60);
         let root = state.path().join(crate::reports::ARTIFACTS_DIR);
         std::fs::create_dir_all(&root).unwrap();
         std::os::unix::fs::symlink(outside.path(), root.join(B)).unwrap();
         let dir = crate::reports::ensure_artifacts_dir(state.path(), A).unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.join("out")).unwrap();
-        std::fs::write(dir.join(REMOVED_STAMP), "").unwrap();
-        set_old(&dir.join(REMOVED_STAMP), month);
+        std::os::unix::fs::symlink(outside.path(), dir.join(SCRATCH_DIR)).unwrap();
         assert!(
             list(&dir).files.is_empty(),
             "a link is not listed or walked"
         );
-        let none = |_: &str| false;
+        assert_eq!(measure(&dir).bytes, 0);
         assert_eq!(
-            prune(state.path(), &none, SystemTime::now(), KEEP_AFTER_REMOVAL),
-            [A]
+            session_dirs(state.path()),
+            [A],
+            "a linked dir is no session dir"
         );
-        assert!(root.join(B).exists(), "the link is left alone");
+        assert!(ensure_scratch(&dir).is_err());
+        wipe_scratch(&dir).unwrap();
         assert!(
             outside.path().join("keep.md").exists(),
             "nothing outside is touched"
@@ -293,34 +385,18 @@ mod tests {
     }
 
     #[test]
-    fn an_orphan_written_only_in_a_dot_dir_is_young() {
+    fn a_removed_stamp_names_the_session_and_crossings_are_new_only() {
         let state = tempfile::tempdir().unwrap();
-        let month = Duration::from_secs(31 * 24 * 60 * 60);
         let dir = crate::reports::ensure_artifacts_dir(state.path(), A).unwrap();
-        std::fs::write(dir.join("old.md"), "x").unwrap();
-        set_old(&dir.join("old.md"), month);
-        std::fs::create_dir_all(dir.join(".cache")).unwrap();
-        std::fs::write(dir.join(".cache/fresh"), "x").unwrap();
-        set_old(&dir, month);
-        let none = |_: &str| false;
-        assert!(prune(state.path(), &none, SystemTime::now(), KEEP_AFTER_REMOVAL).is_empty());
-    }
-
-    #[test]
-    fn an_unstamped_orphan_ages_by_its_newest_file() {
-        let state = tempfile::tempdir().unwrap();
-        let month = Duration::from_secs(31 * 24 * 60 * 60);
-        let dir = crate::reports::ensure_artifacts_dir(state.path(), A).unwrap();
-        std::fs::write(dir.join("old.md"), "x").unwrap();
-        std::fs::write(dir.join("new.md"), "x").unwrap();
-        set_old(&dir.join("old.md"), month);
-        set_old(&dir, month);
-        let none = |_: &str| false;
-        assert!(prune(state.path(), &none, SystemTime::now(), KEEP_AFTER_REMOVAL).is_empty());
-        set_old(&dir.join("new.md"), month);
-        assert_eq!(
-            prune(state.path(), &none, SystemTime::now(), KEEP_AFTER_REMOVAL),
-            [A]
-        );
+        assert_eq!(removed_name(&dir), None);
+        mark_removed(state.path(), A, "claude 7");
+        assert_eq!(removed_name(&dir).as_deref(), Some("claude 7"));
+        let big = |bytes| Size {
+            bytes,
+            ..Size::default()
+        };
+        let old = HashMap::from([(A.to_owned(), big(20)), (B.to_owned(), big(5))]);
+        let new = HashMap::from([(A.to_owned(), big(30)), (B.to_owned(), big(11))]);
+        assert_eq!(crossed(&old, &new, 10), [B]);
     }
 }

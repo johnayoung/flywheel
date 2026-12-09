@@ -192,7 +192,16 @@ const inspector = (() => {
       );
     }
     const listing = artifactLists.get(key).listing;
-    if (!listing || !listing.count) return null;
+    const size = session.artifacts;
+    const fmtBytes = window.FwHubFmt.bytes;
+    const total = size
+      ? el("span", {
+        className: size.warn ? "insp-art-warn" : "muted",
+        textContent: `${fmtBytes(size.bytes)} in all${size.scratch_bytes ? ` (scratch ${fmtBytes(size.scratch_bytes)})` : ""}${size.warn ? ": large, keep bulk data in the project's store" : ""}`,
+        title: size.warn ? "Past artifacts.warn_size. Fleet > artifacts lists every dir and deletes one" : "Measured every 10 min",
+      })
+      : null;
+    if (!listing || !listing.count) return total;
     const links = listing.files.slice(0, ARTIFACTS_SHOWN).map((f) => el("a", {
       href: "#",
       className: "insp-artifact",
@@ -206,6 +215,8 @@ const inspector = (() => {
     }));
     const more = listing.count - links.length;
     return [
+      total,
+      total ? "; " : null,
       muted(`${window.FwHubFmt.plural(listing.count, "file")}, ${window.FwHubFmt.bytes(listing.bytes)}:`),
       " ",
       ...links.flatMap((a, i) => (i ? [", ", a] : [a])),

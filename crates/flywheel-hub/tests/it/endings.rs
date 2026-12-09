@@ -5334,6 +5334,40 @@ async fn a_sessions_artifacts_are_listed_readable_and_stamped_when_it_is_removed
         .await;
     assert_eq!(file["text"], "# Review of abc\nREADY\n", "{file}");
 
+    let scratch = std::path::PathBuf::from(&env["FLYWHEEL_SCRATCH"]);
+    assert_eq!(scratch, dir.join("scratch"));
+    std::fs::create_dir_all(scratch.join("clickhouse")).unwrap();
+    std::fs::write(scratch.join("clickhouse/part.bin"), vec![0u8; 4096]).unwrap();
+    let listed = hub
+        .get(&format!("/api/sessions/{}/artifacts", lead.id))
+        .await;
+    assert_eq!(listed["count"], 2, "scratch is not paperwork: {listed}");
+    let mine = |dirs: &Value| {
+        dirs["dirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == lead.id.as_str())
+            .cloned()
+    };
+    let row = mine(&hub.get("/api/artifacts").await).expect("the lead's dir is listed");
+    assert_eq!(row["held"], "live", "{row}");
+    assert_eq!(row["name"], "lead", "{row}");
+    assert!(row["scratch_bytes"].as_u64().unwrap() >= 4096, "{row}");
+    let (status, body) = hub
+        .call(
+            reqwest::Method::DELETE,
+            &format!("/api/artifacts/{}", lead.id),
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a live session's paperwork stays: {body}"
+    );
+    assert!(dir.join("review-abc.md").exists());
+
     let (status, _) = hub
         .call(
             reqwest::Method::DELETE,
@@ -5343,5 +5377,30 @@ async fn a_sessions_artifacts_are_listed_readable_and_stamped_when_it_is_removed
         .await;
     assert!(status.is_success());
     assert!(dir.join("review-abc.md").exists());
-    assert!(dir.join(flywheel_hub::artifacts::REMOVED_STAMP).exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.join(flywheel_hub::artifacts::REMOVED_STAMP)).unwrap(),
+        "lead"
+    );
+    for _ in 0..100 {
+        if !scratch.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!scratch.exists(), "a removed session's scratch is wiped");
+    let row = mine(&hub.get("/api/artifacts").await).expect("its paperwork is kept");
+    assert_eq!(
+        (&row["held"], &row["name"]),
+        (&json!("removed"), &json!("lead"))
+    );
+    let (status, body) = hub
+        .call(
+            reqwest::Method::DELETE,
+            &format!("/api/artifacts/{}", lead.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["scratch_only"], false, "{body}");
+    assert!(!dir.exists(), "the operator deleted it");
 }

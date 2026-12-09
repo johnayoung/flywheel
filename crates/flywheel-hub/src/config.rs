@@ -56,6 +56,14 @@ pub struct FileConfig {
     pub build_budget: BuildBudgetSection,
     #[serde(default)]
     pub build_sweep: BuildSweepSection,
+    #[serde(default)]
+    pub artifacts: ArtifactsSection,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactsSection {
+    pub warn_size: Option<SizeSetting>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -467,6 +475,7 @@ pub struct Effective {
     pub build_budget: crate::budget::BudgetConfig,
     pub build_sweep: crate::sweep::SweepConfig,
     pub build_sweep_roots: Vec<std::path::PathBuf>,
+    pub artifacts_warn_bytes: u64,
     sources: Vec<(&'static str, Source)>,
 }
 
@@ -533,6 +542,7 @@ pub const KEYS: &[(&str, Apply)] = &[
     ("build_sweep.merged_idle", Apply::Restart),
     ("build_sweep.stale_idle", Apply::Restart),
     ("build_sweep.roots", Apply::Restart),
+    ("artifacts.warn_size", Apply::Restart),
 ];
 
 impl Effective {
@@ -654,6 +664,7 @@ impl Effective {
                 json!(crate::share::format_ttl(self.build_sweep.stale_idle))
             }
             "build_sweep.roots" => json!(self.build_sweep_roots),
+            "artifacts.warn_size" => json!(crate::record::format_size(self.artifacts_warn_bytes)),
             _ => Value::Null,
         }
     }
@@ -1280,6 +1291,27 @@ pub fn resolve(
     };
     let build_sweep = resolve_sweep(&file.build_sweep, &mut sources, &mut errors);
     let build_sweep_roots = resolve_sweep_roots(&file.build_sweep, &mut sources, &mut errors);
+    let file_warn = file
+        .artifacts
+        .warn_size
+        .as_ref()
+        .and_then(|s| match s.bytes() {
+            Ok(0) => {
+                errors.push("artifacts.warn_size: must be more than 0".to_owned());
+                None
+            }
+            Ok(n) => Some(n),
+            Err(message) => {
+                errors.push(format!("artifacts.warn_size: {message}"));
+                None
+            }
+        });
+    let artifacts_warn_bytes = pick!(
+        "artifacts.warn_size",
+        None::<u64>,
+        file_warn,
+        crate::artifacts::DEFAULT_WARN_BYTES
+    );
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -1288,6 +1320,7 @@ pub fn resolve(
         build_budget,
         build_sweep,
         build_sweep_roots,
+        artifacts_warn_bytes,
         bind,
         port,
         public_urls,
@@ -1948,6 +1981,9 @@ low_watermark = 85
 merged_idle = "1d"
 stale_idle = "14d"
 roots = ["~/scratch"]      # also Cargo caches (CACHEDIR.TAG) under these
+
+[artifacts]
+warn_size = "5GiB"         # flag a session's dir past this
 "#;
 
 #[cfg(test)]

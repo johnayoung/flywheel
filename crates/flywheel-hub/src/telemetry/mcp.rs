@@ -207,11 +207,14 @@ one with end_session or mcp__flywheel__replace_session, never a shell kill. When
 (a decision, a rule, what not to do), call mcp__flywheel__record_ruling with their words: the hub \
 says it again after compaction and to your successor. Keep what only you know about the work \
 (decisions, what is in flight, next steps) with mcp__flywheel__save_state, the whole state each \
-time, instead of a notes file you append to. Everything you write that you do not mean to \
-commit (reviews, logs, notes, handoffs, drafts, command sheets, PoC scripts, scratch output) goes \
-in your artifacts dir ($FLYWHEEL_ARTIFACTS, outside every repo, kept by the hub), never in a repo \
-or a scratch folder of your own; only build output may live in a shared cache. Subagents you spawn \
-inside this session (not hub sessions) do not see this: name your artifacts dir in their briefs. \
+time, instead of a notes file you append to. Paperwork you do not mean to commit (reviews, \
+logs, notes, handoffs, drafts, command sheets, PoC scripts) goes in your artifacts dir \
+($FLYWHEEL_ARTIFACTS, outside every repo, kept by the hub), never in a repo. Throwaway data \
+(database instances, venvs, downloads, one-off builds) goes in your scratch dir ($FLYWHEEL_SCRATCH, \
+wiped when your session ends), never in a scratch folder of your own; only shared build output may \
+live in a shared cache, and bulk data belongs in the project's own store (its warehouse or \
+database), never in artifacts. Subagents you \
+spawn inside this session (not hub sessions) do not see this: name both dirs in their briefs. \
 Verify once: a worker (a session another session started or was given) \
 runs only scoped checks on what it changed; the full suite is its lead's, once per landing \
 (scripts check the role with `fw hub role`: exit 0 top-level, 1 worker); a session that lands work runs the full suite and one review (request_review) per \

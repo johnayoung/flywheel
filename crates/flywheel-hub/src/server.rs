@@ -184,6 +184,11 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
         .route("/api/log", get(log_api::read_log))
         .route("/api/budget", get(budget_api::get_budget))
         .route("/api/sweep", axum::routing::post(sweep_api::sweep))
+        .route("/api/artifacts", get(artifacts_api::dirs))
+        .route(
+            "/api/artifacts/{id}",
+            axum::routing::delete(artifacts_api::remove),
+        )
         .route(
             "/api/watches",
             get(watches_api::list_watches).post(watches_api::add_watch),

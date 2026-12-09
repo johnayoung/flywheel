@@ -23,6 +23,28 @@ pub(super) async fn artifacts(
     Ok(Json(listing).into_response())
 }
 
+pub(super) async fn dirs(State(app): State<AppState>) -> ApiResult<Response> {
+    let hub = Arc::clone(&app.hub);
+    let view = blocking(move || Ok(hub.artifact_dirs())).await?;
+    Ok(Json(view).into_response())
+}
+
+#[derive(Deserialize)]
+pub(super) struct RemoveQuery {
+    #[serde(default)]
+    scratch: bool,
+}
+
+pub(super) async fn remove(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    ApiQuery(query): ApiQuery<RemoveQuery>,
+) -> ApiResult<Response> {
+    let hub = Arc::clone(&app.hub);
+    let removed = blocking(move || hub.remove_artifacts(&id, query.scratch)).await?;
+    Ok(Json(removed).into_response())
+}
+
 #[derive(Deserialize)]
 pub(super) struct StateQuery {
     limit: Option<usize>,

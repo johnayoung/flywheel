@@ -3444,6 +3444,17 @@ async fn build_restart_a_reviewer_approved_minutes_later_is_not_stopped_while_it
     assert!(!failed, "{said}");
     let task = hub.wait_task(&id, 0, "in_review").await;
     assert_eq!(task["state"], "in_review", "{task}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !hub.view(&id).await["tasks"][0]["reason"]
+        .as_str()
+        .is_some_and(|r| r.contains("waiting for you to allow"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the reviewer's start never waited"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     SpecStore::new(&hub.dir.path().join("state"))
         .move_task(
             &id,
@@ -5878,6 +5889,13 @@ impl TestHub {
             sets => format!("{sets}, updated_at = 1"),
         };
         forge_task_row(&state_dir, id, STALE_TASK, &sets);
+        let telemetry =
+            rusqlite::Connection::open(state_dir.join(flywheel_hub::telemetry::store::DB_FILE))
+                .unwrap();
+        telemetry
+            .execute_batch("DELETE FROM sessions; DELETE FROM events;")
+            .unwrap();
+        drop(telemetry);
         let stored = SpecStore::new(&state_dir).tasks(id).unwrap();
         assert_eq!(stored[0].updated_at, 1, "{}", stale.case);
         let hub = TestHub::start_in(dir, false).await;
@@ -6046,11 +6064,39 @@ async fn stale_review(variant: &str) {
             "state = 'in_review', reason = NULL"
         }
         "reviewer never started" => "reviewer_id = NULL, start_id = NULL",
-        "reviewer start lost" => "reviewer_id = NULL, start_id = 'reviewer:lost-start'",
+        "reviewer start lost" | "reviewer start lost, under ask" => {
+            "reviewer_id = NULL, start_id = 'reviewer:lost-start'"
+        }
+        "reviewer start lost, under ask, spec session gone" => {
+            let spec_session = hub.view(&id).await["session"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            hub.hub.remove_session(&spec_session).unwrap();
+            "reviewer_id = NULL, start_id = 'reviewer:lost-start'"
+        }
         other => panic!("no review variant {other}"),
     };
-    let hub = hub.restart_stale(&id, &Stale::new(&case).sets(sets)).await;
+    let stale = Stale::new(&case).sets(sets);
+    let stale = if variant.contains("under ask") {
+        stale.ask()
+    } else {
+        stale
+    };
+    let hub = hub.restart_stale(&id, &stale).await;
     match variant {
+        "reviewer start lost, under ask" => {
+            let task = hub.stays(&id, &case, "in_review").await;
+            let reason = task["reason"].as_str().unwrap_or_default();
+            assert!(
+                reason.contains("waiting for you to allow the reviewer's start"),
+                "{case}: {task}"
+            );
+            assert!(task["reviewer"]["id"].is_null(), "{case}: {task}");
+        }
+        "reviewer start lost, under ask, spec session gone" => {
+            hub.stopped_saying(&id, &case, "no one can be asked").await;
+        }
         "reviewer at work" => {
             let task = hub.stays(&id, &case, "in_review").await;
             assert_eq!(task["reviewer"]["id"], rid.as_str(), "{case}: {task}");
@@ -6200,6 +6246,8 @@ async fn build_restart_every_task_state_moves_on_or_says_why_after_a_stale_resta
                     "READY recorded before the crash",
                     "reviewer never started",
                     "reviewer start lost",
+                    "reviewer start lost, under ask",
+                    "reviewer start lost, under ask, spec session gone",
                 ] {
                     stale_review(variant).await;
                 }

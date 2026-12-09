@@ -1158,3 +1158,70 @@ fn a_schema_9_specs_db_gains_the_move_triggers() {
     assert!(raw.is_err(), "the upgrade left specs without its trigger");
     assert_eq!(store.tasks(&id).unwrap()[0].state, Pending);
 }
+
+#[test]
+fn a_lost_reviewer_start_is_dropped_only_as_it_was_seen() {
+    use build::TaskState::*;
+    let dir = tempfile::tempdir().unwrap();
+    let store = SpecStore::new(dir.path());
+    let id = approved_spec(&store, dir.path(), &["t1", "t2"], 1);
+    assert!(
+        store
+            .move_task(&id, "t1", &[Pending], Building, None, 2)
+            .unwrap()
+    );
+    assert!(
+        store
+            .move_task(&id, "t1", &[Building], Review, None, 3)
+            .unwrap()
+    );
+    assert!(
+        store
+            .set_start(&id, "t1", Review, Some("reviewer:a"))
+            .unwrap()
+    );
+    assert!(!store.drop_lost_reviewer_start(&id, "t1", None).unwrap());
+    assert!(
+        !store
+            .drop_lost_reviewer_start(&id, "t1", Some("reviewer:b"))
+            .unwrap()
+    );
+    assert!(store.link_reviewer(&id, "t1", "r1", 4).unwrap());
+    assert!(!store.drop_lost_reviewer_start(&id, "t1", None).unwrap());
+    assert!(
+        !store
+            .drop_lost_reviewer_start(&id, "t1", Some("reviewer:a"))
+            .unwrap()
+    );
+    assert_eq!(
+        store.tasks(&id).unwrap()[0].reviewer_id.as_deref(),
+        Some("r1")
+    );
+    assert!(
+        store
+            .move_task(&id, "t2", &[Pending], Building, None, 2)
+            .unwrap()
+    );
+    assert!(
+        store
+            .move_task(&id, "t2", &[Building], Review, None, 3)
+            .unwrap()
+    );
+    assert!(
+        store
+            .set_start(&id, "t2", Review, Some("reviewer:a"))
+            .unwrap()
+    );
+    assert!(
+        store
+            .drop_lost_reviewer_start(&id, "t2", Some("reviewer:a"))
+            .unwrap()
+    );
+    assert_eq!(store.tasks(&id).unwrap()[1].start_id, None);
+    assert!(
+        !store
+            .drop_lost_reviewer_start(&id, "t2", Some("reviewer:a"))
+            .unwrap()
+    );
+    assert!(store.drop_lost_reviewer_start(&id, "t2", None).unwrap());
+}

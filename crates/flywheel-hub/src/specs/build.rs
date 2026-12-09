@@ -859,6 +859,18 @@ impl SpecStore {
         })
     }
 
+    pub fn drop_lost_reviewer_start(&self, id: &str, task: &str, seen: Option<&str>) -> Res<bool> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE spec_tasks SET start_id = NULL \
+                 WHERE spec_id = ?1 AND task_id = ?2 AND state = ?3 \
+                 AND reviewer_id IS NULL AND review_id IS NULL AND start_id IS ?4",
+                params![id, task, TaskState::Review, seen],
+            )
+            .map(|n| n > 0)
+        })
+    }
+
     pub fn set_review(
         &self,
         id: &str,

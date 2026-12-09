@@ -1792,7 +1792,11 @@ impl Hub {
                     if now - t.updated_at > START_GRACE_MS
                         && start.is_none_or(|s| !self.start_held(s)) =>
                 {
-                    if let Ok(record) = self.specs.get(spec) {
+                    let ours = self
+                        .specs
+                        .drop_lost_reviewer_start(spec, &t.task_id, start)
+                        .is_ok_and(|taken| taken);
+                    if ours && let Ok(record) = self.specs.get(spec) {
                         self.open_reviewer(&record.spec, t);
                         self.emit(HubEvent::Sessions);
                     }

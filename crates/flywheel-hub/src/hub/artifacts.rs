@@ -1,5 +1,5 @@
 use super::{Hub, HubError, HubEvent};
-use crate::artifacts::{self, DirInfo, Held, Size};
+use crate::artifacts::{self, DirInfo, Entry, Held, Size};
 use crate::state::StateError;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -26,7 +26,16 @@ pub struct ArtifactsRemoved {
     pub id: String,
     pub name: Option<String>,
     pub scratch_only: bool,
+    pub path: Option<String>,
     pub freed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtifactsDirView {
+    #[serde(flatten)]
+    pub info: DirInfo,
+    pub dir: PathBuf,
+    pub entries: Vec<Entry>,
 }
 
 impl Hub {
@@ -148,13 +157,9 @@ impl Hub {
         }
     }
 
-    pub fn remove_artifacts(
-        &self,
-        query: &str,
-        scratch_only: bool,
-    ) -> Result<ArtifactsRemoved, HubError> {
+    fn find_artifacts_dir(&self, query: &str) -> Result<DirInfo, HubError> {
         let view = self.artifact_dirs();
-        let found = crate::script::find_by(
+        Ok(crate::script::find_by(
             &view.dirs,
             |d| (d.id.as_str(), d.name.as_deref().unwrap_or("")),
             query,
@@ -162,7 +167,67 @@ impl Hub {
         )
         .map_err(StateError::Invalid)?
         .cloned()
-        .ok_or_else(|| StateError::NotFound(format!("artifacts dir {query:?}")))?;
+        .ok_or_else(|| StateError::NotFound(format!("artifacts dir {query:?}")))?)
+    }
+
+    pub fn artifacts_dir_view(&self, query: &str) -> Result<ArtifactsDirView, HubError> {
+        let info = self.find_artifacts_dir(query)?;
+        let dir = crate::reports::artifacts_dir(self.state_dir(), &info.id);
+        let entries = artifacts::entries(&dir)
+            .map_err(|e| StateError::Conflict(format!("artifacts dir {}: {e}", info.id)))?;
+        Ok(ArtifactsDirView { info, dir, entries })
+    }
+
+    pub fn remove_artifact_path(
+        &self,
+        query: &str,
+        rel: &str,
+    ) -> Result<ArtifactsRemoved, HubError> {
+        let found = self.find_artifacts_dir(query)?;
+        let label = found.name.clone().unwrap_or_else(|| found.id.clone());
+        if found.held == Held::Live {
+            return Err(StateError::Conflict(format!(
+                "session {label} is still on the hub and may read its artifacts: close it \
+                 first, or remove only its scratch"
+            ))
+            .into());
+        }
+        let dir = crate::reports::artifacts_dir(self.state_dir(), &found.id);
+        let target = artifacts::confined(&dir, rel)
+            .map_err(|e| StateError::Invalid(format!("artifacts of {label}: {e}")))?;
+        let freed = artifacts::delete_path(&target)
+            .map_err(|e| StateError::Conflict(format!("artifacts of {label}: {rel}: {e}")))?;
+        self.artifact_sizes
+            .set(&found.id, Some(artifacts::measure(&dir)));
+        let path = target
+            .strip_prefix(&dir)
+            .map_or_else(|_| rel.to_owned(), |p| p.to_string_lossy().into_owned());
+        self.log_hub_event(
+            "artifacts.removed",
+            None,
+            serde_json::json!({
+                "id": found.id,
+                "name": found.name,
+                "path": path,
+                "freed_bytes": freed,
+            }),
+        );
+        self.emit(HubEvent::Sessions);
+        Ok(ArtifactsRemoved {
+            id: found.id,
+            name: found.name,
+            scratch_only: false,
+            path: Some(path),
+            freed_bytes: freed,
+        })
+    }
+
+    pub fn remove_artifacts(
+        &self,
+        query: &str,
+        scratch_only: bool,
+    ) -> Result<ArtifactsRemoved, HubError> {
+        let found = self.find_artifacts_dir(query)?;
         let label = found.name.clone().unwrap_or_else(|| found.id.clone());
         if found.held == Held::Live && !scratch_only {
             return Err(StateError::Conflict(format!(
@@ -203,6 +268,7 @@ impl Hub {
             id: found.id,
             name: found.name,
             scratch_only,
+            path: None,
             freed_bytes: freed,
         })
     }

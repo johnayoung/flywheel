@@ -102,8 +102,8 @@ fw hub insights [--hours N] [--project NAME] [--host HUB_ID] [--json] {where}
 fw hub budget [--json] {where}  # build slots in use, by session; machine pressure; disks; other hubs
 fw hub sweep [--dry-run] [--all] [--json] {where}  # delete idle worktrees' target/
 fw hub sweep --keep PATH [--until TIME]  # write PATH/.fw-keep-build
-fw hub artifacts ls [--json] {where}  # largest first
-fw hub artifacts rm DIR... [--scratch] [--json] {where}  # live: --scratch only
+fw hub artifacts ls [DIR] [--json] {where}  # largest first; DIR: its contents
+fw hub artifacts rm DIR... [--scratch | --path SUBPATH...] [--json] {where}  # live: --scratch only; --path: one ended DIR, confined
 fw hub capture install [--settings FILE]  # outside runs report
 fw hub capture uninstall [--settings FILE]
 fw hub capture status [--settings FILE]

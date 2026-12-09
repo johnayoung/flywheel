@@ -23,6 +23,15 @@ pub(super) async fn artifacts(
     Ok(Json(listing).into_response())
 }
 
+pub(super) async fn dir(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let hub = Arc::clone(&app.hub);
+    let view = blocking(move || hub.artifacts_dir_view(&id)).await?;
+    Ok(Json(view).into_response())
+}
+
 pub(super) async fn dirs(State(app): State<AppState>) -> ApiResult<Response> {
     let hub = Arc::clone(&app.hub);
     let view = blocking(move || Ok(hub.artifact_dirs())).await?;
@@ -33,6 +42,7 @@ pub(super) async fn dirs(State(app): State<AppState>) -> ApiResult<Response> {
 pub(super) struct RemoveQuery {
     #[serde(default)]
     scratch: bool,
+    path: Option<String>,
 }
 
 pub(super) async fn remove(
@@ -41,7 +51,15 @@ pub(super) async fn remove(
     ApiQuery(query): ApiQuery<RemoveQuery>,
 ) -> ApiResult<Response> {
     let hub = Arc::clone(&app.hub);
-    let removed = blocking(move || hub.remove_artifacts(&id, query.scratch)).await?;
+    let removed = blocking(move || match query.path {
+        Some(_) if query.scratch => Err(crate::state::StateError::Invalid(
+            "delete the scratch or a path, not both".into(),
+        )
+        .into()),
+        Some(path) => hub.remove_artifact_path(&id, &path),
+        None => hub.remove_artifacts(&id, query.scratch),
+    })
+    .await?;
     Ok(Json(removed).into_response())
 }
 

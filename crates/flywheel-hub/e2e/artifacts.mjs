@@ -150,6 +150,11 @@ try {
   await opener.waitFor({ timeout: 15000 })
     .then(() => check(true, "the fleet header shows the artifacts total"))
     .catch(async () => check(false, `the fleet header shows the artifacts total (${await page.locator("#fl-budget").textContent()})`));
+  const orphanId = "b71c2e32b71c2e32b71c2e32b71c2e32";
+  const orphan = path.join(path.dirname(dir), orphanId);
+  fs.mkdirSync(path.join(orphan, "tape", "day1"), { recursive: true });
+  fs.writeFileSync(path.join(orphan, "tape", "day1", "a.bin"), Buffer.alloc(200000));
+  fs.writeFileSync(path.join(orphan, "RESULT-1.txt"), "READY\n");
   await opener.click();
   const artRow = page.locator("#art-list li", { hasText: "lead" });
   await artRow.waitFor({ timeout: 10000 });
@@ -163,6 +168,26 @@ try {
   await page.waitForFunction(() => !/Delete scratch/.test(document.querySelector("#art-list")?.textContent || ""), null, { timeout: 10000 })
     .then(() => check(true, "the list redraws without the scratch"))
     .catch(async () => check(false, `the list redraws without the scratch (${await page.locator("#art-list").textContent()})`));
+
+  const orphanRow = page.locator("#art-list > li", { hasText: "b71c2e32" });
+  await orphanRow.locator("button", { hasText: "Contents" }).click();
+  const tapeRow = orphanRow.locator(".art-entry", { hasText: "tape/" });
+  await tapeRow.waitFor({ timeout: 10000 })
+    .then(() => check(true, "Contents lists an ended dir's entries"))
+    .catch(async () => check(false, `Contents lists an ended dir's entries (${await orphanRow.textContent()})`));
+  check(await orphanRow.locator(".art-entry", { hasText: "RESULT-1.txt" }).count() === 1, "its paperwork is listed beside the data");
+  await page.screenshot({ path: path.join(out, "artifacts-contents.png") });
+  await tapeRow.locator("button", { hasText: "Delete" }).click();
+  await page.locator("#confirm-ok").click();
+  for (let i = 0; fs.existsSync(path.join(orphan, "tape")) && i < 100; i++) await sleep(100);
+  check(!fs.existsSync(path.join(orphan, "tape")) && fs.existsSync(path.join(orphan, "RESULT-1.txt")), "Delete on an entry removes only it");
+  await page.waitForFunction(() => {
+    const row = [...document.querySelectorAll("#art-list > li")].find((li) => /b71c2e32/.test(li.textContent));
+    return row && !/tape\//.test(row.textContent) && /RESULT-1\.txt/.test(row.textContent);
+  }, null, { timeout: 10000 })
+    .then(() => check(true, "the contents redraw without it, still open"))
+    .catch(async () => check(false, `the contents redraw without it, still open (${await page.locator("#art-list").textContent()})`));
+  await page.screenshot({ path: path.join(out, "artifacts-contents-after.png") });
 } catch (err) {
   failures.push(String(err && err.stack || err));
   console.log(`FAIL ${err && err.stack || err}`);

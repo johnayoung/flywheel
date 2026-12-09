@@ -187,7 +187,7 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
         .route("/api/artifacts", get(artifacts_api::dirs))
         .route(
             "/api/artifacts/{id}",
-            axum::routing::delete(artifacts_api::remove),
+            get(artifacts_api::dir).delete(artifacts_api::remove),
         )
         .route(
             "/api/watches",

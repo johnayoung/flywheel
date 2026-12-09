@@ -5418,7 +5418,15 @@ async fn a_sessions_artifacts_are_listed_readable_and_stamped_when_it_is_removed
         StatusCode::CONFLICT,
         "a live session's paperwork stays: {body}"
     );
-    assert!(dir.join("review-abc.md").exists());
+    let (status, body) = hub
+        .call(
+            reqwest::Method::DELETE,
+            &format!("/api/artifacts/{}?path=notes", lead.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "only --scratch: {body}");
+    assert!(dir.join("review-abc.md").exists() && dir.join("notes").exists());
     let (status, body) = hub
         .call(
             reqwest::Method::DELETE,
@@ -5459,6 +5467,42 @@ async fn a_sessions_artifacts_are_listed_readable_and_stamped_when_it_is_removed
         (&row["held"], &row["name"]),
         (&json!("removed"), &json!("lead"))
     );
+    let inside = hub.get(&format!("/api/artifacts/{}", lead.id)).await;
+    let names: Vec<&str> = inside["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"notes") && names.contains(&"review-abc.md"),
+        "{inside}"
+    );
+    assert!(!names.contains(&".removed"), "{inside}");
+    for (query, want) in [
+        ("path=..%2Fx", StatusCode::BAD_REQUEST),
+        ("path=%2Fetc", StatusCode::BAD_REQUEST),
+        ("path=notes&scratch=true", StatusCode::BAD_REQUEST),
+    ] {
+        let (status, body) = hub
+            .call(
+                reqwest::Method::DELETE,
+                &format!("/api/artifacts/{}?{query}", lead.id),
+                None,
+            )
+            .await;
+        assert_eq!(status, want, "{query}: {body}");
+    }
+    let (status, body) = hub
+        .call(
+            reqwest::Method::DELETE,
+            &format!("/api/artifacts/{}?path=notes", lead.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["path"], "notes", "{body}");
+    assert!(!dir.join("notes").exists() && dir.join("review-abc.md").exists());
     let (status, body) = hub
         .call(
             reqwest::Method::DELETE,

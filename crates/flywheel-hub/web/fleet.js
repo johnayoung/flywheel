@@ -1170,6 +1170,59 @@ window.FwHubFleet = function (ctx) {
     const error = $("#art-error");
     const bytes = (n) => window.FwHubFmt.bytes(n);
     const HELD = { live: "on the hub", removed: "session removed", orphan: "no session" };
+    const opened = new Map();
+
+    async function remove(d, label, query, done) {
+      try {
+        await rawApi("DELETE", `/api/artifacts/${encodeURIComponent(d.id)}${query}`);
+        error.textContent = "";
+      } catch (e) {
+        error.textContent = `${label}: ${e.message}`;
+      }
+      if (done) await done();
+      load();
+      loadBudget();
+    }
+
+    async function loadInside(d) {
+      try {
+        const view = await rawApi("GET", `/api/artifacts/${encodeURIComponent(d.id)}`);
+        opened.set(d.id, view.entries);
+      } catch (e) {
+        opened.set(d.id, e.message);
+      }
+    }
+
+    function inside(d, label) {
+      const entries = opened.get(d.id);
+      if (entries === undefined) return null;
+      const items = typeof entries === "string"
+        ? [el("li", { className: "machine-none machine-err", textContent: entries })]
+        : entries.length
+          ? entries.map((e) => {
+              const name = `${e.path}${e.kind === "dir" ? "/" : ""}`;
+              const facts = e.kind === "link"
+                ? "symlink, not followed"
+                : `${bytes(e.bytes)}${e.kind === "dir" ? ` in ${plural(e.files, "file")}` : ""}`;
+              const drop = async () => {
+                const ok = await confirmDialog({
+                  kicker: "artifacts",
+                  title: `Delete ${name} of ${label}?`,
+                  body: `${facts}. The rest of the dir stays. This cannot be undone.`,
+                  ok: "Delete",
+                });
+                if (ok) await remove(d, label, `?path=${encodeURIComponent(e.path)}`, () => loadInside(d));
+              };
+              return el(
+                "li",
+                { className: "art-entry" },
+                el("span", { className: "machine-row-text" }, el("b", { textContent: name }), el("small", { textContent: facts })),
+                el("button", { type: "button", className: "slab ghost danger", textContent: "Delete", title: `Delete only ${name}`, onclick: drop }),
+              );
+            })
+          : [el("li", { className: "machine-none", textContent: "Empty." })];
+      return el("ol", { className: "art-entries", "aria-label": `Inside ${label}` }, ...items);
+    }
 
     function row(d) {
       const label = d.name || d.id.slice(0, 8);
@@ -1190,14 +1243,13 @@ window.FwHubFleet = function (ctx) {
           ok: "Delete",
         });
         if (!ok) return;
-        try {
-          await rawApi("DELETE", `/api/artifacts/${encodeURIComponent(d.id)}${scratch ? "?scratch=true" : ""}`);
-          error.textContent = "";
-        } catch (e) {
-          error.textContent = `${label}: ${e.message}`;
-        }
+        if (!scratch) opened.delete(d.id);
+        await remove(d, label, scratch ? "?scratch=true" : "");
+      };
+      const toggle = async () => {
+        if (opened.has(d.id)) opened.delete(d.id);
+        else await loadInside(d);
         load();
-        loadBudget();
       };
       return el(
         "li",
@@ -1217,8 +1269,19 @@ window.FwHubFleet = function (ctx) {
             : null,
           d.held === "live"
             ? null
+            : el("button", {
+                type: "button",
+                className: "slab ghost",
+                textContent: "Contents",
+                title: "Delete single files or folders, keeping the rest",
+                "aria-expanded": opened.has(d.id) ? "true" : "false",
+                onclick: toggle,
+              }),
+          d.held === "live"
+            ? null
             : el("button", { type: "button", className: "slab ghost danger", textContent: "Delete", onclick: drop(false) }),
         ),
+        d.held === "live" ? null : inside(d, label),
       );
     }
 
@@ -1240,6 +1303,7 @@ window.FwHubFleet = function (ctx) {
     return {
       open() {
         error.textContent = "";
+        opened.clear();
         if (!sheet.open) sheet.showModal();
         load();
       },

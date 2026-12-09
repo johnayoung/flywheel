@@ -206,10 +206,10 @@ Behaviour: [hub-workflows](workflows.md#permissions). `?folder=` (absolute, in a
 | POST | `/api/machines/{name}/test` | ok, latency, its `whoami` or error |
 | any | `/m/{name}/{*rest}` | proxy to machine `name`'s API and sockets |
 | GET | `/api/events[?client=ID&after=CURSOR]` | events WebSocket (below) |
-| GET | `/api/budget` | `fw hub budget --json` |
-| POST | `/api/sweep` | `{"all"?,"dry_run"?}`: `fw hub sweep --json` |
-| GET | `/api/artifacts` | `fw hub artifacts ls --json` |
-| DELETE | `/api/artifacts/{id}?scratch=` | `fw hub artifacts rm` |
+| GET | `/api/budget` | `budget --json` |
+| POST | `/api/sweep` | `{"all"?,"dry_run"?}`: `sweep --json` |
+| GET | `/api/artifacts` | `artifacts ls --json` |
+| GET / DELETE | `/api/artifacts/{id}[?scratch=\|path=]` | `artifacts ls DIR` / `rm` |
 | GET | `/api/log` | `after`, `filter`, `session`, `ws`, `state`, `kind`, `label`, `host`, `limit`, `wait` (s) -> `events` (`cursor`, `kind`, `state`?, `body`), `cursor`, `more`; 400 foreign cursor |
 
 ## Pages (no `/api`)

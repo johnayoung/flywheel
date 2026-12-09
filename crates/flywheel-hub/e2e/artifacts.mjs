@@ -157,8 +157,9 @@ try {
   await page.screenshot({ path: path.join(out, "artifacts-dialog.png") });
   await artRow.locator("button", { hasText: "Delete scratch" }).click();
   await page.locator("#confirm-ok").click();
-  for (let i = 0; fs.existsSync(scratch) && i < 100; i++) await sleep(100);
-  check(!fs.existsSync(scratch) && fs.existsSync(path.join(dir, "review-abc.md")), "Delete scratch wipes only the scratch");
+  const emptied = () => fs.existsSync(scratch) && fs.readdirSync(scratch).length === 0;
+  for (let i = 0; !emptied() && i < 100; i++) await sleep(100);
+  check(emptied() && fs.existsSync(path.join(dir, "review-abc.md")), "Delete scratch empties only the scratch");
   await page.waitForFunction(() => !/Delete scratch/.test(document.querySelector("#art-list")?.textContent || ""), null, { timeout: 10000 })
     .then(() => check(true, "the list redraws without the scratch"))
     .catch(async () => check(false, `the list redraws without the scratch (${await page.locator("#art-list").textContent()})`));

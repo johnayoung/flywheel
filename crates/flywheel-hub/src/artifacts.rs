@@ -106,7 +106,27 @@ pub fn scratch_dir(artifacts: &Path) -> PathBuf {
     artifacts.join(SCRATCH_DIR)
 }
 
+pub fn real_dir(dir: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::other(format!(
+            "{} is a symlink",
+            dir.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 pub fn ensure_scratch(artifacts: &Path) -> std::io::Result<PathBuf> {
+    if std::fs::symlink_metadata(artifacts).is_ok() {
+        real_dir(artifacts)?;
+    }
     let dir = scratch_dir(artifacts);
     if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(std::io::Error::other(format!(
@@ -133,11 +153,23 @@ pub struct Size {
     pub newest: i64,
 }
 
+fn is_bookkeeping(name: &str) -> bool {
+    name == REMOVED_STAMP || name.starts_with(WIPING_PREFIX)
+}
+
 fn add_tree(dir: &Path, depth: usize, into: &mut Size) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if depth == 0
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(WIPING_PREFIX)
+        {
+            continue;
+        }
         let Ok(kind) = entry.file_type() else {
             continue;
         };
@@ -169,6 +201,10 @@ pub fn measure(dir: &Path) -> Size {
 }
 
 pub fn detach_scratch(artifacts: &Path) -> std::io::Result<Option<PathBuf>> {
+    match real_dir(artifacts) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    }
     let scratch = scratch_dir(artifacts);
     let Ok(meta) = std::fs::symlink_metadata(&scratch) else {
         return Ok(None);
@@ -215,6 +251,104 @@ pub fn finish_wipes(state_dir: &Path) {
                 eprintln!("fw hub: scratch of {id}: not wiped: {e}");
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryKind {
+    Dir,
+    File,
+    Link,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Entry {
+    pub path: String,
+    pub kind: EntryKind,
+    pub bytes: u64,
+    pub files: u64,
+}
+
+pub fn entries(dir: &Path) -> std::io::Result<Vec<Entry>> {
+    real_dir(dir)?;
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_bookkeeping(&name) {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let (kind, bytes, files) = if kind.is_symlink() {
+            (EntryKind::Link, 0, 0)
+        } else if kind.is_dir() {
+            let mut size = Size::default();
+            add_tree(&entry.path(), 1, &mut size);
+            (EntryKind::Dir, size.bytes, size.files)
+        } else {
+            let bytes = entry.metadata().map_or(0, |m| m.len());
+            (EntryKind::File, bytes, 1)
+        };
+        out.push(Entry {
+            path: name,
+            kind,
+            bytes,
+            files,
+        });
+    }
+    out.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    Ok(out)
+}
+
+pub fn confined(dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    let mut parts = Vec::new();
+    for part in Path::new(rel.trim()).components() {
+        match part {
+            std::path::Component::Normal(name) => parts.push(name),
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "{rel:?} leaves the dir: give a path relative to it, without `..`"
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err("name a path inside the dir".to_owned());
+    }
+    if let [only] = parts[..]
+        && is_bookkeeping(&only.to_string_lossy())
+    {
+        return Err(format!("{rel:?} is the hub's bookkeeping, not paperwork"));
+    }
+    real_dir(dir).map_err(|e| e.to_string())?;
+    let mut at = dir.to_path_buf();
+    for (n, name) in parts.iter().enumerate() {
+        at.push(name);
+        let meta = std::fs::symlink_metadata(&at)
+            .map_err(|_| format!("{rel:?}: no such path in the dir"))?;
+        if n + 1 < parts.len() && !meta.is_dir() {
+            return Err(format!(
+                "{rel:?}: {} is not a directory in the dir (a symlink is never followed)",
+                Path::new(name).display()
+            ));
+        }
+    }
+    Ok(at)
+}
+
+pub fn delete_path(target: &Path) -> std::io::Result<u64> {
+    let meta = std::fs::symlink_metadata(target)?;
+    if meta.is_dir() {
+        let mut size = Size::default();
+        add_tree(target, 1, &mut size);
+        std::fs::remove_dir_all(target)?;
+        Ok(size.bytes)
+    } else {
+        std::fs::remove_file(target)?;
+        Ok(if meta.is_file() { meta.len() } else { 0 })
     }
 }
 
@@ -428,6 +562,93 @@ mod tests {
             outside.path().join("keep.md").exists(),
             "nothing outside is touched"
         );
+    }
+
+    #[test]
+    fn a_measure_leaves_out_scratch_already_moved_aside() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = crate::reports::ensure_artifacts_dir(state.path(), A).unwrap();
+        std::fs::write(dir.join("review.md"), "abc").unwrap();
+        let scratch = ensure_scratch(&dir).unwrap();
+        std::fs::write(scratch.join("db"), "0123456789").unwrap();
+        assert_eq!(measure(&dir).bytes, 13);
+        let parked = detach_scratch(&dir).unwrap().unwrap();
+        assert!(parked.join("db").exists());
+        let size = measure(&dir);
+        assert_eq!((size.bytes, size.files, size.scratch_bytes), (3, 1, 0));
+        assert!(
+            entries(&dir).unwrap().iter().all(|e| e.path == "review.md"),
+            "a parked wipe is not offered for deletion"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_artifacts_dir_is_never_wiped_through() {
+        let state = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(outside.path().join(SCRATCH_DIR)).unwrap();
+        std::fs::write(outside.path().join(SCRATCH_DIR).join("keep"), "x").unwrap();
+        let root = state.path().join(crate::reports::ARTIFACTS_DIR);
+        std::fs::create_dir_all(&root).unwrap();
+        let linked = root.join(A);
+        std::os::unix::fs::symlink(outside.path(), &linked).unwrap();
+        assert!(wipe_scratch(&linked).is_err());
+        assert!(detach_scratch(&linked).is_err());
+        assert!(ensure_scratch(&linked).is_err());
+        assert!(entries(&linked).is_err());
+        assert!(confined(&linked, "scratch").is_err());
+        assert!(outside.path().join(SCRATCH_DIR).join("keep").exists());
+        assert_eq!(
+            wipe_scratch(&root.join(B)).unwrap(),
+            0,
+            "a missing dir is no error"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_delete_stays_inside_the_dir() {
+        let state = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep.md"), "x").unwrap();
+        let dir = crate::reports::ensure_artifacts_dir(state.path(), A).unwrap();
+        std::fs::create_dir_all(dir.join("tape/day1")).unwrap();
+        std::fs::write(dir.join("tape/day1/a.bin"), "0123456789").unwrap();
+        std::fs::write(dir.join("RESULT-1.txt"), "ok").unwrap();
+        std::fs::write(dir.join(REMOVED_STAMP), "claude 1").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.join("out")).unwrap();
+        let got = entries(&dir).unwrap();
+        let got: Vec<(&str, EntryKind, u64)> = got
+            .iter()
+            .map(|e| (e.path.as_str(), e.kind, e.bytes))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("tape", EntryKind::Dir, 10),
+                ("RESULT-1.txt", EntryKind::File, 2),
+                ("out", EntryKind::Link, 0)
+            ]
+        );
+        for bad in [
+            "",
+            ".",
+            "../x",
+            "/etc",
+            "tape/../../x",
+            "out/keep.md",
+            REMOVED_STAMP,
+            "nope",
+        ] {
+            assert!(confined(&dir, bad).is_err(), "{bad:?} refused");
+        }
+        let target = confined(&dir, "./tape/day1").unwrap();
+        assert_eq!(delete_path(&target).unwrap(), 10);
+        assert!(dir.join("tape").is_dir() && !dir.join("tape/day1").exists());
+        assert_eq!(delete_path(&confined(&dir, "out").unwrap()).unwrap(), 0);
+        assert!(!dir.join("out").exists() && outside.path().join("keep.md").exists());
+        assert!(dir.join("RESULT-1.txt").exists());
     }
 
     #[test]

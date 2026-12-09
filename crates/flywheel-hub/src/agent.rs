@@ -273,19 +273,8 @@ pub fn claude_settings(wiring: &ClaudeWiring<'_>) -> serde_json::Value {
         settings["statusLine"] = line;
     }
     if wiring.hub_url.is_some() {
-        settings["permissions"] = serde_json::json!({ "allow": [
-            crate::telemetry::claude::PROGRESS_TOOL,
-            crate::telemetry::claude::ASK_TOOL,
-            crate::telemetry::claude::HANDOFF_TOOL,
-            crate::telemetry::claude::LIST_TOOL,
-            crate::telemetry::claude::START_TOOL,
-            crate::telemetry::claude::STATUS_TOOL,
-            crate::telemetry::claude::END_TOOL,
-            crate::telemetry::claude::REPLACE_TOOL,
-            crate::telemetry::claude::QUEUED_TOOL,
-            crate::telemetry::claude::CANCEL_TOOL,
-            crate::telemetry::claude::GIVE_TOOL,
-        ] });
+        settings["permissions"] =
+            serde_json::json!({ "allow": crate::telemetry::mcp::qualified_tools() });
     }
     if let Some(dir) = wiring.artifacts {
         settings["permissions"]["additionalDirectories"] =
@@ -1174,21 +1163,25 @@ mod tests {
         assert_eq!(args[6], "--append-system-prompt");
         assert_eq!(
             settings["permissions"]["allow"],
-            serde_json::json!([
-                "mcp__flywheel__report_progress",
-                "mcp__flywheel__ask_operator",
-                "mcp__flywheel__handoff",
-                "mcp__flywheel__list_sessions",
-                "mcp__flywheel__start_session",
-                "mcp__flywheel__session_status",
-                "mcp__flywheel__end_session",
-                "mcp__flywheel__replace_session",
-                "mcp__flywheel__queued_messages",
-                "mcp__flywheel__cancel_message",
-                "mcp__flywheel__give_session"
-            ]),
+            serde_json::json!(crate::telemetry::mcp::qualified_tools()),
             "the hub's tools never prompt"
         );
+        for tool in [
+            "mcp__flywheel__record_review",
+            "mcp__flywheel__record_ruling",
+            "mcp__flywheel__message_session",
+            "mcp__flywheel__save_state",
+            "mcp__flywheel__watch",
+        ] {
+            assert!(
+                settings["permissions"]["allow"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t == tool),
+                "{tool} goes to no classifier"
+            );
+        }
         let commands = claude_settings(&ClaudeWiring {
             http_hooks: false,
             ..wiring

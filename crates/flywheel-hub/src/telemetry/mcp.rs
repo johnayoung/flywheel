@@ -30,6 +30,43 @@ pub const SPEC_DRAFT_TOOL: &str = "spec_draft";
 pub const BUILD_REPORT_TOOL: &str = "build_report";
 pub const SPEC_REVIEW_TOOL: &str = "spec_review";
 
+pub const TOOLS: &[&str] = &[
+    TOOL,
+    ASK_TOOL,
+    HANDOFF_TOOL,
+    LIST_TOOL,
+    MESSAGE_TOOL,
+    START_TOOL,
+    STATUS_TOOL,
+    END_TOOL,
+    REPLACE_TOOL,
+    QUEUED_TOOL,
+    CANCEL_TOOL,
+    GIVE_TOOL,
+    LABEL_TOOL,
+    RULING_TOOL,
+    STATE_TOOL,
+    WATCH_TOOL,
+    UNWATCH_TOOL,
+    LEASE_TOOL,
+    RECORD_REVIEW_TOOL,
+    REQUEST_REVIEW_TOOL,
+    CHECK_REVIEWED_TOOL,
+    ADOPT_TOOL,
+    SPEC_START_TOOL,
+    SPEC_ASK_TOOL,
+    SPEC_DRAFT_TOOL,
+    BUILD_REPORT_TOOL,
+    SPEC_REVIEW_TOOL,
+];
+
+pub fn qualified_tools() -> Vec<String> {
+    TOOLS
+        .iter()
+        .map(|tool| format!("mcp__{SERVER_NAME}__{tool}"))
+        .collect()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LeaseArgs {
     pub action: String,
@@ -624,7 +661,7 @@ fn ruling_tool() -> Value {
             "properties": {
                 "text": { "type": "string", "description": "The operator's ruling, in their words." },
                 "topic": { "type": "string", "description": "Optional: a short key (schema, merge:phase-2); replaces your ruling on it." },
-                "note": { "type": "string", "description": "Optional: one line of your own on what it means for the work." },
+                "note": { "type": "string", "description": format!("Optional: one line of your own on what it means for the work, at most {} characters; the hub joins lines and shortens a longer note.", crate::rulings::MAX_NOTE_CHARS) },
                 "retire": { "type": "string", "description": "Optional, instead of text: the id (r3) or topic of a ruling that no longer holds." }
             }
         }
@@ -1914,36 +1951,8 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(
-            names,
-            [
-                TOOL,
-                ASK_TOOL,
-                HANDOFF_TOOL,
-                LIST_TOOL,
-                MESSAGE_TOOL,
-                START_TOOL,
-                STATUS_TOOL,
-                END_TOOL,
-                REPLACE_TOOL,
-                QUEUED_TOOL,
-                CANCEL_TOOL,
-                GIVE_TOOL,
-                LABEL_TOOL,
-                RULING_TOOL,
-                STATE_TOOL,
-                WATCH_TOOL,
-                UNWATCH_TOOL,
-                LEASE_TOOL,
-                RECORD_REVIEW_TOOL,
-                REQUEST_REVIEW_TOOL,
-                CHECK_REVIEWED_TOOL,
-                ADOPT_TOOL,
-                SPEC_START_TOOL,
-                SPEC_ASK_TOOL,
-                SPEC_DRAFT_TOOL,
-                BUILD_REPORT_TOOL,
-                SPEC_REVIEW_TOOL
-            ]
+            names, TOOLS,
+            "every tool the server offers is in TOOLS, which the allow list is built from"
         );
         let spec = answer(&json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call",
             "params": {"name": SPEC_ASK_TOOL, "arguments": {"questions": []}}}))

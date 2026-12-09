@@ -38,6 +38,22 @@ fn trimmed(value: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn one_line_note(value: Option<&str>) -> Option<String> {
+    let line = value?.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    if line.chars().count() <= MAX_NOTE_CHARS {
+        return Some(line);
+    }
+    let mut clipped: String = line.chars().take(MAX_NOTE_CHARS - 3).collect();
+    if let Some(space) = clipped.rfind(' ').filter(|at| *at >= clipped.len() / 2) {
+        clipped.truncate(space);
+    }
+    clipped.push_str("...");
+    Some(clipped)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RulingAction {
     Record(NewRuling),
@@ -95,15 +111,7 @@ pub fn record(
     if let Some(topic) = &topic {
         validate_topic(topic)?;
     }
-    let note = trimmed(new.note.as_deref());
-    if note
-        .as_ref()
-        .is_some_and(|n| n.chars().count() > MAX_NOTE_CHARS || n.contains('\n'))
-    {
-        return Err(RulingError(format!(
-            "a note is one line of at most {MAX_NOTE_CHARS} characters"
-        )));
-    }
+    let note = one_line_note(new.note.as_deref());
     let replaced_at = topic
         .as_ref()
         .and_then(|t| rulings.iter().position(|r| r.topic.as_ref() == Some(t)));
@@ -277,17 +285,39 @@ mod tests {
     }
 
     #[test]
+    fn a_long_or_multi_line_note_is_kept_as_one_clipped_line() {
+        let mut rulings = Vec::new();
+        let noted = NewRuling {
+            note: Some("  two\nlines\t here ".into()),
+            ..new("x", None)
+        };
+        let (kept, _) = record(&mut rulings, &noted, "lead", at(1)).unwrap();
+        assert_eq!(kept.note.as_deref(), Some("two lines here"));
+        let long = NewRuling {
+            note: Some("word ".repeat(100)),
+            ..new("y", None)
+        };
+        let (kept, _) = record(&mut rulings, &long, "lead", at(2)).unwrap();
+        let note = kept.note.unwrap();
+        assert!(note.chars().count() <= MAX_NOTE_CHARS, "{note}");
+        assert!(note.ends_with("word..."), "{note}");
+        let blank = NewRuling {
+            note: Some(" \n ".into()),
+            ..new("z", None)
+        };
+        assert_eq!(
+            record(&mut rulings, &blank, "lead", at(3)).unwrap().0.note,
+            None
+        );
+    }
+
+    #[test]
     fn bad_rulings_are_refused_whole() {
         let mut rulings = Vec::new();
         assert!(record(&mut rulings, &new("  ", None), "lead", at(1)).is_err());
         assert!(record(&mut rulings, &new("x", Some("Bad Topic")), "lead", at(1)).is_err());
         let long = "x".repeat(MAX_TEXT_CHARS + 1);
         assert!(record(&mut rulings, &new(&long, None), "lead", at(1)).is_err());
-        let noted = NewRuling {
-            note: Some("two\nlines".into()),
-            ..new("x", None)
-        };
-        assert!(record(&mut rulings, &noted, "lead", at(1)).is_err());
         assert!(rulings.is_empty());
         for n in 0..MAX_RULINGS {
             record(

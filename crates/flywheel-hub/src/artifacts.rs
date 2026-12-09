@@ -11,6 +11,7 @@ const MAX_STAMP_BYTES: usize = 256;
 pub const REMOVED_STAMP: &str = ".removed";
 pub const SCRATCH_DIR: &str = "scratch";
 pub const SCRATCH_ENV: &str = "FLYWHEEL_SCRATCH";
+const WIPING_PREFIX: &str = ".scratch-wiped-";
 pub const MEASURE_EVERY: Duration = Duration::from_secs(10 * 60);
 pub const DEFAULT_WARN_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
@@ -167,19 +168,54 @@ pub fn measure(dir: &Path) -> Size {
     size
 }
 
-pub fn wipe_scratch(artifacts: &Path) -> std::io::Result<u64> {
+pub fn detach_scratch(artifacts: &Path) -> std::io::Result<Option<PathBuf>> {
     let scratch = scratch_dir(artifacts);
     let Ok(meta) = std::fs::symlink_metadata(&scratch) else {
-        return Ok(0);
+        return Ok(None);
     };
     if !meta.is_dir() {
         std::fs::remove_file(&scratch)?;
-        return Ok(0);
+        return Ok(None);
     }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let parked = artifacts.join(format!("{WIPING_PREFIX}{nanos}"));
+    std::fs::rename(&scratch, &parked)?;
+    Ok(Some(parked))
+}
+
+pub fn delete_detached(parked: &Path) -> std::io::Result<u64> {
     let mut freed = Size::default();
-    add_tree(&scratch, 1, &mut freed);
-    std::fs::remove_dir_all(&scratch)?;
+    add_tree(parked, 1, &mut freed);
+    std::fs::remove_dir_all(parked)?;
     Ok(freed.bytes)
+}
+
+pub fn wipe_scratch(artifacts: &Path) -> std::io::Result<u64> {
+    match detach_scratch(artifacts)? {
+        Some(parked) => delete_detached(&parked),
+        None => Ok(0),
+    }
+}
+
+pub fn finish_wipes(state_dir: &Path) {
+    for id in session_dirs(state_dir) {
+        let dir = crate::reports::artifacts_dir(state_dir, &id);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let parked = entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(WIPING_PREFIX)
+                && entry.file_type().is_ok_and(|t| t.is_dir());
+            if parked && let Err(e) = std::fs::remove_dir_all(entry.path()) {
+                eprintln!("fw hub: scratch of {id}: not wiped: {e}");
+            }
+        }
+    }
 }
 
 pub fn session_dirs(state_dir: &Path) -> Vec<String> {
@@ -352,6 +388,16 @@ mod tests {
         assert_eq!(wipe_scratch(&dir).unwrap(), 5);
         assert!(!scratch.exists());
         assert!(dir.join("HANDOVER.txt").exists());
+        let scratch = ensure_scratch(&dir).unwrap();
+        std::fs::write(scratch.join("db"), "x").unwrap();
+        let parked = detach_scratch(&dir).unwrap().unwrap();
+        let fresh = ensure_scratch(&dir).unwrap();
+        assert!(
+            fresh.is_dir() && !fresh.join("db").exists(),
+            "a relaunch gets a new one"
+        );
+        finish_wipes(state.path());
+        assert!(!parked.exists() && fresh.is_dir() && dir.join("HANDOVER.txt").exists());
     }
 
     #[cfg(unix)]

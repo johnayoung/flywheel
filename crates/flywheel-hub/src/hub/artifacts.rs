@@ -43,6 +43,9 @@ impl Hub {
                     let state_dir = hub.state_dir().to_path_buf();
                     let every = hub.options.artifacts_measure_every;
                     drop(hub);
+                    if first {
+                        artifacts::finish_wipes(&state_dir);
+                    }
                     let sizes = artifacts::measure_all(&state_dir);
                     let Some(hub) = weak.upgrade() else {
                         break;
@@ -209,15 +212,20 @@ impl Hub {
 
     pub(super) fn wipe_scratch_of(&self, id: &str) {
         let dir = crate::reports::artifacts_dir(self.state_dir(), id);
-        if std::fs::symlink_metadata(artifacts::scratch_dir(&dir)).is_err() {
-            return;
-        }
+        let parked = match artifacts::detach_scratch(&dir) {
+            Ok(Some(parked)) => parked,
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("fw hub: scratch of {id}: not wiped: {e}");
+                return;
+            }
+        };
         self.drop_scratch_size(id);
         let id = id.to_owned();
         let _ = std::thread::Builder::new()
             .name("hub-scratch".into())
             .spawn(move || {
-                if let Err(e) = artifacts::wipe_scratch(&dir) {
+                if let Err(e) = artifacts::delete_detached(&parked) {
                     eprintln!("fw hub: scratch of {id}: not wiped: {e}");
                 }
             });

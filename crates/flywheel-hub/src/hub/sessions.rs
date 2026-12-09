@@ -371,7 +371,7 @@ impl Hub {
         let canonical = repo
             .canonical()
             .map_err(|e| StateError::Invalid(format!("folder {}: {e}", repo.display())))?;
-        if !workspace.has_folder(&canonical) {
+        if !workspace.has_folder(&canonical) && !worktree_of(workspace, &canonical) {
             return Err(StateError::Invalid(format!(
                 "folder {} is not part of workspace {}",
                 canonical.display(),
@@ -518,15 +518,7 @@ impl Hub {
         let workspace = self.workspace(workspace_id)?;
         let folder = match folder {
             None => workspace.first_folder().to_path_buf(),
-            Some(folder) if workspace.has_folder(folder) => folder.to_path_buf(),
-            Some(folder) => {
-                return Err(StateError::Invalid(format!(
-                    "folder {} is not part of workspace {}",
-                    folder.display(),
-                    workspace.name
-                ))
-                .into());
-            }
+            Some(folder) => self.workspace_folder(&workspace, folder)?,
         };
         let list = match kind {
             SessionKind::Claude => self
@@ -1082,4 +1074,18 @@ impl Hub {
         }
         Ok(())
     }
+}
+
+fn worktree_of(workspace: &crate::state::Workspace, dir: &std::path::Path) -> bool {
+    if !crate::state::is_git_root(dir) {
+        return false;
+    }
+    let Ok(common) = git::common_dir(dir) else {
+        return false;
+    };
+    workspace
+        .folders
+        .iter()
+        .filter(|f| f.git && !f.missing)
+        .any(|f| git::common_dir(&f.path).is_ok_and(|c| c == common))
 }

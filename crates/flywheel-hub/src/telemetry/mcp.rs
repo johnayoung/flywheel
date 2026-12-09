@@ -374,7 +374,7 @@ fn start_tool() -> Value {
                 "prompt": { "type": "string", "description": "The new session's first prompt, in full." },
                 "folder": {
                     "type": "string",
-                    "description": "Optional: one of the workspace's folders, or a worktree the hub tracks (adopt_worktree; it runs in it), as an absolute path. Default: your own directory."
+                    "description": "Optional: one of the workspace's folders or a git worktree of one (adopt_worktree first to have the hub track it), as an absolute path. Default: your own directory."
                 },
                 "worktree": {
                     "type": "object",
@@ -538,7 +538,7 @@ fn replace_tool() -> Value {
                 "model": { "type": "string", "description": "Optional: the new session's model. Default: the old one's." },
                 "folder": {
                     "type": "string",
-                    "description": "Optional: one of the workspace's folders, or a worktree the hub tracks (it runs in it), as an absolute path. Default: the old session's."
+                    "description": "Optional: one of the workspace's folders or a git worktree of one, as an absolute path. Default: the old session's."
                 },
                 "worktree": {
                     "type": "object",

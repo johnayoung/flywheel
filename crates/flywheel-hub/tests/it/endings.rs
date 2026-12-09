@@ -1861,6 +1861,66 @@ async fn an_end_closes_its_worktree_only_when_nothing_is_lost() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_starts_in_a_sibling_worktree_of_a_workspace_repo_but_not_of_another() {
+    let mut hub = TestHub::start().await;
+    let repo = hub.root.join("repo");
+    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    let other = hub.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    for dir in [&repo, &other] {
+        git(dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("f"), "0").unwrap();
+        git(dir, &["add", "f"]);
+        git(dir, &["commit", "-q", "-m", "init"]);
+    }
+    let add = |dir: &std::path::Path, wt: &std::path::Path, branch: &str| {
+        git(
+            dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+        wt.canonicalize().unwrap()
+    };
+    let ours = add(&repo, &hub.root.join("repo.worktrees/m6-s1"), "m6-s1");
+    let theirs = add(&other, &hub.root.join("other.worktrees/x"), "x");
+    let lead = hub.claude("lead", None, json!({})).await;
+    lead.turn().await;
+    hub.policy(&lead, "allowed").await;
+
+    let said = lead
+        .ok(
+            "start_session",
+            json!({"name": "w1", "prompt": "build it", "folder": ours}),
+        )
+        .await;
+    assert!(said.contains("w1"), "{said}");
+    let w1 = hub.named("w1").await.expect("w1 started");
+    assert_eq!(
+        w1["cwd"].as_str().map(PathBuf::from),
+        Some(ours.clone()),
+        "{w1}"
+    );
+
+    for refused in [theirs, other.canonicalize().unwrap(), ours.join("sub")] {
+        std::fs::create_dir_all(&refused).unwrap();
+        let (error, said) = lead
+            .tool(
+                "start_session",
+                json!({"name": "w2", "prompt": "x", "folder": refused}),
+            )
+            .await;
+        assert!(error && said.contains("not part of workspace"), "{said}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_starts_and_is_replaced_inside_an_adopted_worktree() {
     let mut hub = TestHub::start().await;
     let repo = hub.root.join("repo");
@@ -1886,14 +1946,6 @@ async fn a_session_starts_and_is_replaced_inside_an_adopted_worktree() {
     let lead = hub.claude("lead", None, json!({})).await;
     lead.turn().await;
     hub.policy(&lead, "allowed").await;
-
-    let (error, said) = lead
-        .tool(
-            "start_session",
-            json!({"name": "w1", "prompt": "fix it", "folder": wt}),
-        )
-        .await;
-    assert!(error && said.contains("not part of workspace"), "{said}");
 
     lead.ok("adopt_worktree", json!({"path": wt})).await;
     let said = lead

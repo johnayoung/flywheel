@@ -222,19 +222,15 @@ async fn hooks_posted_to_the_hub_drive_status_and_are_recorded() {
     );
     assert_eq!(
         settings["permissions"]["allow"],
-        json!([
-            "mcp__flywheel__report_progress",
-            "mcp__flywheel__ask_operator",
-            "mcp__flywheel__handoff",
-            "mcp__flywheel__list_sessions",
-            "mcp__flywheel__start_session",
-            "mcp__flywheel__session_status",
-            "mcp__flywheel__end_session",
-            "mcp__flywheel__replace_session",
-            "mcp__flywheel__queued_messages",
-            "mcp__flywheel__cancel_message",
-            "mcp__flywheel__give_session"
-        ])
+        json!(flywheel_hub::telemetry::mcp::qualified_tools()),
+        "every hub tool is allowed, none left to the classifier"
+    );
+    assert!(
+        settings["permissions"]["allow"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("mcp__flywheel__record_review")),
+        "{settings}"
     );
     let mcp: Value = serde_json::from_str(arg_after(&args, "--mcp-config")).unwrap();
     let server = &mcp["mcpServers"]["flywheel"];

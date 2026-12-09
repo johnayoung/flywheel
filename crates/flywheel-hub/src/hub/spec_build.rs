@@ -51,9 +51,17 @@ pub(crate) struct BuildRuntime {
     last_tick: AtomicI64,
     swept: Mutex<HashSet<String>>,
     looks: Mutex<std::collections::HashMap<(String, String), (i64, i64)>>,
+    opened: i64,
 }
 
 impl BuildRuntime {
+    pub(crate) fn opened_at(now: i64) -> Self {
+        Self {
+            opened: now,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn sweep_once(&self, id: &str) -> bool {
         lock(&self.swept).insert(id.to_owned())
     }
@@ -793,7 +801,19 @@ impl Hub {
         if task.review_id.is_some() {
             let _ = self.specs.set_review(spec_id, task_id, None, None);
         }
-        match self.start_reviewer(&spec, &task) {
+        self.open_reviewer(&spec, &task);
+        self.spec_changed(
+            spec_id,
+            "spec.build",
+            Some(session),
+            json!({ "spec": spec_id, "task": task_id, "checks": "passed" }),
+        );
+        self.emit(HubEvent::Sessions);
+    }
+
+    fn open_reviewer(self: &Arc<Self>, spec: &Spec, task: &SpecTask) {
+        let (spec_id, task_id) = (spec.id.as_str(), task.task_id.as_str());
+        match self.start_reviewer(spec, task) {
             Ok(Opened::Started(_)) => {}
             Ok(Opened::Waiting { request, .. }) => {
                 let waiting = self.specs.move_task(
@@ -823,13 +843,6 @@ impl Hub {
                 );
             }
         }
-        self.spec_changed(
-            spec_id,
-            "spec.build",
-            Some(session),
-            json!({ "spec": spec_id, "task": task_id, "checks": "passed" }),
-        );
-        self.emit(HubEvent::Sessions);
     }
 
     fn passed_review(&self, task: &SpecTask) -> Option<Review> {
@@ -1550,7 +1563,7 @@ impl Hub {
 
     pub(super) fn quiet_for(&self, sid: &str, since: i64, now: i64) -> i64 {
         let seen = self.telemetry().snapshot(sid).map_or(0, |s| s.last_ts);
-        now - since.max(seen)
+        now - since.max(seen).max(self.builds.opened)
     }
 
     fn rest_without_report(self: &Arc<Self>, spec: &str, t: &SpecTask, sid: &str, now: i64) {
@@ -1700,7 +1713,13 @@ impl Hub {
                         &t.task_id,
                         &[TaskState::Building],
                         (None, Some(sid)),
-                        &format!("the builder's {gone} before it reported"),
+                        &match t.reason.as_deref() {
+                            Some(CHECKING) => format!(
+                                "the builder's {gone}, so the checks of its reported head cannot \
+                                 run again: Retry starts a builder on its branch"
+                            ),
+                            _ => format!("the builder's {gone} before it reported"),
+                        },
                     );
                 } else if self.quiet_for(sid, t.updated_at, now) >= QUIET_MS {
                     self.stop_task_at(
@@ -1769,25 +1788,14 @@ impl Hub {
                         );
                     }
                 }
-                (None, Some(start))
-                    if now - t.updated_at > START_GRACE_MS && !self.start_held(start) =>
+                (None, start)
+                    if now - t.updated_at > START_GRACE_MS
+                        && start.is_none_or(|s| !self.start_held(s)) =>
                 {
-                    self.stop_task_at(
-                        spec,
-                        &t.task_id,
-                        &[TaskState::Review],
-                        (Some(start), None),
-                        "the reviewer's start request is gone (the session that held it was \
-                         removed): Retry starts the build again",
-                    );
-                }
-                (None, None) if now - t.updated_at > START_GRACE_MS => {
-                    self.stop_task(
-                        spec,
-                        &t.task_id,
-                        &[TaskState::Review],
-                        "the reviewer was never started",
-                    );
+                    if let Ok(record) = self.specs.get(spec) {
+                        self.open_reviewer(&record.spec, t);
+                        self.emit(HubEvent::Sessions);
+                    }
                 }
                 _ => {}
             },

@@ -624,7 +624,7 @@ impl Hub {
             leases: leases::LeaseRuntime::open(&options.state_dir),
             reviews: crate::reviews::ReviewStore::new(&options.state_dir),
             specs: crate::specs::SpecStore::new(&options.state_dir),
-            builds: spec_build::BuildRuntime::default(),
+            builds: spec_build::BuildRuntime::opened_at(crate::telemetry::now_ms()),
             capture: telemetry::Capture::load(&options.state_dir),
             commands: CommandBook::new(
                 options.claude_config_dir.clone(),

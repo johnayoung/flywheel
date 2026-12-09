@@ -3272,7 +3272,7 @@ async fn build_limits_a_plan_failure_that_is_not_a_check_names_no_criterion() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn build_restart_a_tick_while_the_reviewer_starts_does_not_stop_the_task() {
+async fn build_restart_a_tick_while_the_reviewer_starts_waits_then_starts_a_lost_one_again() {
     let hub = TestHub::start().await;
     let (id, builder) = hub.built_spec().await;
     let _ = hub.builder_done(&id, 0, &builder).await;
@@ -3300,17 +3300,15 @@ async fn build_restart_a_tick_while_the_reviewer_starts_does_not_stop_the_task()
             .unwrap()
     );
     let now = flywheel_hub::telemetry::now_ms();
+    hub.fresh();
     hub.hub.spec_build_tick_at(now);
     assert_eq!(hub.view(&id).await["tasks"][0]["state"], "in_review");
+    assert!(!hub.dir.path().join("claude.args").exists());
     hub.hub.spec_build_tick_at(now + 120_000);
+    hub.launched().await;
     let task = hub.view(&id).await["tasks"][0].clone();
-    assert_eq!(task["state"], "stopped", "{task}");
-    assert!(
-        task["reason"]
-            .as_str()
-            .unwrap()
-            .contains("start request is gone")
-    );
+    assert_eq!(task["state"], "in_review", "{task}");
+    assert!(task["reviewer"]["id"].is_string(), "{task}");
     hub.shutdown().await;
 }
 
@@ -3911,6 +3909,10 @@ async fn withdraw_reopen_reopen_after_a_refused_start_is_allowed() {
 }
 
 fn forge_task_state(state_dir: &Path, spec: &str, task: &str, to: TaskState) {
+    forge_task_row(state_dir, spec, task, &format!("state = '{}'", to.as_str()));
+}
+
+fn forge_task_row(state_dir: &Path, spec: &str, task: &str, sets: &str) {
     let db = rusqlite::Connection::open(state_dir.join(flywheel_hub::specs::SPECS_FILE)).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
     let trigger: String = db
@@ -3923,8 +3925,8 @@ fn forge_task_state(state_dir: &Path, spec: &str, task: &str, to: TaskState) {
     db.execute_batch("DROP TRIGGER spec_task_state_moves")
         .unwrap();
     db.execute(
-        "UPDATE spec_tasks SET state = ?3 WHERE spec_id = ?1 AND task_id = ?2",
-        rusqlite::params![spec, task, to.as_str()],
+        &format!("UPDATE spec_tasks SET {sets} WHERE spec_id = ?1 AND task_id = ?2"),
+        rusqlite::params![spec, task],
     )
     .unwrap();
     db.execute_batch(&trigger).unwrap();
@@ -5827,4 +5829,394 @@ async fn kept_list_hides_only_working_and_open_rows() {
     assert!(!failed, "{said}");
     let view = hub.get(&format!("/api/specs/{}", spec_id(&said))).await;
     assert_eq!(view["kept"], json!([]), "{view}");
+}
+
+const STALE_TASK: &str = "built-m1";
+
+struct Stale<'a> {
+    case: &'a str,
+    sets: &'a str,
+    policy: flywheel_hub::state::StartPolicy,
+    land: Option<&'a str>,
+}
+
+impl<'a> Stale<'a> {
+    fn new(case: &'a str) -> Self {
+        Self {
+            case,
+            sets: "",
+            policy: flywheel_hub::state::StartPolicy::Allowed,
+            land: None,
+        }
+    }
+
+    fn sets(self, sets: &'a str) -> Self {
+        Self { sets, ..self }
+    }
+
+    fn ask(self) -> Self {
+        Self {
+            policy: flywheel_hub::state::StartPolicy::Ask,
+            ..self
+        }
+    }
+
+    fn land(self, land: &'a str) -> Self {
+        Self {
+            land: Some(land),
+            ..self
+        }
+    }
+}
+
+impl TestHub {
+    async fn restart_stale(self, id: &str, stale: &Stale<'_>) -> Self {
+        let dir = self.shutdown().await;
+        let state_dir = dir.path().join("state");
+        let sets = match stale.sets {
+            "" => "updated_at = 1".to_owned(),
+            sets => format!("{sets}, updated_at = 1"),
+        };
+        forge_task_row(&state_dir, id, STALE_TASK, &sets);
+        let stored = SpecStore::new(&state_dir).tasks(id).unwrap();
+        assert_eq!(stored[0].updated_at, 1, "{}", stale.case);
+        let hub = TestHub::start_in(dir, false).await;
+        set_policy(&hub, stale.policy);
+        let work = match stale.land {
+            Some(script) => Work::landing(hub.dir.path(), script),
+            None => Work::new(hub.dir.path()),
+        };
+        hub.hub.set_spec_work(Arc::new(work));
+        hub.fresh();
+        let now = flywheel_hub::telemetry::now_ms();
+        hub.hub.spec_builds_resume();
+        hub.hub.spec_build_tick_at(now);
+        hub
+    }
+
+    async fn stays(&self, id: &str, case: &str, state: &str) -> Value {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let task = self.view(id).await["tasks"][0].clone();
+        assert_eq!(task["state"], state, "{case}: {task}");
+        task
+    }
+
+    async fn stopped_saying(&self, id: &str, case: &str, needle: &str) {
+        let task = self.wait_task(id, 0, "stopped").await;
+        let reason = task["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains(needle),
+            "{case}: {reason:?} lacks {needle:?}"
+        );
+    }
+
+    async fn wait_exited(&self, sid: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.get(&format!("/api/sessions/{sid}")).await["state"] != "exited" {
+            assert!(Instant::now() < deadline, "{sid} never exited");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn reported_for_checks(&self, id: &str) -> String {
+        let sid = self.builder_of(id, 0).await;
+        let b = self.session_dir(&sid).await;
+        self.commit_work(&sid).await;
+        let head = git_out(&b.path, &["rev-parse", "HEAD"]);
+        let base = git_out(&self.repo, &["rev-parse", "HEAD"]);
+        SpecStore::new(&self.dir.path().join("state"))
+            .set_submission(id, STALE_TASK, &sid, (&b.branch, &base, &head), "built it")
+            .unwrap();
+        sid
+    }
+}
+
+async fn stale_pending() {
+    let case = "pending: its builder's start was lost in the restart";
+    let hub = TestHub::start().await;
+    let (id, _builder) = hub.built_spec().await;
+    let old = hub.builder_of(&id, 0).await;
+    let stale = Stale::new(case)
+        .sets("state = 'pending', session_id = NULL, start_id = 'builder:lost-start'");
+    let hub = hub.restart_stale(&id, &stale).await;
+    let task = hub.wait_task(&id, 0, "building").await;
+    assert!(task["session"]["id"].is_string(), "{case}: {task}");
+    assert_ne!(task["session"]["id"], old.as_str(), "{case}: {task}");
+    hub.shutdown().await;
+}
+
+async fn stale_starting(holder_gone: bool) {
+    let case = if holder_gone {
+        "starting: the session holding the start request is gone"
+    } else {
+        "starting: the start request waits on the operator"
+    };
+    let hub = TestHub::start().await;
+    hub.git_repo();
+    let (id, spec_session, _) = hub.ready_named("built", built_draft()).await;
+    set_policy(&hub, flywheel_hub::state::StartPolicy::Ask);
+    hub.hub
+        .spec_approve(&id, Some(2), &Work::new(hub.dir.path()))
+        .unwrap();
+    assert_eq!(hub.view(&id).await["tasks"][0]["state"], "starting");
+    if holder_gone {
+        hub.hub.remove_session(&spec_session).unwrap();
+    }
+    let hub = hub.restart_stale(&id, &Stale::new(case).ask()).await;
+    if holder_gone {
+        hub.stopped_saying(&id, case, "start request is gone").await;
+    } else {
+        let task = hub.stays(&id, case, "starting").await;
+        let reason = task["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("waiting for you to allow"),
+            "{case}: {task}"
+        );
+    }
+    hub.shutdown().await;
+}
+
+async fn stale_building(builder: Option<&str>, checking: bool) {
+    let case = format!(
+        "building{}: builder {}",
+        if checking { " (checks running)" } else { "" },
+        builder.unwrap_or("at work")
+    );
+    let hub = TestHub::start().await;
+    let (id, _agent) = hub.built_spec().await;
+    let sid = if checking {
+        hub.reported_for_checks(&id).await
+    } else {
+        hub.builder_of(&id, 0).await
+    };
+    match builder {
+        Some("ended") => {
+            hub.hub.kill_session(&sid).unwrap();
+            hub.wait_exited(&sid).await;
+        }
+        Some("removed") => hub.hub.remove_session(&sid).unwrap(),
+        _ => {}
+    }
+    let sets = if checking {
+        "reason = 'running its checks'"
+    } else {
+        ""
+    };
+    let hub = hub.restart_stale(&id, &Stale::new(&case).sets(sets)).await;
+    match (builder, checking) {
+        (Some("removed"), false) => hub.stopped_saying(&id, &case, "no longer exists").await,
+        (Some("removed"), true) => {
+            hub.stopped_saying(&id, &case, "checks of its reported head cannot run again")
+                .await
+        }
+        (Some(_), false) => hub.stopped_saying(&id, &case, "ended").await,
+        (_, true) => {
+            let task = hub.wait_task(&id, 0, "in_review").await;
+            assert!(task["head"].is_string(), "{case}: {task}");
+            hub.launched().await;
+        }
+        (None, false) => {
+            let task = hub.stays(&id, &case, "building").await;
+            assert_eq!(task["session"]["id"], sid.as_str(), "{case}: {task}");
+        }
+    }
+    hub.shutdown().await;
+}
+
+async fn stale_review(variant: &str) {
+    let case = format!("in_review: {variant}");
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    let rid = hub.view(&id).await["tasks"][0]["reviewer"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sets = match variant {
+        "reviewer at work" => "",
+        "reviewer removed" => {
+            hub.hub.remove_session(&rid).unwrap();
+            ""
+        }
+        "READY recorded before the crash" => {
+            hub.lands_with("exit 1");
+            let (failed, said) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
+            assert!(!failed, "{case}: {said}");
+            hub.wait_task(&id, 0, "stopped").await;
+            "state = 'in_review', reason = NULL"
+        }
+        "reviewer never started" => "reviewer_id = NULL, start_id = NULL",
+        "reviewer start lost" => "reviewer_id = NULL, start_id = 'reviewer:lost-start'",
+        other => panic!("no review variant {other}"),
+    };
+    let hub = hub.restart_stale(&id, &Stale::new(&case).sets(sets)).await;
+    match variant {
+        "reviewer at work" => {
+            let task = hub.stays(&id, &case, "in_review").await;
+            assert_eq!(task["reviewer"]["id"], rid.as_str(), "{case}: {task}");
+        }
+        "reviewer removed" => hub.stopped_saying(&id, &case, "reviewer's session").await,
+        "READY recorded before the crash" => {
+            hub.wait_task(&id, 0, "landed").await;
+        }
+        _ => {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let task = hub.view(&id).await["tasks"][0].clone();
+                assert_eq!(task["state"], "in_review", "{case}: {task}");
+                if task["reviewer"]["id"].is_string() && task["reviewer"]["id"] != rid.as_str() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{case}: no new reviewer: {task}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            hub.launched().await;
+        }
+    }
+    hub.shutdown().await;
+}
+
+async fn stale_landing(variant: &str) {
+    let case = format!("landing: {variant}");
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let _reviewer = hub.builder_done(&id, 0, &builder).await;
+    let task = hub.view(&id).await["tasks"][0].clone();
+    let held = "echo 'the task claim for built-m1 is held by worker w1' >&2; exit 1";
+    let mut stale = Stale::new(&case).sets("state = 'landing', reason = NULL");
+    match variant {
+        "fw land runs again" => {}
+        "builder and reviewer removed" => {
+            let sid = hub.builder_of(&id, 0).await;
+            let rid = task["reviewer"]["id"].as_str().unwrap();
+            hub.hub.remove_session(&sid).unwrap();
+            hub.hub.remove_session(rid).unwrap();
+        }
+        "landed before the restart" => {
+            git(
+                &hub.repo,
+                &["merge", "-q", "--ff-only", task["branch"].as_str().unwrap()],
+            );
+            stale = stale.land("exit 1");
+        }
+        "claim held for hours" => stale = stale.land(held),
+        other => panic!("no landing variant {other}"),
+    }
+    let hub = hub.restart_stale(&id, &stale).await;
+    if variant == "claim held for hours" {
+        hub.stopped_saying(&id, &case, "held by").await;
+    } else {
+        hub.wait_task(&id, 0, "landed").await;
+        hub.wait_task(&id, 1, "building").await;
+    }
+    hub.shutdown().await;
+}
+
+async fn stale_landed() {
+    let case = "landed";
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
+    let (failed, said) = hub.review(&id, 0, &reviewer, "READY", json!({})).await;
+    assert!(!failed, "{case}: {said}");
+    hub.wait_task(&id, 0, "landed").await;
+    hub.wait_task(&id, 1, "building").await;
+    let _ = std::fs::remove_file(hub.dir.path().join("landed.txt"));
+    let hub = hub.restart_stale(&id, &Stale::new(case)).await;
+    hub.stays(&id, case, "landed").await;
+    assert_eq!(hub.landed(), None, "{case}: landed again");
+    hub.shutdown().await;
+}
+
+async fn stale_stopped() {
+    let case = "stopped: a blocked builder";
+    let hub = TestHub::start().await;
+    let (id, builder) = hub.built_spec().await;
+    let (failed, said) = hub
+        .tool(
+            &builder,
+            "build_report",
+            json!({"status": "blocked", "summary": "C1 asks for a thing the code cannot do"}),
+        )
+        .await;
+    assert!(!failed, "{case}: {said}");
+    let before = hub.wait_task(&id, 0, "stopped").await;
+    let hub = hub.restart_stale(&id, &Stale::new(case)).await;
+    let after = hub.stays(&id, case, "stopped").await;
+    assert_eq!(after["reason"], before["reason"], "{case}");
+    assert_eq!(
+        hub.view(&id).await["tasks"][1]["state"],
+        "pending",
+        "{case}"
+    );
+    assert!(
+        !hub.dir.path().join("claude.args").exists(),
+        "{case}: a builder started"
+    );
+    hub.shutdown().await;
+}
+
+async fn stale_withdrawn() {
+    let case = "withdrawn";
+    let hub = TestHub::start().await;
+    let (id, _builder) = hub.built_spec().await;
+    hub.hub.spec_withdraw(&id).unwrap();
+    hub.wait_task(&id, 0, "withdrawn").await;
+    let hub = hub.restart_stale(&id, &Stale::new(case)).await;
+    hub.stays(&id, case, "withdrawn").await;
+    assert_eq!(
+        hub.view(&id).await["tasks"][1]["state"],
+        "withdrawn",
+        "{case}"
+    );
+    assert!(
+        !hub.dir.path().join("claude.args").exists(),
+        "{case}: a builder started"
+    );
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_restart_every_task_state_moves_on_or_says_why_after_a_stale_restart() {
+    for state in TaskState::ALL {
+        match state {
+            TaskState::Pending => stale_pending().await,
+            TaskState::Starting => {
+                stale_starting(false).await;
+                stale_starting(true).await;
+            }
+            TaskState::Building => {
+                stale_building(None, false).await;
+                stale_building(Some("ended"), false).await;
+                stale_building(Some("removed"), false).await;
+                stale_building(None, true).await;
+                stale_building(Some("ended"), true).await;
+                stale_building(Some("removed"), true).await;
+            }
+            TaskState::Review => {
+                for variant in [
+                    "reviewer at work",
+                    "reviewer removed",
+                    "READY recorded before the crash",
+                    "reviewer never started",
+                    "reviewer start lost",
+                ] {
+                    stale_review(variant).await;
+                }
+            }
+            TaskState::Landing => {
+                for variant in [
+                    "fw land runs again",
+                    "builder and reviewer removed",
+                    "landed before the restart",
+                    "claim held for hours",
+                ] {
+                    stale_landing(variant).await;
+                }
+            }
+            TaskState::Landed => stale_landed().await,
+            TaskState::Stopped => stale_stopped().await,
+            TaskState::Withdrawn => stale_withdrawn().await,
+        }
+    }
 }

@@ -23,6 +23,7 @@ pub struct AgentStart {
     pub account: Option<String>,
     pub top_level: bool,
     pub reviewing: Option<String>,
+    pub workspace: Option<String>,
 }
 
 #[derive(Debug)]
@@ -241,18 +242,22 @@ impl Hub {
                 lead = from.name
             )
         };
-        let workspace = self.workspace(&from.workspace_id)?;
+        let workspace = match trimmed(start.workspace.as_deref()) {
+            Some(key) => self.workspace_called(&key)?,
+            None => self.workspace(&from.workspace_id)?,
+        };
+        let elsewhere = workspace.id != from.workspace_id;
         let in_worktree = start
             .folder
             .as_deref()
             .and_then(|f| self.tracked_worktree(&workspace, f));
         let folder = match &in_worktree {
             Some(_) => None,
-            None => start
-                .folder
-                .as_deref()
-                .map(|f| self.workspace_folder(&workspace, f))
-                .transpose()?,
+            None => match start.folder.as_deref() {
+                Some(f) => Some(self.workspace_folder(&workspace, f)?),
+                None if elsewhere => Some(workspace.first_folder().to_path_buf()),
+                None => None,
+            },
         };
         if in_worktree.is_some() && start.worktree.is_some() {
             return Err(refused(
@@ -274,7 +279,7 @@ impl Hub {
         }
         let pending = PendingStart {
             id: new_id(),
-            workspace_id: from.workspace_id.clone(),
+            workspace_id: workspace.id.clone(),
             name: Some(self.unique_session_name(&name)),
             kind: from.kind,
             prompt: Some(prompt),
@@ -387,6 +392,29 @@ impl Hub {
                 "starting sessions is off for {}",
                 from.name
             ))),
+        }
+    }
+
+    fn workspace_called(&self, key: &str) -> Result<crate::state::Workspace, HubError> {
+        let found = {
+            let store = self.store();
+            store
+                .workspace(key)
+                .ok()
+                .or_else(|| store.workspace_named(key))
+                .map(|w| w.id.clone())
+                .ok_or_else(|| {
+                    let names: Vec<&str> =
+                        store.workspaces().iter().map(|w| w.name.as_str()).collect();
+                    format!(
+                        "no workspace {key:?} (this hub's workspaces: {})",
+                        names.join(", ")
+                    )
+                })
+        };
+        match found {
+            Ok(id) => self.workspace(&id),
+            Err(why) => Err(refused(why)),
         }
     }
 

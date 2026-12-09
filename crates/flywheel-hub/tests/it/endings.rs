@@ -1921,6 +1921,81 @@ async fn a_session_starts_in_a_sibling_worktree_of_a_workspace_repo_but_not_of_a
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_starts_in_another_workspace_named_by_the_lead() {
+    let mut hub = TestHub::start().await;
+    let other = hub.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    std::fs::write(other.join("f"), "0").unwrap();
+    git(&other, &["add", "f"]);
+    git(&other, &["commit", "-q", "-m", "init"]);
+    let other = other.canonicalize().unwrap();
+    let (status, infra) = hub
+        .call(
+            reqwest::Method::POST,
+            "/api/workspaces",
+            Some(json!({"name": "infra", "repos": [other]})),
+        )
+        .await;
+    assert!(status.is_success(), "{infra}");
+    let infra_id = infra["id"].as_str().unwrap().to_owned();
+    let lead = hub.claude("lead", None, json!({})).await;
+    lead.turn().await;
+    hub.policy(&lead, "allowed").await;
+
+    let (error, said) = lead
+        .tool(
+            "start_session",
+            json!({"name": "w0", "prompt": "x", "folder": other}),
+        )
+        .await;
+    assert!(error && said.contains("not part of workspace"), "{said}");
+
+    let said = lead
+        .ok(
+            "start_session",
+            json!({"name": "w1", "prompt": "plan it", "workspace": "infra"}),
+        )
+        .await;
+    assert!(said.contains("w1"), "{said}");
+    let w1 = hub.named("w1").await.expect("w1 started");
+    assert_eq!(
+        w1["cwd"].as_str().map(PathBuf::from),
+        Some(other.clone()),
+        "{w1}"
+    );
+    assert_eq!(w1["workspace_id"].as_str(), Some(infra_id.as_str()), "{w1}");
+
+    let said = lead
+        .ok(
+            "start_session",
+            json!({"name": "w2", "prompt": "plan it", "workspace": infra_id, "folder": other}),
+        )
+        .await;
+    assert!(said.contains("w2"), "{said}");
+
+    let own = hub.root.join("repo").canonicalize().unwrap();
+    let (error, said) = lead
+        .tool(
+            "start_session",
+            json!({"name": "w3", "prompt": "x", "workspace": "infra", "folder": own}),
+        )
+        .await;
+    assert!(
+        error && said.contains("not part of workspace infra"),
+        "{said}"
+    );
+
+    let (error, said) = lead
+        .tool(
+            "start_session",
+            json!({"name": "w4", "prompt": "x", "workspace": "nowhere"}),
+        )
+        .await;
+    assert!(error && said.contains("no workspace \"nowhere\""), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_starts_and_is_replaced_inside_an_adopted_worktree() {
     let mut hub = TestHub::start().await;
     let repo = hub.root.join("repo");

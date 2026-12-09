@@ -200,8 +200,15 @@ impl mcp::Host for AgentHost {
             account: args.account.clone(),
             top_level: args.top_level,
             reviewing: None,
+            workspace: args.workspace.clone(),
         };
         if let Some(machine) = args.machine.as_deref() {
+            if start.workspace.is_some() {
+                return Err(
+                    "workspace starts a session on this machine; drop machine or workspace"
+                        .to_owned(),
+                );
+            }
             return super::remote_agents::start(
                 &self.hub,
                 &self.machines,

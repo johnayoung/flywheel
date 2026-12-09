@@ -88,6 +88,7 @@ pub struct StartArgs {
     pub machine: Option<String>,
     pub account: Option<String>,
     pub top_level: bool,
+    pub workspace: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -374,7 +375,11 @@ fn start_tool() -> Value {
                 "prompt": { "type": "string", "description": "The new session's first prompt, in full." },
                 "folder": {
                     "type": "string",
-                    "description": "Optional: one of the workspace's folders or a git worktree of one (adopt_worktree first to have the hub track it), as an absolute path. Default: your own directory."
+                    "description": "Optional: one of the workspace's folders or a git worktree of one (adopt_worktree first to have the hub track it), as an absolute path. Default: your own directory, or with workspace the first folder of that workspace."
+                },
+                "workspace": {
+                    "type": "string",
+                    "description": "Optional: another workspace of this hub (its name or id) to start it in; folder is then one of that workspace's folders. Pass account too if that workspace's sessions use another login. Default: yours."
                 },
                 "worktree": {
                     "type": "object",
@@ -1286,6 +1291,7 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                     machine: given(Some(args), "machine"),
                     account: given(Some(args), "account"),
                     top_level: args.get("top_level").and_then(Value::as_bool) == Some(true),
+                    workspace: given(Some(args), "workspace"),
                 };
                 Ok(
                     if start.name.trim().is_empty() || start.prompt.trim().is_empty() {

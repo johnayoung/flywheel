@@ -5367,6 +5367,20 @@ async fn a_sessions_artifacts_are_listed_readable_and_stamped_when_it_is_removed
         "a live session's paperwork stays: {body}"
     );
     assert!(dir.join("review-abc.md").exists());
+    let (status, body) = hub
+        .call(
+            reqwest::Method::DELETE,
+            &format!("/api/artifacts/{}?scratch=true", lead.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["freed_bytes"].as_u64().unwrap() >= 4096, "{body}");
+    assert!(
+        scratch.is_dir() && !scratch.join("clickhouse").exists(),
+        "a live session keeps an empty scratch"
+    );
+    std::fs::write(scratch.join("venv.bin"), "x").unwrap();
 
     let (status, _) = hub
         .call(

@@ -180,6 +180,11 @@ impl Hub {
         .map_err(|e| StateError::Conflict(format!("artifacts of {label}: {e}")))?;
         if scratch_only {
             self.drop_scratch_size(&found.id);
+            if found.held == Held::Live
+                && let Err(e) = artifacts::ensure_scratch(&dir)
+            {
+                eprintln!("fw hub: scratch of {label}: not made again: {e}");
+            }
         } else {
             self.artifact_sizes.set(&found.id, None);
         }

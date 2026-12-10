@@ -2664,6 +2664,69 @@ async fn ownership_passes_on_and_any_agent_ends_or_gives_any_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_at_rest_end_waits_while_a_background_command_runs_and_just_after_it_ends() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    lead.turn().await;
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "run the suite"}))
+        .await;
+    worker
+        .hook(
+            "PreToolUse",
+            json!({"tool_name": "Bash", "tool_use_id": "t1",
+                   "tool_input": {"command": "cargo test", "run_in_background": true}}),
+        )
+        .await;
+    worker
+        .hook(
+            "PostToolUse",
+            json!({"tool_name": "Bash", "tool_use_id": "t1",
+                   "tool_input": {"command": "cargo test", "run_in_background": true},
+                   "tool_response": {"stdout": "", "stderr": "", "interrupted": false,
+                                     "backgroundTaskId": "bash1"}}),
+        )
+        .await;
+    worker.hook("Stop", json!({})).await;
+    let said = lead
+        .ok("end_session", json!({"to": "worker", "mode": "at_rest"}))
+        .await;
+    assert!(said.starts_with("Ending worker (id "), "{said}");
+    sleep(WOULD_HAVE).await;
+    assert_eq!(
+        hub.session(&worker.id).await["state"],
+        "running",
+        "a running background command keeps it"
+    );
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "stop it"}))
+        .await;
+    worker
+        .hook(
+            "PreToolUse",
+            json!({"tool_name": "KillShell", "tool_use_id": "t2",
+                   "tool_input": {"shell_id": "bash1"}}),
+        )
+        .await;
+    worker
+        .hook(
+            "PostToolUse",
+            json!({"tool_name": "KillShell", "tool_use_id": "t2",
+                   "tool_input": {"shell_id": "bash1"}, "tool_response": {}}),
+        )
+        .await;
+    worker.hook("Stop", json!({})).await;
+    sleep(WOULD_HAVE).await;
+    assert_eq!(
+        hub.session(&worker.id).await["state"],
+        "running",
+        "a background command that just ended keeps it while its agent may take it up"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_given_to_the_operator_is_a_root() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;

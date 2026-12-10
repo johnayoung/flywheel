@@ -2932,6 +2932,42 @@ fn a_turn_that_ends_waiting_on_a_background_command_is_background_until_its_noti
     let snap = telemetry.snapshot("s").unwrap();
     assert_eq!(snap.status, "done");
     assert_eq!((snap.background, snap.shells), (0, 0));
+    assert!(serde_json::to_value(&snap).unwrap().get("shells").is_none());
+    telemetry.expire_background(40_000 + 3 * 60 * 60 * 1000);
+    let done = |id: &str| {
+        telemetry
+            .detail(None, "s")
+            .unwrap()
+            .work
+            .into_iter()
+            .find(|w| w.id == id)
+            .unwrap()
+            .status
+    };
+    assert_eq!(
+        done("b:bmngejg5b"),
+        WorkStatus::Done,
+        "an ended command never expires"
+    );
+    let again = background_bash("bmngejg5b", "toolu_1");
+    hooks(
+        &telemetry,
+        "s",
+        20_000 + 3 * 60 * 60 * 1000,
+        &[
+            ("UserPromptSubmit", json!({"prompt": "next"})),
+            ("PostToolUse", again),
+            ("PostToolUse", background_bash("b2", "toolu_2")),
+            ("Stop", json!({})),
+        ],
+    );
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!(
+        (snap.status.as_str(), snap.shells),
+        ("background", 1),
+        "a replayed start of an ended command stays ended; a new one runs"
+    );
+    assert_eq!(serde_json::to_value(&snap).unwrap()["shells"], 1);
 }
 
 #[test]
@@ -2944,6 +2980,17 @@ fn a_completion_queued_mid_turn_ends_the_command_and_one_queued_while_idle_waits
             0,
         )
     };
+    for (kind, operation) in [("queue-operation", "dequeue"), ("user", "enqueue")] {
+        assert!(
+            claude::queued_background_ends(
+                &json!({"type": kind, "operation": operation, "timestamp": "2026-12-10T15:00:05Z",
+                        "content": notification("b1", "toolu_x", "completed")}),
+                0,
+            )
+            .is_empty(),
+            "{kind} {operation}"
+        );
+    }
     let t0 = ms_of("2026-12-10T15:00:00Z").unwrap();
     hooks(
         &telemetry,
@@ -2984,6 +3031,40 @@ fn a_completion_queued_mid_turn_ends_the_command_and_one_queued_while_idle_waits
         .find(|w| w.id == "b:b2")
         .unwrap();
     assert_eq!(failed.status, WorkStatus::Failed);
+    telemetry.record(
+        "s",
+        claude::hook("PostToolUse", &background_bash("b3", "u3"), t0 + 21_000),
+    );
+    telemetry.record("s", queued("b3", "2026-12-10T15:00:22Z"));
+    assert_eq!(
+        telemetry.snapshot("s").unwrap().shells,
+        0,
+        "a completion queued mid-turn after an earlier rest ends the command at once"
+    );
+    telemetry.record("s", queued("b4", "2026-12-10T15:00:23Z"));
+    for (at, (task, tool_use)) in [("b4", "u4"), ("b5", "u5")].into_iter().enumerate() {
+        telemetry.record(
+            "s",
+            claude::hook(
+                "PostToolUse",
+                &background_bash(task, tool_use),
+                t0 + 24_000 + at as i64,
+            ),
+        );
+    }
+    let running: Vec<String> = telemetry
+        .detail(None, "s")
+        .unwrap()
+        .work
+        .into_iter()
+        .filter(|w| w.source == WorkSource::Shell && w.status == WorkStatus::Active)
+        .map(|w| w.id)
+        .collect();
+    assert_eq!(
+        running,
+        ["b:b5"],
+        "a command whose end came first stays ended; the next one runs"
+    );
 }
 
 #[test]
@@ -3004,9 +3085,19 @@ fn a_monitor_and_a_stopped_command_end_and_a_lost_one_expires() {
             ("PostToolUse", monitor),
             ("PostToolUse", background_bash("bkill", "u2")),
             ("PostToolUse", background_bash("blost", "u3")),
+            ("PostToolUse", background_bash("bshell", "u5")),
             (
                 "PostToolUse",
                 json!({"tool_name": "TaskStop", "tool_use_id": "u4", "tool_input": {"task_id": "bkill"}}),
+            ),
+            (
+                "PostToolUse",
+                json!({"tool_name": "KillShell", "tool_use_id": "u6", "tool_input": {"shell_id": "bshell"}}),
+            ),
+            (
+                "PostToolUse",
+                json!({"tool_name": "TaskGet", "tool_use_id": "u7", "tool_input": {"task_id": "bother"},
+                       "tool_response": {"taskId": "bother", "timeoutMs": 1000}}),
             ),
             ("Stop", json!({})),
         ],
@@ -3015,9 +3106,21 @@ fn a_monitor_and_a_stopped_command_end_and_a_lost_one_expires() {
     assert_eq!((snap.status.as_str(), snap.shells), ("background", 2));
     telemetry.expire_background(t0 + 600_000);
     assert_eq!(telemetry.snapshot("s").unwrap().shells, 2);
+    telemetry.expire_background(t0 + 630_000);
+    assert_eq!(
+        telemetry.snapshot("s").unwrap().shells,
+        2,
+        "a monitor gets a minute past its timeout"
+    );
     telemetry.expire_background(t0 + 700_000);
     let snap = telemetry.snapshot("s").unwrap();
     assert_eq!((snap.status.as_str(), snap.shells), ("background", 1));
+    telemetry.expire_background(t0 + 2 * 60 * 60 * 1000 - 5_000);
+    assert_eq!(
+        telemetry.snapshot("s").unwrap().shells,
+        1,
+        "a command without a timeout runs up to two hours"
+    );
     telemetry.expire_background(t0 + 2 * 60 * 60 * 1000 + 5_000);
     let snap = telemetry.snapshot("s").unwrap();
     assert_eq!((snap.status.as_str(), snap.shells), ("done", 0));
@@ -3026,6 +3129,8 @@ fn a_monitor_and_a_stopped_command_end_and_a_lost_one_expires() {
     assert_eq!(status("b:bmon"), WorkStatus::Cancelled);
     assert_eq!(status("b:bkill"), WorkStatus::Cancelled);
     assert_eq!(status("b:blost"), WorkStatus::Cancelled);
+    assert_eq!(status("b:bshell"), WorkStatus::Cancelled);
+    assert!(work.iter().all(|w| w.id != "b:bother"));
 }
 
 #[test]

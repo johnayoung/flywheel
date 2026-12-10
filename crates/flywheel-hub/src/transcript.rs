@@ -1414,6 +1414,35 @@ mod tests {
     }
 
     #[test]
+    fn only_a_full_claude_tail_reports_a_queued_background_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let line = json!({"type": "queue-operation", "operation": "enqueue",
+                          "timestamp": "2026-12-10T15:00:05Z",
+                          "content": "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>"});
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        let ends = |mut tail: Tail| {
+            let mut drafts = Vec::new();
+            tail.read_with(&mut |_| {}, Some(&mut drafts));
+            drafts.len()
+        };
+        let conversation = Some("conv".to_owned());
+        assert_eq!(
+            ends(Tail::new(
+                path.clone(),
+                Format::Claude,
+                conversation.clone()
+            )),
+            1
+        );
+        assert_eq!(
+            ends(Tail::new(path.clone(), Format::Codex, conversation.clone())),
+            0
+        );
+        assert_eq!(ends(Tail::usage_only(path, conversation)), 0);
+    }
+
+    #[test]
     fn captured_transcripts_give_the_golden_replies_usage_and_commands() {
         use std::fmt::Write as _;
         for &(name, codex) in crate::test_golden::TRANSCRIPTS {

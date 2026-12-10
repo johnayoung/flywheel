@@ -243,10 +243,11 @@ impl Hub {
         for (role, what) in [(build::BUILDER, "builder"), (build::REVIEWER, "reviewer")] {
             let key = format!("{role}:{}", removed.id);
             if let Ok(Some((spec, task))) = self.specs.task_of_start(&key) {
-                self.stop_task(
+                self.stop_task_at(
                     &spec,
                     &task.task_id,
                     &[TaskState::Starting, TaskState::Review, TaskState::Pending],
+                    (Some(&key), None),
                     &format!("you declined the {what}'s start"),
                 );
             }

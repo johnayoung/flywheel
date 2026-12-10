@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -18,6 +18,17 @@ const DEFAULT_SEEDS: u64 = 6;
 
 thread_local! {
     static IN_TICK: Cell<bool> = const { Cell::new(false) };
+    static PARKER: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Default)]
+struct Park {
+    active: bool,
+    countdown: u64,
+    parked: bool,
+    released: bool,
+    done: bool,
+    generation: u64,
 }
 
 struct Rng(u64);
@@ -71,6 +82,9 @@ struct Interleave {
     running: AtomicUsize,
     ticks: AtomicUsize,
     late: AtomicUsize,
+    park: Mutex<Park>,
+    park_cv: Condvar,
+    parks: AtomicUsize,
 }
 
 struct Snap {
@@ -93,6 +107,9 @@ impl Interleave {
             running: AtomicUsize::new(0),
             ticks: AtomicUsize::new(0),
             late: AtomicUsize::new(0),
+            park: Mutex::new(Park::default()),
+            park_cv: Condvar::new(),
+            parks: AtomicUsize::new(0),
         })
     }
 
@@ -103,6 +120,12 @@ impl Interleave {
 
     fn on_access(self: &Arc<Self>, wrote: bool) {
         if IN_TICK.get() {
+            if PARKER.get() {
+                self.park_point();
+            }
+            return;
+        }
+        if lock(&self.park).active {
             return;
         }
         let (go, skew) = {
@@ -112,6 +135,77 @@ impl Interleave {
         if go {
             self.tick(skew, WAIT_TICK);
         }
+    }
+
+    fn park_point(&self) {
+        let mut park = lock(&self.park);
+        if park.parked || park.released {
+            return;
+        }
+        if park.countdown > 1 {
+            park.countdown -= 1;
+            return;
+        }
+        park.parked = true;
+        self.parks.fetch_add(1, Ordering::SeqCst);
+        self.park_cv.notify_all();
+        let _ = self
+            .park_cv
+            .wait_timeout_while(park, Duration::from_secs(60), |p| !p.released)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    fn park_tick(self: &Arc<Self>, at: u64, skew: bool) -> Option<std::thread::JoinHandle<()>> {
+        let hub = self.hub.upgrade()?;
+        {
+            let mut park = lock(&self.park);
+            *park = Park {
+                active: true,
+                countdown: at,
+                generation: park.generation + 1,
+                ..Park::default()
+            };
+        }
+        let me = Arc::clone(self);
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let handle = std::thread::spawn(move || {
+            IN_TICK.set(true);
+            PARKER.set(true);
+            {
+                let _one = lock(&me.serial);
+                let now = flywheel_hub::telemetry::now_ms() + if skew { SKEW_MS } else { 0 };
+                hub.spec_build_tick_at(now);
+                me.ticks.fetch_add(1, Ordering::SeqCst);
+                let label = format!(
+                    "{} / parked tick{}",
+                    lock(&me.at),
+                    if skew { " +2min" } else { "" }
+                );
+                if let Some(after) = me.snap() {
+                    me.check(&hub, &after, &label, false);
+                }
+            }
+            let mut park = lock(&me.park);
+            park.done = true;
+            me.park_cv.notify_all();
+            drop(park);
+            me.running.fetch_sub(1, Ordering::SeqCst);
+        });
+        let park = lock(&self.park);
+        let _ = self
+            .park_cv
+            .wait_timeout_while(park, Duration::from_secs(30), |p| !p.parked && !p.done)
+            .unwrap_or_else(PoisonError::into_inner);
+        Some(handle)
+    }
+
+    fn release(&self, generation: Option<u64>) {
+        let mut park = lock(&self.park);
+        if generation.is_some_and(|g| g != park.generation) {
+            return;
+        }
+        park.released = true;
+        self.park_cv.notify_all();
     }
 
     fn tick(self: &Arc<Self>, skew: bool, wait: Duration) {
@@ -704,7 +798,35 @@ impl Walk {
             }
             let (act, task) = self.pick(self.choices(&tasks));
             *lock(&self.tie.at) = format!("step {step} {act:?}");
+            let parked = if self.rng.below(2) == 0 {
+                let (at, skew) = (1 + self.rng.below(10), self.rng.below(4) == 0);
+                let tie = Arc::clone(&self.tie);
+                let handle = tokio::task::spawn_blocking(move || tie.park_tick(at, skew))
+                    .await
+                    .unwrap();
+                let tie = Arc::clone(&self.tie);
+                let generation = lock(&tie.park).generation;
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(3));
+                    tie.release(Some(generation));
+                });
+                self.trace.push(format!(
+                    "{step} a tick{} parks at its store access {at}",
+                    if skew { " +2min" } else { "" }
+                ));
+                handle
+            } else {
+                None
+            };
             let said = self.act(act, task).await;
+            if let Some(handle) = parked {
+                self.tie.release(None);
+                tokio::task::spawn_blocking(move || handle.join())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                lock(&self.tie.park).active = false;
+            }
             let said: String = said.chars().take(240).collect();
             self.trace.push(format!("{step} {act:?}: {said}"));
             self.settle().await;
@@ -729,9 +851,10 @@ impl Walk {
             .map(|t| format!("{} {} {:?}", t.task_id, t.state, t.reason))
             .collect();
         let report = format!(
-            "seed {} ({} hook ticks, {} outlived the {}ms wait)\nsteps:\n  {}\nfinal: {:?}",
+            "seed {} ({} hook ticks, {} parked, {} outlived the {}ms wait)\nsteps:\n  {}\nfinal: {:?}",
             self.seed,
             self.tie.ticks.load(Ordering::SeqCst),
+            self.tie.parks.load(Ordering::SeqCst),
             self.tie.late.load(Ordering::SeqCst),
             WAIT_TICK.as_millis(),
             self.trace.join("\n  "),

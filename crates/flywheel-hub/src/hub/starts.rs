@@ -573,9 +573,17 @@ impl Hub {
 
     pub fn decline_start(&self, id: &str, start: &str) -> Result<(), HubError> {
         let _build = self.spec_build_guard(start);
+        let request = self
+            .store()
+            .session(id)?
+            .start_requests
+            .iter()
+            .find(|r| r.id == start)
+            .cloned()
+            .ok_or_else(|| StateError::NotFound(format!("start request {start}")))?;
+        self.spec_start_declined(&request);
         let removed = self.store().remove_start_request(id, start)?;
         self.emit(HubEvent::Sessions);
-        self.spec_start_declined(&removed);
         drop(_build);
         let from = self.store().session(id).cloned();
         if let Ok(from) = from {

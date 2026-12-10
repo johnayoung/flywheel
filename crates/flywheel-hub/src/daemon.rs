@@ -345,7 +345,8 @@ pub fn systemd_unit(argv: &[String], env: &[(String, String)]) -> String {
          Wants=network-online.target\n\
          \n\
          [Service]\n\
-         Type=simple\n",
+         Type=notify\n\
+         NotifyAccess=main\n",
     );
     unit.push_str(&format!("ExecStart={exec}\n"));
     for (name, value) in env {
@@ -477,6 +478,10 @@ mod tests {
             "{unit}"
         );
         assert!(unit.contains("KillMode=mixed\n") && unit.contains("WantedBy=default.target"));
+        assert!(
+            unit.contains("\nType=notify\nNotifyAccess=main\n"),
+            "{unit}"
+        );
     }
 
     #[cfg(unix)]

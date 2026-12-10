@@ -23,7 +23,7 @@ fw hub upgrade [--binary PATH] [--allow-restart] [--timeout SECS] [--relaunch MO
 fw hub status [--json]  # exit 3 not running, 1 not answering
 fw hub logs [--follow|-f] [--lines|-n N]  # -n 0: all
 fw hub serve {serve} [--handoff]  # foreground
-fw hub install-service {serve} [--name N] [--force] [--print]  # systemd user unit
+fw hub install-service {serve} [--name N] [--force] [--print]  # systemd user unit, Type=notify
 fw hub doctor [--port N] [--json]  # exit 1 on a FAIL
 ```
 

@@ -61,7 +61,18 @@ pub(crate) fn take_over(
     let old_version = received.old_version.clone();
     let sessions = received.sessions;
     let running = received.running();
+    let service = received.service.clone();
     let (incoming, listener, link) = received.take();
+    if let Some(service) = service
+        && let Err(e) = service.adopt()
+    {
+        link.fail(&e);
+        let _ = writeln!(
+            err,
+            "fw hub: cannot take over (the running hub carries on): {e}"
+        );
+        return Err(1);
+    }
     match Hub::adopt_handoff(options, incoming) {
         Ok(hub) => Ok((
             hub,
@@ -237,7 +248,8 @@ fn run_start_handoff(
             log.display()
         ));
     }
-    let gone = handoff::wait_gone(old.pid, OLD_EXIT_TIMEOUT);
+    let service = handoff::describe(&dir).is_ok_and(|d| d.service.is_some());
+    let gone = service || handoff::wait_gone(old.pid, OLD_EXIT_TIMEOUT);
     let info = RuntimeInfo::read(&dir).ok().flatten();
     let at = info
         .as_ref()

@@ -58,6 +58,8 @@ enum Msg {
         typing: Vec<crate::queue::TypingExport>,
         #[serde(default)]
         perms: crate::perms::PendingExport,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service: Option<crate::systemd::Service>,
     },
     Session {
         id: String,
@@ -90,6 +92,8 @@ pub struct Description {
     pub binary: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<crate::systemd::Service>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,7 +140,11 @@ fn send_frame(sock: &UnixStream, msg: &Msg, bin: &[u8], fds: &[RawFd]) -> std::i
     writer.flush()
 }
 
-fn send_with_fds(sock: &UnixStream, data: &[u8], fds: &[RawFd]) -> std::io::Result<usize> {
+pub(crate) fn send_with_fds(
+    sock: &impl AsRawFd,
+    data: &[u8],
+    fds: &[RawFd],
+) -> std::io::Result<usize> {
     assert!(fds.len() <= MAX_FDS && !data.is_empty());
     let mut iov = libc::iovec {
         iov_base: data.as_ptr().cast_mut().cast(),
@@ -378,17 +386,8 @@ impl HandoffServer {
     }
 }
 
-fn systemd_service(detached: bool) -> Option<String> {
-    if detached || std::env::var_os("INVOCATION_ID").is_none() {
-        return None;
-    }
-    let parent = std::os::unix::process::parent_id();
-    let comm = std::fs::read_to_string(format!("/proc/{parent}/comm")).unwrap_or_default();
-    (comm.trim() == "systemd").then(|| {
-        "this hub runs as a systemd service: its sessions live in the unit's cgroup and \
-         would end with the old process; restart it with `systemctl --user restart`"
-            .to_owned()
-    })
+fn blocker() -> Option<String> {
+    crate::systemd::current().and_then(|service| service.blocker())
 }
 
 pub fn systemd_unit(pid: u32) -> Option<String> {
@@ -400,7 +399,7 @@ pub fn systemd_unit(pid: u32) -> Option<String> {
         return None;
     }
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let ppid = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+    let ppid = crate::systemd::parse_parent(&stat)?;
     let comm = std::fs::read_to_string(format!("/proc/{ppid}/comm")).ok()?;
     if comm.trim() != "systemd" {
         return None;
@@ -432,7 +431,8 @@ fn serve_peer(source: &Source, busy: &Mutex<()>, stream: &UnixStream) {
                 serve_args: source.serve_args.clone(),
                 log_file: source.log_file.clone(),
                 binary: std::env::current_exe().ok(),
-                unsupported: systemd_service(source.log_file.is_some()),
+                unsupported: blocker(),
+                service: crate::systemd::current(),
             };
             let _ = send_frame(stream, &Msg::Description(description), &[], &[]);
         }
@@ -457,7 +457,7 @@ fn serve_peer(source: &Source, busy: &Mutex<()>, stream: &UnixStream) {
                     Refusal::Protocol,
                 );
             }
-            if let Some(reason) = systemd_service(source.log_file.is_some()) {
+            if let Some(reason) = blocker() {
                 return refuse(reason, Refusal::Unsupported);
             }
             let Ok(_one) = busy.try_lock() else {
@@ -474,6 +474,7 @@ fn serve_peer(source: &Source, busy: &Mutex<()>, stream: &UnixStream) {
 
 fn hand_off(source: &Source, stream: &UnixStream, peer: u32, step: Duration) {
     eprintln!("fw hub: handing off to pid {peer}");
+    let spawner = crate::systemd::parent_of(peer);
     source.gate.set_handing_off(true);
     source.gate.set_open(false);
     let rollback = |reason: &str, frozen: bool, resumed: bool| {
@@ -571,6 +572,7 @@ fn hand_off(source: &Source, stream: &UnixStream, peer: u32, step: Duration) {
         return rollback("the new hub died while starting", true, resumed);
     }
     source.hub.handoff_release();
+    hand_service(peer, spawner);
     eprintln!(
         "fw hub: handed off {} session{} to pid {peer}; exiting",
         frozen.sessions.len(),
@@ -580,6 +582,40 @@ fn hand_off(source: &Source, stream: &UnixStream, peer: u32, step: Duration) {
     let _ = std::io::stderr().flush();
     std::thread::sleep(Duration::from_millis(200));
     std::process::exit(0);
+}
+
+fn hand_service(peer: u32, spawner: Option<u32>) {
+    let Some(service) = crate::systemd::current() else {
+        return;
+    };
+    let Some(socket) = service.notify_socket.as_deref() else {
+        return;
+    };
+    let unit = service.unit();
+    let manager = std::os::unix::process::parent_id();
+    crate::daemon::wait_until(crate::systemd::ORPHAN_TIMEOUT, || {
+        crate::systemd::parent_of(peer) != spawner
+    });
+    if crate::systemd::parent_of(peer) != Some(manager) {
+        eprintln!(
+            "fw hub: pid {peer} is not a child of the service manager (pid {manager}): systemd \
+             will supervise it but kill it without SIGTERM on stop; `systemctl --user restart \
+             {unit}` when convenient"
+        );
+    }
+    match crate::systemd::hand_main_pid(socket, peer, crate::systemd::BARRIER_TIMEOUT) {
+        Ok(()) => eprintln!("fw hub: systemd now tracks pid {peer} as the main process of {unit}"),
+        Err(e) => {
+            eprintln!(
+                "fw hub: systemd did not confirm pid {peer} as the main process of {unit}: {e}; \
+                 this process stays so the unit keeps its sessions (`systemctl --user restart \
+                 {unit}` when convenient)"
+            );
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+    }
 }
 
 fn send_offer(source: &Source, stream: &UnixStream, frozen: &Frozen) -> std::io::Result<()> {
@@ -598,6 +634,7 @@ fn send_offer(source: &Source, stream: &UnixStream, frozen: &Frozen) -> std::io:
             sessions: frozen.sessions.len(),
             typing: frozen.typing.clone(),
             perms: frozen.perms.clone(),
+            service: crate::systemd::current(),
         },
         &[],
         &passed,
@@ -643,6 +680,7 @@ pub struct Received {
     pub old_pid: u32,
     pub old_version: String,
     pub sessions: usize,
+    pub service: Option<crate::systemd::Service>,
     link: UnixStream,
 }
 
@@ -699,7 +737,7 @@ pub fn receive(
     )
     .map_err(io_failed("greeting the running hub"))?;
     let (msg, _, fds) = recv_frame(&stream).map_err(io_failed("waiting for the running hub"))?;
-    let (old_version, old_pid, report_path, board, count, typing, perms) = match msg {
+    let (old_version, old_pid, report_path, board, count, typing, perms, service) = match msg {
         Msg::Offer {
             version,
             pid,
@@ -708,8 +746,18 @@ pub fn receive(
             sessions,
             typing,
             perms,
+            service,
             ..
-        } => (version, pid, report_path, board, sessions, typing, perms),
+        } => (
+            version,
+            pid,
+            report_path,
+            board,
+            sessions,
+            typing,
+            perms,
+            service,
+        ),
         Msg::Refused { reason, kind } => return Err(HandoffError::Refused { reason, kind }),
         other => {
             return Err(HandoffError::Failed(format!(
@@ -791,6 +839,7 @@ pub fn receive(
         old_pid,
         old_version,
         sessions: count,
+        service,
         link: stream,
     })
 }

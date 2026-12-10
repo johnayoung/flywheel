@@ -23,7 +23,7 @@ Front door: [hub](../hub.md).
 - `start` runs `fw hub serve` detached into `hub.log`; not ready (`server.json`) by `--timeout`: SIGTERM, log tail. `stop` SIGTERMs, waits for the lock; `--force` SIGKILLs (no restore record).
 - One hub per state dir (`serve.lock`); a stale `server.json` is removed (the token never goes to whatever listens there now).
 - Shutdown records running sessions `stopped`, then SIGHUP, SIGKILL (`nohup`ed children too); SIGTERM during startup waits until serving.
-- `install-service`: `~/.config/systemd/user/<name>.service` (`KillMode=mixed`) + enable/linger steps.
+- `install-service`: `~/.config/systemd/user/<name>.service` (`Type=notify`, `KillMode=mixed`) + enable/linger steps.
 
 **Restore** (each start unless `--no-restore`) of `stopped` sessions: same id, name, order; fresh PTY.
 
@@ -42,8 +42,9 @@ Replaces the hub process **ending no session**: same pids, screens, scrollback, 
 
 - Binary: `--binary`, else `fw` on `PATH`, else this one; inherits the old hub's env. Older agents' hooks keep the old binary's path: upgrade in place.
 - Over `handoff.sock` the old hub freezes (503, PTYs paused), closes WebSockets (**1012**), passes listener, locks, PTY masters, pidfds, snapshots, held input, resume ring; exits on ack. Input meanwhile: `nack`ed, resent.
-- Failure before commit thaws the old hub; a stuck new one dies at `--timeout`. Refused (exit 4, nothing changed): protocol skew, a pre-handoff hub, a binary without `--handoff`; `--allow-restart` restarts instead (sessions restored).
+- Failure before commit thaws the old hub; a stuck new one dies at `--timeout`. Refused (exit 4, nothing changed): protocol skew, a pre-handoff hub, a `Type=simple` unit (`install-service --force`, restart once), a binary without `--handoff`; `--allow-restart` restarts instead (sessions restored).
 - Agents keep old tools, marked `stale`. `--relaunch safe-points` (default) resumes each in place, one at a time, once its turn ends idle. Never: `--never`, unresumable, ending. A failed resume stays exited.
+- systemd: the new hub joins the unit's cgroup; once it is the manager's child (orphaned), the old one sends `MAINPID` + `BARRIER`, then exits.
 - Handed-over processes are not children: exits via pidfd, no code. `attach`, `wait` reconnect within 2 min.
 
 ## Agent status
@@ -137,4 +138,4 @@ ntfy-compatible POST when an agent becomes **blocked** or **done**: a phone hear
 `fw hub doctor`: `ok | info | warn | FAIL` per finding, each with a `fix:`; read-only.
 
 Checks: `fw` / `flywheel` on PATH (a script or other program: FAIL; another build: warn), the running `hub`'s version, `claude` / `codex` and `claude hooks` (missing, no `--version`, `--settings` rejects the hooks),
-state dir and secrets (owner, 0700 / 0600), config files (`fw hub config check`), `recordings` (90%: info, past `dir_cap`: warn), `port`, `tailscale`, `browser`, `systemd` (linger, WSL), `clock`, `disk` (< 2 GiB warn, < 512 MiB FAIL).
+state dir and secrets (owner, 0700 / 0600), config files (`fw hub config check`), `recordings` (90%: info, past `dir_cap`: warn), `port`, `tailscale`, `browser`, `systemd` (linger, WSL, unit `Type`), `clock`, `disk` (< 2 GiB warn, < 512 MiB FAIL).

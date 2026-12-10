@@ -15,6 +15,8 @@ pub struct Running {
     pub version: Option<String>,
     pub binary: Option<PathBuf>,
     pub path: Option<OsString>,
+    pub unit: Option<String>,
+    pub live_handoff: bool,
 }
 
 pub(crate) fn running_hub(dir: &Path) -> Option<Running> {
@@ -27,10 +29,21 @@ pub(crate) fn running_hub(dir: &Path) -> Option<Running> {
         return None;
     }
     #[cfg(unix)]
-    let (version, binary) = crate::handoff::describe_within(dir, Duration::from_secs(2))
-        .map_or((None, None), |d| (Some(d.version), d.binary));
+    let description = crate::handoff::describe_within(dir, Duration::from_secs(2)).ok();
+    #[cfg(unix)]
+    let unit = description
+        .as_ref()
+        .and_then(|d| d.service.as_ref())
+        .map(crate::systemd::Service::unit)
+        .or_else(|| crate::handoff::systemd_unit(info.pid));
+    #[cfg(unix)]
+    let live_handoff = description
+        .as_ref()
+        .is_some_and(|d| d.unsupported.is_none());
+    #[cfg(unix)]
+    let (version, binary) = description.map_or((None, None), |d| (Some(d.version), d.binary));
     #[cfg(not(unix))]
-    let (version, binary) = (None, None);
+    let (version, binary, unit, live_handoff) = (None, None, None, false);
     Some(Running {
         pid: info.pid,
         listen: info.listen,
@@ -38,6 +51,8 @@ pub(crate) fn running_hub(dir: &Path) -> Option<Running> {
         version,
         binary,
         path: process_path(info.pid),
+        unit,
+        live_handoff,
     })
 }
 

@@ -786,3 +786,85 @@ fn a_blocked_session_keeps_its_always_allow_candidates_across_an_upgrade() {
     );
     assert_eq!(after["claude"]["candidates"], candidates);
 }
+
+#[test]
+fn a_notify_service_hub_hands_its_main_pid_to_each_successor() {
+    use std::os::unix::net::UnixDatagram;
+    let env = Env::new();
+    let notify_path = env.root.join("notify.sock");
+    let listener = UnixDatagram::bind(&notify_path).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = listener.recv(&mut buf) {
+            if tx
+                .send(String::from_utf8_lossy(&buf[..n]).into_owned())
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    let next = |what: &str| {
+        rx.recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|e| panic!("no {what} notification: {e}"))
+    };
+    let mut serve = env
+        .command(&["serve", "--port", "0", "--no-login-code"])
+        .env("NOTIFY_SOCKET", &notify_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert_eq!(next("ready"), "READY=1");
+    let first_pid = env.status()["pid"].as_u64().unwrap();
+    assert_eq!(first_pid, u64::from(serve.id()));
+    let sleeper = env
+        .ok(&[
+            "new",
+            "--create",
+            "--repo",
+            env.root.join("repo").to_str().unwrap(),
+            "--name",
+            "sleeper",
+            "ws",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo sleeping; exec sleep 1000",
+        ])
+        .trim()
+        .to_owned();
+    env.read_until(&sleeper, "sleeping");
+    let sleeper_pid = env.session(&sleeper)["live"]["pid"].as_u64().unwrap();
+    let session_env = std::fs::read(format!("/proc/{sleeper_pid}/environ")).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&session_env).contains("NOTIFY_SOCKET="),
+        "sessions do not inherit the notify socket"
+    );
+
+    let mut previous = first_pid;
+    for round in 0..2 {
+        let upgraded = env.fw(&["upgrade", "--binary", env!("CARGO_BIN_EXE_fw")]);
+        assert!(upgraded.status.success(), "round {round}: {upgraded:?}");
+        let pid = env.status()["pid"].as_u64().unwrap();
+        assert_ne!(pid, previous, "round {round}: a new process serves");
+        assert_eq!(next("main pid"), format!("MAINPID={pid}"), "round {round}");
+        assert_eq!(next("barrier"), "BARRIER=1", "round {round}");
+        wait_for("the old hub to exit", Duration::from_secs(10), || {
+            !alive(previous)
+        });
+        assert!(alive(sleeper_pid), "round {round}: the session survived");
+        assert_eq!(
+            env.session(&sleeper)["live"]["pid"].as_u64(),
+            Some(sleeper_pid)
+        );
+        previous = pid;
+    }
+    assert!(serve.wait().unwrap().success());
+    assert!(
+        rx.recv_timeout(Duration::from_millis(500)).is_err(),
+        "a successor sends nothing further"
+    );
+}

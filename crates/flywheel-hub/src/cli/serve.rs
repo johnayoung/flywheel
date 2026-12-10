@@ -8,6 +8,16 @@ pub(super) fn serve_cmd(
     extensions: &HubExtensions,
 ) -> i32 {
     #[cfg(unix)]
+    let notify_socket = std::env::var(crate::systemd::NOTIFY_SOCKET)
+        .ok()
+        .filter(|socket| !socket.is_empty());
+    #[cfg(unix)]
+    // SAFETY: no other thread runs yet (see PATH below); the hub's own
+    // children must not inherit the service manager's notify socket.
+    unsafe {
+        std::env::remove_var(crate::systemd::NOTIFY_SOCKET);
+    }
+    #[cfg(unix)]
     let path_note = crate::shell_env::resolve().map(|(path, note)| {
         // SAFETY: no other thread runs yet (the log redirect, the runtime,
         // and the hub all start below), so nothing reads the environment
@@ -32,6 +42,8 @@ pub(super) fn serve_cmd(
         return 1;
     }
     let detached = args.log_file.is_some();
+    #[cfg(unix)]
+    crate::systemd::set(crate::systemd::detect(detached, notify_socket));
     if detached {
         let _ = writeln!(
             out,
@@ -208,6 +220,8 @@ pub(super) fn serve_cmd(
             }
         }
     };
+    #[cfg(unix)]
+    let took_over = taken_over.is_some();
     #[cfg(not(unix))]
     let handed_over: Option<String> = None;
     #[cfg(unix)]
@@ -474,6 +488,10 @@ pub(super) fn serve_cmd(
         tls.watch();
     }
     let state_dir = hub.state_dir().to_path_buf();
+    #[cfg(unix)]
+    if !took_over && let Err(e) = crate::systemd::ready() {
+        let _ = writeln!(err, "fw hub: cannot tell systemd the hub is ready: {e}");
+    }
     let result = runtime.block_on(serve_gated(
         crate::gate::GatedListener::new(listener, gate),
         Arc::clone(&hub),

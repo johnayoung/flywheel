@@ -106,6 +106,8 @@ pub mod sweep;
 mod sweep_cli;
 #[cfg(windows)]
 pub mod sys;
+#[cfg(unix)]
+pub mod systemd;
 mod tail_cli;
 pub mod telemetry;
 pub mod template_cli;

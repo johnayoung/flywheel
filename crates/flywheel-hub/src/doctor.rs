@@ -19,6 +19,7 @@ use crate::review::runner;
 pub use agents::hooks_shape;
 use agents::{agent_check, hooks_check};
 pub use files::{config_checks, state_dir_checks};
+pub use machine::service_check;
 use machine::{browser_check, clock_check, systemd_checks};
 pub use machine::{disk_check, ntp_synchronized, recordings_check, systemd_state};
 #[cfg(all(test, unix))]
@@ -240,7 +241,7 @@ fn run_checks(
         tailscale_serves,
     ));
     checks.push(browser_check());
-    checks.extend(systemd_checks());
+    checks.extend(systemd_checks(hub.as_ref()));
     checks.push(clock_check());
     checks.push(disk_check(dir, DISK_WARN_BYTES, DISK_FAIL_BYTES));
     let limits = effective
@@ -1056,6 +1057,31 @@ mod tests {
             systemd_state(Some(&out("offline\n", "", 1))),
             Err("offline".into())
         );
+    }
+
+    #[test]
+    fn a_simple_hub_unit_is_flagged_until_the_hub_runs_under_notify() {
+        let simple = service_check("hub.service", Some("simple"), false);
+        assert_eq!(simple.level, Level::Warn);
+        assert!(simple.summary.contains("Type=simple"), "{}", simple.summary);
+        let fix = simple.fix.unwrap();
+        assert!(fix.contains("install-service --force"), "{fix}");
+        assert!(fix.contains("restart hub.service"), "{fix}");
+        let unknown = service_check("hub.service", None, true);
+        assert_eq!(unknown.level, Level::Warn);
+        assert!(
+            unknown.summary.contains("Type=unknown"),
+            "{}",
+            unknown.summary
+        );
+        let stale = service_check("hub.service", Some("notify"), false);
+        assert_eq!(stale.level, Level::Warn);
+        let fix = stale.fix.unwrap();
+        assert!(!fix.contains("install-service"), "{fix}");
+        assert!(fix.contains("restart hub.service"), "{fix}");
+        let live = service_check("hub.service", Some("notify"), true);
+        assert_eq!(live.level, Level::Ok);
+        assert!(live.fix.is_none());
     }
 
     #[test]

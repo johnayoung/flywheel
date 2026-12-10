@@ -45,7 +45,40 @@ pub fn systemd_state(output: Option<&runner::Output>) -> Result<String, String> 
     }
 }
 
-pub(crate) fn systemd_checks() -> Vec<Check> {
+pub fn service_check(unit: &str, loaded_type: Option<&str>, live_handoff: bool) -> Check {
+    let id = "hub service";
+    match loaded_type {
+        Some("notify") if live_handoff => Check::new(
+            id,
+            Level::Ok,
+            format!("{unit} (Type=notify): `fw hub upgrade` hands off live"),
+        ),
+        Some("notify") => Check::new(
+            id,
+            Level::Warn,
+            format!(
+                "{unit} is Type=notify, but the hub started under the old unit: `fw hub upgrade` \
+                 cannot hand off live"
+            ),
+        )
+        .fix(format!("`systemctl --user restart {unit}` once")),
+        other => Check::new(
+            id,
+            Level::Warn,
+            format!(
+                "{unit} is Type={}: `fw hub upgrade` cannot hand off live (systemd would end every \
+                 session with the old process)",
+                other.unwrap_or("unknown")
+            ),
+        )
+        .fix(format!(
+            "`fw hub install-service --force` with the flags it was installed with, \
+             `systemctl --user daemon-reload`, then `systemctl --user restart {unit}` once"
+        )),
+    }
+}
+
+pub(crate) fn systemd_checks(hub: Option<&super::Running>) -> Vec<Check> {
     let id = "systemd --user";
     let wsl = crate::browser::Host::current().wsl();
     let Some(systemctl) = agent::which("systemctl") else {
@@ -69,6 +102,18 @@ pub(crate) fn systemd_checks() -> Vec<Check> {
                 level,
                 format!("user manager {state}: `fw hub install-service` works here"),
             ));
+            if let Some(hub) = hub
+                && let Some(unit) = &hub.unit
+            {
+                let loaded = bounded(
+                    &systemctl,
+                    &["--user", "show", "--property=Type", "--value", unit],
+                )
+                .filter(runner::Output::success)
+                .map(|out| first_line(&out.stdout_text()))
+                .filter(|loaded| !loaded.is_empty());
+                checks.push(service_check(unit, loaded.as_deref(), hub.live_handoff));
+            }
             if let Some(user) = std::env::var_os("USER").filter(|u| !u.is_empty())
                 && let Some(loginctl) = agent::which("loginctl")
                 && let Some(out) = bounded(

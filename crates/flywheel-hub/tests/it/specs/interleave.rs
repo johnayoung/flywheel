@@ -14,7 +14,7 @@ use tokio::time::Instant;
 const SKEW_MS: i64 = 2 * 60_000;
 const WAIT_TICK: Duration = Duration::from_millis(300);
 const MAX_STEPS: usize = 18;
-const DEFAULT_SEEDS: u64 = 6;
+const DEFAULT_SEEDS: u64 = 10;
 
 thread_local! {
     static IN_TICK: Cell<bool> = const { Cell::new(false) };

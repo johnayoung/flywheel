@@ -842,6 +842,17 @@ fn every_kind_is_listed_and_round_trips_through_the_store() {
             id: "a".into(),
             stopped: false,
         },
+        What::BackgroundStarted {
+            task: "b1".into(),
+            tool: "Bash".into(),
+            summary: Some("cargo test &".into()),
+            timeout_ms: None,
+        },
+        What::BackgroundFinished {
+            task: "b1".into(),
+            status: "completed".into(),
+            queued: true,
+        },
         What::PlanSet {
             source: "todo".into(),
             items: vec![],
@@ -2853,4 +2864,198 @@ fn stopping_a_shell_task_leaves_a_running_subagent_alone() {
     assert_eq!(runs_of_ag1(&telemetry), [(WorkStatus::Active, false)]);
     let snap = telemetry.snapshot("s").unwrap();
     assert_eq!((snap.status.as_str(), snap.background), ("background", 1));
+}
+
+fn background_bash(task: &str, tool_use: &str) -> serde_json::Value {
+    json!({
+        "tool_name": "Bash",
+        "tool_use_id": tool_use,
+        "tool_input": {"command": "cargo test -p flywheel-hub", "run_in_background": true},
+        "tool_response": {
+            "stdout": "", "stderr": "", "interrupted": false,
+            "backgroundTaskId": task,
+            "backgroundOutputPath": format!("/tmp/claude-1000/p/c/tasks/{task}.output")
+        }
+    })
+}
+
+fn notification(task: &str, tool_use: &str, status: &str) -> String {
+    format!(
+        "<task-notification>\n<task-id>{task}</task-id>\n<tool-use-id>{tool_use}</tool-use-id>\n\
+         <output-file>/tmp/claude-1000/p/c/tasks/{task}.output</output-file>\n<status>{status}</status>\n\
+         <summary>Background command \"cargo test\" {status} (exit code 0)</summary>\n</task-notification>"
+    )
+}
+
+#[test]
+fn a_turn_that_ends_waiting_on_a_background_command_is_background_until_its_notification() {
+    let (_dir, telemetry) = open();
+    let bash = background_bash("bmngejg5b", "toolu_1");
+    hooks(
+        &telemetry,
+        "s",
+        10_000,
+        &[
+            ("UserPromptSubmit", json!({"prompt": "run the suite"})),
+            ("PreToolUse", bash.clone()),
+            ("PostToolUse", bash),
+            (
+                "Stop",
+                json!({"last_assistant_message": "Still running; I'll pick it up when it finishes."}),
+            ),
+        ],
+    );
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!(snap.status, "background");
+    assert_eq!((snap.background, snap.shells), (1, 1));
+    let shell = telemetry
+        .detail(None, "s")
+        .unwrap()
+        .work
+        .into_iter()
+        .find(|w| w.source == WorkSource::Shell)
+        .unwrap();
+    assert_eq!(shell.parent.as_deref(), Some("t1"));
+    assert_eq!(shell.kind.as_deref(), Some("Bash"));
+    hooks(
+        &telemetry,
+        "s",
+        30_000,
+        &[
+            (
+                "UserPromptSubmit",
+                json!({"prompt": notification("bmngejg5b", "toolu_1", "completed")}),
+            ),
+            ("Stop", json!({"last_assistant_message": "All green."})),
+        ],
+    );
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!(snap.status, "done");
+    assert_eq!((snap.background, snap.shells), (0, 0));
+}
+
+#[test]
+fn a_completion_queued_mid_turn_ends_the_command_and_one_queued_while_idle_waits_for_its_turn() {
+    let (_dir, telemetry) = open();
+    let queued = |task: &str, at: &str| {
+        claude::queued_background_ends(
+            &json!({"type": "queue-operation", "operation": "enqueue", "timestamp": at,
+                    "content": notification(task, "toolu_x", "completed")}),
+            0,
+        )
+    };
+    let t0 = ms_of("2026-12-10T15:00:00Z").unwrap();
+    hooks(
+        &telemetry,
+        "s",
+        t0,
+        &[
+            ("UserPromptSubmit", json!({"prompt": "go"})),
+            ("PostToolUse", background_bash("b1", "u1")),
+            ("PostToolUse", background_bash("b2", "u2")),
+        ],
+    );
+    telemetry.record("s", queued("b1", "2026-12-10T15:00:05Z"));
+    telemetry.record("s", claude::hook("Stop", &json!({}), t0 + 10_000));
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!((snap.status.as_str(), snap.shells), ("background", 1));
+    let before = telemetry.events(None, "s", 0, 1000, false).unwrap().len();
+    telemetry.record("s", queued("b2", "2026-12-10T15:00:20Z"));
+    assert_eq!(
+        telemetry.events(None, "s", 0, 1000, false).unwrap().len(),
+        before
+    );
+    assert_eq!(telemetry.snapshot("s").unwrap().status, "background");
+    telemetry.record(
+        "s",
+        claude::hook(
+            "UserPromptSubmit",
+            &json!({"prompt": notification("b2", "u2", "failed")}),
+            t0 + 20_100,
+        ),
+    );
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!((snap.status.as_str(), snap.shells), ("working", 0));
+    let failed = telemetry
+        .detail(None, "s")
+        .unwrap()
+        .work
+        .into_iter()
+        .find(|w| w.id == "b:b2")
+        .unwrap();
+    assert_eq!(failed.status, WorkStatus::Failed);
+}
+
+#[test]
+fn a_monitor_and_a_stopped_command_end_and_a_lost_one_expires() {
+    let (_dir, telemetry) = open();
+    let monitor = json!({
+        "tool_name": "Monitor", "tool_use_id": "u1",
+        "tool_input": {"description": "runs finishing", "timeout_ms": 600000, "command": "tail -f log"},
+        "tool_response": {"taskId": "bmon", "timeoutMs": 600000, "persistent": false}
+    });
+    let t0 = 1_000_000;
+    hooks(
+        &telemetry,
+        "s",
+        t0,
+        &[
+            ("UserPromptSubmit", json!({"prompt": "go"})),
+            ("PostToolUse", monitor),
+            ("PostToolUse", background_bash("bkill", "u2")),
+            ("PostToolUse", background_bash("blost", "u3")),
+            (
+                "PostToolUse",
+                json!({"tool_name": "TaskStop", "tool_use_id": "u4", "tool_input": {"task_id": "bkill"}}),
+            ),
+            ("Stop", json!({})),
+        ],
+    );
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!((snap.status.as_str(), snap.shells), ("background", 2));
+    telemetry.expire_background(t0 + 600_000);
+    assert_eq!(telemetry.snapshot("s").unwrap().shells, 2);
+    telemetry.expire_background(t0 + 700_000);
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!((snap.status.as_str(), snap.shells), ("background", 1));
+    telemetry.expire_background(t0 + 2 * 60 * 60 * 1000 + 5_000);
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!((snap.status.as_str(), snap.shells), ("done", 0));
+    let work = telemetry.detail(None, "s").unwrap().work;
+    let status = |id: &str| work.iter().find(|w| w.id == id).unwrap().status;
+    assert_eq!(status("b:bmon"), WorkStatus::Cancelled);
+    assert_eq!(status("b:bkill"), WorkStatus::Cancelled);
+    assert_eq!(status("b:blost"), WorkStatus::Cancelled);
+}
+
+#[test]
+fn a_restart_ends_background_commands_with_their_process() {
+    let (_dir, telemetry) = open();
+    hooks(
+        &telemetry,
+        "s",
+        10_000,
+        &[
+            (
+                "SessionStart",
+                json!({"session_id": "c1", "source": "startup"}),
+            ),
+            ("UserPromptSubmit", json!({"prompt": "go"})),
+            ("PostToolUse", background_bash("b1", "u1")),
+            ("Stop", json!({})),
+        ],
+    );
+    assert_eq!(telemetry.snapshot("s").unwrap().status, "background");
+    hooks(
+        &telemetry,
+        "s",
+        20_000,
+        &[(
+            "SessionStart",
+            json!({"session_id": "c1", "source": "resume"}),
+        )],
+    );
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!(snap.shells, 0);
+    assert_ne!(snap.status, "background");
 }

@@ -96,12 +96,23 @@ pub fn hook(event: &str, payload: &Value, ts: i64) -> Vec<Draft> {
             reason: owned(payload, "reason"),
             by: None,
         })],
-        "UserPromptSubmit" => vec![main(What::TurnStarted {
-            title: prompt_title(str_of(payload, "prompt").unwrap_or_default()),
-            relayed: false,
-            from: None,
-            fyi: false,
-        })],
+        "UserPromptSubmit" => {
+            let prompt = str_of(payload, "prompt").unwrap_or_default();
+            let mut drafts = vec![main(What::TurnStarted {
+                title: prompt_title(prompt),
+                relayed: false,
+                from: None,
+                fyi: false,
+            })];
+            drafts.extend(background_ends(prompt).into_iter().map(|(task, status)| {
+                main(What::BackgroundFinished {
+                    task,
+                    status,
+                    queued: false,
+                })
+            }));
+            drafts
+        }
         "Stop" => vec![main(What::TurnFinished {
             ending: str_of(payload, "last_assistant_message").and_then(summary::ending),
             quiet_for: None,
@@ -141,10 +152,28 @@ pub fn hook(event: &str, payload: &Value, ts: i64) -> Vec<Draft> {
                     .and_then(|r| r.get("totalTokens"))
                     .and_then(Value::as_u64),
             })];
+            let response = payload.get("tool_response").unwrap_or(&Value::Null);
+            if let Some(started) = background_started(tool_name, input, response) {
+                drafts.push(draft(started));
+            }
             if tool_name == "TaskStop"
                 && let Some(id) = owned(input, "task_id")
             {
+                drafts.push(main(What::BackgroundFinished {
+                    task: id.clone(),
+                    status: "stopped".to_owned(),
+                    queued: false,
+                }));
                 drafts.push(main(What::SubagentFinished { id, stopped: true }));
+            }
+            if tool_name == "KillShell"
+                && let Some(task) = owned(input, "shell_id")
+            {
+                drafts.push(main(What::BackgroundFinished {
+                    task,
+                    status: "stopped".to_owned(),
+                    queued: false,
+                }));
             }
             drafts
         }
@@ -230,6 +259,72 @@ pub fn hook(event: &str, payload: &Value, ts: i64) -> Vec<Draft> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+fn background_started(tool: &str, input: &Value, response: &Value) -> Option<What> {
+    let (task, timeout_ms) = match owned(response, "backgroundTaskId") {
+        Some(task) => (task, None),
+        None if tool == "Monitor" => (
+            owned(response, "taskId")?,
+            response
+                .get("timeoutMs")
+                .and_then(Value::as_u64)
+                .filter(|_| response.get("persistent").and_then(Value::as_bool) != Some(true)),
+        ),
+        None => return None,
+    };
+    Some(What::BackgroundStarted {
+        task,
+        tool: tool.to_owned(),
+        summary: summary::tool(tool, input),
+        timeout_ms,
+    })
+}
+
+const BACKGROUND_ENDS: &[&str] = &["completed", "failed", "killed", "stopped"];
+
+pub fn background_ends(text: &str) -> Vec<(String, String)> {
+    let tag = |block: &str, name: &str| {
+        let open = format!("<{name}>");
+        let close = format!("</{name}>");
+        let from = block.find(&open)? + open.len();
+        let to = block[from..].find(&close)? + from;
+        Some(block[from..to].trim().to_owned()).filter(|v| !v.is_empty())
+    };
+    text.split("<task-notification>")
+        .skip(1)
+        .filter_map(|block| {
+            let block = block.split("</task-notification>").next()?;
+            let status = tag(block, "status")?;
+            BACKGROUND_ENDS
+                .contains(&status.as_str())
+                .then_some((tag(block, "task-id")?, status))
+        })
+        .collect()
+}
+
+pub fn queued_background_ends(line: &Value, now: i64) -> Vec<Draft> {
+    if str_of(line, "type") != Some("queue-operation")
+        || str_of(line, "operation") != Some("enqueue")
+    {
+        return Vec::new();
+    }
+    let ts = str_of(line, "timestamp")
+        .and_then(super::ms_of)
+        .unwrap_or(now);
+    background_ends(str_of(line, "content").unwrap_or_default())
+        .into_iter()
+        .map(|(task, status)| {
+            Draft::new(
+                ts,
+                What::BackgroundFinished {
+                    task,
+                    status,
+                    queued: true,
+                },
+            )
+        })
+        .collect()
 }
 
 fn prompt_title(prompt: &str) -> String {

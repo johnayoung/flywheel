@@ -239,7 +239,11 @@ impl Hub {
         false
     }
 
-    pub(crate) fn record_rollout(&self, record: &SessionRecord, mut drafts: Vec<Draft>) {
+    pub(crate) fn record_rollout(&self, record: &SessionRecord, drafts: Vec<Draft>) {
+        let (ends, mut drafts): (Vec<Draft>, Vec<Draft>) = drafts
+            .into_iter()
+            .partition(|d| matches!(d.what, What::BackgroundFinished { .. }));
+        self.telemetry.record(&record.id, ends);
         if drafts.is_empty() {
             return;
         }

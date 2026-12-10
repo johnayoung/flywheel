@@ -54,5 +54,11 @@ window.FwHubFmt = (() => {
     pop.style.maxHeight = `min(70vh, 34rem, ${Math.max(120, Math.floor(window.innerHeight - top - margin))}px)`;
   }
 
-  return { tokens, dollars, plural, bytes, kindLabel, withKey, pathTail, placeUnder };
+  function stillRunning(snap) {
+    const shells = snap.shells || 0;
+    const agents = Math.max(0, (snap.background || 0) - shells);
+    return [agents ? plural(agents, "agent") : "", shells ? plural(shells, "command") : ""].filter(Boolean).join(", ");
+  }
+
+  return { tokens, dollars, plural, bytes, kindLabel, withKey, pathTail, placeUnder, stillRunning };
 })();

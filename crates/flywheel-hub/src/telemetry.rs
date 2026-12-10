@@ -34,6 +34,7 @@ use store::Store;
 pub const FLUSH_EVERY: Duration = Duration::from_millis(250);
 pub const RETENTION_DAYS: i64 = 30;
 const PRUNE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+const SWEEP_EVERY: Duration = Duration::from_secs(30);
 const EVICT_AFTER_MS: i64 = 6 * 60 * 60 * 1000;
 pub const BATCH_MAX_EVENTS: usize = 5000;
 pub const HUB_SCOPE: &str = "hub";
@@ -139,38 +140,19 @@ impl Telemetry {
         }
         let key = (self.inner.host.clone(), session.to_owned());
         let mut live = lock(&self.inner.live);
-        let state = self.inner.state_in(&mut live, &key);
-        let mut events = Vec::with_capacity(drafts.len());
-        for draft in drafts {
-            if state.unchanged(&draft.what) {
-                continue;
-            }
-            let mut event = Event {
-                moved: None,
-                host: key.0.clone(),
-                session: key.1.clone(),
-                seq: state.seq + 1,
-                ts: draft.ts,
-                agent: draft.agent,
-                work: None,
-                item: None,
-                what: draft.what,
-            };
-            apply_noting_moves(state, &mut event);
-            events.push(event);
-        }
-        if events.is_empty() {
-            return;
-        }
-        let moved = events.iter().any(|e| e.moved.is_some());
-        {
-            let mut pending = lock(&self.inner.pending);
-            pending.events.extend(events);
-            pending.dirty.insert(key);
-        }
+        let moved = self.inner.record_in(&mut live, key, drafts);
         drop(live);
         if moved && let Some(tell) = self.inner.moved.get() {
             tell(session);
+        }
+    }
+
+    pub fn expire_background(&self, now: i64) {
+        let moved = self.inner.expire_background(now);
+        if let Some(tell) = self.inner.moved.get() {
+            for session in moved {
+                tell(&session);
+            }
         }
     }
 
@@ -449,6 +431,73 @@ fn valid_origin(event: &Event, own: &str) -> bool {
 }
 
 impl Inner {
+    fn record_in(
+        &self,
+        live: &mut HashMap<Key, SessionState>,
+        key: Key,
+        drafts: Vec<Draft>,
+    ) -> bool {
+        let state = self.state_in(live, &key);
+        let mut events = Vec::with_capacity(drafts.len());
+        for draft in drafts {
+            if state.unchanged(&draft.what, draft.ts) {
+                continue;
+            }
+            let mut event = Event {
+                moved: None,
+                host: key.0.clone(),
+                session: key.1.clone(),
+                seq: state.seq + 1,
+                ts: draft.ts,
+                agent: draft.agent,
+                work: None,
+                item: None,
+                what: draft.what,
+            };
+            apply_noting_moves(state, &mut event);
+            events.push(event);
+        }
+        if events.is_empty() {
+            return false;
+        }
+        let moved = events.iter().any(|e| e.moved.is_some());
+        let mut pending = lock(&self.pending);
+        pending.events.extend(events);
+        pending.dirty.insert(key);
+        moved
+    }
+
+    fn expire_background(&self, now: i64) -> Vec<String> {
+        let mut live = lock(&self.live);
+        let due: Vec<(Key, Vec<String>)> = live
+            .iter()
+            .filter(|(key, _)| key.0 == self.host)
+            .map(|(key, state)| (key.clone(), state.overdue(now)))
+            .filter(|(_, tasks)| !tasks.is_empty())
+            .collect();
+        let mut moved = Vec::new();
+        for (key, tasks) in due {
+            let drafts = tasks
+                .into_iter()
+                .map(|task| {
+                    Draft::new(
+                        now,
+                        What::BackgroundFinished {
+                            task,
+                            status: reduce::BACKGROUND_LOST.to_owned(),
+                            queued: false,
+                        },
+                    )
+                })
+                .collect();
+            let session = key.1.clone();
+            if self.record_in(&mut live, key, drafts) {
+                moved.push(session);
+            }
+        }
+        moved
+    }
+
     fn state_in<'a>(
         &self,
         live: &'a mut HashMap<Key, SessionState>,
@@ -470,6 +519,7 @@ impl Inner {
 
     fn run(&self) {
         let mut pruned: Option<std::time::Instant> = None;
+        let mut swept: Option<std::time::Instant> = None;
         while !self.stop.load(Ordering::SeqCst) {
             {
                 let guard = lock(&self.wake.0);
@@ -480,6 +530,14 @@ impl Inner {
                     .unwrap_or_else(PoisonError::into_inner);
             }
             self.flush();
+            if swept.is_none_or(|at| at.elapsed() >= SWEEP_EVERY) {
+                swept = Some(std::time::Instant::now());
+                for session in self.expire_background(now_ms()) {
+                    if let Some(tell) = self.moved.get() {
+                        tell(&session);
+                    }
+                }
+            }
             if pruned.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
                 pruned = Some(std::time::Instant::now());
                 let before = now_ms() - RETENTION_DAYS * 24 * 60 * 60 * 1000;

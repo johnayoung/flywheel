@@ -71,10 +71,10 @@ window.FwHubWork = function (ctx) {
     const status = shown ? shown.state : snap.status;
     const look = shown ? shown.look : lookOf(status);
     const on = blockedOn({ ...snap, status });
-    const n = snap.background || 0;
+    const running = window.FwHubFmt.stillRunning(snap);
     const what = on ? `${on} `
       : status === "compacting" ? "context "
-      : status === "background" && n ? `${n} agent${n === 1 ? "" : "s"} ` : "";
+      : status === "background" && running ? `${running} ` : "";
     return el(
       "span",
       { className: `wk-status ${status || ""}` },

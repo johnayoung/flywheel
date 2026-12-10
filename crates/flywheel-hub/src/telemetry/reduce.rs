@@ -24,12 +24,17 @@ fn new_process(source: Option<&str>) -> bool {
 }
 
 const SPAWNING: &[&str] = &["Agent", "Task"];
+pub const BACKGROUND_LOST: &str = "lost";
+pub const BACKGROUND_MAX_MS: i64 = 2 * 60 * 60 * 1000;
+const BACKGROUND_GRACE_MS: i64 = 60 * 1000;
+const MAX_ENDED_TASKS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkSource {
     Turn,
     Subagent,
+    Shell,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +140,12 @@ struct OpenTool {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Deadline {
+    task: String,
+    until: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Wait {
     reason: WaitReason,
     since: i64,
@@ -232,6 +243,10 @@ pub struct SessionState {
     last_error: Option<String>,
     #[serde(default)]
     work: Vec<WorkItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deadlines: Vec<Deadline>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ended_tasks: Vec<String>,
     #[serde(default)]
     plans: Vec<Plan>,
     #[serde(default)]
@@ -262,6 +277,10 @@ pub struct SessionState {
 
 fn observed() -> bool {
     true
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -330,6 +349,8 @@ pub struct Snapshot {
     pub subagents_total: u32,
     #[serde(default)]
     pub background: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub shells: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_call: Option<ToolNow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -372,7 +393,7 @@ impl SessionState {
         }
     }
 
-    pub fn unchanged(&self, what: &What) -> bool {
+    pub fn unchanged(&self, what: &What, ts: i64) -> bool {
         match what {
             What::ContextUsage { used, window, .. } => self
                 .context
@@ -418,6 +439,12 @@ impl SessionState {
             }
             What::SessionFinished { .. } => self.ended,
             What::WaitStarted { .. } => self.wait.is_some(),
+            What::BackgroundFinished { task, queued, .. } => {
+                (*queued && self.delivered_later(ts))
+                    || self
+                        .item(&format!("b:{task}"))
+                        .is_some_and(|item| item.status != WorkStatus::Active)
+            }
             _ => false,
         }
     }
@@ -825,6 +852,22 @@ impl SessionState {
                 }
                 self.open.retain(|o| o.agent.as_deref() != Some(id));
             }
+            What::BackgroundStarted {
+                task,
+                tool,
+                summary,
+                timeout_ms,
+            } => {
+                event.work =
+                    self.start_background(agent.as_deref(), task, tool, summary, *timeout_ms, ts);
+            }
+            What::BackgroundFinished {
+                task,
+                status,
+                queued,
+            } => {
+                event.work = self.finish_background(task, status, *queued, ts);
+            }
             What::PlanSet {
                 source,
                 items,
@@ -1038,6 +1081,110 @@ impl SessionState {
                 item.doing = None;
             }
         }
+        self.deadlines.clear();
+    }
+
+    fn start_background(
+        &mut self,
+        agent: Option<&str>,
+        task: &str,
+        tool: &str,
+        summary: &Option<String>,
+        timeout_ms: Option<u64>,
+        ts: i64,
+    ) -> Option<String> {
+        let id = format!("b:{task}");
+        if self.item(&id).is_some() || self.ended_tasks.iter().any(|t| t == task) {
+            return self.item(&id).map(|item| item.id.clone());
+        }
+        let parent = self.existing_work_of(agent).or_else(|| {
+            self.work
+                .iter()
+                .rev()
+                .find(|item| item.source == WorkSource::Turn)
+                .map(|turn| turn.id.clone())
+        })?;
+        let until = timeout_ms
+            .and_then(|ms| i64::try_from(ms).ok())
+            .map_or(BACKGROUND_MAX_MS, |ms| {
+                ms.saturating_add(BACKGROUND_GRACE_MS)
+            })
+            .min(BACKGROUND_MAX_MS);
+        if self.deadlines.len() >= MAX_OPEN {
+            self.deadlines.remove(0);
+        }
+        self.deadlines.push(Deadline {
+            task: task.to_owned(),
+            until: ts.saturating_add(until),
+        });
+        self.push_work(WorkItem {
+            id: id.clone(),
+            parent: Some(parent),
+            source: WorkSource::Shell,
+            title: summary.clone().unwrap_or_else(|| tool.to_owned()),
+            status: WorkStatus::Active,
+            agent: None,
+            kind: Some(tool.to_owned()),
+            started: ts,
+            finished: None,
+            tools: 0,
+            tool_errors: 0,
+            tool_ms: 0,
+            tokens: None,
+            doing: None,
+        });
+        Some(id)
+    }
+
+    fn finish_background(
+        &mut self,
+        task: &str,
+        status: &str,
+        queued: bool,
+        ts: i64,
+    ) -> Option<String> {
+        if queued && self.delivered_later(ts) {
+            return None;
+        }
+        self.deadlines.retain(|d| d.task != task);
+        let id = format!("b:{task}");
+        let Some(item) = self.item_mut(&id) else {
+            if self.ended_tasks.len() >= MAX_ENDED_TASKS {
+                self.ended_tasks.remove(0);
+            }
+            self.ended_tasks.push(task.to_owned());
+            return None;
+        };
+        if item.status == WorkStatus::Active {
+            item.status = match status {
+                "completed" => WorkStatus::Done,
+                "failed" => WorkStatus::Failed,
+                _ => WorkStatus::Cancelled,
+            };
+            item.finished = Some(ts.max(item.started));
+            item.doing = None;
+        }
+        Some(id)
+    }
+
+    fn delivered_later(&self, ts: i64) -> bool {
+        self.turn.is_none() && self.idle_since.is_some_and(|idle| idle <= ts)
+    }
+
+    pub fn overdue(&self, now: i64) -> Vec<String> {
+        self.work
+            .iter()
+            .filter(|item| item.source == WorkSource::Shell && item.status == WorkStatus::Active)
+            .filter_map(|item| {
+                let task = item.id.strip_prefix("b:")?;
+                let until = self
+                    .deadlines
+                    .iter()
+                    .find(|d| d.task == task)
+                    .map_or(item.started.saturating_add(BACKGROUND_MAX_MS), |d| d.until);
+                (until <= now).then(|| task.to_owned())
+            })
+            .collect()
     }
 
     fn existing_work_of(&self, agent: Option<&str>) -> Option<String> {
@@ -1238,7 +1385,14 @@ impl SessionState {
     fn background(&self) -> u32 {
         self.work
             .iter()
-            .filter(|item| item.source == WorkSource::Subagent && item.status == WorkStatus::Active)
+            .filter(|item| item.source != WorkSource::Turn && item.status == WorkStatus::Active)
+            .count() as u32
+    }
+
+    fn shells(&self) -> u32 {
+        self.work
+            .iter()
+            .filter(|item| item.source == WorkSource::Shell && item.status == WorkStatus::Active)
             .count() as u32
     }
 
@@ -1347,6 +1501,7 @@ impl SessionState {
                 .count() as u32,
             subagents_total: subagents.len() as u32,
             background,
+            shells: self.shells(),
             last_call: self
                 .turn
                 .is_some()

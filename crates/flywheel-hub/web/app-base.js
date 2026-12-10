@@ -288,8 +288,7 @@ function doingOf(session, agent) {
     return { what: "compacting context", more: pct, age: sinceMs(t.compacting || t.since) };
   }
   if (agent.state === "background") {
-    const n = t.background || 0;
-    return { what: "turn done", count: n ? `${n} agent${n === 1 ? "" : "s"}` : "", more: "still running", age: sinceMs(t.since) };
+    return { what: "turn done", count: window.FwHubFmt.stillRunning(t), more: "still running", age: sinceMs(t.since) };
   }
   return null;
 }

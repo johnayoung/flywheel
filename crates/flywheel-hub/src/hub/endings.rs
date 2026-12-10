@@ -1699,6 +1699,12 @@ impl Hub {
             {
                 return Err("a subagent runs".to_owned());
             }
+            if work
+                .iter()
+                .any(|w| w.source == WorkSource::Shell && w.status == WorkStatus::Active)
+            {
+                return Err("a background command runs".to_owned());
+            }
             let turn_end = work
                 .iter()
                 .filter(|w| w.source == WorkSource::Turn)

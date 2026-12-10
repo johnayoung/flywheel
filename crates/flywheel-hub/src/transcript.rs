@@ -139,6 +139,18 @@ impl Tail {
                         crate::telemetry::now_ms(),
                     ));
                 }
+                if let Some(drafts) = telemetry
+                    .as_deref_mut()
+                    .filter(|_| *format == Format::Claude && !*usage_only)
+                    && contains(bytes, b"\"queue-operation\"")
+                    && contains(bytes, b"<task-notification>")
+                    && let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes)
+                {
+                    drafts.extend(crate::telemetry::claude::queued_background_ends(
+                        &value,
+                        crate::telemetry::now_ms(),
+                    ));
+                }
                 line(*format, *usage_only, codex, bytes, start, each);
             }
         });

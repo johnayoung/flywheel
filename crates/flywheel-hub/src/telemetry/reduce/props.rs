@@ -26,6 +26,7 @@ struct Gen {
     n: u64,
     tools: Vec<(String, String, Option<String>)>,
     agents: Vec<String>,
+    tasks: Vec<String>,
     conversation: u32,
 }
 
@@ -47,7 +48,7 @@ impl Gen {
     fn what(&mut self) -> (Option<String>, What) {
         self.n += 1;
         let n = self.n;
-        match self.rng.below(16) {
+        match self.rng.below(19) {
             0 => {
                 let source = self
                     .rng
@@ -153,6 +154,43 @@ impl Gen {
                     },
                 )
             }
+            16 | 17 => {
+                let task = if self.tasks.is_empty() || self.rng.below(4) != 0 {
+                    let task = format!("b{n}");
+                    self.tasks.push(task.clone());
+                    task
+                } else {
+                    self.tasks[self.rng.below(self.tasks.len())].clone()
+                };
+                let tool = self.rng.pick(&["Bash", "Monitor"]);
+                (
+                    self.agent(),
+                    What::BackgroundStarted {
+                        task,
+                        tool: tool.to_owned(),
+                        summary: Some(format!("cmd {n} &")),
+                        timeout_ms: (tool == "Monitor").then_some(600_000),
+                    },
+                )
+            }
+            18 => {
+                let task = if self.tasks.is_empty() || self.rng.below(5) == 0 {
+                    format!("b{}", n + 1)
+                } else {
+                    self.tasks[self.rng.below(self.tasks.len())].clone()
+                };
+                (
+                    None,
+                    What::BackgroundFinished {
+                        task,
+                        status: self
+                            .rng
+                            .pick(&["completed", "failed", "killed", "stopped", "lost"])
+                            .to_owned(),
+                        queued: self.rng.below(2) == 0,
+                    },
+                )
+            }
             15 => (
                 None,
                 What::SessionFinished {
@@ -197,7 +235,7 @@ fn check(state: &SessionState, settled: &mut Settled) {
             let was = *settled.entry(key).or_insert(now);
             assert_eq!(was, now, "{} changed after it ended", item.id);
         }
-        if item.source == WorkSource::Subagent {
+        if item.source != WorkSource::Turn {
             let parent = item.parent.as_deref().expect("a subagent run has a parent");
             assert!(
                 state.work.iter().any(|p| p.id == parent),
@@ -223,7 +261,20 @@ fn check(state: &SessionState, settled: &mut Settled) {
     );
     let snapshot = state.snapshot();
     assert!(snapshot.subagents_active <= snapshot.subagents_total);
-    let _ = state.status();
+    let running: Vec<&str> = state
+        .work
+        .iter()
+        .filter(|i| i.source != WorkSource::Turn && i.status == WorkStatus::Active)
+        .map(|i| i.id.as_str())
+        .collect();
+    if matches!(snapshot.status.as_str(), "done" | "idle") {
+        assert!(
+            running.is_empty(),
+            "{} while {running:?} still run",
+            snapshot.status
+        );
+    }
+    assert_eq!(snapshot.background as usize, running.len());
 }
 
 fn step_once(state: &mut SessionState, event: &mut Event, settled: &mut Settled) {
@@ -263,6 +314,7 @@ fn random_event_streams_keep_every_run_lifecycle_whole() {
             n: 0,
             tools: Vec::new(),
             agents: Vec::new(),
+            tasks: Vec::new(),
             conversation: 0,
         };
         let mut settled = Settled::new();
@@ -461,4 +513,78 @@ fn a_codex_session_meta_for_a_new_thread_switches_the_conversation_and_ends_the_
     assert_eq!(state.turn, None);
     let turn = state.work.iter().find(|i| i.id == cut).unwrap();
     assert_eq!(turn.status, WorkStatus::Cancelled);
+}
+
+#[test]
+fn a_background_command_holds_the_session_until_it_ends_or_its_deadline_passes() {
+    let mut state = SessionState::new("h", "s");
+    let mut seq = 0;
+    let mut feed = |state: &mut SessionState, ts: i64, what: What| {
+        seq += 1;
+        let mut event = Event {
+            host: "h".into(),
+            session: "s".into(),
+            seq,
+            ts,
+            agent: None,
+            work: None,
+            item: None,
+            what,
+            moved: None,
+        };
+        state.apply(&mut event);
+        event.work
+    };
+    let prompt = |title: &str| What::TurnStarted {
+        title: title.into(),
+        relayed: false,
+        from: None,
+        fyi: false,
+    };
+    let stop = || What::TurnFinished {
+        ending: None,
+        quiet_for: None,
+    };
+    let started = |task: &str, timeout_ms: Option<u64>| What::BackgroundStarted {
+        task: task.into(),
+        tool: "Bash".into(),
+        summary: Some("cargo test &".into()),
+        timeout_ms,
+    };
+    let finished = |task: &str, status: &str, queued: bool| What::BackgroundFinished {
+        task: task.into(),
+        status: status.into(),
+        queued,
+    };
+    feed(&mut state, 1_000, prompt("run the suite"));
+    let shell = feed(&mut state, 1_100, started("b1", None)).unwrap();
+    assert_eq!(shell, "b:b1");
+    feed(&mut state, 1_200, stop());
+    assert_eq!(state.status(), ("background", 1_200));
+    assert_eq!(state.snapshot().shells, 1);
+    feed(&mut state, 2_000, finished("b1", "completed", true));
+    assert_eq!(
+        state.status().0,
+        "background",
+        "a completion queued while idle waits for the turn that delivers it"
+    );
+    feed(&mut state, 2_010, prompt("(a background task finished)"));
+    feed(&mut state, 2_011, finished("b1", "completed", false));
+    feed(&mut state, 2_500, stop());
+    assert_eq!(state.status().0, "done");
+
+    feed(&mut state, 3_000, finished("b2", "completed", false));
+    feed(&mut state, 3_100, prompt("late start"));
+    assert_eq!(feed(&mut state, 3_200, started("b2", None)), None);
+    feed(&mut state, 3_300, started("b3", Some(60_000)));
+    feed(&mut state, 3_400, stop());
+    assert_eq!(state.status().0, "background");
+    assert!(state.overdue(3_300 + 60_000).is_empty());
+    assert_eq!(state.overdue(3_300 + 120_000), vec!["b3".to_owned()]);
+    feed(&mut state, 200_000, finished("b3", BACKGROUND_LOST, false));
+    assert_eq!(state.status().0, "done");
+    let status = |id: &str| state.work.iter().find(|i| i.id == id).unwrap().status;
+    assert_eq!(status("b:b1"), WorkStatus::Done);
+    assert_eq!(status("b:b3"), WorkStatus::Cancelled);
+    assert!(state.work.iter().all(|i| i.id != "b:b2"));
 }

@@ -267,7 +267,7 @@ Close: **4001** token rotated, **4002** logout / login expired, **4003** peer re
 
 ## Telemetry
 
-Behaviour: [hub-workflows](workflows.md#fleet-and-work).
+See [hub-workflows](workflows.md#fleet-and-work).
 
 | Method | Path | |
 |---|---|---|
@@ -287,10 +287,10 @@ Behaviour: [hub-workflows](workflows.md#fleet-and-work).
 
 Event: `{"host","session","seq","ts","agent"?,"work"?,"item"?,"kind","body"}` (`work`: turn or subagent; `item`: plan item).
 
-Snapshot `status`: `blocked`, `asking` (`ask`: `{kind,text,command?,options?,prompt?}`), `failed`, `compacting`, `working`, `background`, `done`, `idle`, `ended`; `links` (captured `cc-<id>`: `captured`, `batch`, `budget_usd`).
+Snapshot `status`: `blocked`, `asking` (`ask`), `failed`, `compacting`, `working`, `background`, `done`, `idle`, `ended`; `links` (captured `cc-<id>`: `captured`, `batch`, `budget_usd`).
 
 Kinds: `session.started`, `session.continued`, `session.end_requested`, `session.end_cancelled`, `session.ended`, `session.replaced`, `session.owner_changed`, `session.relaunched` (`why`, `error`?), `queue.cancelled`, `session.finished`,
-`turn.started`, `turn.finished` (`ending`), `turn.failed`, `tool.started`, `tool.finished`, `ask`, `wait.started`, `subagent.started`, `subagent.finished`, `plan.set`, `plan.item`, `context.usage`, `usage`, `rate.limit`, `rate.limited`, `compact`, `labels.changed` (`set`, `before`), `hub` (by name: plugin events, `budget.sample`, `build.swept`).
+`turn.started`, `turn.finished` (`ending`), `turn.failed`, `tool.started`, `tool.finished`, `ask`, `wait.started`, `subagent.started`, `subagent.finished`, `background.started`, `background.finished`, `plan.set`, `plan.item`, `context.usage`, `usage`, `rate.limit`, `rate.limited`, `compact`, `labels.changed` (`set`, `before`), `hub` (by name: plugin events, `budget.sample`, `build.swept`).
 
 ## Events WebSocket
 

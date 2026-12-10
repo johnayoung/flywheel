@@ -56,7 +56,7 @@ Replaces the hub process **ending no session**: same pids, screens, scrollback, 
 | `idle` | seen, or waiting for a first prompt | `SessionStart`; viewed `done`; `idle_prompt` while working | viewed `done`; screen: the composer (`›`) |
 | `unknown` | no signal, or agent ended | `SessionEnd`, exit | exit; status line frozen 5 s; no rule matches 3 s |
 
-- **Shown** (`state`, the UI): adds `asking`, `compacting`, `failed`, `background` (subagents outlive the turn).
+- **Shown** (`state`, the UI): adds `asking`, `compacting`, `failed`, `background` (subagents or background commands outlive the turn; a command lost for 2h is dropped).
 - **Idle is not authorization**: an unknown prompt is idle or unknown.
 - Hook / `notify` reports win; screen rules fill gaps. Esc fires no Claude hook: a seen turn at the prompt 3 s is `idle`, a dialog closing onto a running turn `working`.
 - Seen is per client id (REST: anyone): a visible, focused page used in 5 min; a turn watched from start, to 30 min.

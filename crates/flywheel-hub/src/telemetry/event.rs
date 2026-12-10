@@ -338,6 +338,22 @@ pub enum What {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stopped: bool,
     },
+    #[serde(rename = "background.started")]
+    BackgroundStarted {
+        task: String,
+        tool: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    #[serde(rename = "background.finished")]
+    BackgroundFinished {
+        task: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        queued: bool,
+    },
     #[serde(rename = "plan.set")]
     PlanSet {
         source: String,
@@ -430,6 +446,8 @@ impl What {
             Self::WaitStarted { .. } => "wait.started",
             Self::SubagentStarted { .. } => "subagent.started",
             Self::SubagentFinished { .. } => "subagent.finished",
+            Self::BackgroundStarted { .. } => "background.started",
+            Self::BackgroundFinished { .. } => "background.finished",
             Self::PlanSet { .. } => "plan.set",
             Self::PlanItem { .. } => "plan.item",
             Self::ContextUsage { .. } => "context.usage",
@@ -503,6 +521,8 @@ pub const KINDS: &[&str] = &[
     "wait.started",
     "subagent.started",
     "subagent.finished",
+    "background.started",
+    "background.finished",
     "plan.set",
     "plan.item",
     "context.usage",

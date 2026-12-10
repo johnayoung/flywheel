@@ -72,6 +72,18 @@ impl Service {
         })
     }
 
+    pub fn outsider(&self, pid: u32) -> Option<String> {
+        self.notify_socket.as_ref()?;
+        let cgroup = self.cgroup.as_deref()?;
+        (cgroup_of(pid).as_deref() != Some(cgroup)).then(|| {
+            format!(
+                "the new hub (pid {pid}) is not in the cgroup of the systemd service {}, so \
+                 systemd could not make it the main process",
+                self.unit()
+            )
+        })
+    }
+
     pub fn adopt(&self) -> Result<(), String> {
         if self.notify_socket.is_none() {
             return Err(format!(
@@ -123,6 +135,10 @@ pub fn parse_cgroup(text: &str) -> Option<String> {
 
 pub fn own_cgroup() -> Option<String> {
     parse_cgroup(&std::fs::read_to_string("/proc/self/cgroup").ok()?)
+}
+
+pub fn cgroup_of(pid: u32) -> Option<String> {
+    parse_cgroup(&std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?)
 }
 
 fn procs_file(roots: &[&str], cgroup: &str) -> Option<PathBuf> {
@@ -391,6 +407,27 @@ mod tests {
         };
         assert_eq!(notify.blocker(), None);
         assert_eq!(notify.unit(), "flywheel-hub.service");
+    }
+
+    #[test]
+    fn only_a_process_outside_the_units_cgroup_is_an_outsider() {
+        let mut service = Service {
+            notify_socket: Some("/run/notify".into()),
+            cgroup: own_cgroup(),
+        };
+        let me = std::process::id();
+        if service.cgroup.is_some() {
+            assert_eq!(service.outsider(me), None);
+            let reason = service.outsider(u32::MAX).unwrap();
+            assert!(reason.contains("not in the cgroup"), "{reason}");
+        }
+        service.cgroup = Some("/elsewhere/x.service".into());
+        assert!(service.outsider(me).unwrap().contains("x.service"));
+        service.notify_socket = None;
+        assert_eq!(service.outsider(me), None);
+        service.notify_socket = Some("/run/notify".into());
+        service.cgroup = None;
+        assert_eq!(service.outsider(me), None);
     }
 
     #[test]

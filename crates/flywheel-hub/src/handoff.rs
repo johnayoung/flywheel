@@ -520,7 +520,21 @@ fn hand_off(source: &Source, stream: &UnixStream, peer: u32, step: Duration) {
     }
     let _ = stream.set_read_timeout(Some(step));
     match recv_frame(stream) {
-        Ok((Msg::Ready, _, _)) => {}
+        Ok((Msg::Ready, _, _)) => {
+            if let Some(reason) =
+                crate::systemd::current().and_then(|service| service.outsider(peer))
+            {
+                let _ = send_frame(
+                    stream,
+                    &Msg::Abort {
+                        reason: reason.clone(),
+                    },
+                    &[],
+                    &[],
+                );
+                return rollback(&reason, true, false);
+            }
+        }
         Ok((Msg::Failed { reason }, _, _)) => {
             return rollback(&format!("the new hub failed: {reason}"), true, false);
         }

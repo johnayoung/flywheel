@@ -1133,23 +1133,80 @@ fn add_message(
     Ok(())
 }
 
-#[derive(Debug)]
+pub type StoreHook = std::sync::Arc<dyn Fn(bool) + Send + Sync>;
+
 pub struct SpecStore {
     db: LazyDb,
+    hook: std::sync::RwLock<Option<StoreHook>>,
+}
+
+impl std::fmt::Debug for SpecStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpecStore").field("db", &self.db).finish()
+    }
 }
 
 impl SpecStore {
     pub fn new(state_dir: &Path) -> Self {
         Self {
             db: LazyDb::new(state_dir.join(SPECS_FILE), SCHEMA, migrate),
+            hook: std::sync::RwLock::new(None),
+        }
+    }
+
+    pub fn set_hook(&self, hook: Option<StoreHook>) {
+        *self
+            .hook
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    pub fn hooked(&self) -> bool {
+        self.hook
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn after(&self, wrote: bool) {
+        let hook = self
+            .hook
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(wrote);
         }
     }
 
     fn with<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>) -> Res<T> {
-        self.db.with(f).map_err(SpecError::Store)
+        let mut wrote = false;
+        let out = self.db.with(|c| {
+            let before = c.total_changes();
+            let out = f(c);
+            wrote = out.is_ok() && c.total_changes() != before;
+            out
+        });
+        self.after(wrote);
+        out.map_err(SpecError::Store)
     }
 
     fn transaction<T>(&self, f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>) -> Res<T> {
+        let mut wrote = false;
+        let out = self.transaction_unhooked(|tx| {
+            let before = tx.total_changes();
+            let out = f(tx);
+            wrote = out.is_ok() && tx.total_changes() != before;
+            out
+        });
+        self.after(wrote && out.is_ok());
+        out
+    }
+
+    fn transaction_unhooked<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> Res<T> {
         let mut refused = None;
         let out = self.db.transaction(|tx| {
             f(tx).map_err(|e| match e {

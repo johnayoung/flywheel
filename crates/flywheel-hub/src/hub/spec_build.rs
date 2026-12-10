@@ -834,6 +834,7 @@ impl Hub {
                     self.drop_start(t);
                 }
             }
+            Err(HubError::State(StateError::Conflict(_))) => {}
             Err(why) => {
                 self.stop_task(
                     spec_id,
@@ -949,16 +950,15 @@ impl Hub {
         let _flying = self.start_flying(&pending.id);
         let held = self
             .specs
-            .set_start(
+            .claim_reviewer_start(
                 &spec.id,
                 &task.task_id,
-                TaskState::Review,
-                Some(&format!("{}:{}", build::REVIEWER, pending.id)),
+                &format!("{}:{}", build::REVIEWER, pending.id),
             )
             .map_err(spec_err)?;
         if !held {
             return Err(StateError::Conflict(format!(
-                "task {} moved on before its reviewer started",
+                "task {} moved on or has a reviewer starting already",
                 task.task_id
             ))
             .into());
@@ -1528,11 +1528,18 @@ impl Hub {
         }
     }
 
+    pub fn set_spec_store_hook(&self, hook: Option<specs::StoreHook>) {
+        self.specs.set_hook(hook);
+    }
+
     pub fn spec_builds_resume(self: &Arc<Self>) {
         self.spec_build_tick_at(now_ms());
     }
 
     pub(crate) fn spec_build_tick(self: &Arc<Self>) {
+        if self.specs.hooked() {
+            return;
+        }
         let now = now_ms();
         let last = self.builds.last_tick.load(Ordering::Relaxed);
         if now - last < TICK_EVERY_MS

@@ -102,11 +102,21 @@ pub fn place(snap: &Snapshot, seen: Option<bool>, now: i64) -> (&'static str, St
         }
         "compacting" => ("moving", "compacting context".to_owned(), snap.since),
         "background" => {
-            let n = snap.background;
-            let agents = if n == 1 { "agent" } else { "agents" };
+            let plural = |n: u32, word: &str| match n {
+                0 => None,
+                1 => Some(format!("1 {word}")),
+                n => Some(format!("{n} {word}s")),
+            };
+            let running: Vec<String> = [
+                plural(snap.background.saturating_sub(snap.shells), "agent"),
+                plural(snap.shells, "command"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
             (
                 "moving",
-                format!("turn done, {n} {agents} still running"),
+                format!("turn done, {} still running", running.join(", ")),
                 snap.since,
             )
         }
@@ -295,6 +305,12 @@ mod tests {
         assert_eq!(
             place(&background, None, now),
             ("moving", "turn done, 2 agents still running".into(), 9)
+        );
+        background.background = 2;
+        background.shells = 1;
+        assert_eq!(
+            place(&background, None, now).1,
+            "turn done, 1 agent, 1 command still running"
         );
     }
 

@@ -1720,6 +1720,12 @@ impl Hub {
             }) {
                 return Err("a background subagent finished: its agent takes it up".to_owned());
             }
+            if work.iter().any(|w| {
+                w.source == WorkSource::Shell
+                    && w.finished.is_some_and(|f| now - f < WAKE_WINDOW_MS)
+            }) {
+                return Err("a background command finished: its agent may take it up".to_owned());
+            }
         }
         Ok(())
     }

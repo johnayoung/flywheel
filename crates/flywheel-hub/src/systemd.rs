@@ -45,7 +45,7 @@ pub fn detect(detached: bool, notify_socket: Option<String>) -> Option<Service> 
     std::env::var_os("INVOCATION_ID")?;
     let parent = std::os::unix::process::parent_id();
     let comm = std::fs::read_to_string(format!("/proc/{parent}/comm")).unwrap_or_default();
-    (comm.trim() == "systemd").then_some(Service {
+    is_manager(&comm).then_some(Service {
         notify_socket: None,
         cgroup,
     })
@@ -107,6 +107,18 @@ impl Service {
 
 pub fn parent_of(pid: u32) -> Option<u32> {
     parse_parent(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+fn is_manager(comm: &str) -> bool {
+    comm.trim() == "systemd"
+}
+
+pub fn wait_orphaned(pid: u32, spawner: Option<u32>, timeout: Duration) -> bool {
+    crate::daemon::wait_until(timeout, || parent_of(pid) != spawner)
+}
+
+pub fn is_child_of(pid: u32, parent: u32) -> bool {
+    parent_of(pid) == Some(parent)
 }
 
 pub fn parse_parent(stat: &str) -> Option<u32> {
@@ -355,6 +367,52 @@ mod tests {
     }
 
     #[test]
+    fn only_the_service_manager_counts_as_systemd() {
+        assert!(is_manager("systemd\n"));
+        assert!(!is_manager("systemd-run\n"));
+        assert!(!is_manager("bash\n"));
+    }
+
+    #[test]
+    fn a_process_is_orphaned_once_its_spawner_exits() {
+        let me = std::process::id();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30 & echo $!; read _"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let spawner = child.id();
+        assert!(is_child_of(spawner, me));
+        assert!(!is_child_of(me, spawner));
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        let sleeper: u32 = line.trim().parse().unwrap();
+        assert!(is_child_of(sleeper, spawner));
+        assert!(!wait_orphaned(
+            sleeper,
+            Some(spawner),
+            Duration::from_millis(200)
+        ));
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(wait_orphaned(
+            sleeper,
+            Some(spawner),
+            Duration::from_secs(5)
+        ));
+        assert!(!is_child_of(sleeper, spawner));
+        // SAFETY: kill(2) only sends a signal to the sleep this test started.
+        unsafe {
+            libc::kill(libc::pid_t::try_from(sleeper).unwrap(), libc::SIGKILL);
+        }
+    }
+
+    #[test]
     fn cgroups_and_units_parse() {
         let text = "12:cpu:/x\n0::/user.slice/user@1000.service/app.slice/flywheel-hub.service\n";
         let cgroup = parse_cgroup(text).unwrap();
@@ -386,8 +444,12 @@ mod tests {
     #[test]
     fn joining_the_cgroup_one_is_in_is_a_no_op() {
         if let Some(own) = own_cgroup() {
+            assert!(own.starts_with('/'));
             join(&own).unwrap();
+            assert_eq!(own_cgroup(), Some(own));
         }
+        let error = join("/fw-hub-no-such.slice/x.service").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]

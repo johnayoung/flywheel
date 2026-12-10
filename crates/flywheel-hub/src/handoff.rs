@@ -607,10 +607,8 @@ fn hand_service(peer: u32, spawner: Option<u32>) {
     };
     let unit = service.unit();
     let manager = std::os::unix::process::parent_id();
-    crate::daemon::wait_until(crate::systemd::ORPHAN_TIMEOUT, || {
-        crate::systemd::parent_of(peer) != spawner
-    });
-    if crate::systemd::parent_of(peer) != Some(manager) {
+    crate::systemd::wait_orphaned(peer, spawner, crate::systemd::ORPHAN_TIMEOUT);
+    if !crate::systemd::is_child_of(peer, manager) {
         eprintln!(
             "fw hub: pid {peer} is not a child of the service manager (pid {manager}): systemd \
              will supervise it but kill it without SIGTERM on stop; `systemctl --user restart \
@@ -952,6 +950,27 @@ pub fn wait_gone(pid: u32, timeout: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_blocker_follows_the_hubs_service() {
+        let simple = crate::systemd::Service {
+            notify_socket: None,
+            cgroup: Some("/app.slice/hub.service".into()),
+        };
+        crate::systemd::set(Some(simple.clone()));
+        assert_eq!(crate::systemd::current(), Some(simple));
+        assert!(blocker().unwrap().contains("hub.service"));
+        let notify = crate::systemd::Service {
+            notify_socket: Some("/run/notify".into()),
+            cgroup: None,
+        };
+        crate::systemd::set(Some(notify.clone()));
+        assert_eq!(crate::systemd::current(), Some(notify));
+        assert_eq!(blocker(), None);
+        crate::systemd::set(None);
+        assert_eq!(crate::systemd::current(), None);
+        assert_eq!(blocker(), None);
+    }
 
     #[test]
     fn frames_carry_json_binary_and_descriptors() {

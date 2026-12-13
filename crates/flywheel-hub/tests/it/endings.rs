@@ -2499,6 +2499,13 @@ async fn a_session_replaces_itself_and_its_successor_takes_its_place() {
         error && said.contains("replacing yourself: no final_prompt"),
         "{said}"
     );
+    let (error, said) = lead
+        .tool(
+            "replace_session",
+            json!({"to": "worker", "name": "other", "prompt": "Go on."}),
+        )
+        .await;
+    assert!(error && said.contains("give final_prompt"), "{said}");
 
     worker
         .hook("UserPromptSubmit", json!({"prompt": "go on fresh"}))
@@ -2524,6 +2531,7 @@ async fn a_session_replaces_itself_and_its_successor_takes_its_place() {
     let worker2 = hub.named("worker2").await.expect("the successor started");
     assert_eq!(view["ended"]["successor"], worker2["id"]);
     assert_eq!(worker2["owner"], lead.id.as_str());
+    assert_eq!(worker2["opened_by"], lead.id.as_str());
     assert_eq!(worker2["continues"], worker.id.as_str());
     parent_is(
         &hub,

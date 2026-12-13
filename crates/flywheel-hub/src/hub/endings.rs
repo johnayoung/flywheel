@@ -1398,13 +1398,13 @@ impl Hub {
         self.telemetry()
             .record(id, vec![Draft::new(now_ms(), ended_event(&end, None))]);
         if let Some(ending) = ending
-            && let Some(by) = ending.by.session()
+            && let Some(by) = self.end_notice_to(&record, &ending)
         {
             self.tell(
-                by,
+                &by,
                 &format!(
-                    "From the flywheel hub: the operator killed {} (id {}) while your end request \
-                     {} was in progress{}.",
+                    "From the flywheel hub: the operator killed {} (id {}) while end request {} \
+                     was in progress{}.",
                     record.name,
                     record.id,
                     ending.id,
@@ -1542,6 +1542,13 @@ impl Hub {
         .map(|_| ())
     }
 
+    fn end_notice_to(&self, record: &SessionRecord, ending: &Ending) -> Option<String> {
+        match ending.by.session() {
+            Some(by) if by == record.id => self.session_owner(&record.id).ok().flatten(),
+            by => by.map(str::to_owned),
+        }
+    }
+
     fn set_ending(&self, id: &str, edit: impl FnOnce(&mut Ending)) {
         let saved = self.store().update_session(id, |r| {
             if let Some(ending) = r.ending.as_mut() {
@@ -1577,12 +1584,12 @@ impl Hub {
                     match self.start_successor(record, &ending) {
                         Ok(id) => ending.successor = Some(id),
                         Err(e) => {
-                            if let Some(by) = ending.by.session() {
+                            if let Some(by) = self.end_notice_to(record, &ending) {
                                 self.tell(
-                                    by,
+                                    &by,
                                     &format!(
-                                        "From the flywheel hub: {} exited on its own during your \
-                                         end request {}, and its replacement did not start: {e}",
+                                        "From the flywheel hub: {} exited on its own during end \
+                                         request {}, and its replacement did not start: {e}",
                                         record.name, ending.id
                                     ),
                                 );
@@ -1811,7 +1818,11 @@ impl Hub {
             by.clone()
         };
         let continues = record.id.clone();
+        let opener = (by == record.id && owner != OPERATOR_OWNER).then(|| owner.clone());
         self.store().update_session(&new_id, |r| {
+            if let Some(opener) = opener {
+                r.opened_by = Some(opener);
+            }
             r.owner = Some(owner);
             r.continues = Some(continues);
         })?;
@@ -1888,10 +1899,7 @@ impl Hub {
                 .collect();
             self.pass_queue(&record.id, successor, held);
         }
-        let by = match ending.by.session() {
-            Some(by) if by == record.id => self.session_owner(&record.id).ok().flatten(),
-            by => by.map(str::to_owned),
-        };
+        let by = self.end_notice_to(record, ending);
         if let Some(close) = ending.close.clone().filter(|c| !c.is_empty()) {
             self.close_after_end(record, close, &ending.id, by.as_deref());
         }
@@ -2050,12 +2058,12 @@ impl Hub {
         let Some(ending) = &record.ending else {
             return;
         };
-        if let Some(by) = ending.by.session() {
+        if let Some(by) = self.end_notice_to(record, ending) {
             self.tell(
-                by,
+                &by,
                 &format!(
-                    "From the flywheel hub: the operator removed {} (id {}) while your end \
-                     request {} was in progress.",
+                    "From the flywheel hub: the operator removed {} (id {}) while end request {} \
+                     was in progress.",
                     record.name, record.id, ending.id
                 ),
             );

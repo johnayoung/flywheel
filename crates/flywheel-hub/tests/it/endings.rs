@@ -2532,6 +2532,8 @@ async fn a_session_replaces_itself_and_its_successor_takes_its_place() {
     assert_eq!(view["ended"]["successor"], worker2["id"]);
     assert_eq!(worker2["owner"], lead.id.as_str());
     assert_eq!(worker2["opened_by"], lead.id.as_str());
+    let argv = std::fs::read_to_string(hub.agent(&worker2).path("argv")).unwrap();
+    assert!(argv.contains("You were started by lead"), "{argv:?}");
     assert_eq!(worker2["continues"], worker.id.as_str());
     parent_is(
         &hub,
@@ -2554,7 +2556,11 @@ async fn a_session_replaces_itself_and_its_successor_takes_its_place() {
         .named("lead2")
         .await
         .expect("the lead's successor started");
-    assert_eq!(lead2["owner"], "operator");
+    assert!(lead2["owner"].is_null(), "{lead2}");
+    assert!(lead2["opened_by"].is_null(), "{lead2}");
+    let argv = std::fs::read_to_string(hub.agent(&lead2).path("argv")).unwrap();
+    assert!(argv.contains("Goal: lead on."), "{argv:?}");
+    assert!(!argv.contains("started by lead"), "{argv:?}");
     assert_eq!(lead2["continues"], lead.id.as_str());
     let lead2_id = lead2["id"].as_str().unwrap();
     parent_is(&hub, lead2_id, None).await;

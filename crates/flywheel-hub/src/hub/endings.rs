@@ -1807,23 +1807,25 @@ impl Hub {
         if let (Some(prompt), Some(brief)) = (&request.prompt, self.handover_brief(&record.id)) {
             request.prompt = Some(format!("{}\n\n{brief}", prompt.trim_end()));
         }
-        let view = self.start_for(&by, request)?;
+        let starter = if by == record.id {
+            self.session_owner(&record.id)?
+                .filter(|o| self.store().session(o).is_ok_and(running_agent))
+        } else {
+            Some(by)
+        };
+        let view = match &starter {
+            Some(starter) => self.start_for(starter, request)?,
+            None => self.create_session(request)?,
+        };
         let new_id = view.record.id.clone();
         let owner = if record.owner.as_deref() == Some(OPERATOR_OWNER) {
-            OPERATOR_OWNER.to_owned()
-        } else if by == record.id {
-            self.session_owner(&record.id)?
-                .unwrap_or_else(|| OPERATOR_OWNER.to_owned())
+            Some(OPERATOR_OWNER.to_owned())
         } else {
-            by.clone()
+            starter
         };
         let continues = record.id.clone();
-        let opener = (by == record.id && owner != OPERATOR_OWNER).then(|| owner.clone());
         self.store().update_session(&new_id, |r| {
-            if let Some(opener) = opener {
-                r.opened_by = Some(opener);
-            }
-            r.owner = Some(owner);
+            r.owner = owner;
             r.continues = Some(continues);
         })?;
         self.inherit_rulings(&record.id, &new_id);
@@ -2047,6 +2049,11 @@ impl Hub {
             )),
             (Some(s), None) => said.push_str(&format!(" {} was not started.", s.name)),
             _ => {}
+        }
+        if by == record.id
+            && let Some(owner) = self.session_owner(&record.id).ok().flatten()
+        {
+            self.tell(&owner, &said);
         }
         if let Ok(snap) = self.agent_session_status(by, &record.id) {
             said.push_str(&format!("\n{snap}"));

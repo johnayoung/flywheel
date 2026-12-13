@@ -2434,11 +2434,14 @@ async fn a_session_ends_itself_after_its_turn_and_its_owner_hears() {
     }
     let (error, said) = worker
         .tool(
-            "replace_session",
-            json!({"to": "worker", "name": "next", "prompt": "Go on.", "final_prompt": "Stop."}),
+            "end_session",
+            json!({"to": "worker", "final_prompt": "Stop."}),
         )
         .await;
-    assert!(error && said.contains("replace your own session"), "{said}");
+    assert!(
+        error && said.contains("ending yourself: no final_prompt"),
+        "{said}"
+    );
 
     worker
         .hook("UserPromptSubmit", json!({"prompt": "finish"}))
@@ -2473,6 +2476,81 @@ async fn a_session_ends_itself_after_its_turn_and_its_owner_hears() {
     hub.told(&lead, "removed it from the hub").await;
     let kinds = hub.kinds(&worker.id).await;
     assert!(kinds.iter().any(|k| k == "session.ended"), "{kinds:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_replaces_itself_and_its_successor_takes_its_place() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let kid = hub.claude("kid", Some(&lead), json!({})).await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    hub.policy(&worker, "allowed").await;
+    for agent in [&lead, &kid, &worker] {
+        agent.turn().await;
+    }
+    let (error, said) = worker
+        .tool(
+            "replace_session",
+            json!({"to": "worker", "name": "worker2", "prompt": "Go on.", "final_prompt": "Stop."}),
+        )
+        .await;
+    assert!(
+        error && said.contains("replacing yourself: no final_prompt"),
+        "{said}"
+    );
+
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "go on fresh"}))
+        .await;
+    let said = worker
+        .ok(
+            "replace_session",
+            json!({"to": "worker", "name": "worker2", "prompt": "Goal: carry on.", "session": "keep"}),
+        )
+        .await;
+    assert!(
+        said.starts_with("Replacing yourself with worker2: scheduled"),
+        "{said}"
+    );
+    hub.told(&lead, "is replacing itself with worker2").await;
+    sleep(WOULD_HAVE).await;
+    assert!(
+        hub.named("worker2").await.is_none(),
+        "not before its turn ends"
+    );
+    worker.hook("Stop", json!({})).await;
+    let view = hub.ended(&worker.id).await;
+    let worker2 = hub.named("worker2").await.expect("the successor started");
+    assert_eq!(view["ended"]["successor"], worker2["id"]);
+    assert_eq!(worker2["owner"], lead.id.as_str());
+    assert_eq!(worker2["continues"], worker.id.as_str());
+    parent_is(
+        &hub,
+        worker2["id"].as_str().unwrap(),
+        Some(lead.id.as_str()),
+    )
+    .await;
+    hub.told(&lead, "is replaced by worker2").await;
+
+    lead.hook("UserPromptSubmit", json!({"prompt": "fresh context"}))
+        .await;
+    lead.ok(
+        "replace_session",
+        json!({"to": "lead", "name": "lead2", "prompt": "Goal: lead on.", "session": "keep"}),
+    )
+    .await;
+    lead.hook("Stop", json!({})).await;
+    hub.ended(&lead.id).await;
+    let lead2 = hub
+        .named("lead2")
+        .await
+        .expect("the lead's successor started");
+    assert_eq!(lead2["owner"], "operator");
+    assert_eq!(lead2["continues"], lead.id.as_str());
+    let lead2_id = lead2["id"].as_str().unwrap();
+    parent_is(&hub, lead2_id, None).await;
+    parent_is(&hub, &kid.id, Some(lead2_id)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

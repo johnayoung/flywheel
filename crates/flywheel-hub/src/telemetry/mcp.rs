@@ -195,7 +195,10 @@ cannot go on without the operator (an answer, a decision between options, or a c
 can run, such as one needing sudo or another machine), call mcp__flywheel__ask_operator once \
 with that ask, then end your turn; an update that needs nothing from them is no ask: end your turn \
 with it. When the work should go on in a fresh session, call \
-mcp__flywheel__handoff with that session's whole prompt instead of printing one. To delegate \
+mcp__flywheel__handoff with that session's whole prompt instead of printing one; to go on in \
+fresh context without the operator's click, replace yourself (mcp__flywheel__replace_session to \
+your own name, no final_prompt), and you may end yourself (end_session to your own name, mode \
+at_rest) when you choose: either takes effect once your turn is over. To delegate \
 parallel work to a new agent session, call mcp__flywheel__start_session (handoff stays for \
 continuing your own work); to wait on the sessions you started, call mcp__flywheel__watch once \
 (for example filter \"children state=done|blocked|failed\") and end your turn instead of polling \
@@ -535,14 +538,17 @@ fn replace_tool() -> Value {
                         has none of the old conversation. It counts as a session you start (it \
                         may wait for the operator's approval). If the old one does not come to \
                         rest within wait_minutes, nothing changes. The outcome arrives as a \
-                        message.",
+                        message. To go on with your own work in a fresh context, replace \
+                        yourself: to your own name, no final_prompt; your successor starts once \
+                        this turn is over and nothing runs, and takes your owner, children, \
+                        watches, rulings, and saved state.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "to": { "type": "string", "description": "The session to retire: its name or id." },
                 "name": { "type": "string", "description": "A short name for the new session." },
                 "prompt": { "type": "string", "description": "The new session's first prompt, in full." },
-                "final_prompt": { "type": "string", "description": "The old session's last prompt, in full." },
+                "final_prompt": { "type": "string", "description": "The old session's last prompt, in full. Required unless you replace yourself." },
                 "model": { "type": "string", "description": "Optional: the new session's model. Default: the old one's." },
                 "folder": {
                     "type": "string",
@@ -569,7 +575,7 @@ fn replace_tool() -> Value {
                     "description": "Optional: the old session once ended: remove takes it off the hub (its conversation stays resumable). Default: remove one you started, else keep."
                 }
             },
-            "required": ["to", "name", "prompt", "final_prompt"]
+            "required": ["to", "name", "prompt"]
         }
     })
 }
@@ -1375,15 +1381,8 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                     session: given(Some(args), "session"),
                 };
                 Ok(
-                    if replace.name.trim().is_empty()
-                        || replace.prompt.trim().is_empty()
-                        || replace.final_prompt.trim().is_empty()
-                    {
-                        text_result(
-                            "Give the new session a name and its whole prompt, and the old one \
-                             its final_prompt.",
-                            true,
-                        )
+                    if replace.name.trim().is_empty() || replace.prompt.trim().is_empty() {
+                        text_result("Give the new session a name and its whole prompt.", true)
                     } else {
                         match host.replace_session(&replace) {
                             Ok(said) => text_result(said, false),
@@ -1903,7 +1902,7 @@ mod tests {
         assert_eq!(
             call(
                 REPLACE_TOOL,
-                json!({"to": "claude 4", "name": "w2", "prompt": "Goal"})
+                json!({"to": "claude 4", "name": " ", "prompt": "Goal"})
             )["isError"],
             true
         );

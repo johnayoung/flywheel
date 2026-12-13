@@ -520,17 +520,12 @@ impl Hub {
         })
     }
 
-    fn check_end(from: &SessionRecord, target: &SessionRecord, own: bool) -> Result<(), HubError> {
+    fn check_end(from: &SessionRecord, target: &SessionRecord) -> Result<(), HubError> {
         if !from.runs_agent() {
             return Err(refused(format!(
                 "{} is not an agent session: only an agent ends sessions this way",
                 from.name
             )));
-        }
-        if target.id == from.id && !own {
-            return Err(refused(
-                "you cannot replace your own session: hand off instead",
-            ));
         }
         if !target.runs_agent() || target.state != SessionState::Running {
             return Err(refused(format!(
@@ -571,7 +566,7 @@ impl Hub {
     pub fn agent_end(self: &Arc<Self>, caller: &str, end: AgentEnd) -> Result<String, HubError> {
         let from = self.store().session(caller)?.clone();
         let target = self.session_named(&end.to)?;
-        Self::check_end(&from, &target, true)?;
+        Self::check_end(&from, &target)?;
         let own = target.id == from.id;
         if end.dry_run {
             let list = self.close_checklist(&target.id)?;
@@ -641,10 +636,24 @@ impl Hub {
     ) -> Result<String, HubError> {
         let from = self.store().session(caller)?.clone();
         let target = self.session_named(&replace.to)?;
-        Self::check_end(&from, &target, false)?;
-        let final_prompt = trimmed(Some(&replace.final_prompt)).ok_or_else(|| {
-            refused("give final_prompt: the old session's last prompt (wrap up, commit, report)")
-        })?;
+        Self::check_end(&from, &target)?;
+        let own = target.id == from.id;
+        let final_prompt = trimmed(Some(&replace.final_prompt));
+        let (mode, final_prompt) = match final_prompt {
+            Some(_) if own => {
+                return Err(refused(
+                    "you are replacing yourself: no final_prompt; finish this turn and your \
+                     successor starts",
+                ));
+            }
+            None if own => (EndMode::AtRest, None),
+            Some(p) => (EndMode::Graceful, Some(p)),
+            None => {
+                return Err(refused(
+                    "give final_prompt: the old session's last prompt (wrap up, commit, report)",
+                ));
+            }
+        };
         let name = trimmed(Some(&replace.name))
             .ok_or_else(|| refused("give the new session a short name"))?;
         let name = validate_name(&name)?;
@@ -670,9 +679,14 @@ impl Hub {
             None => None,
         };
         let wait = wait_of(replace.wait_minutes)?;
+        let owner = if own {
+            self.session_owner(&target.id)?
+        } else {
+            Some(caller.to_owned())
+        };
         let removes = replace
             .session
-            .unwrap_or(if target.opened_by.as_deref() == Some(caller) {
+            .unwrap_or(if owner.is_some() && target.opened_by == owner {
                 crate::close::SessionChoice::Remove
             } else {
                 crate::close::SessionChoice::Keep
@@ -709,8 +723,8 @@ impl Hub {
                 PendingEnd {
                     id: new_id(),
                     target: target.id.clone(),
-                    mode: EndMode::Graceful,
-                    final_prompt: Some(final_prompt),
+                    mode,
+                    final_prompt,
                     wait_minutes: Some(wait),
                     replace: Some(successor),
                     why: ApprovalWhy::StartPolicyAsk,
@@ -723,8 +737,8 @@ impl Hub {
         self.begin_end(
             &target,
             &from,
-            EndMode::Graceful,
-            Some(&final_prompt),
+            mode,
+            final_prompt.as_deref(),
             wait,
             Some(successor),
             close,
@@ -903,6 +917,7 @@ impl Hub {
             by,
             &target.id,
             &match &replacing {
+                Some(name) if by.id == target.id => format!("is replacing itself with {name}"),
                 Some(name) => format!(
                     "is replacing {} (id {}) with {name}",
                     target.name, target.id
@@ -932,6 +947,11 @@ impl Hub {
             }
         }
         let mut said = vec![match &replacing {
+            Some(name) if by.id == target.id => format!(
+                "Replacing yourself with {name}: scheduled, request {id}. Finish this turn now and \
+                 start nothing new; once it is over and nothing runs, {name} starts (your owner, \
+                 children, watches, rulings, and saved state pass to it), then this session ends."
+            ),
             Some(name) => format!(
                 "Replacing {} (id {}) with {name}: scheduled, request {id}. Its final prompt goes \
                  at its next turn boundary; once that turn is over and nothing runs, {name} \
@@ -1784,6 +1804,9 @@ impl Hub {
         let new_id = view.record.id.clone();
         let owner = if record.owner.as_deref() == Some(OPERATOR_OWNER) {
             OPERATOR_OWNER.to_owned()
+        } else if by == record.id {
+            self.session_owner(&record.id)?
+                .unwrap_or_else(|| OPERATOR_OWNER.to_owned())
         } else {
             by.clone()
         };

@@ -462,7 +462,7 @@ fn end_tool() -> Value {
     json!({
         "name": END_TOOL,
         "title": "End an agent session",
-        "description": "End any other running agent session, at once (its owner, if not you, \
+        "description": "End a running agent session, yours or another, at once (its owner, if not you, \
                         is told), for example to retire a worker. Its \
                         other queued messages are set aside (a replacement gets them). graceful (default): final_prompt \
                         is delivered at its next turn boundary as its last prompt (say: wrap up, \
@@ -471,8 +471,11 @@ fn end_tool() -> Value {
                         next rest. Nothing happens mid-flight: if it does not get there within \
                         wait_minutes, the end is called off and it keeps running. The reply says \
                         what would be lost (processes in its terminal, uncommitted work, which \
-                        is never touched); the outcome arrives later as a message. You cannot \
-                        end yourself. dry_run: true answers its close checklist and ends \
+                        is never touched); the outcome arrives later as a message. To end \
+                        yourself (your job is done and nothing waits on you), give to your own \
+                        name with mode at_rest and no final_prompt, then finish your turn: you \
+                        end once it is over and nothing runs, and your owner hears the outcome. \
+                        dry_run: true answers its close checklist and ends \
                         nothing (branch merged into its base?, uncommitted and untracked \
                         files, build output size, other sessions there, which cleanups are \
                         allowed). close: what to do once it ended: worktree remove (only if \

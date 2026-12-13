@@ -520,16 +520,16 @@ impl Hub {
         })
     }
 
-    fn check_end(from: &SessionRecord, target: &SessionRecord) -> Result<(), HubError> {
+    fn check_end(from: &SessionRecord, target: &SessionRecord, own: bool) -> Result<(), HubError> {
         if !from.runs_agent() {
             return Err(refused(format!(
                 "{} is not an agent session: only an agent ends sessions this way",
                 from.name
             )));
         }
-        if target.id == from.id {
+        if target.id == from.id && !own {
             return Err(refused(
-                "you cannot end your own session: finish your turn, or hand off",
+                "you cannot replace your own session: hand off instead",
             ));
         }
         if !target.runs_agent() || target.state != SessionState::Running {
@@ -571,7 +571,8 @@ impl Hub {
     pub fn agent_end(self: &Arc<Self>, caller: &str, end: AgentEnd) -> Result<String, HubError> {
         let from = self.store().session(caller)?.clone();
         let target = self.session_named(&end.to)?;
-        Self::check_end(&from, &target)?;
+        Self::check_end(&from, &target, true)?;
+        let own = target.id == from.id;
         if end.dry_run {
             let list = self.close_checklist(&target.id)?;
             return Ok(format!(
@@ -582,7 +583,12 @@ impl Hub {
             ));
         }
         let mut close = end.close;
-        if target.opened_by.as_deref() == Some(caller) {
+        let owner = if own {
+            self.session_owner(&target.id)?
+        } else {
+            Some(caller.to_owned())
+        };
+        if owner.is_some() && target.opened_by == owner {
             let choices = close.get_or_insert_with(Default::default);
             choices
                 .session
@@ -590,7 +596,17 @@ impl Hub {
         }
         let close = self.close_choices(&target, close)?;
         let final_prompt = trimmed(end.final_prompt.as_deref());
-        match end.mode {
+        let mode = match end.mode {
+            EndMode::Graceful if own && final_prompt.is_some() => {
+                return Err(refused(
+                    "you are ending yourself: no final_prompt; use mode at_rest and finish this \
+                     turn",
+                ));
+            }
+            EndMode::Graceful if own => EndMode::AtRest,
+            mode => mode,
+        };
+        match mode {
             EndMode::Force => return Err(refused(FORCE_REFUSED)),
             EndMode::Graceful if final_prompt.is_none() => {
                 return Err(refused(
@@ -609,7 +625,7 @@ impl Hub {
         self.begin_end(
             &target,
             &from,
-            end.mode,
+            mode,
             final_prompt.as_deref(),
             wait,
             None,
@@ -625,7 +641,7 @@ impl Hub {
     ) -> Result<String, HubError> {
         let from = self.store().session(caller)?.clone();
         let target = self.session_named(&replace.to)?;
-        Self::check_end(&from, &target)?;
+        Self::check_end(&from, &target, false)?;
         let final_prompt = trimmed(Some(&replace.final_prompt)).ok_or_else(|| {
             refused("give final_prompt: the old session's last prompt (wrap up, commit, report)")
         })?;
@@ -891,6 +907,7 @@ impl Hub {
                     "is replacing {} (id {}) with {name}",
                     target.name, target.id
                 ),
+                None if by.id == target.id => "is ending itself".to_owned(),
                 None => format!("is ending {} (id {})", target.name, target.id),
             },
         );
@@ -921,6 +938,15 @@ impl Hub {
                  starts, then {} ends.",
                 target.name, target.id, target.name
             ),
+            None if by.id == target.id => format!(
+                "Ending yourself: scheduled, request {id}. Finish this turn now and start nothing \
+                 new; once it is over and no tool call, subagent, or background command runs, \
+                 this session ends{}.",
+                owner.as_deref().map_or_else(String::new, |o| format!(
+                    " and {} hears the outcome",
+                    self.session_name(o)
+                ))
+            ),
             None if mode == EndMode::AtRest => format!(
                 "Ending {} (id {}): scheduled, request {id}. It ends at its next rest, once no \
                  tool call or subagent runs.",
@@ -932,10 +958,14 @@ impl Hub {
                 target.name, target.id
             ),
         }];
-        said.push(format!(
-            "If that has not happened in {wait} minutes, nothing changes. The outcome arrives as \
-             a message."
-        ));
+        said.push(if by.id == target.id {
+            format!("If that has not happened in {wait} minutes, the end is called off and you hear why.")
+        } else {
+            format!(
+                "If that has not happened in {wait} minutes, nothing changes. The outcome arrives \
+                 as a message."
+            )
+        });
         if paused && final_prompt.is_some() {
             said.push(
                 "Its queue is paused: the final prompt goes when the operator resumes it."
@@ -1835,8 +1865,12 @@ impl Hub {
                 .collect();
             self.pass_queue(&record.id, successor, held);
         }
+        let by = match ending.by.session() {
+            Some(by) if by == record.id => self.session_owner(&record.id).ok().flatten(),
+            by => by.map(str::to_owned),
+        };
         if let Some(close) = ending.close.clone().filter(|c| !c.is_empty()) {
-            self.close_after_end(record, close, &ending.id, ending.by.session());
+            self.close_after_end(record, close, &ending.id, by.as_deref());
         }
         eprintln!(
             "fw hub: session {}: ended (request {}){}",
@@ -1847,7 +1881,7 @@ impl Hub {
                 .map_or_else(String::new, |s| format!(", replaced by {s}"))
         );
         self.emit(HubEvent::Sessions);
-        let by = ending.by.session();
+        let by = by.as_deref();
         let idle = ending.idle_close.is_some();
         let ended = |target: Option<String>| {
             let mut event = ended_event(end, target);

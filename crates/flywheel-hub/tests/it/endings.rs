@@ -434,7 +434,10 @@ async fn an_owner_ends_its_sessions_gracefully_and_never_mid_flight() {
     let (error, said) = lead
         .tool("end_session", json!({"to": lead.id, "final_prompt": "x"}))
         .await;
-    assert!(error && said.contains("your own session"), "{said}");
+    assert!(
+        error && said.contains("ending yourself: no final_prompt"),
+        "{said}"
+    );
     let (error, said) = lead
         .tool("end_session", json!({"to": "idle", "mode": "force"}))
         .await;
@@ -2418,6 +2421,58 @@ async fn a_session_its_starter_ends_or_replaces_leaves_the_hub() {
     gone(old.id.clone()).await;
     let new = hub.named("new").await.expect("the successor runs");
     assert_eq!(new["continues"], old.id.as_str());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_ends_itself_after_its_turn_and_its_owner_hears() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    for agent in [&lead, &worker] {
+        agent.turn().await;
+    }
+    let (error, said) = worker
+        .tool(
+            "replace_session",
+            json!({"to": "worker", "name": "next", "prompt": "Go on.", "final_prompt": "Stop."}),
+        )
+        .await;
+    assert!(error && said.contains("replace your own session"), "{said}");
+
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "finish"}))
+        .await;
+    let said = worker.ok("end_session", json!({"to": "worker"})).await;
+    assert!(said.starts_with("Ending yourself: scheduled"), "{said}");
+    assert!(said.contains("lead hears the outcome"), "{said}");
+    hub.told(&lead, "is ending itself, one of your sessions")
+        .await;
+    sleep(WOULD_HAVE).await;
+    assert_eq!(
+        hub.session(&worker.id).await["state"],
+        "running",
+        "it runs out its turn"
+    );
+    worker.hook("Stop", json!({})).await;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let (status, _) = hub
+            .call(
+                reqwest::Method::GET,
+                &format!("/api/sessions/{}", worker.id),
+                None,
+            )
+            .await;
+        if status == StatusCode::NOT_FOUND {
+            break;
+        }
+        assert!(Instant::now() < deadline, "worker stayed on the hub");
+        sleep(Duration::from_millis(50)).await;
+    }
+    hub.told(&lead, "removed it from the hub").await;
+    let kinds = hub.kinds(&worker.id).await;
+    assert!(kinds.iter().any(|k| k == "session.ended"), "{kinds:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

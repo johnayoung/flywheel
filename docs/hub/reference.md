@@ -408,10 +408,10 @@ warn_size = "5GiB"         # flag a session's dir past this
 | `artifacts.warn_size` | - | `5GiB` | restart |
 
 **Build budget:** sessions get `MAKEFLAGS`/`CARGO_MAKEFLAGS` (`-j<jobs> --jobserver-auth=fifo:<state-dir>/build-jobserver.fifo`, `jobs - 1` tokens) and `RUST_TEST_THREADS`/`NEXTEST_TEST_THREADS`;
-in a Cargo repo's linked worktree, `CARGO_BUILD_BUILD_DIR=<state-dir>/builds/<repo>-<hash>` (shared per repo; binaries stay in `target/`).
+in a Cargo repo's linked worktree, `CARGO_BUILD_BUILD_DIR=<state-dir>/builds/<worktree>-<hash>` (per worktree; binaries in `target/`).
 The hub's own values win (the jobserver pair together). Unheld: refilled.
 
-**Build sweep:** deletes only `target/` (own dir, Cargo, git-ignored) in known repos' linked worktrees, never a main checkout; shared build dirs and `CACHEDIR.TAG` caches up to 2 levels under `roots`, unused and idle 1 h.
+**Build sweep:** deletes only `target/` (own dir, Cargo, git-ignored) in known repos' linked worktrees, never a main checkout; hub build dirs and `CACHEDIR.TAG` caches up to 2 levels under `roots`, unused and idle 1 h.
 Kept: what a live session or process uses (cwd, files, maps, mounts), `.fw-keep-build` at its root (line 1: RFC 3339 expiry), untouched under `merged_idle` (HEAD in the default branch) / `stale_idle`, anything unsure. Rechecked per delete, oldest first, every 10 min.
 
 Elsewhere: push (`notify.toml`: secrets), detection overrides (`agent-detection/`), plugins (`plugins/`), UI settings (`settings.json`).

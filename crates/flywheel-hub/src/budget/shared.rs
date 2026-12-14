@@ -18,19 +18,14 @@ pub fn for_cwd(state_dir: &Path, cwd: &Path) -> Option<PathBuf> {
     if git_dir == common || !top.join("Cargo.toml").is_file() {
         return None;
     }
-    Some(dir_for(state_dir, &common))
+    Some(dir_for(state_dir, &top))
 }
 
-pub fn dir_for(state_dir: &Path, common: &Path) -> PathBuf {
-    let main = if common.file_name().is_some_and(|n| n == ".git") {
-        common.parent().unwrap_or(common)
-    } else {
-        common
-    };
-    let name: String = main
+pub fn dir_for(state_dir: &Path, worktree: &Path) -> PathBuf {
+    let name: String = worktree
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "repo".into())
+        .unwrap_or_else(|| "worktree".into())
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -41,9 +36,20 @@ pub fn dir_for(state_dir: &Path, common: &Path) -> PathBuf {
         })
         .take(40)
         .collect();
-    let hash = Sha256::digest(common.to_string_lossy().as_bytes());
+    let hash = Sha256::digest(worktree.to_string_lossy().as_bytes());
     let key: String = hash.iter().take(6).map(|b| format!("{b:02x}")).collect();
     state_dir.join(DIR).join(format!("{name}-{key}"))
+}
+
+pub fn forget(state_dir: &Path, worktree: &Path) -> Option<String> {
+    let dir = dir_for(state_dir, worktree);
+    if !dir.is_dir() {
+        return None;
+    }
+    Some(match std::fs::remove_dir_all(&dir) {
+        Ok(()) => format!("deleted its build dir {}", dir.display()),
+        Err(e) => format!("kept its build dir {}: {e}", dir.display()),
+    })
 }
 
 pub fn all(state_dir: &Path) -> Vec<PathBuf> {
@@ -80,7 +86,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_linked_worktree_of_a_cargo_project_shares_its_repos_build_dir() {
+    fn each_linked_worktree_of_a_cargo_project_gets_a_build_dir_of_its_own() {
         let root = tempfile::tempdir().unwrap();
         let state = root.path().join("state");
         let main = root.path().join("my repo");
@@ -110,11 +116,16 @@ mod tests {
             None,
             "a main checkout keeps its own"
         );
-        let shared = for_cwd(&state, &one).expect("a linked worktree shares");
-        assert_eq!(for_cwd(&state, &two.join("src")), Some(shared.clone()));
+        let shared = for_cwd(&state, &one).expect("a linked worktree gets one");
+        assert_eq!(for_cwd(&state, &one.join("src")), Some(shared.clone()));
+        let other = for_cwd(&state, &two).expect("so does its sibling");
+        assert_ne!(
+            shared, other,
+            "cargo judges freshness by mtime, so two checkouts never share one"
+        );
         let leaf = shared.file_name().unwrap().to_string_lossy().into_owned();
         assert!(
-            leaf.starts_with("my_repo-") && leaf.len() == "my_repo-".len() + 12,
+            leaf.starts_with("wt1-") && leaf.len() == "wt1-".len() + 12,
             "{leaf}"
         );
         assert_eq!(shared.parent().unwrap(), state.join(DIR));
@@ -134,6 +145,10 @@ mod tests {
         assert_eq!(for_cwd(&state, root.path()), None, "outside any repo");
 
         std::fs::create_dir_all(&shared).unwrap();
-        assert_eq!(all(&state), vec![shared]);
+        assert_eq!(all(&state), vec![shared.clone()]);
+        let top = one.canonical().unwrap();
+        assert!(forget(&state, &top).is_some_and(|s| s.starts_with("deleted")));
+        assert!(!shared.exists());
+        assert_eq!(forget(&state, &top), None, "nothing left to delete");
     }
 }

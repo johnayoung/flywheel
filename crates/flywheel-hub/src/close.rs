@@ -1,4 +1,5 @@
 use crate::git;
+use crate::util::Canonical;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -358,21 +359,27 @@ pub fn apply(
         },
         (WorktreeChoice::Remove, Some(w)) => match &checklist.cannot_remove {
             Some(why) => Outcome::Refused { why: why.clone() },
-            None => match git::remove_keeping_work(w) {
-                Ok(removed) => Outcome::Done {
-                    detail: format!(
-                        "removed {}; branch {} {}",
-                        removed.path.display(),
-                        removed.branch,
-                        if removed.branch_deleted {
-                            "deleted (fully merged)"
-                        } else {
-                            "kept"
-                        }
-                    ),
-                },
-                Err(why) => Outcome::Refused { why },
-            },
+            None => {
+                let top = w.path.canonical().unwrap_or_else(|_| w.path.clone());
+                match git::remove_keeping_work(w) {
+                    Ok(removed) => Outcome::Done {
+                        detail: format!(
+                            "removed {}; branch {} {}{}",
+                            removed.path.display(),
+                            removed.branch,
+                            if removed.branch_deleted {
+                                "deleted (fully merged)"
+                            } else {
+                                "kept"
+                            },
+                            crate::budget::shared::forget(state_dir, &top)
+                                .map(|said| format!("; {said}"))
+                                .unwrap_or_default()
+                        ),
+                    },
+                    Err(why) => Outcome::Refused { why },
+                }
+            }
         },
     };
     CloseRecord {
@@ -398,7 +405,6 @@ impl Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::Canonical;
 
     fn git(dir: &Path, args: &[&str]) {
         let out = std::process::Command::new("git")
@@ -461,6 +467,8 @@ mod tests {
         let w = fixture(dir.path());
         std::fs::create_dir_all(w.path.join("target/debug")).unwrap();
         std::fs::write(w.path.join("target/debug/big"), vec![0u8; 4096]).unwrap();
+        let hub_build = crate::budget::shared::dir_for(dir.path(), &w.path);
+        std::fs::create_dir_all(hub_build.join("debug")).unwrap();
         let list = checklist(&w.path, Some(&w), Vec::new());
         assert_eq!(list.merged, Some(Merged::Unmerged { commits: 1 }));
         assert_eq!(list.build.as_ref().unwrap().bytes, 4096);
@@ -479,6 +487,10 @@ mod tests {
         assert!(matches!(done.build, Outcome::Done { .. }), "{done:?}");
         assert!(matches!(done.worktree, Outcome::Done { .. }), "{done:?}");
         assert!(!w.path.exists());
+        assert!(
+            !hub_build.exists(),
+            "the hub's build dir for it goes with it"
+        );
         let branches = std::process::Command::new("git")
             .args(["-C", w.repo.to_str().unwrap(), "branch", "--list", "feat"])
             .output()

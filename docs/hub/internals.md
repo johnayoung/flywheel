@@ -102,7 +102,7 @@ Per workspace: tabs of split trees, one session per pane, stored on the hub; act
 
 Pinned to the visual viewport (the keyboard shrinks the terminal); PTY 16+ rows. Beside another viewer it keeps that size (swipe sideways pans).
 
-- **Needs you** (atop Everything, start screen): blocked, asking, failed (oldest first), `N finished`.
+- **Needs you** (atop Everything, start screen as cards; a session's own in a bottom sheet): blocked, asking, failed (oldest first), `N finished`.
 - **Key bar** (touch): `esc` arrows `enter` `^c`; then `tab` `shift-tab` sticky `ctrl` `alt`, `/ | ~ -`, `pgup` `pgdn`, text size, `kbd`, `compose`. An agent's: a message field (Compose) under the keys, the rest behind `keys`.
 - **Quick answers**: a blocked dialog's options as buttons (AskUserQuestion's from its input, only while its question is on screen). **Compose**: multi-line text as one bracketed paste + Enter; drafts per session.
 - The keyboard rises only from `kbd` or Compose. Tools labelled, `copy` (Commands, Replies) and `text` first; **text**: scrollback as page text for native selection, Copy all. **Alerts** (per device, https or localhost): blocked or done while hidden or idle 5 min.

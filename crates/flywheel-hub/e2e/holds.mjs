@@ -82,14 +82,14 @@ try {
   await page.waitForSelector("#attention .attn-group", { timeout: 15000 }).catch(() => {});
   const shape = () =>
     page.evaluate(() => {
-      const group = document.querySelector("#attention .attn-group");
+      const group = document.querySelector("#dlg-needs .attn-group");
       return {
-        groups: document.querySelectorAll("#attention .attn-group").length,
+        groups: document.querySelectorAll("#dlg-needs .attn-group").length,
         cause: group ? group.querySelector(".attn-name").textContent : null,
         kind: group ? group.querySelector(".attn-status").textContent : null,
         members: group ? group.querySelectorAll(".attn-members li").length : 0,
-        startRows: document.querySelectorAll("#attention li[data-start]").length,
-        count: document.querySelector("#attention .attn-count")?.textContent || "",
+        startRows: document.querySelectorAll("#dlg-needs li[data-start]").length,
+        count: document.querySelector("#dlg-needs .attn-count")?.textContent || "",
         buttons: group ? [...group.querySelectorAll(".attn-group-answer")].map((b) => b.textContent) : [],
       };
     });
@@ -99,7 +99,9 @@ try {
   });
   check(folded && folded.members === 0 && folded.detail === "w1, w2, w3" && folded.height < 60, `desktop: the group is one folded row naming who (${JSON.stringify(folded)})`);
   await page.locator("#attention .attn-row.group").click();
+  await page.waitForSelector("#dlg-needs[open] .attn-group", { timeout: 5000 }).catch(() => {});
   let s = await shape();
+  check(s.groups === 1, "desktop: the folded row opens the Needs-you sheet on the group");
   check(s.groups === 1 && s.members === 3, `desktop: one group of 3 (${JSON.stringify(s)})`);
   check(s.cause === "start_session from lead" && s.kind === "approval", `desktop: the group names its cause and kind (${s.cause}, ${s.kind})`);
   check(s.startRows === 0, `desktop: grouped starts step aside (${s.startRows} rows)`);
@@ -107,10 +109,10 @@ try {
   check(s.buttons.join(",") === "Decline all,Approve all", `desktop: approve and decline all (${s.buttons})`);
   await page.screenshot({ path: path.join(out, "desktop-hold-group.png") });
 
-  await page.locator("#attention .attn-members li", { hasText: "w3" }).locator("input[type=checkbox]").uncheck();
-  check(await page.locator("#attention .attn-members li.out").count() === 1, "desktop: a member left out is struck through");
-  await page.locator("#attention .attn-group-answer", { hasText: "Approve all" }).click();
-  await page.waitForFunction(() => !document.querySelector("#attention .attn-group") && document.querySelectorAll("#attention li[data-start]").length === 1, null, { timeout: 15000 }).catch(() => {});
+  await page.locator("#dlg-needs .attn-members li", { hasText: "w3" }).locator("input[type=checkbox]").uncheck();
+  check(await page.locator("#dlg-needs .attn-members li.out").count() === 1, "desktop: a member left out is struck through");
+  await page.locator("#dlg-needs .attn-group-answer", { hasText: "Approve all" }).click();
+  await page.waitForFunction(() => !document.querySelector("#dlg-needs .attn-group") && document.querySelectorAll("#dlg-needs li[data-start]").length === 1, null, { timeout: 15000 }).catch(() => {});
   s = await shape();
   check(s.groups === 0 && s.startRows === 1, `desktop: answered; the one left out is its own row (${JSON.stringify(s)})`);
   const listed = (await api("GET", "/api/sessions")).sessions.map((x) => x.name);

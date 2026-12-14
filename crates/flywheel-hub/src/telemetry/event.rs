@@ -110,6 +110,23 @@ impl AskKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskChoice {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskQuestion {
+    pub theme: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    pub options: Vec<AskChoice>,
+    pub recommended: usize,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionLinks {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -307,6 +324,8 @@ pub enum What {
         command: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         options: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        questions: Vec<AskQuestion>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

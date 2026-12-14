@@ -1,9 +1,11 @@
 use super::summary;
 use serde::{Deserialize, Serialize};
 
-use super::event::{AskKind, HoldKind};
+use super::event::{AskChoice, AskKind, AskQuestion, HoldKind};
 
 pub const MIN_CONTEXT_CHARS: usize = 40;
+pub const MAX_QUESTIONS: usize = 5;
+const MAX_CHOICES: usize = 6;
 
 pub fn ask_problem(input: &serde_json::Value) -> Option<String> {
     let text = |key: &str| {
@@ -18,6 +20,13 @@ pub fn ask_problem(input: &serde_json::Value) -> Option<String> {
     }
     let kind = AskKind::parse(text("kind").unwrap_or("answer"));
     let approval = text("hold").and_then(HoldKind::parse) == Some(HoldKind::AwaitingApproval);
+    let asked = input.get("questions").filter(|q| !q.is_null());
+    if let Some(problem) = asked.and_then(questions_problem) {
+        return Some(problem);
+    }
+    if asked.is_some() && !approval {
+        return None;
+    }
     if kind == AskKind::Decide {
         let options = input
             .get("options")
@@ -52,6 +61,116 @@ pub fn ask_problem(input: &serde_json::Value) -> Option<String> {
     None
 }
 
+fn questions_problem(asked: &serde_json::Value) -> Option<String> {
+    let Some(list) = asked.as_array().filter(|l| !l.is_empty()) else {
+        return Some("questions is a list of 1-5 questions; leave it out to ask one thing".into());
+    };
+    if list.len() > MAX_QUESTIONS {
+        return Some(format!(
+            "at most {MAX_QUESTIONS} questions in one ask; ask the rest after these are answered"
+        ));
+    }
+    for (i, question) in list.iter().enumerate() {
+        let n = i + 1;
+        if question
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|t| t.trim().is_empty())
+        {
+            return Some(format!("question {n} gives text: the question itself"));
+        }
+        let options = question
+            .get("options")
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, |o| o.iter().filter(|c| choice(c).is_some()).count());
+        if !(2..=MAX_CHOICES).contains(&options) {
+            return Some(format!(
+                "question {n} gives 2-{MAX_CHOICES} options, each a label (and an optional detail)"
+            ));
+        }
+        let recommended = question
+            .get("recommended")
+            .and_then(serde_json::Value::as_u64);
+        if recommended.is_none_or(|r| r as usize >= options) {
+            return Some(format!(
+                "question {n} gives recommended: the index (from 0) of the option you would pick"
+            ));
+        }
+    }
+    None
+}
+
+fn choice(value: &serde_json::Value) -> Option<AskChoice> {
+    let (label, detail) = match value {
+        serde_json::Value::String(label) => (label.as_str(), None),
+        serde_json::Value::Object(map) => (
+            map.get("label").and_then(serde_json::Value::as_str)?,
+            map.get("detail").and_then(serde_json::Value::as_str),
+        ),
+        _ => return None,
+    };
+    let label = summary::text(label);
+    if label.is_empty() {
+        return None;
+    }
+    Some(AskChoice {
+        label,
+        detail: detail.map(summary::text).filter(|d| !d.is_empty()),
+    })
+}
+
+pub fn questions(input: &serde_json::Value) -> Vec<AskQuestion> {
+    let Some(list) = input.get("questions").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let field = |q: &serde_json::Value, key: &str| {
+        q.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(summary::text)
+            .filter(|t| !t.is_empty())
+    };
+    list.iter()
+        .take(MAX_QUESTIONS)
+        .filter_map(|q| {
+            let text = field(q, "text")?;
+            let options: Vec<AskChoice> = q
+                .get("options")
+                .and_then(serde_json::Value::as_array)?
+                .iter()
+                .filter_map(choice)
+                .take(MAX_CHOICES)
+                .collect();
+            if options.len() < 2 {
+                return None;
+            }
+            let recommended = q
+                .get("recommended")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(0, |r| r as usize)
+                .min(options.len() - 1);
+            Some(AskQuestion {
+                theme: field(q, "theme").unwrap_or_default(),
+                text,
+                why: field(q, "why"),
+                options,
+                recommended,
+            })
+        })
+        .collect()
+}
+
+pub fn recommended_picks(questions: &[AskQuestion]) -> Option<String> {
+    let picks: Vec<String> = questions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, q)| {
+            let label = &q.options.get(q.recommended)?.label;
+            Some(format!("{}. {label}", i + 1))
+        })
+        .collect();
+    (!picks.is_empty()).then(|| picks.join("; "))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ask {
     pub kind: AskKind,
@@ -60,6 +179,8 @@ pub struct Ask {
     pub command: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<AskQuestion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

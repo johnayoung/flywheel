@@ -360,11 +360,15 @@ impl Hub {
             Some(command) => format!("{} (run: {command})", ask.text),
             None => ask.text.clone(),
         };
-        let recommendation = ask.recommendation.clone().or_else(|| {
-            (ask.kind == AskKind::Decide)
-                .then(|| ask.options.first().cloned())
-                .flatten()
-        });
+        let recommendation = ask
+            .recommendation
+            .clone()
+            .or_else(|| crate::telemetry::ask::recommended_picks(&ask.questions))
+            .or_else(|| {
+                (ask.kind == AskKind::Decide)
+                    .then(|| ask.options.first().cloned())
+                    .flatten()
+            });
         Some(Hold {
             id: format!("ask:{}:{}", record.id, ask.since),
             kind: ask.hold.unwrap_or(HoldKind::NeedsInput),

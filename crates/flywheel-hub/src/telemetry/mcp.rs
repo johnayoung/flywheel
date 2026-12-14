@@ -271,7 +271,10 @@ fn ask_tool() -> Value {
                         the operator can answer together), recommendation (your answer). Give \
                         context: by the time they read it the conversation has moved on, so \
                         say what they need to answer from the card alone; decide and \
-                        awaiting_approval require context and recommendation. Not for updates \
+                        awaiting_approval require context and recommendation. Several \
+                        separate choices in one ask go in questions (each with options and \
+                        the one you recommend), not numbered in prose: the operator picks \
+                        each on the card and accepts your picks in one click. Not for updates \
                         that need nothing from them: end your turn with those (your closing \
                         message is your report on their board).",
         "inputSchema": {
@@ -307,6 +310,32 @@ fn ask_tool() -> Value {
                 "about": {
                     "type": "string",
                     "description": "Optional: the session the ask concerns (a child's name), when it is about that session's work."
+                },
+                "questions": {
+                    "type": "array",
+                    "description": "Optional, 1-5: separate choices answered together. Each replaces a numbered question in text or context.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "theme": { "type": "string", "description": "What it is about, in a few words." },
+                            "text": { "type": "string", "description": "The question." },
+                            "why": { "type": "string", "description": "Optional: what follows from the choice, in a sentence." },
+                            "options": {
+                                "type": "array",
+                                "description": "2-6 options.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": { "type": "string", "description": "The option, in a few words." },
+                                        "detail": { "type": "string", "description": "Optional: what choosing it means." }
+                                    },
+                                    "required": ["label"]
+                                }
+                            },
+                            "recommended": { "type": "integer", "description": "The index (from 0) of the option you recommend." }
+                        },
+                        "required": ["theme", "text", "options", "recommended"]
+                    }
                 }
             },
             "required": ["kind", "text"]

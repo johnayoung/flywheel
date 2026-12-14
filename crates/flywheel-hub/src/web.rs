@@ -147,6 +147,11 @@ const ASSETS: &[(&str, &[u8], &str)] = &[
         include_bytes!("../web/app-queue.css"),
         "text/css; charset=utf-8",
     ),
+    (
+        "app-needs.css",
+        include_bytes!("../web/app-needs.css"),
+        "text/css; charset=utf-8",
+    ),
     ("queue.js", include_bytes!("../web/queue.js"), JS),
     (
         "app-broadcast.css",

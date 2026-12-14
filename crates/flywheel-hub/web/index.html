@@ -36,6 +36,7 @@
 <link rel="stylesheet" href="/assets/app-sharing.css">
 <link rel="stylesheet" href="/assets/app-handoff.css">
 <link rel="stylesheet" href="/assets/app-queue.css">
+<link rel="stylesheet" href="/assets/app-needs.css">
 <link rel="stylesheet" href="/assets/app-broadcast.css">
 <link rel="stylesheet" href="/assets/app-activity.css">
 <link rel="stylesheet" href="/assets/app-digest.css">
@@ -178,6 +179,7 @@
         <button type="button" id="meter-usage" class="meter usage" hidden></button>
         <span id="meter-size" class="meter"></span>
         <span id="meter-viewers" class="meter"></span>
+        <button type="button" id="decide-toggle" class="cmd-pill decide-pill" data-action="toggle-decide" title="Needs you: what this session asks of you" aria-pressed="false" aria-controls="decide" hidden><span class="decide-dot" aria-hidden="true"></span>needs you<b id="decide-count" hidden></b></button>
         <button type="button" id="queue-toggle" class="cmd-pill queue-pill" data-action="toggle-queue" data-key-title="queue.toggle" data-title="Prompt queue: prompts typed in once the agent is done" title="Prompt queue: prompts typed in once the agent is done (Alt Q)" aria-pressed="false" aria-controls="queue" hidden><svg><use href="#i-queue"/></svg>queue<b id="queue-count" hidden></b></button>
         <button type="button" id="work-toggle" class="cmd-pill work-pill" data-action="toggle-work" title="Work: what this session is working on" aria-pressed="false" aria-controls="work" hidden><svg><use href="#i-work"/></svg>work</button>
         <button type="button" id="share-toggle" class="cmd-pill share-pill" data-action="share" aria-haspopup="dialog" aria-controls="dlg-sharing" hidden><svg><use href="#i-send"/></svg>share<b id="share-count" hidden></b></button>
@@ -313,6 +315,17 @@
         </header>
         <div id="wk-map" class="wk-map"></div>
         <div id="wk-body" class="wk-body"></div>
+      </aside>
+      <aside id="decide" class="commands decide-drawer" hidden tabindex="-1" aria-label="Needs you">
+        <header class="cmd-head">
+          <div class="cmd-title">
+            <span class="sheet-kicker">needs you</span>
+            <h2 id="decide-title"></h2>
+          </div>
+          <button type="button" class="icon" data-action="toggle-decide" title="Close (Esc)" aria-label="Close"><svg><use href="#i-x"/></svg></button>
+        </header>
+        <div id="decide-body" class="attention decide-body"></div>
+        <footer id="decide-next" class="decide-next" hidden></footer>
       </aside>
       <div id="empty" class="empty">
         <section id="empty-attention" class="attention empty-attention" hidden aria-label="Agents that need you"></section>

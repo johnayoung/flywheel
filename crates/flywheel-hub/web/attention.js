@@ -23,6 +23,9 @@ window.FwHubAttention = function (ctx) {
     return said("done", (snap && snap.turn_title) || "finished its turn");
   }
   const ASK_WORD = { answer: "asks", decide: "decide", run: "run this", handoff: "hand off" };
+  let mode = "side";
+  const box = (className, ...kids) => (mode === "side" ? null : el("div", { className }, ...kids));
+  const picks = new Map();
   const HANDOFF_PREVIEW = 4;
   const handoffs = new Map();
   const drafts = new Map();
@@ -243,11 +246,10 @@ window.FwHubAttention = function (ctx) {
     return { name, text };
   }
 
-  const groupOpen = new Set();
 
-  function groupRow(g, full) {
+  function groupRow(g) {
     const key = groupKey(g);
-    const open = full || groupOpen.has(key);
+    const open = mode !== "side";
     const oldest = Math.min(...g.holds.map((h) => h.since || Date.now()));
     const recommended = g.holds.map((h) => h.recommendation).filter(Boolean);
     const who = g.holds.map((h) => {
@@ -260,14 +262,9 @@ window.FwHubAttention = function (ctx) {
       {
         type: "button",
         className: `attn-row group ${g.kind}`,
-        "aria-expanded": full ? undefined : String(open),
-        title: full ? g.cause : open ? "Fold the group" : `${g.holds.length} like holds, answered as one: open`,
+        title: open ? g.cause : `${g.holds.length} like holds, answered as one: open Needs you`,
         onclick: () => {
-          if (full) return;
-          if (groupOpen.has(key)) groupOpen.delete(key);
-          else groupOpen.add(key);
-          if (ctx.rerender) ctx.rerender();
-          else render();
+          if (!open) openQueue();
         },
       },
       el("span", { className: "glyph count", textContent: String(g.holds.length) }),
@@ -337,7 +334,8 @@ window.FwHubAttention = function (ctx) {
           className: "attn-reply",
           onsubmit: (event) => {
             event.preventDefault();
-            answerGroup(g, field.value, form);
+            const input = event.currentTarget.querySelector(".attn-reply-input");
+            answerGroup(g, input ? input.value : field.value, event.currentTarget);
           },
         },
         field,
@@ -352,7 +350,7 @@ window.FwHubAttention = function (ctx) {
         form,
       );
     }
-    return el("li", { dataset: { id: `group:${key}` }, className: "attn-group open" }, head, el("div", { className: "attn-ask attn-pending" }, members, actions));
+    return el("li", { dataset: { id: `group:${key}` }, className: "attn-group open" }, head, box("attn-ask attn-pending", members, actions));
   }
 
   const branchOf = (session) =>
@@ -370,6 +368,7 @@ window.FwHubAttention = function (ctx) {
         return;
       }
       drafts.delete(session.id);
+      if (form && form.contains(document.activeElement)) document.activeElement.blur();
       ctx.toast(result.result === "queued" ? `Queued for ${session.name}` : `Sent to ${session.name}`);
     } catch (error) {
       ctx.toast(`Not sent to ${session.name}: ${error.message}`, { tone: "bad" });
@@ -600,9 +599,7 @@ window.FwHubAttention = function (ctx) {
           el("span", { className: "attn-age", textContent: age(pending.created_at) }),
         ),
       ),
-      el(
-        "div",
-        { className: "attn-ask attn-pending" },
+      box("attn-ask attn-pending",
         preview.trim() ? el("pre", { className: "attn-handoff-preview", textContent: preview }) : null,
         el(
           "div",
@@ -622,6 +619,7 @@ window.FwHubAttention = function (ctx) {
   }
 
   function leaseRow(h) {
+    const side = mode === "side";
     const resource = h.cause.replace(/^lease /, "").replace(/ stuck$/, "");
     const keep = el("button", {
       type: "button",
@@ -646,8 +644,8 @@ window.FwHubAttention = function (ctx) {
           type: "button",
           className: "attn-row handoff",
           dataset: { id: h.session || "" },
-          title: h.session ? `Open ${h.session_name || "the waiting session"}` : h.cause,
-          onclick: () => h.session && openSession(h.session),
+          title: side ? `${h.cause}: open Needs you to answer it` : h.session ? `Open ${h.session_name || "the waiting session"}` : h.cause,
+          onclick: () => (side ? openQueue() : h.session && openSession(h.session)),
         },
         el("span", { className: "glyph count", textContent: "!" }),
         el(
@@ -663,9 +661,7 @@ window.FwHubAttention = function (ctx) {
           el("span", { className: "attn-age", textContent: age(new Date(h.since).toISOString()) }),
         ),
       ),
-      el(
-        "div",
-        { className: "attn-ask attn-pending" },
+      box("attn-ask attn-pending",
         el("pre", { className: "attn-handoff-preview", textContent: h.question }),
         el("div", { className: "attn-handoff-actions" }, keep, release),
       ),
@@ -755,9 +751,7 @@ window.FwHubAttention = function (ctx) {
           el("span", { className: "attn-age", textContent: age(new Date(h.since).toISOString()) }),
         ),
       ),
-      el(
-        "div",
-        { className: "attn-ask attn-pending" },
+      box("attn-ask attn-pending",
         el("pre", { className: "attn-handoff-preview", textContent: h.question }),
         el("div", { className: "attn-handoff-actions" }, withdraw, retry),
       ),
@@ -765,6 +759,7 @@ window.FwHubAttention = function (ctx) {
   }
 
   function credRow(h) {
+    const side = mode === "side";
     const stop = el("button", {
       type: "button",
       className: "slab ghost attn-dismiss",
@@ -788,8 +783,8 @@ window.FwHubAttention = function (ctx) {
           type: "button",
           className: "attn-row handoff",
           dataset: { id: h.session || "" },
-          title: h.session ? `Open ${h.session_name || "its session"}` : h.cause,
-          onclick: () => h.session && openSession(h.session),
+          title: side ? `${h.cause}: open Needs you to answer it` : h.session ? `Open ${h.session_name || "its session"}` : h.cause,
+          onclick: () => (side ? openQueue() : h.session && openSession(h.session)),
         },
         el("span", { className: "glyph count", textContent: "!" }),
         el(
@@ -805,9 +800,7 @@ window.FwHubAttention = function (ctx) {
           el("span", { className: "attn-age", textContent: age(new Date(h.since).toISOString()) }),
         ),
       ),
-      el(
-        "div",
-        { className: "attn-ask attn-pending" },
+      box("attn-ask attn-pending",
         el("pre", { className: "attn-handoff-preview", textContent: h.question }),
         el("div", { className: "attn-handoff-actions" }, stop, retry),
       ),
@@ -954,9 +947,7 @@ window.FwHubAttention = function (ctx) {
           el("span", { className: "attn-age", textContent: age(pending.created_at) }),
         ),
       ),
-      el(
-        "div",
-        { className: "attn-ask attn-pending" },
+      box("attn-ask attn-pending",
         preview.trim() ? el("pre", { className: "attn-handoff-preview", textContent: preview }) : null,
         el("div", { className: "attn-handoff-actions" }, drop, approve),
       ),
@@ -1018,9 +1009,7 @@ window.FwHubAttention = function (ctx) {
           el("span", { className: "attn-age", textContent: age(pending.created_at) }),
         ),
       ),
-      el(
-        "div",
-        { className: "attn-ask attn-pending" },
+      box("attn-ask attn-pending",
         el("pre", { className: "attn-handoff-preview", textContent: preview }),
         el(
           "div",
@@ -1058,11 +1047,77 @@ window.FwHubAttention = function (ctx) {
     return el("div", { className: "attn-handoff attn-reply" }, area, start);
   }
 
+  const letter = (j) => String.fromCharCode(97 + j);
+
+  function chosen(session, ask) {
+    const key = `${session.id}:${ask.since}`;
+    const fresh = ask.questions.map((q) => q.recommended);
+    const kept = picks.get(key);
+    if (!kept || kept.length !== fresh.length) picks.set(key, fresh);
+    return picks.get(key);
+  }
+
+  function pickedReply(ask, choice, note) {
+    const said = ask.questions
+      .map((q, i) => {
+        const option = q.options[choice[i]];
+        return `${i + 1}. ${q.theme ? `${q.theme}: ` : ""}${option ? option.label : "no answer"}`;
+      })
+      .join("; ");
+    const extra = String(note || "").trim();
+    return extra ? `${said}. ${extra}` : said;
+  }
+
+  function questionsBox(session, ask, choice) {
+    return el(
+      "ol",
+      { className: "attn-qs" },
+      ask.questions.map((q, i) =>
+        el(
+          "li",
+          { className: "attn-q" },
+          el("p", { className: "attn-q-head" }, el("span", { className: "attn-q-n", textContent: String(i + 1) }), el("b", { textContent: q.theme || q.text })),
+          q.theme ? el("p", { className: "attn-q-text", textContent: q.text }) : null,
+          q.why ? el("p", { className: "attn-q-why", textContent: q.why }) : null,
+          el(
+            "div",
+            { className: "attn-q-opts", role: "radiogroup", "aria-label": q.theme || q.text },
+            q.options.map((option, j) =>
+              el(
+                "button",
+                {
+                  type: "button",
+                  role: "radio",
+                  className: `attn-q-opt${choice[i] === j ? " picked" : ""}`,
+                  "aria-checked": String(choice[i] === j),
+                  onclick: () => {
+                    choice[i] = j;
+                    if (ctx.rerender) ctx.rerender();
+                    else render();
+                  },
+                },
+                el("span", { className: "attn-q-key", textContent: letter(j) }),
+                el(
+                  "span",
+                  { className: "attn-q-label" },
+                  el("b", { textContent: option.label }),
+                  j === q.recommended ? el("span", { className: "sp-rec", textContent: "recommended" }) : null,
+                  option.detail ? el("small", { textContent: option.detail }) : null,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   function askBox(session, ask) {
+    const choice = ask.questions && ask.questions.length ? chosen(session, ask) : null;
     const field = el("input", {
       type: "text",
       className: "attn-reply-input",
-      placeholder: ask.kind === "run" ? "Paste the output, or reply" : "Reply",
+      placeholder: choice ? "Add a note (optional)" : ask.kind === "run" ? "Paste the output, or reply" : "Reply",
       "aria-label": `Reply to ${session.name}`,
       value: drafts.get(session.id) || "",
       oninput: (event) => drafts.set(session.id, event.target.value),
@@ -1073,19 +1128,25 @@ window.FwHubAttention = function (ctx) {
         className: "attn-reply",
         onsubmit: (event) => {
           event.preventDefault();
-          reply(session, field.value, form);
+          const live = event.currentTarget;
+          const input = live.querySelector(".attn-reply-input");
+          const text = input ? input.value : field.value;
+          reply(session, choice ? pickedReply(ask, choice, text) : text, live);
         },
       },
       field,
-      el("button", { type: "submit", className: "slab attn-send", textContent: "Send" }),
+      el("button", {
+        type: "submit",
+        className: "slab attn-send",
+        textContent: choice ? `Send ${choice.map((c, i) => `${i + 1}${letter(c)}`).join(" ")}` : "Send",
+        title: choice ? `Reply: ${pickedReply(ask, choice, "")}` : "Send the reply",
+      }),
     );
     const aboutSession = ask.about
       ? state.sessions.find((s) => s.id === ask.about || s.name === ask.about)
       : null;
     const recommended = (ask.recommendation || "").trim();
-    return el(
-      "div",
-      { className: "attn-ask" },
+    return box("attn-ask",
       el("p", { className: "attn-question", textContent: ask.text }),
       ask.about
         ? el(
@@ -1104,7 +1165,8 @@ window.FwHubAttention = function (ctx) {
           )
         : null,
       ask.context ? el("div", { className: "attn-context", tabIndex: 0, textContent: ask.context }) : null,
-      recommended ? el("p", { className: "attn-rec" }, "Recommended: ", el("b", { textContent: recommended })) : null,
+      choice ? questionsBox(session, ask, choice) : null,
+      recommended && !choice ? el("p", { className: "attn-rec" }, "Recommended: ", el("b", { textContent: recommended })) : null,
       (() => {
         const previous = previousByHold.get(`ask:${session.id}:${ask.since}`);
         return previousLine(previous, () => reply(session, previous.answer));
@@ -1145,7 +1207,7 @@ window.FwHubAttention = function (ctx) {
     );
   }
 
-  function row({ session, agent, ask }, full) {
+  function row({ session, agent, ask }) {
     const active = state.attached === session.id;
     const look = ctx.statusLook ? ctx.statusLook(session) : { dot: ask ? "asking" : agent.state };
     return el(
@@ -1185,12 +1247,12 @@ window.FwHubAttention = function (ctx) {
           el("span", { className: "attn-age", textContent: age(ask ? new Date(ask.since).toISOString() : agent.since) }),
         ),
       ),
-      ask && (full || active) ? askBox(session, ask) : null,
+      ask ? askBox(session, ask) : null,
     );
   }
 
   let finishedOpen = false;
-  function finishedRows(done, full) {
+  function finishedRows(done) {
     if (!done.length) return [];
     const names = done.map((e) => e.session.name).join(", ");
     return [
@@ -1209,7 +1271,7 @@ window.FwHubAttention = function (ctx) {
         el("span", { className: "dot agent-done", "aria-hidden": "true" }),
         el("b", { textContent: `${done.length} finished` }),
         el("span", { className: "attn-finished-names", textContent: finishedOpen ? "" : names }))),
-      ...(finishedOpen ? done.map((e) => row(e, full)) : []),
+      ...(finishedOpen ? done.map((e) => row(e)) : []),
     ];
   }
 
@@ -1299,23 +1361,176 @@ window.FwHubAttention = function (ctx) {
     const loop = flywheel ? flywheel.attention() : [];
     const graded = fanout ? fanout.attention() : [];
     const queues = ctx.queue ? ctx.queue().attention() : [];
-    for (const root of [$("#attention"), $("#empty-attention")]) {
+    const any = leaseHolds.length || specHolds.length || groups.length || list.length || passed.length || starts.length || ends.length || loop.length || graded.length || queues.length || snoozedHolds.length;
+    const roots = [[$("#attention"), "side"], [$("#empty-attention"), "queue"]];
+    if (queueSheet.open) roots.push([queueBody, "queue"]);
+    for (const [root, as] of roots) {
       if (!root) continue;
-      const any = leaseHolds.length || specHolds.length || groups.length || list.length || passed.length || starts.length || ends.length || loop.length || graded.length || queues.length || snoozedHolds.length;
-      const full = root.id === "empty-attention";
-      root.hidden = !any && !full;
+      mode = as;
+      root.hidden = !any && as === "side";
       morph(
         root,
         any
-          ? content(list, passed, starts, ends, loop, graded, queues, groups, full, leaseHolds, specHolds)
-          : full
+          ? content(list, passed, starts, ends, loop, graded, queues, groups, leaseHolds, specHolds)
+          : as === "queue"
             ? [el("p", { className: "attn-caught-up", textContent: "All caught up: nothing waits on you." })]
             : [],
       );
     }
+    mode = "dock";
+    renderDock(list, passed, starts, ends);
+    mode = "side";
   }
 
-  function content(list, passed, starts, ends, loop, graded, queues, groups, full, leases = [], specs = []) {
+  const dockShut = new Set();
+  let dockKeys = [];
+  function dockItems(list, passed, starts, ends) {
+    const id = state.attached;
+    if (!id) return [];
+    return [
+      ...list.filter((e) => e.level === 1 && e.session.id === id).map((e) => ({ key: `ask:${id}:${e.ask.since}`, node: () => row(e) })),
+      ...passed.filter((e) => e.session.id === id).map((e) => ({ key: `handoff:${e.handoff.id}`, node: () => handoffRow(e) })),
+      ...starts.filter((e) => e.session.id === id).map((e) => ({ key: `start:${e.start.id}`, node: () => startRow(e) })),
+      ...ends.filter((e) => e.session.id === id).map((e) => ({ key: `end:${e.end.id}`, node: () => endRow(e) })),
+    ];
+  }
+
+  function nextUp(list, passed, starts, ends) {
+    const id = state.attached;
+    const waiting = [
+      ...list.filter((e) => e.level < 2).map((e) => ({ session: e.session, what: e.ask ? e.ask.text : needText(e) })),
+      ...passed.map((e) => ({ session: e.session, what: "hand off to a new session" })),
+      ...starts.map((e) => ({ session: e.session, what: `start ${e.start.name || "a session"}` })),
+      ...ends.map((e) => ({ session: e.session, what: `end ${e.end.name || "a session"}` })),
+    ].filter((w) => w.session.id !== id);
+    return { first: waiting[0] || null, count: waiting.length };
+  }
+
+  const needText = (e) => {
+    const snap = ctx.telemetryOf ? ctx.telemetryOf(e.session.id) : null;
+    return snap && snap.blocked_tool ? `permission: ${snap.blocked_tool}` : e.agent.detail || "waits on you";
+  };
+
+  function renderDock(list, passed, starts, ends) {
+    const drawer = $("#decide");
+    if (!drawer) return;
+    const items = dockItems(list, passed, starts, ends);
+    const pill = $("#decide-toggle");
+    pill.hidden = !items.length;
+    $("#decide-count").textContent = items.length > 1 ? String(items.length) : "";
+    $("#decide-count").hidden = items.length < 2;
+    dockKeys = items.map((i) => i.key);
+    if (!items.length) {
+      if (!drawer.hidden) closeDock();
+      return;
+    }
+    const otherOpen = [...document.querySelectorAll("aside.commands")].some((d) => d !== drawer && !d.hidden);
+    const open = drawer.hidden && !otherOpen && !document.querySelector("dialog[open]") && items.some((i) => !dockShut.has(i.key));
+    if (open) drawer.hidden = false;
+    pill.setAttribute("aria-pressed", String(!drawer.hidden));
+    if (drawer.hidden) return;
+    const session = state.sessions.find((x) => x.id === state.attached);
+    $("#decide-title").textContent = session ? session.name : "";
+    morph($("#decide-body"), [el("ul", { className: "attn-list" }, items.map((i) => i.node()))]);
+    const next = nextUp(list, passed, starts, ends);
+    const foot = $("#decide-next");
+    foot.hidden = !next.first;
+    if (next.first) {
+      morph(foot, [
+        el("button", {
+          type: "button",
+          className: "decide-next-btn",
+          title: `Open ${next.first.session.name}`,
+          onclick: () => openSession(next.first.session.id),
+        }, el("span", { className: "decide-next-k", textContent: "next" }), el("b", { textContent: next.first.session.name }), el("span", { className: "decide-next-what", textContent: next.first.what })),
+        next.count > 1 ? el("button", { type: "button", className: "text-btn", textContent: `all ${next.count + items.length}`, title: "Everything that needs you", onclick: () => openQueue() }) : null,
+      ]);
+    }
+  }
+
+  function openDock() {
+    const drawer = $("#decide");
+    if (!drawer) return;
+    if (ctx.onOpen) ctx.onOpen();
+    for (const key of dockKeys) dockShut.delete(key);
+    drawer.hidden = false;
+    if (ctx.rerender) ctx.rerender();
+    else render();
+    drawer.focus({ preventScroll: true });
+  }
+
+  function closeDock(byYou = false) {
+    const drawer = $("#decide");
+    if (!drawer || drawer.hidden) return;
+    if (byYou) for (const key of dockKeys) dockShut.add(key);
+    drawer.hidden = true;
+    $("#decide-toggle").setAttribute("aria-pressed", "false");
+    if (ctx.focusTerminal && drawer.contains(document.activeElement)) ctx.focusTerminal();
+  }
+
+  function toggleDock() {
+    const drawer = $("#decide");
+    if (!drawer) return false;
+    if (drawer.hidden) openDock();
+    else closeDock(true);
+    return true;
+  }
+
+  const queueBody = el("section", { className: "attention needs-queue", "aria-label": "Everything that needs you" });
+  const queueSheet = el(
+    "dialog",
+    { className: "sheet needs-sheet", id: "dlg-needs", "aria-label": "Needs you" },
+    el(
+      "header",
+      { className: "needs-sheet-head" },
+      el("h2", { textContent: "Needs you" }),
+      el("button", { type: "button", className: "icon", title: "Close (Esc)", "aria-label": "Close", onclick: () => queueSheet.close() }, icon("x")),
+    ),
+    queueBody,
+  );
+  document.body.append(queueSheet);
+  queueSheet.addEventListener("click", (event) => {
+    if (event.target === queueSheet) return queueSheet.close();
+    const opened = event.target.closest && event.target.closest(".attn-row[data-id]");
+    if (opened) setTimeout(() => queueSheet.close(), 0);
+  });
+
+  function openQueue() {
+    if (ctx.onOpen) ctx.onOpen();
+    document.body.classList.remove("side-open");
+    if (!queueSheet.open) queueSheet.showModal();
+    if (ctx.rerender) ctx.rerender();
+    else render();
+    const first = queueBody.querySelector(".attn-list > li button");
+    if (first) first.focus({ preventScroll: true });
+  }
+
+  function cardKeys(event) {
+    if (event.key !== "j" && event.key !== "k") return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.target.closest && event.target.closest("input, textarea, select")) return;
+    const cards = [...event.currentTarget.querySelectorAll(".attn-list > li")].filter((li) => li.querySelector("button"));
+    if (!cards.length) return;
+    const at = cards.findIndex((li) => li.contains(document.activeElement));
+    const to = cards[Math.max(0, Math.min(cards.length - 1, at < 0 ? 0 : at + (event.key === "j" ? 1 : -1)))];
+    event.preventDefault();
+    to.querySelector("button").focus();
+    to.scrollIntoView({ block: "nearest" });
+  }
+  queueBody.addEventListener("keydown", cardKeys);
+  const emptyRoot = $("#empty-attention");
+  if (emptyRoot) emptyRoot.addEventListener("keydown", cardKeys);
+  const dockRoot = $("#decide");
+  if (dockRoot) {
+    dockRoot.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !document.querySelector("dialog[open]")) {
+        event.stopPropagation();
+        closeDock(true);
+      }
+    });
+  }
+
+  function content(list, passed, starts, ends, loop, graded, queues, groups, leases = [], specs = []) {
     const blocked = list.filter((e) => e.level === 0).length;
     const asking = list.filter((e) => e.level === 1).length;
     const failed = list.filter((e) => e.level === 2 && e.agent.state === "failed").length;
@@ -1343,7 +1558,9 @@ window.FwHubAttention = function (ctx) {
       el(
         "header",
         { className: "attn-head" },
-        el("span", { className: "attn-title", textContent: "Needs you" }),
+        mode === "side"
+          ? el("button", { type: "button", className: "attn-title attn-open", textContent: "Needs you", title: "Everything that needs you, as cards (J K to move)", onclick: () => openQueue() })
+          : el("span", { className: "attn-title", textContent: "Needs you" }),
         el("span", { className: "attn-count", textContent: said, title: said }),
       ),
       el(
@@ -1351,16 +1568,16 @@ window.FwHubAttention = function (ctx) {
         { className: "attn-list" },
         leases.map((h) => (isCred(h) ? credRow(h) : leaseRow(h))),
         specs.map((h) => (/^spec-build:/.test(h.id) ? buildRow(h) : specRow(h))),
-        groups.map((g) => groupRow(g, full)),
-        list.filter((e) => e.level === 0).map((e) => row(e, full)),
+        groups.map((g) => groupRow(g)),
+        list.filter((e) => e.level === 0).map((e) => row(e)),
         passed.map(handoffRow),
         starts.map(startRow),
         ends.map(endRow),
-        list.filter((e) => e.level === 1).map((e) => row(e, full)),
+        list.filter((e) => e.level === 1).map((e) => row(e)),
         queues.map((s) => ctx.queue().attentionRow(s)),
         graded.map((f) => fanout.attentionRow(f)),
-        list.filter((e) => e.level === 2 && e.agent.state === "failed").map((e) => row(e, full)),
-        finishedRows(list.filter((e) => e.level === 2 && e.agent.state !== "failed"), full),
+        list.filter((e) => e.level === 2 && e.agent.state === "failed").map((e) => row(e)),
+        finishedRows(list.filter((e) => e.level === 2 && e.agent.state !== "failed")),
         loop.map(flywheelRow),
         snoozedHolds.length ? snoozedRow() : null,
       ),
@@ -1375,5 +1592,5 @@ window.FwHubAttention = function (ctx) {
     }
   }, 30000);
 
-  return { render, entries, branchOf, shownIds: () => shown, handoffCount: () => pendingCount };
+  return { render, entries, branchOf, shownIds: () => shown, handoffCount: () => pendingCount, openQueue, toggleDock, closeDock };
 };

@@ -93,10 +93,20 @@ try {
   const page = await desk.newPage();
   await page.goto(`${base}/login?token=${token}`);
   await page.waitForURL(`${base}/`);
-  const row = () => page.locator('#attention li[data-hold^="lease:"]');
+  const row = () => page.locator('#dlg-needs li[data-hold^="lease:"]');
+  const queue = async () => {
+    if (!(await page.locator("#dlg-needs[open]").count())) await page.locator("#attention .attn-open").click();
+    await page.waitForSelector("#dlg-needs[open]", { timeout: 5000 }).catch(() => {});
+  };
   await page.waitForSelector('#attention li[data-hold^="lease:"]', { timeout: 30000 }).catch(() => {});
-  const shown = await page.evaluate(() => {
+  const side = await page.evaluate(() => {
     const li = document.querySelector('#attention li[data-hold^="lease:"]');
+    return li ? { buttons: li.querySelectorAll(".attn-handoff-actions button").length, height: li.getBoundingClientRect().height } : null;
+  });
+  check(side && side.buttons === 0 && side.height < 60, `the sidebar row is one line, its actions in the sheet (${JSON.stringify(side)})`);
+  await queue();
+  const shown = await page.evaluate(() => {
+    const li = document.querySelector('#dlg-needs li[data-hold^="lease:"]');
     if (!li) return null;
     return {
       name: li.querySelector(".attn-name").textContent,
@@ -104,7 +114,7 @@ try {
       kind: li.querySelector(".attn-status").textContent,
       question: (li.querySelector(".attn-handoff-preview") || {}).textContent || "",
       buttons: [...li.querySelectorAll(".attn-handoff-actions button")].map((b) => b.textContent),
-      count: document.querySelector("#attention .attn-count")?.textContent || "",
+      count: document.querySelector("#dlg-needs .attn-count")?.textContent || "",
     };
   });
   check(shown && shown.name === "lease cpu:test-suite stuck" && shown.kind === "lease", `a stuck-lease row in Needs you (${JSON.stringify(shown && [shown.name, shown.kind])})`);
@@ -113,6 +123,7 @@ try {
   check(shown && shown.buttons.join(",") === "Keep waiting,Release", `Keep waiting and Release (${shown && shown.buttons})`);
   check(shown && /1 lease stuck/.test(shown.count), `the heading counts it (${shown && shown.count})`);
   await page.screenshot({ path: path.join(out, "desktop-lease-stuck.png") });
+  await page.keyboard.press("Escape");
 
   const calm = await page.evaluate(() => [...document.querySelectorAll(".list-calm")].some((n) => n.offsetParent && /Nothing needs you/.test(n.textContent)));
   check(!calm, "the list does not also say nothing needs you");
@@ -126,6 +137,7 @@ try {
   await page.keyboard.press("Escape");
   await page.mouse.move(1400, 880);
 
+  await queue();
   await row().locator("button", { hasText: "Release" }).click();
   await page.waitForSelector("#dlg-confirm[open]", { timeout: 5000 }).catch(() => {});
   const title = await page.evaluate(() => document.querySelector("#dlg-confirm[open] #confirm-title")?.textContent || "");

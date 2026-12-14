@@ -491,6 +491,7 @@ function closeOverlays(keep) {
   if (keep !== "review") review.close();
   if (keep !== "queue") promptQueue.close();
   if (keep !== "work") work.closeDrawer();
+  if (keep !== "decide") attention.closeDock();
   explain.close();
 }
 
@@ -553,6 +554,8 @@ const attention = window.FwHubAttention({
   refresh: () => refresh(),
   rerender: () => render(),
   tick: () => backgroundRender(),
+  onOpen: () => closeOverlays("decide"),
+  focusTerminal: () => focusTerminal(),
   toast: (...args) => commands.toast(...args),
   copyText: (text) => commands.copyText(text),
   confirm: (options) => confirmDialog(options),

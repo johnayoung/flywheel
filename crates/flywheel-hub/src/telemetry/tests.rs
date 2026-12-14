@@ -823,6 +823,7 @@ fn every_kind_is_listed_and_round_trips_through_the_store() {
             text: "pick".into(),
             command: None,
             options: vec!["a".into()],
+            questions: Vec::new(),
             prompt: None,
             hold: None,
             cause: None,
@@ -2659,6 +2660,80 @@ fn a_decision_without_what_it_means_is_refused_and_not_recorded() {
         !drafts.iter().any(|d| matches!(d.what, What::Asked { .. })),
         "{drafts:?}"
     );
+}
+
+#[test]
+fn several_choices_in_one_ask_arrive_as_questions_with_their_recommendations() {
+    use super::ask::{ask_problem, recommended_picks};
+    let input = json!({"kind": "answer", "text": "Three choices before I write the spec.",
+    "questions": [
+        {"theme": "Score", "text": "How is the score computed?", "why": "Reruns must explain a flip.",
+         "options": [{"label": "0-100, equal weight", "detail": "deterministic"}, "per-language weights"],
+         "recommended": 0},
+        {"theme": "Hub", "text": "What does the hub show?",
+         "options": [{"label": "Run button only"}, {"label": "Readiness view"}, {"label": " "}],
+         "recommended": 1}
+    ]});
+    assert_eq!(ask_problem(&input), None);
+    let drafts = super::claude::hook(
+        "PreToolUse",
+        &json!({"tool_name": super::claude::ASK_TOOL, "tool_input": input, "tool_use_id": "t1"}),
+        0,
+    );
+    let questions = drafts
+        .iter()
+        .find_map(|d| match &d.what {
+            What::Asked { questions, .. } => Some(questions.clone()),
+            _ => None,
+        })
+        .expect("an ask");
+    assert_eq!(questions.len(), 2);
+    assert_eq!(questions[0].theme, "Score");
+    assert_eq!(
+        questions[0].why.as_deref(),
+        Some("Reruns must explain a flip.")
+    );
+    assert_eq!(
+        questions[0].options[0].detail.as_deref(),
+        Some("deterministic")
+    );
+    assert_eq!(questions[0].options[1].label, "per-language weights");
+    assert_eq!(questions[1].options.len(), 2);
+    assert_eq!(
+        recommended_picks(&questions).as_deref(),
+        Some("1. 0-100, equal weight; 2. Readiness view")
+    );
+    let decide = json!({"kind": "decide", "text": "Pick both.",
+        "questions": [{"theme": "a", "text": "A?", "options": ["x", "y"], "recommended": 1}]});
+    assert_eq!(ask_problem(&decide), None);
+}
+
+#[test]
+fn a_question_without_choices_or_a_recommendation_is_refused() {
+    use super::ask::ask_problem;
+    let ask = |questions: serde_json::Value| {
+        ask_problem(&json!({"text": "Choices.", "questions": questions})).unwrap_or_default()
+    };
+    assert!(ask(json!([])).contains("1-5"));
+    assert!(
+        ask(json!([{"text": "A?", "options": ["x"], "recommended": 0}]))
+            .contains("question 1 gives 2-6 options")
+    );
+    assert!(
+        ask(
+            json!([{"text": "A?", "options": ["x", "y"], "recommended": 0},
+                       {"text": "B?", "options": ["x", "y"], "recommended": 2}])
+        )
+        .contains("question 2 gives recommended")
+    );
+    assert!(ask(json!([{"text": "A?", "options": ["x", "y"]}])).contains("recommended"));
+    assert!(
+        ask(json!([{"text": " ", "options": ["x", "y"], "recommended": 0}])).contains("gives text")
+    );
+    let six: Vec<_> = (0..6)
+        .map(|_| json!({"text": "A?", "options": ["x", "y"], "recommended": 0}))
+        .collect();
+    assert!(ask(json!(six)).contains("at most 5"));
 }
 
 fn a_background_subagent(telemetry: &Telemetry, start: i64) {

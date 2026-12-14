@@ -573,6 +573,8 @@ const actions = {
   "toggle-review": () => review.togglePill(),
   "toggle-queue": () => promptQueue.togglePill(),
   "toggle-work": () => work.togglePill(),
+  "toggle-decide": () => attention.toggleDock(),
+  "needs-you": () => attention.openQueue(),
   fleet: () => fleet.open(),
   loops: () => {
     document.body.classList.remove("side-open");

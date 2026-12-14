@@ -57,6 +57,18 @@ const ask = JSON.stringify({
     cause: "deploy region",
   },
 });
+const questions = JSON.stringify({
+  tool_name: "mcp__flywheel__ask_operator",
+  tool_use_id: "t2",
+  tool_input: {
+    kind: "answer",
+    text: "Two choices before I write the spec.",
+    questions: [
+      { theme: "Score", text: "How is the score computed?", why: "A rerun shows which check flipped.", options: [{ label: "equal weight", detail: "deterministic" }, { label: "per language" }], recommended: 0 },
+      { theme: "Hub", text: "What does the hub show?", options: [{ label: "Readiness view" }, { label: "Run button only" }], recommended: 0 },
+    ],
+  },
+});
 fs.writeFileSync(
   path.join(bin, "claude"),
   `#!/bin/sh
@@ -66,10 +78,15 @@ case "$*" in *ASKME*)
   rep PreToolUse '${ask}'
   rep PostToolUse '${ask}'
   rep Stop '{"last_assistant_message":"Which region?"}';;
+*CHOOSE*)
+  rep UserPromptSubmit '{"prompt":"spec"}'
+  rep PreToolUse '${questions}'
+  rep PostToolUse '${questions}'
+  rep Stop '{"last_assistant_message":"Two choices."}';;
 esac
 printf '> '
 while IFS= read -r line; do
-  clean=$(printf '%s' "$line" | tr -cd 'a-zA-Z0-9 ,.-' | sed 's/^200//; s/201$//')
+  clean=$(printf '%s' "$line" | tr -cd 'a-zA-Z0-9 ,.;:-' | sed 's/^200//; s/201$//')
   [ -n "$clean" ] && rep UserPromptSubmit "{\\"prompt\\":\\"$clean\\"}" && echo "got: $clean" \\
     && rep Stop "{\\"last_assistant_message\\":\\"Deploying to $clean.\\\\n\\\\nIt takes ten minutes.\\"}"
 done
@@ -186,19 +203,52 @@ try {
   const gone = await page.evaluate(() => document.querySelector(".pane .pane-answer").hidden);
   check(gone, "desktop: dismissed, the strip goes");
 
+  const q = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "q", prompt: "CHOOSE", cols: 100, rows: 30 });
+  await until("q's ask", async () => ((await api("GET", "/api/holds")).groups || []).some((g) => g.holds.some((h) => h.session === q.id)));
+  await page.goto(`${base}/#session=${q.id}`);
+  await page.reload();
+  await page.waitForSelector("#decide:not([hidden]) .attn-q", { timeout: 15000 }).catch(() => {});
+  const pane = await page.evaluate((id) => {
+    const dock = document.querySelector("#decide");
+    const row = document.querySelector(`#attention .attn-row[data-id="${id}"]`);
+    return {
+      open: !dock.hidden,
+      themes: [...dock.querySelectorAll(".attn-q-head b")].map((b) => b.textContent),
+      picked: [...dock.querySelectorAll(".attn-q-opt.picked .attn-q-label b")].map((b) => b.textContent),
+      send: dock.querySelector(".attn-send")?.textContent,
+      side: row ? { cards: row.closest("li").querySelectorAll(".attn-q").length, height: row.getBoundingClientRect().height } : null,
+    };
+  }, q.id);
+  check(pane.open && pane.themes.join(",") === "Score,Hub", `desktop: the asking session's pane opens on its questions (${JSON.stringify(pane)})`);
+  check(pane.picked.join(",") === "equal weight,Readiness view" && pane.send === "Send 1a 2a", `desktop: recommended options come picked (${pane.picked}, ${pane.send})`);
+  check(pane.side && pane.side.cards === 0 && pane.side.height < 60, `desktop: the sidebar keeps one line for it (${JSON.stringify(pane.side)})`);
+  await page.screenshot({ path: path.join(out, "desktop-questions-pane.png") });
+  await page.locator("#decide .attn-q").first().locator(".attn-q-opt", { hasText: "per language" }).click();
+  check((await page.locator("#decide .attn-send").textContent()) === "Send 1b 2a", "desktop: a pick changes the reply");
+  await page.locator("#decide .attn-reply-input").fill("Rust first");
+  await page.locator("#decide .attn-send").click();
+  const said = await until("q answered", async () => (await api("GET", `/api/decisions?session=${q.id}`)).decisions[0], 20000).catch(() => null);
+  check(said && said.answer === "1. Score: per language; 2. Hub: Readiness view. Rust first", `desktop: one reply carries every pick and the note (${said && said.answer})`);
+  check(said && said.recommendation === "1. equal weight; 2. Readiness view", `the hold records the recommended picks (${said && said.recommendation})`);
+  await page.waitForFunction(() => document.querySelector("#decide").hidden, null, { timeout: 10000 }).catch(() => {});
+  check(await page.evaluate(() => document.querySelector("#decide").hidden), "desktop: answered, the pane goes");
+
   fs.writeFileSync(path.join(repo, "cred.txt"), "An error occurred (ExpiredToken) when calling GetCallerIdentity\n");
   await api("POST", "/api/watches", { owner: b.id, check: "cat cred.txt", every: "1m", prompt: "Prod check moved." });
-  await page.waitForSelector('li[data-hold^="cred:"]', { timeout: 10000 }).catch(() => {});
+  await page.waitForSelector('#attention li[data-hold^="cred:"]', { timeout: 10000 }).catch(() => {});
+  await page.locator("#attention .attn-open").click();
+  await page.waitForSelector('#dlg-needs[open] li[data-hold^="cred:"]', { timeout: 5000 }).catch(() => {});
   const login = await page.evaluate(() => {
-    const li = document.querySelector('li[data-hold^="cred:"]');
+    const li = document.querySelector('#dlg-needs li[data-hold^="cred:"]');
     return li ? li.textContent : null;
   });
   check(login && /AWS ExpiredToken/.test(login) && /Logged in/.test(login), `desktop: a lapsed login is a Needs-you row (${login})`);
   await page.screenshot({ path: path.join(out, "desktop-login-lapsed.png") });
   fs.writeFileSync(path.join(repo, "cred.txt"), "account 1234\n");
-  await page.locator('li[data-hold^="cred:"] button:visible', { hasText: "Logged in" }).click();
+  await page.locator('#dlg-needs li[data-hold^="cred:"] button', { hasText: "Logged in" }).click();
   await until("the login row clears", async () => page.evaluate(() => !document.querySelector('li[data-hold^="cred:"]')), 20000);
   check(true, "desktop: Logged in reruns the check and the row goes");
+  await page.keyboard.press("Escape");
 
   await api("POST", "/api/claude-accounts", { name: "work", token: "sk-ant-oat01-" + "x".repeat(40) });
   await page.evaluate(() => openSessionDialog());
@@ -226,7 +276,7 @@ try {
   })));
   const mine = board.find((w) => w.lead === "a");
   check(mine && mine.cards.join(",") === "a,a-kid" && /2 sessions: /.test(mine.headline), `desktop: Work shows a with a-kid under it (${JSON.stringify(board)})`);
-  check(board.length === 2, `desktop: two workstreams, a's and b's (${board.length})`);
+  check(board.filter((w) => w.lead === "a" || w.lead === "b").length === 2, `desktop: two workstreams, a's and b's (${board.length})`);
   await page.screenshot({ path: path.join(out, "desktop-work.png") });
   await page.locator("#fl-work .fl-card", { hasText: "a-kid" }).click();
   await until("Work opens the session", async () => page.evaluate((id) => location.hash.includes(id), kid.id), 10000);

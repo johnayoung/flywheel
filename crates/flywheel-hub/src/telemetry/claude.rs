@@ -355,6 +355,7 @@ fn declared(tool: &str, input: &Value) -> Option<What> {
                         .collect()
                 })
                 .unwrap_or_default(),
+            questions: super::ask::questions(input),
             prompt: None,
             hold: str_of(input, "hold").and_then(HoldKind::parse),
             cause: str_of(input, "cause")

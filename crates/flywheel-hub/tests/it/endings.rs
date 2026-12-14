@@ -5799,3 +5799,135 @@ async fn a_sessions_artifacts_are_listed_readable_and_stamped_when_it_is_removed
     assert_eq!(body["scratch_only"], false, "{body}");
     assert!(!dir.exists(), "the operator deleted it");
 }
+
+const LEAD_TEXT: &str = "Run the full gate before landing.";
+
+fn argv_of(agent: &Agent) -> Vec<String> {
+    std::fs::read_to_string(agent.path("argv"))
+        .unwrap()
+        .split('\0')
+        .filter(|a| !a.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn system_prompt(argv: &[String]) -> String {
+    argv.iter()
+        .position(|a| a == "--append-system-prompt")
+        .map(|at| argv[at + 1].clone())
+        .unwrap_or_default()
+}
+
+fn model_of(argv: &[String]) -> Option<String> {
+    argv.iter()
+        .position(|a| a == "--model")
+        .map(|at| argv[at + 1].clone())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operator_owned_leads_successor_started_by_another_agent_launches_as_a_lead() {
+    let mut hub = TestHub::start().await;
+    hub.hub.set_agent_url(format!("http://{}", hub.addr));
+    let mut tunables = hub.hub.tunables();
+    tunables.lead_instructions = Some(LEAD_TEXT.to_owned());
+    tunables.worker_model = Some("sonnet".to_owned());
+    hub.hub.set_tunables(tunables);
+    let lead = hub.claude("lead", None, json!({})).await;
+    let other = hub.claude("other", None, json!({})).await;
+    hub.policy(&other, "allowed").await;
+    for agent in [&lead, &other] {
+        agent.turn().await;
+    }
+    other
+        .ok("give_session", json!({"to": "lead", "owner": "operator"}))
+        .await;
+    let said = other
+        .ok(
+            "replace_session",
+            json!({"to": "lead", "name": "lead 2", "prompt": "Goal: carry on.",
+                   "final_prompt": "Stop.", "session": "keep"}),
+        )
+        .await;
+    if said.starts_with("Waiting for the operator's approval") {
+        let asked = hub.session(&other.id).await["end_requests"][0].clone();
+        hub.post(
+            &format!(
+                "/api/sessions/{}/ends/{}",
+                other.id,
+                asked["id"].as_str().unwrap()
+            ),
+            json!({}),
+        )
+        .await;
+    }
+    lead.typed_has("Stop.").await;
+    lead.turn().await;
+    hub.ended(&lead.id).await;
+    let new = hub.named("lead 2").await.expect("the successor started");
+    assert_eq!(new["owner"], "operator", "{new}");
+    assert_eq!(new["continues"], lead.id.as_str());
+    let successor = hub.agent(&new);
+    successor.env(None).await;
+    let argv = argv_of(&successor);
+    let system = system_prompt(&argv);
+    assert!(system.ends_with(&format!("\n\n{LEAD_TEXT}")), "{argv:?}");
+    assert!(
+        argv.iter()
+            .any(|a| a.contains("started you as a top-level session")),
+        "{argv:?}"
+    );
+    assert_eq!(model_of(&argv), None, "{argv:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_model_fills_every_claude_worker_but_not_a_lead_or_a_successor() {
+    let mut hub = TestHub::start().await;
+    hub.hub.set_agent_url(format!("http://{}", hub.addr));
+    let mut tunables = hub.hub.tunables();
+    tunables.lead_instructions = Some(LEAD_TEXT.to_owned());
+    hub.hub.set_tunables(tunables);
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let before = hub.claude("before", Some(&lead), json!({})).await;
+    let mut tunables = hub.hub.tunables();
+    tunables.worker_model = Some("sonnet".to_owned());
+    hub.hub.set_tunables(tunables);
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    let pinned = hub
+        .claude("pinned", Some(&lead), json!({"model": "opus"}))
+        .await;
+    let root = hub.claude("root", None, json!({})).await;
+
+    let lead_argv = argv_of(&lead);
+    assert!(
+        system_prompt(&lead_argv).ends_with(LEAD_TEXT),
+        "{lead_argv:?}"
+    );
+    assert_eq!(model_of(&lead_argv), None);
+    assert_eq!(model_of(&argv_of(&root)), None);
+    assert!(system_prompt(&argv_of(&root)).ends_with(LEAD_TEXT));
+    let worker_argv = argv_of(&worker);
+    assert_eq!(model_of(&worker_argv).as_deref(), Some("sonnet"));
+    assert!(!system_prompt(&worker_argv).contains(LEAD_TEXT));
+    assert_eq!(hub.session(&worker.id).await["launch"]["model"], "sonnet");
+    assert_eq!(model_of(&argv_of(&pinned)).as_deref(), Some("opus"));
+    assert_eq!(model_of(&argv_of(&before)), None);
+
+    lead.turn().await;
+    before.turn().await;
+    lead.ok(
+        "replace_session",
+        json!({"to": "before", "name": "after", "prompt": "Goal: go on.",
+               "final_prompt": "Stop.", "session": "keep"}),
+    )
+    .await;
+    before.typed_has("Stop.").await;
+    before.turn().await;
+    hub.ended(&before.id).await;
+    let new = hub.named("after").await.expect("the successor started");
+    let successor = hub.agent(&new);
+    successor.env(None).await;
+    let argv = argv_of(&successor);
+    assert_eq!(model_of(&argv), None, "{argv:?}");
+    assert!(!system_prompt(&argv).contains(LEAD_TEXT), "{argv:?}");
+}

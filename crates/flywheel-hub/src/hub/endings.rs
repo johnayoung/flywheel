@@ -1810,6 +1810,8 @@ impl Hub {
         let mut pending = successor_start(record, successor);
         self.resolve_in_worktree(&mut pending)?;
         let mut request = self.start_request(record, &pending)?;
+        let operator_owned = record.owner.as_deref() == Some(OPERATOR_OWNER);
+        request.top_level = operator_owned;
         if let (Some(prompt), Some(brief)) = (&request.prompt, self.handover_brief(&record.id)) {
             request.prompt = Some(format!("{}\n\n{brief}", prompt.trim_end()));
         }
@@ -1820,11 +1822,11 @@ impl Hub {
             Some(by)
         };
         let view = match &starter {
-            Some(starter) => self.start_for(starter, request)?,
+            Some(starter) => self.start_linked(starter, request)?,
             None => self.create_session(request)?,
         };
         let new_id = view.record.id.clone();
-        let owner = if record.owner.as_deref() == Some(OPERATOR_OWNER) {
+        let owner = if operator_owned {
             Some(OPERATOR_OWNER.to_owned())
         } else {
             starter

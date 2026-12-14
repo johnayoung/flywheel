@@ -198,6 +198,22 @@ impl Hub {
         caller: &str,
         mut request: CreateSession,
     ) -> Result<SessionView, HubError> {
+        if let Some(model) = start_model(
+            request.kind,
+            request.launch.model.as_deref(),
+            request.top_level,
+            self.tunables().worker_model.as_deref(),
+        ) {
+            request.launch.model = Some(model);
+        }
+        self.start_linked(caller, request)
+    }
+
+    pub(super) fn start_linked(
+        self: &Arc<Self>,
+        caller: &str,
+        mut request: CreateSession,
+    ) -> Result<SessionView, HubError> {
         let _gate = self
             .start_gate
             .lock()

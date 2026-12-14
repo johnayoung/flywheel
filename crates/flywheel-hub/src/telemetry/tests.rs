@@ -2671,7 +2671,7 @@ fn several_choices_in_one_ask_arrive_as_questions_with_their_recommendations() {
          "options": [{"label": "0-100, equal weight", "detail": "deterministic"}, "per-language weights"],
          "recommended": 0},
         {"theme": "Hub", "text": "What does the hub show?",
-         "options": [{"label": "Run button only"}, {"label": "Readiness view"}, {"label": " "}],
+         "options": [{"label": "Run button only"}, {"label": "Readiness view"}],
          "recommended": 1}
     ]});
     assert_eq!(ask_problem(&input), None);
@@ -2705,7 +2705,15 @@ fn several_choices_in_one_ask_arrive_as_questions_with_their_recommendations() {
     );
     let decide = json!({"kind": "decide", "text": "Pick both.",
         "questions": [{"theme": "a", "text": "A?", "options": ["x", "y"], "recommended": 1}]});
+    assert!(ask_problem(&decide).unwrap().contains("context"));
+    let decide = json!({"kind": "decide", "text": "Pick both.",
+        "context": "The spec needs both settled before the first task is written.",
+        "questions": [{"theme": "a", "text": "A?", "options": ["x", "y"], "recommended": 1}]});
     assert_eq!(ask_problem(&decide), None);
+    let approval = json!({"kind": "decide", "text": "May I run both?", "hold": "awaiting_approval",
+        "context": "Both migrations touch the claims table; each is reversible.",
+        "questions": [{"theme": "a", "text": "A?", "options": ["yes", "no"], "recommended": 0}]});
+    assert_eq!(ask_problem(&approval), None);
 }
 
 #[test]
@@ -2734,6 +2742,10 @@ fn a_question_without_choices_or_a_recommendation_is_refused() {
         .map(|_| json!({"text": "A?", "options": ["x", "y"], "recommended": 0}))
         .collect();
     assert!(ask(json!(six)).contains("at most 5"));
+    assert!(
+        ask(json!([{"text": "A?", "options": ["a", " ", "b"], "recommended": 2}]))
+            .contains("every option is a label")
+    );
 }
 
 fn a_background_subagent(telemetry: &Telemetry, start: i64) {

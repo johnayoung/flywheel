@@ -271,7 +271,8 @@ fn ask_tool() -> Value {
                         the operator can answer together), recommendation (your answer). Give \
                         context: by the time they read it the conversation has moved on, so \
                         say what they need to answer from the card alone; decide and \
-                        awaiting_approval require context and recommendation. Several \
+                        awaiting_approval require context and recommendation (questions carry \
+                        their own). Several \
                         separate choices in one ask go in questions (each with options and \
                         the one you recommend), not numbered in prose: the operator picks \
                         each on the card and accepts your picks in one click. Not for updates \

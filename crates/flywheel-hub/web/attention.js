@@ -700,6 +700,7 @@ window.FwHubAttention = function (ctx) {
   }
 
   function buildRow(h) {
+    const side = mode === "side";
     const id = h.id.replace(/^spec-build:/, "");
     const withdraw = el("button", {
       type: "button",
@@ -734,8 +735,8 @@ window.FwHubAttention = function (ctx) {
         {
           type: "button",
           className: "attn-row handoff",
-          title: "Open the spec",
-          onclick: () => ctx.openSpec && ctx.openSpec(id),
+          title: side ? `${h.cause}: open Needs you to retry or withdraw` : "Open the spec",
+          onclick: () => (side ? openQueue() : ctx.openSpec && ctx.openSpec(id)),
         },
         el("span", { className: "glyph count", textContent: "!" }),
         el(
@@ -1377,6 +1378,8 @@ window.FwHubAttention = function (ctx) {
             : [],
       );
     }
+    const asked = new Set(list.filter((e) => e.ask).map((e) => `${e.session.id}:${e.ask.since}`));
+    for (const key of picks.keys()) if (!asked.has(key)) picks.delete(key);
     mode = "dock";
     renderDock(list, passed, starts, ends);
     mode = "side";
@@ -1491,7 +1494,7 @@ window.FwHubAttention = function (ctx) {
   document.body.append(queueSheet);
   queueSheet.addEventListener("click", (event) => {
     if (event.target === queueSheet) return queueSheet.close();
-    const opened = event.target.closest && event.target.closest(".attn-row[data-id]");
+    const opened = event.target.closest && event.target.closest('.attn-row[data-id]:not([data-id=""])');
     if (opened) setTimeout(() => queueSheet.close(), 0);
   });
 

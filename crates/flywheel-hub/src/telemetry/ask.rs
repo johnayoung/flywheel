@@ -24,10 +24,7 @@ pub fn ask_problem(input: &serde_json::Value) -> Option<String> {
     if let Some(problem) = asked.and_then(questions_problem) {
         return Some(problem);
     }
-    if asked.is_some() && !approval {
-        return None;
-    }
-    if kind == AskKind::Decide {
+    if kind == AskKind::Decide && asked.is_none() {
         let options = input
             .get("options")
             .and_then(serde_json::Value::as_array)
@@ -52,7 +49,7 @@ pub fn ask_problem(input: &serde_json::Value) -> Option<String> {
                  recommend yours, so the operator decides from the card alone"
             ));
         }
-        if text("recommendation").is_none() {
+        if text("recommendation").is_none() && asked.is_none() {
             return Some(format!(
                 "{what} gives recommendation: the answer you would pick"
             ));
@@ -79,10 +76,15 @@ fn questions_problem(asked: &serde_json::Value) -> Option<String> {
         {
             return Some(format!("question {n} gives text: the question itself"));
         }
-        let options = question
+        let listed = question
             .get("options")
-            .and_then(serde_json::Value::as_array)
-            .map_or(0, |o| o.iter().filter(|c| choice(c).is_some()).count());
+            .and_then(serde_json::Value::as_array);
+        if listed.is_some_and(|o| o.iter().any(|c| choice(c).is_none())) {
+            return Some(format!(
+                "question {n}: every option is a label (a string, or an object with label)"
+            ));
+        }
+        let options = listed.map_or(0, Vec::len);
         if !(2..=MAX_CHOICES).contains(&options) {
             return Some(format!(
                 "question {n} gives 2-{MAX_CHOICES} options, each a label (and an optional detail)"

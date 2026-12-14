@@ -1372,16 +1372,15 @@ async fn a_requested_review_starts_a_reviewer_child_at_the_head() {
     )
     .await;
     let deadline = Instant::now() + WAIT;
-    while dir.exists() {
-        assert!(Instant::now() < deadline, "the review worktree stayed");
+    while dir.exists() || !git(&repo, &["branch", "--list", &branch]).is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the review worktree or its branch stayed; its branch sits on the reviewed head, so it goes too"
+        );
         sleep(Duration::from_millis(100)).await;
     }
     let listed = git(&repo, &["worktree", "list", "--porcelain"]);
     assert!(!listed.contains(dir.to_str().unwrap()), "{listed}");
-    assert!(
-        git(&repo, &["branch", "--list", &branch]).is_empty(),
-        "its branch sits on the reviewed head, so it goes too"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

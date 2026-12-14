@@ -1385,6 +1385,84 @@ async fn a_requested_review_starts_a_reviewer_child_at_the_head() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reviewer_worktree_stays_when_kept_or_shared_with_a_live_session() {
+    let mut hub = TestHub::start().await;
+    let repo = hub.root.join("repo");
+    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    let mut shas = Vec::new();
+    for n in 0..3 {
+        std::fs::write(repo.join("f"), format!("{n}\n")).unwrap();
+        git(&repo, &["add", "f"]);
+        git(&repo, &["commit", "-q", "-m", &format!("c{n}")]);
+        shas.push(git(&repo, &["rev-parse", "HEAD"]));
+    }
+    let lead = hub.claude("lead", None, json!({})).await;
+    lead.turn().await;
+    hub.policy(&lead, "allowed").await;
+
+    async fn review(hub: &TestHub, lead: &Agent, base: &str, head: &str) -> (Value, PathBuf) {
+        lead.ok("request_review", json!({"base": base, "head": head}))
+            .await;
+        let short = &head[..8];
+        let reviewer = hub
+            .named(&format!("review-{short}"))
+            .await
+            .expect("the reviewer session");
+        let dir = PathBuf::from(reviewer["worktree"]["path"].as_str().unwrap());
+        hub.agent(&reviewer).turn().await;
+        (reviewer, dir)
+    }
+    async fn closed(hub: &TestHub, id: &str) -> Value {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let view = hub.session(id).await;
+            if !view["ended"]["close"].is_null() {
+                break view["ended"]["close"].clone();
+            }
+            assert!(Instant::now() < deadline, "no close recorded: {view}");
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    let (kept, kept_dir) = review(&hub, &lead, &shas[0], &shas[1]).await;
+    lead.ok(
+        "end_session",
+        json!({"to": kept["name"], "mode": "at_rest",
+               "close": {"worktree": "keep", "build": "clean", "session": "keep"}}),
+    )
+    .await;
+    let close = closed(&hub, kept["id"].as_str().unwrap()).await;
+    assert_eq!(close["worktree"]["outcome"], "kept", "{close}");
+    assert!(
+        kept_dir.exists(),
+        "an explicit keep keeps the review worktree"
+    );
+
+    let (shared, shared_dir) = review(&hub, &lead, &shas[1], &shas[2]).await;
+    lead.ok(
+        "start_session",
+        json!({"name": "helper", "prompt": "look", "folder": shared_dir}),
+    )
+    .await;
+    assert!(hub.named("helper").await.is_some());
+    lead.ok(
+        "end_session",
+        json!({"to": shared["name"], "mode": "at_rest", "close": {"session": "keep"}}),
+    )
+    .await;
+    let close = closed(&hub, shared["id"].as_str().unwrap()).await;
+    assert_eq!(close["worktree"]["outcome"], "refused", "{close}");
+    assert!(
+        close["worktree"]["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("helper")),
+        "{close}"
+    );
+    assert!(shared_dir.exists(), "a live session still works there");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_requested_reviewer_is_not_the_author_of_the_head_it_was_cut_at() {
     let mut hub = TestHub::start().await;
     let repo = hub.root.join("repo");

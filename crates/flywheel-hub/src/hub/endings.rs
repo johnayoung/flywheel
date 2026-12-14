@@ -2650,4 +2650,65 @@ mod tests {
         assert!(helper(41, false));
         assert!(!helper(41, true), "Codex's shell tool");
     }
+
+    #[test]
+    fn a_reviewer_ending_alone_removes_its_worktree_unless_kept_or_replaced() {
+        use crate::close::{BuildChoice, CloseChoices, SessionChoice, WorktreeChoice};
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("target")).unwrap();
+        std::fs::write(tmp.path().join("Cargo.toml"), "").unwrap();
+        std::fs::write(tmp.path().join(".gitignore"), "target/\n").unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let mut reviewer = record("rev", Some("lead"), true);
+        reviewer.reviewing = Some("abc".into());
+        reviewer.worktree = Some(crate::git::WorktreeRef {
+            repo: PathBuf::from("/r"),
+            path: tmp.path().to_path_buf(),
+            branch: "review-abc".into(),
+            base: "main".into(),
+        });
+        let removes = Hub::end_close(&reviewer, None, false).expect("a default close");
+        assert_eq!(removes.worktree, Some(WorktreeChoice::Remove));
+        assert_eq!(removes.build, BuildChoice::Clean);
+
+        let session = CloseChoices {
+            session: Some(SessionChoice::Remove),
+            ..Default::default()
+        };
+        let both = Hub::end_close(&reviewer, Some(session.clone()), false).unwrap();
+        assert_eq!(both.worktree, Some(WorktreeChoice::Remove));
+        assert_eq!(both.session, Some(SessionChoice::Remove));
+
+        let keep = CloseChoices {
+            worktree: Some(WorktreeChoice::Keep),
+            ..Default::default()
+        };
+        assert_eq!(
+            Hub::end_close(&reviewer, Some(keep), false),
+            None,
+            "an explicit keep wins"
+        );
+        assert_eq!(
+            Hub::end_close(&reviewer, None, true),
+            None,
+            "a successor carries the review on in the same worktree"
+        );
+        assert_eq!(
+            Hub::end_close(&reviewer, Some(session.clone()), true),
+            Some(session.clone())
+        );
+
+        let mut worker = reviewer.clone();
+        worker.reviewing = None;
+        assert_eq!(Hub::end_close(&worker, None, false), None);
+        assert_eq!(
+            Hub::end_close(&worker, Some(session.clone()), false),
+            Some(session)
+        );
+    }
 }

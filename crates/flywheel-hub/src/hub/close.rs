@@ -68,7 +68,7 @@ impl Hub {
         target: &SessionRecord,
         choices: Option<CloseChoices>,
     ) -> Result<Option<CloseChoices>, HubError> {
-        let Some(mut choices) = choices.filter(|c| !c.is_empty()) else {
+        let Some(mut choices) = choices.filter(|c| !c.is_empty() || c.worktree.is_some()) else {
             return Ok(None);
         };
         if let Some(report) = choices.report.take() {
@@ -79,7 +79,9 @@ impl Hub {
             };
             choices.report = Some(absolute);
         }
-        if choices.worktree == crate::close::WorktreeChoice::Remove && target.worktree.is_none() {
+        if choices.worktree == Some(crate::close::WorktreeChoice::Remove)
+            && target.worktree.is_none()
+        {
             return Err(StateError::Invalid(format!(
                 "{} does not run in a worktree of its own: there is none to remove",
                 target.name
@@ -94,19 +96,21 @@ impl Hub {
         close: Option<CloseChoices>,
         succeeded: bool,
     ) -> Option<CloseChoices> {
-        let close = close.filter(|c| !c.is_empty());
-        let Some(worktree) = record.worktree.as_ref() else {
-            return close;
+        let reviewer_default = record.reviewing.is_some() && !succeeded;
+        let close = match record.worktree.as_ref().filter(|_| reviewer_default) {
+            None => close,
+            Some(worktree) => {
+                let mut close = close.unwrap_or_default();
+                if close.worktree.is_none() {
+                    close.worktree = Some(crate::close::WorktreeChoice::Remove);
+                    if crate::close::build_dir(&worktree.path).is_ok() {
+                        close.build = crate::close::BuildChoice::Clean;
+                    }
+                }
+                Some(close)
+            }
         };
-        if record.reviewing.is_none() || succeeded {
-            return close;
-        }
-        let mut close = close.unwrap_or_default();
-        close.worktree = crate::close::WorktreeChoice::Remove;
-        if crate::close::build_dir(&worktree.path).is_ok() {
-            close.build = crate::close::BuildChoice::Clean;
-        }
-        Some(close)
+        close.filter(|c| !c.is_empty())
     }
 
     pub(super) fn close_after_end(

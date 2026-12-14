@@ -339,7 +339,7 @@ impl Hub {
         if launched.is_err()
             && let Some(worktree) = &worktree
         {
-            let _ = git::remove(worktree, true);
+            let _ = git::remove(worktree, true, &self.options.state_dir);
         }
         launched
     }

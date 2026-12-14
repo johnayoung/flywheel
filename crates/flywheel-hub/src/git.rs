@@ -94,6 +94,8 @@ pub struct Removed {
     pub path: PathBuf,
     pub branch: String,
     pub branch_deleted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_dir: Option<String>,
 }
 
 fn plural(n: u32, word: &str) -> String {
@@ -638,7 +640,7 @@ pub fn removal_check(worktree: &WorktreeRef) -> Result<RemovalCheck, String> {
     })
 }
 
-pub fn remove(worktree: &WorktreeRef, force: bool) -> Result<Removed, String> {
+pub fn remove(worktree: &WorktreeRef, force: bool, state_dir: &Path) -> Result<Removed, String> {
     let check = removal_check(worktree)?;
     if !force && let Some(why) = check.refusal() {
         return Err(why);
@@ -651,17 +653,7 @@ pub fn remove(worktree: &WorktreeRef, force: bool) -> Result<Removed, String> {
             worktree.path.display()
         ));
     }
-    if check.missing {
-        git(repo, &["worktree", "prune"])?;
-    } else {
-        let path = worktree.path.to_string_lossy().into_owned();
-        let mut args = vec!["worktree", "remove"];
-        if force {
-            args.push("--force");
-        }
-        args.push(&path);
-        git(repo, &args).map_err(|e| format!("git worktree remove failed: {e}"))?;
-    }
+    let build_dir = detach(repo, &worktree.path, force, state_dir)?;
     if let Some(parent) = worktree.path.parent()
         && parent
             .file_name()
@@ -684,6 +676,7 @@ pub fn remove(worktree: &WorktreeRef, force: bool) -> Result<Removed, String> {
         path: worktree.path.clone(),
         branch: worktree.branch.clone(),
         branch_deleted,
+        build_dir,
     })
 }
 
@@ -1023,7 +1016,7 @@ pub fn is_ignored(dir: &Path, path: &Path) -> bool {
     git_ok(dir, &["check-ignore", "-q", "--", &rel.to_string_lossy()])
 }
 
-pub fn remove_keeping_work(worktree: &WorktreeRef) -> Result<Removed, String> {
+pub fn remove_keeping_work(worktree: &WorktreeRef, state_dir: &Path) -> Result<Removed, String> {
     let check = removal_check(worktree)?;
     if check.dirty + check.untracked > 0 {
         return Err(format!(
@@ -1034,19 +1027,35 @@ pub fn remove_keeping_work(worktree: &WorktreeRef) -> Result<Removed, String> {
         ));
     }
     let repo = &worktree.repo;
-    if check.missing {
-        git(repo, &["worktree", "prune"])?;
-    } else {
-        let path = worktree.path.to_string_lossy().into_owned();
-        git(repo, &["worktree", "remove", &path])
-            .map_err(|e| format!("git worktree remove failed: {e}"))?;
-    }
+    let build_dir = detach(repo, &worktree.path, false, state_dir)?;
     let branch_deleted = check.unmerged == 0 && delete_branch(repo, &worktree.branch);
     Ok(Removed {
         path: worktree.path.clone(),
         branch: worktree.branch.clone(),
         branch_deleted,
+        build_dir,
     })
+}
+
+pub fn detach(
+    repo: &Path,
+    path: &Path,
+    force: bool,
+    state_dir: &Path,
+) -> Result<Option<String>, String> {
+    let top = path.canonical().unwrap_or_else(|_| path.to_path_buf());
+    if path.is_dir() {
+        let path = path.to_string_lossy().into_owned();
+        let mut args = vec!["worktree", "remove"];
+        if force {
+            args.push("--force");
+        }
+        args.push(&path);
+        git(repo, &args).map_err(|e| format!("git worktree remove failed: {e}"))?;
+    } else {
+        git(repo, &["worktree", "prune"])?;
+    }
+    Ok(crate::budget::shared::forget(state_dir, &top))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1359,11 +1368,16 @@ mod tests {
     fn removal_refuses_lost_work_unless_forced_and_keeps_unmerged_branches() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = repo(tmp.path());
+        let state = tmp.path().join("state");
 
         let clean = create(&repo, &plan(&repo, "clean", "", None).unwrap()).unwrap();
         assert!(removal_check(&clean).unwrap().refusal().is_none());
-        let removed = remove(&clean, false).unwrap();
+        let build = crate::budget::shared::dir_for(&state, &clean.path.canonical().unwrap());
+        std::fs::create_dir_all(build.join("debug")).unwrap();
+        let removed = remove(&clean, false, &state).unwrap();
         assert!(removed.branch_deleted);
+        assert!(!build.exists(), "its build dir goes with it");
+        assert!(removed.build_dir.is_some_and(|s| s.starts_with("deleted")));
         assert!(!clean.path.exists());
         assert!(!clean.path.parent().unwrap().exists());
         assert!(!git_ok(
@@ -1372,16 +1386,20 @@ mod tests {
         ));
 
         let dirty = create(&repo, &plan(&repo, "dirty", "", None).unwrap()).unwrap();
+        let build = crate::budget::shared::dir_for(&state, &dirty.path.canonical().unwrap());
+        std::fs::create_dir_all(&build).unwrap();
         std::fs::write(dirty.path.join("README"), "edit\n").unwrap();
         std::fs::write(dirty.path.join("scratch"), "x\n").unwrap();
-        let err = remove(&dirty, false).unwrap_err();
+        let err = remove(&dirty, false, &state).unwrap_err();
         assert!(
             err.contains("1 uncommitted change and 1 untracked file"),
             "{err}"
         );
         assert!(dirty.path.exists());
-        let forced = remove(&dirty, true).unwrap();
+        assert!(build.exists(), "a refused removal keeps the build dir");
+        let forced = remove(&dirty, true, &state).unwrap();
         assert!(!dirty.path.exists());
+        assert!(!build.exists());
         assert!(
             forced.branch_deleted,
             "no commits beyond main: nothing lost"
@@ -1393,9 +1411,9 @@ mod tests {
         run(&ahead.path, &["commit", "-q", "-m", "work"]);
         let check = removal_check(&ahead).unwrap();
         assert_eq!(check.unmerged, 1);
-        let err = remove(&ahead, false).unwrap_err();
+        let err = remove(&ahead, false, &state).unwrap_err();
         assert!(err.contains("1 commit not in main"), "{err}");
-        let forced = remove(&ahead, true).unwrap();
+        let forced = remove(&ahead, true, &state).unwrap();
         assert!(!forced.branch_deleted);
         assert!(git_ok(
             &repo,
@@ -1408,21 +1426,24 @@ mod tests {
         run(&merged.path, &["commit", "-q", "-m", "m"]);
         run(&repo, &["merge", "-q", "--ff-only", "merged"]);
         assert!(removal_check(&merged).unwrap().refusal().is_none());
-        assert!(remove(&merged, false).unwrap().branch_deleted);
+        assert!(remove(&merged, false, &state).unwrap().branch_deleted);
 
         let gone = create(&repo, &plan(&repo, "gone", "", None).unwrap()).unwrap();
+        let build = crate::budget::shared::dir_for(&state, &gone.path);
+        std::fs::create_dir_all(&build).unwrap();
         std::fs::remove_dir_all(&gone.path).unwrap();
         let check = removal_check(&gone).unwrap();
         assert!(check.missing);
-        remove(&gone, false).unwrap();
+        remove(&gone, false, &state).unwrap();
+        assert!(!build.exists(), "a pruned worktree's build dir goes too");
         let list = git(&repo, &["worktree", "list", "--porcelain"]).unwrap();
         assert!(!list.contains("gone"), "{list}");
 
         let one = create(&repo, &plan(&repo, "one", "", None).unwrap()).unwrap();
         let two = create(&repo, &plan(&repo, "two", "", None).unwrap()).unwrap();
-        remove(&one, false).unwrap();
+        remove(&one, false, &state).unwrap();
         assert!(two.path.exists());
-        remove(&two, false).unwrap();
+        remove(&two, false, &state).unwrap();
         assert!(!two.path.parent().unwrap().exists());
     }
 
@@ -1441,11 +1462,11 @@ mod tests {
         run(&repo, &["branch", "-D", "feat-a"]);
         let check = removal_check(&wt).unwrap();
         assert_eq!(check.unmerged, 3);
-        let err = remove(&wt, false).unwrap_err();
+        let err = remove(&wt, false, tmp.path()).unwrap_err();
         assert!(err.contains("3 commits not in feat-a"), "{err}");
         assert!(err.contains("the branch wt is kept"), "{err}");
         assert!(wt.path.exists());
-        let forced = remove(&wt, true).unwrap();
+        let forced = remove(&wt, true, tmp.path()).unwrap();
         assert!(!forced.branch_deleted);
         assert!(git_ok(
             &repo,
@@ -1477,7 +1498,7 @@ mod tests {
             "{why}"
         );
         assert!(!why.contains("is kept"), "{why}");
-        assert!(remove(&wt, true).unwrap().branch_deleted);
+        assert!(remove(&wt, true, tmp.path()).unwrap().branch_deleted);
     }
 
     #[test]

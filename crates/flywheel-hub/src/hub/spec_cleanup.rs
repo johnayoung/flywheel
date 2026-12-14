@@ -332,11 +332,8 @@ impl Hub {
             self.stop_session(&f.id);
         } else if running {
             let choices = CloseChoices {
-                worktree: if remove_worktree && record.worktree.is_some() {
-                    WorktreeChoice::Remove
-                } else {
-                    WorktreeChoice::Keep
-                },
+                worktree: (remove_worktree && record.worktree.is_some())
+                    .then_some(WorktreeChoice::Remove),
                 session: Some(SessionChoice::Remove),
                 ..Default::default()
             };
@@ -347,12 +344,14 @@ impl Hub {
             if let Some(w) = record.worktree.as_ref().filter(|_| remove_worktree) {
                 if hang_up {
                     let others = self.working_in(&w.path, &f.id);
-                    if let Err(why) = remove_clean_worktree(&ctx.spec.folder, &w.path, &others) {
+                    if let Err(why) =
+                        remove_clean_worktree(&ctx.spec.folder, &w.path, &others, self.state_dir())
+                    {
                         say(&format!("kept: {why}"));
                     }
                 } else {
                     let choices = CloseChoices {
-                        worktree: WorktreeChoice::Remove,
+                        worktree: Some(WorktreeChoice::Remove),
                         ..Default::default()
                     };
                     self.apply_close(&record, &choices, &crate::state::new_id());
@@ -563,7 +562,7 @@ impl Hub {
                 return Sweep::Kept { removable };
             }
             let others = self.working_in(&w.path, "");
-            if let Err(why) = remove_clean_worktree(folder, &w.path, &others) {
+            if let Err(why) = remove_clean_worktree(folder, &w.path, &others, self.state_dir()) {
                 keep_row(left::WORKTREE, &path, &format!("kept: {why}"));
                 keep_row(left::BRANCH, branch, &format!("kept: {why}"));
                 return Sweep::Kept { removable };
@@ -617,24 +616,25 @@ fn unlanded_commits(folder: &Path, branch: &str) -> Result<usize, String> {
     }
 }
 
-fn remove_clean_worktree(folder: &Path, path: &Path, others: &[String]) -> Result<(), String> {
+fn remove_clean_worktree(
+    folder: &Path,
+    path: &Path,
+    others: &[String],
+    state_dir: &Path,
+) -> Result<(), String> {
     if !others.is_empty() {
         return Err(format!("{} also work there", others.join(", ")));
     }
-    if !path.is_dir() {
-        git::git_answer(folder, &["worktree", "prune"])?;
-        return Ok(());
+    if path.is_dir() {
+        let status = git::status(path, None)?;
+        if status.dirty + status.untracked > 0 {
+            return Err(format!(
+                "{} has {} uncommitted change(s) and {} untracked file(s)",
+                path.display(),
+                status.dirty,
+                status.untracked
+            ));
+        }
     }
-    let status = git::status(path, None)?;
-    if status.dirty + status.untracked > 0 {
-        return Err(format!(
-            "{} has {} uncommitted change(s) and {} untracked file(s)",
-            path.display(),
-            status.dirty,
-            status.untracked
-        ));
-    }
-    git::git_answer(folder, &["worktree", "remove", &path.to_string_lossy()])
-        .map(|_| ())
-        .map_err(|e| format!("git worktree remove failed: {e}"))
+    git::detach(folder, path, false, state_dir).map(|_| ())
 }

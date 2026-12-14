@@ -1,5 +1,4 @@
 use crate::git;
-use crate::util::Canonical;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -33,8 +32,8 @@ pub enum SessionChoice {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloseChoices {
-    #[serde(default)]
-    pub worktree: WorktreeChoice,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreeChoice>,
     #[serde(default)]
     pub build: BuildChoice,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,14 +44,14 @@ pub struct CloseChoices {
 
 impl CloseChoices {
     pub fn is_empty(&self) -> bool {
-        self.worktree == WorktreeChoice::Keep
+        self.worktree != Some(WorktreeChoice::Remove)
             && self.build == BuildChoice::Keep
             && self.report.is_none()
             && self.session != Some(SessionChoice::Remove)
     }
 
     pub fn removes_only(&self) -> bool {
-        self.worktree == WorktreeChoice::Keep
+        self.worktree != Some(WorktreeChoice::Remove)
             && self.build == BuildChoice::Keep
             && self.report.is_none()
     }
@@ -352,34 +351,33 @@ pub fn apply(
             },
         },
     };
-    let worktree_outcome = match (choices.worktree, worktree) {
+    let worktree_outcome = match (choices.worktree.unwrap_or_default(), worktree) {
         (WorktreeChoice::Keep, _) => Outcome::Kept,
         (WorktreeChoice::Remove, None) => Outcome::Refused {
             why: "it does not run in a worktree of its own".into(),
         },
         (WorktreeChoice::Remove, Some(w)) => match &checklist.cannot_remove {
             Some(why) => Outcome::Refused { why: why.clone() },
-            None => {
-                let top = w.path.canonical().unwrap_or_else(|_| w.path.clone());
-                match git::remove_keeping_work(w) {
-                    Ok(removed) => Outcome::Done {
-                        detail: format!(
-                            "removed {}; branch {} {}{}",
-                            removed.path.display(),
-                            removed.branch,
-                            if removed.branch_deleted {
-                                "deleted (fully merged)"
-                            } else {
-                                "kept"
-                            },
-                            crate::budget::shared::forget(state_dir, &top)
-                                .map(|said| format!("; {said}"))
-                                .unwrap_or_default()
-                        ),
-                    },
-                    Err(why) => Outcome::Refused { why },
-                }
-            }
+            None => match git::remove_keeping_work(w, state_dir) {
+                Ok(removed) => Outcome::Done {
+                    detail: format!(
+                        "removed {}; branch {} {}{}",
+                        removed.path.display(),
+                        removed.branch,
+                        if removed.branch_deleted {
+                            "deleted (fully merged)"
+                        } else {
+                            "kept"
+                        },
+                        removed
+                            .build_dir
+                            .as_deref()
+                            .map(|said| format!("; {said}"))
+                            .unwrap_or_default()
+                    ),
+                },
+                Err(why) => Outcome::Refused { why },
+            },
         },
     };
     CloseRecord {
@@ -405,6 +403,7 @@ impl Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::Canonical;
 
     fn git(dir: &Path, args: &[&str]) {
         let out = std::process::Command::new("git")
@@ -454,7 +453,7 @@ mod tests {
 
     fn remove_and_clean() -> CloseChoices {
         CloseChoices {
-            worktree: WorktreeChoice::Remove,
+            worktree: Some(WorktreeChoice::Remove),
             build: BuildChoice::Clean,
             report: None,
             session: None,
@@ -589,7 +588,7 @@ mod tests {
         git(&w.path, &["add", "STATUS.md"]);
         git(&w.path, &["commit", "-q", "-m", "status"]);
         let choices = CloseChoices {
-            worktree: WorktreeChoice::Remove,
+            worktree: Some(WorktreeChoice::Remove),
             build: BuildChoice::Keep,
             report: Some(w.path.join("STATUS.md")),
             session: None,

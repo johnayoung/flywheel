@@ -133,11 +133,12 @@ impl Hub {
                 Err(e) => return Err(e),
             }
         }
-        let worktree = git::remove(&info.worktree, options.force).map_err(|e| {
-            StateError::Conflict(format!(
-                "the session is closed, but its worktree was kept: {e}"
-            ))
-        })?;
+        let worktree =
+            git::remove(&info.worktree, options.force, self.state_dir()).map_err(|e| {
+                StateError::Conflict(format!(
+                    "the session is closed, but its worktree was kept: {e}"
+                ))
+            })?;
         removed.rotate_right(1);
         Ok(RemoveOutcome {
             removed,

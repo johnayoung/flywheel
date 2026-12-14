@@ -380,7 +380,7 @@ impl Fanouts {
                 )
                 .map(|outcome| outcome.worktree.map(|w| w.branch_deleted)),
             None if candidate.worktree.path.is_dir() => {
-                crate::git::remove(&candidate.worktree, force)
+                crate::git::remove(&candidate.worktree, force, hub.state_dir())
                     .map(|r| Some(r.branch_deleted))
                     .map_err(HubError::Internal)
             }

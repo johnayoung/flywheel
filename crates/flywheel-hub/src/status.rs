@@ -84,7 +84,6 @@ impl State {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Refinement {
     pub status: &'static str,
-    pub declared: bool,
 }
 
 pub type Refinements = HashMap<String, Refinement>;
@@ -97,8 +96,7 @@ pub fn shown_state(status: AgentStatus, screen: bool, telemetry: Option<Refineme
         (AgentStatus::Working, Some("compacting")) => State::Compacting,
         (AgentStatus::Working, _) => State::Working,
         (_, Some("compacting")) => State::Compacting,
-        (AgentStatus::Done, Some("asking")) => State::Asking,
-        (_, Some("asking")) if telemetry.is_some_and(|t| t.declared) => State::Asking,
+        (_, Some("asking")) => State::Asking,
         (_, Some("background")) if !screen => State::Background,
         (AgentStatus::Done, Some("failed")) => State::Failed,
         (AgentStatus::Done, _) => State::Done,
@@ -745,15 +743,7 @@ mod tests {
     fn refined(pairs: &[(&str, &'static str)]) -> Refinements {
         pairs
             .iter()
-            .map(|(id, status)| {
-                (
-                    (*id).to_owned(),
-                    Refinement {
-                        status,
-                        declared: false,
-                    },
-                )
-            })
+            .map(|(id, status)| ((*id).to_owned(), Refinement { status }))
             .collect()
     }
 
@@ -1206,16 +1196,7 @@ mod tests {
     #[test]
     fn the_shown_state_is_the_board_refined_by_telemetry() {
         use AgentStatus::*;
-        let t = |status| {
-            Some(Refinement {
-                status,
-                declared: false,
-            })
-        };
-        let declared = Some(Refinement {
-            status: "asking",
-            declared: true,
-        });
+        let t = |status| Some(Refinement { status });
         let cases = [
             (Blocked, false, t("working"), State::Blocked),
             (Working, false, t("done"), State::Working),
@@ -1225,8 +1206,8 @@ mod tests {
             (Done, false, t("background"), State::Background),
             (Idle, false, t("background"), State::Background),
             (Done, false, t("asking"), State::Asking),
-            (Idle, false, t("asking"), State::Idle),
-            (Idle, false, declared, State::Asking),
+            (Idle, false, t("asking"), State::Asking),
+            (Idle, true, t("asking"), State::Asking),
             (Done, false, t("failed"), State::Failed),
             (Idle, false, t("failed"), State::Idle),
             (Idle, true, t("background"), State::Idle),
@@ -1244,6 +1225,38 @@ mod tests {
     }
 
     #[test]
+    fn an_inferred_ask_stays_asking_after_seen_and_after_done_settles_to_idle() {
+        let asking = Some(Refinement { status: "asking" });
+        let shown =
+            |board: &StatusBoard| board.status("s", Audience::Anyone, asking).unwrap().state;
+        let (mut board, g) = board_with("s", "w");
+        let viewer = board.connect("laptop");
+        board.apply("s", g, Signal::Working, None);
+        board.apply("s", g, Signal::Done, None);
+        assert_eq!(shown(&board), State::Asking);
+        assert!(board.view(viewer, Some("s")));
+        assert_eq!(
+            board.status("s", Audience::Anyone, asking).unwrap().status,
+            AgentStatus::Idle
+        );
+        assert_eq!(shown(&board), State::Asking);
+
+        let (mut board, g) = board_with("s", "w");
+        board.apply("s", g, Signal::Working, None);
+        board.apply("s", g, Signal::Done, None);
+        assert_eq!(shown(&board), State::Asking);
+        board.apply("s", g, Signal::Ready, None);
+        assert_eq!(
+            board.status("s", Audience::Anyone, asking).unwrap().status,
+            AgentStatus::Idle
+        );
+        assert_eq!(shown(&board), State::Asking);
+        let refine: Refinements = [("s".to_owned(), Refinement { status: "asking" })].into();
+        let snap = board.snapshot(Audience::Anyone, &Graded::default(), &refine);
+        assert_eq!(snap.sessions["s"].state, State::Asking);
+    }
+
+    #[test]
     fn rollups_count_the_state_shown() {
         let (mut board, generation) = board_with("s", "w");
         board.apply("s", generation, Signal::Done, None);
@@ -1257,7 +1270,6 @@ mod tests {
             "s".into(),
             Refinement {
                 status: "background",
-                declared: false,
             },
         );
         assert_eq!(

@@ -224,7 +224,7 @@ impl Telemetry {
         }
     }
 
-    pub fn refinements(&self, sessions: &[&str]) -> HashMap<String, (&'static str, i64, bool)> {
+    pub fn refinements(&self, sessions: &[&str]) -> HashMap<String, (&'static str, i64)> {
         let mut live = lock(&self.inner.live);
         let mut out = HashMap::new();
         for session in sessions {
@@ -243,7 +243,7 @@ impl Telemetry {
                 }
             }
             if let Some(state) = live.get(&key) {
-                out.insert((*session).to_owned(), state.refinement());
+                out.insert((*session).to_owned(), state.status());
             }
         }
         out

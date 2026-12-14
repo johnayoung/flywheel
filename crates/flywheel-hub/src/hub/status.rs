@@ -576,10 +576,10 @@ impl Hub {
             .telemetry
             .refinements(&ids)
             .into_iter()
-            .filter(|(_, (status, since, _))| {
+            .filter(|(_, (status, since))| {
                 *status != "compacting" || now - since < COMPACT_STALE_MS
             })
-            .map(|(id, (status, _, declared))| (id, Refinement { status, declared }))
+            .map(|(id, (status, _))| (id, Refinement { status }))
             .collect();
         let parents: Vec<(String, String)> = {
             let store = self.store();

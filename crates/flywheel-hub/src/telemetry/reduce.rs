@@ -1399,12 +1399,6 @@ impl SessionState {
             .count() as u32
     }
 
-    pub fn refinement(&self) -> (&'static str, i64, bool) {
-        let (status, since) = self.status();
-        let declared = self.ask.as_ref().is_some_and(|a| a.source == "declared");
-        (status, since, declared)
-    }
-
     pub fn status(&self) -> (&'static str, i64) {
         let background = self.background();
         let rested = self.idle_since.unwrap_or(self.last_ts);

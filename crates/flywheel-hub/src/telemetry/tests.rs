@@ -2513,7 +2513,7 @@ fn what_refines_a_shown_state_is_read_back_after_a_restart() {
     assert!(telemetry.snapshot("s").is_none(), "not in memory yet");
     let got = telemetry.refinements(&["s", "never-reported"]);
     assert_eq!(got.len(), 1);
-    assert_eq!((got["s"].0, got["s"].2), ("asking", false));
+    assert_eq!(got["s"].0, "asking");
 }
 
 #[test]

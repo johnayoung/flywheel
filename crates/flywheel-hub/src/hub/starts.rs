@@ -1,5 +1,5 @@
 use super::{CreateSession, Hub, HubError, HubEvent, NewWorktree, SessionRef, SessionView};
-use crate::agent::{self, AgentLaunch};
+use crate::agent::{self, AgentLaunch, SessionKind};
 use crate::config::AgentStarts;
 use crate::git::WorktreeRef;
 use crate::state::{
@@ -116,6 +116,19 @@ fn over_limit(
         ));
     }
     None
+}
+
+pub(super) fn start_model(
+    kind: SessionKind,
+    given: Option<&str>,
+    top_level: bool,
+    worker_model: Option<&str>,
+) -> Option<String> {
+    trimmed(given).or_else(|| {
+        (!top_level && kind == SessionKind::Claude)
+            .then(|| trimmed(worker_model))
+            .flatten()
+    })
 }
 
 pub(super) fn trimmed(value: Option<&str>) -> Option<String> {
@@ -274,7 +287,12 @@ impl Hub {
             None => None,
         };
         let mut launch: AgentLaunch = from.launch.clone().unwrap_or_default();
-        if let Some(model) = trimmed(start.model.as_deref()) {
+        if let Some(model) = start_model(
+            from.kind,
+            start.model.as_deref(),
+            start.top_level,
+            self.tunables().worker_model.as_deref(),
+        ) {
             launch.model = Some(model);
         }
         let pending = PendingStart {
@@ -1025,7 +1043,12 @@ impl Hub {
             .and_then(|w| trimmed(Some(&w.task)))
             .unwrap_or_else(|| name.clone());
         let mut launch: AgentLaunch = from.launch.clone().unwrap_or_default();
-        if let Some(model) = trimmed(start.model.as_deref()) {
+        if let Some(model) = start_model(
+            from.kind,
+            start.model.as_deref(),
+            start.top_level,
+            self.tunables().worker_model.as_deref(),
+        ) {
             launch.model = Some(model);
         }
         let mut body = serde_json::json!({
@@ -1206,6 +1229,30 @@ fn started_prompt(caller: &SessionRecord, prompt: &str, top_level: bool) -> Stri
 mod tests {
     use super::*;
     use crate::agent::SessionKind;
+
+    #[test]
+    fn worker_model_fills_only_a_claude_worker_given_no_model() {
+        let claude = SessionKind::Claude;
+        assert_eq!(
+            start_model(claude, None, false, Some("sonnet")).as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(
+            start_model(claude, Some(" opus "), false, Some("sonnet")).as_deref(),
+            Some("opus")
+        );
+        assert_eq!(start_model(claude, None, true, Some("sonnet")), None);
+        assert_eq!(
+            start_model(claude, Some("haiku"), true, Some("sonnet")).as_deref(),
+            Some("haiku")
+        );
+        assert_eq!(start_model(claude, None, false, None), None);
+        assert_eq!(start_model(claude, None, false, Some(" ")), None);
+        assert_eq!(
+            start_model(SessionKind::Codex, None, false, Some("sonnet")),
+            None
+        );
+    }
 
     fn record(id: &str, opened_by: Option<&str>, running: bool) -> SessionRecord {
         SessionRecord {

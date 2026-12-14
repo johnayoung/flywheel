@@ -48,7 +48,8 @@ impl Hub {
             store.set_agent_session_id(id, &conversation)?;
             record.agent_session_id = Some(conversation);
         }
-        let session = self.spawn_pty(&record, cols, rows, resume, None)?;
+        let top_level = super::endings::is_top_level(&record, store.sessions());
+        let session = self.spawn_pty(&record, cols, rows, resume, None, top_level)?;
         let record = match store.mark_running(id) {
             Ok(record) => record,
             Err(e) => {
@@ -165,6 +166,7 @@ impl Hub {
         let mut relaunched = record.clone();
         relaunched.fallback_command = fallback.clone();
         relaunched.cwd = cwd.clone();
+        let top_level = super::endings::is_top_level(&relaunched, store.sessions());
         let session = self
             .spawn_pty(
                 &relaunched,
@@ -172,6 +174,7 @@ impl Hub {
                 None,
                 plan.how == RestoreHow::Resume,
                 None,
+                top_level,
             )
             .map_err(|e| e.to_string())?;
         if let Err(e) = store.mark_restored(&record.id, fallback) {

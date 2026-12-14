@@ -76,6 +76,12 @@ pub(crate) fn effective_owner(
     Some(controller(start, sessions))
 }
 
+pub(crate) fn is_top_level(record: &SessionRecord, sessions: &[SessionRecord]) -> bool {
+    record.owner.as_deref() == Some(OPERATOR_OWNER)
+        || (effective_owner(record, sessions).is_none()
+            && !record.labels.contains_key(crate::labels::PARENT_HUB))
+}
+
 pub(crate) fn effective_parent(
     record: &SessionRecord,
     sessions: &[SessionRecord],
@@ -2363,6 +2369,23 @@ mod tests {
 
     fn at(minute: i64) -> DateTime<Utc> {
         Utc.timestamp_opt(1_800_000_000 + minute * 60, 0).unwrap()
+    }
+
+    #[test]
+    fn top_level_is_an_operator_owned_or_unparented_session() {
+        let lead = record("lead", None, true);
+        let worker = record("w", Some("lead"), true);
+        let all = [lead.clone(), worker.clone()];
+        assert!(is_top_level(&lead, &all));
+        assert!(!is_top_level(&worker, &all));
+        let mut promoted = worker.clone();
+        promoted.owner = Some(OPERATOR_OWNER.to_owned());
+        assert!(is_top_level(&promoted, &all));
+        let mut remote = record("r", None, true);
+        remote
+            .labels
+            .insert(crate::labels::PARENT_HUB.to_owned(), "a".repeat(32));
+        assert!(!is_top_level(&remote, &all));
     }
 
     fn record(id: &str, opened_by: Option<&str>, running: bool) -> SessionRecord {

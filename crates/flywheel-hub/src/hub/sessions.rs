@@ -393,7 +393,8 @@ impl Hub {
         let id = record.id.clone();
         super::labels::seed(&mut record);
         let mut store = self.store();
-        let session = match self.spawn_pty(&record, cols, rows, resume, prompt) {
+        let top_level = super::endings::is_top_level(&record, store.sessions());
+        let session = match self.spawn_pty(&record, cols, rows, resume, prompt, top_level) {
             Ok(session) => session,
             Err(e) => {
                 self.board().untrack(&id);
@@ -694,6 +695,7 @@ impl Hub {
         rows: Option<u16>,
         resume: bool,
         prompt: Option<&str>,
+        top_level: bool,
     ) -> Result<Arc<PtySession>, HubError> {
         if !record.cwd.is_dir() {
             return Err(StateError::Invalid(format!(
@@ -764,6 +766,9 @@ impl Hub {
                 };
             let report = self.options.report_command.as_deref();
             let hub_url = self.agent_url();
+            let lead = top_level
+                .then(|| self.tunables().lead_instructions)
+                .flatten();
             let options = record.launch.clone().unwrap_or_default();
             let mut resuming = resume;
             match kind {
@@ -790,6 +795,7 @@ impl Hub {
                             autocompact: takes(agent::CLAUDE_AUTOCOMPACT_SINCE)
                                 .then_some(agent::CLAUDE_AUTOCOMPACT_WINDOW),
                             artifacts: artifacts.as_deref(),
+                            lead_instructions: lead.as_deref(),
                         };
                         argv.extend(agent::claude_args(conversation, exists, &wiring));
                     }
@@ -801,6 +807,7 @@ impl Hub {
                         report,
                         hub_url.as_deref(),
                         theirs.as_deref(),
+                        lead.as_deref(),
                     ));
                     if let Some(dir) = &artifacts {
                         argv.extend(agent::codex_writable_root_args(

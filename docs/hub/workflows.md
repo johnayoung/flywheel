@@ -154,14 +154,14 @@ Never its own events, nor a turn that only acknowledged its `message_session` `f
 
 **Leases** (`lease` tool, `fw hub lease`): shared or exclusive, a ttl, a fair line per resource; a wait past 50 s: granted by prompt. Ends: release, ttl, holder end, `break`. An exclusive ask inside its holder fails at once.
 
-**Session role** (`fw hub role [--json]`): whom this session answers to, from the hub's record now; its helper agents share it. `top-level` exit 0, `worker: answers to NAME (id ID)` 1, hub not answering 3, no hub session 4. A full gate runs only on 0.
+**Session role** (`fw hub role [--json]`): whom this session answers to, per the hub now; its helpers share it. `top-level` exit 0, `worker: answers to NAME (id ID)` 1, hub not answering 3, no hub session 4. A full gate runs only on 0.
 
 **Stuck leases**: held past `max(3x p90, p90+10m)` (1 h, no history) while one waits: a Needs-you hold (Release: break + SIGTERM its group; Keep waiting), STUCK, `lease.stuck`.
 
 **Reviews** (`record_review` / `check_reviewed` tools, `fw hub verdict`): a verdict on `base..head`, kept once (`follow_up_of`: re-review). `request_review`: a reviewer child at head; its verdict is its closing message. Covered: a READY tip (or low-only READY_WITH_CHANGES), no later NOT_READY, not its author's.
 One per milestone; re-asked: next round (3, then the operator). Inspector: its branch's coverage.
 
-**Broadcast**: one prompt to many agents (Ctrl-click rows, **Send to all agents**, palette, `fw hub broadcast`): each sent if its queue would deliver now, else queued, else refused (why). `--header` names recipients.
+**Broadcast**: one prompt to many agents (Ctrl-click rows, **Send to all agents**, palette, `fw hub broadcast`): each sent now if its queue would deliver, else queued or refused (why). `--header` names recipients.
 
 ## Activity
 
@@ -177,36 +177,36 @@ What happened, newest first: palette **Activity**, the header pill, `fw hub acti
 
 Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`telemetry.db`, 30 days; `eval=`/`fw.eval=` labelled: kept), folded into what it does.
 
-- **Fleet** (`fw hub fleet [--lanes|--work]`): lanes (needs you, moving, waiting, finished, idle), **Work** (per lead: a headline from commits, reviews), list, **Insights**, **Map**; header: build slots, the machine's bound, disk use, the last sweep (`fw hub budget`), artifacts (`fw hub artifacts`; an ended dir's **Contents** deletes one entry).
+- **Fleet** (`fw hub fleet [--lanes|--work]`): lanes (needs you, moving, waiting, finished, idle), **Work** (per lead: a headline from commits, reviews), list, **Insights**, **Map**; header: build slots, bound, disk, last sweep (`fw hub budget`), artifacts (`fw hub artifacts`; an ended dir's **Contents** deletes an entry).
 - **Map** (`fw hub map`): components at HEAD (package, then first module under `src/`), imports, cycles; a session's changed files bind it at its stage (claimed, changing, committed, reviewed); two on one: contested. Its commits' drift: imports added, cycles made.
 - **Needs you** (sidebar, `fw hub inbox`, `fw hub holds`): blocked, `asking` (closing question, `ask_operator`); cards: session pane, sheet (heading; `J` `K`), start screen. Holds: kind (`needs_input` `awaiting_approval` `permission` `gate` `spec`) + cause; alike ones fold. Kept: `fw hub decisions`.
-- **Pinned answer**: a turn you prompted pins its closing message over the terminal.
+- **Pinned answer**: a turn you prompted pins its closing message.
 - **Inbox**: an ask answered before (same cause, 7d) offers **Same answer**; **Later** snoozes it an hour hub-wide (`holds --snooze`).
 - **Handoffs**: the `handoff` tool (`prompt`, `name`?, `reason`?) saves one: a Needs you row to **Start** (**Review** edits) or **Dismiss**. `fw hub continue SESSION [--handoff ID]` starts one, linked; refused while an earlier successor runs unless `--another`; its queue moves there.
-- **Compaction**: Claude sessions compact at 400k (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`); after, the hub restores children, watches, open ask, rulings, saved state, a reload hint.
+- **Compaction**: Claude compacts at 400k (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`); after, the hub restores children, watches, open ask, rulings, saved state, a reload hint.
 - **Mid-turn**: a lead's message to its working child, or any `priority` one, goes in at once: Claude Enter (next tool call; `priority` or Haiku: Ctrl-X Ctrl-S on CLI 2.1.281+, else after the turn), Codex Enter (steer). Never while ending, compacting, typed into; others wait.
-- **Fencing**: while a successor runs, the old session may only read, message it, hand off, or end; messages to it go there.
+- **Fencing**: while a successor runs, the old session may only read, message it, hand off, end; its messages go there.
 - **Rulings** (`record_ruling`: the operator's words; `topic` replaces, `retire` drops) and **saved state** (`save_state`: one 6000-char snapshot) pass on handoff.
 - **Asks**: `decide` and approvals need `context` and `recommendation`; several go in `questions` (1-5; 2-6 `options`, `recommended`), sent as one reply; an update needing nothing is a closing message.
-- **Agent starts**: `start_session` starts a linked session as the caller (kind, perms; `account`; `top_level`: a root; `folder`: a workspace folder or a git worktree of one; `workspace`: another workspace by name or id, folder default its first); `session_status`, `list_sessions`. A child does one job, reports via a `children` watch, is ended (idle `close_idle_after`: hub).
+- **Agent starts**: `start_session` starts a linked session as the caller (kind, perms; `account`; `top_level`: a root; `folder`: a workspace folder or a git worktree of one; `workspace`: another, by name or id, first folder by default); `session_status`, `list_sessions`. A child does one job, reports via a `children` watch, is ended (idle `close_idle_after`: hub).
   Policy (pane menu, `fw hub starts --policy`, `agent_starts.policy`): `ask`, `allowed`, `off`; `[agent_starts]` limits; `fw hub new` in an agent obeys it. Account quota: refused at 95% of a window, noted from 80% (`session_status`).
-- **Agent ends**: `end_session` (`graceful`: `final_prompt` at the turn boundary, then the end; `at_rest`; `to` itself: `at_rest` after this turn, outcome to its owner); `replace_session` (successor first; only `model` changes; itself: no `final_prompt`, successor takes owner/children/watches/rulings/state). Never mid-flight; past `wait_minutes` (20; 120 max): off.
+- **Agent ends**: `end_session` (`graceful`: `final_prompt` at the turn boundary, then end; `at_rest`; `to` itself: `at_rest` after this turn, outcome to its owner); `replace_session` (successor first; only `model` changes; itself: no `final_prompt`, successor takes owner/children/watches/rulings/state). Never mid-flight; past `wait_minutes` (20; 120 max): off.
 - **Close** (`end_session` `dry_run`/`close`, `fw hub close`, Close dialog) checklist (merged?, dirty, untracked, `target/` size, sharers): `remove` if clean and unshared (branch kept unless merged); `clean` own `target/`, `report` kept; `session` remove (default if yours); rechecked.
 - **Specs** (tools `spec_start` `spec_ask` `spec_draft`, Specs view): `spec_start` `{request, folder?}` follows Agent starts rules; shows who posted. `spec_ask`: 1-5 questions (options, a recommendation; 10 max); answers come as prompts. `spec_draft` adds a version.
-  Spec cleanup ends finished `session`s, removes clean `worktree`s and `branch`es whose patches all landed; unfinished or unclean work and a stopped builder's worktree and branch stay, listed under **Kept** in the spec's detail.
+  Spec cleanup ends finished `session`s, removes clean `worktree`s and `branch`es whose patches all landed; the rest (unfinished, unclean, a stopped builder's) stays, under **Kept** in the spec's detail.
 - **Draft review**: a ready draft gets a read-only Fable reviewer (same rules); `spec_review` `{verdict, findings}` beside **Approve** (a newer draft supersedes; refused start: `no review`). Findings go back to its session twice, Approve off.
 - **Approve** asks once, exports `NNNNN-FEATURE-<name>.md`, writes a task per milestone part, starts a builder per ready task (worktree sessions) ending with `build_report` `{status, summary}`.
-- **Build**: ready tasks build side by side (3 at once) and land one at a time. On done (`build_report`, or a turn ended on committed work) the hub runs the task's command checks: a failure goes back to its builder, a pass to a read-only reviewer; READY (or low/info only) runs `fw land BRANCH --task ID` (last: **built**); else its builder fixes.
+- **Build**: ready tasks build 3 at once, land one at a time. On done (`build_report`, or a turn ended on committed work) the hub runs the task's command checks: a failure goes back to its builder, a pass to a read-only reviewer; READY (or low/info only) runs `fw land BRANCH --task ID` (last: **built**); else its builder fixes.
 - **Stops**: a stop (blocked, checks failed x5, not READY x3, land failed, session gone, quiet 30 min) shows (spec, Needs you): **Retry** / **Withdraw** (keeps worktrees; refused while landing); **Reopen** before building.
 - **Landing rules**: `spec_draft` and Approve refuse a command check that runs the project's gate (`verify`); a done report is refused while its branch changes a `protected_paths` path (the builder removes the change or reports blocked).
-- **Retry**: a builder starts on the stopped task's branch, told why it stopped; done with no new commit runs the checks again; a passed review of the same commit is reused. No branch: starts over.
-- **Adopt** (`adopt_worktree`, `fw hub change`): a plain-git worktree tracked as if started (base from its reflog, upstream, or the repo's branch).
-- **While ending**: its queue is set aside (senders told), then passed to a successor (else dropped); answers name what dies (processes) and dirty work (kept).
+- **Retry**: a builder starts on the stopped task's branch, told why; done with no new commit reruns the checks; a passed review of that commit is reused. No branch: starts over.
+- **Adopt** (`adopt_worktree`, `fw hub change`): a plain-git worktree tracked as if started (base: reflog, upstream, or the repo's branch).
+- **While ending**: its queue is held (senders told), then passed to a successor (else dropped); answers name what dies and dirty work (kept).
 - **Who may**: any agent ends, replaces, gives any running agent at once (owner told; a replace under `ask`: **Approve**), not itself; force: `fw hub kill`. `give_session` (`operator`: a root); `queued_messages` / `cancel_message` (own); `message_session` `priority`, `topic`: replaces your unread one (reply quotes it), else `superseded: T`; none: joins it.
 - **Labels**: `key=value`, one per key (`fw hub label`, `label` tool, `--label`); `--if V`/`--if-unset` claim. The hub's: `fw.kind`, `fw.parent` (`_hub`), `fw.change`, `fw.pr`, `fw.verified`, `fw.state` (live). Sidebar: group-by, `label:` filter.
 - **Captured runs** (`fw hub capture install`): `claude -p`/SDK/terminal runs roll up by hub session or `FLYWHEEL_BATCH` (`fw worker`'s); over `_BUDGET`: flagged.
 - **Work** (**work** pill, `fw hub fleet SESSION --turns`): live **map** (stations open; turns replay); plan; per turn a call strip, files, commands, cost, ending. Rows: call or thinking, age.
-- **Progress** is observed (turns, subagents, calls) and declared (todo or task tools, Codex's plan, `report_progress`): a claim, no percentage.
+- **Progress**: observed (turns, subagents, calls) and declared (todo or task tools, Codex's plan, `report_progress`): a claim, no percentage.
 - **Capture**: Claude Code hooks POST to the hub (a process per event only for `SessionStart` before CLI 2.1.322, or under `allowedHttpHookUrls`); its status line: context, cost, quota. Codex: its rollout; hub tools over MCP.
 - **Many hosts**: `[telemetry] upstream = "NAME"` batches events to that machine (`fw hub machine add`); its Fleet lists every hub's sessions. `start_session` `machine` (`auto`: idlest): the child runs there from your pushed branch (`allowed`; machines both ways, its upstream yours); message, status, end it (no `force`); it starts none.
 

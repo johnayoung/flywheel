@@ -97,6 +97,8 @@ pub struct HubOptions {
     pub login_days: u32,
     pub agent_starts: crate::config::AgentStarts,
     pub spec_models: crate::config::SpecModels,
+    pub lead_instructions: Option<String>,
+    pub worker_model: Option<String>,
     pub lease_block_secs: u32,
     pub queue_ack_timeout: Duration,
     pub lease_stuck: (Duration, Duration),
@@ -144,6 +146,8 @@ impl HubOptions {
             login_days: crate::auth::DEFAULT_LOGIN_DAYS,
             agent_starts: crate::config::AgentStarts::default(),
             spec_models: crate::config::SpecModels::default(),
+            lead_instructions: None,
+            worker_model: None,
             lease_block_secs: crate::leases::MAX_BLOCK_SECS,
             queue_ack_timeout: crate::queue::ACK_TIMEOUT,
             lease_stuck: (
@@ -580,6 +584,8 @@ impl Hub {
             login_days: options.login_days,
             agent_starts: options.agent_starts,
             spec_models: options.spec_models.clone(),
+            lead_instructions: options.lead_instructions.clone(),
+            worker_model: options.worker_model.clone(),
         };
         let record_limits = options.record_limits;
         let perms_env = crate::perms::Env::new(

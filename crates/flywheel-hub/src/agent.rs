@@ -173,6 +173,7 @@ pub struct ClaudeWiring<'a> {
     pub status_line: Option<&'a serde_json::Value>,
     pub autocompact: Option<&'a str>,
     pub artifacts: Option<&'a Path>,
+    pub lead_instructions: Option<&'a str>,
 }
 
 fn claude_hook(
@@ -337,6 +338,13 @@ pub fn claude_mcp_config(hub_url: &str) -> serde_json::Value {
     })
 }
 
+pub fn with_lead_instructions(text: String, lead: Option<&str>) -> String {
+    match lead.map(str::trim).filter(|l| !l.is_empty()) {
+        Some(lead) => format!("{text}\n\n{lead}"),
+        None => text,
+    }
+}
+
 pub fn claude_args(session_id: &str, resume: bool, wiring: &ClaudeWiring<'_>) -> Vec<String> {
     let flag = if resume { "--resume" } else { "--session-id" };
     let mut args = vec![flag.to_owned(), session_id.to_owned()];
@@ -349,8 +357,7 @@ pub fn claude_args(session_id: &str, resume: bool, wiring: &ClaudeWiring<'_>) ->
         if let Some(url) = wiring.hub_url {
             args.push("--mcp-config".to_owned());
             args.push(claude_mcp_config(url).to_string());
-            args.push("--append-system-prompt".to_owned());
-            args.push(match wiring.artifacts {
+            let system = match wiring.artifacts {
                 Some(dir) => format!(
                     "{} Your artifacts dir is {}; your scratch dir is {}.",
                     crate::telemetry::mcp::NUDGE,
@@ -358,7 +365,9 @@ pub fn claude_args(session_id: &str, resume: bool, wiring: &ClaudeWiring<'_>) ->
                     crate::artifacts::scratch_dir(dir).display()
                 ),
                 None => crate::telemetry::mcp::NUDGE.to_owned(),
-            });
+            };
+            args.push("--append-system-prompt".to_owned());
+            args.push(with_lead_instructions(system, wiring.lead_instructions));
         }
     }
     args
@@ -586,6 +595,7 @@ pub fn codex_args(
     report: Option<&[String]>,
     hub_url: Option<&str>,
     theirs: Option<&str>,
+    lead: Option<&str>,
 ) -> Vec<String> {
     let Some(report) = report.filter(|r| !r.is_empty()) else {
         return Vec::new();
@@ -619,6 +629,7 @@ pub fn codex_args(
             Some(theirs) => format!("{theirs}\n\n{nudge}"),
             None => nudge,
         };
+        let text = with_lead_instructions(text, lead);
         args.extend([
             "-c".to_owned(),
             format!("developer_instructions={}", toml_string(&text)),
@@ -1084,6 +1095,68 @@ mod tests {
     }
 
     #[test]
+    fn lead_instructions_follow_the_nudge_only_when_given() {
+        let id = "8d2c4f8e-2f4b-4d7e-9a51-0c6f3b0a1e22";
+        let report = report_prefix();
+        let system = |lead: Option<&str>| {
+            let args = claude_args(
+                id,
+                false,
+                &ClaudeWiring {
+                    report: Some(&report),
+                    hub_url: Some("http://127.0.0.1:7420"),
+                    lead_instructions: lead,
+                    ..ClaudeWiring::default()
+                },
+            );
+            assert_eq!(
+                args.iter()
+                    .filter(|a| *a == "--append-system-prompt")
+                    .count(),
+                1
+            );
+            let at = args
+                .iter()
+                .position(|a| a == "--append-system-prompt")
+                .unwrap();
+            args[at + 1].clone()
+        };
+        let lead = system(Some("  Run the full gate before landing.\n"));
+        assert!(lead.starts_with(crate::telemetry::mcp::NUDGE), "{lead}");
+        assert!(
+            lead.ends_with("\n\nRun the full gate before landing."),
+            "{lead}"
+        );
+        let worker = system(None);
+        assert_eq!(worker, crate::telemetry::mcp::NUDGE);
+        assert_eq!(system(Some("  \n")), worker);
+        assert!(!worker.contains("full gate"));
+    }
+
+    #[test]
+    fn a_codex_lead_gets_its_instructions_after_the_hub_sentence() {
+        let report = ["fw".to_owned(), "hub".to_owned()];
+        let developer = |lead: Option<&str>| {
+            codex_args(Some(&report), Some("http://127.0.0.1:7420"), None, lead)
+                .chunks(2)
+                .filter_map(|pair| pair[1].parse::<toml::Table>().ok())
+                .find_map(|doc| {
+                    doc.get("developer_instructions")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned)
+                })
+                .unwrap()
+        };
+        let nudge = crate::telemetry::mcp::codex_nudge();
+        assert_eq!(developer(None), nudge);
+        assert_eq!(developer(Some("")), nudge);
+        assert_eq!(
+            developer(Some("Land through the queue.")),
+            format!("{nudge}\n\nLand through the queue.")
+        );
+    }
+
+    #[test]
     fn claude_args_pick_session_id_or_resume() {
         let id = "8d2c4f8e-2f4b-4d7e-9a51-0c6f3b0a1e22";
         let none = ClaudeWiring::default();
@@ -1110,6 +1183,7 @@ mod tests {
             status_line: Some(&theirs),
             autocompact: None,
             artifacts: Some(Path::new("/state/artifacts/s1")),
+            lead_instructions: None,
         };
         let settings = claude_settings(&wiring);
         assert_eq!(
@@ -1361,9 +1435,10 @@ mod tests {
 
     #[test]
     fn codex_notify_is_a_toml_array_of_the_report_command() {
-        assert!(codex_args(None, Some("http://h"), None).is_empty());
+        assert!(codex_args(None, Some("http://h"), None, None).is_empty());
         let args = codex_args(
             Some(&["/opt/my \"fw\"\\bin".to_owned(), "hub".to_owned()]),
+            None,
             None,
             None,
         );
@@ -1384,6 +1459,7 @@ mod tests {
             Some(&report),
             Some("http://127.0.0.1:7420"),
             Some("Always answer in French.\n"),
+            None,
         );
         fn merge(into: &mut toml::Table, from: toml::Table) {
             for (k, v) in from {

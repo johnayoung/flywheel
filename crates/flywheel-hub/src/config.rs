@@ -160,6 +160,8 @@ pub struct SessionsSection {
     pub restore: Option<bool>,
     pub agent_resume: Option<bool>,
     pub relaunch_on_upgrade: Option<String>,
+    pub lead_instructions: Option<String>,
+    pub worker_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -441,6 +443,8 @@ pub struct Tunables {
     pub login_days: u32,
     pub agent_starts: AgentStarts,
     pub spec_models: SpecModels,
+    pub lead_instructions: Option<String>,
+    pub worker_model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -456,6 +460,8 @@ pub struct Effective {
     pub restore: bool,
     pub agent_resume: bool,
     pub relaunch_on_upgrade: crate::state::RelaunchMode,
+    pub lead_instructions: Option<String>,
+    pub worker_model: Option<String>,
     pub worktree_branch_prefix: String,
     pub import_root: Option<PathBuf>,
     pub flywheel: bool,
@@ -501,6 +507,8 @@ pub const KEYS: &[(&str, Apply)] = &[
     ("sessions.restore", Apply::Restart),
     ("sessions.agent_resume", Apply::Restart),
     ("sessions.relaunch_on_upgrade", Apply::Restart),
+    ("sessions.lead_instructions", Apply::Live),
+    ("sessions.worker_model", Apply::Live),
     ("worktrees.branch_prefix", Apply::Live),
     ("import.root", Apply::Live),
     ("flywheel.enabled", Apply::Restart),
@@ -566,6 +574,8 @@ impl Effective {
             login_days: self.login_days,
             agent_starts: self.agent_starts,
             spec_models: self.spec_models.clone(),
+            lead_instructions: self.lead_instructions.clone(),
+            worker_model: self.worker_model.clone(),
         }
     }
 
@@ -602,6 +612,8 @@ impl Effective {
             "sessions.restore" => json!(self.restore),
             "sessions.agent_resume" => json!(self.agent_resume),
             "sessions.relaunch_on_upgrade" => json!(self.relaunch_on_upgrade.as_str()),
+            "sessions.lead_instructions" => opt(&self.lead_instructions),
+            "sessions.worker_model" => opt(&self.worker_model),
             "worktrees.branch_prefix" => json!(self.worktree_branch_prefix),
             "import.root" => self
                 .import_root
@@ -1032,6 +1044,24 @@ pub fn resolve(
         file_relaunch,
         crate::state::RelaunchMode::default()
     );
+    let nonblank = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| Some(t.to_owned()))
+    };
+    let lead_instructions = pick!(
+        "sessions.lead_instructions",
+        None::<Option<String>>,
+        nonblank(&file.sessions.lead_instructions),
+        None
+    );
+    let worker_model = pick!(
+        "sessions.worker_model",
+        None::<Option<String>>,
+        nonblank(&file.sessions.worker_model),
+        None
+    );
     let file_prefix = file.worktrees.branch_prefix.as_deref().and_then(|raw| {
         match crate::git::validate_prefix(raw) {
             Ok(prefix) => Some(prefix),
@@ -1332,6 +1362,8 @@ pub fn resolve(
         restore,
         agent_resume,
         relaunch_on_upgrade,
+        lead_instructions,
+        worker_model,
         worktree_branch_prefix,
         import_root,
         flywheel,
@@ -1907,6 +1939,8 @@ scrollback_lines = 5000
 restore = true
 agent_resume = true
 relaunch_on_upgrade = "safe-points"
+lead_instructions = ""
+worker_model = ""          # e.g. "sonnet"
 
 [worktrees]
 branch_prefix = "agent/"
@@ -2013,6 +2047,23 @@ mod tests {
             let leaf = key.rsplit('.').next().unwrap();
             assert!(EXAMPLE.contains(&format!("{leaf} =")), "{key}");
         }
+    }
+
+    #[test]
+    fn lead_instructions_and_worker_model_are_unset_when_blank() {
+        let e = resolve(&FileConfig::default(), &Flags::default(), home()).unwrap();
+        assert_eq!((e.lead_instructions, e.worker_model), (None, None));
+        let file = parse(
+            "[sessions]\nlead_instructions = \"\"\"\nRun the gate.\n\"\"\"\nworker_model = \"  \"\n",
+        )
+        .unwrap();
+        let e = resolve(&file, &Flags::default(), home()).unwrap();
+        assert_eq!(e.lead_instructions.as_deref(), Some("Run the gate."));
+        assert_eq!(e.worker_model, None);
+        assert_eq!(e.source("sessions.worker_model"), Source::Default);
+        let t = e.tunables();
+        assert_eq!(t.lead_instructions.as_deref(), Some("Run the gate."));
+        assert_eq!(t.worker_model, None);
     }
 
     #[test]

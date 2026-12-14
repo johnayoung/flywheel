@@ -112,6 +112,8 @@ pub(super) fn serve_cmd(
     options.lease_stuck = effective.lease_stuck;
     options.agent_starts = effective.agent_starts;
     options.spec_models = effective.spec_models.clone();
+    options.lead_instructions = effective.lead_instructions.clone();
+    options.worker_model = effective.worker_model.clone();
     options.login_days = effective.login_days;
     options.build_budget = effective.build_budget;
     options.build_sweep = effective.build_sweep;

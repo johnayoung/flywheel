@@ -423,7 +423,7 @@ fn start_tool() -> Value {
                     },
                     "required": ["task"]
                 },
-                "model": { "type": "string", "description": "Optional: its model. Default: yours." },
+                "model": { "type": "string", "description": "Optional: its model. Default: hub.toml sessions.worker_model for a Claude worker, else yours." },
                 "account": { "type": "string", "description": "Optional: one of this hub's accounts for your kind (default: the CLI's own login). Default: yours." },
                 "top_level": { "type": "boolean", "description": "Optional: it answers to the operator, not you (a standing lead): no parent, its report goes to the operator's board." },
                 "machine": {

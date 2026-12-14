@@ -266,6 +266,8 @@ scrollback_lines = 5000
 restore = true
 agent_resume = true
 relaunch_on_upgrade = "safe-points"
+lead_instructions = ""
+worker_model = ""          # e.g. "sonnet"
 
 [worktrees]
 branch_prefix = "agent/"
@@ -360,6 +362,8 @@ warn_size = "5GiB"         # flag a session's dir past this
 | `sessions.restore` | `--no-restore` | `true` | restart |
 | `sessions.agent_resume` | `--no-agent-resume` | `true` | restart |
 | `sessions.relaunch_on_upgrade` | - | `"safe-points"`, `idle`, `off` | restart |
+| `sessions.lead_instructions` | - | none (top-level sessions' system prompt) | live |
+| `sessions.worker_model` | - | none (Claude `start_session` workers, no `model`) | live |
 | `worktrees.branch_prefix` | `--worktree-branch-prefix` | `""` | live |
 | `import.root` | `--import-root` | `"~/code"` | live |
 | `flywheel.enabled` | `--no-flywheel` | `true` | restart |
@@ -407,8 +411,8 @@ warn_size = "5GiB"         # flag a session's dir past this
 in a Cargo repo's linked worktree, `CARGO_BUILD_BUILD_DIR=<state-dir>/builds/<repo>-<hash>` (shared per repo; binaries stay in `target/`).
 The hub's own values win (the jobserver pair together). Unheld: refilled.
 
-**Build sweep:** deletes only `target/` (own dir, Cargo, git-ignored) of a known repo's linked worktrees, never a main checkout's; shared build dirs and `CACHEDIR.TAG` caches up to 2 levels under `roots`, unused and idle 1 h. Kept: a live session or process (cwd, files, maps, mounts) in it,
-`.fw-keep-build` at its root (line 1: RFC 3339 expiry), or untouched under `merged_idle` (HEAD in the default branch) / `stale_idle`; anything unsure. Rechecked before each delete, oldest first; every 10 min.
+**Build sweep:** deletes only `target/` (own dir, Cargo, git-ignored) in known repos' linked worktrees, never a main checkout; shared build dirs and `CACHEDIR.TAG` caches 2 levels under `roots`, idle 1 h.
+Kept: what a live session or process uses, `.fw-keep-build` at its root (line 1: RFC 3339 expiry), untouched under `merged_idle` (HEAD merged) / `stale_idle`, anything unsure. Rechecked per delete, oldest first, every 10 min.
 
 Elsewhere: push (`notify.toml`: secrets), detection overrides (`agent-detection/`), plugins (`plugins/`), UI settings (`settings.json`).
 
@@ -544,7 +548,7 @@ Also: `F2` / double-click renames and `Delete` closes a focused sidebar row.
 
 All files 0600, the dir 0700.
 
-- `token`; `logins.json` (login-cookie digests); `state.json` (workspaces, sessions, layouts, templates, fan-outs, queues; schema 6); `settings.json`; `hub.toml`, `notify.toml`; `coord.db` (leases), `reviews.db`, `specs.db`, `reports/`, `artifacts/<id>` (`scratch/` wiped when its process exits, not on hub stop or relaunch; the rest kept until `artifacts rm`).
+- `token`; `logins.json` (login-cookie digests); `state.json` (workspaces, sessions, layouts, templates, fan-outs, queues; schema 6); `settings.json`; `hub.toml`, `notify.toml`; `coord.db` (leases), `reviews.db`, `specs.db`, `reports/`, `artifacts/<id>` (`scratch/` wiped when its process exits, not on hub stop/relaunch; the rest kept until `artifacts rm`).
 - `server.json`, `serve.lock`, `report.sock`, `handoff.sock` (the running hub's address, lock, sockets); `hub.log[.1..3]`.
 - `machines.json` (plaintext credentials), `peers.json`, `shares.json` (digests); `commands/<id>.json` (blocks, replies, usage), `usage-archive.json` (removed sessions').
 - `recordings/`, `plugins/`, `plugins.json`, `plugin-logs/`, `agent-detection/`, `tls/` (local CA); `activity*.jsonl`, `activity-clients.json`; `digest.json`, `digest.lock`; `loops.json`, `loops/`; `open-<id>.html`; `claude-accounts/<name>.token`.

@@ -1910,7 +1910,8 @@ impl Hub {
             self.pass_queue(&record.id, successor, held);
         }
         let by = self.end_notice_to(record, ending);
-        if let Some(close) = ending.close.clone().filter(|c| !c.is_empty()) {
+        if let Some(close) = Self::end_close(record, ending.close.clone(), end.successor.is_some())
+        {
             self.close_after_end(record, close, &ending.id, by.as_deref());
         }
         eprintln!(

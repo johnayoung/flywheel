@@ -1363,6 +1363,25 @@ async fn a_requested_review_starts_a_reviewer_child_at_the_head() {
         lead.id.as_str(),
         "{watches}"
     );
+
+    let branch = reviewer["worktree"]["branch"].as_str().unwrap().to_owned();
+    hub.agent(&reviewer).turn().await;
+    lead.ok(
+        "end_session",
+        json!({"to": reviewer["name"], "mode": "at_rest"}),
+    )
+    .await;
+    let deadline = Instant::now() + WAIT;
+    while dir.exists() {
+        assert!(Instant::now() < deadline, "the review worktree stayed");
+        sleep(Duration::from_millis(100)).await;
+    }
+    let listed = git(&repo, &["worktree", "list", "--porcelain"]);
+    assert!(!listed.contains(dir.to_str().unwrap()), "{listed}");
+    assert!(
+        git(&repo, &["branch", "--list", &branch]).is_empty(),
+        "its branch sits on the reviewed head, so it goes too"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

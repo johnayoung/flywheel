@@ -89,6 +89,26 @@ impl Hub {
         Ok(Some(choices))
     }
 
+    pub(super) fn end_close(
+        record: &SessionRecord,
+        close: Option<CloseChoices>,
+        succeeded: bool,
+    ) -> Option<CloseChoices> {
+        let close = close.filter(|c| !c.is_empty());
+        let Some(worktree) = record.worktree.as_ref() else {
+            return close;
+        };
+        if record.reviewing.is_none() || succeeded {
+            return close;
+        }
+        let mut close = close.unwrap_or_default();
+        close.worktree = crate::close::WorktreeChoice::Remove;
+        if crate::close::build_dir(&worktree.path).is_ok() {
+            close.build = crate::close::BuildChoice::Clean;
+        }
+        Some(close)
+    }
+
     pub(super) fn close_after_end(
         self: &Arc<Self>,
         record: &SessionRecord,

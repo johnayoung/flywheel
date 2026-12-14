@@ -1,6 +1,6 @@
 # Hub
 
-`fw hub` is a web workspace for AI coding agents (Claude Code, Codex, shells) whose server owns every terminal: browsers, phones, `fw hub attach` come and go. Workspaces group folders; agents run there or in sibling worktrees, with live status, exact-copy commands, review, and verified fan-outs. Crate: `crates/flywheel-hub`.
+`fw hub` is a web workspace for AI coding agents (Claude Code, Codex, shells) whose server owns every terminal: browsers, phones, `fw hub attach` come and go. Workspaces group folders; agents run there or in sibling worktrees, with live status, exact-copy commands, review, verified fan-outs. Crate: `crates/flywheel-hub`.
 
 ## Security first
 
@@ -21,7 +21,7 @@ fw hub commands "$id" --last --copy  # newest suggested shell block, exact, to c
 
 Phone or another machine: `tailscale serve --bg http://127.0.0.1:7420`, then `fw hub url --qr` and scan; without Tailscale see [hub-security](hub/security.md#https-without-tailscale). After a rebuild: `fw hub upgrade` (live handoff, sessions kept), not stop/start.
 
-Windows: `fw hub serve` runs natively (ConPTY sessions, agent reports on a loopback port); unix-only: `upgrade`/`start --handoff` (restart instead), `stop`, `attach` (use the web UI), and `fw self-update`.
+Windows: `fw hub serve` runs natively (ConPTY sessions, agent reports on a loopback port); unix-only: `upgrade`/`start --handoff` (restart instead), `stop`, `attach` (use the web UI), `fw self-update`.
 
 ## Feature map
 

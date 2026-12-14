@@ -6,7 +6,7 @@ Front door: [hub](../hub.md).
 
 - **The hub is a shell over HTTP.** The token, a login cookie, and a peer credential each mean a shell as you.
 - **Agents and plugins run as you, unsandboxed.** Agents never get the token but can read every state-dir file (`token`, `machines.json`): run untrusted ones as another user or containerized. Guard the state dir like `~/.ssh`.
-- **Status reports are advisory**: hooks report with a per-spawn secret for one session, over `<state-dir>/report.sock` (unix socket) or as a POST to the hub from this machine (`/api/telemetry/hook`); they cannot start, stop, or change one.
+- **Status reports are advisory**: hooks report with a per-spawn secret for one session, over `<state-dir>/report.sock` (unix socket) or by POST to the hub from this machine (`/api/telemetry/hook`); they cannot start, stop, or change one.
 - **Telemetry** (`telemetry.db`, 0600) keeps one scrubbed line of what each tool call acts on (a path, a command's start; never output) and each prompt's start. It goes to no plugin, digest, or share link; the token, a login, or a peer reads it; `[telemetry] upstream` sends it on. A collector takes each hub's events from one peer credential only (the first to send them).
 - **Agent starts and ends**: limits, approvals bind the tools and `fw hub new`, not an agent with a shell (it reads the token): no security boundary.
 - The folder picker (`/api/fs/*`) lists directory names on the hub's machine (never files or contents) to whoever can create a workspace: token, login, peer; never a share link.
@@ -18,7 +18,7 @@ Front door: [hub](../hub.md).
 - One-time codes: 100 bits, single use, 5 minutes, 64 outstanding at most; typing forgives case, `-`, spaces, `i l o` look-alikes.
 - `/login?code=` (or `?token=`) sets an `HttpOnly; SameSite=Strict` cookie holding a fresh per-login secret, never the token (`Secure` under https); it lasts `server.login_days` (30) after last use (written hourly at most), 256 max; `POST /logout` ends one.
 - Scripts: `Authorization: Bearer <token>`. Cross-origin `Origin` is refused on WebSocket upgrades and every non-GET.
-- 10 wrong credentials per client address (IPv6 /64) in 10 minutes -> 429, except with a live login cookie; direct local connections (and local tunnels such as `ssh -L`) are exempt.
+- 10 wrong credentials per client address (IPv6 /64) in 10 min -> 429, except with a live login cookie; direct local connections (and local tunnels like `ssh -L`) are exempt.
 - Unauthenticated connections get their own pool and 3 s for a request head: a flood never locks you out. An agent session's own credential counts as authenticated. A WebSocket that stops reading is dropped (60 s).
 
 ## Remote access
@@ -58,7 +58,7 @@ fw hub ls --machine desktop; fw hub attach --machine desktop SESSION
 ```
 
 - **A peer credential equals B's token** (its sessions can read B's token file); API and sockets only, never a browser login. `fw hub peer revoke` ends its requests and sockets (4003); it survives B's token rotation.
-- Peers get 403 on token rotation, login codes, peers, machines, import, plugins, settings, config, shares, recordings, permissions, autopilot control, steering, task writes, `/m/*`, and every page.
+- Peers get 403 on token rotation, login codes, peers, machines, import, plugins, settings, config, shares, recordings, permissions, autopilot control, steering, task writes, `/m/*`, every page.
 - `machines.json` on A holds credentials in plaintext (0600) on purpose: a keyring hands them to the same user, and headless and WSL hosts lack one.
 - `machine add` verifies the credential (`/api/whoami`), refusing a hub token, this hub, or a duplicate; `--replace` swaps credential / URL / pin; `rm` asks B to revoke.
 - Proxy: `/api/...` of registered URLs only (SSRF guard), 8 MiB requests, 32 MiB answers, 120 s, as attachments with CSP `sandbox`; B's 401 becomes 502.

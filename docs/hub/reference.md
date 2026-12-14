@@ -363,7 +363,7 @@ warn_size = "5GiB"         # flag a session's dir past this
 | `sessions.agent_resume` | `--no-agent-resume` | `true` | restart |
 | `sessions.relaunch_on_upgrade` | - | `"safe-points"`, `idle`, `off` | restart |
 | `sessions.lead_instructions` | - | none (top-level sessions' system prompt) | live |
-| `sessions.worker_model` | - | none (Claude `start_session` workers, no `model`) | live |
+| `sessions.worker_model` | - | none (agent-started Claude workers, no `model`) | live |
 | `worktrees.branch_prefix` | `--worktree-branch-prefix` | `""` | live |
 | `import.root` | `--import-root` | `"~/code"` | live |
 | `flywheel.enabled` | `--no-flywheel` | `true` | restart |
@@ -411,8 +411,8 @@ warn_size = "5GiB"         # flag a session's dir past this
 in a Cargo repo's linked worktree, `CARGO_BUILD_BUILD_DIR=<state-dir>/builds/<repo>-<hash>` (shared per repo; binaries stay in `target/`).
 The hub's own values win (the jobserver pair together). Unheld: refilled.
 
-**Build sweep:** deletes only `target/` (own dir, Cargo, git-ignored) in known repos' linked worktrees, never a main checkout; shared build dirs and `CACHEDIR.TAG` caches 2 levels under `roots`, idle 1 h.
-Kept: what a live session or process uses, `.fw-keep-build` at its root (line 1: RFC 3339 expiry), untouched under `merged_idle` (HEAD merged) / `stale_idle`, anything unsure. Rechecked per delete, oldest first, every 10 min.
+**Build sweep:** deletes only `target/` (own dir, Cargo, git-ignored) in known repos' linked worktrees, never a main checkout; shared build dirs and `CACHEDIR.TAG` caches up to 2 levels under `roots`, unused and idle 1 h.
+Kept: what a live session or process uses (cwd, files, maps, mounts), `.fw-keep-build` at its root (line 1: RFC 3339 expiry), untouched under `merged_idle` (HEAD in the default branch) / `stale_idle`, anything unsure. Rechecked per delete, oldest first, every 10 min.
 
 Elsewhere: push (`notify.toml`: secrets), detection overrides (`agent-detection/`), plugins (`plugins/`), UI settings (`settings.json`).
 
@@ -530,7 +530,7 @@ Defaults, all rebindable (Settings > Keyboard). `mod` = Ctrl (Cmd on macOS); `al
 | `prefix.next_pane` | `o` | Next pane |
 | `prefix.help` | `?` | Keyboard shortcuts |
 
-Also: `F2` / double-click renames and `Delete` closes a focused sidebar row.
+Also: `F2`/double-click renames, `Delete` closes a focused sidebar row.
 
 ## Environment
 
@@ -541,8 +541,8 @@ Also: `F2` / double-click renames and `Delete` closes a focused sidebar row.
 | `FW_HUB_MACHINE_SECRET` | `machine add` secret |
 | `FLYWHEEL_PG_DSN`, `DATABASE_URL` | the Flywheel panel's Postgres DSN |
 | `BROWSER` | `fw hub open`'s opener |
-| `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | transcripts / rollouts (default `~/.claude`, `~/.codex`) |
-| set in sessions | `FLYWHEEL_HUB_SESSION`, `FLYWHEEL_HUB_WORKSPACE`, `TERM=xterm-256color`; agents `FLYWHEEL_HUB_REPORT_SOCKET`, `FLYWHEEL_HUB_REPORT_SECRET`, `FLYWHEEL_ARTIFACTS`, `FLYWHEEL_SCRATCH`; a Claude session with an account `CLAUDE_CODE_OAUTH_TOKEN`, minus the outranking `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` |
+| `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | transcripts/rollouts (default `~/.claude`, `~/.codex`) |
+| set in sessions | `FLYWHEEL_HUB_SESSION`, `FLYWHEEL_HUB_WORKSPACE`, `TERM=xterm-256color`; agents `FLYWHEEL_HUB_REPORT_SOCKET`, `FLYWHEEL_HUB_REPORT_SECRET`, `FLYWHEEL_ARTIFACTS`, `FLYWHEEL_SCRATCH`; a Claude session with an account `CLAUDE_CODE_OAUTH_TOKEN`, minus the outranking `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` |
 
 ## State dir
 

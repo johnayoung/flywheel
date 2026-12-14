@@ -44,7 +44,7 @@ Replaces the hub process **ending no session**: same pids, screens, scrollback, 
 - Over `handoff.sock` the old hub freezes (503, PTYs paused), closes WebSockets (**1012**), passes listener, locks, PTY masters, pidfds, snapshots, held input, resume ring; exits on ack. Input meanwhile: `nack`ed, resent.
 - Failure before commit thaws the old hub; a stuck new one dies at `--timeout`. Refused (exit 4, nothing changed): protocol skew, a pre-handoff hub, a `Type=simple` unit (`install-service --force`, restart once), a binary without `--handoff`; `--allow-restart` restarts instead (sessions restored).
 - Agents keep old tools, marked `stale`. `--relaunch safe-points` (default) resumes each in place, one at a time, once its turn ends idle. Never: `--never`, unresumable, ending. A failed resume stays exited.
-- systemd: the new hub joins the unit's cgroup; once it is the manager's child (orphaned), the old one sends `MAINPID` + `BARRIER`, then exits.
+- systemd: the new hub joins the unit's cgroup; once the manager's child (orphaned), the old one sends `MAINPID` + `BARRIER`, then exits.
 - Handed-over processes are not children: exits via pidfd, no code. `attach`, `wait` reconnect within 2 min.
 
 ## Agent status
@@ -93,7 +93,7 @@ Per workspace: tabs of split trees, one session per pane, stored on the hub; act
 ## Web UI
 
 - Sidebar: **rail** (Everything, workspace tiles) + **list** (Needs you, Moving, Resting; a tile: its sessions). Row: dot, name, one fact; leads nest kids; the rest: inspector (hover, `I`).
-- Title, favicon count blocked and done; `#session=<id>` survives reloads. A dropped or silent (no pong in 6 s) socket keeps the screen and reconnects (2-10 s), catching up.
+- Title, favicon count blocked, done; `#session=<id>` survives reloads. A dropped or silent (no pong in 6 s) socket keeps the screen and reconnects (2-10 s), catching up.
 - Keys typed while down wait (`N queued`), sent in order once back; dropped (said) if the session changed. Unacked 500 ms: `sending…`. Assets: gzipped, `?v=`-addressed, cached for good.
 - Drawers share the stage's right edge; phones: sheets. First run: import offers, a 30 s tour. Themes: auto, dark, light.
 - Vendored (`web/vendor/`, licensed): xterm.js 6.0.0 (+ fit, web-links, search); JetBrains Mono 2.304, JuliaMono for gaps.
@@ -131,7 +131,7 @@ Pinned to the visual viewport (the keyboard shrinks the terminal); PTY 16+ rows.
 ntfy-compatible POST when an agent becomes **blocked** or **done**: a phone hears it with browsers closed. Config: [hub-reference](reference.md#notifytoml); test: palette "Send a test push".
 
 - `<session> is blocked|done`, workspace, kind, branch, detail, `Click:` its URL (`Priority: high` if blocked); never terminal content, paths, tokens.
-- Sent once the status held `settle_secs`, nobody views it, and a done turn is unseen; once per spell, `debounce_secs` per session and status. One POST (10 s, no redirects or proxy env); failures logged.
+- Sent once the status held `settle_secs`, nobody views it, a done turn is unseen; once per spell, `debounce_secs` per session and status. One POST (10 s, no redirects or proxy env); failures logged.
 
 ## Doctor
 

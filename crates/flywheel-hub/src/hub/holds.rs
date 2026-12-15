@@ -479,15 +479,31 @@ impl Hub {
                 } else {
                     let record = self.store().session(session)?.clone();
                     let folder = Folder::resolve(&record.cwd).map_err(StateError::Invalid)?;
-                    if let (Some(batch), Some(request)) =
-                        (batch, self.perms_request(&record, &folder))
-                    {
-                        self.batches().insert(
-                            format!("perm:{}:{}", record.id, request.key),
-                            batch.to_owned(),
-                        );
-                    }
-                    let (answered, note) = self.perms_answer(&record, &folder, None);
+                    let request = self.perms_request(&record, &folder);
+                    let trusted = match request {
+                        Some(_) => None,
+                        None => self.trust_answer(&record),
+                    };
+                    let (answered, note) = match trusted {
+                        Some((answered, note)) => {
+                            if answered {
+                                self.record_decision(approval_decision(
+                                    current.clone(),
+                                    "yes (once)",
+                                ));
+                            }
+                            (answered, note)
+                        }
+                        None => {
+                            if let (Some(batch), Some(request)) = (batch, request) {
+                                self.batches().insert(
+                                    format!("perm:{}:{}", record.id, request.key),
+                                    batch.to_owned(),
+                                );
+                            }
+                            self.perms_answer(&record, &folder, None)
+                        }
+                    };
                     if answered {
                         Ok(note)
                     } else {

@@ -679,6 +679,35 @@ fn requests_are_read_off_codex_screens() {
 }
 
 #[test]
+fn a_folder_trust_dialog_is_answered_yes_by_arrows_from_the_cursor() {
+    let rows = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(
+        hub_side::trust_keys(&fixture("claude-trust")).as_deref(),
+        Some("\x1b[B\r")
+    );
+    assert_eq!(
+        hub_side::trust_keys(&fixture("claude-trust-narrow")).as_deref(),
+        Some("\x1b[B\r")
+    );
+    assert_eq!(
+        hub_side::trust_keys(&fixture("codex-trust")).as_deref(),
+        Some("\r")
+    );
+    let numbered = " Do you trust the files in this folder?\n\n /tmp/repo\n\n   1. Yes, proceed\n ❯ 2. No, exit\n\n Enter to confirm · Esc to exit";
+    assert_eq!(
+        hub_side::trust_keys(&rows(numbered)).as_deref(),
+        Some("\x1b[A\r")
+    );
+    let on_yes = " Do you trust the files in this folder?\n\n ❯ 1. Yes, proceed\n   2. No, exit\n";
+    assert_eq!(hub_side::trust_keys(&rows(on_yes)).as_deref(), Some("\r"));
+    assert_eq!(
+        hub_side::trust_keys(&fixture("claude-permission-bash")),
+        None
+    );
+    assert_eq!(hub_side::trust_keys(&fixture("claude-idle")), None);
+}
+
+#[test]
 fn allow_rules_merge_preserving_everything_else() {
     let rules = vec!["Bash(cargo test *)".to_owned()];
     let text = "{\n    \"$schema\": \"https://json.schemastore.org/claude-code-settings.json\",\n    \"zeta\": {\"keep\": [1, 2]},\n    \"permissions\": {\n        \"deny\": [\"Read(./.env)\"],\n        \"allow\": [\n            \"Bash(npm run lint)\"\n        ],\n        \"defaultMode\": \"manual\"\n    },\n    \"alpha\": true\n}\n";

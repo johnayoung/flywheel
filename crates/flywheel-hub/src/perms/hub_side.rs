@@ -802,6 +802,18 @@ impl Hub {
         }
     }
 
+    pub(crate) fn trust_answer(&self, record: &SessionRecord) -> Option<(bool, String)> {
+        if !record.kind.is_agent() {
+            return None;
+        }
+        let pty = self.live_session(&record.id)?;
+        let keys = trust_keys(&pty.screen_text(TextSource::Visible).lines)?;
+        Some(match pty.write(keys.into_bytes()) {
+            WriteOutcome::Queued => (true, "trusted the folder".into()),
+            other => (false, format!("could not type the answer ({other:?})")),
+        })
+    }
+
     pub fn perms_suggest(&self, at: &Where, days: i64) -> Result<Value, HubError> {
         if !(1..=MAX_SUGGEST_DAYS).contains(&days) {
             return Err(invalid(format!("days is 1-{MAX_SUGGEST_DAYS}")));
@@ -926,4 +938,64 @@ pub fn yes_key(kind: SessionKind, rows: &[String]) -> Option<&'static str> {
             .then_some("y"),
         SessionKind::Shell => None,
     }
+}
+
+const TRUST_DIALOG: [&str; 3] = [
+    "trust this folder",
+    "trust the files in this folder",
+    "trust the contents of this directory",
+];
+
+pub fn trust_keys(rows: &[String]) -> Option<String> {
+    let screen = rows.join("\n").to_lowercase();
+    if !TRUST_DIALOG.iter().any(|p| screen.contains(p)) {
+        return None;
+    }
+    let (cursor, column) = rows
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, r)| !r.trim().is_empty())
+        .take(8)
+        .find_map(|(i, r)| cursor_column(r).map(|c| (i, c)))?;
+    let sibling = |row: &str| {
+        let chars: Vec<char> = row.chars().collect();
+        chars.len() > column
+            && chars[..column].iter().all(|c| c.is_whitespace())
+            && !chars[column].is_whitespace()
+            && cursor_column(row).is_none()
+    };
+    let mut first = cursor;
+    while first > 0 && sibling(&rows[first - 1]) {
+        first -= 1;
+    }
+    let mut last = cursor;
+    while last + 1 < rows.len() && sibling(&rows[last + 1]) {
+        last += 1;
+    }
+    let yes = (first..=last).find(|&j| {
+        let label: String = rows[j].chars().skip(column).collect();
+        let label = label
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .trim_start_matches('.')
+            .trim()
+            .to_lowercase();
+        label.starts_with("yes") || label.starts_with("trust and continue")
+    })?;
+    let moves = if yes < cursor {
+        "\x1b[A".repeat(cursor - yes)
+    } else {
+        "\x1b[B".repeat(yes - cursor)
+    };
+    Some(format!("{moves}\r"))
+}
+
+fn cursor_column(row: &str) -> Option<usize> {
+    let lead = row.chars().take_while(|c| c.is_whitespace()).count();
+    let mut rest = row.chars().skip(lead);
+    if !matches!(rest.next()?, '❯' | '›' | '>' | '▶' | '➤') {
+        return None;
+    }
+    let gap = rest.clone().take_while(|c| c.is_whitespace()).count();
+    (gap > 0 && rest.nth(gap).is_some()).then_some(lead + 1 + gap)
 }

@@ -720,6 +720,31 @@ pub(super) async fn map(
 }
 
 #[derive(Deserialize, Default)]
+pub(super) struct VelocityParams {
+    workspace: String,
+    #[serde(default)]
+    folder: Option<usize>,
+    #[serde(default)]
+    days: Option<u32>,
+}
+
+pub(super) async fn velocity(
+    State(app): State<AppState>,
+    ApiQuery(params): ApiQuery<VelocityParams>,
+) -> Response {
+    let hub = Arc::clone(&app.hub);
+    match tokio::task::spawn_blocking(move || {
+        hub.velocity(&params.workspace, params.folder, params.days)
+    })
+    .await
+    {
+        Ok(Ok(view)) => Json(view).into_response(),
+        Ok(Err(e)) => super::ApiError::from(e).into_response(),
+        Err(join) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &join.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
 pub(super) struct SessionParams {
     host: Option<String>,
     after: Option<String>,

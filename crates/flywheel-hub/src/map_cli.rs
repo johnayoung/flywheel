@@ -117,7 +117,7 @@ pub(crate) fn here(workspaces: &[Value]) -> Result<(String, Option<usize>), Stri
         .ok_or_else(|| "no workspace holds this directory: name one (fw hub ws ls)".to_owned())
 }
 
-fn holding(workspace: &Value) -> Option<(usize, usize)> {
+pub(crate) fn holding(workspace: &Value) -> Option<(usize, usize)> {
     let cwd = std::env::current_dir().ok()?;
     let cwd = cwd.canonical().unwrap_or(cwd);
     workspace["folders"]

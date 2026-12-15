@@ -298,7 +298,7 @@ struct Tree {
     default: Result<Option<String>, String>,
 }
 
-fn default_branch(main: &Path) -> Result<Option<String>, String> {
+pub(crate) fn default_branch(main: &Path) -> Result<Option<String>, String> {
     use crate::git::git_answer;
     if let (true, remote) = git_answer(main, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])? {
         let remote = remote.trim().to_owned();

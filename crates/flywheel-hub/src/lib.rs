@@ -120,6 +120,8 @@ pub mod transcript;
 pub mod upgrade;
 pub mod usage;
 pub mod util;
+pub mod velocity;
+mod velocity_cli;
 mod verdict_cli;
 pub mod vscode;
 pub mod vt;

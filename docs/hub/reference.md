@@ -9,7 +9,7 @@ Every `fw hub` verb, flag, and file (`docs_drift.rs` checks). Front door: [hub](
 - Exit codes: 0 ok, 1 failed, 2 bad usage/config, 3 no hub for the state dir, 4 handoff refused (incompatible), 5 hub busy (retry). `doctor`, `tls`, `config` work hubless (exit 0), saying so.
 - Every verb but `report` and `role` takes `--state-dir DIR` (default `$FLYWHEEL_HOME/hub`).
 - `{remote}` = `[--url URL] [--token T] [--fingerprint SHA256]`: a hub elsewhere; prefer `FW_HUB_TOKEN` (argv is world-readable).
-- `{machine}` = `[--machine NAME]`: a machine registered on that hub, via its proxy; `{where}` = `{remote} {machine}`.
+- `{machine}` = `[--machine NAME]`: a machine registered on that hub, via its proxy; `{at}` = `{remote} {machine}`.
 - `{serve}` = the [serve flags](#serve-flags).
 
 ## Verbs
@@ -30,7 +30,7 @@ fw hub doctor [--port N] [--json]  # exit 1 on a FAIL
 Sign-in, access, other hubs:
 
 ```bash
-fw hub open [--session S] {where}
+fw hub open [--session S] {at}
 fw hub url [--qr] {remote}
 fw hub token [--rotate]
 fw hub tls ca [--out FILE] [--der]
@@ -50,66 +50,67 @@ fw hub share revoke [ID|LABEL] [--all] [--session S] {remote}
 Sessions:
 
 ```bash
-fw hub ls [--label K[=V]]... [--needs] [--filter WORDS] [--json] {where}  # K=A|B: any of
-fw hub new WS [--kind shell|claude|codex] [--folder PATH|LABEL] [--name N] [--create] [--worktree TASK] [--base REF] [--json] {where} [-- ARGV...]
+fw hub ls [--label K[=V]]... [--needs] [--filter WORDS] [--json] {at}  # K=A|B: any of
+fw hub new WS [--kind shell|claude|codex] [--folder PATH|LABEL] [--name N] [--create] [--worktree TASK] [--base REF] [--json] {at} [-- ARGV...]
     [--prompt TEXT|-] [--model M] [--permission-mode P] [--approval A] [--sandbox S] [--template NAME]
     [--resume ID | --continue]  # agents: resume one of the folder's conversations (no --prompt, --worktree)
     [--account NAME]  # claude: that account's token, not the CLI login
     [--no-build-budget]  # outside the compile pool and test thread cap
     [--label K=V]...
-fw hub label SESSION [K=V]... [--unset K]... [--if V | --if-unset] [--json] {where}  # no K=V: print; exit 1 condition failed
+fw hub label SESSION [K=V]... [--unset K]... [--if V | --if-unset] [--json] {at}  # no K=V: print; exit 1 condition failed
 fw hub account ls [--json] [--state-dir DIR]
 fw hub account add NAME [--replace] [--state-dir DIR]  # `claude setup-token`'s token on stdin (no echo)
 fw hub account rm NAME [--state-dir DIR]
-fw hub conversations WS [--kind claude|codex] [--folder PATH|LABEL] [--limit N] [--json] {where}  # newest first
-fw hub template ls [WS] [--json] {where}
-fw hub template save WS NAME [--kind claude|codex] [--prompt TEXT|-] [--model M] [--permission-mode P] [--approval A] [--sandbox S] [--worktree] [--no-worktree] [--replace] [--edit] {where}
-fw hub template rm WS NAME {where}
-fw hub send SESSION TEXT|- [--enter] [--raw] {where}
-fw hub read SESSION [--source visible|recent] [--lines N] [--json] {where}
-fw hub wait SESSION --until done|blocked|idle|working|exit [--timeout SECS] [--changed] {where}
-fw hub wait --fleet FILTER [--after CURSOR] [--json] [--timeout SECS] {where}  # first match; prints its cursor
-fw hub attach [SESSION] [--prefix C-b] [--no-status] {where}
-fw hub kill SESSION [--rm] [--remove-worktree] [--force] {where}  # --rm forgets
-fw hub close SESSION [--remove-worktree] [--clean-build] [--report P] [--dry-run] [--json] {where}  # at rest
-fw hub change adopt PATH [--base B] [--session S] [--json] {where}
-fw hub change ls [--untracked] [--json] {where}
-fw hub change close ID [--remove-worktree] [--clean-build] [--report P] [--dry-run] [--json] {where}
-fw hub relaunch SESSION... [--update] [--wait] [--now] [--never|--auto] {where}  # running agent: next safe point
-fw hub relaunch --all [--update] [--kind K] [--wait] {where}
-fw hub explain [SESSION] [--file SCREEN.txt|-] [--kind claude|codex|shell] [--json] {where}
+fw hub conversations WS [--kind claude|codex] [--folder PATH|LABEL] [--limit N] [--json] {at}  # newest first
+fw hub template ls [WS] [--json] {at}
+fw hub template save WS NAME [--kind claude|codex] [--prompt TEXT|-] [--model M] [--permission-mode P] [--approval A] [--sandbox S] [--worktree] [--no-worktree] [--replace] [--edit] {at}
+fw hub template rm WS NAME {at}
+fw hub send SESSION TEXT|- [--enter] [--raw] {at}
+fw hub read SESSION [--source visible|recent] [--lines N] [--json] {at}
+fw hub wait SESSION --until done|blocked|idle|working|exit [--timeout SECS] [--changed] {at}
+fw hub wait --fleet FILTER [--after CURSOR] [--json] [--timeout SECS] {at}  # first match; prints its cursor
+fw hub attach [SESSION] [--prefix C-b] [--no-status] {at}
+fw hub kill SESSION [--rm] [--remove-worktree] [--force] {at}  # --rm forgets
+fw hub close SESSION [--remove-worktree] [--clean-build] [--report P] [--dry-run] [--json] {at}  # at rest
+fw hub change adopt PATH [--base B] [--session S] [--json] {at}
+fw hub change ls [--untracked] [--json] {at}
+fw hub change close ID [--remove-worktree] [--clean-build] [--report P] [--dry-run] [--json] {at}
+fw hub relaunch SESSION... [--update] [--wait] [--now] [--never|--auto] {at}  # running agent: next safe point
+fw hub relaunch --all [--update] [--kind K] [--wait] {at}
+fw hub explain [SESSION] [--file SCREEN.txt|-] [--kind claude|codex|shell] [--json] {at}
 fw hub import FILE.code-workspace... [--name N] [--update] [--json]
 ```
 
 Agent output:
 
 ```bash
-fw hub commands SESSION [--last] [--all] [--json] [--copy] [--limit N] {where}
-fw hub search QUERY [--regex] [--case] [--session S] [--workspace W] [--kind K]... [--source scrollback|transcript|commands]... [--limit N] [--per-session N] [--offset N] [--json] {where}  # 1: no hits
-fw hub activity [--since AGE|TIME|last-seen] [--until T] [--workspace W] [--session S] [--kind K]... [--limit N] [--json] {where}
-fw hub tail [--session S]... [--ws W]... [--state S]... [--label K[=V]]... [--kind K]... [--after CURSOR|now] [--follow|-f] [--limit N] [--host HUB_ID] [--json] {where}
-fw hub fleet [SESSION [--turns [N]]] [--status STATUS]... [--label K[=V]]... [--hours N] [--host HUB_ID] [--limit N] [--batch KEY | --all | --lanes | --work] [--json] {where}
-fw hub inbox [--hours N] [--host HUB_ID] [--json] {where}  # handoffs, blocked, asking sessions
-fw hub continue SESSION [--handoff ID] [--name NAME] [--prompt TEXT|-] [--another] [--json] {where}  # linked successor (default: pending handoff)
-fw hub starts SESSION [--policy ask|allowed|off|default] [--start ID | --decline ID] [--json] {where}
-fw hub ends SESSION [--approve ID | --decline ID | --cancel] [--json] {where}  # --cancel: its own end
-fw hub holds [--kind K] [--answer A HOLD|N... [--except ID[=A]]...] [--snooze MIN HOLD|N...] [--json] {where}  # N: group number
-fw hub needs [--json] {where}
-fw hub needs answer N|ID [--recommended] [--answer Q=V]... [--note T] [--text T] [--approve|--decline] [--json] {where}
-fw hub decisions [--kind K] [--session S] [--since AGE|TIME] [--limit N] [--json] {where}
-fw hub map [WORKSPACE] [--folder N] [--all] [--json] {where}
+fw hub commands SESSION [--last] [--all] [--json] [--copy] [--limit N] {at}
+fw hub search QUERY [--regex] [--case] [--session S] [--workspace W] [--kind K]... [--source scrollback|transcript|commands]... [--limit N] [--per-session N] [--offset N] [--json] {at}  # 1: no hits
+fw hub activity [--since AGE|TIME|last-seen] [--until T] [--workspace W] [--session S] [--kind K]... [--limit N] [--json] {at}
+fw hub tail [--session S]... [--ws W]... [--state S]... [--label K[=V]]... [--kind K]... [--after CURSOR|now] [--follow|-f] [--limit N] [--host HUB_ID] [--json] {at}
+fw hub fleet [SESSION [--turns [N]]] [--status STATUS]... [--label K[=V]]... [--hours N] [--host HUB_ID] [--limit N] [--batch KEY | --all | --lanes | --work] [--json] {at}
+fw hub inbox [--hours N] [--host HUB_ID] [--json] {at}  # handoffs, blocked, asking sessions
+fw hub continue SESSION [--handoff ID] [--name NAME] [--prompt TEXT|-] [--another] [--json] {at}  # linked successor (default: pending handoff)
+fw hub starts SESSION [--policy ask|allowed|off|default] [--start ID | --decline ID] [--json] {at}
+fw hub ends SESSION [--approve ID | --decline ID | --cancel] [--json] {at}  # --cancel: its own end
+fw hub holds [--kind K] [--answer A HOLD|N... [--except ID[=A]]...] [--snooze MIN HOLD|N...] [--json] {at}  # N: group number
+fw hub needs [--json] {at}
+fw hub needs answer N|ID [--recommended] [--answer Q=V]... [--note T] [--text T] [--approve|--decline] [--json] {at}
+fw hub decisions [--kind K] [--session S] [--since AGE|TIME] [--limit N] [--json] {at}
+fw hub map [WORKSPACE] [--folder N] [--all] [--json] {at}
 fw hub map --replay N [--dir DIR] [--json]  # the last N commits; 1: off the map
 fw hub map --diff BASE [--dir DIR] [--json]  # since BASE; 1: a new import cycle
-fw hub insights [--hours N] [--project NAME] [--host HUB_ID] [--json] {where}
-fw hub budget [--json] {where}  # build slots by session; machine pressure; disks; other hubs
-fw hub sweep [--dry-run] [--all] [--json] {where}  # delete idle build output
+fw hub velocity [--workspace W] [--folder N] [--days N] [--json] {at}
+fw hub insights [--hours N] [--project NAME] [--host HUB_ID] [--json] {at}
+fw hub budget [--json] {at}  # build slots by session; machine pressure; disks; other hubs
+fw hub sweep [--dry-run] [--all] [--json] {at}  # delete idle build output
 fw hub sweep --keep PATH [--until TIME]  # write PATH/.fw-keep-build
-fw hub artifacts ls [DIR] [--json] {where}  # largest first; DIR: its contents
-fw hub artifacts rm DIR... [--scratch | --path SUBPATH...] [--json] {where}  # live: --scratch only; --path: one ended DIR, confined
+fw hub artifacts ls [DIR] [--json] {at}  # largest first; DIR: its contents
+fw hub artifacts rm DIR... [--scratch | --path SUBPATH...] [--json] {at}  # live: --scratch only; --path: one ended DIR, confined
 fw hub capture install [--settings FILE]  # outside runs report
 fw hub capture uninstall [--settings FILE]
 fw hub capture status [--settings FILE]
-fw hub digest [--since AGE|TIME] [--send] [--json] {where}  # a preview unless --send
+fw hub digest [--since AGE|TIME] [--send] [--json] {at}  # a preview unless --send
 fw hub record start SESSION [--json] {remote}
 fw hub record stop SESSION [--json] {remote}
 fw hub record ls [--json] {remote}
@@ -120,26 +121,26 @@ fw hub record rm NAME {remote}
 Git and agents together:
 
 ```bash
-fw hub review SESSION [--base REF] [--diff PATH] [--scope committed|staged|unstaged|untracked] [--json] {where}
-fw hub merge SESSION [--yes|-y] [--rebase] [--remove-worktree] [--abort-rebase] [--include-suspects] [--json] {where}
-fw hub pr SESSION [--refresh] [--json] {where}
-fw hub pr log SESSION CHECK [--json] {where}
-fw hub pr fix-ci SESSION [--check NAME] [--yes|-y] [--json] {where}
-fw hub pr rerun SESSION [--yes|-y] [--json] {where}
-fw hub pr ready SESSION [--yes|-y] [--json] {where}
-fw hub pr merge SESSION [--yes|-y] [--force NUMBER] [--json] {where}
-fw hub handoff FROM TO (--selection-file F|- | --diff [--path P] [--base REF] | --last-command | --output | --command SEQ | --message N) [--to-machine M] [--max-bytes N] [--edit] [--dry-run] [--json] {where}
-fw hub ask-review SESSION [--kind claude|codex] [--base REF] [--model M] [--dry-run] [--findings] [--send-findings] [--json] {where}
-fw hub fanout new WS (--prompt TEXT|- --grader [name=]CMD... | --from-task ID) --agent KIND[:MODEL]... [--folder F] [--base BRANCH] [--name N] [--timeout SECS] [--protect PATH]... [--permission-mode M] [--approval A] [--sandbox S] [--no-commit-instruction] [--json] {where}
-fw hub fanout ls [--json] {where}
-fw hub fanout show FANOUT [--verbose|-v] [--json] {where}
-fw hub fanout wait FANOUT [--timeout SECS] [--json] {where}
-fw hub fanout grade FANOUT CAND {where}
-fw hub fanout fix FANOUT CAND [--yes|-y] [--json] {where}
-fw hub fanout pick FANOUT CAND [--yes|-y] [--rebase] [--include-suspects] [--json] {where}
-fw hub fanout promote FANOUT [--task-id ID] [--phase NAME] [--goal TEXT] [--reference CAND|none] [--yes|-y] [--json] {where}
-fw hub fanout cleanup FANOUT [CAND...] [--stop-only] [--force] [--yes|-y] [--json] {where}
-fw hub fanout rm FANOUT {where}
+fw hub review SESSION [--base REF] [--diff PATH] [--scope committed|staged|unstaged|untracked] [--json] {at}
+fw hub merge SESSION [--yes|-y] [--rebase] [--remove-worktree] [--abort-rebase] [--include-suspects] [--json] {at}
+fw hub pr SESSION [--refresh] [--json] {at}
+fw hub pr log SESSION CHECK [--json] {at}
+fw hub pr fix-ci SESSION [--check NAME] [--yes|-y] [--json] {at}
+fw hub pr rerun SESSION [--yes|-y] [--json] {at}
+fw hub pr ready SESSION [--yes|-y] [--json] {at}
+fw hub pr merge SESSION [--yes|-y] [--force NUMBER] [--json] {at}
+fw hub handoff FROM TO (--selection-file F|- | --diff [--path P] [--base REF] | --last-command | --output | --command SEQ | --message N) [--to-machine M] [--max-bytes N] [--edit] [--dry-run] [--json] {at}
+fw hub ask-review SESSION [--kind claude|codex] [--base REF] [--model M] [--dry-run] [--findings] [--send-findings] [--json] {at}
+fw hub fanout new WS (--prompt TEXT|- --grader [name=]CMD... | --from-task ID) --agent KIND[:MODEL]... [--folder F] [--base BRANCH] [--name N] [--timeout SECS] [--protect PATH]... [--permission-mode M] [--approval A] [--sandbox S] [--no-commit-instruction] [--json] {at}
+fw hub fanout ls [--json] {at}
+fw hub fanout show FANOUT [--verbose|-v] [--json] {at}
+fw hub fanout wait FANOUT [--timeout SECS] [--json] {at}
+fw hub fanout grade FANOUT CAND {at}
+fw hub fanout fix FANOUT CAND [--yes|-y] [--json] {at}
+fw hub fanout pick FANOUT CAND [--yes|-y] [--rebase] [--include-suspects] [--json] {at}
+fw hub fanout promote FANOUT [--task-id ID] [--phase NAME] [--goal TEXT] [--reference CAND|none] [--yes|-y] [--json] {at}
+fw hub fanout cleanup FANOUT [CAND...] [--stop-only] [--force] [--yes|-y] [--json] {at}
+fw hub fanout rm FANOUT {at}
 ```
 
 Settings and hooks:
@@ -162,49 +163,49 @@ fw hub perms codex FOLDER|SESSION trust_level|approval_policy|sandbox_mode VALUE
 Prompt queues; `ITEM` = a position (1 = next) or an id prefix:
 
 ```bash
-fw hub queue add SESSION TEXT|- [--when done|idle|blocked-cleared] [--topic T] [--json] {where}
-fw hub queue ls [SESSION] [--json] {where}
-fw hub queue rm SESSION ITEM [--json] {where}
-fw hub queue clear SESSION [--all] [--json] {where}
-fw hub queue move SESSION ITEM POS [--json] {where}
-fw hub queue pause SESSION [--json] {where}
-fw hub queue resume SESSION [--json] {where}
-fw hub watch add SESSION (--on FILTER | --at TIME | --every SPAN | --check CMD [--check-on WHEN]) --prompt TEXT|- [--window SECS] [--pace SECS] [--after CURSOR] [--json] {where}
-fw hub watch ls [SESSION] [--json] {where}
-fw hub watch edit WATCH PROMPT|- [--json] {where}  # new prompt; the rest stays
-fw hub watch rm WATCH [--json] {where}  # a prompt it queued stays
-fw hub watch run WATCH [--json] {where}
-fw hub loop new NAME --goal TEXT|- [--workspace W] [--folder N] [--check ID=CMD]... [--held-out ID=CMD]... [--form ID=CMD]... [--iterations N] [--quota PCT] [--stall N] [--minutes MIN] [--kind K] [--model M] [--permission-mode M] [--account A] [--start] [--json] {where}
-fw hub loop edit LOOP [--check ID=CMD]... [--held-out ID=CMD]... [--form ID=CMD]... [--iterations N] [--quota PCT] [--stall N] [--minutes MIN] [--json] {where}  # a check: new oracle
-fw hub loop ls [--json] {where}
-fw hub loop show LOOP [--json] {where}  # ledger
-fw hub loop start LOOP [--json] {where}
-fw hub loop pause LOOP [--json] {where}
-fw hub loop stop LOOP [--json] {where}
-fw hub loop rm LOOP [--json] {where}
-fw hub loop note LOOP TEXT|- [--json] {where}
-fw hub lease acquire RESOURCE [--shared] [--ttl SPAN] [--wait SPAN] [--note T] [--json] {where}
-fw hub lease run RESOURCE [--shared] [--ttl SPAN] [--wait SPAN] [--note T] [--or-flock PATH] {where} -- CMD...
-fw hub lease release LEASE|RESOURCE [--json] {where}
-fw hub lease ls [RESOURCE] [--json] {where}
-fw hub lease break LEASE [--json] {where}
-fw hub verdict record BASE..HEAD --verdict V [--repo P] [--findings high=1,..] [--report P] [--follow-up-of ID] [--reviewer L] [--note T] [--json] {where}
-fw hub verdict ls [--repo P] [--sha SHA] [--limit N] [--json] {where}
-fw hub verdict check BASE..HEAD [--repo P] [--patch-equivalent] [--json] {where}  # exit 1: uncovered
-fw hub verdict retract ID --reason T [--json] {where}
-fw hub broadcast [TARGET]... TEXT|- [--label K[=V]]... [--header] [--json] {where}  # exit 1: any refused
+fw hub queue add SESSION TEXT|- [--when done|idle|blocked-cleared] [--topic T] [--json] {at}
+fw hub queue ls [SESSION] [--json] {at}
+fw hub queue rm SESSION ITEM [--json] {at}
+fw hub queue clear SESSION [--all] [--json] {at}
+fw hub queue move SESSION ITEM POS [--json] {at}
+fw hub queue pause SESSION [--json] {at}
+fw hub queue resume SESSION [--json] {at}
+fw hub watch add SESSION (--on FILTER | --at TIME | --every SPAN | --check CMD [--check-on WHEN]) --prompt TEXT|- [--window SECS] [--pace SECS] [--after CURSOR] [--json] {at}
+fw hub watch ls [SESSION] [--json] {at}
+fw hub watch edit WATCH PROMPT|- [--json] {at}  # new prompt; the rest stays
+fw hub watch rm WATCH [--json] {at}  # a prompt it queued stays
+fw hub watch run WATCH [--json] {at}
+fw hub loop new NAME --goal TEXT|- [--workspace W] [--folder N] [--check ID=CMD]... [--held-out ID=CMD]... [--form ID=CMD]... [--iterations N] [--quota PCT] [--stall N] [--minutes MIN] [--kind K] [--model M] [--permission-mode M] [--account A] [--start] [--json] {at}
+fw hub loop edit LOOP [--check ID=CMD]... [--held-out ID=CMD]... [--form ID=CMD]... [--iterations N] [--quota PCT] [--stall N] [--minutes MIN] [--json] {at}  # a check: new oracle
+fw hub loop ls [--json] {at}
+fw hub loop show LOOP [--json] {at}  # ledger
+fw hub loop start LOOP [--json] {at}
+fw hub loop pause LOOP [--json] {at}
+fw hub loop stop LOOP [--json] {at}
+fw hub loop rm LOOP [--json] {at}
+fw hub loop note LOOP TEXT|- [--json] {at}
+fw hub lease acquire RESOURCE [--shared] [--ttl SPAN] [--wait SPAN] [--note T] [--json] {at}
+fw hub lease run RESOURCE [--shared] [--ttl SPAN] [--wait SPAN] [--note T] [--or-flock PATH] {at} -- CMD...
+fw hub lease release LEASE|RESOURCE [--json] {at}
+fw hub lease ls [RESOURCE] [--json] {at}
+fw hub lease break LEASE [--json] {at}
+fw hub verdict record BASE..HEAD --verdict V [--repo P] [--findings high=1,..] [--report P] [--follow-up-of ID] [--reviewer L] [--note T] [--json] {at}
+fw hub verdict ls [--repo P] [--sha SHA] [--limit N] [--json] {at}
+fw hub verdict check BASE..HEAD [--repo P] [--patch-equivalent] [--json] {at}  # exit 1: uncovered
+fw hub verdict retract ID --reason T [--json] {at}
+fw hub broadcast [TARGET]... TEXT|- [--label K[=V]]... [--header] [--json] {at}  # exit 1: any refused
 ```
 
 A folder's autopilot (`start`, `approve`, `deny` ask; `--yes` skips):
 
 ```bash
-fw hub autopilot FOLDER status [--json] {where}
-fw hub autopilot FOLDER start [--workspace ID] [--yes|-y] [--json] {where}
-fw hub autopilot FOLDER stop [--json] {where}  # Ctrl-C
-fw hub autopilot FOLDER pause [--json] {where}
-fw hub autopilot FOLDER resume [--json] {where}
-fw hub autopilot FOLDER approve RUN [--gate N] [--attempt N] [--yes] [--json] {where}
-fw hub autopilot FOLDER deny RUN [--feedback TEXT] [--gate N] [--attempt N] [--yes] [--json] {where}
+fw hub autopilot FOLDER status [--json] {at}
+fw hub autopilot FOLDER start [--workspace ID] [--yes|-y] [--json] {at}
+fw hub autopilot FOLDER stop [--json] {at}  # Ctrl-C
+fw hub autopilot FOLDER pause [--json] {at}
+fw hub autopilot FOLDER resume [--json] {at}
+fw hub autopilot FOLDER approve RUN [--gate N] [--attempt N] [--yes] [--json] {at}
+fw hub autopilot FOLDER deny RUN [--feedback TEXT] [--gate N] [--attempt N] [--yes] [--json] {at}
 ```
 
 ### Verb notes

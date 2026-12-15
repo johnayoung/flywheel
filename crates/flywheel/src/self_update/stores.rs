@@ -203,11 +203,49 @@ pub fn list_backups(dir: &Path) -> Vec<PathBuf> {
     names.into_iter().map(|n| dir.join(n)).collect()
 }
 
+const LEGACY_PREFIX: &str = "flywheel.sqlite.pre-upgrade-";
+
+fn legacy_stamp(name: &str) -> Option<&str> {
+    let stamp = name.strip_prefix(LEGACY_PREFIX)?;
+    (stamp.len() == 16 && chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%SZ").is_ok())
+        .then_some(stamp)
+}
+
+fn prunable(dir: &Path) -> Vec<(String, PathBuf, bool)> {
+    let mut all: Vec<(String, PathBuf, bool)> = list_backups(dir)
+        .into_iter()
+        .map(|p| {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            (name[..16].to_owned(), p.clone(), false)
+        })
+        .collect();
+    if let Some(project) = dir.parent()
+        && let Ok(entries) = std::fs::read_dir(project)
+    {
+        for entry in entries.filter_map(Result::ok) {
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(stamp) = legacy_stamp(&name) {
+                all.push((stamp.to_owned(), entry.path(), true));
+            }
+        }
+    }
+    all.sort();
+    all
+}
+
 fn prune(dir: &Path) -> Result<(), String> {
-    let all = list_backups(dir);
+    let all = prunable(dir);
     let excess = all.len().saturating_sub(BACKUPS_KEPT);
-    for old in &all[..excess] {
+    for (_, old, legacy) in &all[..excess] {
         std::fs::remove_file(old).map_err(|e| format!("cannot prune {}: {e}", old.display()))?;
+        if *legacy {
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let _ = std::fs::remove_file(sidecar(old, suffix));
+            }
+        }
     }
     Ok(())
 }
@@ -424,5 +462,74 @@ mod tests {
         assert_eq!(left.len(), BACKUPS_KEPT);
         assert_eq!(left[0], "20261112T000000Z-run14-orch9.sqlite");
         assert!(dir.path().join("keep-me.txt").exists());
+    }
+
+    #[test]
+    fn prune_counts_legacy_pre_upgrade_copies_in_the_same_keep_n() {
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().join("backups");
+        std::fs::create_dir_all(&dir).unwrap();
+        for day in 1..=3 {
+            let name = format!("flywheel.sqlite.pre-upgrade-2026110{day}T000000Z");
+            std::fs::write(project.path().join(name), b"x").unwrap();
+        }
+        std::fs::write(
+            project
+                .path()
+                .join("flywheel.sqlite.pre-upgrade-20261101T000000Z-wal"),
+            b"x",
+        )
+        .unwrap();
+        for day in 0..4 {
+            let name = format!("2026111{day}T000000Z-run14-orch9.sqlite");
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::fs::write(project.path().join("flywheel.sqlite"), b"live").unwrap();
+        std::fs::write(
+            project.path().join("flywheel.sqlite.pre-upgrade-junk"),
+            b"x",
+        )
+        .unwrap();
+        prune(&dir).unwrap();
+        let left: Vec<String> = prunable(&dir)
+            .into_iter()
+            .map(|(stamp, _, _)| stamp)
+            .collect();
+        assert_eq!(
+            left,
+            [
+                "20261103T000000Z",
+                "20261110T000000Z",
+                "20261111T000000Z",
+                "20261112T000000Z",
+                "20261113T000000Z"
+            ]
+        );
+        assert!(
+            !project
+                .path()
+                .join("flywheel.sqlite.pre-upgrade-20261101T000000Z")
+                .exists()
+        );
+        assert!(
+            !project
+                .path()
+                .join("flywheel.sqlite.pre-upgrade-20261102T000000Z")
+                .exists()
+        );
+        assert!(
+            !project
+                .path()
+                .join("flywheel.sqlite.pre-upgrade-20261101T000000Z-wal")
+                .exists()
+        );
+        assert!(project.path().join("flywheel.sqlite").exists());
+        assert!(
+            project
+                .path()
+                .join("flywheel.sqlite.pre-upgrade-junk")
+                .exists()
+        );
+        assert_eq!(list_backups(&dir).len(), 4);
     }
 }

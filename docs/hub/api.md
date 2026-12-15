@@ -4,7 +4,7 @@ Routes (`docs_drift.rs`: those mounted), WebSockets, plugins. Front door: [hub](
 
 ## Conventions
 
-- JSON under `/api`: `Authorization: Bearer <token>`, login cookie, or peer credential ([hub-security](security.md#auth)).
+- JSON under `/api`: `Authorization: Bearer <token>`, login cookie or peer credential ([hub-security](security.md#auth)).
 - Errors `{"error"}`: 400 malformed, 404 unknown, 405 method, 409 refused by state, 422 bad JSON shape. `cols`/`rows` 0: 120x32.
 - Full responses: a verb's `--json`.
 
@@ -12,9 +12,9 @@ Routes (`docs_drift.rs`: those mounted), WebSockets, plugins. Front door: [hub](
 
 | Method | Path | |
 |---|---|---|
-| GET / POST | `/api/workspaces` | list (with `templates`) / create `{"name","folders"}` |
-| GET / PATCH / DELETE | `/api/workspaces/{id}` | PATCH `name` / `folders`; 409 a running session's folder / sessions running |
-| GET / PUT | `/api/workspaces/{id}/layout` | `{"rev","tabs":[{"id","name","root"}]}`; node `{"type":"pane","id","session"?}` or `{"type":"split","dir":"right\|down","ratio","a","b"}`; PUT -> `rev`+1; 409 stale; 400 invalid (ratio 0.05..0.95, 12 tabs) |
+| GET/POST | `/api/workspaces` | list (with `templates`) / create `{"name","folders"}` |
+| GET/PATCH/DELETE | `/api/workspaces/{id}` | PATCH `name` / `folders`; 409 a running session's folder / sessions running |
+| GET/PUT | `/api/workspaces/{id}/layout` | `{"rev","tabs":[{"id","name","root"}]}`; node `{"type":"pane","id","session"?}` or `{"type":"split","dir":"right\|down","ratio","a","b"}`; PUT -> `rev`+1; 409 stale; 400 invalid (ratio 0.05..0.95, 12 tabs) |
 | POST | `/api/workspaces/import` | `{"path","name"?,"update"?}` (hub-side file): 201 / 200 updated / 409 taken |
 | GET | `/api/code-workspaces[?root=]` | `.code-workspace` files under `--import-root` |
 | GET | `/api/folders/check?path=` | `ok`, `git` / `error` |
@@ -31,8 +31,8 @@ Routes (`docs_drift.rs`: those mounted), WebSockets, plugins. Front door: [hub](
 
 | Method | Path | |
 |---|---|---|
-| GET / POST | `/api/sessions[?workspace_id=&label=]` | list / create `{"workspace_id","folder"?,"kind"?,"command"?:[argv],"worktree"?:{"task","base"?},"prompt"?,"labels"?,"build_budget"?:false,...}`; an agent's start under `ask`: 202 `{"waiting","opened_by"}` |
-| GET / PATCH / DELETE | `/api/sessions/{id}` | PATCH `{"name"}`; DELETE kills, forgets (204; `?remove_worktree=true[&force=true]`) |
+| GET/POST | `/api/sessions[?workspace_id=&label=]` | list / create `{"workspace_id","folder"?,"kind"?,"command"?:[argv],"worktree"?:{"task","base"?},"prompt"?,"labels"?,"build_budget"?:false,...}`; an agent's start under `ask`: 202 `{"waiting","opened_by"}` |
+| GET/PATCH/DELETE | `/api/sessions/{id}` | PATCH `{"name"}`; DELETE kills, forgets (204; `?remove_worktree=true[&force=true]`) |
 | POST | `/api/sessions/{id}/kill` | 202: SIGHUP (3 s: SIGKILL), kept |
 | GET | `/api/sessions/{id}/checklist` | close checklist |
 | POST | `/api/sessions/{id}/close` | `{"worktree"?,"build"?,"report"?,"dry_run"?}`; 409 not at rest |
@@ -45,10 +45,10 @@ Routes (`docs_drift.rs`: those mounted), WebSockets, plugins. Front door: [hub](
 | POST | `/api/sessions/relaunch-all` | `{"update"?,"kinds"?,"ids"?,"now"?}`: agents at their next safe point; `update`: `claude update` first |
 | POST | `/api/sessions/{id}/continue` | `{"handoff"?,"prompt"?,"name"?,"another"?}` (default: the pending one): linked successor, 201; 409 one runs |
 | DELETE | `/api/sessions/{id}/handoffs/{handoff}` | dismiss a pending one; 204 |
-| POST / DELETE | `/api/sessions/{id}/starts/{start}` | start `{"prompt"?,"name"?}` (201) / decline (204) a waiting start |
-| POST / DELETE | `/api/sessions/{id}/ends/{end}` | approve (200) / decline (204) an agent's end |
+| POST/DELETE | `/api/sessions/{id}/starts/{start}` | start `{"prompt"?,"name"?}` (201) / decline (204) a waiting start |
+| POST/DELETE | `/api/sessions/{id}/ends/{end}` | approve (200) / decline (204) an agent's end |
 | DELETE | `/api/sessions/{id}/ending` | call off its end |
-| GET / PATCH | `/api/sessions/{id}/labels` | `{"labels","state"}` / `{"labels":{k:v\|null},"if"?\|"if_unset"?}`; 409 condition failed |
+| GET/PATCH | `/api/sessions/{id}/labels` | `{"labels","state"}` / `{"labels":{k:v\|null},"if"?\|"if_unset"?}`; 409 condition failed |
 | PUT | `/api/sessions/{id}/start-policy` | `{"policy"}`: `ask` `allowed` `off` `default` |
 | PUT | `/api/sessions/{id}/owner` | `{"owner"}`: lead, `operator`, null |
 | GET | `/api/sessions/{id}/screen[?source=visible\|recent&lines=N]` | text: `visible` rows or `recent` lines (1..100000, 100); cursor, modes |
@@ -108,8 +108,8 @@ A session lists `agent` (`state`, `detail`, `since`, `questions`), `agent_sessio
 
 | Method | Path | |
 |---|---|---|
-| GET / POST | `/api/fanouts` | list / launch `{"workspace_id","prompt","candidates":[{"kind","model"?,...}],"graders":[CMD\|{"run","name"?}],"base"?,"protect"?,"from_task"?,...}` -> 201 |
-| GET / DELETE | `/api/fanouts/{id}` | the ranked board / forget it (204; sessions, worktrees kept) |
+| GET/POST | `/api/fanouts` | list / launch `{"workspace_id","prompt","candidates":[{"kind","model"?,...}],"graders":[CMD\|{"run","name"?}],"base"?,"protect"?,"from_task"?,...}` -> 201 |
+| GET/DELETE | `/api/fanouts/{id}` | the ranked board / forget it (204; sessions, worktrees kept) |
 | POST | `/api/fanouts/{id}/grade` | `{"candidate"}` -> 202 |
 | POST | `/api/fanouts/{id}/fix` | `{"candidate","dry_run"?}` |
 | POST | `/api/fanouts/{id}/pick` | `{"candidate","include_suspects"?}`, two-step (plan: `merge`, `losers`) |
@@ -142,12 +142,12 @@ Fan-outs off: 503.
 
 | Method | Path | |
 |---|---|---|
-| GET / POST / DELETE | `/api/shares[?session=]` | list / mint `{"session_id","expires_in"?,"name"?}` -> 201 `{"credential","path"}` (once) / revoke all (of `session`) |
+| GET/POST/DELETE | `/api/shares[?session=]` | list / mint `{"session_id","expires_in"?,"name"?}` -> 201 `{"credential","path"}` (once) / revoke all (of `session`) |
 | DELETE | `/api/shares/{which}` | id or label; views close |
 | POST | `/api/sessions/{id}/record/start` | 201 started, 200 already; 409 not running |
 | POST | `/api/sessions/{id}/record/stop` | 409 not recording |
 | GET | `/api/recordings` | `limits`, `total_bytes`, recordings, newest first |
-| GET / DELETE | `/api/recordings/{name}` | the `.cast` (`application/x-asciicast`) / 204 (409 active) |
+| GET/DELETE | `/api/recordings/{name}` | the `.cast` (`application/x-asciicast`) / 204 (409 active) |
 
 ## Activity
 
@@ -162,13 +162,13 @@ Fan-outs off: 503.
 | PUT | `/api/digest/config` | `{"times"?,"timezone"?,"channels"?,"quiet_if_empty"?,"rev"?}` (omitted: kept; `timezone:""`: system) -> rewrites hub.toml `[digest]`; 422; 409 stale `rev` |
 | GET | `/api/digests/{id}` | one of the last 14 |
 
-Times: RFC 3339, unix ms, an age (`90m`), `last-seen`. `ws`, `session`: id, prefix, or name. `kind`: comma list (`review` = `review.*`); also `turn.finished`, `commands.suggested`, `usage`, `plugin.ran`, `hub.stopped`, `build.swept`, `build.sweep_short`. A peer or `machines=none`: this hub alone.
+Times: RFC 3339, unix ms, an age (`90m`), `last-seen`. `ws`, `session`: id, prefix or name. `kind`: comma list (`review` = `review.*`); also `turn.finished`, `commands.suggested`, `usage`, `plugin.ran`, `hub.stopped`, `build.swept`, `build.sweep_short`. A peer or `machines=none`: this hub alone.
 
 ## Settings, config, plugins, notify, TLS
 
 | Method | Path | |
 |---|---|---|
-| GET / PUT | `/api/settings` | `{"rev","values","keys"}`; PUT `{"rev","values"?:{id: value\|null},"keys"?:{action: [keys]\|null}}` (`null` resets); 409 stale; 422 `{"errors"}` |
+| GET/PUT | `/api/settings` | `{"rev","values","keys"}`; PUT `{"rev","values"?:{id: value\|null},"keys"?:{action: [keys]\|null}}` (`null` resets); 409 stale; 422 `{"errors"}` |
 | POST | `/api/settings/keys/check` | `{"keys"}` -> `{"errors","warnings"}` |
 | GET | `/api/config` | as `fw hub config show --json` |
 | GET | `/api/plugins` | per plugin: enabled, valid, error, events, actions |
@@ -198,10 +198,10 @@ Behaviour: [hub-workflows](workflows.md#permissions). `?folder=` (absolute, in a
 | POST | `/api/login-codes` | `{"code","expires_in":300}` for `/login?code=` |
 | POST | `/api/token/rotate` | 204 (as `fw hub token --rotate`) |
 | GET | `/api/whoami` | `scope` (`full` / `peer`), version, host, `hub_id` |
-| GET / POST | `/api/peers` | list / `{"name"}` -> 201 `{"peer","credential"}` |
+| GET/POST | `/api/peers` | list / `{"name"}` -> 201 `{"peer","credential"}` |
 | DELETE | `/api/peers/{which}` | revoke (id or name) |
 | DELETE | `/api/peer` | a peer credential revokes itself |
-| GET / POST | `/api/machines` | list (link `status`) / `{"name","url","credential"\|"token","fingerprint"?,"replace"?}` -> 201 (200 `replace`) |
+| GET/POST | `/api/machines` | list (link `status`) / `{"name","url","credential"\|"token","fingerprint"?,"replace"?}` -> 201 (200 `replace`) |
 | DELETE | `/api/machines/{name}` | also asks it to revoke the peer |
 | POST | `/api/machines/{name}/test` | ok, latency, its `whoami` or error |
 | any | `/m/{name}/{*rest}` | proxy to machine `name`'s API and sockets |
@@ -209,7 +209,7 @@ Behaviour: [hub-workflows](workflows.md#permissions). `?folder=` (absolute, in a
 | GET | `/api/budget` | `budget --json` |
 | POST | `/api/sweep` | `{"all"?,"dry_run"?}`: `sweep --json` |
 | GET | `/api/artifacts` | `artifacts ls --json` |
-| GET / DELETE | `/api/artifacts/{id}[?scratch=\|path=]` | `artifacts ls DIR` / `rm` |
+| GET/DELETE | `/api/artifacts/{id}[?scratch=\|path=]` | `artifacts ls DIR` / `rm` |
 | GET | `/api/log` | `after`, `filter`, `session`, `ws`, `state`, `kind`, `label`, `host`, `limit`, `wait` (s) -> `events` (`cursor`, `kind`, `state`?, `body`), `cursor`, `more`; 400 foreign cursor |
 
 ## Pages (no `/api`)
@@ -217,7 +217,7 @@ Behaviour: [hub-workflows](workflows.md#permissions). `?folder=` (absolute, in a
 | Method | Path | |
 |---|---|---|
 | GET | `/` | app or sign-in |
-| GET / POST | `/login` | `?code=` / `?token=` / form: cookie, then `/` |
+| GET/POST | `/login` | `?code=` / `?token=` / form: cookie, then `/` |
 | POST | `/logout` | ends this login, closes its sockets (4002) |
 | GET | `/healthz` | `ok` (no credential) |
 | GET | `/assets/{*path}` | UI assets (some public) |
@@ -281,9 +281,9 @@ See [hub-workflows](workflows.md#fleet-and-work).
 | GET | `/api/telemetry/sessions/{id}[?host=]` | `session`: its snapshot, `work` tree, `plans`; 404 before any event |
 | GET | `/api/telemetry/sessions/{id}/events[?host=&after=&limit=&newest=1]` | `events` by `seq`; calls: `station` |
 | GET | `/api/telemetry/sessions/{id}/turns[?host=&limit=]` | `turns`, newest first, folded |
-| POST | `/api/telemetry/batch` | another hub's events, NDJSON (or deflate) -> `received`, `accepted` |
+| POST | `/api/telemetry/batch` | another hub's events, NDJSON (or `Content-Encoding: deflate`) -> `received`, `accepted` |
 | POST | `/api/telemetry/hook` | a Claude Code hook; no login: `x-flywheel-session`, `x-flywheel-secret` |
-| POST | `/api/telemetry/mcp` | agent tools (MCP over http); same headers |
+| POST | `/api/telemetry/mcp` | agent tools (MCP over http; [hub-workflows](workflows.md#fleet-and-work)); same headers |
 | POST | `/api/telemetry/capture` | an outside run's hook: `x-flywheel-capture`; session, `-batch`, `-budget` headers |
 
 Event: `{"host","session","seq","ts","agent"?,"work"?,"item"?,"kind","body"}` (`work`: turn or subagent; `item`: plan item).
@@ -300,7 +300,7 @@ Kinds: `session.started`, `session.continued`, `session.end_requested`, `session
 | `type` | Other fields | When |
 |---|---|---|
 | `snapshot` | `"sessions":{id:status},"workspaces":{id:rollup},"graded":[id],"fanouts":{ws:n},"cursor"` | on connect, a fan-out change |
-| `resumed` / `cursor` | `"cursor"` | a resume or catch-up is done / every 2 s at most |
+| `resumed` / `cursor` | `"cursor"` | a resume or catch-up is done / at most every 2 s |
 | `status` | `"session_id","status"\|null,"workspace_id","workspace_status"` | per change, as this client sees it |
 | `sessions` | | sessions, workspaces, viewers changed: re-list (250 ms apart at most) |
 | `usage` | the session's usage | changed |
@@ -373,9 +373,9 @@ Manifest: [hub-reference](reference.md#plugintoml).
 |---|---|---|
 | GET | `/api/holds[?kind=]` | `groups`: `kind`, `cause`, `holds`, `previous`?; `snoozed` |
 | POST | `/api/holds/answer` | `{"holds","answer","overrides"?:{id:answer\|"skip"}}` -> `batch`, `results`; not peers |
-| POST | `/api/holds/snooze` | `{"holds","minutes"}` (0 wakes; at most 10080) -> `until`; not peers |
+| POST | `/api/holds/snooze` | `{"holds","minutes"}` (0 wakes; max 10080) -> `until`; not peers |
 | GET | `/api/decisions[?kind=&session=&since=MS&limit=]` | newest first |
-| GET / POST | `/api/specs` | list / start `{"request","folder","kind"?}` -> 201 `session`; poster: credential |
+| GET/POST | `/api/specs` | list / start `{"request","folder","kind"?}` -> 201 `session`; poster: credential |
 | GET | `/api/specs/{id}` | `spec` (`posted_by`), `batches`, `questions`, `draft`, `draft_reviews`, `session`, `tasks`, `built` |
 | POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve` `{"confirm":N}`, `resume`, `retry`, `withdraw`, `reopen` (409 after a builder); not peers |
 
@@ -386,22 +386,22 @@ Behaviour: [hub-workflows](workflows.md#prompt-queue). `{item}`: id prefix (4+) 
 | Method | Path | |
 |---|---|---|
 | GET | `/api/queues` | every session's queue |
-| GET / POST | `/api/watches[?session=]` | list/arm `{"owner","filter"\|"at"\|"every"\|"check","check_on"?,"prompt","window_secs"?,"pace_secs"?,"after"?}` -> 201; 400 non-agent; 409 >20/owner, >2000/hub |
-| PATCH / DELETE | `/api/watches/{id}` | `{"prompt"}` / disarm (4+ prefix) |
+| GET/POST | `/api/watches[?session=]` | list/arm `{"owner","filter"\|"at"\|"every"\|"check","check_on"?,"prompt","window_secs"?,"pace_secs"?,"after"?}` -> 201; 400 non-agent; 409 >20/owner, >2000/hub |
+| PATCH/DELETE | `/api/watches/{id}` | `{"prompt"}` / disarm (4+ prefix) |
 | POST | `/api/watches/{id}/run` | time/check watch due now |
-| GET / POST | `/api/loops` | list / `{"name","goal","workspace_id","checks":[{"id","command","kind"?,"held_out"?}],"stops"?,"start"?,...}` -> 201 |
-| GET / PATCH / DELETE | `/api/loops/{id}` | one / `{"stops"?,"checks"?}` / forget (409 mid-iteration) |
+| GET/POST | `/api/loops` | list / `{"name","goal","workspace_id","checks":[{"id","command","kind"?,"held_out"?}],"stops"?,"start"?,...}` -> 201 |
+| GET/PATCH/DELETE | `/api/loops/{id}` | one / `{"stops"?,"checks"?}` / forget (409 mid-iteration) |
 | POST | `/api/loops/{id}/{action}` | `start`, `pause`, `stop` |
 | PUT | `/api/loops/{id}/note` | `{"note"}` for the next iteration |
-| GET / POST | `/api/leases[?resource=]` | ask `{"resource","mode"?,"ttl_secs"?,"wait_secs"?,"note"?,"holder"?}`: 202 waiting, 409 busy |
-| GET / DELETE | `/api/leases/waiters/{id}[?wait=]` | collect (202: waiting) / cancel |
+| GET/POST | `/api/leases[?resource=]` | ask `{"resource","mode"?,"ttl_secs"?,"wait_secs"?,"note"?,"holder"?}`: 202 waiting, 409 busy |
+| GET/DELETE | `/api/leases/waiters/{id}[?wait=]` | collect (202: waiting) / cancel |
 | POST | `/api/leases/{id}/renew` | `{"holder"?,"ttl_secs"?}` |
 | POST | `/api/leases/{id}/release` | `{"holder"?,"break"?}` |
-| GET / POST | `/api/verdicts[?repo=&sha=&reviewer=]` | list / record `{"repo","base","head","verdict","findings"?,"report"?,"follow_up_of"?}` |
+| GET/POST | `/api/verdicts[?repo=&sha=&reviewer=]` | list / record `{"repo","base","head","verdict","findings"?,"report"?,"follow_up_of"?}` |
 | GET | `/api/verdicts/coverage?repo=&range=` | `ok`, `uncovered` (`why`) |
 | POST | `/api/verdicts/{id}/retract` | `{"reason"}` |
-| GET / POST | `/api/sessions/{id}/queue` | `paused`, `stalled`, `items` (`watch`?), `waiting` (why the next waits; 400 a shell), `watches`; POST `{"text","when"?,"topic"?}` -> 201 |
-| PATCH / DELETE | `/api/sessions/{id}/queue/items/{item}` | PATCH `{"text"?,"when"?}`; 409 one being sent |
+| GET/POST | `/api/sessions/{id}/queue` | `paused`, `stalled`, `items` (`watch`?), `waiting` (why the next waits; 400 a shell), `watches`; POST `{"text","when"?,"topic"?}` -> 201 |
+| PATCH/DELETE | `/api/sessions/{id}/queue/items/{item}` | PATCH `{"text"?,"when"?}`; 409 one being sent |
 | POST | `/api/sessions/{id}/queue/items/{item}/move` | `{"position"}` (1-based among pending) |
 | POST | `/api/sessions/{id}/queue/items/{item}/editing` | `{"editing"}` -> 204: an editor holds it (30 s) |
 | POST | `/api/sessions/{id}/queue/pause` | |

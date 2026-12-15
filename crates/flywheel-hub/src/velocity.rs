@@ -16,18 +16,12 @@ const MIN_LINES: u32 = 3;
 const CACHE_CAP: usize = 20_000;
 const PREFETCH_THREADS: usize = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Feature,
-    Fix,
-    Other,
-}
-
 #[derive(Debug, Clone, Default)]
 struct Side {
     shas: Vec<String>,
     feat: Option<String>,
     fix: Option<String>,
+    fixes: Vec<String>,
     revert: bool,
     reverts: Vec<String>,
 }
@@ -38,7 +32,10 @@ struct Landing {
     parent: Option<String>,
     time: i64,
     subject: String,
-    kind: Kind,
+    fix_subject: String,
+    feature: bool,
+    fix: bool,
+    merge: bool,
     revert: bool,
     reverts: Vec<String>,
 }
@@ -59,6 +56,7 @@ pub struct Week {
     pub escaped: usize,
     pub within_24h: usize,
     pub maturing: bool,
+    pub partial: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +81,7 @@ pub struct Reworked {
 pub struct Velocity {
     pub repo: String,
     pub branch: String,
+    pub tip: String,
     pub days: u32,
     pub since: String,
     pub landings: usize,
@@ -147,12 +146,28 @@ impl Hub {
             .get(folder.unwrap_or(0))
             .ok_or_else(|| invalid("no such folder in the workspace"))?;
         let (repo, _) = crate::git::main_worktree(&folder.path).map_err(invalid)?;
-        let branch = crate::sweep::default_branch(&repo)
+        let branch = read_branch(&repo)
             .map_err(invalid)?
             .ok_or_else(|| invalid(format!("{} has no default branch", repo.display())))?;
         let now = crate::telemetry::now_ms() / 1000;
         velocity(&repo, &branch, days.unwrap_or(DEFAULT_DAYS), now).map_err(invalid)
     }
+}
+
+pub fn read_branch(repo: &Path) -> Result<Option<String>, String> {
+    let Some(branch) = crate::sweep::default_branch(repo)? else {
+        return Ok(None);
+    };
+    let Some(name) = branch.strip_prefix("refs/heads/") else {
+        return Ok(Some(branch));
+    };
+    let remote = format!("refs/remotes/origin/{name}");
+    if git_answer(repo, &["show-ref", "--verify", "-q", &remote])?.0
+        && git_answer(repo, &["merge-base", "--is-ancestor", &branch, &remote])?.0
+    {
+        return Ok(Some(remote));
+    }
+    Ok(Some(branch))
 }
 
 pub fn conventional(subject: &str) -> Option<&'static str> {
@@ -219,13 +234,13 @@ fn side(repo: &Path, merge: &str) -> Result<Arc<Side>, String> {
             };
             found.shas.push(sha.to_owned());
             match conventional(subject) {
-                Some("feat") if found.feat.is_none() => found.feat = Some(subject.to_owned()),
-                Some("fix") if found.fix.is_none() => found.fix = Some(subject.to_owned()),
-                Some("revert") => {
-                    found.revert = true;
-                    if found.fix.is_none() {
-                        found.fix = Some(subject.to_owned());
-                    }
+                Some("feat") => {
+                    found.feat.get_or_insert_with(|| subject.to_owned());
+                }
+                Some(kind @ ("fix" | "revert")) => {
+                    found.revert |= kind == "revert";
+                    found.fix.get_or_insert_with(|| subject.to_owned());
+                    found.fixes.push(sha.to_owned());
                 }
                 _ => {}
             }
@@ -333,11 +348,28 @@ fn blamed(repo: &Path, sha: &str, parent: &str) -> Result<Blamed, String> {
     })
 }
 
-fn prefetch(repo: &Path, found: &[(Landing, Arc<Side>)]) {
-    let fixes: Vec<(&str, &str)> = found
+fn fix_diffs(landing: &Landing, side: &Side) -> Vec<(String, String)> {
+    if !landing.fix {
+        return Vec::new();
+    }
+    if landing.feature && landing.merge {
+        return side
+            .fixes
+            .iter()
+            .map(|sha| (sha.clone(), format!("{sha}^1")))
+            .collect();
+    }
+    landing
+        .parent
         .iter()
-        .filter(|(l, _)| l.kind == Kind::Fix)
-        .filter_map(|(l, _)| Some((l.sha.as_str(), l.parent.as_deref()?)))
+        .map(|parent| (landing.sha.clone(), parent.clone()))
+        .collect()
+}
+
+fn prefetch(repo: &Path, found: &[(Landing, Arc<Side>)]) {
+    let fixes: Vec<(String, String)> = found
+        .iter()
+        .flat_map(|(l, side)| fix_diffs(l, side))
         .collect();
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -376,39 +408,36 @@ fn landings(repo: &Path, branch: &str, since: i64) -> Result<Vec<(Landing, Arc<S
             continue;
         }
         let parents: Vec<&str> = parents.split_whitespace().collect();
-        let landing = |kind, subject: &str, revert, reverts| Landing {
-            sha: sha.to_owned(),
-            parent: parents.first().map(|p| (*p).to_owned()),
-            time,
-            subject: subject.to_owned(),
-            kind,
-            revert,
-            reverts,
-        };
-        if parents.len() > 1 {
-            let merged = side(repo, sha)?;
-            let (kind, shown) = match (&merged.feat, &merged.fix) {
-                (Some(feat), _) => (Kind::Feature, feat.as_str()),
-                (None, Some(fix)) => (Kind::Fix, fix.as_str()),
-                _ => (Kind::Other, subject),
-            };
-            found.push((
-                landing(kind, shown, merged.revert, merged.reverts.clone()),
-                merged,
-            ));
+        let merge = parents.len() > 1;
+        let merged = if merge {
+            side(repo, sha)?
         } else {
-            let (kind, revert) = match conventional(subject) {
-                Some("feat") => (Kind::Feature, false),
-                Some("fix") => (Kind::Fix, false),
-                Some("revert") => (Kind::Fix, true),
-                _ => (Kind::Other, false),
-            };
-            let own = Arc::new(Side {
+            let kind = conventional(subject);
+            Arc::new(Side {
                 shas: vec![sha.to_owned()],
-                ..Side::default()
-            });
-            found.push((landing(kind, subject, revert, revert_targets(body)), own));
-        }
+                feat: (kind == Some("feat")).then(|| subject.to_owned()),
+                fix: matches!(kind, Some("fix" | "revert")).then(|| subject.to_owned()),
+                fixes: Vec::new(),
+                revert: kind == Some("revert"),
+                reverts: revert_targets(body),
+            })
+        };
+        let shown = merged.feat.as_deref().or(merged.fix.as_deref());
+        found.push((
+            Landing {
+                sha: sha.to_owned(),
+                parent: parents.first().map(|p| (*p).to_owned()),
+                time,
+                subject: shown.unwrap_or(subject).to_owned(),
+                fix_subject: merged.fix.as_deref().unwrap_or(subject).to_owned(),
+                feature: merged.feat.is_some(),
+                fix: merged.fix.is_some(),
+                merge,
+                revert: merged.revert,
+                reverts: merged.reverts.clone(),
+            },
+            merged,
+        ));
     }
     found.reverse();
     Ok(found)
@@ -426,9 +455,26 @@ fn monday(date: NaiveDate) -> NaiveDate {
     date - chrono::Days::new(u64::from(date.weekday().num_days_from_monday()))
 }
 
+fn local_midnight(date: NaiveDate) -> i64 {
+    Local
+        .from_local_datetime(&date.and_time(chrono::NaiveTime::MIN))
+        .earliest()
+        .map_or_else(
+            || date.and_time(chrono::NaiveTime::MIN).and_utc().timestamp(),
+            |d| d.timestamp(),
+        )
+}
+
 pub fn velocity(repo: &Path, branch: &str, days: u32, now: i64) -> Result<Velocity, String> {
     let days = days.clamp(1, MAX_DAYS);
-    let since = now - i64::from(days) * DAY;
+    let since_date = local_date(now) - chrono::Days::new(u64::from(days));
+    let since = local_midnight(since_date);
+    let tip = log(
+        repo,
+        &["rev-parse", "--short", &format!("{branch}^{{commit}}")],
+    )?
+    .trim()
+    .to_owned();
     let found = landings(repo, branch, since)?;
     let mut owner: HashMap<&str, usize> = HashMap::new();
     for (i, (_, side)) in found.iter().enumerate() {
@@ -446,18 +492,18 @@ pub fn velocity(repo: &Path, branch: &str, days: u32, now: i64) -> Result<Veloci
     };
     prefetch(repo, &found);
     let mut touches: BTreeMap<usize, Vec<(usize, u32, bool)>> = BTreeMap::new();
-    for (l, (fix, _)) in found.iter().enumerate() {
-        if fix.kind != Kind::Fix {
+    for (l, (fix, side)) in found.iter().enumerate() {
+        if !fix.fix {
             continue;
         }
         let in_window = |f: usize| {
             let feature = &found[f].0;
             let lag = fix.time - feature.time;
-            f != l && feature.kind == Kind::Feature && lag > 0 && lag <= REWORK_WINDOW
+            f != l && feature.feature && lag > 0 && lag <= REWORK_WINDOW
         };
         let mut lines: HashMap<usize, u32> = HashMap::new();
-        if let Some(parent) = &fix.parent {
-            for (sha, n) in blamed(repo, &fix.sha, parent)?.iter() {
+        for (sha, parent) in fix_diffs(fix, side) {
+            for (sha, n) in blamed(repo, &sha, &parent)?.iter() {
                 if let Some(f) = owner.get(sha.as_str()).copied()
                     && in_window(f)
                 {
@@ -497,7 +543,8 @@ pub fn velocity(repo: &Path, branch: &str, days: u32, now: i64) -> Result<Veloci
     };
     let mut weeks: BTreeMap<NaiveDate, Week> = BTreeMap::new();
     let last = monday(local_date(now));
-    let mut start = monday(local_date(since));
+    let first = monday(since_date);
+    let mut start = first;
     let maturing_after = local_date(matured_at);
     while start <= last {
         weeks.insert(
@@ -510,6 +557,7 @@ pub fn velocity(repo: &Path, branch: &str, days: u32, now: i64) -> Result<Veloci
                 escaped: 0,
                 within_24h: 0,
                 maturing: start + chrono::Days::new(7) > maturing_after,
+                partial: start == last || (start == first && first < since_date),
             },
         );
         start = start + chrono::Days::new(7);
@@ -519,21 +567,24 @@ pub fn velocity(repo: &Path, branch: &str, days: u32, now: i64) -> Result<Veloci
             continue;
         };
         week.landings += 1;
-        match landing.kind {
-            Kind::Fix => week.fixes += 1,
-            Kind::Feature => {
-                week.features += 1;
-                let verdict = escaped_of(i);
-                week.escaped += usize::from(verdict == Some(true));
-                week.within_24h += usize::from(verdict == Some(false));
-                if landing.time <= matured_at {
-                    matured.features += 1;
-                    matured.escaped += usize::from(verdict == Some(true));
-                    matured.within_24h += usize::from(verdict == Some(false));
-                }
+        week.fixes += usize::from(landing.fix);
+        if landing.feature {
+            week.features += 1;
+            let verdict = escaped_of(i);
+            week.escaped += usize::from(verdict == Some(true));
+            week.within_24h += usize::from(verdict == Some(false));
+            if landing.time <= matured_at {
+                matured.features += 1;
+                matured.escaped += usize::from(verdict == Some(true));
+                matured.within_24h += usize::from(verdict == Some(false));
             }
-            Kind::Other => {}
         }
+    }
+    if weeks
+        .first_key_value()
+        .is_some_and(|(_, w)| w.partial && w.landings == 0 && first < since_date && first != last)
+    {
+        weeks.pop_first();
     }
     let mut reworked: Vec<Reworked> = touches
         .iter()
@@ -545,7 +596,7 @@ pub fn velocity(repo: &Path, branch: &str, days: u32, now: i64) -> Result<Veloci
                     let fix = &found[*l].0;
                     Touch {
                         sha: fix.sha.clone(),
-                        subject: fix.subject.clone(),
+                        subject: fix.fix_subject.clone(),
                         lag_hours: (fix.time - feature.time) / 3600,
                         lines: *lines,
                         revert: *revert,
@@ -568,7 +619,7 @@ pub fn velocity(repo: &Path, branch: &str, days: u32, now: i64) -> Result<Veloci
             .cmp(&a.fixes.len())
             .then(b.landed_at.cmp(&a.landed_at))
     });
-    let count = |kind| found.iter().filter(|(l, _)| l.kind == kind).count();
+
     Ok(Velocity {
         repo: repo.display().to_string(),
         branch: branch
@@ -576,11 +627,12 @@ pub fn velocity(repo: &Path, branch: &str, days: u32, now: i64) -> Result<Veloci
             .or_else(|| branch.strip_prefix("refs/remotes/"))
             .unwrap_or(branch)
             .to_owned(),
+        tip,
         days,
-        since: local_date(since).format("%Y-%m-%d").to_string(),
+        since: since_date.format("%Y-%m-%d").to_string(),
         landings: found.len(),
-        features: count(Kind::Feature),
-        fixes: count(Kind::Fix),
+        features: found.iter().filter(|(l, _)| l.feature).count(),
+        fixes: found.iter().filter(|(l, _)| l.fix).count(),
         reverts: found.iter().filter(|(l, _)| l.revert).count(),
         matured,
         weeks: weeks.into_values().collect(),
@@ -810,6 +862,109 @@ mod tests {
         let v = f.run(7);
         assert_eq!((v.landings, v.features, v.fixes), (1, 0, 0));
         assert!(v.weeks.iter().all(|w| w.maturing));
+    }
+
+    #[test]
+    fn a_mixed_merge_is_a_feature_and_its_fixes_rework_earlier_features() {
+        let f = Fixture::new();
+        let at = f.now - 20 * DAY;
+        let a = lines("a", 10);
+        let feat_a = f.commit("src/a.rs", &a, "feat: add a", at);
+        let feat_c = f.commit("src/c.rs", "c1\nc2\n", "feat: add c", at + HOUR);
+        let side_at = at + 2 * DAY;
+        git(&f.repo, side_at, &["checkout", "-q", "-b", "side"]);
+        let fixed = edit(&a, 3);
+        f.commit("src/a.rs", &fixed, "fix: mend a", side_at);
+        let widened: String = fixed
+            .lines()
+            .enumerate()
+            .map(|(i, l)| {
+                if (4..9).contains(&i) {
+                    format!("{l} widened\n")
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect();
+        f.commit("src/a.rs", &widened, "feat: widen a", side_at + 60);
+        std::fs::remove_file(f.repo.join("src/c.rs")).unwrap();
+        git(&f.repo, side_at + 120, &["add", "-A"]);
+        let message = format!("Revert \"feat: add c\"\n\nThis reverts commit {feat_c}.");
+        git(&f.repo, side_at + 120, &["commit", "-q", "-m", &message]);
+        git(&f.repo, side_at, &["checkout", "-q", "main"]);
+        git(
+            &f.repo,
+            side_at + 180,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "-m",
+                "Merge branch 'side'",
+                "side",
+            ],
+        );
+        let merge = git(&f.repo, side_at, &["rev-parse", "HEAD"]);
+        let v = f.run(30);
+        assert_eq!((v.landings, v.features, v.fixes, v.reverts), (3, 3, 1, 1));
+        let of = |sha: &str| v.reworked.iter().find(|r| r.sha == sha).unwrap();
+        let ra = of(&feat_a);
+        assert_eq!(ra.fixes.len(), 1);
+        assert_eq!(ra.fixes[0].sha, merge);
+        assert_eq!(ra.fixes[0].subject, "fix: mend a");
+        assert_eq!(ra.fixes[0].lines, 3);
+        assert_eq!(ra.fixes[0].lag_hours, 48);
+        assert!(ra.escaped);
+        let rc = of(&feat_c);
+        assert!(rc.fixes[0].revert);
+        assert_eq!(rc.fixes[0].lines, 2);
+        assert_eq!(v.reworked.len(), 2);
+    }
+
+    #[test]
+    fn a_stale_local_branch_reads_origin() {
+        let f = Fixture::new();
+        f.commit("a.rs", "a\n", "feat: a", f.now - 3 * DAY);
+        f.commit("b.rs", "b\n", "feat: b", f.now - 2 * DAY);
+        git(
+            &f.repo,
+            f.now,
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        );
+        git(&f.repo, f.now, &["reset", "-q", "--hard", "HEAD~1"]);
+        let branch = read_branch(&f.repo).unwrap().unwrap();
+        assert_eq!(branch, "refs/remotes/origin/main");
+        let v = velocity(&f.repo, &branch, 30, f.now).unwrap();
+        assert_eq!((v.branch.as_str(), v.features), ("origin/main", 2));
+        let tip = git(&f.repo, f.now, &["rev-parse", "--short", "origin/main"]);
+        assert_eq!(v.tip, tip);
+        f.commit("c.rs", "c\n", "feat: c", f.now - DAY);
+        assert_eq!(read_branch(&f.repo).unwrap().unwrap(), "refs/heads/main");
+    }
+
+    #[test]
+    fn the_window_starts_at_local_midnight_and_marks_partial_weeks() {
+        let f = Fixture::new();
+        let today = local_date(f.now);
+        let days = if monday(today - chrono::Days::new(30)) == today - chrono::Days::new(30) {
+            31
+        } else {
+            30
+        };
+        let since_date = today - chrono::Days::new(u64::from(days));
+        let first = monday(since_date);
+        let quiet = velocity(&f.repo, "refs/heads/main", days, f.now).unwrap();
+        assert_eq!(quiet.since, since_date.format("%Y-%m-%d").to_string());
+        assert!(quiet.weeks.first().unwrap().start > first.format("%Y-%m-%d").to_string());
+        assert!(quiet.weeks.last().unwrap().partial);
+        let n = quiet.weeks.len();
+        assert!(quiet.weeks[..n - 1].iter().all(|w| !w.partial));
+        f.commit("a.rs", "a\n", "feat: a", local_midnight(since_date) + 60);
+        let busy = velocity(&f.repo, "refs/heads/main", days, f.now).unwrap();
+        assert_eq!(busy.features, 1);
+        assert_eq!(busy.weeks[0].start, first.format("%Y-%m-%d").to_string());
+        assert!(busy.weeks[0].partial);
+        assert_eq!(busy.weeks[0].landings, 1);
     }
 
     #[test]

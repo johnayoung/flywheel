@@ -75,9 +75,10 @@ fn short(sha: &str) -> &str {
 pub(crate) fn print_velocity(out: &mut dyn Write, page: &Value) {
     let _ = writeln!(
         out,
-        "{} on {}: the last {} days (since {})",
+        "{} on {} at {}: the last {} days (since {})",
         str_field(page, "repo"),
         str_field(page, "branch"),
+        str_field(page, "tip"),
         num(page, "days"),
         str_field(page, "since")
     );
@@ -115,6 +116,11 @@ pub(crate) fn print_velocity(out: &mut dyn Write, page: &Value) {
         "week of", "landings", "features", "fixes", "escaped", "within-24h"
     );
     for week in page["weeks"].as_array().map_or(&[][..], Vec::as_slice) {
+        let flags: Vec<&str> = [("partial", "partial"), ("maturing", "maturing")]
+            .into_iter()
+            .filter(|(key, _)| week[*key].as_bool() == Some(true))
+            .map(|(_, label)| label)
+            .collect();
         let _ = writeln!(
             out,
             "{:<12} {:>8} {:>8} {:>6} {:>7} {:>10}{}",
@@ -124,10 +130,10 @@ pub(crate) fn print_velocity(out: &mut dyn Write, page: &Value) {
             num(week, "fixes"),
             num(week, "escaped"),
             num(week, "within_24h"),
-            if week["maturing"].as_bool() == Some(true) {
-                "  maturing"
+            if flags.is_empty() {
+                String::new()
             } else {
-                ""
+                format!("  {}", flags.join(", "))
             }
         );
     }
@@ -176,10 +182,10 @@ mod tests {
     #[test]
     fn text_names_the_counts_and_each_fix() {
         let page = serde_json::json!({
-            "repo": "/r", "branch": "main", "days": 30, "since": "2026-11-15",
+            "repo": "/r", "branch": "origin/main", "tip": "36eb93eb", "days": 30, "since": "2026-11-15",
             "landings": 9, "features": 3, "fixes": 2, "reverts": 1,
             "matured": {"features": 2, "escaped": 1, "within_24h": 1},
-            "weeks": [{"start": "2026-11-09", "landings": 9, "features": 3, "fixes": 2, "escaped": 1, "within_24h": 1, "maturing": true}],
+            "weeks": [{"start": "2026-11-09", "landings": 9, "features": 3, "fixes": 2, "escaped": 1, "within_24h": 1, "maturing": true, "partial": true}],
             "reworked": [{"sha": "abcdef1234567", "subject": "feat: a", "landed_at": 1, "escaped": true,
                 "fixes": [{"sha": "1234567890abc", "subject": "fix: b", "lag_hours": 30, "lines": 4, "revert": false}]}],
         });
@@ -188,7 +194,8 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("escaped 1 of 2 matured"), "{text}");
         assert!(text.contains("2026-11-09"));
-        assert!(text.contains("maturing"));
+        assert!(text.contains("on origin/main at 36eb93eb"), "{text}");
+        assert!(text.contains("partial, maturing"));
         assert!(text.contains("1234567890 +30h"));
         assert!(text.contains("[escaped]"));
     }

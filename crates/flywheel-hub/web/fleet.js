@@ -550,7 +550,7 @@ window.FwHubFleet = function (ctx) {
       const page = ui.velocity;
       $("#fl-sum").replaceChildren(...(page ? [
         el("b", { textContent: `last ${page.days} days` }),
-        ` · ${plural(page.landings, "landing")} on ${page.branch} since ${page.since}`,
+        ` · ${plural(page.landings, "landing")} on ${page.branch} at ${page.tip} since ${page.since}`,
       ] : []));
       renderVelocity();
       return;
@@ -1112,7 +1112,7 @@ window.FwHubFleet = function (ctx) {
       velocityEl.replaceChildren(controls, el("p", { className: "act-empty", textContent: ui.error ? "" : `Reading ${ui.velocityDays} days of git history (a cold read takes a few seconds)...` }));
       return;
     }
-    const shipping = section("Shipping", "Landings: first-parent commits on the default branch (a merge lands what it brought in). Kind from the Conventional Commit type.",
+    const shipping = section("Shipping", "Landings: first-parent commits on the default branch (a merge lands what it brought in; with both feat and fix sides it counts as both). Kind from the Conventional Commit type.",
       [["landings", 1], ["features", 1], ["fixes", 1], ["reverts", 1]],
       [[[String(page.landings), 1], [String(page.features), 1], [String(page.fixes), 1], [String(page.reverts), 1]]]);
     if (!page.features && !page.fixes) {
@@ -1126,9 +1126,9 @@ window.FwHubFleet = function (ctx) {
       section("Staying in", `Features that landed 14+ days ago. Escaped: a fix changed or deleted 3+ of their non-.md lines more than 24h after they landed; fixed within 24h: only sooner. Escaped: ${m.escaped} of ${m.features} matured. Lines a fix only inserts are not traced.`,
         [["matured features", 1], ["escaped", 1], ["fixed within 24h", 1], ["no fix", 1]],
         [[[String(m.features), 1], [String(m.escaped), 1, m.escaped ? "fl-warn" : ""], [String(m.within_24h), 1], [String(m.features - m.escaped - m.within_24h), 1]]]),
-      section("By week", "Weeks start Monday. Maturing: features in it are under 14 days old, so more fixes may come.",
+      section("By week", "Weeks start Monday. Partial: the window covers only part of it. Maturing: features in it are under 14 days old, so more fixes may come.",
         [["week of"], ["landings", 1], ["features", 1], ["fixes", 1], ["escaped", 1], ["within 24h", 1], [""]],
-        page.weeks.slice().reverse().map((w) => [[w.start], [String(w.landings), 1], [String(w.features), 1], [String(w.fixes), 1], [String(w.escaped), 1, w.escaped ? "fl-warn" : ""], [String(w.within_24h), 1], [w.maturing ? "maturing" : ""]])),
+        page.weeks.slice().reverse().map((w) => [[w.start], [String(w.landings), 1], [String(w.features), 1], [String(w.fixes), 1], [String(w.escaped), 1, w.escaped ? "fl-warn" : ""], [String(w.within_24h), 1], [[w.partial && "partial", w.maturing && "maturing"].filter(Boolean).join(", ")]])),
       section("Reworked features", "Each later fix (or revert) that changed 3+ of the feature's lines within 14 days: its sha, hours after the feature landed, lines. Subjects: fw hub velocity.",
         [["feature"], ["landed"], [""], ["fixes"]],
         page.reworked.map((r) => [

@@ -78,7 +78,7 @@ A branch with a PR: a badge on its row (`#7`, checks), a PR section in Review, `
 
 ## Handoff and peer review
 
-- **Send to agent** (`fw hub handoff FROM TO`, `handoff.send`): a selection, message, block, or diff to another agent (any workspace or machine), one editable prompt.
+- **Send to agent** (`fw hub handoff FROM TO`, `handoff.send`): a selection, message, block or diff to another agent (any workspace or machine), one editable prompt.
 - **Shell output to agent** (`Alt O`, a shell's header **to <agent>**, pane menu, `fw hub handoff SHELL AGENT --output`): the last command's output, else the last 200 lines; a companion shell: its own agent.
 - **Ask for a review** (`fw hub ask-review`, Review drawer, `review.ask`): a read-only reviewer of the other kind (`review.reviewer`; Claude `plan`, Codex `-a never -s read-only`) in the author's worktree, given `git diff <base>...HEAD`; one per author. Model: `--model` > author's > `agents.<kind>.model`.
 - **Send findings to <author>** pastes the reviewer's latest reply back; closing the author closes its reviewers.
@@ -114,7 +114,7 @@ fw hub fanout new demo --from-task fix-retry --agent claude:opus --agent claude:
 ```
 
 - **Promote** to land via `fw worker` (refused after a pick or for a used id): goal (`--goal`, seed task's, else prompt's first line), prompt -> `context.notes`, graders -> `command`, `--protect` -> constraints, `--reference` (winner, else leader). Then **Run <id> with worker here**.
-- **Fan out this task** (Flywheel panel): prompt = its goal, context; graders = its command plus **held-out** graders, added server-side (none/unreadable: refused). A prompt naming a held-out grader is refused; Ask to fix says only that one failed.
+- **Fan out this task** (Flywheel panel): prompt = its goal, context; graders = its command plus **held-out** graders, added server-side (none/unreadable: refused). A prompt naming a held-out grader: refused; Ask to fix says only that one failed.
 
 ## Flywheel panel
 
@@ -140,25 +140,25 @@ Per agent session, prompts the hub types itself, in order: `fw hub queue add api
 | | |
 |---|---|
 | `--when` | `done` (default): at rest (turn finished, or awaiting a first prompt); `idle`: at rest and viewed; `blocked-cleared`: at the front, blocked, answered, finished |
-| Never | `working`, `blocked`, `unknown`; within 1.5 s of the rest or `queue.typing_quiet` of typing; during a grading, handoff, review, or edit |
+| Never | `working`, `blocked`, `unknown`; within 1.5 s of the rest or `queue.typing_quiet` of typing; during a grading, handoff, review or edit |
 | Drafts | text left in the agent's input line holds it (keys answering a prompt don't count) |
 | One at a time | the next waits for a rest begun after the last delivery (bracketed paste, Enter); 20 delivered kept |
 | Exactly once | `sending` saved before the paste, `delivered` after; a crash between: the transcript decides (`reconciled`) or it is pending again |
-| Stalls | agent exited, paste refused, or no turn in 120 s (`queue.stalled`), until resumed or relaunched. A prompt with no turn and not in the transcript was lost: typed again once first |
+| Stalls | agent exited, paste refused or no turn in 120 s (`queue.stalled`), until resumed or relaunched. A prompt with no turn and not in the transcript was lost: typed again once first |
 | Order | drag, up/down, `queue move`; pending editable; 50 pending, 64 KiB each |
 
 **Watches** (`fw hub watch add lead --on 'children state=done|failed' --prompt ...`, `watch`/`unwatch` tools, the Queue drawer): a match queues the prompt, events, cursors into the owner. Stuck lease: `children kind=lease`. Re-arming replaces.
-Matches within `--window` (3 s) or while it waits join it. Children watches hold finished turns `--pace` (300 s), a child's newest replacing its older; asking, blocked, failed, a child's check firing, or a child dying (not a relaunch or a requested end) wakes at once.
-Never its own events, nor a turn that only acknowledged its `message_session` `fyi` (no work); ends with its owner. Time watches (`--at`, `--every` 5m+) fire by clock, survive restarts, and pass to the owner's successor.
-**Checks** (`--check CMD`, `--every` 1m+): the hub runs it; wakes on `--check-on` `change` (default), `fail`, `pass` (once), or expired credentials, also a Needs you row (**Logged in** reruns it).
+Matches within `--window` (3 s) or while it waits join it. Children watches hold finished turns `--pace` (300 s), a child's newest replacing its older; asking, blocked, failed, a child's check firing or a child dying (not a relaunch or a requested end) wakes at once.
+Never its own events, nor a turn that only acknowledged its `message_session` `fyi` (no work); ends with its owner. Time watches (`--at`, `--every` 5m+) fire by clock, survive restarts and pass to the owner's successor.
+**Checks** (`--check CMD`, `--every` 1m+): the hub runs it; wakes on `--check-on` `change` (default), `fail`, `pass` (once) or expired credentials, also a Needs you row (**Logged in** reruns).
 
 **Leases** (`lease` tool, `fw hub lease`): shared or exclusive, a ttl, a fair line per resource; a wait past 50 s: granted by prompt. Ends: release, ttl, holder end, `break`. An exclusive ask inside its holder fails at once.
 
-**Session role** (`fw hub role [--json]`): whom this session answers to, per the hub now; its helpers share it. `top-level` exit 0, `worker: answers to NAME (id ID)` 1, hub not answering 3, no hub session 4. A full gate runs only on 0.
+**Session role** (`fw hub role [--json]`): whom this session answers to per the hub now; its helpers share it. `top-level` exit 0, `worker: answers to NAME (id ID)` 1, hub not answering 3, no hub session 4. A full gate runs only on 0.
 
 **Stuck leases**: held past `max(3x p90, p90+10m)` (1 h, no history) while one waits: a Needs-you hold (Release: break + SIGTERM its group; Keep waiting), STUCK, `lease.stuck`.
 
-**Reviews** (`record_review` / `check_reviewed` tools, `fw hub verdict`): a verdict on `base..head`, kept once (`follow_up_of`: re-review). `request_review`: a reviewer child at head; its verdict is its closing message. Covered: a READY tip (or low-only READY_WITH_CHANGES), no later NOT_READY, not its author's.
+**Reviews** (`record_review` / `check_reviewed` tools, `fw hub verdict`): a verdict on `base..head`, kept once (`follow_up_of`: re-review). `request_review`: a reviewer child at head; its verdict: its closing message. Covered: a READY tip (or low-only READY_WITH_CHANGES), no later NOT_READY, not its author's.
 One per milestone; re-asked: next round (3, then the operator). Inspector: its branch's coverage.
 
 **Broadcast**: one prompt to many agents (Ctrl-click rows, **Send to all agents**, palette, `fw hub broadcast`): each sent now if its queue would deliver, else queued or refused (why). `--header` names recipients.
@@ -169,7 +169,7 @@ What happened, newest first: palette **Activity**, the header pill, `fw hub acti
 
 - **Rows**: plugin events (`status.changed` only to `blocked`), `turn.finished`, `commands.suggested`, `usage`, `plugin.ran`, `hub.stopped`, `build.swept`, `build.sweep_short`. A row opens its object.
 - **Kept** in `activity.jsonl` (1 MiB or weekly, 30 days): kind, ids, names, short facts; never output, prompts, commands, paths; tokens `[redacted]`.
-- **Event log** (`fw hub tail [-f]`): every telemetry, label, and hub event (the rows above, `status.changed`, `queue.*`, `decision.made`, `flywheel.changed`) in arrival order, 30 days, by opaque cursor; a collector's holds every hub's.
+- **Event log** (`fw hub tail [-f]`): every telemetry, label and hub event (the rows above, `status.changed`, `queue.*`, `decision.made`, `flywheel.changed`) in arrival order, 30 days, by opaque cursor; a collector's holds every hub's.
 - **Filters** (FILTER: `state=done|failed children=lead team=web kind=review`): session, ws, state (events that moved a session there), labels (now, or either side of a change), kind or family. `fw hub wait --fleet FILTER` blocks for one.
 - **While you were away** (10+ min): turns done, blocked now, fan-outs graded, commands suggested, cost. **Machines**: asked at once (4 s each), merged; silent: `partial`.
 
@@ -177,7 +177,8 @@ What happened, newest first: palette **Activity**, the header pill, `fw hub acti
 
 Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`telemetry.db`, 30 days; `eval=`/`fw.eval=` labelled, last 20 saves: kept), folded in.
 
-- **Fleet** (`fw hub fleet [--lanes|--work]`): lanes (needs you, moving, waiting, finished, idle), **Work** (per lead, from commits, reviews), list, **Insights**, **Map**, **Velocity**; header: build slots, bound, disk, last sweep (`fw hub budget`), artifacts (`fw hub artifacts`; an ended dir's **Contents** deletes entries).
+- **Fleet** (`fw hub fleet [--lanes|--work]`): lanes (needs you, moving, waiting, finished, idle), **Work** (per lead: a headline from commits, reviews), list, **Insights**, **Map**, **Velocity**; header: build slots, bound, disk, last sweep (`fw hub budget`), artifacts (`fw hub artifacts`; an ended dir's **Contents** deletes an entry).
+- **Velocity** (`fw hub velocity`): landings: first-parent commits incl. merges (feat+fix sides: both), on the default branch (`origin/` if local lags). Reworked: a later fix/revert changes 3+ non-.md lines of a feature in 14d (pure insertions untraced); escaped: such a fix >24h after; matured: 14d+ old.
 - **Map** (`fw hub map`): components at HEAD (package, then first module under `src/`), imports, cycles; a session's changed files bind it at its stage (claimed, changing, committed, reviewed); two on one: contested. Its commits' drift: imports added, cycles made.
 - **Needs you** (sidebar, `fw hub inbox`, `fw hub holds`): blocked, `asking` (closing question, `ask_operator`); cards: session pane, sheet (heading; `J` `K`), start screen. Holds: kind (`needs_input` `awaiting_approval` `permission` `gate` `spec`) + cause; alike ones fold. Kept: `fw hub decisions`.
 - **Pinned answer**: a turn you prompted pins its closing message over the terminal.
@@ -229,4 +230,4 @@ Palette **Permissions: FOLDER**, `fw hub perms show`.
   substitutions, `&&` `;` `|`, writes outside the repo or to `.claude/` `.codex/` `.git/` `.gitmodules` `.mcp.json`.
 - **Suggestions**: `permission-requests.jsonl` (0600, 30 days; rules only) per repo.
 - **Codex**: prefix rules to `.codex/rules/default.rules` (loaded once trusted) or `~/.codex`; `trust_level` in `$CODEX_HOME/config.toml`, `approval_policy` / `sandbox_mode` in `.codex/config.toml`.
-  Typed back: `never`, `danger-full-access`, trusting a project whose `.codex/` holds those, a dangerous rule, `notify`/`mcp_servers`/hooks; a symlinked `.codex` is refused. Writes log and emit `perms.allowed`.
+  Typed back: `never`, `danger-full-access`, trusting a project whose `.codex/` holds those, a dangerous rule, `notify`/`mcp_servers`/hooks; a symlinked `.codex`: refused. Writes log and emit `perms.allowed`.

@@ -180,7 +180,7 @@ fn reference_documents_every_verb_and_flag() {
     let mut by_path: BTreeMap<String, String> = BTreeMap::new();
     let mut errors = Vec::new();
     for (path, syntax) in entries(verbs, &tree) {
-        let syntax = syntax.replace("{where}", "{remote} {machine}");
+        let syntax = syntax.replace("{at}", "{remote} {machine}");
         if path.is_empty() {
             errors.push(format!("`{syntax}`: no such verb"));
             continue;

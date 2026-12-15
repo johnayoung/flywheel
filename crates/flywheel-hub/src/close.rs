@@ -285,7 +285,7 @@ impl Checklist {
             }
         ));
         lines.push(if self.build.is_some() {
-            "- build output: target/".to_owned()
+            "- build output target/ present".to_owned()
         } else {
             "- no build output to clean".to_owned()
         });

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(windows)]
 use std::net::{TcpListener as Listener, TcpStream as Stream};
@@ -8,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use crate::wake::Waker;
@@ -25,7 +26,8 @@ pub const MAX_REPORT_BYTES: usize = 256 * 1024;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 #[cfg(unix)]
 const MAX_SOCKET_PATH: usize = 100;
-pub const IO_TIMEOUT: Duration = Duration::from_secs(3);
+pub const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const KEPT_ATTEMPTS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
@@ -37,6 +39,36 @@ pub struct Report {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<serde_json::Value>,
+}
+
+#[derive(Serialize)]
+struct Outgoing<'a> {
+    #[serde(flatten)]
+    report: &'a Report,
+    attempt: &'a str,
+}
+
+#[derive(Deserialize)]
+struct Incoming {
+    #[serde(flatten)]
+    report: Report,
+    #[serde(default)]
+    attempt: Option<String>,
+}
+
+type Answer = Result<Option<String>, String>;
+
+#[derive(Debug)]
+struct Attempt {
+    report: Report,
+    answer: Mutex<Option<Answer>>,
+    done: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Attempts {
+    by_id: HashMap<String, Arc<Attempt>>,
+    order: VecDeque<String>,
 }
 
 impl std::fmt::Display for Report {
@@ -84,6 +116,7 @@ struct Control {
     in_flight: Mutex<usize>,
     idle: Condvar,
     unlink: AtomicBool,
+    attempts: Mutex<Attempts>,
     #[cfg(unix)]
     wake: Waker,
 }
@@ -157,6 +190,7 @@ impl ReportServer {
             in_flight: Mutex::new(0),
             idle: Condvar::new(),
             unlink: AtomicBool::new(unlink),
+            attempts: Mutex::new(Attempts::default()),
             #[cfg(unix)]
             wake: Waker::new().map_err(io)?,
         });
@@ -410,7 +444,7 @@ fn handle(stream: Stream, handler: &Arc<Handler>, control: &Arc<Control>) {
     let spawned = std::thread::Builder::new()
         .name("hub-report-conn".into())
         .spawn(move || {
-            serve_connection(stream, &*handler);
+            serve_connection(stream, &*handler, &finished);
             finished.finish();
         });
     if spawned.is_err() {
@@ -429,14 +463,70 @@ impl Control {
             self.idle.notify_all();
         }
     }
+
+    fn answer(&self, incoming: Incoming, handler: &Handler) -> Answer {
+        let Some(id) = incoming.attempt else {
+            return handler(incoming.report);
+        };
+        let (attempt, first) = {
+            let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
+            match attempts.by_id.get(&id) {
+                Some(seen) if seen.report == incoming.report => (Arc::clone(seen), false),
+                Some(_) => return Err("this report attempt id belongs to another report".into()),
+                None => {
+                    let attempt = Arc::new(Attempt {
+                        report: incoming.report.clone(),
+                        answer: Mutex::new(None),
+                        done: Condvar::new(),
+                    });
+                    attempts.by_id.insert(id.clone(), Arc::clone(&attempt));
+                    attempts.order.push_back(id);
+                    if attempts.order.len() > KEPT_ATTEMPTS
+                        && let Some(oldest) = attempts.order.pop_front()
+                    {
+                        attempts.by_id.remove(&oldest);
+                    }
+                    (attempt, true)
+                }
+            }
+        };
+        if first {
+            let answer = handler(incoming.report);
+            *attempt
+                .answer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(answer.clone());
+            attempt.done.notify_all();
+            return answer;
+        }
+        let deadline = Instant::now() + IO_TIMEOUT;
+        let mut answer = attempt
+            .answer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(answer) = answer.as_ref() {
+                return answer.clone();
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("the first try of this report is still being handled".into());
+            }
+            answer = attempt
+                .done
+                .wait_timeout(answer, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
 }
 
-fn serve_connection(stream: Stream, handler: &Handler) {
+fn serve_connection(stream: Stream, handler: &Handler, control: &Control) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let reply = match read_line(&stream) {
-        Ok(line) => match serde_json::from_slice::<Report>(&line) {
-            Ok(report) => handler(report),
+        Ok(line) => match serde_json::from_slice::<Incoming>(&line) {
+            Ok(incoming) => control.answer(incoming, handler),
             Err(e) => Err(format!("malformed report: {e}")),
         },
         Err(e) => Err(e),
@@ -478,6 +568,35 @@ fn read_line(stream: &Stream) -> Result<Vec<u8>, String> {
 }
 
 pub fn send(socket: &Path, report: &Report) -> Result<Option<String>, ReportError> {
+    send_within(socket, report, IO_TIMEOUT)
+}
+
+fn send_within(
+    socket: &Path,
+    report: &Report,
+    timeout: Duration,
+) -> Result<Option<String>, ReportError> {
+    let attempt = uuid::Uuid::new_v4().simple().to_string();
+    let mut line = serde_json::to_vec(&Outgoing {
+        report,
+        attempt: &attempt,
+    })
+    .map_err(|e| ReportError::BadReply(e.to_string()))?;
+    line.push(b'\n');
+    match exchange(socket, &line, timeout) {
+        Err(ReportError::Io { source, .. })
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            exchange(socket, &line, timeout)
+        }
+        other => other,
+    }
+}
+
+fn exchange(socket: &Path, line: &[u8], timeout: Duration) -> Result<Option<String>, ReportError> {
     let io = |source| ReportError::Io {
         path: socket.to_path_buf(),
         source,
@@ -491,13 +610,11 @@ pub fn send(socket: &Path, report: &Report) -> Result<Option<String>, ReportErro
             .trim()
             .parse()
             .map_err(|e| io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
-        Stream::connect_timeout(&addr, IO_TIMEOUT).map_err(io)?
+        Stream::connect_timeout(&addr, timeout).map_err(io)?
     };
-    stream.set_read_timeout(Some(IO_TIMEOUT)).map_err(io)?;
-    stream.set_write_timeout(Some(IO_TIMEOUT)).map_err(io)?;
-    let mut line = serde_json::to_vec(report).map_err(|e| ReportError::BadReply(e.to_string()))?;
-    line.push(b'\n');
-    stream.write_all(&line).map_err(io)?;
+    stream.set_read_timeout(Some(timeout)).map_err(io)?;
+    stream.set_write_timeout(Some(timeout)).map_err(io)?;
+    stream.write_all(line).map_err(io)?;
     let mut answer = String::new();
     BufReader::new(stream.take(64 * 1024))
         .read_line(&mut answer)
@@ -796,6 +913,133 @@ mod tests {
         BufReader::new(&client).read_line(&mut answer).unwrap();
         assert!(answer.contains("\"ok\":true"), "{answer}");
         assert!(served.load(Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_send_is_retried_once_with_the_same_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stall.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let read = |stream: &UnixStream| {
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            line
+        };
+        let stalling = std::thread::scope(|s| {
+            let served = s.spawn(|| {
+                let (first, _) = listener.accept().unwrap();
+                let first_line = read(&first);
+                let (mut second, _) = listener.accept().unwrap();
+                let second_line = read(&second);
+                second
+                    .write_all(b"{\"ok\":true,\"context\":\"second\"}\n")
+                    .unwrap();
+                (first, first_line, second_line)
+            });
+            let answer = send_within(&path, &report("Stop"), Duration::from_millis(200));
+            assert_eq!(answer.unwrap().as_deref(), Some("second"));
+            served.join().unwrap()
+        });
+        let (_first, first_line, second_line) = stalling;
+        assert_eq!(first_line, second_line);
+        assert!(first_line.contains("\"attempt\":\""), "{first_line}");
+
+        let held = std::thread::scope(|s| {
+            let served = s.spawn(|| {
+                let (first, _) = listener.accept().unwrap();
+                read(&first);
+                let (second, _) = listener.accept().unwrap();
+                read(&second);
+                (first, second)
+            });
+            match send_within(&path, &report("Stop"), Duration::from_millis(200)) {
+                Err(ReportError::Io { source, .. }) => assert!(
+                    matches!(
+                        source.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ),
+                    "{source}"
+                ),
+                other => panic!("{other:?}"),
+            }
+            served.join().unwrap()
+        });
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "a third try was made"
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn a_retried_report_reaches_the_handler_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let server = ReportServer::bind(
+            dir.path(),
+            Arc::new(move |r: Report| {
+                let n = {
+                    let mut calls = seen.lock().unwrap();
+                    calls.push(r.event.clone());
+                    calls.len()
+                };
+                if n == 1 {
+                    let _ = released
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(30));
+                }
+                if r.event == "Bad" {
+                    return Err("nope".into());
+                }
+                Ok(Some(format!("call {n}")))
+            }),
+        )
+        .unwrap();
+        let path = server.path().to_path_buf();
+        let client =
+            std::thread::spawn(move || send_within(&path, &report("Stop"), Duration::from_secs(1)));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while *server.control.in_flight.lock().unwrap() < 2 {
+            assert!(Instant::now() < deadline, "the send was never retried");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        release.send(()).unwrap();
+        assert_eq!(client.join().unwrap().unwrap().as_deref(), Some("call 1"));
+        assert_eq!(calls.lock().unwrap().as_slice(), ["Stop"]);
+
+        let mut line = serde_json::to_vec(&Outgoing {
+            report: &report("Bad"),
+            attempt: "a1",
+        })
+        .unwrap();
+        line.push(b'\n');
+        let ask = |line: &[u8]| {
+            let mut raw = connect_raw(server.path());
+            raw.write_all(line).unwrap();
+            let mut answer = String::new();
+            BufReader::new(&raw).read_line(&mut answer).unwrap();
+            answer
+        };
+        let refused = ask(&line);
+        assert!(refused.contains("nope"), "{refused}");
+        assert_eq!(ask(&line), refused);
+        assert_eq!(calls.lock().unwrap().as_slice(), ["Stop", "Bad"]);
+
+        let mut other = serde_json::to_vec(&Outgoing {
+            report: &report("Stop"),
+            attempt: "a1",
+        })
+        .unwrap();
+        other.push(b'\n');
+        assert!(ask(&other).contains("another report"));
+        assert_eq!(calls.lock().unwrap().len(), 2);
     }
 
     #[cfg(unix)]

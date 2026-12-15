@@ -499,16 +499,24 @@ async fn each_client_gets_its_own_digest_and_one_away_message_on_return() {
     );
     drop(ws);
     drop(desk);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let marks: Value =
-        serde_json::from_slice(&std::fs::read(hub.state().join("activity-clients.json")).unwrap())
-            .unwrap();
-    let laptop_mark =
-        chrono::DateTime::parse_from_rfc3339(marks["clients"]["laptop"].as_str().unwrap()).unwrap();
-    assert!(
-        laptop_mark.timestamp() > hour_ago.timestamp() + 3000,
-        "{marks}"
-    );
+    let marks = hub.state().join("activity-clients.json");
+    support::eventually_async(
+        "the laptop's last-seen mark to move to now",
+        support::WAIT,
+        async || {
+            let text = std::fs::read_to_string(&marks).unwrap_or_default();
+            let laptop_mark = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|m| m["clients"]["laptop"].as_str().map(str::to_owned))
+                .and_then(|m| chrono::DateTime::parse_from_rfc3339(&m).ok());
+            if laptop_mark.is_some_and(|m| m.timestamp() > hour_ago.timestamp() + 3000) {
+                Ok(())
+            } else {
+                Err(text)
+            }
+        },
+    )
+    .await;
     hub.shutdown().await;
 }
 

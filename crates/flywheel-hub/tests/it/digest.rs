@@ -117,6 +117,17 @@ fn service(
     )
 }
 
+impl support::Api for TestHub {
+    fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> impl std::future::Future<Output = (StatusCode, Value)> {
+        TestHub::call(self, method, path, body)
+    }
+}
+
 impl TestHub {
     async fn start(webhook: &Webhook) -> Self {
         Self::start_with(webhook, false).await
@@ -238,20 +249,6 @@ impl TestHub {
         (session["id"].as_str().unwrap().to_owned(), env)
     }
 
-    async fn status_is(&self, sid: &str, want: &str) {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let (_, view) = self
-                .call(reqwest::Method::GET, &format!("/api/sessions/{sid}"), None)
-                .await;
-            if view["agent"]["status"] == want {
-                return;
-            }
-            assert!(Instant::now() < deadline, "{sid} never {want}: {view}");
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-    }
-
     async fn shutdown(mut self) {
         let _ = self.stop.take().unwrap().send(());
         timeout(Duration::from_secs(15), self.server.take().unwrap())
@@ -318,7 +315,7 @@ async fn a_scheduled_digest_goes_out_once_with_names_and_counts_only() {
         "PermissionRequest",
         json!({ "tool_name": "Bash", "tool_input": { "command": COMMAND } }),
     );
-    hub.status_is(&sid, "blocked").await;
+    support::status_is(&hub, &sid, "blocked").await;
     let about = hub.hub.event_session(&sid).unwrap();
     hub.hub
         .activity()

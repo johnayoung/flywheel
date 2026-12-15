@@ -48,6 +48,17 @@ struct TestHub {
     _stop: oneshot::Sender<()>,
 }
 
+impl support::Api for TestHub {
+    fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> impl std::future::Future<Output = (StatusCode, Value)> {
+        TestHub::call(self, method, path, body)
+    }
+}
+
 impl TestHub {
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -149,23 +160,6 @@ impl TestHub {
         };
         agent.env().await;
         agent
-    }
-
-    async fn status(&self, sid: &str) -> Value {
-        self.get("/api/sessions").await["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["id"] == sid)
-            .map_or(Value::Null, |s| s["agent"]["status"].clone())
-    }
-
-    async fn status_is(&self, sid: &str, want: &str) {
-        let deadline = Instant::now() + WAIT;
-        while self.status(sid).await != want {
-            assert!(Instant::now() < deadline, "{sid} never became {want}");
-            sleep(Duration::from_millis(25)).await;
-        }
     }
 
     async fn ws(
@@ -297,13 +291,13 @@ async fn one_prompt_reaches_agents_in_every_state_each_on_its_own_terms() {
     let shell = hub.session(&ws, "shell", "sh-1").await;
     for agent in [&resting, &typed_into] {
         agent.fire("SessionStart", None).await;
-        hub.status_is(&agent.id, "idle").await;
+        support::status_is(&hub, &agent.id, "idle").await;
     }
     busy.fire("UserPromptSubmit", None).await;
-    hub.status_is(&busy.id, "working").await;
+    support::status_is(&hub, &busy.id, "working").await;
     asking.fire("UserPromptSubmit", None).await;
     asking.fire("Notification", Some("permission_prompt")).await;
-    hub.status_is(&asking.id, "blocked").await;
+    support::status_is(&hub, &asking.id, "blocked").await;
     sleep(Duration::from_secs(2)).await;
     let mut term = hub.ws(&format!("/api/sessions/{}/ws", typed_into.id)).await;
     term.send(Message::Binary(b"wip".to_vec().into()))
@@ -465,8 +459,8 @@ async fn a_broadcast_on_another_machine_works_through_the_proxy() {
     let two = b.claude(&ws, "two").await;
     one.fire("SessionStart", None).await;
     two.fire("UserPromptSubmit", None).await;
-    b.status_is(&one.id, "idle").await;
-    b.status_is(&two.id, "working").await;
+    support::status_is(&b, &one.id, "idle").await;
+    support::status_is(&b, &two.id, "working").await;
     sleep(Duration::from_secs(2)).await;
     let issued = b.post("/api/peers", json!({ "name": "hub-a" })).await;
     a.post(
@@ -507,7 +501,7 @@ async fn simultaneous_broadcasts_to_one_resting_agent_type_one_and_queue_the_res
     let ws = hub.workspace("race").await;
     let agent = hub.claude(&ws, "fresh-1").await;
     agent.fire("SessionStart", None).await;
-    hub.status_is(&agent.id, "idle").await;
+    support::status_is(&hub, &agent.id, "idle").await;
     sleep(Duration::from_secs(2)).await;
 
     let send = |n: u32| {
@@ -563,7 +557,7 @@ async fn header_names_given_recipients_and_refusals_say_what_happens() {
     let agent = hub.claude(&ws, "api-1").await;
     let gone = hub.claude(&ws, "stuck-1").await;
     agent.fire("SessionStart", None).await;
-    hub.status_is(&agent.id, "idle").await;
+    support::status_is(&hub, &agent.id, "idle").await;
     sleep(Duration::from_secs(2)).await;
 
     let done = hub

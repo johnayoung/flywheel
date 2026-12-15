@@ -57,6 +57,17 @@ const RULE: &str =
 const DASH: &str =
     "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌";
 
+impl support::Api for TestHub {
+    fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> impl std::future::Future<Output = (StatusCode, Value)> {
+        TestHub::call(self, method, path, body)
+    }
+}
+
 impl TestHub {
     async fn start() -> Self {
         flywheel_hub::install_crypto_provider();
@@ -215,25 +226,6 @@ impl TestHub {
         (id, env)
     }
 
-    async fn status_is(&self, sid: &str, want: &str) {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let sessions = self.get("/api/sessions").await;
-            let status = sessions["sessions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|s| s["id"] == sid)
-                .map(|s| s["agent"]["status"].clone())
-                .unwrap_or(Value::Null);
-            if status == want {
-                return;
-            }
-            assert!(Instant::now() < deadline, "{sid} never {want}: {status}");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
     async fn screen_shows(&self, sid: &str, text: &str) {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -330,7 +322,7 @@ async fn always_allow_from_a_blocked_claude_prompt() {
         "PermissionRequest",
         json!({ "tool_name": "Bash", "tool_input": { "command": command, "description": "Run the tests" } }),
     );
-    hub.status_is(&sid, "blocked").await;
+    support::status_is(&hub, &sid, "blocked").await;
 
     let view = hub.get(&format!("/api/perms?session={sid}")).await;
     let scopes: Vec<&str> = view["claude"]["sources"]
@@ -557,7 +549,7 @@ async fn codex_prompts_rules_and_settings() {
     let codex_home = hub.dir.path().join("codex-home");
     let (sid, _) = hub.agent("codex").await;
     hub.screen_shows(&sid, "Press enter to confirm").await;
-    hub.status_is(&sid, "blocked").await;
+    support::status_is(&hub, &sid, "blocked").await;
     let view = hub.get(&format!("/api/perms?session={sid}")).await;
     let pending = &view["pending"];
     assert_eq!(pending["request"]["source"], "screen");
@@ -873,7 +865,7 @@ async fn writes_race_safely_and_answers_check_the_screen() {
         "PermissionRequest",
         json!({ "tool_name": "Bash", "tool_input": { "command": "cargo build -p other" } }),
     );
-    hub.status_is(&sid, "blocked").await;
+    support::status_is(&hub, &sid, "blocked").await;
     let view = hub.get(&format!("/api/perms?session={sid}")).await;
     let stale = hub
         .based(json!({

@@ -54,7 +54,7 @@ impl Hub {
                 .map(|s| s.at)
         })?;
         self.log_hub_event(
-            "state.saved",
+            workstate::SAVED_EVENT,
             Some(caller),
             serde_json::json!({
                 "chars": chars,
@@ -78,7 +78,10 @@ impl Hub {
         let mut saves = Vec::new();
         let mut session = id.to_owned();
         for _ in 0..workstate::HISTORY_MAX {
-            let Ok(events) = self.telemetry.hub_events(&session, "state.saved", limit) else {
+            let Ok(events) = self
+                .telemetry
+                .hub_events(&session, workstate::SAVED_EVENT, limit)
+            else {
                 break;
             };
             saves.extend(events.into_iter().filter_map(|(ts, body)| {
@@ -97,7 +100,7 @@ impl Hub {
             }
             let from = self
                 .telemetry()
-                .hub_events(&session, "state.inherited", 1)
+                .hub_events(&session, workstate::INHERITED_EVENT, 1)
                 .ok()
                 .and_then(|e| e.into_iter().next())
                 .and_then(|(_, body)| body.get("from")?.as_str().map(str::to_owned));
@@ -147,7 +150,7 @@ impl Hub {
             }
         }) {
             Ok(true) => self.log_hub_event(
-                "state.inherited",
+                workstate::INHERITED_EVENT,
                 Some(to),
                 serde_json::json!({ "from": from }),
             ),

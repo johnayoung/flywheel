@@ -175,7 +175,7 @@ What happened, newest first: palette **Activity**, the header pill, `fw hub acti
 
 ## Fleet and work
 
-Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`telemetry.db`, 30 days; `eval=`/`fw.eval=` labelled: kept), folded into what it does.
+Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`telemetry.db`, 30 days; `eval=`/`fw.eval=` labelled, last 20 saves: kept), folded in.
 
 - **Fleet** (`fw hub fleet [--lanes|--work]`): lanes (needs you, moving, waiting, finished, idle), **Work** (per lead: a headline from commits, reviews), list, **Insights**, **Map**; header: build slots, bound, disk, last sweep (`fw hub budget`), artifacts (`fw hub artifacts`; an ended dir's **Contents** deletes an entry).
 - **Map** (`fw hub map`): components at HEAD (package, then first module under `src/`), imports, cycles; a session's changed files bind it at its stage (claimed, changing, committed, reviewed); two on one: contested. Its commits' drift: imports added, cycles made.

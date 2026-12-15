@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_CHARS: usize = 6000;
 pub const HISTORY_MAX: usize = 20;
+pub const SAVED_EVENT: &str = "state.saved";
+pub const INHERITED_EVENT: &str = "state.inherited";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkState {

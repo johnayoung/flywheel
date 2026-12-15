@@ -2,6 +2,8 @@ use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+pub const JOURNAL_SIZE_LIMIT: i64 = 1024 * 1024;
+
 pub type Migrate = fn(&Connection, i64) -> rusqlite::Result<()>;
 
 #[derive(Debug)]
@@ -61,6 +63,8 @@ pub fn open_store(path: &Path, schema: i64, migrate: Migrate) -> Result<Connecti
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(fail)?;
     conn.pragma_update(None, "journal_mode", "WAL")
+        .map_err(fail)?;
+    conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT)
         .map_err(fail)?;
     let found: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -140,5 +144,28 @@ mod tests {
         let older = LazyDb::new(path, 0, make);
         let refused = older.with(|c| c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0)));
         assert!(refused.unwrap_err().contains("newer hub"));
+    }
+
+    #[test]
+    fn a_store_bounds_its_write_ahead_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.db");
+        let conn = open_store(&path, 1, make).unwrap();
+        let limit: i64 = conn
+            .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(limit, JOURNAL_SIZE_LIMIT);
+        conn.execute_batch("CREATE TABLE b (v BLOB); BEGIN;")
+            .unwrap();
+        for _ in 0..1024 {
+            conn.execute("INSERT INTO b VALUES (zeroblob(4096))", [])
+                .unwrap();
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        let wal = dir.path().join("x.db-wal");
+        assert!(std::fs::metadata(&wal).unwrap().len() > 2 * JOURNAL_SIZE_LIMIT as u64);
+        conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); INSERT INTO b VALUES (1);")
+            .unwrap();
+        assert!(std::fs::metadata(&wal).unwrap().len() <= JOURNAL_SIZE_LIMIT as u64);
     }
 }

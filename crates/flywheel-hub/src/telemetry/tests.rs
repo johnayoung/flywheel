@@ -2564,6 +2564,64 @@ fn an_eval_labelled_session_outlives_the_retention_window() {
 }
 
 #[test]
+fn saved_state_history_outlives_the_retention_window_up_to_its_bound() {
+    use crate::workstate::{HISTORY_MAX, INHERITED_EVENT, SAVED_EVENT};
+    let dir = tempfile::tempdir().unwrap();
+    let old = now_ms() - (super::RETENTION_DAYS + 5) * 24 * 3600 * 1000;
+    {
+        let telemetry = Telemetry::open(dir.path(), HOST).unwrap();
+        let mut drafts: Vec<Draft> = (0..HISTORY_MAX + 3)
+            .map(|n| {
+                hub_event(
+                    SAVED_EVENT,
+                    json!({"text": format!("save {n}"), "by": "lead"}),
+                    old + n as i64,
+                )
+            })
+            .collect();
+        drafts.push(hub_event(INHERITED_EVENT, json!({"from": "a"}), old + 100));
+        drafts.push(hub_event(INHERITED_EVENT, json!({"from": "b"}), old + 101));
+        drafts.push(hub_event(
+            "review.merged",
+            json!({"branch": "x"}),
+            old + 102,
+        ));
+        telemetry.record("lead", drafts);
+        telemetry.flush();
+    }
+    let telemetry = Telemetry::open(dir.path(), HOST).unwrap();
+    let saves = telemetry.hub_events("lead", SAVED_EVENT, 100).unwrap();
+    let texts: Vec<&str> = saves
+        .iter()
+        .map(|(_, b)| b["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts.len(), HISTORY_MAX, "{texts:?}");
+    assert_eq!(texts[0], format!("save {}", HISTORY_MAX + 2));
+    assert_eq!(texts[HISTORY_MAX - 1], "save 3");
+    let inherited = telemetry.hub_events("lead", INHERITED_EVENT, 10).unwrap();
+    assert_eq!(inherited.len(), 1);
+    assert_eq!(inherited[0].1["from"], "b");
+    assert!(
+        telemetry
+            .hub_events("lead", "review.merged", 10)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn the_store_bounds_its_write_ahead_log() {
+    let (dir, telemetry) = open();
+    drop(telemetry);
+    let store = store::Store::open(&dir.path().join(store::DB_FILE)).unwrap();
+    let limit: i64 = store
+        .connection()
+        .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(limit, store::JOURNAL_SIZE_LIMIT);
+}
+
+#[test]
 fn an_ask_carries_the_context_to_answer_it_from_the_card() {
     let (_dir, telemetry) = open();
     let declared = |id: &str, input: serde_json::Value| json!({"tool_name": claude::ASK_TOOL, "tool_use_id": id, "tool_input": input});

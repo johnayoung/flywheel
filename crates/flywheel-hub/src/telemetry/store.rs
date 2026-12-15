@@ -105,6 +105,7 @@ pub struct BatchRollup {
 }
 
 pub const ROLLUPS_MAX: usize = 200;
+pub const JOURNAL_SIZE_LIMIT: i64 = 4 * 1024 * 1024;
 
 pub struct Store {
     conn: Connection,
@@ -120,6 +121,7 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT)?;
         let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if found > SCHEMA {
             return Err(StoreError::Newer {
@@ -710,8 +712,20 @@ impl Store {
             )
         };
         let events = tx.execute(
-            &format!("DELETE FROM events WHERE ts < ?1 AND {}", pinned("events")),
-            params![before],
+            &format!(
+                "DELETE FROM events WHERE ts < ?1 AND {} AND id NOT IN (
+                     SELECT id FROM (SELECT id, kind, ROW_NUMBER() OVER
+                         (PARTITION BY host, session, kind ORDER BY seq DESC) AS n
+                         FROM events WHERE kind IN (?2, ?3))
+                     WHERE n <= CASE kind WHEN ?2 THEN ?4 ELSE 1 END)",
+                pinned("events")
+            ),
+            params![
+                before,
+                crate::workstate::SAVED_EVENT,
+                crate::workstate::INHERITED_EVENT,
+                crate::workstate::HISTORY_MAX as i64
+            ],
         )?;
         tx.execute(
             &format!(

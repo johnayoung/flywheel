@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { until } from "./wait.mjs";
 
 export const HUB_START_MS = 120000;
 
@@ -16,3 +17,13 @@ export async function hubListening(state, hub) {
     await new Promise((r) => setTimeout(r, 100));
   }
 }
+
+export function screenShows(api, id, want, ms = HUB_START_MS) {
+  const seen = typeof want === "function" ? want : (lines) => lines.join("\n").includes(want);
+  return until(`session ${id} shows ${typeof want === "function" ? "the wanted screen" : JSON.stringify(want)}`, async () => {
+    const screen = await api("GET", `/api/sessions/${id}/screen`).catch(() => null);
+    return seen(screen?.lines || []);
+  }, ms);
+}
+
+export const booted = (api, id, ms) => screenShows(api, id, "fake claude", ms);

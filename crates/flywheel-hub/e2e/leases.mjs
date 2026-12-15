@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { guardPages } from "./lib/guard.mjs";
 import { hubListening } from "./lib/hub.mjs";
+import { until } from "./lib/wait.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
@@ -20,7 +21,6 @@ function check(ok, what) {
   console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
   if (!ok) failures.push(what);
 }
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const alive = (pid) => {
   try {
     process.kill(pid, 0);
@@ -131,7 +131,7 @@ try {
   check(title === "Release cpu:test-suite?", `Release asks to confirm (${title})`);
   await page.screenshot({ path: path.join(out, "desktop-lease-confirm.png") });
   await page.locator('#dlg-confirm button[value="cancel"]').click();
-  await sleep(500);
+  await page.waitForFunction(() => !document.querySelector("#dlg-confirm").open, null, { timeout: 5000 }).catch(() => {});
   let leases = await api("GET", "/api/leases?resource=cpu:test-suite");
   check(leases.leases.length === 1 && alive(holder.pid), "cancelled: the lease and its holder stay");
 
@@ -146,7 +146,7 @@ try {
   await page.locator("#confirm-ok").click();
   await page.waitForFunction(() => !document.querySelector('#attention li[data-hold^="lease:"]'), null, { timeout: 10000 }).catch(() => {});
   check((await row().count()) === 0, "released: the row goes");
-  for (let i = 0; i < 50 && alive(holder.pid); i++) await sleep(100);
+  await until("the holder's process group ends", () => !alive(holder.pid)).catch(() => {});
   check(!alive(holder.pid), "released: the holder's process group ended");
   leases = await api("GET", "/api/leases?resource=cpu:test-suite");
   check(leases.leases.length === 1 && leases.leases[0].holder.session === waiter.id, `released: gate-run holds it now (${JSON.stringify(leases.leases.map((l) => l.holder.label))})`);

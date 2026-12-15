@@ -5,8 +5,9 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { guardPages } from "./lib/guard.mjs";
-import { hubListening } from "./lib/hub.mjs";
+import { booted, hubListening } from "./lib/hub.mjs";
 import { timedChecks, window as cpuWindow } from "./lib/contention.mjs";
+import { sleep, until } from "./lib/wait.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
@@ -35,7 +36,6 @@ function check(ok, what) {
 }
 
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const LINK = { downBps: 400000, upBps: 150000, rttMs: 300 };
 const BUFFER = 64 * 1024;
@@ -204,7 +204,7 @@ try {
   const ws = await api("POST", "/api/workspaces", { name: "net", folders: [repo] });
   const busySession = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", cols: 48, rows: 30 });
   const idle = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", cols: 48, rows: 30 });
-  await sleep(500);
+  for (const s of [busySession, idle]) await booted(api, s.id);
   await api("POST", `/api/sessions/${busySession.id}/input`, { data: "work", enter: true });
   await sleep(20000);
 
@@ -370,15 +370,18 @@ try {
   await page.keyboard.type("lost1");
   await page.keyboard.press("Enter");
   await api("POST", `/api/sessions/${idle.id}/input`, { data: "quit", enter: true });
-  for (let i = 0; ; i++) {
+  let relaunchError = null;
+  await until("the idle session relaunches", async () => {
     try {
       await api("POST", `/api/sessions/${idle.id}/relaunch`, {});
-      break;
+      return true;
     } catch (error) {
-      if (i > 100) throw error;
-      await sleep(100);
+      relaunchError = error;
+      return false;
     }
-  }
+  }).catch(() => {
+    throw relaunchError;
+  });
   await sleep(1000);
   link.restore();
   await page.waitForFunction(() => state.solo && state.solo.link.kind === "attached" && state.solo.ready, null, { timeout: 60000, polling: 50 });

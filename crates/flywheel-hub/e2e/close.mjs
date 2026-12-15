@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { guardPages } from "./lib/guard.mjs";
 import { hubListening } from "./lib/hub.mjs";
+import { until } from "./lib/wait.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
@@ -20,7 +21,6 @@ function check(ok, what) {
   console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
   if (!ok) failures.push(what);
 }
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const SETTLE_MS = 60000;
 const git = (dir, ...args) =>
   execFileSync("git", ["-C", dir, "-c", "user.name=e2e", "-c", "user.email=e2e@e2e", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" }).trim();
@@ -76,10 +76,7 @@ try {
   git(busy.worktree.path, "add", "y");
   git(busy.worktree.path, "commit", "-q", "-m", "y");
   fs.writeFileSync(path.join(busy.worktree.path, "notes.md"), "unsaved");
-  for (let i = 0; (await api("GET", `/api/sessions/${done.id}`)).state !== "exited"; i++) {
-    if (i > 100) throw new Error("worker never exited");
-    await sleep(100);
-  }
+  await until("worker exits", async () => (await api("GET", `/api/sessions/${done.id}`)).state === "exited");
 
   browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
   guardPages(browser, check);

@@ -36,6 +36,17 @@ fn fake_claude(dir: &Path) -> PathBuf {
     path
 }
 
+impl support::Api for TestHub {
+    fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> impl std::future::Future<Output = (StatusCode, Value)> {
+        TestHub::call(self, method, path, body)
+    }
+}
+
 impl TestHub {
     async fn start(upstream: Option<&str>) -> Self {
         Self::start_knowing(upstream, Some("2.1.322")).await
@@ -1302,35 +1313,6 @@ async fn lanes_place_sessions_by_what_they_need_grouped_by_workspace() {
     hub.shutdown().await;
 }
 
-async fn told(hub: &TestHub, id: &str, needle: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let (_, screen) = hub
-            .call(
-                reqwest::Method::GET,
-                &format!("/api/sessions/{id}/screen?source=recent&lines=200"),
-                None,
-            )
-            .await;
-        let (_, queue) = hub
-            .call(
-                reqwest::Method::GET,
-                &format!("/api/sessions/{id}/queue"),
-                None,
-            )
-            .await;
-        let flat = |v: &Value| v.to_string().replace("\\n", "").replace('\n', "");
-        if flat(&screen).contains(needle) || queue.to_string().contains(needle) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{id} was never told {needle:?}: {screen} {queue}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
 async fn launched_with(hub: &TestHub, needle: &str) -> String {
     let args_file = hub.dir.path().join("claude.args");
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -1443,10 +1425,10 @@ async fn agents_start_sessions_within_their_policy_and_limits() {
         )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    told(
+    support::told(
         &hub,
         &lead,
-        &format!("declined your start request {docs_rid}"),
+        &[&format!("declined your start request {docs_rid}")],
     )
     .await;
 
@@ -1469,7 +1451,7 @@ async fn agents_start_sessions_within_their_policy_and_limits() {
         "{argv}"
     );
     let worker_id = worker["id"].as_str().unwrap().to_owned();
-    told(&hub, &lead, &format!("started worker (id {worker_id})")).await;
+    support::told(&hub, &lead, &[&format!("started worker (id {worker_id})")]).await;
     assert!(requests(&hub.get(&format!("/api/sessions/{lead}")).await).is_empty());
     let (status, _) = hub
         .call(

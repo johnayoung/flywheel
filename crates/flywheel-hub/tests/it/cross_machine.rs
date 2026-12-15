@@ -221,19 +221,6 @@ impl Agent {
         assert!(!error, "{name}: {said}");
         said
     }
-
-    async fn typed_has(&self, needle: &str) {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let typed = String::from_utf8_lossy(&std::fs::read(&self.typed).unwrap_or_default())
-                .into_owned();
-            if typed.contains(needle) {
-                return;
-            }
-            assert!(Instant::now() < deadline, "never typed {needle:?}: {typed}");
-            sleep(Duration::from_millis(50)).await;
-        }
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -352,7 +339,7 @@ async fn a_lead_starts_hears_and_ends_a_child_on_another_machine() {
         )
         .await;
     assert!(said.contains("Queued for your lead"), "{said}");
-    lead.typed_has("Which schema version?").await;
+    support::typed_has(&lead.typed, "Which schema version?").await;
     lead.turn("answered").await;
 
     let deadline = Instant::now() + WAIT;
@@ -371,10 +358,10 @@ async fn a_lead_starts_hears_and_ends_a_child_on_another_machine() {
         json!({"to": "kid", "text": "Use version 3."}),
     )
     .await;
-    kid.typed_has("Use version 3.").await;
+    support::typed_has(&kid.typed, "Use version 3.").await;
 
     kid.turn("REPORT: done, branch kid pushed. Merge it?").await;
-    lead.typed_has("REPORT: done, branch kid pushed").await;
+    support::typed_has(&lead.typed, "REPORT: done, branch kid pushed").await;
 
     let said = lead
         .ok(

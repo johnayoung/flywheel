@@ -166,14 +166,6 @@ impl TestHub {
     }
 }
 
-async fn eventually<F: Fn() -> bool>(what: &str, check: F) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !check() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
-}
-
 fn cli(args: Vec<String>) -> (i32, String, String) {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = flywheel_hub::cli::run(&args, &mut out, &mut err);
@@ -321,9 +313,11 @@ async fn agent_in_a_new_worktree_gets_a_companion_shell_that_runs_commands_there
     assert_eq!(companion["worktree"]["path"], json!(wt));
     assert_eq!(companion["name"], "fix-login shell");
     let out = wt.join("where.txt");
-    eventually("the command to run in the worktree", || {
-        std::fs::read_to_string(&out).is_ok_and(|t| t.trim() == wt.to_string_lossy())
-    })
+    support::eventually_async(
+        "the command to run in the worktree",
+        support::WAIT,
+        async || std::fs::read_to_string(&out).is_ok_and(|t| t.trim() == wt.to_string_lossy()),
+    )
     .await;
 
     let (status, again) = hub

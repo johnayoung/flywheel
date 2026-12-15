@@ -61,6 +61,17 @@ struct TestHub {
     server: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 }
 
+impl support::Api for TestHub {
+    fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> impl std::future::Future<Output = (StatusCode, Value)> {
+        TestHub::call(self, method, path, body)
+    }
+}
+
 impl TestHub {
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -331,17 +342,6 @@ impl Agent {
     }
 }
 
-async fn status_is(hub: &TestHub, sid: &str, want: &str) {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        if hub.session(sid).await["agent"]["status"] == want {
-            return;
-        }
-        assert!(Instant::now() < deadline, "{sid} never became {want}");
-        sleep(Duration::from_millis(25)).await;
-    }
-}
-
 async fn lifecycle(events: &mut broadcast::Receiver<HubEvent>, name: &str) -> Value {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -370,7 +370,7 @@ async fn queued_prompts_go_one_finished_turn_at_a_time_in_order() {
     let agent = hub.claude().await;
     let mut events = hub.hub.subscribe();
     agent.fire("UserPromptSubmit", None).await;
-    status_is(&hub, &agent.id, "working").await;
+    support::status_is(&hub, &agent.id, "working").await;
 
     hub.add(&agent.id, "first: write the tests", None).await;
     hub.add(&agent.id, "second: make them pass", Some("done"))
@@ -492,7 +492,7 @@ async fn never_while_blocked_and_blocked_cleared_waits_for_the_answer() {
     hub.add(&agent.id, "once you have asked me", Some("blocked-cleared"))
         .await;
     agent.fire("Notification", Some("permission_prompt")).await;
-    status_is(&hub, &agent.id, "blocked").await;
+    support::status_is(&hub, &agent.id, "blocked").await;
     agent.stays(b"").await;
     let view = hub.queue(&agent.id).await;
     assert!(
@@ -516,10 +516,10 @@ async fn never_while_blocked_and_blocked_cleared_waits_for_the_answer() {
     );
     agent.fire("UserPromptSubmit", None).await;
     agent.fire("Notification", Some("permission_prompt")).await;
-    status_is(&hub, &agent.id, "blocked").await;
+    support::status_is(&hub, &agent.id, "blocked").await;
     agent.stays(&want).await;
     agent.fire("PreToolUse", None).await;
-    status_is(&hub, &agent.id, "working").await;
+    support::status_is(&hub, &agent.id, "working").await;
     agent.stays(&want).await;
     agent.fire("Stop", None).await;
     want.extend(pasted("once you have asked me"));
@@ -531,7 +531,7 @@ async fn never_while_someone_types_and_idle_waits_for_a_look() {
     let hub = TestHub::start().await;
     let agent = hub.claude().await;
     agent.fire("SessionStart", None).await;
-    status_is(&hub, &agent.id, "idle").await;
+    support::status_is(&hub, &agent.id, "idle").await;
     sleep(Duration::from_secs(2)).await;
 
     let mut term = hub.ws(&format!("/api/sessions/{}/ws", agent.id)).await;
@@ -585,7 +585,7 @@ async fn never_while_someone_types_and_idle_waits_for_a_look() {
     drop(term);
 
     agent.turn().await;
-    status_is(&hub, &agent.id, "done").await;
+    support::status_is(&hub, &agent.id, "done").await;
     hub.add(&agent.id, "after you read it", Some("idle")).await;
     agent.stays(&want).await;
     assert!(
@@ -613,7 +613,7 @@ async fn the_hubs_own_pastes_count_as_typing_and_a_draft_is_kept_across_an_answe
     let hub = TestHub::start().await;
     let agent = hub.claude().await;
     agent.fire("SessionStart", None).await;
-    status_is(&hub, &agent.id, "idle").await;
+    support::status_is(&hub, &agent.id, "idle").await;
     sleep(Duration::from_secs(2)).await;
     hub.post(
         &format!("/api/sessions/{}/queue/pause", agent.id),
@@ -670,14 +670,14 @@ async fn the_hubs_own_pastes_count_as_typing_and_a_draft_is_kept_across_an_answe
     agent.fire("UserPromptSubmit", None).await;
     hub.add(&agent.id, "after the answer", None).await;
     agent.fire("Notification", Some("permission_prompt")).await;
-    status_is(&hub, &agent.id, "blocked").await;
+    support::status_is(&hub, &agent.id, "blocked").await;
     term.send(Message::Binary(b"1".to_vec().into()))
         .await
         .unwrap();
     want.push(b'1');
     agent.typed_becomes(&want).await;
     agent.fire("PreToolUse", None).await;
-    status_is(&hub, &agent.id, "working").await;
+    support::status_is(&hub, &agent.id, "working").await;
     agent.fire("Stop", None).await;
     want.extend(pasted("after the answer"));
     agent.typed_becomes(&want).await;
@@ -970,7 +970,7 @@ async fn text_left_in_the_input_line_while_blocked_holds_every_delivery() {
     let agent = hub.claude().await;
     agent.fire("UserPromptSubmit", None).await;
     agent.fire("Notification", Some("permission_prompt")).await;
-    status_is(&hub, &agent.id, "blocked").await;
+    support::status_is(&hub, &agent.id, "blocked").await;
     let mut term = hub.ws(&format!("/api/sessions/{}/ws", agent.id)).await;
     term.send(Message::Binary(draft.as_bytes().to_vec().into()))
         .await
@@ -979,9 +979,9 @@ async fn text_left_in_the_input_line_while_blocked_holds_every_delivery() {
     agent.typed_becomes(&want).await;
     drop(term);
     agent.fire("PreToolUse", None).await;
-    status_is(&hub, &agent.id, "working").await;
+    support::status_is(&hub, &agent.id, "working").await;
     agent.fire("Stop", None).await;
-    status_is(&hub, &agent.id, "done").await;
+    support::status_is(&hub, &agent.id, "done").await;
     sleep(QUIET + Duration::from_millis(500)).await;
 
     let (sender, id) = (Arc::clone(&hub.hub), agent.id.clone());
@@ -1020,7 +1020,7 @@ async fn an_input_line_the_screen_shows_empty_holds_nothing() {
     std::fs::write(hub.root.join("log/draft"), "").unwrap();
     let agent = hub.claude().await;
     agent.fire("SessionStart", None).await;
-    status_is(&hub, &agent.id, "idle").await;
+    support::status_is(&hub, &agent.id, "idle").await;
     let mut term = hub.ws(&format!("/api/sessions/{}/ws", agent.id)).await;
     term.send(Message::Binary(b"hey".to_vec().into()))
         .await
@@ -1042,7 +1042,7 @@ async fn a_typed_in_message_the_agent_never_takes_up_is_sent_again_then_stalls()
     let hub = TestHub::start_with(ACK).await;
     let agent = hub.claude().await;
     agent.turn().await;
-    status_is(&hub, &agent.id, "done").await;
+    support::status_is(&hub, &agent.id, "done").await;
     sleep(QUIET + Duration::from_millis(500)).await;
     let text = "From lead in flywheel: stop your waiting gate run.";
     let (sender, id) = (Arc::clone(&hub.hub), agent.id.clone());
@@ -1085,7 +1085,7 @@ async fn a_typed_in_message_the_transcript_has_is_never_sent_again() {
     let hub = TestHub::start_with(ACK).await;
     let agent = hub.claude().await;
     agent.turn().await;
-    status_is(&hub, &agent.id, "done").await;
+    support::status_is(&hub, &agent.id, "done").await;
     sleep(QUIET + Duration::from_millis(500)).await;
     let text = "From lead in flywheel: read this once.";
     let (sender, id) = (Arc::clone(&hub.hub), agent.id.clone());

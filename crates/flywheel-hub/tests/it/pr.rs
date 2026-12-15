@@ -148,6 +148,17 @@ struct TestHub {
     _stop: oneshot::Sender<()>,
 }
 
+impl support::Api for TestHub {
+    fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> impl std::future::Future<Output = (StatusCode, Value)> {
+        TestHub::call(self, method, path, body)
+    }
+}
+
 impl TestHub {
     async fn start() -> Self {
         flywheel_hub::install_crypto_provider();
@@ -344,29 +355,8 @@ impl TestHub {
         .unwrap();
     }
 
-    async fn status_is(&self, id: &str, want: &str) {
-        let deadline = Instant::now() + WAIT;
-        while self.session(id).await["agent"]["status"] != want {
-            assert!(Instant::now() < deadline, "{id} never became {want}");
-            sleep(Duration::from_millis(25)).await;
-        }
-    }
-
     fn typed(&self) -> String {
-        String::from_utf8_lossy(&std::fs::read(self.root.join("log/in")).unwrap_or_default())
-            .into_owned()
-    }
-
-    async fn typed_contains(&self, want: &str) {
-        let deadline = Instant::now() + WAIT;
-        while !self.typed().contains(want) {
-            assert!(
-                Instant::now() < deadline,
-                "never typed {want:?}: {:?}",
-                self.typed()
-            );
-            sleep(Duration::from_millis(25)).await;
-        }
+        support::typed(&self.root.join("log/in"))
     }
 }
 
@@ -621,7 +611,7 @@ async fn asking_the_agent_to_fix_ci_queues_while_it_works_and_pastes_at_rest() {
     assert!(prompt.contains("secrets redacted by the hub"));
 
     hub.hook("UserPromptSubmit").await;
-    hub.status_is(&id, "working").await;
+    support::status_is(&hub, &id, "working").await;
     let sent = hub
         .post(&format!("/api/sessions/{id}/pr/fix"), json!({}))
         .await;
@@ -636,8 +626,11 @@ async fn asking_the_agent_to_fix_ci_queues_while_it_works_and_pastes_at_rest() {
     sleep(Duration::from_millis(500)).await;
     assert!(!hub.typed().contains("CI failed"), "typed while working");
     hub.hook("Stop").await;
-    hub.typed_contains("From fw hub: CI failed on pull request #7")
-        .await;
+    support::typed_has(
+        &hub.root.join("log/in"),
+        "From fw hub: CI failed on pull request #7",
+    )
+    .await;
     assert!(!hub.typed().contains(token));
 
     let deadline = Instant::now() + WAIT;
@@ -648,7 +641,7 @@ async fn asking_the_agent_to_fix_ci_queues_while_it_works_and_pastes_at_rest() {
     sleep(Duration::from_millis(100)).await;
     hub.hook("UserPromptSubmit").await;
     hub.hook("Stop").await;
-    hub.status_is(&id, "done").await;
+    support::status_is(&hub, &id, "done").await;
     sleep(Duration::from_millis(1800)).await;
     let before = hub.typed().matches("From fw hub").count();
     let sent = hub
@@ -870,7 +863,7 @@ async fn fix_asks_are_queued_once_and_dropped_when_ci_turns_green() {
     hub.gh.set_checks(&[("test", "fail"), ("lint", "pass")]);
     hub.view(&id).await;
     hub.hook("UserPromptSubmit").await;
-    hub.status_is(&id, "working").await;
+    support::status_is(&hub, &id, "working").await;
 
     let first = hub
         .post(&format!("/api/sessions/{id}/pr/fix"), json!({}))

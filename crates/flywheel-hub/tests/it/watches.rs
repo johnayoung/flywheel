@@ -38,6 +38,17 @@ struct TestHub {
     _stop: oneshot::Sender<()>,
 }
 
+impl support::Api for TestHub {
+    fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> impl std::future::Future<Output = (StatusCode, Value)> {
+        TestHub::call(self, method, path, body)
+    }
+}
+
 impl TestHub {
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -139,23 +150,6 @@ impl TestHub {
         };
         agent.env().await;
         agent
-    }
-
-    async fn status(&self, sid: &str) -> Value {
-        self.get("/api/sessions").await["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["id"] == sid)
-            .map_or(Value::Null, |s| s["agent"]["status"].clone())
-    }
-
-    async fn status_is(&self, sid: &str, want: &str) {
-        let deadline = Instant::now() + WAIT;
-        while self.status(sid).await != want {
-            assert!(Instant::now() < deadline, "{sid} never became {want}");
-            sleep(Duration::from_millis(25)).await;
-        }
     }
 }
 
@@ -264,7 +258,7 @@ async fn a_lead_is_woken_once_for_children_finishing_together() {
     let lead = t.claude(&ws, "lead").await;
     lead.fire("SessionStart", None).await;
     lead.fire("UserPromptSubmit", None).await;
-    t.status_is(&lead.id, "working").await;
+    support::status_is(&t, &lead.id, "working").await;
     let (status, _) = t
         .call(
             reqwest::Method::PUT,
@@ -404,7 +398,7 @@ async fn five_hundred_children_finishing_at_once_are_one_prompt() {
     let lead = t.claude(&ws, "lead").await;
     lead.fire("SessionStart", None).await;
     lead.fire("UserPromptSubmit", None).await;
-    t.status_is(&lead.id, "working").await;
+    support::status_is(&t, &lead.id, "working").await;
     t.post(
         "/api/watches",
         json!({ "owner": lead.id, "filter": "children state=done|failed",
@@ -471,7 +465,7 @@ async fn a_started_child_reports_by_its_closing_message_and_holds_its_lead() {
     lead.fire("SessionStart", None).await;
     lead.fire_with("UserPromptSubmit", json!({ "prompt": "lead the work" }))
         .await;
-    t.status_is(&lead.id, "working").await;
+    support::status_is(&t, &lead.id, "working").await;
     let (status, _) = t
         .call(
             reqwest::Method::PUT,
@@ -495,7 +489,7 @@ async fn a_started_child_reports_by_its_closing_message_and_holds_its_lead() {
     child
         .fire_with("UserPromptSubmit", json!({ "prompt": "do it" }))
         .await;
-    t.status_is(&child.id, "working").await;
+    support::status_is(&t, &child.id, "working").await;
 
     let listed = t.get(&format!("/api/watches?session={}", lead.id)).await;
     let watches = listed["watches"].as_array().unwrap();
@@ -595,7 +589,7 @@ async fn a_compacted_lead_gets_its_children_watches_and_ask_back() {
         json!({ "last_assistant_message": "Ready. Should I deploy 665691e6?" }),
     )
     .await;
-    t.status_is(&lead.id, "done").await;
+    support::status_is(&t, &lead.id, "done").await;
 
     for source in ["startup", "resume"] {
         assert_eq!(

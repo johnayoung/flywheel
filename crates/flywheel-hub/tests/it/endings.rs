@@ -254,20 +254,17 @@ impl TestHub {
     }
 
     async fn told(&self, agent: &Agent, needle: &str) {
-        let deadline = Instant::now() + WAIT;
-        loop {
+        let what = format!("{} to be told {needle:?}", agent.name);
+        support::eventually_async(&what, WAIT, async || {
             let queued = self.queue(&agent.id).await.to_string();
-            if agent.typed().contains(needle) || queued.contains(needle) {
-                return;
+            let typed = agent.typed();
+            if typed.contains(needle) || queued.contains(needle) {
+                Ok(())
+            } else {
+                Err(format!("{typed} {queued}"))
             }
-            assert!(
-                Instant::now() < deadline,
-                "{} was never told {needle:?}: {} {queued}",
-                agent.name,
-                agent.typed()
-            );
-            sleep(Duration::from_millis(50)).await;
-        }
+        })
+        .await
     }
 }
 
@@ -360,16 +357,7 @@ impl Agent {
     }
 
     async fn typed_has(&self, needle: &str) {
-        let deadline = Instant::now() + WAIT;
-        while !self.typed().contains(needle) {
-            assert!(
-                Instant::now() < deadline,
-                "{} never got {needle:?}: {}",
-                self.name,
-                self.typed()
-            );
-            sleep(Duration::from_millis(25)).await;
-        }
+        support::typed_has(&self.path("in"), needle).await;
     }
 }
 

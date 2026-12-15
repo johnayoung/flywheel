@@ -207,28 +207,31 @@ try {
   await until("q's ask", async () => ((await api("GET", "/api/holds")).groups || []).some((g) => g.holds.some((h) => h.session === q.id)));
   await page.goto(`${base}/#session=${q.id}`);
   await page.reload();
-  await page.waitForSelector("#decide:not([hidden]) .attn-q", { timeout: 15000 }).catch(() => {});
+  await page.waitForSelector("#decide:not([hidden]) .attn-flow", { timeout: 15000 }).catch(() => {});
   const pane = await page.evaluate((id) => {
     const dock = document.querySelector("#decide");
     const row = document.querySelector(`#attention .attn-row[data-id="${id}"]`);
     return {
       open: !dock.hidden,
-      themes: [...dock.querySelectorAll(".attn-q-head b")].map((b) => b.textContent),
-      picked: [...dock.querySelectorAll(".attn-q-opt.picked .attn-q-label b")].map((b) => b.textContent),
-      send: dock.querySelector(".attn-send")?.textContent,
-      side: row ? { cards: row.closest("li").querySelectorAll(".attn-q").length, height: row.getBoundingClientRect().height } : null,
+      step: dock.querySelector(".sp-pcount")?.textContent,
+      theme: dock.querySelector(".attn-flow .attn-q-head b")?.textContent,
+      picked: [...dock.querySelectorAll(".attn-choice input:checked")].map((i) => i.closest("label").querySelector(".sp-opt b").firstChild.textContent),
+      side: row ? { cards: row.closest("li").querySelectorAll(".attn-flow").length, height: row.getBoundingClientRect().height } : null,
     };
   }, q.id);
-  check(pane.open && pane.themes.join(",") === "Score,Hub", `desktop: the asking session's pane opens on its questions (${JSON.stringify(pane)})`);
-  check(pane.picked.join(",") === "equal weight,Readiness view" && pane.send === "Send 1a 2a", `desktop: recommended options come picked (${pane.picked}, ${pane.send})`);
+  check(pane.open && pane.step === "Question 1 of 2" && pane.theme === "Score", `desktop: the asking session's pane opens on its first question (${JSON.stringify(pane)})`);
+  check(pane.picked.join(",") === "equal weight", `desktop: the recommended option comes picked (${pane.picked})`);
   check(pane.side && pane.side.cards === 0 && pane.side.height < 60, `desktop: the sidebar keeps one line for it (${JSON.stringify(pane.side)})`);
   await page.screenshot({ path: path.join(out, "desktop-questions-pane.png") });
-  await page.locator("#decide .attn-q").first().locator(".attn-q-opt", { hasText: "per language" }).click();
-  check((await page.locator("#decide .attn-send").textContent()) === "Send 1b 2a", "desktop: a pick changes the reply");
-  await page.locator("#decide .attn-reply-input").fill("Rust first");
+  await page.locator("#decide .attn-choice", { hasText: "per language" }).click();
+  await page.locator("#decide .attn-step-next").click();
+  const q2 = await page.evaluate(() => [...document.querySelectorAll("#decide .attn-choice input:checked")].map((i) => i.closest("label").querySelector(".sp-opt b").firstChild.textContent));
+  check(q2.join(",") === "Readiness view", `desktop: Next shows question 2, its recommendation picked (${q2})`);
+  await page.locator("#decide .attn-step-next").click();
+  await page.locator("#decide .attn-note textarea").fill("Rust first");
   await page.locator("#decide .attn-send").click();
   const said = await until("q answered", async () => (await api("GET", `/api/decisions?session=${q.id}`)).decisions[0], 20000).catch(() => null);
-  check(said && said.answer === "1. Score: per language; 2. Hub: Readiness view. Rust first", `desktop: one reply carries every pick and the note (${said && said.answer})`);
+  check(said && said.answer === "1. Score: per language\n2. Hub: Readiness view (recommended)\nNote: Rust first", `desktop: one reply carries every pick and the note (${JSON.stringify(said && said.answer)})`);
   check(said && said.recommendation === "1. equal weight; 2. Readiness view", `the hold records the recommended picks (${said && said.recommendation})`);
   await page.waitForFunction(() => document.querySelector("#decide").hidden, null, { timeout: 10000 }).catch(() => {});
   check(await page.evaluate(() => document.querySelector("#decide").hidden), "desktop: answered, the pane goes");

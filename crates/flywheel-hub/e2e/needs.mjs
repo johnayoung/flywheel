@@ -1,0 +1,404 @@
+import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { guardPages } from "./lib/guard.mjs";
+
+const require = createRequire(import.meta.url);
+const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
+
+const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../..");
+const fw = process.env.FW || path.join(root, "target/debug/fw");
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fw-hub-needs-e2e-"));
+const out = process.argv[2] || path.join(tmp, "shots");
+fs.mkdirSync(out, { recursive: true });
+
+const failures = [];
+function check(ok, what) {
+  console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
+  if (!ok) failures.push(what);
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      server.close(() => resolve(port));
+    });
+    server.on("error", reject);
+  });
+}
+async function until(what, probe, ms = 15000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const got = await probe();
+    if (got) return got;
+    if (Date.now() > end) throw new Error(`timed out: ${what}`);
+    await sleep(100);
+  }
+}
+
+const HEADLINE =
+  "For the v2.4 CLI release plan, please answer three things in one reply: which version bump, which storage engine for the release index, and which region the download mirror should live in, so I can write the plan without guessing at any of it.";
+const CONTEXT = [
+  "The release removes **one deprecated flag**, so under semver this is a breaking change.",
+  "",
+  "What each answer changes:",
+  "- `2.4.0` keeps the minor line; users read it as safe.",
+  "- `3.0.0` signals the break; the changelog gets a *migration* section.",
+  "  - nested: the docs site needs a new version switcher.",
+  "",
+  "1. Storage decides the index format.",
+  "2. Region decides latency for most users.",
+  "",
+  "```",
+  "fw release plan --dry-run",
+  "  bump: ?",
+  "```",
+  "",
+  "See [the semver spec](https://semver.org) for the rule. <b>not bold</b>",
+  "",
+  ...Array.from({ length: 12 }, (_, i) => `Filler line ${i + 1} that makes the context long enough to fold at the end.`),
+  "THE-LAST-LINE",
+].join("\n");
+
+const asks = {
+  STEP: {
+    kind: "answer",
+    text: HEADLINE,
+    context: CONTEXT,
+    questions: [
+      { theme: "Bump", text: "Which version bump?", why: "Removing a flag breaks scripts.", options: [{ label: "2.4.0", detail: "minor" }, { label: "3.0.0", detail: "major" }], recommended: 1 },
+      { theme: "Storage", text: "Which storage engine for the index?", options: [{ label: "SQLite" }, { label: "Postgres" }, { label: "Flat files" }], recommended: 0 },
+      { theme: "Region", text: "Where does the mirror live?", options: [{ label: "eu-west" }, { label: "us-east" }], recommended: 0 },
+    ],
+  },
+  TYPED: {
+    kind: "answer",
+    text: "Four facts for the on-call config.",
+    context: "I will not guess any of these.",
+    questions: [
+      { theme: "Email", text: "Which email gets non-urgent alerts?", type: "text", format: "email", placeholder: "you@example.com" },
+      { theme: "Targets", text: "Which targets ship?", type: "multi", options: [{ label: "linux musl" }, { label: "linux gnu" }, { label: "macOS aarch64" }, { label: "windows x86_64" }], recommended: [0, 2] },
+      { theme: "Quiet hours", text: "Keep quiet hours at night?", type: "confirm", recommended: "yes" },
+      { theme: "sw_vers output", text: "Paste what this prints.", type: "output", command: "sw_vers" },
+      { theme: "Pages per hour", text: "How many pages an hour at most?", type: "text", format: "number" },
+    ],
+  },
+  ONE: {
+    kind: "answer",
+    text: "One pick before I start.",
+    questions: [{ theme: "Shell", text: "Which shell do you use?", options: [{ label: "bash" }, { label: "fish" }, { label: "zsh" }], recommended: 1 }],
+  },
+  PASTE: {
+    kind: "run",
+    text: "Run this on your Mac and paste the output.",
+    command: "sw_vers",
+    context: "I need the exact macOS version.",
+  },
+  SPEND: {
+    kind: "decide",
+    hold: "awaiting_approval",
+    text: "Approve about $9.30 of API spend for the backfill?",
+    options: ["Approve up to $10", "Reject"],
+    recommendation: "Approve up to $10",
+    context: "The backfill reads 31 days of events at about $0.30 a day; rejecting it leaves the dashboard empty.",
+  },
+};
+
+const sq = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
+const bin = path.join(tmp, "bin");
+fs.mkdirSync(bin);
+const raws = path.join(tmp, "raw");
+fs.mkdirSync(raws);
+const claudeConfig = path.join(tmp, "claude-config");
+fs.mkdirSync(claudeConfig);
+const cases = Object.entries(asks)
+  .map(([word, input]) => {
+    const call = JSON.stringify({ tool_name: "mcp__flywheel__ask_operator", tool_use_id: word, tool_input: input });
+    return `*${word}*) name=${word}
+  rep UserPromptSubmit '{"prompt":"go"}'
+  rep PreToolUse ${sq(call)}
+  rep PostToolUse ${sq(call)}
+  rep Stop '{"last_assistant_message":"Asked."}';;`;
+  })
+  .join("\n");
+fs.writeFileSync(
+  path.join(bin, "claude"),
+  `#!/bin/sh
+rep() { printf '%s' "$2" | "$FW_BIN" hub report --source claude --event "$1" --stdin; }
+name=none
+case "$*" in
+${cases}
+esac
+printf '\\033[?2004h> '
+stty raw -echo
+exec cat >> "$RAWS/$name.raw"
+`,
+  { mode: 0o755 },
+);
+
+const repo = path.join(tmp, "repo");
+fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+const state = path.join(tmp, "state");
+const port = process.env.PORT ? Number(process.env.PORT) : await freePort();
+const base = `http://127.0.0.1:${port}`;
+const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", String(port), "--no-flywheel"], {
+  env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SHELL: "/bin/sh", CLAUDE_CONFIG_DIR: claudeConfig, FW_BIN: fw, RAWS: raws },
+  stdio: ["ignore", "ignore", "inherit"],
+});
+
+const received = (word) => {
+  try {
+    return fs.readFileSync(path.join(raws, `${word}.raw`), "utf8");
+  } catch {
+    return "";
+  }
+};
+const pasted = (text) => `\x1b[200~${text.replace(/\n/g, "\r")}\x1b[201~`;
+async function arrives(word, text) {
+  const want = pasted(text);
+  const got = await until(`${word} reply`, () => (received(word).includes(want) ? want : null), 10000).catch(() => null);
+  return { ok: !!got, raw: JSON.stringify(received(word)) };
+}
+
+let browser;
+try {
+  for (let i = 0; !fs.existsSync(path.join(state, "server.json")); i++) {
+    if (i > 300) throw new Error("hub did not start");
+    await sleep(100);
+  }
+  const token = fs.readFileSync(path.join(state, "token"), "utf8").trim();
+  const api = async (method, url, body) => {
+    const response = await fetch(base + url, {
+      method,
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await response.text();
+    if (!response.ok) throw new Error(`${method} ${url}: ${response.status} ${text}`);
+    return text ? JSON.parse(text) : null;
+  };
+  const ws = await api("POST", "/api/workspaces", { name: "e2e", folders: [repo] });
+  const start = async (word) => {
+    const s = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: word.toLowerCase(), prompt: word, cols: 100, rows: 30 });
+    await until(`${word} asks`, () => fs.existsSync(path.join(raws, `${word}.raw`)), 15000);
+    return s;
+  };
+  const sessions = {};
+  for (const word of Object.keys(asks)) sessions[word] = await start(word);
+
+  browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
+  guardPages(browser, check);
+  const desk = await browser.newContext({ viewport: { width: 1500, height: 950 } });
+  const page = await desk.newPage();
+  await page.goto(`${base}/login?token=${token}#session=${sessions.STEP.id}`);
+  await page.waitForSelector("#decide:not([hidden]) .attn-flow", { timeout: 20000 }).catch(() => {});
+  const dock = "#decide";
+
+  const head = await page.evaluate(() => {
+    const h = document.querySelector("#decide .attn-question");
+    if (!h) return null;
+    const cs = getComputedStyle(h);
+    return { text: h.textContent, clipped: h.scrollHeight > h.clientHeight + 1, clamp: cs.webkitLineClamp, overflow: cs.textOverflow };
+  });
+  check(head && head.text === HEADLINE && !head.clipped && (head.clamp === "none" || !head.clamp) && head.overflow !== "ellipsis", `the headline is whole, never clamped (${JSON.stringify(head)})`);
+
+  const context = await page.evaluate(() => {
+    const c = document.querySelector("#decide .attn-context");
+    if (!c) return null;
+    return {
+      bullets: c.querySelectorAll(":scope > ul > li").length,
+      nested: c.querySelectorAll(":scope > ul > li > ul > li").length,
+      numbered: c.querySelectorAll(":scope > ol > li").length,
+      bold: [...c.querySelectorAll("strong")].map((n) => n.textContent),
+      italic: [...c.querySelectorAll("em")].map((n) => n.textContent),
+      code: [...c.querySelectorAll(":not(pre) > code")].map((n) => n.textContent),
+      pre: c.querySelector("pre code")?.textContent,
+      link: c.querySelector("a")?.getAttribute("href"),
+      injected: c.querySelectorAll("b").length,
+      first: c.textContent.trim().slice(0, 30),
+      clipped: c.classList.contains("clipped"),
+      tailShown: c.getBoundingClientRect().bottom > [...c.querySelectorAll("p")].at(-1).getBoundingClientRect().top,
+      more: document.querySelector("#decide .attn-more")?.textContent,
+    };
+  });
+  check(
+    context && context.bullets === 2 && context.nested === 1 && context.numbered === 2 && context.bold.includes("one deprecated flag") && context.italic.includes("migration") && context.code.includes("2.4.0") && context.pre === "fw release plan --dry-run\n  bump: ?" && context.link === "https://semver.org" && context.injected === 0,
+    `context renders as markdown with DOM nodes, no raw HTML (${JSON.stringify(context)})`,
+  );
+  check(context && context.first.startsWith("The release removes") && context.clipped && !context.tailShown && context.more === "More", `long context starts at its start and folds at the end behind More (${JSON.stringify(context)})`);
+  await page.screenshot({ path: path.join(out, "desk-stepper-q1.png") });
+  await page.locator("#decide .attn-more").click();
+  const opened = await page.evaluate(() => ({ clipped: document.querySelector("#decide .attn-context").classList.contains("clipped"), last: document.querySelector("#decide .attn-context").textContent.includes("THE-LAST-LINE") }));
+  check(!opened.clipped && opened.last, `More opens the whole context (${JSON.stringify(opened)})`);
+
+  const stepState = () =>
+    page.evaluate(() => {
+      const f = document.querySelector("#decide .attn-flow");
+      return {
+        count: f.querySelector(".sp-pcount")?.textContent,
+        segs: f.querySelectorAll(".sp-seg").length,
+        theme: f.querySelector(".attn-q-head b")?.textContent,
+        picked: [...f.querySelectorAll(".attn-choice input:checked")].map((i) => i.closest("label").querySelector(".sp-opt b")?.firstChild?.textContent),
+        rec: [...f.querySelectorAll(".attn-choice .sp-rec")].map((r) => r.closest("label").querySelector(".sp-opt b").firstChild.textContent),
+        back: !!f.querySelector(".attn-back"),
+        next: f.querySelector(".attn-step-next, .attn-send")?.textContent,
+        take: !!f.querySelector(".attn-take"),
+      };
+    });
+  let s = await stepState();
+  check(s.count === "Question 1 of 3" && s.segs === 4 && s.theme === "Bump" && s.picked.join() === "3.0.0" && s.rec.join() === "3.0.0" && !s.back && s.next === "Next" && s.take, `stepper opens on question 1, recommended pre-picked (${JSON.stringify(s)})`);
+  check(await page.locator("#decide .attn-flow .sp-own .sp-owntext").count() === 1, "a choice question offers Something else");
+  await page.locator("#decide .attn-flow").focus();
+  await page.keyboard.press("1");
+  s = await stepState();
+  check(s.count === "Question 2 of 3" && s.theme === "Storage" && s.picked.join() === "SQLite" && s.back, `key 1 picks and advances (${JSON.stringify(s)})`);
+  await page.keyboard.press("Shift+Tab");
+  s = await stepState();
+  check(s.count === "Question 1 of 3" && s.picked.join() === "2.4.0", `Shift+Tab goes back, the pick kept (${JSON.stringify(s)})`);
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("b");
+  s = await stepState();
+  check(s.count === "Question 3 of 3" && s.theme === "Region", `letter b picks option 2 and advances (${JSON.stringify(s)})`);
+  await page.locator("#decide .attn-flow .sp-owntext").fill("ap-south");
+  await page.keyboard.press("Enter");
+  const review = await page.evaluate(() => [...document.querySelectorAll("#decide .attn-review-row")].map((r) => r.textContent));
+  check(review.length === 3 && /Bump2\.4\.0/.test(review[0]) && /StoragePostgres/.test(review[1]) && /Regionap-south/.test(review[2]), `the review step lists every answer (${JSON.stringify(review)})`);
+  check((await stepState()).next === "Send answers", "the review ends on one Send");
+  await page.screenshot({ path: path.join(out, "desk-stepper-review.png") });
+  await page.locator("#decide .attn-review-row").nth(1).click();
+  s = await stepState();
+  check(s.count === "Question 2 of 3" && s.picked.join() === "Postgres", `a review row opens its question to edit (${JSON.stringify(s)})`);
+  await page.locator("#decide .attn-flow .attn-choice", { hasText: "Flat files" }).click();
+  await page.locator("#decide .sp-seg.attn-seg-review").click();
+  await page.locator("#decide .attn-note textarea").fill("Ship it Friday");
+  await page.locator("#decide .attn-flow .attn-send").click();
+  let got = await arrives("STEP", "1. Bump: 2.4.0\n2. Storage: Flat files\n3. Region: ap-south\nNote: Ship it Friday");
+  check(got.ok, `the stepper reply arrives in the contract format, newlines intact (${got.raw})`);
+
+  await page.goto(`${base}/#session=${sessions.ONE.id}`);
+  await page.reload();
+  await page.waitForSelector("#decide:not([hidden]) .attn-flow", { timeout: 15000 }).catch(() => {});
+  const one = await page.evaluate(() => {
+    const f = document.querySelector("#decide .attn-flow");
+    return f ? { single: f.classList.contains("single"), progress: !!f.querySelector(".sp-progress"), back: !!f.querySelector(".attn-back"), send: f.querySelector(".attn-send")?.textContent } : null;
+  });
+  check(one && one.single && !one.progress && !one.back && one.send === "Send", `one question renders inline, no stepper chrome (${JSON.stringify(one)})`);
+  await page.locator("#decide .attn-flow .attn-send").click();
+  got = await arrives("ONE", "1. Shell: fish (recommended)");
+  check(got.ok, `a recommended answer is marked (recommended) (${got.raw})`);
+
+  await page.goto(`${base}/#session=${sessions.PASTE.id}`);
+  await page.reload();
+  await page.waitForSelector("#decide:not([hidden]) .attn-reply-input", { timeout: 15000 }).catch(() => {});
+  const field = page.locator("#decide .attn-reply-input");
+  check((await field.evaluate((n) => n.tagName)) === "TEXTAREA", "the reply box is a textarea");
+  await field.click();
+  await page.keyboard.type("ProductName:\tmacOS");
+  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.type("ProductVersion:\t15.2");
+  const lines = await field.evaluate((n) => n.value);
+  check(lines === "ProductName:\tmacOS\nProductVersion:\t15.2", `Shift+Enter adds a line (${JSON.stringify(lines)})`);
+  await page.keyboard.press("Enter");
+  got = await arrives("PASTE", "ProductName:\tmacOS\nProductVersion:\t15.2");
+  check(got.ok, `Enter sends, and the agent gets both lines (${got.raw})`);
+
+  await page.goto(`${base}/#session=${sessions.SPEND.id}`);
+  await page.reload();
+  await page.waitForSelector("#decide:not([hidden]) .attn-approve", { timeout: 15000 }).catch(() => {});
+  await page.screenshot({ path: path.join(out, "desk-approval.png") });
+  const approve = await page.evaluate(() => {
+    const row = document.querySelector("#decide .attn-approve");
+    if (!row) return null;
+    const buttons = [...row.querySelectorAll(".attn-big")];
+    const later = document.querySelector("#decide .attn-later");
+    return {
+      labels: buttons.map((b) => b.querySelector("b").textContent),
+      primary: buttons.map((b) => !b.classList.contains("ghost")),
+      height: Math.round(buttons[0].getBoundingClientRect().height),
+      laterApart: !!later && !row.contains(later),
+    };
+  });
+  check(approve && approve.labels.join("|") === "Approve up to $10|Reject" && approve.primary.join() === "true,false" && approve.height >= 44 && approve.laterApart, `approval shows large Approve/Reject, the recommended one filled, Later apart (${JSON.stringify(approve)})`);
+  await page.locator("#decide .attn-approve .attn-big", { hasText: "Approve up to $10" }).click();
+  got = await arrives("SPEND", "Approve up to $10");
+  check(got.ok, `Approve replies with its option (${got.raw})`);
+
+  await page.goto(`${base}/#session=${sessions.TYPED.id}`);
+  await page.reload();
+  await page.waitForSelector("#decide:not([hidden]) .attn-flow", { timeout: 15000 }).catch(() => {});
+  const typedInput = await page.evaluate(() => {
+    const i = document.querySelector("#decide .attn-flow .attn-field");
+    return i ? { tag: i.tagName, type: i.type, placeholder: i.placeholder } : null;
+  });
+  check(typedInput && typedInput.tag === "INPUT" && typedInput.type === "email" && typedInput.placeholder === "you@example.com", `a text question with format email is an email input (${JSON.stringify(typedInput)})`);
+  await page.screenshot({ path: path.join(out, "desk-typed-text.png") });
+  await page.locator("#decide .attn-flow .attn-field").fill("jordan-at-example");
+  await page.keyboard.press("Enter");
+  const invalid = await page.evaluate(() => ({ err: document.querySelector("#decide .attn-step-err")?.textContent, count: document.querySelector("#decide .sp-pcount")?.textContent }));
+  check(invalid.err && /email/.test(invalid.err) && invalid.count === "Question 1 of 5", `a bad email stops Next with an inline message (${JSON.stringify(invalid)})`);
+  await page.locator("#decide .attn-flow .attn-field").fill("jordan@example.com");
+  await page.keyboard.press("Enter");
+  const multi = await page.evaluate(() => [...document.querySelectorAll("#decide .attn-flow .attn-choice input[type=checkbox]")].map((i) => i.checked));
+  check(multi.join() === "true,false,true,false,false", `a multi question is checkboxes, the recommended set checked (${multi})`);
+  await page.locator("#decide .attn-flow").focus();
+  await page.keyboard.press("4");
+  await page.keyboard.press("2");
+  await page.keyboard.press("2");
+  await page.keyboard.press("Enter");
+  const yn = await page.evaluate(() => [...document.querySelectorAll("#decide .attn-flow .attn-big")].map((b) => ({ t: b.querySelector("b").textContent, on: b.getAttribute("aria-checked"), h: Math.round(b.getBoundingClientRect().height) })));
+  check(yn.length === 2 && yn[0].t === "Yes" && yn[0].on === "true" && yn[1].t === "No" && yn.every((b) => b.h >= 44), `a confirm question is two large Yes/No buttons, the recommended one picked (${JSON.stringify(yn)})`);
+  await page.keyboard.press("n");
+  const paste = await page.evaluate(() => ({ cmd: document.querySelector("#decide .attn-flow .attn-cmd pre")?.textContent, copy: !!document.querySelector("#decide .attn-flow .attn-copy"), box: document.querySelector("#decide .attn-flow textarea.attn-paste") ? "textarea" : null }));
+  check(paste.cmd === "sw_vers" && paste.copy && paste.box === "textarea", `an output question shows the command with Copy, then a paste box (${JSON.stringify(paste)})`);
+  await page.locator("#decide .attn-flow .attn-paste").fill("ProductName:\tmacOS\nProductVersion:\t15.2\n");
+  await page.locator("#decide .attn-flow .attn-step-next").click();
+  await page.locator("#decide .attn-flow .attn-field").fill("12");
+  await page.keyboard.press("Enter");
+  await page.screenshot({ path: path.join(out, "desk-typed-review.png") });
+  await page.locator("#decide .attn-flow .attn-send").click();
+  got = await arrives(
+    "TYPED",
+    "1. Email: jordan@example.com\n2. Targets: linux musl, macOS aarch64, windows x86_64\n3. Quiet hours: No\n4. sw_vers output:\n```\nProductName:\tmacOS\nProductVersion:\t15.2\n```\n5. Pages per hour: 12",
+  );
+  check(got.ok, `the typed reply arrives in the contract format (${got.raw})`);
+
+  const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const pp = await phone.newPage();
+  const typed2 = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "typed-phone", prompt: "TYPED", cols: 100, rows: 30 });
+  await pp.goto(`${base}/login?token=${token}`);
+  await pp.waitForURL(`${base}/`);
+  const phoneFlow = `#empty-attention li:has(.attn-row[data-id="${typed2.id}"]) .attn-flow`;
+  await pp.waitForSelector(phoneFlow, { timeout: 20000 }).catch(() => {});
+  const fits = [];
+  for (let i = 0; i < 6; i++) {
+    const card = pp.locator(phoneFlow);
+    if (!(await card.count())) break;
+    await card.evaluate((n) => n.scrollIntoView({ block: "start" }));
+    const where = await card.evaluate((n) => {
+      const b = n.querySelector(".attn-step-next, .attn-send").getBoundingClientRect();
+      return { step: n.querySelector(".sp-pcount").textContent, top: Math.round(b.top), bottom: Math.round(b.bottom), right: Math.round(b.right) };
+    });
+    fits.push(where);
+    await pp.screenshot({ path: path.join(out, `phone-step-${i + 1}.png`) });
+    if (/Review/.test(where.step)) break;
+    if (i === 0) await card.locator(".attn-field").fill("sam@example.com");
+    await card.locator(".attn-step-next").tap();
+  }
+  check(fits.length === 6 && fits.every((w) => w.bottom <= 844 && w.top >= 0 && w.right <= 390), `phone: every step keeps Next/Send on screen (${JSON.stringify(fits)})`);
+} finally {
+  if (browser) await browser.close();
+  hub.kill("SIGTERM");
+  await new Promise((r) => hub.once("exit", r));
+}
+
+console.log(`screenshots: ${out}`);
+if (failures.length) {
+  console.log(`${failures.length} check(s) failed`);
+  process.exit(1);
+}
+fs.rmSync(state, { recursive: true, force: true });

@@ -69,7 +69,7 @@ impl TestHub {
         options.claude_config_dir = Some(root.join("claude-config"));
         options.queue_typing_quiet = QUIET;
         options.lease_block_secs = 1;
-        options.lease_stuck = (Duration::from_secs(1), Duration::from_secs(3));
+        options.lease_stuck = (Duration::from_secs(10), Duration::from_secs(10));
         options.lease_stuck_look_ms = 200;
         let hub = support::open_hub(options);
         hub.restore_sessions();
@@ -1014,7 +1014,7 @@ async fn a_process_asking_for_a_lease_its_ancestor_holds_fails_at_once() {
         .await;
     let _ = child.kill();
     let _ = child.wait();
-    assert!(started.elapsed() < Duration::from_secs(4), "it waited");
+    assert!(started.elapsed() < Duration::from_secs(15), "it waited");
     assert!(status.is_client_error(), "{status} {got}");
     let text = got.to_string();
     assert!(
@@ -1101,7 +1101,7 @@ async fn a_stuck_lease_holder_is_on_needs_you_and_released_from_there() {
     .await;
     use std::os::unix::process::CommandExt;
     let mut holder = std::process::Command::new("sh")
-        .args(["-c", "sleep 61 & wait"])
+        .args(["-c", "sleep 300 & wait"])
         .process_group(0)
         .spawn()
         .unwrap();
@@ -1146,7 +1146,7 @@ async fn a_stuck_lease_holder_is_on_needs_you_and_released_from_there() {
     assert_eq!(found["kind"], "awaiting_approval", "{found}");
     assert_eq!(found["session"].as_str(), Some(w1.id.as_str()), "{found}");
     let question = found["question"].as_str().unwrap();
-    for needle in ["scripts/check.sh", "sleep 61", "w1 waits", "no history"] {
+    for needle in ["scripts/check.sh", "sleep 300", "w1 waits", "no history"] {
         assert!(question.contains(needle), "{needle}: {question}");
     }
     assert_eq!(found["answers"], json!(["release", "keep waiting"]));

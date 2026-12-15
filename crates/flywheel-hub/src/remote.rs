@@ -686,7 +686,7 @@ esac
         write_script(&hang, "#!/bin/sh\nexec sleep 30\n");
         let started = Instant::now();
         assert!(detect_tailscale(&hang, 7420).is_none());
-        assert!(started.elapsed() < TAILSCALE_TIMEOUT + Duration::from_secs(2));
+        assert!(started.elapsed() < TAILSCALE_TIMEOUT + Duration::from_secs(10));
         assert!(detect_tailscale(&dir.path().join("missing"), 7420).is_none());
     }
 

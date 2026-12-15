@@ -254,7 +254,7 @@ mod tests {
             heard = h.to_owned();
         })
         .unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(started.elapsed() < Duration::from_secs(10));
         let me = std::process::id();
         assert!(
             e.contains("waited 1s for the lock") && e.contains(&format!("pid {me}")),

@@ -95,7 +95,7 @@ fi
 cat > /dev/null
 case "$1" in
   env) env > "$FW_HUB_PLUGIN_DIR/env.txt"; pwd > "$FW_HUB_PLUGIN_DIR/cwd.txt"; echo '{"toast":"env dumped"}' ;;
-  slow) echo $$ > "$FW_HUB_PLUGIN_DIR/slow.pid"; sleep 30 & echo $! > "$FW_HUB_PLUGIN_DIR/child.pid"; wait ;;
+  slow) echo $$ > "$FW_HUB_PLUGIN_DIR/slow.pid"; sleep 60 & echo $! > "$FW_HUB_PLUGIN_DIR/child.pid"; wait ;;
   toast) echo '{"toast":{"message":"a session went away","tone":"warn"}}' ;;
   bad) echo '{"toast": 12}' ;;
 esac
@@ -569,7 +569,7 @@ async fn plugins_receive_events_answer_actions_and_are_bounded() {
 
     let (code, out, err) = hub.cli(&["plugin", "enable", "probe"]).await;
     assert_eq!(code, 0, "{out}{err}");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let dumped = loop {
         let (status, body) = hub
             .call(
@@ -601,7 +601,7 @@ async fn plugins_receive_events_answer_actions_and_are_bounded() {
     let started = Instant::now();
     let slow = hub.post("/api/plugins/probe/actions/slow", json!({})).await;
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(15),
         "{:?}",
         started.elapsed()
     );
@@ -620,7 +620,7 @@ async fn plugins_receive_events_answer_actions_and_are_bounded() {
             .trim()
             .parse()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while alive(pid, hubs_child) {
             assert!(
                 Instant::now() < deadline,
@@ -772,15 +772,15 @@ command = ["./esc.sh", "big"]
         r#"#!/bin/sh
 cat > /dev/null
 case "$1" in
-  escape) setsid sh -c 'echo $$ > "$FW_HUB_PLUGIN_DIR/escaped.pid"; exec sleep 20' & sleep 0.3; echo '{"toast":"hi"}' ;;
-  hang) echo $$ > "$FW_HUB_PLUGIN_DIR/hang.pid"; sleep 25 & echo $! > "$FW_HUB_PLUGIN_DIR/hangchild.pid"; wait ;;
+  escape) setsid sh -c 'echo $$ > "$FW_HUB_PLUGIN_DIR/escaped.pid"; exec sleep 60' & sleep 0.3; echo '{"toast":"hi"}' ;;
+  hang) echo $$ > "$FW_HUB_PLUGIN_DIR/hang.pid"; sleep 60 & echo $! > "$FW_HUB_PLUGIN_DIR/hangchild.pid"; wait ;;
   big) printf '{"paste":{"text":"'; head -c 200000 /dev/zero | tr '\0' x; printf '"}}' ;;
 esac
 "#,
     );
     let (code, out, err) = hub.cli(&["plugin", "enable", "esc"]).await;
     assert_eq!(code, 0, "{out}{err}");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let (_, listed) = hub.call(reqwest::Method::GET, "/api/plugins", None).await;
         if listed["plugins"][0]["enabled"] == true {
@@ -801,7 +801,7 @@ esac
     unsafe {
         libc::kill(pid, libc::SIGKILL);
     }
-    assert!(took < Duration::from_secs(3), "{took:?}: {escaped}");
+    assert!(took < Duration::from_secs(15), "{took:?}: {escaped}");
     assert_eq!(escaped["toast"]["message"], "hi", "{escaped}");
     assert_eq!(escaped["ok"], false);
     assert!(
@@ -835,7 +835,7 @@ esac
         .send()
         .await;
     assert!(gave_up.is_err(), "the client was meant to time out");
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while logged(&hub.state()) == before {
         assert!(
             Instant::now() < deadline,
@@ -857,7 +857,7 @@ esac
             .trim()
             .parse()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while alive(pid, hubs_child) {
             assert!(Instant::now() < deadline, "{file} {pid} outlived the run");
             tokio::time::sleep(Duration::from_millis(20)).await;

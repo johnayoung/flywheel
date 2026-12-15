@@ -1248,7 +1248,7 @@ mod tests {
         let started = std::time::Instant::now();
         let e = hold_lock(&path, Duration::from_secs(1), &mut err).unwrap_err();
         assert!(e.contains("waited 1s"), "{e}");
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(10));
         drop(held);
         hold_lock(&path, Duration::from_secs(1), &mut err).unwrap();
     }

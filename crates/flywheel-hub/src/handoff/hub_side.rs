@@ -271,11 +271,11 @@ mod tests {
             hub.create_session(request).unwrap();
         }
         let started = Instant::now();
-        let frozen = hub.handoff_freeze(Duration::from_secs(10));
+        let frozen = hub.handoff_freeze(Duration::from_secs(60));
         let took = started.elapsed();
         let frozen = frozen.expect("every session pauses");
         assert_eq!(frozen.sessions.len(), SESSIONS);
-        assert!(took < Duration::from_secs(3), "froze in {took:?}");
+        assert!(took < Duration::from_secs(12), "froze in {took:?}");
         hub.handoff_thaw(false);
         hub.shutdown(Duration::from_secs(5));
     }

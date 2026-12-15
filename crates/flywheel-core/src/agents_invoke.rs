@@ -892,7 +892,7 @@ turns)
   text "turn two"
   text "turn three"
   text "turn four"
-  sleep 20
+  sleep 60
   result "late" 4
   ;;
 inject)
@@ -915,7 +915,7 @@ interrupt)
   init
   text "working"
   ack
-  sleep 20
+  sleep 60
   result "late" 1
   ;;
 crash)

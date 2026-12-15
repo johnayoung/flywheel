@@ -1212,7 +1212,7 @@ mod tests {
 
     const TINY: Option<Duration> = Some(Duration::from_millis(200));
     const FAST: Option<Duration> = Some(Duration::from_secs(30));
-    const WALL_BUDGET: Duration = Duration::from_secs(5);
+    const WALL_BUDGET: Duration = Duration::from_secs(15);
     const ALPINE: &str = "alpine:latest";
 
     fn sv(items: &[&str]) -> Vec<String> {

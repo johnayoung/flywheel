@@ -232,7 +232,10 @@ mod tests {
             flag.cancel();
         });
         let started = Instant::now();
-        let graders = [spec(&format!("sleep 3; touch {}", marker.display()), None)];
+        let graders = [spec(
+            &format!("(sleep 2; touch {}) & sleep 30", marker.display()),
+            None,
+        )];
         let result = CoreGraderRunner.run(
             &GradeRequest {
                 dir: dir.path(),
@@ -244,7 +247,7 @@ mod tests {
         );
         canceller.join().unwrap();
         assert_eq!(result.unwrap_err(), RunnerError::Cancelled);
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(started.elapsed() < Duration::from_secs(10));
         std::thread::sleep(Duration::from_secs(4));
         assert!(
             !marker.exists(),

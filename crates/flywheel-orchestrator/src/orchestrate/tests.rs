@@ -3409,7 +3409,14 @@ async fn heartbeat_renews_the_lease_and_signals_a_stolen_lease() {
     let heartbeat =
         ClaimHeartbeat::start(store.clone(), claim.clone(), 10.0, 0.02, Arc::new(Utc::now))
             .unwrap();
-    std::thread::sleep(Duration::from_millis(120));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while store.load_claim("t").unwrap().unwrap().version <= claim.version {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the heartbeat never renewed the lease"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(!heartbeat.lost());
     let latest = heartbeat.stop();
     assert!(latest.version > claim.version);
@@ -3589,22 +3596,30 @@ async fn reconciler_interrupts_a_vanished_item_end_to_end() {
     f.runner.script("vanishing", vec![Scripted::PollInterrupt]);
     let source = MemorySource::new(vec![item("vanishing"), item("survivor")]);
     let src = source.clone();
-    *source.on_list.lock().unwrap() = Some(Box::new(move |call| {
-        if call == 1 {
-            let items = src.items.lock().unwrap().clone();
-            if items.iter().any(|i| i.task.id == "vanishing") {}
+    let control = f.control.clone();
+    *source.on_list.lock().unwrap() = Some(Box::new(move |_call| {
+        let running = control
+            .list_lifecycles(&LifecycleFilter::default().with_task_id("vanishing"))
+            .unwrap()
+            .iter()
+            .any(|lc| lc.status == Status::Running);
+        if running {
+            src.remove("vanishing");
         }
     }));
     let mut req = f.request(source.clone());
     req.reconcile_seconds = Some(0.01);
     req.now = Some(Arc::new(Utc::now));
-    let remover = source.clone();
-    let handle = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        remover.remove("vanishing");
-    });
     let report = run(req).await;
-    handle.await.unwrap();
+    assert!(
+        source
+            .items
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|i| i.task.id != "vanishing"),
+        "the item was removed while its run was live"
+    );
     let by_task: HashMap<&str, &RunRecord> = report
         .runs
         .iter()
@@ -3900,6 +3915,7 @@ fn missing_prerequisite_redriver_bounds_each_edge_independently() {
             None,
         )
         .unwrap();
+        assert_eq!(out.len(), 2);
         assert!(out.iter().all(|o| o.result == PrereqRedriveResult::Waiting));
     }
     let out =

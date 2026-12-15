@@ -1226,6 +1226,7 @@ mod tests {
         lifecycles: Mutex<HashMap<String, Lifecycle>>,
         events: Mutex<Vec<DomainEvent>>,
         fail_reads: Mutex<bool>,
+        loads: AtomicUsize,
     }
 
     impl TestStore {
@@ -1249,6 +1250,15 @@ mod tests {
 
         fn push_event(&self, event: DomainEvent) {
             self.events.lock().unwrap().push(event);
+        }
+
+        fn loads(&self) -> usize {
+            self.loads.load(Ordering::SeqCst)
+        }
+
+        fn wait_for_more_loads(&self, more: usize) {
+            let target = self.loads() + more;
+            wait_until(Duration::from_secs(10), || self.loads() >= target);
         }
     }
 
@@ -1281,6 +1291,7 @@ mod tests {
             Ok(())
         }
         fn load_lifecycle(&self, run_id: &str) -> Result<Option<Lifecycle>, StoreError> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
             if *self.fail_reads.lock().unwrap() {
                 return Err(StoreError::backend(io::Error::other("db locked")));
             }
@@ -1886,9 +1897,9 @@ mod tests {
             let store = Arc::clone(&store);
             thread::spawn(move || collect("r1", &*store, &follow_opts(&logs_root, 10)))
         };
-        thread::sleep(Duration::from_millis(50));
+        store.wait_for_more_loads(2);
         store.set_status("r1", Status::Done);
-        thread::sleep(FOLLOW_SETTLE_WINDOW / 2);
+        store.wait_for_more_loads(1);
         append_event(&sink, "r1", "harness.late");
         let collected = consumer.join().unwrap();
         assert_eq!(kinds(&collected), vec!["harness.first", "harness.late"]);
@@ -1929,7 +1940,7 @@ mod tests {
                     .unwrap()
             })
         };
-        thread::sleep(Duration::from_millis(50));
+        store.wait_for_more_loads(2);
         let start = Instant::now();
         assert!(!stop.is_set());
         stop.set();
@@ -1942,7 +1953,11 @@ mod tests {
 
     fn wait_until(deadline: Duration, condition: impl Fn() -> bool) {
         let start = Instant::now();
-        while !condition() && start.elapsed() < deadline {
+        while !condition() {
+            assert!(
+                start.elapsed() < deadline,
+                "condition not met within {deadline:?}"
+            );
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -2433,6 +2448,20 @@ mod tests {
         assert!(format!("{args:?}").contains("redact_policy: Some(\"strict\")"));
     }
 
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn cli_interrupt_flag_exits_130_under_follow() {
         let dir = tempfile::tempdir().unwrap();
@@ -2445,13 +2474,26 @@ mod tests {
         let interrupt = StopFlag::new();
         args.interrupt = Some(interrupt.clone());
         let logs_root = dir.path().to_path_buf();
+        let shared = SharedBuf::default();
+        let mut out = shared.clone();
         let runner = thread::spawn(move || {
-            let mut out = Vec::new();
             let mut err = Vec::new();
             let code = run_audit(&args, &*store, &logs_root, &mut out, &mut err).unwrap();
-            (code, String::from_utf8(out).unwrap())
+            (
+                code,
+                String::from_utf8(out.0.lock().unwrap().clone()).unwrap(),
+            )
         });
-        thread::sleep(Duration::from_millis(100));
+        wait_until(Duration::from_secs(10), || {
+            shared
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|b| **b == b'\n')
+                .count()
+                >= 4
+        });
         interrupt.set();
         let (code, out) = runner.join().unwrap();
         assert_eq!(code, EXIT_INTERRUPTED);

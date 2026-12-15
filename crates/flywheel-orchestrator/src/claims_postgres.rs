@@ -1690,7 +1690,12 @@ mod tests {
         assert_eq!(CLAIM_ACQUIRE_LOCK_KEY, 0x666C_7977);
         assert_eq!(BOOTSTRAP_LOCK_KEY, 0x666C_7962);
         assert_ne!(CLAIM_ACQUIRE_LOCK_KEY, BOOTSTRAP_LOCK_KEY);
-        assert!(i32::try_from(CLAIM_ACQUIRE_LOCK_KEY).is_ok());
+        const {
+            assert!(
+                CLAIM_ACQUIRE_LOCK_KEY >= i32::MIN as i64
+                    && CLAIM_ACQUIRE_LOCK_KEY <= i32::MAX as i64
+            )
+        };
     }
 
     #[test]

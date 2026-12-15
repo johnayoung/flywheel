@@ -135,11 +135,13 @@ mod tests {
             let notifier = Arc::clone(&notifier);
             thread::spawn(move || notifier.wait("r1", 2, Duration::from_secs(5)))
         };
-        thread::sleep(Duration::from_millis(50));
-        let start = Instant::now();
-        notifier.wake("r1");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !waiter.is_finished() {
+            assert!(Instant::now() < deadline, "wake never unblocked the waiter");
+            notifier.wake("r1");
+            thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(waiter.join().unwrap(), 2);
-        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

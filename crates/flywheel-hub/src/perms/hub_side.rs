@@ -940,24 +940,37 @@ pub fn yes_key(kind: SessionKind, rows: &[String]) -> Option<&'static str> {
     }
 }
 
-const TRUST_DIALOG: [&str; 3] = [
+const TRUST_DIALOG: [&str; 5] = [
     "trust this folder",
     "trust the files in this folder",
     "trust the contents of this directory",
+    "accessing workspace",
+    "quick safety check",
 ];
 
+const DIALOG_BLOCK: usize = 12;
+
+fn is_rule(row: &str) -> bool {
+    let row = row.trim();
+    row.chars().count() >= 3
+        && row
+            .chars()
+            .all(|c| matches!(c, '─' | '━' | '═' | '╌' | '-'))
+}
+
 pub fn trust_keys(rows: &[String]) -> Option<String> {
-    let screen = rows.join("\n").to_lowercase();
-    if !TRUST_DIALOG.iter().any(|p| screen.contains(p)) {
-        return None;
-    }
-    let (cursor, column) = rows
+    let block: Vec<usize> = rows
         .iter()
         .enumerate()
         .rev()
         .filter(|(_, r)| !r.trim().is_empty())
+        .take(DIALOG_BLOCK)
+        .map(|(i, _)| i)
+        .collect();
+    let (cursor, column) = block
+        .iter()
         .take(8)
-        .find_map(|(i, r)| cursor_column(r).map(|c| (i, c)))?;
+        .find_map(|&i| cursor_column(&rows[i]).map(|c| (i, c)))?;
     let sibling = |row: &str| {
         let chars: Vec<char> = row.chars().collect();
         chars.len() > column
@@ -972,6 +985,35 @@ pub fn trust_keys(rows: &[String]) -> Option<String> {
     let mut last = cursor;
     while last + 1 < rows.len() && sibling(&rows[last + 1]) {
         last += 1;
+    }
+    if last == first {
+        return None;
+    }
+    if first > 0 && is_rule(&rows[first - 1]) {
+        return None;
+    }
+    let after = &rows[last + 1..];
+    if after.first().is_some_and(|r| !r.trim().is_empty()) || after.iter().any(|r| is_rule(r)) {
+        return None;
+    }
+    let footer = after.iter().find(|r| !r.trim().is_empty())?.to_lowercase();
+    if !(footer.contains("enter") && footer.contains("esc")) {
+        return None;
+    }
+    let top = *block.last()?;
+    let mut phrase = false;
+    for row in rows[top..first].iter().rev() {
+        if is_rule(row) {
+            break;
+        }
+        let row = row.to_lowercase();
+        if TRUST_DIALOG.iter().any(|p| row.contains(p)) {
+            phrase = true;
+            break;
+        }
+    }
+    if !phrase {
+        return None;
     }
     let yes = (first..=last).find(|&j| {
         let label: String = rows[j].chars().skip(column).collect();

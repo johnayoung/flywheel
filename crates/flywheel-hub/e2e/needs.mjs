@@ -201,7 +201,7 @@ const received = (word) => {
     return "";
   }
 };
-const pasted = (text) => `\x1b[200~${text.replace(/\n/g, "\r")}\x1b[201~`;
+const pasted = (text) => text.split("\n").map((line) => (line ? `\x1b[200~${line}\x1b[201~` : "")).join("\n");
 async function arrives(word, text) {
   const want = pasted(text);
   const got = await until(`${word} reply`, () => (received(word).includes(want) ? want : null), 10000).catch(() => null);
@@ -581,6 +581,22 @@ try {
     const real = performance.now.bind(performance);
     performance.now = () => real() + 61000;
   });
+  await api("POST", `/api/sessions/${sessions.AGAIN.id}/queue/pause`);
+  await api("POST", `/api/sessions/${sessions.AGAIN.id}/queue`, { text: "held behind the operator" });
+  await until("the page sees the held queue item", () => page.evaluate((id) => (state.sessions.find((s) => s.id === id)?.queue?.pending ? true : null), sessions.AGAIN.id), 15000).catch(() => {});
+  await page.evaluate((id) => (location.hash = `#session=${id}`), sessions.AGAIN.id);
+  await sleep(1500);
+  const heldNote = await page.evaluate(() => !!document.querySelector(".attn-unarrived"));
+  await page.evaluate((id) => (location.hash = `#session=${id}`), away);
+  await sleep(1000);
+  const heldCount = await waitingCount();
+  await api("POST", `/api/sessions/${sessions.AGAIN.id}/queue/clear`, { all: true });
+  await api("POST", `/api/sessions/${sessions.AGAIN.id}/queue/resume`);
+  await until("the page sees the queue empty", () => page.evaluate((id) => (state.sessions.find((s) => s.id === id)?.queue?.pending ? null : true), sessions.AGAIN.id), 15000).catch(() => {});
+  check(
+    !heldNote && heldCount === sentCount,
+    `a reply still held in the session's queue after a minute shows no "did not arrive" note and is not offered again (${JSON.stringify({ heldNote, heldCount, sentCount })})`,
+  );
   await page.evaluate((id) => (location.hash = `#session=${id}`), sessions.AGAIN.id);
   const note = await until("the unanswered card returns with a note", () => page.evaluate(() => document.querySelector("#decide:not([hidden]) .attn-unarrived")?.textContent || null), 10000).catch(() => null);
   await page.evaluate((id) => (location.hash = `#session=${id}`), away);

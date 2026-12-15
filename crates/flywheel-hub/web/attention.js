@@ -1273,7 +1273,7 @@ window.FwHubAttention = function (ctx) {
   function nextUp(list, passed, starts, ends) {
     const id = state.attached;
     const waiting = [
-      ...list.filter((e) => e.level < 2 && !(flow && e.ask && flow.answered(e.session.id, e.ask))).map((e) => ({ session: e.session, what: e.ask ? e.ask.text : needText(e) })),
+      ...list.filter((e) => e.level < 2 && !(flow && e.ask && flow.answered(e.session, e.ask))).map((e) => ({ session: e.session, what: e.ask ? e.ask.text : needText(e) })),
       ...passed.map((e) => ({ session: e.session, what: "hand off to a new session" })),
       ...starts.map((e) => ({ session: e.session, what: `start ${e.start.name || "a session"}` })),
       ...ends.map((e) => ({ session: e.session, what: `end ${e.end.name || "a session"}` })),

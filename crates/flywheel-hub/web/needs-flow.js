@@ -844,7 +844,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
       "div",
       { className: "attn-ask", dataset: { ask: `${session.id}:${ask.since}` } },
       parts.head,
-      unarrived(askKey(session.id, ask.since)) ? el("p", { className: "attn-prev attn-unarrived", textContent: `Your reply did not seem to arrive: ${session.name} is still asking. Send it again.` }) : null,
+      unarrived(askKey(session.id, ask.since), session) ? el("p", { className: "attn-prev attn-unarrived", textContent: `Your reply did not seem to arrive: ${session.name} is still asking. Send it again.` }) : null,
       parts.about,
       parts.context,
       asked || shown ? null : parts.rec,
@@ -902,13 +902,14 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
   const sent = new Map();
   const askKey = (id, since) => `${id}:${since}`;
   const sentAge = (key) => (sent.has(key) ? performance.now() - sent.get(key) : null);
-  const pending = (key) => {
+  const queued = (session) => !!(session && session.queue && session.queue.pending);
+  const pending = (key, session) => {
     const age = sentAge(key);
-    return age !== null && age < ANSWER_WAIT;
+    return age !== null && (age < ANSWER_WAIT || queued(session));
   };
-  const unarrived = (key) => {
+  const unarrived = (key, session) => {
     const age = sentAge(key);
-    return age !== null && age >= ANSWER_WAIT;
+    return age !== null && age >= ANSWER_WAIT && !queued(session);
   };
 
   function advance(session, ask, anchor, many, close) {
@@ -1059,5 +1060,5 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     }
   }
 
-  return { dismiss, review, declineStart, approveEnd, declineEnd, flowBox, markdown, prune, commandBlock, askBox, claim, hasFocus, forget: (container) => claimed.delete(container), focusCard, advance, answered: (id, ask) => pending(askKey(id, ask.since)), hold, openChip };
+  return { dismiss, review, declineStart, approveEnd, declineEnd, flowBox, markdown, prune, commandBlock, askBox, claim, hasFocus, forget: (container) => claimed.delete(container), focusCard, advance, answered: (session, ask) => pending(askKey(session.id, ask.since), session), hold, openChip };
 };

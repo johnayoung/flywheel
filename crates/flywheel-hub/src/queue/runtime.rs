@@ -108,7 +108,7 @@ impl Draft {
         }
     }
 
-    pub(crate) fn feed(&mut self, input: &[u8]) {
+    pub(crate) fn feed(&mut self, input: &[u8], ctrl_j_newline: bool) {
         let mut i = 0;
         while i < input.len() {
             let b = input[i];
@@ -152,8 +152,8 @@ impl Draft {
                 continue;
             }
             match b {
-                b'\n' => self.push(b"\n"),
-                b'\r' | 0x03 | 0x15 => self.bytes.clear(),
+                b'\n' if ctrl_j_newline => self.push(b"\n"),
+                b'\n' | b'\r' | 0x03 | 0x15 => self.bytes.clear(),
                 0x7f | 0x08 => self.pop_char(),
                 0x17 => self.pop_word(),
                 0x00..=0x1f => {}
@@ -268,7 +268,7 @@ impl QueueRuntime {
         lock(&self.typing).get(id).map_or(0, |t| t.draft.chars())
     }
 
-    pub(crate) fn note(&self, id: &str, bytes: &[u8], count_draft: bool) {
+    pub(crate) fn note(&self, id: &str, bytes: &[u8], count_draft: bool, ctrl_j_newline: bool) {
         let mut typing = lock(&self.typing);
         let typed = typing.entry(id.to_owned()).or_insert_with(|| Typed {
             at: Instant::now(),
@@ -276,7 +276,7 @@ impl QueueRuntime {
         });
         typed.at = Instant::now();
         if count_draft {
-            typed.draft.feed(bytes);
+            typed.draft.feed(bytes, ctrl_j_newline);
         }
     }
 

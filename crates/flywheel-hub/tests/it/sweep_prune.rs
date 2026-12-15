@@ -1,6 +1,6 @@
 use crate::support;
 
-use flywheel_hub::sweep::{Kept, Report};
+use flywheel_hub::sweep::{self, Kept, Look, Report, SweepConfig};
 use flywheel_hub::{CreateSession, Hub, HubOptions};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -55,6 +55,13 @@ fn age(dir: &Path, secs: u64) {
             .set_modified(when)
             .unwrap();
     }
+}
+
+fn touch(path: &Path) {
+    std::fs::File::open(path)
+        .unwrap()
+        .set_modified(SystemTime::now())
+        .unwrap();
 }
 
 fn lock(session: &Path) -> PathBuf {
@@ -165,6 +172,18 @@ fn incremental_pruning_keeps_each_units_newest_session_and_takes_idle_units_whol
     let qux_recent = session(&inc, "qux-fff", "s-1-a-x", 2 * 3600);
     let qux_fresh = session(&inc, "qux-fff", "s-2-b-x", 0);
     let fresh_only = session(&inc, "new-ggg", "s-1-a-x", 0);
+    let finished = session(&inc, "wrk-hhh", "s-1-a-x", 5 * DAY);
+    let crashed = session(&inc, "wrk-hhh", "s-2-b-working", 4 * DAY);
+    let deep_unit = inc.join("deep-iii");
+    let deep_session = session(&inc, "deep-iii", "s-1-a-x", 20 * DAY);
+    let deep = deep_session.join("a/b/c/fresh.bin");
+    put(&deep_session, "a/b/c/fresh.bin", "f");
+    age(&deep_unit, 20 * DAY);
+    touch(&deep);
+    let locked_unit = inc.join("lock-jjj");
+    let locked = session(&inc, "lock-jjj", "s-1-a-x", 20 * DAY);
+    age(&locked_unit, 20 * DAY);
+    touch(&lock(&locked));
 
     let kept_wt = root.join("repo.worktrees/kept");
     git(
@@ -246,7 +265,12 @@ fn incremental_pruning_keeps_each_units_newest_session_and_takes_idle_units_whol
     );
     assert_eq!(reason(&report.kept, &busy_wt).as_deref(), Some("session"));
     assert!(!found.iter().any(|(t, _)| t.starts_with(&busy_wt)));
-    let mut superseded = vec![aaa_old.clone(), bar_oldest.clone(), bar_older.clone()];
+    let mut superseded = vec![
+        aaa_old.clone(),
+        bar_oldest.clone(),
+        bar_older.clone(),
+        crashed.clone(),
+    ];
     superseded.sort();
     assert_eq!(parts(&report, "stale_incremental"), superseded);
     assert_eq!(parts(&report, "idle_incremental"), vec![idle_unit.clone()]);
@@ -275,6 +299,11 @@ fn incremental_pruning_keeps_each_units_newest_session_and_takes_idle_units_whol
         &qux_recent,
         &qux_fresh,
         &fresh_only,
+        &finished,
+        &lock(&finished),
+        &deep,
+        &locked,
+        &lock(&locked),
         &kept_old,
         &debug.join("deps/libp.rlib"),
         &debug.join("build/p-1/out/gen.rs"),
@@ -353,6 +382,58 @@ fn build_roots_take_cargo_profiles_and_never_follow_a_symlink_out() {
         away.join("debug/incremental/o-1/s-1-a-x/q.bin"),
         away.join("debug/incremental/o-2/s-2-b-x/q.bin"),
     ] {
+        assert!(still.exists(), "{}", still.display());
+    }
+}
+
+#[test]
+fn incremental_parts_refreshed_after_the_survey_are_skipped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    cargo_repo(&repo);
+    let inc = repo.join("target/debug/incremental");
+    let idle_unit = inc.join("bar-bbb");
+    let idle = session(&inc, "bar-bbb", "s-1-a-x", 20 * DAY);
+    put(&idle, "x/y/deep.bin", "d");
+    age(&repo.join("target"), 20 * DAY);
+    let old = session(&inc, "foo-aaa", "s-1-a-x", 5 * DAY);
+    session(&inc, "foo-aaa", "s-2-b-x", 3 * DAY);
+
+    let nobody = |_: &Path| None;
+    let repos = [repo.clone()];
+    let mut report = sweep::survey(&Look {
+        repos: &repos,
+        folders: &repos,
+        config: SweepConfig::default(),
+        sessions: &nobody,
+        shared: &[],
+        caches: &[],
+        artifacts: &[],
+        eval_caches: &[],
+        targets: &[],
+        all: true,
+    });
+    assert_eq!(parts(&report, "stale_incremental"), vec![old.clone()]);
+    assert_eq!(parts(&report, "idle_incremental"), vec![idle_unit.clone()]);
+    touch(&old.join("query-cache.bin"));
+    touch(&idle.join("x/y/deep.bin"));
+    sweep::execute(&mut report, SweepConfig::default(), &nobody, &mut |_| {});
+    assert!(report.deleted.is_empty(), "{report:#?}");
+    assert!(report.failed.is_empty(), "{:#?}", report.failed);
+    let skipped: Vec<&str> = report
+        .skipped
+        .iter()
+        .filter(|k| k.path == inc)
+        .map(|k| k.detail.as_str())
+        .collect();
+    assert_eq!(skipped.len(), 2, "{report:#?}");
+    assert!(
+        skipped
+            .iter()
+            .all(|d| d.contains("changed since the survey"))
+    );
+    for still in [&old, &lock(&old), &idle, &idle.join("x/y/deep.bin")] {
         assert!(still.exists(), "{}", still.display());
     }
 }

@@ -1023,7 +1023,11 @@ impl SessionState {
                 .clone()
                 .or_else(|| ending.map(str::to_owned));
             return Some(Ask {
-                since: ts,
+                since: if started.is_some() {
+                    ts
+                } else {
+                    declared.since
+                },
                 context,
                 ..declared.clone()
             });

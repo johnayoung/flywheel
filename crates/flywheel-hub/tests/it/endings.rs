@@ -6136,13 +6136,155 @@ async fn a_pending_end_is_called_off_when_its_session_starts_asking_the_operator
     ask_operator(&worker, "Postgres or SQLite for the store?").await;
     hub.told(
         &lead,
-        "was called off: it began asking the operator before it ended (\"Postgres or SQLite for \
-         the store?\")",
+        "was called off: it began asking the operator before it ended",
     )
     .await;
+    hub.told(&lead, "Postgres or SQLite for the store?").await;
     sleep(WOULD_HAVE).await;
     let view = hub.session(&worker.id).await;
     assert_eq!(view["state"], "running", "{view}");
     assert!(view["ending"].is_null(), "{view}");
     assert_eq!(view["agent"]["state"], "asking", "{view}");
+}
+
+async fn report_asking(agent: &Agent, report: &str) {
+    agent
+        .hook("UserPromptSubmit", json!({"prompt": "go"}))
+        .await;
+    sleep(Duration::from_millis(50)).await;
+    agent
+        .hook("Stop", json!({"last_assistant_message": report}))
+        .await;
+}
+
+const REPORT: &str = "Migrated the store and the tests pass. Should I also add the index on \
+                      sessions.ended_at?";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_ending_in_a_question_does_not_keep_another_agent_from_ending_it() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let rested = hub.claude("rested", Some(&lead), json!({})).await;
+    let replaced = hub.claude("replaced", Some(&lead), json!({})).await;
+    let graceful = hub.claude("graceful", Some(&lead), json!({})).await;
+    lead.turn().await;
+    for agent in [&rested, &replaced, &graceful] {
+        report_asking(agent, REPORT).await;
+        state_is(&hub, &agent.id, "asking").await;
+    }
+
+    let said = lead
+        .ok("end_session", json!({"to": "rested", "mode": "at_rest"}))
+        .await;
+    assert!(said.starts_with("Ending rested (id "), "{said}");
+    hub.gone(&rested.id).await;
+
+    let said = lead
+        .ok(
+            "replace_session",
+            json!({"to": "replaced", "name": "replaced-2", "prompt": "Goal: index.",
+                   "final_prompt": "Wrap up."}),
+        )
+        .await;
+    assert!(!said.contains("waiting on the operator"), "{said}");
+    replaced.typed_has("Wrap up.").await;
+    report_asking(&replaced, REPORT).await;
+    hub.gone(&replaced.id).await;
+    assert!(hub.named("replaced-2").await.is_some());
+
+    let said = lead
+        .ok(
+            "end_session",
+            json!({"to": "graceful", "final_prompt": "Commit and report.",
+                   "close": {"session": "keep"}}),
+        )
+        .await;
+    assert!(said.starts_with("Ending graceful (id "), "{said}");
+    graceful.typed_has("Commit and report.").await;
+    phase_is(&hub, &graceful.id, "final_turn").await;
+    report_asking(&graceful, REPORT).await;
+    let view = hub.ended(&graceful.id).await;
+    assert_eq!(view["ended"]["mode"], "graceful");
+    hub.told(&lead, &format!("graceful (id {}) ended", graceful.id))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_graceful_end_is_called_off_when_its_final_turn_asks_the_operator() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    lead.turn().await;
+    worker.turn().await;
+    let said = lead
+        .ok(
+            "end_session",
+            json!({"to": "worker", "final_prompt": "Commit and report."}),
+        )
+        .await;
+    assert!(said.starts_with("Ending worker (id "), "{said}");
+    worker.typed_has("Commit and report.").await;
+    phase_is(&hub, &worker.id, "final_turn").await;
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "Commit and report."}))
+        .await;
+    ask_operator(&worker, "Push to main or open a branch?").await;
+    hub.told(
+        &lead,
+        "was called off: it began asking the operator before it ended",
+    )
+    .await;
+    hub.told(&lead, "Push to main or open a branch?").await;
+    sleep(WOULD_HAVE).await;
+    let view = hub.session(&worker.id).await;
+    assert_eq!(view["state"], "running", "{view}");
+    assert!(view["ending"].is_null(), "{view}");
+    assert_eq!(view["agent"]["state"], "asking", "{view}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operator_approving_a_pending_end_ends_a_session_that_asks() {
+    let mut hub = TestHub::start().await;
+    let asker = hub.claude("asker", None, json!({})).await;
+    let target = hub.claude("target", None, json!({})).await;
+    asker.turn().await;
+    target.turn().await;
+    let (asker_id, target_id) = (asker.id.clone(), target.id.clone());
+    let hub = hub
+        .restart(|doc| {
+            for session in doc["sessions"].as_array_mut().unwrap() {
+                if session["id"] == asker_id.as_str() {
+                    session["end_requests"] = json!([{
+                        "id": "askingend1",
+                        "target": target_id,
+                        "mode": "at_rest",
+                        "why": "not_owner",
+                        "created_at": "2026-12-01T00:00:00Z"
+                    }]);
+                }
+            }
+        })
+        .await;
+    let asker = hub.agent(&hub.session(&asker.id).await);
+    let target = hub.agent(&hub.session(&target.id).await);
+    asker.env(None).await;
+    target.env(None).await;
+    asker.turn().await;
+    target
+        .hook("UserPromptSubmit", json!({"prompt": "deploy"}))
+        .await;
+    ask_operator(&target, "Which region should the relay run in?").await;
+    state_is(&hub, &target.id, "asking").await;
+    let (status, view) = hub
+        .call(
+            reqwest::Method::POST,
+            &format!("/api/sessions/{}/ends/askingend1", asker.id),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let view = hub.ended(&target.id).await;
+    assert_eq!(view["ended"]["by"]["id"], asker.id.as_str());
 }

@@ -550,13 +550,25 @@ impl Hub {
     }
 
     fn open_ask(&self, target: &SessionRecord) -> Option<String> {
-        let hold = self.ask_hold(target)?;
+        self.declared_ask(target)
+            .map(|hold| Self::ask_headline(&hold))
+    }
+
+    fn declared_ask(&self, target: &SessionRecord) -> Option<crate::holds::Hold> {
+        let snap = self.telemetry().snapshot(&target.id)?;
+        if snap.ask.as_ref()?.source != "declared" {
+            return None;
+        }
+        self.ask_hold(target)
+    }
+
+    fn ask_headline(hold: &crate::holds::Hold) -> String {
         let first = hold
             .question
             .lines()
             .find(|l| !l.trim().is_empty())
             .unwrap_or("");
-        Some(one_line(first, PREVIEW_CHARS))
+        one_line(first, PREVIEW_CHARS)
     }
 
     fn refuse_asking(&self, target: &SessionRecord) -> Result<(), HubError> {
@@ -1740,10 +1752,8 @@ impl Hub {
         if ending.by.session().is_none_or(|by| by == record.id) {
             return None;
         }
-        let since = self.ask_hold(record)?.since;
-        (since >= ending.requested_at.timestamp_millis())
-            .then(|| self.open_ask(record))
-            .flatten()
+        let hold = self.declared_ask(record)?;
+        (hold.since >= ending.requested_at.timestamp_millis()).then(|| Self::ask_headline(&hold))
     }
 
     fn end_ready(&self, record: &SessionRecord) -> Result<(), String> {

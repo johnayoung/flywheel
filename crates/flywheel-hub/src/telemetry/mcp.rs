@@ -538,9 +538,10 @@ fn end_tool() -> Value {
                         subagent runs, the session ends. at_rest: no final prompt; it ends at its \
                         next rest. Nothing happens mid-flight: if it does not get there within \
                         wait_minutes, the end is called off and it keeps running. Another \
-                        session waiting on the operator (an open ask) is not ended: this is \
-                        refused, or called off if it starts asking before it ends; message_session it or \
-                        watch session=NAME state=done instead. The reply says \
+                        session waiting on the operator (an open ask_operator ask; a question \
+                        closing its message is not one) is not ended: this is refused, or called \
+                        off if it starts asking before it ends; message_session it or watch \
+                        session=NAME state=done instead. The reply says \
                         what would be lost (processes in its terminal, uncommitted work, which \
                         is never touched); the outcome arrives later as a message. To end \
                         yourself (your job is done and nothing waits on you), give to your own \

@@ -1463,6 +1463,18 @@ fn a_declared_ask_holds_once_its_turn_ends() {
     hooks(
         &telemetry,
         "s",
+        15_000,
+        &[(
+            "Stop",
+            json!({"last_assistant_message": "Over to you. Paste the output when done?"}),
+        )],
+    );
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!((snap.status.as_str(), snap.since), ("asking", 10_000));
+    assert_eq!(snap.ask.unwrap().since, 10_000);
+    hooks(
+        &telemetry,
+        "s",
         20_000,
         &[
             (

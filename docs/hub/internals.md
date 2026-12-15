@@ -5,7 +5,7 @@ Front door: [hub](../hub.md).
 ## Model
 
 - **Workspace**: unique name + 1..32 **folders** (existing dirs, git or plain), optionally labelled; a **missing** one refuses new sessions.
-- **Session**: one PTY in one folder: `shell` (`$SHELL` or an argv), `claude` or `codex` (on `PATH`, else 400). `running`, `exited` (code or signal; scrollback stays) or `stopped` (hub stopped; `last_cwd`, `restore_error`).
+- **Session**: one PTY in one folder: `shell` (`$SHELL` or an argv), `claude`, or `codex` (on `PATH`, else 400). `running`, `exited` (code or signal; scrollback stays), or `stopped` (hub stopped; `last_cwd`, `restore_error`).
 - `state.json`: atomic, schema 6; older migrate, newer refused. Kill hangs up the leader's group and background jobs (Linux: `/proc`).
 - One terminal size (max 500x300): a pane resizes the PTY only while focused or sole viewer; others clip. Input past 4 MiB queued for a stalled terminal is dropped.
 - Env: [hub-reference](reference.md#environment), minus enclosing-agent markers (`CLAUDECODE`, `CLAUDE_CODE_*`, `AI_AGENT`, `CODEX_SANDBOX`, ...).
@@ -80,7 +80,7 @@ Local or over SSH (`--url`, `FW_HUB_TOKEN`).
 
 - No SESSION: a picker. Attached: snapshot, then raw bytes; typing verbatim; the PTY follows this terminal; a relaunch elsewhere reattaches.
 - Prefix `C-b` (`--prefix C-a`): `d` detach, `s` switch, `t` status bar (`--no-status`), `r` redraw, `?` keys, twice sends it.
-- max 256 KiB in flight (then a fresh snapshot); the terminal restored on any exit. Token rotated: a state-dir one is re-read, a given one exits 1.
+- 256 KiB in flight at most (then a fresh snapshot); the terminal restored on any exit. Token rotated: a state-dir one is re-read, a given one exits 1.
 
 ## Layout: tabs and split panes
 
@@ -104,9 +104,9 @@ Pinned to the visual viewport (the keyboard shrinks the terminal); PTY 16+ rows.
 
 - **Needs you** (atop Everything; start screen: cards): blocked, asking, failed (oldest first), `N finished`.
 - **Key bar** (touch): `esc` arrows `enter` `^c`; then `tab` `shift-tab` sticky `ctrl` `alt`, `/ | ~ -`, `pgup` `pgdn`, text size, `kbd`, `compose`. An agent's: a message field (Compose) under the keys, the rest behind `keys`.
-- **Quick answers**: a blocked dialog's options as buttons (AskUserQuestion's from its input, only while its question is on screen). **Compose**: multi-line text as one bracketed paste + Enter; drafts per session.
+- **Quick answers**: a blocked dialog's options as buttons (AskUserQuestion: from input, if shown). **Compose**: multi-line text, bracketed paste + Enter (Claude: per line, ^J joins); drafts per session.
 - The keyboard rises only from `kbd` or Compose. Tools labelled, `copy` (Commands, Replies) and `text` first; **text**: scrollback as page text for native selection, Copy all. **Alerts** (per device, https or localhost): blocked or done while hidden or idle 5 min.
-- **Lite mode** (Settings > Terminal; `auto`: the browser says slow, under 64 KB/s or 3+ round trips at 300 ms+): paced terminals (protocol 2 `lite`), hidden panes none, side panels wait (60 s), re-lists every 3 s at most.
+- **Lite mode** (Settings > Terminal; `auto`: the browser says slow, under 64 KB/s, or 3+ round trips at 300 ms+): paced terminals (protocol 2 `lite`), hidden panes none, side panels wait (60 s), re-lists every 3 s at most.
 - **Install**: PWA; offline, cached.
 
 ## Search

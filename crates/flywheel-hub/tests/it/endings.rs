@@ -3803,6 +3803,105 @@ async fn an_idle_report_inside_an_open_turn_does_not_relaunch_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_answers_are_formatted_by_the_hub_and_reach_the_asker() {
+    let mut hub = TestHub::start().await;
+    let asker = hub.claude("typed", None, json!({})).await;
+    asker
+        .hook("UserPromptSubmit", json!({"prompt": "set up"}))
+        .await;
+    let ask = json!({"tool_name": "mcp__flywheel__ask_operator", "tool_use_id": "tu1",
+        "tool_input": {"kind": "answer", "text": "Four facts before I set up the profile.",
+            "questions": [
+                {"theme": "Shell", "text": "Which shell?", "options": ["bash", "fish"], "recommended": 0},
+                {"theme": "Targets", "text": "Which targets?", "type": "multi",
+                 "options": ["linux musl", "macOS aarch64"], "recommended": [0]},
+                {"theme": "Author email", "text": "Which email?", "type": "text", "format": "email"},
+                {"theme": "Ship", "text": "Ship today?", "type": "confirm", "recommended": "yes"},
+                {"text": "sw_vers output:", "type": "output", "command": "sw_vers"}]}});
+    asker.hook("PreToolUse", ask.clone()).await;
+    asker.hook("PostToolUse", ask).await;
+    asker
+        .hook("Stop", json!({"last_assistant_message": "Asked."}))
+        .await;
+    let deadline = Instant::now() + WAIT;
+    while hub.session(&asker.id).await["agent"]["state"] != "asking" {
+        assert!(Instant::now() < deadline, "never asking");
+        sleep(Duration::from_millis(25)).await;
+    }
+    let path = format!("/api/sessions/{}/answer", asker.id);
+    let answers = |email: &str| {
+        json!([{"index": 1}, {"indices": [1, 0]}, {"text": email}, {"yes": true},
+               {"text": "ProductVersion: 15.1\n"}])
+    };
+    let (status, said) = hub
+        .call(
+            reqwest::Method::POST,
+            &path,
+            Some(json!({"answers": answers("jordan"), "note": "thanks"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+    assert!(
+        said.to_string()
+            .contains("question 3: Enter an email address"),
+        "{said}"
+    );
+    let (status, said) = hub
+        .call(
+            reqwest::Method::POST,
+            &path,
+            Some(json!({"since": 1, "answers": answers("jordan@example.com")})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    let want = "1. Shell: fish\n2. Targets: linux musl, macOS aarch64\n\
+                3. Author email: jordan@example.com\n4. Ship: Yes (recommended)\n\
+                5. sw_vers output:\n```\nProductVersion: 15.1\n```\nNote: thanks";
+    let preview = hub
+        .post(
+            &path,
+            json!({"answers": answers("jordan@example.com"), "note": "thanks", "preview": true}),
+        )
+        .await;
+    assert_eq!(preview["text"], want, "{preview}");
+    sleep(QUIET).await;
+    assert!(
+        !asker.typed().contains("Shell: fish"),
+        "a preview sends nothing"
+    );
+    let done = hub
+        .post(
+            &path,
+            json!({"answers": answers("jordan@example.com"), "note": "thanks"}),
+        )
+        .await;
+    assert_eq!(done["text"], want, "{done}");
+    assert_eq!(done["results"][0]["result"], "sent", "{done}");
+    assert!(done["hold"].as_str().unwrap().starts_with("ask:"), "{done}");
+    asker
+        .typed_has(&String::from_utf8(flywheel_hub::pty::typed_prompt_bytes(want)).unwrap())
+        .await;
+    asker
+        .hook("UserPromptSubmit", json!({"prompt": want}))
+        .await;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let (status, _) = hub
+            .call(
+                reqwest::Method::POST,
+                &path,
+                Some(json!({"answers": answers("jordan@example.com")})),
+            )
+            .await;
+        if status == StatusCode::NOT_FOUND {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the ask stayed open: {status}");
+        sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_asking_the_operator_is_relaunched_only_once_answered() {
     let mut hub = TestHub::start().await;
     let asker = hub.claude("asker", None, json!({})).await;

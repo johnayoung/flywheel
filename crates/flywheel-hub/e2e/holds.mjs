@@ -36,14 +36,33 @@ const bin = path.join(tmp, "bin");
 fs.mkdirSync(bin);
 const claudeConfig = path.join(tmp, "claude-config");
 fs.mkdirSync(claudeConfig);
-fs.writeFileSync(path.join(bin, "claude"), "#!/bin/sh\necho 'fake claude'\nprintf '> '\nexec cat >/dev/null\n", { mode: 0o755 });
+const raws = path.join(tmp, "raw");
+fs.mkdirSync(raws);
+const trustScreen = path.join(tmp, "trust.txt");
+fs.writeFileSync(trustScreen, fs.readFileSync(path.join(root, "crates/flywheel-hub/detect/fixtures/claude-trust-narrow.txt"), "utf8").replace(/\n/g, "\r\n"));
+fs.writeFileSync(
+  path.join(bin, "claude"),
+  `#!/bin/sh
+case "$*" in
+*trust-*)
+  name=$(printf '%s' "$*" | grep -o 'trust-[0-9]*')
+  cat "$TRUST_SCREEN"
+  stty raw -echo
+  exec cat > "$RAWS/$name.raw";;
+esac
+echo 'fake claude'
+printf '> '
+exec cat >/dev/null
+`,
+  { mode: 0o755 },
+);
 const repo = path.join(tmp, "repo");
 fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
 const state = path.join(tmp, "state");
 const port = process.env.PORT ? Number(process.env.PORT) : await freePort();
 const base = `http://127.0.0.1:${port}`;
 const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", String(port), "--no-flywheel"], {
-  env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SHELL: "/bin/sh", CLAUDE_CONFIG_DIR: claudeConfig, FW_BIN: fw },
+  env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SHELL: "/bin/sh", CLAUDE_CONFIG_DIR: claudeConfig, FW_BIN: fw, RAWS: raws, TRUST_SCREEN: trustScreen },
   stdio: ["ignore", "ignore", "inherit"],
 });
 
@@ -178,6 +197,29 @@ try {
   check(fit && fit.buttons.every((h) => h >= 44), `phone: group buttons are tap-sized (${fit && fit.buttons})`);
   check(fit && fit.texts.every((t) => /^"w\d": task \d$/.test(t)), `phone: members say what each starts, once (${fit && JSON.stringify(fit.texts)})`);
   await pp.screenshot({ path: path.join(out, "phone-hold-group.png") });
+
+  for (const n of [1, 2]) {
+    await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: `t${n}`, prompt: `trust-${n}`, cols: 100, rows: 30 });
+  }
+  const yesAll = "#dlg-needs .attn-group-answer:text('Yes to all (once)')";
+  await page.evaluate(() => attention.openQueue());
+  const offered = await page.waitForSelector(yesAll, { timeout: 20000 }).then(() => true, () => false);
+  if (offered) await page.locator(yesAll).click();
+  const raw = (n) => {
+    try {
+      return fs.readFileSync(path.join(raws, `trust-${n}.raw`), "utf8");
+    } catch {
+      return "";
+    }
+  };
+  const typed = [];
+  for (let i = 0; i < 100 && !(raw(1) && raw(2)); i++) await sleep(100);
+  typed.push(raw(1), raw(2));
+  const trusted = (await api("GET", "/api/decisions?kind=permission")).decisions;
+  check(
+    offered && typed.every((t) => t === "\x1b[B\r") && trusted.length === 2 && trusted.every((d) => d.answer === "yes (once)" && d.batch && d.batch === trusted[0].batch),
+    `Yes to all (once) moves every grouped folder-trust prompt from No to Yes and confirms (${JSON.stringify({ offered, typed, decisions: trusted.map((d) => [d.answer, d.batch]) })})`,
+  );
 } finally {
   if (browser) await browser.close();
   hub.kill("SIGTERM");

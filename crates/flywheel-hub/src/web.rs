@@ -742,18 +742,22 @@ mod tests {
         assert!(asset("").is_none());
     }
 
-    #[test]
-    fn lazy_modules_are_embedded_and_left_out_of_the_page() {
+    fn lazy_files() -> Vec<&'static str> {
         let (lazy, _) = asset("pwa.js").unwrap();
         let lazy = std::str::from_utf8(lazy).unwrap();
         let table = lazy.split("const MODULES = {").nth(1).unwrap();
         let table = &table[..table.find('}').unwrap()];
-        let files: Vec<&str> = table
+        table
             .split('[')
             .skip(1)
             .flat_map(|list| list[..list.find(']').unwrap()].split(','))
             .map(|f| f.trim().trim_matches('"'))
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn lazy_modules_are_embedded_and_left_out_of_the_page() {
+        let files = lazy_files();
         assert!(files.contains(&"needs-flow.js"), "{files:?}");
         for file in files {
             assert!(asset(file).is_some(), "pwa.js lazy-loads missing {file}");
@@ -787,8 +791,12 @@ mod tests {
         };
         let scripts = loaded("<script src=\"/assets/", ".js");
         let sheets = loaded("<link rel=\"stylesheet\" href=\"/assets/", ".css");
+        let lazy = lazy_files();
         for (path, _, _) in ASSETS {
-            if path.starts_with("app") && (path.ends_with(".js") || path.ends_with(".css")) {
+            if path.starts_with("app")
+                && (path.ends_with(".js") || path.ends_with(".css"))
+                && !lazy.contains(path)
+            {
                 assert!(
                     scripts.iter().chain(&sheets).any(|p| p == path),
                     "index.html does not load {path}"
@@ -801,7 +809,11 @@ mod tests {
         let sheets: Vec<_> = sheets.iter().filter(|p| p.starts_with("app")).collect();
         assert_eq!(sheets.first().unwrap().as_str(), "app.css");
         let shell = INDEX_HTML.matches("=\"/assets/").count();
-        assert!(shell <= 96, "{shell} shell assets");
+        assert!(
+            shell + lazy.len() <= 96,
+            "{shell} shell assets and {} lazy ones",
+            lazy.len()
+        );
         assert!(
             SERVICE_WORKER.contains("data.urls.slice(0, 96)"),
             "the service worker's bound moved: keep this test's in step"

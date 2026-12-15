@@ -386,6 +386,52 @@ impl Hub {
         })
     }
 
+    pub fn answer_ask(
+        &self,
+        session: &str,
+        request: &crate::needs::AskAnswer,
+    ) -> Result<serde_json::Value, HubError> {
+        let record = self.store().session(session)?.clone();
+        let gone = || -> HubError {
+            StateError::NotFound(format!(
+                "an open ask from {} (answered already, or gone)",
+                record.name
+            ))
+            .into()
+        };
+        let hold = running_agent(&record)
+            .then(|| self.ask_hold(&record))
+            .flatten()
+            .ok_or_else(gone)?;
+        let ask = self
+            .telemetry()
+            .snapshot(&record.id)
+            .and_then(|s| s.ask)
+            .filter(|a| a.since == hold.since)
+            .ok_or_else(gone)?;
+        if request.since.is_some_and(|since| since != ask.since) {
+            return Err(StateError::Conflict(format!(
+                "{} asks something newer now ({}): answer that one",
+                record.name, hold.id
+            ))
+            .into());
+        }
+        let text = crate::needs::reply(&ask.questions, request)
+            .map_err(|p| HubError::from(StateError::Invalid(p.to_string())))?;
+        if request.preview {
+            return Ok(serde_json::json!({ "hold": hold.id, "text": text, "preview": true }));
+        }
+        let sent = self.broadcast(&crate::broadcast::BroadcastRequest {
+            targets: vec![record.id.clone()],
+            text: text.clone(),
+            ..crate::broadcast::BroadcastRequest::default()
+        })?;
+        let mut body = serde_json::to_value(&sent).unwrap_or_default();
+        body["hold"] = serde_json::Value::String(hold.id);
+        body["text"] = serde_json::Value::String(text);
+        Ok(body)
+    }
+
     pub fn answer_session_hold(
         self: &Arc<Self>,
         id: &str,
@@ -479,15 +525,31 @@ impl Hub {
                 } else {
                     let record = self.store().session(session)?.clone();
                     let folder = Folder::resolve(&record.cwd).map_err(StateError::Invalid)?;
-                    if let (Some(batch), Some(request)) =
-                        (batch, self.perms_request(&record, &folder))
-                    {
-                        self.batches().insert(
-                            format!("perm:{}:{}", record.id, request.key),
-                            batch.to_owned(),
-                        );
-                    }
-                    let (answered, note) = self.perms_answer(&record, &folder, None);
+                    let request = self.perms_request(&record, &folder);
+                    let trusted = match request {
+                        Some(_) => None,
+                        None => self.trust_answer(&record),
+                    };
+                    let (answered, note) = match trusted {
+                        Some((answered, note)) => {
+                            if answered {
+                                self.record_decision(approval_decision(
+                                    current.clone(),
+                                    "yes (once)",
+                                ));
+                            }
+                            (answered, note)
+                        }
+                        None => {
+                            if let (Some(batch), Some(request)) = (batch, request) {
+                                self.batches().insert(
+                                    format!("perm:{}:{}", record.id, request.key),
+                                    batch.to_owned(),
+                                );
+                            }
+                            self.perms_answer(&record, &folder, None)
+                        }
+                    };
                     if answered {
                         Ok(note)
                     } else {

@@ -1491,9 +1491,5 @@ window.FwHubFleet = function (ctx) {
   });
   $("#fl-close").addEventListener("click", () => close());
 
-  function paletteItems(cmd) {
-    cmd("Fleet board", "every agent session in lanes: needs you, moving, waiting, finished, idle", () => open(), "fleet");
-  }
-
-  return { open, close, isOpen: () => dialog.open, onSnapshot, onMachine, paletteItems };
+  return { open, close, isOpen: () => dialog.open, onSnapshot, onMachine };
 };

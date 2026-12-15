@@ -679,6 +679,81 @@ fn requests_are_read_off_codex_screens() {
 }
 
 #[test]
+fn a_folder_trust_dialog_is_answered_yes_by_arrows_from_the_cursor() {
+    let rows = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(
+        hub_side::trust_keys(&fixture("claude-trust")).as_deref(),
+        Some("\x1b[B\r")
+    );
+    assert_eq!(
+        hub_side::trust_keys(&fixture("claude-trust-narrow")).as_deref(),
+        Some("\x1b[B\r")
+    );
+    assert_eq!(
+        hub_side::trust_keys(&fixture("claude-trust-phone")).as_deref(),
+        Some("\x1b[B\r")
+    );
+    assert_eq!(
+        hub_side::trust_keys(&fixture("codex-trust")).as_deref(),
+        Some("\r")
+    );
+    let numbered = " Do you trust the files in this folder?\n\n /tmp/repo\n\n   1. Yes, proceed\n ❯ 2. No, exit\n\n Enter to confirm · Esc to exit";
+    assert_eq!(
+        hub_side::trust_keys(&rows(numbered)).as_deref(),
+        Some("\x1b[A\r")
+    );
+    let on_yes = " Do you trust the files in this folder?\n\n ❯ 1. Yes, proceed\n   2. No, exit\n\n Enter to confirm · Esc to exit";
+    assert_eq!(hub_side::trust_keys(&rows(on_yes)).as_deref(), Some("\r"));
+    let live = " Accessing workspace:\n\n /tmp/repo\n\n Security guide\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel";
+    assert_eq!(
+        hub_side::trust_keys(&rows(live)).as_deref(),
+        Some("\x1b[B\r")
+    );
+    assert_eq!(
+        hub_side::trust_keys(&fixture("claude-permission-bash")),
+        None
+    );
+    assert_eq!(hub_side::trust_keys(&fixture("claude-idle")), None);
+}
+
+#[test]
+fn a_trust_phrase_outside_the_dialog_never_types_into_the_input_line() {
+    let rows = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+    let rule = "─".repeat(60);
+    let claude_draft = format!(
+        "⏺ The hub answers the dialog that asks whether you trust this folder.\n\n{rule}\n❯ yes do it\n{rule}\n  ⏵⏵ auto mode on (shift+tab to cycle)"
+    );
+    assert_eq!(hub_side::trust_keys(&rows(&claude_draft)), None);
+    let claude_multiline = format!(
+        "⏺ Do you trust the files in this folder? is what Claude asks.\n\n{rule}\n❯ yes, trust this folder\n  and then Enter to confirm, Esc to cancel\n{rule}\n  ? for shortcuts"
+    );
+    assert_eq!(hub_side::trust_keys(&rows(&claude_multiline)), None);
+    let ascii_prompt = "Trust this folder? was on screen earlier.\n\n> yes please\n  go ahead\n\n  ? for shortcuts";
+    assert_eq!(hub_side::trust_keys(&rows(ascii_prompt)), None);
+    let codex_draft = "• Codex asks: Trust this folder? before it starts.\n\n› yes trust it\n  thanks\n\n  ? for shortcuts                 100% context left";
+    assert_eq!(hub_side::trust_keys(&rows(codex_draft)), None);
+    let single_option = " Do you trust the files in this folder?\n\n ❯ 1. Yes, proceed\n\n Enter to confirm · Esc to exit";
+    assert_eq!(hub_side::trust_keys(&rows(single_option)), None);
+    let far_above = format!(
+        " Do you trust the files in this folder?\n{}\n ❯ 1. Yes, proceed\n   2. No, exit\n\n Enter to confirm · Esc to exit",
+        (0..24)
+            .map(|i| format!(" line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert_eq!(hub_side::trust_keys(&rows(&far_above)), None);
+    for stale in [
+        "claude-idle",
+        "claude-working",
+        "claude-done",
+        "codex-idle",
+        "codex-working",
+    ] {
+        assert_eq!(hub_side::trust_keys(&fixture(stale)), None, "{stale}");
+    }
+}
+
+#[test]
 fn allow_rules_merge_preserving_everything_else() {
     let rules = vec!["Bash(cargo test *)".to_owned()];
     let text = "{\n    \"$schema\": \"https://json.schemastore.org/claude-code-settings.json\",\n    \"zeta\": {\"keep\": [1, 2]},\n    \"permissions\": {\n        \"deny\": [\"Read(./.env)\"],\n        \"allow\": [\n            \"Bash(npm run lint)\"\n        ],\n        \"defaultMode\": \"manual\"\n    },\n    \"alpha\": true\n}\n";

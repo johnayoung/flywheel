@@ -730,7 +730,13 @@ const work = window.FwHubWork({
   openSession: (id) => openSession(id),
 });
 
-const fleet = window.FwHubFleet({
+const lazyOpen = (module) => () =>
+  module.get().then(
+    (made) => made.open(),
+    (error) => commands.toast(`Not opened: ${error.message}`, { tone: "bad" }),
+  );
+
+const fleetModule = window.FwHubLazy.module("fleet", () => window.FwHubFleet({
   $, el, rawApi, machines, sessionById, workspaceById, work,
   mapWorkspaces: () => ({ list: state.localWorkspaces || [], current: state.currentWorkspace }),
   openSession: (id) => openSession(id),
@@ -740,13 +746,22 @@ const fleet = window.FwHubFleet({
     if (search.isOpen()) search.close(false);
     explain.close();
   },
-});
+}));
+const fleet = {
+  open: lazyOpen(fleetModule),
+  onSnapshot: (...args) => fleetModule.now() && fleetModule.now().onSnapshot(...args),
+  onMachine: (name) => fleetModule.now() && fleetModule.now().onMachine(name),
+  paletteItems: (cmd) =>
+    cmd("Fleet board", "every agent session in lanes: needs you, moving, waiting, finished, idle", () => fleet.open(), "fleet"),
+};
 
-const loops = window.FwHubLoops({
-  el, icon, rawApi,
-  openSession: (id) => openSession(id),
-  toast: (...args) => commands.toast(...args),
-});
+const loops = {
+  open: lazyOpen(window.FwHubLazy.module("loops", () => window.FwHubLoops({
+    el, icon, rawApi,
+    openSession: (id) => openSession(id),
+    toast: (...args) => commands.toast(...args),
+  }))),
+};
 
 const digests = window.FwHubDigest({
   $, el, icon, rawApi, store, pwa, sessionById, prefs: settings,

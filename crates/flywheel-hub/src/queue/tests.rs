@@ -320,41 +320,62 @@ fn a_draft_left_in_the_input_or_an_open_editor_holds_it_back() {
 #[test]
 fn the_draft_model_follows_typing_editing_and_sending() {
     let mut d = Draft::default();
-    d.feed(b"x");
+    d.feed(b"x", true);
     assert_eq!(d.chars(), 1);
-    d.feed("\u{e9}".as_bytes());
+    d.feed("\u{e9}".as_bytes(), true);
     assert_eq!(d.chars(), 2);
-    d.feed(b"\x7f\x08");
+    d.feed(b"\x7f\x08", true);
     assert_eq!(d.chars(), 0);
-    d.feed(b"\x1b[A\x1b[I\x1b[<0;3;4M\x1bOB");
+    d.feed(b"\x1b[A\x1b[I\x1b[<0;3;4M\x1bOB", true);
     assert_eq!(d.chars(), 0);
-    d.feed(b"fix the bug\x17");
+    d.feed(b"fix the bug\x17", true);
     assert_eq!(d.text(), "fix the ");
-    d.feed(b"\x15");
+    d.feed(b"\x15", true);
     assert_eq!(d.chars(), 0);
-    d.feed(b"abc\x03");
+    d.feed(b"abc\x03", true);
     assert_eq!(d.chars(), 0);
-    d.feed(b"run it\r");
+    d.feed(b"run it\r", true);
     assert_eq!(d.chars(), 0);
-    d.feed(b"draft");
-    d.feed(b"\x1b");
+    d.feed(b"draft", true);
+    d.feed(b"\x1b", true);
     assert_eq!(d.chars(), 5);
-    d.feed(b"\x1b");
+    d.feed(b"\x1b", true);
     assert_eq!(d.chars(), 0);
-    d.feed(b"a\x1bb\x1b");
+    d.feed(b"a\x1bb\x1b", true);
     assert_eq!(d.text(), "a");
-    d.feed(b"\x15");
-    d.feed(b"\x1b[200~one\rtwo\x1b[201~");
+    d.feed(b"\x15", true);
+    d.feed(b"\x1b[200~one\rtwo\x1b[201~", true);
     assert_eq!(d.text(), "one\rtwo");
-    d.feed(b"\r");
+    d.feed(b"\r", true);
     assert_eq!(d.chars(), 0);
+    d.feed(&crate::pty::typed_prompt_bytes("1. a\n\n2. b"), true);
+    assert_eq!(d.text(), "1. a\n\n2. b");
+    d.feed(b"\r", true);
+    assert_eq!(d.chars(), 0);
+}
+
+#[test]
+fn ctrl_j_is_a_newline_only_for_claude_drafts() {
+    let mut claude = Draft::default();
+    claude.feed(b"first\nsecond", true);
+    assert_eq!(claude.text(), "first\nsecond");
+    let mut shell = Draft::default();
+    shell.feed(b"ls -la\n", false);
+    assert_eq!(shell.chars(), 0);
+    shell.feed(b"echo one\necho two", false);
+    assert_eq!(shell.text(), "echo two");
+    let runtime = QueueRuntime::default();
+    runtime.note("shell", b"make test\n", true, false);
+    assert_eq!(runtime.draft_chars("shell"), 0);
+    runtime.note("claude", b"line one\n", true, true);
+    assert_eq!(runtime.draft_chars("claude"), 9);
 }
 
 #[test]
 fn typing_and_drafts_carry_across_a_handoff() {
     let old = QueueRuntime::default();
-    old.note("s1", b"half a prom", true);
-    old.note("s2", b"sent\r", true);
+    old.note("s1", b"half a prom", true, true);
+    old.note("s2", b"sent\r", true, true);
     let exported = old.typing_export();
     let json = serde_json::to_string(&exported).unwrap();
     let new = QueueRuntime::default();

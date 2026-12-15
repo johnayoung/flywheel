@@ -299,7 +299,7 @@ window.FwHubWorktree = function (ctx) {
       const rel = u.path.startsWith(list.path) ? u.path.slice(list.path.length).replace(/^\//, "") : u.path;
       row(`  untracked: ${rel} (${size(u.bytes, u.partial)})`, true);
     }
-    row(list.build ? `build output target/: ${size(list.build.bytes, list.build.partial)}` : "no build output to clean");
+    row(list.build ? "build output target/ present" : "no build output to clean");
     if (list.shared_with && list.shared_with.length) row(`also used by ${list.shared_with.join(", ")}`, true);
     return rows;
   }

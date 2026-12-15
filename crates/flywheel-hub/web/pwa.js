@@ -47,7 +47,12 @@ window.FwHubPwa = function () {
 
 window.FwHubLazy = (() => {
   const v = document.currentScript && new URL(document.currentScript.src, location.href).searchParams.get("v");
-  const MODULES = { "needs-flow": ["needs-flow.css", "needs-flow.js"] };
+  const MODULES = {
+    "needs-flow": ["needs-flow.css", "needs-flow.js"],
+    fleet: ["app-fleet.css", "fleet.js"],
+    loops: ["app-loops.css", "loops.js"],
+    evals: ["app-evals.css", "evals.js"],
+  };
   const loads = new Map();
   const url = (file) => new URL(`/assets/${file}${v ? `?v=${encodeURIComponent(v)}` : ""}`, location.href).href;
   const one = (file) =>
@@ -74,5 +79,12 @@ window.FwHubLazy = (() => {
       );
     return loads.get(name);
   };
-  return { load, urls: () => Object.values(MODULES).flat().map(url) };
+  const module = (name, make) => {
+    let made = null;
+    return {
+      now: () => made,
+      get: () => (made ? Promise.resolve(made) : load(name).then(() => (made = made || make()))),
+    };
+  };
+  return { load, module, urls: () => Object.values(MODULES).flat().map(url) };
 })();

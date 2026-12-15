@@ -175,6 +175,8 @@ fs.writeFileSync(
 rep() { printf '%s' "$2" | "$FW_BIN" hub report --source claude --event "$1" --stdin; }
 name=none
 case "$*" in
+*ENDER*) name=ENDER; printf '%s %s' "$FLYWHEEL_HUB_SESSION" "$FLYWHEEL_HUB_REPORT_SECRET" > "$RAWS/ENDER.id";;
+*VICTIM*) name=VICTIM;;
 ${cases}
 esac
 printf '\\033[?2004h> '
@@ -201,7 +203,7 @@ const received = (word) => {
     return "";
   }
 };
-const pasted = (text) => `\x1b[200~${text.replace(/\n/g, "\r")}\x1b[201~`;
+const pasted = (text) => text.split("\n").map((line) => (line ? `\x1b[200~${line}\x1b[201~` : "")).join("\n");
 async function arrives(word, text) {
   const want = pasted(text);
   const got = await until(`${word} reply`, () => (received(word).includes(want) ? want : null), 10000).catch(() => null);
@@ -233,6 +235,17 @@ try {
   };
   const sessions = {};
   for (const word of Object.keys(asks)) sessions[word] = await start(word);
+  for (const word of ["ENDER", "VICTIM"]) sessions[word] = await start(word);
+  const tool = async (word, name, args) => {
+    const [sid, secret] = fs.readFileSync(path.join(raws, `${word}.id`), "utf8").split(" ");
+    const response = await fetch(`${base}/api/telemetry/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-flywheel-session": sid, "x-flywheel-secret": secret },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    });
+    const answer = await response.json();
+    return answer.result && answer.result.content ? answer.result.content[0].text : JSON.stringify(answer);
+  };
 
   browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
   guardPages(browser, check);
@@ -541,6 +554,49 @@ try {
   got = await arrives("NAME", "1. Name: Jordan Lee (recommended)");
   check(got.ok && !received("NAME").includes("STALE-NOTE"), `an unchanged text default is marked (recommended) and an earlier ask's unsent note is not sent (${got.raw})`);
 
+  const onCard = () => page.evaluate(() => {
+    const a = document.activeElement;
+    return { attached: state.attached, card: !!a?.closest("#decide .attn-ask"), body: a === document.body, tag: a ? a.tagName : null };
+  });
+  const endsVictim = async (label) => {
+    const said = await tool("ENDER", "replace_session", { to: "victim", name: `victim-${label.toLowerCase()}`, prompt: "Goal: carry on.", final_prompt: "Stop." });
+    await visit(sessions.ENDER.id);
+    await page.waitForSelector("#decide:not([hidden]) li[data-end] .attn-dismiss", { timeout: 15000 }).catch(() => {});
+    await page.locator(`#decide li[data-end] ${label === "Approve" ? ".attn-start" : ".attn-dismiss"}`).click({ timeout: 5000 }).catch(() => {});
+    const moved = await until(
+      `${label} moves the pane on`,
+      () => page.evaluate((from) => (state.attached && state.attached !== from && document.activeElement?.closest("#decide .attn-ask") ? true : null), sessions.ENDER.id),
+      10000,
+    ).catch(() => false);
+    return { said, moved, at: await onCard() };
+  };
+  await api("PUT", `/api/sessions/${sessions.ENDER.id}/start-policy`, { policy: "ask" });
+  const declined = await endsVictim("Decline");
+  check(declined.moved && declined.at.card, `Decline on a replace request moves the pane to the next card and focuses it (${JSON.stringify(declined)})`);
+  const approved = await endsVictim("Approve");
+  check(approved.moved && approved.at.card, `Approve on a replace request moves the pane to the next card and focuses it (${JSON.stringify(approved)})`);
+
+  await visit(sessions.ENDER.id);
+  const sideRow = await until(
+    "a sidebar Needs-you row for another session",
+    () => page.evaluate((skip) => {
+      const row = [...document.querySelectorAll("#attention .attn-row.asking[data-id]")].find((r) => r.offsetParent && !skip.includes(r.dataset.id));
+      return row ? row.dataset.id : null;
+    }, [sessions.ENDER.id, sessions.AGAIN.id, sessions.GATE.id, sessions.NAME.id]),
+    10000,
+  ).catch(() => null);
+  const sideWord = Object.keys(sessions).find((w) => sessions[w].id === sideRow);
+  const typedBefore = received(sideWord || "none");
+  await page.locator(`#attention .attn-row[data-id="${sideRow}"]`).click();
+  const sideFocus = await until(
+    "the clicked row's card takes focus",
+    () => page.evaluate((id) => (state.attached === id && document.activeElement?.closest("#decide .attn-ask") ? true : null), sideRow),
+    10000,
+  ).catch(() => onCard());
+  await page.keyboard.type("zz");
+  await sleep(500);
+  check(sideRow && sideFocus === true && received(sideWord || "none") === typedBefore, `clicking a sidebar Needs-you row opens its card with focus in it, and keys never reach the terminal (${JSON.stringify({ sideWord, sideFocus })})`);
+
   await visit(sessions.AGAIN.id);
   await page.waitForSelector("#decide:not([hidden]) .attn-flow .attn-send", { timeout: 15000 }).catch(() => {});
   await page.evaluate(() => {
@@ -568,6 +624,94 @@ try {
   fs.writeFileSync(path.join(raws, "AGAIN.go"), "");
   const offered = await until("the re-asking session is offered next", async () => ((await waitingCount()) === before + 1 ? before + 1 : null), 15000).catch(() => waitingCount());
   check(got.ok && before > 1 && offered === before + 1, `a session that asks again right after its answer is offered next, even with the browser clock ahead of the hub (${got.raw}, all ${before} -> ${offered})`);
+
+  const skipFrom = async () => {
+    const prior = `#dlg-needs li:has(> .attn-row[data-id="${sessions.NAME.id}"])`;
+    await page.evaluate(() => attention.openQueue());
+    await page.waitForSelector(`${prior} .attn-flow .attn-send`, { timeout: 10000 }).catch(() => {});
+    const order = await page.evaluate(() => [...document.querySelectorAll("#dlg-needs .attn-list > li")].filter((li) => li.querySelector(".attn-ask")).map((li) => li.querySelector(".attn-row")?.dataset.id));
+    await page.locator(`${prior} .attn-flow .attn-send`).click();
+    const landed = await until(
+      "Send on the card before AGAIN moves focus to another card",
+      () => page.evaluate((prior) => {
+        const li = document.activeElement?.closest("#dlg-needs .attn-list > li");
+        return li && !li.matches(prior) ? li.querySelector(".attn-row")?.dataset.id || "?" : null;
+      }, prior),
+      5000,
+    ).catch(() => null);
+    await page.evaluate(() => document.querySelector("#dlg-needs").close());
+    const at = order.indexOf(sessions.AGAIN.id);
+    const names = Object.fromEntries(Object.entries(sessions).map(([w, x]) => [x.id, w]));
+    return { landed: names[landed] || landed, again: landed === sessions.AGAIN.id, follows: at > 0 && order[at - 1] === sessions.NAME.id, order: order.map((id) => names[id] || id) };
+  };
+  const shiftClock = () => page.evaluate(() => {
+    const real = performance.now.bind(performance);
+    performance.now = () => real() + 61000;
+  });
+  const tagCard = async () => {
+    await page.evaluate((id) => (location.hash = `#session=${id}`), sessions.AGAIN.id);
+    await until("the re-ask card shows", () => page.evaluate(() => (document.querySelector("#decide:not([hidden]) .attn-flow .attn-send") && /tag/i.test(document.querySelector("#decide .attn-flow").textContent) ? true : null)), 15000).catch(() => {});
+  };
+  const pendingOn = (want) => until(`the page sees AGAIN's queue ${want ? "pending" : "empty"}`, () => page.evaluate(([id, want]) => (!!state.sessions.find((s) => s.id === id)?.queue?.pending === want ? true : null), [sessions.AGAIN.id, want]), 15000).catch(() => {});
+
+  await tagCard();
+  await api("POST", `/api/sessions/${sessions.AGAIN.id}/queue/pause`);
+  await page.locator("#decide .attn-flow .attn-send").click();
+  const away = await until("the next card opens", () => page.evaluate((from) => (state.attached && state.attached !== from ? state.attached : null), sessions.AGAIN.id), 10000).catch(() => null);
+  await pendingOn(true);
+  await sleep(500);
+  const heldArrived = received("AGAIN").includes(pasted("1. Tag: v1 (recommended)"));
+  const sentCount = await waitingCount();
+  const quietNote = await page.evaluate(() => !!document.querySelector(".attn-unarrived"));
+  await shiftClock();
+  await page.evaluate((id) => (location.hash = `#session=${id}`), sessions.AGAIN.id);
+  await sleep(1500);
+  const heldNote = await page.evaluate(() => !!document.querySelector(".attn-unarrived"));
+  await page.evaluate((id) => (location.hash = `#session=${id}`), away);
+  await sleep(1000);
+  const heldCount = await waitingCount();
+  const heldSkip = await skipFrom();
+  check(
+    away && !heldArrived && !quietNote && !heldNote && heldCount === sentCount && heldSkip.follows && heldSkip.landed && !heldSkip.again,
+    `a reply queued behind a paused queue, still held a minute later: no "did not arrive" note, not offered again, and Send on the card before it skips it (${JSON.stringify({ heldArrived, quietNote, heldNote, heldCount, sentCount, heldSkip })})`,
+  );
+
+  await sleep(1000);
+  const lostBase = await waitingCount();
+  await api("POST", `/api/sessions/${sessions.AGAIN.id}/queue/clear`, { all: true });
+  await api("POST", `/api/sessions/${sessions.AGAIN.id}/queue/resume`);
+  await pendingOn(false);
+  await page.evaluate((id) => (location.hash = `#session=${id}`), sessions.AGAIN.id);
+  const note = await until("the unanswered card returns with a note", () => page.evaluate(() => document.querySelector("#decide:not([hidden]) .attn-unarrived")?.textContent || null), 10000).catch(() => null);
+  await page.evaluate((id) => (location.hash = `#session=${id}`), away);
+  const backCount = await until("the unanswered ask is offered again", async () => ((await waitingCount()) === lostBase + 1 ? lostBase + 1 : null), 10000).catch(() => waitingCount());
+  check(
+    /did not seem to arrive/.test(note || "") && backCount === lostBase + 1,
+    `a queued reply dropped from the queue comes back with a note that it did not arrive and is offered again (${JSON.stringify({ note, lostBase, backCount })})`,
+  );
+
+  await tagCard();
+  await page.locator("#decide .attn-flow .attn-send").click();
+  got = await arrives("AGAIN", "1. Tag: v1 (recommended)");
+  await until("the next card opens", () => page.evaluate((from) => (state.attached && state.attached !== from ? true : null), sessions.AGAIN.id), 10000).catch(() => {});
+  await sleep(500);
+  const sentNoteEarly = await page.evaluate(() => !!document.querySelector(".attn-unarrived"));
+  await api("POST", `/api/sessions/${sessions.AGAIN.id}/queue/pause`);
+  await api("POST", `/api/sessions/${sessions.AGAIN.id}/queue`, { text: "held behind the operator" });
+  await pendingOn(true);
+  await shiftClock();
+  await page.evaluate((id) => (location.hash = `#session=${id}`), sessions.AGAIN.id);
+  const sentNote = await until("the sent reply's card returns with a note", () => page.evaluate(() => document.querySelector("#decide:not([hidden]) .attn-unarrived")?.textContent || null), 10000).catch(() => null);
+  await page.evaluate((id) => (location.hash = `#session=${id}`), away);
+  await sleep(1000);
+  const sentSkip = await skipFrom();
+  await api("POST", `/api/sessions/${sessions.AGAIN.id}/queue/clear`, { all: true });
+  await api("POST", `/api/sessions/${sessions.AGAIN.id}/queue/resume`);
+  await pendingOn(false);
+  check(
+    got.ok && !sentNoteEarly && /did not seem to arrive/.test(sentNote || "") && sentSkip.follows && sentSkip.again,
+    `a reply sent straight to the session and still asked a minute later gets the "did not arrive" note and is not skipped, even with an unrelated item waiting in its queue (${JSON.stringify({ raw: got.raw, sentNoteEarly, sentNote, sentSkip })})`,
+  );
 
   const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
   const pp = await phone.newPage();

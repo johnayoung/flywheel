@@ -206,23 +206,18 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     return o ? { said: o.label, rec: a.pick === q.recommended } : { said: NO_ANSWER, missing: true };
   }
 
-  function fenced(text) {
-    const runs = text.match(/`{3,}/g) || [];
-    const bar = "`".repeat(Math.max(3, ...runs.map((r) => r.length + 1)));
-    return `${bar}\n${text}\n${bar}`;
+  function wireAnswer(q, a) {
+    const t = kindOf(q);
+    if (t === "multi") return a.own.trim() ? { indices: [...a.set], text: a.own } : { indices: [...a.set] };
+    if (a.skipped) return { skipped: true };
+    if (t === "confirm") return { yes: a.pick === 0 };
+    if (t === "text" || t === "output") return { text: a.text };
+    return a.mine ? { text: a.own } : { index: a.pick };
   }
 
-  function questionsReply(ask, f, note) {
-    const said = ask.questions.map((q, i) => {
-      const label = `${i + 1}. ${labelOf(q)}:`;
-      const { said: text, rec, block } = answerLine(q, f.answers[i]);
-      if (block) return `${label}\n${fenced(text)}`;
-      if (text.includes("\n")) return `${label}\n${text}`;
-      return `${label} ${text}${rec ? " (recommended)" : ""}`;
-    });
+  function answersOf(ask, f, note) {
     const extra = String(note || "").trim();
-    if (extra) said.push(`Note: ${extra}`);
-    return said.join("\n");
+    return { answers: ask.questions.map((q, i) => wireAnswer(q, f.answers[i])), ...(extra ? { note: extra } : {}) };
   }
 
   const FIELD = {
@@ -354,7 +349,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
       go(ask, f, open, root, ANSWER_OR_SKIP);
       return;
     }
-    reply(session, questionsReply(ask, f, noted(ask) ? drafts.get(f.key) : ""), root, ask);
+    reply(session, answersOf(ask, f, noted(ask) ? drafts.get(f.key) : ""), root, ask);
   }
 
   function next(session, ask, f, root) {
@@ -849,6 +844,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
       "div",
       { className: "attn-ask", dataset: { ask: `${session.id}:${ask.since}` } },
       parts.head,
+      unarrived(askKey(session.id, ask.since)) ? el("p", { className: "attn-prev attn-unarrived", textContent: `Your reply did not seem to arrive: ${session.name} is still asking. Send it again.` }) : null,
       parts.about,
       parts.context,
       asked || shown ? null : parts.rec,
@@ -878,7 +874,8 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     claimed.set(container, id);
     if (!card) return;
     const active = document.activeElement;
-    if (card.contains(active) && active !== card.querySelector(".attn-flow")) return;
+    const inCard = active && active.closest ? active.closest(".attn-list > li") : null;
+    if (inCard && container.contains(inCard) && inCard.querySelector(".attn-ask") && active !== inCard.querySelector(".attn-flow")) return;
     if (!active || active === document.body || active.closest("#terminal, #pane-park") || container.contains(active)) {
       const target = cardTarget(card);
       if (target) target.focus({ preventScroll: true });
@@ -902,11 +899,28 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     claimed.set(scope, cardId(li));
   }
 
-  const sent = new Set();
+  const ANSWER_WAIT = 60000;
+  const sent = new Map();
   const askKey = (id, since) => `${id}:${since}`;
+  const held = (reply) => {
+    if (!reply.queued) return false;
+    const session = ctx.state.sessions.find((s) => s.id === reply.session);
+    return !!(session && session.queue && session.queue.pending);
+  };
+  const pending = (key) => {
+    const reply = sent.get(key);
+    return !!reply && (performance.now() - reply.at < ANSWER_WAIT || held(reply));
+  };
+  const unarrived = (key) => {
+    const reply = sent.get(key);
+    return !!reply && performance.now() - reply.at >= ANSWER_WAIT && !held(reply);
+  };
 
-  function advance(session, ask, anchor, many, close) {
-    if (ask) sent.add(askKey(session.id, ask.since));
+  function advance(session, ask, anchor, many, close, result) {
+    if (ask) {
+      sent.set(askKey(session.id, ask.since), { at: performance.now(), session: session.id, queued: result === "queued" });
+      setTimeout(redraw, ANSWER_WAIT + 100);
+    }
     if (!anchor || !anchor.isConnected) return;
     if (!anchor.closest("#decide")) return focusNext(anchor);
     if (many > 1) return;
@@ -920,8 +934,8 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     const card = anchor.closest(".attn-list > li");
     if (!scope || !card) return;
     const done = (li) => {
-      const stepper = li.querySelector(".attn-flow");
-      return !!stepper && sent.has(stepper.dataset.id.replace(/^flow:/, ""));
+      const ask = li.querySelector(".attn-ask[data-ask]");
+      return !!ask && pending(ask.dataset.ask);
     };
     const waiting = [...scope.querySelectorAll(".attn-list > li")].filter((li) => li.querySelector(".attn-ask"));
     const at = waiting.indexOf(card);
@@ -952,7 +966,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     });
   }
 
-  async function dismiss(session, pending, button) {
+  async function dismiss(session, pending, button, after) {
     const sure = await ctx.confirm({
       kicker: "handoff",
       title: `Dismiss ${session.name}'s handoff?`,
@@ -963,6 +977,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     if (button) button.disabled = true;
     try {
       await ctx.api("DELETE", `/api/sessions/${encodeURIComponent(session.id)}/handoffs/${encodeURIComponent(pending.id)}`);
+      if (after) after();
       await ctx.refresh();
     } catch (error) {
       ctx.toast(`Not dismissed: ${error.message}`, { tone: "bad" });
@@ -1005,7 +1020,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     text.scrollTop = 0;
   }
 
-  async function declineStart(session, pending, button) {
+  async function declineStart(session, pending, button, after) {
     const sure = await ctx.confirm({
       kicker: "start request",
       title: `Decline ${session.name}'s request?`,
@@ -1016,6 +1031,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     if (button) button.disabled = true;
     try {
       await ctx.api("DELETE", `/api/sessions/${encodeURIComponent(session.id)}/starts/${encodeURIComponent(pending.id)}`);
+      if (after) after();
       await ctx.refresh();
     } catch (error) {
       ctx.toast(`Not declined: ${error.message}`, { tone: "bad" });
@@ -1024,10 +1040,11 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     }
   }
 
-  async function approveEnd(session, pending, target, button) {
+  async function approveEnd(session, pending, target, button, after) {
     if (button) button.disabled = true;
     try {
       await ctx.api("POST", `/api/sessions/${encodeURIComponent(session.id)}/ends/${encodeURIComponent(pending.id)}`, {});
+      if (after) after();
       ctx.toast(`${pending.replace ? "Replacing" : "Ending"} ${target} for ${session.name}`);
       await ctx.refresh();
     } catch (error) {
@@ -1037,10 +1054,11 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     }
   }
 
-  async function declineEnd(session, pending, target, button) {
+  async function declineEnd(session, pending, target, button, after) {
     if (button) button.disabled = true;
     try {
       await ctx.api("DELETE", `/api/sessions/${encodeURIComponent(session.id)}/ends/${encodeURIComponent(pending.id)}`);
+      if (after) after();
       ctx.toast(`Declined; ${target} keeps running`);
       await ctx.refresh();
     } catch (error) {
@@ -1050,5 +1068,5 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     }
   }
 
-  return { dismiss, review, declineStart, approveEnd, declineEnd, flowBox, markdown, prune, commandBlock, askBox, claim, hasFocus, forget: (container) => claimed.delete(container), focusCard, advance, answered: (id, ask) => sent.has(askKey(id, ask.since)), hold, openChip };
+  return { dismiss, review, declineStart, approveEnd, declineEnd, flowBox, markdown, prune, commandBlock, askBox, claim, hasFocus, forget: (container) => claimed.delete(container), focusCard, advance, answered: (session, ask) => pending(askKey(session.id, ask.since)), hold, openChip };
 };

@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const SIZE_BUDGET: Duration = Duration::from_secs(60);
 const UNTRACKED_LISTED: usize = 20;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,7 +86,7 @@ pub struct Checklist {
     pub untracked: Vec<SizedPath>,
     pub untracked_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub build: Option<SizedPath>,
+    pub build: Option<PathBuf>,
     pub shared_with: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cannot_remove: Option<String>,
@@ -198,7 +197,7 @@ pub fn checklist(
         .collect();
     let dirty = status.as_ref().map_or(0, |s| s.dirty);
     let (build, cannot_clean) = match build_dir(dir) {
-        Ok(target) => (Some(size_of(&target, SIZE_BUDGET)), None),
+        Ok(target) => (Some(target), None),
         Err(why) => (None, Some(why)),
     };
     let cannot_clean = cannot_clean.or_else(|| {
@@ -285,13 +284,10 @@ impl Checklist {
                 )
             }
         ));
-        lines.push(match &self.build {
-            Some(b) => format!(
-                "- build output target/: {}{}",
-                if b.partial { "at least " } else { "" },
-                gib(b.bytes)
-            ),
-            None => "- no build output to clean".to_owned(),
+        lines.push(if self.build.is_some() {
+            "- build output target/ present".to_owned()
+        } else {
+            "- no build output to clean".to_owned()
         });
         if !self.shared_with.is_empty() {
             lines.push(format!("- also used by: {}", self.shared_with.join(", ")));
@@ -338,12 +334,12 @@ pub fn apply(
         BuildChoice::Keep => Outcome::Kept,
         BuildChoice::Clean => match (&checklist.cannot_clean, &checklist.build) {
             (Some(why), _) => Outcome::Refused { why: why.clone() },
-            (None, Some(b)) => match std::fs::remove_dir_all(&b.path) {
+            (None, Some(b)) => match std::fs::remove_dir_all(b) {
                 Ok(()) => Outcome::Done {
-                    detail: format!("deleted {} ({})", b.path.display(), gib(b.bytes)),
+                    detail: format!("deleted {}", b.display()),
                 },
                 Err(e) => Outcome::Refused {
-                    why: format!("{}: {e}", b.path.display()),
+                    why: format!("{}: {e}", b.display()),
                 },
             },
             (None, None) => Outcome::Refused {
@@ -470,7 +466,7 @@ mod tests {
         std::fs::create_dir_all(hub_build.join("debug")).unwrap();
         let list = checklist(&w.path, Some(&w), Vec::new());
         assert_eq!(list.merged, Some(Merged::Unmerged { commits: 1 }));
-        assert_eq!(list.build.as_ref().unwrap().bytes, 4096);
+        assert_eq!(list.build.as_deref(), Some(w.path.join("target").as_path()));
         assert!(list.cannot_remove.is_none(), "{list:?}");
         assert!(!list.removes_branch);
         let done = apply(

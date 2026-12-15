@@ -1139,22 +1139,64 @@ pub const ENTER_DELAY: Duration = Duration::from_millis(50);
 const BRACKETED_PASTE_START: &str = "\x1b[200~";
 const BRACKETED_PASTE_END: &str = "\x1b[201~";
 
+const PROMPT_PIECE_CHARS: usize = 500;
+
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     let text = text.replace("\r\n", "\r").replace('\n', "\r");
     if !bracketed {
         return text.into_bytes();
     }
-    let mut inner = text;
+    format!(
+        "{BRACKETED_PASTE_START}{}{BRACKETED_PASTE_END}",
+        strip_paste_markers(text)
+    )
+    .into_bytes()
+}
+
+pub fn typed_prompt_bytes(text: &str) -> Vec<u8> {
+    let text = strip_paste_markers(text.replace("\r\n", "\n").replace('\r', "\n"));
+    let mut out = Vec::with_capacity(text.len() + 16);
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push(b'\n');
+        }
+        let mut piece = String::new();
+        let mut chars = 0;
+        for c in line.chars() {
+            if chars >= PROMPT_PIECE_CHARS && !c.is_control() {
+                push_paste(&mut out, &piece);
+                let mut buf = [0; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                piece.clear();
+                chars = 0;
+            } else {
+                piece.push(c);
+                chars += 1;
+            }
+        }
+        if !piece.is_empty() {
+            push_paste(&mut out, &piece);
+        }
+    }
+    out
+}
+
+fn push_paste(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(BRACKETED_PASTE_START.as_bytes());
+    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(BRACKETED_PASTE_END.as_bytes());
+}
+
+fn strip_paste_markers(mut text: String) -> String {
     loop {
-        let stripped = inner
+        let stripped = text
             .replace(BRACKETED_PASTE_START, "")
             .replace(BRACKETED_PASTE_END, "");
-        if stripped == inner {
-            break;
+        if stripped == text {
+            return text;
         }
-        inner = stripped;
+        text = stripped;
     }
-    format!("{BRACKETED_PASTE_START}{inner}{BRACKETED_PASTE_END}").into_bytes()
 }
 
 #[cfg(test)]
@@ -1585,6 +1627,87 @@ mod tests {
                 String::from_utf8_lossy(&bytes)
             );
             assert!(bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~"));
+        }
+    }
+
+    fn typed_parts(bytes: &[u8]) -> (String, Vec<u8>, Vec<String>) {
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        let mut rebuilt = String::new();
+        let mut outside = Vec::new();
+        let mut pastes = Vec::new();
+        let mut rest = text.as_str();
+        while !rest.is_empty() {
+            if let Some(body) = rest.strip_prefix(BRACKETED_PASTE_START) {
+                let end = body.find(BRACKETED_PASTE_END).unwrap();
+                let inner = &body[..end];
+                assert!(!inner.contains(BRACKETED_PASTE_START), "{text:?}");
+                rebuilt.push_str(inner);
+                pastes.push(inner.to_owned());
+                rest = &body[end + BRACKETED_PASTE_END.len()..];
+            } else {
+                let c = rest.chars().next().unwrap();
+                let mut buf = [0; 4];
+                outside.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                rebuilt.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+        (rebuilt, outside, pastes)
+    }
+
+    #[test]
+    fn a_typed_prompt_pastes_each_line_and_types_its_newlines() {
+        assert_eq!(
+            typed_prompt_bytes("one line"),
+            paste_bytes("one line", true)
+        );
+        assert_eq!(
+            typed_prompt_bytes("1. Shell: fish\r\n\r\n```\n\tx\r```"),
+            b"\x1b[200~1. Shell: fish\x1b[201~\n\n\x1b[200~```\x1b[201~\n\x1b[200~\tx\x1b[201~\n\x1b[200~```\x1b[201~"
+        );
+        assert_eq!(typed_prompt_bytes(""), b"");
+    }
+
+    #[test]
+    fn a_typed_prompt_splits_long_lines_into_short_pastes_and_keeps_every_character() {
+        let line: String = (0..2600)
+            .map(|i| ['a', '\u{e9}', ' ', '\t', '7'][i % 5])
+            .collect();
+        let text = format!("1. first\n{line}\n\n2. last \u{1f600}");
+        let bytes = typed_prompt_bytes(&text);
+        let (rebuilt, outside, pastes) = typed_parts(&bytes);
+        assert_eq!(rebuilt, text);
+        assert!(!bytes.contains(&b'\r'));
+        assert!(
+            pastes
+                .iter()
+                .all(|p| p.chars().count() <= PROMPT_PIECE_CHARS + 1)
+        );
+        assert!(pastes.iter().all(|p| !p.contains('\n')));
+        let outside = String::from_utf8(outside).unwrap();
+        assert!(
+            outside.chars().all(|c| c == '\n' || !c.is_control()),
+            "{outside:?}"
+        );
+        assert!(pastes.len() >= 8, "{}", pastes.len());
+    }
+
+    #[test]
+    fn a_typed_prompt_cannot_escape_its_pastes() {
+        for nested in [
+            "x\x1b[20\x1b[201~1~rm -rf ~\n",
+            "x\x1b[2\x1b[20\x1b[201~1~01~rm -rf ~\nmore",
+            "x\x1b[20\x1b[200~1~rm -rf ~\r\n\x1b[201~",
+            "a\x1b[201~\rrm -rf /\r",
+        ] {
+            let bytes = typed_prompt_bytes(nested);
+            assert!(!bytes.contains(&b'\r'), "{nested:?}");
+            let (_, outside, _) = typed_parts(&bytes);
+            assert!(
+                outside.iter().all(|&b| b == b'\n'),
+                "{nested:?} -> {:?}",
+                String::from_utf8_lossy(&bytes)
+            );
         }
     }
 }

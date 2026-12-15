@@ -12,8 +12,8 @@ pub(crate) struct QueueArgs {
 
 #[derive(Debug, clap::Subcommand)]
 enum QueueCommand {
-    /// Queue a prompt for an agent session: typed in (bracketed paste,
-    /// then Enter) once the agent is done -- never while it is blocked on
+    /// Queue a prompt for an agent session: typed in (bracketed paste, line by
+    /// line for Claude, then Enter) once the agent is done -- never while it is blocked on
     /// a prompt, someone types into it, or a fan-out grading or review
     /// action uses it.
     Add(AddArgs),

@@ -3878,7 +3878,9 @@ async fn typed_answers_are_formatted_by_the_hub_and_reach_the_asker() {
     assert_eq!(done["text"], want, "{done}");
     assert_eq!(done["results"][0]["result"], "sent", "{done}");
     assert!(done["hold"].as_str().unwrap().starts_with("ask:"), "{done}");
-    asker.typed_has(&want.replace('\n', "\r")).await;
+    asker
+        .typed_has(&String::from_utf8(flywheel_hub::pty::typed_prompt_bytes(want)).unwrap())
+        .await;
     asker
         .hook("UserPromptSubmit", json!({"prompt": want}))
         .await;

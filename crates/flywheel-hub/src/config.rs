@@ -2009,12 +2009,12 @@ jobs = 30                  # pool size; default threads - 2
 test_threads = 8           # per session; default max(2, threads / 4)
 
 [build_sweep]
-enabled = true             # automatic; `fw hub sweep` works either way
+enabled = true             # automatic; `fw hub sweep` always works
 high_watermark = 90        # % used: sweep down to low_watermark
 low_watermark = 85
 merged_idle = "1d"
 stale_idle = "14d"
-roots = ["~/scratch"]      # also Cargo caches (CACHEDIR.TAG) under these
+roots = ["~/scratch"]      # also Cargo caches, targets under these
 
 [artifacts]
 warn_size = "5GiB"         # flag a session's dir past this

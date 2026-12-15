@@ -85,6 +85,7 @@ fn look<'a>(
         caches: &[],
         artifacts: &[],
         eval_caches: &[],
+        targets: &[],
         all,
     }
 }
@@ -201,6 +202,7 @@ fn a_shared_build_dir_no_process_uses_may_go_and_one_in_use_stays() {
         caches: &[],
         artifacts: &[],
         eval_caches: &[],
+        targets: &[],
         all: true,
     });
     child.kill().unwrap();

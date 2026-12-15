@@ -1,5 +1,6 @@
 pub mod disk;
 pub mod procs;
+pub mod prune;
 pub mod rebuild;
 
 use crate::util::Canonical;
@@ -56,6 +57,7 @@ pub enum Why {
     Cache,
     Ended,
     Unused,
+    Superseded,
 }
 
 impl Why {
@@ -67,6 +69,7 @@ impl Why {
             Self::Cache => "cache",
             Self::Ended => "ended",
             Self::Unused => "unused",
+            Self::Superseded => "superseded",
         }
     }
 }
@@ -85,6 +88,8 @@ pub enum Kind {
     ScratchLeftover,
     EvalTarget,
     EvalValidate,
+    TargetProfile,
+    StaleIncremental,
 }
 
 impl Kind {
@@ -101,6 +106,8 @@ impl Kind {
             Self::ScratchLeftover => "scratch_leftover",
             Self::EvalTarget => "eval_target",
             Self::EvalValidate => "eval_validate",
+            Self::TargetProfile => "target_profile",
+            Self::StaleIncremental => "stale_incremental",
         }
     }
 
@@ -118,6 +125,13 @@ impl Kind {
 
     pub fn in_eval_cache(self) -> bool {
         matches!(self, Self::EvalTarget | Self::EvalValidate)
+    }
+
+    pub fn names_target(self) -> bool {
+        !matches!(
+            self,
+            Self::WorktreeTarget | Self::SharedBuild | Self::BuildCache
+        )
     }
 }
 
@@ -148,6 +162,8 @@ pub struct Candidate {
     pub delete: bool,
     #[serde(skip)]
     pub dev: u64,
+    #[serde(skip)]
+    pub parts: Vec<(PathBuf, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -419,6 +435,7 @@ pub struct Look<'a> {
     pub caches: &'a [PathBuf],
     pub artifacts: &'a [PathBuf],
     pub eval_caches: &'a [PathBuf],
+    pub targets: &'a [PathBuf],
     pub all: bool,
 }
 
@@ -543,6 +560,7 @@ impl Rebuildable<'_> {
             kind,
             delete: false,
             dev,
+            parts: Vec::new(),
         })
     }
 }
@@ -554,6 +572,7 @@ pub fn survey(look: &Look<'_>) -> Report {
     let scan = procs::Scan::take();
     let mut candidates = Vec::new();
     let mut kept = Vec::new();
+    let mut builds: Vec<prune::Build> = Vec::new();
     for tree in trees {
         let keep = |reason: Reason, detail: String| Kept {
             path: tree.path.clone(),
@@ -571,6 +590,10 @@ pub fn survey(look: &Look<'_>) -> Report {
                 continue;
             }
         };
+        builds.push(prune::Build {
+            owner: tree.path.clone(),
+            target: target.clone(),
+        });
         if let Some((reason, detail)) = in_use(&tree.path, &scan, look.sessions, now) {
             kept.push(keep(reason, detail));
             continue;
@@ -639,6 +662,7 @@ pub fn survey(look: &Look<'_>) -> Report {
             kind: Kind::WorktreeTarget,
             delete: false,
             dev,
+            parts: Vec::new(),
         });
     }
     let shared = look.shared.iter().map(|d| (d, Why::Shared));
@@ -696,6 +720,7 @@ pub fn survey(look: &Look<'_>) -> Report {
             },
             delete: false,
             dev,
+            parts: Vec::new(),
         });
     }
     Rebuildable {
@@ -705,6 +730,35 @@ pub fn survey(look: &Look<'_>) -> Report {
         wall,
     }
     .survey(&mut candidates, &mut kept);
+    let idle = idle_window(look.config);
+    let cutoff = wall.checked_sub(idle).unwrap_or(SystemTime::UNIX_EPOCH);
+    prune::root_survey(
+        look.targets,
+        &scan,
+        now,
+        cutoff,
+        idle,
+        &mut candidates,
+        &mut kept,
+    );
+    for dir in look.folders.iter().chain(mains.iter()) {
+        let owner = dir.canonical().unwrap_or_else(|_| dir.clone());
+        if let Ok(target) = crate::close::build_dir(&owner) {
+            builds.push(prune::Build { owner, target });
+        }
+    }
+    let own = look.shared.iter().chain(look.caches).chain(look.targets);
+    builds.extend(own.map(|d| prune::Build {
+        owner: d.clone(),
+        target: d.clone(),
+    }));
+    let mut seen: Vec<PathBuf> = Vec::new();
+    builds.retain(|b| {
+        let first = !seen.contains(&b.target);
+        seen.push(b.target.clone());
+        first
+    });
+    prune::survey(&builds, &scan, now, cutoff, &mut candidates, &mut kept);
     candidates.sort_by(|a, b| a.newest.cmp(&b.newest).then_with(|| a.path.cmp(&b.path)));
     let mut disks: Vec<DiskUse> = Vec::new();
     let mut errors = errors;
@@ -810,7 +864,7 @@ pub fn execute(
                 }
             }
         }
-        let named = if c.kind.in_artifacts() || c.kind.in_eval_cache() {
+        let named = if c.kind.names_target() {
             c.target.clone()
         } else {
             c.path.clone()
@@ -838,29 +892,48 @@ pub fn execute(
         } else {
             None
         };
-        match crate::artifacts::remove_tree(&c.target) {
-            Ok(()) => {
-                let gone = Deleted {
-                    path: c.path.clone(),
-                    repo: c.repo.clone(),
-                    target: c.target.clone(),
-                    bytes: c.bytes,
-                    why: c.why,
-                    kind: c.kind,
-                };
-                report.reclaimed_bytes += c.bytes;
-                *report
-                    .reclaimed_by
-                    .entry(c.kind.as_str().to_owned())
-                    .or_default() += c.bytes;
-                deleted(&gone);
-                report.deleted.push(gone);
+        let (freed, errors) = if c.kind == Kind::StaleIncremental {
+            let cutoff = SystemTime::now()
+                .checked_sub(idle_window(config))
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            prune::remove(&c, cutoff)
+        } else {
+            match crate::artifacts::remove_tree(&c.target) {
+                Ok(()) => (c.bytes, Vec::new()),
+                Err(e) => (0, vec![format!("{}: {e}", c.target.display())]),
             }
-            Err(e) => report.failed.push(Kept {
+        };
+        let clean = errors.is_empty();
+        for detail in errors {
+            report.failed.push(Kept {
                 path: c.path.clone(),
                 reason: Reason::Uncertain,
-                detail: format!("{}: {e}", c.target.display()),
-            }),
+                detail,
+            });
+        }
+        if freed == 0 && c.kind == Kind::StaleIncremental && clean {
+            report.skipped.push(Kept {
+                path: c.target.clone(),
+                reason: Reason::Fresh,
+                detail: "its superseded sessions changed since the survey".into(),
+            });
+        }
+        if freed > 0 {
+            let gone = Deleted {
+                path: c.path.clone(),
+                repo: c.repo.clone(),
+                target: c.target.clone(),
+                bytes: freed,
+                why: c.why,
+                kind: c.kind,
+            };
+            report.reclaimed_bytes += freed;
+            *report
+                .reclaimed_by
+                .entry(c.kind.as_str().to_owned())
+                .or_default() += freed;
+            deleted(&gone);
+            report.deleted.push(gone);
         }
     }
     let now_short = report.disks.iter().any(|before| {
@@ -872,6 +945,21 @@ pub fn execute(
 }
 
 fn recheck(c: &Candidate, sessions: &dyn Fn(&Path) -> Option<String>) -> Option<(Reason, String)> {
+    match c.kind {
+        Kind::TargetProfile => {
+            let scan = procs::Scan::take();
+            return prune::root_held(&c.path, &scan, Utc::now())
+                .or_else(|| held_subtree(&c.target, &scan));
+        }
+        Kind::StaleIncremental => {
+            let build = prune::Build {
+                owner: c.path.clone(),
+                target: c.repo.clone(),
+            };
+            return prune::held(&build, &c.target, &procs::Scan::take(), Utc::now());
+        }
+        _ => {}
+    }
     if c.kind.in_artifacts() || c.kind.in_eval_cache() {
         return held_owner(&c.path, c.kind, sessions, Utc::now())
             .or_else(|| held_subtree(&c.target, &procs::Scan::take()));

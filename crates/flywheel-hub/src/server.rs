@@ -320,6 +320,7 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
         .route("/api/holds", get(holds_api::list))
         .route("/api/holds/answer", post(holds_api::answer))
         .route("/api/holds/snooze", post(holds_api::snooze))
+        .route("/api/sessions/{id}/answer", post(holds_api::answer_ask))
         .route("/api/decisions", get(holds_api::decisions))
         .route("/api/sessions/{id}/restart", post(restart_session))
         .route("/api/sessions/{id}/screen", get(session_screen))

@@ -1,10 +1,10 @@
 use super::flywheel_api::monitor;
-use super::{ApiJson, ApiQuery, AppState, blocking, error_response};
+use super::{ApiJson, ApiQuery, ApiResult, AppState, blocking, error_response};
 use crate::autopilot::{GateDecision, gate_decided_event};
 use crate::holds::{self, DecisionQuery, Hold, HoldKind};
 use crate::state::new_id;
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
@@ -94,6 +94,16 @@ pub(super) async fn list(
         Err(e) => return e.into_response(),
     };
     Json(json!({ "groups": groups, "count": count, "snoozed": snoozed })).into_response()
+}
+
+pub(super) async fn answer_ask(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<crate::needs::AskAnswer>,
+) -> ApiResult<Response> {
+    let hub = Arc::clone(&app.hub);
+    let done = blocking(move || hub.answer_ask(&id, &request)).await?;
+    Ok(Json(done).into_response())
 }
 
 #[derive(Deserialize)]

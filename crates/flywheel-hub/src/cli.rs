@@ -188,6 +188,11 @@ enum HubCommand {
     /// holds or whole groups at once, `--except` leaves some out or
     /// answers them their own way.
     Holds(crate::holds_cli::HoldsArgs),
+    /// Needs you, one item at a time: every open ask with its typed
+    /// questions (type, options, the recommended one), approvals, and
+    /// other holds; `needs answer N` answers one, on a terminal one
+    /// question at a time, in scripts by flag.
+    Needs(crate::needs_cli::NeedsArgs),
     /// Every hold's answer, kept: the question, the agent's
     /// recommendation, the answer, who gave it, when, for which session.
     Decisions(crate::holds_cli::DecisionsArgs),
@@ -900,6 +905,7 @@ fn dispatch_verb(
         HubCommand::Map(args) => crate::map_cli::map(&args, out, err),
         HubCommand::Inbox(args) => crate::fleet_cli::inbox(&args, out, err),
         HubCommand::Holds(args) => crate::holds_cli::holds(&args, out, err),
+        HubCommand::Needs(args) => crate::needs_cli::main(&args, out, err),
         HubCommand::Decisions(args) => crate::holds_cli::decisions(&args, out, err),
         HubCommand::Digest(args) => crate::digest_cli::run(&args, out, err),
         HubCommand::Review(args) => crate::review_cli::review(&args, out, err),

@@ -206,23 +206,18 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     return o ? { said: o.label, rec: a.pick === q.recommended } : { said: NO_ANSWER, missing: true };
   }
 
-  function fenced(text) {
-    const runs = text.match(/`{3,}/g) || [];
-    const bar = "`".repeat(Math.max(3, ...runs.map((r) => r.length + 1)));
-    return `${bar}\n${text}\n${bar}`;
+  function wireAnswer(q, a) {
+    const t = kindOf(q);
+    if (t === "multi") return a.own.trim() ? { indices: [...a.set], text: a.own } : { indices: [...a.set] };
+    if (a.skipped) return { skipped: true };
+    if (t === "confirm") return { yes: a.pick === 0 };
+    if (t === "text" || t === "output") return { text: a.text };
+    return a.mine ? { text: a.own } : { index: a.pick };
   }
 
-  function questionsReply(ask, f, note) {
-    const said = ask.questions.map((q, i) => {
-      const label = `${i + 1}. ${labelOf(q)}:`;
-      const { said: text, rec, block } = answerLine(q, f.answers[i]);
-      if (block) return `${label}\n${fenced(text)}`;
-      if (text.includes("\n")) return `${label}\n${text}`;
-      return `${label} ${text}${rec ? " (recommended)" : ""}`;
-    });
+  function answersOf(ask, f, note) {
     const extra = String(note || "").trim();
-    if (extra) said.push(`Note: ${extra}`);
-    return said.join("\n");
+    return { answers: ask.questions.map((q, i) => wireAnswer(q, f.answers[i])), ...(extra ? { note: extra } : {}) };
   }
 
   const FIELD = {
@@ -354,7 +349,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
       go(ask, f, open, root, ANSWER_OR_SKIP);
       return;
     }
-    reply(session, questionsReply(ask, f, noted(ask) ? drafts.get(f.key) : ""), root, ask);
+    reply(session, answersOf(ask, f, noted(ask) ? drafts.get(f.key) : ""), root, ask);
   }
 
   function next(session, ask, f, root) {

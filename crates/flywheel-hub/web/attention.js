@@ -352,11 +352,14 @@ window.FwHubAttention = function (ctx) {
     session.worktree ? (session.git && session.git.branch) || session.worktree.branch : null;
 
   async function reply(session, text, form, ask) {
-    const prompt = String(text || "").replace(/^(\s*\n)+/, "").replace(/\s+$/, "");
-    if (!prompt.trim()) return;
+    const typed = text && typeof text === "object";
+    const prompt = typed ? "" : String(text || "").replace(/^(\s*\n)+/, "").replace(/\s+$/, "");
+    if (!typed && !prompt.trim()) return;
     if (form) form.classList.add("busy");
     try {
-      const done = await ctx.api("POST", "/api/broadcast", { targets: [session.id], text: prompt });
+      const done = typed
+        ? await ctx.api("POST", `/api/sessions/${encodeURIComponent(session.id)}/answer`, { since: ask.since, ...text })
+        : await ctx.api("POST", "/api/broadcast", { targets: [session.id], text: prompt });
       const result = (done.results || [])[0] || {};
       if (result.result === "refused") {
         ctx.toast(`Not sent to ${session.name}: ${result.why || "refused"}`, { tone: "bad" });

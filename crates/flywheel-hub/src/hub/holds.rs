@@ -347,7 +347,7 @@ impl Hub {
         ))
     }
 
-    fn ask_hold(&self, record: &SessionRecord) -> Option<Hold> {
+    pub(super) fn ask_hold(&self, record: &SessionRecord) -> Option<Hold> {
         let snap = self.telemetry().snapshot(&record.id)?;
         if snap.status != "asking" || snap.continued_by.is_some() {
             return None;

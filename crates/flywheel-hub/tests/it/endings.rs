@@ -6027,3 +6027,122 @@ async fn worker_model_fills_every_claude_worker_but_not_a_lead_or_a_successor() 
     assert_eq!(model_of(&argv), None, "{argv:?}");
     assert!(!system_prompt(&argv).contains(LEAD_TEXT), "{argv:?}");
 }
+
+async fn ask_operator(agent: &Agent, text: &str) {
+    let ask = json!({"tool_name": "mcp__flywheel__ask_operator", "tool_use_id": "tu-ask",
+                     "tool_input": {"kind": "answer", "text": text}});
+    agent.hook("PreToolUse", ask.clone()).await;
+    agent.hook("PostToolUse", ask).await;
+    agent
+        .hook("Stop", json!({"last_assistant_message": text}))
+        .await;
+}
+
+async fn state_is(hub: &TestHub, sid: &str, want: &str) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let view = hub.session(sid).await;
+        if view["agent"]["state"] == want {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{sid} never {want}: {view}");
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_agent_cannot_end_a_session_while_it_asks_the_operator() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    let loner = hub.claude("loner", None, json!({})).await;
+    lead.turn().await;
+    for agent in [&worker, &loner] {
+        agent
+            .hook("UserPromptSubmit", json!({"prompt": "deploy"}))
+            .await;
+        ask_operator(agent, "Which region should the relay run in?").await;
+        state_is(&hub, &agent.id, "asking").await;
+    }
+
+    let (error, said) = lead
+        .tool("end_session", json!({"to": "worker", "mode": "at_rest"}))
+        .await;
+    assert!(error, "{said}");
+    for needle in [
+        "worker is waiting on the operator",
+        "\"Which region should the relay run in?\"",
+        "message_session worker",
+        "watch session=worker state=done",
+    ] {
+        assert!(said.contains(needle), "{needle}: {said}");
+    }
+    let (error, said) = lead
+        .tool(
+            "replace_session",
+            json!({"to": "worker", "name": "worker 2", "prompt": "Goal: deploy.",
+                   "final_prompt": "Wrap up."}),
+        )
+        .await;
+    assert!(
+        error && said.contains("worker is waiting on the operator"),
+        "{said}"
+    );
+    let said = lead
+        .ok("end_session", json!({"to": "worker", "dry_run": true}))
+        .await;
+    assert!(said.starts_with("Close checklist for worker"), "{said}");
+    let view = hub.session(&worker.id).await;
+    assert!(view["ending"].is_null(), "{view}");
+    assert_eq!(view["state"], "running", "{view}");
+
+    hub.post(
+        &format!("/api/sessions/{}/input", worker.id),
+        json!({ "data": "eu-west\r" }),
+    )
+    .await;
+    worker.typed_has("eu-west").await;
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "eu-west"}))
+        .await;
+    worker.hook("Stop", json!({})).await;
+    state_is(&hub, &worker.id, "done").await;
+    let said = lead
+        .ok("end_session", json!({"to": "worker", "mode": "at_rest"}))
+        .await;
+    assert!(said.starts_with("Ending worker (id "), "{said}");
+    hub.gone(&worker.id).await;
+
+    let said = loner.ok("end_session", json!({"to": "loner"})).await;
+    assert!(said.starts_with("Ending yourself: scheduled"), "{said}");
+    hub.ended(&loner.id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_end_is_called_off_when_its_session_starts_asking_the_operator() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    lead.turn().await;
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "pick storage"}))
+        .await;
+    let said = lead
+        .ok("end_session", json!({"to": "worker", "mode": "at_rest"}))
+        .await;
+    assert!(said.starts_with("Ending worker (id "), "{said}");
+    ask_operator(&worker, "Postgres or SQLite for the store?").await;
+    hub.told(
+        &lead,
+        "was called off: it began asking the operator before it ended (\"Postgres or SQLite for \
+         the store?\")",
+    )
+    .await;
+    sleep(WOULD_HAVE).await;
+    let view = hub.session(&worker.id).await;
+    assert_eq!(view["state"], "running", "{view}");
+    assert!(view["ending"].is_null(), "{view}");
+    assert_eq!(view["agent"]["state"], "asking", "{view}");
+}

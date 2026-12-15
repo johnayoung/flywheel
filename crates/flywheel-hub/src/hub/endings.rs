@@ -549,6 +549,28 @@ impl Hub {
         Ok(())
     }
 
+    fn open_ask(&self, target: &SessionRecord) -> Option<String> {
+        let hold = self.ask_hold(target)?;
+        let first = hold
+            .question
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("");
+        Some(one_line(first, PREVIEW_CHARS))
+    }
+
+    fn refuse_asking(&self, target: &SessionRecord) -> Result<(), HubError> {
+        match self.open_ask(target) {
+            Some(headline) => Err(refused(format!(
+                "{name} is waiting on the operator, who has not answered its ask: \"{headline}\". \
+                 Do not end it under them: message_session {name} instead, or wait with watch \
+                 session={name} state=done",
+                name = target.name
+            ))),
+            None => Ok(()),
+        }
+    }
+
     fn final_text(by: &SessionRecord, end: &str, prompt: &str) -> Result<String, HubError> {
         let from = crate::agent_handoff::header(
             &crate::agent_handoff::Provenance {
@@ -582,6 +604,9 @@ impl Hub {
                 target.name,
                 list.text()
             ));
+        }
+        if !own {
+            self.refuse_asking(&target)?;
         }
         let mut close = end.close;
         let owner = if own {
@@ -644,6 +669,9 @@ impl Hub {
         let target = self.session_named(&replace.to)?;
         Self::check_end(&from, &target)?;
         let own = target.id == from.id;
+        if !own {
+            self.refuse_asking(&target)?;
+        }
         let final_prompt = trimmed(Some(&replace.final_prompt));
         let (mode, final_prompt) = match final_prompt {
             Some(_) if own => {
@@ -1651,6 +1679,16 @@ impl Hub {
                 }
             }
             EndPhase::Settling => {
+                if let Some(headline) = self.asked_since(record, &ending) {
+                    self.call_off(
+                        record,
+                        &format!(
+                            "it began asking the operator before it ended (\"{headline}\"), and \
+                             an end would drop the ask unanswered"
+                        ),
+                    );
+                    return;
+                }
                 if self.end_ready(record).is_err() {
                     return;
                 }
@@ -1696,6 +1734,16 @@ impl Hub {
                 self.announce_end(&fresh, &ending, &end, true);
             }
         }
+    }
+
+    fn asked_since(&self, record: &SessionRecord, ending: &Ending) -> Option<String> {
+        if ending.by.session().is_none_or(|by| by == record.id) {
+            return None;
+        }
+        let since = self.ask_hold(record)?.since;
+        (since >= ending.requested_at.timestamp_millis())
+            .then(|| self.open_ask(record))
+            .flatten()
     }
 
     fn end_ready(&self, record: &SessionRecord) -> Result<(), String> {

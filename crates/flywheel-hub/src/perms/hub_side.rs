@@ -948,7 +948,7 @@ const TRUST_DIALOG: [&str; 5] = [
     "quick safety check",
 ];
 
-const DIALOG_BLOCK: usize = 12;
+const DIALOG_BLOCK: usize = 20;
 
 fn is_rule(row: &str) -> bool {
     let row = row.trim();

@@ -690,6 +690,10 @@ fn a_folder_trust_dialog_is_answered_yes_by_arrows_from_the_cursor() {
         Some("\x1b[B\r")
     );
     assert_eq!(
+        hub_side::trust_keys(&fixture("claude-trust-phone")).as_deref(),
+        Some("\x1b[B\r")
+    );
+    assert_eq!(
         hub_side::trust_keys(&fixture("codex-trust")).as_deref(),
         Some("\r")
     );
@@ -732,7 +736,7 @@ fn a_trust_phrase_outside_the_dialog_never_types_into_the_input_line() {
     assert_eq!(hub_side::trust_keys(&rows(single_option)), None);
     let far_above = format!(
         " Do you trust the files in this folder?\n{}\n ❯ 1. Yes, proceed\n   2. No, exit\n\n Enter to confirm · Esc to exit",
-        (0..12)
+        (0..24)
             .map(|i| format!(" line {i}"))
             .collect::<Vec<_>>()
             .join("\n")

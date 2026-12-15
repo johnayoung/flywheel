@@ -367,13 +367,21 @@ window.FwHubAttention = function (ctx) {
       }
       for (const key of drafts.keys()) if (key.startsWith(`${session.id}:`)) drafts.delete(key);
       if (form && form.contains(document.activeElement)) document.activeElement.blur();
-      if (flow) flow.advance(session, ask, form, dockKeys.length, () => closeDock(true));
+      settle(session, ask, form, result.result);
       ctx.toast(result.result === "queued" ? `Queued for ${session.name}` : `Sent to ${session.name}`);
     } catch (error) {
       ctx.toast(`Not sent to ${session.name}: ${error.message}`, { tone: "bad" });
     } finally {
       if (form) form.classList.remove("busy");
     }
+  }
+
+  function settle(session, ask, anchor, result) {
+    if (!flow) return;
+    flow.advance(session, ask, anchor, dockKeys.length, () => {
+      closeDock(true);
+      if (!document.activeElement || document.activeElement === document.body) ctx.focusTerminal();
+    }, result);
   }
 
   async function startSuccessor(session, pending, edits, button) {
@@ -411,13 +419,14 @@ window.FwHubAttention = function (ctx) {
     }
   }
 
-  async function approveStart(session, pending, edits, button) {
+  async function approveStart(session, pending, edits, button, after) {
     if (button) button.disabled = true;
     try {
       const body = {};
       if (edits && edits.prompt != null && edits.prompt !== (pending.prompt || "")) body.prompt = edits.prompt;
       if (edits && edits.name && edits.name !== (pending.name || "")) body.name = edits.name;
       const next = await ctx.api("POST", `/api/sessions/${encodeURIComponent(session.id)}/starts/${encodeURIComponent(pending.id)}`, body);
+      if (after) after();
       ctx.toast(`Started ${next.name} for ${session.name}`);
       await ctx.refresh();
       return true;
@@ -469,14 +478,20 @@ window.FwHubAttention = function (ctx) {
       className: "slab attn-start",
       textContent: "Start",
       title: `Start ${pending.name ? `"${pending.name}"` : "the session"} as ${session.name} asked; it is told`,
-      onclick: (event) => approveStart(session, pending, null, event.currentTarget),
+      onclick: (event) => {
+        const button = event.currentTarget;
+        approveStart(session, pending, null, button, () => settle(session, null, button));
+      },
     });
     const drop = el("button", {
       type: "button",
       className: "slab ghost attn-dismiss",
       textContent: "Decline",
       title: `Do not start it; ${session.name} is told`,
-      onclick: (event) => declineStart(session, pending, event.currentTarget),
+      onclick: (event) => {
+        const button = event.currentTarget;
+        declineStart(session, pending, button, () => settle(session, null, button));
+      },
     });
     return el(
       "li",
@@ -788,14 +803,20 @@ window.FwHubAttention = function (ctx) {
       className: "slab attn-start",
       textContent: "Approve",
       title: `${pending.replace ? "Replace" : "End"} ${target} as ${session.name} asks: once its turn is over and nothing runs; ${session.name} is told`,
-      onclick: (event) => approveEnd(session, pending, target, event.currentTarget),
+      onclick: (event) => {
+        const button = event.currentTarget;
+        approveEnd(session, pending, target, button, () => settle(session, null, button));
+      },
     });
     const drop = el("button", {
       type: "button",
       className: "slab ghost attn-dismiss",
       textContent: "Decline",
       title: `${target} keeps running; ${session.name} is told`,
-      onclick: (event) => declineEnd(session, pending, target, event.currentTarget),
+      onclick: (event) => {
+        const button = event.currentTarget;
+        declineEnd(session, pending, target, button, () => settle(session, null, button));
+      },
     });
     return el(
       "li",
@@ -857,7 +878,10 @@ window.FwHubAttention = function (ctx) {
       className: "slab ghost attn-dismiss",
       textContent: "Dismiss",
       title: "Drop this handoff without starting it",
-      onclick: (event) => dismiss(session, pending, event.currentTarget),
+      onclick: (event) => {
+        const button = event.currentTarget;
+        dismiss(session, pending, button, () => settle(session, null, button));
+      },
     });
     return el(
       "li",
@@ -1258,6 +1282,11 @@ window.FwHubAttention = function (ctx) {
 
 
   const dockShut = new Set();
+  let opener = null;
+  document.addEventListener("click", (event) => {
+    const row = event.target.closest && event.target.closest(".attention .attn-row[data-id]");
+    opener = row && !row.closest("#decide, dialog") ? row : null;
+  }, true);
   let dockKeys = [];
   function dockItems(list, passed, starts, ends) {
     const id = state.attached;
@@ -1308,6 +1337,10 @@ window.FwHubAttention = function (ctx) {
     $("#decide-title").textContent = session ? session.name : "";
     morph($("#decide-body"), [el("ul", { className: "attn-list" }, items.map((i) => i.node()))]);
     if (flow) flow.claim(drawer);
+    if (opener && document.activeElement === opener && opener.dataset.id === state.attached && flow) {
+      opener = null;
+      dockFocus();
+    }
     const next = nextUp(list, passed, starts, ends);
     const foot = $("#decide-next");
     foot.hidden = !next.first;

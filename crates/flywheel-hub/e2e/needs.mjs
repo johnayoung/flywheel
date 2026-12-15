@@ -115,6 +115,14 @@ asks.NAME = {
   text: "Which editor should the profile set?",
   questions: [{ theme: "Editor", text: "Which editor?", options: [{ label: "vim" }, { label: "helix" }], recommended: 0 }],
 };
+asks.FALLBACK = {
+  kind: "answer",
+  text: "Two facts for the fallback card.",
+  questions: [
+    { theme: "Region", text: "Which region?", options: [{ label: "eu-west" }, { label: "us-east" }], recommended: 0 },
+    { theme: "Owner", text: "Who owns it?", type: "text" },
+  ],
+};
 const later = {
   NAME: { kind: "answer", text: "One name for the commit author.", questions: [{ theme: "Name", text: "Which author name?", type: "text", default: "Jordan Lee" }] },
 };
@@ -209,6 +217,10 @@ try {
   guardPages(browser, check);
   const desk = await browser.newContext({ viewport: { width: 1500, height: 950 } });
   const page = await desk.newPage();
+  const lazyLoads = [];
+  page.on("request", (r) => {
+    if (/\/assets\/needs-flow\.(js|css)/.test(r.url())) lazyLoads.push(new URL(r.url()).pathname);
+  });
   await page.goto(`${base}/login?token=${token}#session=${sessions.STEP.id}`);
   await page.waitForSelector("#decide:not([hidden]) .attn-flow", { timeout: 20000 }).catch(() => {});
   const dock = "#decide";
@@ -293,6 +305,47 @@ try {
   await page.locator("#decide .attn-flow .attn-send").click();
   let got = await arrives("STEP", "1. Bump: 2.4.0\n2. Storage: Flat files\n3. Region: ap-south\nNote: Ship it Friday");
   check(got.ok, `the stepper reply arrives in the contract format, newlines intact (${got.raw})`);
+
+  check(
+    lazyLoads.filter((u) => u.endsWith(".js")).length === 1 && lazyLoads.filter((u) => u.endsWith(".css")).length === 1,
+    `a fresh page with a waiting ask fetches the Needs-you module once (${JSON.stringify(lazyLoads)})`,
+  );
+
+  const cut = await browser.newContext({ viewport: { width: 1500, height: 950 } });
+  await cut.route(/\/assets\/needs-flow\./, (route) => route.abort());
+  const bare = await cut.newPage();
+  await bare.goto(`${base}/login?token=${token}#session=${sessions.FALLBACK.id}`);
+  await bare.waitForSelector("#decide:not([hidden]) .attn-reply-input", { timeout: 20000 }).catch(() => {});
+  const fallback = await bare.evaluate(() => ({
+    questions: [...document.querySelectorAll("#decide .attn-plain-qs li")].map((li) => li.textContent),
+    box: document.querySelector("#decide .attn-reply-input")?.tagName,
+    flow: !!document.querySelector("#decide .attn-flow"),
+  }));
+  check(
+    fallback.box === "TEXTAREA" && !fallback.flow && fallback.questions.join("|") === "Region: Which region?|Owner: Who owns it?",
+    `a failed module fetch leaves the questions as text and a plain reply box (${JSON.stringify(fallback)})`,
+  );
+  await bare.locator("#decide .attn-reply-input").fill("1. eu-west\n2. Sam");
+  await bare.keyboard.press("Enter");
+  got = await arrives("FALLBACK", "1. eu-west\n2. Sam");
+  check(got.ok, `the plain reply box still answers (${got.raw})`);
+  await cut.unroute(/\/assets\/needs-flow\./);
+  await bare.evaluate(() => window.dispatchEvent(new Event("online")));
+  await bare.waitForSelector("#decide:not([hidden]) .attn-flow", { timeout: 15000 }).catch(() => {});
+  check(await bare.locator("#decide .attn-flow").count() === 1, "back online, the card retries the module and shows the stepper");
+  await cut.close();
+
+  const liteCtx = await browser.newContext({ viewport: { width: 1500, height: 950 } });
+  const litePage = await liteCtx.newPage();
+  await litePage.goto(`${base}/login?token=${token}`);
+  await litePage.waitForURL(`${base}/`);
+  await litePage.evaluate(() => settings.set("terminal.lite", "on", { device: true }));
+  await litePage.goto(`${base}/#session=${sessions.MOBILE.id}`);
+  await litePage.reload();
+  await litePage.waitForSelector("#decide:not([hidden]) .attn-flow .attn-field", { timeout: 20000 }).catch(() => {});
+  const liteFlow = await litePage.evaluate(() => ({ lite: net.lite(), loaded: !!document.querySelector('script[src*="/assets/needs-flow.js"]'), flow: !!document.querySelector("#decide .attn-flow .attn-field") }));
+  check(liteFlow.lite && liteFlow.loaded && liteFlow.flow, `in lite mode the module still loads and the stepper renders (${JSON.stringify(liteFlow)})`);
+  await liteCtx.close();
 
   await page.goto(`${base}/#session=${sessions.ONE.id}`);
   await page.reload();

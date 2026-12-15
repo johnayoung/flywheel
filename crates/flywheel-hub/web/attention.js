@@ -1045,134 +1045,39 @@ window.FwHubAttention = function (ctx) {
     return el("div", { className: "attn-handoff attn-reply" }, area, start);
   }
 
-  const kindOf = (q) => q.type || "choice";
-  const optionsOf = (q) => (q.options || []).map((o) => (typeof o === "string" ? { label: o } : o));
   const redraw = () => (ctx.rerender ? ctx.rerender() : render());
-  const markdown = (text) => window.FwHubFmt.markdown(text);
-  const flows = new Map();
   const contextOpen = new Set();
-  const keyOf = (j) => (j < 9 ? String(j + 1) : "");
-  const NO_ANSWER = "(no answer)";
-
-  function freshAnswer(q) {
-    const t = kindOf(q);
-    if (t === "multi") return { set: [...(q.recommended_set || [])], own: "" };
-    if (t === "text") return { text: q.default || "" };
-    if (t === "output") return { text: "" };
-    return { pick: q.recommended ?? null, own: "", mine: false };
-  }
-
-  function hasRecommendation(q) {
-    const t = kindOf(q);
-    if (t === "multi") return Array.isArray(q.recommended_set);
-    if (t === "text") return !!q.default;
-    if (t === "output") return false;
-    return q.recommended != null;
-  }
-
-  function answered(q, a) {
-    const t = kindOf(q);
-    if (t === "multi") return true;
-    if (t === "text" || t === "output") return !!a.text.trim();
-    if (t === "confirm") return a.pick != null;
-    return a.mine ? !!a.own.trim() : a.pick != null;
-  }
-
-  function flowOf(session, ask) {
-    const key = `${session.id}:${ask.since}`;
-    let f = flows.get(key);
-    if (!f || f.answers.length !== ask.questions.length) {
-      f = { key, step: 0, answers: ask.questions.map(freshAnswer), seen: new Set([0]), error: null };
-      flows.set(key, f);
+  let flow = null;
+  let flowFailed = false;
+  function needsFlow() {
+    if (flow) return flow;
+    if (window.FwHubNeedsFlow) {
+      flow = window.FwHubNeedsFlow({ el, ctx, reply, drafts, redraw, replyArea });
+      return flow;
     }
-    return f;
-  }
-
-  function answerLine(q, a) {
-    const t = kindOf(q);
-    const opts = optionsOf(q);
-    if (t === "multi") {
-      const picked = [...a.set].sort((x, y) => x - y);
-      const said = picked.map((j) => opts[j] && opts[j].label).filter(Boolean);
-      const own = a.own.trim();
-      if (own) said.push(own);
-      const rec = Array.isArray(q.recommended_set) && !own && picked.join(",") === [...q.recommended_set].sort((x, y) => x - y).join(",");
-      return { said: said.length ? said.join(", ") : "none", rec };
+    if (!flowFailed && window.FwHubLazy) {
+      window.FwHubLazy.load("needs-flow").then(redraw, () => {
+        flowFailed = true;
+        redraw();
+      });
     }
-    if (t === "confirm") return a.pick == null ? { said: NO_ANSWER } : { said: a.pick === 0 ? "Yes" : "No", rec: a.pick === q.recommended };
-    if (t === "output") {
-      const text = a.text.replace(/^(\s*\n)+/, "").replace(/\s+$/, "");
-      return text ? { said: text, block: true } : { said: NO_ANSWER };
-    }
-    if (t === "text") {
-      const text = a.text.trim();
-      return { said: text || NO_ANSWER, rec: !!text && text === String(q.default || "").trim() };
-    }
-    if (a.mine) return { said: a.own.trim() || NO_ANSWER };
-    const o = opts[a.pick];
-    return o ? { said: o.label, rec: a.pick === q.recommended } : { said: NO_ANSWER };
-  }
-
-  function fenced(text) {
-    const runs = text.match(/`{3,}/g) || [];
-    const bar = "`".repeat(Math.max(3, ...runs.map((r) => r.length + 1)));
-    return `${bar}\n${text}\n${bar}`;
-  }
-
-  function questionsReply(ask, f, note) {
-    const said = ask.questions.map((q, i) => {
-      const label = `${i + 1}. ${q.theme || q.text}:`;
-      const { said: text, rec, block } = answerLine(q, f.answers[i]);
-      if (block) return `${label}\n${fenced(text)}`;
-      if (text.includes("\n")) return `${label}\n${text}`;
-      return `${label} ${text}${rec ? " (recommended)" : ""}`;
-    });
-    const extra = String(note || "").trim();
-    if (extra) said.push(`Note: ${extra}`);
-    return said.join("\n");
-  }
-
-  const FIELD = {
-    plain: { type: "text" },
-    email: { type: "email", inputMode: "email", autocomplete: "email", spellcheck: false, autocapitalize: "off" },
-    url: { type: "url", inputMode: "url", spellcheck: false, autocapitalize: "off" },
-    phone: { type: "tel", inputMode: "tel", autocomplete: "tel" },
-    number: { type: "number", inputMode: "decimal", step: "any" },
-    date: { type: "date" },
-    path: { type: "text", spellcheck: false, autocapitalize: "off", autocomplete: "off" },
-  };
-
-  function problem(q, a, field) {
-    if (kindOf(q) !== "text") return null;
-    const format = q.format || "plain";
-    if (field && field.validity && field.validity.badInput) return format === "number" ? "Enter a number, like 42 or 3.5." : format === "date" ? "Enter a full date." : "Check this value.";
-    const v = a.text.trim();
-    if (!v) return null;
-    if (format === "email" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) return "Enter an email address, like name@example.com.";
-    if (format === "url" && !/^[a-z][a-z0-9+.-]*:\/\/\S+$/i.test(v)) return "Enter a full URL, starting with https://.";
-    if (format === "phone" && (!/^\+?[\d\s().-]+$/.test(v) || v.replace(/\D/g, "").length < 6)) return "Enter a phone number: digits, spaces and + ( ) - only.";
-    if (format === "number" && !Number.isFinite(Number(v))) return "Enter a number, like 42 or 3.5.";
-    if (format === "date" && !/^\d{4}-\d{2}-\d{2}$/.test(v)) return "Enter a full date.";
     return null;
   }
+  window.addEventListener("online", () => {
+    if (!flowFailed) return;
+    flowFailed = false;
+    redraw();
+  });
+  const markdown = (text) => (flow ? flow.markdown(text) : [el("p", { className: "md-plain", textContent: text })]);
 
-  function commandBlock(command) {
+  function plainQuestions(ask) {
     return el(
-      "div",
-      { className: "attn-cmd" },
-      el("pre", { textContent: command }),
-      el("button", {
-        type: "button",
-        className: "slab ghost attn-copy",
-        textContent: "Copy",
-        title: "Copy the command; run it, then paste its output",
-        onclick: async () => {
-          const ok = await ctx.copyText(command);
-          ctx.toast(ok ? "Command copied" : "Could not copy", { tone: ok ? "" : "bad" });
-        },
-      }),
+      "ol",
+      { className: "attn-plain-qs" },
+      ask.questions.map((q) => el("li", { textContent: q.theme ? `${q.theme}: ${q.text}` : q.text })),
     );
   }
+
 
   function replyArea(props) {
     return el("textarea", {
@@ -1213,458 +1118,14 @@ window.FwHubAttention = function (ctx) {
     );
   }
 
-  function refocus(root, selector) {
-    if (!root || !root.isConnected) return;
-    const target = (selector && root.querySelector(selector)) || root;
-    target.focus({ preventScroll: true });
-    root.scrollIntoView({ block: "nearest" });
-  }
-
-  function stepFocus(q) {
-    const t = kindOf(q);
-    return t === "text" || t === "output" ? ".attn-field" : null;
-  }
-
-  function go(ask, f, k, root) {
-    f.error = null;
-    f.step = k;
-    f.seen.add(k);
-    redraw();
-    const q = ask.questions[k];
-    refocus(root, q && !window.matchMedia("(pointer: coarse)").matches ? stepFocus(q) : null);
-  }
-
-  function invalid(ask, f, root) {
-    for (let i = 0; i < ask.questions.length; i++) {
-      const field = i === f.step && root ? root.querySelector(".attn-field") : null;
-      const bad = problem(ask.questions[i], f.answers[i], field);
-      if (bad) return { i, bad };
-    }
-    return null;
-  }
-
-  function sendFlow(session, ask, f, root) {
-    const wrong = invalid(ask, f, root);
-    if (wrong) {
-      f.step = wrong.i;
-      f.error = wrong.bad;
-      redraw();
-      refocus(root, ".attn-field");
-      return;
-    }
-    reply(session, questionsReply(ask, f, noted(ask) ? drafts.get(f.key) : ""), root);
-  }
-
-  function next(session, ask, f, root) {
-    const n = ask.questions.length;
-    if (f.step < n) {
-      const bad = problem(ask.questions[f.step], f.answers[f.step], root && root.querySelector(".attn-field"));
-      if (bad) {
-        f.error = bad;
-        redraw();
-        refocus(root, ".attn-field");
-        return;
-      }
-    }
-    if (n === 1 || f.step >= n) sendFlow(session, ask, f, root);
-    else go(ask, f, f.step + 1, root);
-  }
-
-  function takeAll(session, ask, f, root) {
-    ask.questions.forEach((q, i) => {
-      if (hasRecommendation(q)) f.answers[i] = freshAnswer(q);
-    });
-    const open = ask.questions.findIndex((q, i) => !answered(q, f.answers[i]));
-    if (open < 0) {
-      sendFlow(session, ask, f, root);
-      return;
-    }
-    go(ask, f, open, root);
-    f.error = "Recommended answers are in; this one has none, so it needs you.";
-    redraw();
-  }
-
-  function choose(session, ask, f, i, j, root, advance) {
-    const q = ask.questions[i];
-    const a = f.answers[i];
-    const t = kindOf(q);
-    if (t === "multi") {
-      a.set = a.set.includes(j) ? a.set.filter((x) => x !== j) : [...a.set, j];
-      redraw();
-      return;
-    }
-    a.pick = j;
-    a.mine = false;
-    f.error = null;
-    if (advance && ask.questions.length > 1) next(session, ask, f, root);
-    else redraw();
-  }
-
-  function choiceRows(session, ask, f, i) {
-    const q = ask.questions[i];
-    const a = f.answers[i];
-    const multi = kindOf(q) === "multi";
-    const opts = optionsOf(q);
-    const name = `nq-${f.key}-${i}`;
-    const recs = multi ? q.recommended_set || [] : [q.recommended];
-    const rows = opts.map((o, j) =>
-      el(
-        "label",
-        { className: "pm-choice sp-choice attn-choice", dataset: { row: String(j) } },
-        el("input", {
-          type: multi ? "checkbox" : "radio",
-          name,
-          checked: multi ? a.set.includes(j) : !a.mine && a.pick === j,
-          onchange: (event) => choose(session, ask, f, i, j, event.target.closest(".attn-flow"), false),
-        }),
-        el(
-          "span",
-          { className: "sp-opt" },
-          el("b", {}, o.label, recs.includes(j) ? el("span", { className: "sp-rec", textContent: "recommended" }) : null),
-          o.detail ? el("small", { textContent: o.detail }) : null,
-        ),
-        keyOf(j) ? el("kbd", { className: "attn-key", textContent: keyOf(j) }) : null,
-      ),
-    );
-    const own = el("input", {
-      type: "text",
-      className: "sp-owntext attn-own-text",
-      placeholder: "Something else",
-      "aria-label": `Something else for ${q.theme || q.text}`,
-      value: a.own,
-      onfocus: (event) => {
-        if (multi || a.mine) return;
-        a.mine = true;
-        const radio = event.target.closest(".sp-own").querySelector("input[type=radio]");
-        if (radio) radio.checked = true;
-      },
-      oninput: (event) => {
-        a.own = event.target.value;
-        if (multi) event.target.closest(".sp-own").querySelector("input[type=checkbox]").checked = !!a.own.trim();
-      },
-    });
-    rows.push(
-      el(
-        "label",
-        { className: "pm-choice sp-choice sp-own attn-choice" },
-        el("input", {
-          type: multi ? "checkbox" : "radio",
-          name,
-          tabIndex: -1,
-          "aria-label": "Something else",
-          checked: multi ? !!a.own.trim() : a.mine,
-          onchange: (event) => {
-            const text = event.target.closest(".sp-own").querySelector(".sp-owntext");
-            if (multi && !event.target.checked) {
-              a.own = "";
-              text.value = "";
-              return;
-            }
-            a.mine = !multi;
-            text.focus();
-          },
-        }),
-        own,
-        keyOf(opts.length) ? el("kbd", { className: "attn-key", textContent: keyOf(opts.length) }) : null,
-      ),
-    );
-    return el("div", { className: "pm-choices attn-choices", role: multi ? "group" : "radiogroup", "aria-label": q.theme || q.text }, rows);
-  }
-
-  function confirmButtons(session, ask, f, i) {
-    const q = ask.questions[i];
-    const a = f.answers[i];
-    return el(
-      "div",
-      { className: "attn-big-row", role: "radiogroup", "aria-label": q.theme || q.text },
-      ["Yes", "No"].map((word, j) =>
-        el(
-          "button",
-          {
-            type: "button",
-            role: "radio",
-            className: `slab attn-big${a.pick === j ? " picked" : " ghost"}`,
-            "aria-checked": String(a.pick === j),
-            onclick: (event) => {
-              const root = event.currentTarget.closest(".attn-flow");
-              a.pick = j;
-              f.error = null;
-              next(session, ask, f, root);
-            },
-          },
-          el("b", { textContent: word }),
-          q.recommended === j ? el("span", { className: "sp-rec", textContent: "recommended" }) : null,
-          el("kbd", { className: "attn-key", textContent: j ? "N" : "Y" }),
-        ),
-      ),
-    );
-  }
-
-  function textField(f, i, q) {
-    const a = f.answers[i];
-    const format = q.format || "plain";
-    const common = {
-      className: `attn-field${format === "path" ? " mono" : ""}`,
-      placeholder: q.placeholder || "",
-      value: a.text,
-      "aria-label": q.theme || q.text,
-      "aria-invalid": f.error && f.step === i ? "true" : undefined,
-      oninput: (event) => {
-        a.text = event.target.value;
-        if (f.error) {
-          f.error = null;
-          const err = event.target.closest(".attn-flow").querySelector(".attn-step-err");
-          if (err) err.remove();
-          event.target.removeAttribute("aria-invalid");
-        }
-      },
-    };
-    if (format === "long") return el("textarea", { ...common, rows: 4 });
-    return el("input", { ...(FIELD[format] || FIELD.plain), ...common });
-  }
-
-  function questionBody(session, ask, f, i) {
-    const q = ask.questions[i];
-    const t = kindOf(q);
-    const a = f.answers[i];
-    let input;
-    if (t === "multi" || t === "choice") input = choiceRows(session, ask, f, i);
-    else if (t === "confirm") input = confirmButtons(session, ask, f, i);
-    else if (t === "text") input = textField(f, i, q);
-    else
-      input = [
-        q.command ? commandBlock(q.command) : null,
-        el("textarea", {
-          className: "attn-field attn-paste mono",
-          rows: 6,
-          spellcheck: false,
-          placeholder: q.placeholder || "Paste the output here",
-          "aria-label": q.theme || q.text,
-          value: a.text,
-          oninput: (event) => (a.text = event.target.value),
-        }),
-      ];
-    return el(
-      "div",
-      { className: `attn-q attn-q-${t}`, dataset: { id: `q:${f.key}:${i}` } },
-      el("p", { className: "attn-q-head" }, ask.questions.length > 1 ? el("span", { className: "attn-q-n", textContent: String(i + 1) }) : null, el("b", { textContent: q.theme || q.text })),
-      q.theme ? el("div", { className: "attn-q-text md" }, markdown(q.text)) : null,
-      q.why ? el("p", { className: "attn-q-why", textContent: q.why }) : null,
-      t === "multi" ? el("p", { className: "attn-q-hint", textContent: "Pick any" }) : null,
-      input,
-      t === "text" && (q.format || "plain") === "long" ? el("p", { className: "attn-q-hint", textContent: "Ctrl+Enter for next" }) : null,
-    );
-  }
-
-  function reviewBody(session, ask, f) {
-    return [
-      el(
-        "ol",
-        { className: "attn-review" },
-        ask.questions.map((q, i) => {
-          const { said, rec, block } = answerLine(q, f.answers[i]);
-          return el(
-            "li",
-            {},
-            el(
-              "button",
-              {
-                type: "button",
-                className: "attn-review-row",
-                title: "Change this answer",
-                onclick: (event) => go(ask, f, i, event.currentTarget.closest(".attn-flow")),
-              },
-              el("span", { className: "attn-q-n", textContent: String(i + 1) }),
-              el("span", { className: "attn-review-label", textContent: q.theme || q.text }),
-              el(
-                "span",
-                { className: `attn-review-said${said === NO_ANSWER ? " none" : ""}${block ? " mono" : ""}` },
-                said,
-                rec ? el("span", { className: "sp-rec", textContent: "recommended" }) : null,
-              ),
-            ),
-          );
-        }),
-      ),
-      noteBox(session, ask, f),
-    ];
-  }
-
-  function noted(ask) {
-    const t = kindOf(ask.questions[0]);
-    return ask.questions.length > 1 || (t !== "text" && t !== "output");
-  }
-
-  function noteBox(session, ask, f) {
-    return el(
-      "div",
-      { className: "attn-reply attn-note" },
-      replyArea({
-        placeholder: "Add a note (optional)",
-        "aria-label": `Note to ${session.name}`,
-        value: drafts.get(f.key) || "",
-        oninput: (event) => drafts.set(f.key, event.target.value),
-        onenter: (event) => sendFlow(session, ask, f, event.target.closest(".attn-flow")),
-      }),
-    );
-  }
-
-  function flowKeys(event, session, ask, f) {
-    if (event.altKey || ((event.ctrlKey || event.metaKey) && event.key !== "Enter")) return;
-    const root = event.currentTarget;
-    const n = ask.questions.length;
-    const target = event.target;
-    const textual = target.matches("textarea, input:not([type=radio]):not([type=checkbox])");
-    const done = () => {
-      event.preventDefault();
-      event.stopPropagation();
-    };
-    if (event.key === "Tab" && event.shiftKey && n > 1 && f.step > 0) {
-      done();
-      go(ask, f, f.step - 1, root);
-      return;
-    }
-    if (event.key === "Enter") {
-      if (target.tagName === "TEXTAREA" && !(event.ctrlKey || event.metaKey)) return;
-      if (target.tagName === "BUTTON" && !(event.ctrlKey || event.metaKey)) return;
-      done();
-      next(session, ask, f, root);
-      return;
-    }
-    if (event.key === "Escape" && textual) {
-      done();
-      root.focus({ preventScroll: true });
-      return;
-    }
-    if (textual || event.ctrlKey || event.metaKey || f.step >= n) return;
-    const q = ask.questions[f.step];
-    const t = kindOf(q);
-    const k = event.key.toLowerCase();
-    if (t === "confirm") {
-      const j = k === "y" || k === "1" ? 0 : k === "n" || k === "2" ? 1 : -1;
-      if (j < 0) return;
-      done();
-      f.answers[f.step].pick = j;
-      if (n > 1) next(session, ask, f, root);
-      else redraw();
-      return;
-    }
-    if (t !== "choice" && t !== "multi") return;
-    const count = optionsOf(q).length;
-    const j = /^[1-9]$/.test(k) ? Number(k) - 1 : /^[a-f]$/.test(k) ? k.charCodeAt(0) - 97 : -1;
-    if (j < 0 || j > count) return;
-    done();
-    if (j === count) {
-      const own = root.querySelector(".attn-own-text");
-      if (own) own.focus();
-      return;
-    }
-    choose(session, ask, f, f.step, j, root, true);
-  }
-
-  function flowBox(session, ask) {
-    const f = flowOf(session, ask);
-    const n = ask.questions.length;
-    const single = n === 1;
-    if (single) f.step = 0;
-    const review = !single && f.step >= n;
-    const anyRec = ask.questions.some(hasRecommendation);
-    const take = anyRec
-      ? el("button", {
-          type: "button",
-          className: "text-btn attn-take",
-          textContent: "Take all recommended",
-          title: "Use every recommended answer and send; stops on a question that has none",
-          onclick: (event) => takeAll(session, ask, f, event.currentTarget.closest(".attn-flow")),
-        })
-      : null;
-    const progress = single
-      ? null
-      : el(
-          "div",
-          { className: "sp-progress" },
-          el("span", { className: "sp-pcount", textContent: review ? `Review ${n} answers` : `Question ${f.step + 1} of ${n}` }),
-          el(
-            "span",
-            { className: "sp-segs" },
-            ask.questions.map((q, k) =>
-              el("button", {
-                type: "button",
-                className: `sp-seg${f.seen.has(k) && answered(q, f.answers[k]) ? " done" : ""}${k === f.step ? " on" : ""}`,
-                title: q.theme || q.text,
-                "aria-label": `Question ${k + 1}: ${q.theme || q.text}`,
-                onclick: (event) => go(ask, f, k, event.currentTarget.closest(".attn-flow")),
-              }),
-            ),
-            el("button", {
-              type: "button",
-              className: `sp-seg attn-seg-review${review ? " on" : ""}`,
-              title: "Review and send",
-              "aria-label": "Review and send",
-              onclick: (event) => go(ask, f, n, event.currentTarget.closest(".attn-flow")),
-            }),
-          ),
-        );
-    const t = review ? null : kindOf(ask.questions[f.step]);
-    const sendLabel = single ? "Send" : "Send answers";
-    const nav = el(
-      "div",
-      { className: "attn-flow-nav" },
-      !single && f.step > 0
-        ? el("button", { type: "button", className: "slab ghost attn-back", textContent: "Back", title: "Previous question (Shift+Tab)", onclick: (event) => go(ask, f, f.step - 1, event.currentTarget.closest(".attn-flow")) })
-        : null,
-      take,
-      el("span", { className: "sp-spacer" }),
-      single && t === "confirm"
-        ? null
-        : el("button", {
-            type: "button",
-            className: `slab ${review || single ? "attn-send" : "attn-step-next"}`,
-            textContent: review || single ? sendLabel : "Next",
-            title: review || single ? "Send every answer in one reply (Enter)" : "Next question (Enter)",
-            onclick: (event) => next(session, ask, f, event.currentTarget.closest(".attn-flow")),
-          }),
-    );
-    return el(
-      "section",
-      {
-        className: `attn-flow${single ? " single" : ""}`,
-        dataset: { id: `flow:${f.key}` },
-        tabIndex: -1,
-        "aria-label": single ? "Question" : `Questions from ${session.name}`,
-        onkeydown: (event) => flowKeys(event, session, ask, f),
-      },
-      progress,
-      review ? reviewBody(session, ask, f) : questionBody(session, ask, f, f.step),
-      f.error ? el("p", { className: "attn-step-err", role: "alert", textContent: f.error }) : null,
-      single && t !== "text" && t !== "output" ? noteBox(session, ask, f) : null,
-      nav,
-    );
-  }
-
-  function approvalBox(session, ask) {
-    const opts = (ask.options || []).length ? ask.options : ["Approve", "Reject"];
-    const rec = (ask.recommendation || "").trim();
-    return el(
-      "div",
-      { className: "attn-big-row attn-approve" },
-      opts.map((option) => {
-        const on = !!rec && option.trim() === rec;
-        return el(
-          "button",
-          { type: "button", className: `slab attn-big${on ? " picked" : " ghost"}`, title: `Reply "${option}"`, onclick: () => reply(session, option) },
-          el("b", { textContent: option }),
-          on ? el("span", { className: "sp-rec", textContent: "recommended" }) : null,
-        );
-      }),
-    );
-  }
-
   function askBox(session, ask) {
-    const asked = !!(ask.questions && ask.questions.length);
-    const approval = !asked && ask.kind !== "handoff" && (ask.hold === "awaiting_approval" || (ask.kind === "decide" && (ask.options || []).length === 2));
+    if (mode === "side") return null;
+    const typed = needsFlow();
+    const asked = !!(ask.questions && ask.questions.length) && !flowFailed;
+    const approval = !!typed && !asked && ask.kind !== "handoff" && (ask.hold === "awaiting_approval" || (ask.kind === "decide" && (ask.options || []).length === 2));
     const id = `ask:${session.id}:${ask.since}`;
     const recommended = (ask.recommendation || "").trim();
+    const pending = !typed && !flowFailed;
     const shownRec = approval && (ask.options || []).some((o) => o.trim() === recommended);
     const field = replyArea({
       placeholder: asked ? "Add a note (optional)" : ask.kind === "run" ? "Paste the output, or reply" : approval ? "Or say something else" : "Reply",
@@ -1711,20 +1172,21 @@ window.FwHubAttention = function (ctx) {
           )
         : null,
       ask.context ? contextBox(id, ask.context) : null,
-      recommended && !asked && !shownRec ? el("p", { className: "attn-rec" }, "Recommended: ", el("b", { textContent: recommended })) : null,
+      recommended && !asked && !shownRec && !pending ? el("p", { className: "attn-rec" }, "Recommended: ", el("b", { textContent: recommended })) : null,
       (() => {
         const previous = previousByHold.get(id);
         return previousLine(previous, () => reply(session, previous.answer));
       })(),
-      ask.command ? commandBlock(ask.command) : null,
+      ask.command ? (typed ? typed.commandBlock(ask.command) : el("div", { className: "attn-cmd" }, el("pre", { textContent: ask.command }))) : null,
       ask.kind === "handoff" && ask.prompt ? handoffBox(session, ask) : null,
-      approval ? approvalBox(session, ask) : null,
-      asked ? flowBox(session, ask) : null,
+      approval ? typed.approvalBox(session, ask) : null,
+      asked ? (typed ? typed.flowBox(session, ask) : plainQuestions(ask)) : null,
+      flowFailed && ask.questions && ask.questions.length ? plainQuestions(ask) : null,
       form,
       el(
         "div",
         { className: "attn-options" },
-        approval
+        approval || pending
           ? null
           : (ask.options || []).map((option) =>
               el("button", {
@@ -1911,7 +1373,7 @@ window.FwHubAttention = function (ctx) {
       );
     }
     const asked = new Set(list.filter((e) => e.ask).map((e) => `${e.session.id}:${e.ask.since}`));
-    for (const key of flows.keys()) if (!asked.has(key)) flows.delete(key);
+    if (flow) flow.prune(asked);
     mode = "dock";
     renderDock(list, passed, starts, ends);
     mode = "side";

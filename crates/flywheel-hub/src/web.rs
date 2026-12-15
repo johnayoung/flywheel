@@ -36,6 +36,12 @@ pub fn build_id() -> &'static str {
 const JS: &str = "text/javascript; charset=utf-8";
 
 const ASSETS: &[(&str, &[u8], &str)] = &[
+    ("needs-flow.js", include_bytes!("../web/needs-flow.js"), JS),
+    (
+        "needs-flow.css",
+        include_bytes!("../web/needs-flow.css"),
+        "text/css; charset=utf-8",
+    ),
     ("app.js", include_bytes!("../web/app.js"), JS),
     ("app-base.js", include_bytes!("../web/app-base.js"), JS),
     ("app-layout.js", include_bytes!("../web/app-layout.js"), JS),
@@ -734,6 +740,28 @@ mod tests {
         }
         assert!(asset("../Cargo.toml").is_none());
         assert!(asset("").is_none());
+    }
+
+    #[test]
+    fn lazy_modules_are_embedded_and_left_out_of_the_page() {
+        let (lazy, _) = asset("pwa.js").unwrap();
+        let lazy = std::str::from_utf8(lazy).unwrap();
+        let table = lazy.split("const MODULES = {").nth(1).unwrap();
+        let table = &table[..table.find('}').unwrap()];
+        let files: Vec<&str> = table
+            .split('[')
+            .skip(1)
+            .flat_map(|list| list[..list.find(']').unwrap()].split(','))
+            .map(|f| f.trim().trim_matches('"'))
+            .collect();
+        assert!(files.contains(&"needs-flow.js"), "{files:?}");
+        for file in files {
+            assert!(asset(file).is_some(), "pwa.js lazy-loads missing {file}");
+            assert!(
+                !INDEX_HTML.contains(&format!("/assets/{file}\"")),
+                "index.html loads the lazy {file} eagerly"
+            );
+        }
     }
 
     #[test]

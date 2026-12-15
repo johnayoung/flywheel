@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 
+use crate::support::wait_for;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -91,14 +92,6 @@ fn signal(pid: i32, sig: libc::c_int) {
     // of a group it leads); a vanished target yields ESRCH.
     unsafe {
         libc::kill(pid, sig);
-    }
-}
-
-fn wait_until(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -265,7 +258,7 @@ impl Fixture {
 
     fn wait_in_flight(&mut self, worker: &Child, tasks: usize, members: usize) -> Vec<i32> {
         let pid = worker.id() as i32;
-        wait_until("agents in flight", Duration::from_secs(60), || {
+        wait_for("agents in flight", Duration::from_secs(60), || {
             self.agents().len() >= tasks
                 && self.grandchildren().len() >= tasks
                 && self.claims().len() >= tasks
@@ -469,7 +462,9 @@ fn nohup_single_worker_ignores_sighup_and_still_stops_on_sigterm() {
         "the nohup'd worker stopped on SIGHUP\n{}",
         fx.worker_log()
     );
-    assert!(fx.agents().iter().all(|pid| !process_gone(*pid)));
+    let agents = fx.agents();
+    assert!(!agents.is_empty(), "{}", fx.worker_log());
+    assert!(agents.iter().all(|pid| !process_gone(*pid)), "{agents:?}");
     assert_eq!(fx.claims().len(), 1, "{}", fx.worker_log());
     signal(worker.id() as i32, libc::SIGTERM);
     assert!(wait_exit(&mut worker, SHUTDOWN_DEADLINE).is_some());
@@ -509,7 +504,7 @@ fn sigkilled_pool_member_leaves_no_orphaned_agent() {
     let respawned = {
         let pid = worker.id() as i32;
         let mut respawned = Vec::new();
-        wait_until(
+        wait_for(
             "the respawned member to re-run its task",
             Duration::from_secs(60),
             || {

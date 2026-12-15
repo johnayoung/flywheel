@@ -101,14 +101,6 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?}");
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn audit_rows(sandbox: &Sandbox, repo: &Path) -> Vec<Value> {
     sandbox
         .ok(repo, &["audit", "--project", "--json"])
@@ -126,8 +118,7 @@ fn hub_sessions_are_audited_in_their_project_and_nowhere_else() {
     sandbox.ok(&project, &["trust"]);
     let stranger = sandbox.git_repo("stranger");
 
-    let port = free_port().to_string();
-    sandbox.ok(&sandbox.root, &["hub", "start", "--port", &port]);
+    sandbox.ok(&sandbox.root, &["hub", "start", "--port", "0"]);
     let run = || -> (String, String, String) {
         let file = sandbox.workspace_file("proj", &project);
         sandbox.ok(&sandbox.root, &["hub", "import", file.to_str().unwrap()]);

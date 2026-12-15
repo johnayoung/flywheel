@@ -1,9 +1,12 @@
 #![cfg(unix)]
 
+use crate::support::wait_for;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
+
+const WAIT: Duration = Duration::from_secs(60);
 
 struct Env {
     _dir: tempfile::TempDir,
@@ -178,14 +181,6 @@ fn field<'a>(launch: &'a [String], key: &str) -> &'a str {
         .unwrap_or_default()
 }
 
-fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
 #[test]
 fn restore_resumes_agent_conversations_natively() {
     let env = Env::new();
@@ -216,7 +211,7 @@ fn restore_resumes_agent_conversations_natively() {
     env.read_until("unsaved", "claude-ready");
     env.read_until("cx", "codex-ready");
     let thread = "0199a213-81c0-7800-8aa1-bbab2a035a53";
-    wait_for("codex's thread id", || {
+    wait_for("codex's thread id", WAIT, || {
         env.sessions()
             .iter()
             .any(|s| s["agent_session_id"] == thread)
@@ -245,7 +240,7 @@ fn restore_resumes_agent_conversations_natively() {
     assert!(started.contains("restored 3 sessions"), "{started}");
     env.read_until("cc", "claude-ready");
     env.read_until("cx", "codex-ready");
-    wait_for("the restored agents", || {
+    wait_for("the restored agents", WAIT, || {
         launches(&env, "claude").len() == 3 && launches(&env, "codex").len() == 2
     });
 
@@ -304,7 +299,9 @@ fn restore_resumes_agent_conversations_natively() {
     assert_eq!(launches(&env, "codex").len(), 2);
     env.ok(&["stop"]);
     env.ok(&["start", "--port", "0"]);
-    wait_for("the resumed claude", || launches(&env, "claude").len() == 4);
+    wait_for("the resumed claude", WAIT, || {
+        launches(&env, "claude").len() == 4
+    });
     let claude = launches(&env, "claude");
     assert_eq!(
         &args_of(&claude[3])[..2],
@@ -484,11 +481,21 @@ fn start_script_stop_and_restore_shells_where_they_were() {
     );
 
     env.ok(&["start", "--port", "0", "--no-restore"]);
-    assert!(env.sessions().iter().all(|s| s["state"] != "running"));
+    let sessions = env.sessions();
+    assert!(!sessions.is_empty());
+    assert!(
+        sessions.iter().all(|s| s["state"] != "running"),
+        "{sessions:?}"
+    );
     env.ok(&["stop"]);
     let started = env.ok(&["start", "--port", "0"]);
     assert!(!started.contains("restored"), "{started}");
-    assert!(env.sessions().iter().all(|s| s["state"] != "running"));
+    let sessions = env.sessions();
+    assert!(!sessions.is_empty());
+    assert!(
+        sessions.iter().all(|s| s["state"] != "running"),
+        "{sessions:?}"
+    );
     let relaunched = env.ok(&["relaunch", "alpha"]);
     assert!(
         relaunched.contains("relaunched session \"alpha\""),

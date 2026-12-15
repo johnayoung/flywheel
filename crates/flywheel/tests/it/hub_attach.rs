@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use crate::support::wait_for;
 use flywheel_hub::vt::{Emulator, TextSource};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
@@ -284,14 +285,6 @@ fn screen_text(server: &Server, sid: &str) -> String {
         .join("\n")
 }
 
-fn wait_until(what: &str, mut test: impl FnMut() -> bool) {
-    let deadline = Instant::now() + WAIT;
-    while !test() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(40));
-    }
-}
-
 fn setup() -> (tempfile::TempDir, std::path::PathBuf, Server, String) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().canonicalize().unwrap();
@@ -328,7 +321,7 @@ fn attach_shows_the_snapshot_forwards_input_and_detaches_leaving_the_session_run
         Some(json!({ "data": "echo before-$((40+2))\r" })),
     );
     assert_eq!(code, 200);
-    wait_until("the shell ran the command", || {
+    wait_for("the shell ran the command", WAIT, || {
         screen_text(&server, &sid).contains("before-42")
     });
 
@@ -378,7 +371,7 @@ fn attach_shows_the_snapshot_forwards_input_and_detaches_leaving_the_session_run
         &format!("/api/sessions/{sid}/input"),
         Some(json!({ "data": "echo while-detached\r" })),
     );
-    wait_until("output while detached", || {
+    wait_for("output while detached", WAIT, || {
         screen_text(&server, &sid).contains("while-detached")
     });
 
@@ -407,7 +400,9 @@ fn the_picker_lists_sessions_and_switches_between_them() {
             &format!("/api/sessions/{sid}/input"),
             Some(json!({ "data": format!("echo {marker}\r") })),
         );
-        wait_until("the marker", || screen_text(&server, sid).contains(marker));
+        wait_for("the marker", WAIT, || {
+            screen_text(&server, sid).contains(marker)
+        });
     }
     let mut term = Attached::spawn(&dir, &[], 80, 24);
     term.wait_for("both sessions listed", |l| {
@@ -763,7 +758,7 @@ fn scripting_verbs_reach_a_hub_by_url_with_the_same_token_rule() {
         Some(&server.token),
     );
     assert_eq!(code, Some(0), "{stderr}");
-    wait_until("the sent line on screen", || {
+    wait_for("the sent line on screen", WAIT, || {
         screen_text(&server, session["id"].as_str().unwrap()).contains("via-url")
     });
     let (code, stdout, stderr) =

@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use crate::script;
+use crate::support::{wait_until, wait_until_or};
 
 use chrono::Utc;
 use flywheel::hub_flywheel::{AUTOPILOT_ACTIVITY, HubFlywheel};
@@ -15,9 +16,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use script::write_script;
+
+const WAIT: Duration = Duration::from_secs(90);
 
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo '2.1.0 (Claude Code)'; exit 0; fi
@@ -192,27 +195,6 @@ fn dechunk(body: &str) -> String {
     out
 }
 
-fn wait_for<T>(what: &str, probe: impl FnMut() -> Option<T>) -> T {
-    wait_for_or(what, probe, String::new)
-}
-
-fn wait_for_or<T>(
-    what: &str,
-    mut probe: impl FnMut() -> Option<T>,
-    context: impl FnOnce() -> String,
-) -> T {
-    let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
-        if let Some(value) = probe() {
-            return value;
-        }
-        if Instant::now() >= deadline {
-            panic!("timed out waiting for {what}\n{}", context());
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
 fn query(path: &Path) -> String {
     path.to_string_lossy()
         .replace('%', "%25")
@@ -292,7 +274,7 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
         answer
     };
 
-    wait_for("the monitor to watch the folder", || {
+    wait_until("the monitor to watch the folder", WAIT, || {
         let (_, list) = http(&server, "GET", "/api/flywheel", None);
         (list["folders"][0]["folder"] == json!(root)).then_some(())
     });
@@ -329,8 +311,9 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     let sid = session["id"].as_str().unwrap().to_owned();
 
     let last_view = std::cell::RefCell::new(Value::Null);
-    let decided = wait_for_or(
+    let decided = wait_until_or(
         "the first cycle's decision",
+        WAIT,
         || {
             let answer = view();
             *last_view.borrow_mut() = answer.clone();
@@ -380,7 +363,7 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     assert_eq!(candidate["assumptions"], json!(["shell tests are fine"]));
     assert_eq!(candidate["state"], "pending");
 
-    wait_for("the started and decision rows", || {
+    wait_until("the started and decision rows", WAIT, || {
         let kinds = activity_kinds(&server);
         ["autopilot.started", "autopilot.decision"]
             .iter()
@@ -413,7 +396,7 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     assert_eq!(code, 200, "{paused}");
     assert_eq!(paused, json!({ "paused": true, "changed": true }));
     assert!(marker.is_file());
-    wait_for("the daemon to hold", || {
+    wait_until("the daemon to hold", WAIT, || {
         (view()["view"]["state"] == "paused").then_some(())
     });
     let (code, resumed) = http(
@@ -424,7 +407,7 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     );
     assert_eq!(code, 200, "{resumed}");
     assert!(!marker.exists());
-    wait_for("the daemon to run cycles again", || {
+    wait_until("the daemon to run cycles again", WAIT, || {
         let state = view()["view"]["state"].clone();
         (state == "idle" || state == "running").then_some(())
     });
@@ -437,12 +420,12 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     );
     assert_eq!(code, 201, "{worker}");
     let worker_id = worker["id"].as_str().unwrap().to_owned();
-    wait_for("the scoped worker to settle", || {
+    wait_until("the scoped worker to settle", WAIT, || {
         screen_text(&server, &worker_id)
             .contains("fw worker exited with status")
             .then_some(())
     });
-    let gated = wait_for("the gate to show", || {
+    let gated = wait_until("the gate to show", WAIT, || {
         let answer = view();
         (!answer["view"]["gates"].as_array().unwrap().is_empty()).then_some(answer)
     });
@@ -457,7 +440,7 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     let ordinal = gate["gate"].as_u64().unwrap();
     assert_eq!(gate["attempt"], 1);
     assert_eq!(gate["pending"], Value::Null);
-    wait_for("the summary to count the gate", || {
+    wait_until("the summary to count the gate", WAIT, || {
         let (_, list) = http(&server, "GET", "/api/flywheel", None);
         (list["folders"][0]["autopilot_gates"] == 1).then_some(())
     });
@@ -498,7 +481,7 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     }));
     assert_eq!(code, 200, "{denied}");
     assert_eq!(denied["kind"], "reject");
-    let pending = wait_for("the gate to show its queued decision", || {
+    let pending = wait_until("the gate to show its queued decision", WAIT, || {
         let answer = view();
         let gate = answer["view"]["gates"][0].clone();
         (gate["pending"]["kind"] == "reject").then_some(gate)
@@ -510,7 +493,7 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     }));
     assert_eq!(code, 409, "{twice}");
     assert_eq!(queued(&db, &run_id).len(), 1, "nothing more enqueued");
-    let row = wait_for("the decision's activity row", || {
+    let row = wait_until("the decision's activity row", WAIT, || {
         let (_, page) = http(
             &server,
             "GET",
@@ -537,7 +520,7 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
         !row.to_string().contains("use real parser samples"),
         "the feedback stays in the store: {row}"
     );
-    wait_for("Needs you to drop the decided gate", || {
+    wait_until("Needs you to drop the decided gate", WAIT, || {
         let (_, list) = http(&server, "GET", "/api/flywheel", None);
         let folder = &list["folders"][0];
         let awaiting = folder["alerts"]
@@ -555,7 +538,7 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
             .filter_map(|r| r["kind"].as_str().map(str::to_owned))
             .collect()
     };
-    let history = wait_for("the history to hold the deny", || {
+    let history = wait_until("the history to hold the deny", WAIT, || {
         let answer = view();
         let kinds = kinds_of(&answer);
         (kinds.first().map(String::as_str) == Some("autopilot.denied")).then_some(kinds)
@@ -573,12 +556,12 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     );
     assert_eq!(code, 201, "{worker}");
     let worker_id = worker["id"].as_str().unwrap().to_owned();
-    wait_for("the retried task to settle", || {
+    wait_until("the retried task to settle", WAIT, || {
         screen_text(&server, &worker_id)
             .contains("fw worker exited with status")
             .then_some(())
     });
-    let regated = wait_for("the retry's gate to show", || {
+    let regated = wait_until("the retry's gate to show", WAIT, || {
         let answer = view();
         let gate = answer["view"]["gates"][0].clone();
         (gate["attempt"] == 2).then_some(gate)
@@ -617,14 +600,14 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
         "exactly what `fw approve --gate --attempt` enqueues"
     );
 
-    wait_for("the approve row", || {
+    wait_until("the approve row", WAIT, || {
         kinds_of(&view())
             .first()
             .is_some_and(|k| k == "autopilot.approved")
             .then_some(())
     });
 
-    let kinds = wait_for("the approval row", || {
+    let kinds = wait_until("the approval row", WAIT, || {
         let kinds = activity_kinds(&server);
         kinds
             .iter()
@@ -644,17 +627,17 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     );
     assert_eq!(code, 202, "{stopping}");
     assert_eq!(stopping["stopping"][0]["id"], json!(sid));
-    let screen = wait_for("the daemon to exit", || {
+    let screen = wait_until("the daemon to exit", WAIT, || {
         let text = screen_text(&server, &sid);
         text.contains("fw autopilot exited with status")
             .then_some(text)
     });
     assert!(screen.contains("daemon stopped after"), "{screen}");
-    wait_for("the view to say stopped", || {
+    wait_until("the view to say stopped", WAIT, || {
         let answer = view();
         (answer["view"]["state"] == "stopped" && answer["view"]["live"] == false).then_some(())
     });
-    let kinds = wait_for("the stopped event", || {
+    let kinds = wait_until("the stopped event", WAIT, || {
         let kinds = activity_kinds(&server);
         kinds
             .iter()
@@ -678,13 +661,13 @@ fn the_hub_starts_reads_pauses_gates_and_stops_the_real_autopilot() {
     );
     assert_eq!(code, 201, "{worker}");
     let worker_id = worker["id"].as_str().unwrap().to_owned();
-    let screen = wait_for("the approved task to land", || {
+    let screen = wait_until("the approved task to land", WAIT, || {
         let text = screen_text(&server, &worker_id);
         text.contains("fw worker exited with status")
             .then_some(text)
     });
     assert!(screen.contains("cover-parser verified"), "{screen}");
-    let landed = wait_for("the view to show it verified and archived", || {
+    let landed = wait_until("the view to show it verified and archived", WAIT, || {
         let answer = view();
         let candidate = &answer["view"]["candidates"][0];
         (candidate["state"] == "verified" && candidate["archived"] == true).then_some(answer)
@@ -871,7 +854,7 @@ fn account_hub(dir: &Path, state: Option<&Path>) -> (Server, PathBuf, String) {
     );
     assert_eq!(code, 201, "{workspace}");
     let id = workspace["id"].as_str().unwrap().to_owned();
-    wait_for("the monitor to watch the folder", || {
+    wait_until("the monitor to watch the folder", WAIT, || {
         let (_, list) = http(&server, "GET", "/api/flywheel", None);
         (list["folders"][0]["folder"] == json!(root)).then_some(())
     });

@@ -9,6 +9,7 @@ use disk::DiskUse;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 pub const KEEP_FILE: &str = ".fw-keep-build";
@@ -17,6 +18,14 @@ pub const SWEPT_EVENT: &str = "build.swept";
 pub const SHORT_EVENT: &str = "build.sweep_short";
 pub const CACHE_IDLE: Duration = Duration::from_secs(3600);
 pub const LAST_FILE: &str = "build-sweep.json";
+
+static ARTIFACTS_REMOVAL: Mutex<()> = Mutex::new(());
+
+pub(crate) fn hold_artifacts() -> MutexGuard<'static, ()> {
+    ARTIFACTS_REMOVAL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SweepConfig {
@@ -885,6 +894,7 @@ pub fn execute(
         } else {
             c.path.clone()
         };
+        let _ended = c.kind.in_artifacts().then(hold_artifacts);
         if let Some((reason, detail)) = recheck(&c, sessions) {
             report.skipped.push(Kept {
                 path: named,

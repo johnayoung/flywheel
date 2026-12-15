@@ -23,6 +23,7 @@ impl Hub {
         rows: Option<u16>,
         resume: bool,
     ) -> Result<SessionView, HubError> {
+        let _sweep = crate::sweep::hold_artifacts();
         let mut store = self.store();
         let record = store.session(id)?.clone();
         if record.state.is_running() {

@@ -20,7 +20,6 @@ function check(ok, what) {
   console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
   if (!ok) failures.push(what);
 }
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const SETTLE_MS = 120000;
 
 const home = path.join(tmp, "home");

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { guardPages } from "./lib/guard.mjs";
 import { hubListening } from "./lib/hub.mjs";
+import { sleep, until } from "./lib/wait.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
@@ -20,7 +21,6 @@ function check(ok, what) {
   console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
   if (!ok) failures.push(what);
 }
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const SETTLE_MS = 60000;
 
 const bin = path.join(tmp, "bin");
@@ -57,14 +57,11 @@ try {
 
   const ws = await api("POST", "/api/workspaces", { name: "e2e", folders: [repo] });
   const lead = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "lead", cols: 100, rows: 30 });
-  for (let i = 0; !fs.existsSync(envDump) || !/FLYWHEEL_HUB_REPORT_SECRET=/.test(fs.readFileSync(envDump, "utf8")); i++) {
-    if (i > 300) {
-      const view = await api("GET", `/api/sessions/${lead.id}/screen`).catch((e) => String(e));
-      const info = await api("GET", `/api/sessions/${lead.id}`);
-      throw new Error(`the fake agent never started: ${JSON.stringify(view).slice(0, 400)} ${JSON.stringify({ state: info.state, command: info.command, agent: info.agent })}`);
-    }
-    await sleep(100);
-  }
+  await until("the fake agent dumps its env", () => fs.existsSync(envDump) && /FLYWHEEL_HUB_REPORT_SECRET=/.test(fs.readFileSync(envDump, "utf8")), 30000).catch(async () => {
+    const view = await api("GET", `/api/sessions/${lead.id}/screen`).catch((e) => String(e));
+    const info = await api("GET", `/api/sessions/${lead.id}`);
+    throw new Error(`the fake agent never started: ${JSON.stringify(view).slice(0, 400)} ${JSON.stringify({ state: info.state, command: info.command, agent: info.agent })}`);
+  });
   const env = Object.fromEntries(fs.readFileSync(envDump, "utf8").split("\n").filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
   const dir = env.FLYWHEEL_ARTIFACTS;
   check(dir && dir.startsWith(state) && !dir.startsWith(repo), `the agent has an artifacts dir outside the repo (${dir})`);
@@ -151,7 +148,7 @@ try {
   await artRow.locator("button", { hasText: "Delete scratch" }).click();
   await page.locator("#confirm-ok").click();
   const emptied = () => fs.existsSync(scratch) && fs.readdirSync(scratch).length === 0;
-  for (let i = 0; !emptied() && i < 100; i++) await sleep(100);
+  await until("the scratch empties", emptied).catch(() => {});
   check(emptied() && fs.existsSync(path.join(dir, "review-abc.md")), "Delete scratch empties only the scratch");
   await page.waitForFunction(() => !/Delete scratch/.test(document.querySelector("#art-list")?.textContent || ""), null, { timeout: SETTLE_MS })
     .then(() => check(true, "the list redraws without the scratch"))
@@ -167,7 +164,7 @@ try {
   await page.screenshot({ path: path.join(out, "artifacts-contents.png") });
   await tapeRow.locator("button", { hasText: "Delete" }).click();
   await page.locator("#confirm-ok").click();
-  for (let i = 0; fs.existsSync(path.join(orphan, "tape")) && i < 100; i++) await sleep(100);
+  await until("the tape entry goes", () => !fs.existsSync(path.join(orphan, "tape"))).catch(() => {});
   check(!fs.existsSync(path.join(orphan, "tape")) && fs.existsSync(path.join(orphan, "RESULT-1.txt")), "Delete on an entry removes only it");
   await page.waitForFunction(() => {
     const row = [...document.querySelectorAll("#art-list > li")].find((li) => /b71c2e32/.test(li.textContent));

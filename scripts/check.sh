@@ -41,8 +41,18 @@ scope_tests() {
   fi
 }
 
+skip_summary() {
+  local n
+  n=$(sort -u "$FLYWHEEL_TEST_SKIP_LOG" 2>/dev/null | grep -c '^docker-unavailable ' || true)
+  rm -f "$FLYWHEEL_TEST_SKIP_LOG"
+  if ((n)); then echo "  ..   skipped $n tests: Docker unavailable"; fi
+}
+
 run_tests() {
   unset RUST_TEST_THREADS NEXTEST_TEST_THREADS
+  FLYWHEEL_TEST_SKIP_LOG=$(mktemp)
+  export FLYWHEEL_TEST_SKIP_LOG
+  trap skip_summary EXIT
   if cargo nextest --version >/dev/null 2>&1; then
     scope_tests
     echo "  ..   tests: $scope_note (CHECK_FULL=1 runs all)"

@@ -4,7 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { guardPages } from "./lib/guard.mjs";
-import { hubListening } from "./lib/hub.mjs";
+import { booted, hubListening, screenShows } from "./lib/hub.mjs";
+import { until } from "./lib/wait.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
@@ -22,7 +23,6 @@ function check(ok, what) {
 }
 
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const SETTLE_MS = 60000;
 
 const GLYPHS = fs.readFileSync(path.join(root, "crates/flywheel-hub/tests/fixtures/claude-glyphs.txt"), "utf8")
@@ -483,12 +483,10 @@ try {
   await pp.waitForFunction(() => !document.querySelector("#crumb-why").hidden && !document.querySelector("#meter-usage").hidden, null, { timeout: SETTLE_MS })
     .catch(() => {});
   const candidates = new Set(fo.candidates.map((c) => c.session_id));
-  for (let i = 0; i < 100; i++) {
-    const listed = await api("GET", "/api/fanouts");
-    const f = listed.fanouts.find((x) => x.id === fo.id);
-    if (f && f.graded_at && f.candidates.every((c) => c.verdict && c.verdict !== "ungraded")) break;
-    await sleep(200);
-  }
+  await until("the fanout is graded", async () => {
+    const f = (await api("GET", "/api/fanouts")).fanouts.find((x) => x.id === fo.id);
+    return f && f.graded_at && f.candidates.every((c) => c.verdict && c.verdict !== "ungraded");
+  }, 20000, 200).catch(() => {});
   await pp.waitForFunction((ids) => ids.every((id) => {
     const s = state.sessions.find((x) => x.id === id);
     return s && agentStatus(s)?.status === "done";
@@ -679,7 +677,7 @@ try {
   await pol.close();
   const wsSeen = await api("POST", "/api/workspaces", { name: "seen", folders: [repo3] });
   const finished = await api("POST", "/api/sessions", { workspace_id: wsSeen.id, kind: "claude", prompt: "do it" });
-  for (let i = 0; i < 100 && (await api("GET", `/api/sessions/${finished.id}`)).agent?.status !== "done"; i++) await sleep(100);
+  await until("the finished session is done", async () => (await api("GET", `/api/sessions/${finished.id}`)).agent?.status === "done").catch(() => {});
   const away = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const ap = await away.newPage();
   await ap.clock.install();
@@ -688,11 +686,11 @@ try {
   const unseen = (await api("GET", `/api/sessions/${finished.id}`)).agent?.status;
   await ap.clock.fastForward("06:00");
   await ap.evaluate((id) => { location.hash = `#session=${id}`; }, finished.id);
-  let seenAs = unseen;
-  for (let i = 0; i < 50 && seenAs === "done"; i++) {
-    await sleep(100);
-    seenAs = (await api("GET", `/api/sessions/${finished.id}`)).agent?.status;
-  }
+  const statusNow = async () => (await api("GET", `/api/sessions/${finished.id}`)).agent?.status;
+  const seenAs = unseen === "done" ? await until("the opened done turn is seen", async () => {
+    const now = await statusNow();
+    return now !== "done" ? now : null;
+  }).catch(statusNow) : unseen;
   check(unseen === "done" && seenAs === "idle", `desktop: a done turn opened by link after 6 idle minutes is seen (${unseen} -> ${seenAs})`);
   await away.close();
 
@@ -1154,7 +1152,7 @@ try {
     crowdWs[name] = ws.id;
     for (let i = 0; i < n; i++) {
       crowded.push(await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", prompt: "polish", name: `${name}-${i}`, cols: 80, rows: 24 }));
-      await sleep(300);
+      await booted(api, crowded.at(-1).id);
     }
   }
   const stray = crowded[crowded.length - 1];
@@ -1186,7 +1184,7 @@ try {
   await glyphChecks(mp, "phone");
   await api("POST", `/api/sessions/${sids[1]}/record/start`);
   await api("POST", `/api/sessions/${sids[1]}/input`, { data: "echo recorded\r" });
-  await sleep(800);
+  await screenShows(api, sids[1], (lines) => lines.some((l) => l.trim() === "recorded"), 15000);
   const recording = (await api("POST", `/api/sessions/${sids[1]}/record/stop`)).recording;
   const share = await api("POST", "/api/shares", { session_id: sids[1], expires_in: 600 });
   const tapTargets = (page) => page.evaluate(() => [
@@ -1296,54 +1294,42 @@ try {
   await seenPage.waitForTimeout(1500);
   const say = (text) => execFileSync(fw, ["hub", "send", "--state-dir", state, watch.id, `${text}\n`]);
   const statusOf = async () => ((await api("GET", `/api/sessions/${watch.id}`)).agent || {}).status;
-  const until = async (want) => {
-    for (let i = 0; i < 100; i++) {
-      const now = await statusOf();
-      if (now === want) return now;
-      await sleep(50);
-    }
-    return statusOf();
-  };
-  const pageSees = async (id, want) => {
-    for (let i = 0; i < 100; i++) {
-      if (await seenPage.evaluate(([s, w]) => (agentStatus(sessionById(s)) || {}).status === w, [id, want])) return;
-      await sleep(50);
-    }
-  };
+  const statusIs = (want) => until(`watch is ${want}`, async () => ((await statusOf()) === want ? want : null), 15000, 50).catch(statusOf);
+  const pageSees = (id, want) => until(`the page sees ${id} ${want}`, () => seenPage.evaluate(([s, w]) => (agentStatus(sessionById(s)) || {}).status === w, [id, want]), 15000, 50).catch(() => {});
   say("e2e-go");
-  await until("working");
+  await statusIs("working");
   await pageSees(watch.id, "working");
   await seenPage.clock.fastForward("06:00");
   await seenPage.waitForTimeout(500);
   say("e2e-stop");
-  let got = await until("idle");
+  let got = await statusIs("idle");
   check(got === "idle", `seen: a turn watched for 6 quiet minutes is seen when it ends (${got})`);
   await seenPage.clock.fastForward("06:00");
   await seenPage.waitForTimeout(500);
   say("e2e-go");
-  await until("working");
+  await statusIs("working");
   await seenPage.waitForTimeout(500);
   say("e2e-stop");
-  got = await until("done");
+  got = await statusIs("done");
   await seenPage.waitForTimeout(500);
   got = await statusOf();
   check(got === "done", `seen: a turn that started and ended while nobody was here stays done (${got})`);
   await seenPage.mouse.move(700, 400);
   await seenPage.mouse.move(720, 420);
-  got = await until("idle");
+  got = await statusIs("idle");
   check(got === "idle", `seen: someone back at the page sees it (${got})`);
   say("e2e-go");
-  await until("working");
+  await statusIs("working");
   await seenPage.waitForTimeout(500);
   await seenPage.clock.fastForward("31:00");
   await seenPage.waitForTimeout(500);
   say("e2e-stop");
-  await until("done");
+  await statusIs("done");
   await seenPage.waitForTimeout(500);
   got = await statusOf();
   check(got === "done", `seen: a turn watched past 30 quiet minutes counts as away (${got})`);
   await seenPage.evaluate(() => window.dispatchEvent(new Event("focus")));
-  got = await until("idle");
+  got = await statusIs("idle");
   check(got === "idle", `seen: focusing the window counts as back (${got})`);
   const wsSplit = await api("POST", "/api/workspaces", { name: "e2e-watch", folders: [repo] });
   const pair = [];
@@ -1359,13 +1345,7 @@ try {
   check(onStage === 2, `seen: the split shows both agents, a layout saved before this page heard of them (${onStage})`);
   const sayTo = (id, text) => execFileSync(fw, ["hub", "send", "--state-dir", state, id, `${text}\n`]);
   const statusFor = async (id) => ((await api("GET", `/api/sessions/${id}`)).agent || {}).status;
-  const untilFor = async (id, want) => {
-    for (let i = 0; i < 100; i++) {
-      if ((await statusFor(id)) === want) return want;
-      await sleep(50);
-    }
-    return statusFor(id);
-  };
+  const untilFor = (id, want) => until(`${id} is ${want}`, async () => ((await statusFor(id)) === want ? want : null), 15000, 50).catch(() => statusFor(id));
   await seenPage.mouse.move(600, 400);
   await seenPage.mouse.move(640, 420);
   sayTo(pair[0].id, "e2e-go");
@@ -1388,11 +1368,19 @@ try {
   for (const s of pair) await api("DELETE", `/api/sessions/${s.id}`);
   await seenPage.waitForFunction((ids) => ids.every((id) => !sessionById(id)), pair.map((s) => s.id), { timeout: SETTLE_MS });
   await seenPage.goto(`${base}/#session=${watch.id}`);
-  await seenPage.waitForSelector("#terminal .pane.focused .xterm", { timeout: SETTLE_MS });
+  await seenPage.waitForSelector("#terminal .pane.focused .xterm", { timeout: SETTLE_MS }).catch(async (error) => {
+    const seen = await seenPage.evaluate((ws) => ({
+      hash: location.hash, attached: state.attached, view: state.view, stageView: state.stageView, focusId: state.focusId,
+      notice: state.notice, panes: [...document.querySelectorAll("#terminal .pane")].map((p) => p.className),
+      layout: JSON.stringify(state.layouts[ws]), confirmed: JSON.stringify(state.confirmed[ws]), queue: (state.layoutQueue[ws] || []).length,
+      view_: JSON.stringify(viewOf(ws)), known: state.sessions.map((s) => s.name),
+    }), ws.id).catch((e) => String(e));
+    throw new Error(`${error.message}\n${JSON.stringify(seen, null, 1)}`);
+  });
   await seenPage.waitForTimeout(1500);
   const stateOf = async () => ((await api("GET", `/api/sessions/${watch.id}`)).agent || {}).state;
   const untilState = async (want) => {
-    for (let i = 0; i < 100 && (await stateOf()) !== want; i++) await sleep(50);
+    await until(`watch is in state ${want}`, async () => (await stateOf()) === want, 15000, 50).catch(() => {});
     return stateOf();
   };
   const shownNow = () => seenPage.evaluate((id) => {
@@ -1436,7 +1424,7 @@ try {
   check(whyLegend.rows === 11 && marked(whyLegend.here) && sideLegend.rows === 11 && marked(sideLegend.here) && sideLegend.fits,
     `states: the legend opens from why? and the Moving heading, this state marked (${JSON.stringify({ whyLegend, sideLegend })})`);
   say("e2e-bgend");
-  for (let i = 0; i < 100 && (await stateOf()) === "background"; i++) await sleep(50);
+  await until("the last subagent ends", async () => (await stateOf()) !== "background", 15000, 50).catch(() => {});
   got = await stateOf();
   await seenPage.waitForTimeout(800);
   shown = await shownNow();
@@ -1455,7 +1443,7 @@ try {
     tline({ type: "user", uuid: "t-u3", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_q", content: 'User has answered your questions: "Which color?"="Red". You can now continue with the user\'s answers in mind.' }] } }),
     tline({ type: "assistant", uuid: "t-a3", message: { id: "m-t3", role: "assistant", content: [{ type: "text", text: "Red it is." }] } }),
   ].join("\n") + "\n");
-  for (let i = 0; i < 100 && !(await api("GET", `/api/sessions/${watch.id}/transcript?before=1&after=1`)).transcript; i++) await sleep(100);
+  await until("the transcript is indexed", async () => (await api("GET", `/api/sessions/${watch.id}/transcript?before=1&after=1`)).transcript).catch(() => {});
   await seenPage.evaluate((id) => search.openTranscript({ session_id: id, session: "watch", workspace: "e2e", kind: "claude", state: "running" }, 0), watch.id);
   await seenPage.waitForSelector("#tx-body .tx-msg.kind-result", { timeout: SETTLE_MS });
   const results = () => seenPage.evaluate(() => [...document.querySelectorAll("#tx-body .tx-msg.kind-result")].map((a) => ({
@@ -1510,12 +1498,13 @@ try {
       kids.push(await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name, opened_by: lead.id, cols: 80, rows: 24 }));
     }
     const fin = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "sb-finished", cols: 80, rows: 24 });
-    await sleep(1500);
+    for (const s of [lead, ...kids, fin]) await booted(api, s.id);
     const type = (id, text) => api("POST", `/api/sessions/${id}/input`, { data: `${text}\r` });
+    const statusById = async (id) => (await api("GET", `/api/sessions/${id}`)).agent?.status;
     for (const s of [lead, ...kids, fin]) await type(s.id, "e2e-go");
-    await sleep(300);
+    await until("sb-finished's turn starts", async () => (await statusById(fin.id)) === "working").catch(() => {});
     await type(fin.id, "e2e-stop");
-    for (let i = 0; i < 100 && (await api("GET", `/api/sessions/${fin.id}`)).agent?.status !== "done"; i++) await sleep(100);
+    await until("sb-finished is done", async () => (await statusById(fin.id)) === "done").catch(() => {});
     const sc = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const sp = await sc.newPage();
     await sp.goto(`${base}/login?token=${token}`);
@@ -1658,9 +1647,9 @@ try {
     check(sheet.shown && sheet.sheet && sheet.inside && sheet.name === "sb-kid-a", `phone: a row's Details opens its inspector as a sheet (${JSON.stringify(sheet)})`);
     await pc.close();
     const lead2 = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "sb-lead2", cols: 80, rows: 24 });
-    await sleep(1500);
+    await booted(api, lead2.id);
     await type(lead.id, "e2e-give sb-kid-b sb-lead2");
-    for (let i = 0; i < 100 && (await api("GET", `/api/sessions/${kids[1].id}`)).parent !== lead2.id; i++) await sleep(100);
+    await until("sb-kid-b moves to sb-lead2", async () => (await api("GET", `/api/sessions/${kids[1].id}`)).parent === lead2.id).catch(() => {});
     await api("DELETE", `/api/sessions/${lead.id}`);
     const gc = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const gp = await gc.newPage();

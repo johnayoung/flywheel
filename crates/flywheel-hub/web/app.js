@@ -71,15 +71,17 @@ async function boot() {
   } else if (!phone()) {
     await restoreWorkspace().catch(() => {});
   }
-  window.addEventListener("hashchange", async () => {
-    const target = /^#session=([0-9a-f]+)$/.exec(window.location.hash);
+  let hashSeq = 0;
+  window.addEventListener("hashchange", async (event) => {
+    const seq = ++hashSeq;
+    const target = /^#session=([0-9a-f]+)$/.exec(new URL(event.newURL).hash);
     if (!target) {
       if (state.attached) detach();
       return;
     }
     if (target[1] === state.attached) return;
     if (!sessionById(target[1])) await refresh().catch(() => {});
-    if (window.location.hash !== target[0]) return;
+    if (seq !== hashSeq) return;
     if (sessionById(target[1])) openSession(target[1]);
     else if (state.attached) history.replaceState(null, "", `#session=${state.attached}`);
     else detach(STALE_LINK, "Session removed.");

@@ -1175,10 +1175,32 @@ esac"#;
             .is_ok()
     }
 
+    pub(crate) fn skip_docker_unavailable() {
+        let test = std::thread::current()
+            .name()
+            .unwrap_or("unknown")
+            .to_owned();
+        eprintln!("SKIP docker-unavailable: {test}");
+        if let Some(log) = std::env::var_os("FLYWHEEL_TEST_SKIP_LOG")
+            && let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+        {
+            use std::io::Write;
+            let line = format!(
+                "docker-unavailable {}/{}::{test}\n",
+                env!("CARGO_PKG_NAME"),
+                env!("CARGO_CRATE_NAME")
+            );
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+
     macro_rules! require_docker {
         () => {
             if !$crate::docker::testing::docker_available() {
-                eprintln!("skipping: docker daemon not available");
+                $crate::docker::testing::skip_docker_unavailable();
                 return;
             }
         };

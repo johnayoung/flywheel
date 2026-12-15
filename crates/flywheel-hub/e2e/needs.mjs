@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { guardPages } from "./lib/guard.mjs";
 import { hubListening } from "./lib/hub.mjs";
+import { sleep, until } from "./lib/wait.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
@@ -19,16 +20,6 @@ const failures = [];
 function check(ok, what) {
   console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
   if (!ok) failures.push(what);
-}
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function until(what, probe, ms = 15000) {
-  const end = Date.now() + ms;
-  for (;;) {
-    const got = await probe();
-    if (got) return got;
-    if (Date.now() > end) throw new Error(`timed out: ${what}`);
-    await sleep(100);
-  }
 }
 
 const HEADLINE =
@@ -337,6 +328,10 @@ try {
     await page.goto("about:blank");
     await page.goto(`${base}/#session=${id}`);
   };
+  const shows = (id) => until(`the page shows ${id}`, () => page.evaluate((id) => {
+    const s = state.sessions.find((x) => x.id === id);
+    return state.attached === id && s && document.querySelector("#decide-title")?.textContent === s.name ? true : null;
+  }, id), 5000).catch(() => {});
 
   check(
     lazyLoads.filter((u) => u.endsWith(".js")).length === 1 && lazyLoads.filter((u) => u.endsWith(".css")).length === 1,
@@ -496,14 +491,17 @@ try {
   check(got.ok, `Enter on a complete review sends the typed reply in the contract format (${got.raw})`);
 
   await until("Send moves the pane on", () => page.evaluate((from) => (state.attached && state.attached !== from ? true : null), sessions.TYPED.id), 10000).catch(() => {});
-  await sleep(300);
+  await shows(await page.evaluate(() => state.attached));
   await page.evaluate(() => attention.openQueue());
   const mobileCard = `#dlg-needs li:has(> .attn-row[data-id="${sessions.MOBILE.id}"])`;
   await page.waitForSelector(`${mobileCard} .attn-flow`, { timeout: 15000 }).catch(() => {});
   const attachedBefore = await page.evaluate(() => state.attached);
   await page.locator(`${mobileCard} > .attn-row`).click();
-  await sleep(500);
-  const held = await page.evaluate((card) => ({ open: document.querySelector("#dlg-needs").open, attached: state.attached, focus: !!document.activeElement?.closest(`${card} .attn-flow`) }), mobileCard);
+  const heldNow = () => page.evaluate((card) => ({ open: document.querySelector("#dlg-needs").open, attached: state.attached, focus: !!document.activeElement?.closest(`${card} .attn-flow`) }), mobileCard);
+  const held = await until("the clicked card takes focus", async () => {
+    const h = await heldNow();
+    return h.focus ? h : null;
+  }, 5000).catch(heldNow);
   check(held.open && held.attached === attachedBefore && held.focus, `clicking a card header with an open stepper keeps the sheet and focuses the card (${JSON.stringify(held)})`);
   await page.keyboard.type("bb");
   const decideCard = `#dlg-needs li:has(> .attn-row[data-id="${sessions.DECIDE.id}"])`;
@@ -511,11 +509,14 @@ try {
   check(decide.join("|") === "Keep the cache:true|Drop it:false", `a recommendation matching no option fills the first option (${JSON.stringify(decide)})`);
   await page.locator(`${decideCard} .attn-approve .attn-big`, { hasText: "Keep the cache" }).click();
   got = await arrives("DECIDE", "Keep the cache");
-  await sleep(300);
-  const after = await page.evaluate((card) => {
+  const afterNow = () => page.evaluate((card) => {
     const li = document.activeElement?.closest("#dlg-needs .attn-list > li");
     return { open: document.querySelector("#dlg-needs").open, moved: !!li && !li.matches(card) && !!li.querySelector(".attn-ask") };
   }, decideCard);
+  const after = await until("focus moves to the next waiting card", async () => {
+    const a = await afterNow();
+    return a.moved ? a : null;
+  }, 5000).catch(afterNow);
   check(got.ok && after.open && after.moved, `after Send in the sheet, focus moves to the next waiting card (${JSON.stringify(after)})`);
   await page.locator(`${mobileCard} .attn-open-session`).click();
   const opened2 = await until(
@@ -593,7 +594,6 @@ try {
   await page.locator("#decide .attn-flow .attn-send").click();
   got = await arrives("AGAIN", "1. Branch: main (recommended)");
   await until("the next card opens", () => page.evaluate((from) => (state.attached && state.attached !== from ? true : null), sessions.AGAIN.id), 10000).catch(() => {});
-  await sleep(500);
   const gateFocus = await until(
     "the approval card takes focus",
     () => page.evaluate((id) => {
@@ -652,11 +652,11 @@ try {
   const quietNote = await page.evaluate(() => !!document.querySelector(".attn-unarrived"));
   await shiftClock();
   await page.evaluate((id) => (location.hash = `#session=${id}`), sessions.AGAIN.id);
-  await sleep(1500);
+  await shows(sessions.AGAIN.id);
   const heldNote = await page.evaluate(() => !!document.querySelector(".attn-unarrived"));
   await page.evaluate((id) => (location.hash = `#session=${id}`), away);
-  await sleep(1000);
-  const heldCount = await waitingCount();
+  await shows(away);
+  const heldCount = await until("the waiting count settles", async () => ((await waitingCount()) === sentCount ? sentCount : null), 5000).catch(waitingCount);
   const heldSkip = await skipFrom();
   check(
     away && !heldArrived && !quietNote && !heldNote && heldCount === sentCount && heldSkip.follows && heldSkip.landed && !heldSkip.again,
@@ -690,7 +690,7 @@ try {
   await page.evaluate((id) => (location.hash = `#session=${id}`), sessions.AGAIN.id);
   const sentNote = await until("the sent reply's card returns with a note", () => page.evaluate(() => document.querySelector("#decide:not([hidden]) .attn-unarrived")?.textContent || null), 10000).catch(() => null);
   await page.evaluate((id) => (location.hash = `#session=${id}`), away);
-  await sleep(1000);
+  await shows(away);
   const sentSkip = await skipFrom();
   await api("POST", `/api/sessions/${sessions.AGAIN.id}/queue/clear`, { all: true });
   await api("POST", `/api/sessions/${sessions.AGAIN.id}/queue/resume`);
@@ -727,8 +727,10 @@ try {
       await card.evaluate((n) => n.querySelector(".attn-field").scrollIntoView({ block: "end" }));
       const covered = await card.evaluate(measure);
       await card.evaluate((n) => n.querySelector(".attn-field").focus());
-      await sleep(300);
-      const shown = await card.evaluate(measure);
+      const shown = await until("the focused field scrolls above the bar", async () => {
+        const m = await card.evaluate(measure);
+        return m.field <= m.bar ? m : null;
+      }, 5000).catch(() => card.evaluate(measure));
       fields.push({ step: where.step, covered, shown });
       await pp.screenshot({ path: path.join(out, `phone-field-${i + 1}.png`) });
       await card.locator(".attn-field").fill(i === 0 ? "sam@example.com" : i === 4 ? "3" : "ProductVersion: 15.2");

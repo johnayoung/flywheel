@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { guardPages } from "./lib/guard.mjs";
 import { hubListening } from "./lib/hub.mjs";
+import { sleep, until } from "./lib/wait.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
@@ -20,7 +21,6 @@ function check(ok, what) {
   console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
   if (!ok) failures.push(what);
 }
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const bin = path.join(tmp, "bin");
 fs.mkdirSync(bin);
@@ -153,7 +153,8 @@ try {
   const busy = await cold.evaluate(() => ({ disabled: document.querySelector("#dlg-needs li[data-start] .attn-dismiss")?.disabled, loaded: !!window.FwHubNeedsFlow }));
   await cold.waitForSelector("#dlg-confirm[open]", { timeout: 10000 }).catch(() => {});
   await cold.locator("#confirm-ok").click();
-  await sleep(1500);
+  await until("the decline request is sent", () => deletes.length >= 1, 15000).catch(() => {});
+  await cold.waitForFunction(() => !document.querySelector("#dlg-needs li[data-start]"), null, { timeout: 15000 }).catch(() => {});
   check(busy.disabled && !busy.loaded && deletes.length === 1, `a double click on Decline during a cold module load sends one request (${JSON.stringify({ ...busy, deletes: deletes.length })})`);
   await cold.close();
   const declined = await page.waitForFunction(() => !document.querySelector("#dlg-needs li[data-start]"), null, { timeout: 15000 }).then(() => true, () => false);
@@ -200,7 +201,7 @@ try {
     }
   };
   const typed = [];
-  for (let i = 0; i < 100 && !(raw(1) && raw(2)); i++) await sleep(100);
+  await until("both prompts are typed", () => raw(1) && raw(2)).catch(() => {});
   typed.push(raw(1), raw(2));
   const trusted = (await api("GET", "/api/decisions?kind=permission")).decisions;
   check(

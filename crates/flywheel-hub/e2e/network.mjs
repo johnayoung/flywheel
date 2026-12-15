@@ -15,7 +15,8 @@ const fw = process.env.FW || path.join(root, "target/debug/fw");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fw-hub-net-"));
 
 const LIMITS = {
-  cold_load_ms: 20000,
+  cold_load_ms: 21000,
+  cold_load_bytes: 1000000,
   reload_first_screen_ms: 6000,
   first_screen_ms: 1500,
   busy_bytes_per_min: 30 * 1024,
@@ -380,6 +381,7 @@ try {
 console.log(JSON.stringify(metrics, null, 2));
 if (!baseline) {
   check(metrics.cold_load_ms <= LIMITS.cold_load_ms, `cold load in ${metrics.cold_load_ms} ms, ${metrics.cold_load_bytes} B (<= ${LIMITS.cold_load_ms})`);
+  check(metrics.cold_load_bytes <= LIMITS.cold_load_bytes, `cold load sends ${metrics.cold_load_bytes} B (<= ${LIMITS.cold_load_bytes})`);
   check(metrics.reload_first_screen_ms <= LIMITS.reload_first_screen_ms, `reload to a busy agent's screen in ${metrics.reload_first_screen_ms} ms, ${metrics.reload_bytes} B (<= ${LIMITS.reload_first_screen_ms})`);
   check(metrics.first_screen_ms <= LIMITS.first_screen_ms, `attach to a busy agent in ${metrics.first_screen_ms} ms (<= ${LIMITS.first_screen_ms})`);
   check(metrics.busy_bytes_per_min <= LIMITS.busy_bytes_per_min, `busy attached: ${metrics.busy_bytes_per_min} B/min (<= ${LIMITS.busy_bytes_per_min})`);

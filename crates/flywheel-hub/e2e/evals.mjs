@@ -157,8 +157,9 @@ try {
   await page.goto(`${baseUrl}/login?token=${token}`);
   await page.waitForURL(`${baseUrl}/`);
   await page.locator(`#rail-tiles .rail-tile[data-id="${ws.id}"]`).click();
-  await page.waitForSelector(".fw-chip", { timeout: SETTLE_MS });
-  await page.locator(".fw-chip").first().click();
+  const repoChip = '.fw-chip[aria-label^="repo:"]';
+  await page.waitForSelector(repoChip, { timeout: SETTLE_MS });
+  await page.locator(repoChip).click();
   const t0 = Date.now();
   const listed = await page.waitForSelector("li.ev-run [data-ev-open]", { timeout: SETTLE_MS }).then(() => true, () => false);
   const row = await page.evaluate(() => {
@@ -233,7 +234,7 @@ try {
   await pp.waitForURL(`${baseUrl}/`);
   await pp.locator(".menu-toggle").first().click();
   await pp.locator(`#rail-tiles .rail-tile[data-id="${ws.id}"]`).click();
-  await pp.locator(".fw-chip").first().click();
+  await pp.locator(repoChip).click({ timeout: SETTLE_MS });
   await pp.waitForSelector("[data-ev-open]", { timeout: SETTLE_MS }).catch(() => {});
   if (await pp.locator("[data-ev-open]").count()) await pp.locator("[data-ev-open]").first().click();
   await pp.waitForSelector("#dlg-eval[open] .ev-cmp", { timeout: SETTLE_MS }).catch(() => {});

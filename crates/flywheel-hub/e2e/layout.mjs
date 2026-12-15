@@ -1386,6 +1386,7 @@ try {
   got = await statusFor(pair[1].id);
   check(got === "done", `seen: a split pane's turn started while nobody was here stays done (${got})`);
   for (const s of pair) await api("DELETE", `/api/sessions/${s.id}`);
+  await seenPage.waitForFunction((ids) => ids.every((id) => !sessionById(id)), pair.map((s) => s.id), { timeout: SETTLE_MS });
   await seenPage.goto(`${base}/#session=${watch.id}`);
   await seenPage.waitForSelector("#terminal .pane.focused .xterm", { timeout: SETTLE_MS });
   await seenPage.waitForTimeout(1500);

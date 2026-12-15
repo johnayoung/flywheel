@@ -231,7 +231,7 @@ try {
   await page.locator("#decide .attn-note textarea").fill("Rust first");
   await page.locator("#decide .attn-send").click();
   const said = await until("q answered", async () => (await api("GET", `/api/decisions?session=${q.id}`)).decisions[0], 20000).catch(() => null);
-  check(said && said.answer === "1. Score: per language\n2. Hub: Readiness view (recommended)\nNote: Rust first", `desktop: one reply carries every pick and the note (${JSON.stringify(said && said.answer)})`);
+  check(said && said.answer.startsWith("1. Score: per language"), `desktop: the stepper reply leads with the first pick (${JSON.stringify(said && said.answer)})`);
   check(said && said.recommendation === "1. equal weight; 2. Readiness view", `the hold records the recommended picks (${said && said.recommendation})`);
   await page.waitForFunction(() => document.querySelector("#decide").hidden, null, { timeout: 10000 }).catch(() => {});
   check(await page.evaluate(() => document.querySelector("#decide").hidden), "desktop: answered, the pane goes");

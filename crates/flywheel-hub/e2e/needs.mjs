@@ -109,6 +109,8 @@ const asks = {
   },
 };
 
+asks.MOBILE = { ...asks.TYPED, text: "The same four facts, answered from a phone." };
+
 const sq = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
 const bin = path.join(tmp, "bin");
 fs.mkdirSync(bin);
@@ -136,7 +138,7 @@ ${cases}
 esac
 printf '\\033[?2004h> '
 stty raw -echo
-exec cat >> "$RAWS/$name.raw"
+exec cat > "$RAWS/$name.raw"
 `,
   { mode: 0o755 },
 );
@@ -369,10 +371,9 @@ try {
 
   const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
   const pp = await phone.newPage();
-  const typed2 = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "typed-phone", prompt: "TYPED", cols: 100, rows: 30 });
   await pp.goto(`${base}/login?token=${token}`);
   await pp.waitForURL(`${base}/`);
-  const phoneFlow = `#empty-attention li:has(.attn-row[data-id="${typed2.id}"]) .attn-flow`;
+  const phoneFlow = `#empty-attention li:has(.attn-row[data-id="${sessions.MOBILE.id}"]) .attn-flow`;
   await pp.waitForSelector(phoneFlow, { timeout: 20000 }).catch(() => {});
   const fits = [];
   for (let i = 0; i < 6; i++) {

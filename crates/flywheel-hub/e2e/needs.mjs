@@ -569,6 +569,27 @@ try {
   const offered = await until("the re-asking session is offered next", async () => ((await waitingCount()) === before + 1 ? before + 1 : null), 15000).catch(() => waitingCount());
   check(got.ok && before > 1 && offered === before + 1, `a session that asks again right after its answer is offered next, even with the browser clock ahead of the hub (${got.raw}, all ${before} -> ${offered})`);
 
+  await page.evaluate((id) => (location.hash = `#session=${id}`), sessions.AGAIN.id);
+  await until("the re-ask card shows", () => page.evaluate(() => (document.querySelector("#decide:not([hidden]) .attn-flow .attn-send") && /tag/i.test(document.querySelector("#decide .attn-flow").textContent) ? true : null)), 15000).catch(() => {});
+  await page.locator("#decide .attn-flow .attn-send").click();
+  got = await arrives("AGAIN", "1. Tag: v1 (recommended)");
+  const away = await until("the next card opens", () => page.evaluate((from) => (state.attached && state.attached !== from ? state.attached : null), sessions.AGAIN.id), 10000).catch(() => null);
+  await sleep(500);
+  const sentCount = await waitingCount();
+  const quietNote = await page.evaluate(() => !!document.querySelector(".attn-unarrived"));
+  await page.evaluate(() => {
+    const real = performance.now.bind(performance);
+    performance.now = () => real() + 61000;
+  });
+  await page.evaluate((id) => (location.hash = `#session=${id}`), sessions.AGAIN.id);
+  const note = await until("the unanswered card returns with a note", () => page.evaluate(() => document.querySelector("#decide:not([hidden]) .attn-unarrived")?.textContent || null), 10000).catch(() => null);
+  await page.evaluate((id) => (location.hash = `#session=${id}`), away);
+  const backCount = await until("the unanswered ask is offered again", async () => ((await waitingCount()) === sentCount + 1 ? sentCount + 1 : null), 10000).catch(() => waitingCount());
+  check(
+    got.ok && away && !quietNote && /did not seem to arrive/.test(note || "") && backCount === sentCount + 1,
+    `an answered ask still open a minute later comes back with a note that the reply did not arrive (${JSON.stringify({ raw: got.raw, quietNote, note, sentCount, backCount })})`,
+  );
+
   const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
   const pp = await phone.newPage();
   await pp.goto(`${base}/login?token=${token}`);

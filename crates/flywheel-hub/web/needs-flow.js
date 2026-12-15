@@ -849,6 +849,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
       "div",
       { className: "attn-ask", dataset: { ask: `${session.id}:${ask.since}` } },
       parts.head,
+      unarrived(askKey(session.id, ask.since)) ? el("p", { className: "attn-prev attn-unarrived", textContent: `Your reply did not seem to arrive: ${session.name} is still asking. Send it again.` }) : null,
       parts.about,
       parts.context,
       asked || shown ? null : parts.rec,
@@ -902,11 +903,24 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     claimed.set(scope, cardId(li));
   }
 
-  const sent = new Set();
+  const ANSWER_WAIT = 60000;
+  const sent = new Map();
   const askKey = (id, since) => `${id}:${since}`;
+  const sentAge = (key) => (sent.has(key) ? performance.now() - sent.get(key) : null);
+  const pending = (key) => {
+    const age = sentAge(key);
+    return age !== null && age < ANSWER_WAIT;
+  };
+  const unarrived = (key) => {
+    const age = sentAge(key);
+    return age !== null && age >= ANSWER_WAIT;
+  };
 
   function advance(session, ask, anchor, many, close) {
-    if (ask) sent.add(askKey(session.id, ask.since));
+    if (ask) {
+      sent.set(askKey(session.id, ask.since), performance.now());
+      setTimeout(redraw, ANSWER_WAIT + 100);
+    }
     if (!anchor || !anchor.isConnected) return;
     if (!anchor.closest("#decide")) return focusNext(anchor);
     if (many > 1) return;
@@ -921,7 +935,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     if (!scope || !card) return;
     const done = (li) => {
       const stepper = li.querySelector(".attn-flow");
-      return !!stepper && sent.has(stepper.dataset.id.replace(/^flow:/, ""));
+      return !!stepper && pending(stepper.dataset.id.replace(/^flow:/, ""));
     };
     const waiting = [...scope.querySelectorAll(".attn-list > li")].filter((li) => li.querySelector(".attn-ask"));
     const at = waiting.indexOf(card);
@@ -1050,5 +1064,5 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     }
   }
 
-  return { dismiss, review, declineStart, approveEnd, declineEnd, flowBox, markdown, prune, commandBlock, askBox, claim, hasFocus, forget: (container) => claimed.delete(container), focusCard, advance, answered: (id, ask) => sent.has(askKey(id, ask.since)), hold, openChip };
+  return { dismiss, review, declineStart, approveEnd, declineEnd, flowBox, markdown, prune, commandBlock, askBox, claim, hasFocus, forget: (container) => claimed.delete(container), focusCard, advance, answered: (id, ask) => pending(askKey(id, ask.since)), hold, openChip };
 };

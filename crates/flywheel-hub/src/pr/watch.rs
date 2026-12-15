@@ -519,9 +519,16 @@ impl Hub {
         self.pr_store(key, &before, entry)
     }
 
-    fn pr_store(&self, key: &Key, before: &Entry, entry: Entry) -> Entry {
+    pub(super) fn pr_store(&self, key: &Key, before: &Entry, entry: Entry) -> Entry {
         let watch = self.pr_watch();
-        lock(&watch.entries).insert(key.clone(), entry.clone());
+        let stored = {
+            let mut entries = lock(&watch.entries);
+            let stored = entries
+                .get(key)
+                .map_or_else(|| before.snap().cloned(), |e| e.snap().cloned());
+            entries.insert(key.clone(), entry.clone());
+            stored
+        };
         let badge = |e: &Entry| {
             (
                 e.snap().map(|s| {
@@ -551,7 +558,7 @@ impl Hub {
         if !(after.pr.is_open() && after.summary.rollup == Rollup::Failing) {
             self.drop_stale_fix_asks(key, &after.pr);
         }
-        let events = transitions(before.snap(), after);
+        let events = transitions(stored.as_ref(), after);
         if events.is_empty() {
             return entry;
         }

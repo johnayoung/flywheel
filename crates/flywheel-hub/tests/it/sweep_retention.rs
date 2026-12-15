@@ -147,6 +147,7 @@ fn a_sweep_takes_ended_sessions_build_output_and_idle_eval_trees_only() {
     options.default_shell = vec!["/bin/sh".into()];
     options.claude_config_dir = Some(root.join("claude-config"));
     options.codex_home = Some(root.join("codex-home"));
+    options.flywheel_home = Some(home.clone());
     let hub: Arc<Hub> = support::open_hub(options);
     let ws = hub
         .create_workspace(flywheel_hub::state::WorkspaceInput {
@@ -186,6 +187,12 @@ fn a_sweep_takes_ended_sessions_build_output_and_idle_eval_trees_only() {
     put(&gone, "fresh/node_modules/f.js", "x");
     go_cache(&gone.join("go/pkg/mod"));
     go_cache(&gone.join(".scratch-wiped-7/pkg/mod"));
+    go_cache(&gone.join("gomodcache"));
+    put(&gone, "research/notes.md", "paperwork");
+    put(&gone, "research/cache/download/x.pdf", "paperwork");
+    put(&gone, "loose/cache/download/example.com/m/@v/list", "v1\n");
+    put(&gone, "loose/example.com/m@v1.0.0/go.mod", "module m\n");
+    put(&gone, "loose/plan.md", "paperwork");
     let fresh = gone.join("fresh");
     std::fs::rename(&fresh, root.join("fresh-hold")).unwrap();
     age(&gone, 3 * DAY);
@@ -213,6 +220,7 @@ fn a_sweep_takes_ended_sessions_build_output_and_idle_eval_trees_only() {
         (gone.join("web/node_modules"), "node_modules"),
         (gone.join("venv"), "python_venv"),
         (gone.join("go/pkg/mod"), "go_modules"),
+        (gone.join("gomodcache"), "go_modules"),
         (gone.join(".scratch-wiped-7"), "scratch_leftover"),
         (cache.join("target/t1"), "eval_target"),
         (cache.join("validate/factory/t1"), "eval_validate"),
@@ -251,6 +259,10 @@ fn a_sweep_takes_ended_sessions_build_output_and_idle_eval_trees_only() {
         gone.join("proj/src/main.rs"),
         gone.join("web/package.json"),
         gone.join("notes/target/readme.md"),
+        gone.join("research/notes.md"),
+        gone.join("research/cache/download/x.pdf"),
+        gone.join("loose/plan.md"),
+        gone.join("loose/example.com/m@v1.0.0/go.mod"),
         gone.join("fresh/node_modules/f.js"),
         live_dir.join("web/node_modules/a/index.js"),
         cache.join("grade/t1/tree/lib.rs"),
@@ -290,4 +302,32 @@ fn a_sweep_takes_ended_sessions_build_output_and_idle_eval_trees_only() {
     assert_eq!(deleted, [busy.join("target/t2")], "{report:#?}");
 
     hub.kill_session(&live.record.id).unwrap();
+}
+
+#[test]
+fn a_hub_on_a_custom_state_dir_leaves_a_sibling_projects_tree_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let custom = root.join("custom");
+    let state = custom.join("hub");
+    let cache = custom.join("projects/p1/evals/cache");
+    put(&cache, "target/t1/CACHEDIR.TAG", CACHEDIR_TAG);
+    put(&cache, "target/t1/debug/deps/lib", "x");
+    put(&cache, "validate/factory/t1/src/lib.rs", "x");
+    age(&cache, 3 * DAY);
+
+    flywheel_hub::install_crypto_provider();
+    let mut options = HubOptions::new(state.clone());
+    options.default_shell = vec!["/bin/sh".into()];
+    options.claude_config_dir = Some(root.join("claude-config"));
+    options.codex_home = Some(root.join("codex-home"));
+    options.flywheel_home =
+        flywheel_hub::paths::flywheel_home_of(&state, Some(&root.join("home/hub")));
+    assert_eq!(options.flywheel_home, None);
+    let hub: Arc<Hub> = support::open_hub(options);
+
+    let report = hub.sweep(true, false, "test");
+    assert!(report.deleted.is_empty(), "{report:#?}");
+    assert!(cache.join("target/t1/debug/deps/lib").exists());
+    assert!(cache.join("validate/factory/t1/src/lib.rs").exists());
 }

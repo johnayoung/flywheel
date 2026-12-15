@@ -97,7 +97,10 @@ pub(super) fn serve_cmd(
             return 2;
         }
     };
+    let flywheel_home =
+        crate::paths::flywheel_home_of(&state_dir, crate::paths::default_state_dir().as_deref());
     let mut options = HubOptions::new(state_dir);
+    options.flywheel_home = flywheel_home;
     options.scrollback_lines = effective.scrollback_lines;
     options.report_command = report_command();
     options.agent_resume = effective.agent_resume;

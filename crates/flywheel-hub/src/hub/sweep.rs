@@ -160,7 +160,7 @@ impl Hub {
             .iter()
             .map(|id| crate::reports::artifacts_dir(&self.options.state_dir, id))
             .collect();
-        let eval_caches = sweep::rebuild::eval_caches(&self.options.state_dir);
+        let eval_caches = sweep::rebuild::eval_caches(self.options.flywheel_home.as_deref());
         let mut report = sweep::survey(&Look {
             repos: &repos,
             folders: &folders,

@@ -262,8 +262,9 @@ enum HubCommand {
     /// one is kept; --keep PATH marks one kept.
     Sweep(crate::sweep_cli::SweepArgs),
     /// Sessions' artifacts dirs, which the hub never deletes on its own
-    /// (the build sweep takes only ended sessions' build output): ls (sizes, largest first, scratch share, live or removed), rm
-    /// (an operator's explicit delete; a live session's only --scratch).
+    /// (the build sweep takes only ended sessions' build output): ls
+    /// (sizes, largest first, scratch share, live or removed), rm (an
+    /// operator's explicit delete; a live session's only --scratch).
     Artifacts(crate::artifacts_cli::ArtifactsArgs),
     /// Review records: record a verdict on BASE..HEAD, ls them (by repo
     /// or commit), check that a range is covered by READY reviews (exit 1

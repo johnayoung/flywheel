@@ -28,6 +28,17 @@ pub fn default_state_dir() -> Option<PathBuf> {
     default_state_dir_from(flywheel_home.as_deref(), home.as_deref(), &cwd)
 }
 
+pub fn flywheel_home_of(state_dir: &Path, default_state_dir: Option<&Path>) -> Option<PathBuf> {
+    let default = default_state_dir?;
+    let same = state_dir == default
+        || matches!(
+            (fs::canonicalize(state_dir), fs::canonicalize(default)),
+            (Ok(a), Ok(b)) if a == b
+        );
+    same.then(|| default.parent().map(Path::to_path_buf))
+        .flatten()
+}
+
 pub fn legacy_state_dir_from(xdg_state_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     if let Some(xdg) = xdg_state_home.filter(|v| Path::new(v).is_absolute()) {
         return Some(Path::new(xdg).join("flywheel").join("hub"));
@@ -76,6 +87,21 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_flywheel_home_is_known_only_for_the_default_state_dir() {
+        let home = Path::new("/fw-home");
+        let default = home.join("hub");
+        assert_eq!(
+            flywheel_home_of(&default, Some(&default)),
+            Some(home.to_path_buf())
+        );
+        assert_eq!(
+            flywheel_home_of(Path::new("/elsewhere/hub"), Some(&default)),
+            None
+        );
+        assert_eq!(flywheel_home_of(&default, None), None);
+    }
 
     #[test]
     fn prefers_flywheel_home() {

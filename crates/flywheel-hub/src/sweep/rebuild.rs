@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 pub const EVAL_CACHE_LOCK: &str = "validate.lock";
 pub const SCRATCH_LEFTOVER_PREFIX: &str = ".scratch-wiped-";
 const MAX_DEPTH: usize = 8;
+const GO_MAX_DEPTH: usize = 16;
 
 fn is_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
@@ -33,10 +34,74 @@ pub fn kind_of(dir: &Path) -> Option<Kind> {
     if is_file(&dir.join("pyvenv.cfg")) {
         return Some(Kind::PythonVenv);
     }
-    if is_dir(&dir.join("cache").join("download")) {
+    if go_mod_cache(dir) {
         return Some(Kind::GoModules);
     }
     None
+}
+
+fn named(path: &Path, name: &str) -> bool {
+    path.file_name().is_some_and(|n| n == name)
+}
+
+fn entries(dir: &Path) -> Option<Vec<(PathBuf, bool)>> {
+    let read = std::fs::read_dir(dir).ok()?;
+    let mut out = Vec::new();
+    for entry in read {
+        let entry = entry.ok()?;
+        let dir = entry.file_type().ok()?.is_dir();
+        out.push((entry.path(), dir));
+    }
+    Some(out)
+}
+
+fn has_version_dir(dir: &Path, depth: usize) -> bool {
+    if depth > GO_MAX_DEPTH {
+        return false;
+    }
+    entries(dir).is_some_and(|children| {
+        children
+            .iter()
+            .filter(|(_, d)| *d)
+            .any(|(p, _)| named(p, "@v") || has_version_dir(p, depth + 1))
+    })
+}
+
+fn module_version(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.split_once('@'))
+        .is_some_and(|(name, version)| !name.is_empty() && !version.is_empty())
+}
+
+fn module_tree(dir: &Path, depth: usize) -> bool {
+    if depth > GO_MAX_DEPTH {
+        return false;
+    }
+    match entries(dir) {
+        Some(children) if !children.is_empty() => children
+            .iter()
+            .all(|(p, d)| *d && (module_version(p) || module_tree(p, depth + 1))),
+        _ => false,
+    }
+}
+
+fn go_mod_cache(dir: &Path) -> bool {
+    let download = dir.join("cache").join("download");
+    if !is_dir(&download) {
+        return false;
+    }
+    if named(dir, "mod") && dir.parent().is_some_and(|p| named(p, "pkg")) {
+        return true;
+    }
+    if !has_version_dir(&download, 0) {
+        return false;
+    }
+    entries(dir).is_some_and(|children| {
+        children
+            .iter()
+            .all(|(p, d)| *d && (named(p, "cache") || module_tree(p, 0)))
+    })
 }
 
 pub fn in_artifacts(root: &Path) -> Vec<(PathBuf, Kind)> {
@@ -103,11 +168,8 @@ pub fn in_eval_cache(cache: &Path) -> Vec<(PathBuf, Kind)> {
     found
 }
 
-pub fn eval_caches(state_dir: &Path) -> Vec<PathBuf> {
-    if state_dir.file_name().is_none_or(|n| n != "hub") {
-        return Vec::new();
-    }
-    let Some(home) = state_dir.parent() else {
+pub fn eval_caches(flywheel_home: Option<&Path>) -> Vec<PathBuf> {
+    let Some(home) = flywheel_home else {
         return Vec::new();
     };
     child_dirs(&home.join("projects"))

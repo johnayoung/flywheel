@@ -1283,9 +1283,11 @@ window.FwHubAttention = function (ctx) {
 
   const dockShut = new Set();
   let opener = null;
+  let openedAt = 0;
   document.addEventListener("click", (event) => {
     const row = event.target.closest && event.target.closest(".attention .attn-row[data-id]");
     opener = row && !row.closest("#decide, dialog") ? row : null;
+    openedAt = performance.now();
   }, true);
   let dockKeys = [];
   function dockItems(list, passed, starts, ends) {
@@ -1337,6 +1339,7 @@ window.FwHubAttention = function (ctx) {
     $("#decide-title").textContent = session ? session.name : "";
     morph($("#decide-body"), [el("ul", { className: "attn-list" }, items.map((i) => i.node()))]);
     if (flow) flow.claim(drawer);
+    if (opener && performance.now() - openedAt > 2000) opener = null;
     if (opener && document.activeElement === opener && opener.dataset.id === state.attached && flow) {
       opener = null;
       dockFocus();

@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use support::{
-    Fixture, Hub, Spawned, argv_of, confine, descendants_of, gone, new_session, project_repo,
-    sha256, signal, stat_of, wait_until, worker_under, write_script,
+    Fixture, Hub, Spawned, argv_of, confine, descendants_of, gone, new_session, project_id_of,
+    project_repo, seed_behind_store, sha256, signal, stat_of, store_versions, wait_until,
+    worker_under, write_script,
 };
 
 const SETTLE: Duration = Duration::from_secs(60);
@@ -37,6 +38,7 @@ fn spawn_terminal_worker(
     fx: &Fixture,
     spawned: &mut Spawned,
     cwd: &Path,
+    project: &Path,
     home: &Path,
     flywheel_home: &Path,
     log: &str,
@@ -56,7 +58,27 @@ fn spawn_terminal_worker(
         let argv = argv_of(pid);
         (argv.get(1).map(String::as_str) == Some("worker")).then_some(())
     });
+    wait_until("the terminal worker to migrate its store", SETTLE, || {
+        store_migrated(project).then_some(())
+    });
     pid
+}
+
+fn store_migrated(project: &Path) -> bool {
+    let Ok(db) = rusqlite::Connection::open_with_flags(
+        project.join("flywheel.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return false;
+    };
+    ["schema_version", "orchestrator_schema_version"]
+        .iter()
+        .all(|table| {
+            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .is_ok_and(|rows| rows > 0)
+        })
 }
 
 fn spawn_decoy(fx: &Fixture, spawned: &mut Spawned) -> (u32, u64) {
@@ -65,8 +87,16 @@ fn spawn_decoy(fx: &Fixture, spawned: &mut Spawned) -> (u32, u64) {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&flywheel_home).unwrap();
     let repo = fx.root.join("decoy-repo");
-    project_repo(&repo, &home, &flywheel_home);
-    let pid = spawn_terminal_worker(fx, spawned, &repo, &home, &flywheel_home, "decoy.log");
+    let project = project_repo(&repo, &home, &flywheel_home);
+    let pid = spawn_terminal_worker(
+        fx,
+        spawned,
+        &repo,
+        &project,
+        &home,
+        &flywheel_home,
+        "decoy.log",
+    );
     assert_eq!(argv_of(pid)[0], fx.install.join("fw").display().to_string());
     let (_, start, _) = stat_of(pid).unwrap();
     (pid, start)
@@ -173,6 +203,7 @@ fn dry_run_lists_exactly_the_drain_set_and_the_hub_pid() {
         &fx,
         &mut spawned,
         &terminal_repo,
+        &terminal_project,
         &fx.home,
         &fx.flywheel_home,
         "terminal.log",
@@ -234,6 +265,7 @@ fn a_worker_of_another_home_is_never_drained() {
         &fx,
         &mut spawned,
         &repo,
+        &project,
         &fx.home,
         &fx.flywheel_home,
         "terminal.log",
@@ -268,6 +300,7 @@ fn a_worker_of_another_home_is_never_drained() {
         &fx,
         &mut spawned,
         &repo,
+        &project,
         &fx.home,
         &fx.flywheel_home,
         "terminal-2.log",
@@ -459,13 +492,14 @@ fn a_stopped_worker_at_the_drain_timeout_fails_without_installing() {
     let fx = Fixture::new();
     let mut spawned = Spawned::default();
     let repo_a = fx.root.join("repo-a");
-    project_repo(&repo_a, &fx.home, &fx.flywheel_home);
+    let project_a = project_repo(&repo_a, &fx.home, &fx.flywheel_home);
     let repo_b = fx.root.join("repo-b");
-    project_repo(&repo_b, &fx.home, &fx.flywheel_home);
+    let project_b = project_repo(&repo_b, &fx.home, &fx.flywheel_home);
     let frozen = spawn_terminal_worker(
         &fx,
         &mut spawned,
         &repo_a,
+        &project_a,
         &fx.home,
         &fx.flywheel_home,
         "frozen.log",
@@ -474,6 +508,7 @@ fn a_stopped_worker_at_the_drain_timeout_fails_without_installing() {
         &fx,
         &mut spawned,
         &repo_b,
+        &project_b,
         &fx.home,
         &fx.flywheel_home,
         "other.log",
@@ -571,4 +606,68 @@ fn a_lingering_lease_is_reported_not_blocking() {
         ))),
         "{run:?}"
     );
+}
+
+#[test]
+fn a_store_a_draining_worker_migrates_is_planned_again_after_the_drain() {
+    let fx = Fixture::new();
+    let mut spawned = Spawned::default();
+    let repo = fx.root.join("repo");
+    let project = project_repo(&repo, &fx.home, &fx.flywheel_home);
+    let project_id = project_id_of(&project);
+    let db = project.join("flywheel.sqlite");
+    seed_behind_store(&db, &project_id);
+    let behind = store_versions(&db);
+
+    let dir = fx.root.join("migrating-worker");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ready = fx.control.join("migrating.ready");
+    let upgraded = fx.control.join("migrating.log");
+    std::fs::write(
+        dir.join("worker"),
+        format!(
+            "trap '\"{fw}\" db upgrade --project {project_id} > \"{log}\" 2>&1; exit 0' TERM\n\
+             : > \"{ready}\"\n\
+             while :; do sleep 1 & wait $!; done\n",
+            fw = fx.install.join("fw").display(),
+            log = upgraded.display(),
+            ready = ready.display(),
+        ),
+    )
+    .unwrap();
+    let mut command = Command::new("bash");
+    command
+        .args(["-c", "exec -a fw sh worker"])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    confine(&mut command, &fx.home, &fx.flywheel_home, &[]);
+    new_session(&mut command);
+    let worker = spawned.push(command.spawn().unwrap());
+    wait_until("the migrating worker to start", SETTLE, || {
+        (ready.exists() && argv_of(worker) == ["fw", "worker"]).then_some(())
+    });
+
+    let run = fx.run(&fx.checkout, &["--json"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    let summary = run.summary();
+    assert_eq!(summary["outcome"], "updated", "{run:?}");
+    assert_eq!(pids(&summary["drained"]), vec![u64::from(worker)]);
+    let migrated = store_versions(&db);
+    assert_ne!(migrated, behind);
+    assert_eq!(
+        migrated,
+        (
+            Some(i64::from(flywheel_core::store::CURRENT_SCHEMA_VERSION)),
+            Some(i64::from(
+                flywheel_orchestrator::claims::CURRENT_ORCH_SCHEMA_VERSION
+            ))
+        ),
+        "{}",
+        std::fs::read_to_string(&upgraded).unwrap_or_default()
+    );
+    let statuses = run.json_statuses();
+    assert_eq!(statuses[3], ("backup".to_owned(), "skipped".to_owned()));
+    assert_eq!(summary["backups"], serde_json::json!([]), "{summary}");
 }

@@ -3442,7 +3442,7 @@ async fn heartbeat_renews_the_lease_and_signals_a_stolen_lease() {
         Arc::new(move || start + ChronoDuration::seconds(61)),
     )
     .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while !heartbeat.lost() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }

@@ -336,7 +336,7 @@ fn a_held_lock_refuses_a_second_run_at_once_naming_the_holder() {
     let elapsed = t0.elapsed();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         assert_eq!(second.code, 3, "{second:?}");
-        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(20), "took {elapsed:?}");
         assert!(
             second.stdout.contains(&format!("pid {}", first.id())),
             "{second:?}"

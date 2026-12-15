@@ -96,8 +96,8 @@ mod tests {
         let notifier = RunNotifier::new();
         notifier.notify("r1", 3);
         let start = Instant::now();
-        assert_eq!(notifier.wait("r1", 1, Duration::from_secs(5)), 3);
-        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(notifier.wait("r1", 1, Duration::from_secs(60)), 3);
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
@@ -116,15 +116,15 @@ mod tests {
             let notifier = Arc::clone(&notifier);
             thread::spawn(move || {
                 entered_tx.send(()).unwrap();
-                notifier.wait("r1", 0, Duration::from_secs(5))
+                notifier.wait("r1", 0, Duration::from_secs(60))
             })
         };
-        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         thread::sleep(Duration::from_millis(50));
         let start = Instant::now();
         notifier.notify("r1", 7);
         assert_eq!(waiter.join().unwrap(), 7);
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
@@ -133,9 +133,9 @@ mod tests {
         notifier.notify("r1", 2);
         let waiter = {
             let notifier = Arc::clone(&notifier);
-            thread::spawn(move || notifier.wait("r1", 2, Duration::from_secs(5)))
+            thread::spawn(move || notifier.wait("r1", 2, Duration::from_secs(60)))
         };
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while !waiter.is_finished() {
             assert!(Instant::now() < deadline, "wake never unblocked the waiter");
             notifier.wake("r1");

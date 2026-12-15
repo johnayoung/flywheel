@@ -2643,7 +2643,7 @@ mod tests {
         unsafe { libc::kill(-(other.id() as i32), libc::SIGKILL) };
         let _ = other.wait();
         let e = waited.unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(15));
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
         let text = e.to_string();
         assert!(

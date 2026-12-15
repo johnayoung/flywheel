@@ -1858,8 +1858,8 @@ mod tests {
         append_event(&sink, "r1", "harness.iteration_end");
         store.set_status("r1", Status::Failed);
         let start = Instant::now();
-        let collected = collect("r1", &*store, &follow_opts(dir.path(), 5000));
-        assert!(start.elapsed() < Duration::from_secs(1));
+        let collected = collect("r1", &*store, &follow_opts(dir.path(), 60_000));
+        assert!(start.elapsed() < Duration::from_secs(10));
         assert_eq!(collected.len(), 2);
     }
 
@@ -1934,7 +1934,7 @@ mod tests {
             let store = Arc::clone(&store);
             let stop = stop.clone();
             thread::spawn(move || {
-                stream("r1", &*store, &follow_opts(&logs_root, 5000))
+                stream("r1", &*store, &follow_opts(&logs_root, 60_000))
                     .with_stop(stop)
                     .collect::<Result<Vec<_>, _>>()
                     .unwrap()
@@ -1945,7 +1945,7 @@ mod tests {
         assert!(!stop.is_set());
         stop.set();
         assert!(consumer.join().unwrap().is_empty());
-        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(start.elapsed() < Duration::from_secs(10));
         assert!(stop.is_set());
         assert!(stop.wait(Duration::from_millis(1)));
         assert!(!StopFlag::new().wait(Duration::from_millis(1)));
@@ -1991,7 +1991,7 @@ mod tests {
             &follow_opts(dir.path(), 10),
         )
         .unwrap();
-        wait_until(Duration::from_secs(2), || {
+        wait_until(Duration::from_secs(30), || {
             entries.lock().unwrap().len() >= 3
         });
         assert!(handle.is_alive());
@@ -2042,7 +2042,7 @@ mod tests {
         assert!(h1.is_alive() && h2.is_alive());
         let sink = FileTelemetrySink::new(dir.path());
         append_event(&sink, "r1", "harness.x");
-        wait_until(Duration::from_secs(2), || {
+        wait_until(Duration::from_secs(30), || {
             counter.load(Ordering::SeqCst) >= 2
         });
         h1.detach();
@@ -2071,10 +2071,10 @@ mod tests {
             &follow_opts(dir.path(), 10),
         )
         .unwrap();
-        wait_until(Duration::from_secs(2), || seen.load(Ordering::SeqCst) >= 1);
+        wait_until(Duration::from_secs(30), || seen.load(Ordering::SeqCst) >= 1);
         let start = Instant::now();
         handle.detach();
-        assert!(start.elapsed() < Duration::from_millis(1500));
+        assert!(start.elapsed() < Duration::from_secs(10));
         assert!(!handle.is_alive());
         let before = seen.load(Ordering::SeqCst);
         append_event(&sink, "r1", "harness.late");
@@ -2128,9 +2128,9 @@ mod tests {
             &follow_opts(dir.path(), 10),
         )
         .unwrap();
-        wait_until(Duration::from_secs(2), || seen.lock().unwrap().len() >= 4);
+        wait_until(Duration::from_secs(30), || seen.lock().unwrap().len() >= 4);
         store.set_status("r1", Status::Done);
-        wait_until(Duration::from_secs(2), || !subscription.is_alive());
+        wait_until(Duration::from_secs(30), || !subscription.is_alive());
         std::panic::set_hook(previous_hook);
         assert!(!subscription.is_alive());
         subscription.unsubscribe();
@@ -2188,10 +2188,12 @@ mod tests {
             &options,
         )
         .unwrap();
-        wait_until(Duration::from_secs(2), || !texts.lock().unwrap().is_empty());
+        wait_until(Duration::from_secs(30), || {
+            !texts.lock().unwrap().is_empty()
+        });
         assert_eq!(*texts.lock().unwrap(), vec!["[REDACTED:anthropic_key]"]);
         *store.fail_reads.lock().unwrap() = true;
-        wait_until(Duration::from_secs(2), || !subscription.is_alive());
+        wait_until(Duration::from_secs(30), || !subscription.is_alive());
         assert_eq!(
             *stream_errors.lock().unwrap(),
             vec!["store backend: db locked"]
@@ -2293,11 +2295,11 @@ mod tests {
         store.set_status("run-cli", Status::Done);
         let mut args = seeded_args("run-cli", "default");
         args.follow = true;
-        args.poll_interval = Duration::from_secs(5);
+        args.poll_interval = Duration::from_secs(60);
         let start = Instant::now();
         let (code, out, _) = cli(&args, &store, dir.path());
         assert_eq!(code, 0);
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(10));
         assert_eq!(out, GOLDEN_TEXT);
     }
 

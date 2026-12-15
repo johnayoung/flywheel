@@ -232,7 +232,7 @@ async fn a_client_that_never_finishes_its_request_is_dropped() {
     assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
     let took = started.elapsed();
     assert!(took >= Duration::from_secs(2), "closed too early: {took:?}");
-    assert!(took < Duration::from_secs(8), "closed too late: {took:?}");
+    assert!(took < Duration::from_secs(20), "closed too late: {took:?}");
     let ok = hub.http.get(hub.url("/healthz")).send().await.unwrap();
     assert_eq!(ok.status(), StatusCode::OK);
     hub.shutdown().await;

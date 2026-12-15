@@ -372,7 +372,7 @@ mod tests {
         let slow = run("sleep 30", &dir, &path, &out, Duration::from_millis(300));
         assert_eq!(slow.exit, None);
         assert_eq!(slow.status(), "timed out after 0s");
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(15));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

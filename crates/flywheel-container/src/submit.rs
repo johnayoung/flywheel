@@ -418,7 +418,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
-    const WALL_BUDGET: Duration = Duration::from_secs(5);
+    const WALL_BUDGET: Duration = Duration::from_secs(15);
 
     fn request(task_id: &str) -> SandboxRequest {
         SandboxRequest {

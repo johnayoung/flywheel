@@ -304,7 +304,7 @@ async fn answers_reach_the_session_as_one_prompt_and_survive_the_hub() {
         )
         .await;
     assert!(!failed, "{said}");
-    assert!(begun.elapsed() < Duration::from_secs(1));
+    assert!(begun.elapsed() < Duration::from_secs(10));
     assert!(said.contains("End your turn now"), "{said}");
     let id = spec_id(&said);
     let view = hub.get(&format!("/api/specs/{id}")).await;

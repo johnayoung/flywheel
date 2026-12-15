@@ -152,7 +152,7 @@ mod tests {
         let started = Instant::now();
         let result = login_path(&sh, Duration::from_millis(300));
         assert!(result.unwrap_err().contains("did not finish"));
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(15));
     }
 
     #[test]

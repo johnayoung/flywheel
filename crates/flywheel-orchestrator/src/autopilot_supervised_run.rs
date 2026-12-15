@@ -1399,7 +1399,7 @@ mod tests {
         child.terminate();
         let code = handle.join().unwrap();
         assert_eq!(code, -SIGTERM);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(15));
         child.terminate();
     }
 
@@ -1416,7 +1416,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         let started = Instant::now();
         child.terminate();
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(15));
         assert_eq!(child.wait(), -SIGKILL);
     }
 

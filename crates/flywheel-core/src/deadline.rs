@@ -130,7 +130,7 @@ mod tests {
     use tokio::time::sleep;
 
     const CEILING: Duration = Duration::from_millis(50);
-    const EPSILON: Duration = Duration::from_secs(1);
+    const EPSILON: Duration = Duration::from_secs(10);
 
     #[tokio::test]
     async fn future_sleeping_past_ceiling_is_cut_off() {

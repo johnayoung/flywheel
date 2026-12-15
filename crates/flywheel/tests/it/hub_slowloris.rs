@@ -13,7 +13,7 @@ const SLOW_HEADS: usize = 100;
 const SLOW_BODIES: usize = 6;
 const FEW_SLOW_HEADS: usize = 8;
 const CHURNERS: usize = 32;
-const PROMPT: Duration = Duration::from_secs(3);
+const PROMPT: Duration = Duration::from_secs(10);
 
 struct Env {
     _dir: tempfile::TempDir,

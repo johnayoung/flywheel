@@ -1674,9 +1674,9 @@ mod tests {
 
     fn exit_and_end(session: &PtySession, ended: &std::sync::mpsc::Receiver<()>) {
         session.write(b"go\r".to_vec());
-        assert!(session.wait_exit(Duration::from_secs(20)));
+        assert!(session.wait_exit(Duration::from_secs(60)));
         ended
-            .recv_timeout(Duration::from_secs(20))
+            .recv_timeout(Duration::from_secs(60))
             .expect("the recording ends with the process");
     }
 

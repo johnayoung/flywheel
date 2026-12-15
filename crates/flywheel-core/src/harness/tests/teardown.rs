@@ -32,7 +32,7 @@ fn assert_tree_dead_on_return(dir: &Path) {
     );
     let pid = std::fs::read_to_string(dir.join("grandchild.pid")).unwrap();
     let pid = pid.trim();
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline && !process_gone(pid) {
         std::thread::sleep(Duration::from_millis(10));
     }

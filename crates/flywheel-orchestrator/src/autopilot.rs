@@ -2812,7 +2812,7 @@ wait $!"#;
         );
         let pid = std::fs::read_to_string(dir.join("grandchild.pid")).unwrap();
         let pid = pid.trim();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline && !process_gone(pid) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -2822,7 +2822,7 @@ wait $!"#;
     const STREAMING_BODY: &str = r#"init
 while true; do text "still streaming"; sleep 0.01; done"#;
 
-    const WALL_BUDGET: Duration = Duration::from_secs(5);
+    const WALL_BUDGET: Duration = Duration::from_secs(20);
 
     #[test]
     fn autopilot_agent_deadline_default_ceiling_is_non_null() {

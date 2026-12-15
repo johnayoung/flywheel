@@ -127,10 +127,11 @@ window.FwHubFlywheel = function (ctx) {
     const seq = ++ui.seq;
     ui.loading = !ui.panel || ui.panel.folder !== folder;
     if (ui.loading) renderDrawer();
+    const hadEvals = Boolean(evals.now());
     try {
-      const panel = await readPanel(folder);
+      const [panel] = await Promise.all([readPanel(folder), evals.get().catch(() => null)]);
       if (seq !== ui.seq || ui.folder !== folder) return;
-      const same = ui.panel && ui.panel.folder === folder && !ui.error && content(ui.panel) === content(panel);
+      const same = hadEvals === Boolean(evals.now()) && ui.panel && ui.panel.folder === folder && !ui.error && content(ui.panel) === content(panel);
       ui.panel = panel;
       if (same) {
         stamp();
@@ -512,11 +513,11 @@ window.FwHubFlywheel = function (ctx) {
     render: () => renderDrawer(),
   });
 
-  const evals = window.FwHubEvals({
+  const evals = window.FwHubLazy.module("evals", () => window.FwHubEvals({
     el, icon, api, ago, section, via, pathOf, toast,
     copyText: (text) => (ctx.copyText ? ctx.copyText(text) : Promise.resolve(false)),
     focusTerminal: () => (ctx.focusTerminal ? ctx.focusTerminal() : undefined),
-  });
+  }));
 
   function unmetPrerequisites(panel, taskId) {
     const tasks = new Map(panel.phases.flatMap((p) => p.tasks).map((t) => [t.id, t]));
@@ -892,7 +893,7 @@ window.FwHubFlywheel = function (ctx) {
     if (panel.alerts.length) children.push(alertsSection(folder, panel.alerts));
     const autopilot = pilot.section(folder, panel);
     if (autopilot) children.push(autopilot);
-    const evalRuns = evals.section(folder, panel);
+    const evalRuns = evals.now() && evals.now().section(folder, panel);
     if (evalRuns) children.push(evalRuns);
     if (panel.live.length) {
       children.push(section("In flight", panel.live.length, el("ul", { className: "fw-list" }, panel.live.map(liveRow))));

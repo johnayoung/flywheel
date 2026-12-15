@@ -39,6 +39,32 @@ struct Fake {
     alone_violations: AtomicUsize,
     infra_once: Mutex<Vec<String>>,
     alone: Vec<String>,
+    pair: Option<Rendezvous>,
+}
+
+#[derive(Default)]
+struct Rendezvous {
+    arrived: Mutex<usize>,
+    changed: Condvar,
+    met: AtomicUsize,
+}
+
+impl Rendezvous {
+    fn arrive(&self) {
+        let mut arrived = self.arrived.lock().unwrap();
+        *arrived += 1;
+        if *arrived > 2 {
+            return;
+        }
+        self.changed.notify_all();
+        let (arrived, _) = self
+            .changed
+            .wait_timeout_while(arrived, std::time::Duration::from_secs(10), |n| *n < 2)
+            .unwrap();
+        if *arrived >= 2 {
+            self.met.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 impl CellRunner for Fake {
@@ -47,6 +73,9 @@ impl CellRunner for Fake {
         self.peak.fetch_max(now, Ordering::SeqCst);
         if self.alone.contains(&trial.task_id) && now != 1 {
             self.alone_violations.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(pair) = &self.pair {
+            pair.arrive();
         }
         std::thread::sleep(std::time::Duration::from_millis(30));
         let mut row = trial.clone();
@@ -119,6 +148,7 @@ fn fake(alone: &[&str], infra: &[String]) -> Arc<Fake> {
         alone_violations: AtomicUsize::new(0),
         infra_once: Mutex::new(infra.to_vec()),
         alone: alone.iter().map(|s| (*s).to_owned()).collect(),
+        pair: None,
     })
 }
 
@@ -185,12 +215,34 @@ fn every_cell_runs_within_the_parallelism_and_lone_oracles_run_alone() {
     let trials = store.trials("r").unwrap();
     assert!(trials.iter().all(|t| t.status() == TrialStatus::Done));
     assert!(runner.peak.load(Ordering::SeqCst) <= 3);
-    assert!(
-        runner.peak.load(Ordering::SeqCst) >= 2,
-        "it ran in parallel"
-    );
     assert_eq!(runner.alone_violations.load(Ordering::SeqCst), 0);
     assert_eq!(store.run("r").unwrap().status, RunStatus::Done);
+}
+
+#[test]
+fn parallel_safe_cells_run_concurrently() {
+    let m = manifest(vec![task("t1", true), task("t2", true)]);
+    let (store, priors) = setup(&m, 2);
+    let runner = Arc::new(Fake {
+        in_flight: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        alone_violations: AtomicUsize::new(0),
+        infra_once: Mutex::new(Vec::new()),
+        alone: Vec::new(),
+        pair: Some(Rendezvous::default()),
+    });
+    assert_eq!(
+        go(&store, &m, &priors, 3, None, Arc::clone(&runner)),
+        Stopped::Done
+    );
+    let pair = runner.pair.as_ref().unwrap();
+    assert_eq!(
+        pair.met.load(Ordering::SeqCst),
+        2,
+        "two cells were in flight at once"
+    );
+    assert!(runner.peak.load(Ordering::SeqCst) >= 2);
+    assert!(runner.peak.load(Ordering::SeqCst) <= 3);
 }
 
 #[test]

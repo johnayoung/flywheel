@@ -1034,6 +1034,10 @@ mod tests {
         }
 
         fn done(&self, task_id: &str, run_id: &str) {
+            self.done_at(task_id, run_id, Utc::now());
+        }
+
+        fn done_at(&self, task_id: &str, run_id: &str, at: chrono::DateTime<Utc>) {
             let mut lc = Lifecycle::new(task_id).with_run_id(run_id);
             for st in [
                 Status::Ready,
@@ -1041,7 +1045,7 @@ mod tests {
                 Status::Validating,
                 Status::Done,
             ] {
-                lc.transition_to(st, "", Some(Utc::now())).unwrap();
+                lc.transition_to(st, "", Some(at)).unwrap();
             }
             self.store.create_lifecycle(&lc).unwrap();
         }
@@ -1684,9 +1688,9 @@ mod tests {
     fn the_landed_receipt_is_read_from_the_latest_run_only() {
         let f = Fixture::new();
         f.task("01-phase", "t1", &[]);
-        f.done("t1", "run-a");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        f.done("t1", "run-b");
+        let first = Utc::now();
+        f.done_at("t1", "run-a", first);
+        f.done_at("t1", "run-b", first + chrono::Duration::seconds(1));
         f.landed_receipt("run-b");
         let (moved, logged) = f.sweep(armed_landing(&f, false));
         assert_eq!(moved.len(), 1, "{logged:?}");
@@ -1816,15 +1820,14 @@ mod tests {
 
         let f = Fixture::new();
         f.task("01-phase", "t1", &[]);
-        f.done("t1", "run-a");
+        f.done_at("t1", "run-a", t0);
         park(
             &f,
             "run-a",
             PARK_KIND_DIVERGENT_BASE,
             t0 + chrono::Duration::seconds(5),
         );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        f.done("t1", "run-b");
+        f.done_at("t1", "run-b", t0 + chrono::Duration::seconds(1));
         park(&f, "run-b", PARK_KIND_DIVERGENT_BASE, t0);
         f.claims
             .record_stop_event(

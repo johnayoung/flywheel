@@ -472,12 +472,12 @@ mod tests {
     #[test]
     fn absent_worktrees_dir_is_a_noop() {
         let (_dir, repo) = repo();
-        retention_sweep(
-            &repo,
-            &repo.join("nowhere"),
-            RETENTION_DAYS,
-            1_000_000_000.0,
-            &quiet,
-        );
+        let nowhere = repo.join("nowhere");
+        let messages = std::cell::RefCell::new(Vec::<String>::new());
+        let log = |m: &str| messages.borrow_mut().push(m.to_owned());
+        retention_sweep(&repo, &nowhere, RETENTION_DAYS, 1_000_000_000.0, &log);
+        assert!(!nowhere.exists());
+        assert!(messages.borrow().is_empty(), "{:?}", messages.borrow());
+        assert!(repo.join(".git").is_dir());
     }
 }

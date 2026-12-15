@@ -787,10 +787,12 @@ mod tests {
     use flywheel_agents::BoxFuture;
     use flywheel_agents::PermissionPolicy;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
 
     #[derive(Default)]
     struct ScriptedControl {
         injected: Mutex<Vec<String>>,
+        inject_attempts: Mutex<u32>,
         models: Mutex<Vec<Option<String>>>,
         interrupts: Mutex<u32>,
         usage_reads: Mutex<u32>,
@@ -844,6 +846,7 @@ mod tests {
 
         fn inject_message(&self, text: String) -> BoxFuture<'_, Result<(), AgentError>> {
             Box::pin(async move {
+                *self.inject_attempts.lock().unwrap() += 1;
                 if self.fail_inject {
                     return Err(AgentError::ControlRequest("inject rejected".into()));
                 }
@@ -911,6 +914,35 @@ mod tests {
 
     fn now() -> DateTime<Utc> {
         Utc::now()
+    }
+
+    fn ticking(inner: Clock) -> (Arc<AtomicUsize>, Clock) {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let counter = ticks.clone();
+        let clock: Clock = Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            inner()
+        });
+        (ticks, clock)
+    }
+
+    async fn wait_for(what: &str, condition: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    async fn wait_for_more_polls(ticks: &AtomicUsize, polls: usize) {
+        let target = ticks.load(Ordering::SeqCst) + polls;
+        wait_for("further watcher polls", || {
+            ticks.load(Ordering::SeqCst) >= target
+        })
+        .await;
     }
 
     fn watcher(store: &Arc<InMemoryStore>, emit: AuditEmit) -> ControlCommandWatcher {
@@ -1310,8 +1342,13 @@ mod tests {
         let control: Arc<dyn AgentControl> = Arc::new(ScriptedControl::default());
         let cancel = CancelHandle::new();
         let (stop_tx, stop_rx) = watch::channel(false);
-        let task = tokio::spawn(watcher(&store, emit).run(control, cancel.clone(), stop_rx));
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (ticks, clock) = ticking(utc_now_clock());
+        let task = tokio::spawn(watcher(&store, emit).with_clock(clock).run(
+            control,
+            cancel.clone(),
+            stop_rx,
+        ));
+        wait_for_more_polls(&ticks, 2).await;
         stop_tx.send(true).unwrap();
         let outcome = tokio::time::timeout(Duration::from_secs(2), task)
             .await
@@ -1368,7 +1405,10 @@ mod tests {
                 .with_context_poll_interval(Duration::ZERO)
                 .run(control, cancel, stop_rx),
         );
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        wait_for("two context readings", || {
+            readings.lock().unwrap().len() >= 2
+        })
+        .await;
         stop_tx.send(true).unwrap();
         task.await.unwrap();
         let readings = readings.lock().unwrap();
@@ -1388,14 +1428,20 @@ mod tests {
         let sink = readings.clone();
         let cancel = CancelHandle::new();
         let (stop_tx, stop_rx) = watch::channel(false);
+        let (ticks, clock) = ticking(utc_now_clock());
         let task = tokio::spawn(
             watcher(&store, emit)
+                .with_clock(clock)
                 .with_context_observer(Arc::new(move |reading| {
                     sink.lock().unwrap().push(reading.clone());
                 }))
                 .run(control, cancel, stop_rx),
         );
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        wait_for("the first context reading", || {
+            !readings.lock().unwrap().is_empty()
+        })
+        .await;
+        wait_for_more_polls(&ticks, 5).await;
         stop_tx.send(true).unwrap();
         task.await.unwrap();
         assert_eq!(readings.lock().unwrap().len(), 1);
@@ -1403,19 +1449,41 @@ mod tests {
 
     #[tokio::test]
     async fn context_usage_errors_and_panicking_observers_are_swallowed() {
-        let store = Arc::new(InMemoryStore::new());
-        let (_, emit) = audit();
-        let control: Arc<dyn AgentControl> = Arc::new(ScriptedControl::default());
-        let cancel = CancelHandle::new();
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let task = tokio::spawn(
-            watcher(&store, emit)
-                .with_context_observer(Arc::new(|_reading| panic!("observer exploded")))
-                .run(control, cancel, stop_rx),
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        stop_tx.send(true).unwrap();
-        assert_eq!(task.await.unwrap(), WatcherStop::Finished);
+        for usage in [None, Some(json!({"used_percentage": 42}))] {
+            let store = Arc::new(InMemoryStore::new());
+            let (_, emit) = audit();
+            let succeeds = usage.is_some();
+            let scripted = Arc::new(ScriptedControl {
+                usage,
+                ..ScriptedControl::default()
+            });
+            let control: Arc<dyn AgentControl> = scripted.clone();
+            let observed = Arc::new(AtomicUsize::new(0));
+            let counter = observed.clone();
+            let cancel = CancelHandle::new();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let task = tokio::spawn(
+                watcher(&store, emit)
+                    .with_context_poll_interval(Duration::ZERO)
+                    .with_context_observer(Arc::new(move |_reading| {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        panic!("observer exploded")
+                    }))
+                    .run(control, cancel, stop_rx),
+            );
+            wait_for("repeated context reads", || {
+                *scripted.usage_reads.lock().unwrap() >= 3
+            })
+            .await;
+            stop_tx.send(true).unwrap();
+            assert_eq!(task.await.unwrap(), WatcherStop::Finished);
+            let calls = observed.load(Ordering::SeqCst);
+            if succeeds {
+                assert!(calls >= 2, "{calls}");
+            } else {
+                assert_eq!(calls, 0);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1535,6 +1603,7 @@ mod tests {
             Some(100.0),
             clock(),
         );
+        let (ticks, clock) = ticking(clock);
         let cancel = CancelHandle::new();
         let (stop_tx, stop_rx) = watch::channel(false);
         let task = tokio::spawn(
@@ -1543,10 +1612,11 @@ mod tests {
                 .with_checkpoint_nudge(nudge)
                 .run(control, cancel, stop_rx),
         );
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        wait_for_more_polls(&ticks, 4).await;
         assert!(scripted.injected().is_empty());
         *seconds.lock().unwrap() = 50;
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        wait_for("the nudge injection", || !scripted.injected().is_empty()).await;
+        wait_for_more_polls(&ticks, 4).await;
         stop_tx.send(true).unwrap();
         task.await.unwrap();
         assert_eq!(scripted.injected(), vec![CHECKPOINT_NUDGE_PROMPT]);
@@ -1562,10 +1632,11 @@ mod tests {
     async fn failed_nudge_injection_emits_nothing_and_never_refires() {
         let store = Arc::new(InMemoryStore::new());
         let (log, emit) = audit();
-        let control: Arc<dyn AgentControl> = Arc::new(ScriptedControl {
+        let scripted = Arc::new(ScriptedControl {
             fail_inject: true,
             ..ScriptedControl::default()
         });
+        let control: Arc<dyn AgentControl> = scripted.clone();
         let clock: Clock = Arc::new(|| DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap());
         let nudge = CheckpointNudge::arm(
             Some(probe_returning(json!(0))),
@@ -1573,6 +1644,7 @@ mod tests {
             Some(10.0),
             clock(),
         );
+        let (ticks, clock) = ticking(clock);
         let cancel = CancelHandle::new();
         let (stop_tx, stop_rx) = watch::channel(false);
         let task = tokio::spawn(
@@ -1581,9 +1653,14 @@ mod tests {
                 .with_checkpoint_nudge(nudge)
                 .run(control, cancel, stop_rx),
         );
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        wait_for("the nudge injection attempt", || {
+            *scripted.inject_attempts.lock().unwrap() >= 1
+        })
+        .await;
+        wait_for_more_polls(&ticks, 5).await;
         stop_tx.send(true).unwrap();
         task.await.unwrap();
+        assert_eq!(*scripted.inject_attempts.lock().unwrap(), 1);
         assert!(kinds(&log).is_empty());
     }
 

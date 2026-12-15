@@ -55,7 +55,17 @@ textarea.attn-field { resize: vertical; min-height: 5.5rem; }
 .attn-review-said .attn-flag { color: var(--alert); }
 .attn-review-row.missing { border-color: var(--alert); }
 
+.attn-big-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .5rem; }
+.slab.attn-big { flex-direction: column; gap: .3rem; min-height: 3.4rem; padding: .75rem 1rem; font-size: 13px; letter-spacing: .12em; white-space: normal; text-align: center; position: relative; }
+.slab.attn-big b { font-weight: 700; }
+.slab.attn-big .sp-rec { margin: 0; font-size: 9px; color: inherit; opacity: .8; }
+.slab.attn-big .attn-key { position: absolute; top: .35rem; right: .4rem; border-color: currentColor; color: inherit; opacity: .55; }
+.slab.attn-big.ghost .sp-rec { color: var(--signal); opacity: 1; }
+.attn-open-session { display: none; }
+.needs-queue .attn-open-session { display: inline-flex; }
+
 @media (max-width: 760px) {
+  .slab.attn-big { min-height: 44px; }
   .pm-choice.attn-choice { min-height: 48px; }
   .attn-key { display: none; }
   .attn-flow { padding: .7rem .7rem .6rem; }

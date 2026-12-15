@@ -46,34 +46,33 @@ window.FwHubPwa = function () {
 };
 
 window.FwHubLazy = (() => {
-  const own = document.currentScript;
-  const build = own && new URL(own.src, location.href).searchParams.get("v");
+  const v = document.currentScript && new URL(document.currentScript.src, location.href).searchParams.get("v");
   const MODULES = { "needs-flow": ["needs-flow.css", "needs-flow.js"] };
   const loads = new Map();
-  const url = (file) => new URL(`/assets/${file}${build ? `?v=${encodeURIComponent(build)}` : ""}`, location.href).href;
-  const fetchOne = (file) =>
+  const url = (file) => new URL(`/assets/${file}${v ? `?v=${encodeURIComponent(v)}` : ""}`, location.href).href;
+  const one = (file) =>
     new Promise((resolve, reject) => {
-      const sheet = file.endsWith(".css");
-      const node = document.createElement(sheet ? "link" : "script");
-      if (sheet) node.rel = "stylesheet";
-      node[sheet ? "href" : "src"] = url(file);
-      node.onload = () => resolve();
+      const css = file.endsWith(".css");
+      const node = document.createElement(css ? "link" : "script");
+      if (css) node.rel = "stylesheet";
+      node[css ? "href" : "src"] = url(file);
+      node.onload = resolve;
       node.onerror = () => {
         node.remove();
         reject(new Error(`could not load ${file}`));
       };
       document.head.append(node);
     });
-
-  function load(name) {
-    if (!loads.has(name)) {
-      const files = MODULES[name];
-      const pending = files ? Promise.all(files.map(fetchOne)) : Promise.reject(new Error(`no module ${name}`));
-      pending.catch(() => loads.delete(name));
-      loads.set(name, pending);
-    }
+  const load = (name) => {
+    if (!loads.has(name))
+      loads.set(
+        name,
+        Promise.all(MODULES[name].map(one)).catch((error) => {
+          loads.delete(name);
+          throw error;
+        }),
+      );
     return loads.get(name);
-  }
-
+  };
   return { load, urls: () => Object.values(MODULES).flat().map(url) };
 })();

@@ -1,6 +1,6 @@
 "use strict";
 
-window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea }) {
+window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, startSuccessor, approveStart, startWhere }) {
   const INLINE = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*(?=\S)([\s\S]*?\S)\*\*|__(?=\S)([\s\S]*?\S)__(?!\w)|\*(?=[^\s*])([\s\S]*?[^\s*])\*(?!\*)|(?<![\w_])_(?=[^\s_])([\s\S]*?[^\s_])_(?![\w_])|\[([^\]\n]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"`*_])/g;
 
   function node(tag, className, kids) {
@@ -813,6 +813,27 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
     );
   }
 
+  function askBox(session, ask, parts) {
+    const asked = !!(ask.questions && ask.questions.length);
+    const approval = !asked && ask.kind !== "handoff" && (ask.hold === "awaiting_approval" || (ask.kind === "decide" && (ask.options || []).length === 2));
+    const recommended = (ask.recommendation || "").trim();
+    const shown = approval && (ask.options || []).some((o) => o.trim() === recommended);
+    return el(
+      "div",
+      { className: "attn-ask" },
+      parts.head,
+      parts.about,
+      parts.context,
+      asked || shown ? null : parts.rec,
+      parts.previous,
+      ask.command ? commandBlock(ask.command) : null,
+      parts.handoff,
+      approval ? approvalBox(session, ask) : null,
+      asked ? flowBox(session, ask) : parts.form(approval ? "Or say something else" : ""),
+      el("div", { className: "attn-options" }, approval ? null : parts.chips(), parts.later, asked ? openChip(session) : null),
+    );
+  }
+
   const claimed = new Map();
 
   function claim(container) {
@@ -834,10 +855,22 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
     if (target.classList.contains("attn-flow")) claimed.set(scope, target.dataset.id);
   }
 
-  function focusNext(anchor, sentAt) {
+  const sentAt = new Map();
+
+  function advance(session, anchor, many, close) {
+    sentAt.set(session.id, Date.now());
+    if (!anchor || !anchor.isConnected) return;
+    if (!anchor.closest("#decide")) return focusNext(anchor);
+    if (many > 1) return;
+    const next = document.getElementById("decide-next");
+    if (next.hidden) close();
+    else next.querySelector("button").click();
+  }
+
+  function focusNext(anchor) {
     const scope = anchor.closest(".attention");
     const card = anchor.closest(".attn-list > li");
-    if (!scope || !card) return false;
+    if (!scope || !card) return;
     const sent = (li) => {
       const stepper = li.querySelector(".attn-flow");
       const [, id, since] = stepper ? stepper.dataset.id.split(":") : [];
@@ -847,8 +880,128 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
     const at = waiting.indexOf(card);
     const to = [...waiting.slice(at + 1), ...waiting.slice(0, Math.max(0, at))].find((li) => li !== card && !sent(li));
     if (to) focusCard(scope, to);
-    return !!to;
+    else if (anchor.closest("#dlg-needs")) anchor.closest("dialog").close();
   }
 
-  return { flowBox, markdown, prune, commandBlock, approvalBox, claim, forget: (container) => claimed.delete(container), focusCard, focusNext };
+  function hold(row) {
+    const stepper = row.closest("#dlg-needs") && row.closest("li").querySelector(".attn-flow");
+    if (!stepper) return false;
+    stepper.focus({ preventScroll: true });
+    stepper.scrollIntoView({ block: "nearest" });
+    return true;
+  }
+
+  function openChip(session) {
+    return el("button", {
+      type: "button",
+      className: "chip attn-open-session",
+      textContent: "Open session",
+      title: `Open ${session.name}'s terminal`,
+      onclick: (event) => {
+        const sheet = event.currentTarget.closest("dialog");
+        if (sheet) sheet.close();
+        ctx.openSession(session.id);
+      },
+    });
+  }
+
+  async function dismiss(session, pending, button) {
+    const sure = await ctx.confirm({
+      kicker: "handoff",
+      title: `Dismiss ${session.name}'s handoff?`,
+      body: `The proposed session${pending.name ? ` "${pending.name}"` : ""} is not started and its prompt is dropped.`,
+      ok: "Dismiss",
+    });
+    if (!sure) return;
+    if (button) button.disabled = true;
+    try {
+      await ctx.api("DELETE", `/api/sessions/${encodeURIComponent(session.id)}/handoffs/${encodeURIComponent(pending.id)}`);
+      await ctx.refresh();
+    } catch (error) {
+      ctx.toast(`Not dismissed: ${error.message}`, { tone: "bad" });
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  function review(session, pending, start) {
+    const dialog = ctx.$("#dlg-successor");
+    if (!dialog) return;
+    dialog.querySelector(".sheet-kicker").textContent = start ? "start request" : "handoff";
+    ctx.$("#sc-title").textContent = start ? "Start the requested session" : "Start the new session";
+    const go = ctx.$("#sc-start");
+    go.title = start ? `Start it; ${session.name} is told` : "Start it here with this prompt; it continues the old session's work";
+    ctx.$("#sc-from").textContent = start
+      ? `${session.name} asks to start a ${pending.kind} session ${startWhere(session, pending)}`
+      : `${session.name} proposes${pending.reason ? `: ${pending.reason}` : " a new session"}`;
+    const name = ctx.$("#sc-name");
+    const text = ctx.$("#sc-text");
+    name.value = pending.name || "";
+    name.placeholder = start ? "" : `${session.name} 2`;
+    text.value = pending.prompt || "";
+    const size = () => {
+      ctx.$("#sc-size").textContent = `${text.value.length.toLocaleString()} chars`;
+    };
+    size();
+    text.oninput = size;
+    go.onclick = async () => {
+      const edits = { prompt: text.value, name: name.value.trim() };
+      if (!start && !edits.prompt.trim()) {
+        ctx.toast("The prompt is empty", { tone: "bad" });
+        return;
+      }
+      if (await (start ? approveStart(session, pending, edits, go) : startSuccessor(session, pending, edits, go))) dialog.close("ok");
+    };
+    dialog.showModal();
+    text.focus();
+    text.setSelectionRange(0, 0);
+    text.scrollTop = 0;
+  }
+
+  async function declineStart(session, pending, button) {
+    const sure = await ctx.confirm({
+      kicker: "start request",
+      title: `Decline ${session.name}'s request?`,
+      body: `The session${pending.name ? ` "${pending.name}"` : ""} is not started; ${session.name} is told.`,
+      ok: "Decline",
+    });
+    if (!sure) return;
+    if (button) button.disabled = true;
+    try {
+      await ctx.api("DELETE", `/api/sessions/${encodeURIComponent(session.id)}/starts/${encodeURIComponent(pending.id)}`);
+      await ctx.refresh();
+    } catch (error) {
+      ctx.toast(`Not declined: ${error.message}`, { tone: "bad" });
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  async function approveEnd(session, pending, target, button) {
+    if (button) button.disabled = true;
+    try {
+      await ctx.api("POST", `/api/sessions/${encodeURIComponent(session.id)}/ends/${encodeURIComponent(pending.id)}`, {});
+      ctx.toast(`${pending.replace ? "Replacing" : "Ending"} ${target} for ${session.name}`);
+      await ctx.refresh();
+    } catch (error) {
+      ctx.toast(`Not approved: ${error.message}`, { tone: "bad" });
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  async function declineEnd(session, pending, target, button) {
+    if (button) button.disabled = true;
+    try {
+      await ctx.api("DELETE", `/api/sessions/${encodeURIComponent(session.id)}/ends/${encodeURIComponent(pending.id)}`);
+      ctx.toast(`Declined; ${target} keeps running`);
+      await ctx.refresh();
+    } catch (error) {
+      ctx.toast(`Not declined: ${error.message}`, { tone: "bad" });
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  return { dismiss, review, declineStart, approveEnd, declineEnd, flowBox, markdown, prune, commandBlock, askBox, claim, forget: (container) => claimed.delete(container), focusCard, advance, answered: (id, since) => sentAt.get(id) >= since, hold, openChip };
 };

@@ -4,12 +4,12 @@ window.FwHubAttention = function (ctx) {
   const { $, el, morph, icon, age, state, workspaceById, agentStatus, openSession, flywheel, fanout } = ctx;
 
   function askOf(session, agent) {
-    const snap = ctx.telemetryOf ? ctx.telemetryOf(session.id) : null;
+    const snap = ctx.telemetryOf(session.id);
     return agent.state === "asking" && snap && snap.ask ? snap.ask : null;
   }
 
   function needLine(session, agent, ask) {
-    const snap = ctx.telemetryOf ? ctx.telemetryOf(session.id) : null;
+    const snap = ctx.telemetryOf(session.id);
     const said = (kind, rest) => [`${kind}: `, el("span", { className: "muted", textContent: rest || "" })];
     if (agent.status === "blocked") {
       if (snap && snap.blocked_tool) {
@@ -31,12 +31,12 @@ window.FwHubAttention = function (ctx) {
 
   function entries() {
     const out = [];
-    const graded = fanout ? fanout.candidateSessions() : new Set();
+    const graded = fanout.candidateSessions();
     for (const session of state.sessions) {
       const agent = agentStatus(session);
       if (!agent || (agent.status !== "blocked" && agent.status !== "done")) continue;
       if (agent.status === "done" && graded.has(session.id)) continue;
-      const snap = agent.status === "done" && ctx.telemetryOf ? ctx.telemetryOf(session.id) : null;
+      const snap = agent.status === "done" && ctx.telemetryOf(session.id);
       if (snap && snap.continued_by) continue;
       const ask = agent.status === "done" ? askOf(session, agent) : null;
       out.push({ session, agent, ask, level: agent.status === "blocked" ? 0 : ask ? 1 : 2 });
@@ -117,8 +117,7 @@ window.FwHubAttention = function (ctx) {
         specHolds = specs;
         previousByHold = previous;
         if (!changed) return;
-        if (ctx.rerender) ctx.rerender();
-        else render();
+        ctx.rerender();
       })
       .catch(() => {})
       .finally(() => {
@@ -160,8 +159,7 @@ window.FwHubAttention = function (ctx) {
     }
     holdsSig = "";
     holdsAt = 0;
-    if (ctx.rerender) ctx.rerender();
-    else render();
+    ctx.rerender();
   }
   const laterButton = (ids) =>
     el("button", { type: "button", className: "chip attn-later", textContent: "Later", title: "Snooze for an hour, on every device", onclick: () => snooze(ids) });
@@ -365,9 +363,8 @@ window.FwHubAttention = function (ctx) {
         return;
       }
       for (const key of drafts.keys()) if (key.startsWith(`${session.id}:`)) drafts.delete(key);
-      sentAt.set(session.id, Date.now());
       if (form && form.contains(document.activeElement)) document.activeElement.blur();
-      advance(form);
+      if (flow) flow.advance(session, form, dockKeys.length, () => closeDock(true));
       ctx.toast(result.result === "queued" ? `Queued for ${session.name}` : `Sent to ${session.name}`);
     } catch (error) {
       ctx.toast(`Not sent to ${session.name}: ${error.message}`, { tone: "bad" });
@@ -388,7 +385,7 @@ window.FwHubAttention = function (ctx) {
       try {
         next = await ctx.api("POST", url, body);
       } catch (error) {
-        if (error.status !== 409 || !ctx.confirm) throw error;
+        if (error.status !== 409) throw error;
         const sure = await ctx.confirm({
           kicker: "handoff",
           title: `${session.name} already has a running successor`,
@@ -400,7 +397,7 @@ window.FwHubAttention = function (ctx) {
       }
       handoffs.delete(session.id);
       ctx.toast(`Started ${next.name}, continuing ${session.name}`);
-      if (ctx.refresh) await ctx.refresh();
+      await ctx.refresh();
       openSession(next.id);
       return true;
     } catch (error) {
@@ -411,66 +408,6 @@ window.FwHubAttention = function (ctx) {
     }
   }
 
-  async function dismiss(session, pending, button) {
-    const sure = ctx.confirm
-      ? await ctx.confirm({
-          kicker: "handoff",
-          title: `Dismiss ${session.name}'s handoff?`,
-          body: `The proposed session${pending.name ? ` "${pending.name}"` : ""} is not started and its prompt is dropped.`,
-          ok: "Dismiss",
-        })
-      : true;
-    if (!sure) return;
-    if (button) button.disabled = true;
-    try {
-      await ctx.api("DELETE", `/api/sessions/${encodeURIComponent(session.id)}/handoffs/${encodeURIComponent(pending.id)}`);
-      if (ctx.refresh) await ctx.refresh();
-    } catch (error) {
-      ctx.toast(`Not dismissed: ${error.message}`, { tone: "bad" });
-    } finally {
-      if (button) button.disabled = false;
-    }
-  }
-
-  function sheet(kicker, title, startTitle) {
-    const dialog = $("#dlg-successor");
-    if (!dialog) return null;
-    dialog.querySelector(".sheet-kicker").textContent = kicker;
-    $("#sc-title").textContent = title;
-    $("#sc-start").title = startTitle;
-    return dialog;
-  }
-
-  function review(session, pending) {
-    const dialog = sheet("handoff", "Start the new session", "Start it here with this prompt; it continues the old session's work");
-    if (!dialog) return;
-    $("#sc-from").textContent = `${session.name} proposes${pending.reason ? `: ${pending.reason}` : " a new session"}`;
-    const name = $("#sc-name");
-    const text = $("#sc-text");
-    name.value = pending.name || "";
-    name.placeholder = `${session.name} 2`;
-    text.value = pending.prompt;
-    const size = () => {
-      $("#sc-size").textContent = `${text.value.length.toLocaleString()} chars`;
-    };
-    size();
-    text.oninput = size;
-    const start = $("#sc-start");
-    start.onclick = async () => {
-      const prompt = text.value;
-      if (!prompt.trim()) {
-        ctx.toast("The prompt is empty", { tone: "bad" });
-        return;
-      }
-      const started = await startSuccessor(session, pending, { prompt, name: name.value.trim() }, start);
-      if (started) dialog.close("ok");
-    };
-    dialog.showModal();
-    text.focus();
-    text.setSelectionRange(0, 0);
-    text.scrollTop = 0;
-  }
-
   async function approveStart(session, pending, edits, button) {
     if (button) button.disabled = true;
     try {
@@ -479,7 +416,7 @@ window.FwHubAttention = function (ctx) {
       if (edits && edits.name && edits.name !== (pending.name || "")) body.name = edits.name;
       const next = await ctx.api("POST", `/api/sessions/${encodeURIComponent(session.id)}/starts/${encodeURIComponent(pending.id)}`, body);
       ctx.toast(`Started ${next.name} for ${session.name}`);
-      if (ctx.refresh) await ctx.refresh();
+      await ctx.refresh();
       return true;
     } catch (error) {
       ctx.toast(`Not started: ${error.message}`, { tone: "bad" });
@@ -489,26 +426,16 @@ window.FwHubAttention = function (ctx) {
     }
   }
 
-  async function declineStart(session, pending, button) {
-    const sure = ctx.confirm
-      ? await ctx.confirm({
-          kicker: "start request",
-          title: `Decline ${session.name}'s request?`,
-          body: `The session${pending.name ? ` "${pending.name}"` : ""} is not started; ${session.name} is told.`,
-          ok: "Decline",
-        })
-      : true;
-    if (!sure) return;
-    if (button) button.disabled = true;
-    try {
-      await ctx.api("DELETE", `/api/sessions/${encodeURIComponent(session.id)}/starts/${encodeURIComponent(pending.id)}`);
-      if (ctx.refresh) await ctx.refresh();
-    } catch (error) {
-      ctx.toast(`Not declined: ${error.message}`, { tone: "bad" });
-    } finally {
-      if (button) button.disabled = false;
-    }
-  }
+  const later = (name) => (...args) =>
+    (flow ? Promise.resolve(flow) : window.FwHubLazy.load("needs-flow").then(needsFlow)).then(
+      (module) => module[name](...args),
+      (error) => ctx.toast(`Not done: ${error.message}`, { tone: "bad" }),
+    );
+  const dismiss = later("dismiss");
+  const review = later("review");
+  const declineStart = later("declineStart");
+  const approveEnd = later("approveEnd");
+  const declineEnd = later("declineEnd");
 
   function startWhere(session, pending) {
     const dir = (path) => String(path || "").split("/").filter(Boolean).pop() || path;
@@ -516,31 +443,6 @@ window.FwHubAttention = function (ctx) {
     if (pending.worktree) bits.push(`new worktree ${pending.worktree.task}`);
     if (pending.launch && pending.launch.model) bits.push(pending.launch.model);
     return bits.join(", ");
-  }
-
-  function reviewStart(session, pending) {
-    const dialog = sheet("start request", "Start the requested session", `Start it; ${session.name} is told`);
-    if (!dialog) return;
-    $("#sc-from").textContent = `${session.name} asks to start a ${pending.kind} session ${startWhere(session, pending)}`;
-    const name = $("#sc-name");
-    const text = $("#sc-text");
-    name.value = pending.name || "";
-    name.placeholder = "";
-    text.value = pending.prompt || "";
-    const size = () => {
-      $("#sc-size").textContent = `${text.value.length.toLocaleString()} chars`;
-    };
-    size();
-    text.oninput = size;
-    const start = $("#sc-start");
-    start.onclick = async () => {
-      const started = await approveStart(session, pending, { prompt: text.value, name: name.value.trim() }, start);
-      if (started) dialog.close("ok");
-    };
-    dialog.showModal();
-    text.focus();
-    text.setSelectionRange(0, 0);
-    text.scrollTop = 0;
   }
 
   function startRow({ session, start: pending }) {
@@ -609,7 +511,7 @@ window.FwHubAttention = function (ctx) {
             className: "slab ghost attn-review",
             textContent: "Review",
             title: "Read and edit the whole prompt and the name, then start",
-            onclick: () => reviewStart(session, pending),
+            onclick: () => review(session, pending, true),
           }),
           start,
         ),
@@ -679,7 +581,7 @@ window.FwHubAttention = function (ctx) {
           type: "button",
           className: "attn-row asking",
           title: "Answer in the Specs view",
-          onclick: () => ctx.openSpec && ctx.openSpec(id),
+          onclick: () => ctx.openSpec(id),
         },
         el("span", { className: "glyph count", textContent: Number.isFinite(open) ? String(open) : "?" }),
         el(
@@ -707,15 +609,13 @@ window.FwHubAttention = function (ctx) {
       textContent: "Withdraw",
       title: "No further task starts; the files of its unlanded tasks are removed",
       onclick: async () => {
-        const sure = ctx.confirm
-          ? await ctx.confirm({
-              kicker: "withdraw",
-              title: `Withdraw the build of ${h.cause}?`,
-              body: "No further task starts and the files of its unlanded tasks are removed. What landed stays.",
-              ok: "Withdraw",
-              tone: "plain",
-            })
-          : true;
+        const sure = await ctx.confirm({
+          kicker: "withdraw",
+          title: `Withdraw the build of ${h.cause}?`,
+          body: "No further task starts and the files of its unlanded tasks are removed. What landed stays.",
+          ok: "Withdraw",
+          tone: "plain",
+        });
         if (sure) answerCred(h, "withdraw", withdraw);
       },
     });
@@ -735,7 +635,7 @@ window.FwHubAttention = function (ctx) {
           type: "button",
           className: "attn-row handoff",
           title: side ? `${h.cause}: open Needs you to retry or withdraw` : "Open the spec",
-          onclick: () => (side ? openQueue() : ctx.openSpec && ctx.openSpec(id)),
+          onclick: () => (side ? openQueue() : ctx.openSpec(id)),
         },
         el("span", { className: "glyph count", textContent: "!" }),
         el(
@@ -829,14 +729,12 @@ window.FwHubAttention = function (ctx) {
 
   async function answerLease(h, resource, answer, button) {
     if (answer === "release") {
-      const sure = ctx.confirm
-        ? await ctx.confirm({
-            kicker: "lease",
-            title: `Release ${resource}?`,
-            body: "This breaks the lease and sends SIGTERM to its holder's process group: the run holding it stops, and the next in line gets it.",
-            ok: "Release",
-          })
-        : true;
+      const sure = await ctx.confirm({
+        kicker: "lease",
+        title: `Release ${resource}?`,
+        body: "This breaks the lease and sends SIGTERM to its holder's process group: the run holding it stops, and the next in line gets it.",
+        ok: "Release",
+      });
       if (!sure) return;
     }
     if (button) button.disabled = true;
@@ -859,32 +757,6 @@ window.FwHubAttention = function (ctx) {
     start_policy_ask: "its start policy asks you",
     both: "not its owner; its start policy asks you",
   };
-
-  async function approveEnd(session, pending, target, button) {
-    if (button) button.disabled = true;
-    try {
-      await ctx.api("POST", `/api/sessions/${encodeURIComponent(session.id)}/ends/${encodeURIComponent(pending.id)}`, {});
-      ctx.toast(`${pending.replace ? "Replacing" : "Ending"} ${target} for ${session.name}`);
-      if (ctx.refresh) await ctx.refresh();
-    } catch (error) {
-      ctx.toast(`Not approved: ${error.message}`, { tone: "bad" });
-    } finally {
-      if (button) button.disabled = false;
-    }
-  }
-
-  async function declineEnd(session, pending, target, button) {
-    if (button) button.disabled = true;
-    try {
-      await ctx.api("DELETE", `/api/sessions/${encodeURIComponent(session.id)}/ends/${encodeURIComponent(pending.id)}`);
-      ctx.toast(`Declined; ${target} keeps running`);
-      if (ctx.refresh) await ctx.refresh();
-    } catch (error) {
-      ctx.toast(`Not declined: ${error.message}`, { tone: "bad" });
-    } finally {
-      if (button) button.disabled = false;
-    }
-  }
 
   function endRow({ session, end: pending }) {
     const workspace = workspaceById(session.workspace_id);
@@ -1047,7 +919,7 @@ window.FwHubAttention = function (ctx) {
     return el("div", { className: "attn-handoff attn-reply" }, area, start);
   }
 
-  const redraw = () => (ctx.rerender ? ctx.rerender() : render());
+  const redraw = () => ctx.rerender();
   const contextOpen = new Set();
   let flow = null;
   let flowFailed = false;
@@ -1055,7 +927,7 @@ window.FwHubAttention = function (ctx) {
   function needsFlow() {
     if (flow) return flow;
     if (window.FwHubNeedsFlow) {
-      flow = window.FwHubNeedsFlow({ el, ctx, reply, drafts, redraw, replyArea });
+      flow = window.FwHubNeedsFlow({ el, ctx, reply, drafts, redraw, replyArea, startSuccessor, approveStart, startWhere });
       return flow;
     }
     if (!flowFailed && !flowLoading && window.FwHubLazy) {
@@ -1128,22 +1000,29 @@ window.FwHubAttention = function (ctx) {
   function askBox(session, ask) {
     if (mode === "side") return null;
     const typed = needsFlow();
-    const asked = !!(ask.questions && ask.questions.length) && !flowFailed;
-    const approval = !!typed && !asked && ask.kind !== "handoff" && (ask.hold === "awaiting_approval" || (ask.kind === "decide" && (ask.options || []).length === 2));
     const id = `ask:${session.id}:${ask.since}`;
+    const key = `${session.id}:${ask.since}`;
     const recommended = (ask.recommendation || "").trim();
-    const pending = !typed && !flowFailed;
-    const shownRec = approval && (ask.options || []).some((o) => o.trim() === recommended);
-    const field = replyArea({
-      placeholder: asked ? "Add a note (optional)" : ask.kind === "run" ? "Paste the output, or reply" : approval ? "Or say something else" : "Reply",
-      "aria-label": `Reply to ${session.name}`,
-      className: ask.kind === "run" ? "mono" : "",
-      value: drafts.get(`${session.id}:${ask.since}`) || "",
-      oninput: (event) => drafts.set(`${session.id}:${ask.since}`, event.target.value),
-    });
-    const form = asked
-      ? null
-      : el(
+    const previous = previousByHold.get(id);
+    const about = ask.about && state.sessions.find((s) => s.id === ask.about || s.name === ask.about);
+    const parts = {
+      head: el("div", { className: "attn-question md" }, markdown(ask.text)),
+      about: ask.about
+        ? el("p", { className: "attn-about" }, "about ", about ? el("button", { type: "button", className: "attn-about-link", textContent: about.name, title: `Open ${about.name}`, onclick: () => openSession(about.id) }) : el("b", { textContent: ask.about }))
+        : null,
+      context: ask.context ? contextBox(id, ask.context) : null,
+      rec: recommended ? el("p", { className: "attn-rec" }, "Recommended: ", el("b", { textContent: recommended })) : null,
+      previous: previousLine(previous, () => reply(session, previous.answer)),
+      handoff: ask.kind === "handoff" && ask.prompt ? handoffBox(session, ask) : null,
+      form: (placeholder) => {
+        const field = replyArea({
+          placeholder: placeholder || (ask.kind === "run" ? "Paste the output, or reply" : "Reply"),
+          "aria-label": `Reply to ${session.name}`,
+          className: ask.kind === "run" ? "mono" : "",
+          value: drafts.get(key) || "",
+          oninput: (event) => drafts.set(key, event.target.value),
+        });
+        return el(
           "form",
           {
             className: "attn-reply",
@@ -1157,64 +1036,39 @@ window.FwHubAttention = function (ctx) {
           field,
           el("button", { type: "submit", className: "slab attn-send", textContent: "Send", title: "Send the reply (Enter; Shift+Enter for a new line)" }),
         );
-    const aboutSession = ask.about
-      ? state.sessions.find((s) => s.id === ask.about || s.name === ask.about)
-      : null;
-    return box("attn-ask",
-      el("div", { className: "attn-question md" }, markdown(ask.text)),
-      ask.about
-        ? el(
-            "p",
-            { className: "attn-about" },
-            "about ",
-            aboutSession
-              ? el("button", {
-                  type: "button",
-                  className: "attn-about-link",
-                  textContent: aboutSession.name,
-                  title: `Open ${aboutSession.name}`,
-                  onclick: () => openSession(aboutSession.id),
-                })
-              : el("b", { textContent: ask.about }),
-          )
-        : null,
-      ask.context ? contextBox(id, ask.context) : null,
-      recommended && !asked && !shownRec && !pending ? el("p", { className: "attn-rec" }, "Recommended: ", el("b", { textContent: recommended })) : null,
-      (() => {
-        const previous = previousByHold.get(id);
-        return previousLine(previous, () => reply(session, previous.answer));
-      })(),
-      ask.command ? (typed ? typed.commandBlock(ask.command) : el("div", { className: "attn-cmd" }, el("pre", { textContent: ask.command }))) : null,
-      ask.kind === "handoff" && ask.prompt ? handoffBox(session, ask) : null,
-      approval ? typed.approvalBox(session, ask) : null,
-      asked ? (typed ? typed.flowBox(session, ask) : plainQuestions(ask)) : null,
-      flowFailed && ask.questions && ask.questions.length ? plainQuestions(ask) : null,
-      form,
-      el(
-        "div",
-        { className: "attn-options" },
-        approval || pending
-          ? null
-          : (ask.options || []).map((option) =>
-              el("button", {
-                type: "button",
-                className: `chip attn-option${recommended && option.trim() === recommended ? " recommended" : ""}`,
-                textContent: option,
-                title: `Reply "${option}"`,
-                onclick: (event) => reply(session, option, event.currentTarget.closest(".attn-ask")),
-              }),
-            ),
-        laterButton([id]),
-        asked && rootNow === queueBody
-          ? el("button", { type: "button", className: "chip attn-open-session", textContent: "Open session", title: `Open ${session.name}'s terminal`, onclick: () => openFromSheet(session.id) })
-          : null,
-      ),
+      },
+      chips: () =>
+        (ask.options || []).map((option) =>
+          el("button", {
+            type: "button",
+            className: `chip attn-option${recommended && option.trim() === recommended ? " recommended" : ""}`,
+            textContent: option,
+            title: `Reply "${option}"`,
+            onclick: (event) => reply(session, option, event.currentTarget.closest(".attn-ask")),
+          }),
+        ),
+      later: laterButton([id]),
+    };
+    if (typed) return typed.askBox(session, ask, parts);
+    const asked = ask.questions && ask.questions.length;
+    return box(
+      "attn-ask",
+      parts.head,
+      parts.about,
+      parts.context,
+      flowFailed ? parts.rec : null,
+      parts.previous,
+      ask.command ? el("div", { className: "attn-cmd" }, el("pre", { textContent: ask.command })) : null,
+      parts.handoff,
+      asked ? plainQuestions(ask) : null,
+      asked && !flowFailed ? null : parts.form(),
+      el("div", { className: "attn-options" }, flowFailed ? parts.chips() : null, parts.later),
     );
   }
 
   function row({ session, agent, ask }) {
     const active = state.attached === session.id;
-    const look = ctx.statusLook ? ctx.statusLook(session) : { dot: ask ? "asking" : agent.state };
+    const look = ctx.statusLook(session);
     return el(
       "li",
       { dataset: { id: `need:${session.id}` } },
@@ -1225,20 +1079,11 @@ window.FwHubAttention = function (ctx) {
           className: `attn-row ${ask ? "asking" : agent.state}${active ? " active" : ""}`,
           dataset: { id: session.id },
           "aria-current": active ? "true" : undefined,
-          onclick: (event) => {
-            const card = event.currentTarget.closest("li");
-            const stepper = queueSheet.contains(card) && card.querySelector(".attn-flow");
-            if (stepper) {
-              stepper.focus({ preventScroll: true });
-              stepper.scrollIntoView({ block: "nearest" });
-              return;
-            }
-            openSession(session.id);
-          },
-          onmouseenter: (event) => ctx.inspect && ctx.inspect.hover(session.id, event.currentTarget),
-          onmouseleave: () => ctx.inspect && ctx.inspect.leave(),
+          onclick: (event) => (flow && flow.hold(event.currentTarget)) || openSession(session.id),
+          onmouseenter: (event) => ctx.inspect.hover(session.id, event.currentTarget),
+          onmouseleave: () => ctx.inspect.leave(),
           onkeydown: (event) => {
-            if ((event.key === "i" || event.key === "I") && ctx.inspect) {
+            if ((event.key === "i" || event.key === "I")) {
               event.preventDefault();
               ctx.inspect.toggle(session.id, event.currentTarget);
             }
@@ -1278,8 +1123,7 @@ window.FwHubAttention = function (ctx) {
           title: finishedOpen ? "Fold the finished turns" : `Finished, not looked at yet: ${names}`,
           onclick: () => {
             finishedOpen = !finishedOpen;
-            if (ctx.rerender) ctx.rerender();
-            else render();
+            ctx.rerender();
           },
         },
         el("span", { className: "dot agent-done", "aria-hidden": "true" }),
@@ -1333,8 +1177,7 @@ window.FwHubAttention = function (ctx) {
     setTimeout(() => {
       if (held && !typing()) {
         held = false;
-        if (ctx.rerender) ctx.rerender();
-        else render();
+        ctx.rerender();
       }
     }, 0);
   });
@@ -1356,8 +1199,8 @@ window.FwHubAttention = function (ctx) {
         ...allEnds.map((e) => e.end.id),
         ...state.sessions.flatMap((s) => ((s.leases && s.leases.stuck) || []).map((x) => x.lease.id)),
         ...state.sessions.flatMap((s) => s.lapsed || []),
-        flywheel ? flywheel.attention().length : 0,
-        ctx.specSignature ? ctx.specSignature() : "",
+        flywheel.attention().length,
+        ctx.specSignature(),
       ].join(","),
     );
     const inGroup = grouped();
@@ -1372,16 +1215,15 @@ window.FwHubAttention = function (ctx) {
     shown = new Set(list.map((e) => e.session.id));
     for (const g of groups) for (const h of g.holds) if (h.session && !/^(start|end):/.test(h.id)) shown.add(h.session);
     pendingCount = leaseHolds.length + passed.length + starts.length + ends.length + groups.reduce((n, g) => n + g.holds.filter((h) => /^(start|end):/.test(h.id)).length, 0);
-    const loop = flywheel ? flywheel.attention() : [];
-    const graded = fanout ? fanout.attention() : [];
-    const queues = ctx.queue ? ctx.queue().attention() : [];
+    const loop = flywheel.attention();
+    const graded = fanout.attention();
+    const queues = ctx.queue().attention();
     const any = leaseHolds.length || specHolds.length || groups.length || list.length || passed.length || starts.length || ends.length || loop.length || graded.length || queues.length || snoozedHolds.length;
     const roots = [[$("#attention"), "side"], [$("#empty-attention"), "queue"]];
     if (queueSheet.open) roots.push([queueBody, "queue"]);
     for (const [root, as] of roots) {
       if (!root) continue;
       mode = as;
-      rootNow = root;
       root.hidden = !any && as === "side";
       morph(
         root,
@@ -1392,7 +1234,6 @@ window.FwHubAttention = function (ctx) {
             : [],
       );
     }
-    rootNow = null;
     if (flow && queueSheet.open) flow.claim(queueBody);
     const asked = new Set(list.filter((e) => e.ask).map((e) => `${e.session.id}:${e.ask.since}`));
     if (flow) flow.prune(asked);
@@ -1401,28 +1242,6 @@ window.FwHubAttention = function (ctx) {
     mode = "side";
   }
 
-  let rootNow = null;
-  const sentAt = new Map();
-  let lastDock = null;
-  const answeredHere = (e) => e.ask && sentAt.get(e.session.id) >= e.ask.since;
-
-  function openFromSheet(id) {
-    if (queueSheet.open) queueSheet.close();
-    openSession(id);
-  }
-
-  function advance(anchor) {
-    if (!anchor || !anchor.isConnected) return;
-    const drawer = $("#decide");
-    if (drawer && drawer.contains(anchor)) {
-      if (dockKeys.length > 1 || !lastDock) return;
-      const next = nextUp(lastDock.list, lastDock.passed, lastDock.starts, lastDock.ends);
-      if (next.first) openSession(next.first.session.id);
-      else closeDock(true);
-      return;
-    }
-    if (flow && !flow.focusNext(anchor, sentAt) && queueSheet.contains(anchor)) queueSheet.close();
-  }
 
   const dockShut = new Set();
   let dockKeys = [];
@@ -1440,7 +1259,7 @@ window.FwHubAttention = function (ctx) {
   function nextUp(list, passed, starts, ends) {
     const id = state.attached;
     const waiting = [
-      ...list.filter((e) => e.level < 2 && !answeredHere(e)).map((e) => ({ session: e.session, what: e.ask ? e.ask.text : needText(e) })),
+      ...list.filter((e) => e.level < 2 && !(flow && e.ask && flow.answered(e.session.id, e.ask.since))).map((e) => ({ session: e.session, what: e.ask ? e.ask.text : needText(e) })),
       ...passed.map((e) => ({ session: e.session, what: "hand off to a new session" })),
       ...starts.map((e) => ({ session: e.session, what: `start ${e.start.name || "a session"}` })),
       ...ends.map((e) => ({ session: e.session, what: `end ${e.end.name || "a session"}` })),
@@ -1449,7 +1268,7 @@ window.FwHubAttention = function (ctx) {
   }
 
   const needText = (e) => {
-    const snap = ctx.telemetryOf ? ctx.telemetryOf(e.session.id) : null;
+    const snap = ctx.telemetryOf(e.session.id);
     return snap && snap.blocked_tool ? `permission: ${snap.blocked_tool}` : e.agent.detail || "waits on you";
   };
 
@@ -1457,7 +1276,6 @@ window.FwHubAttention = function (ctx) {
     const drawer = $("#decide");
     if (!drawer) return;
     const items = dockItems(list, passed, starts, ends);
-    lastDock = { list, passed, starts, ends };
     const pill = $("#decide-toggle");
     pill.hidden = !items.length;
     $("#decide-count").textContent = items.length > 1 ? String(items.length) : "";
@@ -1495,11 +1313,10 @@ window.FwHubAttention = function (ctx) {
   function openDock() {
     const drawer = $("#decide");
     if (!drawer) return;
-    if (ctx.onOpen) ctx.onOpen();
+    ctx.onOpen();
     for (const key of dockKeys) dockShut.delete(key);
     drawer.hidden = false;
-    if (ctx.rerender) ctx.rerender();
-    else render();
+    ctx.rerender();
     drawer.focus({ preventScroll: true });
   }
 
@@ -1510,7 +1327,7 @@ window.FwHubAttention = function (ctx) {
     drawer.hidden = true;
     if (flow) flow.forget(drawer);
     $("#decide-toggle").setAttribute("aria-pressed", "false");
-    if (ctx.focusTerminal && drawer.contains(document.activeElement)) ctx.focusTerminal();
+    if (drawer.contains(document.activeElement)) ctx.focusTerminal();
   }
 
   function toggleDock() {
@@ -1537,17 +1354,15 @@ window.FwHubAttention = function (ctx) {
   queueSheet.addEventListener("click", (event) => {
     if (event.target === queueSheet) return queueSheet.close();
     const opened = event.target.closest && event.target.closest('.attn-row[data-id]:not([data-id=""])');
-    const card = opened && opened.closest("li");
-    if (opened && !(card && card.querySelector(".attn-flow"))) setTimeout(() => queueSheet.close(), 0);
+    if (opened && !opened.closest("li").querySelector(".attn-flow")) setTimeout(() => queueSheet.close(), 0);
   });
 
   function openQueue() {
-    if (ctx.onOpen) ctx.onOpen();
+    ctx.onOpen();
     document.body.classList.remove("side-open");
     if (!queueSheet.open) queueSheet.showModal();
     if (flow) flow.forget(queueBody);
-    if (ctx.rerender) ctx.rerender();
-    else render();
+    ctx.rerender();
     const card = queueBody.querySelector(".attn-list > li");
     if (card && flow) flow.focusCard(queueBody, card);
     else if (card && card.querySelector("button")) card.querySelector("button").focus({ preventScroll: true });
@@ -1634,9 +1449,7 @@ window.FwHubAttention = function (ctx) {
 
   setInterval(() => {
     if (document.visibilityState === "visible" && !$("#attention").hidden) {
-      if (ctx.tick) ctx.tick();
-      else if (ctx.rerender) ctx.rerender();
-      else render();
+      ctx.tick();
     }
   }, 30000);
 

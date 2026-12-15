@@ -122,7 +122,21 @@ try {
     `decision record: 2 approved in one batch (${JSON.stringify(kept.map((d) => [d.answer, d.batch, d.by]))})`);
   await page.screenshot({ path: path.join(out, "desktop-hold-group-answered.png") });
 
-  for (const n of [4, 5]) {
+  const lazyBefore = await page.evaluate(() => !!document.querySelector('script[src*="/assets/needs-flow.js"]'));
+  const w3 = page.locator("#dlg-needs li[data-start]");
+  await w3.locator(".attn-review").click();
+  await page.waitForSelector("#dlg-successor[open]", { timeout: 10000 }).catch(() => {});
+  const sheetShown = await page.evaluate(() => ({ open: document.querySelector("#dlg-successor").open, title: document.querySelector("#sc-title").textContent, from: document.querySelector("#sc-from").textContent }));
+  check(!lazyBefore && sheetShown.open && sheetShown.title === "Start the requested session" && /asks to start a claude session/.test(sheetShown.from), `Review opens the start sheet from the lazily loaded module (${JSON.stringify(sheetShown)})`);
+  await page.evaluate(() => document.querySelector("#dlg-successor").close());
+  await w3.locator(".attn-dismiss").click();
+  await page.waitForSelector("#dlg-confirm[open]", { timeout: 5000 }).catch(() => {});
+  await page.locator("#confirm-ok").click();
+  const declined = await page.waitForFunction(() => !document.querySelector("#dlg-needs li[data-start]"), null, { timeout: 15000 }).then(() => true, () => false);
+  const after = (await api("GET", "/api/sessions")).sessions.map((x) => x.name);
+  check(declined && !after.includes("w3"), `Decline asks, then drops the start request (${after})`);
+
+  for (const n of [4, 5, 6]) {
     await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: `w${n}`, prompt: `task ${n}`, opened_by: lead.id, cols: 100, rows: 30 });
   }
   const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });

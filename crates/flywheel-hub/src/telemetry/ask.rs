@@ -1,11 +1,16 @@
 use super::summary;
 use serde::{Deserialize, Serialize};
 
-use super::event::{AskChoice, AskKind, AskQuestion, HoldKind};
+use super::event::{AskChoice, AskKind, AskQuestion, HoldKind, QuestionType, TextFormat};
 
 pub const MIN_CONTEXT_CHARS: usize = 40;
-pub const MAX_QUESTIONS: usize = 5;
+pub const MAX_QUESTIONS: usize = 8;
 const MAX_CHOICES: usize = 6;
+const MAX_MULTI: usize = 12;
+const BLOCK_CAP: usize = 2000;
+const TYPES: &str = "choice (pick one of options), multi (pick any of options), confirm (yes or \
+                     no), text (a typed value; format plain, long, email, url, phone, number, \
+                     date or path), output (pasted command output)";
 
 pub fn ask_problem(input: &serde_json::Value) -> Option<String> {
     let text = |key: &str| {
@@ -15,14 +20,29 @@ pub fn ask_problem(input: &serde_json::Value) -> Option<String> {
             .map(str::trim)
             .filter(|v| !v.is_empty())
     };
-    if text("text").or_else(|| text("question")).is_none() {
+    let Some(headline) = text("text").or_else(|| text("question")) else {
         return Some("give text: the ask in one plain sentence".into());
-    }
+    };
     let kind = AskKind::parse(text("kind").unwrap_or("answer"));
     let approval = text("hold").and_then(HoldKind::parse) == Some(HoldKind::AwaitingApproval);
     let asked = input.get("questions").filter(|q| !q.is_null());
     if let Some(problem) = asked.and_then(questions_problem) {
         return Some(problem);
+    }
+    if let Some(count) = enumerated(headline, true) {
+        return Some(format!(
+            "text lists {count} questions in prose; keep text one plain sentence and put each \
+             question in questions, with the type that fits it: {TYPES}"
+        ));
+    }
+    if kind == AskKind::Answer
+        && asked.is_none()
+        && let Some(count) = text("context").and_then(|c| enumerated(c, false))
+    {
+        return Some(format!(
+            "context numbers {count} questions in prose; put each in questions, with the type \
+             that fits it: {TYPES}"
+        ));
     }
     if kind == AskKind::Decide && asked.is_none() {
         let options = input
@@ -58,9 +78,77 @@ pub fn ask_problem(input: &serde_json::Value) -> Option<String> {
     None
 }
 
+fn enumerated(prose: &str, letters: bool) -> Option<usize> {
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    let mut lettered: Vec<(usize, usize)> = Vec::new();
+    for line in prose.lines() {
+        let trimmed = line.trim_start();
+        let digits = trimmed.len()
+            - trimmed
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .len();
+        if digits > 0
+            && trimmed[digits..].starts_with('.')
+            && trimmed[digits + 1..].starts_with(char::is_whitespace)
+            && let Ok(n) = trimmed[..digits].parse()
+        {
+            found.push((0, n));
+        }
+    }
+    let chars: Vec<char> = prose.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        let open = c == '(';
+        let before = i.checked_sub(1).map(|b| chars[b]);
+        let bounded = if open {
+            before.is_none_or(|b| !b.is_alphanumeric() && b != '_')
+        } else {
+            before.is_none_or(char::is_whitespace)
+        };
+        if !bounded {
+            continue;
+        }
+        let at = i + usize::from(open);
+        let digits = chars[at..]
+            .iter()
+            .take_while(|d| d.is_ascii_digit())
+            .count();
+        if chars.get(at + digits.max(1)) != Some(&')') {
+            continue;
+        }
+        if (1..=2).contains(&digits) {
+            let n: String = chars[at..at + digits].iter().collect();
+            if let Ok(n) = n.parse() {
+                found.push((1 + usize::from(open), n));
+            }
+        } else if digits == 0 && chars[at].is_ascii_lowercase() {
+            lettered.push((usize::from(open), usize::from(chars[at] as u8 - b'a') + 1));
+        }
+    }
+    let run = |marks: &[(usize, usize)]| {
+        (0..3)
+            .map(|style| {
+                marks
+                    .iter()
+                    .filter(|(s, _)| *s == style)
+                    .fold(1, |next, (_, n)| if *n == next { next + 1 } else { next })
+                    - 1
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let count = if letters {
+        run(&found).max(run(&lettered))
+    } else {
+        run(&found)
+    };
+    (count >= 2).then_some(count)
+}
+
 fn questions_problem(asked: &serde_json::Value) -> Option<String> {
     let Some(list) = asked.as_array().filter(|l| !l.is_empty()) else {
-        return Some("questions is a list of 1-5 questions; leave it out to ask one thing".into());
+        return Some(format!(
+            "questions is a list of 1-{MAX_QUESTIONS} questions; leave it out to ask one thing"
+        ));
     };
     if list.len() > MAX_QUESTIONS {
         return Some(format!(
@@ -69,37 +157,138 @@ fn questions_problem(asked: &serde_json::Value) -> Option<String> {
     }
     for (i, question) in list.iter().enumerate() {
         let n = i + 1;
-        if question
-            .get("text")
-            .and_then(serde_json::Value::as_str)
-            .is_none_or(|t| t.trim().is_empty())
-        {
-            return Some(format!("question {n} gives text: the question itself"));
-        }
-        let listed = question
-            .get("options")
-            .and_then(serde_json::Value::as_array);
-        if listed.is_some_and(|o| o.iter().any(|c| choice(c).is_none())) {
-            return Some(format!(
-                "question {n}: every option is a label (a string, or an object with label)"
-            ));
-        }
-        let options = listed.map_or(0, Vec::len);
-        if !(2..=MAX_CHOICES).contains(&options) {
-            return Some(format!(
-                "question {n} gives 2-{MAX_CHOICES} options, each a label (and an optional detail)"
-            ));
-        }
-        let recommended = question
-            .get("recommended")
-            .and_then(serde_json::Value::as_u64);
-        if recommended.is_none_or(|r| r as usize >= options) {
-            return Some(format!(
-                "question {n} gives recommended: the index (from 0) of the option you would pick"
-            ));
+        if let Some(problem) = question_problem(n, question) {
+            return Some(problem);
         }
     }
     None
+}
+
+fn question_problem(n: usize, question: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    if question
+        .get("text")
+        .and_then(Value::as_str)
+        .is_none_or(|t| t.trim().is_empty())
+    {
+        return Some(format!("question {n} gives text: the question itself"));
+    }
+    let kind = match question.get("type") {
+        None | Some(Value::Null) => QuestionType::Choice,
+        Some(Value::String(word)) => match QuestionType::parse(&word.trim().to_ascii_lowercase()) {
+            Some(kind) => kind,
+            None => return Some(format!("question {n}: type is one of {TYPES}")),
+        },
+        Some(_) => return Some(format!("question {n}: type is one of {TYPES}")),
+    };
+    let listed = question.get("options").and_then(Value::as_array);
+    if listed.is_some_and(|o| o.iter().any(|c| choice(c).is_none())) {
+        return Some(format!(
+            "question {n}: every option is a label (a string, or an object with label)"
+        ));
+    }
+    let options = listed.map_or(0, Vec::len);
+    let recommended = question.get("recommended").filter(|r| !r.is_null());
+    let name = kind.as_str();
+    match kind {
+        QuestionType::Choice => {
+            if options == 0 {
+                return Some(format!(
+                    "question {n} is a choice (the default type): give 2-{MAX_CHOICES} options \
+                     and recommended, or set type to what it asks for: {TYPES}"
+                ));
+            }
+            if !(2..=MAX_CHOICES).contains(&options) {
+                return Some(format!(
+                    "question {n} gives 2-{MAX_CHOICES} options, each a label (and an optional \
+                     detail); to let the operator pick several, use type multi"
+                ));
+            }
+            if recommended
+                .and_then(Value::as_u64)
+                .is_none_or(|r| r as usize >= options)
+            {
+                return Some(format!(
+                    "question {n} gives recommended: the index (from 0) of the option you would \
+                     pick"
+                ));
+            }
+        }
+        QuestionType::Multi => {
+            if !(2..=MAX_MULTI).contains(&options) {
+                return Some(format!(
+                    "question {n} is a multi: give 2-{MAX_MULTI} options, each a label (and an \
+                     optional detail)"
+                ));
+            }
+            let indexes = recommended.map(|r| {
+                r.as_array().is_some_and(|picks| {
+                    picks
+                        .iter()
+                        .all(|p| p.as_u64().is_some_and(|p| (p as usize) < options))
+                })
+            });
+            if indexes == Some(false) {
+                return Some(format!(
+                    "question {n} is a multi: recommended is a list of the option indexes (from \
+                     0) you would pick, possibly empty, or left out"
+                ));
+            }
+        }
+        QuestionType::Confirm => {
+            if options > 0 {
+                return Some(format!(
+                    "question {n} is a confirm, answered yes or no: leave options out (to pick \
+                     from a list, use type choice)"
+                ));
+            }
+            if recommended.is_some_and(|r| r.as_str().and_then(confirmed).is_none()) {
+                return Some(format!(
+                    "question {n} is a confirm: recommended is \"yes\" or \"no\", or left out"
+                ));
+            }
+        }
+        QuestionType::Text | QuestionType::Output => {
+            if options > 0 {
+                return Some(format!(
+                    "question {n} is a {name} question, answered in the operator's own words: \
+                     leave options out (to pick from options, use type choice or multi)"
+                ));
+            }
+            if kind == QuestionType::Text
+                && question
+                    .get("format")
+                    .filter(|f| !f.is_null())
+                    .is_some_and(|f| {
+                        f.as_str()
+                            .and_then(|f| TextFormat::parse(&f.trim().to_ascii_lowercase()))
+                            .is_none()
+                    })
+            {
+                return Some(format!(
+                    "question {n}: format is one of plain, long, email, url, phone, number, date, \
+                     path"
+                ));
+            }
+            for key in ["placeholder", "default", "command"] {
+                if question
+                    .get(key)
+                    .is_some_and(|v| !v.is_null() && !v.is_string())
+                {
+                    return Some(format!("question {n}: {key} is a string"));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn confirmed(word: &str) -> Option<usize> {
+    match word.trim().to_ascii_lowercase().as_str() {
+        "yes" => Some(0),
+        "no" => Some(1),
+        _ => None,
+    }
 }
 
 fn choice(value: &serde_json::Value) -> Option<AskChoice> {
@@ -117,46 +306,106 @@ fn choice(value: &serde_json::Value) -> Option<AskChoice> {
     }
     Some(AskChoice {
         label,
-        detail: detail.map(summary::text).filter(|d| !d.is_empty()),
+        detail: detail
+            .map(|d| summary::capped(d, summary::QUESTION_CAP))
+            .filter(|d| !d.is_empty()),
     })
 }
 
 pub fn questions(input: &serde_json::Value) -> Vec<AskQuestion> {
-    let Some(list) = input.get("questions").and_then(serde_json::Value::as_array) else {
+    use serde_json::Value;
+    let Some(list) = input.get("questions").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let field = |q: &serde_json::Value, key: &str| {
+    let field = |q: &Value, key: &str, cap: usize| {
         q.get(key)
-            .and_then(serde_json::Value::as_str)
-            .map(summary::text)
+            .and_then(Value::as_str)
+            .map(|t| summary::capped(t, cap))
             .filter(|t| !t.is_empty())
     };
     list.iter()
         .take(MAX_QUESTIONS)
         .filter_map(|q| {
-            let text = field(q, "text")?;
+            let kind = match q.get("type").and_then(Value::as_str) {
+                Some(word) => QuestionType::parse(&word.trim().to_ascii_lowercase())?,
+                None => QuestionType::Choice,
+            };
+            let most = if kind == QuestionType::Multi {
+                MAX_MULTI
+            } else {
+                MAX_CHOICES
+            };
             let options: Vec<AskChoice> = q
                 .get("options")
-                .and_then(serde_json::Value::as_array)?
-                .iter()
-                .filter_map(choice)
-                .take(MAX_CHOICES)
-                .collect();
-            if options.len() < 2 {
-                return None;
+                .and_then(Value::as_array)
+                .map(|o| o.iter().filter_map(choice).take(most).collect())
+                .unwrap_or_default();
+            let recommended = q.get("recommended");
+            let mut question = AskQuestion {
+                theme: field(q, "theme", summary::SUMMARY_CAP).unwrap_or_default(),
+                text: field(q, "text", summary::QUESTION_CAP)?,
+                why: field(q, "why", summary::QUESTION_CAP),
+                kind,
+                ..AskQuestion::default()
+            };
+            match kind {
+                QuestionType::Choice => {
+                    if options.len() < 2 {
+                        return None;
+                    }
+                    question.recommended = Some(
+                        recommended
+                            .and_then(Value::as_u64)
+                            .map_or(0, |r| r as usize)
+                            .min(options.len() - 1),
+                    );
+                    question.options = options;
+                }
+                QuestionType::Multi => {
+                    if options.len() < 2 {
+                        return None;
+                    }
+                    let mut picks: Vec<usize> = recommended
+                        .and_then(Value::as_array)
+                        .map(|picks| {
+                            picks
+                                .iter()
+                                .filter_map(Value::as_u64)
+                                .map(|p| p as usize)
+                                .filter(|&p| p < options.len())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    picks.sort_unstable();
+                    picks.dedup();
+                    question.recommended_set = picks;
+                    question.options = options;
+                }
+                QuestionType::Confirm => {
+                    question.recommended = recommended.and_then(Value::as_str).and_then(confirmed);
+                }
+                QuestionType::Text => {
+                    question.format = Some(
+                        q.get("format")
+                            .and_then(Value::as_str)
+                            .and_then(|f| TextFormat::parse(&f.trim().to_ascii_lowercase()))
+                            .unwrap_or_default(),
+                    );
+                    question.placeholder = field(q, "placeholder", summary::SUMMARY_CAP);
+                    question.prefill = q
+                        .get("default")
+                        .and_then(Value::as_str)
+                        .and_then(|d| summary::block(d, BLOCK_CAP));
+                }
+                QuestionType::Output => {
+                    question.placeholder = field(q, "placeholder", summary::SUMMARY_CAP);
+                    question.command = q
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .and_then(|c| summary::block(c, BLOCK_CAP));
+                }
             }
-            let recommended = q
-                .get("recommended")
-                .and_then(serde_json::Value::as_u64)
-                .map_or(0, |r| r as usize)
-                .min(options.len() - 1);
-            Some(AskQuestion {
-                theme: field(q, "theme").unwrap_or_default(),
-                text,
-                why: field(q, "why"),
-                options,
-                recommended,
-            })
+            Some(question)
         })
         .collect()
 }
@@ -166,8 +415,25 @@ pub fn recommended_picks(questions: &[AskQuestion]) -> Option<String> {
         .iter()
         .enumerate()
         .filter_map(|(i, q)| {
-            let label = &q.options.get(q.recommended)?.label;
-            Some(format!("{}. {label}", i + 1))
+            let pick = match q.kind {
+                QuestionType::Choice => q.options.get(q.recommended?)?.label.clone(),
+                QuestionType::Multi => {
+                    let labels: Vec<&str> = q
+                        .recommended_set
+                        .iter()
+                        .filter_map(|p| q.options.get(*p))
+                        .map(|o| o.label.as_str())
+                        .collect();
+                    if labels.is_empty() {
+                        return None;
+                    }
+                    labels.join(", ")
+                }
+                QuestionType::Confirm => ["Yes", "No"].get(q.recommended?)?.to_string(),
+                QuestionType::Text => summary::text(q.prefill.as_deref()?),
+                QuestionType::Output => return None,
+            };
+            Some(format!("{}. {pick}", i + 1))
         })
         .collect();
     (!picks.is_empty()).then(|| picks.join("; "))
@@ -201,8 +467,14 @@ pub struct Ask {
 
 const QUESTION_WINDOW: usize = 3;
 
-pub fn question(ending: &str) -> Option<String> {
-    let mut prose = String::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inferred {
+    pub text: String,
+    pub questions: Vec<AskQuestion>,
+}
+
+pub fn question(ending: &str) -> Option<Inferred> {
+    let mut prose = Vec::new();
     let mut fenced = false;
     for line in ending.lines() {
         if line.trim_start().starts_with("```") {
@@ -210,11 +482,40 @@ pub fn question(ending: &str) -> Option<String> {
             continue;
         }
         if !fenced {
-            prose.push_str(line);
-            prose.push('\n');
+            prose.push(line);
         }
     }
-    let last = prose
+    let Some(block) = numbered_block(&prose) else {
+        return closing(&prose).map(|text| Inferred {
+            text,
+            questions: Vec::new(),
+        });
+    };
+    let lead = prose[..block.from]
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .filter(|l| l.ends_with(':'))
+        .and_then(|l| sentences(l).last().copied())
+        .map(|l| {
+            summary::capped(
+                &format!("{}.", l.trim_end_matches(':')),
+                summary::ASK_TEXT_CAP,
+            )
+        });
+    let text = closing(&prose[block.to..])
+        .or(lead)
+        .unwrap_or_else(|| format!("{} questions in the closing message.", block.items.len()));
+    Some(Inferred {
+        text,
+        questions: block.items.iter().map(|i| item_question(i)).collect(),
+    })
+}
+
+fn closing(prose: &[&str]) -> Option<String> {
+    let joined = prose.join("\n");
+    let last = joined
         .split("\n\n")
         .map(str::trim)
         .filter(|p| !p.is_empty())
@@ -224,6 +525,105 @@ pub fn question(ending: &str) -> Option<String> {
     let first = (from..sentences.len()).find(|&i| asks(sentences[i]))?;
     let text = sentences[first..].join(" ");
     Some(tail_line(&text))
+}
+
+struct Block {
+    from: usize,
+    to: usize,
+    items: Vec<String>,
+}
+
+fn numbered_block(lines: &[&str]) -> Option<Block> {
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut open: Option<Block> = None;
+    let mut gap = false;
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            gap = true;
+            continue;
+        }
+        if let Some((n, rest)) = item_start(line) {
+            match open.as_mut() {
+                Some(block) if n == block.items.len() + 1 => {
+                    block.items.push(rest.to_owned());
+                    block.to = i + 1;
+                }
+                _ => {
+                    blocks.extend(open.take());
+                    open = (n == 1).then(|| Block {
+                        from: i,
+                        to: i + 1,
+                        items: vec![rest.to_owned()],
+                    });
+                }
+            }
+        } else if let Some(block) = open.as_mut() {
+            if gap && !line.starts_with([' ', '\t']) {
+                blocks.extend(open.take());
+            } else if let Some(item) = block.items.last_mut() {
+                item.push(' ');
+                item.push_str(line.trim());
+                block.to = i + 1;
+            }
+        }
+        gap = false;
+    }
+    blocks.extend(open);
+    blocks
+        .into_iter()
+        .rev()
+        .find(|b| b.items.len() >= 2 && b.items.iter().all(|i| i.contains('?')))
+}
+
+fn item_start(line: &str) -> Option<(usize, &str)> {
+    let indent = line.len() - line.trim_start().len();
+    if indent > 3 {
+        return None;
+    }
+    let trimmed = line.trim_start();
+    let digits = trimmed.len()
+        - trimmed
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .len();
+    if !(1..=2).contains(&digits) {
+        return None;
+    }
+    let rest = trimmed[digits..].strip_prefix(['.', ')'])?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some((trimmed[..digits].parse().ok()?, rest.trim()))
+}
+
+fn item_question(item: &str) -> AskQuestion {
+    let mut theme = String::new();
+    let mut rest = item.trim();
+    if let Some(bold) = rest.strip_prefix("**")
+        && let Some(close) = bold.find("**")
+    {
+        let inner = bold[..close].trim();
+        let after = &bold[close + 2..];
+        if let Some(name) = inner.strip_suffix(':') {
+            theme = summary::text(name);
+            rest = after.trim();
+        } else if let Some(after) = after.strip_prefix(':') {
+            theme = summary::text(inner);
+            rest = after.trim();
+        }
+    }
+    let plain = rest.replace("**", "");
+    let (text, why) = match plain.find('?') {
+        Some(end) => plain.split_at(end + 1),
+        None => (plain.as_str(), ""),
+    };
+    AskQuestion {
+        theme,
+        text: summary::capped(text, summary::QUESTION_CAP),
+        why: Some(summary::capped(why, summary::QUESTION_CAP)).filter(|w| !w.is_empty()),
+        kind: QuestionType::Text,
+        format: Some(TextFormat::Plain),
+        ..AskQuestion::default()
+    }
 }
 
 fn sentences(paragraph: &str) -> Vec<&str> {
@@ -256,61 +656,118 @@ fn asks(sentence: &str) -> bool {
 }
 
 fn tail_line(text: &str) -> String {
-    let line = summary::text(&text.replace('\n', " "));
-    if text.chars().count() <= summary::SUMMARY_CAP {
+    let cap = summary::ASK_TEXT_CAP;
+    let line = summary::capped(&text.replace('\n', " "), cap);
+    if text.chars().count() <= cap {
         return line;
     }
     let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let skip = collapsed
-        .chars()
-        .count()
-        .saturating_sub(summary::SUMMARY_CAP - 1);
+    let skip = collapsed.chars().count().saturating_sub(cap - 1);
     let tail: String = collapsed.chars().skip(skip).collect();
-    format!("\u{2026}{}", summary::text(&tail))
+    format!("\u{2026}{}", summary::capped(&tail, cap))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn asked(ending: &str) -> Option<String> {
+        question(ending).map(|i| i.text)
+    }
+
     #[test]
     fn a_closing_question_is_an_ask() {
         assert_eq!(
-            question("Done: the board is gone.\n\nShould I delete the mockup branch too?")
-                .as_deref(),
+            asked("Done: the board is gone.\n\nShould I delete the mockup branch too?").as_deref(),
             Some("Should I delete the mockup branch too?")
         );
         assert_eq!(
-            question("Want me to start with step 0? I'd run the spec first. It is small.")
-                .as_deref(),
+            asked("Want me to start with step 0? I'd run the spec first. It is small.").as_deref(),
             Some("Want me to start with step 0? I'd run the spec first. It is small.")
         );
         assert_eq!(
-            question("**Should I commit the mockup?**").as_deref(),
+            asked("**Should I commit the mockup?**").as_deref(),
             Some("**Should I commit the mockup?**")
         );
+        assert!(question("Should I go?").unwrap().questions.is_empty());
     }
 
     #[test]
     fn a_report_is_not_an_ask() {
+        assert_eq!(asked("All green. Nothing else is pending from me."), None);
         assert_eq!(
-            question("All green. Nothing else is pending from me."),
+            asked("Why did it fail?\n\nIt was the lock. Fixed and pushed."),
             None
         );
+        assert_eq!(asked("Run:\n```\ntest -f x || echo missing?\n```"), None);
+        assert_eq!(asked(""), None);
         assert_eq!(
-            question("Why did it fail?\n\nIt was the lock. Fixed and pushed."),
+            asked("Shipped:\n\n1. the parser\n2. the board\n\nAll green."),
             None
         );
-        assert_eq!(question("Run:\n```\ntest -f x || echo missing?\n```"), None);
-        assert_eq!(question(""), None);
+        assert_eq!(asked("Done.\n\n```\n1. a?\n2. b?\n```\n\nAll green."), None);
     }
 
     #[test]
     fn a_long_question_keeps_its_end() {
-        let long = format!("{} is that right?", "word ".repeat(80));
-        let got = question(&long).unwrap();
+        let long = format!("{} is that right?", "word ".repeat(300));
+        let got = asked(&long).unwrap();
         assert!(got.starts_with('\u{2026}'), "{got}");
         assert!(got.ends_with("is that right?"), "{got}");
-        assert!(got.chars().count() <= summary::SUMMARY_CAP + 1);
+        assert!(got.chars().count() <= summary::ASK_TEXT_CAP + 1);
+        let normal = format!("{} is that right?", "word ".repeat(80));
+        assert!(!asked(&normal).unwrap().contains('\u{2026}'));
+    }
+
+    #[test]
+    fn numbered_questions_anywhere_in_a_closing_message_are_its_questions() {
+        let ending = "I've written a first draft but can't finalize it yet.\n\nBefore I can finish it I need three answers from the operator:\n\n1. **Recipients:** who does the email go to? My suggestion is the immediate team plus their manager.\n2. **Tone:** formal or casual? I'd go casual.\n3. Keep the risks section,\n   or drop it? I'd keep it.\n\nclaude 2: please pass these questions to the operator and send me their reply.";
+        let got = question(ending).unwrap();
+        assert_eq!(
+            got.text,
+            "Before I can finish it I need three answers from the operator."
+        );
+        assert_eq!(got.questions.len(), 3);
+        assert!(got.questions.iter().all(|q| q.kind == QuestionType::Text));
+        assert_eq!(got.questions[0].theme, "Recipients");
+        assert_eq!(got.questions[0].text, "who does the email go to?");
+        assert_eq!(
+            got.questions[0].why.as_deref(),
+            Some("My suggestion is the immediate team plus their manager.")
+        );
+        assert_eq!(got.questions[1].theme, "Tone");
+        assert_eq!(got.questions[2].theme, "");
+        assert_eq!(got.questions[2].text, "Keep the risks section, or drop it?");
+        let after =
+            question("Two things:\n1) Which region?\n2) Which size?\n\nShall I wait?").unwrap();
+        assert_eq!(after.text, "Shall I wait?");
+        assert_eq!(after.questions.len(), 2);
+    }
+
+    #[test]
+    fn numbered_or_lettered_prose_is_counted_only_in_sequence() {
+        assert_eq!(enumerated("(1) a? (2) b? (3) c?", false), Some(3));
+        assert_eq!(enumerated("1) a 2) b", false), Some(2));
+        assert_eq!(enumerated("Intro\n1. a\n2. b\n", false), Some(2));
+        assert_eq!(enumerated("minor (2.4.0) or major (3.0.0)", false), None);
+        assert_eq!(enumerated("(2) then (3)", false), None);
+        assert_eq!(enumerated("f(1) and f(2)", false), None);
+        assert_eq!(enumerated("(a) name and (b) dir", false), None);
+        assert_eq!(enumerated("(a) name and (b) dir", true), Some(2));
+        assert_eq!(enumerated("version 1. Then 2. done", false), None);
+    }
+
+    #[test]
+    fn old_questions_read_as_choices() {
+        let old: AskQuestion = serde_json::from_value(serde_json::json!({
+            "theme": "Hub", "text": "Which?", "options": [{"label": "a"}, {"label": "b"}],
+            "recommended": 1}))
+        .unwrap();
+        assert_eq!(old.kind, QuestionType::Choice);
+        assert_eq!(old.recommended, Some(1));
+        let served = serde_json::to_value(&old).unwrap();
+        assert_eq!(served["type"], "choice");
+        assert!(served.get("recommended_set").is_none());
+        assert!(served.get("format").is_none());
     }
 }

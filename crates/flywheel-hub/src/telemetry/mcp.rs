@@ -193,7 +193,8 @@ before you start, and again each time a step starts, finishes, or the plan chang
 whole list, with exactly one step in_progress while you work. Keep step titles short. When you \
 cannot go on without the operator (an answer, a decision between options, or a command only they \
 can run, such as one needing sudo or another machine), call mcp__flywheel__ask_operator once \
-with that ask, then end your turn; an update that needs nothing from them is no ask: end your turn \
+with that ask (several questions go in its typed questions, never numbered in prose), then end \
+your turn; an update that needs nothing from them is no ask: end your turn \
 with it. When the work should go on in a fresh session, call \
 mcp__flywheel__handoff with that session's whole prompt instead of printing one; to go on in \
 fresh context without the operator's click, replace yourself (mcp__flywheel__replace_session to \
@@ -272,10 +273,19 @@ fn ask_tool() -> Value {
                         context: by the time they read it the conversation has moved on, so \
                         say what they need to answer from the card alone; decide and \
                         awaiting_approval require context and recommendation (questions carry \
-                        their own). Several \
-                        separate choices in one ask go in questions (each with options and \
-                        the one you recommend), not numbered in prose: the operator picks \
-                        each on the card and accepts your picks in one click. Not for updates \
+                        their own). Two or more things to ask go in questions, never numbered \
+                        in text or context (an ask that numbers questions in prose is refused); \
+                        each question has a type: choice (pick one of options; the default), \
+                        multi (pick any of options), confirm (yes or no), text (a typed value, \
+                        with a format), output (pasted command output, with the command). \
+                        Example: {\"kind\": \"answer\", \"text\": \"Settle the 2.4 release \
+                        plan.\", \"context\": \"It removes a deprecated flag.\", \"questions\": \
+                        [{\"theme\": \"Bump\", \"text\": \"Which version?\", \"options\": \
+                        [\"2.4.0\", \"3.0.0\"], \"recommended\": 1, \"why\": \"Removing a \
+                        flag breaks users.\"}, {\"theme\": \"Date\", \"type\": \"text\", \
+                        \"format\": \"date\", \"text\": \"When should it publish?\"}, \
+                        {\"theme\": \"Announce\", \"type\": \"confirm\", \"text\": \"Post it \
+                        on the blog?\", \"recommended\": \"yes\"}]}. Not for updates \
                         that need nothing from them: end your turn with those (your closing \
                         message is your report on their board).",
         "inputSchema": {
@@ -314,28 +324,53 @@ fn ask_tool() -> Value {
                 },
                 "questions": {
                     "type": "array",
-                    "description": "Optional, 1-5: separate choices answered together. Each replaces a numbered question in text or context.",
+                    "description": "Optional, 1-8: separate things to ask, answered together. Each replaces a numbered question in text or context.",
                     "items": {
                         "type": "object",
                         "properties": {
                             "theme": { "type": "string", "description": "What it is about, in a few words." },
                             "text": { "type": "string", "description": "The question." },
-                            "why": { "type": "string", "description": "Optional: what follows from the choice, in a sentence." },
+                            "why": { "type": "string", "description": "Optional: what follows from the answer, in a sentence." },
+                            "type": {
+                                "type": "string",
+                                "enum": ["choice", "multi", "confirm", "text", "output"],
+                                "description": "choice (default): pick one of 2-6 options; multi: pick any of 2-12 options; confirm: yes or no; text: a typed value; output: pasted command output."
+                            },
                             "options": {
                                 "type": "array",
-                                "description": "2-6 options.",
+                                "description": "choice: 2-6 options; multi: 2-12. Leave out for confirm, text and output.",
                                 "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "label": { "type": "string", "description": "The option, in a few words." },
-                                        "detail": { "type": "string", "description": "Optional: what choosing it means." }
-                                    },
-                                    "required": ["label"]
+                                    "anyOf": [
+                                        { "type": "string" },
+                                        {
+                                            "type": "object",
+                                            "properties": {
+                                                "label": { "type": "string", "description": "The option, in a few words." },
+                                                "detail": { "type": "string", "description": "Optional: what choosing it means." }
+                                            },
+                                            "required": ["label"]
+                                        }
+                                    ]
                                 }
                             },
-                            "recommended": { "type": "integer", "description": "The index (from 0) of the option you recommend." }
+                            "recommended": {
+                                "anyOf": [
+                                    { "type": "integer" },
+                                    { "type": "array", "items": { "type": "integer" } },
+                                    { "type": "string", "enum": ["yes", "no"] }
+                                ],
+                                "description": "choice (required): the index (from 0) of the option you recommend; multi: a list of indexes; confirm: \"yes\" or \"no\"."
+                            },
+                            "format": {
+                                "type": "string",
+                                "enum": ["plain", "long", "email", "url", "phone", "number", "date", "path"],
+                                "description": "text: the kind of value (default plain; long is several lines)."
+                            },
+                            "placeholder": { "type": "string", "description": "text, output: a hint shown in the empty field." },
+                            "default": { "type": "string", "description": "text: a prefilled answer." },
+                            "command": { "type": "string", "description": "output: the command whose output to paste." }
                         },
-                        "required": ["theme", "text", "options", "recommended"]
+                        "required": ["theme", "text"]
                     }
                 }
             },

@@ -340,7 +340,10 @@ fn declared(tool: &str, input: &Value) -> Option<What> {
         ASK_TOOL if super::ask::ask_problem(input).is_some() => None,
         ASK_TOOL => Some(What::Asked {
             kind: AskKind::parse(str_of(input, "kind").unwrap_or("answer")),
-            text: summary::text(str_of(input, "text").or_else(|| str_of(input, "question"))?),
+            text: summary::capped(
+                str_of(input, "text").or_else(|| str_of(input, "question"))?,
+                summary::ASK_TEXT_CAP,
+            ),
             command: str_of(input, "command").and_then(summary::ending),
             options: input
                 .get("options")
@@ -362,9 +365,9 @@ fn declared(tool: &str, input: &Value) -> Option<What> {
                 .map(summary::text)
                 .filter(|c| !c.is_empty()),
             recommendation: str_of(input, "recommendation")
-                .map(summary::text)
+                .map(|r| summary::capped(r, summary::ASK_TEXT_CAP))
                 .filter(|r| !r.is_empty()),
-            context: str_of(input, "context").and_then(summary::ending),
+            context: str_of(input, "context").and_then(|c| summary::block(c, summary::CONTEXT_CAP)),
             about: str_of(input, "about")
                 .map(summary::text)
                 .filter(|a| !a.is_empty()),

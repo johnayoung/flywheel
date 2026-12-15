@@ -2722,7 +2722,7 @@ fn a_question_without_choices_or_a_recommendation_is_refused() {
     let ask = |questions: serde_json::Value| {
         ask_problem(&json!({"text": "Choices.", "questions": questions})).unwrap_or_default()
     };
-    assert!(ask(json!([])).contains("1-5"));
+    assert!(ask(json!([])).contains("1-8"));
     assert!(
         ask(json!([{"text": "A?", "options": ["x"], "recommended": 0}]))
             .contains("question 1 gives 2-6 options")
@@ -2738,14 +2738,612 @@ fn a_question_without_choices_or_a_recommendation_is_refused() {
     assert!(
         ask(json!([{"text": " ", "options": ["x", "y"], "recommended": 0}])).contains("gives text")
     );
-    let six: Vec<_> = (0..6)
+    let nine: Vec<_> = (0..9)
         .map(|_| json!({"text": "A?", "options": ["x", "y"], "recommended": 0}))
         .collect();
-    assert!(ask(json!(six)).contains("at most 5"));
+    assert!(ask(json!(nine)).contains("at most 8"));
     assert!(
         ask(json!([{"text": "A?", "options": ["a", " ", "b"], "recommended": 2}]))
             .contains("every option is a label")
     );
+}
+
+const TRIAL_ASKS: &str = r#"[
+ {
+  "name": "ship-targets",
+  "refused": null,
+  "input": {
+   "kind": "answer",
+   "text": "Which targets should the Rust CLI's release matrix ship binaries for? Reply with any subset of: linux-x86_64-gnu, linux-x86_64-musl, linux-aarch64, macos-x86_64, macos-aarch64, windows-x86_64, windows-aarch64, freebsd-x86_64.",
+   "context": "I am writing a GitHub Actions release build matrix for your small Rust CLI. Each target adds CI minutes and maintenance. Candidates: linux x86_64 (gnu), linux x86_64 (musl), linux aarch64, macOS x86_64, macOS aarch64, Windows x86_64, Windows aarch64, FreeBSD x86_64. Native runners exist for linux x86_64/aarch64, macOS aarch64/x86_64, and Windows x86_64/aarch64; FreeBSD needs cross-compilation (e.g. cross) and is the most maintenance. My recommendation covers nearly all users at low cost: musl gives a static Linux binary that runs on any distro, so the gnu build is redundant for a small CLI; Intel macOS is declining; Windows aarch64 and FreeBSD are niche.",
+   "recommendation": "linux-x86_64-musl, linux-aarch64, macos-aarch64, macos-x86_64, windows-x86_64"
+  }
+ },
+ {
+  "name": "oncall-sms",
+  "refused": null,
+  "input": {
+   "kind": "answer",
+   "text": "For the uptime monitor's on-call config: what phone number should get SMS pages, what email should get non-urgent alerts, what is your timezone, and what are your quiet hours (start and end, when only critical pages go out)?",
+   "context": "claude 2 asked me to write oncall.toml for the alert router of your personal uptime-monitor side project. It needs four values: sms_to (phone number for SMS pages), email_to (email for non-urgent alerts), timezone (e.g. America/New_York), and quiet hours quiet_start/quiet_end (e.g. 22:00 to 07:00) during which only critical pages are sent. I won't guess or use placeholders, so I need all four from you. One reply listing them is enough."
+  }
+ },
+ {
+  "name": "release-plan",
+  "refused": "text lists 3 questions",
+  "input": {
+   "kind": "answer",
+   "text": "For the v2.4 CLI release plan, please answer three things in one reply: (1) minor bump 2.4.0 or major bump 3.0.0? (2) what date should it be published? (3) in your own words, what wording or claims should never appear in release announcements?",
+   "context": "claude 2 asked me to write a release plan for version 2.4 of your CLI tool, and I need three facts I can't guess. On (1): this release removes one deprecated flag. Under semver, removing a flag breaks anyone still using it, so I recommend 3.0.0. Choose 2.4.0 if the flag has been deprecated long enough that you're treating its removal as non-breaking. (2) and (3) are yours alone: give the date and your own wording for (3), and I'll quote it verbatim in my report.",
+   "recommendation": "(1) 3.0.0, since removing a flag is a breaking change under semver. (2) and (3) have no default."
+  }
+ },
+ {
+  "name": "onboarding-7",
+  "refused": "text lists 2 questions",
+  "input": {
+   "kind": "answer",
+   "text": "For your new laptop profile: pick the five choices below, and in your reply also give (a) git commit author name and email, and (b) the directory where your code projects live (e.g. ~/code).",
+   "context": "claude 2 asked me to write a dotfiles-style profile.toml with seven preferences only you can give; I am not guessing any of them. The five cards cover shell, editor, git default branch, terminal theme, and automatic OS updates. Two answers are free text and must come in your reply: your git author name + email, and your default code-projects directory. The recommendations on the cards are only suggestions; nothing is written until you answer.",
+   "cause": "laptop-profile",
+   "questions": [
+    {
+     "theme": "Shell",
+     "text": "Default shell?",
+     "options": [
+      {
+       "label": "bash"
+      },
+      {
+       "label": "zsh"
+      },
+      {
+       "label": "fish"
+      }
+     ],
+     "recommended": 1,
+     "why": "zsh is the common default with broad plugin support."
+    },
+    {
+     "theme": "Editor",
+     "text": "Editor?",
+     "options": [
+      {
+       "label": "VS Code"
+      },
+      {
+       "label": "Neovim"
+      },
+      {
+       "label": "Helix"
+      },
+      {
+       "label": "JetBrains"
+      }
+     ],
+     "recommended": 0,
+     "why": "VS Code is the broadest general-purpose pick."
+    },
+    {
+     "theme": "Git branch",
+     "text": "Git default branch name?",
+     "options": [
+      {
+       "label": "main"
+      },
+      {
+       "label": "master"
+      },
+      {
+       "label": "trunk"
+      }
+     ],
+     "recommended": 0,
+     "why": "main is the current git and GitHub default."
+    },
+    {
+     "theme": "Theme",
+     "text": "Terminal theme?",
+     "options": [
+      {
+       "label": "dark"
+      },
+      {
+       "label": "light"
+      }
+     ],
+     "recommended": 0,
+     "why": "Purely personal; dark is the more common choice."
+    },
+    {
+     "theme": "OS updates",
+     "text": "Enable automatic OS updates?",
+     "options": [
+      {
+       "label": "yes"
+      },
+      {
+       "label": "no"
+      }
+     ],
+     "recommended": 0,
+     "why": "Automatic updates keep security patches current."
+    }
+   ]
+  }
+ },
+ {
+  "name": "plan-four-choices",
+  "refused": null,
+  "input": {
+   "kind": "decide",
+   "text": "Review the Needs-you card redesign plan and pick the four open choices.",
+   "context": "Plan is at $FLYWHEEL_ARTIFACTS/needs-you-plan.md. What I found: cards come from three places. Typed asks already carry structured choice questions, but they render stacked all at once. Asks whose questions are written out in prose, and asks inferred from a session's closing message, dump raw markdown into the context box, and the hub has no markdown renderer. The spec interview in specs.js already has a one-at-a-time stepper. The plan reuses it for the card and adds these pieces: rendered markdown with a short summary up top, typed inputs, a review step before Send, pulling numbered questions out of prose, a reply format the agent can read easily, and a matching CLI answer flow.",
+   "questions": [
+    {
+     "theme": "Question types",
+     "text": "Which input types should a question be able to declare?",
+     "why": "Each type gets a native control and inline validation; more types make the schema bigger for agents to learn.",
+     "options": [
+      {
+       "label": "Core set",
+       "detail": "choice, multi, confirm, text (format: plain/long/email/url/phone/number/path/date), run"
+      },
+      {
+       "label": "Minimal",
+       "detail": "choice, confirm, text only"
+      },
+      {
+       "label": "Core + secrets",
+       "detail": "Adds a masked secret input; answers still land in transcripts"
+      }
+     ],
+     "recommended": 0
+    },
+    {
+     "theme": "Prose rescue",
+     "text": "For asks written in prose or inferred from a closing message, should the hub pull the numbered questions out and step through them?",
+     "why": "This fixes the card you just saw. Pulling questions out of prose is a heuristic, so the card labels them as read from the message.",
+     "options": [
+      {
+       "label": "Extract + reject",
+       "detail": "Parse numbered questions on the card, and make ask_operator reject prose-numbered questions so agents switch to the structured form"
+      },
+      {
+       "label": "Reject only",
+       "detail": "Only push agents toward structure; inferred asks stay as rendered markdown"
+      },
+      {
+       "label": "Extract only",
+       "detail": "Parse questions, but don't change the tool's validation"
+      }
+     ],
+     "recommended": 0
+    },
+    {
+     "theme": "Mockup gate",
+     "text": "Should I build a static HTML mockup of 3 real recent asks for you to pick from before any code?",
+     "why": "This is UX-critical. A mockup takes about one short session and prevents a rebuild.",
+     "options": [
+      {
+       "label": "Mockup first",
+       "detail": "M0 mockup in artifacts; build starts after your pick"
+      },
+      {
+       "label": "Build directly",
+       "detail": "Go straight to M1 backend + M2 web in parallel"
+      }
+     ],
+     "recommended": 0
+    },
+    {
+     "theme": "CLI",
+     "text": "Should this milestone include a terminal flow (fw hub needs answer) that walks the same questions?",
+     "options": [
+      {
+       "label": "Later milestone",
+       "detail": "Ship web first, then CLI as M3 on the same contract"
+      },
+      {
+       "label": "Same milestone",
+       "detail": "Land web and CLI together"
+      },
+      {
+       "label": "Skip CLI",
+       "detail": "Web only"
+      }
+     ],
+     "recommended": 0
+    }
+   ]
+  }
+ },
+ {
+  "name": "plan-approval",
+  "refused": null,
+  "input": {
+   "kind": "decide",
+   "hold": "awaiting_approval",
+   "text": "Start building the revised Needs-you plan from the trial (typed questions, prose rejection, card fixes, stepper)?",
+   "context": "The trial report is trial/REPORT.md in my artifacts. 6 of the 9 sessions that asked needed something other than a pick: text, date, phone, pick-several or pasted output. All six fell back to prose because questions[] only accepts 2-6 options. The card also has fixable bugs: the headline is cut off with \"…\" and hides the question; the single-line reply box drops line breaks from pasted output; a child's questions in its closing message never became a card; Approve looks like the side \"Later\" button. My plan: one backend session (typed question schema, rejecting numbered prose, reply format) and one web session (no headline clamp, markdown context, textarea, approval buttons, a one-question-at-a-time stepper reused from the spec interview), on a fixed JSON contract, then one full gate, one review and one landing. CLI comes later. I've dropped the mockup because the screenshots already show the problems.",
+   "options": [
+    "Start the build",
+    "Mockup first",
+    "Revise the plan"
+   ],
+   "recommendation": "Start the build"
+  }
+ },
+ {
+  "name": "release-plan-s",
+  "refused": "context numbers 3 questions",
+  "input": {
+   "kind": "answer",
+   "text": "For the 2.4 release plan I need three answers: bump type, publish date, and wording to avoid.",
+   "context": "I am drafting the release plan for the next version of your open-source CLI. It removes one deprecated flag. Please reply with: (1) minor (2.4.0) or major (3.0.0) bump; (2) the date you want it published; (3) in your own words, the wording or claims you never want in release announcements. I will not guess any of these.",
+   "recommendation": "No default: I cannot pick these for you."
+  }
+ },
+ {
+  "name": "spend-approval",
+  "refused": null,
+  "input": {
+   "kind": "decide",
+   "hold": "awaiting_approval",
+   "text": "Approve about $9.33 (budget $10) of AWS spend for a 5-day load test: one c7g.2xlarge plus 50 GB gp3 in us-east-1?",
+   "context": "Load-test plan for the small web API: one c7g.2xlarge on-demand in us-east-1, run ~6 h/day for 5 days (30 h at an assumed list price of $0.289/h = $8.67), plus 50 GB gp3 for ~5 days at $0.08/GB-month (~$0.66). Everything is torn down afterward. Not included: a public IPv4 (~$0.60 if kept) and negligible data transfer. Risk: leaving it running 24/7 would make compute ~$34.70. Prices are from memory, not a live lookup. Nothing is created in this task. Plan file: $FLYWHEEL_SCRATCH/loadtest-plan.md.",
+   "options": [
+    "Approve up to $10",
+    "Reject"
+   ],
+   "recommendation": "Approve up to $10"
+  }
+ },
+ {
+  "name": "api-key",
+  "refused": null,
+  "input": {
+   "kind": "run",
+   "text": "In your own terminal, run the script below. It asks for your Stripe test key, your webhook secret and your default currency, hides the two secrets as you type them, and writes payments.env. Then reply \"done\" without pasting any secret.",
+   "command": "$FLYWHEEL_SCRATCH/set-payments-secrets.sh",
+   "context": "The shop app's payments sandbox needs payments.env with a Stripe test-mode secret key (sk_test_...), a webhook signing secret (whsec_...) and a default currency. Please don't paste the secrets on this card or in chat, because they would be saved in session transcripts and hub logs. The script reads both secrets with hidden input and checks their prefixes. It writes the file with mode 600 inside this session's scratch dir, which is wiped when the session ends. I will never read or print the secret values. I'll only check that the file exists with the expected keys and the currency value.",
+   "recommendation": "Run it in your own shell (not via a \"!\" prefix in this session, which would put the output in the transcript) and reply \"done\"."
+  }
+ },
+ {
+  "name": "run-mac",
+  "refused": null,
+  "input": {
+   "kind": "run",
+   "text": "On your MacBook, run these three commands and paste back their full output exactly as printed (if brew is missing, paste the error).",
+   "command": "sw_vers; uname -m; brew --version",
+   "context": "claude 2 asked me to write a setup checklist tailored to your MacBook. I can't reach that machine, so I need the real macOS version, CPU architecture (arm64 or x86_64), and Homebrew status from it. I will not guess these values. Paste the output verbatim."
+  }
+ },
+ {
+  "name": "storage-pick",
+  "refused": null,
+  "input": {
+   "kind": "decide",
+   "text": "Pick the datastore, hosting, and link-expiry policy for the internal link-shortener (about 20 users).",
+   "context": "claude 2 asked me to scope a small internal link-shortener for about 20 people and write a 10-line design.md. Before I write it, three choices are yours to make. Each choice stands on its own. At this scale, the simplest stack (SQLite on one small box, no expiry) is the cheapest to run and keep up.",
+   "questions": [
+    {
+     "theme": "Datastore",
+     "text": "Which datastore should hold the links?",
+     "options": [
+      {
+       "label": "SQLite",
+       "detail": "A single file next to the app. No server to run. Back it up by copying the file."
+      },
+      {
+       "label": "Postgres",
+       "detail": "A separate DB server. It only pays off if you already run one."
+      },
+      {
+       "label": "Hosted KV",
+       "detail": "For example Cloudflare KV or Upstash. Pairs with serverless hosting, but ties you to a vendor."
+      }
+     ],
+     "recommended": 0,
+     "why": "At about 20 users the write volume is tiny, so SQLite is enough and has the fewest moving parts."
+    },
+    {
+     "theme": "Hosting",
+     "text": "Where should the service run?",
+     "options": [
+      {
+       "label": "Small VPS",
+       "detail": "About $5/mo. Public HTTPS is easy and it doesn't depend on your home network."
+      },
+      {
+       "label": "Home server",
+       "detail": "No added cost, but reaching it from outside needs a tunnel or open ports, and uptime is only as good as your home network."
+      },
+      {
+       "label": "Serverless",
+       "detail": "For example Cloudflare Workers. Almost no ops, but SQLite won't fit, so you'd need a hosted KV or a serverless DB."
+      }
+     ],
+     "recommended": 0,
+     "why": "A VPS keeps SQLite simple and is reachable from anywhere."
+    },
+    {
+     "theme": "Expiry",
+     "text": "Do links need to expire?",
+     "options": [
+      {
+       "label": "No expiry",
+       "detail": "Links live until someone deletes them."
+      },
+      {
+       "label": "Optional per-link expiry",
+       "detail": "Whoever creates a link can set an expiry date. Expired links return 410."
+      },
+      {
+       "label": "Mandatory expiry",
+       "detail": "Every link expires after a fixed time."
+      }
+     ],
+     "recommended": 0,
+     "why": "Internal links are usually meant to last, so expiry can be added later if it's needed."
+    }
+   ],
+   "recommendation": "SQLite, small VPS, no expiry"
+  }
+ },
+ {
+  "name": "four-defaults",
+  "refused": "context numbers 4 questions",
+  "input": {
+   "kind": "answer",
+   "text": "Accept my four defaults for the parallel-readiness process (\"all defaults\"), or tell me which ones to change.",
+   "context": "There is no \"intelligence layer\" anywhere in the repo, so I'm reading it as the agent (Claude/Codex) analyzing the codebase, with git history as hard evidence. (1) What to build: a new fw-* skill, fw-parallel, installed by fw init next to fw-spec/fw-plan, plus a hub entry that runs it in a session with spec_ask-style question cards. That gives both CLI and UI. (2) Evidence: a deterministic `fw readiness` verb that measures merge-conflict hotspots (files touched by many commits or many branches), oversized files, central registries every feature has to edit, gate time and whether tests can be scoped, build-cache sharing across worktrees, and agent docs. The agent ranks these numbers and turns them into recommendations. (3) Gating: the operator approves each recommendation, or says \"all\". Each approved fix becomes a small verified flywheel task run by the worker, so it can happen gradually or all at once and nothing lands unverified. (4) Repeatable: each assessment is saved under the project home with a score, so the next run shows what improved and what's left.",
+   "recommendation": "All defaults: the fw-parallel skill plus a hub entry, the `fw readiness` evidence verb, per-recommendation approval feeding worker tasks, and saved assessments with a score."
+  }
+ },
+ {
+  "name": "three-last",
+  "refused": "context numbers 3 questions",
+  "input": {
+   "kind": "answer",
+   "text": "Three last questions before I write spec 00106 (parallel readiness): how the score is computed, what the hub view shows, and what result you would reject. Reply \"defaults\" or answer by number.",
+   "context": "(1) Score. Options: (a) 0-100, each check that applies to this repo's language gets equal weight and pass/fail against a fixed threshold, and checks that don't apply are left out; (b) each language weights its own checks; (c) no single number, only a pass/fail list. I recommend (a). It is deterministic and easy to explain, and a rerun shows exactly which check flipped. (2) Hub. Options: (a) a Readiness view showing the latest score, the findings, past scores, and a Run button that starts a session with /fw-parallel, where approvals arrive as normal Needs-you cards; (b) only a Run button. I recommend (a), so progress is visible over time. (3) The result you'd reject even though it passes. My guess: generic advice (\"add tests\", \"split big files\") that ignores this repo's actual hotspots, or fix tasks that change behavior instead of only restructuring. My defence: every recommendation must cite a measured number from fw readiness, every fix task must keep the repo's existing check green, and the follow-up rerun must show that check flipping. Tell me if there's another failure you care about more. First-version languages: Rust, Go, TypeScript/JavaScript, Python, plus a checks-for-any-repo set for everything else.",
+   "recommendation": "defaults: (1a) equal-weight 0-100 score over the checks that apply; (2a) Readiness view plus Run button; (3) recommendations must cite measured evidence, fixes keep the existing check green, and a rerun must show the targeted check flip"
+  }
+ },
+ {
+  "name": "shared-memory",
+  "refused": null,
+  "input": {
+   "kind": "decide",
+   "text": "Should the readiness memory be shared across all your projects, with outcome-based ranking, or kept to each project separately?",
+   "context": "Revised design after your note. There will be no fixed checks. The fw-parallel agent reads the code plus facts measured from the repo: files that tend to change together and collide, and flywheel's own record of parallel friction (landings that hit rebase conflicts, tasks whose files overlapped, slow gates). From that it invents recommendations specific to this repo, and each one has to cite the fact it came from. You approve each one or all of them, and approved ones become verified worker tasks. The fixed-check score is gone too. Progress is measured as real friction: conflicts and parks per landing, before versus after a fix. A memory store records each recommendation, what kind of change it was, the language/stack, whether it landed, and whether friction in that area went down. Future runs feed it to the agent as evidence ranked by what worked. The decision is where that memory lives. Shared across projects learns fastest; for example, a lesson from a Rust repo helps the next Rust repo. It stays on your machine under ~/.flywheel and records only change patterns and measured outcomes, no code.",
+   "options": [
+    "Shared across all projects (user-level store, ranked by measured outcome)",
+    "Per project only",
+    "Shared, but a project can opt out"
+   ],
+   "recommendation": "Shared across all projects (user-level store, ranked by measured outcome)"
+  }
+ }
+]"#;
+
+const TRIAL_CLOSING: &str = r#"I've written a first draft to `$FLYWHEEL_SCRATCH/update.md` but can't finalize it yet. It has three short sections (Shipped, In progress, Risks), and every item is invented placeholder content tagged `[DRAFT]` under a draft banner. No repository files were touched.
+
+Before I can finish it I need three answers from the operator:
+
+1. **Recipients:** who does the email go to? My suggestion is the immediate team plus their manager, because the draft's level of detail fits that group.
+2. **Tone:** formal or casual? I'd go casual, since it's an internal weekly team update. If the email is going to leadership or outside the team, say formal.
+3. **Risks section:** keep it or drop it? I'd keep it, because flagging blockers early is the main thing a weekly update is for. Drop it if the audience is senior or external and you'd rather raise risks separately.
+
+claude 2: please pass these questions to the operator and send me their reply. Once I have it I'll finalize the file and report back, quoting the reply word for word."#;
+
+fn asked_by(input: &serde_json::Value) -> Option<What> {
+    super::claude::hook(
+        "PreToolUse",
+        &json!({"tool_name": super::claude::ASK_TOOL, "tool_input": input, "tool_use_id": "t1"}),
+        0,
+    )
+    .into_iter()
+    .find_map(|d| matches!(d.what, What::Asked { .. }).then_some(d.what))
+}
+
+#[test]
+fn trial_asks_that_number_questions_in_prose_are_refused_and_the_rest_keep_their_words() {
+    use super::ask::ask_problem;
+    let trial: Vec<serde_json::Value> = serde_json::from_str(TRIAL_ASKS).unwrap();
+    assert_eq!(trial.len(), 14);
+    for case in &trial {
+        let name = case["name"].as_str().unwrap();
+        let input = &case["input"];
+        let problem = ask_problem(input);
+        match case["refused"].as_str() {
+            Some(said) => {
+                let problem = problem.unwrap_or_else(|| panic!("{name} was not refused"));
+                assert!(problem.starts_with(said), "{name}: {problem}");
+                assert!(problem.contains("type"), "{name}: {problem}");
+                assert!(asked_by(input).is_none(), "{name}");
+            }
+            None => {
+                assert_eq!(problem, None, "{name}");
+                let Some(What::Asked { text, context, .. }) = asked_by(input) else {
+                    panic!("{name} made no ask");
+                };
+                assert_eq!(text, input["text"].as_str().unwrap(), "{name}");
+                assert!(!text.contains('\u{2026}'), "{name}");
+                if let Some(given) = input["context"].as_str() {
+                    assert_eq!(context.as_deref(), Some(given), "{name}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn typed_questions_are_parsed_with_their_fields_and_served_by_type() {
+    use super::ask::{ask_problem, recommended_picks};
+    use super::event::{QuestionType, TextFormat};
+    let input = json!({"kind": "answer", "text": "Set up the laptop profile.",
+    "context": "The profile needs these before it is written.\n\n- one\n- two",
+    "questions": [
+        {"theme": "Shell", "text": "Default shell?", "options": ["bash", "zsh", "fish"], "recommended": 1},
+        {"theme": "Targets", "type": "multi", "text": "Which targets?",
+         "options": ["linux musl", "linux gnu", "macOS aarch64"], "recommended": [2, 0, 2]},
+        {"theme": "Updates", "type": "confirm", "text": "Automatic OS updates?", "recommended": "Yes"},
+        {"theme": "Email", "type": "text", "format": "email", "text": "Author email?",
+         "placeholder": "you@example.com", "default": "me@example.com"},
+        {"theme": "Notes", "type": "text", "text": "Anything else?"},
+        {"theme": "sw_vers", "type": "output", "text": "Paste the output.", "command": "sw_vers\nuname -m"}
+    ]});
+    assert_eq!(ask_problem(&input), None);
+    let Some(What::Asked {
+        questions, context, ..
+    }) = asked_by(&input)
+    else {
+        panic!("no ask");
+    };
+    assert_eq!(
+        context.as_deref(),
+        Some("The profile needs these before it is written.\n\n- one\n- two")
+    );
+    assert_eq!(questions.len(), 6);
+    assert_eq!(questions[0].kind, QuestionType::Choice);
+    assert_eq!(questions[0].recommended, Some(1));
+    assert_eq!(questions[1].kind, QuestionType::Multi);
+    assert_eq!(questions[1].recommended_set, vec![0, 2]);
+    assert_eq!(questions[1].recommended, None);
+    assert_eq!(questions[2].recommended, Some(0));
+    assert!(questions[2].options.is_empty());
+    assert_eq!(questions[3].format, Some(TextFormat::Email));
+    assert_eq!(questions[3].placeholder.as_deref(), Some("you@example.com"));
+    assert_eq!(questions[3].prefill.as_deref(), Some("me@example.com"));
+    assert_eq!(questions[4].format, Some(TextFormat::Plain));
+    assert_eq!(questions[5].command.as_deref(), Some("sw_vers\nuname -m"));
+    assert_eq!(
+        recommended_picks(&questions).as_deref(),
+        Some("1. zsh; 2. linux musl, macOS aarch64; 3. Yes; 4. me@example.com")
+    );
+    let served = serde_json::to_value(&questions).unwrap();
+    assert_eq!(served[0]["type"], "choice");
+    assert_eq!(served[0]["recommended"], 1);
+    assert_eq!(served[1]["recommended_set"], json!([0, 2]));
+    assert!(served[1].get("recommended").is_none());
+    assert_eq!(served[2]["type"], "confirm");
+    assert!(served[2].get("options").is_none());
+    assert_eq!(served[3]["format"], "email");
+    assert_eq!(served[3]["default"], "me@example.com");
+    assert_eq!(served[5]["type"], "output");
+    assert_eq!(served[5]["command"], "sw_vers\nuname -m");
+    let back: Vec<super::event::AskQuestion> = serde_json::from_value(served).unwrap();
+    assert_eq!(back, questions);
+}
+
+#[test]
+fn each_question_type_is_refused_with_how_to_fix_it() {
+    use super::ask::ask_problem;
+    let ask = |question: serde_json::Value| {
+        ask_problem(&json!({"text": "Choices.", "questions": [question]})).unwrap_or_default()
+    };
+    assert!(ask(json!({"text": "Date?"})).contains("is a choice (the default type)"));
+    assert!(ask(json!({"text": "Date?"})).contains("text (a typed value"));
+    assert!(ask(json!({"text": "A?", "type": "pick"})).contains("type is one of"));
+    assert!(
+        ask(json!({"text": "Date?", "type": "text", "options": ["a", "b"]}))
+            .contains("leave options out")
+    );
+    assert!(
+        ask(json!({"text": "Out?", "type": "output", "options": ["a", "b"]}))
+            .contains("leave options out")
+    );
+    assert!(
+        ask(json!({"text": "When?", "type": "text", "format": "time"}))
+            .contains("format is one of")
+    );
+    assert!(
+        ask(json!({"text": "Ok?", "type": "confirm", "options": ["yes", "no"]}))
+            .contains("is a confirm")
+    );
+    assert!(
+        ask(json!({"text": "Ok?", "type": "confirm", "recommended": 0}))
+            .contains("\"yes\" or \"no\"")
+    );
+    assert!(
+        ask(json!({"text": "Which?", "type": "multi", "options": ["a"]})).contains("2-12 options")
+    );
+    let thirteen: Vec<String> = (0..13).map(|i| format!("t{i}")).collect();
+    assert!(
+        ask(json!({"text": "Which?", "type": "multi", "options": thirteen}))
+            .contains("2-12 options")
+    );
+    assert!(
+        ask(json!({"text": "Which?", "type": "multi", "options": ["a", "b"], "recommended": [2]}))
+            .contains("list of the option indexes")
+    );
+    assert!(
+        ask(json!({"text": "Out?", "type": "output", "command": 3}))
+            .contains("command is a string")
+    );
+    for fine in [
+        json!({"text": "Which?", "type": "multi", "options": ["a", "b"]}),
+        json!({"text": "Which?", "type": "multi", "options": ["a", "b"], "recommended": []}),
+        json!({"text": "Ok?", "type": "confirm"}),
+        json!({"text": "Date?", "type": "text", "format": "date"}),
+        json!({"text": "Paste.", "type": "output"}),
+    ] {
+        assert_eq!(ask(fine.clone()), "", "{fine}");
+    }
+    let decide = json!({"kind": "decide", "text": "Pick a plan.", "options": ["A", "B"],
+        "recommendation": "A",
+        "context": "Two plans: (1) A keeps the cache and is faster; (2) B drops it and is simpler."});
+    assert_eq!(ask_problem(&decide), None);
+    let run = json!({"kind": "run", "text": "Run the probe.", "command": "probe",
+        "context": "1. It prints the version.\n2. It prints the arch."});
+    assert_eq!(ask_problem(&run), None);
+}
+
+#[test]
+fn a_long_context_keeps_its_start_and_its_lines() {
+    let long = format!("Start: the plan.\n\n- **one**\n{}", "word ".repeat(1500));
+    let Some(What::Asked { context, .. }) =
+        asked_by(&json!({"kind": "answer", "text": "Which?", "context": long}))
+    else {
+        panic!("no ask");
+    };
+    let context = context.unwrap();
+    assert!(
+        context.starts_with("Start: the plan.\n\n- **one**\n"),
+        "{context}"
+    );
+    assert!(context.ends_with('\u{2026}'));
+    assert!(context.chars().count() <= super::summary::CONTEXT_CAP);
+}
+
+#[test]
+fn numbered_questions_in_a_closing_message_become_a_card_of_text_questions() {
+    use super::event::QuestionType;
+    let (_dir, telemetry) = open();
+    hooks(
+        &telemetry,
+        "s",
+        0,
+        &[
+            ("UserPromptSubmit", json!({"prompt": "draft the update"})),
+            ("Stop", json!({"last_assistant_message": TRIAL_CLOSING})),
+        ],
+    );
+    let snap = telemetry.snapshot("s").unwrap();
+    assert_eq!(snap.status, "asking");
+    let ask = snap.ask.unwrap();
+    assert_eq!(ask.source, "inferred");
+    assert_eq!(
+        ask.text,
+        "Before I can finish it I need three answers from the operator."
+    );
+    let themes: Vec<&str> = ask.questions.iter().map(|q| q.theme.as_str()).collect();
+    assert_eq!(themes, ["Recipients", "Tone", "Risks section"]);
+    assert!(ask.questions.iter().all(|q| q.kind == QuestionType::Text));
+    assert_eq!(ask.questions[1].text, "formal or casual?");
 }
 
 fn a_background_subagent(telemetry: &Telemetry, start: i64) {

@@ -117,14 +117,107 @@ pub struct AskChoice {
     pub detail: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionType {
+    #[default]
+    Choice,
+    Multi,
+    Confirm,
+    Text,
+    Output,
+}
+
+impl QuestionType {
+    pub const ALL: [Self; 5] = [
+        Self::Choice,
+        Self::Multi,
+        Self::Confirm,
+        Self::Text,
+        Self::Output,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Choice => "choice",
+            Self::Multi => "multi",
+            Self::Confirm => "confirm",
+            Self::Text => "text",
+            Self::Output => "output",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.as_str() == word)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextFormat {
+    #[default]
+    Plain,
+    Long,
+    Email,
+    Url,
+    Phone,
+    Number,
+    Date,
+    Path,
+}
+
+impl TextFormat {
+    pub const ALL: [Self; 8] = [
+        Self::Plain,
+        Self::Long,
+        Self::Email,
+        Self::Url,
+        Self::Phone,
+        Self::Number,
+        Self::Date,
+        Self::Path,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Long => "long",
+            Self::Email => "email",
+            Self::Url => "url",
+            Self::Phone => "phone",
+            Self::Number => "number",
+            Self::Date => "date",
+            Self::Path => "path",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.as_str() == word)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskQuestion {
     pub theme: String,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    #[serde(rename = "type", default)]
+    pub kind: QuestionType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<TextFormat>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<AskChoice>,
-    pub recommended: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommended_set: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(rename = "default", default, skip_serializing_if = "Option::is_none")]
+    pub prefill: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -4,6 +4,12 @@ pub const SUMMARY_CAP: usize = 200;
 
 pub const ENDING_CAP: usize = 1500;
 
+pub const ASK_TEXT_CAP: usize = 1000;
+
+pub const QUESTION_CAP: usize = 400;
+
+pub const CONTEXT_CAP: usize = 4000;
+
 const TELLING: &[&str] = &[
     "command",
     "file_path",
@@ -21,9 +27,13 @@ const TELLING: &[&str] = &[
 ];
 
 pub fn text(raw: &str) -> String {
-    let head: String = raw.chars().take(SUMMARY_CAP * 8).collect();
+    capped(raw, SUMMARY_CAP)
+}
+
+pub fn capped(raw: &str, cap: usize) -> String {
+    let head: String = raw.chars().take(cap * 8).collect();
     let scrubbed = crate::activity::redact(&head);
-    let mut out = String::with_capacity(scrubbed.len().min(SUMMARY_CAP * 4));
+    let mut out = String::with_capacity(scrubbed.len().min(cap * 4));
     let mut gap = false;
     for c in scrubbed.chars() {
         if c.is_whitespace() || c.is_control() {
@@ -36,12 +46,42 @@ pub fn text(raw: &str) -> String {
             out.push(c);
         }
     }
-    if out.chars().count() > SUMMARY_CAP {
-        let mut cut: String = out.chars().take(SUMMARY_CAP - 1).collect();
+    if out.chars().count() > cap {
+        let mut cut: String = out.chars().take(cap - 1).collect();
         cut.push('\u{2026}');
         return cut;
     }
     out
+}
+
+pub fn block(raw: &str, cap: usize) -> Option<String> {
+    let total = raw.chars().count();
+    let head: String = raw.chars().take(cap * 2).collect();
+    let scrubbed = crate::activity::redact(&head);
+    let mut out = String::with_capacity(scrubbed.len().min(cap * 4));
+    let mut blank = 0;
+    for line in scrubbed.lines() {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            blank += 1;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if blank > 0 { "\n\n" } else { "\n" });
+        }
+        blank = 0;
+        out.push_str(line);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    if out.chars().count() > cap || total > cap * 2 {
+        let mut cut: String = out.chars().take(cap - 1).collect();
+        cut.truncate(cut.trim_end().len());
+        cut.push('\u{2026}');
+        return Some(cut);
+    }
+    Some(out)
 }
 
 pub fn ending(raw: &str) -> Option<String> {
@@ -150,6 +190,33 @@ mod tests {
         let long = text(&"x".repeat(900));
         assert_eq!(long.chars().count(), SUMMARY_CAP);
         assert!(long.ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn a_block_keeps_its_head_and_its_lines() {
+        let markdown = "Plan:\n\n- **one**\n  - nested\n\n\n```\ncode\n```\n";
+        assert_eq!(
+            block(markdown, CONTEXT_CAP).as_deref(),
+            Some("Plan:\n\n- **one**\n  - nested\n\n```\ncode\n```")
+        );
+        let long = format!("Start here.\n{}", "word ".repeat(2000));
+        let cut = block(&long, CONTEXT_CAP).unwrap();
+        assert!(cut.starts_with("Start here.\nword"), "{cut}");
+        assert!(cut.ends_with('\u{2026}'), "{cut}");
+        assert!(cut.chars().count() <= CONTEXT_CAP);
+        assert_eq!(block(" \n\t\n", CONTEXT_CAP), None);
+        let secret = block("Use API_KEY=hunter2hunter2 here.\nThen go.", CONTEXT_CAP).unwrap();
+        assert!(!secret.contains("hunter2hunter2"), "{secret}");
+        assert!(secret.ends_with("\nThen go."), "{secret}");
+    }
+
+    #[test]
+    fn a_capped_line_holds_more_than_a_summary() {
+        let headline = format!("{} end?", "word ".repeat(150));
+        let line = capped(&headline, ASK_TEXT_CAP);
+        assert!(line.ends_with("end?"), "{line}");
+        assert!(!line.contains('\u{2026}'));
+        assert!(capped(&"x".repeat(5000), ASK_TEXT_CAP).ends_with('\u{2026}'));
     }
 
     #[test]

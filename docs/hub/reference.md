@@ -409,11 +409,11 @@ warn_size = "5GiB"         # flag a session's dir past this
 
 **Build budget:** sessions get `MAKEFLAGS`/`CARGO_MAKEFLAGS` (`-j<jobs> --jobserver-auth=fifo:<state-dir>/build-jobserver.fifo`, `jobs - 1` tokens) and `RUST_TEST_THREADS`/`NEXTEST_TEST_THREADS`;
 in a Cargo linked worktree, `CARGO_BUILD_BUILD_DIR=<state-dir>/builds/<worktree>-<hash>` (deleted with it; bins: `target/`).
-The hub's own values win (the jobserver pair together). Unheld: refilled.
+The hub's own values win (jobserver pair together). Unheld: refilled.
 
-**Build sweep:** linked worktrees' `target/` (Cargo, git-ignored); hub build dirs; in `roots` (2 deep) `CACHEDIR.TAG` caches (idle 1 h), untagged targets' profiles;
-ended sessions' Cargo targets, `node_modules`, venvs, Go modules, `.scratch-wiped-*`; eval `target/*`, `validate/*/*` unless `validate.lock` is held; in all and folders' `target/`, superseded `incremental/` sessions.
-Kept: what a live session or process uses (cwd, files, maps, mounts; `incremental/`: cargo/rustc), `.fw-keep-build` at its root (line 1: RFC 3339 expiry), idle under `stale_idle` (unmerged worktrees) or `merged_idle`, anything unsure. Rechecked per delete, oldest first, every 10 min.
+**Build sweep:** linked worktrees' `target/` (Cargo, git-ignored); hub build dirs; in `roots` (2 deep) `CACHEDIR.TAG` caches (idle 1h), untagged targets' profiles;
+ended sessions' Cargo targets, `node_modules`, venvs, Go modules, `.scratch-wiped-*`; eval `target/*`, `validate/*/*` unless `validate.lock` held; in all/folders' `target/incremental/`: units' older sessions, idle ones whole.
+Kept: what a live session/process uses (cwd, files, maps, mounts; `incremental/`: cargo/rustc), a root `.fw-keep-build` (line 1: RFC 3339 expiry), idle under `merged_idle` (`stale_idle`: unmerged worktrees, units), anything unsure. Rechecked per delete, oldest first, every 10m.
 
 Also: `agent-detection/` (detection overrides); push, plugins, UI settings below.
 

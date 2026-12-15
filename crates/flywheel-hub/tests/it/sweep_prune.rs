@@ -2,7 +2,7 @@ use crate::support;
 
 use flywheel_hub::sweep::{Kept, Report};
 use flywheel_hub::{CreateSession, Hub, HubOptions};
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
@@ -57,11 +57,19 @@ fn age(dir: &Path, secs: u64) {
     }
 }
 
+fn lock(session: &Path) -> PathBuf {
+    let name = session.file_name().unwrap().to_str().unwrap();
+    let end = name.match_indices('-').nth(2).unwrap().0;
+    session.with_file_name(format!("{}.lock", &name[..end]))
+}
+
 fn session(inc: &Path, crate_dir: &str, name: &str, idle: u64) -> PathBuf {
     let dir = inc.join(crate_dir).join(name);
     put(&dir, "query-cache.bin", &"q".repeat(4096));
-    put(&inc.join(crate_dir), &format!("{name}.lock"), "");
+    let lock = lock(&dir);
+    std::fs::write(&lock, "").unwrap();
     age(&dir, idle);
+    age(&lock, idle);
     dir
 }
 
@@ -84,12 +92,23 @@ fn open(root: &Path, roots: Vec<PathBuf>) -> Arc<Hub> {
     support::open_hub(options)
 }
 
-fn kinds(report: &Report) -> BTreeMap<PathBuf, String> {
+fn kinds(report: &Report) -> BTreeSet<(PathBuf, String)> {
     report
         .candidates
         .iter()
         .map(|c| (c.target.clone(), c.kind.as_str().to_owned()))
         .collect()
+}
+
+fn parts(report: &Report, kind: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = report
+        .candidates
+        .iter()
+        .filter(|c| c.kind.as_str() == kind)
+        .flat_map(|c| c.parts.iter().map(|(p, _)| p.clone()))
+        .collect();
+    out.sort();
+    out
 }
 
 fn reason(kept: &[Kept], path: &Path) -> Option<String> {
@@ -123,7 +142,7 @@ fn seen(pid: u32, comm: &str) {
 }
 
 #[test]
-fn incremental_pruning_keeps_the_newest_session_per_crate_and_anything_fresh() {
+fn incremental_pruning_keeps_each_units_newest_session_and_takes_idle_units_whole() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let repo = root.join("repo");
@@ -133,14 +152,19 @@ fn incremental_pruning_keeps_the_newest_session_per_crate_and_anything_fresh() {
     put(&debug, "build/p-1/out/gen.rs", "gen");
     age(&repo.join("target"), 5 * DAY);
     let inc = debug.join("incremental");
-    let foo_old = session(&inc, "foo-aaa", "s-1-a-x", 5 * DAY);
-    let foo_new = session(&inc, "foo-bbb", "s-2-b-x", 3 * DAY);
-    let bar_old = session(&inc, "bar-ccc", "s-1-a-x", 5 * DAY);
-    let bar_new = session(&inc, "bar-ccc", "s-2-b-x", 4 * DAY);
-    let baz_old = session(&inc, "baz-ddd", "s-1-a-x", 5 * DAY);
-    let baz_fresh = session(&inc, "baz-eee", "s-2-b-x", 0);
+    let aaa_old = session(&inc, "it-aaa", "s-1-a-x", 5 * DAY);
+    let aaa_new = session(&inc, "it-aaa", "s-2-b-x", 3 * DAY);
+    let bbb_only = session(&inc, "it-bbb", "s-3-c-x", 4 * DAY);
+    let bar_oldest = session(&inc, "bar-ccc", "s-1-a-x", 5 * DAY);
+    let bar_older = session(&inc, "bar-ccc", "s-2-b-x", 4 * DAY);
+    let bar_new = session(&inc, "bar-ccc", "s-3-c-x", 3 * DAY);
+    let idle_unit = inc.join("baz-ddd");
+    session(&inc, "baz-ddd", "s-1-a-x", 20 * DAY);
+    session(&inc, "baz-ddd", "s-2-b-working", 20 * DAY);
+    age(&idle_unit, 20 * DAY);
     let qux_recent = session(&inc, "qux-fff", "s-1-a-x", 2 * 3600);
-    let qux_fresh = session(&inc, "qux-ggg", "s-2-b-x", 0);
+    let qux_fresh = session(&inc, "qux-fff", "s-2-b-x", 0);
+    let fresh_only = session(&inc, "new-ggg", "s-1-a-x", 0);
 
     let kept_wt = root.join("repo.worktrees/kept");
     git(
@@ -156,7 +180,7 @@ fn incremental_pruning_keeps_the_newest_session_per_crate_and_anything_fresh() {
     );
     let kept_inc = kept_wt.join("target/debug/incremental");
     let kept_old = session(&kept_inc, "foo-1", "s-1-a-x", 5 * DAY);
-    session(&kept_inc, "foo-2", "s-2-b-x", 4 * DAY);
+    session(&kept_inc, "foo-1", "s-2-b-x", 4 * DAY);
     std::fs::write(kept_wt.join(".fw-keep-build"), "2999-01-01T00:00:00Z\n").unwrap();
     let busy_wt = root.join("repo.worktrees/busy");
     git(
@@ -210,54 +234,47 @@ fn incremental_pruning_keeps_the_newest_session_per_crate_and_anything_fresh() {
 
     let report = hub.sweep(true, true, "test");
     let found = kinds(&report);
-    assert_eq!(
-        found.get(&inc).map(String::as_str),
-        Some("stale_incremental"),
-        "another process in deps/ does not hold it: {report:#?}"
-    );
+    for kind in ["stale_incremental", "idle_incremental"] {
+        assert!(
+            found.contains(&(inc.clone(), kind.to_owned())),
+            "another process in deps/ does not hold it: {report:#?}"
+        );
+    }
     assert_eq!(
         reason(&report.kept, &kept_inc).as_deref(),
         Some("keep_marker")
     );
     assert_eq!(reason(&report.kept, &busy_wt).as_deref(), Some("session"));
-    assert!(!found.contains_key(&busy_wt.join("target")));
-    let pruned = report
-        .candidates
-        .iter()
-        .find(|c| c.target == inc)
-        .unwrap()
-        .clone();
-    let mut parts: Vec<PathBuf> = pruned.parts.iter().map(|(p, _)| p.clone()).collect();
-    parts.sort();
-    let mut want = vec![
-        foo_old.parent().unwrap().to_path_buf(),
-        bar_old.clone(),
-        baz_old.parent().unwrap().to_path_buf(),
-    ];
-    want.sort();
-    assert_eq!(parts, want);
-    assert!(pruned.bytes >= 3 * 4096, "{}", pruned.bytes);
+    assert!(!found.iter().any(|(t, _)| t.starts_with(&busy_wt)));
+    let mut superseded = vec![aaa_old.clone(), bar_oldest.clone(), bar_older.clone()];
+    superseded.sort();
+    assert_eq!(parts(&report, "stale_incremental"), superseded);
+    assert_eq!(parts(&report, "idle_incremental"), vec![idle_unit.clone()]);
 
     let report = hub.sweep(true, false, "test");
     watcher.kill().unwrap();
     watcher.wait().unwrap();
     assert!(report.failed.is_empty(), "{:#?}", report.failed);
-    assert!(
-        report
-            .reclaimed_by
-            .get("stale_incremental")
-            .is_some_and(|b| *b >= 3 * 4096),
-        "{report:#?}"
-    );
-    for gone in &want {
+    for kind in ["stale_incremental", "idle_incremental"] {
+        assert!(
+            report.reclaimed_by.get(kind).is_some_and(|b| *b >= 4096),
+            "{kind}: {report:#?}"
+        );
+    }
+    for gone in superseded.iter().flat_map(|s| [s.clone(), lock(s)]) {
         assert!(!gone.exists(), "{}", gone.display());
     }
+    assert!(!idle_unit.exists());
     for still in [
-        &foo_new,
+        &aaa_new,
+        &lock(&aaa_new),
+        &bbb_only,
+        &lock(&bbb_only),
         &bar_new,
-        &baz_fresh,
+        &lock(&bar_new),
         &qux_recent,
         &qux_fresh,
+        &fresh_only,
         &kept_old,
         &debug.join("deps/libp.rlib"),
         &debug.join("build/p-1/out/gen.rs"),
@@ -303,7 +320,7 @@ fn build_roots_take_cargo_profiles_and_never_follow_a_symlink_out() {
 
     let hub = open(&root, vec![pool_root.clone(), linked_root.clone()]);
     let report = hub.sweep(true, true, "test");
-    let expected: BTreeMap<PathBuf, String> = [
+    let expected: BTreeSet<(PathBuf, String)> = [
         (pool.join("debug"), "target_profile"),
         (tagged.clone(), "build_cache"),
     ]

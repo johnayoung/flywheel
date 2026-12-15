@@ -90,6 +90,7 @@ pub enum Kind {
     EvalValidate,
     TargetProfile,
     StaleIncremental,
+    IdleIncremental,
 }
 
 impl Kind {
@@ -108,6 +109,7 @@ impl Kind {
             Self::EvalValidate => "eval_validate",
             Self::TargetProfile => "target_profile",
             Self::StaleIncremental => "stale_incremental",
+            Self::IdleIncremental => "idle_incremental",
         }
     }
 
@@ -125,6 +127,10 @@ impl Kind {
 
     pub fn in_eval_cache(self) -> bool {
         matches!(self, Self::EvalTarget | Self::EvalValidate)
+    }
+
+    pub fn is_incremental(self) -> bool {
+        matches!(self, Self::StaleIncremental | Self::IdleIncremental)
     }
 
     pub fn names_target(self) -> bool {
@@ -758,7 +764,17 @@ pub fn survey(look: &Look<'_>) -> Report {
         seen.push(b.target.clone());
         first
     });
-    prune::survey(&builds, &scan, now, cutoff, &mut candidates, &mut kept);
+    let stale = wall
+        .checked_sub(look.config.stale_idle)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    prune::survey(
+        &builds,
+        &scan,
+        now,
+        (cutoff, stale),
+        &mut candidates,
+        &mut kept,
+    );
     candidates.sort_by(|a, b| a.newest.cmp(&b.newest).then_with(|| a.path.cmp(&b.path)));
     let mut disks: Vec<DiskUse> = Vec::new();
     let mut errors = errors;
@@ -892,9 +908,14 @@ pub fn execute(
         } else {
             None
         };
-        let (freed, errors) = if c.kind == Kind::StaleIncremental {
+        let (freed, errors) = if c.kind.is_incremental() {
+            let idle = if c.kind == Kind::IdleIncremental {
+                config.stale_idle
+            } else {
+                idle_window(config)
+            };
             let cutoff = SystemTime::now()
-                .checked_sub(idle_window(config))
+                .checked_sub(idle)
                 .unwrap_or(SystemTime::UNIX_EPOCH);
             prune::remove(&c, cutoff)
         } else {
@@ -911,11 +932,11 @@ pub fn execute(
                 detail,
             });
         }
-        if freed == 0 && c.kind == Kind::StaleIncremental && clean {
+        if freed == 0 && c.kind.is_incremental() && clean {
             report.skipped.push(Kept {
                 path: c.target.clone(),
                 reason: Reason::Fresh,
-                detail: "its superseded sessions changed since the survey".into(),
+                detail: format!("its {} parts changed since the survey", c.kind.as_str()),
             });
         }
         if freed > 0 {
@@ -951,7 +972,7 @@ fn recheck(c: &Candidate, sessions: &dyn Fn(&Path) -> Option<String>) -> Option<
             return prune::root_held(&c.path, &scan, Utc::now())
                 .or_else(|| held_subtree(&c.target, &scan));
         }
-        Kind::StaleIncremental => {
+        Kind::StaleIncremental | Kind::IdleIncremental => {
             let build = prune::Build {
                 owner: c.path.clone(),
                 target: c.repo.clone(),

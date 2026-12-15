@@ -47,14 +47,11 @@ fn swept_row(gone: &sweep::Deleted) -> Draft {
         .with("bytes", gone.bytes)
         .with("reason", gone.why.as_str());
     }
-    if matches!(
-        gone.kind,
-        sweep::Kind::TargetProfile | sweep::Kind::StaleIncremental
-    ) {
-        let what = if gone.kind == sweep::Kind::TargetProfile {
-            "a build profile of"
-        } else {
-            "superseded incremental builds of"
+    if gone.kind == sweep::Kind::TargetProfile || gone.kind.is_incremental() {
+        let what = match gone.kind {
+            sweep::Kind::TargetProfile => "a build profile of",
+            sweep::Kind::IdleIncremental => "idle incremental builds of",
+            _ => "superseded incremental builds of",
         };
         let owner = gone.path.file_name().map_or_else(
             || "a build dir".to_owned(),

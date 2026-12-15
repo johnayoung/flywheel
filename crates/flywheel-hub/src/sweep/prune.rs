@@ -1,6 +1,5 @@
 use super::{Candidate, Kept, Kind, Reason, Why, disk, procs};
 use chrono::{DateTime, Utc};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -101,68 +100,56 @@ pub struct Part {
     pub newest: SystemTime,
 }
 
-struct Session {
-    crate_dir: PathBuf,
-    part: Part,
+pub struct Stale {
+    pub superseded: Vec<Part>,
+    pub idle: Vec<Part>,
 }
 
-pub fn stale(incremental: &Path, cutoff: SystemTime) -> Result<Vec<Part>, String> {
+fn part(path: PathBuf, stop_after: SystemTime) -> Result<(Part, bool), String> {
+    let measured = disk::measure(&path, stop_after)?;
+    Ok((
+        Part {
+            path,
+            bytes: measured.bytes,
+            newest: measured.newest,
+        },
+        measured.complete,
+    ))
+}
+
+pub fn stale(incremental: &Path, merged: SystemTime, idle: SystemTime) -> Result<Stale, String> {
     let far = SystemTime::now() + Duration::from_secs(86_400 * 365);
-    let mut groups: BTreeMap<String, Vec<Session>> = BTreeMap::new();
-    let mut per_crate: BTreeMap<PathBuf, usize> = BTreeMap::new();
-    for crate_dir in subdirs(incremental) {
-        let name = crate_dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let group = name.rsplit_once('-').map_or(name.as_str(), |(n, _)| n);
-        for session in subdirs(&crate_dir) {
-            if !is_session(&session) {
-                continue;
-            }
-            let measured = disk::measure(&session, far)?;
-            *per_crate.entry(crate_dir.clone()).or_default() += 1;
-            groups.entry(group.to_owned()).or_default().push(Session {
-                crate_dir: crate_dir.clone(),
-                part: Part {
-                    path: session,
-                    bytes: measured.bytes,
-                    newest: measured.newest,
-                },
-            });
+    let mut found = Stale {
+        superseded: Vec::new(),
+        idle: Vec::new(),
+    };
+    for unit in subdirs(incremental) {
+        let (whole, complete) = part(unit.clone(), idle)?;
+        if complete {
+            found.idle.push(whole);
+            continue;
         }
-    }
-    let mut pruned: BTreeMap<PathBuf, Vec<Part>> = BTreeMap::new();
-    for sessions in groups.into_values() {
-        let Some(newest) = sessions.iter().map(|s| s.part.newest).max() else {
+        let mut sessions = Vec::new();
+        for session in subdirs(&unit) {
+            if is_session(&session) {
+                sessions.push(part(session, far)?.0);
+            }
+        }
+        let Some(newest) = sessions.iter().map(|s| s.newest).max() else {
             continue;
         };
-        let mut spared_newest = false;
+        let mut spared = false;
         for s in sessions {
-            if s.part.newest > cutoff || (s.part.newest == newest && !spared_newest) {
-                spared_newest |= s.part.newest == newest;
+            if !spared && s.newest == newest {
+                spared = true;
                 continue;
             }
-            pruned.entry(s.crate_dir).or_default().push(s.part);
+            if s.newest <= merged {
+                found.superseded.push(s);
+            }
         }
     }
-    let mut parts = Vec::new();
-    for (crate_dir, sessions) in pruned {
-        if per_crate.get(&crate_dir) == Some(&sessions.len()) {
-            parts.push(Part {
-                path: crate_dir,
-                bytes: sessions.iter().map(|p| p.bytes).sum(),
-                newest: sessions
-                    .iter()
-                    .map(|p| p.newest)
-                    .max()
-                    .unwrap_or(SystemTime::UNIX_EPOCH),
-            });
-        } else {
-            parts.extend(sessions);
-        }
-    }
-    Ok(parts)
+    Ok(found)
 }
 
 pub struct Build {
@@ -174,7 +161,7 @@ pub fn survey(
     builds: &[Build],
     scan: &procs::Scan,
     now: DateTime<Utc>,
-    cutoff: SystemTime,
+    cutoffs: (SystemTime, SystemTime),
     candidates: &mut Vec<Candidate>,
     kept: &mut Vec<Kept>,
 ) {
@@ -192,9 +179,9 @@ pub fn survey(
                 reason,
                 detail,
             };
-            let parts = match stale(&incremental, cutoff) {
-                Ok(parts) if parts.is_empty() => continue,
-                Ok(parts) => parts,
+            let found = match stale(&incremental, cutoffs.0, cutoffs.1) {
+                Ok(found) if found.superseded.is_empty() && found.idle.is_empty() => continue,
+                Ok(found) => found,
                 Err(e) => {
                     kept.push(keep(Reason::Uncertain, format!("walk: {e}")));
                     continue;
@@ -211,24 +198,33 @@ pub fn survey(
                     continue;
                 }
             };
-            let newest = parts
-                .iter()
-                .map(|p| p.newest)
-                .max()
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            candidates.push(Candidate {
-                path: build.owner.clone(),
-                repo: build.target.clone(),
-                branch: None,
-                target: incremental.clone(),
-                bytes: parts.iter().map(|p| p.bytes).sum(),
-                newest: DateTime::<Utc>::from(newest),
-                why: Why::Superseded,
-                kind: Kind::StaleIncremental,
-                delete: false,
-                dev,
-                parts: parts.into_iter().map(|p| (p.path, p.bytes)).collect(),
-            });
+            let kinds = [
+                (Kind::StaleIncremental, Why::Superseded, found.superseded),
+                (Kind::IdleIncremental, Why::Stale, found.idle),
+            ];
+            for (kind, why, parts) in kinds {
+                if parts.is_empty() {
+                    continue;
+                }
+                let newest = parts
+                    .iter()
+                    .map(|p| p.newest)
+                    .max()
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                candidates.push(Candidate {
+                    path: build.owner.clone(),
+                    repo: build.target.clone(),
+                    branch: None,
+                    target: incremental.clone(),
+                    bytes: parts.iter().map(|p| p.bytes).sum(),
+                    newest: DateTime::<Utc>::from(newest),
+                    why,
+                    kind,
+                    delete: false,
+                    dev,
+                    parts: parts.into_iter().map(|p| (p.path, p.bytes)).collect(),
+                });
+            }
         }
     }
 }
@@ -254,21 +250,10 @@ fn is_session(path: &Path) -> bool {
         .is_some_and(|n| n.to_string_lossy().starts_with("s-"))
 }
 
-fn idle_since(part: &Path, cutoff: SystemTime) -> Result<bool, String> {
-    let sessions = if is_session(part) {
-        vec![part.to_path_buf()]
-    } else {
-        subdirs(part)
-            .into_iter()
-            .filter(|s| is_session(s))
-            .collect()
-    };
-    for session in sessions {
-        if !disk::measure(&session, cutoff)?.complete {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+fn lock_of(session: &Path) -> Option<PathBuf> {
+    let name = session.file_name()?.to_str()?;
+    let end = name.match_indices('-').nth(2)?.0;
+    Some(session.with_file_name(format!("{}.lock", &name[..end])))
 }
 
 pub fn remove(c: &Candidate, cutoff: SystemTime) -> (u64, Vec<String>) {
@@ -278,17 +263,25 @@ pub fn remove(c: &Candidate, cutoff: SystemTime) -> (u64, Vec<String>) {
         if !part.starts_with(&c.target) || crate::artifacts::real_dir(part).is_err() {
             continue;
         }
-        match idle_since(part, cutoff) {
-            Ok(true) => {}
-            Ok(false) => continue,
+        match disk::measure(part, cutoff) {
+            Ok(m) if m.complete => {}
+            Ok(_) => continue,
             Err(e) => {
                 errors.push(e);
                 continue;
             }
         }
-        match crate::artifacts::remove_tree(part) {
-            Ok(()) => freed += bytes,
-            Err(e) => errors.push(format!("{}: {e}", part.display())),
+        if let Err(e) = crate::artifacts::remove_tree(part) {
+            errors.push(format!("{}: {e}", part.display()));
+            continue;
+        }
+        freed += bytes;
+        let lock = lock_of(part).filter(|l| is_session(part) && real_file(l));
+        if let Some(lock) = lock
+            && let Err(e) = std::fs::remove_file(&lock)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            errors.push(format!("{}: {e}", lock.display()));
         }
     }
     (freed, errors)

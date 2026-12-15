@@ -57,7 +57,7 @@ impl Hub {
                 "merged": list.merged,
                 "dirty": list.dirty,
                 "untracked": list.untracked_count,
-                "build_bytes": list.build.as_ref().map(|b| b.bytes),
+                "build": list.build.is_some(),
             }),
         );
         Ok(list)

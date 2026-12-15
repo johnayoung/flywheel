@@ -120,7 +120,7 @@ try {
     why: document.querySelector("#cl-wt-why").textContent,
   }));
   check(shown.rows.some((r) => /not merged: 1 commit\(s\) main lacks/.test(r)), `the checklist says not merged (${shown.rows})`);
-  check(shown.rows.some((r) => /build output target\/: 3 MiB/.test(r)), `the checklist sizes target/ (${shown.rows})`);
+  check(shown.rows.some((r) => /build output target\/ present/.test(r)), `the checklist lists target/ (${shown.rows})`);
   check(shown.removeOk && shown.cleanOk, "remove and clean are offered (nothing lost)");
   check(/branch is kept/.test(shown.why), `it says the branch is kept (${shown.why})`);
   await page.screenshot({ path: path.join(out, "close-checklist.png") });

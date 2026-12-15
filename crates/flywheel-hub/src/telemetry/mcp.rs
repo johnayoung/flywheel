@@ -549,7 +549,7 @@ fn end_tool() -> Value {
                         end once it is over and nothing runs, and your owner hears the outcome. \
                         dry_run: true answers its close checklist and ends \
                         nothing (branch merged into its base?, uncommitted and untracked \
-                        files, build output size, other sessions there, which cleanups are \
+                        files, build output present, other sessions there, which cleanups are \
                         allowed). close: what to do once it ended: worktree remove (only if \
                         clean and unshared; its branch is kept unless fully merged) or keep; \
                         build clean (deletes its target/ only) or keep; report: its final \

@@ -1,7 +1,7 @@
 #![cfg_attr(not(unix), allow(unused_imports))]
 
 use super::gh::{Gh, MergeMethods, classify, log_args, plain, tail, tidy_log};
-use super::watch::{Snap, transitions};
+use super::watch::{Entry, Found, Key, Snap, transitions};
 use super::*;
 use crate::review::Tools;
 use crate::review::runner::Output;
@@ -265,6 +265,46 @@ fn changes_make_events_and_a_first_look_makes_none() {
     let mut other = failing.clone();
     other.pr.number = 8;
     assert!(transitions(Some(&pending), &other).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn two_observers_of_one_transition_emit_it_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = crate::Hub::open(crate::HubOptions::new(dir.path().join("state"))).unwrap();
+    let key = Key {
+        dir: dir.path().to_path_buf(),
+        branch: "feat".into(),
+    };
+    let entry = |snap: Snap| {
+        let mut entry = Entry::default();
+        entry.found = Some(Found::Pr(Box::new(snap)));
+        entry
+    };
+    let pending = entry(snap("OPEN", None, &["pending"]));
+    let failing = entry(snap("OPEN", None, &["fail"]));
+    hub.pr_store(&key, &Entry::default(), pending.clone());
+    let mut events = hub.subscribe();
+    for _ in 0..20 {
+        hub.pr_store(&key, &failing, pending.clone());
+        while events.try_recv().is_ok() {}
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    start.wait();
+                    hub.pr_store(&key, &pending, failing.clone());
+                });
+            }
+        });
+        let mut failed = 0;
+        while let Ok(event) = events.try_recv() {
+            if let crate::HubEvent::Lifecycle { event, .. } = event {
+                failed += usize::from(event == "pr.checks_failed");
+            }
+        }
+        assert_eq!(failed, 1);
+    }
 }
 
 fn gh_answering(dir: &std::path::Path, answer: &str) -> Tools {

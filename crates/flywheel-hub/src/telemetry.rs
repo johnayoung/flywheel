@@ -81,6 +81,13 @@ pub struct Telemetry {
     writer: Mutex<Option<JoinHandle<()>>>,
 }
 
+fn prune(db: &mut Store) {
+    let before = now_ms() - RETENTION_DAYS * 24 * 60 * 60 * 1000;
+    if let Err(e) = db.prune(before) {
+        eprintln!("fw hub: {e}");
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -88,7 +95,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Telemetry {
     pub fn open(state_dir: &Path, host: &str) -> Result<Self, StoreError> {
         let path = state_dir.join(store::DB_FILE);
-        let db = Store::open(&path)?;
+        let mut db = Store::open(&path)?;
+        prune(&mut db);
         let read = Store::open(&path)?;
         let head = tokio::sync::watch::Sender::new(read.head()?);
         #[cfg(unix)]
@@ -540,10 +548,7 @@ impl Inner {
             }
             if pruned.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
                 pruned = Some(std::time::Instant::now());
-                let before = now_ms() - RETENTION_DAYS * 24 * 60 * 60 * 1000;
-                if let Err(e) = lock(&self.db).prune(before) {
-                    eprintln!("fw hub: {e}");
-                }
+                prune(&mut lock(&self.db));
                 self.evict(now_ms() - EVICT_AFTER_MS);
             }
         }

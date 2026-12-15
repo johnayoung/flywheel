@@ -1,10 +1,10 @@
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import fs from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { guardPages } from "./lib/guard.mjs";
+import { hubListening } from "./lib/hub.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
@@ -21,16 +21,6 @@ function check(ok, what) {
   if (!ok) failures.push(what);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-    server.on("error", reject);
-  });
-}
 async function until(what, probe, ms = 15000) {
   const end = Date.now() + ms;
   for (;;) {
@@ -189,8 +179,8 @@ exec cat > "$RAWS/$name.raw"
 const repo = path.join(tmp, "repo");
 fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
 const state = path.join(tmp, "state");
-const port = process.env.PORT ? Number(process.env.PORT) : await freePort();
-const base = `http://127.0.0.1:${port}`;
+const port = process.env.PORT ? Number(process.env.PORT) : 0;
+let base = "";
 const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", String(port), "--no-flywheel"], {
   env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SHELL: "/bin/sh", CLAUDE_CONFIG_DIR: claudeConfig, FW_BIN: fw, RAWS: raws },
   stdio: ["ignore", "ignore", "inherit"],
@@ -212,10 +202,7 @@ async function arrives(word, text) {
 
 let browser;
 try {
-  for (let i = 0; !fs.existsSync(path.join(state, "server.json")); i++) {
-    if (i > 300) throw new Error("hub did not start");
-    await sleep(100);
-  }
+  ({ base } = await hubListening(state, hub));
   const token = fs.readFileSync(path.join(state, "token"), "utf8").trim();
   const api = async (method, url, body) => {
     const response = await fetch(base + url, {

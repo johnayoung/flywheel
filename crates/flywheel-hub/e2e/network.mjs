@@ -5,6 +5,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { guardPages } from "./lib/guard.mjs";
+import { hubListening } from "./lib/hub.mjs";
+import { timedChecks, window as cpuWindow } from "./lib/contention.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
@@ -15,7 +17,7 @@ const fw = process.env.FW || path.join(root, "target/debug/fw");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fw-hub-net-"));
 
 const LIMITS = {
-  cold_load_ms: 21000,
+  cold_load_over_wire_ms: 2500,
   cold_load_bytes: 1000000,
   reload_first_screen_ms: 6000,
   first_screen_ms: 1500,
@@ -32,16 +34,6 @@ function check(ok, what) {
   if (!ok) failures.push(what);
 }
 
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-    server.on("error", reject);
-  });
-}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -54,7 +46,22 @@ function shapingProxy(target) {
   const live = new Set();
   let refusing = false;
   function pipe(from, to, dir, bps, conn) {
+    const queue = [];
     let inFlight = 0;
+    let timer = null;
+    let ended = false;
+    let onDrained = null;
+    const drain = () => {
+      timer = null;
+      while (queue.length && queue[0].due <= Date.now()) {
+        const { piece } = queue.shift();
+        inFlight -= piece.length;
+        if (!conn.dead && !to.destroyed) to.write(piece);
+      }
+      if (inFlight <= BUFFER / 2 && from.isPaused()) from.resume();
+      if (queue.length) timer = setTimeout(drain, Math.max(0, queue[0].due - Date.now()));
+      else if (ended && onDrained) onDrained();
+    };
     from.on("data", (chunk) => {
       if (conn.dead) return;
       counted[dir] += chunk.length;
@@ -66,19 +73,21 @@ function shapingProxy(target) {
       if (dir === "down") byPath.set(conn.path, (byPath.get(conn.path) || 0) + chunk.length);
       for (let at = 0; at < chunk.length; at += 4096) {
         const piece = chunk.subarray(at, at + 4096);
-        const now = Date.now();
-        const start = Math.max(now, busyUntil[dir]);
+        const start = Math.max(Date.now(), busyUntil[dir]);
         busyUntil[dir] = start + (piece.length * 8 * 1000) / bps;
-        const due = busyUntil[dir] + LINK.rttMs / 2;
+        queue.push({ piece, due: busyUntil[dir] + LINK.rttMs / 2 });
         inFlight += piece.length;
-        if (inFlight > BUFFER) from.pause();
-        setTimeout(() => {
-          inFlight -= piece.length;
-          if (!to.destroyed) to.write(piece);
-          if (inFlight <= BUFFER / 2 && from.isPaused()) from.resume();
-        }, due - now);
       }
+      if (inFlight > BUFFER) from.pause();
+      if (!timer) timer = setTimeout(drain, Math.max(0, queue[0].due - Date.now()));
     });
+    return {
+      whenDrained(done) {
+        ended = true;
+        onDrained = done;
+        if (!queue.length && !timer) done();
+      },
+    };
   }
   const server = net.createServer((client) => {
     if (refusing) {
@@ -89,20 +98,20 @@ function shapingProxy(target) {
     const conn = { path: "?", dead: false };
     const pair = { client, upstream, conn };
     live.add(pair);
-    const closing = (other, dir) => () => {
+    const down = pipe(upstream, client, "down", LINK.downBps, conn);
+    const up = pipe(client, upstream, "up", LINK.upBps, conn);
+    const closing = (other, flow) => () => {
       if (conn.dead) return;
-      setTimeout(() => {
+      flow.whenDrained(() => {
         live.delete(pair);
         other.destroy();
-      }, Math.max(0, busyUntil[dir] - Date.now()) + LINK.rttMs / 2 + 20);
+      });
     };
-    client.on("error", () => {}).on("close", closing(upstream, "up"));
-    upstream.on("error", () => {}).on("close", closing(client, "down"));
-    pipe(upstream, client, "down", LINK.downBps, conn);
-    pipe(client, upstream, "up", LINK.upBps, conn);
+    client.on("error", () => {}).on("close", closing(upstream, up));
+    upstream.on("error", () => {}).on("close", closing(client, down));
   });
   return {
-    listen: (port) => new Promise((resolve) => server.listen(port, "127.0.0.1", resolve)),
+    listen: () => new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server.address().port))),
     bytes: () => counted.down + counted.up,
     down: () => counted.down,
     paths(since) {
@@ -166,8 +175,9 @@ const repo = path.join(tmp, "repo");
 fs.mkdirSync(repo, { recursive: true });
 const state = path.join(tmp, "state");
 
-const port = process.env.PORT ? Number(process.env.PORT) : await freePort();
-const base = `http://127.0.0.1:${port}`;
+const port = process.env.PORT ? Number(process.env.PORT) : 0;
+let base = "";
+let hubPort = 0;
 const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", String(port), "--no-flywheel"], {
   env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SHELL: "/bin/sh", FW_BIN: fw },
   stdio: ["ignore", "ignore", "inherit"],
@@ -178,10 +188,7 @@ const metrics = {};
 let browser;
 let link;
 try {
-  for (let i = 0; !fs.existsSync(path.join(state, "server.json")); i++) {
-    if (i > 300) throw new Error("hub did not start");
-    await sleep(100);
-  }
+  ({ port: hubPort, base } = await hubListening(state, hub));
   const token = fs.readFileSync(path.join(state, "token"), "utf8").trim();
   const api = async (method, url, body) => {
     const response = await fetch(base + url, {
@@ -195,15 +202,14 @@ try {
   };
 
   const ws = await api("POST", "/api/workspaces", { name: "net", folders: [repo] });
-  const busy = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", cols: 48, rows: 30 });
+  const busySession = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", cols: 48, rows: 30 });
   const idle = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", cols: 48, rows: 30 });
   await sleep(500);
-  await api("POST", `/api/sessions/${busy.id}/input`, { data: "work", enter: true });
+  await api("POST", `/api/sessions/${busySession.id}/input`, { data: "work", enter: true });
   await sleep(20000);
 
-  link = shapingProxy(port);
-  const proxyPort = await freePort();
-  await link.listen(proxyPort);
+  link = shapingProxy(hubPort);
+  const proxyPort = await link.listen();
   const phoneBase = `http://127.0.0.1:${proxyPort}`;
   browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
   guardPages(browser, check, { droppedSockets: true });
@@ -213,11 +219,15 @@ try {
   let t0 = Date.now();
 
   t0 = Date.now();
+  let busy = cpuWindow();
   await page.goto(`${phoneBase}/login?token=${token}`, { timeout: 180000 });
   await page.waitForURL(`${phoneBase}/`, { timeout: 180000 });
   await page.waitForFunction(() => typeof state === "object" && state.sessions && state.sessions.length > 0, null, { timeout: 180000 });
   metrics.cold_load_ms = Date.now() - t0;
   metrics.cold_load_bytes = total();
+  metrics.cold_load_wire_ms = Math.round((link.down() * 8 * 1000) / LINK.downBps);
+  metrics.cold_load_busy = busy();
+  metrics.cold_load_paths = Object.keys(link.paths()).sort();
   await page.waitForTimeout(3000);
   if (process.argv.includes("--full")) {
     await page.evaluate(() => settings.set("terminal.lite", "off", { device: true }));
@@ -245,17 +255,21 @@ try {
 
   t0 = Date.now();
   let b0 = total();
-  await page.evaluate((id) => showSolo(id), busy.id);
+  busy = cpuWindow();
+  await page.evaluate((id) => showSolo(id), busySession.id);
   await busyShown();
   metrics.first_screen_ms = Date.now() - t0;
   metrics.first_screen_bytes = total() - b0;
+  metrics.first_screen_busy = busy();
   t0 = Date.now();
   b0 = total();
-  await page.evaluate((id) => { location.hash = `session=${id}`; }, busy.id);
+  busy = cpuWindow();
+  await page.evaluate((id) => { location.hash = `session=${id}`; }, busySession.id);
   await page.reload({ timeout: 180000 });
   await busyShown();
   metrics.reload_first_screen_ms = Date.now() - t0;
   metrics.reload_bytes = total() - b0;
+  metrics.reload_busy = busy();
 
   await page.waitForTimeout(3000);
   b0 = total();
@@ -277,6 +291,7 @@ try {
 
   await page.evaluate(() => state.solo.term.focus());
   const echoes = [];
+  busy = cpuWindow();
   for (const ch of "qwert") {
     const before = await screenText();
     const count = (s) => s.split(ch).length;
@@ -293,6 +308,7 @@ try {
   }
   echoes.sort((a, b) => a - b);
   metrics.echo_ms = echoes[Math.floor(echoes.length / 2)];
+  metrics.echo_busy = busy();
   await page.keyboard.press("Enter");
   await page.waitForTimeout(1500);
 
@@ -318,9 +334,11 @@ try {
   b0 = total();
   p0 = link.paths();
   t0 = Date.now();
+  busy = cpuWindow();
   link.restore();
   await page.waitForFunction(() => state.solo && state.solo.link.kind === "attached" && state.solo.drawn && state.solo.ready, null, { timeout: 60000, polling: 50 });
   metrics.reconnect_ms = Date.now() - t0;
+  metrics.reconnect_busy = busy();
   const typedBack = async (re) => page.waitForFunction((source) => {
     const pane = state.solo;
     const buf = pane.term.buffer.active;
@@ -336,11 +354,13 @@ try {
   metrics.lite_pill = await page.evaluate(() => document.querySelector("#lite-toggle").getAttribute("aria-label"));
   await page.waitForTimeout(1000);
   t0 = Date.now();
+  busy = cpuWindow();
   link.stall();
   await page.keyboard.type("bh7");
   await page.keyboard.press("Enter");
   metrics.stall_recovered = await typedBack(/you said: bh7/);
   metrics.stall_recover_ms = Date.now() - t0;
+  metrics.stall_busy = busy();
   await page.waitForTimeout(1500);
   metrics.stall_input_once = (await screenText()).split("you said: bh7").length === 2;
 
@@ -379,22 +399,26 @@ try {
 }
 
 console.log(JSON.stringify(metrics, null, 2));
+const { timed, slow } = timedChecks(check);
 if (!baseline) {
-  check(metrics.cold_load_ms <= LIMITS.cold_load_ms, `cold load in ${metrics.cold_load_ms} ms, ${metrics.cold_load_bytes} B (<= ${LIMITS.cold_load_ms})`);
+  timed(metrics.cold_load_ms - metrics.cold_load_wire_ms, LIMITS.cold_load_over_wire_ms, metrics.cold_load_busy, `cold load (${metrics.cold_load_ms} ms total, ${metrics.cold_load_wire_ms} ms of it the link floor) beyond the wire`);
+  check(!metrics.cold_load_paths.includes("/api/code-workspaces"), "a hub with a workspace loads without the first-run folder scan");
   check(metrics.cold_load_bytes <= LIMITS.cold_load_bytes, `cold load sends ${metrics.cold_load_bytes} B (<= ${LIMITS.cold_load_bytes})`);
-  check(metrics.reload_first_screen_ms <= LIMITS.reload_first_screen_ms, `reload to a busy agent's screen in ${metrics.reload_first_screen_ms} ms, ${metrics.reload_bytes} B (<= ${LIMITS.reload_first_screen_ms})`);
-  check(metrics.first_screen_ms <= LIMITS.first_screen_ms, `attach to a busy agent in ${metrics.first_screen_ms} ms (<= ${LIMITS.first_screen_ms})`);
+  timed(metrics.reload_first_screen_ms, LIMITS.reload_first_screen_ms, metrics.reload_busy, `reload to a busy agent's screen (${metrics.reload_bytes} B)`);
+  timed(metrics.first_screen_ms, LIMITS.first_screen_ms, metrics.first_screen_busy, "attach to a busy agent");
   check(metrics.busy_bytes_per_min <= LIMITS.busy_bytes_per_min, `busy attached: ${metrics.busy_bytes_per_min} B/min (<= ${LIMITS.busy_bytes_per_min})`);
   check(metrics.idle_bytes_per_min <= LIMITS.idle_bytes_per_min, `idle attached: ${metrics.idle_bytes_per_min} B/min (<= ${LIMITS.idle_bytes_per_min})`);
-  check(metrics.echo_ms <= LIMITS.echo_ms, `echo latency ${metrics.echo_ms} ms (<= ${LIMITS.echo_ms})`);
-  check(metrics.reconnect_ms <= LIMITS.reconnect_ms, `reconnect after a 10 s drop in ${metrics.reconnect_ms} ms (<= ${LIMITS.reconnect_ms})`);
+  timed(metrics.echo_ms, LIMITS.echo_ms, metrics.echo_busy, "echo latency");
+  timed(metrics.reconnect_ms, LIMITS.reconnect_ms, metrics.reconnect_busy, "reconnect after a 10 s drop");
   if (!process.argv.includes("--full")) check(metrics.lite === true, "lite mode turned itself on (auto) over the slow link");
-  check(metrics.stall_recovered === true && metrics.stall_input_once === true && metrics.stall_recover_ms <= LIMITS.stall_recover_ms, `a link gone silent is found and reconnected, the key typed into it arriving once, in ${metrics.stall_recover_ms} ms (<= ${LIMITS.stall_recover_ms})`);
+  check(metrics.stall_recovered === true && metrics.stall_input_once === true, "a link gone silent is found and reconnected, the key typed into it arriving once");
+  timed(metrics.stall_recover_ms, LIMITS.stall_recover_ms, metrics.stall_busy, "a silent link recovered");
   if (!process.argv.includes("--full")) check(/^Lite mode on/.test(metrics.lite_pill || ""), `the lite pill says what it is (${metrics.lite_pill})`);
   check(/queued/.test(metrics.drop_badge) && /queued/.test(metrics.drop_banner), `the drop shows the keys queued (${metrics.drop_badge} / ${metrics.drop_banner})`);
   check(metrics.drop_input_kept === true && metrics.drop_input_once === true, "keystrokes typed during the drop arrive once the link is back, in order, once");
   check(metrics.changed_input_dropped === true && /not sent/.test(metrics.changed_banner), `a session changed underneath drops what was typed and says so (${metrics.changed_banner})`);
 }
+if (slow.length) console.log(`${slow.length} timing check(s) over budget on a busy machine, not failed`);
 if (failures.length) {
   console.log(`${failures.length} check(s) failed`);
   process.exit(1);

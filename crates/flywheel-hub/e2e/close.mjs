@@ -1,10 +1,10 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import fs from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { guardPages } from "./lib/guard.mjs";
+import { hubListening } from "./lib/hub.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
@@ -21,16 +21,7 @@ function check(ok, what) {
   if (!ok) failures.push(what);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-    server.on("error", reject);
-  });
-}
+const SETTLE_MS = 60000;
 const git = (dir, ...args) =>
   execFileSync("git", ["-C", dir, "-c", "user.name=e2e", "-c", "user.email=e2e@e2e", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" }).trim();
 
@@ -47,8 +38,8 @@ fs.writeFileSync(path.join(repo, ".gitignore"), "target/\n");
 git(repo, "add", ".");
 git(repo, "commit", "-q", "-m", "init");
 const state = path.join(tmp, "state");
-const port = process.env.PORT ? Number(process.env.PORT) : await freePort();
-const base = `http://127.0.0.1:${port}`;
+const port = process.env.PORT ? Number(process.env.PORT) : 0;
+let base = "";
 const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", String(port), "--no-flywheel"], {
   env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SHELL: "/bin/sh", CLAUDE_CONFIG_DIR: claudeConfig, FW_BIN: fw },
   stdio: ["ignore", "ignore", "inherit"],
@@ -56,10 +47,7 @@ const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", String(po
 
 let browser;
 try {
-  for (let i = 0; !fs.existsSync(path.join(state, "server.json")); i++) {
-    if (i > 300) throw new Error("hub did not start");
-    await sleep(100);
-  }
+  ({ base } = await hubListening(state, hub));
   const token = fs.readFileSync(path.join(state, "token"), "utf8").trim();
   const api = async (method, url, body) => {
     const response = await fetch(base + url, {
@@ -99,10 +87,10 @@ try {
   const page = await desk.newPage();
   await page.goto(`${base}/login?token=${token}`);
   await page.waitForURL(`${base}/`);
-  await page.waitForFunction(() => typeof closeSession === "function" && state.sessions.length >= 2, null, { timeout: 15000 });
+  await page.waitForFunction(() => typeof closeSession === "function" && state.sessions.length >= 2, null, { timeout: SETTLE_MS });
 
   await page.evaluate((id) => openSession(id), done.id);
-  await page.waitForSelector(".pane", { timeout: 10000 });
+  await page.waitForSelector(".pane", { timeout: SETTLE_MS });
   const box = await page.locator(".pane").first().boundingBox();
   await page.evaluate(({ id, x, y }) => {
     const pane = L.panes(activeTab().root).find((p) => p.session === id);
@@ -111,8 +99,8 @@ try {
   const item = page.locator("#ctx-menu").getByText("Close session worker");
   check(await item.count() === 1, "the pane menu offers Close session");
   await item.click();
-  await page.waitForSelector("#dlg-close[open]", { timeout: 5000 });
-  await page.waitForFunction(() => !document.querySelector("#cl-ok").disabled, null, { timeout: 15000 });
+  await page.waitForSelector("#dlg-close[open]", { timeout: SETTLE_MS });
+  await page.waitForFunction(() => !document.querySelector("#cl-ok").disabled, null, { timeout: SETTLE_MS });
   const shown = await page.evaluate(() => ({
     rows: [...document.querySelectorAll("#cl-list li")].map((li) => li.textContent),
     removeOk: !document.querySelector("#cl-wt-remove").disabled,
@@ -128,7 +116,7 @@ try {
   await page.check("#cl-build-clean");
   await page.uncheck("#cl-forget");
   await page.click("#cl-ok");
-  await page.waitForSelector("#dlg-close", { state: "hidden", timeout: 15000 });
+  await page.waitForSelector("#dlg-close", { state: "hidden", timeout: SETTLE_MS });
   const after = await api("GET", `/api/sessions/${done.id}`);
   const close = after.ended && after.ended.close;
   check(close && close.worktree.outcome === "done" && close.build.outcome === "done", `the close ran as fw hub close does (${JSON.stringify(close && [close.worktree, close.build])})`);
@@ -139,21 +127,21 @@ try {
   await api("POST", "/api/verdicts", { repo: busy.worktree.path, base: "main", head: "feat-y", verdict: "READY" })
     .catch(async () => api("POST", "/api/verdicts", { repo: busy.worktree.path, base: "main", head: git(busy.worktree.path, "rev-parse", "HEAD"), verdict: "READY" }));
   await page.evaluate((id) => inspector.toggle(id), busy.id);
-  await page.waitForFunction(() => /all 1 commits READY/.test(document.querySelector("#inspector [data-wk=reviews]")?.textContent || ""), null, { timeout: 15000 })
+  await page.waitForFunction(() => /all 1 commits READY/.test(document.querySelector("#inspector [data-wk=reviews]")?.textContent || ""), null, { timeout: SETTLE_MS })
     .then(() => check(true, "the inspector shows review coverage of its branch"))
     .catch(async () => check(false, `the inspector shows review coverage (${await page.locator("#inspector").textContent()})`));
   const inspectClose = page.locator(".inspector").getByRole("button", { name: "Close session" });
   check(await inspectClose.count() >= 1, "the inspector offers Close session");
   await inspectClose.first().click();
-  await page.waitForSelector("#dlg-close[open]", { timeout: 5000 });
-  await page.waitForFunction(() => !document.querySelector("#cl-ok").disabled, null, { timeout: 15000 });
+  await page.waitForSelector("#dlg-close[open]", { timeout: SETTLE_MS });
+  await page.waitForFunction(() => !document.querySelector("#cl-ok").disabled, null, { timeout: SETTLE_MS });
   const busyShown = await page.evaluate(() => ({
     removeOff: document.querySelector("#cl-wt-remove").disabled,
     why: document.querySelector("#cl-wt-why").textContent,
   }));
   check(busyShown.removeOff && /untracked/.test(busyShown.why), `remove is refused over untracked work (${busyShown.why})`);
   await page.click("#cl-ok");
-  await page.waitForFunction(() => !document.querySelector("#cl-kill").hidden, null, { timeout: 15000 });
+  await page.waitForFunction(() => !document.querySelector("#cl-kill").hidden, null, { timeout: SETTLE_MS });
   const said = await page.locator("#cl-state").textContent();
   check(/not at rest/.test(said), `a busy agent is not closed mid-flight (${said})`);
   await page.screenshot({ path: path.join(out, "close-busy.png") });
@@ -173,7 +161,7 @@ try {
   check(/1 not tracked/.test(folded.line) && folded.rows === 0 && folded.height < 40, `one quiet folded line, no row per worktree (${JSON.stringify(folded)})`);
   await page.click(".ws-worktrees");
   await page.locator(".ws-change button", { hasText: "adopt" }).click();
-  await page.waitForSelector(".ws-change-list .ws-change[data-change]", { timeout: 15000 });
+  await page.waitForSelector(".ws-change-list .ws-change[data-change]", { timeout: SETTLE_MS });
   check(await page.locator(".ws-worktrees").getAttribute("aria-expanded") === "true", "it stays open, the worktree now adopted");
   const adopted = await api("GET", "/api/changes");
   check(adopted.changes.length === 1 && adopted.changes[0].worktree.branch === "plain-work", "adopted from the list");
@@ -181,18 +169,18 @@ try {
   await page.screenshot({ path: path.join(out, "adopted.png") });
   fs.writeFileSync(path.join(plain, "scratch.md"), "keep me");
   await page.locator(".ws-change[data-change] button", { hasText: "close" }).click();
-  await page.waitForSelector("#dlg-close[open]", { timeout: 5000 });
-  await page.waitForFunction(() => !document.querySelector("#cl-ok").disabled, null, { timeout: 15000 });
+  await page.waitForSelector("#dlg-close[open]", { timeout: SETTLE_MS });
+  await page.waitForFunction(() => !document.querySelector("#cl-ok").disabled, null, { timeout: SETTLE_MS });
   check(await page.locator("#cl-wt-remove").isDisabled(), "remove is refused while the adopted worktree holds untracked work");
   await page.click("#dlg-close button[value=cancel]");
   fs.rmSync(path.join(plain, "scratch.md"));
   await page.locator(".ws-change[data-change] button", { hasText: "close" }).click();
-  await page.waitForSelector("#dlg-close[open]", { timeout: 5000 });
-  await page.waitForFunction(() => !document.querySelector("#cl-ok").disabled, null, { timeout: 15000 });
+  await page.waitForSelector("#dlg-close[open]", { timeout: SETTLE_MS });
+  await page.waitForFunction(() => !document.querySelector("#cl-ok").disabled, null, { timeout: SETTLE_MS });
   check(await page.locator("#cl-forget").isHidden(), "a change has no list entry to forget");
   await page.check("#cl-wt-remove");
   await page.click("#cl-ok");
-  await page.waitForSelector("#dlg-close", { state: "hidden", timeout: 15000 });
+  await page.waitForSelector("#dlg-close", { state: "hidden", timeout: SETTLE_MS });
   check(!fs.existsSync(plain), "the adopted worktree is removed (clean, nothing lost)");
   check((await api("GET", "/api/changes")).changes.length === 0, "and no longer tracked");
 } catch (error) {

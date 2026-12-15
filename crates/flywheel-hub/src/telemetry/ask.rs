@@ -29,15 +29,19 @@ pub fn ask_problem(input: &serde_json::Value) -> Option<String> {
     if let Some(problem) = asked.and_then(questions_problem) {
         return Some(problem);
     }
-    if let Some(count) = enumerated(headline, true) {
+    let by_number = ["by number", "which ones"]
+        .iter()
+        .any(|w| headline.to_lowercase().contains(w));
+    if let Some(count) = enumerated(headline, true, by_number) {
         return Some(format!(
             "text lists {count} questions in prose; keep text one plain sentence and put each \
              question in questions, with the type that fits it: {TYPES}"
         ));
     }
     if kind == AskKind::Answer
+        && !approval
         && asked.is_none()
-        && let Some(count) = text("context").and_then(|c| enumerated(c, false))
+        && let Some(count) = text("context").and_then(|c| enumerated(c, false, by_number))
     {
         return Some(format!(
             "context numbers {count} questions in prose; put each in questions, with the type \
@@ -78,25 +82,36 @@ pub fn ask_problem(input: &serde_json::Value) -> Option<String> {
     None
 }
 
-fn enumerated(prose: &str, letters: bool) -> Option<usize> {
-    let mut found: Vec<(usize, usize)> = Vec::new();
-    let mut lettered: Vec<(usize, usize)> = Vec::new();
-    for line in prose.lines() {
-        let trimmed = line.trim_start();
-        let digits = trimmed.len()
-            - trimmed
-                .trim_start_matches(|c: char| c.is_ascii_digit())
-                .len();
-        if digits > 0
-            && trimmed[digits..].starts_with('.')
-            && trimmed[digits + 1..].starts_with(char::is_whitespace)
-            && let Ok(n) = trimmed[..digits].parse()
-        {
-            found.push((0, n));
-        }
-    }
+struct Mark {
+    style: usize,
+    n: usize,
+    at: usize,
+}
+
+fn enumerated(prose: &str, letters: bool, by_number: bool) -> Option<usize> {
     let chars: Vec<char> = prose.chars().collect();
+    let mut found: Vec<Mark> = Vec::new();
+    let mut lettered: Vec<Mark> = Vec::new();
     for (i, &c) in chars.iter().enumerate() {
+        if i == 0 || chars[i - 1] == '\n' {
+            let at = i + chars[i..]
+                .iter()
+                .take_while(|c| **c == ' ' || **c == '\t')
+                .count();
+            let digits = chars[at..]
+                .iter()
+                .take_while(|d| d.is_ascii_digit())
+                .count();
+            if digits > 0
+                && chars.get(at + digits) == Some(&'.')
+                && chars
+                    .get(at + digits + 1)
+                    .is_some_and(|c| c.is_whitespace())
+                && let Ok(n) = chars[at..at + digits].iter().collect::<String>().parse()
+            {
+                found.push(Mark { style: 0, n, at });
+            }
+        }
         let open = c == '(';
         let before = i.checked_sub(1).map(|b| chars[b]);
         let bounded = if open {
@@ -118,28 +133,72 @@ fn enumerated(prose: &str, letters: bool) -> Option<usize> {
         if (1..=2).contains(&digits) {
             let n: String = chars[at..at + digits].iter().collect();
             if let Ok(n) = n.parse() {
-                found.push((1 + usize::from(open), n));
+                found.push(Mark {
+                    style: 1 + usize::from(open),
+                    n,
+                    at: i,
+                });
             }
         } else if digits == 0 && chars[at].is_ascii_lowercase() {
-            lettered.push((usize::from(open), usize::from(chars[at] as u8 - b'a') + 1));
+            lettered.push(Mark {
+                style: usize::from(open),
+                n: usize::from(chars[at] as u8 - b'a') + 1,
+                at: i,
+            });
         }
     }
-    let run = |marks: &[(usize, usize)]| {
-        (0..3)
-            .map(|style| {
-                marks
-                    .iter()
-                    .filter(|(s, _)| *s == style)
-                    .fold(1, |next, (_, n)| if *n == next { next + 1 } else { next })
-                    - 1
-            })
-            .max()
-            .unwrap_or(0)
+    let item = |marks: &[Mark], k: usize| -> String {
+        let mark = &marks[k];
+        let next = marks[k + 1..]
+            .iter()
+            .find(|m| m.style == mark.style)
+            .map_or(chars.len(), |m| m.at);
+        let mut end = next;
+        for j in mark.at..next {
+            let line_end = chars[j] == '\n'
+                && (mark.style == 0 && chars.get(j + 1).is_some_and(|c| !c.is_whitespace())
+                    || chars.get(j + 1) == Some(&'\n'));
+            if line_end {
+                end = j;
+                break;
+            }
+        }
+        chars[mark.at..end].iter().collect()
+    };
+    let cued = |at: usize| {
+        let before: String = chars[..at].iter().collect();
+        let line = before.trim_end().rsplit('\n').next().unwrap_or("");
+        let lead = sentences(line).last().copied().unwrap_or("").to_lowercase();
+        lead.contains("reply") || lead.contains("answer")
+    };
+    let runs = |marks: &[Mark], few: usize| {
+        let mut best = 0;
+        for style in 0..3 {
+            let mut run: Vec<usize> = Vec::new();
+            let mut close = |run: &[usize]| {
+                let asks = run.iter().all(|&k| item(marks, k).contains('?'));
+                let counts = run.len() >= 2
+                    && (asks || run.len() >= few || by_number || cued(marks[run[0]].at));
+                if counts {
+                    best = best.max(run.len());
+                }
+            };
+            for (k, mark) in marks.iter().enumerate().filter(|(_, m)| m.style == style) {
+                if mark.n == run.len() + 1 {
+                    run.push(k);
+                } else if mark.n == 1 {
+                    close(&run);
+                    run = vec![k];
+                }
+            }
+            close(&run);
+        }
+        best
     };
     let count = if letters {
-        run(&found).max(run(&lettered))
+        runs(&found, usize::MAX).max(runs(&lettered, 3))
     } else {
-        run(&found)
+        runs(&found, usize::MAX)
     };
     (count >= 2).then_some(count)
 }
@@ -504,7 +563,15 @@ pub fn question(ending: &str) -> Option<Inferred> {
                 summary::ASK_TEXT_CAP,
             )
         });
-    let text = closing(&prose[block.to..])
+    let after = closing(&prose[block.to..]);
+    let trailer = prose[block.to..].join(" ").to_lowercase();
+    let defers = ["reply", "answer", "question", "let me know", "tell me"]
+        .iter()
+        .any(|w| trailer.contains(w));
+    if after.is_none() && !trailer.trim().is_empty() && !defers {
+        return None;
+    }
+    let text = after
         .or(lead)
         .unwrap_or_else(|| format!("{} questions in the closing message.", block.items.len()));
     Some(Inferred {
@@ -745,16 +812,95 @@ mod tests {
     }
 
     #[test]
+    fn numbered_questions_before_a_closing_report_are_not_an_ask() {
+        let report = "Done, all landed.\n\nOpen questions for later, nothing blocks:\n1. Should the cap be 2000?\n2. Do we want caching?\n\nAll green, nothing needed from you.";
+        assert_eq!(question(report), None);
+        let last = question("Before I go on:\n1. Which region?\n2. Which size?").unwrap();
+        assert_eq!(last.questions.len(), 2);
+        let deferred = question(
+            "Two things:\n1. Which region?\n2. Which size?\n\nSend me the reply and I will finish.",
+        )
+        .unwrap();
+        assert_eq!(deferred.questions.len(), 2);
+    }
+
+    #[test]
     fn numbered_or_lettered_prose_is_counted_only_in_sequence() {
-        assert_eq!(enumerated("(1) a? (2) b? (3) c?", false), Some(3));
-        assert_eq!(enumerated("1) a 2) b", false), Some(2));
-        assert_eq!(enumerated("Intro\n1. a\n2. b\n", false), Some(2));
-        assert_eq!(enumerated("minor (2.4.0) or major (3.0.0)", false), None);
-        assert_eq!(enumerated("(2) then (3)", false), None);
-        assert_eq!(enumerated("f(1) and f(2)", false), None);
-        assert_eq!(enumerated("(a) name and (b) dir", false), None);
-        assert_eq!(enumerated("(a) name and (b) dir", true), Some(2));
-        assert_eq!(enumerated("version 1. Then 2. done", false), None);
+        assert_eq!(enumerated("(1) a? (2) b? (3) c?", false, false), Some(3));
+        assert_eq!(enumerated("1) a? 2) b?", false, false), Some(2));
+        assert_eq!(enumerated("Intro\n1. a?\n2. b?\n", false, false), Some(2));
+        assert_eq!(
+            enumerated("minor (2.4.0) or major (3.0.0)?", false, false),
+            None
+        );
+        assert_eq!(enumerated("(2) then (3)?", false, false), None);
+        assert_eq!(enumerated("f(1) and f(2)?", false, false), None);
+        assert_eq!(enumerated("(a) name? and (b) dir?", false, false), None);
+        assert_eq!(enumerated("(a) name? and (b) dir?", true, false), Some(2));
+        assert_eq!(enumerated("version 1. Then 2. done?", false, false), None);
+    }
+
+    #[test]
+    fn only_numbered_questions_or_requested_replies_count() {
+        assert_eq!(
+            enumerated("Found:\n1. a.\n2. b.\n\nWhich?", false, false),
+            None
+        );
+        assert_eq!(enumerated("1) a 2) b", false, false), None);
+        assert_eq!(enumerated("1) a 2) b", false, true), Some(2));
+        assert_eq!(
+            enumerated(
+                "Please reply with: (1) the bump; (2) the date.",
+                false,
+                false
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            enumerated("1. Which region?\n2. Which size.\n", false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_context_listing_steps_or_findings_is_not_refused() {
+        let approval = serde_json::json!({
+            "text": "Approve landing the branch?", "hold": "awaiting_approval",
+            "recommendation": "Approve",
+            "context": "Landing will:\n1. Merge feat/x into main.\n2. Run the full gate.\n3. Delete the worktree."});
+        assert_eq!(ask_problem(&approval), None);
+        let asking = serde_json::json!({
+            "text": "Approve these?", "hold": "awaiting_approval", "recommendation": "Yes",
+            "context": "Two choices before landing:\n1. Squash the commits?\n2. Delete the branch?"});
+        assert_eq!(ask_problem(&asking), None);
+        let findings = serde_json::json!({
+            "text": "Which region should the bucket live in?",
+            "context": "What I found:\n1. us-east-1 has the data.\n2. eu-west-1 has the users."});
+        assert_eq!(ask_problem(&findings), None);
+        let prose = serde_json::json!({
+            "text": "Two answers before I go on.",
+            "context": "Tell me:\n1. Which region should it live in?\n2. How big?"});
+        assert!(ask_problem(&prose).is_some_and(|p| p.contains("numbers 2 questions")));
+        let requested = serde_json::json!({
+            "text": "Three facts for the release plan.",
+            "context": "Please reply with: (1) the bump; (2) the publish date; (3) wording to avoid."});
+        assert!(ask_problem(&requested).is_some_and(|p| p.contains("numbers 3 questions")));
+    }
+
+    #[test]
+    fn a_two_way_lettered_headline_is_one_question() {
+        let decide = serde_json::json!({
+            "kind": "decide", "text": "Keep (a) the cache or (b) drop it?",
+            "options": ["Keep the cache", "Drop it"], "recommendation": "Keep the cache",
+            "context": "The cache saves two minutes per build but holds stale artifacts."});
+        assert_eq!(ask_problem(&decide), None);
+        let three = serde_json::json!({"text": "Do (a) the docs, (b) the tests and (c) the code?"});
+        assert!(ask_problem(&three).is_some_and(|p| p.contains("lists 3 questions")));
+        let each = serde_json::json!({"text": "Two things: (a) which name? (b) which dir?"});
+        assert!(ask_problem(&each).is_some_and(|p| p.contains("lists 2 questions")));
+        let replied =
+            serde_json::json!({"text": "In your reply also give (a) your name and (b) your dir."});
+        assert!(ask_problem(&replied).is_some_and(|p| p.contains("lists 2 questions")));
     }
 
     #[test]

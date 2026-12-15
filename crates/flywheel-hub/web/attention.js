@@ -364,7 +364,7 @@ window.FwHubAttention = function (ctx) {
         ctx.toast(`Not sent to ${session.name}: ${result.why || "refused"}`, { tone: "bad" });
         return;
       }
-      drafts.delete(session.id);
+      for (const key of drafts.keys()) if (key.startsWith(`${session.id}:`)) drafts.delete(key);
       if (form && form.contains(document.activeElement)) document.activeElement.blur();
       ctx.toast(result.result === "queued" ? `Queued for ${session.name}` : `Sent to ${session.name}`);
     } catch (error) {
@@ -1106,7 +1106,7 @@ window.FwHubAttention = function (ctx) {
     }
     if (t === "text") {
       const text = a.text.trim();
-      return { said: text || NO_ANSWER };
+      return { said: text || NO_ANSWER, rec: !!text && text === String(q.default || "").trim() };
     }
     if (a.mine) return { said: a.own.trim() || NO_ANSWER };
     const o = opts[a.pick];
@@ -1252,7 +1252,7 @@ window.FwHubAttention = function (ctx) {
       refocus(root, ".attn-field");
       return;
     }
-    reply(session, questionsReply(ask, f, drafts.get(session.id)), root);
+    reply(session, questionsReply(ask, f, noted(ask) ? drafts.get(f.key) : ""), root);
   }
 
   function next(session, ask, f, root) {
@@ -1490,6 +1490,11 @@ window.FwHubAttention = function (ctx) {
     ];
   }
 
+  function noted(ask) {
+    const t = kindOf(ask.questions[0]);
+    return ask.questions.length > 1 || (t !== "text" && t !== "output");
+  }
+
   function noteBox(session, ask, f) {
     return el(
       "div",
@@ -1497,8 +1502,8 @@ window.FwHubAttention = function (ctx) {
       replyArea({
         placeholder: "Add a note (optional)",
         "aria-label": `Note to ${session.name}`,
-        value: drafts.get(session.id) || "",
-        oninput: (event) => drafts.set(session.id, event.target.value),
+        value: drafts.get(f.key) || "",
+        oninput: (event) => drafts.set(f.key, event.target.value),
         onenter: (event) => sendFlow(session, ask, f, event.target.closest(".attn-flow")),
       }),
     );
@@ -1665,8 +1670,8 @@ window.FwHubAttention = function (ctx) {
       placeholder: asked ? "Add a note (optional)" : ask.kind === "run" ? "Paste the output, or reply" : approval ? "Or say something else" : "Reply",
       "aria-label": `Reply to ${session.name}`,
       className: ask.kind === "run" ? "mono" : "",
-      value: drafts.get(session.id) || "",
-      oninput: (event) => drafts.set(session.id, event.target.value),
+      value: drafts.get(`${session.id}:${ask.since}`) || "",
+      oninput: (event) => drafts.set(`${session.id}:${ask.since}`, event.target.value),
     });
     const form = asked
       ? null

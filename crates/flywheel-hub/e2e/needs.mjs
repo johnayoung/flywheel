@@ -110,6 +110,14 @@ const asks = {
 };
 
 asks.MOBILE = { ...asks.TYPED, text: "The same four facts, answered from a phone." };
+asks.NAME = {
+  kind: "answer",
+  text: "Which editor should the profile set?",
+  questions: [{ theme: "Editor", text: "Which editor?", options: [{ label: "vim" }, { label: "helix" }], recommended: 0 }],
+};
+const later = {
+  NAME: { kind: "answer", text: "One name for the commit author.", questions: [{ theme: "Name", text: "Which author name?", type: "text", default: "Jordan Lee" }] },
+};
 
 const sq = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
 const bin = path.join(tmp, "bin");
@@ -120,12 +128,16 @@ const claudeConfig = path.join(tmp, "claude-config");
 fs.mkdirSync(claudeConfig);
 const cases = Object.entries(asks)
   .map(([word, input]) => {
-    const call = JSON.stringify({ tool_name: "mcp__flywheel__ask_operator", tool_use_id: word, tool_input: input });
-    return `*${word}*) name=${word}
-  rep UserPromptSubmit '{"prompt":"go"}'
+    const ask = (id, body) => {
+      const call = JSON.stringify({ tool_name: "mcp__flywheel__ask_operator", tool_use_id: id, tool_input: body });
+      return `rep UserPromptSubmit '{"prompt":"go"}'
   rep PreToolUse ${sq(call)}
   rep PostToolUse ${sq(call)}
-  rep Stop '{"last_assistant_message":"Asked."}';;`;
+  rep Stop '{"last_assistant_message":"Asked ${id}."}'`;
+    };
+    const second = later[word] ? `\n  ( while [ ! -e "$RAWS/${word}.go" ]; do sleep 0.1; done; ${ask(`${word}2`, later[word])} ) &` : "";
+    return `*${word}*) name=${word}
+  ${ask(word, input)}${second};;`;
   })
   .join("\n");
 fs.writeFileSync(
@@ -368,6 +380,19 @@ try {
     "1. Email: jordan@example.com\n2. Targets: linux musl, macOS aarch64, windows x86_64\n3. Quiet hours: No\n4. sw_vers output:\n```\nProductName:\tmacOS\nProductVersion:\t15.2\n```\n5. Pages per hour: 12",
   );
   check(got.ok, `the typed reply arrives in the contract format (${got.raw})`);
+
+  await page.goto(`${base}/#session=${sessions.NAME.id}`);
+  await page.reload();
+  await page.waitForSelector("#decide:not([hidden]) .attn-note textarea", { timeout: 15000 }).catch(() => {});
+  await page.locator("#decide .attn-note textarea").fill("STALE-NOTE");
+  await page.evaluate(() => document.activeElement.blur());
+  fs.writeFileSync(path.join(raws, "NAME.go"), "");
+  await page.waitForSelector("#decide:not([hidden]) .attn-flow .attn-field", { timeout: 15000 }).catch(() => {});
+  const named = await page.evaluate(() => ({ value: document.querySelector("#decide .attn-field")?.value, note: !!document.querySelector("#decide .attn-note") }));
+  check(named.value === "Jordan Lee" && !named.note, `a later text ask on the same session shows its default and no note box (${JSON.stringify(named)})`);
+  await page.locator("#decide .attn-flow .attn-send").click();
+  got = await arrives("NAME", "1. Name: Jordan Lee (recommended)");
+  check(got.ok && !received("NAME").includes("STALE-NOTE"), `an unchanged text default is marked (recommended) and an earlier ask's unsent note is not sent (${got.raw})`);
 
   const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
   const pp = await phone.newPage();

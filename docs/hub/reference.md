@@ -54,8 +54,8 @@ fw hub ls [--label K[=V]]... [--needs] [--filter WORDS] [--json] {where}  # K=A|
 fw hub new WS [--kind shell|claude|codex] [--folder PATH|LABEL] [--name N] [--create] [--worktree TASK] [--base REF] [--json] {where} [-- ARGV...]
     [--prompt TEXT|-] [--model M] [--permission-mode P] [--approval A] [--sandbox S] [--template NAME]
     [--resume ID | --continue]  # agents: pick up a conversation of the folder (no --prompt, no --worktree)
-    [--account NAME]  # claude: run under that account's token instead of the CLI's login
-    [--no-build-budget]  # outside the shared compile pool and test thread cap
+    [--account NAME]  # claude: that account's token, not the CLI's login
+    [--no-build-budget]  # outside the compile pool and test thread cap
     [--label K=V]...
 fw hub label SESSION [K=V]... [--unset K]... [--if V | --if-unset] [--json] {where}  # no K=V: print; exit 1 condition failed
 fw hub account ls [--json] [--state-dir DIR]
@@ -100,7 +100,7 @@ fw hub map --replay N [--dir DIR] [--json]  # each of the last N commits; 1: off
 fw hub map --diff BASE [--dir DIR] [--json]  # since BASE; 1: a new import cycle
 fw hub insights [--hours N] [--project NAME] [--host HUB_ID] [--json] {where}
 fw hub budget [--json] {where}  # build slots in use, by session; machine pressure; disks; other hubs
-fw hub sweep [--dry-run] [--all] [--json] {where}  # delete idle worktrees' target/
+fw hub sweep [--dry-run] [--all] [--json] {where}  # delete idle build output
 fw hub sweep --keep PATH [--until TIME]  # write PATH/.fw-keep-build
 fw hub artifacts ls [DIR] [--json] {where}  # largest first; DIR: its contents
 fw hub artifacts rm DIR... [--scratch | --path SUBPATH...] [--json] {where}  # live: --scratch only; --path: one ended DIR, confined
@@ -335,7 +335,7 @@ enabled = true
 jobs = 30                  # pool size; default threads - 2
 test_threads = 8           # per session; default max(2, threads / 4)
 
-[build_sweep]              # delete idle worktrees' target/ dirs
+[build_sweep]
 enabled = true             # automatic; `fw hub sweep` works either way
 high_watermark = 90        # % used: sweep down to low_watermark
 low_watermark = 85
@@ -411,8 +411,9 @@ warn_size = "5GiB"         # flag a session's dir past this
 in a Cargo linked worktree, `CARGO_BUILD_BUILD_DIR=<state-dir>/builds/<worktree>-<hash>` (per worktree, deleted with it; bins: `target/`).
 The hub's own values win (the jobserver pair together). Unheld: refilled.
 
-**Build sweep:** deletes only `target/` (own dir, Cargo, git-ignored) in known repos' linked worktrees, never a main checkout; hub build dirs and `CACHEDIR.TAG` caches up to 2 levels under `roots`, unused and idle 1 h.
-Kept: what a live session or process uses (cwd, files, maps, mounts), `.fw-keep-build` at its root (line 1: RFC 3339 expiry), untouched under `merged_idle` (HEAD in the default branch) / `stale_idle`, anything unsure. Rechecked per delete, oldest first, every 10 min.
+**Build sweep:** only build output: linked worktrees' `target/` (Cargo, git-ignored; no main checkout); hub build dirs, `CACHEDIR.TAG` caches 2 deep in `roots` (idle 1 h);
+ended sessions' Cargo targets, `node_modules`, venvs, Go modules, `.scratch-wiped-*`; eval `target/*`, `validate/*/*` unless `validate.lock` is held.
+Kept: what a live session or process uses (cwd, files, maps, mounts), `.fw-keep-build` at its root (line 1: RFC 3339 expiry), untouched under `merged_idle` (merged, ended, evals) / `stale_idle`, anything unsure. Rechecked per delete, oldest first, every 10 min.
 
 Elsewhere: push (`notify.toml`: secrets), detection overrides (`agent-detection/`), plugins (`plugins/`), UI settings (`settings.json`).
 
@@ -549,6 +550,6 @@ Also: `F2`/double-click renames, `Delete` closes a focused sidebar row.
 All files 0600, the dir 0700.
 
 - `token`; `logins.json` (login-cookie digests); `state.json` (workspaces, sessions, layouts, templates, fan-outs, queues; schema 6); `settings.json`; `hub.toml`, `notify.toml`; `coord.db` (leases), `reviews.db`, `specs.db`, `reports/`, `artifacts/<id>` (`scratch/` wiped when its process exits, not on hub stop/relaunch; the rest kept until `artifacts rm`).
-- `server.json`, `serve.lock`, `report.sock`, `handoff.sock` (the running hub's address, lock, sockets); `hub.log[.1..3]`.
+- `server.json`, `serve.lock`, `report.sock`, `handoff.sock` (address, lock, sockets); `hub.log[.1..3]`.
 - `machines.json` (plaintext credentials), `peers.json`, `shares.json` (digests); `commands/<id>.json` (blocks, replies, usage), `usage-archive.json` (removed sessions').
 - `recordings/`, `plugins/`, `plugins.json`, `plugin-logs/`, `agent-detection/`, `tls/` (local CA); `activity*.jsonl`, `activity-clients.json`; `digest.json`, `digest.lock`; `loops.json`, `loops/`; `open-<id>.html`; `claude-accounts/<name>.token`.

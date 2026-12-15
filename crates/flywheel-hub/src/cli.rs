@@ -255,12 +255,14 @@ enum HubCommand {
     /// use, which sessions hold them), the machine's CPU, I/O wait,
     /// memory, and swap, what bounds it, and other hubs' last samples.
     Budget(crate::budget_cli::BudgetArgs),
-    /// The build sweep: delete the target/ dirs of worktrees nobody uses
-    /// (merged and idle, or stale), never anything else; --dry-run lists
-    /// them and why each other one is kept; --keep PATH marks one kept.
+    /// The build sweep: delete rebuildable dirs nobody uses: worktrees'
+    /// target/ (merged and idle, or stale), build caches, ended sessions'
+    /// build output in their artifacts, idle eval cache target/validate
+    /// trees; never paperwork; --dry-run lists them and why each other
+    /// one is kept; --keep PATH marks one kept.
     Sweep(crate::sweep_cli::SweepArgs),
-    /// Sessions' artifacts dirs, which the hub never deletes on its own:
-    /// ls (sizes, largest first, scratch share, live or removed), rm
+    /// Sessions' artifacts dirs, which the hub never deletes on its own
+    /// (the build sweep takes only ended sessions' build output): ls (sizes, largest first, scratch share, live or removed), rm
     /// (an operator's explicit delete; a live session's only --scratch).
     Artifacts(crate::artifacts_cli::ArtifactsArgs),
     /// Review records: record a verdict on BASE..HEAD, ls them (by repo

@@ -289,7 +289,7 @@ async fn a_sweep_lists_exactly_the_idle_worktrees_and_deletes_only_their_target_
     let (code, text, _) =
         run_cli(&["sweep", "--all", "--dry-run", "--state-dir", &state_arg]).await;
     assert_eq!(code, 0);
-    assert!(text.contains("would delete 3 of 3 target/ dirs"), "{text}");
+    assert!(text.contains("would delete 3 of 3 dirs"), "{text}");
     assert!(text.contains("session: session"), "{text}");
 
     let before: BTreeMap<PathBuf, Vec<u8>> = contents(&root.join("repo.worktrees"))

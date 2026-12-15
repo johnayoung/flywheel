@@ -1148,7 +1148,7 @@ window.FwHubFleet = function (ctx) {
     }
     const title = [];
     if (sweep.high_watermark) title.push(`build sweep: ${sweep.enabled ? "automatic" : "fw hub sweep only"}, at ${sweep.high_watermark}% down to ${sweep.low_watermark}%`);
-    if (last) title.push(`last sweep ${new Date(last.at).toLocaleString()} (${last.by}): ${last.deleted} target/ dirs, ${size(last.reclaimed_bytes)}${last.short ? "; nothing more was eligible" : ""}`);
+    if (last) title.push(`last sweep ${new Date(last.at).toLocaleString()} (${last.by}): ${last.deleted} dirs, ${size(last.reclaimed_bytes)}${last.short ? "; nothing more was eligible" : ""}`);
     if (pool) {
       title.push(`${pool.tokens - pool.free} of ${pool.tokens} tokens taken, ${pool.cargo} building cargo (one slot each), ${pool.rustc} rustc`);
       for (const use of pool.sessions || []) {

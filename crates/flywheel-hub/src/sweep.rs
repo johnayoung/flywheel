@@ -1,11 +1,12 @@
 pub mod disk;
 pub mod procs;
+pub mod rebuild;
 
 use crate::util::Canonical;
 use chrono::{DateTime, Utc};
 use disk::DiskUse;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -53,6 +54,8 @@ pub enum Why {
     Stale,
     Shared,
     Cache,
+    Ended,
+    Unused,
 }
 
 impl Why {
@@ -62,7 +65,59 @@ impl Why {
             Self::Stale => "stale",
             Self::Shared => "shared",
             Self::Cache => "cache",
+            Self::Ended => "ended",
+            Self::Unused => "unused",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    WorktreeTarget,
+    SharedBuild,
+    BuildCache,
+    CargoTarget,
+    NodeModules,
+    PythonVenv,
+    GoModules,
+    TaggedCache,
+    ScratchLeftover,
+    EvalTarget,
+    EvalValidate,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WorktreeTarget => "worktree_target",
+            Self::SharedBuild => "shared_build",
+            Self::BuildCache => "build_cache",
+            Self::CargoTarget => "cargo_target",
+            Self::NodeModules => "node_modules",
+            Self::PythonVenv => "python_venv",
+            Self::GoModules => "go_modules",
+            Self::TaggedCache => "tagged_cache",
+            Self::ScratchLeftover => "scratch_leftover",
+            Self::EvalTarget => "eval_target",
+            Self::EvalValidate => "eval_validate",
+        }
+    }
+
+    pub fn in_artifacts(self) -> bool {
+        matches!(
+            self,
+            Self::CargoTarget
+                | Self::NodeModules
+                | Self::PythonVenv
+                | Self::GoModules
+                | Self::TaggedCache
+                | Self::ScratchLeftover
+        )
+    }
+
+    pub fn in_eval_cache(self) -> bool {
+        matches!(self, Self::EvalTarget | Self::EvalValidate)
     }
 }
 
@@ -74,6 +129,7 @@ pub enum Reason {
     Session,
     KeepMarker,
     Process,
+    Running,
     Fresh,
     Uncertain,
 }
@@ -88,6 +144,7 @@ pub struct Candidate {
     pub bytes: u64,
     pub newest: DateTime<Utc>,
     pub why: Why,
+    pub kind: Kind,
     pub delete: bool,
     #[serde(skip)]
     pub dev: u64,
@@ -107,6 +164,7 @@ pub struct Deleted {
     pub target: PathBuf,
     pub bytes: u64,
     pub why: Why,
+    pub kind: Kind,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -121,6 +179,7 @@ pub struct Report {
     pub skipped: Vec<Kept>,
     pub failed: Vec<Kept>,
     pub reclaimed_bytes: u64,
+    pub reclaimed_by: BTreeMap<String, u64>,
     pub errors: Vec<String>,
     pub opaque_processes: usize,
     pub short: bool,
@@ -290,10 +349,7 @@ fn trees(repos: &[PathBuf]) -> (Vec<Tree>, Vec<PathBuf>, Vec<String>) {
 const CACHEDIR_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
 
 pub fn caches(roots: &[PathBuf]) -> Vec<PathBuf> {
-    fn tagged(dir: &Path) -> bool {
-        std::fs::read_to_string(dir.join("CACHEDIR.TAG"))
-            .is_ok_and(|t| t.starts_with(CACHEDIR_SIGNATURE))
-    }
+    let tagged = rebuild::tagged;
     let own_target = |dir: &Path| dir.parent().is_some_and(|p| p.join("Cargo.toml").exists());
     let mut found = Vec::new();
     let mut stack: Vec<(PathBuf, u8)> = roots.iter().map(|r| (r.clone(), 0)).collect();
@@ -361,7 +417,134 @@ pub struct Look<'a> {
     pub sessions: &'a dyn Fn(&Path) -> Option<String>,
     pub shared: &'a [PathBuf],
     pub caches: &'a [PathBuf],
+    pub artifacts: &'a [PathBuf],
+    pub eval_caches: &'a [PathBuf],
     pub all: bool,
+}
+
+fn idle_window(config: SweepConfig) -> Duration {
+    config.merged_idle.min(config.stale_idle)
+}
+
+fn held_owner(
+    owner: &Path,
+    kind: Kind,
+    sessions: &dyn Fn(&Path) -> Option<String>,
+    now: DateTime<Utc>,
+) -> Option<(Reason, String)> {
+    if kind.in_artifacts()
+        && let Some(who) = sessions(owner)
+    {
+        return Some((Reason::Session, who));
+    }
+    let marker = marker(owner, now);
+    if marker.keeps() {
+        return Some((Reason::KeepMarker, marker.text()));
+    }
+    if kind.in_eval_cache()
+        && let Err(why) = rebuild::eval_lock(owner, false)
+    {
+        return Some((Reason::Running, why));
+    }
+    None
+}
+
+fn held_subtree(target: &Path, scan: &procs::Scan) -> Option<(Reason, String)> {
+    if let Err(e) = crate::artifacts::real_dir(target) {
+        return Some((Reason::Uncertain, e.to_string()));
+    }
+    match scan.user_of(target) {
+        Err(why) => Some((Reason::Uncertain, format!("processes: {why}"))),
+        Ok(Some(user)) => Some((Reason::Process, user.text())),
+        Ok(None) => None,
+    }
+}
+
+struct Rebuildable<'a> {
+    look: &'a Look<'a>,
+    scan: &'a procs::Scan,
+    now: DateTime<Utc>,
+    wall: SystemTime,
+}
+
+impl Rebuildable<'_> {
+    fn survey(&self, candidates: &mut Vec<Candidate>, kept: &mut Vec<Kept>) {
+        let owners = self
+            .look
+            .artifacts
+            .iter()
+            .map(|d| (d, rebuild::in_artifacts(d), Why::Ended))
+            .chain(
+                self.look
+                    .eval_caches
+                    .iter()
+                    .map(|d| (d, rebuild::in_eval_cache(d), Why::Unused)),
+            );
+        for (owner, found, why) in owners {
+            let Some((_, first)) = found.first() else {
+                continue;
+            };
+            let held = held_owner(owner, *first, self.look.sessions, self.now);
+            for (target, kind) in found {
+                let keep = |reason: Reason, detail: String| Kept {
+                    path: target.clone(),
+                    reason,
+                    detail,
+                };
+                if let Some((reason, detail)) = held.clone() {
+                    kept.push(keep(reason, detail));
+                    continue;
+                }
+                match self.measure(owner, &target, kind, why) {
+                    Ok(c) => candidates.push(c),
+                    Err((reason, detail)) => kept.push(keep(reason, detail)),
+                }
+            }
+        }
+    }
+
+    fn measure(
+        &self,
+        owner: &Path,
+        target: &Path,
+        kind: Kind,
+        why: Why,
+    ) -> Result<Candidate, (Reason, String)> {
+        if let Some(held) = held_subtree(target, self.scan) {
+            return Err(held);
+        }
+        let idle = idle_window(self.look.config);
+        let cutoff = self
+            .wall
+            .checked_sub(idle)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let measured =
+            disk::measure(target, cutoff).map_err(|e| (Reason::Uncertain, format!("walk: {e}")))?;
+        if !measured.complete {
+            return Err((
+                Reason::Fresh,
+                format!(
+                    "changed {} ago; {} needs {} idle",
+                    ago(measured.newest, self.wall),
+                    kind.as_str(),
+                    crate::share::format_ttl(idle)
+                ),
+            ));
+        }
+        let dev = disk::device(target).map_err(|e| (Reason::Uncertain, e.to_string()))?;
+        Ok(Candidate {
+            path: owner.to_path_buf(),
+            repo: owner.to_path_buf(),
+            branch: None,
+            target: target.to_path_buf(),
+            bytes: measured.bytes,
+            newest: DateTime::<Utc>::from(measured.newest),
+            why,
+            kind,
+            delete: false,
+            dev,
+        })
+    }
 }
 
 pub fn survey(look: &Look<'_>) -> Report {
@@ -453,6 +636,7 @@ pub fn survey(look: &Look<'_>) -> Report {
             bytes: measured.bytes,
             newest: DateTime::<Utc>::from(measured.newest),
             why,
+            kind: Kind::WorktreeTarget,
             delete: false,
             dev,
         });
@@ -505,10 +689,22 @@ pub fn survey(look: &Look<'_>) -> Report {
             bytes: measured.bytes,
             newest: DateTime::<Utc>::from(measured.newest),
             why,
+            kind: if why == Why::Shared {
+                Kind::SharedBuild
+            } else {
+                Kind::BuildCache
+            },
             delete: false,
             dev,
         });
     }
+    Rebuildable {
+        look,
+        scan: &scan,
+        now,
+        wall,
+    }
+    .survey(&mut candidates, &mut kept);
     candidates.sort_by(|a, b| a.newest.cmp(&b.newest).then_with(|| a.path.cmp(&b.path)));
     let mut disks: Vec<DiskUse> = Vec::new();
     let mut errors = errors;
@@ -540,6 +736,7 @@ pub fn survey(look: &Look<'_>) -> Report {
         skipped: Vec::new(),
         failed: Vec::new(),
         reclaimed_bytes: 0,
+        reclaimed_by: BTreeMap::new(),
         errors,
         opaque_processes: scan.opaque(),
         short: false,
@@ -613,15 +810,35 @@ pub fn execute(
                 }
             }
         }
+        let named = if c.kind.in_artifacts() || c.kind.in_eval_cache() {
+            c.target.clone()
+        } else {
+            c.path.clone()
+        };
         if let Some((reason, detail)) = recheck(&c, sessions) {
             report.skipped.push(Kept {
-                path: c.path.clone(),
+                path: named,
                 reason,
                 detail,
             });
             continue;
         }
-        match std::fs::remove_dir_all(&c.target) {
+        let _eval = if c.kind.in_eval_cache() {
+            match rebuild::eval_lock(&c.path, true) {
+                Ok(held) => held,
+                Err(why) => {
+                    report.skipped.push(Kept {
+                        path: c.target.clone(),
+                        reason: Reason::Running,
+                        detail: why,
+                    });
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        match crate::artifacts::remove_tree(&c.target) {
             Ok(()) => {
                 let gone = Deleted {
                     path: c.path.clone(),
@@ -629,8 +846,13 @@ pub fn execute(
                     target: c.target.clone(),
                     bytes: c.bytes,
                     why: c.why,
+                    kind: c.kind,
                 };
                 report.reclaimed_bytes += c.bytes;
+                *report
+                    .reclaimed_by
+                    .entry(c.kind.as_str().to_owned())
+                    .or_default() += c.bytes;
                 deleted(&gone);
                 report.deleted.push(gone);
             }
@@ -650,6 +872,10 @@ pub fn execute(
 }
 
 fn recheck(c: &Candidate, sessions: &dyn Fn(&Path) -> Option<String>) -> Option<(Reason, String)> {
+    if c.kind.in_artifacts() || c.kind.in_eval_cache() {
+        return held_owner(&c.path, c.kind, sessions, Utc::now())
+            .or_else(|| held_subtree(&c.target, &procs::Scan::take()));
+    }
     if matches!(c.why, Why::Shared | Why::Cache) {
         return match procs::Scan::take().user_of(&c.path) {
             Err(why) => Some((Reason::Uncertain, format!("processes: {why}"))),
@@ -673,16 +899,26 @@ pub fn summary(report: &Report) -> String {
     if report.dry_run {
         let picked: Vec<&Candidate> = report.candidates.iter().filter(|c| c.delete).collect();
         format!(
-            "would delete {} of {} candidate target/ dirs, {}",
+            "would delete {} of {} candidate dirs, {}",
             picked.len(),
             report.candidates.len(),
             gib(picked.iter().map(|c| c.bytes).sum())
         )
     } else {
+        let by: Vec<String> = report
+            .reclaimed_by
+            .iter()
+            .map(|(kind, bytes)| format!("{kind} {}", gib(*bytes)))
+            .collect();
         format!(
-            "deleted {} target/ dirs, {}",
+            "deleted {} dirs, {}{}",
             report.deleted.len(),
-            gib(report.reclaimed_bytes)
+            gib(report.reclaimed_bytes),
+            if by.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", by.join(", "))
+            }
         )
     }
 }
@@ -693,6 +929,8 @@ pub struct LastSweep {
     pub by: String,
     pub deleted: usize,
     pub reclaimed_bytes: u64,
+    #[serde(default)]
+    pub reclaimed_by: BTreeMap<String, u64>,
     pub short: bool,
 }
 

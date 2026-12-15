@@ -240,7 +240,7 @@ impl Hub {
         let freed = if scratch_only {
             artifacts::wipe_scratch(&dir)
         } else {
-            std::fs::remove_dir_all(&dir).map(|()| found.size.bytes)
+            artifacts::remove_tree(&dir).map(|()| found.size.bytes)
         }
         .map_err(|e| StateError::Conflict(format!("artifacts of {label}: {e}")))?;
         if scratch_only {

@@ -323,6 +323,21 @@ pub(crate) fn test_suite_lock() -> Option<PathBuf> {
     })
 }
 
+pub fn hold_eval_cache(cache: &Path) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
+    let path = cache.join(flywheel_hub::sweep::rebuild::EVAL_CACHE_LOCK);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.lock_shared()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(file)
+}
+
 pub fn hold_test_suite_lock(
     wait: Duration,
     err: &mut dyn Write,
@@ -441,6 +456,7 @@ fn set_validate(
         search_head: "HEAD".to_owned(),
     };
     let _lock = hold_test_suite_lock(options.timeout, err)?;
+    let _cache = hold_eval_cache(&ctx.cache())?;
     let mut failed = 0;
     let proofs = validate::validate_set(
         &dir,

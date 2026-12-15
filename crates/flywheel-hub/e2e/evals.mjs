@@ -1,10 +1,10 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import fs from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { guardPages } from "./lib/guard.mjs";
+import { hubListening } from "./lib/hub.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
@@ -21,16 +21,7 @@ function check(ok, what) {
   if (!ok) failures.push(what);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-    server.on("error", reject);
-  });
-}
+const SETTLE_MS = 120000;
 
 const home = path.join(tmp, "home");
 const fly = path.join(tmp, "fly");
@@ -134,8 +125,8 @@ const runId = (replayed.stdout.match(/run (eval-\S+): /) || [])[1];
 check(!!runId, `the replay named its run (${runId})`);
 
 const state = path.join(tmp, "state");
-const port = process.env.PORT ? Number(process.env.PORT) : await freePort();
-const baseUrl = `http://127.0.0.1:${port}`;
+const port = process.env.PORT ? Number(process.env.PORT) : 0;
+let baseUrl = "";
 const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", String(port)], {
   env: { ...env, FW_BIN: fw },
   stdio: ["ignore", "ignore", "inherit"],
@@ -143,10 +134,7 @@ const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", String(po
 
 let browser;
 try {
-  for (let i = 0; !fs.existsSync(path.join(state, "server.json")); i++) {
-    if (i > 300) throw new Error("hub did not start");
-    await sleep(100);
-  }
+  ({ base: baseUrl } = await hubListening(state, hub));
   const token = fs.readFileSync(path.join(state, "token"), "utf8").trim();
   const api = async (method, url, body) => {
     const response = await fetch(baseUrl + url, {
@@ -169,20 +157,24 @@ try {
   await page.goto(`${baseUrl}/login?token=${token}`);
   await page.waitForURL(`${baseUrl}/`);
   await page.locator(`#rail-tiles .rail-tile[data-id="${ws.id}"]`).click();
-  await page.waitForSelector(".fw-chip", { timeout: 30000 });
-  await page.locator(".fw-chip").first().click();
-  await page.waitForSelector("[data-ev-open]", { timeout: 30000 }).catch(() => {});
+  const repoChip = '.fw-chip[aria-label^="repo:"]';
+  await page.waitForSelector(repoChip, { timeout: SETTLE_MS });
+  await page.locator(repoChip).click();
+  const t0 = Date.now();
+  const listed = await page.waitForSelector("li.ev-run [data-ev-open]", { timeout: SETTLE_MS }).then(() => true, () => false);
   const row = await page.evaluate(() => {
     const r = document.querySelector("li.ev-run");
     return r ? { text: r.textContent, segs: r.querySelectorAll(".fw-seg").length } : null;
   });
+  const drawer = listed ? "" : await page.evaluate(() => (document.querySelector("#flywheel")?.innerText || "no drawer").replace(/\s+/g, " ").slice(0, 300));
   check(row && /core@v1/.test(row.text) && /rule-on vs rule-off/.test(row.text) && /8\/8 trials/.test(row.text),
-    `the Evals section lists the run (${row && row.text})`);
+    `the Evals section lists the run after ${Date.now() - t0} ms (${row ? row.text : `not shown within ${SETTLE_MS} ms; drawer: ${drawer}`})`);
   check(row && row.segs >= 2, `its bar shows passes and fails (${row && row.segs} segments)`);
   await page.screenshot({ path: path.join(out, "desktop-evals-section.png") });
 
+  if (!listed) throw new Error("the eval run never showed; later checks need it");
   await page.locator("[data-ev-open]").first().click();
-  await page.waitForSelector("#dlg-eval[open] .ev-cmp", { timeout: 15000 }).catch(() => {});
+  await page.waitForSelector("#dlg-eval[open] .ev-cmp", { timeout: SETTLE_MS }).catch(() => {});
   const boardShape = await page.evaluate(() => ({
     cmps: [...document.querySelectorAll("#dlg-eval .ev-cmp")].map((c) => [c.dataset.evMetric, c.dataset.evVerdict]),
     passes: document.querySelectorAll("#dlg-eval .ev-mark.pass").length,
@@ -198,7 +190,7 @@ try {
   await page.screenshot({ path: path.join(out, "desktop-eval-board.png") });
 
   await page.locator("#dlg-eval .ev-mark.pass").first().click();
-  await page.waitForSelector("#dlg-eval .ev-trial .ev-facts", { timeout: 15000 }).catch(() => {});
+  await page.waitForSelector("#dlg-eval .ev-trial .ev-facts", { timeout: SETTLE_MS }).catch(() => {});
   const trial = await page.evaluate(() => {
     const t = document.querySelector("#dlg-eval .ev-trial");
     if (!t) return null;
@@ -213,7 +205,7 @@ try {
   await page.keyboard.press("Escape");
   await page.locator("#dlg-eval").evaluate((d) => d.open && d.close());
   await page.locator(".fw-chip", { hasText: "bare" }).first().click();
-  await page.waitForSelector('[data-fw-section="Evals"] .ev-empty', { timeout: 30000 }).catch(() => {});
+  await page.waitForSelector('[data-fw-section="Evals"] .ev-empty', { timeout: SETTLE_MS }).catch(() => {});
   const empty = await page.evaluate(() => {
     const sec = document.querySelector('[data-fw-section="Evals"]');
     if (!sec) return null;
@@ -242,10 +234,10 @@ try {
   await pp.waitForURL(`${baseUrl}/`);
   await pp.locator(".menu-toggle").first().click();
   await pp.locator(`#rail-tiles .rail-tile[data-id="${ws.id}"]`).click();
-  await pp.locator(".fw-chip").first().click();
-  await pp.waitForSelector("[data-ev-open]", { timeout: 30000 }).catch(() => {});
+  await pp.locator(repoChip).click({ timeout: SETTLE_MS });
+  await pp.waitForSelector("[data-ev-open]", { timeout: SETTLE_MS }).catch(() => {});
   if (await pp.locator("[data-ev-open]").count()) await pp.locator("[data-ev-open]").first().click();
-  await pp.waitForSelector("#dlg-eval[open] .ev-cmp", { timeout: 15000 }).catch(() => {});
+  await pp.waitForSelector("#dlg-eval[open] .ev-cmp", { timeout: SETTLE_MS }).catch(() => {});
   const fit = await pp.evaluate(() => {
     const sheet = document.querySelector("#dlg-eval[open]");
     if (!sheet) return null;

@@ -1181,7 +1181,7 @@ function renderMain() {
     );
   } else if (!session) {
     const hasWorkspace = state.workspaces.length > 0;
-    first = !hasWorkspace && !machines.any();
+    first = state.refreshApplied > 0 && !hasWorkspace && !machines.any();
     const running = state.sessions.filter(runningNow).length;
     const narrow = window.matchMedia(NARROW).matches;
     $("#empty-title").textContent = state.noticeTitle ||

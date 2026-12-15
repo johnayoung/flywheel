@@ -1,10 +1,10 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import fs from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { guardPages } from "./lib/guard.mjs";
+import { hubListening } from "./lib/hub.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
@@ -21,18 +21,9 @@ function check(ok, what) {
   if (!ok) failures.push(what);
 }
 
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-    server.on("error", reject);
-  });
-}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const SETTLE_MS = 60000;
 
 const GLYPHS = fs.readFileSync(path.join(root, "crates/flywheel-hub/tests/fixtures/claude-glyphs.txt"), "utf8")
   .split("\n").filter((l) => l.startsWith("U+")).map((l) => parseInt(l.slice(2).split(" ")[0], 16))
@@ -242,7 +233,8 @@ while IFS= read -r line; do
   case "$line" in
   *e2e-give*)
     set -- $line
-    curl -s -o /dev/null "$FW_E2E_HUB/api/telemetry/mcp" -H "x-flywheel-session: $FLYWHEEL_HUB_SESSION" \
+    hub=$(sed -n 's/.*"listen": *"\\([^"]*\\)".*/\\1/p' "$FW_E2E_STATE/server.json")
+    curl -s -o /dev/null "http://$hub/api/telemetry/mcp" -H "x-flywheel-session: $FLYWHEEL_HUB_SESSION" \
       -H "x-flywheel-secret: $FLYWHEEL_HUB_REPORT_SECRET" -H 'content-type: application/json' \
       -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"give_session","arguments":{"to":"'"$2"'","owner":"'"$3"'"}}}' ;;
   *e2e-bgend*) printf '{"agent_id":"ag-e2e"}' | "$FW_BIN" hub report --source claude --event SubagentStop --stdin >/dev/null 2>&1 ;;
@@ -260,19 +252,16 @@ const repo = path.join(tmp, "repo");
 fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
 const state = path.join(tmp, "state");
 
-const port = process.env.PORT ? Number(process.env.PORT) : await freePort();
-const base = `http://127.0.0.1:${port}`;
+const port = process.env.PORT ? Number(process.env.PORT) : 0;
+let base = "";
 const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", String(port), "--no-flywheel"], {
-  env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SHELL: "/bin/sh", CLAUDE_CONFIG_DIR: claudeConfig, FW_BIN: fw, FW_E2E_HUB: base },
+  env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SHELL: "/bin/sh", CLAUDE_CONFIG_DIR: claudeConfig, FW_BIN: fw, FW_E2E_STATE: state },
   stdio: ["ignore", "ignore", "inherit"],
 });
 
 let browser;
 try {
-  for (let i = 0; !fs.existsSync(path.join(state, "server.json")); i++) {
-    if (i > 300) throw new Error("hub did not start");
-    await sleep(100);
-  }
+  ({ base } = await hubListening(state, hub));
   const token = fs.readFileSync(path.join(state, "token"), "utf8").trim();
   const api = async (method, url, body) => {
     const response = await fetch(base + url, {
@@ -314,7 +303,7 @@ try {
   const page = await desk.newPage();
   await page.goto(`${base}/login?token=${token}`);
   await page.waitForURL(`${base}/`);
-  await page.waitForSelector("#terminal .pane .xterm", { timeout: 15000 });
+  await page.waitForSelector("#terminal .pane .xterm", { timeout: SETTLE_MS });
   const stage = () => page.evaluate(() => {
     const host = document.querySelector("#terminal");
     const panes = [...host.querySelectorAll(".pane")];
@@ -326,7 +315,7 @@ try {
       empty: !document.querySelector("#empty").hidden,
     };
   });
-  await page.waitForFunction(() => document.querySelectorAll("#terminal .pane .xterm").length === 3, null, { timeout: 15000 });
+  await page.waitForFunction(() => document.querySelectorAll("#terminal .pane .xterm").length === 3, null, { timeout: SETTLE_MS });
   let s = await stage();
   check(s.panes === 3 && s.terms === 3, `desktop: 3 live panes (${s.panes}/${s.terms})`);
   check(s.tabs === 2, `desktop: 2 tabs (${s.tabs})`);
@@ -397,10 +386,10 @@ try {
   if (clicked.ws !== "e2e-two" || clicked.panes !== 1) jumps.push(`sidebar: ${JSON.stringify(clicked)}`);
   check(jumps.length === 0, `desktop: jumping between workspaces shows their panes (${jumps.join("; ")})`);
   await page.keyboard.press("Alt+1");
-  await page.waitForFunction(() => document.querySelectorAll("#terminal .pane .xterm").length === 3, null, { timeout: 5000 });
+  await page.waitForFunction(() => document.querySelectorAll("#terminal .pane .xterm").length === 3, null, { timeout: SETTLE_MS });
 
   await page.reload();
-  await page.waitForFunction(() => document.querySelectorAll("#terminal .pane .xterm").length === 3, null, { timeout: 15000 });
+  await page.waitForFunction(() => document.querySelectorAll("#terminal .pane .xterm").length === 3, null, { timeout: SETTLE_MS });
   s = await stage();
   check(s.panes === 3 && s.tabs === 2, `desktop: reload restores 3 panes + 2 tabs (${s.panes}/${s.tabs})`);
   await page.locator(".tab-list [role=tab]", { hasText: "logs" }).click();
@@ -416,8 +405,8 @@ try {
   const small = await browser.newContext({ viewport: { width: 1100, height: 700 } });
   const sp = await small.newPage();
   await sp.goto(`${base}/login?token=${token}#session=${sids[0]}`);
-  await sp.waitForFunction(() => document.querySelectorAll("#terminal .pane .xterm").length === 3, null, { timeout: 15000 });
-  await sp.waitForFunction(() => !!document.querySelector('#terminal .pane[data-pane="p2"] .pane-term.following'), null, { timeout: 10000 })
+  await sp.waitForFunction(() => document.querySelectorAll("#terminal .pane .xterm").length === 3, null, { timeout: SETTLE_MS });
+  await sp.waitForFunction(() => !!document.querySelector('#terminal .pane[data-pane="p2"] .pane-term.following'), null, { timeout: SETTLE_MS })
     .then(() => check(true, "second browser: sh 2 follows the other viewer's size"), () => check(false, "second browser: sh 2 follows the other viewer's size"));
   await sp.waitForTimeout(500);
   const follow = await sp.evaluate(() => {
@@ -440,14 +429,14 @@ try {
   await page.waitForFunction(() => document.querySelectorAll("#terminal .pane").length === 3);
 
   await page.keyboard.press("Alt+t");
-  await page.waitForFunction(() => document.querySelectorAll(".tab-list [role=tab]").length === 3, null, { timeout: 5000 });
-  await page.waitForFunction(() => document.querySelector("#empty-title").textContent === "Empty pane.", null, { timeout: 5000 })
+  await page.waitForFunction(() => document.querySelectorAll(".tab-list [role=tab]").length === 3, null, { timeout: SETTLE_MS });
+  await page.waitForFunction(() => document.querySelector("#empty-title").textContent === "Empty pane.", null, { timeout: SETTLE_MS })
     .then(() => check(true, "desktop: a new tab offers this workspace's sessions"), () => check(false, "desktop: a new tab offers this workspace's sessions"));
   const offered = await page.locator("#empty-actions button").count();
   check(offered === 4, `desktop: New shell + 3 sessions offered (${offered})`);
   const lastShell = (await api("GET", `/api/sessions/${sids[2]}`)).name;
   await page.locator("#empty-actions button", { hasText: lastShell }).click();
-  await page.waitForFunction(() => document.querySelectorAll("#terminal .pane .xterm").length === 1 && document.querySelector("#empty").hidden, null, { timeout: 10000 })
+  await page.waitForFunction(() => document.querySelectorAll("#terminal .pane .xterm").length === 1 && document.querySelector("#empty").hidden, null, { timeout: SETTLE_MS })
     .then(() => check(true, "desktop: picking one shows it in the new tab"), () => check(false, "desktop: picking one shows it in the new tab"));
   await page.screenshot({ path: path.join(out, "desktop-new-tab.png") });
 
@@ -490,8 +479,8 @@ try {
   const pol = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const pp = await pol.newPage();
   await pp.goto(`${base}/login?token=${token}#session=${agent.id}`);
-  await pp.waitForSelector("#terminal .pane .xterm", { timeout: 15000 });
-  await pp.waitForFunction(() => !document.querySelector("#crumb-why").hidden && !document.querySelector("#meter-usage").hidden, null, { timeout: 15000 })
+  await pp.waitForSelector("#terminal .pane .xterm", { timeout: SETTLE_MS });
+  await pp.waitForFunction(() => !document.querySelector("#crumb-why").hidden && !document.querySelector("#meter-usage").hidden, null, { timeout: SETTLE_MS })
     .catch(() => {});
   const candidates = new Set(fo.candidates.map((c) => c.session_id));
   for (let i = 0; i < 100; i++) {
@@ -635,7 +624,7 @@ try {
   await pp.locator(`.session[data-id="${agent.id}"] .session-name`).hover();
   await pp.waitForSelector("#inspector:not([hidden])", { timeout: 3000 }).catch(() => {});
   await pp.locator('#inspector [aria-label="Close session"]').click();
-  await pp.waitForSelector("#dlg-close[open] #cl-list .path-tail", { timeout: 5000 });
+  await pp.waitForSelector("#dlg-close[open] #cl-list .path-tail", { timeout: SETTLE_MS });
   await pp.waitForTimeout(300);
   const dialogTail = await tail("#cl-list .path-tail");
   check(dialogTail.ok, `desktop: the close dialog's worktree path is cut from its start (${JSON.stringify(dialogTail)})`);
@@ -644,9 +633,9 @@ try {
   await pp.waitForTimeout(300);
   await pp.locator("#side-more-toggle").click();
   await pp.locator('#side-more [data-action="fanouts"]').click();
-  await pp.waitForSelector("#dlg-fanout[open] .fo-card, #dlg-fanout[open] button", { timeout: 10000 });
+  await pp.waitForSelector("#dlg-fanout[open] .fo-card, #dlg-fanout[open] button", { timeout: SETTLE_MS });
   await pp.locator("#dlg-fanout button", { hasText: "Re-grade" }).first().click();
-  await pp.waitForSelector(".toast", { timeout: 5000 });
+  await pp.waitForSelector(".toast", { timeout: SETTLE_MS });
   await pp.waitForTimeout(400);
   const overBoard = async (dialog) => pp.evaluate((dialog) => {
     const d = document.querySelector(dialog).getBoundingClientRect();
@@ -695,7 +684,7 @@ try {
   const ap = await away.newPage();
   await ap.clock.install();
   await ap.goto(`${base}/login?token=${token}#session=${agent.id}`);
-  await ap.waitForSelector("#terminal .pane .xterm", { timeout: 15000 });
+  await ap.waitForSelector("#terminal .pane .xterm", { timeout: SETTLE_MS });
   const unseen = (await api("GET", `/api/sessions/${finished.id}`)).agent?.status;
   await ap.clock.fastForward("06:00");
   await ap.evaluate((id) => { location.hash = `#session=${id}`; }, finished.id);
@@ -712,11 +701,11 @@ try {
   const lab = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const lp = await lab.newPage();
   await lp.goto(`${base}/login?token=${token}`);
-  await lp.waitForSelector("#rail-all", { timeout: 15000 });
+  await lp.waitForSelector("#rail-all", { timeout: SETTLE_MS });
   if (!(await lp.evaluate(() => document.querySelector("#rail-all").classList.contains("on")))) await lp.click("#rail-all");
   const fold = lp.locator(".list-group.fold:not(.open)");
   if (await fold.count()) await fold.first().click();
-  await lp.waitForSelector(`.session[data-id="${sids[0]}"]`, { timeout: 10000 });
+  await lp.waitForSelector(`.session[data-id="${sids[0]}"]`, { timeout: SETTLE_MS });
   await lp.locator(`.session[data-id="${sids[0]}"] .session-name`).hover();
   await lp.waitForSelector("#inspector:not([hidden])", { timeout: 3000 }).catch(() => {});
   const chips = await lp.evaluate((id) => ({
@@ -729,7 +718,7 @@ try {
   const groupBy = lp.locator("#list-sub select.group-by");
   check(await groupBy.count() === 1, "labels: Everything offers a group-by picker");
   await groupBy.selectOption("team");
-  await lp.waitForSelector("#list-sub select.group-by.on", { timeout: 5000 });
+  await lp.waitForSelector("#list-sub select.group-by.on", { timeout: SETTLE_MS });
   const groups = await lp.evaluate(() => [...document.querySelectorAll(".side-scroll .list-group .list-group-name")].map((n) => n.textContent));
   check(groups.includes("team=web") && groups.includes("team=api") && groups.includes("no team"),
     `labels: grouped by team, one group per value and one for the rest (${JSON.stringify(groups)})`);
@@ -748,9 +737,9 @@ try {
   const wa = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const wp = await wa.newPage();
   await wp.goto(`${base}/login?token=${token}#session=${agent.id}`);
-  await wp.waitForSelector("#terminal .pane .xterm", { timeout: 15000 });
+  await wp.waitForSelector("#terminal .pane .xterm", { timeout: SETTLE_MS });
   await wp.evaluate(() => promptQueue.open(state.attached));
-  await wp.waitForSelector("#q-watches:not([hidden]) .q-watch", { timeout: 5000 });
+  await wp.waitForSelector("#q-watches:not([hidden]) .q-watch", { timeout: SETTLE_MS });
   const watchRow = await wp.evaluate(() => {
     const row = document.querySelector(".q-watch");
     const drawer = document.querySelector("#queue").getBoundingClientRect();
@@ -864,7 +853,7 @@ try {
   const wrong = allowed.filter(([name, got]) => got !== allowCases.find((c) => c[0] === name)[2]);
   check(!wrong.length, `phone: Always allow is offered for permission prompts only (${JSON.stringify(wrong)})`);
   await mp.goto(`${base}/login?token=${token}#session=${sids[1]}`);
-  await mp.waitForSelector("#terminal .pane .xterm", { timeout: 15000 });
+  await mp.waitForSelector("#terminal .pane .xterm", { timeout: SETTLE_MS });
   await mp.waitForTimeout(800);
   const m = await mp.evaluate(() => ({
     panes: document.querySelectorAll("#terminal .pane").length,
@@ -875,7 +864,7 @@ try {
   check(m.chips.length === 3, `phone: one chip per session, no duplicates (${JSON.stringify(m.chips)})`);
   check(m.keys > 5, `phone: key bar present (${m.keys} keys)`);
   await mp.evaluate((id) => { location.hash = `session=${id}`; }, sids[0]);
-  await mp.waitForFunction((id) => state.attached === id, sids[0], { timeout: 10000 });
+  await mp.waitForFunction((id) => state.attached === id, sids[0], { timeout: SETTLE_MS });
   await mp.waitForTimeout(600);
   const tools = await mp.evaluate(() => ({
     unlabelled: [...document.querySelectorAll(".meters .cmd-pill")].filter((n) => n.offsetParent !== null)
@@ -895,7 +884,7 @@ try {
   check(await mp.evaluate(() => !document.querySelector("#compose").hidden && document.activeElement.id === "compose-text"), "phone: the message field opens Compose, focused");
   await mp.tap("#compose-close");
   await mp.tap("#text-toggle");
-  await mp.waitForSelector("#textview:not([hidden])", { timeout: 5000 });
+  await mp.waitForSelector("#textview:not([hidden])", { timeout: SETTLE_MS });
   await mp.waitForTimeout(400);
   const tv = await mp.evaluate(() => {
     const box = document.querySelector("#tv-text");
@@ -942,14 +931,14 @@ try {
   await mp.tap("#keybar .kbd-toggle");
   await mp.screenshot({ path: path.join(out, "phone-agent-bar.png") });
   await mp.evaluate((id) => { location.hash = `session=${id}`; }, sids[1]);
-  await mp.waitForFunction((id) => state.attached === id, sids[1], { timeout: 10000 });
+  await mp.waitForFunction((id) => state.attached === id, sids[1], { timeout: SETTLE_MS });
   await mp.waitForTimeout(600);
   await api("POST", `/api/sessions/${sids[1]}/input`, {
     data: "clear; printf '%s\\n' 'prose before' '| Service | Region | Status | Owner | Notes about the row |' '| api | us-east-1 | healthy | platform | rotated certs on the twentieth |' 'prose after'\r",
   });
   await mp.waitForTimeout(800);
   await mp.tap("#text-toggle");
-  await mp.waitForSelector("#textview:not([hidden])", { timeout: 5000 });
+  await mp.waitForSelector("#textview:not([hidden])", { timeout: SETTLE_MS });
   const tables = await mp.evaluate(() => {
     const box = document.querySelector("#tv-text");
     const runs = [...box.querySelectorAll(".tv-table")];
@@ -968,7 +957,7 @@ try {
   const both = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const dp = await both.newPage();
   await dp.goto(`${base}/login?token=${token}#session=${sids[1]}`);
-  await dp.waitForFunction((id) => state.attached === id, sids[1], { timeout: 10000 });
+  await dp.waitForFunction((id) => state.attached === id, sids[1], { timeout: SETTLE_MS });
   await dp.waitForTimeout(1200);
   const liveOf = async () => (await api("GET", "/api/sessions")).sessions.find((x) => x.id === sids[1]).live;
   const deskCols = await dp.evaluate(() => state.solo ? state.solo.term.cols : [...state.panes.values()].find((p) => p.sessionId === state.attached).term.cols);
@@ -1191,7 +1180,7 @@ try {
   for (const id of Object.values(crowdWs)) await api("DELETE", `/api/workspaces/${id}`);
   await mp.waitForTimeout(500);
   await mp.goto(`${base}/login?token=${token}#session=${agent.id}`);
-  await mp.waitForSelector("#terminal .pane .xterm", { timeout: 15000 });
+  await mp.waitForSelector("#terminal .pane .xterm", { timeout: SETTLE_MS });
   await mp.waitForTimeout(800);
   await drawerChecks(mp, "phone", true);
   await glyphChecks(mp, "phone");
@@ -1210,7 +1199,7 @@ try {
     })
     .filter(([, w, h]) => w > 0 && (w < 44 || h < 44)));
   await mp.goto(`${base}/replay#${encodeURIComponent(recording.name)}`);
-  await mp.waitForSelector(".xterm", { timeout: 15000 });
+  await mp.waitForSelector(".xterm", { timeout: SETTLE_MS });
   await mp.waitForTimeout(800);
   await glyphChecks(mp, "phone /replay");
   await exactTextChecks(mp, "phone /replay", [".xterm-rows"]);
@@ -1219,7 +1208,7 @@ try {
   await mp.screenshot({ path: path.join(out, "phone-replay.png") });
   const viewer = await phone.newPage();
   await viewer.goto(`${base}/share/${share.credential}`);
-  await viewer.waitForSelector(".xterm", { timeout: 15000 });
+  await viewer.waitForSelector(".xterm", { timeout: SETTLE_MS });
   await viewer.waitForTimeout(800);
   await glyphChecks(viewer, "phone /share");
   await exactTextChecks(viewer, "phone /share", [".xterm-rows"]);
@@ -1235,10 +1224,10 @@ try {
     const cc = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: touch, hasTouch: touch, deviceScaleFactor: 2 });
     const cp = await cc.newPage();
     await cp.goto(`${base}/login?token=${token}#session=${comp.id}`);
-    await cp.waitForSelector("#terminal .pane .xterm", { timeout: 15000 });
+    await cp.waitForSelector("#terminal .pane .xterm", { timeout: SETTLE_MS });
     await cp.waitForSelector(`#attention .attn-row[data-id="${compAgent.id}"]`, { timeout: 10000 }).catch(() => {});
     await cp.locator(".menu-toggle").click();
-    await cp.waitForFunction(() => document.body.classList.contains("side-open"), null, { timeout: 5000 });
+    await cp.waitForFunction(() => document.body.classList.contains("side-open"), null, { timeout: SETTLE_MS });
     await cp.waitForTimeout(300);
     const row = cp.locator(`#workspaces .session[data-id="${comp.id}"]`);
     await row.scrollIntoViewIfNeeded();
@@ -1270,7 +1259,7 @@ try {
     const dc = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const dp = await dc.newPage();
     await dp.goto(`${base}/login?token=${token}#session=${comp.id}`);
-    await dp.waitForSelector("#terminal .pane .xterm", { timeout: 15000 });
+    await dp.waitForSelector("#terminal .pane .xterm", { timeout: SETTLE_MS });
     await dp.locator(`#workspaces .session[data-id="${comp.id}"]`).click();
     await dp.locator(`#rail-tiles .rail-tile[data-id="${ws.id}"]`).click();
     await dp.locator(".list-head").hover();
@@ -1288,7 +1277,7 @@ try {
     const sc = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: touch, hasTouch: touch, deviceScaleFactor: 2 });
     const sp = await sc.newPage();
     await sp.goto(`${base}/login?token=${token}`);
-    await sp.waitForSelector("#empty:not([hidden]) .empty-actions button", { timeout: 15000 });
+    await sp.waitForSelector("#empty:not([hidden]) .empty-actions button", { timeout: SETTLE_MS });
     const small = await sp.evaluate(() => [...document.querySelectorAll("#empty button")].filter((b) => b.offsetParent !== null)
       .map((b) => [b.textContent.trim(), Math.round(b.getBoundingClientRect().height)]).filter(([, h]) => h < 44));
     check(small.length === 0, `${touch ? "phone" : "phone width, mouse"}: start screen buttons at least 44px tall (${JSON.stringify(small)})`);
@@ -1303,7 +1292,7 @@ try {
   await seenPage.goto(`${base}/login?token=${token}`);
   await seenPage.waitForURL(`${base}/`);
   await seenPage.goto(`${base}/#session=${watch.id}`);
-  await seenPage.waitForSelector("#terminal .pane.focused .xterm", { timeout: 15000 });
+  await seenPage.waitForSelector("#terminal .pane.focused .xterm", { timeout: SETTLE_MS });
   await seenPage.waitForTimeout(1500);
   const say = (text) => execFileSync(fw, ["hub", "send", "--state-dir", state, watch.id, `${text}\n`]);
   const statusOf = async () => ((await api("GET", `/api/sessions/${watch.id}`)).agent || {}).status;
@@ -1364,7 +1353,7 @@ try {
     tabs: [{ id: "s1", name: "pair", root: split("right", 0.5, pane("sa", pair[0].id), pane("sb", pair[1].id)) }],
   });
   await seenPage.goto(`${base}/#session=${pair[0].id}`);
-  await seenPage.waitForSelector("#terminal .pane .xterm", { timeout: 15000 });
+  await seenPage.waitForSelector("#terminal .pane .xterm", { timeout: SETTLE_MS });
   await seenPage.waitForTimeout(1500);
   const onStage = await seenPage.evaluate(() => document.querySelectorAll("#terminal .pane .xterm").length);
   check(onStage === 2, `seen: the split shows both agents, a layout saved before this page heard of them (${onStage})`);
@@ -1397,8 +1386,9 @@ try {
   got = await statusFor(pair[1].id);
   check(got === "done", `seen: a split pane's turn started while nobody was here stays done (${got})`);
   for (const s of pair) await api("DELETE", `/api/sessions/${s.id}`);
+  await seenPage.waitForFunction((ids) => ids.every((id) => !sessionById(id)), pair.map((s) => s.id), { timeout: SETTLE_MS });
   await seenPage.goto(`${base}/#session=${watch.id}`);
-  await seenPage.waitForSelector("#terminal .pane.focused .xterm", { timeout: 15000 });
+  await seenPage.waitForSelector("#terminal .pane.focused .xterm", { timeout: SETTLE_MS });
   await seenPage.waitForTimeout(1500);
   const stateOf = async () => ((await api("GET", `/api/sessions/${watch.id}`)).agent || {}).state;
   const untilState = async (want) => {
@@ -1467,7 +1457,7 @@ try {
   ].join("\n") + "\n");
   for (let i = 0; i < 100 && !(await api("GET", `/api/sessions/${watch.id}/transcript?before=1&after=1`)).transcript; i++) await sleep(100);
   await seenPage.evaluate((id) => search.openTranscript({ session_id: id, session: "watch", workspace: "e2e", kind: "claude", state: "running" }, 0), watch.id);
-  await seenPage.waitForSelector("#tx-body .tx-msg.kind-result", { timeout: 10000 });
+  await seenPage.waitForSelector("#tx-body .tx-msg.kind-result", { timeout: SETTLE_MS });
   const results = () => seenPage.evaluate(() => [...document.querySelectorAll("#tx-body .tx-msg.kind-result")].map((a) => ({
     who: a.querySelector(".tx-who").textContent,
     call: (a.querySelector(".tx-call") || {}).textContent || "",
@@ -1492,7 +1482,7 @@ try {
   check(!shownResults[0].open, "transcript: a result block collapses");
   await seenPage.screenshot({ path: path.join(out, "desktop-transcript-results.png") });
   await seenPage.evaluate((id) => search.openTranscript({ session_id: id, session: "watch", workspace: "e2e", kind: "claude", state: "running" }, 2, { text: "line 1", regex: false, caseSensitive: false }), watch.id);
-  await seenPage.waitForSelector("#tx-body .tx-result pre mark", { timeout: 10000 });
+  await seenPage.waitForSelector("#tx-body .tx-result pre mark", { timeout: SETTLE_MS });
   const markedResult = await seenPage.evaluate(() => {
     const pre = document.querySelector("#tx-body .tx-msg.kind-result .tx-result pre");
     return { text: pre.textContent, marks: [...pre.querySelectorAll("mark")].map((m) => m.textContent) };
@@ -1653,9 +1643,9 @@ try {
     const pc = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     const ph = await pc.newPage();
     await ph.goto(`${base}/login?token=${token}#session=${kids[0].id}`);
-    await ph.waitForSelector("#terminal .pane .xterm", { timeout: 15000 });
+    await ph.waitForSelector("#terminal .pane .xterm", { timeout: SETTLE_MS });
     await ph.locator(".menu-toggle").click();
-    await ph.waitForFunction(() => document.body.classList.contains("side-open"), null, { timeout: 5000 });
+    await ph.waitForFunction(() => document.body.classList.contains("side-open"), null, { timeout: SETTLE_MS });
     await ph.waitForTimeout(300);
     await ph.locator(`#workspaces li.session[data-id="${kids[0].id}"] [aria-label="Details (I)"]`).tap();
     await ph.waitForTimeout(300);

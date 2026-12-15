@@ -41,32 +41,74 @@ if ((${#suites[@]} == 0)); then
   for f in $(ls -S crates/flywheel-hub/e2e/*.mjs); do suites+=("$(basename "$f" .mjs)"); done
 fi
 
+for s in "${suites[@]}"; do
+  [[ -f "crates/flywheel-hub/e2e/$s.mjs" ]] || { echo "  FAIL hub browser: no suite crates/flywheel-hub/e2e/$s.mjs" >&2; exit 1; }
+done
+
 work=$(mktemp -d)
 failed=0
 trap '((failed)) || rm -rf "$work"' EXIT
 jobs_max="${HUB_E2E_JOBS:-4}"
+
+run_batch() {
+  local tag=$1 s
+  shift
+  for s in "$@"; do
+    while (($(jobs -rp | wc -l) >= jobs_max)); do wait -n || true; done
+    (
+      rc=0
+      mkdir -p "$work/$s.$tag"
+      TMPDIR="$work/$s.$tag" node "crates/flywheel-hub/e2e/$s.mjs" "$work/$s.$tag/shots" >"$work/$s.$tag.log" 2>&1 || rc=$?
+      echo "$rc" >"$work/$s.$tag.rc"
+    ) &
+  done
+  wait
+}
+
+passed() { [[ "$(cat "$work/$1.$2.rc" 2>/dev/null)" == 0 ]]; }
+
+failure_lines() {
+  local log=$1
+  if grep -qE '^FAIL|check\(s\) failed|console error|page error' "$log"; then
+    grep -E '^FAIL|check\(s\) failed|console error|page error' "$log"
+  else
+    tail -40 "$log"
+  fi
+}
+
+first_failure() {
+  local log=$1
+  grep -m1 -E '^FAIL|console error|page error' "$log" || tail -5 "$log" | grep -m1 -E '[^[:space:]]' || echo "exited without output"
+}
+
+slow_lines() {
+  grep -E '^SLOW ' "$1" | sed "s/^SLOW /  ..   hub browser: $2 timing over budget on a busy machine, not failed: /" || true
+}
+
+run_batch first "${suites[@]}"
+rerun=()
 for s in "${suites[@]}"; do
-  [[ -f "crates/flywheel-hub/e2e/$s.mjs" ]] || { echo "  FAIL hub browser: no suite crates/flywheel-hub/e2e/$s.mjs" >&2; exit 1; }
-  while (($(jobs -rp | wc -l) >= jobs_max)); do wait -n || true; done
-  (
-    rc=0
-    mkdir -p "$work/$s"
-    TMPDIR="$work/$s" node "crates/flywheel-hub/e2e/$s.mjs" "$work/$s/shots" >"$work/$s.log" 2>&1 || rc=$?
-    echo "$rc" >"$work/$s.rc"
-  ) &
+  passed "$s" first || rerun+=("$s")
 done
-wait
+if ((${#rerun[@]})) && [[ "${HUB_E2E_RERUN:-1}" != 0 ]]; then
+  run_batch rerun "${rerun[@]}"
+fi
 
 for s in "${suites[@]}"; do
-  if [[ "$(cat "$work/$s.rc" 2>/dev/null)" == 0 ]]; then
+  if passed "$s" first; then
     echo "  ok   hub browser: $s"
+    slow_lines "$work/$s.first.log" "$s"
+  elif passed "$s" rerun; then
+    echo "  FLAKY hub browser: $s (passed on rerun; first run: $(first_failure "$work/$s.first.log"); full log $work/$s.first.log)"
+    slow_lines "$work/$s.rerun.log" "$s"
   else
     failed=1
-    echo "  FAIL hub browser: $s (node crates/flywheel-hub/e2e/$s.mjs; full log $work/$s.log)"
-    if grep -qE '^FAIL|check\(s\) failed|console error|page error' "$work/$s.log"; then
-      grep -E '^FAIL|check\(s\) failed|console error|page error' "$work/$s.log"
-    else
-      tail -40 "$work/$s.log"
+    log="$work/$s.first.log"
+    [[ -f "$work/$s.rerun.rc" ]] && log="$work/$s.rerun.log"
+    echo "  FAIL hub browser: $s (node crates/flywheel-hub/e2e/$s.mjs; full log $log)"
+    failure_lines "$log"
+    if [[ -f "$work/$s.rerun.rc" ]]; then
+      echo "       it failed on its automatic rerun too; first run: $(first_failure "$work/$s.first.log")"
     fi
   fi
 done

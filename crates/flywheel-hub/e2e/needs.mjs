@@ -66,6 +66,14 @@ const CONTEXT = [
 ].join("\n");
 
 const asks = {
+  GATE: {
+    kind: "decide",
+    hold: "awaiting_approval",
+    text: "Approve the nightly prune?",
+    options: ["Approve", "Reject"],
+    recommendation: "Approve: the disk is at 91%.",
+    context: "The prune deletes build caches older than 30 days; the disk is at 91% and fills by Thursday without it.",
+  },
   STEP: {
     kind: "answer",
     text: HEADLINE,
@@ -424,11 +432,17 @@ try {
   });
   check(typedInput && typedInput.tag === "INPUT" && typedInput.type === "email" && typedInput.placeholder === "you@example.com", `a text question with format email is an email input (${JSON.stringify(typedInput)})`);
   await page.screenshot({ path: path.join(out, "desk-typed-text.png") });
-  await page.locator("#decide .attn-flow .attn-field").fill("jordan-at-example");
+  const claimedField = await until("the text step's input takes focus", () => page.evaluate(() => (document.activeElement?.matches("#decide .attn-flow .attn-field") ? true : null)), 5000).catch(() => false);
+  check(claimedField, "a pane opening on a text ask puts focus in the step's input, not the card");
+  await page.keyboard.type("jordan-at-example");
   await page.keyboard.press("Enter");
-  const invalid = await page.evaluate(() => ({ err: document.querySelector("#decide .attn-step-err")?.textContent, count: document.querySelector("#decide .sp-pcount")?.textContent }));
-  check(invalid.err && /email/.test(invalid.err) && invalid.count === "Question 1 of 5", `a bad email stops Next with an inline message (${JSON.stringify(invalid)})`);
-  await page.locator("#decide .attn-flow .attn-field").fill("jordan@example.com");
+  const invalid = await page.evaluate(() => ({ err: document.querySelector("#decide .attn-step-err")?.textContent, count: document.querySelector("#decide .sp-pcount")?.textContent, value: document.querySelector("#decide .attn-field")?.value }));
+  check(invalid.err && /email/.test(invalid.err) && invalid.count === "Question 1 of 5" && invalid.value === "jordan-at-example", `typed keys land in question 1 without a click, and a bad email stops Next with an inline message (${JSON.stringify(invalid)})`);
+  await page.locator("#decide .attn-flow .attn-field").fill("");
+  await page.locator("#decide .attn-flow").focus();
+  await page.keyboard.type("jordan@example.com");
+  const forwarded = await page.evaluate(() => document.querySelector("#decide .attn-field")?.value);
+  check(forwarded === "jordan@example.com", `keys typed while the card itself has focus go into the text step's input (${JSON.stringify(forwarded)})`);
   await page.keyboard.press("Enter");
   const multi = await page.evaluate(() => [...document.querySelectorAll("#decide .attn-flow .attn-choice input[type=checkbox]")].map((i) => i.checked));
   check(multi.join() === "true,false,true,false,false", `a multi question is checkboxes, the recommended set checked (${multi})`);
@@ -481,6 +495,8 @@ try {
   );
   check(got.ok, `Enter on a complete review sends the typed reply in the contract format (${got.raw})`);
 
+  await until("Send moves the pane on", () => page.evaluate((from) => (state.attached && state.attached !== from ? true : null), sessions.TYPED.id), 10000).catch(() => {});
+  await sleep(300);
   await page.evaluate(() => attention.openQueue());
   const mobileCard = `#dlg-needs li:has(> .attn-row[data-id="${sessions.MOBILE.id}"])`;
   await page.waitForSelector(`${mobileCard} .attn-flow`, { timeout: 15000 }).catch(() => {});
@@ -535,6 +551,18 @@ try {
   got = await arrives("AGAIN", "1. Branch: main (recommended)");
   await until("the next card opens", () => page.evaluate((from) => (state.attached && state.attached !== from ? true : null), sessions.AGAIN.id), 10000).catch(() => {});
   await sleep(500);
+  const gateFocus = await until(
+    "the approval card takes focus",
+    () => page.evaluate((id) => {
+      const a = document.activeElement;
+      return state.attached === id && a && a.matches("#decide .attn-ask .attn-approve .attn-big.picked") ? a.textContent : null;
+    }, sessions.GATE.id),
+    5000,
+  ).catch(() => page.evaluate(() => `${state.attached} ${document.activeElement?.outerHTML.slice(0, 200)}`));
+  await page.keyboard.type("qq");
+  await sleep(500);
+  const gateKeys = await page.evaluate(() => ({ inCard: !!document.activeElement?.closest("#decide .attn-ask"), xterm: !!document.activeElement?.closest(".xterm") }));
+  check(/^Approve/.test(gateFocus) && gateKeys.inCard && !gateKeys.xterm && received("GATE") === "", `after Send moves to an approval card, its recommended button has focus and typed keys never reach the session (${JSON.stringify({ gateFocus, gateKeys, raw: received("GATE") })})`);
   const waitingCount = () => page.evaluate(() => Number((document.querySelector("#decide-next:not([hidden]) .text-btn")?.textContent || "").replace(/\D/g, "")) || 0);
   const before = await waitingCount();
   fs.writeFileSync(path.join(raws, "AGAIN.go"), "");

@@ -42,10 +42,8 @@ function morphNode(old, next) {
   old.__on = next.__on;
   if (next.__on) for (const type of Object.keys(next.__on)) old.addEventListener(type, dispatchOn);
   if (old.onclick !== next.onclick) old.onclick = next.onclick;
-  if (MORPH_FORM.has(old.tagName) && old !== document.activeElement) {
-    if (old.value !== next.value) old.value = next.value;
-    if (old.checked !== next.checked) old.checked = next.checked;
-  }
+  if (MORPH_FORM.has(old.tagName) && old !== document.activeElement && old.value !== next.value) old.value = next.value;
+  if (MORPH_FORM.has(old.tagName) && old.checked !== next.checked) old.checked = next.checked;
   if (!MORPH_FORM.has(old.tagName) || old.tagName === "SELECT") morph(old, [...next.childNodes]);
   return old;
 }

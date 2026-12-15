@@ -154,11 +154,7 @@ async function renameSession(id, name, refocus) {
 function focusTerminal() {
   const term = focusedTerm();
   if (!term || document.querySelector("dialog[open]") || paletteOpen() || search.isOpen() || $("#ctx-menu")) return;
-  const card = document.querySelector("#decide:not([hidden]) .attn-flow");
-  if (card) {
-    if (!card.contains(document.activeElement)) card.focus({ preventScroll: true });
-    return;
-  }
+  if (attention.dockFocus()) return;
   if (phone() && term.textarea && document.activeElement !== term.textarea) term.textarea.inputMode = "none";
   term.focus();
 }

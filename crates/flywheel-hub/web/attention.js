@@ -1464,5 +1464,10 @@ window.FwHubAttention = function (ctx) {
     }
   }, 30000);
 
-  return { render, entries, branchOf, shownIds: () => shown, handoffCount: () => pendingCount, openQueue, toggleDock, closeDock, reconnected: retryFlow };
+  const dockFocus = () => {
+    const drawer = $("#decide");
+    return !!drawer && !drawer.hidden && !!flow && flow.hasFocus(drawer);
+  };
+
+  return { render, entries, branchOf, shownIds: () => shown, handoffCount: () => pendingCount, openQueue, toggleDock, closeDock, dockFocus, reconnected: retryFlow };
 };

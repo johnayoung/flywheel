@@ -251,7 +251,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
 
   function refocus(root, selector) {
     if (!root || !root.isConnected) return;
-    const target = (selector && root.querySelector(selector)) || root;
+    const target = (selector && (typeof selector === "string" ? root.querySelector(selector) : selector)) || root;
     target.focus({ preventScroll: true });
     root.scrollIntoView({ block: "nearest" });
     reveal(root);
@@ -302,13 +302,33 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     return t === "text" || t === "output" ? ".attn-field" : null;
   }
 
+  const coarse = () => window.matchMedia("(pointer: coarse)").matches;
+
+  function stepTarget(root) {
+    const field = root.querySelector(".attn-q .attn-field");
+    if (field) return coarse() ? root : field;
+    const rows = [...root.querySelectorAll(".attn-q .attn-choice")];
+    const row = rows.find((r) => r.querySelector("input:checked")) || rows.find((r) => r.querySelector(".sp-rec")) || rows[0];
+    if (row) return row.querySelector("input");
+    return root.querySelector(".attn-q .attn-big.picked") || root.querySelector(".attn-q .attn-big") || root;
+  }
+
+  function cardTarget(card) {
+    const stepper = card.querySelector(".attn-flow");
+    if (stepper) return stepTarget(stepper);
+    const big = card.querySelector(".attn-approve .attn-big.picked") || card.querySelector(".attn-approve .attn-big");
+    if (big) return big;
+    const text = card.querySelector(".attn-reply-input");
+    if (text) return coarse() ? null : text;
+    return card.querySelector("button");
+  }
+
   function go(ask, f, k, root, error = null) {
     f.error = error;
     f.step = k;
     f.seen.add(k);
     redraw();
-    const q = ask.questions[k];
-    refocus(root, q && !window.matchMedia("(pointer: coarse)").matches ? stepFocus(q) : null);
+    refocus(root, root && root.isConnected ? stepTarget(root) : null);
   }
 
   function invalid(ask, f, root) {
@@ -642,6 +662,13 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
       return;
     }
     if (textual || event.ctrlKey || event.metaKey || f.step >= n) return;
+    if (target === root && event.key.length === 1) {
+      const field = root.querySelector(".attn-q .attn-field");
+      if (field) {
+        field.focus({ preventScroll: true });
+        return;
+      }
+    }
     const q = ask.questions[f.step];
     const t = kindOf(q);
     const k = event.key.toLowerCase();
@@ -820,7 +847,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     const shown = approval && (ask.options || []).some((o) => o.trim() === recommended);
     return el(
       "div",
-      { className: "attn-ask" },
+      { className: "attn-ask", dataset: { ask: `${session.id}:${ask.since}` } },
       parts.head,
       parts.about,
       parts.context,
@@ -836,23 +863,43 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
 
   const claimed = new Map();
 
+  function cardId(card) {
+    const stepper = card.querySelector(".attn-flow");
+    const ask = card.querySelector(".attn-ask");
+    return stepper ? stepper.dataset.id : ask && ask.dataset.ask ? `ask:${ask.dataset.ask}` : `li:${card.dataset.id || ""}`;
+  }
+
   function claim(container) {
     if (!container || container.hidden) return;
-    const stepper = container.querySelector(".attn-flow");
-    const id = stepper ? stepper.dataset.id : "";
+    const ask = container.querySelector(".attn-ask");
+    const card = ask && (ask.closest(".attn-list > li") || ask);
+    const id = card ? cardId(card) : "";
     if (claimed.get(container) === id) return;
     claimed.set(container, id);
+    if (!card) return;
     const active = document.activeElement;
-    if (!stepper || stepper.contains(active)) return;
-    if (!active || active === document.body || active.closest("#terminal, #pane-park") || (container.contains(active) && !active.matches("input, textarea, select"))) stepper.focus({ preventScroll: true });
+    if (card.contains(active) && active !== card.querySelector(".attn-flow")) return;
+    if (!active || active === document.body || active.closest("#terminal, #pane-park") || container.contains(active)) {
+      const target = cardTarget(card);
+      if (target) target.focus({ preventScroll: true });
+    }
+  }
+
+  function hasFocus(container) {
+    const ask = container.querySelector(".attn-ask");
+    if (!ask) return false;
+    if (container.contains(document.activeElement)) return true;
+    const target = cardTarget(ask.closest(".attn-list > li") || ask);
+    if (target) target.focus({ preventScroll: true });
+    return !!target;
   }
 
   function focusCard(scope, li) {
-    const target = li.querySelector(".attn-flow") || li.querySelector("button");
+    const target = cardTarget(li) || li.querySelector(".attn-flow");
     if (!target) return;
     target.focus({ preventScroll: true });
     li.scrollIntoView({ block: "nearest" });
-    if (target.classList.contains("attn-flow")) claimed.set(scope, target.dataset.id);
+    claimed.set(scope, cardId(li));
   }
 
   const sent = new Set();
@@ -886,7 +933,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
   function hold(row) {
     const stepper = row.closest("#dlg-needs") && row.closest("li").querySelector(".attn-flow");
     if (!stepper) return false;
-    stepper.focus({ preventScroll: true });
+    (stepTarget(stepper) || stepper).focus({ preventScroll: true });
     stepper.scrollIntoView({ block: "nearest" });
     return true;
   }
@@ -1003,5 +1050,5 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     }
   }
 
-  return { dismiss, review, declineStart, approveEnd, declineEnd, flowBox, markdown, prune, commandBlock, askBox, claim, forget: (container) => claimed.delete(container), focusCard, advance, answered: (id, ask) => sent.has(askKey(id, ask.since)), hold, openChip };
+  return { dismiss, review, declineStart, approveEnd, declineEnd, flowBox, markdown, prune, commandBlock, askBox, claim, hasFocus, forget: (container) => claimed.delete(container), focusCard, advance, answered: (id, ask) => sent.has(askKey(id, ask.since)), hold, openChip };
 };

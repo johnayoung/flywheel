@@ -621,6 +621,7 @@ pub fn question(ending: &str) -> Option<Inferred> {
     let context = context.trim_start_matches('\n');
     let text = after
         .or(lead)
+        .or_else(|| opening(&prose[..block.from]))
         .unwrap_or_else(|| format!("{} questions in the closing message.", block.items.len()));
     Some(Inferred {
         text,
@@ -641,6 +642,48 @@ fn closing(prose: &[&str]) -> Option<String> {
     let first = (from..sentences.len()).find(|&i| asks(sentences[i]))?;
     let text = sentences[first..].join(" ");
     Some(tail_line(&text))
+}
+
+fn opening(prose: &[&str]) -> Option<String> {
+    let joined = prose.join("\n");
+    let first = joined
+        .split("\n\n")
+        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+        .find(|p| !p.is_empty())?;
+    let sentence = sentences(&first).first().copied()?;
+    Some(summary::capped(sentence, summary::ASK_TEXT_CAP))
+}
+
+fn stated_default(plain: &str) -> Option<(String, String, Option<String>)> {
+    const OPEN: &str = "(default:";
+    let start = plain.to_ascii_lowercase().find(OPEN)?;
+    let mut depth = 0usize;
+    let close = plain[start..].char_indices().find_map(|(i, c)| {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(start + i);
+                }
+            }
+            _ => {}
+        }
+        None
+    })?;
+    let inner = plain[start + OPEN.len()..close].trim();
+    let parts = sentences(inner);
+    let value = parts.first()?.trim_end_matches('.').trim();
+    if value.is_empty() {
+        return None;
+    }
+    let reason = Some(parts[1..].join(" ")).filter(|r| !r.is_empty());
+    let rest = format!(
+        "{} {}",
+        plain[..start].trim_end(),
+        plain[close + 1..].trim_start()
+    );
+    Some((rest.trim().to_owned(), value.to_owned(), reason))
 }
 
 struct Block {
@@ -727,17 +770,31 @@ fn item_question(item: &str) -> AskQuestion {
             rest = after.trim();
         }
     }
-    let plain = rest.replace("**", "");
+    let mut plain = rest.replace("**", "");
+    let mut prefill = None;
+    let mut reason = None;
+    if let Some((rest, value, why)) = stated_default(&plain) {
+        plain = rest;
+        prefill = summary::block(&value, BLOCK_CAP);
+        reason = why;
+    }
     let (text, why) = match plain.find('?') {
         Some(end) => plain.split_at(end + 1),
         None => (plain.as_str(), ""),
     };
+    let why = [reason.as_deref().unwrap_or(""), why.trim()]
+        .iter()
+        .filter(|w| !w.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
     AskQuestion {
         theme,
         text: summary::capped(text, summary::QUESTION_CAP),
-        why: Some(summary::capped(why, summary::QUESTION_CAP)).filter(|w| !w.is_empty()),
+        why: Some(summary::capped(&why, summary::QUESTION_CAP)).filter(|w| !w.is_empty()),
         kind: QuestionType::Text,
         format: Some(TextFormat::Plain),
+        prefill,
         ..AskQuestion::default()
     }
 }
@@ -902,6 +959,56 @@ mod tests {
             question("Done.\n\n1. Should X?\n2. Should Y?\n\nThat answers the review."),
             None
         );
+    }
+
+    #[test]
+    fn an_inferred_headline_is_the_first_sentence_before_its_questions() {
+        let trial = "I've written a first draft to `$FLYWHEEL_SCRATCH/update.md` but can't finalize it yet. It has three short sections (Shipped, In progress, Risks), and every item is invented placeholder content tagged `[DRAFT]` under a draft banner. No repository files were touched.\n\nBefore I can finish it I need three answers from the operator:\n\n1. **Recipients:** who does the email go to? My suggestion is the immediate team plus their manager, because the draft's level of detail fits that group.\n2. **Tone:** formal or casual? I'd go casual, since it's an internal weekly team update. If the email is going to leadership or outside the team, say formal.\n3. **Risks section:** keep it or drop it? I'd keep it, because flagging blockers early is the main thing a weekly update is for. Drop it if the audience is senior or external and you'd rather raise risks separately.\n\nclaude 2: please pass these questions to the operator and send me their reply. Once I have it I'll finalize the file and report back, quoting the reply word for word.";
+        let got = question(trial).unwrap();
+        assert_eq!(
+            got.text,
+            "Before I can finish it I need three answers from the operator."
+        );
+        assert_eq!(got.questions.len(), 3);
+        let repilot = "I've written a first draft to `scratch/update.md`. It's marked as a draft in a comment at the top and in the title. The team, numbers and dates in it are made up, and it uses the defaults below for now.\n\n1. Who should it go to? (Default: the engineering team list.)\n2. Should the tone be formal or casual? (Default: casual. I recommend it because it is an internal update.)\n3. Should I keep the Risks section? (default: keep it (it is short). I recommend that because blockers surface early.)\n\nReply with the numbers; no reply by Friday means I take the defaults.";
+        let got = question(repilot).unwrap();
+        assert_eq!(
+            got.text,
+            "I've written a first draft to `scratch/update.md`."
+        );
+        let q: Vec<(&str, Option<&str>, Option<&str>)> = got
+            .questions
+            .iter()
+            .map(|q| (q.text.as_str(), q.prefill.as_deref(), q.why.as_deref()))
+            .collect();
+        assert_eq!(
+            q,
+            vec![
+                (
+                    "Who should it go to?",
+                    Some("the engineering team list"),
+                    None
+                ),
+                (
+                    "Should the tone be formal or casual?",
+                    Some("casual"),
+                    Some("I recommend it because it is an internal update.")
+                ),
+                (
+                    "Should I keep the Risks section?",
+                    Some("keep it (it is short)"),
+                    Some("I recommend that because blockers surface early.")
+                ),
+            ]
+        );
+        assert!(got.questions.iter().all(|q| q.kind == QuestionType::Text));
+        assert_eq!(
+            recommended_picks(&got.questions).as_deref(),
+            Some("1. the engineering team list; 2. casual; 3. keep it (it is short)")
+        );
+        let bare =
+            question("```\nlog\n```\n1. Which region?\n2. Which size?\n\nLet me know.").unwrap();
+        assert_eq!(bare.text, "2 questions in the closing message.");
     }
 
     #[test]

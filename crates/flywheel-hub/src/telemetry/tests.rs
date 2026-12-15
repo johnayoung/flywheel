@@ -3344,6 +3344,18 @@ fn numbered_questions_in_a_closing_message_become_a_card_of_text_questions() {
     assert_eq!(themes, ["Recipients", "Tone", "Risks section"]);
     assert!(ask.questions.iter().all(|q| q.kind == QuestionType::Text));
     assert_eq!(ask.questions[1].text, "formal or casual?");
+    let context = ask.context.as_deref().unwrap();
+    assert!(
+        context.starts_with("I've written a first draft"),
+        "{context}"
+    );
+    assert!(
+        context.ends_with("No repository files were touched."),
+        "{context}"
+    );
+    for shown_elsewhere in ["Before I can finish", "Recipients", "claude 2:"] {
+        assert!(!context.contains(shown_elsewhere), "{context}");
+    }
 }
 
 fn a_background_subagent(telemetry: &Telemetry, start: i64) {

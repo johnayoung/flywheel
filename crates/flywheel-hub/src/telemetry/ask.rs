@@ -530,53 +530,97 @@ const QUESTION_WINDOW: usize = 3;
 pub struct Inferred {
     pub text: String,
     pub questions: Vec<AskQuestion>,
+    pub context: Option<String>,
+}
+
+const REPLY_CUES: [&str; 9] = [
+    "let me know",
+    "tell me",
+    "reply with",
+    "which do you want",
+    "send me",
+    "pass these",
+    "your answer",
+    "your reply",
+    "your call",
+];
+
+const NO_REPLY: [&str; 8] = [
+    "no answer",
+    "no reply",
+    "no response",
+    "no action",
+    "no input",
+    "nothing needed",
+    "nothing from you",
+    "not needed",
+];
+
+fn asks_for_reply(trailer: &[&str]) -> bool {
+    let joined = trailer.join(" ");
+    let lower = joined.to_lowercase();
+    if NO_REPLY.iter().any(|w| lower.contains(w)) {
+        return false;
+    }
+    sentences(&joined).last().is_some_and(|s| asks(s))
+        || REPLY_CUES.iter().any(|w| lower.contains(w))
 }
 
 pub fn question(ending: &str) -> Option<Inferred> {
+    let all: Vec<&str> = ending.lines().collect();
     let mut prose = Vec::new();
+    let mut at = Vec::new();
     let mut fenced = false;
-    for line in ending.lines() {
+    for (i, line) in all.iter().enumerate() {
         if line.trim_start().starts_with("```") {
             fenced = !fenced;
             continue;
         }
         if !fenced {
-            prose.push(line);
+            prose.push(*line);
+            at.push(i);
         }
     }
     let Some(block) = numbered_block(&prose) else {
         return closing(&prose).map(|text| Inferred {
             text,
             questions: Vec::new(),
+            context: Some(ending.to_owned()),
         });
     };
-    let lead = prose[..block.from]
+    let lead_line = prose[..block.from]
         .iter()
         .rev()
         .map(|l| l.trim())
         .find(|l| !l.is_empty())
         .filter(|l| l.ends_with(':'))
-        .and_then(|l| sentences(l).last().copied())
-        .map(|l| {
-            summary::capped(
-                &format!("{}.", l.trim_end_matches(':')),
-                summary::ASK_TEXT_CAP,
-            )
-        });
-    let after = closing(&prose[block.to..]);
-    let trailer = prose[block.to..].join(" ").to_lowercase();
-    let defers = ["reply", "answer", "question", "let me know", "tell me"]
-        .iter()
-        .any(|w| trailer.contains(w));
-    if after.is_none() && !trailer.trim().is_empty() && !defers {
+        .and_then(|l| sentences(l).last().copied());
+    let lead = lead_line.map(|l| {
+        summary::capped(
+            &format!("{}.", l.trim_end_matches(':')),
+            summary::ASK_TEXT_CAP,
+        )
+    });
+    let trailer = &prose[block.to..];
+    let after = closing(trailer);
+    if after.is_none() && trailer.iter().any(|l| !l.trim().is_empty()) && !asks_for_reply(trailer) {
         return None;
     }
+    let before = all[..at[block.from]].join("\n");
+    let mut context = before.trim_end();
+    if after.is_none()
+        && let Some(sentence) = lead_line
+    {
+        context = context.strip_suffix(sentence).unwrap_or(context).trim_end();
+    }
+    let context = context.trim_start_matches('\n');
     let text = after
         .or(lead)
         .unwrap_or_else(|| format!("{} questions in the closing message.", block.items.len()));
     Some(Inferred {
         text,
         questions: block.items.iter().map(|i| item_question(i)).collect(),
+        context: Some(context.to_owned()).filter(|c| !c.trim().is_empty()),
     })
 }
 
@@ -822,6 +866,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(deferred.questions.len(), 2);
+    }
+
+    #[test]
+    fn a_trailer_that_says_no_reply_is_needed_is_not_an_ask() {
+        for trailer in [
+            "All green, no answer needed.",
+            "Nothing needed from you; I answered these myself.",
+            "No reply needed, these are answered in the doc.",
+            "Questions for the retro, not needed now.",
+        ] {
+            let ending = format!("Done.\n\n1. Should X?\n2. Should Y?\n\n{trailer}");
+            assert_eq!(question(&ending), None, "{trailer}");
+        }
+        for trailer in [
+            "Let me know and I will finish.",
+            "Reply with the numbers.",
+            "Which do you want first.",
+            "Once you pick, I finish. Shall I wait?",
+        ] {
+            let ending = format!("Done.\n\n1. Should X?\n2. Should Y?\n\n{trailer}");
+            assert!(question(&ending).is_some(), "{trailer}");
+        }
+        assert_eq!(
+            question("Done.\n\n1. Should X?\n2. Should Y?\n\nThat answers the review."),
+            None
+        );
+    }
+
+    #[test]
+    fn an_inferred_card_context_is_the_prose_before_its_questions() {
+        let ending = "I drafted it to `update.md`.\n\n```\nsome: output\n```\n\nBefore I finish I need two answers:\n\n1. **Tone:** formal or casual?\n2. Keep the risks section?\n\nLet me know. Thanks!";
+        let got = question(ending).unwrap();
+        assert_eq!(got.text, "Before I finish I need two answers.");
+        assert_eq!(
+            got.context.as_deref(),
+            Some("I drafted it to `update.md`.\n\n```\nsome: output\n```")
+        );
+        let bare = question("1. Which region?\n2. Which size?\n\nLet me know.").unwrap();
+        assert_eq!(bare.context, None);
+        let lead = question("Context here. Two things:\n1) Which region?\n2) Which size?").unwrap();
+        assert_eq!(lead.context.as_deref(), Some("Context here."));
+        let plain = "us-east-1 is cheaper.\n\nWhich region?";
+        assert_eq!(question(plain).unwrap().context.as_deref(), Some(plain));
     }
 
     #[test]

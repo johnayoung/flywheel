@@ -1038,7 +1038,7 @@ impl SessionState {
             hold: None,
             cause: None,
             recommendation: None,
-            context: ending.map(str::to_owned),
+            context: inferred.context,
             about: None,
             source: "inferred".to_owned(),
             since: ts,

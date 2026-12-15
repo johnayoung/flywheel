@@ -44,7 +44,7 @@ impl TlsServer {
             .args(["version", "--format", "{{.Server.Version}}"])
             .output();
         if !matches!(&probe, Ok(out) if out.status.success()) {
-            eprintln!("skipping: docker unavailable");
+            crate::pg_container::skip_docker_unavailable("docker version failed");
             return None;
         }
         let run = Command::new("docker")

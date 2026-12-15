@@ -268,6 +268,28 @@ fn state() -> std::sync::MutexGuard<'static, State> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+pub fn skip_docker_unavailable(reason: &str) {
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("unknown")
+        .to_owned();
+    eprintln!("SKIP docker-unavailable: {test}: postgres container unavailable: {reason}");
+    if let Some(log) = std::env::var_os("FLYWHEEL_TEST_SKIP_LOG")
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+    {
+        use std::io::Write;
+        let line = format!(
+            "docker-unavailable {}/{}::{test}\n",
+            env!("CARGO_PKG_NAME"),
+            env!("CARGO_CRATE_NAME")
+        );
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
 pub struct Postgres {
     container: Arc<Container>,
 }
@@ -276,7 +298,7 @@ impl Postgres {
     pub fn acquire() -> Option<Self> {
         let mut state = state();
         if let Some(reason) = &state.unavailable {
-            eprintln!("skipping: postgres container unavailable: {reason}");
+            skip_docker_unavailable(reason);
             return None;
         }
         if let Some(reason) = state.failed.clone() {
@@ -293,7 +315,7 @@ impl Postgres {
             match Container::start() {
                 Ok(container) => state.container = Some(Arc::new(container)),
                 Err(StartError::Unavailable(reason)) => {
-                    eprintln!("skipping: postgres container unavailable: {reason}");
+                    skip_docker_unavailable(&reason);
                     state.unavailable = Some(reason);
                     return None;
                 }

@@ -156,11 +156,11 @@ async fn kill_terminates_process_group() {
     let exit = process.wait().await;
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(exit.returncode.is_some_and(|c| c != 0), "{exit:?}");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline && !process_dead(grandchild) {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(process_dead(grandchild));
+    assert!(
+        wait_dead(grandchild, Duration::from_secs(5)).await,
+        "grandchild {grandchild} outlived the group kill: {:?}",
+        std::fs::read_to_string(format!("/proc/{grandchild}/stat"))
+    );
 }
 
 #[tokio::test]

@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use crate::script;
+use crate::support::wait_until;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use flywheel::hub_flywheel::{AUTOPILOT_ACTIVITY, HubFlywheel};
@@ -26,6 +27,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use script::write_script;
+
+const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn adopt(home: &Path, root: &Path) -> Project {
     let project = resolve_project(&Home::at(home), root).unwrap();
@@ -771,17 +774,6 @@ fn start(dir: &Path) -> Server {
     Server { child, port, token }
 }
 
-fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(value) = probe() {
-            return value;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
 fn events(server: &Server) -> tungstenite::WebSocket<TcpStream> {
     use tungstenite::client::IntoClientRequest;
     let stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
@@ -907,7 +899,7 @@ fn the_hub_serves_the_panel_pushes_changes_and_starts_a_worker_session() {
         Some(Outcome::Succeeded),
         &[("unit", true)],
     );
-    let changed = wait_for("the retry to be pushed", || {
+    let changed = wait_until("the retry to be pushed", WAIT, || {
         let message = next_flywheel(&mut socket);
         (message["summary"]["counts"]["verified"] == 2).then_some(message)
     });
@@ -932,7 +924,7 @@ fn the_hub_serves_the_panel_pushes_changes_and_starts_a_worker_session() {
     assert_eq!(argv[3], "fw-worker");
     assert_eq!(argv[5], "worker");
     let sid = session["id"].as_str().unwrap().to_owned();
-    let screen = wait_for("the worker's last words", || {
+    let screen = wait_until("the worker's last words", WAIT, || {
         let (_, screen) = http(&server, "GET", &format!("/api/sessions/{sid}/screen"), None);
         let text = screen["lines"]
             .as_array()
@@ -968,13 +960,13 @@ fn the_hub_serves_the_panel_pushes_changes_and_starts_a_worker_session() {
         Some(json!({ "folders": [{"path": plain}] })),
     );
     assert_eq!(code, 200);
-    let removed = wait_for("the removal push", || {
+    let removed = wait_until("the removal push", WAIT, || {
         let message = next_flywheel(&mut socket);
         message["summary"].is_null().then_some(message)
     });
     assert_eq!(removed["folder"], json!(root));
     #[cfg(target_os = "linux")]
-    wait_for("the hub to close the removed folder's store", || {
+    wait_until("the hub to close the removed folder's store", WAIT, || {
         open_files_under(server.child.id(), &project.dir())
             .is_empty()
             .then_some(())
@@ -1197,7 +1189,7 @@ fn run_a_task_with_worker_here_starts_a_worker_scoped_to_it() {
     assert_eq!(argv[3], "fw-worker");
     assert_eq!(&argv[5..], ["worker", "--task=beta"]);
     let sid = session["id"].as_str().unwrap().to_owned();
-    let screen = wait_for("the scoped worker to finish", || {
+    let screen = wait_until("the scoped worker to finish", WAIT, || {
         let text = screen_text(&server, &sid);
         text.contains("fw worker exited with status")
             .then_some(text)
@@ -1210,7 +1202,7 @@ fn run_a_task_with_worker_here_starts_a_worker_scoped_to_it() {
         screen.contains("fw worker exited with status 0"),
         "{screen}"
     );
-    let worker = wait_for("the session's worker to read as ended", || {
+    let worker = wait_until("the session's worker to read as ended", WAIT, || {
         let (_, view) = http(&server, "GET", &format!("/api/sessions/{sid}"), None);
         (view["worker"]["running"] == false).then(|| view["worker"].clone())
     });
@@ -1228,7 +1220,7 @@ fn run_a_task_with_worker_here_starts_a_worker_scoped_to_it() {
         ["worker", "--task=gamma", "--with-prereqs"]
     );
     let sid = session["id"].as_str().unwrap().to_owned();
-    let screen = wait_for("the prerequisite run to finish", || {
+    let screen = wait_until("the prerequisite run to finish", WAIT, || {
         let text = screen_text(&server, &sid);
         text.contains("fw worker exited with status")
             .then_some(text)
@@ -1332,7 +1324,7 @@ fn pending_tasks_a_running_scoped_worker_will_run_say_which() {
     assert_eq!(code, 201, "{session}");
     let sid = session["id"].as_str().unwrap().to_owned();
     let worker = json!({ "session_id": sid, "name": "fw worker delta" });
-    let (state, queued) = wait_for("delta to read as queued", || {
+    let (state, queued) = wait_until("delta to read as queued", WAIT, || {
         let found = queued_in(&server, &root, "delta");
         (found.1 != Value::Null).then_some(found)
     });
@@ -1343,7 +1335,7 @@ fn pending_tasks_a_running_scoped_worker_will_run_say_which() {
         ("pending".into(), Value::Null)
     );
     std::fs::remove_file(&gate).unwrap();
-    let screen = wait_for("the scoped worker to finish", || {
+    let screen = wait_until("the scoped worker to finish", WAIT, || {
         let text = screen_text(&server, &sid);
         text.contains("fw worker exited with status")
             .then_some(text)
@@ -1352,7 +1344,7 @@ fn pending_tasks_a_running_scoped_worker_will_run_say_which() {
         screen.contains("scope: 2/2 verified -- delta verified; prerequisite alpha verified"),
         "{screen}"
     );
-    let (state, queued) = wait_for("delta to read as verified", || {
+    let (state, queued) = wait_until("delta to read as verified", WAIT, || {
         let found = queued_in(&server, &root, "delta");
         (found.0 == "verified").then_some(found)
     });
@@ -2019,7 +2011,7 @@ fn task_history_route_and_last_tool_call_are_served_by_the_hub() {
         "run-gamma",
         json!([{"type": "tool_use", "name": "Grep", "input": {"pattern": argument}}]),
     );
-    let call = wait_for("the tool call on the panel", || {
+    let call = wait_until("the tool call on the panel", WAIT, || {
         let (code, panel) = http(
             &server,
             "GET",
@@ -2411,7 +2403,7 @@ fn hub_reland_route_starts_fw_reland_only_for_a_parked_task() {
     assert_eq!(&argv[5..], ["reland", "eps"]);
     assert_eq!(session_count(), 1);
     let sid = session["id"].as_str().unwrap().to_owned();
-    let screen = wait_for("fw reland's last words", || {
+    let screen = wait_until("fw reland's last words", WAIT, || {
         let text = screen_text(&server, &sid);
         text.contains("fw reland exited with status")
             .then_some(text)

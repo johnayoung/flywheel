@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 
+use crate::support::wait_for;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -149,14 +150,6 @@ fn fake_claude(env: &Env) {
             env.root.join("claude.secret").display()
         ),
     );
-}
-
-fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 fn alive(pid: u64) -> bool {

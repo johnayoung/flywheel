@@ -506,17 +506,32 @@ pub fn signal(pid: u32, sig: libc::c_int) {
 pub fn wait_until<T>(
     what: &str,
     timeout: std::time::Duration,
+    probe: impl FnMut() -> Option<T>,
+) -> T {
+    wait_until_or(what, timeout, probe, String::new)
+}
+
+pub fn wait_for(what: &str, timeout: std::time::Duration, mut done: impl FnMut() -> bool) {
+    wait_until(what, timeout, || done().then_some(()));
+}
+
+pub fn wait_until_or<T>(
+    what: &str,
+    timeout: std::time::Duration,
     mut probe: impl FnMut() -> Option<T>,
+    context: impl FnOnce() -> String,
 ) -> T {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(value) = probe() {
             return value;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for {what}"
-        );
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "timed out waiting for {what} after {timeout:?}\n{}",
+                context()
+            );
+        }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }

@@ -261,6 +261,19 @@ fn run(args: &args::Args, env: &Environment, out: &mut dyn Write) -> i32 {
     }
     summary.unidentified_claims = drain::live_claims(&home);
 
+    let planned = if stopped.is_empty() {
+        planned
+    } else {
+        match stores::plan(&home, &artifacts.fw, args.upgrade_postgres) {
+            Ok(planned) => planned,
+            Err(why) => {
+                let detail = format!("{why}; no store was upgraded and nothing was installed");
+                reporter.step(Step::Backup, Status::Failed, Some(&detail));
+                return finish_reverted(reporter, &mut summary, &home, &stopped, &install_dir);
+            }
+        }
+    };
+
     let mut backups: Vec<Option<PathBuf>> = vec![None; planned.len()];
     for (slot, plan) in backups.iter_mut().zip(&planned) {
         if !matches!(plan.backend, Backend::Sqlite(_)) {

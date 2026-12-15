@@ -31,8 +31,30 @@ fn uuid_like() -> String {
     )
 }
 
+const ISOLATED_SWEEP: &str = "FLYWHEEL_AGENTS_ISOLATED_SWEEP";
+
 #[tokio::test]
 async fn shutdown_sweeps_reach_every_registered_group() {
+    if std::env::var_os(ISOLATED_SWEEP).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "process_groups::shutdown_sweeps_reach_every_registered_group",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(ISOLATED_SWEEP, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated sweep run failed: {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
 
     let mut agent = LocalHost

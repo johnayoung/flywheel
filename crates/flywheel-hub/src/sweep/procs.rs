@@ -230,10 +230,18 @@ impl Scan {
     }
 
     pub fn user_of(&self, dir: &Path) -> Result<Option<Use>, String> {
+        self.user_where(dir, |_| true)
+    }
+
+    pub fn user_where(
+        &self,
+        dir: &Path,
+        counts: impl Fn(&str) -> bool,
+    ) -> Result<Option<Use>, String> {
         if let Some(why) = &self.uncertain {
             return Err(why.clone());
         }
-        for seen in &self.seen {
+        for seen in self.seen.iter().filter(|s| counts(&s.comm)) {
             if let Some((how, path)) = seen.paths.iter().find(|(_, p)| p.starts_with(dir)) {
                 return Ok(Some(Use {
                     pid: seen.pid,

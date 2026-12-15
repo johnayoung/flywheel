@@ -337,12 +337,12 @@ jobs = 30                  # pool size; default threads - 2
 test_threads = 8           # per session; default max(2, threads / 4)
 
 [build_sweep]
-enabled = true             # automatic; `fw hub sweep` works either way
+enabled = true             # automatic; `fw hub sweep` always works
 high_watermark = 90        # % used: sweep down to low_watermark
 low_watermark = 85
 merged_idle = "1d"
 stale_idle = "14d"
-roots = ["~/scratch"]      # also Cargo caches (CACHEDIR.TAG) under these
+roots = ["~/scratch"]      # also Cargo caches, targets under these
 
 [artifacts]
 warn_size = "5GiB"         # flag a session's dir past this
@@ -409,14 +409,14 @@ warn_size = "5GiB"         # flag a session's dir past this
 | `artifacts.warn_size` | - | `5GiB` | restart |
 
 **Build budget:** sessions get `MAKEFLAGS`/`CARGO_MAKEFLAGS` (`-j<jobs> --jobserver-auth=fifo:<state-dir>/build-jobserver.fifo`, `jobs - 1` tokens) and `RUST_TEST_THREADS`/`NEXTEST_TEST_THREADS`;
-in a Cargo linked worktree, `CARGO_BUILD_BUILD_DIR=<state-dir>/builds/<worktree>-<hash>` (per worktree, deleted with it; bins: `target/`).
-The hub's own values win (the jobserver pair together). Unheld: refilled.
+in a Cargo linked worktree, `CARGO_BUILD_BUILD_DIR=<state-dir>/builds/<worktree>-<hash>` (deleted with it; bins: `target/`).
+The hub's own values win (jobserver pair together). Unheld: refilled.
 
-**Build sweep:** only build output: linked worktrees' `target/` (Cargo, git-ignored; no main checkout); hub build dirs, `CACHEDIR.TAG` caches 2 deep in `roots` (idle 1 h);
-ended sessions' Cargo targets, `node_modules`, venvs, Go modules, `.scratch-wiped-*`; eval `target/*`, `validate/*/*` unless `validate.lock` is held.
-Kept: what a live session or process uses (cwd, files, maps, mounts), `.fw-keep-build` at its root (line 1: RFC 3339 expiry), untouched under `merged_idle` (merged, ended, evals) / `stale_idle`, anything unsure. Rechecked per delete, oldest first, every 10 min.
+**Build sweep:** linked worktrees' `target/` (Cargo, git-ignored); hub build dirs; in `roots` (2 deep) `CACHEDIR.TAG` caches (idle 1h), untagged targets' profiles;
+ended sessions' Cargo targets, `node_modules`, venvs, Go modules, `.scratch-wiped-*`; eval `target/*`, `validate/*/*` unless `validate.lock` held; in all/folders' `target/incremental/`: units' older sessions, idle ones whole.
+Kept: what a live session/process uses (cwd, files, maps, mounts; `incremental/`: cargo/rustc), a root `.fw-keep-build` (line 1: RFC 3339 expiry), idle under `merged_idle` (`stale_idle`: unmerged worktrees, units), anything unsure. Rechecked per delete, oldest first, every 10m.
 
-Elsewhere: push (`notify.toml`: secrets), detection overrides (`agent-detection/`), plugins (`plugins/`), UI settings (`settings.json`).
+Also: `agent-detection/` (detection overrides); push, plugins, UI settings below.
 
 ## notify.toml
 

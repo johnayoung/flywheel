@@ -47,6 +47,25 @@ fn swept_row(gone: &sweep::Deleted) -> Draft {
         .with("bytes", gone.bytes)
         .with("reason", gone.why.as_str());
     }
+    if gone.kind == sweep::Kind::TargetProfile || gone.kind.is_incremental() {
+        let what = match gone.kind {
+            sweep::Kind::TargetProfile => "a build profile of",
+            sweep::Kind::IdleIncremental => "idle incremental builds of",
+            _ => "superseded incremental builds of",
+        };
+        let owner = gone.path.file_name().map_or_else(
+            || "a build dir".to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        return Draft::new(
+            SWEPT_EVENT,
+            format!("deleted {what} {owner} ({size}, {})", gone.why.as_str()),
+        )
+        .with("repo", owner)
+        .with("kind", kind)
+        .with("bytes", gone.bytes)
+        .with("reason", gone.why.as_str());
+    }
     let repo = gone
         .repo
         .file_name()
@@ -160,6 +179,8 @@ impl Hub {
             .iter()
             .map(|id| crate::reports::artifacts_dir(&self.options.state_dir, id))
             .collect();
+        let mut targets = sweep::prune::target_dirs(&self.options.build_sweep_roots);
+        targets.retain(|t| !shared.contains(t));
         let eval_caches = sweep::rebuild::eval_caches(self.options.flywheel_home.as_deref());
         let mut report = sweep::survey(&Look {
             repos: &repos,
@@ -170,6 +191,7 @@ impl Hub {
             caches: &caches,
             artifacts: &artifacts,
             eval_caches: &eval_caches,
+            targets: &targets,
             all,
         });
         if dry_run {

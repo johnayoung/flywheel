@@ -655,6 +655,33 @@ fn opening(prose: &[&str]) -> Option<String> {
 }
 
 fn stated_default(plain: &str) -> Option<(String, String, Option<String>)> {
+    parenthesized_default(plain).or_else(|| trailing_default(plain))
+}
+
+fn trailing_default(plain: &str) -> Option<(String, String, Option<String>)> {
+    const LEAD: &str = "default:";
+    let asked = plain.find('?')?;
+    let lower = plain.to_ascii_lowercase();
+    let start = lower
+        .match_indices(LEAD)
+        .map(|(i, _)| i)
+        .filter(|&i| i > asked)
+        .find(|&i| plain[..i].trim_end().ends_with(['?', '.', '!']))?;
+    let after = plain[start + LEAD.len()..].trim();
+    let parts = sentences(after);
+    let value = parts.first()?.trim_end_matches('.').trim();
+    if value.is_empty() {
+        return None;
+    }
+    let reason = Some(parts[1..].join(" ")).filter(|r| !r.is_empty());
+    Some((
+        plain[..start].trim_end().to_owned(),
+        value.to_owned(),
+        reason,
+    ))
+}
+
+fn parenthesized_default(plain: &str) -> Option<(String, String, Option<String>)> {
     const OPEN: &str = "(default:";
     let start = plain.to_ascii_lowercase().find(OPEN)?;
     let mut depth = 0usize;
@@ -1009,6 +1036,35 @@ mod tests {
         let bare =
             question("```\nlog\n```\n1. Which region?\n2. Which size?\n\nLet me know.").unwrap();
         assert_eq!(bare.text, "2 questions in the closing message.");
+    }
+
+    #[test]
+    fn a_default_without_parentheses_is_prefilled() {
+        let ending = "Two choices before I finish.\n\n1. Who should it go to? Default: the team list.\n2. Tone? Default: casual. I recommend it because it is internal.\n3. Keep the Risks section? I'd say the default: is that we keep it.\n4. Which day? Mondays are quiet. Default: Monday\n\nReply with the numbers.";
+        let got = question(ending).unwrap();
+        let q: Vec<(&str, Option<&str>, Option<&str>)> = got
+            .questions
+            .iter()
+            .map(|q| (q.text.as_str(), q.prefill.as_deref(), q.why.as_deref()))
+            .collect();
+        assert_eq!(
+            q,
+            vec![
+                ("Who should it go to?", Some("the team list"), None),
+                (
+                    "Tone?",
+                    Some("casual"),
+                    Some("I recommend it because it is internal.")
+                ),
+                (
+                    "Keep the Risks section?",
+                    None,
+                    Some("I'd say the default: is that we keep it.")
+                ),
+                ("Which day?", Some("Monday"), Some("Mondays are quiet.")),
+            ]
+        );
+        assert_eq!(stated_default("Default: casual. Tone?"), None);
     }
 
     #[test]

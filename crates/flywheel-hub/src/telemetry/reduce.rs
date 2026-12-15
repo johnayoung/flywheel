@@ -1028,12 +1028,12 @@ impl SessionState {
                 ..declared.clone()
             });
         }
-        ask::question(ending?).map(|text| Ask {
+        ask::question(ending?).map(|inferred| Ask {
             kind: AskKind::Answer,
-            text,
+            text: inferred.text,
             command: None,
             options: Vec::new(),
-            questions: Vec::new(),
+            questions: inferred.questions,
             prompt: None,
             hold: None,
             cause: None,

@@ -1207,6 +1207,10 @@ impl Hub {
     }
 }
 
+const OPERATOR_ASKS: &str = "The operator does not know which session started you: an ask \
+                             to them says what the task is and what it needs, never who asked \
+                             you to do it or a session's name.";
+
 fn started_prompt(caller: &SessionRecord, prompt: &str, top_level: bool) -> String {
     let from = crate::agent_handoff::header(
         &crate::agent_handoff::Provenance {
@@ -1222,8 +1226,8 @@ fn started_prompt(caller: &SessionRecord, prompt: &str, top_level: bool) -> Stri
     if top_level {
         return format!(
             "{from}\n\n{name} (id {id}) started you as a top-level session: you answer to the \
-             operator, not to {name}. Your closing message goes to the operator's board.\n\n\
-             {prompt}",
+             operator, not to {name}. Your closing message goes to the operator's board. \
+             {OPERATOR_ASKS}\n\n{prompt}",
             name = caller.name,
             id = caller.id,
         );
@@ -1235,7 +1239,8 @@ fn started_prompt(caller: &SessionRecord, prompt: &str, top_level: bool) -> Stri
          branch and commit, then what {name} must do). The hub delivers it to {name} in \
          full, so do not also send it with mcp__flywheel__message_session; send that only \
          for something {name} needs while you keep working. Ask the operator only what \
-         {name} cannot answer.\n\n{prompt}",
+         {name} cannot answer, with mcp__flywheel__ask_operator rather than in your closing \
+         message. {OPERATOR_ASKS}\n\n{prompt}",
         name = caller.name,
         id = caller.id,
     )
@@ -1408,6 +1413,14 @@ mod tests {
         assert!(prompt.contains("started by s-lead1 (id lead1)"), "{prompt}");
         assert!(prompt.contains("closing message"), "{prompt}");
         assert!(prompt.ends_with("Goal: fix it"), "{prompt}");
+        assert!(
+            prompt.contains("ask_operator rather than in your closing"),
+            "{prompt}"
+        );
+        for top_level in [false, true] {
+            let prompt = started_prompt(&lead, "Goal: fix it", top_level);
+            assert!(prompt.contains(OPERATOR_ASKS), "{prompt}");
+        }
     }
 
     #[test]

@@ -43,7 +43,7 @@ textarea.attn-field { resize: vertical; min-height: 5.5rem; }
 .attn-flow-nav { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
 .attn-flow-nav .slab { min-width: 6.5rem; padding: .55rem .9rem; font-size: 11px; }
 .attn-flow:not(.single) .attn-flow-nav { position: sticky; bottom: 0; z-index: 1; margin: 0 -.85rem -.75rem; padding: .55rem .85rem .65rem; border-top: 1px solid var(--rule); background: var(--bg-2); }
-.attn-take { font: 600 10px var(--mono); letter-spacing: .1em; text-transform: uppercase; }
+.attn-take, .attn-skip { font: 600 10px var(--mono); letter-spacing: .1em; text-transform: uppercase; }
 .attn-review { list-style: none; display: grid; gap: .3rem; margin: 0; padding: 0; }
 .attn-review-row { display: grid; grid-template-columns: 1.2rem minmax(6rem, 11rem) minmax(0, 1fr); align-items: baseline; gap: .6rem; width: 100%; padding: .55rem .7rem; border: 1px solid var(--rule); border-radius: 2px; background: var(--bg); color: var(--ink); font: 400 12px/1.45 var(--mono); text-align: left; cursor: pointer; }
 .attn-review-row:hover, .attn-review-row:focus-visible { border-color: var(--ink-3); outline: none; }
@@ -52,6 +52,8 @@ textarea.attn-field { resize: vertical; min-height: 5.5rem; }
 .attn-review-said.mono { max-height: 6rem; overflow: hidden; font-size: 10.5px; color: var(--ink-2); }
 .attn-review-said.none { color: var(--alert); }
 .attn-review-said .sp-rec { margin-left: .5rem; font-size: 9px; }
+.attn-review-said .attn-flag { color: var(--alert); }
+.attn-review-row.missing { border-color: var(--alert); }
 
 @media (max-width: 760px) {
   .pm-choice.attn-choice { min-height: 48px; }
@@ -61,6 +63,7 @@ textarea.attn-field { resize: vertical; min-height: 5.5rem; }
   .attn-flow-nav { gap: .2rem .5rem; }
   .attn-flow-nav .attn-take { order: -1; flex-basis: 100%; justify-content: center; min-height: 36px; }
   .attn-flow-nav .sp-spacer { display: none; }
+  .attn-flow-nav .attn-skip { min-height: 44px; padding: 0 .6rem; }
   .attn-flow-nav .slab { flex: 1; min-width: 0; }
   .attn-flow-nav .slab { min-height: 44px; }
   .attn-field { font-size: 16px; }

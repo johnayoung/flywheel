@@ -139,14 +139,22 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
   const flows = new Map();
   const keyOf = (j) => (j < 9 ? String(j + 1) : "");
   const NO_ANSWER = "(no answer)";
+  const SKIPPED = "(skipped)";
+  const ANSWER_OR_SKIP = "Answer this, or Skip.";
+  const labelOf = (q) => (q.theme || q.text).replace(/\s*[?:]+\s*$/, "");
 
   function freshAnswer(q) {
     const t = kindOf(q);
     if (t === "multi") return { set: [...(q.recommended_set || [])], own: "" };
-    if (t === "text") return { text: q.default || "" };
-    if (t === "output") return { text: "" };
-    return { pick: q.recommended ?? null, own: "", mine: false };
+    if (t === "text") return { text: q.default || "", skipped: false };
+    if (t === "output") return { text: "", skipped: false };
+    return { pick: q.recommended ?? null, own: "", mine: false, skipped: false };
   }
+
+  const skippable = (q) => {
+    const t = kindOf(q);
+    return t === "text" || t === "output" || ((t === "choice" || t === "confirm") && !hasRecommendation(q));
+  };
 
   function hasRecommendation(q) {
     const t = kindOf(q);
@@ -158,10 +166,10 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
 
   function answered(q, a) {
     const t = kindOf(q);
-    if (t === "multi") return true;
+    if (t === "multi" || a.skipped) return true;
     if (t === "text" || t === "output") return !!a.text.trim();
     if (t === "confirm") return a.pick != null;
-    return a.mine ? !!a.own.trim() : a.pick != null;
+    return a.mine ? !!a.own.trim() : a.pick != null && !!optionsOf(q)[a.pick];
   }
 
   function flowOf(session, ask) {
@@ -185,18 +193,17 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
       const rec = Array.isArray(q.recommended_set) && !own && picked.join(",") === [...q.recommended_set].sort((x, y) => x - y).join(",");
       return { said: said.length ? said.join(", ") : "none", rec };
     }
-    if (t === "confirm") return a.pick == null ? { said: NO_ANSWER } : { said: a.pick === 0 ? "Yes" : "No", rec: a.pick === q.recommended };
-    if (t === "output") {
-      const text = a.text.replace(/^(\s*\n)+/, "").replace(/\s+$/, "");
-      return text ? { said: text, block: true } : { said: NO_ANSWER };
-    }
+    if (!answered(q, a)) return { said: NO_ANSWER, missing: true };
+    if (a.skipped) return { said: SKIPPED, skipped: true };
+    if (t === "confirm") return { said: a.pick === 0 ? "Yes" : "No", rec: a.pick === q.recommended };
+    if (t === "output") return { said: a.text.replace(/^(\s*\n)+/, "").replace(/\s+$/, ""), block: true };
     if (t === "text") {
       const text = a.text.trim();
-      return { said: text || NO_ANSWER, rec: !!text && text === String(q.default || "").trim() };
+      return { said: text, rec: text === String(q.default || "").trim() };
     }
-    if (a.mine) return { said: a.own.trim() || NO_ANSWER };
+    if (a.mine) return { said: a.own.trim() };
     const o = opts[a.pick];
-    return o ? { said: o.label, rec: a.pick === q.recommended } : { said: NO_ANSWER };
+    return o ? { said: o.label, rec: a.pick === q.recommended } : { said: NO_ANSWER, missing: true };
   }
 
   function fenced(text) {
@@ -207,7 +214,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
 
   function questionsReply(ask, f, note) {
     const said = ask.questions.map((q, i) => {
-      const label = `${i + 1}. ${q.theme || q.text}:`;
+      const label = `${i + 1}. ${labelOf(q)}:`;
       const { said: text, rec, block } = answerLine(q, f.answers[i]);
       if (block) return `${label}\n${fenced(text)}`;
       if (text.includes("\n")) return `${label}\n${text}`;
@@ -247,6 +254,47 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
     const target = (selector && root.querySelector(selector)) || root;
     target.focus({ preventScroll: true });
     root.scrollIntoView({ block: "nearest" });
+    reveal(root);
+  }
+
+  function scroller(node) {
+    for (let n = node.parentElement; n; n = n.parentElement) {
+      const y = getComputedStyle(n).overflowY;
+      if ((y === "auto" || y === "scroll") && n.scrollHeight > n.clientHeight) return n;
+    }
+    return document.scrollingElement;
+  }
+
+  function reveal(root) {
+    if (!root || !root.isConnected) return;
+    const field = root.contains(document.activeElement) && document.activeElement.matches(".attn-field, .attn-own-text, .attn-reply-input") ? document.activeElement : root.querySelector(".attn-field");
+    const bar = root.querySelector(".attn-flow-nav");
+    if (!field || !bar || getComputedStyle(bar).position !== "sticky") return;
+    const box = field.getBoundingClientRect();
+    const view = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+    const cover = Math.min(bar.getBoundingClientRect().top, view) - 8;
+    if (box.bottom > cover) scroller(root).scrollBy(0, Math.min(box.bottom - cover, box.top - 8));
+  }
+
+  function settle(event) {
+    const root = event.currentTarget;
+    requestAnimationFrame(() => reveal(root));
+    if (!window.visualViewport) return;
+    const again = () => reveal(root);
+    window.visualViewport.addEventListener("resize", again, { once: true });
+    setTimeout(() => window.visualViewport.removeEventListener("resize", again), 1000);
+  }
+
+  function say(root, f, text) {
+    f.error = text;
+    const nav = root && root.querySelector(".attn-flow-nav");
+    if (!nav) return redraw();
+    let err = root.querySelector(".attn-step-err");
+    if (!err) {
+      err = el("p", { className: "attn-step-err", role: "alert" });
+      nav.before(err);
+    }
+    err.textContent = text;
   }
 
   function stepFocus(q) {
@@ -254,8 +302,8 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
     return t === "text" || t === "output" ? ".attn-field" : null;
   }
 
-  function go(ask, f, k, root) {
-    f.error = null;
+  function go(ask, f, k, root, error = null) {
+    f.error = error;
     f.step = k;
     f.seen.add(k);
     redraw();
@@ -281,21 +329,34 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
       refocus(root, ".attn-field");
       return;
     }
+    const open = ask.questions.findIndex((q, i) => !answered(q, f.answers[i]));
+    if (open >= 0) {
+      go(ask, f, open, root, ANSWER_OR_SKIP);
+      return;
+    }
     reply(session, questionsReply(ask, f, noted(ask) ? drafts.get(f.key) : ""), root);
   }
 
   function next(session, ask, f, root) {
     const n = ask.questions.length;
     if (f.step < n) {
-      const bad = problem(ask.questions[f.step], f.answers[f.step], root && root.querySelector(".attn-field"));
+      const q = ask.questions[f.step];
+      const bad = problem(q, f.answers[f.step], root && root.querySelector(".attn-field")) || (answered(q, f.answers[f.step]) ? null : ANSWER_OR_SKIP);
       if (bad) {
         f.error = bad;
         redraw();
-        refocus(root, ".attn-field");
+        refocus(root, stepFocus(q) || null);
         return;
       }
     }
     if (n === 1 || f.step >= n) sendFlow(session, ask, f, root);
+    else go(ask, f, f.step + 1, root);
+  }
+
+  function skip(session, ask, f, root) {
+    const q = ask.questions[f.step];
+    f.answers[f.step] = { ...freshAnswer(q), text: "", pick: null, skipped: true };
+    if (ask.questions.length === 1) sendFlow(session, ask, f, root);
     else go(ask, f, f.step + 1, root);
   }
 
@@ -324,6 +385,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
     }
     a.pick = j;
     a.mine = false;
+    a.skipped = false;
     f.error = null;
     if (advance && ask.questions.length > 1) next(session, ask, f, root);
     else redraw();
@@ -364,6 +426,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
       onfocus: (event) => {
         if (multi || a.mine) return;
         a.mine = true;
+        a.skipped = false;
         const radio = event.target.closest(".sp-own").querySelector("input[type=radio]");
         if (radio) radio.checked = true;
       },
@@ -417,6 +480,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
             onclick: (event) => {
               const root = event.currentTarget.closest(".attn-flow");
               a.pick = j;
+              a.skipped = false;
               f.error = null;
               next(session, ask, f, root);
             },
@@ -440,6 +504,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
       "aria-invalid": f.error && f.step === i ? "true" : undefined,
       oninput: (event) => {
         a.text = event.target.value;
+        if (a.text.trim()) a.skipped = false;
         if (f.error) {
           f.error = null;
           const err = event.target.closest(".attn-flow").querySelector(".attn-step-err");
@@ -449,6 +514,13 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
       },
     };
     if (format === "long") return el("textarea", { ...common, rows: 4 });
+    if (format === "number")
+      common.onkeydown = (event) => {
+        if (event.key.length !== 1 || event.ctrlKey || event.metaKey || event.altKey || /[\d.,+\-eE]/.test(event.key)) return;
+        event.preventDefault();
+        say(event.target.closest(".attn-flow"), f, `"${event.key}" is not a number: type digits, like 42 or 3.5.`);
+        event.target.setAttribute("aria-invalid", "true");
+      };
     return el("input", { ...(FIELD[format] || FIELD.plain), ...common });
   }
 
@@ -470,7 +542,10 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
           placeholder: q.placeholder || "Paste the output here",
           "aria-label": q.theme || q.text,
           value: a.text,
-          oninput: (event) => (a.text = event.target.value),
+          oninput: (event) => {
+            a.text = event.target.value;
+            if (a.text.trim()) a.skipped = false;
+          },
         }),
       ];
     return el(
@@ -491,7 +566,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
         "ol",
         { className: "attn-review" },
         ask.questions.map((q, i) => {
-          const { said, rec, block } = answerLine(q, f.answers[i]);
+          const { said, rec, block, missing, skipped } = answerLine(q, f.answers[i]);
           return el(
             "li",
             {},
@@ -499,17 +574,18 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
               "button",
               {
                 type: "button",
-                className: "attn-review-row",
-                title: "Change this answer",
+                className: `attn-review-row${missing ? " missing" : ""}`,
+                title: missing ? "Answer this, or Skip it" : "Change this answer",
                 onclick: (event) => go(ask, f, i, event.currentTarget.closest(".attn-flow")),
               },
               el("span", { className: "attn-q-n", textContent: String(i + 1) }),
               el("span", { className: "attn-review-label", textContent: q.theme || q.text }),
               el(
                 "span",
-                { className: `attn-review-said${said === NO_ANSWER ? " none" : ""}${block ? " mono" : ""}` },
+                { className: `attn-review-said${missing || skipped ? " none" : ""}${block ? " mono" : ""}` },
                 said,
                 rec ? el("span", { className: "sp-rec", textContent: "recommended" }) : null,
+                missing ? el("span", { className: "sp-rec attn-flag", textContent: "needs an answer" }) : null,
               ),
             ),
           );
@@ -574,6 +650,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
       if (j < 0) return;
       done();
       f.answers[f.step].pick = j;
+      f.answers[f.step].skipped = false;
       if (n > 1) next(session, ask, f, root);
       else redraw();
       return;
@@ -598,7 +675,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
     if (single) f.step = 0;
     const review = !single && f.step >= n;
     const anyRec = ask.questions.some(hasRecommendation);
-    const take = anyRec
+    const take = anyRec && !review
       ? el("button", {
           type: "button",
           className: "text-btn attn-take",
@@ -635,6 +712,16 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
           ),
         );
     const t = review ? null : kindOf(ask.questions[f.step]);
+    const skipper =
+      !review && skippable(ask.questions[f.step])
+        ? el("button", {
+            type: "button",
+            className: "text-btn attn-skip",
+            textContent: "Skip",
+            title: `Send "${SKIPPED}" for this one`,
+            onclick: (event) => skip(session, ask, f, event.currentTarget.closest(".attn-flow")),
+          })
+        : null;
     const sendLabel = single ? "Send" : "Send answers";
     const nav = el(
       "div",
@@ -644,6 +731,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
         : null,
       take,
       el("span", { className: "sp-spacer" }),
+      skipper,
       single && t === "confirm"
         ? null
         : el("button", {
@@ -662,6 +750,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
         tabIndex: -1,
         "aria-label": single ? "Question" : `Questions from ${session.name}`,
         onkeydown: (event) => flowKeys(event, session, ask, f),
+        onfocusin: settle,
       },
       progress,
       review ? reviewBody(session, ask, f) : questionBody(session, ask, f, f.step),
@@ -693,17 +782,30 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
     );
   }
 
+  function recommendedOption(opts, recommendation) {
+    const rec = String(recommendation || "").trim().toLowerCase();
+    if (!rec || !opts.length) return -1;
+    const labels = opts.map((o) => o.trim().toLowerCase());
+    const exact = labels.indexOf(rec);
+    if (exact >= 0) return exact;
+    let best = -1;
+    labels.forEach((label, i) => {
+      if (label && rec.startsWith(label) && /^[\s\p{P}]/u.test(rec.slice(label.length)) && (best < 0 || label.length > labels[best].length)) best = i;
+    });
+    return best >= 0 ? best : 0;
+  }
+
   function approvalBox(session, ask) {
     const opts = (ask.options || []).length ? ask.options : ["Approve", "Reject"];
-    const rec = (ask.recommendation || "").trim();
+    const pick = recommendedOption(opts, ask.recommendation);
     return el(
       "div",
       { className: "attn-big-row attn-approve" },
-      opts.map((option) => {
-        const on = !!rec && option.trim() === rec;
+      opts.map((option, i) => {
+        const on = i === pick;
         return el(
           "button",
-          { type: "button", className: `slab attn-big${on ? " picked" : " ghost"}`, title: `Reply "${option}"`, onclick: () => reply(session, option) },
+          { type: "button", className: `slab attn-big${on ? " picked" : " ghost"}`, title: `Reply "${option}"`, onclick: (event) => reply(session, option, event.currentTarget.closest(".attn-ask")) },
           el("b", { textContent: option }),
           on ? el("span", { className: "sp-rec", textContent: "recommended" }) : null,
         );
@@ -711,5 +813,42 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea })
     );
   }
 
-  return { flowBox, markdown, prune, commandBlock, approvalBox };
+  const claimed = new Map();
+
+  function claim(container) {
+    if (!container || container.hidden) return;
+    const stepper = container.querySelector(".attn-flow");
+    const id = stepper ? stepper.dataset.id : "";
+    if (claimed.get(container) === id) return;
+    claimed.set(container, id);
+    const active = document.activeElement;
+    if (!stepper || stepper.contains(active)) return;
+    if (!active || active === document.body || active.closest("#terminal, #pane-park") || (container.contains(active) && !active.matches("input, textarea, select"))) stepper.focus({ preventScroll: true });
+  }
+
+  function focusCard(scope, li) {
+    const target = li.querySelector(".attn-flow") || li.querySelector("button");
+    if (!target) return;
+    target.focus({ preventScroll: true });
+    li.scrollIntoView({ block: "nearest" });
+    if (target.classList.contains("attn-flow")) claimed.set(scope, target.dataset.id);
+  }
+
+  function focusNext(anchor, sentAt) {
+    const scope = anchor.closest(".attention");
+    const card = anchor.closest(".attn-list > li");
+    if (!scope || !card) return false;
+    const sent = (li) => {
+      const stepper = li.querySelector(".attn-flow");
+      const [, id, since] = stepper ? stepper.dataset.id.split(":") : [];
+      return !!stepper && sentAt.get(id) >= Number(since);
+    };
+    const waiting = [...scope.querySelectorAll(".attn-list > li")].filter((li) => li.querySelector(".attn-ask"));
+    const at = waiting.indexOf(card);
+    const to = [...waiting.slice(at + 1), ...waiting.slice(0, Math.max(0, at))].find((li) => li !== card && !sent(li));
+    if (to) focusCard(scope, to);
+    return !!to;
+  }
+
+  return { flowBox, markdown, prune, commandBlock, approvalBox, claim, forget: (container) => claimed.delete(container), focusCard, focusNext };
 };

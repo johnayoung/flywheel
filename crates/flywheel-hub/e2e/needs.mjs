@@ -73,7 +73,7 @@ const asks = {
     questions: [
       { theme: "Bump", text: "Which version bump?", why: "Removing a flag breaks scripts.", options: [{ label: "2.4.0", detail: "minor" }, { label: "3.0.0", detail: "major" }], recommended: 1 },
       { theme: "Storage", text: "Which storage engine for the index?", options: [{ label: "SQLite" }, { label: "Postgres" }, { label: "Flat files" }], recommended: 0 },
-      { theme: "Region", text: "Where does the mirror live?", options: [{ label: "eu-west" }, { label: "us-east" }], recommended: 0 },
+      { text: "Where does the mirror live?", options: [{ label: "eu-west" }, { label: "us-east" }], recommended: 0 },
     ],
   },
   TYPED: {
@@ -104,8 +104,15 @@ const asks = {
     hold: "awaiting_approval",
     text: "Approve about $9.30 of API spend for the backfill?",
     options: ["Approve up to $10", "Reject"],
-    recommendation: "Approve up to $10",
+    recommendation: "Approve up to $10: the dashboard stays empty otherwise.",
     context: "The backfill reads 31 days of events at about $0.30 a day; rejecting it leaves the dashboard empty.",
+  },
+  DECIDE: {
+    kind: "decide",
+    text: "Keep the build cache?",
+    options: ["Keep the cache", "Drop it"],
+    recommendation: "Keeping it saves two minutes a build.",
+    context: "The cache saves two minutes per build but has held stale artifacts twice this month.",
   },
 };
 
@@ -289,12 +296,13 @@ try {
   await page.keyboard.press("Enter");
   await page.keyboard.press("b");
   s = await stepState();
-  check(s.count === "Question 3 of 3" && s.theme === "Region", `letter b picks option 2 and advances (${JSON.stringify(s)})`);
+  check(s.count === "Question 3 of 3" && s.theme === "Where does the mirror live?", `letter b picks option 2 and advances (${JSON.stringify(s)})`);
   await page.locator("#decide .attn-flow .sp-owntext").fill("ap-south");
   await page.keyboard.press("Enter");
   const review = await page.evaluate(() => [...document.querySelectorAll("#decide .attn-review-row")].map((r) => r.textContent));
-  check(review.length === 3 && /Bump2\.4\.0/.test(review[0]) && /StoragePostgres/.test(review[1]) && /Regionap-south/.test(review[2]), `the review step lists every answer (${JSON.stringify(review)})`);
-  check((await stepState()).next === "Send answers", "the review ends on one Send");
+  check(review.length === 3 && /Bump2\.4\.0/.test(review[0]) && /StoragePostgres/.test(review[1]) && /Where does the mirror live\?ap-south/.test(review[2]), `the review step lists every answer (${JSON.stringify(review)})`);
+  s = await stepState();
+  check(s.next === "Send answers" && !s.take, `the review ends on one Send, without Take all recommended (${JSON.stringify(s)})`);
   await page.screenshot({ path: path.join(out, "desk-stepper-review.png") });
   await page.locator("#decide .attn-review-row").nth(1).click();
   s = await stepState();
@@ -303,8 +311,18 @@ try {
   await page.locator("#decide .sp-seg.attn-seg-review").click();
   await page.locator("#decide .attn-note textarea").fill("Ship it Friday");
   await page.locator("#decide .attn-flow .attn-send").click();
-  let got = await arrives("STEP", "1. Bump: 2.4.0\n2. Storage: Flat files\n3. Region: ap-south\nNote: Ship it Friday");
-  check(got.ok, `the stepper reply arrives in the contract format, newlines intact (${got.raw})`);
+  let got = await arrives("STEP", "1. Bump: 2.4.0\n2. Storage: Flat files\n3. Where does the mirror live: ap-south\nNote: Ship it Friday");
+  check(got.ok, `the stepper reply arrives in the contract format, a theme-less label without its '?' (${got.raw})`);
+  const moved = await until(
+    "the pane moves to the next card",
+    () => page.evaluate((from) => (state.attached && state.attached !== from && document.querySelector("#decide:not([hidden]) .attn-ask") ? state.attached : null), sessions.STEP.id),
+    10000,
+  ).catch(() => null);
+  check(!!moved, `after Send the Needs-you pane opens the next waiting card (${moved})`);
+  const visit = async (id) => {
+    await page.goto("about:blank");
+    await page.goto(`${base}/#session=${id}`);
+  };
 
   check(
     lazyLoads.filter((u) => u.endsWith(".js")).length === 1 && lazyLoads.filter((u) => u.endsWith(".css")).length === 1,
@@ -330,9 +348,9 @@ try {
   got = await arrives("FALLBACK", "1. eu-west\n2. Sam");
   check(got.ok, `the plain reply box still answers (${got.raw})`);
   await cut.unroute(/\/assets\/needs-flow\./);
-  await bare.evaluate(() => window.dispatchEvent(new Event("online")));
+  await bare.evaluate(() => state.events.close());
   await bare.waitForSelector("#decide:not([hidden]) .attn-flow", { timeout: 15000 }).catch(() => {});
-  check(await bare.locator("#decide .attn-flow").count() === 1, "back online, the card retries the module and shows the stepper");
+  check(await bare.locator("#decide .attn-flow").count() === 1, "when the hub connection comes back, the card retries the module and shows the stepper");
   await cut.close();
 
   const liteCtx = await browser.newContext({ viewport: { width: 1500, height: 950 } });
@@ -347,8 +365,7 @@ try {
   check(liteFlow.lite && liteFlow.loaded && liteFlow.flow, `in lite mode the module still loads and the stepper renders (${JSON.stringify(liteFlow)})`);
   await liteCtx.close();
 
-  await page.goto(`${base}/#session=${sessions.ONE.id}`);
-  await page.reload();
+  await visit(sessions.ONE.id);
   await page.waitForSelector("#decide:not([hidden]) .attn-flow", { timeout: 15000 }).catch(() => {});
   const one = await page.evaluate(() => {
     const f = document.querySelector("#decide .attn-flow");
@@ -359,8 +376,7 @@ try {
   got = await arrives("ONE", "1. Shell: fish (recommended)");
   check(got.ok, `a recommended answer is marked (recommended) (${got.raw})`);
 
-  await page.goto(`${base}/#session=${sessions.PASTE.id}`);
-  await page.reload();
+  await visit(sessions.PASTE.id);
   await page.waitForSelector("#decide:not([hidden]) .attn-reply-input", { timeout: 15000 }).catch(() => {});
   const field = page.locator("#decide .attn-reply-input");
   check((await field.evaluate((n) => n.tagName)) === "TEXTAREA", "the reply box is a textarea");
@@ -374,8 +390,7 @@ try {
   got = await arrives("PASTE", "ProductName:\tmacOS\nProductVersion:\t15.2");
   check(got.ok, `Enter sends, and the agent gets both lines (${got.raw})`);
 
-  await page.goto(`${base}/#session=${sessions.SPEND.id}`);
-  await page.reload();
+  await visit(sessions.SPEND.id);
   await page.waitForSelector("#decide:not([hidden]) .attn-approve", { timeout: 15000 }).catch(() => {});
   await page.screenshot({ path: path.join(out, "desk-approval.png") });
   const approve = await page.evaluate(() => {
@@ -390,13 +405,12 @@ try {
       laterApart: !!later && !row.contains(later),
     };
   });
-  check(approve && approve.labels.join("|") === "Approve up to $10|Reject" && approve.primary.join() === "true,false" && approve.height >= 44 && approve.laterApart, `approval shows large Approve/Reject, the recommended one filled, Later apart (${JSON.stringify(approve)})`);
+  check(approve && approve.labels.join("|") === "Approve up to $10|Reject" && approve.primary.join() === "true,false" && approve.height >= 44 && approve.laterApart, `approval shows large Approve/Reject, the one the recommendation starts with filled, Later apart (${JSON.stringify(approve)})`);
   await page.locator("#decide .attn-approve .attn-big", { hasText: "Approve up to $10" }).click();
   got = await arrives("SPEND", "Approve up to $10");
   check(got.ok, `Approve replies with its option (${got.raw})`);
 
-  await page.goto(`${base}/#session=${sessions.TYPED.id}`);
-  await page.reload();
+  await visit(sessions.TYPED.id);
   await page.waitForSelector("#decide:not([hidden]) .attn-flow", { timeout: 15000 }).catch(() => {});
   const typedInput = await page.evaluate(() => {
     const i = document.querySelector("#decide .attn-flow .attn-field");
@@ -422,20 +436,78 @@ try {
   await page.keyboard.press("n");
   const paste = await page.evaluate(() => ({ cmd: document.querySelector("#decide .attn-flow .attn-cmd pre")?.textContent, copy: !!document.querySelector("#decide .attn-flow .attn-copy"), box: document.querySelector("#decide .attn-flow textarea.attn-paste") ? "textarea" : null }));
   check(paste.cmd === "sw_vers" && paste.copy && paste.box === "textarea", `an output question shows the command with Copy, then a paste box (${JSON.stringify(paste)})`);
+  const stopped = () =>
+    page.evaluate(() => ({
+      count: document.querySelector("#decide .sp-pcount")?.textContent,
+      err: document.querySelector("#decide .attn-step-err")?.textContent,
+      skip: !!document.querySelector("#decide .attn-flow .attn-skip"),
+      focus: !!document.activeElement?.closest("#decide .attn-flow"),
+    }));
+  await page.locator("#decide .attn-flow .attn-step-next").click();
+  let stop = await stopped();
+  check(stop.count === "Question 4 of 5" && stop.err === "Answer this, or Skip." && stop.skip, `Next on an empty answer stays and says Answer this, or Skip (${JSON.stringify(stop)})`);
+  await page.locator("#decide .sp-seg.attn-seg-review").click();
+  const flagged = await page.evaluate(() => ({
+    rows: [...document.querySelectorAll("#decide .attn-review-row")].map((r) => (r.classList.contains("missing") ? `${r.querySelector(".attn-review-said").textContent}!` : "")),
+    take: !!document.querySelector("#decide .attn-take"),
+  }));
+  check(flagged.rows.join("|") === "|||(no answer)needs an answer!|(no answer)needs an answer!" && !flagged.take, `the review flags unanswered rows (${JSON.stringify(flagged)})`);
+  await page.keyboard.press("Enter");
+  stop = await stopped();
+  check(stop.count === "Question 4 of 5" && stop.err === "Answer this, or Skip." && stop.focus && received("TYPED") === "", `Enter on a review with an unanswered row sends nothing and goes to it (${JSON.stringify(stop)})`);
   await page.locator("#decide .attn-flow .attn-paste").fill("ProductName:\tmacOS\nProductVersion:\t15.2\n");
   await page.locator("#decide .attn-flow .attn-step-next").click();
-  await page.locator("#decide .attn-flow .attn-field").fill("12");
+  await page.keyboard.type("ab");
+  const letters = await page.evaluate(() => ({ err: document.querySelector("#decide .attn-step-err")?.textContent, value: document.querySelector("#decide .attn-field")?.value, count: document.querySelector("#decide .sp-pcount")?.textContent }));
+  check(letters.count === "Question 5 of 5" && /not a number/.test(letters.err || "") && letters.value === "", `letters in a number field say so inline (${JSON.stringify(letters)})`);
   await page.keyboard.press("Enter");
+  stop = await stopped();
+  check(stop.count === "Question 5 of 5" && stop.err === "Answer this, or Skip.", `Enter on an empty number stays (${JSON.stringify(stop)})`);
+  await page.locator("#decide .attn-flow .attn-skip").click();
+  const skipped = await page.evaluate(() => [...document.querySelectorAll("#decide .attn-review-said")].map((n) => n.textContent).at(-1));
+  check(skipped === "(skipped)", `Skip records (skipped) and goes on (${skipped})`);
   await page.screenshot({ path: path.join(out, "desk-typed-review.png") });
-  await page.locator("#decide .attn-flow .attn-send").click();
+  await page.locator("#decide .attn-flow").focus();
+  await page.keyboard.press("Enter");
   got = await arrives(
     "TYPED",
-    "1. Email: jordan@example.com\n2. Targets: linux musl, macOS aarch64, windows x86_64\n3. Quiet hours: No\n4. sw_vers output:\n```\nProductName:\tmacOS\nProductVersion:\t15.2\n```\n5. Pages per hour: 12",
+    "1. Email: jordan@example.com\n2. Targets: linux musl, macOS aarch64, windows x86_64\n3. Quiet hours: No\n4. sw_vers output:\n```\nProductName:\tmacOS\nProductVersion:\t15.2\n```\n5. Pages per hour: (skipped)",
   );
-  check(got.ok, `the typed reply arrives in the contract format (${got.raw})`);
+  check(got.ok, `Enter on a complete review sends the typed reply in the contract format (${got.raw})`);
 
-  await page.goto(`${base}/#session=${sessions.NAME.id}`);
-  await page.reload();
+  await page.evaluate(() => attention.openQueue());
+  const mobileCard = `#dlg-needs li:has(> .attn-row[data-id="${sessions.MOBILE.id}"])`;
+  await page.waitForSelector(`${mobileCard} .attn-flow`, { timeout: 15000 }).catch(() => {});
+  const attachedBefore = await page.evaluate(() => state.attached);
+  await page.locator(`${mobileCard} > .attn-row`).click();
+  await sleep(500);
+  const held = await page.evaluate((card) => ({ open: document.querySelector("#dlg-needs").open, attached: state.attached, focus: !!document.activeElement?.closest(`${card} .attn-flow`) }), mobileCard);
+  check(held.open && held.attached === attachedBefore && held.focus, `clicking a card header with an open stepper keeps the sheet and focuses the card (${JSON.stringify(held)})`);
+  await page.keyboard.type("bb");
+  const decideCard = `#dlg-needs li:has(> .attn-row[data-id="${sessions.DECIDE.id}"])`;
+  const decide = await page.evaluate((card) => [...document.querySelectorAll(`${card} .attn-approve .attn-big`)].map((b) => `${b.querySelector("b").textContent}:${!b.classList.contains("ghost")}`), decideCard);
+  check(decide.join("|") === "Keep the cache:true|Drop it:false", `a recommendation matching no option fills the first option (${JSON.stringify(decide)})`);
+  await page.locator(`${decideCard} .attn-approve .attn-big`, { hasText: "Keep the cache" }).click();
+  got = await arrives("DECIDE", "Keep the cache");
+  await sleep(300);
+  const after = await page.evaluate((card) => {
+    const li = document.activeElement?.closest("#dlg-needs .attn-list > li");
+    return { open: document.querySelector("#dlg-needs").open, moved: !!li && !li.matches(card) && !!li.querySelector(".attn-ask") };
+  }, decideCard);
+  check(got.ok && after.open && after.moved, `after Send in the sheet, focus moves to the next waiting card (${JSON.stringify(after)})`);
+  await page.locator(`${mobileCard} .attn-open-session`).click();
+  const opened2 = await until(
+    "Open session opens the session",
+    () => page.evaluate((id) => (state.attached === id && !document.querySelector("#dlg-needs").open && document.activeElement?.closest("#decide .attn-flow") ? true : null), sessions.MOBILE.id),
+    10000,
+  ).catch(() => false);
+  check(opened2, "Open session closes the sheet, opens the session and its card takes focus");
+  await sleep(800);
+  await page.keyboard.type("zz");
+  await sleep(500);
+  check(received("MOBILE") === "", `keys pressed on a visible card never reach the session terminal (${JSON.stringify(received("MOBILE"))})`);
+
+  await visit(sessions.NAME.id);
   await page.waitForSelector("#decide:not([hidden]) .attn-note textarea", { timeout: 15000 }).catch(() => {});
   await page.locator("#decide .attn-note textarea").fill("STALE-NOTE");
   await page.evaluate(() => document.activeElement.blur());
@@ -454,6 +526,7 @@ try {
   const phoneFlow = `#empty-attention li:has(.attn-row[data-id="${sessions.MOBILE.id}"]) .attn-flow`;
   await pp.waitForSelector(phoneFlow, { timeout: 20000 }).catch(() => {});
   const fits = [];
+  const fields = [];
   for (let i = 0; i < 6; i++) {
     const card = pp.locator(phoneFlow);
     if (!(await card.count())) break;
@@ -465,10 +538,24 @@ try {
     fits.push(where);
     await pp.screenshot({ path: path.join(out, `phone-step-${i + 1}.png`) });
     if (/Review/.test(where.step)) break;
-    if (i === 0) await card.locator(".attn-field").fill("sam@example.com");
+    if (await card.locator(".attn-field").count()) {
+      const measure = (n) => {
+        const f = n.querySelector(".attn-field").getBoundingClientRect();
+        return { field: Math.round(f.bottom), bar: Math.round(n.querySelector(".attn-flow-nav").getBoundingClientRect().top) };
+      };
+      await card.evaluate((n) => n.querySelector(".attn-field").scrollIntoView({ block: "end" }));
+      const covered = await card.evaluate(measure);
+      await card.evaluate((n) => n.querySelector(".attn-field").focus());
+      await sleep(300);
+      const shown = await card.evaluate(measure);
+      fields.push({ step: where.step, covered, shown });
+      await pp.screenshot({ path: path.join(out, `phone-field-${i + 1}.png`) });
+      await card.locator(".attn-field").fill(i === 0 ? "sam@example.com" : i === 4 ? "3" : "ProductVersion: 15.2");
+    }
     await card.locator(".attn-step-next").tap();
   }
   check(fits.length === 6 && fits.every((w) => w.bottom <= 844 && w.top >= 0 && w.right <= 390), `phone: every step keeps Next/Send on screen (${JSON.stringify(fits)})`);
+  check(fields.length === 3 && fields.some((f) => f.covered.field > f.covered.bar) && fields.every((f) => f.shown.field <= f.shown.bar), `phone: a focused field scrolls above the sticky Next bar (${JSON.stringify(fields)})`);
 } finally {
   if (browser) await browser.close();
   hub.kill("SIGTERM");

@@ -365,7 +365,9 @@ window.FwHubAttention = function (ctx) {
         return;
       }
       for (const key of drafts.keys()) if (key.startsWith(`${session.id}:`)) drafts.delete(key);
+      sentAt.set(session.id, Date.now());
       if (form && form.contains(document.activeElement)) document.activeElement.blur();
+      advance(form);
       ctx.toast(result.result === "queued" ? `Queued for ${session.name}` : `Sent to ${session.name}`);
     } catch (error) {
       ctx.toast(`Not sent to ${session.name}: ${error.message}`, { tone: "bad" });
@@ -1049,25 +1051,30 @@ window.FwHubAttention = function (ctx) {
   const contextOpen = new Set();
   let flow = null;
   let flowFailed = false;
+  let flowLoading = false;
   function needsFlow() {
     if (flow) return flow;
     if (window.FwHubNeedsFlow) {
       flow = window.FwHubNeedsFlow({ el, ctx, reply, drafts, redraw, replyArea });
       return flow;
     }
-    if (!flowFailed && window.FwHubLazy) {
-      window.FwHubLazy.load("needs-flow").then(redraw, () => {
-        flowFailed = true;
-        redraw();
-      });
+    if (!flowFailed && !flowLoading && window.FwHubLazy) {
+      flowLoading = true;
+      window.FwHubLazy.load("needs-flow")
+        .catch(() => (flowFailed = true))
+        .then(() => {
+          flowLoading = false;
+          redraw();
+        });
     }
     return null;
   }
-  window.addEventListener("online", () => {
+  function retryFlow() {
     if (!flowFailed) return;
     flowFailed = false;
     redraw();
-  });
+  }
+  window.addEventListener("online", retryFlow);
   const markdown = (text) => (flow ? flow.markdown(text) : [el("p", { className: "md-plain", textContent: text })]);
 
   function plainQuestions(ask) {
@@ -1194,10 +1201,13 @@ window.FwHubAttention = function (ctx) {
                 className: `chip attn-option${recommended && option.trim() === recommended ? " recommended" : ""}`,
                 textContent: option,
                 title: `Reply "${option}"`,
-                onclick: () => reply(session, option),
+                onclick: (event) => reply(session, option, event.currentTarget.closest(".attn-ask")),
               }),
             ),
         laterButton([id]),
+        asked && rootNow === queueBody
+          ? el("button", { type: "button", className: "chip attn-open-session", textContent: "Open session", title: `Open ${session.name}'s terminal`, onclick: () => openFromSheet(session.id) })
+          : null,
       ),
     );
   }
@@ -1215,7 +1225,16 @@ window.FwHubAttention = function (ctx) {
           className: `attn-row ${ask ? "asking" : agent.state}${active ? " active" : ""}`,
           dataset: { id: session.id },
           "aria-current": active ? "true" : undefined,
-          onclick: () => openSession(session.id),
+          onclick: (event) => {
+            const card = event.currentTarget.closest("li");
+            const stepper = queueSheet.contains(card) && card.querySelector(".attn-flow");
+            if (stepper) {
+              stepper.focus({ preventScroll: true });
+              stepper.scrollIntoView({ block: "nearest" });
+              return;
+            }
+            openSession(session.id);
+          },
           onmouseenter: (event) => ctx.inspect && ctx.inspect.hover(session.id, event.currentTarget),
           onmouseleave: () => ctx.inspect && ctx.inspect.leave(),
           onkeydown: (event) => {
@@ -1362,6 +1381,7 @@ window.FwHubAttention = function (ctx) {
     for (const [root, as] of roots) {
       if (!root) continue;
       mode = as;
+      rootNow = root;
       root.hidden = !any && as === "side";
       morph(
         root,
@@ -1372,11 +1392,36 @@ window.FwHubAttention = function (ctx) {
             : [],
       );
     }
+    rootNow = null;
+    if (flow && queueSheet.open) flow.claim(queueBody);
     const asked = new Set(list.filter((e) => e.ask).map((e) => `${e.session.id}:${e.ask.since}`));
     if (flow) flow.prune(asked);
     mode = "dock";
     renderDock(list, passed, starts, ends);
     mode = "side";
+  }
+
+  let rootNow = null;
+  const sentAt = new Map();
+  let lastDock = null;
+  const answeredHere = (e) => e.ask && sentAt.get(e.session.id) >= e.ask.since;
+
+  function openFromSheet(id) {
+    if (queueSheet.open) queueSheet.close();
+    openSession(id);
+  }
+
+  function advance(anchor) {
+    if (!anchor || !anchor.isConnected) return;
+    const drawer = $("#decide");
+    if (drawer && drawer.contains(anchor)) {
+      if (dockKeys.length > 1 || !lastDock) return;
+      const next = nextUp(lastDock.list, lastDock.passed, lastDock.starts, lastDock.ends);
+      if (next.first) openSession(next.first.session.id);
+      else closeDock(true);
+      return;
+    }
+    if (flow && !flow.focusNext(anchor, sentAt) && queueSheet.contains(anchor)) queueSheet.close();
   }
 
   const dockShut = new Set();
@@ -1395,7 +1440,7 @@ window.FwHubAttention = function (ctx) {
   function nextUp(list, passed, starts, ends) {
     const id = state.attached;
     const waiting = [
-      ...list.filter((e) => e.level < 2).map((e) => ({ session: e.session, what: e.ask ? e.ask.text : needText(e) })),
+      ...list.filter((e) => e.level < 2 && !answeredHere(e)).map((e) => ({ session: e.session, what: e.ask ? e.ask.text : needText(e) })),
       ...passed.map((e) => ({ session: e.session, what: "hand off to a new session" })),
       ...starts.map((e) => ({ session: e.session, what: `start ${e.start.name || "a session"}` })),
       ...ends.map((e) => ({ session: e.session, what: `end ${e.end.name || "a session"}` })),
@@ -1412,6 +1457,7 @@ window.FwHubAttention = function (ctx) {
     const drawer = $("#decide");
     if (!drawer) return;
     const items = dockItems(list, passed, starts, ends);
+    lastDock = { list, passed, starts, ends };
     const pill = $("#decide-toggle");
     pill.hidden = !items.length;
     $("#decide-count").textContent = items.length > 1 ? String(items.length) : "";
@@ -1429,6 +1475,7 @@ window.FwHubAttention = function (ctx) {
     const session = state.sessions.find((x) => x.id === state.attached);
     $("#decide-title").textContent = session ? session.name : "";
     morph($("#decide-body"), [el("ul", { className: "attn-list" }, items.map((i) => i.node()))]);
+    if (flow) flow.claim(drawer);
     const next = nextUp(list, passed, starts, ends);
     const foot = $("#decide-next");
     foot.hidden = !next.first;
@@ -1461,6 +1508,7 @@ window.FwHubAttention = function (ctx) {
     if (!drawer || drawer.hidden) return;
     if (byYou) for (const key of dockKeys) dockShut.add(key);
     drawer.hidden = true;
+    if (flow) flow.forget(drawer);
     $("#decide-toggle").setAttribute("aria-pressed", "false");
     if (ctx.focusTerminal && drawer.contains(document.activeElement)) ctx.focusTerminal();
   }
@@ -1489,17 +1537,20 @@ window.FwHubAttention = function (ctx) {
   queueSheet.addEventListener("click", (event) => {
     if (event.target === queueSheet) return queueSheet.close();
     const opened = event.target.closest && event.target.closest('.attn-row[data-id]:not([data-id=""])');
-    if (opened) setTimeout(() => queueSheet.close(), 0);
+    const card = opened && opened.closest("li");
+    if (opened && !(card && card.querySelector(".attn-flow"))) setTimeout(() => queueSheet.close(), 0);
   });
 
   function openQueue() {
     if (ctx.onOpen) ctx.onOpen();
     document.body.classList.remove("side-open");
     if (!queueSheet.open) queueSheet.showModal();
+    if (flow) flow.forget(queueBody);
     if (ctx.rerender) ctx.rerender();
     else render();
-    const first = queueBody.querySelector(".attn-list > li button");
-    if (first) first.focus({ preventScroll: true });
+    const card = queueBody.querySelector(".attn-list > li");
+    if (card && flow) flow.focusCard(queueBody, card);
+    else if (card && card.querySelector("button")) card.querySelector("button").focus({ preventScroll: true });
   }
 
   function cardKeys(event) {
@@ -1589,5 +1640,5 @@ window.FwHubAttention = function (ctx) {
     }
   }, 30000);
 
-  return { render, entries, branchOf, shownIds: () => shown, handoffCount: () => pendingCount, openQueue, toggleDock, closeDock };
+  return { render, entries, branchOf, shownIds: () => shown, handoffCount: () => pendingCount, openQueue, toggleDock, closeDock, reconnected: retryFlow };
 };

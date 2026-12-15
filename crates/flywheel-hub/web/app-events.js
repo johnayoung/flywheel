@@ -221,6 +221,7 @@ function connectEvents() {
     refresh(false).catch(() => {});
     net.defer("flywheel", () => flywheel.reload());
     fanout.reload();
+    attention.reconnected();
   };
   socket.onmessage = (event) => {
     let message;
